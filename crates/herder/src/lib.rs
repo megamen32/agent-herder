@@ -1,6 +1,37 @@
 //! Shared building blocks for the Herder daemon.
+
+/// What this binary calls itself to MCP clients: the release tag or `dev-<commit>` that CI put
+/// into the build, the crate version for a local build.
+pub const VERSION: &str = build_version(option_env!("HERDER_RELEASE_VERSION"), env!("CARGO_PKG_VERSION"));
+
+const fn build_version(release: Option<&'static str>, package: &'static str) -> &'static str {
+    match release {
+        Some(version) if !version.is_empty() => version,
+        _ => package,
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    #[test]
+    fn a_ci_build_reports_its_release() {
+        assert_eq!(super::build_version(Some("v0.3.0"), "0.1.0"), "v0.3.0");
+        assert_eq!(super::build_version(Some(""), "0.1.0"), "0.1.0");
+        assert_eq!(super::build_version(None, "0.1.0"), "0.1.0");
+    }
+}
+
+pub(crate) mod child_env;
+pub mod owner_profile_list;
+pub mod owner_profile_merge;
+#[cfg(unix)]
+pub mod protected_read;
 pub mod pr_patch;
+#[cfg(test)]
+pub(crate) mod test_ports;
 pub mod adapters {
+    pub mod activity_statistics;
+    pub mod openchamber_project;
     mod legacy_autopilot;
     pub mod omniroute_credits;
     pub mod opencode_auth;
@@ -9,6 +40,10 @@ pub mod adapters {
     pub mod quota_envelope;
     pub mod plan_pool;
     pub mod quota_providers;
+    #[cfg(unix)]
+    pub mod worker_accounts;
+    #[cfg(unix)]
+    pub mod worker_usage;
     pub(crate) use legacy_autopilot::legacy_autopilot_harness;
     pub mod ahap;
     pub mod ahap_contract;
@@ -40,7 +75,13 @@ pub mod adapters {
     pub mod opencode {
         pub mod connection;
         pub mod control;
+        pub mod archive;
+        pub mod interrupt;
         pub mod create;
+        pub mod extension_edit;
+        pub mod extension_files;
+        pub mod extension_set;
+        pub mod extensions;
         pub mod read;
         mod recovery_quota;
         pub mod watchdog;
@@ -49,33 +90,74 @@ pub mod adapters {
     pub mod deepseek;
     pub mod external_registry;
     pub mod legacy_launcher;
+    pub(crate) mod limit_resets;
+    pub mod caller_meta;
+    pub mod unfinished;
     pub mod zai;
     pub mod zcode {
+        pub mod admission;
+        pub mod admission_read;
+        pub mod ahap_config;
         pub mod ahap_projection;
+        pub mod cold_continuation;
+        pub mod cold_handoff;
+        pub mod cold_send;
+        pub mod send_attachments;
+        pub mod send_plan;
+        pub mod send_sync;
+        pub mod write_route;
+        pub mod write_serve;
+        pub mod cold_read;
         pub mod app_server;
+        pub mod archive;
         pub mod connection;
         pub mod create;
+        pub mod create_args;
+        pub mod create_flow;
+        pub mod create_mcp;
+        pub mod create_model;
         pub mod create_pin;
+        pub mod create_project;
+        pub mod directory;
+        pub mod human_stop;
+        pub mod message_view;
+        pub mod native_api;
+        pub mod native_transcript;
+        pub mod native_transcript_db;
+        pub mod stored_messages;
+        pub mod official_overlay;
+        pub mod events;
+        pub mod events_edge;
+        pub mod permission_rpc;
+        pub mod permissions;
+        pub mod official_running;
+        pub mod official_running_edge;
+        pub mod raw_transcript;
         pub mod read;
     }
 }
 pub mod application {
+    pub mod lock_blip;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod adapter_lease;
+    pub mod autopilot_hold;
     pub mod automation_jobs;
     pub mod browser_chat_parent;
     pub(crate) mod browser_mcp;
     pub mod cadence;
+    pub mod log_queue;
+    pub mod read_census;
     pub mod claude_project_export;
     pub mod claude_web_parent;
     pub mod codex_cloud;
     pub mod completion;
     pub mod completion_message;
     pub mod coordination;
-    pub mod deferred;
-    pub mod deferred_storage;
     pub mod delivery_keys;
+    pub mod found_keys;
+    pub mod found_keys_hook;
     pub mod fleet;
+    pub mod harness_hook;
     pub mod human_request;
     pub mod interface_quota;
     pub mod launcher_admission;
@@ -89,11 +171,13 @@ pub mod application {
     pub mod launcher_observation;
     pub mod launcher_plan;
     pub mod launcher_quota;
+    pub mod limit_resets;
     pub mod launcher_read;
     pub mod launcher_registry;
     pub mod launcher_settings;
     pub mod launcher_turn;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub mod lease_command;
     pub mod lease_queue;
     pub mod list;
     pub mod model_quotas;
@@ -107,6 +191,9 @@ pub mod application {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod process_evidence;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub mod lease_announce;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub mod lease_turn;
     pub mod process_resources;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod project_release_bridge;
@@ -135,12 +222,19 @@ pub mod domain {
     pub mod attachment;
     pub mod auto_continue;
     pub mod completion;
+    pub mod extension_change;
+    pub mod extensions;
     pub mod harness_caps;
+    pub mod lease_holder;
     pub mod recovery;
     pub mod resource;
     pub mod stall_watchdog;
     pub mod transcript;
     pub mod turn_settings;
+    pub mod poll_backoff;
+    pub mod session_title;
+    pub mod unfinished;
+    pub mod unobserved;
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -148,6 +242,7 @@ pub mod process;
 
 pub mod deepseek_workflow;
 pub mod error;
+pub mod json_file;
 pub mod search;
 pub mod store;
 pub mod workflow_resource;
@@ -165,7 +260,9 @@ pub mod ownership {
 pub mod mcp {
     pub mod await_turn;
     pub mod catalog;
+    pub mod catalog_watch;
     pub mod lax_int;
+    pub mod limits;
     pub mod transport;
 }
 

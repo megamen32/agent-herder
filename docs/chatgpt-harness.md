@@ -1,5 +1,7 @@
 # ChatGPT harness
 
+> **Historical TypeScript setup.** The `CDP_CHAT_DRIVER_MODULE` examples below describe the driver setup retired in [PR #662](https://github.com/megamen32/agent-herder/pull/662). For the current ChatGPT adapter, see [Native browser routes](browser-chat-adapters.md#native-browser-routes).
+
 The `chatgpt` harness turns ChatGPT chats into BezHarness sessions. A
 session is one chat in the one ChatGPT page the driver owns: the sidebar is
 the session list, a message is a chat message, and the model picker of the
@@ -74,3 +76,31 @@ session ended.
 npx tsc --noEmit --pretty false
 npx vitest run tests/chatgpt-adapter.test.ts
 ```
+
+## Чаты и Dots, которые herder не создавал
+
+- Скрипт страницы `assets/chatgpt-network.js` читает копии списков, которые сайт грузит сам: боковую панель
+  (`GET /backend-api/conversations`, `/pins`) и список Dots (`GET /backend-api/tbo`). Наружу уходят только id, заголовок и
+  время (событие `chats`). Своих запросов нет, вкладки ради списка не открываются.
+- Раннер складывает их в `seen-chatgpt-<аккаунт>.json` в каталоге черновиков (`adapters/browser/seen_chats.rs`). Страница
+  отдаёт только верх списка, поэтому отсутствие чата в нём не значит, что чат удалён: старые добираются по мере работы.
+- `listSessions {inventory:true}` называет эти чаты, владелец регистрирует их сам (`self_registering` в `profiles.rs`).
+- Первая страница списка чатов приходит не запросом, а внутри HTML (поток React Router, строки `P<n>:[…]`):
+  скрипт разбирает её из тегов `<script>` после загрузки документа. Пока раннер занят записью, список отвечает
+  тем, что уже известно, а новое забирает следом.
+- Чат из списка виден, но никем сам не читается и не продолжается: сторож, колбэки и автопилот берут только чаты, куда
+  herder писал или которые открыты во вкладке. Чтение или сообщение по просьбе открывает ему отдельную вкладку.
+
+## Треды Dot (задачи из «Активности»)
+
+- Задача Dot это сессия `dottask_<32 hex>`, её родитель (`parentThreadId`) это сессия Dot. Чистые решения:
+  `adapters/chatgpt/dot_tasks.rs`; вкладка и расписание: `adapters/browser/sessions/tasks.rs`; страница: операции `dotTasks`
+  и `dotTaskClose` в `native/dots_page.rs`.
+- У задачи нет своего адреса: она открывается рядом с комнатой Dot, со своей перепиской и своим полем ввода. Чтение и
+  отправка идут во вкладке её Dot; после них задача закрывается, иначе следующее сообщение в комнату ушло бы в задачу.
+- Своих запросов нет: herder открывает панель Summary, смотрит ответы, которые страница загрузила сама
+  (`/backend-api/tbo/<dot>/activity/topics`, `/backend-api/messaging/rooms/<room>/activity/topics/<topic>/messages`), и
+  закрывает её. Список смотрится за ответом `listSessions {inventory:true}` раз в 30 минут: во вкладке
+  этого Dot, а если её нет, в общей вкладке для чтения.
+- Статус сайта (`in_progress`, `needs_attention`, `complete`) лежит в `meta.taskStatus`; `status` сессии остаётся `unknown`.
+  Если задачу нельзя открыть, чтение отвечает одной карточкой из списка (название, статус, описание).

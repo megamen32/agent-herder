@@ -69,12 +69,17 @@ fn millis(stamp: &str) -> Option<i64> {
         .map(|t| t.timestamp_millis())
 }
 
+/// The two explicit balance-blocking statuses are the same eligibility fact.
+pub(crate) fn is_insufficient_balance(status: Option<&str>) -> bool {
+    matches!(status, Some("credits_exhausted" | "insufficient_balance"))
+}
+
 /// What the router's own connection test says about an account that has no
 /// fresh window.
 fn status_class(status: Option<&str>) -> &'static str {
     match status.unwrap_or_default() {
         "expired" | "banned" | "unauthorized" | "invalid" => "auth",
-        "credits_exhausted" => "insufficient_balance",
+        status if is_insufficient_balance(Some(status)) => "insufficient_balance",
         "error" | "unavailable" => "provider_error",
         _ => "no_fresh_account_snapshot",
     }
@@ -96,6 +101,7 @@ pub fn summarize(
     type Entry = (Vec<(String, f64)>, Option<i64>, usize);
     let mut pool: BTreeMap<String, Entry> = BTreeMap::new();
     let mut reported = 0;
+    let mut observed_ms = None;
     let mut limited = 0;
     let mut classes = Vec::new();
     // Accounts with any exhausted window are never the routing pick.
@@ -119,7 +125,7 @@ pub fn summarize(
             let fresh = millis(&s.created_at)
                 .is_some_and(|t| (0..=FRESH_MS).contains(&now_ms.saturating_sub(t)));
             let reset = s.next_reset_at.as_deref().and_then(millis);
-            let Some(left) = s.remaining_percent.filter(|p| (0.0..=100.0).contains(p)) else {
+            let Some(left) = s.remaining_percent.filter(|p| p.is_finite() && *p <= 100.0) else {
                 continue;
             };
             if !fresh || reset.is_some_and(|r| r <= now_ms) {
@@ -129,6 +135,7 @@ pub fn summarize(
             let exhausted = s.exhausted || left <= 0.;
             hit |= exhausted;
             if !matches!(status, "auth" | "insufficient_balance") {
+                observed_ms = observed_ms.max(millis(&s.created_at));
                 let entry = pool.entry(name.to_owned()).or_default();
                 entry.0.push((id.clone(), used));
                 entry.1 = match (entry.1, reset) {
@@ -176,7 +183,7 @@ pub fn summarize(
             // with the most left, never to an exhausted one.
             let remaining: Vec<_> = used
                 .iter()
-                .map(|(id, value)| (id.clone(), 100.0 - value))
+                .map(|(id, value)| (id.clone(), (100.0 - value).max(0.0)))
                 .collect();
             let left = remaining_sum(&remaining);
             let best = best_account(&remaining, &blocked);
@@ -191,6 +198,7 @@ pub fn summarize(
         "limit_reached": null, "allowed": null, "windows": windows, "accounts": rows,
     });
     if reported > 0 {
+        out["observed_ms"] = json!(observed_ms);
         out["state"] = json!("reported");
         // An account the router cannot read now may still have room; one
         // whose key or balance is gone cannot serve and does not count.

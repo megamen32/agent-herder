@@ -49,7 +49,7 @@ fn parse(raw: &[u8]) -> Option<Value> {
     }
     Some(s)
 }
-pub(super) fn state(dir: &Path) -> (Value, Option<&'static str>) {
+pub(in crate::operator) fn state(dir: &Path) -> (Value, Option<&'static str>) {
     match fs::read(dir.join(FILE)) {
         Ok(raw) => parse(&raw)
             .map(|s| (s, None))

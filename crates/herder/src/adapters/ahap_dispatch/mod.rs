@@ -10,6 +10,7 @@ pub mod connection;
 pub(crate) mod manifest;
 mod decode;
 pub mod stdio;
+pub use manifest::local_extensions;
 
 #[derive(Debug, Serialize, PartialEq)]
 pub struct Fault {
@@ -45,6 +46,9 @@ pub struct Profile<'a> {
     stop_hook: Option<&'a str>,
     launcher_caps: &'a [&'a str],
     quota_retry_429: bool,
+    native_continuation: Option<&'static str>,
+    delivery_modes: Option<&'static [&'static str]>,
+    quota_wait: bool,
     harness: &'a str,
     methods: Vec<&'static MethodSpec>,
 }
@@ -70,6 +74,9 @@ impl<'a> Profile<'a> {
             stop_hook: None,
             launcher_caps: &[],
             quota_retry_429: false,
+            native_continuation: None,
+            delivery_modes: None,
+            quota_wait: false,
         })
     }
 
@@ -93,6 +100,23 @@ impl<'a> Profile<'a> {
         self
     }
 
+    /// Declares the delivery modes a writer serves (the synthetic queue is only the default).
+    pub fn with_delivery_modes(mut self, modes: &'static [&'static str]) -> Self {
+        self.delivery_modes = Some(modes);
+        self
+    }
+
+    /// Declares that a writer waits for a native quota reset instead of falling back.
+    pub(crate) fn with_quota_wait(mut self) -> Self {
+        self.quota_wait = true;
+        self
+    }
+
+    pub fn with_native_continuation(mut self, value: &'static str) -> Self {
+        self.native_continuation = Some(value);
+        self
+    }
+
     pub(crate) fn with_quota_retry_429(mut self) -> Self {
         self.quota_retry_429 = true;
         self
@@ -101,10 +125,23 @@ impl<'a> Profile<'a> {
     pub(crate) fn initialize_result(&self) -> Value {
         let mut caps = if self.local_manifest { manifest::declarations(self.harness) } else { json!({}) };
         caps["methods"] = json!(self.methods.iter().map(|m| m.name).collect::<Vec<_>>());
+        if let Some(value) = self.native_continuation {
+            caps["nativeAutomaticContinuation"] = json!(value);
+        }
         if self.synthetic_queue {
             caps["nativeProtocol"] = json!("v2");
-            caps["nativeAutomaticContinuation"] = json!("synthetic-queue-v1");
             caps["deliveryModes"] = json!(["queue", "steer"]);
+            // An explicitly declared continuation (the ZCode cold handoff) is the truth about
+            // the native admission; the synthetic label is only the default for queue delivery.
+            if self.native_continuation.is_none() {
+                caps["nativeAutomaticContinuation"] = json!("synthetic-queue-v1");
+            }
+        }
+        if let Some(modes) = self.delivery_modes {
+            caps["deliveryModes"] = json!(modes);
+        }
+        if self.quota_wait {
+            caps["quotaWait"] = json!(true);
         }
         for name in self.launcher_caps {
             caps[*name] = json!(true);

@@ -247,3 +247,41 @@ async fn delivery_requires_authority_exact_instance_and_snapshot_before_fake_sub
     );
     assert_eq!(native.sends.get(), 0);
 }
+
+/// A status read that could not tell the activity is read again before the delivery goes on (live 23.12: an ask to a chat
+/// that had just finished a turn was refused for `activity_unknown`, the next read said idle).
+struct Flaky {
+    unknown_reads: usize,
+    reads: Cell<usize>,
+}
+impl NativeSessionReader for Flaky {
+    async fn snapshot(&self, address: &SessionAddress) -> Result<SessionSnapshot, ReadError> {
+        let n = self.reads.get();
+        self.reads.set(n + 1);
+        Ok(SessionSnapshot {
+            address: address.clone(),
+            human_stop: false,
+            activity: if n < self.unknown_reads { SessionActivity::Unknown } else { SessionActivity::Idle },
+            capabilities: vec![],
+        })
+    }
+    async fn reconcile(&self, _: &NativeReceipt) -> Result<Observation, ReadError> {
+        panic!("not used")
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_activity_is_read_again_and_a_later_answer_wins() {
+    let a = address("node-a");
+    let once = Flaky { unknown_reads: 1, reads: Cell::new(0) };
+    let snapshot = target::settled_snapshot(&once, &a, std::time::Duration::ZERO).await.unwrap();
+    assert!(matches!(snapshot.activity, SessionActivity::Idle));
+    assert_eq!(once.reads.get(), 2);
+    let always = Flaky { unknown_reads: usize::MAX, reads: Cell::new(0) };
+    let snapshot = target::settled_snapshot(&always, &a, std::time::Duration::ZERO).await.unwrap();
+    assert!(matches!(snapshot.activity, SessionActivity::Unknown), "still unknown: the caller decides");
+    assert_eq!(always.reads.get(), 1 + target::UNKNOWN_RETRIES, "the repeats are bounded");
+    let idle = Flaky { unknown_reads: 0, reads: Cell::new(0) };
+    target::settled_snapshot(&idle, &a, std::time::Duration::ZERO).await.unwrap();
+    assert_eq!(idle.reads.get(), 1, "a known activity is read once");
+}

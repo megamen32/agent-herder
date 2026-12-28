@@ -2,6 +2,7 @@
 """Verify crash, throttling, and quota recovery against a native OpenCode v2 in launch.py."""
 
 import argparse
+from collections import deque
 from contextlib import closing, contextmanager
 import json
 import os
@@ -109,13 +110,18 @@ def provider(endpoint, key, models):
 @contextmanager
 def opencode(binary, project, endpoint, env, log):
     with log.open("ab") as stderr:
+        log_start = stderr.tell()
         child = subprocess.Popen([str(binary), "serve", "--hostname", "127.0.0.1",
                                   "--port", endpoint.rsplit(":", 1)[1]], cwd=project,
                                  env=env, stdout=stderr, stderr=stderr)
         try:
             def ready():
-                if child.poll() is not None:
-                    raise RuntimeError("isolated OpenCode exited during startup")
+                exit_code = child.poll()
+                if exit_code is not None:
+                    with log.open("rb") as output:
+                        output.seek(log_start)
+                        tail = b"".join(deque(output, maxlen=40)).decode("utf-8", errors="replace")
+                    raise RuntimeError(f"isolated OpenCode exited during startup (exit code {exit_code})\n{tail}")
                 try:
                     status, schema = api(endpoint, "/openapi.json", timeout=2)
                     return status == 200 and "/api/session/{sessionID}/synthetic" in schema.get("paths", {})
@@ -430,6 +436,13 @@ def main():
 
             route["omniroute"]["database"] = str(exact)
             private_write(profile, json.dumps(data))
+            # The fallback waits two minutes, long enough for the exhausted chat to use the
+            # now verified quota too. This phase checks the chained chat alone.
+            private_write(root / "session-autostart.json", json.dumps({
+                "version": 8, "enabled": True, "waitForQuota": True, "fallbackForQuota": True, "sessions": [
+                    {"harness": "opencode", "sessionId": exhausted, "enabled": False,
+                     "updatedAt": "2026-01-01T00:00:00Z"}],
+            }))
             with owner_client(args.core, profile, env) as active:
                 def chained_done():
                     rows = durable(database, chained)
@@ -460,7 +473,8 @@ def main():
                     require(not projection.get("isError") and module.ANSWER in json.dumps(projection["structuredContent"]),
                             "the owner did not read back the fallback response")
                     return inputs[1]["id"]
-                fallback_receipt = wait_for("failed primary did not reach configured fallback", chained_done, seconds=60)
+                # The fallback follows two minutes after the primary attempt.
+                fallback_receipt = wait_for("failed primary did not reach configured fallback", chained_done, seconds=180)
             with owner_client(args.core, profile, env) as reopened:
                 time.sleep(3)
                 require(verified(reopened, endpoint, database, throttled, refs[throttled], throttled_input,

@@ -50,7 +50,10 @@ impl BoundOwner {
     pub(super) fn callback_running(&self, target: &SessionAddress) -> bool {
         self.callback_control
             .as_ref()
-            .and_then(|control| control.control.read_snapshot_thread(target).ok())
+            .and_then(|control| {
+                herder::application::read_census::record_internal(herder::application::read_census::InternalOrigin::CallbackRunning);
+                control.control.read_snapshot_thread(target).ok()
+            })
             .is_some_and(|thread| thread["status"]["type"].as_str() == Some("active"))
     }
 
@@ -92,12 +95,11 @@ impl BoundOwner {
         let index_revision = super::owner_reads::observation_revision(
             &self.identity, &self.policy, session,
         ).ok();
-        let thread = control
-            .reader
-            .try_lock()
-            .map_err(|_| "observation_busy")?
-            .read_thread_with_turns(&target.native_session_id)
-            .map_err(|_| "terminal_events_unavailable")?;
+        let thread = {
+            let mut reader = control.reader.try_lock().map_err(|_| "observation_busy")?;
+            herder::application::read_census::record_internal(herder::application::read_census::InternalOrigin::CallbackHistory);
+            reader.read_thread_with_turns(&target.native_session_id).map_err(|_| "terminal_events_unavailable")?
+        };
         let index_enrichment = super::owner_reads::observe_codex_turns(
             &self.identity, &self.policy, session, &thread, index_revision.as_ref(),
         );

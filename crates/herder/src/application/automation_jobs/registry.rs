@@ -1,0 +1,302 @@
+use super::{archive::{self, Archivable}, helpers::{hex_digest, invalid_store, lock_error, now_ms}, store_cache::{self, Shared}, types::{JobRecord, JobState, Store, UnconfirmedPublication}};
+use std::{collections::HashMap, fs::{self, File, OpenOptions, TryLockError}, io::{self, Write}, path::{Path, PathBuf}, sync::{Arc, Mutex}};
+
+pub struct JobRegistry {
+    #[cfg(test)]
+    pub(crate) loads: std::sync::atomic::AtomicUsize,
+    pub(super) path: PathBuf,
+    /// What this process knows of the files at `path`.
+    pub(super) shared: Arc<Shared>,
+    pub(super) owned: Mutex<HashMap<String, File>>,
+    archivable: Archivable,
+    #[cfg(test)]
+    pub(super) fail_next_directory_sync: std::sync::atomic::AtomicBool,
+    /// Runs where this registry waits for the disk.
+    #[cfg(test)]
+    pub(super) on_sync: Mutex<Option<Box<dyn Fn() + Send>>>,
+    #[cfg(test)]
+    pub(super) fail_next_update_load: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(super) last_failed_publication: Mutex<Option<Store>>,
+}
+
+/// The same work has the same job, wherever its record is kept.
+pub(super) fn job_id(kind: &str, request_key: &str) -> io::Result<String> {
+    let identity = serde_json::to_vec(&(kind, request_key)).map_err(invalid_store)?;
+    Ok(format!("job-{}", hex_digest(&identity)))
+}
+
+impl JobRegistry {
+    pub fn owner_path(database: &Path, principal: &str, node: &str, instance: &str) -> PathBuf {
+        let scope = serde_json::to_vec(&(principal, node, instance)).expect("strings serialize");
+        database.with_extension(format!("{}.jobs.json", hex_digest(&scope)))
+    }
+
+    pub fn open(path: impl Into<PathBuf>) -> io::Result<Self> {
+        Self::open_with_queued(path, |_| false)
+    }
+
+    pub(crate) fn open_with_queued(
+        path: impl Into<PathBuf>,
+        durable_queue: impl Fn(&JobRecord) -> bool,
+    ) -> io::Result<Self> {
+        Self::open_with_history(path, durable_queue, |_| false)
+    }
+
+    /// Finished jobs that `archivable` accepts move out of the live store.
+    pub(crate) fn open_with_history(
+        path: impl Into<PathBuf>,
+        durable_queue: impl Fn(&JobRecord) -> bool,
+        archivable: Archivable,
+    ) -> io::Result<Self> {
+        let path = path.into();
+        let registry = Self {
+            #[cfg(test)]
+            loads: Default::default(),
+            shared: store_cache::shared(&path),
+            path,
+            owned: Mutex::default(),
+            archivable,
+            #[cfg(test)]
+            fail_next_directory_sync: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            on_sync: Mutex::default(),
+            #[cfg(test)]
+            fail_next_update_load: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            last_failed_publication: Mutex::new(None),
+        };
+        fs::create_dir_all(registry.path.parent().unwrap_or(Path::new(".")))?;
+        let (guard, mut store) = registry.load()?;
+        let mut changed = false;
+        for job in store.jobs.iter_mut().filter(|job| !job.state.terminal()) {
+            if matches!(job.state, JobState::Queued | JobState::Cancelling) && durable_queue(job) {
+                continue;
+            }
+            let owner = registry.owner_file(&job.id)?;
+            match crate::application::lock_blip::try_lock_within(&owner, std::time::Duration::from_millis(250)) {
+                Ok(()) => {
+                    if job.kind == "workflow" && job.state == JobState::Cancelling {
+                        continue;
+                    }
+                    let job = Arc::make_mut(job);
+                    job.updated_at_ms = now_ms();
+                    if job.state == JobState::Cancelling {
+                        job.state = JobState::Cancelled;
+                        job.status_message =
+                            Some("cancellation retained after owner restart".into());
+                    } else {
+                        job.state = JobState::Interrupted;
+                        job.error = Some("owner exited before job completion".into());
+                    }
+                    changed = true;
+                }
+                Err(TryLockError::WouldBlock) => (),
+                Err(TryLockError::Error(e)) => return Err(e),
+            }
+        }
+        if changed {
+            registry.persist(guard, &store, true)?
+        }
+        Ok(registry)
+    }
+
+    pub(super) fn owner_file(&self, id: &str) -> io::Result<File> {
+        let suffix = hex_digest(id.as_bytes());
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.path.with_extension(format!("owner-{suffix}")))
+    }
+
+    pub(super) fn load(&self) -> io::Result<(File, Store)> {
+        #[cfg(test)]
+        self.loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let guard = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.path.with_extension("lock"))?;
+        guard.lock()?;
+        let store = self.shared.store.lock().map_err(lock_error)?.read(&self.path)?;
+        Ok((guard, store))
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_store(path: &Path) -> io::Result<Store> {
+        match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(invalid_store),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Store::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) fn read_job(path: &Path, id: &str) -> io::Result<Option<JobRecord>> {
+        // Writers replace the whole file atomically, so routing needs no write lock.
+        // A job leaves this file only after its archived line is complete.
+        let shared = store_cache::shared(path);
+        let store = shared.store.lock().map_err(lock_error)?.read(path)?;
+        match store.jobs.into_iter().find(|job| job.id == id) {
+            Some(job) => Ok(Some(Arc::unwrap_or_clone(job))),
+            None => shared.archived.lock().map_err(lock_error)?.find(path, id),
+        }
+    }
+
+    pub(super) fn archived(&self, id: &str) -> io::Result<Option<JobRecord>> {
+        self.shared.archived.lock().map_err(lock_error)?.find(&self.path, id)
+    }
+
+    /// The live store, with job `id` back in it when it was archived. The job
+    /// really returns only if the caller persists the store.
+    pub(super) fn load_job(&self, id: &str) -> io::Result<(File, Store)> {
+        let (guard, mut store) = self.load()?;
+        if !store.jobs.iter().any(|job| job.id == id) {
+            store.jobs.extend(self.archived(id)?.map(Arc::new));
+        }
+        Ok((guard, store))
+    }
+
+    pub fn start(
+        &self,
+        kind: impl Into<String>,
+        request_key: impl Into<String>,
+        owner_session_id: Option<String>,
+    ) -> io::Result<JobRecord> {
+        self.start_new(kind, request_key, owner_session_id)
+            .map(|(job, _)| job)
+    }
+
+    /// `false` means a job with the same identity was already admitted and is returned unchanged.
+    pub fn start_new(
+        &self,
+        kind: impl Into<String>,
+        request_key: impl Into<String>,
+        owner_session_id: Option<String>,
+    ) -> io::Result<(JobRecord, bool)> {
+        self.admit(kind, request_key, owner_session_id, None, |_| false)
+    }
+
+    pub(crate) fn admit(
+        &self,
+        kind: impl Into<String>,
+        request_key: impl Into<String>,
+        owner_session_id: Option<String>,
+        metadata: Option<serde_json::Value>,
+        conflicts: impl Fn(&JobRecord) -> bool,
+    ) -> io::Result<(JobRecord, bool)> {
+        let kind = kind.into();
+        let request_key = request_key.into();
+        if kind.is_empty() || kind.len() > 128 || request_key.is_empty() || request_key.len() > 256
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid job identity",
+            ));
+        }
+        let (guard, mut store) = self.load()?;
+        if let Some(existing) = store
+            .jobs
+            .iter()
+            .find(|job| job.kind == kind && job.request_key == request_key)
+        {
+            return Ok((JobRecord::clone(existing), false));
+        }
+        let id = job_id(&kind, &request_key)?;
+        if let Some(existing) = self.archived(&id)? {
+            return Ok((existing, false));
+        }
+        if store.jobs.iter().any(|job| conflicts(job)) {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        let now = now_ms();
+        let job = JobRecord {
+            id,
+            kind,
+            request_key,
+            state: JobState::Queued,
+            created_at_ms: now,
+            updated_at_ms: now,
+            owner_session_id,
+            progress: 0,
+            status_message: None,
+            result: None,
+            metadata,
+            error: None,
+        };
+        let owner = self.owner_file(&job.id)?;
+        crate::application::lock_blip::try_lock(&owner).map_err(io::Error::from)?;
+        store.jobs.push(Arc::new(job.clone()));
+        let archived = self.publish(&store)?;
+        self.owned.lock().map_err(lock_error)?.insert(job.id.clone(), owner);
+        drop(guard);
+        self.reach_disk(archived).inspect_err(|_| self.release_unconfirmed_claim(&job.id))?;
+        Ok((job, true))
+    }
+
+
+    /// Publish the store under its lock, then let the lock go before waiting
+    /// for the disk: a saturated one holds a sync for minutes, and every other
+    /// reader and writer of jobs needs the lock.
+    pub(super) fn persist(&self, guard: File, store: &Store, wait: bool) -> io::Result<()> {
+        let archived = self.publish(store)?;
+        drop(guard);
+        if wait || archived { self.reach_disk(archived) } else { Ok(()) }
+    }
+
+    /// Replace the visible store; `true` when finished jobs moved to the history.
+    /// The caller holds the store lock. A crash of the process loses nothing.
+    pub(super) fn publish(&self, store: &Store) -> io::Result<bool> {
+        // A history that cannot be written must not stop live jobs: they stay together.
+        let live = archive::split(&store.jobs, now_ms(), self.archivable).and_then(|(live, finished)| {
+            archive::append(&self.path, &finished)
+                .inspect_err(|error| crate::application::log_queue::line(format!("job history not archived, kept in the live store: {error}")))
+                .ok()
+                .map(|()| Store { jobs: live })
+        });
+        let visible = live.as_ref().unwrap_or(store);
+        let bytes = serde_json::to_vec(visible).map_err(invalid_store)?;
+        // Opening can fail even when rename is permitted (e.g. mode 0300).
+        // Establish that capability before publishing a different visible job.
+        #[cfg(unix)]
+        drop(self.directory()?);
+        let temporary = self.path.with_extension("tmp");
+        let mut file = File::create(&temporary)?;
+        file.write_all(&bytes)?;
+        fs::rename(temporary, &self.path)?;
+        self.shared.store.lock().map_err(lock_error)?.keep(file, visible);
+        Ok(live.is_some())
+    }
+
+    #[cfg(unix)]
+    fn directory(&self) -> io::Result<File> {
+        File::open(self.path.parent().unwrap_or(Path::new(".")))
+    }
+
+    /// Wait until the visible store is on the disk. A saved workflow settlement
+    /// must precede its guest continuation even when the node, rather than only
+    /// the owner process, loses power. A newer store, published by somebody
+    /// else meanwhile, holds this change too. If it replaces the file between the
+    /// two syncs, the filesystem keeps its data ahead of its name: ext4 writes a
+    /// file out before it commits the rename over another one (`auto_da_alloc`,
+    /// `data=ordered`). Never under the store lock.
+    pub(super) fn reach_disk(&self, archived: bool) -> io::Result<()> {
+        let sync = || {
+            #[cfg(test)]
+            if let Some(sync) = self.on_sync.lock().unwrap().as_ref() { sync() }
+            #[cfg(test)]
+            if self.fail_next_directory_sync.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                *self.last_failed_publication.lock().unwrap() = Some(Self::read_store(&self.path)?);
+                return Err(io::Error::other("injected directory sync failure"));
+            }
+            if archived { File::open(archive::path(&self.path))?.sync_all()?; }
+            File::open(&self.path)?.sync_all()?;
+            #[cfg(unix)]
+            self.directory()?.sync_all()?;
+            Ok(())
+        };
+        crate::store::durability::aside(sync).map_err(|error| io::Error::other(UnconfirmedPublication(error)))
+    }
+}

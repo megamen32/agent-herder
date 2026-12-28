@@ -88,7 +88,7 @@ impl CodeRabbit {
 
     pub(super) async fn receive(
         &self,
-        server: &ScopedTaskServer,
+        server: &Primary,
         headers: &HeaderMap,
         payload: &Value,
     ) -> Option<Response> {
@@ -117,6 +117,7 @@ impl CodeRabbit {
         };
         Some(
             match server
+                .now()
                 .coderabbit_finding(
                     self.config.repository_id,
                     comment_id,

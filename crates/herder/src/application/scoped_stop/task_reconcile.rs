@@ -119,7 +119,7 @@ fn delivery_snapshot(
     generation: &str,
 ) -> Result<Option<DeliverySnapshot>, GateError> {
     connection.query_row(
-        "SELECT i.intent_id,i.task_id,i.principal,i.target,i.request_key,i.payload_hash,i.state,\
+        &"SELECT i.intent_id,i.task_id,i.principal,i.target,i.request_key,i.payload_hash,i.state,\
          i.native_receipt,i.created_at,i.updated_at,i.retain_until,\
          t.status,t.created_at,t.updated_at,t.expires_at,t.result_json,\
          b.node_ref,b.instance_id,b.native_session_id,\
@@ -131,7 +131,7 @@ fn delivery_snapshot(
          WHERE t.task_id=?1 AND t.principal=?2 AND i.principal=?2 \
          AND s.authority_generation=?3 \
          AND EXISTS(SELECT 1 FROM humanstop_scopes WHERE session_ref=s.session_ref AND scope_ref='global') \
-         AND EXISTS(SELECT 1 FROM humanstop_scopes WHERE session_ref=s.session_ref AND scope_ref='session:'||s.session_ref)",
+         AND EXISTS(SELECT 1 FROM humanstop_scopes WHERE session_ref=s.session_ref AND scope_ref='session:'||s.session_ref) AND NOT ({RENAME_METADATA})".replace("{RENAME_METADATA}",super::session_rename::RENAME_METADATA),
         params![task_id, principal, generation],
         |row| Ok(DeliverySnapshot {
             intent: row.get(0)?, task: row.get(1)?, principal: row.get(2)?,
@@ -197,6 +197,8 @@ impl ScopedAuthority {
             if !snapshot.dispatch_binding_valid() {
                 return Ok(Reconciliation::Unknown);
             }
+            let terminal_failed = snapshot.state == "confirmed" && snapshot.task_status == "completed"
+                && super::turn_failed::stored(snapshot.task_result.as_deref()).is_some();
             let persisted = match snapshot.raw_receipt.as_ref() {
                 Some(_) => match load_native_receipt(writer.connection(), &snapshot.binding())
                     .map_err(|_| GateError::Store)?
@@ -204,9 +206,13 @@ impl ScopedAuthority {
                     StoredReceipt::Found(receipt) => Some(receipt),
                     StoredReceipt::Unknown => return Ok(Reconciliation::Unknown),
                 },
+                None if terminal_failed => return Ok(Reconciliation::ReceiptAbsent),
                 None if snapshot.state == "confirmed" => return Ok(Reconciliation::Unknown),
                 None => None,
             };
+            if terminal_failed {
+                return Ok(persisted.map_or(Reconciliation::ReceiptAbsent, Reconciliation::Confirmed));
+            }
             if let Some(receipt) = &persisted
                 && snapshot.already_confirmed(receipt)
                 && !snapshot.dispatch_needs_finalization()
@@ -429,6 +435,21 @@ mod retry_tests {
         }
     }
 
+    #[test]
+    fn rename_is_not_a_delivery_snapshot_even_after_interrupted_claim() {
+        let db=crate::store::unfenced_schema();
+        db.execute_batch("INSERT INTO session_bindings VALUES('s','n','i','native');
+           INSERT INTO humanstop_sessions VALUES('s','g','scope','now');
+           INSERT INTO humanstop_scopes VALUES('s','global'),('s','session:s');").unwrap();
+        let id=format!("rename:{}","a".repeat(64));
+        let task=format!("task:{id}");
+        db.execute("INSERT INTO tasks VALUES(?1,'p','working','now','now',NULL,NULL)",[&task]).unwrap();
+        db.execute("INSERT INTO intents VALUES(?1,?2,'p','s','panel-rename-v1:11111111-2222-4333-8444-555555555555',?3,'dispatching',NULL,'now','now','later')",
+            params![id,task,format!("rename-v1:{}","b".repeat(64))]).unwrap();
+        assert!(delivery_snapshot(&db,&task,"p","g").unwrap().is_none());
+        db.execute("INSERT INTO humanstop_dispatches VALUES(?1,'scope','handing_off','now')",[&id]).unwrap();
+        assert!(delivery_snapshot(&db,&task,"p","g").unwrap().is_some(),"actual delivery dispatch is never excluded by metadata");
+    }
     #[test]
     fn retry_policy_distinguishes_transient_from_terminal_results() {
         let cases = [

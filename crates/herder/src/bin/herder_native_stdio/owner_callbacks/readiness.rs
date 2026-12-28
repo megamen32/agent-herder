@@ -23,9 +23,6 @@ use herder::{
 use serde_json::json;
 use std::collections::HashSet;
 
-// Filter before stamp selection so a quiet child is rediscovered at reset.
-pub(super) use herder::application::claude_web_parent::limit_handoff::ready;
-
 pub(super) fn cloud_message(harness: &str, name: &str, id: &str, turn: &ObservedTurn) -> String {
     let (outcome, detail) = match turn.status.as_str() {
         "failed" => (
@@ -340,7 +337,6 @@ mod tests {
             sender: peer("claude", "claude-web"),
             turn_id: "enrolled".into(),
             name: None,
-            not_before_ms: None,
         };
         let enrolled = super::ObservedTurn {
             enrolled_turn: "enrolled".into(),

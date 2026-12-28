@@ -102,3 +102,53 @@ documents that, and a message after the ask resolved is not seen by the script.
   child session (mode steer, request_key `<run>:<key>:msg:<input_id>`); refused if the ask already resolved.
 - Every child session gets title `wf <workflow>/<phase> <model>` so it is findable in session lists.
 - Tests: compact status shape; message to inbox wakes a `wait({kind:"message"})`; steer to a resolved key is refused.
+
+## 5. Retry continues the same session (owner bug report 2026-12-07)
+
+Observed in do-review-ci run job-6a9ceaa5...: build route sol retries 3 -> four separate Codex
+threads (01a24f76, 01a24fad, 01a24fc5, 01a24ffd). Attempts 1 and 3 hit the 1 h `timeoutMs` while
+still working; the next attempt started a fresh thread from zero in the same worktree, while the old
+thread may still be running there. Cause: `dispatch_agent` names a session per journal key
+(`wf_<run>_<key>`) and every PRELUDE retry is a new `__c` call, so a new key and a new session.
+
+- A retry on the same route step (same instance, harness, model) continues the previous session:
+  PRELUDE passes `continue_key` = key of the previous attempt; the engine reuses its `session_ref`
+  and delivers a continuation: "The previous turn ended with: <error>. Continue the same task from
+  where you stopped; do not restart; check git status first." The original prompt is not re-sent.
+- A new session only when the route step changes model/instance/harness, or the old session is
+  unrecoverable (thread not found / archived / create failed). Then: interrupt the old session first
+  (never two workers on one worktree) and put a handoff into the new prompt: original prompt + the old
+  session's last assistant message (max 4 KB) + "the previous worker may have left commits; check git log".
+- `timeoutMs` becomes an idle timeout: time since the child's last activity (turn item / message),
+  not since dispatch. Add `maxMs` for a hard cap. A busy child is never declared failed by idle rules.
+  On idle timeout: steer the same session "report status and continue", once, before failing the attempt.
+- `dispatch[key]` records `continued_from` so `status` shows one session across attempts.
+- Tests: retry after `Codex turn reported an error` reuses session_ref and sends the continuation,
+  not the prompt; route step with another model creates a new session and interrupts the old one;
+  a child with recent activity past `timeoutMs` is not failed; `maxMs` still fails it.
+
+### 5a. Error classes and retry policy (owner, 2026-12-07)
+
+Pure fn `classify(error) -> transient | quota | permanent`:
+- transient: 429 rate limit, 500/502/503/504, overloaded / at capacity, network reset, timeout of a
+  transport call, `Codex turn reported an error` without a quota marker. Default: retry FOREVER in the
+  same session (continuation, see 5), exponential backoff with full jitter, base 10 s, cap 5 min.
+  `status` shows `{retrying: class, attempt, next_at, last_error}`.
+- quota: usage limit / quota exhausted / plan window used up. Switch to the next route step only if
+  one is declared; otherwise wait until the reset time when the error gives it, else back off at the cap.
+- permanent: invalid_request, empty prompt, auth refused, model not found, schema of the request
+  invalid. Fail the attempt at once, no retries (today an empty prompt burned 6 retries in 100 s).
+- `retries` in a route step becomes an optional cap for transient errors (default: unlimited).
+
+### 5b. Concurrency per model
+
+- Herder semaphore per (instance, model), default 8 slots, configurable. Slots = active workflow
+  child turns herder knows of. Codex subagents are invisible, so AIMD: on 429 halve the model's
+  limit (min 1), on each success +1 up to the configured max. A waiting ask shows `queued_for_slot`.
+
+### 5c. ask() must return the turn's final answer
+
+Reported: ask() resolved with an intermediate assistant message, so review ran extra rounds.
+The completion reader must resolve only on turn completion (turn/completed) and take the final
+answer of that turn (the last agent message after the last tool call), never an earlier commentary
+message. Test: a turn with commentary, tool call, final message resolves with the final message.

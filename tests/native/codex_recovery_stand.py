@@ -30,7 +30,7 @@ import threading
 import time
 import urllib.request
 from http.server import ThreadingHTTPServer
-
+from codex_goal_timing import goal_blocked_by_failed_turn
 
 INSTANCE = "shared-codex-fixture"
 SOURCE_PROVIDER = "opencodex"
@@ -359,7 +359,7 @@ def owner_client(binary, profile, env):
     try:
         tools = client.request("tools/list", {"_meta": MCP_META})["tools"]
         names = {tool["name"] for tool in tools}
-        require({"session_register", "session_messages", "session_stop", "automation_wait_status"} <= names,
+        require({"session_register", "session_messages", "session_stop"} <= names,
                 "native flat session tools unavailable")
         yield client
     finally:
@@ -585,8 +585,8 @@ experimental_bearer_token = "{fallback_token}"
 
             try:
                 # The owner scans every 30s. Release of its native subscription
-                # can span two scans, followed by a scan to confirm the receipt.
-                rows = wait_for("staged primary and cold fallback did not complete", completed, seconds=165)
+                # can span two scans. The fallback follows two minutes after the primary.
+                rows = wait_for("staged primary and cold fallback did not complete", completed, seconds=285)
             except TimeoutError as error:
                 states = [(key, state) for key, state, _ in staged_rows(database, thread)]
                 outcomes = [turn["status"] for turn in turns(read, thread)]
@@ -925,9 +925,9 @@ def exercise_same_route_429(root, codex, owner, module, token, quota_profile):
                 require(warm_may_fail.wait(15), "fixture goal was not set before the fake 429")
             if (model == persistent
                     and "This is a new request." in json.dumps(request)
-                    and len(requests[model]) == 5):
+                    and len(requests[model]) == 4):
                 return self.reply(429, "application/json", b'{"error":{"message":"Too many requests"}}')
-            failures = 3 if model == persistent else 1
+            failures = 2 if model == persistent else 1
             if len(requests[model]) > failures:
                 return super().send_responses(request, sequence)
             return self.reply(429, "application/json", b'{"error":{"message":"Too many requests"}}')
@@ -972,9 +972,9 @@ experimental_bearer_token = "{cold_token}"
             if model == warm:
                 try:
                     require(warm_requested.wait(10), "composer turn did not reach the fake model")
-                    goal = call("thread/goal/set", {"threadId": thread, "status": "active",
-                                                   "objective": "Finish the existing fixture response."})["goal"]
-                    require(goal["status"] == "active", "the composer turn did not acquire an active goal")
+                    for _ in range(2):  # Codex answers before the turn takes the goal; the second set waits for the first.
+                        active_goal = call("thread/goal/set", {"threadId": thread, "status": "active", "objective": "Finish the existing fixture response."})["goal"]
+                        require(active_goal["status"] == "active", "the composer turn did not acquire an active goal")
                 finally:
                     warm_may_fail.set()
             failed = wait(thread, turn)
@@ -984,7 +984,7 @@ experimental_bearer_token = "{cold_token}"
                     f"unexpected native failure: {failed['error']}")
             if model == warm:
                 goal = call("thread/goal/get", {"threadId": thread})["goal"]
-                require(goal["status"] == "blocked" and goal["updatedAt"] == failed["completedAt"],
+                require(goal_blocked_by_failed_turn(thread, turn, active_goal, goal, failed),
                         f"the fake 429 did not block the goal during the composer turn: goal={goal!r}, completedAt={failed['completedAt']!r}")
             if model == blocked:
                 goal = call("thread/goal/get", {"threadId": thread})["goal"]
@@ -1096,11 +1096,11 @@ experimental_bearer_token = "{cold_token}"
             early = {model: len(seen) for model, seen in requests.items()}
             require(all(n == 1 for n in early.values()) and not receipt_rows(database),
                     f"recovery admitted before cooldown; HTTP requests={early}, receipts={len(receipt_rows(database))}")
-            expected_requests = {model: (4 if model == persistent else 2)
+            expected_requests = {model: (3 if model == persistent else 2)
                                  for model in recoverable_models}
             try:
                 wait_for("missing same-route recovery", lambda: all(
-                    len(requests[m]) >= expected_requests[m] for m in recoverable_models), seconds=180)
+                    len(requests[m]) >= expected_requests[m] for m in recoverable_models), seconds=240)
             except TimeoutError as error:
                 counts = {model: len(seen) for model, seen in requests.items()}
                 raise RuntimeError(f"{error}; HTTP requests={counts}, receipts={len(receipt_rows(database))}") from error

@@ -79,7 +79,7 @@ fn locked(path: &Path, sent: &[Item]) -> io::Result<Value> {
         let mut store: Value = serde_json::from_slice(&fs::read(path)?)?;
         if clear(&mut store, sent) {
             let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-            serde_json::to_writer(&mut tmp, &store)?;
+            herder::json_file::to_writer(&mut tmp, &store)?;
             tmp.as_file().sync_all()?;
             tmp.persist(path)?;
             fs::File::open(dir)?.sync_all()?;

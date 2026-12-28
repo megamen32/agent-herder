@@ -14,6 +14,20 @@ const errorText = (code: unknown) => ({
   token_not_found: "Токен не найден. Обновите список.",
 } as Record<string, string>)[String(code)] || "Не удалось выполнить запрос к BezHarness. Повторите чтение позже.";
 
+export type ConnectionRead =
+  | { kind: "connection"; connection: Connection }
+  | { kind: "edge" }
+  | { kind: "error"; message: string };
+
+/** What a read of the endpoint means. OAuth handled by the edge proxy is the
+ * normal setup on the public address, not a failure: tokens are not issued here. */
+export function connectionRead(ok: boolean, body: unknown): ConnectionRead {
+  if (ok) return { kind: "connection", connection: body as Connection };
+  const code = (body as { error?: unknown } | null)?.error;
+  if (code === "mcp_oauth_managed_at_edge") return { kind: "edge" };
+  return { kind: "error", message: errorText(code) };
+}
+
 export function McpConnectionSection(): React.ReactElement {
   const [connection, setConnection] = React.useState<Connection>();
   const [name, setName] = React.useState("Мой MCP-клиент");
@@ -23,13 +37,16 @@ export function McpConnectionSection(): React.ReactElement {
   const [error, setError] = React.useState("");
   const [notice, setNotice] = React.useState("");
   const [unknownIssue, setUnknownIssue] = React.useState(false);
+  const [edge, setEdge] = React.useState(false);
   const pending = React.useRef(false);
 
   const read = React.useCallback(async (signal?: AbortSignal) => {
     const response = await fetch(endpoint, { signal, cache: "no-store" }).catch(() => { throw new Error("Не удалось связаться с BezHarness. Повторите чтение позже."); });
     const body = await response.json().catch(() => { throw new Error("Не удалось прочитать подключение MCP. Проверьте вход в кабинет и повторите чтение."); });
-    if (!response.ok) throw new Error(errorText(body.error));
-    setConnection(body);
+    const outcome = connectionRead(response.ok, body);
+    if (outcome.kind === "error") throw new Error(outcome.message);
+    setEdge(outcome.kind === "edge");
+    if (outcome.kind === "connection") setConnection(outcome.connection);
   }, []);
   React.useEffect(() => {
     const controller = new AbortController();
@@ -108,15 +125,16 @@ export function McpConnectionSection(): React.ReactElement {
       </li>)}</ul>}
       <small>Отзыв запрещает новые запросы; уже отправленные команды сессиям не отменяются.</small>
     </>}
+    {edge && <p role="status">MCP на этом адресе подключается через OAuth: клиент сам откроет вход владельца по адресу MCP. Отдельные токены здесь не выдаются.</p>}
     {notice && <p role="status">{notice}</p>}
     {error && <p className="autopilot-error" role="alert">{error}</p>}
-    <div className="herder-settings-actions"><button type="button" className="herder-settings-button" disabled={busy} onClick={async () => {
+    {!edge && <div className="herder-settings-actions"><button type="button" className="herder-settings-button" disabled={busy} onClick={async () => {
       if (pending.current) return;
       pending.current = true; setBusy(true); setError("");
       try { await read(); } catch (reason) { setError((reason as Error).message); }
       finally { pending.current = false; setBusy(false); }
     }}>Обновить список токенов</button>
       {unknownIssue && <button type="button" className="quiet-button" onClick={() => { setUnknownIssue(false); setNotice("Для нового подключения будет создан другой токен. Неиспользуемый токен из предыдущей попытки можно отозвать в списке."); }}>Создать другой токен</button>}
-    </div>
+    </div>}
   </section>;
 }

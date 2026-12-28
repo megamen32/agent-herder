@@ -53,3 +53,4 @@ integrations/opencode/*.release-*.js
 
 # Generated index allowlist of the fleet indexer (ServersAdministartion).
 .xerjignore
+crates/herder/native-diag.log

@@ -10,6 +10,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub mod claim;
+mod http;
 #[cfg(test)]
 mod tests;
 
@@ -27,6 +29,8 @@ pub enum Phase {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Journal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    http_start: Option<(u64, String)>,
     resource: String,
     pub generation: u64,
     revision: u64,
@@ -49,11 +53,18 @@ pub fn session_owner(j: &Journal, session: &str, generation: u64) -> Option<Back
     .then_some(j.owner)
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Step {
     /// Trusted in-process binding, not a standalone single-session AHAP reader.
     PanelBound,
     /// The HTTP runtime, background tasks and native handles have exited.
     PanelExited,
+    /// The Rust writer that held the exclusive writer lock is gone. Only the owner
+    /// that just acquired that lock may report it, so it is proof of exit, not a guess.
+    WriterExited,
+    /// The Rust runner answered its startup handshake and advertises the writer contract.
+    /// Opens the journal for sends; only the Starting Rust writer may report it.
+    WriterReady,
     Delivered {
         native: String,
         message: String,
@@ -96,6 +107,26 @@ pub enum Step {
         input: String,
         receipt: String,
     },
+    /// Closes the pending key of a create whose outcome stayed unknown. The key stays recorded,
+    /// so it is never repeated, and stops blocking the lease. Only `create:` keys take it.
+    Closed {
+        input: String,
+        receipt: String,
+    },
+}
+
+/// Receipt of a create whose outcome stayed unknown.
+pub const CREATE_UNKNOWN: &str = "create-unknown";
+
+/// Closes the pending create of a writer that is gone: its outcome stays unknown and it is never
+/// repeated. A pending send is left alone, because native history can still prove its admission.
+/// `generation` is the caller's own: a runner of an older generation settles nothing.
+pub fn abandoned_create(j: &Journal, generation: u64) -> Option<Step> {
+    let input = j
+        .pending
+        .as_ref()
+        .filter(|input| j.generation == generation && input.starts_with("create:"))?;
+    Some(Step::Closed { input: input.clone(), receipt: CREATE_UNKNOWN.into() })
 }
 
 enum Action {
@@ -127,6 +158,16 @@ fn decide(current: &Journal, expected: &Journal, action: Action) -> io::Result<J
             next.pending = None;
             return Ok(next);
         }
+        if let Observe(Closed { input, receipt }) = &action
+            && id == input
+            && input.starts_with("create:")
+            && !receipt.trim().is_empty()
+        {
+            next.receipts.insert(input.clone(), receipt.clone());
+            next.pending = None;
+            return Ok(next);
+        }
+
         if let Observe(Reconciled { input, receipt }) = action
             && id == &input
             && !receipt.trim().is_empty()
@@ -139,9 +180,11 @@ fn decide(current: &Journal, expected: &Journal, action: Action) -> io::Result<J
     }
     match (current.phase, action) {
         (Phase::Starting, Observe(PanelBound)) if current.owner == Backend::Rust => {
+            next.http_start = None;
             next.phase = Phase::PanelActive;
         }
         (Phase::Starting | Phase::PanelActive, Observe(PanelExited)) if current.owner == Backend::Rust => {
+            next.http_start = None;
             next.phase = Phase::Stopped;
         }
         (Phase::Active, Observe(Delivered { native, message }))
@@ -151,6 +194,12 @@ fn decide(current: &Journal, expected: &Journal, action: Action) -> io::Result<J
                 return Err(denied());
             }
             next.cursor = current.cursor.checked_add(1).ok_or_else(denied)?;
+        }
+        (Phase::Starting | Phase::Active | Phase::Failed, Observe(WriterExited)) if current.owner == Backend::Rust => {
+            next.phase = Phase::Stopped;
+        }
+        (Phase::Starting, Observe(WriterReady)) if current.owner == Backend::Rust => {
+            next.phase = Phase::Active;
         }
         (Phase::Draining, Observe(FreshReader)) if current.generation == 0 && current.revision == 0 => {
             next.phase = Phase::Stopped;
@@ -198,6 +247,7 @@ fn decide(current: &Journal, expected: &Journal, action: Action) -> io::Result<J
             }),
         ) => next.phase = Phase::Stopped,
         (Phase::Stopped, Start(owner)) => {
+            next.http_start = None;
             next.generation = current.generation.checked_add(1).ok_or_else(denied)?;
             next.owner = owner;
             next.phase = Phase::Starting;
@@ -245,6 +295,11 @@ pub struct Store {
 }
 
 impl Store {
+    /// Opaque adapter hash, without the private directory or profile names.
+    pub fn journal_name(&self) -> &str {
+        &self.resource
+    }
+
     /// Use a pre-provisioned, durable lease directory and canonical native account.
     pub fn new(dir: &Path, host: &str, profile: &str) -> io::Result<Self> {
         let dir = dir.canonicalize()?;
@@ -256,11 +311,15 @@ impl Store {
 
     fn locked<T>(&self, f: impl FnOnce(Journal) -> io::Result<T>) -> io::Result<T> {
         let lock = lease_queue::open_lock(&self.dir, &self.resource)?;
-        lock.try_lock().map_err(io::Error::from)?;
+        crate::application::lock_blip::try_lock(&lock).map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => io::ErrorKind::WouldBlock.into(),
+            std::fs::TryLockError::Error(other) => other,
+        })?;
         let path = self.dir.join(&self.resource);
         let journal: Journal = match fs::File::open(path) {
             Ok(file) => serde_json::from_reader(file)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Journal {
+                http_start: None,
                 resource: self.resource.clone(),
                 generation: 0,
                 revision: 0,
@@ -283,7 +342,7 @@ impl Store {
 
     fn save(&self, journal: &Journal) -> io::Result<()> {
         let mut file = tempfile::NamedTempFile::new_in(&self.dir)?;
-        serde_json::to_writer(&mut file, journal)?;
+        crate::json_file::to_writer(&mut file, journal)?;
         file.as_file().sync_all()?;
         file.persist(self.dir.join(&self.resource))?;
         fs::File::open(&self.dir)?.sync_all().map_err(|e| {
@@ -295,6 +354,36 @@ impl Store {
 
     pub fn load(&self) -> io::Result<Journal> {
         self.locked(Ok)
+    }
+
+    /// Publish under the journal lock only after saving PanelActive. An error must mean no publication.
+    pub fn bind_panel(&self, expected: &Journal, publish: impl FnOnce() -> io::Result<()>) -> io::Result<Journal> {
+        self.bind_panel_with(expected, |next| self.save(next), publish)
+    }
+
+    fn bind_panel_with(
+        &self,
+        expected: &Journal,
+        save: impl FnOnce(&Journal) -> io::Result<()>,
+        publish: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Journal> {
+        self.locked(|old| {
+            let next = decide(&old, expected, Action::Observe(Step::PanelBound))?;
+            if let Err(error) = save(&next) {
+                // A directory sync failure can leave the rename visible under this lock.
+                let current: Journal = serde_json::from_reader(fs::File::open(self.dir.join(&self.resource))?)?;
+                if current == next {
+                    self.save(&old)?;
+                }
+                return Err(error);
+            }
+            // The admission callback returns an error only before publishing any owner.
+            if let Err(error) = publish() {
+                self.save(&old)?;
+                return Err(error);
+            }
+            Ok(next)
+        })
     }
 
     /// Observe native state inside the fence. Pending sends block lifecycle effects.
@@ -326,6 +415,19 @@ impl Store {
             self.save(&next)?;
             Ok(next)
         })
+    }
+
+    /// Path of the exclusive writer lock. It is separate from the short journal fence:
+    /// the owner hands this descriptor to the runner, which keeps it for its whole life.
+    pub fn writer_lock(&self) -> io::Result<fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(self.dir.join(format!("{}.writer.lock", self.resource)))
     }
 
     /// Persist the claim before spawning. Even an ambiguous spawn leaves Starting closed.

@@ -15,12 +15,48 @@ pub struct RecoveryBoundary {
     pub provider: String,
     pub model: Option<String>,
     pub started_at_ms: u64,
+    /// Last human input or agent output. Failed recovery attempts do not count,
+    /// so they cannot keep an old session young. `None`: none was found.
+    pub last_work_at_ms: Option<u64>,
     pub failure: RecoveryFailure,
     /// Native parents, nearest first, verified against this turn's root.
     pub ancestors: Vec<RecoveryAncestor>,
 }
 
+/// How long after its last work a session may still be continued automatically.
+pub const DEFAULT_RECOVER_WITHIN_MINUTES: u64 = 60;
+/// Discovery reads the last 48 hours, so a longer limit would have no effect.
+pub const MAX_RECOVER_WITHIN_MINUTES: u64 = 48 * 60;
+
+/// Pause before the first, second and third attempt since the last work.
+/// There is no fourth one.
+const ATTEMPT_PAUSES_MS: [u64; 3] = [0, 2 * 60_000, 10 * 60_000];
+
 impl RecoveryBoundary {
+    /// Whether one more attempt is due after those sent at `sent_at_ms`.
+    /// A human message or agent output starts a new count. An overloaded service
+    /// has its own growing pause in the adapter.
+    pub(crate) fn attempt_due(&self, sent_at_ms: &[u64], now_ms: u64) -> bool {
+        if self.failure == RecoveryFailure::Overloaded {
+            return true;
+        }
+        // Send times are truncated to seconds.
+        let since_work = sent_at_ms.iter().filter(|at| {
+            self.last_work_at_ms
+                .is_none_or(|work| at.saturating_add(1000) > work)
+        });
+        let last = since_work.clone().max().copied().unwrap_or(0);
+        ATTEMPT_PAUSES_MS
+            .get(since_work.count())
+            .is_some_and(|pause| last.saturating_add(*pause) <= now_ms)
+    }
+
+    /// An old session is left to its owner: its context is stale.
+    pub(crate) fn worked_within(&self, minutes: u64, now_ms: u64) -> bool {
+        self.last_work_at_ms
+            .is_some_and(|at| now_ms.saturating_sub(at) <= minutes.saturating_mul(60_000))
+    }
+
     /// Codex starts turns directly. Queued native recovery receipts identify the input.
     pub(crate) fn receipt_id(&self, harness: &str) -> &str {
         if crate::adapters::ahap_dispatch::manifest::caps(harness).turn_receipt {
@@ -44,7 +80,14 @@ pub enum RecoveryFailure {
     Quota,
     Throttled,
     Overloaded,
+    /// The account or the model is refused. Only a person can repair that.
+    Refused,
     Retryable,
+}
+
+/// Statuses that name the account or the model, not the request or a passing outage.
+pub(crate) fn refused_status(status: Option<u64>) -> bool {
+    matches!(status, Some(401 | 403 | 404))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -120,4 +163,87 @@ pub trait RecoveryControl: Send + Sync {
         message: &str,
         key: &RequestKey,
     ) -> Result<Admission, SubmitError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_account_and_model_statuses_are_refusals() {
+        for (status, expected) in [
+            (Some(401), true),
+            (Some(403), true),
+            (Some(404), true),
+            (Some(400), false),
+            (Some(408), false),
+            (Some(429), false),
+            (Some(503), false),
+            (None, false),
+        ] {
+            assert_eq!(refused_status(status), expected, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn three_attempts_with_growing_pauses_follow_one_piece_of_work() {
+        const MIN: u64 = 60_000;
+        let mut boundary = RecoveryBoundary {
+            turn_id: "turn".into(),
+            input_item_id: "input".into(),
+            cwd: "/work".into(),
+            provider: "provider".into(),
+            model: None,
+            started_at_ms: 100 * MIN,
+            last_work_at_ms: Some(100 * MIN),
+            failure: RecoveryFailure::Retryable,
+            ancestors: vec![],
+        };
+        for (sent, now, expected) in [
+            (vec![], 100, true),
+            (vec![100], 101, false),
+            (vec![100], 102, true),
+            (vec![100, 102], 111, false),
+            (vec![102, 100], 112, true),
+            (vec![100, 102, 112], 150, false),
+            // Attempts before the last work belong to an older failure.
+            (vec![70, 72, 82], 100, true),
+            (vec![70, 72, 82, 101], 102, false),
+        ] {
+            let sent_ms: Vec<u64> = sent.iter().map(|at| at * MIN).collect();
+            let got = boundary.attempt_due(&sent_ms, now * MIN);
+            assert_eq!(got, expected, "sent {sent:?}, now {now}");
+        }
+        boundary.failure = RecoveryFailure::Overloaded;
+        assert!(boundary.attempt_due(&[100 * MIN; 5], 100 * MIN));
+    }
+
+    #[test]
+    fn only_recent_work_may_be_continued() {
+        let hour = 60 * 60_000;
+        let boundary = |last_work_at_ms| RecoveryBoundary {
+            turn_id: "turn".into(),
+            input_item_id: "input".into(),
+            cwd: "/work".into(),
+            provider: "provider".into(),
+            model: None,
+            // The turn itself is fresh: a failed recovery started it.
+            started_at_ms: 10 * hour,
+            last_work_at_ms,
+            failure: RecoveryFailure::Retryable,
+            ancestors: vec![],
+        };
+        let now = 10 * hour;
+        for (last_work, minutes, expected) in [
+            (Some(now), 60, true),
+            (Some(now - hour), 60, true),
+            (Some(now - hour - 1), 60, false),
+            (Some(now - hour - 1), 61, true),
+            (Some(now + 5), 60, true),
+            (None, 60, false),
+        ] {
+            let got = boundary(last_work).worked_within(minutes, now);
+            assert_eq!(got, expected, "{last_work:?} within {minutes} min");
+        }
+    }
 }

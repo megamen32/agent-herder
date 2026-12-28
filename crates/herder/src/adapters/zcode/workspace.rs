@@ -6,7 +6,10 @@ use std::{
 };
 
 use crate::{
-    adapters::zcode::connection::{ZcodeConnection, ZcodeInstance},
+    adapters::zcode::{
+        connection::{ZcodeConnection, ZcodeInstance},
+        directory::names,
+    },
     domain::address::SessionAddress,
 };
 use serde_json::{Value, json};
@@ -36,7 +39,7 @@ fn project_runtime(id: &str, cwd: &str, snapshot: Option<&Value>) -> Value {
                     !w.is_object()
                         || ["workspacePath", "workspaceIdentity", "workspaceKey"]
                             .iter()
-                            .any(|key| w.get(key).is_some_and(|field| field.as_str() != Some(cwd)))
+                            .any(|key| w.get(key).is_some_and(|field| !names(field, cwd)))
                 }) =>
         {
             "native_snapshot_identity_or_runtime_missing"
@@ -50,8 +53,10 @@ fn project_runtime(id: &str, cwd: &str, snapshot: Option<&Value>) -> Value {
             ) && pending.iter().all(|v| v.as_str().is_some_and(valid_id))
                 && runtime
                     .get("activeTurnId")
-                    .is_none_or(|v| v.as_str().is_some_and(valid_id))
+                    .is_none_or(|v| v.is_null() || v.as_str().is_some_and(valid_id))
             {
+                let live = crate::adapters::zcode::cold_continuation::live_status(value);
+                observation["liveStatus"] = json!(live);
                 observation["available"] = true.into();
                 observation["eventSeq"] = seq.into();
                 observation["stateRevision"] = revision.into();
@@ -63,7 +68,7 @@ fn project_runtime(id: &str, cwd: &str, snapshot: Option<&Value>) -> Value {
                         }
                     }
                 }
-                if let Some(active) = runtime.get("activeTurnId") {
+                if let Some(active) = runtime.get("activeTurnId").filter(|v| !v.is_null()) {
                     observation["activeTurnId"] = active.clone();
                 }
                 return observation;
@@ -103,7 +108,17 @@ pub async fn observe_instance(
             Duration::from_secs(5),
         )
         .await;
-    let observation = project_runtime(id, cwd, response.as_ref().ok().map(|r| &r.payload));
+    let observation = match response {
+        Ok(response) => project_runtime(id, cwd, Some(&response.payload)),
+        Err(crate::adapters::zcode::connection::ZcodeConnectionError::RemoteRpcError(message))
+            if message == "Session runtime is not ready" =>
+        {
+            let mut observation = project_runtime(id, cwd, None);
+            observation["runtimeNotLoaded"] = true.into();
+            observation
+        }
+        Err(_) => project_runtime(id, cwd, None),
+    };
     let _ = connection.close().await;
     observation
 }
@@ -146,6 +161,16 @@ mod tests {
         assert_eq!(result["idleProof"], false);
         assert!(result["queuedInputCount"].is_null());
         assert!(!result.to_string().contains("private dialogue"));
+        assert_eq!(result["liveStatus"], "needs_input");
+        snapshot["runtime"]["pendingRequestIds"] = json!([]);
+        snapshot["runtime"]["activeTurnId"] = Value::Null;
+        snapshot["session"]["status"] = json!("completed");
+        assert_eq!(observe(&snapshot)["liveStatus"], "idle");
+        snapshot["runtime"]["activeTurnId"] = json!("turn");
+        assert_eq!(observe(&snapshot)["liveStatus"], "running");
+        // ZCode repeats the registered root, which may end with a slash.
+        snapshot["session"]["workspace"]["workspacePath"] = json!("/w/");
+        assert_eq!(observe(&snapshot)["available"], true);
         snapshot["runtime"]["eventSeq"] = json!(1u64 << 53);
         assert_eq!(observe(&snapshot)["available"], false);
         snapshot["runtime"]["eventSeq"] = json!(1);
@@ -153,5 +178,6 @@ mod tests {
         assert_eq!(observe(&snapshot)["available"], false);
         snapshot["session"] = json!({"sessionId":"b"});
         assert_eq!(observe(&snapshot)["available"], false);
+        assert!(observe(&snapshot)["liveStatus"].is_null());
     }
 }

@@ -1,166 +1,12 @@
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::application::completion::ParentSinkError;
-    use serde_json::Value;
-    use std::sync::Mutex;
-
-    struct Missing(Mutex<Vec<String>>);
-    impl BrowserMcp for Missing {
-        fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
-            self.0
-                .lock()
-                .unwrap()
-                .push(format!("{tool}:{}", args["action"]));
-            Ok(json!({"tabs":[]}))
-        }
-    }
-    struct Disappearing(Mutex<Vec<String>>);
-    impl BrowserMcp for Disappearing {
-        fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
-            self.0
-                .lock()
-                .unwrap()
-                .push(format!("{tool}:{}", args["action"]));
-            if tool == "browser_tabs" {
-                Ok(json!({"tabs":[{"id":1,"url":"https://chatgpt.com/c/abc"}]}))
-            } else {
-                Err(ParentSinkError::unknown("gone"))
-            }
-        }
-    }
-    #[tokio::test]
-    async fn repeated_observation_never_creates_or_navigates() {
-        let transport = Arc::new(Missing(Mutex::new(Vec::new())));
-        let identity = CdpTargetIdentity {
-            node_id: "node".into(),
-            instance_id: "instance".into(),
-            browser_context_id: "profile".into(),
-            target_id: "unused".into(),
-        };
-        for _ in 0..3 {
-            assert!(
-                observe(
-                    transport.clone(),
-                    identity.clone(),
-                    "profile",
-                    "abc",
-                    "account"
-                )
-                .await
-                .unwrap()
-                .is_none()
-            );
-        }
-        assert_eq!(
-            *transport.0.lock().unwrap(),
-            vec!["browser_tabs:\"list\""; 3]
-        );
-        let gone = Arc::new(Disappearing(Mutex::new(Vec::new())));
-        assert!(
-            observe(gone.clone(), identity, "profile", "abc", "account")
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            *gone.0.lock().unwrap(),
-            vec!["browser_tabs:\"list\"", "browser_tab_claim:null"]
-        );
-    }
-
-    fn tab(id: &str, profile: &str, url: &str) -> Target {
-        Target {
-            id: id.into(),
-            profile: profile.into(),
-            url: url.into(),
-            account: "account".into(),
-        }
-    }
-
-    #[test]
-    fn selects_only_one_exact_target_and_pinned_account() {
-        let expected = Request {
-            profile: "p",
-            conversation: "abc",
-            account: "account",
-        };
-        let good = tab("1", "p", "https://chatgpt.com/c/abc");
-        assert_eq!(select_target(&[], &expected), Ok(None));
-        assert_eq!(
-            select_target(&[tab("1", "other", &good.url)], &expected),
-            Ok(None)
-        );
-        for url in [
-            "https://evil.example/c/abc",
-            "https://chatgpt.com/c/abc/extra",
-            "https://chatgpt.com/c/abcd",
-        ] {
-            assert_eq!(select_target(&[tab("1", "p", url)], &expected), Ok(None));
-        }
-        assert_eq!(
-            select_target(&[good.clone()], &expected),
-            Ok(Some("1".into()))
-        );
-        assert_eq!(
-            select_target(&[good.clone(), good], &expected),
-            Err(SelectError::Duplicate)
-        );
-        assert_eq!(
-            select_target(
-                &[
-                    tab("1", "p", "https://chatgpt.com/c/abc"),
-                    tab("2", "p", "https://chatgpt.com/c/abc?x=1")
-                ],
-                &expected
-            ),
-            Ok(Some("1".into()))
-        );
-        let mut changed = tab("1", "p", "https://chatgpt.com/c/abc");
-        changed.account = "other".into();
-        assert_eq!(
-            select_target(&[changed], &expected),
-            Err(SelectError::AccountChanged)
-        );
-    }
-    #[test]
-    fn account_pin_is_lowercase_for_reading_after_selection() {
-        for pin in ["ABCDEF", "abcdef"] {
-            let request = Request {
-                profile: "p",
-                conversation: "abc",
-                account: pin,
-            };
-            let mut target = tab("1", "p", "https://chatgpt.com/c/abc");
-            target.account = pin.into();
-            assert_eq!(select_target(&[target], &request), Ok(Some("1".into())));
-            assert_eq!(read_account_pin(pin), "abcdef");
-        }
-    }
-    #[test]
-    fn read_errors_are_classified() {
-        assert_eq!(
-            classify_read_error(&ChatGptReadError::WrongOrigin),
-            PassiveError::AccountChanged
-        );
-        assert_eq!(
-            classify_read_error(&ChatGptReadError::AccountMismatch),
-            PassiveError::AccountChanged
-        );
-        assert_eq!(
-            classify_read_error(&ChatGptReadError::InvalidResponse),
-            PassiveError::Transport
-        );
-        assert_eq!(
-            classify_read_error(&ChatGptReadError::ProviderStatus(500)),
-            PassiveError::Transport
-        );
-    }
-}
+mod tests;
 // Read-only discovery of an existing ChatGPT page. No creation or navigation.
 use super::{ChatGptReadError, ChatGptReader};
-use crate::adapters::browser::page::PageConnection;
-use crate::adapters::cdp::CdpTargetIdentity;
+use crate::adapters::browser::page::{BEZBROWSER_OWNER, PageConnection};
+use crate::adapters::cdp::{CdpError, CdpTargetIdentity};
 use crate::application::browser_chat_parent::BrowserMcp;
+use crate::application::completion::ParentSinkError;
+use lease::{Borrowing, borrow_for};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -178,7 +24,6 @@ pub struct Request<'a> {
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum SelectError {
-    Duplicate,
     AccountChanged,
 }
 
@@ -186,22 +31,20 @@ pub fn select_target(
     targets: &[Target],
     request: &Request<'_>,
 ) -> Result<Option<String>, SelectError> {
-    let path = format!("/c/{}", request.conversation);
+    let path = super::dots::path(request.conversation);
     let mut matched = targets.iter().filter(|target| {
         target.profile == request.profile
             && reqwest::Url::parse(&target.url).is_ok_and(|url| {
                 url.origin().ascii_serialization() == "https://chatgpt.com" && url.path() == path
             })
     });
-    let Some(target) = matched.next() else {
+    let Some(first) = matched.next() else {
         return Ok(None);
     };
-    let mut urls = std::collections::HashSet::from([target.url.as_str()]);
-    for other in matched {
-        if !urls.insert(&other.url) {
-            return Err(SelectError::Duplicate);
-        }
-    }
+    // The same chat in two tabs (a writer next to a tab already on it, live pro100 20.12): both show
+    // this account's chat, so read the newest instead of refusing (fail open).
+    let number = |t: &Target| t.id.trim_start_matches("bezbrowser-tab-").parse::<u64>().unwrap_or(0);
+    let target = matched.filter(|o| o.url == first.url).fold(first, |best, o| if number(o) > number(best) { o } else { best });
     if target.account != request.account {
         return Err(SelectError::AccountChanged);
     }
@@ -211,14 +54,32 @@ pub fn select_target(
 #[derive(Debug, PartialEq, Eq)]
 pub enum PassiveError {
     Transport,
+    /// The browser and the page answered, but the page does not hold the conversation (its data are not loaded yet).
+    /// It says something of this one tab, not of the account.
+    NoData,
     Duplicate,
     AccountChanged,
+    /// Refused for a cooldown; `Some` when the refusal names how long it lasts, in ms.
+    RateLimited(Option<u64>),
 }
 fn classify_read_error(error: &ChatGptReadError) -> PassiveError {
     match error {
         ChatGptReadError::AccountMismatch | ChatGptReadError::WrongOrigin => {
             PassiveError::AccountChanged
         }
+        ChatGptReadError::RateLimited(retry_after_ms) => PassiveError::RateLimited(Some(*retry_after_ms)),
+        ChatGptReadError::ProviderStatus(429) => PassiveError::RateLimited(None),
+        ChatGptReadError::Cdp(error) => cdp_passive_error(error),
+        ChatGptReadError::InvalidResponse => PassiveError::NoData,
+        _ => PassiveError::Transport,
+    }
+}
+
+/// Pure: the passive kind of a page-level CDP failure. A profile cooldown the owner named keeps its
+/// retry; every other page failure is a transport failure.
+pub(super) fn cdp_passive_error(error: &CdpError) -> PassiveError {
+    match error {
+        CdpError::RateLimited { retry_after_ms } => PassiveError::RateLimited(Some(*retry_after_ms)),
         _ => PassiveError::Transport,
     }
 }
@@ -313,17 +174,14 @@ impl ChatGptReader {
         if result["status"] == 429
             && let Some(file) = gate
         {
-            super::throttle::block(file, result["retryAfter"].as_str())
+            super::throttle::block(file, result["retryAfter"].as_str(), "account")
                 .map_err(|_| ChatGptReadError::InvalidResponse)?;
             return Err(ChatGptReadError::ProviderStatus(429));
         }
         super::check_chatgpt_scope(&result, &self.account_scope)
     }
 
-    pub async fn read_conversation_snapshot(
-        &mut self,
-        id: &str,
-    ) -> Result<ConversationSnapshot, ChatGptReadError> {
+    pub async fn read_conversation_snapshot(&mut self, id: &str) -> Result<ConversationSnapshot, ChatGptReadError> {
         self.snapshot(id, false).await
     }
     pub(super) async fn snapshot(
@@ -339,6 +197,18 @@ impl ChatGptReader {
         display_only: bool,
         cache_only: bool,
     ) -> Result<(ConversationSnapshot, Option<(String,String)>), ChatGptReadError> {
+        self.snapshot_page(id, display_only, cache_only).await.map(|(snapshot, live, _)| (snapshot, live))
+    }
+    /// `snapshot_mode`, and the prompt of a turn the page draws but its data lack (see `old_copy`).
+    pub(super) async fn snapshot_page(
+        &mut self,
+        id: &str,
+        display_only: bool,
+        cache_only: bool,
+    ) -> Result<(ConversationSnapshot, Option<(String,String)>, Option<String>), ChatGptReadError> {
+        if super::dots::is_session(id) || super::dot_tasks::placed(id).is_some() {
+            return if cache_only { Err(ChatGptReadError::InvalidResponse) } else { Ok((self.dot_snapshot(id).await?, None, None)) };
+        }
         super::native::check_id(id)?;
         let mut value = self
             .native(
@@ -352,9 +222,20 @@ impl ChatGptReader {
             ));
         }
         let omitted = value["omitted"].as_bool();
-        let contiguous_tail_start = value["contiguous_tail_start"].as_str().map(str::to_owned);
-        let messages = serde_json::from_value(value["messages"].take())
+        let mut contiguous_tail_start = value["contiguous_tail_start"].as_str().map(str::to_owned);
+        let mut messages: Vec<super::NormalizedMessage> = serde_json::from_value(value["messages"].take())
             .map_err(|_| ChatGptReadError::InvalidResponse)?;
+        // The cache of a tab that streamed the turn lacks the end of its answer; the stream the page's script copied has it.
+        // Also for the display read: `read_conversation` (the messages of a session) asks for it, and had no overlay before.
+        let mut missing = None;
+        if !cache_only {
+            let page = super::answer_events::page_prompts(&serde_json::from_value::<Vec<super::answer_events::PageNode>>(value["page_nodes"].take()).unwrap_or_default());
+            let mut turns = super::answer_events::with_page_prompts(self.confirmed_turns(id).await, &page);
+            super::merged_answer::keep_stream_ids(&mut messages, &mut turns, &value["merged"], &mut contiguous_tail_start);
+            super::answer_events::overlay_turns(&mut messages, &turns);
+            missing = super::old_copy::missing_turn(&messages, &page);
+            super::merged_answer::still_writing(&mut messages, value["page_busy"] == true);
+        }
         let live = mounted::turn(&value["watchdog_nodes"]);
         if cache_only && live.is_none() {
             return Err(ChatGptReadError::InvalidResponse);
@@ -363,7 +244,7 @@ impl ChatGptReader {
             messages,
             omitted,
             contiguous_tail_start,
-        }, live))
+        }, live, missing))
     }
 }
 pub fn snapshot_complete(
@@ -387,7 +268,10 @@ pub fn snapshot_complete(
         None => false,
     }
 }
+mod lease;
 mod mounted;
+#[cfg(test)]
+mod cooldown_tests;
 impl PassiveReader {
     pub(crate) fn reader_mut(&mut self) -> &mut ChatGptReader { &mut self.reader }
     pub(crate) fn into_reader(self) -> ChatGptReader {
@@ -412,14 +296,20 @@ impl PassiveReader {
         Ok(rows.into_iter().last().filter(|row| row.role == super::Role::Assistant).map(|row| row.text))
     }
     pub async fn read_conversation(&mut self) -> Result<ConversationSnapshot, PassiveError> {
-        self.reader
-            .read_conversation_snapshot(&self.conversation)
-            .await
-            .map_err(|error| classify_read_error(&error))
+        self.read_conversation_or_cause().await.map_err(|(error, _)| error)
+    }
+    /// The read, and for a failed one the name of what failed; the names hold no chat text.
+    pub async fn read_conversation_or_cause(&mut self) -> Result<ConversationSnapshot, (PassiveError, String)> {
+        self.reader.current_snapshot(&self.conversation).await.map_err(|error| (classify_read_error(&error), format!("{error:?}")))
     }
     pub async fn close(self) {
         self.reader.close().await;
     }
+}
+/// Pure: the passive kind of a bridge error. A cooldown the bridge named keeps its retry; anything
+/// else is a transport failure.
+pub fn bridge_error(error: &ParentSinkError) -> PassiveError {
+    error.retry_after_ms.map_or(PassiveError::Transport, |retry_after_ms| PassiveError::RateLimited(Some(retry_after_ms)))
 }
 fn read_account_pin(account: &str) -> String {
     account.to_ascii_lowercase()
@@ -456,7 +346,7 @@ async fn observe_mode(
 ) -> Result<Option<PassiveReader>, PassiveError> {
     let browser = browser_id.to_owned();
     let transport = mcp.clone();
-    let tabs = tokio::task::spawn_blocking(move || {
+    let listing = tokio::task::spawn_blocking(move || {
         transport.call(
             "browser_tabs",
             json!({"action":"list", "browserId":browser}),
@@ -464,11 +354,11 @@ async fn observe_mode(
     })
     .await
     .map_err(|_| PassiveError::Transport)?
-    .map_err(|_| PassiveError::Transport)?;
-    let tabs = tabs
+    .map_err(|error| bridge_error(&error))?;
+    let tabs = listing
         .as_array()
-        .or_else(|| tabs["tabs"].as_array())
-        .or_else(|| tabs["items"].as_array())
+        .or_else(|| listing["tabs"].as_array())
+        .or_else(|| listing["items"].as_array())
         .ok_or(PassiveError::Transport)?;
     let targets: Vec<_> = tabs
         .iter()
@@ -491,6 +381,15 @@ async fn observe_mode(
     let Some(target) = target else {
         return Ok(None);
     };
+    // The session writer holds the tab under the same owner: borrow its lease instead of a refused claim.
+    let borrowed = target
+        .strip_prefix("bezbrowser-tab-")
+        .and_then(|tab| tab.parse::<u64>().ok())
+        .and_then(|tab| borrow_for(&listing, tab, BEZBROWSER_OWNER));
+    let mcp: Arc<dyn BrowserMcp + Send + Sync> = match borrowed {
+        Some(borrowed) => Arc::new(Borrowing { inner: mcp, borrowed }),
+        None => mcp,
+    };
     let connection = PageConnection::claim_bezbrowser(
         mcp,
         browser_id.into(),
@@ -501,13 +400,13 @@ async fn observe_mode(
         None,
     )
     .await
-    .map_err(|_| PassiveError::Transport)?;
-    let mut reader = ChatGptReader::from_extension(connection, &read_account_pin(account), false);
+    .map_err(|error| cdp_passive_error(&error))?;
+    let mut reader = ChatGptReader::from_connection(connection, &read_account_pin(account), false);
     let href = match reader.connection_mut().href().await {
         Ok(href) => href,
-        Err(_) => {
+        Err(error) => {
             reader.close().await;
-            return Err(PassiveError::Transport);
+            return Err(cdp_passive_error(&error));
         }
     };
     let current = Target {

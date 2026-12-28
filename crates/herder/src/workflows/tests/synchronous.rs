@@ -7,7 +7,7 @@ async fn cancellation_interrupts_a_synchronous_step() {
             "async function main() { while (true) {} }",
             &Journal::new(),
             &Value::Null,
-            true,
+            workflows_core::guest::KeyScheme::CURRENT,
             flag,
             None,
             None,

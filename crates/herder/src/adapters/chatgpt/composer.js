@@ -1,23 +1,33 @@
 const useChatGptComposer = (() => {
 const allowClear = (s, text, prior) => typeof prior === 'string' && prior.trim().length > 0 &&
   text === prior && s.editor && s.form && s.clean && s.settled && s.account && s.focused && s.selected;
-const waitForComposer = (home, {editor, busy}) => !editor || (home && busy), insertCommand = text => text.includes('\n') ? {command: 'insertHTML', value: text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br>')} : {command: 'insertText', value: text};
+const waitForComposer = (home, {editor, busy}, usable = true) => !editor || (home && (busy || !usable)), insertCommand = text => text.includes('\n') ? {command: 'insertHTML', value: text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br>')} : {command: 'insertText', value: text};
 const pressedMode = selected => selected.length === 0 ? 'chat' : selected.length !== 1 ? null : /^(Chat|Чат)$/i.test(selected[0]) ? 'chat' : /^(Work|Работа)$/i.test(selected[0]) ? 'work' : null;
 const chatToggle = candidates => candidates.find(item => item.visible && /^(Chat|Чат)$/i.test(item.text.trim())) ?? null;
 // Accounts without the Chat/Work switch send as is; a present one must say Chat.
 const chatModeDecision = ({present, mode, pin}) => !present || mode === 'chat' ? 'proceed' : mode === 'work' && pin ? 'switch' : 'refuse';
+const UNCONFIRMED_MS = 120_000; // A click the page never confirmed must not block the tab for good.
+// A user message the page accepted after the click proves the click landed, whatever the receipt says.
+const landedSince = (before, now) => typeof before?.has === 'function' && now.some(id => !before.has(id));
+const submissionUnsettled = ({outsideSend, clicked, confirmed, landed, nowMs, batchPending}) => !!outsideSend || !!batchPending ||
+  (!!clicked && !confirmed && !landed && !(Number.isFinite(clicked) && nowMs - clicked >= UNCONFIRMED_MS));
 const baselineBlocker = (available, empty, clean, unsettled) =>
   !available ? 'editor_unavailable' : !empty ? 'draft_present' :
   !clean ? 'attachments_pending' : unsettled ? 'attempt_pending' : null;
+const widget = node => node.nodeType === 1 && (node.classList?.contains('ProseMirror-widget') || node.hasAttribute?.('data-cumberbatch') || node.hasAttribute?.('inert') || (node.getAttribute?.('aria-hidden') === 'true' && node.getAttribute?.('contenteditable') === 'false')); // The page's own suggestion ("Press Tab to accept") is such a widget: never text of the draft.
+const composerText = node => node.nodeType === 3 ? (node.data ?? node.textContent ?? '') : widget(node) ? '' : node.childNodes?.length ? Array.from(node.childNodes, composerText).join('') : (node.textContent ?? '');
+const isEmpty = editor => !(typeof editor.value === 'string' ? editor.value : composerText(editor));
+// The editor ends a text that closes with a line break by one more break of its own, which is not text.
+const lastBreak = editor => editor.lastElementChild?.lastElementChild?.classList?.contains('ProseMirror-trailingBreak');
+// Pure: the text of an editor that also draws widgets (the icon in front of every link), with its line breaks.
+const written = node => node.tagName === 'BR' ? (node.classList?.contains('ProseMirror-trailingBreak') ? '' : '\n') : node.nodeType === 3 || widget(node) ? composerText(node) : Array.from(node.childNodes || [], written).join('');
+const writtenText = lines => lines.map(line => composerText(line) || line.tagName !== 'P' ? written(line) : '').join(lines.every(line => line.tagName === 'P') ? '\n' : '');
 const draft = editor => {
-  if (typeof editor.value === 'string') return editor.value;
-  // CDP inserts one paragraph per line; innerText adds paragraph spacing.
-  const lines = Array.from(editor.childNodes || []);
-  const autoLink = el => el.tagName === 'SPAN' && el.hasAttribute('data-rich-text-generated-autolink') &&
-    el.textContent && el.innerText === el.textContent && el.getAttribute('text-link-href') === el.textContent;
-  const plain = p => p.tagName === 'P' && (Array.from(p.children).every(autoLink) ||
-    (!p.textContent && p.children.length === 1 && p.children[0].tagName === 'BR'));
-  return lines.length > 1 && lines.every(plain) ? lines.map(p => p.textContent).join('\n') : editor.innerText;
+  if (typeof editor.value === 'string') return editor.value; const text = composerText(editor); if (!text) return '';
+  const lines = Array.from(editor.childNodes || []).filter(node => !widget(node)); // CDP inserts one paragraph per line; innerText adds paragraph spacing.
+  const autoLink = el => el.tagName === 'SPAN' && el.hasAttribute('data-rich-text-generated-autolink') && el.textContent && el.innerText === el.textContent && el.getAttribute('text-link-href') === el.textContent;
+  const plain = p => p.tagName === 'P' && (Array.from(p.children).filter(child => !widget(child)).every(autoLink) || (!composerText(p) && p.children.length === 1 && p.children[0].tagName === 'BR'));
+  return lines.length > 1 && lines.every(plain) ? lines.map(composerText).join('\n') : editor.querySelector?.('.ProseMirror-widget,[data-cumberbatch],[inert]') ? writtenText(lines) : editor.innerText.replace(lastBreak(editor) ? /\n$/ : '', '');
 };
 const attachmentPreflightDecision = ({sameAttempt, outsideSend, contextValid, ready, expired}) => {
   if (sameAttempt !== true) return 'refuse';
@@ -50,7 +60,7 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
   const witnessKey = Symbol.for('agent-herder.chatgpt.submission');
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   const renderedMessage = () => document.querySelector('[data-message-author-role],[data-user-message-bubble]');
-  const empty = editor => !(typeof editor.value === 'string' ? editor.value : editor.textContent);
+  const empty = isEmpty;
   const inputs = () => [...document.querySelectorAll('input[type="file"]')];
   const remove = '[data-testid*="remove-file"],[aria-label^="Remove file" i],[aria-label^="Remove attachment" i],' +
     '[aria-label^="Remove image" i],[aria-label^="Удалить файл" i],[aria-label^="Удалить вложение" i],[aria-label^="Удалить изображение" i]';
@@ -198,8 +208,8 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
   };
   // Keep the ordered user IDs even for messages that have no visible text.
   // A changed branch must not turn a previously sent duplicate into a receipt.
-  const userTail = async (target, expected = null) => {
-    const data = await conversation(target, 4);
+  const userTail = async (target, expected = null, offline = false) => {
+    const data = await conversation(target, 4, false, false, offline);
     if (!expected && await activity(target, data) === 'busy') fail('preflight');
     const users = [];
     for (const m of newestFirst(data)) {
@@ -224,13 +234,16 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
     if (items.length > 100 || rows.size !== items.length || [...rows.keys()].some(key => !validId(key))) fail('invalid');
     return rows;
   };
+  const acceptedIds = () => [...document.querySelectorAll('main [data-accepted-prompt-id]')]
+    .map(node => node.getAttribute('data-accepted-prompt-id')).filter(Boolean);
   const unsettled = (target, editor) => {
     const previous = globalThis[witnessKey];
     if (previous?.scope !== request.scope || (previous.target !== target && previous.route !== target)) return false;
     // A picker can already be cleared while its first preview is still
     // uploading. Keep that reservation until submit or explicit file removal.
-    return previous.outsideSend || (previous.clicked && !previous.confirmed) ||
-      (previous.editor === editor && previous.batch && !previous.batch.changed);
+    return submissionUnsettled({outsideSend: previous.outsideSend, clicked: previous.clicked, confirmed: previous.confirmed,
+      landed: landedSince(previous.accepted, acceptedIds()),
+      nowMs: Date.now(), batchPending: previous.editor === editor && previous.batch && !previous.batch.changed});
   };
   const recovery = request.recovery;
   const recoveryMatches = async () => {
@@ -242,13 +255,15 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
   if (request.op === 'opened') return exact(id);
   // The site keeps the home composer draft across tabs, and a Send from a
   // background tab can leave it behind. Clear it only when it is exactly the
-  // text Herder just sent, so a person's own draft is never touched.
+  // text Herder just sent, so a person's own draft is never touched. A refused fill leaves
+  // the same kind of text in the chat it was typed into, so `clearDraft` works on the chat it is asked for.
+  const cleared = request.op === 'clearDraft' ? id ?? null : null;
   const clearDraft = async (editor, form, prior) => {
     if (!editor || !form) return false;
     const unchanged = (account, focused = true, selected = true) => {
-      const current = controls(null);
+      const current = controls(cleared);
       return allowClear({editor: current.editor === editor, form: current.form === form,
-        clean: clean(form), settled: !unsettled(null, editor), account, focused, selected}, draft(editor), prior);
+        clean: clean(form), settled: !unsettled(cleared, editor), account, focused, selected}, draft(editor), prior);
     };
     if (!unchanged(true)) return false;
     // Explicit cleanup already passed native session validation; only baseline reuses old evidence.
@@ -272,19 +287,19 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
     if (!empty(editor)) return false;
     // The site persists the draft asynchronously; keep the page alive for it.
     await pause(2000);
-    return request.op === 'clearDraft' || (controls(null).editor === editor && empty(editor) && clean(form));
+    return request.op === 'clearDraft' || (controls(cleared).editor === editor && empty(editor) && clean(form));
   };
   if (request.op === 'clearDraft') {
-    for (let i = 0; i < 120 && exact(null) && !surface().editor; ++i) await pause(100);
-    const {editor, form} = controls(null);
+    for (let i = 0; i < 120 && exact(cleared) && !surface().editor; ++i) await pause(100);
+    const {editor, form} = controls(cleared);
     return clearDraft(editor, form, text);
   }
   if (request.op === 'open' || request.op === 'baseline') {
     const target = request.op === 'open' ? null : id;
-    for (let i = 0; i < 120 && exact(target) && waitForComposer(target === null, surface()); ++i) await pause(100);
+    for (let i = 0; i < 200 && exact(target) && waitForComposer(target === null, surface(), !!controls(target).editor); ++i) await pause(100);
     const {editor, form} = controls(target);
     if (request.op === 'open') {
-      if (!editor || !clean(form) || unsettled(target, editor)) fail('preflight');
+      if (!editor || !clean(form) || unsettled(target, editor)) fail('preflight', !editor ? (exact(null) ? 'open_no_editor' : 'open_not_home') : !clean(form) ? 'open_unclean' : 'open_unsettled');
       location.assign('/c/' + encodeURIComponent(id));
       return true;
     }
@@ -396,6 +411,7 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
     }, options);
     return `[data-herder-upload="${request.ticket}"]`;
   }
+  // A refusal names the step (never page text): it goes to native-diag.log.
   if (request.op === 'fill') {
     const {editor, form} = controls(id);
     const uploaded = witness?.uploadedInput;
@@ -404,9 +420,9 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
       contextValid: Boolean(prepared(editor) && !witness.started && (cdpInserted || empty(editor)) &&
         (uploaded ? remoteBatch?.captured && remoteBatch.form === form && !remoteBatch.changed : clean(form))),
       ready: true, expired: false});
-    if (initial !== 'ready') return initial === 'unknown' ? 'unknown' : false;
+    if (initial !== 'ready') return initial === 'unknown' ? 'unknown' : 'refused:before';
     const attachments = request.attachments ?? [];
-    witness.started = true;
+    witness.started = true; witness.typed = text;
     const listeners = watchSend(form);
     const options = {capture: true, signal: listeners.signal};
     let batch = remoteBatch || null;
@@ -423,40 +439,39 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
     // through the same decision, with outside Send taking precedence.
     for (let i = 0; attachments.length && i < 100 && !batch; ++i) {
       const decision = preflight(false);
-      if (decision !== 'wait') return decision === 'unknown' ? 'unknown' : false;
+      if (decision !== 'wait') return decision === 'unknown' ? 'unknown' : 'refused:picker';
       batch = prepareFiles(form, attachments);
       if (!batch) await pause(100);
     }
     const hydrated = preflight(!attachments.length || Boolean(batch), true);
-    if (hydrated !== 'ready') return hydrated === 'unknown' ? 'unknown' : false;
+    if (hydrated !== 'ready') return hydrated === 'unknown' ? 'unknown' : 'refused:hydrated';
     editor.focus();
     const focused = preflight(true);
-    if (focused !== 'ready') return focused === 'unknown' ? 'unknown' : false;
-    if (document.activeElement !== editor) return false;
-    // Chromium's editing command dispatches the native input event in the
-    // same JS task as the route, empty-draft and focus checks.
+    if (focused !== 'ready') return focused === 'unknown' ? 'unknown' : 'refused:focus';
+    if (document.activeElement !== editor) return 'refused:not_active';
+    // Chromium's command fires the input event in this task; a still-hydrating editor ignores it, so retry while empty.
     if (text && !cdpInserted) {
       let accepted = false;
       const input = () => { accepted = true; };
       editor.addEventListener('input', input);
-      try { const {command, value} = insertCommand(text); document.execCommand(command, false, value); }
+      try { for (let i = 0; i < 10 && !accepted && (!i || (!witness.outsideSend && empty(editor))); ++i) { if (i) await pause(100); const {command, value} = insertCommand(text); document.execCommand(command, false, value); } }
       finally { editor.removeEventListener('input', input); }
       if (witness.outsideSend) return 'unknown';
-      if (!accepted) return false;
+      if (!accepted) return 'refused:input_ignored';
     }
-    if (text && draft(editor) !== text) return false;
+    if (text && draft(editor) !== text) return `refused:text_differs_${draft(editor)?.length ?? 'none'}_of_${text.length}`;
     delete globalThis.__herderCdpInsertTextTicket;
     if (recovery) editor.addEventListener('input', () => { witness.draftChanged = true; }, options);
     uploaded?.removeAttribute('data-herder-upload');
     if (batch && !uploaded) {
-      if (controls(id).form !== form || !clean(form) || draft(editor) !== text) return false;
+      if (controls(id).form !== form || !clean(form) || draft(editor) !== text) return 'refused:before_files';
       witness.batch = batch;
       stageFiles(form, batch, listeners);
     }
     for (let i = 0; i < (batch ? 100 : 20); ++i) {
       const ready = controls(id);
       if (witness.outsideSend) return 'unknown';
-      if (ready.editor !== editor || !prepared(editor) || draft(editor) !== text || batch?.changed) return false;
+      if (ready.editor !== editor || !prepared(editor) || draft(editor) !== text || batch?.changed) return 'refused:changed';
       const expected = staged(form, batch);
       if (ready.button && expected) {
         witness.expected = expected;
@@ -464,7 +479,7 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
       }
       await pause(batch ? 100 : 50);
     }
-    return false;
+    return 'refused:no_send_button';
   }
   // When a blank target gains a native route, it must be the site's own
   // transition in this document. A link, Back, redirect to a second chat
@@ -526,6 +541,7 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
         }
       }, {signal: navigation.signal});
     }
+    witness.accepted = new Set(acceptedIds());
     witness.clicked = Date.now();
     witness.editor = null;
     witness.listeners.abort();
@@ -559,14 +575,14 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
         interrupted: witness.interrupted, outsideSend: witness.outsideSend}));
     if (!bound()) fail('preflight');
     let users;
-    try { users = await userTail(target, witness.expected); }
+    try { users = await userTail(target, witness.expected, request.offline === true); }
     catch (error) {
-      if (id !== null || error.status !== 404 || !bound()) throw error;
+      // The new chat is known from our click; its messages are not there yet (a long first turn fills the page's data only at its end).
+      if (id !== null || (error.status !== 404 && !(request.offline === true && error.message === 'cache_miss')) || !bound()) throw error;
       return {id: target, messageId: null};
     }
     if (!bound()) fail('preflight');
-    const before = request.before;
-    const anchor = before.at(-1);
+    const before = request.before, anchor = before.at(-1);
     const position = anchor === undefined ? -1 : users.findIndex(m => m.id === anchor);
     if (anchor !== undefined && position === -1) fail('preflight');
     const after = users.slice(position + 1);
@@ -574,6 +590,7 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
     if (id === null && after.length && witness.degraded) {
       const age = Math.abs(after[0].created * 1000 - witness.clicked);
       if (!Number.isFinite(after[0].created) || !(age <= 180_000)) fail('preflight');
+    } else if (id === null && after.length && request.offline === true) { if (!Number.isFinite(after[0].created) || !(Math.abs(after[0].created * 1000 - witness.clicked) <= 180_000)) fail('preflight'); // no list of ours: as new as the click
     } else if (id === null && after.length) {
       const now = await inventory();
       if (!bound()) fail('preflight');
@@ -593,5 +610,5 @@ return Object.assign(async function useChatGptComposer(request, {list, firstInve
   } finally {
     if (witness.confirmed || witness.interrupted) witness.navigation?.abort();
   }
-}, {draft, allowClear, waitForComposer, baselineBlocker, attachmentPreflightDecision, uploadReservationDecision, firstSendWitnessRoute, firstSendBound, firstSendReceiptFresh, insertCommand, pressedMode, chatToggle, chatModeDecision});
+}, {draft, composerText, isEmpty, allowClear, waitForComposer, baselineBlocker, submissionUnsettled, landedSince, attachmentPreflightDecision, uploadReservationDecision, firstSendWitnessRoute, firstSendBound, firstSendReceiptFresh, insertCommand, pressedMode, chatToggle, chatModeDecision});
 })();

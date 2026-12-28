@@ -130,9 +130,150 @@ fn seed(root: &Path, harness: &'static str) {
                     workspace: None,
                     request_key: &format!("register-fixture-{i}"),
                     now: "now",
+                    wait: std::time::Duration::ZERO,
                 },
             )
             .unwrap();
+    }
+}
+
+/// A letter to a session that only the second owner may write to. Hand-written
+/// lines, so the server under test finds them as another agent would leave them.
+fn seed_letter(root: &Path, native: &str) {
+    let session: String = rusqlite::Connection::open(root.join("state.db"))
+        .unwrap()
+        .query_row(
+            "SELECT session_ref FROM session_bindings WHERE native_session_id=?1",
+            [native],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let topics = root.join(".local/state/agent-herder/channels/topics");
+    fs::create_dir_all(&topics).unwrap();
+    let lines = [
+        json!({"type":"join","from":"duet","session":session}),
+        json!({"from":"claude","to":["duet"],"tag":"important","text":"wake up"}),
+    ];
+    fs::write(
+        topics.join("wake.jsonl"),
+        lines.map(|line| format!("{line}\n")).concat(),
+    )
+    .unwrap();
+}
+
+/// One MCP tool call, as a client of the 2025 revisions sends it.
+async fn tool(url: &str, name: &str, arguments: Value, meta: Value) -> Value {
+    let answer = reqwest::Client::new()
+        .post(url)
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", "2025-06-18")
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":name,"arguments":arguments,"_meta":meta}}))
+        .send()
+        .await
+        .unwrap();
+    let status = answer.status();
+    let body = answer.text().await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    body["result"]["structuredContent"].clone()
+}
+
+/// An agent that only reads and writes mail is woken, because its harness names
+/// the session in every call. The second one was never registered in herder.
+/// An agent behind a connection that names no session is asked for it once. A
+/// room is written down by the instance that serves it, not by its harness.
+async fn mail_finds_the_caller(url: &str, posts: &mut tokio::sync::mpsc::UnboundedReceiver<(String, String)>) {
+    let read = json!({"topic":"wake","me":"reader"});
+    let seen = tool(url, "mailbox_read", read, json!({"ai.opencode/sessionID":"ses_Page49"})).await;
+    assert_eq!(seen["wake"]["session"], "opencode:ses_Page49", "{seen}");
+    let letter = json!({"topic":"wake","me":"writer","text":"готово","tag":"отчёт"});
+    let sent = tool(url, "mailbox_post", letter, json!({"ai.opencode/sessionID":"ses_Unknown"})).await;
+    assert_eq!(sent["post"]["tag"], "report", "{sent}");
+    let room = json!({"topic":"wake","me":"room","session":"second:ses_Page48"});
+    tool(url, "mailbox_join", room, json!({})).await;
+    let ask = json!({"topic":"wake","me":"shared","tag":"question","text":"ответьте","to":["reader","writer","room"]});
+    let sent = tool(url, "mailbox_post", ask, json!({})).await;
+    assert_eq!(sent["wakes"], json!(["reader", "room", "writer"]));
+    assert!(sent["wake"]["ask"].as_str().unwrap().contains("mailbox_join"), "{sent}");
+    let (mut woken, mut notices) = (Vec::new(), String::new());
+    while woken.len() < 3 {
+        let next = tokio::time::timeout(std::time::Duration::from_secs(40), posts.recv()).await;
+        let (path, body) = next.unwrap_or_else(|_| panic!("woken only {woken:?}")).unwrap();
+        if path.ends_with("/prompt") {
+            // Only the session at work gets it inside the running turn.
+            let how = if path.contains("ses_Page48") { "steer" } else { "queue" };
+            assert!(body.contains(&format!("\"delivery\":\"{how}\"")), "{path} {body}");
+            assert!(body.contains("ответьте"), "the letter itself is missing: {body}");
+            notices.push_str(&body);
+            woken.push(path);
+        }
+    }
+    woken.sort();
+    let expected = ["ses_Page48", "ses_Page49", "ses_Unknown"];
+    assert_eq!(woken, expected.map(|id| format!("/api/session/{id}/prompt")));
+    // `room` answers from a chat that shows only an opaque mark. The code in the
+    // notice, which nobody else got, ties the mark to the session for good.
+    let code = notices.split("room~").nth(1).expect("no code in the notice");
+    let code: String = code.chars().take_while(char::is_ascii_alphanumeric).collect();
+    let chat = |mark: &str| json!({"openai/session": mark});
+    let read = json!({"topic":"wake","me":format!("room~{code}")});
+    let seen = tool(url, "mailbox_read", read, chat("v1/chat-a")).await;
+    assert_eq!(seen["wake"]["session"], "second:ses_Page48", "{seen}");
+    let elsewhere = |me: &str| json!({"topic":"other","me":me,"text":"привет"});
+    let sent = tool(url, "mailbox_post", elsewhere("a"), chat("v1/chat-a")).await;
+    assert_eq!(sent["wake"]["session"], "second:ses_Page48", "{sent}");
+    // Through the GPT Admin hub the same chat may come as its hash alone.
+    let hub = json!({"io.gptadmin/caller": {"session_source": "openai/session", "session": "0079f80dcd2eac37852224b0f7356889"}});
+    let sent = tool(url, "mailbox_post", elsewhere("c"), hub).await;
+    assert_eq!(sent["wake"]["session"], "second:ses_Page48", "{sent}");
+    let sent = tool(url, "mailbox_post", elsewhere("b"), chat("v1/chat-b")).await;
+    assert_eq!(sent["wake"]["on"], false, "{sent}");
+}
+
+const FINISHED_RUNS: u64 = 400;
+
+/// Finished workflow runs as a busy month leaves them: one long line each, 20 MB together.
+fn seed_run_history(root: &Path) {
+    let journal = "x".repeat(50_000);
+    let lines: String = (0..FINISHED_RUNS)
+        .map(|n| {
+            json!({"id":format!("job-{n}"),"kind":"workflow","request_key":format!("nightly:{n}"),"state":"completed",
+                "created_at_ms":n + 1,"updated_at_ms":n + 1,"owner_session_id":null,"progress":100,"status_message":null,
+                "result":{"journal":journal},"metadata":{"workflow":"nightly"},"error":null})
+            .to_string()
+                + "\n"
+        })
+        .collect();
+    fs::write(root.join("state.workflow-jobs.history.jsonl"), lines).unwrap();
+}
+
+/// Bytes the server has read so far, page cache included.
+#[cfg(target_os = "linux")]
+fn bytes_read(pid: u32) -> u64 {
+    let io = fs::read_to_string(format!("/proc/{pid}/io")).unwrap();
+    io.lines().find_map(|line| line.strip_prefix("rchar: ")).unwrap().parse().unwrap()
+}
+
+/// server-100, 26.12: the page asked for 100 jobs, herder read all 14 000 finished runs
+/// (126 MB) for it and grew from 1.3 to 5 GiB.
+#[cfg(target_os = "linux")]
+async fn the_job_list_costs_what_it_shows(client: &reqwest::Client, origin: &str, pid: u32) {
+    for path in ["/api/jobs?limit=2", "/api/workflow-runs?limit=2"] {
+        let ask = || async {
+            let answer = client.get(format!("{origin}{path}")).send().await.unwrap();
+            assert_eq!(answer.status(), 200, "{path}");
+            answer.json::<Value>().await.unwrap()
+        };
+        // The first answer may learn where each finished run is.
+        ask().await;
+        let before = bytes_read(pid);
+        let answer = ask().await;
+        let read = bytes_read(pid) - before;
+        assert!(read < 5_000_000, "{path} read {read} bytes for two rows");
+        let rows = answer["jobs"].as_array().or(answer["runs"].as_array()).unwrap();
+        let ids: Vec<_> = rows.iter().map(|row| row["id"].as_str().or(row["run_id"].as_str()).unwrap()).collect();
+        assert_eq!(ids, ["job-399", "job-398"], "{path}: the newest ones");
     }
 }
 
@@ -165,6 +306,9 @@ async fn api(
         path if path.starts_with("/api/session/ses_") && !path[13..].contains('/') => {
             let mut r = row;
             r["id"] = json!(path.rsplit('/').next().unwrap());
+            if mode.load(Ordering::SeqCst) == 2 && path.ends_with("ses_Page48") {
+                r["time"]["busy"] = json!(3);
+            }
             json!({"data":r})
         }
         _ => json!({"data":[],"cursor":{}}),
@@ -180,13 +324,30 @@ async fn secondary_and_transport() {
         .unwrap();
     let root = dir.path();
     seed(root, "opencode");
+    seed_letter(root, "ses_Page50");
+    seed_run_history(root);
     let mode = Arc::new(AtomicU8::new(0));
+    let (posted, mut posts) = tokio::sync::mpsc::unbounded_channel();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let app =
         Router::new()
             .fallback(api)
             .with_state(mode.clone())
+            .layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let posted = posted.clone();
+                    async move {
+                        let (parts, body) = request.into_parts();
+                        let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+                        if parts.method == axum::http::Method::POST {
+                            let text = String::from_utf8_lossy(&body).into_owned();
+                            let _ = posted.send((parts.uri.path().to_owned(), text));
+                        }
+                        next.run(axum::extract::Request::from_parts(parts, body.into())).await
+                    }
+                },
+            ))
             .layer(axum::middleware::map_response(
                 |mut r: axum::response::Response| async move {
                     r.headers_mut()
@@ -245,6 +406,12 @@ async fn secondary_and_transport() {
                 .map(|a| format!("http://{a}/api/sessions"))
         })
         .unwrap();
+    // The letter waits for a session of the second owner, not the first one.
+    let woken = tokio::time::timeout(std::time::Duration::from_secs(10), posts.recv()).await;
+    assert_eq!(
+        woken.expect("no wake-up").map(|(path, _)| path).as_deref(),
+        Some("/api/session/ses_Page50/prompt")
+    );
     assert_eq!(reqwest::get(&base).await.unwrap().status(), 401);
     let events = base.replace("/sessions", "/events");
     for url in [&events, &format!("{events}/stream")] {
@@ -268,6 +435,8 @@ async fn secondary_and_transport() {
             .await
             .unwrap()
     };
+    #[cfg(target_os = "linux")]
+    the_job_list_costs_what_it_shows(&client, base.trim_end_matches("/api/sessions"), server.0.id()).await;
     let warm = list().await;
     assert_eq!(client.get(&events).send().await.unwrap().status(), 200);
     assert_eq!(warm["sessions"][0]["hostId"], "secondary", "{warm}");
@@ -303,18 +472,24 @@ async fn secondary_and_transport() {
         .json::<Value>()
         .await
         .unwrap();
+    mode.store(2, Ordering::SeqCst);
+    mail_finds_the_caller(&base.replace("/api/sessions", "/mcp"), &mut posts).await;
     mode.store(1, Ordering::SeqCst);
     let denied = list().await;
     mode.store(0, Ordering::SeqCst);
     let refreshed = list().await;
-    assert_eq!(refreshed["total"], 51);
+    // One more than before: the mailbox registered `ses_Unknown`.
+    assert_eq!(refreshed["total"], 52);
     assert_ne!(warm["sessions"], refreshed["sessions"]);
     native.abort();
     let _ = native.await;
     let stale = list().await;
     assert_eq!(opened["session"]["hostId"], "secondary");
-    assert_eq!(denied["sessions"], json!([]));
-    assert_eq!(stale["sessions"], json!([]));
+    // A refused adapter leaves only what the registry itself knows.
+    for listing in [&denied, &stale] {
+        let rows = listing["sessions"].as_array().unwrap();
+        assert!(rows.iter().all(|row| row["source"] == "registered"));
+    }
     assert_eq!(stale["degraded"][0]["cached"], false);
     assert!(
         !client

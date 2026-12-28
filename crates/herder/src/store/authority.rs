@@ -1,6 +1,10 @@
 //! Connection ownership for registered owner databases. Provisioning and migration
 //! tools which have not started an owner continue to use independent connections.
 use super::Writer;
+#[path = "authority_usage.rs"]
+mod usage;
+#[path = "authority_wal.rs"]
+mod wal;
 use rusqlite::{Connection, Error, OpenFlags, Result};
 use std::{
     collections::{HashMap, VecDeque},
@@ -74,6 +78,8 @@ struct State {
     readers: Lane,
     writer: Lane,
     stats: Stats,
+    writer_try_busy_by_site: HashMap<Site, u64>,
+    openings_by_site: HashMap<Site, (u64, u64)>,
 }
 impl State {
     fn lane(&mut self, role: Role) -> &mut Lane {
@@ -85,6 +91,7 @@ impl State {
 }
 
 type Identity = (u64, u64);
+type Site = &'static std::panic::Location<'static>;
 #[cfg(unix)]
 fn identity(path: &Path) -> Option<Identity> {
     use std::os::unix::fs::MetadataExt;
@@ -136,6 +143,32 @@ pub(crate) fn store(
 
 fn busy() -> Error {
     Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY), None)
+}
+
+fn site_name(site: Site) -> String {
+    format!("{}:{}", site.file().rsplit('/').next().unwrap_or(""), site.line())
+}
+
+fn refusal_sites(by_site: &mut HashMap<Site, u64>) -> String {
+    let mut rows: Vec<_> = by_site.iter().collect();
+    rows.sort_by(|a, b| b.1.cmp(a.1).then(a.0.file().cmp(b.0.file())).then(a.0.line().cmp(&b.0.line())));
+    let line = rows.into_iter().take(3).map(|(site, count)| format!("{}={count}", site_name(site))).collect::<Vec<_>>().join(" ");
+    by_site.clear();
+    line
+}
+
+fn opening_sites(by_site: &mut HashMap<Site, (u64, u64)>) -> String {
+    let mut rows: Vec<_> = by_site.iter().collect();
+    rows.sort_by(|a, b| (b.1.0 + b.1.1).cmp(&(a.1.0 + a.1.1)).then(a.0.file().cmp(b.0.file())).then(a.0.line().cmp(&b.0.line())));
+    let line = rows.into_iter().take(5).map(|(site, (readers, writers))| format!("{}={}/{}/{}", site_name(site), readers + writers, readers, writers)).collect::<Vec<_>>().join(" ");
+    by_site.clear();
+    line
+}
+
+fn pool_line(s: Stats, opening_sites: &str, refusal_sites: &str) -> String {
+    let openings = (!opening_sites.is_empty()).then(|| format!(" open_sites={opening_sites}")).unwrap_or_default();
+    let refusals = (!refusal_sites.is_empty()).then(|| format!(" writer_try_busy_sites={refusal_sites}")).unwrap_or_default();
+    format!("authority operation=pool reader_opens={} writer_opens={} reuses={} waits={} timeouts={} writer_try_busy={}{}{}", s.reader_opens, s.writer_opens, s.reuses, s.waits, s.timeouts, s.writer_try_busy, openings, refusals)
 }
 
 #[derive(Debug, PartialEq)]
@@ -200,7 +233,9 @@ fn admission_preserves_the_original_budget_and_queue_order() {
 }
 
 impl Sqlite {
+    #[track_caller]
     fn reserve(&self, role: Role, wait: Wait) -> Result<Reservation> {
+        let site = std::panic::Location::caller();
         let start = Instant::now();
         let Some(pool) = &self.0 else {
             return Ok(Reservation {
@@ -208,6 +243,7 @@ impl Sqlite {
                 pool: None,
                 role,
                 start,
+                site,
             });
         };
         let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -232,6 +268,7 @@ impl Sqlite {
                 Admission::Reject => {
                     if role == Role::Writer {
                         state.stats.writer_try_busy += 1;
+                        *state.writer_try_busy_by_site.entry(site).or_default() += 1;
                         let count = state.stats.writer_try_busy;
                         if count.is_power_of_two() || count.is_multiple_of(1024) {
                             drop(state);
@@ -244,7 +281,7 @@ impl Sqlite {
                     lane.queue.retain(|t| Some(*t) != ticket);
                     state.stats.timeouts += 1;
                     pool.ready.notify_all();
-                    slow("queue_timeout", role, start);
+                    slow("queue_timeout", role, start, Some(site));
                     return Err(busy());
                 }
                 Admission::Enqueue => {
@@ -268,12 +305,13 @@ impl Sqlite {
             };
         }
         drop(state);
-        slow("queue_wait", role, start);
+        slow("queue_wait", role, start, Some(site));
         Ok(Reservation {
             wait,
             pool: Some(pool.clone()),
             role,
             start: Instant::now(),
+            site,
         })
     }
 }
@@ -282,9 +320,11 @@ impl AuthorityStore for Sqlite {
     type Read = Writer;
     type Write = Reservation;
     type Error = Error;
+    #[track_caller]
     fn reader(&self, path: &Path, wait: Wait) -> Result<Writer> {
         self.reserve(Role::Reader, wait)?.open(path)
     }
+    #[track_caller]
     fn writer(&self, wait: Wait) -> Result<Reservation> {
         self.reserve(Role::Writer, wait)
     }
@@ -294,13 +334,28 @@ impl AuthorityStore for Sqlite {
     }
 }
 
+fn note_opening(stats: &mut Stats, by_site: &mut HashMap<Site, (u64, u64)>, site: Site, read: bool) {
+    if read {
+        stats.reader_opens += 1;
+        by_site.entry(site).or_default().0 += 1;
+    } else {
+        stats.writer_opens += 1;
+        by_site.entry(site).or_default().1 += 1;
+    }
+}
+
 pub(crate) struct Reservation {
     wait: Wait,
     pool: Option<Arc<Pool>>,
     role: Role,
     start: Instant,
+    /// Who took the slot: the line that logs a slow hold names the holder.
+    site: &'static std::panic::Location<'static>,
 }
 impl Reservation {
+    pub(crate) fn site(&self) -> Option<&'static std::panic::Location<'static>> {
+        Some(self.site)
+    }
     pub(crate) fn open(self, path: &Path) -> Result<Writer> {
         let remaining = || budget(self.wait, Instant::now()).ok_or_else(busy);
         remaining()?;
@@ -313,23 +368,17 @@ impl Reservation {
             let db = state.lane(self.role).idle.pop();
             if db.is_some() {
                 state.stats.reuses += 1;
-            } else if read {
-                state.stats.reader_opens += 1;
             } else {
-                state.stats.writer_opens += 1;
+                let state = &mut *state;
+                note_opening(&mut state.stats, &mut state.openings_by_site, self.site, read);
             }
             let s = state.stats;
-            if (s.reader_opens + s.writer_opens + s.reuses).is_multiple_of(1024) {
-                drop(state);
-                eprintln!(
-                    "authority operation=pool reader_opens={} writer_opens={} reuses={} waits={} timeouts={} writer_try_busy={}",
-                    s.reader_opens,
-                    s.writer_opens,
-                    s.reuses,
-                    s.waits,
-                    s.timeouts,
-                    s.writer_try_busy
-                );
+            let report = (s.reader_opens + s.writer_opens + s.reuses).is_multiple_of(1024);
+            let mut opening_counts = if report { std::mem::take(&mut state.openings_by_site) } else { HashMap::new() };
+            let mut refusal_counts = if report { std::mem::take(&mut state.writer_try_busy_by_site) } else { HashMap::new() };
+            drop(state);
+            if report {
+                crate::application::log_queue::line(pool_line(s, &opening_sites(&mut opening_counts), &refusal_sites(&mut refusal_counts)));
             }
             db
         } else {
@@ -348,6 +397,7 @@ impl Reservation {
                 )?;
                 if self.pool.is_some() && !read {
                     observe_transactions(&db);
+                    wal::defer(&db);
                 }
                 db
             }
@@ -362,7 +412,7 @@ impl Reservation {
         }
         if !read && version >= 2 {
             db.busy_timeout(remaining()?)?;
-            Writer::validate_schema(&db, version)?;
+            Writer::validate_schema_once(&db, version)?;
         }
         remaining()?;
         let db = Writer::configure(db, version)?;
@@ -410,7 +460,10 @@ fn report_refusal(count: u64) {
 impl Drop for Reservation {
     fn drop(&mut self) {
         if let Some(pool) = &self.pool {
-            slow("checkout", self.role, self.start);
+            slow("checkout", self.role, self.start, Some(self.site));
+            if self.role == Role::Writer {
+                usage::note(self.site, self.start.elapsed());
+            }
             pool.state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -433,6 +486,12 @@ impl From<Connection> for Lease {
         }
     }
 }
+impl Lease {
+    /// The call site that took the slot this lease runs under, if it runs under one.
+    pub(crate) fn site(&self) -> Option<&'static std::panic::Location<'static>> {
+        self.permit.as_ref().and_then(Reservation::site)
+    }
+}
 impl Deref for Lease {
     type Target = Connection;
     fn deref(&self) -> &Connection {
@@ -452,7 +511,7 @@ impl Drop for Lease {
         if !db.is_autocommit() && db.execute_batch("ROLLBACK").is_err() {
             return;
         }
-        if std::thread::panicking() || !db.is_autocommit() {
+        if std::thread::panicking() || !db.is_autocommit() || super::durability::wait_again(&db).is_err() {
             return;
         }
         pool.state
@@ -464,13 +523,23 @@ impl Drop for Lease {
     }
 }
 
-fn slow(operation: &str, role: Role, start: Instant) {
+fn slow_line(
+    operation: &str,
+    role: Role,
+    elapsed_ms: u128,
+    site: Option<&std::panic::Location<'_>>,
+) -> String {
+    let base = format!("authority operation={operation} role={role:?} elapsed_ms={elapsed_ms}");
+    match site {
+        Some(site) => format!("{base} site={}:{}", site.file(), site.line()),
+        None => base,
+    }
+}
+
+fn slow(operation: &str, role: Role, start: Instant, site: Option<&std::panic::Location<'_>>) {
     let elapsed = start.elapsed();
     if elapsed >= SLOW {
-        eprintln!(
-            "authority operation={operation} role={role:?} elapsed_ms={}",
-            elapsed.as_millis()
-        );
+        crate::application::log_queue::line(slow_line(operation, role, elapsed.as_millis(), site));
     }
 }
 
@@ -485,19 +554,51 @@ fn observe_transactions(db: &Connection) {
                 .unwrap_or_else(|e| e.into_inner())
                 .get_or_insert_with(Instant::now);
         },
-    ));
+    ))
+    .ok();
     let commit = start.clone();
     db.commit_hook(Some(move || {
         if let Some(t) = commit.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            slow("transaction_commit", Role::Writer, t);
+            slow("transaction_commit", Role::Writer, t, None);
         }
         false
-    }));
+    })).ok();
     db.rollback_hook(Some(move || {
         if let Some(t) = start.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            slow("transaction_rollback", Role::Writer, t);
+            slow("transaction_rollback", Role::Writer, t, None);
         }
-    }));
+    })).ok();
+}
+
+#[track_caller]
+fn test_site() -> Site { std::panic::Location::caller() }
+
+#[test]
+fn site_reports_order_and_reset_for_refusals_and_openings() {
+    let (a, b) = (test_site(), test_site());
+    let mut refusals = HashMap::from([(a, 1), (b, 3)]);
+    let line = refusal_sites(&mut refusals);
+    assert!(line.find("=3").unwrap() < line.find("=1").unwrap());
+    assert!(refusals.is_empty());
+    let mut openings = HashMap::from([(a, (1, 0)), (b, (2, 1))]);
+    let line = opening_sites(&mut openings);
+    assert!(line.find("=3/2/1").unwrap() < line.find("=1/1/0").unwrap());
+    assert!(openings.is_empty());
+    assert_eq!(pool_line(Stats::default(), "", ""), "authority operation=pool reader_opens=0 writer_opens=0 reuses=0 waits=0 timeouts=0 writer_try_busy=0");
+}
+
+#[test]
+fn opening_site_counts_only_real_opens() {
+    let site = test_site();
+    let mut stats = Stats::default();
+    let mut openings = HashMap::new();
+
+    note_opening(&mut stats, &mut openings, site, false);
+    stats.reuses += 1;
+
+    assert_eq!(stats.writer_opens, 1);
+    assert_eq!(stats.reuses, 1);
+    assert_eq!(opening_sites(&mut openings), format!("{}=1/0/1", site_name(site)));
 }
 
 #[test]
@@ -539,4 +640,26 @@ fn one_writer_queues_in_order_and_timeout_removes_its_ticket() {
     });
     assert_eq!(store.stats().unwrap().timeouts, 1);
     assert_eq!(store.stats().unwrap().writer_try_busy, 1);
+}
+
+#[test]
+fn slow_line_names_the_call_site_that_held_the_writer() {
+    let site = std::panic::Location::caller();
+    let line = slow_line("checkout", Role::Writer, 1800, Some(site));
+    assert!(line.starts_with("authority operation=checkout role=Writer elapsed_ms=1800 site="), "{line}");
+    assert!(line.contains(&format!("{}:{}", site.file(), site.line())), "{line}");
+    assert_eq!(
+        slow_line("queue_wait", Role::Reader, 300, None),
+        "authority operation=queue_wait role=Reader elapsed_ms=300"
+    );
+}
+
+#[test]
+fn a_reservation_remembers_who_took_it() {
+    let store = Sqlite(None);
+    let taken_at = std::panic::Location::caller().line() + 1;
+    let reservation = store.writer(Wait::Try).unwrap();
+    let site = reservation.site().expect("site is recorded");
+    assert!(site.file().ends_with("authority.rs"), "{}", site.file());
+    assert_eq!(site.line(), taken_at);
 }

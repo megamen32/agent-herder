@@ -10,7 +10,7 @@ fn message(id: &str, role: Role, text: &str) -> NormalizedMessage {
         model: None,
         phase: None,
         completion_status: None,
-        end_turn: None,
+        end_turn: None, tools: None, effort: None,
     }
 }
 fn answer(id: &str) -> NormalizedMessage {
@@ -81,6 +81,37 @@ fn exact_start_after_trim() {
         detect(&[user("a", " \t/autopilot\n")], Some(""), &HashSet::new()).1,
         vec![command("a", Command::Start(None))]
     );
+}
+#[test]
+fn command_word_alone_on_its_first_line_starts_with_the_task_below() {
+    // The task pasted under the command word is the body of the same message: the command is still a start.
+    for text in ["/autopilot\nЗадача из трёх шагов\n1. красный", "/autopilot\r\nзадача", "/autopilot\n\nзадача"] {
+        assert_eq!(
+            detect(&[user("a", text)], Some(""), &HashSet::new()).1,
+            vec![command("a", Command::Start(None))],
+            "{text:?}"
+        );
+    }
+    assert!(detect(&[user("a", "/autopilotoff\nx")], Some(""), &HashSet::new()).1.is_empty());
+}
+#[test]
+fn text_that_begins_on_the_command_line_may_take_several_lines() {
+    // Only a bare `off` turns the autopilot off: a task that begins with that word is a task.
+    for (text, hint) in [
+        ("/autopilot fix\nmore", "fix\nmore"),
+        ("/autopilot fix\r\n\r\nmore\n", "fix\r\n\r\nmore"),
+        ("/autopilot off\nthe alarm", "off\nthe alarm"),
+    ] {
+        assert_eq!(
+            detect(&[user("a", text)], Some(""), &HashSet::new()).1,
+            vec![command("a", Command::Start(Some(hint.into())))],
+            "{text:?}"
+        );
+    }
+}
+#[test]
+fn a_longer_word_is_not_the_command() {
+    assert!(detect(&[user("a", "/autopilotoff\nx")], Some(""), &HashSet::new()).1.is_empty());
 }
 #[test]
 fn exact_off_after_trim() {
@@ -351,4 +382,112 @@ fn missing_command_boundary_is_error() {
         context(&[user("goal", "goal")], &HashSet::new(), None),
         Err(DetectionError::BoundaryLost)
     );
+}
+
+#[test]
+fn command_opening_the_chat_takes_the_task_below_as_goal() {
+    let messages = [user("cmd", "/autopilot\nзадача\n1. шаг"), answer("result")];
+    let ctx = context(&messages, &HashSet::new(), None).unwrap();
+    assert_eq!(ctx.goal.as_ref().map(|m| m.id.as_str()), Some("cmd"));
+    assert_eq!(ctx.goal.as_ref().map(|m| m.text.as_str()), Some("задача\n1. шаг"));
+    assert_eq!(ctx.result.as_ref().map(|m| m.id.as_str()), Some("result"));
+    assert_eq!(ctx.blocked_reason, None);
+    assert_eq!(ctx.preceding.len(), 1, "the summarizer history is the task body alone");
+}
+#[test]
+fn command_opening_the_chat_takes_the_hint_on_its_line_as_goal() {
+    let messages = [user("cmd", "/autopilot fix this"), answer("result")];
+    let ctx = context(&messages, &HashSet::new(), None).unwrap();
+    assert_eq!(ctx.goal.as_ref().map(|m| m.text.as_str()), Some("fix this"));
+    assert_eq!(ctx.blocked_reason, None);
+}
+#[test]
+fn command_opening_the_chat_waits_while_its_answer_runs() {
+    let mut running = answer("running");
+    running.end_turn = Some(false);
+    running.completion_status = None;
+    let ctx = context(
+        &[user("cmd", "/autopilot\nзадача"), running],
+        &HashSet::new(),
+        None,
+    )
+    .unwrap();
+    assert!(ctx.goal.is_some());
+    assert!(ctx.result.is_none());
+    assert_eq!(ctx.blocked_reason, None, "a running answer is a wait, not a block");
+}
+#[test]
+fn command_opening_the_chat_without_task_stays_blocked() {
+    let ctx = context(
+        &[user("cmd", "/autopilot"), answer("result")],
+        &HashSet::new(),
+        None,
+    )
+    .unwrap();
+    assert!(ctx.goal.is_none());
+    assert_eq!(ctx.blocked_reason.unwrap(), "Missing goal and result");
+}
+#[test]
+fn command_later_in_chat_keeps_goal_and_result_rules() {
+    let ctx = context(
+        &[user("goal", "goal"), user("cmd", "/autopilot\nзадача"), answer("reply")],
+        &HashSet::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(ctx.goal.as_ref().map(|m| m.id.as_str()), Some("goal"));
+    assert!(ctx.result.is_none(), "a reply to a command issued mid-chat is not the result");
+    assert!(ctx.blocked_reason.unwrap().contains("result"));
+}
+#[test]
+fn opening_command_is_not_opening_after_an_earlier_user_message() {
+    let ctx = context(
+        &[user("hello", "  "), user("cmd", "/autopilot\nзадача"), answer("reply")],
+        &HashSet::new(),
+        None,
+    )
+    .unwrap();
+    assert!(ctx.result.is_none());
+    assert!(ctx.blocked_reason.is_some());
+}
+
+#[test]
+fn goal_command_table() {
+    let cases = [
+        ("/goal ship it", Some(Command::Goal("ship it".into()))),
+        ("/goal\nship it\nand test", Some(Command::Goal("ship it\nand test".into()))),
+        ("/goal ship it\nand test", Some(Command::Goal("ship it\nand test".into()))),
+        ("/goal off", Some(Command::Off)),
+        ("/goal", None),
+        ("/goals", None),
+        ("text /goal ship", None),
+    ];
+    for (text, expected) in cases {
+        let (_, commands, _) = detect(&[user("b", "hi"), user("cmd", text)], Some("b"), &HashSet::new());
+        assert_eq!(commands.into_iter().next().map(|c| c.command), expected, "{text}");
+    }
+}
+
+#[test]
+fn a_turn_names_its_level_only_when_all_its_replies_agree() {
+    let reply = |id: &str, model: &str, effort: &str| {
+        let mut m = message(id, Role::Assistant, "text");
+        (m.model, m.effort) = (Some(model.into()), Some(effort.into()));
+        m
+    };
+    let end = |model: &str, effort: &str| NormalizedMessage { model: Some(model.into()), effort: Some(effort.into()), ..answer("end") };
+    let medium = "gpt-6-2-thinking-wm";
+    let chosen = |model: &str| NormalizedMessage { model: Some(model.into()), ..user("u", "go") };
+    for (person, replies, expected) in [
+        (user("u", "go"), vec![reply("c1", medium, "standard"), reply("c2", medium, "standard"), end(medium, "standard")], Some("6.2 Sol Medium")),
+        (user("u", "go"), vec![reply("c1", medium, "extended"), end(medium, "standard")], None),
+        (user("u", "go"), vec![reply("c1", "gpt-6-2", "standard"), end(medium, "standard")], None),
+        (user("u", "go"), vec![message("c1", Role::Assistant, "text"), end(medium, "standard")], None),
+        (user("u", "go"), vec![reply("c1", medium, "standard")], None),
+        (user("u", "go"), vec![], None),
+        (chosen("gpt-6-2"), vec![end(medium, "standard")], None),
+        (chosen(medium), vec![end(medium, "extended")], Some("6.2 Sol High")),
+    ] {
+        assert_eq!(turn_model(&person, &replies), expected, "{replies:?}");
+    }
 }

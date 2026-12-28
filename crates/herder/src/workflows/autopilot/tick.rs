@@ -1,17 +1,22 @@
 //! Commit the returned record via chat CAS before consuming the new intents.
 //! Pending intents are for reconciliation by key, never a request to resend.
 use super::{
-    Active, ChatRecord, NormalizedMessage, Role, apply_complete_snapshot, backoff, detect_commands,
+    Active, ChatRecord, NormalizedMessage, Role, apply_complete_snapshot, backoff, baseline::{self, with_entry}, declared::{Brief, claims_end, refresh},
+    detect_commands, finish, prompts,
     roles::{self, Reservation},
 };
 use crate::adapters::chatgpt::{
-    autopilot_loop::{self, Action, Event, Phase, State},
-    autopilot_review::{Verdict, parse_verdict, review_context},
+    autopilot_loop::{self, Action, Event, MAX_CORRECTIONS, Phase, State, review_event},
+    autopilot_review::{OWNER_STOP_REFUSED, Verdict, parse_verdict, review_context},
     autopilot_turn::{Status, Turn, classify_turn},
     passive::ConversationSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, time::Duration};
+
+#[path = "tick_expiry.rs"]
+mod expiry;
+use expiry::expiry;
 
 #[cfg(test)]
 #[path = "tick_tests.rs"]
@@ -23,6 +28,15 @@ pub struct Runtime {
     pub pending: Vec<Intent>,
     pub own_ids: HashSet<String>,
     pub backoff: backoff::Backoff,
+    /// Callbacks owed to the Claude thread. Kept apart from `pending`, so a run that ends with one
+    /// owed does not block the next run, and a human reply does not clear it.
+    #[serde(default)]
+    pub callbacks: Vec<Intent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<super::chat_level::ChatLevel>,
+    /// The settings name the app the executor works through (`idle_turn`).
+    #[serde(default)]
+    pub app: bool,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Run {
@@ -35,12 +49,32 @@ pub struct Run {
     pub callback: Option<String>,
     pub reservation: Reservation,
     pub progress: Option<(String, String)>,
+    /// The executor's claim about its goal (`declared::refresh`): the one the leader reviews, else of the last read.
+    #[serde(default)]
+    pub declared: Option<serde_json::Value>,
+    /// When the run's command was written, once a read has shown it.
+    #[serde(default)]
+    pub command_ms: Option<i64>,
+    /// What herder saw itself about the last result (`facts::collect`).
+    #[serde(default)]
+    pub facts: Option<serde_json::Value>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Intent {
     pub key: String,
     pub effect: Effect,
     pub receipt: Option<String>,
+    /// Handouts of a callback so far (`live::plan_with`); a callback past the limit is dropped.
+    #[serde(default)]
+    pub attempts: u32,
+    /// How the message went out under its present key; None while nothing went out under it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handed: Option<Handed>,
+}
+/// What a repeat under the same key has to name again: the owner takes another model for another request.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Handed {
+    pub model: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Effect {
@@ -63,10 +97,15 @@ pub enum Effect {
         thread: String,
         reason: String,
     },
-    StopRun {
+    /// The end of a run: its result and the chat id, sent once to the thread.
+    CallbackFinish {
         run_key: String,
-        reason: String,
+        thread: String,
+        text: String,
     },
+    /// The task goes on in a new chat (`new_chat`), whose first message is `text`.
+    OpenChat { run_key: String, text: String, fallback: Option<Box<Effect>> },
+    StopRun { run_key: String, reason: String },
     Backoff {
         until: u64,
     },
@@ -77,8 +116,8 @@ pub struct Receipt {
     pub body: String,
 }
 pub enum Observation<'a> {
+    /// Nothing was seen of the chat: no open tab, or a page that could not be read.
     Missing,
-    Failed,
     RateLimited {
         base_ms: u64,
         cap_ms: u64,
@@ -91,8 +130,15 @@ pub enum Observation<'a> {
         others: &'a [Reservation],
         callback: Option<&'a str>,
         receipt: Option<Receipt>,
+        /// Cursor for a chat that has no cursor yet (see `baseline::entry_for`). None keeps the
+        /// first-observation exemption of the history.
+        entry_cursor: Option<String>,
+        declared: Option<Brief<'a>>,
     },
 }
+
+/// Seconds without progress after which a run is stopped (`expiry`). Visibility names it in the sweep.
+pub const PROGRESS_TIMEOUT_S: u64 = 1800;
 
 pub fn tick(
     mut chat: ChatRecord,
@@ -102,24 +148,36 @@ pub fn tick(
     let Some(version) = chat.version.checked_add(1) else {
         return (chat, vec![]);
     };
+    let task = chat.active.as_ref().and_then(|active| active.start.task());
     let effects = decide(&mut chat, observation, now_ms);
     chat.version = version;
+    if let Some(stop) = super::last_stop_of(&effects, now_ms / 1000) {
+        chat.last_stop = Some(super::LastStop { task, ..stop });
+    }
     for (index, effect) in effects.iter().enumerate() {
         // Backoff is a deadline in the record, not a delivery to acknowledge.
         let key = match effect {
             Effect::Backoff { .. } => continue,
             Effect::SendCorrection { delivery_key, .. } => delivery_key.clone(),
             Effect::StopRun { run_key, .. } => format!("{run_key}:stop"),
+            Effect::CallbackFinish { run_key, .. } => format!("{run_key}:finish"),
+            Effect::OpenChat { run_key, .. } => format!("{run_key}:open"),
             _ => format!(
                 "{}:{version}:{index}",
                 chat.active.as_ref().unwrap().start.manual_key
             ),
         };
-        chat.runtime.pending.push(Intent {
+        let intent = Intent {
             key,
             effect: effect.clone(),
             receipt: None,
-        });
+            attempts: 0,
+            handed: None,
+        };
+        match effect {
+            Effect::CallbackClaude { .. } | Effect::CallbackFinish { .. } | Effect::OpenChat { .. } => chat.runtime.callbacks.push(intent),
+            _ => chat.runtime.pending.push(intent),
+        }
     }
     (chat, effects)
 }
@@ -146,6 +204,8 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
         others,
         callback,
         receipt,
+        entry_cursor,
+        declared,
     } = observation
     {
         if let Some(r) = receipt
@@ -160,8 +220,15 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
                 chat.runtime.own_ids.insert(id.clone());
             }
         }
-        let Ok(next) = apply_complete_snapshot(chat, snapshot, &chat.runtime.own_ids) else {
-            return fail(chat);
+        // A read that is not accepted keeps the fresh marker, never its boundary: the boundary would become an
+        // established cursor, and the next read would lose the fresh rule (`baseline::unaccepted`).
+        let fresh = baseline::fresh_read(chat.cursor.as_deref(), entry_cursor.as_deref());
+        let entered = with_entry(chat, entry_cursor.clone());
+        let Ok(next) = apply_complete_snapshot(&entered, snapshot, fresh, &chat.runtime.own_ids) else {
+            *chat = baseline::unaccepted(chat, entry_cursor);
+            // The page may show an old copy of the chat without the place the run stopped at (live 24.12). That says
+            // nothing about the turn: the next read may show it, and a run without progress ends by its own clock.
+            return expiry(chat, at).unwrap_or_default();
         };
         *chat = next;
         if chat.active.as_ref().is_some_and(|a| a.off_requested) {
@@ -185,18 +252,17 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
                 return vec![];
             }
         }
-        let run = chat.runtime.run.as_ref().unwrap();
         let messages = &snapshot.messages;
-        if !crate::adapters::chatgpt::passive::snapshot_complete(
-            snapshot.omitted,
-            snapshot.contiguous_tail_start.as_deref(),
-            Some(&run.cursor),
-            messages,
-        ) {
-            return fail(chat);
+        let run = chat.runtime.run.as_mut().unwrap();
+        if !chat.runtime.pending.iter().any(|p| matches!(p.effect, Effect::AskLeader { .. })) {
+            refresh(run, declared, messages, &chat.active.as_ref().unwrap().start.command_id);
+        }
+        let run = chat.runtime.run.as_ref().unwrap();
+        if !baseline::complete_read(snapshot, Some(&run.cursor), fresh, &chat.runtime.own_ids) {
+            return expiry(chat, at).unwrap_or_default();
         }
         let Some(boundary) = messages.iter().position(|m| m.id == run.cursor) else {
-            return fail(chat);
+            return expiry(chat, at).unwrap_or_default();
         };
         let Ok((_, commands, _)) =
             detect_commands(messages, Some(&run.cursor), &chat.runtime.own_ids, None)
@@ -243,6 +309,8 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
             run.human.extend(human.iter().map(|m| m.text.clone()));
             run.expected_user = Some(last.id.clone());
             run.progress = None;
+            run.state.last_progress_at = human_input_progress(&run.state, at);
+            refresh(run, declared, messages, &chat.active.as_ref().unwrap().start.command_id);
             chat.runtime.pending.clear();
             apply(chat, Event::HumanInput { at });
         } else if let Some(i) = chat.runtime.pending.iter().position(|p| p.receipt.is_some()) {
@@ -272,7 +340,6 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
             chat.runtime.backoff = b;
             vec![Effect::Backoff { until: b.until_ms }]
         }
-        Observation::Failed => fail(chat),
         _ => vec![],
     }
 }
@@ -301,6 +368,10 @@ fn reserve(
             .iter()
             .position(|s| s.blocked_reason.is_none())
             .unwrap_or(0);
+        // A start whose task opened the chat waits for its first answer: no run before it.
+        if chat.queue[index].is_awaiting() {
+            return false;
+        }
         let start = chat.queue.remove(index);
         chat.active = Some(Active {
             start,
@@ -314,36 +385,15 @@ fn reserve(
         cursor: start.command_id.clone(),
         expected_user: None,
         human: vec![],
-        goal: None,
+        goal: start.goal.clone(),
         result: String::new(),
         callback: callback.map(str::to_owned),
         reservation: roles.clone(),
         progress: None,
+        declared: None, command_ms: None, facts: None,
     });
     chat.roles = Some(roles.clone());
     true
-}
-
-fn expiry(chat: &mut ChatRecord, at: u64) -> Option<Vec<Effect>> {
-    let state = &chat.runtime.run.as_ref()?.state;
-    let event = if let Some(deadline) = state.pause_deadline {
-        if at < deadline {
-            return None;
-        }
-        Event::PauseExpired { at }
-    } else if at.saturating_sub(state.last_progress_at) < 1800 {
-        return None;
-    } else if chat
-        .runtime
-        .pending
-        .iter()
-        .any(|p| matches!(p.effect, Effect::AskLeader { .. }))
-    {
-        Event::LeaderTimedOut
-    } else {
-        Event::TimedOut
-    };
-    Some(apply(chat, event))
 }
 
 fn observe_turn(
@@ -354,10 +404,10 @@ fn observe_turn(
 ) -> Vec<Effect> {
     let run = chat.runtime.run.as_mut().unwrap();
     if !matches!(run.state.phase, Phase::Waiting) || !chat.runtime.pending.is_empty() {
-        return vec![];
+        return apply(chat, Event::Tick { at });
     }
     let start = &chat.active.as_ref().unwrap().start;
-    let source = if let Some(user) = run.expected_user.as_deref() {
+    let (source, own) = if let Some(user) = run.expected_user.as_deref() {
         let Some(i) = messages.iter().position(|m| m.id == user) else {
             return vec![];
         };
@@ -373,7 +423,7 @@ fn observe_turn(
                 run.state.last_progress_at = at;
             }
         }
-        &messages[..end]
+        (&messages[..end], end)
     } else {
         if status == Status::Running {
             return vec![];
@@ -396,7 +446,7 @@ fn observe_turn(
                 },
             );
         };
-        std::slice::from_ref(answer)
+        (std::slice::from_ref(answer), 0)
     };
     let turn = classify_turn(
         source,
@@ -407,65 +457,59 @@ fn observe_turn(
         Duration::from_secs(1800),
     );
     match turn {
-        Turn::Waiting => vec![],
+        Turn::Waiting => super::broken_turn::go_on(chat, &messages[..own], at),
         Turn::Failed(_) => fail(chat),
         Turn::TimedOut => apply(chat, Event::TimedOut),
         Turn::Completed {
             assistant_id: id,
             text_fingerprint: fingerprint,
         } => {
-            run.result = source.iter().find(|m| m.id == id).unwrap().text.clone();
+            let answer = source.iter().find(|m| m.id == id).unwrap();
+            if super::idle_turn::repeats(chat.runtime.app, answer.tools, claims_end(run), run.state.idle_turns) {
+                return apply(chat, Event::TurnWithoutCall { id, at });
+            }
+            if answer.tools != Some(false) { run.state.idle_turns = 0; }
+            run.result = answer.text.clone();
             apply(chat, Event::ResultCompleted { id, fingerprint, at })
         }
     }
+}
+
+/// Pure: the leader's review of the run's last result.
+fn ask_leader(run: &Run, hint: Option<&str>, goal: &str, result_id: String) -> Effect {
+    let sent: Vec<_> = run.state.corrections.iter().filter(|c| c.confirmed).map(|c| c.text.as_str()).collect();
+    let prompt = review_context(Some(goal), Some(&run.result), &sent, hint, &run.human, MAX_CORRECTIONS.saturating_sub(run.state.correction_count), run.declared.as_ref(), run.facts.as_ref());
+    let prompt = if run.state.owner_stop_refused { format!("{OWNER_STOP_REFUSED}\n\n{prompt}") } else { prompt };
+    Effect::AskLeader { result_id, session: run.reservation.leader.clone(), prompt }
 }
 
 fn receive(chat: &mut ChatRecord, effect: Effect, body: String, at: u64) -> Option<Vec<Effect>> {
     let run = chat.runtime.run.as_mut().unwrap();
     match effect {
         Effect::AskSummarizer { result_id, .. } => {
-            if body.trim().is_empty() {
+            let Some(goal) = prompts::goal_of(&body) else {
                 return Some(apply(
                     chat,
                     Event::VerdictReceived {
                         result_id,
                         verdict: Verdict::Blocked("Уточните цель".into()),
+                        claimed: false,
                         at,
                     },
                 ));
-            }
-            let goal = run.goal.get_or_insert(body);
+            };
+            let goal = run.goal.get_or_insert(goal).clone();
             run.state.last_progress_at = at;
-            let sent: Vec<_> = run
-                .state
-                .corrections
-                .iter()
-                .filter(|c| c.confirmed)
-                .map(|c| c.text.as_str())
-                .collect();
-            let human = (!run.human.is_empty()).then(|| run.human.join("\n"));
-            let prompt = review_context(
-                Some(goal),
-                Some(&run.result),
-                &sent,
-                chat.active.as_ref().unwrap().start.hint.as_deref(),
-                human.as_deref(),
-            );
-            Some(vec![Effect::AskLeader {
-                result_id,
-                session: run.reservation.leader.clone(),
-                prompt,
-            }])
+            let hint = chat.active.as_ref().unwrap().start.hint.as_deref();
+            Some(vec![ask_leader(run, hint, &goal, result_id)])
         }
         Effect::AskLeader { result_id, .. } => Some(match parse_verdict(&body) {
-            Ok(verdict) => apply(
-                chat,
-                Event::VerdictReceived {
-                    result_id,
-                    verdict,
-                    at,
-                },
-            ),
+            Ok(verdict) => {
+                let (verdict, open) = super::new_chat::prepared(verdict, chat);
+                let run = chat.runtime.run.as_ref().unwrap();
+                let event = review_event(result_id, verdict, run.human.len(), claims_end(run), at);
+                super::new_chat::followed(apply(chat, event), open)
+            }
             Err(_) => fail(chat),
         }),
         Effect::SendCorrection { delivery_key, .. } => {
@@ -488,6 +532,16 @@ fn receive(chat: &mut ChatRecord, effect: Effect, body: String, at: u64) -> Opti
     }
 }
 
+/// Manual input outside a pause is progress at the input time. During a pause the
+/// loop's `HumanInput` transition shifts the clock itself, so the stored value stays.
+pub fn human_input_progress(state: &State, at: u64) -> u64 {
+    if state.pause_started_at.is_some() {
+        state.last_progress_at
+    } else {
+        at
+    }
+}
+
 fn fail(chat: &mut ChatRecord) -> Vec<Effect> {
     if chat.runtime.run.is_some() {
         apply(chat, Event::TurnFailed)
@@ -497,23 +551,28 @@ fn fail(chat: &mut ChatRecord) -> Vec<Effect> {
         vec![]
     }
 }
+/// Ends the run in this save. The roles stay reserved until the stop receipt (`stop_receipt`).
 fn stop(chat: &mut ChatRecord, reason: String) -> Vec<Effect> {
+    // The finish callback reads the run's thread, result and key, so it is taken before they are cleared.
+    let finish = finish::effect(chat, &reason);
     let run_key = chat.active.take().unwrap().start.manual_key;
     chat.runtime.run = None;
     chat.runtime.pending.clear();
-    chat.roles = None;
-    vec![Effect::StopRun { run_key, reason }]
+    std::iter::once(Effect::StopRun { run_key, reason }).chain(finish).collect()
 }
-fn apply(chat: &mut ChatRecord, event: Event) -> Vec<Effect> {
+pub(super) fn apply(chat: &mut ChatRecord, event: Event) -> Vec<Effect> {
     let run = chat.runtime.run.as_mut().unwrap();
     let (state, action) = autopilot_loop::advance(run.state.clone(), event);
     run.state = state;
     match action {
         Action::RequestReview { result_id } => {
             let start = &chat.active.as_ref().unwrap().start;
-            let data = serde_json::json!({"history":start.preceding,"hint":start.hint,"human":run.human,"result":run.result,"goal":run.goal});
-            let prompt =
-                format!("Извлеки цель из данных. Если она неясна, верни пустую строку.\n{data}");
+            // The goal does not change during a run: once it is known, the result goes straight to the leader.
+            if let Some(goal) = run.goal.clone() {
+                return vec![ask_leader(run, start.hint.as_deref(), &goal, result_id)];
+            }
+            let owner = (!run.human.is_empty()).then(|| run.human.join("\n"));
+            let prompt = prompts::goal_prompt(&start.preceding, start.hint.as_deref(), owner.as_deref(), &run.result);
             vec![Effect::AskSummarizer {
                 session: run.reservation.summarizer.clone(),
                 result_id,
@@ -521,7 +580,10 @@ fn apply(chat: &mut ChatRecord, event: Event) -> Vec<Effect> {
             }]
         }
         Action::SendCorrection { text, delivery_key } => {
-            vec![Effect::SendCorrection { text, delivery_key }]
+            // The first correction of the run names the owner as the one who gave the task; `state.corrections`
+            // keeps the plain text, so the leader's list of sent corrections never shows the preamble.
+            let first = run.state.corrections.len() == 1;
+            vec![Effect::SendCorrection { text: prompts::correction_text(first, &text), delivery_key }]
         }
         Action::NotifyPaused { reason } => {
             let mut effects = vec![Effect::NotifyPaused(reason.clone())];

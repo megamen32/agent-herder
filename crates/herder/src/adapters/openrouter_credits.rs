@@ -46,6 +46,13 @@ pub fn parse(credits: Option<&Value>, key: Option<&Value>) -> Value {
             // A key without a cap spends the account balance, which this key
             // may not read: the cap is then not the limit.
             out["limit_reached"] = json!(left.map(|l| l <= 0.));
+        } else if raw(&d["limit"]).is_some_and(|cap| cap >= 0.0)
+            && raw(&d["limit_remaining"]).is_some_and(|left| left <= 0.0)
+        {
+            // A positive account balance cannot make a separately confirmed
+            // exhausted spending cap usable. Use raw values; a rounded
+            // display zero or a missing cap is not exhaustion evidence.
+            out["limit_reached"] = json!(true);
         }
     }
     out
@@ -114,12 +121,22 @@ pub(super) async fn read_key(key: &str, budget: Duration) -> Value {
     else {
         return unavailable("adapter_error");
     };
-    let (credits, key_info) = tokio::join!(
-        get(&client, "https://openrouter.ai/api/v1/credits", key),
-        get(&client, "https://openrouter.ai/api/v1/key", key)
-    );
+    read_key_at(&client, key, "https://openrouter.ai").await
+}
+
+// Keep the production origin fixed above; the private transport seam lets
+// loopback regression tests exercise the same independent requests.
+async fn read_key_at(client: &Client, key: &str, origin: &str) -> Value {
+    let credits_url = format!("{origin}/api/v1/credits");
+    let key_url = format!("{origin}/api/v1/key");
+    let (credits, key_info) =
+        tokio::join!(get(client, &credits_url, key), get(client, &key_url, key));
     combine(credits, key_info)
 }
+
+#[cfg(test)]
+#[path = "openrouter_credits_http_tests.rs"]
+mod http_tests;
 
 #[cfg(test)]
 mod tests {

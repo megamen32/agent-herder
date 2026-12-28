@@ -1,12 +1,12 @@
 //! ChatGPT operations on one account and Chrome target, and offline transcript projection.
 
-pub mod answer_ready;
-pub mod answer_ready_edge; pub mod autopilot_commands; pub mod autopilot_loop; pub mod autopilot_review; pub mod autopilot_turn;
-mod handoff; mod native; pub mod passive; pub use handoff::{Handoff, HandoffClick, MAX_KEY, classify, printable};
+pub mod answer_events; #[cfg(test)] mod read_overlay_test; pub mod answer_ready; pub mod dots; pub mod dot_tasks; pub mod network_events;
+pub mod answer_ready_edge; pub mod unfinished; pub mod autopilot_commands; pub mod autopilot_loop; pub mod autopilot_review; pub mod prompt_fit; pub mod autopilot_turn;
+mod dom_selectors; mod fresh_prompts; pub(crate) mod extensions; mod handoff; mod merged_answer; mod native; mod old_copy; pub(crate) use old_copy::BROKE_OFF; mod open_again; pub(crate) mod reload; pub(crate) use native::diag_emit; pub mod passive; pub use handoff::{Handoff, HandoffClick, MAX_KEY, classify, printable};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 
 use super::browser::{BrowserAttachment, BrowserFile, page::PageConnection};
 use super::cdp::{
@@ -20,23 +20,6 @@ pub enum Role {
     Assistant,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-pub struct NormalizedMessage {
-    pub id: String,
-    pub role: Role,
-    pub text: String,
-    #[serde(default)]
-    pub attachments: Vec<BrowserFile>,
-    pub create_time: Option<f64>,
-    pub model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub phase: Option<String>,
-    #[serde(rename = "completionStatus", skip_serializing_if = "Option::is_none")]
-    pub completion_status: Option<String>,
-    #[serde(rename = "endTurn", skip_serializing_if = "Option::is_none")]
-    pub end_turn: Option<bool>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NormalizeError {
     MissingConversationId,
@@ -45,7 +28,7 @@ pub enum NormalizeError {
     ContextTooLarge,
 }
 
-mod read_error; mod throttle;
+mod message; pub use message::NormalizedMessage; mod read_error; mod reply_text; mod throttle; mod turn_calls; pub(crate) use throttle::cooldown_remaining; #[cfg(not(test))] pub(crate) use throttle::shared_root as shared_runtime_dir;
 pub use read_error::ChatGptReadError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,12 +52,12 @@ pub struct ChatGptSendReceipt {
 pub struct ChatGptReader {
     cdp: PageConnection,
     account_scope: String,
-    fresh_blank: bool, pub(crate) model: Option<String>, // requested for the next send
+    fresh_blank: bool, pub(crate) model: Option<String>, pub(crate) dot_warning: Option<Value>, // requested for the next send
 }
 
 impl ChatGptReader {
-    pub(crate) fn from_extension(cdp: PageConnection, scope: &str, fresh_blank: bool) -> Self {
-        Self { cdp, account_scope: scope.to_owned(), fresh_blank, model: None }
+    pub(crate) fn from_connection(cdp: PageConnection, scope: &str, fresh_blank: bool) -> Self {
+        Self { cdp, account_scope: scope.to_owned(), fresh_blank, model: None, dot_warning: None }
     }
     pub(crate) fn resume_verified_blank(&mut self) {
         if let PageConnection::Bezbrowser { created, .. } = &mut self.cdp { *created = true; self.fresh_blank = true; }
@@ -126,7 +109,7 @@ impl ChatGptReader {
         let mut reader = Self {
             cdp: cdp.into(),
             account_scope: expected_account_scope.to_ascii_lowercase(),
-            fresh_blank: true, model: None,
+            fresh_blank: true, model: None, dot_warning: None,
         };
         match reader.cdp.wait_for_origin("https://chatgpt.com").await {
             Ok(true) => {}
@@ -170,7 +153,7 @@ impl ChatGptReader {
         Ok(Self {
             cdp: cdp.into(),
             account_scope: expected,
-            fresh_blank: false, model: None,
+            fresh_blank: false, model: None, dot_warning: None,
         })
     }
 
@@ -214,7 +197,7 @@ impl ChatGptReader {
         Ok(Self {
             cdp: cdp.into(),
             account_scope: expected_account_scope.to_ascii_lowercase(),
-            fresh_blank: false, model: None,
+            fresh_blank: false, model: None, dot_warning: None,
         })
     }
 
@@ -248,7 +231,7 @@ impl ChatGptReader {
         expected_response_marker: &str,
     ) -> Result<ChatGptSendReceipt, ChatGptSendError> {
         if text.trim().is_empty()
-            || text.len() > 16_000
+            || !crate::domain::attachment::browser_message_fits(text)
             || expected_response_marker.trim().is_empty()
         {
             return Err(ChatGptSendError::InvalidInput);
@@ -284,6 +267,10 @@ impl ChatGptReader {
 
     pub async fn close(self) {
         self.cdp.close().await;
+    }
+
+    pub(crate) async fn close_checked(self) -> Result<(), CdpError> {
+        self.cdp.close_checked().await
     }
 
     pub async fn close_created_chat(self) {
@@ -330,666 +317,8 @@ fn response_seen(messages: &[NormalizedMessage], input_id: &str, marker: &str) -
         .any(|m| m.role == Role::Assistant && m.text.contains(marker))
 }
 
-#[derive(Debug, Deserialize)]
-struct Conversation {
-    conversation_id: Option<String>,
-    current_node: Option<String>,
-    mapping: Option<HashMap<String, Node>>,
-    messages: Option<Vec<Message>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Node {
-    parent: Option<String>,
-    message: Option<Message>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Message {
-    id: Option<String>,
-    author: Option<Author>,
-    recipient: Option<String>,
-    channel: Option<String>,
-    status: Option<String>,
-    end_turn: Option<bool>,
-    create_time: Option<f64>,
-    metadata: Option<Metadata>,
-    content: Option<Content>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Author {
-    role: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Metadata {
-    model_slug: Option<String>,
-    is_visually_hidden_from_conversation: Option<bool>,
-    attachments: Option<Value>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Content {
-    parts: Option<Vec<Value>>,
-    text: Option<String>,
-}
-
-fn image_part(part: &Value) -> bool {
-    matches!(
-        part["content_type"].as_str(),
-        Some("image" | "image_asset_pointer")
-    )
-}
-
-fn part_text(part: &Value) -> &str {
-    part.as_str()
-        .or_else(|| part["text"].as_str())
-        .or_else(|| part["content"].as_str())
-        .unwrap_or_else(|| {
-            if image_part(part) {
-                "[Изображение]"
-            } else {
-                ""
-            }
-        })
-}
-
-fn project_files(message: &Message) -> Vec<BrowserFile> {
-    let mut files = Vec::<BrowserFile>::new();
-    let mut positions = HashMap::<String, usize>::new();
-    let mut add = |id: &str, raw: &Value, image: bool| {
-        if !native::native_id(id) {
-            return;
-        }
-        if let Some(&i) = positions.get(id) {
-            files[i].image |= image;
-            return;
-        }
-        let meta = &raw["metadata"];
-        let name = [
-            &raw["name"],
-            &raw["filename"],
-            &meta["name"],
-            &meta["filename"],
-        ]
-        .into_iter()
-        .find(|v| !v.is_null())
-        .map_or(Some(id), Value::as_str);
-        let mime = [
-            &raw["mimeType"],
-            &raw["mime_type"],
-            &meta["mimeType"],
-            &meta["mime_type"],
-        ]
-        .into_iter()
-        .find(|v| !v.is_null())
-        .map_or(Some("application/octet-stream"), Value::as_str);
-        let (Some(name), Some(mime)) = (name, mime) else {
-            return;
-        };
-        let metadata = BrowserAttachment {
-            name: name.into(),
-            mime_type: mime.into(),
-            data_base64: String::new(),
-        };
-        if metadata.validate().is_ok() {
-            positions.insert(id.to_owned(), files.len());
-            files.push(BrowserFile {
-                id: id.into(),
-                name: metadata.name,
-                mime_type: metadata.mime_type,
-                image,
-            });
-        }
-    };
-    if let Some(records) = message
-        .metadata
-        .as_ref()
-        .and_then(|m| m.attachments.as_ref())
-        .and_then(Value::as_array)
-    {
-        for raw in records {
-            if let Some(id) = raw["id"].as_str().or_else(|| raw["file_id"].as_str()) {
-                add(id, raw, false);
-            }
-        }
-    }
-    if let Some(parts) = message.content.as_ref().and_then(|c| c.parts.as_ref()) {
-        for part in parts.iter().filter(|p| image_part(p)) {
-            if let Some(id) = part["asset_pointer"].as_str().and_then(|pointer| {
-                pointer
-                    .strip_prefix("file-service://")
-                    .or_else(|| pointer.strip_prefix("sediment://"))
-            }) {
-                add(id, part, true);
-            }
-        }
-    }
-    files
-}
-
-/// Validate identity and project only the selected conversation branch.
-/// Assistant analysis/tool messages are excluded; source ordering is retained.
-pub fn normalize_conversation(
-    expected_id: &str,
-    input: &str,
-) -> Result<Vec<NormalizedMessage>, NormalizeError> {
-    let conversation: Conversation =
-        serde_json::from_str(input).map_err(|_| NormalizeError::MissingMapping)?;
-    let actual_id = conversation
-        .conversation_id
-        .as_deref()
-        .ok_or(NormalizeError::MissingConversationId)?;
-    if actual_id != expected_id {
-        return Err(NormalizeError::ConversationMismatch);
-    }
-    let newest: Vec<_> = if let Some(messages) = &conversation.messages {
-        messages.iter().rev().take(1024).collect()
-    } else {
-        let mapping = conversation
-            .mapping
-            .as_ref()
-            .ok_or(NormalizeError::MissingMapping)?;
-        let mut cursor = conversation.current_node.as_deref();
-        if cursor.is_none() && !mapping.is_empty() {
-            // Older linear fixtures can omit current_node. A fork without
-            // a selected tip has no unambiguous current conversation.
-            let parents: std::collections::HashSet<_> = mapping
-                .values()
-                .filter_map(|n| n.parent.as_deref())
-                .collect();
-            let mut leaves = mapping
-                .keys()
-                .map(String::as_str)
-                .filter(|id| !parents.contains(id));
-            cursor = Some(leaves.next().ok_or(NormalizeError::MissingMapping)?);
-            if leaves.next().is_some() {
-                return Err(NormalizeError::MissingMapping);
-            }
-        }
-        let mut messages = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        while let Some(id) = cursor {
-            if seen.len() == 1024 {
-                break;
-            }
-            if !seen.insert(id) {
-                return Err(NormalizeError::MissingMapping);
-            }
-            let node = mapping.get(id).ok_or(NormalizeError::MissingMapping)?;
-            messages.extend(node.message.as_ref());
-            cursor = node.parent.as_deref();
-        }
-        messages
-    };
-    let mut projected = newest
-        .into_iter()
-        .filter_map(project_message)
-        .take(180)
-        .collect::<Vec<_>>();
-    let mut used = 2;
-    let budget = 512 * 1024;
-    let mut latest = [false; 2];
-    let mut keep = vec![false; projected.len()];
-    let sizes: Vec<_> = projected
-        .iter()
-        .map(|m| {
-            serde_json::to_vec(m)
-                .map(|v| v.len() + 1)
-                .map_err(|_| NormalizeError::MissingMapping)
-        })
-        .collect::<Result<_, _>>()?;
-    for (index, message) in projected.iter().enumerate() {
-        let slot = usize::from(message.role == Role::Assistant);
-        if !latest[slot] {
-            latest[slot] = true;
-            keep[index] = true;
-            used += sizes[index];
-        }
-    }
-    if used > budget {
-        return Err(NormalizeError::ContextTooLarge);
-    }
-    for (take, size) in keep.iter_mut().zip(sizes) {
-        if *take {
-            continue;
-        }
-        if used + size > budget {
-            break;
-        }
-        used += size;
-        *take = true;
-    }
-    let mut keep = keep.into_iter();
-    projected.retain(|_| keep.next() == Some(true));
-    projected.reverse();
-    Ok(projected)
-}
-
-fn project_message(message: &Message) -> Option<NormalizedMessage> {
-    let id = message.id.as_ref()?.trim();
-    if id.is_empty()
-        || message
-            .metadata
-            .as_ref()
-            .and_then(|m| m.is_visually_hidden_from_conversation)
-            == Some(true)
-    {
-        return None;
-    }
-    let role = match message.author.as_ref()?.role.as_deref()? {
-        "user" => Role::User,
-        "assistant" => {
-            if message
-                .channel
-                .as_deref()
-                .is_some_and(|channel| !matches!(channel, "final" | "commentary"))
-                || message
-                    .recipient
-                    .as_deref()
-                    .is_some_and(|recipient| recipient != "all")
-            {
-                return None;
-            }
-            Role::Assistant
-        }
-        _ => return None,
-    };
-    let content = message.content.as_ref();
-    let text = content
-        .and_then(|content| content.parts.as_ref())
-        .map(|parts| parts.iter().map(part_text).collect::<Vec<_>>().join("\n"))
-        .or_else(|| content.and_then(|content| content.text.clone()))
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
-    let attachments = project_files(message);
-    if text.is_empty() && attachments.is_empty() {
-        return None;
-    }
-    Some(NormalizedMessage {
-        id: id.to_owned(),
-        role,
-        text,
-        attachments,
-        create_time: message.create_time,
-        phase: message.channel.clone(),
-        completion_status: message.status.clone(),
-        end_turn: message.end_turn,
-        model: message
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.model_slug.clone()),
-    })
-}
+mod normalization;
+pub use normalization::normalize_conversation;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use futures_util::{SinkExt, StreamExt};
-    use tokio::net::TcpListener;
-    use tokio_tungstenite::{accept_async, tungstenite::Message};
-
-    const OBSERVED_SHAPE: &str =
-        include_str!("../../../../../acceptance/native/chatgpt/conversation.json");
-
-    async fn fake_browser(
-        listed_context: &str,
-        verified_context: &str,
-        inject_unmatched_replies: bool,
-        disconnect_on_conversation: bool,
-    ) -> (String, tokio::task::JoinHandle<Vec<Value>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let endpoint = format!("ws://{address}/devtools/browser/chatgpt-fixture");
-        let listed_context = listed_context.to_owned();
-        let verified_context = verified_context.to_owned();
-        let fixture = normalize_conversation("chat-fixture-001", OBSERVED_SHAPE).unwrap();
-        let task = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut socket = accept_async(stream).await.unwrap();
-            let mut requests = Vec::new();
-            while let Some(Ok(Message::Text(text))) = socket.next().await {
-                let request: Value = serde_json::from_str(&text).unwrap();
-                let id = request.get("id").and_then(Value::as_u64).unwrap();
-                let method = request.get("method").and_then(Value::as_str).unwrap();
-                requests.push(request.clone());
-                let result = match method {
-                    "Browser.getVersion" => serde_json::json!({"product":"Chrome/fixture"}),
-                    "Target.getTargets" => serde_json::json!({"targetInfos":[
-                        {"targetId":"neighbor-target","browserContextId":"neighbor-context","type":"page","url":"https://chatgpt.com/c/neighbor"},
-                        {"targetId":"chatgpt-target","browserContextId":listed_context,"type":"page","url":"https://chatgpt.com/c/chat-fixture-001"}
-                    ]}),
-                    "Target.attachToTarget" => {
-                        assert_eq!(
-                            request.pointer("/params/targetId").and_then(Value::as_str),
-                            Some("chatgpt-target")
-                        );
-                        assert_eq!(
-                            request.pointer("/params/flatten").and_then(Value::as_bool),
-                            Some(true)
-                        );
-                        serde_json::json!({"sessionId":"chatgpt-session"})
-                    }
-                    "Target.getTargetInfo" => serde_json::json!({"targetInfo":{
-                        "targetId":"chatgpt-target","browserContextId":verified_context
-                    }}),
-                    "Runtime.evaluate" => {
-                        let expression = request
-                            .pointer("/params/expression")
-                            .and_then(Value::as_str)
-                            .unwrap();
-                        if expression.starts_with("/* herder.chatgpt.read */") {
-                            if disconnect_on_conversation {
-                                socket.close(None).await.unwrap();
-                                break;
-                            }
-                            serde_json::json!({"result":{"value":{
-                                "origin":"https://chatgpt.com","scope":"a".repeat(64),
-                                "value":{"id":"chat-fixture-001","messages":fixture}
-                            }}})
-                        } else {
-                            assert!(expression.contains("/api/auth/session"));
-                            serde_json::json!({"result":{"value":{
-                                "origin":"https://chatgpt.com","scope":"a".repeat(64)
-                            }}})
-                        }
-                    }
-                    other => panic!("unexpected CDP method in read-only fixture: {other}"),
-                };
-                if inject_unmatched_replies {
-                    socket
-                        .send(Message::Text(
-                            serde_json::json!({
-                                "method":"Target.targetCreated","params":{}
-                            })
-                            .to_string()
-                            .into(),
-                        ))
-                        .await
-                        .unwrap();
-                    socket
-                        .send(Message::Text(
-                            serde_json::json!({
-                                "id":id + 1000,"result":{}
-                            })
-                            .to_string()
-                            .into(),
-                        ))
-                        .await
-                        .unwrap();
-                }
-                socket
-                    .send(Message::Text(
-                        serde_json::json!({"id":id,"result":result})
-                            .to_string()
-                            .into(),
-                    ))
-                    .await
-                    .unwrap();
-            }
-            requests
-        });
-        (endpoint, task)
-    }
-
-    async fn fake_page_that_stalls() -> (String, tokio::task::JoinHandle<Vec<Value>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let endpoint = format!("ws://{address}/devtools/page/chatgpt-target");
-        let task =
-            tokio::spawn(async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut socket = accept_async(stream).await.unwrap();
-                let mut requests = Vec::new();
-                while let Some(Ok(Message::Text(text))) = socket.next().await {
-                    let request: Value = serde_json::from_str(&text).unwrap();
-                    let id = request.get("id").and_then(Value::as_u64).unwrap();
-                    let method = request
-                        .get("method")
-                        .and_then(Value::as_str)
-                        .unwrap()
-                        .to_owned();
-                    requests.push(request);
-                    if method == "Target.getTargetInfo" {
-                        socket.send(Message::Text(serde_json::json!({
-                        "id":id,"result":{"targetInfo":{
-                            "targetId":"chatgpt-target","browserContextId":"chatgpt-context"
-                        }}
-                    }).to_string().into())).await.unwrap();
-                    } else if method != "Runtime.evaluate" {
-                        panic!("unexpected page CDP method: {method}");
-                    }
-                    // Deliberately leave Runtime.evaluate unanswered; the client
-                    // must time out once and must not retry the read.
-                }
-                requests
-            });
-        (endpoint, task)
-    }
-
-    fn fake_identity() -> CdpTargetIdentity {
-        CdpTargetIdentity {
-            node_id: "node-fixture".into(),
-            instance_id: "instance-fixture".into(),
-            browser_context_id: "chatgpt-context".into(),
-            target_id: "chatgpt-target".into(),
-        }
-    }
-
-    #[test]
-    fn follows_current_branch_and_filters_internal_assistant_messages() {
-        let messages = normalize_conversation("chat-fixture-001", OBSERVED_SHAPE).unwrap();
-        assert_eq!(messages.len(), 2);
-        assert_eq!(messages[0].role, Role::User);
-        assert_eq!(messages[0].text, "hello\nfrom object part");
-        assert_eq!(messages[1].role, Role::Assistant);
-        assert_eq!(messages[1].text, "fixture answer");
-        assert_eq!(messages[1].model.as_deref(), Some("fixture-model"));
-    }
-
-    #[test]
-    fn projects_files_and_pointer_only_images_without_following_text_links() {
-        let data = serde_json::json!({"conversation_id":"chat", "messages":[
-            {"id":"u", "author":{"role":"user"}, "metadata":{"attachments":[
-                {"id":"file-bin", "name":"data.bin", "mimeType":"application/octet-stream"},
-                {"id":"../host", "name":"bad", "mimeType":"text/plain"}]}},
-            {"id":"a", "author":{"role":"assistant"},
-             "metadata":{"attachments":[{"id":"file-image", "name":"render.webp", "mimeType":"image/webp"}]},
-             "content":{"parts":[
-                {"content_type":"image_asset_pointer", "asset_pointer":"file-service://file-image",
-                 "metadata":{"filename":"render.webp", "mime_type":"image/webp"}},
-                {"content_type":"image_asset_pointer", "asset_pointer":"sediment://file-unknown"},
-                "[report](sandbox:/mnt/data/report.pdf)"]}},
-            {"id":"hidden", "author":{"role":"assistant"}, "channel":"analysis",
-             "metadata":{"attachments":[{"id":"private"}]}}
-        ]});
-        let rows = normalize_conversation("chat", &data.to_string()).unwrap();
-        assert_eq!(rows.len(), 2);
-        assert!(rows[0].text.is_empty());
-        assert_eq!(rows[0].attachments.len(), 1);
-        assert_eq!(rows[0].attachments[0].id, "file-bin");
-        assert!(!rows[0].attachments[0].image);
-        let files = &rows[1].attachments;
-        assert_eq!(files.len(), 2);
-        assert_eq!(files[0].name, "render.webp");
-        assert_eq!(files[0].mime_type, "image/webp");
-        assert!(files[0].image);
-        assert_eq!(files[1].name, "file-unknown");
-        assert_eq!(files[1].mime_type, "application/octet-stream");
-        assert!(files[1].image);
-    }
-
-    #[test]
-    fn rejects_a_payload_for_another_conversation() {
-        assert_eq!(
-            normalize_conversation("different-chat", OBSERVED_SHAPE),
-            Err(NormalizeError::ConversationMismatch)
-        );
-    }
-
-    #[tokio::test]
-    async fn attaches_to_exact_context_and_reads_without_create_or_send() {
-        let (endpoint, server) =
-            fake_browser("chatgpt-context", "chatgpt-context", true, false).await;
-        let mut reader =
-            ChatGptReader::attach_via_browser(&endpoint, fake_identity(), &"a".repeat(64), None)
-                .await
-                .unwrap();
-        assert_eq!(reader.identity(), &fake_identity());
-        assert_eq!(reader.account_scope(), "a".repeat(64));
-
-        let messages = reader.read_conversation("chat-fixture-001").await.unwrap();
-        assert_eq!(messages.len(), 2);
-        assert_eq!(messages[0].role, Role::User);
-        assert_eq!(messages[0].text, "hello\nfrom object part");
-        assert_eq!(messages[1].role, Role::Assistant);
-        assert_eq!(messages[1].text, "fixture answer");
-        reader.close().await;
-
-        let requests = server.await.unwrap();
-        let methods = requests
-            .iter()
-            .filter_map(|request| request.get("method").and_then(Value::as_str))
-            .collect::<Vec<_>>();
-        assert!(methods.contains(&"Target.attachToTarget"));
-        assert_eq!(
-            methods
-                .iter()
-                .filter(|method| **method == "Runtime.evaluate")
-                .count(),
-            2
-        );
-        assert!(!methods.iter().any(|method| {
-            method.starts_with("DOM.")
-                || method.starts_with("Input.")
-                || matches!(*method, "Target.createTarget" | "Target.closeTarget")
-        }));
-        assert!(
-            requests
-                .iter()
-                .filter(|request| request.get("method").and_then(Value::as_str)
-                    == Some("Runtime.evaluate"))
-                .all(|request| request.get("sessionId").and_then(Value::as_str)
-                    == Some("chatgpt-session"))
-        );
-    }
-
-    #[tokio::test]
-    async fn rejects_chatgpt_target_from_another_browser_context_before_page_read() {
-        let (endpoint, server) =
-            fake_browser("neighbor-context", "neighbor-context", false, false).await;
-        let result =
-            ChatGptReader::attach_via_browser(&endpoint, fake_identity(), &"a".repeat(64), None)
-                .await;
-        assert!(matches!(
-            result,
-            Err(ChatGptReadError::Cdp(CdpError::InvalidIdentity))
-        ));
-        let requests = server.await.unwrap();
-        let methods = requests
-            .iter()
-            .filter_map(|request| request.get("method").and_then(Value::as_str))
-            .collect::<Vec<_>>();
-        assert!(!methods.contains(&"Target.attachToTarget"));
-        assert!(!methods.contains(&"Runtime.evaluate"));
-        assert!(!methods.contains(&"Target.createTarget"));
-    }
-
-    #[tokio::test]
-    async fn read_disconnect_returns_unknown_without_replaying_conversation_fetch() {
-        let (endpoint, server) =
-            fake_browser("chatgpt-context", "chatgpt-context", false, true).await;
-        let mut reader =
-            ChatGptReader::attach_via_browser(&endpoint, fake_identity(), &"a".repeat(64), None)
-                .await
-                .unwrap();
-        let result = reader.read_conversation("chat-fixture-001").await;
-        reader.close().await;
-
-        assert!(matches!(
-            result,
-            Err(ChatGptReadError::Cdp(CdpError::OutcomeUnknown { .. }))
-        ));
-        let requests = server.await.unwrap();
-        let reads = requests
-            .iter()
-            .filter(|request| {
-                request.get("method").and_then(Value::as_str) == Some("Runtime.evaluate")
-                    && request
-                        .pointer("/params/expression")
-                        .and_then(Value::as_str)
-                        .is_some_and(|expression| {
-                            expression.starts_with("/* herder.chatgpt.read */")
-                        })
-            })
-            .count();
-        assert_eq!(reads, 1);
-        assert!(!requests.iter().any(|request| {
-            request.get("method").and_then(Value::as_str) == Some("Target.createTarget")
-        }));
-    }
-
-    #[tokio::test]
-    async fn stalled_first_send_witness_stops_within_remaining_rpc_budget() {
-        let (endpoint, server) = fake_page_that_stalls().await;
-        let connection = CdpConnection::connect_page_with_timeout(
-            &endpoint,
-            fake_identity(),
-            Duration::from_secs(3),
-        )
-        .await
-        .unwrap();
-        let mut reader = ChatGptReader::from_extension(
-            PageConnection::Direct(connection),
-            &"a".repeat(64),
-            true,
-        );
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
-        let route = tokio::time::timeout(
-            Duration::from_secs(1),
-            reader.first_send_route("ticket", deadline),
-        )
-        .await
-        .expect("witness exceeded the remaining budget")
-        .unwrap();
-        assert_eq!(route, None);
-        drop(reader);
-        assert!(
-            server
-                .await
-                .unwrap()
-                .iter()
-                .any(|request| request["method"] == "Runtime.evaluate")
-        );
-    }
-
-    #[tokio::test]
-    async fn cdp_timeout_is_bound_to_one_request_id_and_is_not_retried() {
-        let (endpoint, server) = fake_page_that_stalls().await;
-        let mut connection = CdpConnection::connect_page_with_timeout(
-            &endpoint,
-            fake_identity(),
-            Duration::from_millis(30),
-        )
-        .await
-        .unwrap();
-        let result = connection.evaluate("fake read that never returns").await;
-        connection.close().await;
-
-        let request_id = match result {
-            Err(CdpError::OutcomeUnknown { request_id }) => request_id,
-            other => panic!("expected request timeout, got {other:?}"),
-        };
-        let requests = server.await.unwrap();
-        let reads = requests
-            .iter()
-            .filter(|request| {
-                request.get("method").and_then(Value::as_str) == Some("Runtime.evaluate")
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(reads.len(), 1);
-        assert_eq!(reads[0].get("id").and_then(Value::as_u64), Some(request_id));
-    }
-}
+mod tests;

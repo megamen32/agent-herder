@@ -1,60 +1,62 @@
-# Return a quota-limited parent's work via a child
+# Cover a coordinator during a Claude Web limit
 
-Like [cadence](cadence-scheduler.md), this is an opt-in saved recipe. Save
-[limit-handoff.json](../crates/herder/workflows/limit-handoff.json) with
-`workflow_save` on the authorised owner. Configure its `workflow_state_set`
-with `name: "limit-handoff"`, `key: "route"` and a value containing `target`
-(the owner's configured Herder MCP relay target) and `instance_ref` (the exact
-OpenCode instance from discovery). Both must point to the same owner. The
-workflow host needs its GPTAdmin relay; the target needs create, status and
-human-request access. Set `route.escalation_ref` to an authorised operator
-session on that owner for queued-create timeouts. Otherwise the workflow tries
-the original parent, which may be outside the owner's grants.
-`AGENT_HERDER_LIMIT_HANDOFF_MODEL` on the workflow host
-overrides `opencodex/gpt-6.1-terra` for new runs.
-
-The event producer uses the existing authorised `workflow_run` mutation, not
-the public `/hooks/` listener. Pass the **original** brief, a unique immutable
-event ID, the exact Claude parent peer and an absolute UTC reset in milliseconds.
-`event_id` must be 1–160 ASCII letters, digits, hyphens, underscores or dots.
-Spaces and colons are invalid (use `evt-123`).
+Save [the recipe](../crates/herder/workflows/limit-handover.ts) with `workflow_save`
+on a workflow owner that can reach the registered Claude Web channel and the
+deputy instance in the same Herder process. Use one saved copy per channel.
+The recipe runs every minute. It stays off until `workflow_state_set` sets the
+saved workflow's `config` key. Example value (replace the placeholders):
 
 ```json
 {
-  "name": "limit-handoff",
-  "args": {
-    "event": "rate_limited",
-    "event_id": "evt-123",
-    "parent": {"hostId":"claude-web","harness":"claude","nativeSessionId":"session_example"},
-    "brief": "Complete the original task.",
-    "reset_at_ms": 1800000000000
-  }
+  "enabled": false,
+  "channel": "claude-web:chan_REPLACE",
+  "route": [{"instance_ref": "worker-instance", "model": "worker-model"}],
+  "folder": "/path/to/checkout",
+  "project": "project-topic",
+  "brief": "Follow project rules. Finish open tasks. Do not release or change access."
 }
 ```
 
-`exhausted` is also accepted. If the producer cannot determine the reset,
-omit it: the workflow warns, permits ordinary readiness delivery and measures
-the escalation window from child admission. Reuse the same event ID and payload on replay.
-The route is owner state; event data cannot select a relay, instance or model.
-The create key carries the reset into durable callback enrollment. While queued,
-the workflow checks the same create with the same key every thirty seconds.
-If still pending fifteen minutes after reset (or the first pending response
-when reset is unknown), it requests human review without assuming a child exists.
-Only a confirmed child starts callback monitoring. Before reset neither ordinary terminal turns nor watchdog
-readiness can publish that enrollment. After reset the normal owner scan,
-STOP checks, delivery lease and receipt reconciliation handle the callback.
-The workflow observes the child's callback receipts; it never sends a second
-copy. At reset plus fifteen minutes without an acknowledgement for that child
-and parent it attempts a keyed human request on the child. A confirmed create
-alone does not prove callback enrollment. Check the outbox before any intervention.
-With STOP held, `human_request_create` returns `human_stop_held`: no request is
-created and the workflow makes no fallback request. If escalation is blocked,
-contact the operator through the existing authorised support channel with the
-run reference, leaving STOP in place.
+Set `enabled` to true to start. Set it to false to pause ticks, including
+pending returns. This does not cancel an already admitted ask. Resume with the
+same channel and project to finish the return. Drain any old manual runs before
+replacing a saved definition. No relay target or credentials are required.
 
-For an unknown external effect inspect the original run and task receipt.
-After independently verifying success, pass `reconciliation` in `workflow_resume`
-with `source: "same"` and the saved binding, following the
-[resume procedure](workflow-native-exec.md#named-steps-and-explicit-workflow-resume).
-Do not submit a replacement event
-or manually resend an unconfirmed callback. A stopped child retains its STOP.
+`session_status` with `include_limit: true` returns `limit` with `status`,
+`window`, `resets_at_ms` and `seen_at`. A channel follows its current session.
+Only a rejected event with a future reset and at least ten minutes left starts
+work. Missing evidence leaves the next tick to check again. The brief includes
+open project goals and unread important mail for the coordinator, when available.
+
+`workflow_state_list` shows `handover:<channel>:<reset-ms>`. The revision check
+claims `asking` before dispatch. The writer's `workflow_status` supplies the
+child reference. `answered` holds the report. The same deputy continues while
+more than ten minutes remain. A blank or unchanged answer pauses work for five
+minutes and preserves the last report. A final line of `NO_WORK_LEFT` stops
+continuations until handback. A clear reading hands back early. With no answer
+at reset, the recipe waits fifteen more minutes and then
+names the silent session if known.
+
+The recipe asks with `onlyUnsent: true`. A route can advance only when the
+engine proves no child was created and no message sent, or the existing
+session refused a continuation before delivery. A transient refusal (including
+502 with explicit no effect) can fall through with zero retries; a permanent
+refusal stops the route. An ambiguous outcome keeps `asking` claimed.
+After a proven refusal, `pending` retries the same reset after 1, 2, 5, then
+10 minutes per attempt while at least ten minutes remain. Clearance or expiry
+closes an unstarted handover without a report. A refused continuation restores
+`answered`, its report and round count, with the same backoff.
+
+While the deputy works it holds the role `deputy` of the project topic, taken by
+the first tick that knows its session and given back with the report. Herder
+gives it the letters that reach a member of that topic whose limit is used up
+([coordination](system/coordination.md)).
+
+`returning` claims the channel send. The delivery key is scoped to the owner,
+instance and saved workflow. Only an explicit no-effect refusal enters `retry`;
+the next tick resolves the channel again. `unknown` and interrupted `returning`
+records require checking the run and recipient history before taking action.
+`done` records a successful channel return and posts no letter, so the
+coordinator wakes once. Only an `unknown` send also posts the report to the
+mailbox; if that fails it logs a warning and never reopens delivery. Keep the records while their reset can recur. They
+contain project context and reports; use the same access controls as the project.

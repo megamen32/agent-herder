@@ -8,7 +8,7 @@
 | --- | --- |
 | Одноразовое ожидание | `wait_register` сохраняет таймер или зависимость от точных ходов у Rust-владельца. Без него локального таймера нет. [Импорт и откат](../resume-after.md) · [Исполнитель](../../crates/herder/src/application/scoped_stop/wait_automation.rs) |
 
-Автоматические отправки через SessionSupervisor учитывают process waits. Rust проверяет точный ход зависимости, права, привязки, эпохи HumanStop и карантин миграции. Scoped disarm учитывает каталог и ключ работы. Его читают пути автоматической отправки TS, семантического автопилота Rust и Rust recovery. Покрытие всех вариантов Rust waits общим disarm требует отдельной проверки. Панель отображает состояния владельцев и вызывает их операции управления. [Process waits](../../src/process-wait-gate.ts) · [Допуск TS](../../src/session-supervisor.ts) · [Проверки Rust waits](../../crates/herder/src/application/scoped_stop/wait_automation.rs) · [Disarm](../../src/automation-disarm/guard.ts) · [Панель](../../src/web/server.ts)
+Автоматические отправки через SessionSupervisor учитывают process waits. Rust проверяет точный ход зависимости, права, привязки, эпохи HumanStop и карантин миграции. Scoped disarm учитывает каталог и ключ работы. Его читают пути автоматической отправки TS, семантического автопилота Rust и Rust recovery. Покрытие всех вариантов Rust waits общим disarm требует отдельной проверки. Панель отображает состояния владельцев и вызывает их операции управления. [Допуск TS](../../src/session-supervisor.ts) · [Проверки Rust waits](../../crates/herder/src/application/scoped_stop/wait_automation.rs) · [Disarm](../../src/automation-disarm/guard.ts) · [Панель](../../src/web/server.ts)
 
 Повторные пробуждения: [рецепт и перенос](../cadence-scheduler.md).
 

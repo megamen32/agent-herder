@@ -52,7 +52,7 @@ fn children<'a>(root: &Value, raw: &'a Value) -> Result<Vec<&'a str>, Fault> {
         .collect()
 }
 
-async fn relative(peer: &OpenCodeConnection, base: &Value, id: &str, parent: bool) -> Reply {
+async fn relative(peer: &OpenCodeConnection, base: &Value, id: &str, parent: bool, has_job: bool) -> Reply {
     let addr = SessionAddress {
         instance: peer.instance().clone(),
         native_session_id: id.into(),
@@ -67,7 +67,7 @@ async fn relative(peer: &OpenCodeConnection, base: &Value, id: &str, parent: boo
     if !related(root, child) {
         return Err(FAILED);
     }
-    session(s)
+    session(s, has_job)
 }
 
 fn permission_supported(status: u16) -> Result<bool, Fault> {
@@ -75,6 +75,21 @@ fn permission_supported(status: u16) -> Result<bool, Fault> {
 }
 
 fn requests(raw: &Value, id: &str) -> Result<Vec<Value>, Fault> {
+    // A native untagged array/wrapper is addressed by the exact endpoint;
+    // a wrapper that explicitly names a session must agree with that address.
+    if ["sessionID", "sessionId"].iter().any(|field|
+        raw.get(*field).is_some_and(|value| value.as_str()!=Some(id))) {
+        return Err(FAILED);
+    }
+    // An absent request is evidence only in a complete collection.
+    if raw.get("complete").is_some_and(|v| v != true)
+        || raw.get("partial").is_some_and(|v| v != false)
+        || raw.get("hasMore").is_some_and(|v| v != false)
+        || raw.get("nextCursor").is_some_and(|v| !v.is_null())
+        || raw.get("cursor").is_some_and(|v| !v.is_null() && v.get("next") != Some(&Value::Null))
+    {
+        return Err(FAILED);
+    }
     let mut seen = HashSet::new();
     data(raw)
         .as_array()
@@ -92,9 +107,14 @@ fn requests(raw: &Value, id: &str) -> Result<Vec<Value>, Fault> {
                     item[dst] = json!(s);
                 }
             }
-            if let Some(a) = r["resources"].as_array().filter(|a| !a.is_empty()) {
+            if let Some(raw)=r.get("resources") {
+                let a=raw.as_array().ok_or(FAILED)?;
                 let parts = a.iter().map(Value::as_str).collect::<Option<Vec<_>>>().ok_or(FAILED)?;
-                item["command"] = json!(parts.join(", "));
+                // Keep the legacy command summary, but bind and expose the
+                // exact resource list separately so a join collision cannot
+                // approve a different native request.
+                item["resources"]=json!(parts);
+                if !parts.is_empty(){item["command"] = json!(parts.join(", "));}
             }
             Ok(item)
         })
@@ -159,8 +179,11 @@ fn patch(method: &str, opts: Value) -> Reply {
 
 fn decision(p: &wire::Params, pending: &[Value]) -> Result<(String, Value), Fault> {
     let key = p.permission_id.as_deref().filter(|s| valid(s)).ok_or(BAD)?;
-    if !pending.iter().any(|r| r["id"] == key) {
-        return Err(FAILED);
+    let row=pending.iter().find(|r|r["id"]==key).ok_or(FAILED)?;
+    if let Some(expected)=&p.expected_detail {
+        use wire::{PendingRequest,PermissionReplyDetail};
+        let pending:PendingRequest=serde_json::from_value(row.clone()).map_err(|_|FAILED)?;
+        if p.remember==Some(true) || PermissionReplyDetail::from_pending(&pending).as_ref()!=Some(expected) {return Err(FAILED);}
     }
     let choice = match p.response.ok_or(BAD)? {
         wire::PermissionResponse::Deny => "reject",
@@ -168,6 +191,31 @@ fn decision(p: &wire::Params, pending: &[Value]) -> Result<(String, Value), Faul
         _ => "once",
     };
     Ok((format!("permission/{key}/reply"), json!({"decision":choice})))
+}
+
+async fn permission_collection(peer: &OpenCodeConnection, path: &str) -> Result<Option<Value>, Fault> {
+    let response = peer.request("permissions", Method::GET, &format!("{path}/permission"))
+        .map_err(|_| FAILED)?.send().await.map_err(|_| FAILED)?;
+    if !permission_supported(response.status().as_u16())? { return Ok(None); }
+    Ok(Some(response.json().await.map_err(|_| FAILED)?))
+}
+
+/// A successful reply request plus exact current absence is evidence only
+/// that the pending request is gone, not proof of which choice the provider applied.
+fn permission_reply_receipt(id: &str, key: &str, response: wire::PermissionResponse,
+                            acknowledged: bool, after: Option<&[Value]>) -> Value {
+    let gone = acknowledged && after.is_some_and(|pending| !pending.iter().any(|r| r["id"] == key));
+    json!({"receiptType":"permission-reply-readback-v1","sessionId":id,"permissionId":key,
+        "response":response,"acknowledged":acknowledged,"state":if gone {"request_gone"}else{"unknown"}})
+}
+
+async fn permission_after(peer: &OpenCodeConnection, path: &str, id: &str) -> Option<Vec<Value>> {
+    // The collection is addressed to this exact session; an empty array has
+    // no row identity of its own. Revalidate the session after the collection.
+    let raw = permission_collection(peer,path).await.ok().flatten()?;
+    let pending = requests(&raw,id).ok()?;
+    read(peer,id).await.ok()?;
+    Some(pending)
 }
 
 fn outcome(id: &str, ok: bool) -> Value {
@@ -232,39 +280,69 @@ pub(super) async fn run(peer: &OpenCodeConnection, c: &Call, id: &str) -> Reply 
     match method {
         "getParent" => match &row["parentID"] {
             Value::Null => Ok(Value::Null),
-            v => relative(peer, &row, sid(v)?, true).await,
+            v => {
+                let parent = sid(v)?;
+                let busy = OpenCodeSessionReader::new(peer.clone()).has_job(parent).await;
+                relative(peer, &row, parent, true, busy).await
+            }
         },
         "listChildren" => {
             let raw = get(peer, &format!("/api/session?parentID={id}&order=asc")).await?;
             let mut rows = vec![];
+            let jobs = OpenCodeSessionReader::new(peer.clone()).job_sessions(None).await;
             for child in children(&row, &raw)? {
-                rows.push(relative(peer, &row, child, false).await?);
+                rows.push(relative(peer, &row, child, false, jobs.contains(child)).await?);
             }
             Ok(Value::Array(rows))
         }
         "getPermissionState" | "respondPermission" => {
-            let response = peer.request("permissions", Method::GET, &format!("{path}/permission"))
-                .map_err(|_| FAILED)?.send().await.map_err(|_| FAILED)?;
-            let raw = if permission_supported(response.status().as_u16())? {
-                response.json().await.map_err(|_| FAILED)?
-            } else { json!([]) };
-            let pending = requests(&raw, id)?;
+            let raw = permission_collection(peer,&path).await?;
+            if method == "getPermissionState" && raw.is_none() {
+                // A missing native permission endpoint supplies no evidence of zero pending requests.
+                return Ok(Value::Null);
+            }
+            let pending = requests(&raw.unwrap_or_else(||json!([])), id)?;
             if method == "getPermissionState" {
                 return state(&row, &peer.instance().node.0, pending, chrono::Utc::now().to_rfc3339());
             }
             let (suffix, body) = decision(p, &pending)?;
-            Ok(outcome(
-                id,
-                write(peer, Method::POST, &format!("{path}/{suffix}"), Some(&body))
-                    .await
-                    .is_ok(),
-            ))
+            let acknowledged = write(peer, Method::POST, &format!("{path}/{suffix}"), Some(&body)).await.is_ok();
+            let mut result = outcome(id, acknowledged);
+            if p.remember != Some(true) {
+                let key = p.permission_id.as_deref().ok_or(BAD)?;
+                let response = p.response.ok_or(BAD)?;
+                let after = if acknowledged { permission_after(peer,&path,id).await } else { None };
+                let receipt = permission_reply_receipt(id,key,response,acknowledged,after.as_deref());
+                if receipt["state"] == "unknown" { result["nonRetryable"] = json!(true); }
+                // Preserve the existing ok transport-ack field for old callers.
+                // Only the named receipt is evidence for a new scoped consumer.
+                result["permissionReplyReceipt"] = receipt;
+            }
+            Ok(result)
         }
         "renameSession" | "setPermissions" => {
-            let body = patch(method, p.options.clone().ok_or(BAD)?)?;
+            let options = p.options.clone().ok_or(BAD)?;
+            let body = patch(method, options.clone())?;
+            let expected = if method == "renameSession" {
+                let o: wire::RenameOptions = serde_json::from_value(options).map_err(|_| BAD)?;
+                o.expected_prior_title
+            } else { None };
+            if let Some(prior) = expected.as_deref() {
+                if row["title"].as_str() != Some(prior) {
+                    return Ok(json!({"ok":false,"sessionId":id,"renameReceiptType":"rename-expected-title-v1",
+                        "state":"not_attempted","expectedPriorTitle":prior,"title":body["title"],"nonRetryable":false}));
+                }
+            }
             // Even a lost PATCH response can be reconciled by exact readback.
             let _ = write(peer, Method::PATCH, &path, Some(&body)).await;
-            Ok(confirmed(&row, &body, read(peer, id).await.ok().as_ref()))
+            let mut result=confirmed(&row, &body, read(peer, id).await.ok().as_ref());
+            if let Some(prior)=expected {
+                result["renameReceiptType"]=json!("rename-expected-title-v1");
+                result["state"]=json!(if result["ok"]==true {"confirmed"} else {"unknown"});
+                result["expectedPriorTitle"]=json!(prior);
+                result["title"]=body["title"].clone();
+            }
+            Ok(result)
         }
         "recover" | "forkSession" => {
             let prompt = p
@@ -281,7 +359,7 @@ pub(super) async fn run(peer: &OpenCodeConnection, c: &Call, id: &str) -> Reply 
                     return Ok(outcome(id, false));
                 }
                 let child_id = sid(&child["id"])?;
-                if relative(peer, &row, child_id, false).await.is_err() {
+                if relative(peer, &row, child_id, false, false).await.is_err() {
                     return Ok(outcome(id, false));
                 }
                 child_id.to_owned()

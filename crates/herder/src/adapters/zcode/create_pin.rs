@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-fn parse_pin(pin: &str) -> Option<(&str, &str, &str)> {
+pub fn parse_pin(pin: &str) -> Option<(&str, &str, &str)> {
     if pin.len() > 512 || pin.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
     }

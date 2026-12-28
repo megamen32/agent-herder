@@ -65,7 +65,7 @@ fn once(home: &Path, id: &str, input: &str, apply: Option<impl FnOnce() -> Value
     let lock =
         File::options().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(&dir).map_err(|_| BAD)?;
     if apply.is_some() {
-        lock.try_lock().map_err(|_| BAD)?;
+        crate::application::lock_blip::try_lock(&lock).map_err(|_| BAD)?;
     }
     let mut data = records(&path)?;
     if let Some(r) = data.get(&key) {

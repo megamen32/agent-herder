@@ -1,0 +1,10 @@
+[Unit]
+Description=Write callback reliability figures into the herder release pages
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/lib/release-reliability/release_reliability.py publish
+TimeoutStartSec=300
+Nice=10
+IOWeight=20
+MemoryMax=512M

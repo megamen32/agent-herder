@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-pub(super) fn open_state(home: &Path) -> Result<Connection, String> {
+pub(crate) fn open_state(home: &Path) -> Result<Connection, String> {
     let mut newest: Option<(u32, PathBuf)> = None;
     for entry in fs::read_dir(home).map_err(|_| "inventory_store_unavailable")? {
         let entry = entry.map_err(|_| "inventory_store_unavailable")?;
@@ -42,6 +42,26 @@ pub(super) fn open_state(home: &Path) -> Result<Connection, String> {
     db.busy_timeout(Duration::from_millis(250))
         .map_err(|_| "inventory_store_unavailable")?;
     Ok(db)
+}
+
+/// Resolve only one exact native thread's persisted rollout metadata. This
+/// opens the profile's metadata store, never the rollout or its messages.
+pub fn exact_rollout_metadata(home: &Path, id: &str) -> Result<(PathBuf, String), &'static str> {
+    let db = open_state(home).map_err(|_| "RAG source metadata unavailable")?;
+    let mut statement = db.prepare("SELECT rollout_path,cwd FROM threads WHERE id=?1")
+        .map_err(|_| "RAG source metadata unavailable")?;
+    let mut rows = statement.query([id]).map_err(|_| "RAG source metadata unavailable")?;
+    let first = rows.next().map_err(|_| "RAG source metadata unavailable")?.ok_or("RAG source identity mismatch")?;
+    let file: String = first.get(0).map_err(|_| "RAG source metadata unavailable")?;
+    let cwd: String = first.get(1).map_err(|_| "RAG source metadata unavailable")?;
+    if rows.next().map_err(|_| "RAG source metadata unavailable")?.is_some() {
+        return Err("RAG source identity mismatch");
+    }
+    let path = PathBuf::from(file);
+    if !["sessions", "archived_sessions", "archived_threads"].iter().any(|dir| path.starts_with(home.join(dir))) {
+        return Err("RAG source identity mismatch");
+    }
+    Ok((path, cwd))
 }
 
 fn cursor_scope(
@@ -77,7 +97,7 @@ fn read_cursor(cursor: &str, scope: &str) -> Result<String, String> {
     Ok(id)
 }
 
-fn source_metadata(raw: Option<String>) -> (Option<String>, Option<String>) {
+pub(super) fn source_metadata(raw: Option<String>) -> (Option<String>, Option<String>) {
     let Some(raw) = raw else { return (None, None) };
     if !raw.starts_with('{') {
         return (Some(raw), None);
@@ -104,6 +124,13 @@ fn source_metadata(raw: Option<String>) -> (Option<String>, Option<String>) {
         _ => "subAgent",
     };
     (Some(kind.into()), None)
+}
+
+/// Native index versions may store seconds, milliseconds, or both.
+pub(super) fn timestamp_expression(seconds: &str, millis: &str) -> String {
+    format!(
+        "COALESCE({millis}, CASE WHEN {seconds} BETWEEN -99999999999 AND 99999999999 THEN {seconds}*1000 ELSE {seconds} END)"
+    )
 }
 
 pub fn list_metadata(
@@ -142,9 +169,7 @@ pub fn list_metadata(
     };
     let seconds = optional("updated_at");
     let millis = optional("updated_at_ms");
-    let updated = format!(
-        "COALESCE({millis}, CASE WHEN {seconds} BETWEEN -99999999999 AND 99999999999 THEN {seconds}*1000 ELSE {seconds} END)"
-    );
+    let updated = timestamp_expression(seconds, millis);
     let mut sql = format!(
         "SELECT id, archived, cwd, {updated}, {}, {}, {}, substr(COALESCE({}, {}),1,160) FROM threads",
         optional("model_provider"),

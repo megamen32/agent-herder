@@ -2,26 +2,45 @@
 //! and each site owns its authenticated page operations.
 #[cfg(unix)]
 mod drafts;
+pub(crate) mod draft_route;
 mod extension;
+mod extensions;
 mod refusal;
 pub use refusal::Refusal;
 #[cfg(unix)]
+pub(in crate::adapters::browser) mod dead_targets;
+#[cfg(unix)]
+pub(in crate::adapters::browser) mod idle_tabs;
+#[cfg(unix)]
 mod tab_capacity;
+mod tab_spare;
 mod tab_choice;
 #[cfg(unix)]
 #[path = "drafts/tab_memory.rs"]
 mod tab_memory;
 #[cfg(unix)]
 mod tab_open;
+pub mod tab_pins;
 #[cfg(unix)]
 mod tab_room;
 pub(crate) mod page;
 #[cfg(unix)]
+mod message_values;
+#[cfg(unix)]
 mod port;
 #[cfg(unix)]
+pub(crate) mod cause;
 mod protocol;
 #[cfg(unix)]
+mod ring_turn;
+#[cfg(unix)]
+mod seen_chats;
+#[cfg(unix)]
 mod sessions;
+#[cfg(test)]
+pub(crate) mod schema_check;
+#[cfg(unix)]
+mod stream_rows;
 
 use crate::adapters::cdp::CdpTargetIdentity;
 pub use crate::domain::attachment::{
@@ -64,13 +83,32 @@ pub enum BrowserActivity {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Provider {
+pub enum Provider {
     ChatGpt,
     DeepSeek,
     Zai,
 }
 
 impl Provider {
+    /// Controls advertised in this adapter's initialize manifest.
+    pub fn control_capabilities(self) -> serde_json::Value {
+        let mut controls = serde_json::json!({"cancelTurn":true,"permissionReply":false,"steer":false});
+        if self == Self::ChatGpt {
+            controls["sessionAttachmentDeliveryV1"] = serde_json::json!(true);
+        } else if self == Self::Zai && self.supports_attachments() {
+            controls["imageInput"] = serde_json::json!(true);
+            controls["fileInput"] = serde_json::json!(true);
+        }
+        controls
+    }
+
+    /// The longest message of the site, in UTF-16 units. Measured for ChatGPT only.
+    fn message_units(self) -> usize {
+        match self {
+            Self::ChatGpt => crate::domain::attachment::BROWSER_MESSAGE_UNITS,
+            Self::DeepSeek | Self::Zai => crate::domain::attachment::UNMEASURED_MESSAGE_UNITS,
+        }
+    }
     fn supports_guarded_recovery(self) -> bool {
         // Guarded submit requires a provider implementation that can prove
         // and recheck the failed response and its exact input before clicking.
@@ -78,6 +116,18 @@ impl Provider {
             Self::ChatGpt => true,
             Self::DeepSeek | Self::Zai => false,
         }
+    }
+
+    /// The bridge gets an event of the page when a turn is over: the tab's lease is held until then (`page::hold`). The
+    /// others are asked, so a hold would only keep their tab until its limit. So it was with a Dot and its tasks, whose
+    /// pages report no end: each send kept a tab for 15 minutes, and the next one opened another (live pro100, 26.12.2026).
+    fn reports_turn_end(self, chat: &str) -> bool {
+        use crate::adapters::chatgpt::{dot_tasks, dots};
+        matches!(self, Self::ChatGpt) && !dots::is_session(chat) && !dot_tasks::is_session(chat)
+    }
+
+    fn supports_attachments(self) -> bool {
+        !matches!(self, Self::DeepSeek)
     }
 
     fn requires_attachment_caption(self) -> bool {
@@ -99,6 +149,47 @@ impl Provider {
             Self::Zai => "https://chat.z.ai",
         }
     }
+
+    /// The page path that shows a remote session (a ChatGPT Dot has its own `/dots/…` page).
+    fn route_path(self, remote: &str) -> String {
+        match self {
+            Self::DeepSeek => format!("/a/chat/s/{remote}"),
+            Self::ChatGpt | Self::Zai => crate::adapters::chatgpt::dots::path(remote),
+        }
+    }
+}
+
+#[test]
+fn route_paths_name_each_provider_page() {
+    let dot = format!("dot_{}_{}", "a".repeat(64), "b".repeat(32));
+    for (provider, remote, expected) in [
+        (Provider::ChatGpt, "abc-1", "/c/abc-1".to_owned()),
+        (Provider::ChatGpt, dot.as_str(), format!("/dots/{}~{}", "a".repeat(64), "b".repeat(32))),
+        (Provider::Zai, "abc-1", "/c/abc-1".to_owned()),
+        (Provider::DeepSeek, "abc-1", "/a/chat/s/abc-1".to_owned()),
+    ] {
+        assert_eq!(provider.route_path(remote), expected);
+    }
+}
+
+/// Owner setting read by the ChatGPT adapter (`chatgpt/native/model.rs`).
+pub const CHATGPT_MODEL_ENV: &str = "AGENT_HERDER_CHATGPT_MODEL";
+
+/// Owner settings passed to the browser process. They are not part of the
+/// browser binding, so they are never validated with it.
+const OWNER_ENV: [&str; 1] = [CHATGPT_MODEL_ENV];
+
+/// Whether a profile may pass this variable to a browser child.
+pub fn is_owner_env(name: &str) -> bool {
+    OWNER_ENV.contains(&name)
+}
+
+/// The browser binding alone: owner settings removed before validation.
+fn binding_only(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    env.iter()
+        .filter(|(k, _)| !OWNER_ENV.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 const NATIVE_ENV: [&str; 9] = [
@@ -188,6 +279,14 @@ pub fn validate_native_browser_env(env: &BTreeMap<String, String>) -> Result<(),
     Ok(())
 }
 
+/// A provider can retire a transport without weakening the shared binding checks.
+pub fn validate_native_browser_provider_env(kind: &str, env: &BTreeMap<String, String>) -> Result<(), &'static str> {
+    if kind == "chatgpt" && env.get("AHAP_BROWSER_TRANSPORT").map(String::as_str) == Some("herder-extension") {
+        return Err("retired ChatGPT extension transport; use bezbrowser");
+    }
+    validate_native_browser_env(env)
+}
+
 fn valid_config_path(value: &str) -> bool {
     let path = std::path::Path::new(value);
     path.is_absolute()
@@ -196,6 +295,7 @@ fn valid_config_path(value: &str) -> bool {
             .any(|part| part == std::path::Component::ParentDir)
 }
 
+#[derive(Clone)]
 struct Config {
     provider: Provider,
     identity: CdpTargetIdentity,
@@ -235,11 +335,12 @@ impl Config {
             Some("zai") => Provider::Zai,
             _ => return Err(USAGE.into()),
         };
-        let env = NATIVE_ENV
+        let env: BTreeMap<String, String> = NATIVE_ENV
             .iter()
+            .chain(OWNER_ENV.iter())
             .filter_map(|&k| std::env::var(k).ok().map(|v| (k.to_owned(), v)))
             .collect();
-        validate_native_browser_env(&env)?;
+        validate_native_browser_provider_env(provider.name(), &binding_only(&env))?;
         let (
             extension,
             browser_id,
@@ -338,6 +439,21 @@ pub async fn run(_: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std::e
 mod tests {
     use super::*;
 
+    #[test]
+    fn table_only_a_chat_whose_page_reports_the_end_of_a_turn_keeps_its_tab() {
+        let dot = format!("dot_{}_{}", "a".repeat(64), "b".repeat(32));
+        let task = format!("dottask_{}", "c".repeat(32));
+        let chat = "aaaaaaaa-1111-4111-8111-111111111111";
+        for (provider, id, expected) in [
+            (Provider::ChatGpt, chat, true),
+            (Provider::ChatGpt, dot.as_str(), false),
+            (Provider::ChatGpt, task.as_str(), false),
+            (Provider::DeepSeek, chat, false),
+        ] {
+            assert_eq!(provider.reports_turn_end(id), expected, "{id}");
+        }
+    }
+
     fn bezbrowser_env() -> BTreeMap<String, String> {
         BTreeMap::from([
             ("AHAP_BROWSER_TRANSPORT".into(), "bezbrowser".into()),
@@ -347,6 +463,37 @@ mod tests {
                 "/home/herder/.config/bezbrowser.json".into(),
             ),
         ])
+    }
+
+    #[test]
+    fn native_provider_transport_keeps_zai_extension_and_chatgpt_bezbrowser() {
+        let extension = BTreeMap::from([
+            ("AHAP_BROWSER_TRANSPORT".into(), "herder-extension".into()),
+            ("AHAP_BROWSER_ACCOUNT_SCOPE".into(), "a".repeat(64)),
+            ("AHAP_BROWSER_EXTENSION_LISTEN".into(), "127.0.0.1:12345".into()),
+            ("AHAP_BROWSER_EXTENSION_TOKEN_FILE".into(), "/fixture/token".into()),
+        ]);
+        for (kind, env, accepted) in [("chatgpt", &extension, false), ("zai", &extension, true), ("chatgpt", &bezbrowser_env(), true)] {
+            assert_eq!(validate_native_browser_provider_env(kind, env).is_ok(), accepted);
+        }
+    }
+
+    #[test]
+    fn owner_settings_are_passed_but_never_part_of_the_binding() {
+        let owner_only = |key: &str| BTreeMap::from([(key.to_owned(), "x".to_owned())]);
+        let table = [
+            (CHATGPT_MODEL_ENV, true),
+            ("AHAP_BROWSER_TRANSPORT", false),
+            ("AHAP_BROWSER_CDP_TARGET_ID", false),
+        ];
+        for (key, owner) in table {
+            assert_eq!(is_owner_env(key), owner, "{key}");
+            assert_eq!(binding_only(&owner_only(key)).is_empty(), owner, "{key}");
+        }
+        let mut env = bezbrowser_env();
+        env.insert(CHATGPT_MODEL_ENV.into(), "6.3 Astra".into());
+        assert!(validate_native_browser_env(&binding_only(&env)).is_ok());
+        assert!(validate_native_browser_env(&env).is_err());
     }
 
     #[test]

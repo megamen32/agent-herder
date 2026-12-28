@@ -6,7 +6,7 @@ OpenCode/MiniMax не меняется. `AGENT_RESUME_HERMES_TOKEN` берётс
 protected process environment; новый secret store не создаётся. Отсутствие
 verified auth/config отказывает до named binding, не запускает CLI fallback.
 
-`HermesAdapter.createSession` создаёт логическую named binding, а не новый native
+Rust-адаптер Hermes (`hermes_port`, `createSession`) создаёт логическую named binding (TS `HermesAdapter` удалён), а не новый native
 chat: session ID Herder — настоящий Gateway **session key**, metadata содержит
 `nativeSessionId`/`sessionId`, `origin` (с thread_id) и отдельно selected/effective model.
 Native SID в display URL также читается как exact alias **этого** home key;

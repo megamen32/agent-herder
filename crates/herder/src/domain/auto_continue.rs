@@ -10,10 +10,27 @@ use std::sync::LazyLock;
 pub const PROMPT: &str = "продолжай";
 pub const KEY: &str = "auto-continue:";
 pub const DEFAULT_MAX_CONTINUES: u32 = 20;
-/// Answers in a row that repeat the previous one before a person decides.
+/// Repeated failures or offers to continue before a person decides.
 pub const MAX_STALLED: u32 = 3;
 /// Seconds between checks of a turn that may still finish, and of a settled one.
 pub const POLL: u64 = 10;
+/// The least time between two continuations decided for a session whose page cannot be read (the blind path has no answer
+/// to tell one turn from the next): a send waits for this deadline (live 23.12: four continuations ten seconds apart into one
+/// chat after a restart).
+pub const MIN_BETWEEN: u64 = 180;
+
+/// Pure: a continuation may be decided for the answer with this digest: not when one was already sent after exactly this
+/// answer (kept across a restart, which forgets everything else; a rejected send does not count). A new answer is a new turn.
+pub fn may_continue_on(sent_for: Option<&str>, digest: &str, continued: u32) -> bool {
+    // `continued > 0`: this run of the state has continued before, so the ordinary rules (a repeated answer, a failure
+    // marker, the limit) decide; the memory forbids only what a restart made look like a first continuation.
+    sent_for != Some(digest) || continued > 0
+}
+
+/// Pure: a continuation may be decided now, given when the last one was (0: never).
+pub fn spaced(now: u64, sent_at: u64) -> bool {
+    sent_at == 0 || now.saturating_sub(sent_at) >= MIN_BETWEEN
+}
 pub const SETTLED: u64 = 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,7 +59,7 @@ pub fn parse_max(raw: Option<&str>) -> u32 {
         .unwrap_or(DEFAULT_MAX_CONTINUES)
 }
 
-/// `notify_parent` is whether the session was created with `on_complete=notify_parent`.
+/// `notify_parent` describes a usable callback. All continues independently of enrollment.
 pub fn enabled(mode: Mode, notify_parent: Option<bool>) -> bool {
     match mode {
         Mode::Off => false,
@@ -98,6 +115,12 @@ pub struct History {
     /// Order of the newest input the watchdog has seen. A turn is new only
     /// when its input is newer than this, never when an older input returns.
     pub order: i64,
+    /// When the current run of checks without a page snapshot began; 0 when there is none.
+    pub blind_since: u64,
+    /// When the watchdog last decided a continuation (0: none). Saved with the state, so it holds across a restart.
+    pub sent_at: u64,
+    /// Text of the answer continued from, for the parent when the reply only asks what to continue.
+    pub finished: Option<String>,
 }
 
 static DONE: LazyLock<Regex> = LazyLock::new(|| {
@@ -114,6 +137,15 @@ static DONE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
+static FAILURE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)^[\W_]*(?:ошибка|сбой|не удалось|не получилось|не могу|блокер|error|failed|failure|blocked|unable to|cannot|http [45]\d\d)(?:\b|_)").unwrap()
+});
+static WHAT_TO_CONTINUE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^[\W_]*(?:что (?:именно |конкретно |же )?(?:мне |вы хотите,? чтобы я |нужно |надо |следует )?продолж|(?:продолжать|продолжить) (?:нечего|не(?:чего|т ничего))|не понимаю,? что продолж|what (?:exactly |specifically )?(?:should i|do you want me to|would you like me to|to) (?:continue|proceed)|continue (?:with )?what|nothing (?:to|left to) continue)",
+    )
+    .unwrap()
+});
 static OFFER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)^(?:продолж|continue|go on|proceed|go ahead)|(?:хотите|можно|стоит|нужно|должен ли я|могу ли я|хочу|shall i|should i|do you want me to|may i|can i|would you like me to)\b[^.?!\n]{0,24}\b(?:продолж|continue|go on|proceed|go ahead)",
@@ -127,9 +159,33 @@ fn offers_to_continue(answer: &str) -> bool {
     answer
         .split(['.', '!', '?', '？', '…', '\n'])
         .rfind(|part| part.chars().any(char::is_alphanumeric))
-        .is_some_and(|last| {
-            OFFER.is_match(last.trim_start_matches(|c: char| !c.is_alphanumeric()))
-        })
+        .is_some_and(|last| OFFER.is_match(last.trim_start_matches(|c: char| !c.is_alphanumeric())))
+}
+
+/// A short reply that only asks what to continue, or says there is nothing to: the agent had
+/// already finished the answer it was continued from.
+pub fn asks_what_to_continue(answer: &str) -> bool {
+    let answer = answer.trim();
+    // One question at most: a further question of its own still goes to the parent.
+    answer.chars().count() <= 200
+        && answer.matches(['?', '？']).count() <= 1
+        && WHAT_TO_CONTINUE.is_match(answer)
+}
+
+/// The text the parent reads: the finished answer when the reply only asks what to continue.
+pub fn callback_text<'a>(answer: &'a str, history: &'a History) -> &'a str {
+    match &history.finished {
+        Some(finished) if history.continued > 0 && asks_what_to_continue(answer) => finished,
+        _ => answer,
+    }
+}
+
+/// The answer starts with a failure: a report that only mentions one later is still a result.
+fn opens_with_failure(answer: &str) -> bool {
+    answer
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(|line| FAILURE.is_match(line))
 }
 
 /// A final report marker, a pull request link or an explicit completion counts as done.
@@ -147,12 +203,16 @@ fn trailing_question(answer: &str) -> bool {
 }
 
 /// Decide the next step for the latest answer and return the history to persist.
-/// `digest` identifies the latest answer text.
+/// `digest` identifies the latest answer text. `continue_unmarked` is whether an answer
+/// without a completion report or an offer to go on is still continued: a single-turn
+/// harness stops after every reply, while a harness that runs its own agent loop
+/// finished the task when it ended the turn this way.
 pub fn plan(
     current: Observation<'_>,
     digest: &str,
     history: &History,
     max_continues: u32,
+    continue_unmarked: bool,
 ) -> (Plan, History) {
     if current.human_stop {
         return (Plan::Stop, History::default());
@@ -160,8 +220,25 @@ pub fn plan(
     if current.status != Status::Idle || current.human_question {
         return (Plan::Wait, history.clone());
     }
-    if reports_done(current.answer) {
-        return (Plan::Stop, History::default());
+    let repeated =
+        history.fresh && history.continued > 0 && history.answer.as_deref() == Some(digest);
+    let unclear = history.fresh && history.continued > 0 && asks_what_to_continue(current.answer);
+    if reports_done(current.answer)
+        || unclear
+        || (repeated
+            && !current.answer.trim().is_empty()
+            && !trailing_question(current.answer)
+            && !FAILURE.is_match(current.answer))
+    {
+        // Keep the order of the input that was answered: a cleared order lets the next tick take
+        // the same, already finished input for a fresh one and continue it after its report.
+        return (
+            Plan::Stop,
+            History {
+                order: history.order,
+                ..History::default()
+            },
+        );
     }
     if !history.fresh {
         return (Plan::Wait, history.clone());
@@ -177,7 +254,23 @@ pub fn plan(
         0
     };
     next.answer = Some(digest.to_owned());
-    let ask = if trailing_question(current.answer) && !offers_to_continue(current.answer) {
+    let question = trailing_question(current.answer) && !offers_to_continue(current.answer);
+    // A loop harness that ended its turn without a question or an offer has finished; the
+    // continuation limit only bounds further continuations, it never rejects a final answer.
+    if !continue_unmarked
+        && !question
+        && !offers_to_continue(current.answer)
+        && !opens_with_failure(current.answer)
+    {
+        return (
+            Plan::Stop,
+            History {
+                order: history.order,
+                ..History::default()
+            },
+        );
+    }
+    let ask = if question {
         Some(Ask::Question)
     } else if next.stalled >= MAX_STALLED {
         Some(Ask::Stalled)
@@ -191,7 +284,40 @@ pub fn plan(
         return (Plan::Ask(reason), next);
     }
     next.continued = history.continued + 1;
+    next.finished = Some(head(current.answer, 3000).to_owned());
     (Plan::Continue, next)
+}
+
+/// A chat last sent to a day ago or more is not set to work again when its page can finally be read (live 26.12: a test
+/// chat of 18.12 went on and opened a PR). Its parent hears the answer it ended with.
+pub fn unless_old(plan: Plan, history: History, old: bool) -> (Plan, History) {
+    match plan {
+        Plan::Continue if old => (Plan::Stop, History { order: history.order, ..History::default() }),
+        plan => (plan, history),
+    }
+}
+
+/// Whether the watchdog remembers the newest input at its start, so that a later input is
+/// known to be new even if the turn finished between two checks. A single-turn adapter
+/// answers in seconds, so waiting to see it run would leave most of its sessions unwatched.
+pub fn tracks_boundary(single_turn: bool, idle_continuation: bool) -> bool {
+    single_turn || idle_continuation
+}
+
+#[test]
+fn boundary_is_kept_for_single_turn_and_idle_continuation_adapters() {
+    for (single_turn, idle, expected) in [
+        (false, false, false),
+        (true, false, true),
+        (false, true, true),
+        (true, true, true),
+    ] {
+        assert_eq!(
+            tracks_boundary(single_turn, idle),
+            expected,
+            "single_turn={single_turn} idle={idle}"
+        );
+    }
 }
 
 /// The latest input is known to be new when the watchdog saw it run, or when
@@ -212,7 +338,11 @@ fn watchdog_first_tick_distinguishes_fast_turn_from_preexisting_idle() {
 
 pub fn fresh_since(known: bool, last: i64, current: i64, initial: Option<i64>) -> bool {
     let baseline = if last > 0 { Some(last) } else { initial };
-    fresh_input(known, baseline.is_some(), baseline.is_some_and(|order| current > order))
+    fresh_input(
+        known,
+        baseline.is_some(),
+        baseline.is_some_and(|order| current > order),
+    )
 }
 
 /// Seconds until the next check: soon while a turn may still finish or a
@@ -238,6 +368,23 @@ pub fn retry_due(enabled: bool, now: u64, interval: u64, failures: u32) -> u64 {
     }
 }
 
+/// How soon to look again after an observation that could not be bound, for the first checks
+/// of a session the watchdog may be able to continue: at most a `SETTLED` pause, so a turn
+/// that just ended is not left for minutes. After `QUICK_CHECKS` misses the ordinary backoff
+/// applies again, so a session that stays unbound does not keep a short poll for good.
+pub const QUICK_CHECKS: u32 = 10;
+pub fn observation_retry_due(enabled: bool, now: u64, interval: u64, failures: u32) -> u64 {
+    if enabled && failures < QUICK_CHECKS {
+        now.saturating_add(
+            interval
+                .min(POLL.saturating_mul(1 << failures))
+                .min(SETTLED),
+        )
+    } else {
+        retry_due(enabled, now, interval, failures)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pending {
     /// The continuation is the latest input.
@@ -246,32 +393,66 @@ pub enum Pending {
     Displaced,
     /// It never left: no intent, or one still queued and never dispatched.
     NotSent,
-    /// The adapter rejected it, or it may have arrived without a receipt.
+    /// The adapter refused the send of its own accord, or an unconfirmed send may have landed.
     Ask,
     /// Its handoff is still in progress.
     HandingOff,
     /// Still queued, or not the latest input yet.
     Wait,
+    /// It may have arrived: the background reconcile of unknown sends still has time to settle it.
+    Settling,
+    /// Still unproven once that time is up. Sending it again is harmless, so the watchdog goes on
+    /// with a warning; its ordinary checks resend only if the page shows no progress.
+    Unproven,
 }
+
+/// An unproven send may still show the previous turn, not a repeated reply.
+pub fn after_delivery(history: &History, outcome: Pending) -> History {
+    History {
+        answer: if outcome == Pending::Unproven {
+            None
+        } else {
+            history.answer.clone()
+        },
+        attempts: 0,
+        waits: 0,
+        ..history.clone()
+    }
+}
+
+/// Checks (one `POLL` apart) to leave an unconfirmed send to that reconcile before a person is
+/// asked. The reconcile starts only after its own grace of 30 s and retries every 30 s, so this
+/// outlasts both; asking earlier reports a delivery that is merely not recorded yet.
+pub const SETTLE_CHECKS: u32 = 4;
 
 /// Reconcile a continuation sent on an earlier tick. `ours` says it is the
 /// latest input, `displaced` that another input took over; `delivery` is the
 /// stored state of its intent and `receipt` that its native receipt is stored.
 /// A delivery that may have reached the adapter without a receipt is never
 /// resent: a person decides.
-pub fn pending(ours: bool, displaced: bool, delivery: Option<&str>, receipt: bool) -> Pending {
+pub fn pending(
+    ours: bool,
+    displaced: bool,
+    delivery: Option<&str>,
+    receipt: bool,
+    waits: u32,
+) -> Pending {
     use Pending::*;
     if displaced {
         Displaced
     } else if matches!(delivery, None | Some("prepared")) {
         NotSent
     } else if delivery == Some("rejected") {
-        Ask
+        // The key is spent and nothing went out (or the watchdog let an unconfirmed send go):
+        // go on, and the next check sends a new continuation under a new key.
+        Unproven
     } else if delivery == Some("dispatching") {
         HandingOff
     } else if ours {
         match (delivery, receipt) {
             (Some("confirmed" | "admitted"), true) => Delivered,
+            (Some("unknown"), false) if waits < SETTLE_CHECKS => Settling,
+            (Some("unknown"), false) => Unproven,
             _ => Ask,
         }
     } else {
@@ -310,240 +491,105 @@ pub fn attempt_delay(attempts: u32, interval: u64) -> u64 {
     }
 }
 
+/// At most `max` bytes of `text`, cut on a character boundary.
+fn head(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 /// The store accepts 4096 bytes per question; keep whole characters.
 pub fn question(reason: Ask, answer: &str) -> String {
-    let head = match reason {
+    let lead = match reason {
         Ask::Question => "Агент ждёт ответа на вопрос.",
         Ask::Stalled => "Агент три хода подряд не продвигается после «продолжай».",
         Ask::Exhausted => "Агент не сообщил о готовности после предела автопродолжений.",
     };
-    let mut end = answer.len().min(3000);
-    while !answer.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{head} Автопродолжение остановлено. Последнее сообщение:\n{tail}", tail = &answer[..end])
+    format!(
+        "{lead} Автопродолжение остановлено. Последнее сообщение:\n{tail}",
+        tail = head(answer, 3000)
+    )
+}
+
+/// `plan` for a single-turn harness, which continues an unmarked answer.
+#[cfg(test)]
+fn continued_plan(
+    current: Observation<'_>,
+    digest: &str,
+    history: &History,
+    max: u32,
+) -> (Plan, History) {
+    plan(current, digest, history, max, true)
+}
+
+/// The table in `tests` checks everything but the remembered answer, which is checked here.
+#[cfg(test)]
+fn forget((plan, history): (Plan, History)) -> (Plan, History) {
+    let history = History {
+        finished: None,
+        ..history
+    };
+    (plan, history)
 }
 
 #[cfg(test)]
-mod tests {
+mod tests;
+
+#[cfg(test)]
+mod repeat_tests;
+
+#[cfg(test)]
+mod spacing_tests {
     use super::*;
 
     #[test]
-    fn mode_limit_and_audience() {
-        for (raw, expected) in [
-            (None, Mode::NotifyParent),
-            (Some(""), Mode::NotifyParent),
-            (Some("off"), Mode::Off),
-            (Some(" all "), Mode::All),
-            (Some("on"), Mode::NotifyParent),
-        ] {
-            assert_eq!(Mode::parse(raw), expected, "{raw:?}");
-        }
-        for (raw, expected) in [
-            (None, 20),
-            (Some("5"), 5),
-            (Some(" 7 "), 7),
-            (Some("0"), 20),
-            (Some("-3"), 20),
-            (Some("many"), 20),
-        ] {
-            assert_eq!(parse_max(raw), expected, "{raw:?}");
-        }
-        for (mode, notify, expected) in [
-            (Mode::Off, Some(true), false),
-            (Mode::Off, None, false),
-            (Mode::All, Some(false), true),
-            (Mode::All, None, true),
-            (Mode::NotifyParent, Some(true), true),
-            (Mode::NotifyParent, Some(false), false),
-            (Mode::NotifyParent, None, false),
-        ] {
-            assert_eq!(enabled(mode, notify), expected, "{mode:?} {notify:?}");
+    fn table_a_continuation_waits_for_the_deadline_after_the_last_one() {
+        for (now, sent, expected) in [(1_000, 0, true), (1_000, 1_000, false), (1_000 + MIN_BETWEEN - 1, 1_000, false), (1_000 + MIN_BETWEEN, 1_000, true), (500, 1_000, false)] {
+            assert_eq!(spaced(now, sent), expected, "{now} {sent}");
         }
     }
 
+    /// A restart in the middle of the wait: the state is saved and read back between the passes, four passes ten seconds apart
+    /// make one send.
     #[test]
-    fn done_markers_pr_links_and_completions() {
-        for (answer, expected) in [
-            ("ГОТОВО: ✅ PR открыт", true),
-            ("шаг 2 готов\n\n**ГОТОВО:** 🔴", true),
-            ("- Готово! Обновил файл.", true),
-            ("**ГОТОВО** — всё сделано", true),
-            ("## Итог\n- сделано", true),
-            ("Done. Here is the patch.", true),
-            ("Смотри https://github.com/o/r/pull/42", true),
-            ("MR: https://gitlab.com/o/r/-/merge_requests/7.", true),
-            ("Всё сделано, файлы на месте.", true),
-            ("Task is complete.", true),
-            ("Задача уже завершена.", true),
-            ("Нечего больше добавлять.", true),
-            ("Nothing else to do.", true),
-            ("Nothing else to do in this step.", false),
-            ("уже сделал первый шаг", false),
-            ("Done with step 1. Step 2 is still pending.", false),
-            ("ГОТОВО к запуску, жду команду.", false),
-            ("Шаг 1 готов, перехожу к шагу 2.", false),
-            ("всё готово для второго шага", false),
-            ("Итоги шага 1: разобрался с кодом.", false),
-            ("Продолжаю работу.", false),
-            ("", false),
-            ("Ссылка: https://github.com/o/r/issues/42", false),
-            ("Ссылка: https://github.com/o/r/pull", false),
-        ] {
-            assert_eq!(reports_done(answer), expected, "{answer:?}");
-        }
-    }
-
-    #[test]
-    fn plan_covers_every_outcome() {
-        fn idle(answer: &str) -> Observation<'_> {
-            Observation {
-                status: Status::Idle,
-                answer,
-                human_stop: false,
-                human_question: false,
+    fn four_passes_ten_seconds_apart_with_a_restart_between_them_send_once() {
+        let mut history = History::default();
+        let mut sends = 0;
+        for pass in 0..4u64 {
+            let now = 1_000 + pass * POLL;
+            if spaced(now, history.sent_at) {
+                sends += 1;
+                history.sent_at = now;
             }
+            // Saved with the state and read back by the next process.
+            history = serde_json::from_str(&serde_json::to_string(&history).unwrap()).unwrap();
         }
-        let first = History {
-            fresh: true,
-            ..History::default()
-        };
-        let rest = History::default();
-        let once = History {
-            continued: 1,
-            stalled: 0,
-            answer: Some("a1".into()),
-            asked: false,
-            ..first.clone()
-        };
-        let same = History {
-            continued: 2,
-            stalled: 2,
-            ..once.clone()
-        };
-        let capped = History {
-            continued: 20,
-            ..once.clone()
-        };
-        let kept = |history: &History| (Plan::Wait, history.clone());
-        for (name, current, digest, history, max, expected) in [
-            ("human stop resets", Observation { human_stop: true, ..idle("частичный ответ") }, "x", &first, 20, (Plan::Stop, History::default())),
-            ("running", Observation { status: Status::Working, ..idle("") }, "", &first, 20, kept(&first)),
-            ("unknown", Observation { status: Status::Unknown, ..idle("") }, "", &first, 20, kept(&first)),
-            ("outstanding question", Observation { human_question: true, ..idle("ответ") }, "a1", &once, 20, kept(&once)),
-            ("done marker", idle("ГОТОВО: ✅"), "x", &once, 20, (Plan::Stop, History::default())),
-            ("answer not rendered", idle("  \n "), "", &once, 20, kept(&once)),
-            ("resting turn never watched", idle("старый ответ"), "s", &rest, 20, kept(&rest)),
-            ("resting turn with a report", idle("ГОТОВО"), "s", &rest, 20, (Plan::Stop, History::default())),
-            ("first answer continues", idle("шаг 1"), "a1", &first, 20, (Plan::Continue, once.clone())),
-            ("new answer is progress", idle("шаг 2"), "a2", &same, 20,
-                (Plan::Continue, History { continued: 3, stalled: 0, answer: Some("a2".into()), asked: false, ..first.clone() })),
-            ("repeated answer continues", idle("шаг 1"), "a1", &once, 20,
-                (Plan::Continue, History { continued: 2, stalled: 1, ..once.clone() })),
-            ("three repeats ask", idle("шаг 1"), "a1", &same, 20,
-                (Plan::Ask(Ask::Stalled), History { stalled: 3, asked: true, ..same.clone() })),
-            ("limit reached asks", idle("шаг 21"), "a21", &capped, 20,
-                (Plan::Ask(Ask::Exhausted), History { stalled: 0, answer: Some("a21".into()), asked: true, ..capped.clone() })),
-            ("custom limit", idle("шаг 3"), "a3", &History { continued: 2, ..once.clone() }, 2,
-                (Plan::Ask(Ask::Exhausted), History { continued: 2, stalled: 0, answer: Some("a3".into()), asked: true, ..first.clone() })),
-            ("clarifying question asks", idle("Какой вариант: A или B?"), "q", &first, 20,
-                (Plan::Ask(Ask::Question), History { answer: Some("q".into()), asked: true, ..first.clone() })),
-            ("offer to continue continues", idle("Шаг 2 сделан. Продолжить?"), "o", &first, 20,
-                (Plan::Continue, History { continued: 1, stalled: 0, answer: Some("o".into()), asked: false, ..first.clone() })),
-            ("closing offer continues", idle("Продолжить?"), "c", &first, 20,
-                (Plan::Continue, History { continued: 1, answer: Some("c".into()), ..first.clone() })),
-            ("fullwidth question offer continues", idle("Продолжить？"), "f", &first, 20,
-                (Plan::Continue, History { continued: 1, answer: Some("f".into()), ..first.clone() })),
-            ("fullwidth clarifying question asks", idle("Продолжить？ Какую ветку использовать？"), "g", &first, 20,
-                (Plan::Ask(Ask::Question), History { answer: Some("g".into()), asked: true, ..first.clone() })),
-            ("closing offer in markup continues", idle("**Продолжить?**"), "m", &first, 20,
-                (Plan::Continue, History { continued: 1, answer: Some("m".into()), ..first.clone() })),
-            ("permission to continue continues", idle("Хотите, я продолжу?"), "p", &first, 20,
-                (Plan::Continue, History { continued: 1, answer: Some("p".into()), ..first.clone() })),
-            ("parameter question that mentions continuing asks", idle("Какую ветку использовать, чтобы продолжить?"), "v", &first, 20,
-                (Plan::Ask(Ask::Question), History { answer: Some("v".into()), asked: true, ..first.clone() })),
-            ("what next asks", idle("Что дальше делать?"), "n", &first, 20,
-                (Plan::Ask(Ask::Question), History { answer: Some("n".into()), asked: true, ..first.clone() })),
-            ("earlier offer does not mask a question", idle("Могу продолжить после выбора. Какую ветку использовать?"), "b", &first, 20,
-                (Plan::Ask(Ask::Question), History { answer: Some("b".into()), asked: true, ..first.clone() })),
-            ("done wins over a question", idle("ГОТОВО: ✅\nНужны ещё правки?"), "d", &first, 20, (Plan::Stop, History::default())),
-        ] {
-            let actual = plan(current, digest, history, max);
-            assert_eq!(actual, expected, "{name}");
-            if matches!(actual.0, Plan::Continue | Plan::Ask(_)) {
-                assert_eq!(actual.1.answer.as_deref(), Some(digest), "{name}");
-            }
-        }
+        assert_eq!(sends, 1);
+        // A new turn later still continues.
+        assert!(spaced(1_000 + MIN_BETWEEN + POLL, history.sent_at));
     }
 
+    /// A restart in the middle: the state is saved and read back, the generation changes (all else is forgotten, the answer
+    /// a continuation was sent after is kept): four passes with one answer send nothing when a continuation was sent before
+    /// the restart, and once when none was; a new answer continues at once.
     #[test]
-    fn cadence_pending_and_question() {
-        for (enabled, active, expected) in [(false, true, 1800), (false, false, 1800), (true, true, 10), (true, false, 60)] {
-            assert_eq!(delay(enabled, active, 1800), expected);
+    fn after_a_restart_four_passes_with_one_answer_send_once_or_never_and_a_new_answer_at_once() {
+        for (before, expected) in [(true, 0), (false, 1)] {
+            let mut sent_for: Option<String> = before.then(|| "answer-1".to_owned());
+            let mut sends = 0;
+            for _ in 0..4 {
+                if may_continue_on(sent_for.as_deref(), "answer-1", 0) {
+                    sends += 1;
+                    sent_for = Some("answer-1".to_owned());
+                }
+                sent_for = serde_json::from_str(&serde_json::to_string(&sent_for).unwrap()).unwrap();
+            }
+            assert_eq!(sends, expected, "continued before the restart: {before}");
+            assert!(may_continue_on(sent_for.as_deref(), "answer-2", 0), "a new answer is a new turn");
         }
-        for (known, watched, replaced, expected) in [
-            (false, false, false, false),
-            (false, false, true, false),
-            (false, true, false, false),
-            (true, false, false, true),
-            (false, true, true, true),
-        ] {
-            assert_eq!(fresh_input(known, watched, replaced), expected);
-        }
-        // A short backoff at first, then never longer than the stall interval.
-        for (enabled, failures, expected) in [
-            (false, 0, 2800),
-            (false, 2, 8200),
-            (true, 0, 1010),
-            (true, 1, 1020),
-            (true, 3, 1080),
-            (true, 6, 1640),
-            (true, 7, 2280),
-            (true, 8, 2800),
-            (true, 9, 2800),
-        ] {
-            assert_eq!(retry_due(enabled, 1000, 1800, failures), expected, "failures={failures}");
-        }
-        for (ours, displaced, delivery, receipt, expected) in [
-            (true, false, Some("confirmed"), true, Pending::Delivered),
-            (true, false, Some("admitted"), true, Pending::Delivered),
-            (true, true, Some("admitted"), true, Pending::Displaced),
-            (false, false, None, false, Pending::NotSent),
-            (false, true, None, false, Pending::Displaced),
-            (false, true, Some("prepared"), false, Pending::Displaced),
-            (false, true, Some("rejected"), false, Pending::Displaced),
-            (false, false, Some("rejected"), false, Pending::Ask),
-            (false, false, Some("prepared"), false, Pending::NotSent),
-            (false, false, Some("unknown"), false, Pending::Wait),
-            (false, false, Some("confirmed"), false, Pending::Wait),
-            // Ours without proof: a person decides, and it is never resent.
-            (true, false, Some("unknown"), false, Pending::Ask),
-            (true, false, Some("unknown"), true, Pending::Ask),
-            (true, false, Some("confirmed"), false, Pending::Ask),
-            (true, false, Some("admitted"), false, Pending::Ask),
-            // Still handing off, with or without us: watched for a bounded time.
-            (true, false, Some("dispatching"), false, Pending::HandingOff),
-            (true, false, Some("dispatching"), true, Pending::HandingOff),
-        ] {
-            assert_eq!(pending(ours, displaced, delivery, receipt), expected, "{ours} {displaced} {delivery:?} {receipt}");
-        }
-        assert!(!waited_out(MAX_HANDOFF_CHECKS - 1));
-        assert!(waited_out(MAX_HANDOFF_CHECKS));
-        assert!(waited_out(u32::MAX));
-        assert!(NOT_CONFIRMED.len() <= 4096 && NOT_DELIVERED.len() <= 4096);
-        // Eight attempts with a growing pause, then a person.
-        for (attempts, expected) in [(0, false), (1, false), (MAX_DELIVERY_ATTEMPTS - 1, false), (MAX_DELIVERY_ATTEMPTS, true), (u32::MAX, true)] {
-            assert_eq!(gave_up(attempts, 1800), expected, "attempts={attempts}");
-            assert_eq!(gave_up(0, 10), true, "no room for a pause means no retry");
-        }
-        for (attempts, expected) in [(0, 10), (1, 20), (7, 1280), (8, SETTLED), (u32::MAX, SETTLED)] {
-            assert_eq!(attempt_delay(attempts, 1800), expected, "attempts={attempts}");
-        }
-        for reason in [Ask::Question, Ask::Stalled, Ask::Exhausted] {
-            let text = question(reason, "последнее сообщение");
-            assert!(text.ends_with("Последнее сообщение:\nпоследнее сообщение"), "{text}");
-            let long = question(reason, &"я".repeat(10_000));
-            assert!(long.len() <= 4096 && !long.is_empty());
-        }
+        assert!(may_continue_on(None, "answer-1", 0), "an old state without the field reads as empty");
+        assert!(may_continue_on(Some("answer-1"), "answer-1", 1), "the same run's own rules decide a repeated answer");
     }
 }

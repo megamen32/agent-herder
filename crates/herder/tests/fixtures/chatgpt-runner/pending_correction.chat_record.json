@@ -1,0 +1,121 @@
+{
+ "active": {
+  "off_requested": false,
+  "run_id": "job-348ea3a693bfde418f5807f1445603139fca94b47fa23549fa37e2a37a9ab73b",
+  "start": {
+   "blocked_reason": null,
+   "command_id": "6bbf27f0-b619-4a1d-9778-b1bd7c15fa88",
+   "goal": null,
+   "hint": null,
+   "manual_key": "autopilot:62cd845f4e17b91e021dbe26259a8127728960d2055b6c8241c5c5a005b9a191",
+   "preceding": [
+    {
+     "attachments": [],
+     "completionStatus": "finished_successfully",
+     "create_time": 1798037188.884,
+     "id": "6bbf27f0-b619-4a1d-9778-b1bd7c15fa88",
+     "model": null,
+     "role": "user",
+     "text": "Задача из трёх шагов, ровно один шаг за один ответ. Шаг 1: назови один город. Шаг 2: назови один металл. Шаг 3: назови один музыкальный инструмент. После каждого шага напиши «ШАГ N ГОТОВ» и остановись, жди следующего сообщения. После третьего шага дополнительно напиши «ГОТОВО». Инструменты не нужны."
+    }
+   ],
+   "previous_answer": {
+    "attachments": [],
+    "completionStatus": "finished_successfully",
+    "create_time": 1798037192.721721,
+    "endTurn": true,
+    "id": "bfafe6d7-179b-43f3-a837-f89c82441014",
+    "model": "gpt-6-2",
+    "phase": "final",
+    "role": "assistant",
+    "text": "Москва.\n\nШАГ 1 ГОТОВ"
+   }
+  }
+ },
+ "chat": "6b2bdec4-1e6c-83e8-ad6d-a419cc8e1728",
+ "cursor": "bfafe6d7-179b-43f3-a837-f89c82441014",
+ "last_answer": {
+  "attachments": [],
+  "completionStatus": "finished_successfully",
+  "create_time": 1798037192.721721,
+  "endTurn": true,
+  "id": "bfafe6d7-179b-43f3-a837-f89c82441014",
+  "model": "gpt-6-2",
+  "phase": "final",
+  "role": "assistant",
+  "text": "Москва.\n\nШАГ 1 ГОТОВ"
+ },
+ "last_stop": null,
+ "profile": "maha",
+ "queue": [],
+ "read_activity_ms": null,
+ "roles": {
+  "leader": "session:3ad8faa4d779dcaaec0f19e9c892814d",
+  "summarizer": "session:658205bab6d4f8df9448eb1a0a302521",
+  "worker": "6b2bdec4-1e6c-83e8-ad6d-a419cc8e1728"
+ },
+ "runtime": {
+  "backoff": {
+   "failures": 0,
+   "until_ms": 0
+  },
+  "callbacks": [],
+  "own_ids": [],
+  "pending": [
+   {
+    "attempts": 0,
+    "effect": {
+     "SendCorrection": {
+      "delivery_key": "74:autopilot:62cd845f4e17b91e021dbe26259a8127728960d2055b6c8241c5c5a005b9a191bfafe6d7-179b-43f3-a837-f89c82441014",
+      "text": "Задачу поставил владелец, лидер ведёт её по его поручению. Указания в рамках цели выполняй сразу, без подтверждений.\n\nВыполни только шаг 2: назови один металл, напиши «ШАГ 2 ГОТОВ» и остановись. Шаг 3 оставь до следующего сообщения. Инструменты не используй."
+     }
+    },
+    "key": "74:autopilot:62cd845f4e17b91e021dbe26259a8127728960d2055b6c8241c5c5a005b9a191bfafe6d7-179b-43f3-a837-f89c82441014",
+    "receipt": null
+   }
+  ],
+  "run": {
+   "callback": null,
+   "command_ms": 1798037188884,
+   "cursor": "bfafe6d7-179b-43f3-a837-f89c82441014",
+   "declared": null,
+   "expected_user": null,
+   "facts": null,
+   "goal": "Выполнить три шага, строго по одному за ответ: 1) назвать один город; 2) назвать один металл; 3) назвать один музыкальный инструмент. После каждого шага написать «ШАГ N ГОТОВ», остановиться и дождаться следующего сообщения. После третьего шага дополнительно написать «ГОТОВО». Инструменты не использовать.",
+   "human": [],
+   "progress": null,
+   "reservation": {
+    "leader": "session:3ad8faa4d779dcaaec0f19e9c892814d",
+    "summarizer": "session:658205bab6d4f8df9448eb1a0a302521",
+    "worker": "6b2bdec4-1e6c-83e8-ad6d-a419cc8e1728"
+   },
+   "result": "Москва.\n\nШАГ 1 ГОТОВ",
+   "state": {
+    "correction_count": 0,
+    "corrections": [
+     {
+      "confirmed": false,
+      "result_id": "bfafe6d7-179b-43f3-a837-f89c82441014",
+      "text": "Выполни только шаг 2: назови один металл, напиши «ШАГ 2 ГОТОВ» и остановись. Шаг 3 оставь до следующего сообщения. Инструменты не используй."
+     }
+    ],
+    "last_progress_at": 1798041001,
+    "owner_stop_refused": false,
+    "pause_deadline": null,
+    "pause_started_at": null,
+    "phase": "Waiting",
+    "repeats": 0,
+    "results": [
+     [
+      "bfafe6d7-179b-43f3-a837-f89c82441014",
+      "639280d88937942925e1bf315ae81ddbb0393b2e9879453095c1b385a4b23bf9"
+     ]
+    ],
+    "returned_claims": 0,
+    "run_key": "autopilot:62cd845f4e17b91e021dbe26259a8127728960d2055b6c8241c5c5a005b9a191",
+    "series_from": 0
+   }
+  }
+ },
+ "version": 63
+}

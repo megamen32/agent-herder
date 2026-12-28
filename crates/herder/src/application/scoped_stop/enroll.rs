@@ -182,11 +182,7 @@ impl ScopedAuthority {
             )
         );
         let task = format!("task:{intent}");
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| GateError::Unavailable)?
-            .as_millis()
-            .to_string();
+        let now = super::mcp_deliver::utc_now().map_err(|_| GateError::Unavailable)?;
         // No native mutation precedes this transaction. A failed transaction can
         // be retried; an existing tuple is checked above and is never replayed.
         let tx = writer
@@ -372,6 +368,33 @@ mod tests {
         )
     }
     #[test]
+    fn the_writer_slot_remembers_the_caller_of_lock_bounded_not_the_wrapper() {
+        let f = Fixture::new();
+        let authority = f.authority();
+        let line = line!() + 1;
+        let (_gate, writer) = authority.lock_bounded(std::time::Duration::from_secs(2)).unwrap();
+        let site = writer.holder_site().expect("site recorded");
+        assert!(site.file().ends_with("enroll.rs"), "{}", site.file());
+        assert_eq!(site.line(), line);
+        drop((_gate, writer));
+        let line = line!() + 1;
+        let (_gate, writer) = authority.lock().unwrap();
+        assert_eq!(writer.holder_site().unwrap().line(), line);
+    }
+    #[test]
+    fn callback_store_remembers_the_caller_not_the_wrapper() {
+        let f = Fixture::new();
+        let line = line!() + 2;
+        f.authority()
+            .callback_store(|writer| {
+                let site = writer.holder_site().expect("site recorded");
+                assert!(site.file().ends_with("enroll.rs"), "{}", site.file());
+                assert_eq!(site.line(), line);
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn explicit_enrollment_is_atomic_idempotent_and_separate_from_creation() {
         let f = Fixture::new();
         let checks = Cell::new(0);
@@ -405,6 +428,8 @@ mod tests {
         assert!(row.0.starts_with("owner-enroll-v1:"));
         assert_eq!(row.1, "confirmed");
         assert_eq!(row.2, 2);
+        let at: Option<String> = c.query_row("SELECT strftime('%s', updated_at) FROM intents", [], |r| r.get(0)).unwrap();
+        assert!(at.is_some(), "the date readers of the store must understand the time of an intent");
     }
     #[test]
     fn permission_native_failure_and_old_generation_have_no_effect() {

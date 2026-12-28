@@ -161,7 +161,7 @@ fn decode_created(value: Value) -> Result<CreatedSession, serde_json::Error> {
     serde_json::from_value(value.get("data").cloned().unwrap_or(value))
 }
 
-fn valid_native_session_id(value: &str) -> bool {
+pub(super) fn valid_native_session_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_NATIVE_ID_BYTES
         && value.starts_with("ses")
@@ -180,7 +180,6 @@ mod tests {
     use std::{path::PathBuf, sync::Arc, time::Duration};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpListener,
         sync::Mutex,
         task::JoinHandle,
         time::sleep,
@@ -197,7 +196,7 @@ mod tests {
 
     impl Fixture {
         async fn start(delay_post_response: Duration) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = crate::test_ports::loopback_listener_async();
             let endpoint = format!("http://{}", listener.local_addr().unwrap());
             let posts = Arc::new(Mutex::new(Vec::new()));
             let seen = posts.clone();

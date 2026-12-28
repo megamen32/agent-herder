@@ -1,3 +1,5 @@
+#[path = "support/fixture_root.rs"]
+mod fixture_root;
 use herder::{
     application::list::{
         CachedSession, InstanceAvailability, ListApplication, ListInventory, ListInventoryPort,
@@ -115,7 +117,7 @@ fn req(cursor: Option<String>) -> Request {
         archived: None,
         parent: None,
         limit: None,
-        status: None, panel_snapshot: false,
+        status: None, panel_snapshot: false, cost_days: None,
     })
 }
 
@@ -222,7 +224,7 @@ async fn missing_one_exact_grant_denies_without_partial_leaks() {
         archived: None,
         parent: None,
         limit: None,
-        status: None, panel_snapshot: false,
+        status: None, panel_snapshot: false, cost_days: None,
     });
     let result = app
         .call(&ConnectionIdentity::new(principal("alice"), None), filtered)
@@ -255,7 +257,7 @@ async fn isolated_empty_offline_and_missing_have_distinct_truthful_coverage() {
             archived: None,
             parent: None,
             limit: None,
-            status: None, panel_snapshot: false,
+            status: None, panel_snapshot: false, cost_days: None,
         });
         let result = app
             .call(&alice, request)
@@ -300,14 +302,7 @@ async fn native_opencode_reader_reaches_list_application_over_mcp() {
         }
     }
     let binary = std::env::var("HERDER_TEST_OPENCODE_BIN").expect("test binary required");
-    let dir = std::env::temp_dir().join(format!(
-        "herder-list-native-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let dir = std::env::temp_dir().join(fixture_root::unique("herder-list-native"));
     std::fs::create_dir_all(&dir).unwrap();
     let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = socket.local_addr().unwrap().port();

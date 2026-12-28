@@ -6,7 +6,7 @@ use axum::{
     response::IntoResponse,
     routing::post,
 };
-use herder::application::scoped_stop::mcp_task_server::ScopedTaskServer;
+use herder_http::primary::Primary;
 use serde_json::Value;
 use std::{path::PathBuf, sync::Arc};
 mod coderabbit;
@@ -14,7 +14,7 @@ pub use coderabbit::CodeRabbit;
 
 #[derive(Clone)]
 pub struct HookState {
-    pub server: Arc<ScopedTaskServer>,
+    pub server: Primary,
     pub github_secret_file: Option<PathBuf>,
     pub coderabbit: Option<Arc<CodeRabbit>>,
 }

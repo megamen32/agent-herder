@@ -5,11 +5,7 @@ import { describe, expect, it } from "vitest";
 const root = resolve(import.meta.dirname, "..");
 
 describe("/autopilot plugin surfaces", () => {
-  it("packages Codex, Claude Code, OpenCode, Hermes, and ZCode adapters", () => {
-    const codexSkill = readFileSync(resolve(root, "skills/autopilot/SKILL.md"), "utf8");
-    const claudeManifest = readFileSync(resolve(root, ".claude-plugin/plugin.json"), "utf8");
-    const claudeHooks = readFileSync(resolve(root, "hooks/hooks.json"), "utf8");
-    const commandLauncher = readFileSync(resolve(root, "skills/autopilot/scripts/run.sh"), "utf8");
+  it("packages OpenCode, Hermes, and ZCode adapters", () => {
     const sharedCommandLauncher = readFileSync(resolve(root, "scripts/autopilot-command-launcher.sh"), "utf8");
     const opencode = readFileSync(resolve(root, "integrations/opencode/agent-herder-autopilot.js"), "utf8");
     const hermes = readFileSync(resolve(root, "integrations/hermes/agent-herder-autopilot/__init__.py"), "utf8");
@@ -20,19 +16,8 @@ describe("/autopilot plugin surfaces", () => {
     const codexStop = readFileSync(resolve(root, "scripts/codex-stop-hook.mjs"), "utf8");
     const webUi = readFileSync(resolve(root, "src/web-ui/main.tsx"), "utf8");
 
-    expect(codexSkill).toContain("/autopilot");
-    expect(codexSkill).toContain("scripts/run.sh");
-    expect(claudeManifest).toContain('"name": "agent-herder"');
-    // Scripts remain packaged, but the shared-registration cutover disables legacy HTTP hooks.
-    expect(JSON.parse(claudeHooks).hooks).toEqual({});
-    expect(commandLauncher).toContain("CLAUDE_CODE_SESSION_ID");
-    expect(commandLauncher).toContain("harness=claude");
-    expect(sharedCommandLauncher).toContain(".config/agent-herder/autopilot.env");
-    expect(sharedCommandLauncher).toContain("AGENT_HERDER_AUTOPILOT_JUDGE_TOKEN_FILE");
+    expect(sharedCommandLauncher).toContain("exit 1");
     expect(packageJson.files).toEqual(expect.arrayContaining([
-      ".claude-plugin/plugin.json",
-      "hooks/hooks.json",
-      "scripts/claude-autopilot-hook-launcher.sh",
       "scripts/codex-stop-hook.mjs",
       "integrations/zcode/agent-herder-autopilot/hooks/stop.mjs",
     ]));

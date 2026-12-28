@@ -45,9 +45,21 @@ impl<T> Expression<T> {
     }
 }
 
-pub(super) struct Plan {
-    pub(super) terms: Vec<String>,
+#[derive(Debug)]
+pub(crate) struct Plan {
+    pub(crate) terms: Vec<String>,
     expression: Expression<usize>,
+}
+
+impl Expression<usize> {
+    fn holds(&self, term: &impl Fn(usize) -> bool) -> bool {
+        match self {
+            Self::Leaf(leaf) => term(*leaf),
+            Self::Binary(Operator::And, left, right) => left.holds(term) && right.holds(term),
+            Self::Binary(Operator::Or, left, right) => left.holds(term) || right.holds(term),
+            Self::Binary(Operator::Not, left, right) => left.holds(term) && !right.holds(term),
+        }
+    }
 }
 
 impl Plan {
@@ -63,7 +75,7 @@ impl Plan {
         Self { terms, expression }
     }
 
-    pub(super) fn all(terms: Vec<String>) -> Option<Self> {
+    pub(crate) fn all(terms: Vec<String>) -> Option<Self> {
         terms
             .into_iter()
             .map(Expression::Leaf)
@@ -83,6 +95,11 @@ impl Plan {
             return Err(ParseError::Syntax);
         }
         Ok(Self::new(expression))
+    }
+
+    /// Whether a session that holds these terms belongs to the answer.
+    pub(crate) fn holds(&self, term: &impl Fn(usize) -> bool) -> bool {
+        self.expression.holds(term)
     }
 
     /// Each CTE has one session per set member. Evidence is propagated only

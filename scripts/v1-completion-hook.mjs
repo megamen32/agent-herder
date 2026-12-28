@@ -105,18 +105,7 @@ export async function reconcileCompletion(input, { configPath = CONFIG_PATH, fet
       clientInfo: { name: 'agent-herder-v1-completion-hook', version: '1' } });
     if (!initialized?.protocolVersion || !initialized?.serverInfo) { await writeReceipt(receiptDir, input, { stage: 'initialize', code: 'invalid_handshake' }); return; }
     await rpc('notifications/initialized', undefined, { notification: true });
-    const tools = [];
-    let cursor;
-    for (let page = 0; page < 100; page++) {
-      const catalog = await rpc('tools/list', cursor ? { cursor } : {});
-      if (!Array.isArray(catalog?.tools)) return;
-      tools.push(...catalog.tools);
-      if (!catalog.nextCursor) break;
-      if (typeof catalog.nextCursor !== 'string' || page === 99) return;
-      cursor = catalog.nextCursor;
-    }
-    const tool = tools.find((x) => x.name === 'automation_reconcile');
-    if (!tool) { await writeReceipt(receiptDir, input, { stage: 'discovery', code: 'reconcile_unavailable' }); return; }
+    // Herder answers this call by name; it is not in tools/list (docs/overview.md).
     const callArgs = {
         name: 'automation_reconcile', arguments: { rule_ref: matches[0].rule_ref,
           child_ref: matches[0].child_ref, event_id: eventId },

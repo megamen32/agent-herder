@@ -48,6 +48,8 @@ After the owner submits consent, the client callback receives an HTTP 303 redire
 
 The authorization and consent handlers send the browser cookie to `http://127.0.0.1:18991/check`. They accept the SSO response only when it is HTTP 204 and its `X-GPTAdmin-User` value exactly matches the principal in the trusted owner profile. Missing cookies, a missing identity, and a different identity return HTTP 401.
 
+`AGENT_HERDER_SSO_READER=<user>` names one more SSO user who may look at the web panel: `GET` and `HEAD` pass, everything else answers `owner_sso_required`, and OAuth consent stays with the owner. It exists so that agents can check the live page in a browser. This user can read every chat the panel shows. Unset by default.
+
 Discovery loads the configured issuer's OpenID configuration and its advertised JWKS over HTTPS (literal loopback HTTP is supported for fixtures). Redirects are disabled. Verification requires an unambiguous signing key ID, RS256 or P-256 ES256, exact issuer, matching audience, expiry and subject. Clock leeway for expiry and optional not-before is five seconds. Key cache TTL defaults to 300 seconds (range 1–86400). A missing key triggers one refresh, rate-limited to one per two seconds. Expired keys cannot authorize requests after a failed refresh. Revocation through JWKS changes takes effect on refresh. Individual JWTs can remain usable until expiry.
 
 The public RFC 9728 document is available at `/.well-known/oauth-protected-resource` and its resource-path form, normally `/.well-known/oauth-protected-resource/mcp`. A missing or invalid token gets HTTP 401 with a Bearer challenge pointing to that document. A valid token for a different owner or missing owner scope gets 403. All application routes and static assets use the selected access mode.
@@ -115,15 +117,19 @@ Inventory from `src/web-ui/main.tsx`, panel components, settings clients and `fl
 
 | Size | Calls and dependency |
 |---|---|
-| M | POST sessions (UI creates an empty named session with cwd/model/tier), :s/{stop,resume,model,inspect,visualization,transcript}, sessions/{label,active,activity/goals}, session-target. The create dialog differs from MCP create-with-prompt. |
-| M | :s/message-queue/:inputId, :s/permissions[/:requestId], :s/convert, sessions/codex/:id/service-tier, sessions/zcode/:id/queue-processing, sessions/minimax-code/:id/herder-exec-policy, sessions/chatgpt/rescan. Queue edits, provider controls and permission receipts need native support. |
+| M | POST sessions (UI creates an empty named session with cwd/model/tier), :s/{stop,resume,model,inspect,visualization,transcript}, sessions/{label,active}, session-target. The create dialog differs from MCP create-with-prompt. |
+| M | :s/permissions[/:requestId], :s/convert, sessions/codex/:id/service-tier, sessions/zcode/:id/queue-processing, sessions/chatgpt/rescan. Queue edits, provider controls and permission receipts need native support. |
 | L | events/stream (SSE), transcript cursors and older history; session-images[/:id], session-files[/:id], composer/transcription. |
 | L | fleet/{hosts,inventory,sessions,session,control,create}, session-target remote routing, jobs[/:id[/cancel]], scheduled-tasks[/:kind/:id]. |
 | M | adapters, models, model-launch-verdict, fs/dirs, harness-runtime, statistics/activity, logs, resources/s21-lease, state-separation. |
-| L | autopilot/{choices,choices/select,overview,policy,goals/:h/:id,sessions/:h/:id}, automation/{launch-policy,project-launch}, session-autostart[/{harnesses/:h,sessions/:h/:id}], session-autocompact. |
-| M | quota-lens/{codex,forecast,status,timeline,keys,rows,summary}, quota-recovery/waits, codex-quota-guard, hooks, hooks/prohibitions. |
+| L | autopilot/{overview,policy,sessions/:h/:id,sessions/:h/:id/choice-status}, automation/launch-policy, session-autostart[/{harnesses/:h,sessions/:h/:id}]. |
+| M | quota-lens/{codex,forecast,status,timeline,keys,rows,summary}, codex-quota-guard, hooks, hooks/prohibitions. |
 | L | settings (including audit, rollback, common/{opt-in,sync,restore}, background-indexing, connections/{check,revoke}, fleet-confirmation and automation/{disarm,stop-current}), mcp-connection, rag/{index,search/stream,settings}. |
 | M | Browser authorization-code login with PKCE, state, callback, protected session cookie and logout. Use local or forward-auth mode for the interactive panel today. |
+
+The retired panel `GET /api/autopilot/choices` and `POST /api/autopilot/choices/select` routes are no longer served. This does not remove legacy choice holds or their state files. Modern choice waits continue through ordinary human input to the selected session.
+
+The retired panel `GET /api/adapters/events`, `GET/PUT /api/autopilot/goals/{harness}/{id}` and `GET /api/sessions/activity/goals` unavailable handlers are no longer served. The dynamic adapter POST route, active session inventory, native `/goal` commands and MCP goal operations are unchanged.
 
 ## Isolated acceptance
 

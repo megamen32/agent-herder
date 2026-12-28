@@ -13,7 +13,7 @@ fn verified_idle_wait_reports_without_continuing() {
             human_stop: false,
             human_question: false,
         };
-        let (plan, next) = policy::plan(observation, "digest", &history, 3);
+        let (plan, next) = policy::plan(observation, "digest", &history, 3, false);
         assert_eq!(plan, Plan::Wait);
         assert_eq!(next.fresh, history.fresh);
         assert_eq!(

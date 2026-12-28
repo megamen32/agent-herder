@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { ragIndexNoticeRu } from "../src/web-ui/rag-search-view.js";
+import { ragIndexNoticeRu, recordRagSearchEvent, ragSearchWarning } from "../src/web-ui/rag-search-view.js";
 
 /**
  * Поиск по сессиям и список сессий говорят прямо: пустой индекс назван
@@ -8,7 +8,7 @@ import { ragIndexNoticeRu } from "../src/web-ui/rag-search-view.js";
  * не выглядит обратным действием.
  */
 
-const main = readFileSync(new URL("../src/web-ui/main.tsx", import.meta.url), "utf8");
+const sidebar = readFileSync(new URL("../src/web-ui/session-sidebar.tsx", import.meta.url), "utf8");
 const rag = readFileSync(new URL("../src/web-ui/rag-search-view.tsx", import.meta.url), "utf8");
 
 describe("статус индекса поиска", () => {
@@ -48,22 +48,22 @@ describe("статус индекса поиска", () => {
 
 describe("панель списка сессий", () => {
   it("показывает число строк и полный размер серверной выборки", () => {
-    expect(main).toContain("показано ${Math.min(entries.length,windowSize)} из ${total}");
+    expect(sidebar).toContain("показано ${Math.min(entries.length,windowSize)} из ${total}");
   });
 
   it("ждёт серверной выборки перед пустым состоянием", () => {
-    expect(main).toContain('pending || total!==0 ? "Загрузка…" : "Нет сессий"');
+    expect(sidebar).toContain('pending || total!==0 ? "Загрузка…" : "Нет сессий"');
   });
 
   it("подписывает переключатель прямо и объясняет значение по умолчанию", () => {
-    expect(main).toContain("SESSION_LIST_SHOW_COMPLETED_LABEL");
-    expect(main).toContain("SESSION_LIST_SHOW_COMPLETED_HINT");
-    expect(main).toContain("SESSION_LIST_SHOW_COMPLETED_ARIA");
-    expect(main).not.toContain('aria-label="Показывать все сессии"');
+    expect(sidebar).toContain("SESSION_LIST_SHOW_COMPLETED_LABEL");
+    expect(sidebar).toContain("SESSION_LIST_SHOW_COMPLETED_HINT");
+    expect(sidebar).toContain("SESSION_LIST_SHOW_COMPLETED_ARIA");
+    expect(sidebar).not.toContain('aria-label="Показывать все сессии"');
   });
 
   it("говорит владельцу, по чему идёт поиск", () => {
-    expect(main).toContain("Поиск по всем сессиям выбранной области");
+    expect(sidebar).toContain("Поиск по всем сессиям выбранной области");
   });
 });
 
@@ -72,5 +72,24 @@ describe("тексты панели", () => {
     expect(rag).toContain("Индекс поиска пуст");
     expect(rag).not.toContain("Обработано {settings.run.processed || 0}, фрагментов {settings.run.indexed || 0}.");
     expect(rag).not.toContain("Индексация остановилась: {settings.run.error");
+  });
+});
+
+
+describe("доказательство завершения потока поиска", () => {
+  it("не принимает фазу, время или некорректный список за результат", () => {
+    const initial={exact:false,semantic:false,complete:false};
+    const exact=recordRagSearchEvent(initial,{type:"results",source:"exact",results:[]});
+    expect(exact).toEqual({...initial,exact:true});
+    for(const event of [{type:"phase",stage:"semantic"},{type:"results",source:"semantic",results:null},{type:"results",source:"other",results:[]}])expect(recordRagSearchEvent(exact,event)).toEqual(exact);
+    expect(ragSearchWarning(exact)).toBe("Результаты поиска неполные");
+    const complete=recordRagSearchEvent(exact,{type:"complete",semanticMs:2});
+    expect(complete.semantic).toBe(false);expect(ragSearchWarning(complete)).toBe("Результаты поиска неполные");
+    const both=recordRagSearchEvent(complete,{type:"results",source:"semantic",results:[]});
+    expect(ragSearchWarning(both)).toBe("");
+    const failed=recordRagSearchEvent(both,{type:"error",message:"fixture error"});
+    expect(ragSearchWarning(failed)).toBe("Результаты поиска неполные: fixture error");
+    expect(ragSearchWarning(both,"broken read")).toBe("Результаты поиска неполные: broken read");
+    expect(initial).toEqual({exact:false,semantic:false,complete:false});
   });
 });

@@ -4,7 +4,14 @@ import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 import {runInNewContext} from 'node:vm';
 
-const source = readFileSync(new URL('answer-ready.js', import.meta.url), 'utf8');
+
+// The selectors of the page are put into the scripts by Rust (`dom_selectors.rs`); the tests read them from the same place.
+const fillSelectors = source => {
+  const rust = readFileSync(new URL('./dom_selectors.rs', import.meta.url), 'utf8');
+  const get = name => JSON.parse('"' + rust.match(new RegExp('const ' + name + ': &str = "(.*)";'))[1] + '"');
+  return source.replace(/__(ASSISTANT_TURN|USER_TURN|ID_HOLDER)__/g, (_, key) => get(key));
+};
+const source = fillSelectors(readFileSync(new URL('answer-ready.js', import.meta.url), 'utf8'));
 const api = runInNewContext(source, Object.create(null));
 const empty = {documentId: null, conversationId: null, wasBusy: false, due: null, emitted: [], seq: 0};
 const known = {...empty, documentId: 1, conversationId: 'c1'};

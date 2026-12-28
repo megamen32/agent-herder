@@ -148,6 +148,7 @@ mod tests {
             );
             let req = Request::Discover(Discover::Models {
                 instance_ref: "qa".into(),
+                name: None, include_all: None, limit: None, cursor: None,
             });
             let reply = reader
                 .call(&who, &req, &policy)
@@ -155,7 +156,7 @@ mod tests {
                 .unwrap()
                 .structured_content
                 .unwrap();
-            assert_eq!(reply["models"][0].as_str(), expected);
+            assert_eq!(reply["models"][0]["id"].as_str(), expected);
             assert_eq!(
                 reply["source"],
                 if expected.is_some() {

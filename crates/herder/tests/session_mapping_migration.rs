@@ -1,4 +1,6 @@
 //! Isolated v1 → v2 candidate contract; never points at the live store.
+#[path = "support/fixture_root.rs"]
+mod fixture_root;
 use herder::store::Writer;
 use rusqlite::{Connection, functions::FunctionFlags};
 use std::path::{Path, PathBuf};
@@ -6,14 +8,7 @@ use std::path::{Path, PathBuf};
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
-        Self(std::env::temp_dir().join(format!(
-                "herder-mapping-{}-{}.sqlite",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            )))
+        Self(std::env::temp_dir().join(format!("{}.sqlite", fixture_root::unique("herder-mapping"))))
     }
 }
 impl Drop for Fixture {

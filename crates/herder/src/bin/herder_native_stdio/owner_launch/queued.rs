@@ -15,7 +15,7 @@ pub(super) fn finish(
     let settled = Writer::for_settlement(database)
         .and_then(|mut writer| settle(&mut writer, target, key, ticket, outcome));
     if !matches!(settled, Ok(true)) {
-        eprintln!("authority operation=queued_settlement result=unconfirmed");
+        herder::qlog!("authority operation=queued_settlement result=unconfirmed");
     }
 }
 
@@ -30,7 +30,7 @@ fn settle(
     let tx = writer
         .connection_mut()
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let now = format!("{:?}", std::time::SystemTime::now());
+    let now = chrono::Utc::now().to_rfc3339();
     let task: Option<String> = tx.query_one(
         "UPDATE intents SET state=CASE WHEN ?1 IS NULL THEN 'rejected' ELSE 'admitted' END,
          native_receipt=CASE WHEN ?1 IS NULL THEN native_receipt ELSE json_set(native_receipt,'$.native_id',?1) END,
@@ -78,6 +78,12 @@ fn same_request_key_settles_only_its_own_queued_delivery() {
             db.execute("INSERT INTO intents VALUES(?1,?1,'owner',?1,'same','hash','admitted',?2,'1','1','9')",rusqlite::params![id,raw.to_string()]).unwrap();
         }
         assert!(settle(&mut writer, &target, "same", "queued:one", outcome).unwrap());
+        let timestamp_is_iso = writer.connection().query_row(
+            "SELECT strftime('%s', updated_at) IS NOT NULL FROM intents WHERE intent_id='one'",
+            [],
+            |row| row.get::<_, bool>(0),
+        ).unwrap();
+        assert!(timestamp_is_iso, "queued settlement timestamp must be ISO UTC");
         let read = |id| {
             writer.connection().query_row("SELECT state,json_extract(native_receipt,'$.native_id'),result_json IS NOT NULL FROM intents JOIN tasks USING(task_id) WHERE intent_id=?1",[id],|r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,bool>(2)?))).unwrap()
         };

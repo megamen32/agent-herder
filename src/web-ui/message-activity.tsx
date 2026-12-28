@@ -3,6 +3,23 @@ import type { SessionMessagePart } from "../types/index.js";
 
 export type MessagePartSegment = { kind: "activity" | "content"; parts: SessionMessagePart[] };
 
+function metadataAttachmentName(part: SessionMessagePart): string | undefined {
+  const type = String(part.type); // Native file parts are metadata, not a new download surface.
+  if (type !== "file" && type !== "image") return undefined;
+  const name = part.fileName ?? part.name;
+  return typeof name === "string" && name.trim() && name.length <= 255 ? name : undefined;
+}
+
+export function visibleMessageAttachment(part: SessionMessagePart): boolean {
+  return (part.type === "image" && Boolean(part.imageUrl)) || Boolean(metadataAttachmentName(part));
+}
+
+export function MessageAttachment({ part }: { part: SessionMessagePart }) {
+  if (part.type === "image" && part.imageUrl) return <a href={part.imageUrl} target="_blank" rel="noreferrer"><img className="message-image" src={part.imageUrl} alt={part.fileName || "Прикреплённое изображение"} /></a>;
+  const name = metadataAttachmentName(part);
+  return name ? <span className="message-attachment-name">📎 {name}</span> : null;
+}
+
 function toolLabel(part: SessionMessagePart): { label: string; commands: boolean } {
   const input = typeof part.input === "object" && part.input !== null ? part.input as Record<string, unknown> : undefined;
   const name = part.name || "";

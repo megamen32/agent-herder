@@ -298,17 +298,13 @@ pub(super) fn inventory(
     )
 }
 
-pub(super) fn status(
+pub(super) async fn status(
     identity: &ConnectionIdentity,
     policy: &OwnerPolicy,
     store: Option<&Store>,
+    native: Option<&NativeQueue>,
     session_ref: &str,
 ) -> CallToolResult {
-    let Some(store) = store else {
-        return CallToolResult::structured_error(
-            json!({"code":"metadata_inventory_not_enabled","effect":"none"}),
-        );
-    };
     let address = match super::owner_reads::authorize_reference(
         identity,
         policy,
@@ -318,24 +314,82 @@ pub(super) fn status(
         Ok((_, address, _)) => address,
         Err(code) => return CallToolResult::structured_error(json!({"code":code,"effect":"none"})),
     };
-    let session = match store.find(&address.native_session_id) {
-        Ok(session) => session,
-        Err(()) => {
-            return CallToolResult::structured_error(
-                json!({"code":"source_unavailable","effect":"none"}),
-            );
-        }
+    // The index records a previous turn's outcome, even during a new app turn.
+    let session = store.and_then(|s| s.find(&address.native_session_id).ok());
+    let cwd = session.as_ref().map(|s| Path::new(&s.cwd));
+    let observation = match native {
+        Some(native) => herder::adapters::zcode::connection::workspace::observe_instance(
+            native.instance.clone(),
+            &address,
+            cwd.unwrap_or(&native.workspace),
+        )
+        .await,
+        None => Value::Null,
     };
+    let live = observation["liveStatus"].as_str();
+    let active_turn = observation["activeTurnId"].as_str().is_some_and(|id| !id.is_empty());
+    let (status, source) = resolve_status(
+        live,
+        observation["runtimeNotLoaded"] == true,
+        session.as_ref().map(|s| s.status.as_str()),
+        active_turn,
+    );
     CallToolResult::structured(json!({
         "session_ref": session_ref,
-        "id": session.native_session_id,
+        "id": address.native_session_id,
         "harness": policy.harness,
-        "cwd": session.cwd,
-        "title": session.title,
-        "status": session.status,
-        "lastActivity": session.updated_at_ms,
-        "source": "zcode_tasks_index_sqlite",
+        "cwd": cwd,
+        "title": session.as_ref().and_then(|s| s.title.as_deref()),
+        "status": status,
+        "lastActivity": session.as_ref().map(|s| s.updated_at_ms),
+        "source": source,
     }))
+}
+
+fn resolve_status(
+    live: Option<&str>,
+    runtime_not_loaded: bool,
+    indexed: Option<&str>,
+    active_turn: bool,
+) -> (String, &'static str) {
+    // A turn can remain active while the user is being asked for approval.
+    // Preserve the normalized live status before inferring activity.
+    if live == Some("needs_input") {
+        return ("needs_input".into(), "zcode_live_session");
+    }
+    if active_turn {
+        return ("running".into(), "zcode_live_session");
+    }
+    if let Some(live) = live.filter(|status| !status.is_empty()) {
+        return (live.to_owned(), "zcode_live_session");
+    }
+    if runtime_not_loaded && let Some(indexed) = indexed {
+        return (indexed.to_owned(), "zcode_tasks_index_sqlite");
+    }
+    ("unknown".into(), "zcode_runtime_unknown")
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::resolve_status;
+
+    #[test]
+    fn status_source_and_active_turn_precedence() {
+        for (live, unloaded, indexed, active, expected) in [
+            (Some("idle"), false, Some("completed"), false, ("idle", "zcode_live_session")),
+            (Some("needs_input"), false, Some("completed"), false, ("needs_input", "zcode_live_session")),
+            (Some("needs_input"), false, Some("completed"), true, ("needs_input", "zcode_live_session")),
+            (Some("running"), true, Some("completed"), false, ("running", "zcode_live_session")),
+            (None, true, Some("completed"), false, ("completed", "zcode_tasks_index_sqlite")),
+            (None, false, Some("completed"), false, ("unknown", "zcode_runtime_unknown")),
+            (None, true, Some("failed"), false, ("failed", "zcode_tasks_index_sqlite")),
+            (Some("completed"), true, Some("completed"), true, ("running", "zcode_live_session")),
+            (None, true, None, false, ("unknown", "zcode_runtime_unknown")),
+        ] {
+            let actual = resolve_status(live, unloaded, indexed, active);
+            assert_eq!((actual.0.as_str(), actual.1), expected);
+        }
+    }
 }
 
 pub(super) struct NativeQueue {

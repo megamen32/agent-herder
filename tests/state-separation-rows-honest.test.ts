@@ -9,6 +9,9 @@ import {
   STATE_SEPARATION_STALE_MS,
   StateSeparationTable,
   loadStateSeparation,
+  loadHeldSessions,
+  heldSessionList,
+  sessionStopText,
   networkPauseRowText,
   separationDimension,
   stateSeparationReadAtText,
@@ -134,6 +137,35 @@ describe("the fifth row: the fact of the pause, not a promise of a route", () =>
   });
 });
 
+describe("the held-session row is read from the scoped filtered list", () => {
+  it("asks for held sessions before any limit and never claims none from an incomplete page", async () => {
+    const fetch = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => jsonResponse({ sessions: [], total: 0, complete: false, partial: true, degraded: [{ instance: "fixture", error: "unavailable" }] }));
+    const held = await loadHeldSessions(fetch as typeof globalThis.fetch);
+    expect(String(fetch.mock.calls[0]![0])).toBe("/api/sessions?humanStopHeld=true");
+    expect(sessionStopText(held, false)).toContain("неполные");
+    expect(sessionStopText(held, false)).not.toContain("остановленных сессий в списке нет");
+  });
+
+  it("does not treat an unproven row as a complete empty result", () => {
+    const row = { id: "unknown", harness: "codex", meta: { humanStopHeld: false } };
+    expect(heldSessionList({ sessions: [row], total: 1, complete: true, partial: false, degraded: [] }))
+      .toEqual({ sessions: [], complete: false });
+  });
+
+  it("distinguishes confirmed empty from partial known holds and malformed coverage", async () => {
+    const row = { id: "held-a", harness: "codex", title: "Fixture", meta: { humanStopHeld: true } };
+    const read = (body: unknown) => loadHeldSessions(vi.fn(async () => jsonResponse(body)) as typeof globalThis.fetch);
+    const empty = await read({ sessions: [], total: 0, complete: true, partial: false, degraded: [] });
+    expect(sessionStopText(empty, false)).toBe("остановленных сессий в списке нет");
+    const partial = await read({ sessions: [row], total: 2, complete: false, partial: true, degraded: [] });
+    expect(sessionStopText(partial, false)).toContain("Fixture");
+    expect(sessionStopText(partial, false)).toContain("неполные");
+    for (const body of [{ sessions: [] }, { sessions: [], total: 1, complete: true, partial: false, degraded: [] }, { sessions: [], total: 0, complete: true, partial: false, degraded: [{ error: "timeout" }] }]) {
+      expect(sessionStopText(await read(body), false)).toContain("неполные");
+    }
+  });
+});
+
 describe("the block keeps five separate rows", () => {
   it("draws five rows, each one on its own source", () => {
     const rows = rowsOf(view([pause()]));
@@ -206,5 +238,26 @@ describe("the mark of the reading does not lie", () => {
     // The mark must follow the reading, not the mounting of the block.
     expect(source).toContain("if (read) setReadAt(new Date());");
     expect(source).toContain("setReadAt(new Date())");
+  });
+});
+
+describe("named HumanStop evidence",()=>{
+  it("encodes explicit host, harness and session without a global fallback",async()=>{
+    const {namedStopPath}=await import("../src/web-ui/state-separation-rows.js");
+    const target={hostId:"h/1",harness:"codex",sessionId:"x:y&z"};
+    const url=new URL(namedStopPath(target)!,"https://fixture.test");
+    expect(url.pathname).toBe("/api/state-separation");
+    expect(Object.fromEntries(url.searchParams)).toEqual(target);
+    expect(namedStopPath({...target,hostId:""})).toBeUndefined();
+    expect(namedStopPath({...target,sessionId:" bad"})).toBeUndefined();
+  });
+  it("requires a unique exact typed consistent dimension, never infers inactive",async()=>{
+    const {decodeNamedStop}=await import("../src/web-ui/state-separation-rows.js");
+    const active={key:"session_stop",known:true,state:"active",active:true,source:"session_context (human_stop.held)",facts:{held:true}};
+    const inactive={...active,state:"inactive",active:false,facts:{held:false}};
+    for(const [dimensions,expected] of [[ [active],"held"],[[inactive],"clear"],[[{...inactive,known:false}],"unknown"],[[{...inactive,facts:{held:"false"}}],"unknown"],[[{...active,state:"inactive"}],"unknown"],[[{...inactive,source:"other"}],"unknown"],[[active,inactive],"unknown"],[[],"unknown"]]){
+      expect(decodeNamedStop({ok:true,dimensions})).toBe(expected);
+    }
+    expect(decodeNamedStop({ok:false,dimensions:[inactive]})).toBe("unknown");
   });
 });

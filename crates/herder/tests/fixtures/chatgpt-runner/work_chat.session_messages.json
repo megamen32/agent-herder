@@ -1,0 +1,50 @@
+{
+ "args": {
+  "session_ref": "session:4e477d8b46fef7f1b497d057fd8a1930"
+ },
+ "result": {
+  "native_session_id": "chatgpt::draft%3Af54bc32c-9fcc-40ba-be11-a29d3c244bf4",
+  "page": {
+   "complete": false,
+   "limitations": [
+    "Показаны последние сообщения. Прежний API не предоставляет курсор для проверки полноты истории."
+   ],
+   "messages": [
+    {
+     "id": "4a10870f-622b-448c-973e-3030aec12198",
+     "nativeMessageId": "4a10870f-622b-448c-973e-3030aec12198",
+     "parts": [
+      {
+       "text": "/autopilot\nЗадача из трёх шагов, по одному шагу за ход, после каждого шага останавливайся и пиши «ШАГ N ГОТОВ»: 1) назови три цвета; 2) назови три формы; 3) назови три размера. После третьего шага напиши «ГОТОВО».",
+       "type": "text"
+      }
+     ],
+     "role": "user",
+     "sessionId": "chatgpt::draft%3Af54bc32c-9fcc-40ba-be11-a29d3c244bf4",
+     "text": "/autopilot\nЗадача из трёх шагов, по одному шагу за ход, после каждого шага останавливайся и пиши «ШАГ N ГОТОВ»: 1) назови три цвета; 2) назови три формы; 3) назови три размера. После третьего шага напиши «ГОТОВО».",
+     "timestamp": "2026-12-22T10:34:23.682+00:00"
+    },
+    {
+     "id": "eb68bf91-f40e-435a-b1ad-39ec0f57334f",
+     "model": "gpt-6-2",
+     "nativeMessageId": "eb68bf91-f40e-435a-b1ad-39ec0f57334f",
+     "parts": [
+      {
+       "text": "Красный, синий, зелёный.\n\nШАГ 1 ГОТОВ",
+       "type": "text"
+      }
+     ],
+     "role": "assistant",
+     "sessionId": "chatgpt::draft%3Af54bc32c-9fcc-40ba-be11-a29d3c244bf4",
+     "text": "Красный, синий, зелёный.\n\nШАГ 1 ГОТОВ",
+     "timestamp": "2026-12-22T10:34:25.279+00:00"
+    }
+   ],
+   "next_cursor": null
+  },
+  "reference_kind": "session_ref",
+  "requested_reference": "session:4e477d8b46fef7f1b497d057fd8a1930",
+  "session_ref": "session:4e477d8b46fef7f1b497d057fd8a1930"
+ },
+ "tool": "session_messages"
+}

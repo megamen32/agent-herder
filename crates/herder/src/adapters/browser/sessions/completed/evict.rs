@@ -1,11 +1,23 @@
 //! Close one herder tab under its lease. The verdicts are pure and are the
 //! safety net: a page that is not what herder's records say is kept.
 use super::*;
-use crate::adapters::browser::tab_capacity::Slot;
+use crate::adapters::browser::page::call_mcp;
+use crate::adapters::browser::tab_capacity::{Lease, Slot, Use};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+
+/// One line per close decision, beside the draft store: a vetoed eviction is
+/// otherwise invisible (the runner's stderr goes nowhere).
+fn note(config: &Config, message: &str) {
+    let path = config.home.join("tab-capacity.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path) {
+        let _ = writeln!(file, "{} {message}", chrono::Utc::now().to_rfc3339());
+    }
+}
 
 /// Nothing generating and no files attached.
 fn settled(v: &Value) -> bool {
-    v["busy"] == false && v["files"] == 0
+    !super::observation::busy(v) && v["files"] == 0
 }
 
 /// Nobody is typing in the composer.
@@ -18,7 +30,7 @@ fn empty_composer(v: &Value) -> bool {
 /// Herder's orphaned draft (its marker is set and no record is left) or an untouched home page.
 fn home(v: &Value) -> bool {
     settled(v)
-        && v["href"] == "https://chatgpt.com/"
+        && matches!(v["href"].as_str(), Some("https://chatgpt.com/" | "https://chatgpt.com/chat"))
         && (v["marker"].is_string() || empty_composer(v))
 }
 
@@ -26,8 +38,33 @@ fn home(v: &Value) -> bool {
 fn conversation_page(v: &Value, remote: &str) -> bool {
     settled(v)
         && empty_composer(v)
-        && v["href"] == format!("https://chatgpt.com/c/{remote}")
+        && v["href"] == format!("https://chatgpt.com{}", crate::adapters::chatgpt::dots::path(remote))
         && v["marker"].as_str().is_some_and(|marker| marker.starts_with("draft:"))
+}
+
+/// A tab herder opened only to read a chat (its id is remembered as `readtab:<id>`): finished, nobody typing.
+/// It carries no draft marker, so `conversation_page` would never let it go; after a restart it is an orphan.
+fn read_page(v: &Value) -> bool {
+    settled(v) && empty_composer(v) && v["href"].as_str().is_some_and(|href| href.starts_with("https://chatgpt.com/c/"))
+}
+
+/// A Dot page herder opened: the room lives on the server, so a quiet page with an empty composer
+/// loses nothing when closed. It never carries a draft marker. `may_go`: herder's own tab or a spare copy;
+/// the owner's only Dot tab is never one.
+fn dot_page(v: &Value, remote: &str, may_go: bool) -> bool {
+    may_go
+        && crate::adapters::chatgpt::dots::is_session(remote)
+        && settled(v)
+        && empty_composer(v)
+        && v["href"] == format!("https://chatgpt.com{}", crate::adapters::chatgpt::dots::path(remote))
+}
+
+/// A conversation tab herder tracks goes on the idle test alone. Closing it loses nothing: the chat lives on the
+/// site, and a read or a send opens it again (a tab of ours, under a lease). What must stay is a page that is
+/// generating, holds typed text or attachments, or is not a chat page: `read_page` says exactly that.
+/// A tab whose answer herder already read keeps its stricter rule: a newer answer than the one read stays.
+fn judged_by_idleness(used: &Use, ours: bool, answer_known: bool) -> bool {
+    ours && !answer_known && matches!(used, Use::Read | Use::Unread)
 }
 
 /// `last` is the conversation's last message as read now (`None` inside: unreadable).
@@ -51,6 +88,19 @@ fn expected_answer(memory: &TabMemory, remote: &str) -> Option<String> {
     })
 }
 
+/// Give herder's own lease back before the close claims the tab: a claim refuses
+/// a tab that still holds another lease id. `false` when the release was refused.
+async fn release_own_lease(config: &Config, slot: &Slot) -> bool {
+    let (Some(mcp), Some(browser_id), Some(lease_id)) =
+        (config.bezbrowser.clone(), config.browser_id.clone(), slot.lease_id.clone())
+    else {
+        return false;
+    };
+    call_mcp(mcp, "browser_tab_release", json!({"browserId": browser_id, "tabId": slot.id, "leaseId": lease_id}))
+        .await
+        .is_ok()
+}
+
 /// Close `slot`'s tab under a lease. `Ok(false)` keeps it: another holder has
 /// it now, or the page changed since herder last looked.
 pub(in crate::adapters::browser) async fn one(
@@ -59,25 +109,48 @@ pub(in crate::adapters::browser) async fn one(
     slot: &Slot,
 ) -> Result<bool, RpcError> {
     let target = format!("bezbrowser-tab-{}", slot.id);
+    if slot.lease == Lease::Herder && !release_own_lease(config, slot).await {
+        note(config, &format!("kept {} (lease release refused)", slot.id));
+        return Ok(false);
+    }
     let Ok(mut page) = Page::attach(config, &target).await else {
+        note(config, &format!("kept {} (the page could not be attached)", slot.id));
         return Ok(false);
     };
-    let remote = slot.remote().map(str::to_owned);
+    let remote = slot.remote();
     let expected = remote.as_deref().and_then(|remote| expected_answer(memory, remote));
-    let verdict = async {
+    let probe: Result<(bool, Value), RpcError> = async {
         let v = page.connection().evaluate(super::observation::READ).await.map_err(|_| RpcError::Unavailable)?;
         let Some(remote) = remote.as_deref() else {
-            return Ok::<bool, RpcError>(home(&v));
+            return Ok((home(&v), v));
         };
+        if crate::adapters::chatgpt::dots::is_session(remote) {
+            return Ok((dot_page(&v, remote, slot.herder || slot.used == Use::Spare), v));
+        }
+        if memory.remembered_tab(&format!("readtab:{}", slot.id)).ok().flatten().is_some() {
+            return Ok((read_page(&v), v));
+        }
+        if judged_by_idleness(&slot.used, slot.herder, expected.is_some()) {
+            return Ok((read_page(&v), v));
+        }
         if !conversation_page(&v, remote) {
-            return Ok(false);
+            return Ok((false, v));
         }
         let last = page.messages(remote, "tab-capacity", 1).await.ok().and_then(|rows| super::final_answer(&rows).map(str::to_owned));
-        Ok(answered(expected.as_deref(), last.as_deref().map(Some)))
+        Ok((answered(expected.as_deref(), last.as_deref().map(Some)), v))
     }
-    .await
-    .unwrap_or(false);
+    .await;
+    let (verdict, v) = match probe {
+        Ok(pair) => pair,
+        Err(error) => {
+            note(config, &format!("probe {target} failed: {error:?}"));
+            (false, Value::Null)
+        }
+    };
     if !verdict {
+        let (id, used, href, marker, busy, editors, files, expected_read) =
+            (slot.id, &slot.used, v["href"].as_str().unwrap_or("?"), v["marker"].is_string(), super::observation::busy(&v), v["editors"].as_array(), v["files"].as_i64(), expected.is_some());
+        note(config, &format!("kept {id} ({used:?}) remote={remote:?} href={href:?} marker={marker} busy={busy:?} editors={editors:?} files={files:?} expected_read={expected_read}"));
         page.release().await;
         return Ok(false);
     }
@@ -86,6 +159,7 @@ pub(in crate::adapters::browser) async fn one(
             .remember_tab(&format!("evicted:{remote}"), slot.id)
             .map_err(stored_error)?;
     }
+    note(config, &format!("close {target} ({:?})", slot.used));
     let closed = page.connection().close_idle(slot.id).await;
     page.release().await;
     closed.map_err(|_| RpcError::Unavailable)?;
@@ -103,7 +177,25 @@ mod tests {
 
     fn probe(href: &str) -> Value {
         json!({"href": href, "marker": "draft:one", "user": false, "role": "assistant", "id": "answer",
-            "editors": [0], "files": 0, "busy": false})
+            "editors": [0], "files": 0, "stop": []})
+    }
+
+    #[test]
+    fn table_a_dot_page_closes_only_when_herder_s_quiet_and_empty() {
+        let dot = "dot_35ff2d12a14b7a36af7b888a77fa7c540775de6088f229e28fa98cd2db28cf17_6b194f3b506081929df3a21f625fe807";
+        let page = "https://chatgpt.com/dots/35ff2d12a14b7a36af7b888a77fa7c540775de6088f229e28fa98cd2db28cf17~6b194f3b506081929df3a21f625fe807";
+        let quiet = json!({"href": page, "marker": null, "editors": [0], "files": 0, "stop": []});
+        let typing = json!({"href": page, "marker": null, "editors": [5], "files": 0, "stop": []});
+        let elsewhere = json!({"href": format!("https://chatgpt.com/c/{REMOTE}"), "marker": null, "editors": [0], "files": 0, "stop": []});
+        for (v, remote, herder, expected) in [
+            (&quiet, dot, true, true),
+            (&quiet, dot, false, false),
+            (&typing, dot, true, false),
+            (&elsewhere, dot, true, false),
+            (&elsewhere, REMOTE, true, false),
+        ] {
+            assert_eq!(dot_page(v, remote, herder), expected, "{v} {remote} {herder}");
+        }
     }
 
     #[test]
@@ -114,11 +206,15 @@ mod tests {
             (json!({"marker": null}), true),
             (json!({"marker": "draft:one", "editors": [6135]}), true),
             (json!({"marker": null, "editors": [12]}), false),
-            (json!({"busy": true}), false),
+            (json!({"stop": [true]}), false),
+            (json!({"stop": [false]}), true),
             (json!({"files": 1}), false),
             (json!({"marker": null, "editors": []}), false),
             (json!({"href": format!("https://chatgpt.com/c/{REMOTE}")}), false),
             (json!({"href": "https://chatgpt.com/?model=x"}), false),
+            (json!({"href": "https://chatgpt.com/chat"}), true),
+            (json!({"href": "https://chatgpt.com/chat", "marker": null, "editors": [12]}), false),
+            (json!({"href": "https://chatgpt.com/chatx"}), false),
             (json!({"href": "https://example.org/"}), false),
         ] {
             let mut v = probe(home);
@@ -134,7 +230,8 @@ mod tests {
             (json!({}), true),
             (json!({"marker": null}), false),
             (json!({"marker": "someone"}), false),
-            (json!({"busy": true}), false),
+            (json!({"stop": [true]}), false),
+            (json!({"stop": [false]}), true),
             (json!({"editors": [3]}), false),
             (json!({"files": 2}), false),
             (json!({"editors": []}), false),
@@ -143,6 +240,43 @@ mod tests {
             let mut v = probe(&href);
             v.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
             assert_eq!(conversation_page(&v, REMOTE), closes, "{change}");
+        }
+    }
+
+    #[test]
+    fn table_a_read_only_tab_goes_when_finished_and_untouched_even_without_a_draft_marker() {
+        let href = format!("https://chatgpt.com/c/{REMOTE}");
+        for (change, closes) in [
+            (json!({"marker": null}), true),
+            (json!({}), true),
+            (json!({"stop": [true]}), false),
+            (json!({"editors": [3]}), false),
+            (json!({"editors": []}), false),
+            (json!({"files": 1}), false),
+            (json!({"href": "https://chatgpt.com/"}), false),
+            (json!({"href": "https://example.org/c/x"}), false),
+        ] {
+            let mut v = probe(&href);
+            v.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            assert_eq!(read_page(&v), closes, "{change}");
+        }
+    }
+
+    #[test]
+    fn table_only_conversation_tabs_herder_tracks_are_judged_by_idleness() {
+        for (used, ours, known, expected) in [
+            (Use::Read, true, false, true),
+            (Use::Unread, true, false, true),
+            (Use::Read, true, true, false),
+            (Use::Unread, true, true, false),
+            (Use::Read, false, false, false),
+            (Use::Unread, false, false, false),
+            (Use::Foreign, true, false, false),
+            (Use::Home, true, false, false),
+            (Use::Anchor, true, false, false),
+            (Use::Reserved, true, false, false),
+        ] {
+            assert_eq!(judged_by_idleness(&used, ours, known), expected, "{used:?} {ours} {known}");
         }
     }
 

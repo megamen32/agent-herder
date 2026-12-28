@@ -1,0 +1,77 @@
+data: {"type": "input_message", "conversation_id": "6b2bdc40-93a4-83e8-96ac-0c6a2f5bc545"}
+
+data: {"v": {"message": {"id": "db3a2b09-dfd5-48ee-b7d1-93d4492d96e4", "author": {"role": "user"}, "content": {"content_type": "text", "parts": ["prompt"]}, "status": "finished_successfully", "end_turn": null}}}
+
+data: {"v": {"message": {"id": "04bb8908-43f8-41aa-9abb-4c3c1f6a9d18", "author": {"role": "assistant"}, "content": {"content_type": "model_editable_context"}, "status": "finished_successfully", "end_turn": null}}}
+
+data: {"v": {"message": {"id": "f080a68d-a7f5-4d80-8e5a-a63af963d7db", "author": {"role": "assistant"}, "content": {"content_type": "thoughts"}, "status": "finished_successfully", "end_turn": false}}}
+
+data: {"v": {"message": {"id": "74f69d68-2992-4a2f-8b2d-4502af3464df", "author": {"role": "assistant"}, "content": {"content_type": "thoughts"}, "status": "finished_successfully", "end_turn": false}}}
+
+data: {"v": {"message": {"id": "a3272d06-fd4a-5f9c-bc88-cbb5cbbfe45d", "author": {"role": "assistant"}, "content": {"content_type": "text", "parts": [""]}, "status": "in_progress", "end_turn": null, "channel": "final"}}}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": "1"}], "c": 4}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": ". строка 1 — солнце"}]}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": "\n2. строка 2 —"}]}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": " море\n3. строка 3 — ветер\n4. строка "}]}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": "4 — песок\n5. строка 5 — облако"}]}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": "\n6. строка 6 — река\n7. строка 7"}]}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": " — гора\n8. строка 8 — лес"}]}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": "\n9. строка 9 — дождь\n10. строка 10 — снег\n11. строк"}]}
+
+data: {"v": {"message": {"id": "2e544037-7fff-4058-822d-209926e53f13", "author": {"role": "assistant"}, "content": {"content_type": "thoughts"}, "status": "finished_successfully", "end_turn": false}}}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": "а"}], "c": 4}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": " 11 — звезда"}]}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": "\n12. строка 12 —"}]}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": " луна\n13. строка 13 — камень"}]}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": "\n14. строка 14 — цветок\n15. строка "}]}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": "15 — дерево\n16. строка 16 — трава\n17. строка 17 —"}]}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": " птица\n18. строка 18 — озеро"}]}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": "\n19. строка 19 — небо\n20. строка 20 —"}]}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": " радуга\n21. строка 21 — туман\n22. строка"}]}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": " 22 — гроза\n23. строка"}]}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": " 23 — волна\n24. строка "}]}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": "24 — берег\n25. строка 25"}]}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": " — остров\n26. строка 26 — сад\n27. строка 27 — яб"}]}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": "локо\n28. строка 28 — груша"}]}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": "\n29. строка 29 — лимон\n30. строка 30 — книга\n31. строка"}]}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": " 31 — город\n32. строка 32 — дорога"}]}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": "\n33. строка 33 — мост\n34. строка 34 — поезд\n"}]}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": "35. строка 35 — корабль\n36. строка 36 —"}]}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": " фонарь\n37. строка 37 — окно"}]}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": "\n38. строка 38 — музыка\n39. строка 39 — мечта\n"}]}
+
+data: {"v": [{"p": "/message/content/parts/0", "o": "append", "v": "40. строка 40 — рассвет\n\nГОТОВО"}]}
+
+data: {"v": [{"p": "/message/status", "o": "replace", "v": "finished_successfully"}, {"p": "/message/end_turn", "o": "replace", "v": true}]}
+
+data: {"type": "message_stream_complete", "conversation_id": "6b2bdc40-93a4-83e8-96ac-0c6a2f5bc545"}
+
+data: [DONE]

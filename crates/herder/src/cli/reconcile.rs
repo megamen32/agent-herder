@@ -4,7 +4,7 @@ use crate::application::launcher_registry::Registry;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
-// TS unfinished-session-launcher.ts DEFAULT_CONTINUATION. A text match alone
+// Launcher DEFAULT_CONTINUATION (formerly TS unfinished-session-launcher.ts). A text match alone
 // cannot distinguish two attempts at the same continuation.
 const DEFAULT_TEXT: &str = "Продолжи незавершённую задачу с того места, где выполнение было прервано. Сначала проверь текущее состояние и не повторяй уже завершённые действия.";
 

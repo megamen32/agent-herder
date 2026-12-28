@@ -2,7 +2,7 @@ import {useEffect,useRef,useState} from 'react';
 import {mergeDirectoryRows} from './session-directory.js';
 import {createFleetClient} from './client.js';
 import type {FleetHost} from '../../mesh/fleet-contract.js';
-import type {InventorySession} from '../../mesh/session-page.js';
+import type {InventorySession} from './FleetCabinet.js';
 export function useFleetDirectory(selectedHostId?:string){
  const client=useRef(createFleetClient()).current;
  const [hosts,setHosts]=useState<FleetHost[]>([]),[scope,setScope]=useState(''),[localHostId,setLocalHostId]=useState(''),[rows,setRows]=useState<InventorySession[]>([]),[pending,setPending]=useState(false),[partial,setPartial]=useState(false),[staleList,setStaleList]=useState(false),[more,setMore]=useState(false),[error,setError]=useState('');

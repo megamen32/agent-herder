@@ -142,3 +142,36 @@ mod tests {
         );
     }
 }
+
+/// The longest message a browser chat takes, in UTF-16 units: the unit of the composer of the sites and of the check of the
+/// owner (`ahap_dispatch::decode`). The runner used to count bytes, so a Russian text of 8,000 characters (16,000 bytes) was
+/// refused as invalid while the owner had passed it (live 24.12: the questions of an autopilot grew to 13–15 KB of Cyrillic,
+/// the next one was refused, and the refusal held the session for ten minutes).
+///
+/// Measured live 25.12 on ChatGPT (Instant, Russian text): 20,000 and 30,000 units were sent as plain text and answered, 40,000
+/// got no answer from the site at all. This is 80% of what was seen to work, and the largest of the sites: one that was not
+/// measured keeps its own, smaller limit (`Provider::message_units`), and its runner names it in the refusal.
+pub const BROWSER_MESSAGE_UNITS: usize = 24_000;
+
+/// The limit of a site whose longest message nobody measured.
+pub const UNMEASURED_MESSAGE_UNITS: usize = 16_000;
+
+/// Pure: whether `text` fits in a message of the browser chat that takes the most.
+pub fn browser_message_fits(text: &str) -> bool {
+    text.encode_utf16().count() <= BROWSER_MESSAGE_UNITS
+}
+
+#[cfg(test)]
+mod message_limit_tests {
+    use super::*;
+
+    #[test]
+    fn the_limit_counts_utf16_units_not_bytes() {
+        assert!(browser_message_fits(&"x".repeat(24_000)) && !browser_message_fits(&"x".repeat(24_001)));
+        // Cyrillic: two bytes, one unit.
+        assert!(browser_message_fits(&"я".repeat(24_000)), "24,000 Russian characters are 48,000 bytes and 24,000 units");
+        assert!(!browser_message_fits(&"я".repeat(24_001)));
+        // An emoji is two units.
+        assert!(browser_message_fits(&"😀".repeat(12_000)) && !browser_message_fits(&"😀".repeat(12_001)));
+    }
+}

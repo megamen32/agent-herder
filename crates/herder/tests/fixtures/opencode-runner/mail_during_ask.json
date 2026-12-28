@@ -1,0 +1,7 @@
+[
+  {"role":"user","id":"msg_2b04b76ff001aukYKCLvsUAXLs","created":1798254065460,"text":"You do one item ..."},
+  {"role":"assistant","id":"msg_2b04dc111001cpn2WLHz0Hkg0t","created":1798254215451,"completed":1798254821809,"partial":false,"text":""},
+  {"role":"user","id":"msg_2b053d2f5001fib1S3Uv8mdhfz","created":1798254821829,"text":"Mail in herder ..."},
+  {"role":"assistant","id":"msg_2b05701cf001LEEbG2ZDhMapjT","created":1798254821850,"completed":1798254833268,"partial":false,"text":""},
+  {"role":"assistant","id":"msg_2b0671d21001Lzh7eh5ucEoqAu","created":1798255877420,"completed":1798255887565,"partial":false,"phase":"stop","text":"{\"outcome\":\"done\"}"}
+]

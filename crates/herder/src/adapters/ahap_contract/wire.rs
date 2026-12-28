@@ -1,4 +1,5 @@
 use super::{PermissionResponse, ServiceTier};
+use crate::domain::{extension_change::ExtensionChange, extensions::{ExtensionKind, ExtensionScope}};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -55,7 +56,7 @@ dto!(Capabilities { #[serde(deserialize_with="method_names")]
     quota_continuation_prefix:String });
 dto!(StopHook { ingress_id:String; });
 dto!(ControlCapabilities { #[serde(flatten)] extra:Object; stable_input_id_required:bool,
-    image_input:bool,file_input:bool,steer:bool,cancel_turn:bool,detach:bool,resume:bool,
+    image_input:bool,file_input:bool,session_attachment_delivery_v1:bool,steer:bool,cancel_turn:bool,detach:bool,resume:bool,
     terminate:bool,recover:bool,fork:bool,model_switch:bool,subagents:bool,events:bool,projects:bool });
 dto!(BrowserFeatures { #[serde(flatten)] extra:Object; native_conversation_ids:bool,
     queue_after_generation:bool,chat_creation:bool,account_archive_via_cdp:bool,projects:bool });
@@ -77,22 +78,26 @@ dto!(FindNamed {name:String,cwd:String;});
 dto!(ListSessions {;options:ListSessionsOptions});
 dto!(ListSessionsOptions {;limit:NonZeroU32,cwd:String});
 dto!(GetSession {id:String;options:GetSessionOptions});
-dto!(GetSessionOptions {;include_metrics:bool});
+dto!(GetSessionOptions {;include_metrics:bool,include_limit:bool,attachment_delivery_only:bool});
 dto!(CoordinationAdmission {id:String,input_id:String;});
 dto!(Admission {id:String,input_id:String;cwd:String});
 dto!(History {id:String,limit:NonZeroU32;cursor:String});
 dto!(Messages {id:String;limit:NonZeroU32,recover_input_id:String});
+dto!(ReadHistory {options:HistoryOptions;});
+dto!(HistoryOptions {ids:Vec<String>,from_ms:i64,to_ms:i64;after:BTreeMap<String,u64>});
+dto!(HistorySpan {entries:Vec<HistoryEntry>,read:Vec<String>,pending:Vec<String>;next:BTreeMap<String,u64>});
+dto!(HistoryEntry {id:String,at_ms:i64,role:String,text:String;});
 dto!(MessagePage {id:String;limit:NonZeroU32});
 dto!(Catalog {;force_refresh:bool});
 dto!(Stop {id:String;input_id:String});
 dto!(Cancel {id:String;input_id:String,input_message_id:String});
 dto!(Recover {id:String;message:String});
-dto!(RespondPermission {#[serde(alias="sessionId")] id:String,permission_id:String,response:PermissionResponse;remember:bool});
+dto!(RespondPermission {#[serde(alias="sessionId")] id:String,permission_id:String,response:PermissionResponse;remember:bool,expected_detail:PermissionReplyDetail});
 dto!(SetTier {id:String,tier:ServiceTier;});
 dto!(ChangeModel {id:String,model:String;});
 dto!(Pin {id:String,pinned:bool;});
 dto!(Rename {id:String,options:RenameOptions;});
-dto!(RenameOptions {title:String;});
+dto!(RenameOptions {title:String;expected_prior_title:String});
 dto!(Compact {id:String,options:CompactSessionOptions;});
 dto!(CompactSessionOptions {input_id:String;expected_user_message_id:String});
 dto!(SetPermissions {id:String,options:SetPermissionsOptions;});
@@ -231,12 +236,50 @@ dto!(PermissionRequest {id:String,#[serde(rename="type")] kind:String,descriptio
 dto!(AgentSession {id:String,harness:String,status:AgentStatus,title:String,cwd:String,host_id:String,
     last_activity:String,needs_permission:bool;launch_cwd:String,model:String,permission_details:PermissionRequest,
     message_count:u64,cost_usd:f64,duration_sec:f64,last_message:String,short_id:String,meta:Object});
+// The second result is only valid for the explicit attachmentDeliveryOnly option.
+dto!(AttachmentDelivery {image_input:bool,file_input:bool,max_files:NonZeroU32,max_total_bytes:NonZeroU32;});
+dto!(SessionAttachmentMeta {attachment_delivery:AttachmentDelivery;});
+dto!(SessionAttachmentMetadata {id:String,meta:SessionAttachmentMeta;});
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum GetSessionResult {
+    Full(AgentSession),
+    AttachmentMetadata(SessionAttachmentMetadata),
+}
 dto!(SessionSnapshotReceipt {exhaustive:bool,observed_at:String,source:String;reason:String});
 dto!(NativeWorkspaceDirectory {host_id:String,harness:String,session_id:String,cwd:String;});
 dto!(Target {host_id:String,harness:String,session_id:String;});
 choices!(Scope, "lowercase", Session, Workspace, Runtime);
 dto!(PendingRequest {id:String;turn_id:String,item_id:String,tool_name:String,command:String,
-    reason:String,can_respond:bool,unsupported_reason:String,native_method:String});
+    reason:String,can_respond:bool,unsupported_reason:String,native_method:String,resources:Vec<String>});
+/// The exact bounded plain-text facts shown before an owner approves one request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct PermissionReplyDetail {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub resources: Option<Vec<String>>,
+}
+impl PermissionReplyDetail {
+    pub fn from_pending(request: &PendingRequest) -> Option<Self> {
+        let detail=Self {tool_name:request.tool_name.clone(),reason:request.reason.clone(),command:request.command.clone(),resources:request.resources.clone()};
+        detail.valid().then_some(detail)
+    }
+    pub fn valid(&self) -> bool {
+        let text_valid=|text:&str,max:usize|text.len()<=max && !text.chars().any(|c| (c.is_control()&&!matches!(c,'\n'|'\t')) || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'));
+        let fields=[(&self.tool_name,256),(&self.reason,4096),(&self.command,8192)];
+        let resources_valid=self.resources.as_ref().is_none_or(|rows|rows.len()<=64 && rows.iter().all(|s|text_valid(s,8192))
+            && rows.iter().map(|s|s.len()).sum::<usize>()<=8192);
+        resources_valid && fields.iter().all(|(field,max)|field.as_ref().is_none_or(|text|text_valid(text,*max)))
+            && (fields.iter().any(|(field,_)|field.as_ref().is_some_and(|text|!text.trim().is_empty()))
+                || self.resources.as_ref().is_some_and(|rows|rows.iter().any(|text|!text.trim().is_empty())))
+    }
+}
 dto!(HarnessPermissionState {target:Target,scope:Scope,can_set_mode:bool,pending_requests:Vec<PendingRequest>,
     observed_at:String;current_mode:String,supported_modes:Vec<String>});
 dto!(NativeSessionSettings {model:Nullable<String>,reasoning_effort:Nullable<String>,
@@ -355,3 +398,14 @@ choices!(ModelSource, "lowercase", Live, Config);
 dto!(ModelEntry {id:String;display_name:String,is_default:bool,hidden:bool});
 dto!(ModelObservation {source:ModelSource,models:Vec<ModelEntry>;});
 dto!(Project {id:String,name:String;chat_count:u64,archived:bool});
+dto!(ListExtensions {;options:ListExtensionsOptions});
+dto!(ListExtensionsOptions {;kind:ExtensionKind,cwd:String});
+// Never headers, environment, command arguments or a full URL: `target` is a program name or an origin.
+dto!(Extension {kind:ExtensionKind,name:String,scope:ExtensionScope,status:String;
+    error:String,transport:String,target:String,source:String,description:String});
+dto!(ApplyExtension {options:ExtensionChange;});
+choices!(ExtensionOutcome, "snake_case", Working, NeedsLogin, NotConnected, Disabled, Removed, NotConfirmed);
+// What the harness itself shows after the change; `changed:false` means it was already so.
+dto!(ExtensionReceipt {outcome:ExtensionOutcome,changed:bool,scope:ExtensionScope;status:String,error:String,source:String,login:ExtensionLogin});
+// The tab that waits for a person's or an agent's login: the page without its query, never a password.
+dto!(ExtensionLogin {url:String,browser_id:String,tab_id:u64;});

@@ -6,6 +6,7 @@ import {
   SessionLabelNotice,
   sessionLabelSaveOutcome,
 } from "../src/web-ui/session-metadata.js";
+import { requestBrowserStop } from "../src/web-ui/browser-stop.js";
 
 const component = readFileSync(new URL("../src/web-ui/session-metadata.tsx", import.meta.url), "utf8");
 
@@ -62,10 +63,10 @@ describe("the panel tells the truth about a saved session label", () => {
     expect(html).not.toContain("settings-hint");
   });
 
-  it("keeps the previous error text when the server says nothing about the failure", () => {
+  it("reports label storage failure when the server says nothing about the failure", () => {
     const outcome = sessionLabelSaveOutcome({}, 400);
     expect(outcome.failed).toBe(true);
-    expect(outcome.message).toBe("Нативное переименование не удалось (400).");
+    expect(outcome.message).toBe("Не удалось сохранить метку (400).");
   });
 
   it("tells the outcomes apart by the field renamed, not by the presence of an error", () => {
@@ -74,4 +75,34 @@ describe("the panel tells the truth about a saved session label", () => {
     expect(component).toContain("Сохранено. Название сессии");
     expect(component).toContain('className={failed ? "autopilot-error" : "settings-hint"}');
   });
+});
+
+it("requires an explicit verified host and prevents an old read from replacing typed draft", async () => {
+  const module = await import("../src/web-ui/session-metadata.js");
+  const target = { hostId: "host A", harness: "codex", sessionId: "same" };
+  const path = module.sessionLabelPath(target);
+  expect(new URL(path,"http://fixture").searchParams.get("hostId")).toBe("host A");
+  const draft = {project:"typed draft",goal:"",stage:""};
+  let receive!: (label: {project:string;goal:string}) => void;
+  const pending = new Promise<{project:string;goal:string}>(resolve => {receive=resolve;});
+  const loaded = pending.then(label => module.mergeLoadedLabel(draft,label,new Set(["project"])));
+  receive({project:"old server value",goal:"stored"});
+  expect(await loaded).toEqual({project:"typed draft",goal:"stored",stage:""});
+});
+
+it("proposes native title only from the saved label's nonempty fields", async()=>{
+  const {nativeLabelTitle}=await import("../src/web-ui/session-metadata.js");
+  expect(nativeLabelTitle({project:" Project ",goal:" Goal ",stage:" Stage "})).toBe("Project · Goal · Stage");
+  expect(nativeLabelTitle({project:"",stage:"next"})).toBe("next");
+  expect(nativeLabelTitle({})).toBe("");
+});
+
+it("a stop that was not sent does not claim the turn still runs", async () => {
+  const saved = new Map<string, string>();
+  const storage = { getItem: (k: string) => saved.get(k) ?? null, setItem: (k: string, v: string) => void saved.set(k, v), removeItem: (k: string) => void saved.delete(k) };
+  const owner = (async (_url: string, init: RequestInit) => Response.json(
+    { ok: false, sessionId: "s", inputId: JSON.parse(String(init.body)).inputId, held: true, nativeInterrupt: "not_sent" }, { status: 409 })) as typeof fetch;
+  await expect(requestBrowserStop({ hostId: "h", harness: "codex", id: "s" }, undefined, storage, owner))
+    .rejects.toThrow("Продолжение заблокировано. Прерывание не отправлено: возможно, ход уже завершился.");
+  expect(saved.size).toBe(0);
 });

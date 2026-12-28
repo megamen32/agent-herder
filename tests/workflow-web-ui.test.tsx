@@ -12,6 +12,7 @@ import { sessionKeyFromHash } from "../src/web-ui/session-list.js";
 import {
   WorkflowInspection,
   WorkflowWorkspace,
+  cancellableWorkflowRun, projectWorkflowCancel, settleWorkflowCancels,
 } from "../src/web-ui/workflow-screen.js";
 
 const definition: WorkflowDefinition = {
@@ -284,6 +285,24 @@ describe("workflow API contract", () => {
     expect(result.executions).toHaveLength(100);
     expect(result.activeRuns).toMatchObject([{ id: "old", steps: [{ id: "waiting" }] }]);
   });
+  it("reports the accepted POST receipt before a failed detail read and never issues a second POST", async () => {
+    const calls:string[]=[], receipts:unknown[]=[];
+    const fetchImpl:typeof fetch=async(input,init)=>{
+      const path=String(input);calls.push(`${init?.method??"GET"} ${path}`);
+      if(init?.method==="POST")return new Response(JSON.stringify({run_id:"accepted",status:"queued"}));
+      expect(receipts).toEqual([{run_id:"accepted",status:"queued"}]);
+      return new Response(JSON.stringify({error:"detail unavailable"}),{status:503});
+    };
+    await expect(createWorkflowClient(fetchImpl).run("review",{},"same-key",receipt=>receipts.push(receipt))).rejects.toThrow("detail unavailable");
+    expect(receipts).toEqual([{run_id:"accepted",status:"queued"}]);
+    expect(calls).toEqual(["POST /api/workflows/review/runs","GET /api/workflow-runs/accepted"]);
+  });
+  it.each([{run_id:"",status:"queued"},{run_id:"run",status:"garbage"}])("does not acknowledge a malformed start receipt %j",async(payload)=>{
+    let calls=0;const receipts:unknown[]=[];
+    const fetchImpl:typeof fetch=async()=>{calls++;return new Response(JSON.stringify(payload));};
+    await expect(createWorkflowClient(fetchImpl).run("review",{},"same-key",receipt=>receipts.push(receipt))).rejects.toThrow();
+    expect(receipts).toEqual([]);expect(calls).toBe(1);
+  });
   it("uses exact REST request shapes for definition CRUD, automation toggles, and manual runs", async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     const fetchImpl: typeof fetch = async (input, init) => {
@@ -298,7 +317,7 @@ describe("workflow API contract", () => {
     await client.getDefinition("review/release");
     await client.createDefinition({ name: "review-release", source: "phase('Review')" });
     await client.updateDefinition("review-release", { source: "phase('Ship')", expectedRevision: 4 });
-    await client.deleteDefinition("review-release", 4);
+    expect(await client.deleteDefinition("review-release", 4)).toMatchObject({name:"review-release",revision:4});
     expect((await client.setAutomationEnabled("automation-review", { enabled: true, expectedRevision: 2 })).diagnostic).toBe("invalid cron");
     await client.run("review-release", { branch: "main" }, "attempt-1");
 
@@ -315,6 +334,29 @@ describe("workflow API contract", () => {
       { url: "/api/workflows/review-release/runs", method: "POST", body: JSON.stringify({ args: { branch: "main" }, requestKey: "attempt-1" }) },
       { url: "/api/workflow-runs/run", method: "GET", body: undefined },
     ]);
+  });
+});
+
+describe("confirmed workflow write projection", () => {
+  it("verifies exact saved, removed and automation receipts without replacing unrelated state", async () => {
+    const {matchesWorkflowSave, matchesWorkflowDelete, matchesWorkflowAutomation, projectWorkflowWrite}=await import("../src/web-ui/workflow-screen.js");
+    const saved={...definition,source:"new source",revision:5};
+    expect(matchesWorkflowSave(saved,definition.name,"new source",definition)).toBe(true);
+    expect(matchesWorkflowSave(definition,definition.name,definition.source,definition)).toBe(true);
+    expect(matchesWorkflowSave({...saved,name:"recreated",revision:8},"recreated","new source")).toBe(true);
+    for(const wrong of [{...saved,name:"foreign"},{...saved,source:"foreign"},{...saved,revision:4},{...saved,revision:0}])expect(matchesWorkflowSave(wrong,definition.name,"new source",definition)).toBe(false);
+    expect(matchesWorkflowDelete(definition,definition)).toBe(true);
+    expect(matchesWorkflowDelete({...definition,revision:5},definition)).toBe(false);
+    expect(matchesWorkflowDelete({...definition,name:"other"},definition)).toBe(false);
+    const automation=overview.automations[0], updated={...automation,enabled:true,revision:automation.revision+1};
+    expect(matchesWorkflowAutomation(updated,automation,true)).toBe(true);
+    for(const wrong of [{...updated,id:"other"},{...updated,workflowName:"foreign"},{...updated,revision:automation.revision},{...updated,enabled:false}])expect(matchesWorkflowAutomation(wrong,automation,true)).toBe(false);
+    const other={...definition,name:"other"}, base={...overview,definitions:[...overview.definitions,other]};
+    const withSaved=projectWorkflowWrite(base,{kind:"saved",value:saved});expect(withSaved.definitions.map(row=>[row.name,row.revision])).toEqual([["other",4],[definition.name,5]]);
+    const created=projectWorkflowWrite(withSaved,{kind:"saved",value:{...saved,name:"another",revision:8}});expect(created.definitions.map(row=>row.name)).toEqual(["another","other",definition.name]);
+    const toggled=projectWorkflowWrite(base,{kind:"automation",value:updated});expect(toggled.automations).toEqual([updated,overview.automations[1]]);
+    const removed=projectWorkflowWrite(base,{kind:"deleted",value:definition});expect(removed.definitions).toEqual([other]);expect(removed.automations).toEqual([]);expect(removed.activeRuns).toBe(base.activeRuns);
+    expect(projectWorkflowWrite(withSaved,{kind:"deleted",value:definition})).toEqual(withSaved);
   });
 });
 
@@ -377,7 +419,8 @@ describe("workflow code and inspection", () => {
     const navigation = readFileSync(new URL("../src/web-ui/codex-navigation.tsx", import.meta.url), "utf8");
     expect(source).toContain('role="status"');
     expect(source).toContain('role="alert"');
-    expect(source).toContain('client.list(selectedExecution?.id)');
+    expect(source).toContain('readOverview(selectedExecution?.id)');
+    expect(source).toContain('next=await client.list(id)');
     expect(source).toContain('clearInterval(timer)');
     expect(source).toContain('await client.getDefinition(saved.name)');
     expect(source).toContain('selectionVersion.current += 1');
@@ -410,5 +453,33 @@ describe("workflow first-screen layout", () => {
     expect(html.indexOf('aria-label="Схема workflow"')).toBeLessThan(html.indexOf('aria-label="Код workflow на TypeScript"'));
     expect(html.indexOf('Трасса и состояние запуска')).toBeGreaterThan(html.indexOf('aria-label="Код workflow на TypeScript"'));
     expect(html).not.toContain('placeholder="review-release"');
+  });
+});
+
+
+describe("workflow cancellation receipts", () => {
+  const current = {...overview.activeRuns[0], updatedAtMs:1000};
+  it("offers cancellation only for actual active cancellable states and addressable exact runs", () => {
+    for (const status of ["queued","running","waiting","cancelling","completed","failed","cancelled","interrupted"] as const)
+      expect(cancellableWorkflowRun({...current,status})).toBe(["queued","running","waiting"].includes(status));
+    expect(cancellableWorkflowRun({...current,id:".."})).toBe(false);
+    expect(cancellableWorkflowRun({...current,workflowName:""})).toBe(false);
+  });
+  it("keeps exact accepted receipt over stale reads, without replacing another run or a newer terminal observation", () => {
+    const receipt = {...current,status:"cancelling" as const,updatedAtMs:2000};
+    const facts=new Map([[current.id,{kind:"accepted" as const,receipt}]]);
+    expect(projectWorkflowCancel(current,facts)).toMatchObject({status:"cancelling",updatedAtMs:2000});
+    const other={...current,id:"other"},foreign={...current,workflowName:"other"};
+    expect(projectWorkflowCancel(other,facts)).toBe(other);
+    expect(projectWorkflowCancel(foreign,facts)).toBe(foreign);
+    const terminal={...current,status:"cancelled" as const,updatedAtMs:2000};
+    const read={...overview,activeRuns:[],executions:[terminal]};
+    expect(projectWorkflowCancel(terminal,facts).status).toBe("cancelling");
+    expect(settleWorkflowCancels(facts,new Map(),read)).toBe(facts);
+    const settled=settleWorkflowCancels(facts,facts,read);
+    expect(projectWorkflowCancel(current,settled).status).toBe("cancelled");
+    const unknown=new Map([[current.id,{kind:"unknown" as const,original:current,message:"unknown"}]]);
+    expect(settleWorkflowCancels(unknown,unknown,{...read,executions:[{...terminal,updatedAtMs:999}]})).toBe(unknown);
+    expect(settleWorkflowCancels(unknown,unknown,read).get(current.id)).toMatchObject({kind:"accepted",receipt:terminal});
   });
 });

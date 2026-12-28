@@ -1,7 +1,13 @@
 //! Coordination actions for an already authenticated owner transport.
 
 use herder::{
-    application::coordination::{Error, Store, coordinator::Source, notes::Actor},
+    application::{
+        coordination::{
+            Error, Store, channel_store::ChannelStore, coordinator::Source, mailbox,
+            mailbox_home, notes::Actor,
+        },
+        fleet::meshd::{MeshdClient, MeshdFailure},
+    },
     auth::identity::{Caller, ConnectionIdentity},
     mcp::{
         catalog::{
@@ -11,22 +17,98 @@ use herder::{
     },
 };
 use rmcp::model::CallToolResult;
+use herder::application::scoped_stop::wait_automation::DependencyRegistry;
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
 
 pub struct OwnerCoordination {
-    store: Store,
+    registry: Arc<DependencyRegistry>,
+    store: Option<Store>,
+    channels: Option<ChannelStore>,
     local_host: String,
     project: Option<(PathBuf, Option<PathBuf>)>,
+    home: Option<MailHome>,
+}
+
+/// Mail kept by the herder at a roster key (`AGENT_HERDER_MAIL_HOME`), reached over meshd.
+struct MailHome {
+    peer: String,
+    client: Option<MeshdClient>,
+}
+
+impl MailHome {
+    /// Every mailbox call goes to the mail home; a failed one is never answered from local files.
+    /// The caller's session belongs to this machine and means nothing there, so none is named.
+    async fn call(&self, name: &str, args: Value) -> CallToolResult {
+        let answer = match &self.client {
+            Some(client) => client.call(&self.peer, name, &args).await,
+            None => Err(MeshdFailure::Unavailable),
+        };
+        match answer {
+            Ok(value) => match mailbox_home::open(value) {
+                Ok(answer) => CallToolResult::structured(answer),
+                Err(error) => CallToolResult::structured_error(error),
+            },
+            Err(cause) => CallToolResult::structured_error(mailbox_home::failure(name, cause)),
+        }
+    }
+}
+
+fn refused(code: &str) -> CallToolResult {
+    CallToolResult::structured_error(json!({"code":code,"effect":"none"}))
 }
 
 impl OwnerCoordination {
-    pub fn new(database: PathBuf, local_host: String) -> Self {
-        Self {
-            store: Store::new(database),
-            local_host,
-            project: None,
+    /// The channel store serves the mailbox even where the legacy SQLite
+    /// coordination database is not configured.
+    pub fn with_channels(mut self, channels: Option<ChannelStore>) -> Self {
+        self.channels = channels;
+        self
+    }
+
+    /// Reads files, also those of other harnesses, so it runs off the server's own thread.
+    async fn mailbox(&self, identity: &ConnectionIdentity, name: &str, args: Value) -> Option<CallToolResult> {
+        let Caller::Principal(principal) = identity.caller() else {
+            return Some(refused("unauthorized"));
+        };
+        if let Some(home) = &self.home {
+            return Some(home.call(name, args).await);
         }
+        let channels = self.channels.clone()?;
+        // Mailbox ids are self-chosen addresses, so no session binding.
+        let via = format!("mcp:{}", principal.id.0);
+        let session = identity.declared_session().map(str::to_owned);
+        let mark = identity.caller_mark().map(str::to_owned);
+        let name = name.to_owned();
+        let registry = self.registry.clone();
+        let host = self.local_host.clone();
+        let answer = tokio::task::spawn_blocking(move || {
+            let mut context = mailbox::Context::now(via).map_err(|_| "coordination_unavailable")?;
+            context.session = session;
+            context.mark = mark;
+            let result = mailbox::call(&channels, &name, args, &context)?;
+            if name == "goal_list" {
+                for item in result["start"].as_array().into_iter().flatten() {
+                    let local = item["route"].as_array().into_iter().flatten()
+                        .filter_map(|place| place["instance"].as_str())
+                        .any(|instance| registry.lists_local_projects(&host, instance));
+                    if local && let (Some(folder), Some(topic)) = (item["folder"].as_str(), item["topic"].as_str())
+                        && let Err(error) = herder::adapters::openchamber_project::ensure(folder, topic, context.now_ms)
+                    {
+                        herder::qlog!("OpenChamber project registration failed: {}", error);
+                    }
+                }
+            }
+            Ok::<_, &'static str>(result)
+        });
+        Some(match answer.await {
+            Ok(Ok(value)) => CallToolResult::structured(value),
+            Ok(Err(code)) => refused(code),
+            // The call broke midway: its line may already be in the file.
+            Err(_) => CallToolResult::structured_error(
+                json!({"code":"coordination_unavailable","effect":"unknown"}),
+            ),
+        })
     }
 
     pub fn with_project(mut self, root: PathBuf, release_bridge: Option<PathBuf>) -> Self {
@@ -49,6 +131,9 @@ impl OwnerCoordination {
             return Some(CallToolResult::structured_error(
                 json!({"code":"unauthorized","effect":"none"}),
             ));
+        };
+        let Some(store) = self.store.as_ref() else {
+            return None;
         };
         let name = if name == "coordination_note" {
             let action = args.as_object_mut().and_then(|args| args.remove("action"));
@@ -82,13 +167,10 @@ impl OwnerCoordination {
         };
         let advisory_read = is_read(name, &args);
         let result = match name {
-            "project_memory" => self.store.memory(args),
-            "worker" => self.store.worker(args),
-            "message_reaction" => self
-                .store
-                .reaction(args, verified_session.unwrap_or(&principal.id.0)),
-            "human_messages" => self.store.human_messages(args, authorize_source),
-            "project_digest" => self.store.digest(args),
+            "worker" => store.worker(args),
+            "message_reaction" => store.reaction(args, verified_session.unwrap_or(&principal.id.0)),
+            "human_messages" => store.human_messages(args, authorize_source),
+            "project_digest" => store.digest(args),
             "project_integration" => match self.project.as_ref() {
                 Some((root, bridge)) => {
                     herder::application::coordination::coordinator::project_integration(
@@ -100,7 +182,7 @@ impl OwnerCoordination {
                 }
                 None => Err(Error("workspace_grant_required")),
             },
-            _ => self.store.note_call(name, args, &actor),
+            _ => store.note_call(name, args, &actor),
         };
         Some(match result {
             Ok(value) => CallToolResult::structured(value),
@@ -125,16 +207,35 @@ impl OwnerCoordination {
 /// launch environment, never from an MCP request.
 pub(super) fn mount(
     inner: Arc<dyn ApplicationPort>,
+    registry: Arc<DependencyRegistry>,
     host: &str,
     caller: Option<&DeliveryPeer>,
 ) -> Arc<dyn ApplicationPort> {
-    let Some(path) = std::env::var_os("AGENT_HERDER_COORDINATION_DB")
+    let database = std::env::var_os("AGENT_HERDER_COORDINATION_DB")
         .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-    else {
+        .filter(|path| path.is_absolute());
+    let channels = ChannelStore::from_env();
+    let home = std::env::var(mailbox_home::VARIABLE).ok();
+    let home = mailbox_home::home(home.as_deref()).unwrap_or_else(|_| {
+        herder::qlog!("{}", mailbox_home::INVALID_WARNING);
+        None
+    });
+    let home = home.map(|peer| MailHome {
+        peer,
+        client: MeshdClient::from_env(),
+    });
+    if database.is_none() && channels.is_none() && home.is_none() {
         return inner;
-    };
-    let mut coordinator = OwnerCoordination::new(path, host.into());
+    }
+    let mut coordinator = OwnerCoordination {
+        registry,
+        store: database.map(Store::new),
+        channels: None,
+        local_host: host.into(),
+        project: None,
+        home,
+    }
+    .with_channels(channels);
     if let Some(root) = std::env::var_os("AGENT_HERDER_COORDINATION_PROJECT_ROOT")
         .and_then(|root| PathBuf::from(root).canonicalize().ok())
     {
@@ -164,6 +265,9 @@ impl ApplicationPort for Mounted {
     ) -> ApplicationFuture<'a> {
         if let Request::Coordination { name, arguments } = request {
             Box::pin(async move {
+                if mailbox::TOOLS.contains(&name) {
+                    return self.coordinator.mailbox(identity, name, arguments).await;
+                }
                 self.coordinator.call(
                     identity,
                     self.caller

@@ -6,6 +6,13 @@ Herder, launch a harness, send prompts, migrate a live database, or grant access
 to existing sessions. Source was carried forward from the reviewed bootstrap;
 the initializer and SQL migrations belong to the same checkout's Herder core.
 
+The seed is not a synthetic QA profile or an authorization grant. Do not copy an
+authority database to make one: its authority is bound to its original files.
+Also, an owner profile's `restrict_cwd` restricts Herder's accepted working
+directory selection; it is not an operating-system sandbox for the provider.
+An isolated QA setup must use trusted fake providers and separately ensure they
+cannot access or send real data.
+
 Build from the repository root with the pinned Rust toolchain:
 
 ```sh

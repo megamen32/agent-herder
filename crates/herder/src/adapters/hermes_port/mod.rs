@@ -2,13 +2,26 @@
 mod tests;
 use super::{
     ahap_contract::{AgentSession, Params},
-    ahap_dispatch::{Fault, Profile, stdio},
+    ahap_dispatch::{
+        Fault, Profile,
+        connection::{Delivery, Observation},
+        stdio::{self, serve_stream},
+    },
 };
 use reqwest::{Client, Url};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{env, io, path::PathBuf, time::Duration};
+mod events;
 mod job;
+mod methods;
+mod observe;
+mod profile;
+mod raw_transcript;
+mod readiness;
+mod rows;
+mod sink;
+mod steer;
 mod watchdog;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use job::Job;
@@ -70,13 +83,18 @@ fn session(mut data: Value, id: &str, host: &str) -> Reply {
     serde_json::from_value::<AgentSession>(row.clone()).map_err(|_| ERR)?;
     Ok(row)
 }
+fn items<'a>(data: &'a Value, key: &str) -> &'a [Value] {
+    data[key].as_array().map_or(&[], Vec::as_slice)
+}
 fn unknown(input: &str) -> Value {
     json!({"ok":false,"inputId":input,"admissionUnknown":true,"nonRetryable":true,"error":"Check admission by input ID only"})
 }
 fn send_options(o: &Value, cli: bool) -> Result<(&str, &str), Fault> {
     if o.as_object().ok_or(ERR)?.keys().any(|k| {
-        !matches!(k.as_str(), "message" | "inputId" | "origin" | "queue" | "steer")
-            && (cli || k != "expectedTaskBinding")
+        !matches!(
+            k.as_str(),
+            "message" | "inputId" | "origin" | "queue" | "steer"
+        ) && (cli || k != "expectedTaskBinding")
     }) || o["steer"] == true
         || o["queue"] == true
     {
@@ -86,7 +104,13 @@ fn send_options(o: &Value, cli: bool) -> Result<(&str, &str), Fault> {
     if msg.is_empty() {
         return Err(ERR);
     }
-    Ok((o["inputId"].as_str().filter(|s| !s.trim().is_empty()).ok_or(ERR)?, msg))
+    Ok((
+        o["inputId"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or(ERR)?,
+        msg,
+    ))
 }
 
 enum Request<'a> {
@@ -95,18 +119,27 @@ enum Request<'a> {
     Receipt(&'a str),
     Send(&'a str, &'a str),
 }
-fn request<'a>(m: &str, id: &str, o: &'a Value, input: Option<&'a str>) -> Result<Request<'a>, Fault> {
+fn request<'a>(
+    m: &str,
+    id: &str,
+    o: &'a Value,
+    input: Option<&'a str>,
+) -> Result<Request<'a>, Fault> {
     match m {
         "createSession" if o["healthRecovery"] != true && o["model"].is_null() => Ok(Request::Bind),
         _ if !id.starts_with("agent:") => Err(ERR),
         "getSession" => Ok(Request::Read),
-        "getMessageAdmission" => Ok(Request::Receipt(input.ok_or(ERR)?)),
+        "getMessageAdmission" | "getCoordinationMessageAdmission" => {
+            Ok(Request::Receipt(input.ok_or(ERR)?))
+        }
         "sendMessage" => send_options(o, false).map(|(i, msg)| Request::Send(i, msg)),
         _ => Err(ERR),
     }
 }
 fn receipt(id: &str, input: &str, data: Value) -> Value {
-    if admission(id, input, &data) == "admitted" || (data["ok"] == false && data["notSubmitted"] == true) {
+    if admission(id, input, &data) == "admitted"
+        || (data["ok"] == false && data["notSubmitted"] == true)
+    {
         data
     } else {
         unknown(input)
@@ -116,6 +149,8 @@ struct Gateway {
     url: Url,
     token: String,
     http: Client,
+    observe_bin: std::ffi::OsString,
+    cwd: String,
 }
 impl Gateway {
     async fn post(&self, body: Value) -> Reply {
@@ -139,13 +174,124 @@ impl Gateway {
         }
         serde_json::from_slice(&bytes).map_err(|_| ERR)
     }
+    async fn observed(&self, name: &str, args: Value) -> Option<Value> {
+        observe::read_tool(&self.observe_bin, name, args).await
+    }
+    async fn find(&self, p: &Params, host: &str) -> Reply {
+        let data = self
+            .post(json!({"op":"find","name":p.name,"cwd":p.cwd}))
+            .await?;
+        if data["ok"] != true {
+            return Err(ERR);
+        }
+        Ok(if data["session"].is_null() {
+            json!([])
+        } else {
+            json!([session(data, "", host)?])
+        })
+    }
+    /// TS `sendActiveMessage`: a previously claimed input is receipt-only; otherwise the exact live
+    /// turn is checked on the row, then one `steer` post. The input is claimed before the post.
+    async fn steer(&self, id: &str, o: &Value, host: &str, store: &Store) -> Reply {
+        let (input, message, expected) = steer::options(o).ok_or(ERR)?;
+        let claimed = store.is_claimed(input)?;
+        let row = self
+            .post(json!({"op":"session","session_key":id}))
+            .await
+            .and_then(|d| session(d, id, host))
+            .unwrap_or(Value::Null);
+        match steer::step(id, claimed, &row, expected, input, message) {
+            steer::Step::Receipt => Ok(unknown(input)),
+            steer::Step::Refuse(refusal) => Ok(refusal),
+            steer::Step::Submit(body) => {
+                if !store.claim(input)? {
+                    return Ok(unknown(input));
+                }
+                Ok(self.post(body).await.unwrap_or_else(|_| unknown(input)))
+            }
+        }
+    }
     async fn call(&self, m: &str, p: &Params, host: &str, store: &Store) -> Reply {
         let id = p.id.as_deref().unwrap_or_default();
         let o = p.options.as_ref().unwrap_or(&Value::Null);
         let read = || self.post(json!({"op":"session","session_key":id}));
+        match m {
+            "getSession" => {
+                let row = read().await.and_then(|d| session(d, id, host)).ok();
+                return Ok(match observe::session_source(row) {
+                    observe::SessionSource::Gateway(row) => row,
+                    observe::SessionSource::Conversation => {
+                        let conv = self
+                            .observed("conversation_get", json!({"session_key": id}))
+                            .await
+                            .unwrap_or(Value::Null);
+                        observe::observed_session(&conv, id, &self.cwd, host)
+                    }
+                });
+            }
+            "sendActiveMessage" => return self.steer(id, o, host, store).await,
+            "findNamedSessions" => return self.find(p, host).await,
+            "changeModel" => {
+                let row = session(read().await?, id, host)?;
+                let selected = row["meta"]["selectedModel"]
+                    .as_str()
+                    .or(row["model"].as_str());
+                return Ok(methods::gateway_model(
+                    selected,
+                    p.model.as_deref().unwrap_or_default(),
+                ));
+            }
+            "listSessions" => {
+                let data = self
+                    .observed("conversations_list", json!({"limit": 200}))
+                    .await
+                    .unwrap_or_default();
+                return Ok(Value::Array(rows::observed_sessions(
+                    items(&data, "conversations"),
+                    &self.cwd,
+                    host,
+                )));
+            }
+            "isReady" => return Ok(json!(readiness::ready(true, false))),
+            "getRawTranscript" => {
+                let Some(data) = self
+                    .observed("messages_read", json!({"session_key": id, "limit": 200}))
+                    .await
+                else {
+                    return Ok(Value::Null);
+                };
+                let views: Vec<Value> = items(&data, "messages")
+                    .iter()
+                    .enumerate()
+                    .map(|(i, row)| rows::observed_message(id, i, row))
+                    .collect();
+                return Ok(raw_transcript::export(id, &views).unwrap_or(Value::Null));
+            }
+            "getSessionMessages" | "getTranscript" => {
+                let limit = p.limit.unwrap_or(200);
+                let Some(data) = self
+                    .observed("messages_read", json!({"session_key": id, "limit": limit}))
+                    .await
+                else {
+                    return Ok(Value::Null);
+                };
+                let views: Vec<Value> = items(&data, "messages")
+                    .iter()
+                    .enumerate()
+                    .map(|(i, row)| rows::observed_message(id, i, row))
+                    .collect();
+                return Ok(if m == "getTranscript" {
+                    json!(rows::transcript(&views))
+                } else {
+                    Value::Array(views)
+                });
+            }
+            _ => {}
+        }
         match request(m, id, o, p.input_id.as_deref())? {
             Request::Bind => session(
-                self.post(json!({"op":"bind","name":o["name"],"cwd":o["cwd"]})).await?,
+                self.post(json!({"op":"bind","name":o["name"],"cwd":o["cwd"]}))
+                    .await?,
                 "",
                 host,
             ),
@@ -162,7 +308,8 @@ impl Gateway {
                     Some(b) => b.clone(),
                     None => session(read().await?, id, host)?["meta"]["taskBinding"].clone(),
                 };
-                serde_json::from_value::<super::ahap_contract::Binding>(binding.clone()).map_err(|_| ERR)?;
+                serde_json::from_value::<super::ahap_contract::Binding>(binding.clone())
+                    .map_err(|_| ERR)?;
                 if !store.claim(input)? {
                     return Ok(unknown(input));
                 }
@@ -181,9 +328,14 @@ impl Gateway {
 // One private, persistent directory per native profile. Never clear an uncertain claim on disconnect.
 struct Store(PathBuf);
 impl Store {
+    fn path(&self, input: &str) -> PathBuf {
+        self.0.join(URL_SAFE_NO_PAD.encode(Sha256::digest(input)))
+    }
+    fn is_claimed(&self, input: &str) -> Result<bool, Fault> {
+        self.path(input).try_exists().map_err(|_| ERR)
+    }
     fn claim(&self, input: &str) -> Result<bool, Fault> {
-        let path = self.0.join(URL_SAFE_NO_PAD.encode(Sha256::digest(input)));
-        match std::fs::File::create_new(path) {
+        match std::fs::File::create_new(self.path(input)) {
             Ok(_) => std::fs::File::open(&self.0)
                 .and_then(|d| d.sync_all())
                 .map(|_| true)
@@ -194,7 +346,9 @@ impl Store {
     }
 }
 pub fn serve() -> io::Result<()> {
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
     let host = env::var("HERDER_HOST_ID").unwrap_or_else(|_| "local".into());
     let store = Store(
         env::var_os("HERMES_AHAP_STATE")
@@ -202,11 +356,12 @@ pub fn serve() -> io::Result<()> {
             .filter(|p| p.is_absolute() && p.is_dir())
             .ok_or(io::ErrorKind::InvalidInput)?,
     );
-    let mut names = vec!["init", "createSession", "getSession", "sendMessage"];
+    let observe_bin = env::var_os("HERMES_BIN").unwrap_or_else(|| "hermes".into());
+    let cwd = env::current_dir()?.to_string_lossy().into_owned();
     let gateway = match env::var("HERMES_AHAP_MODE").as_deref() {
         Ok("gateway") => {
-            names.push("getMessageAdmission");
-            let raw = env::var("AGENT_RESUME_HERMES_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:18791".into());
+            let raw = env::var("AGENT_RESUME_HERMES_ENDPOINT")
+                .unwrap_or_else(|_| "http://127.0.0.1:18791".into());
             Some(Gateway {
                 url: endpoint(&raw).map_err(|_| io::ErrorKind::InvalidInput)?,
                 token: env::var("AGENT_RESUME_HERMES_TOKEN")
@@ -220,29 +375,59 @@ pub fn serve() -> io::Result<()> {
                     .timeout(Duration::from_secs(3))
                     .build()
                     .map_err(io::Error::other)?,
+                observe_bin,
+                cwd,
             })
         }
-        Ok("job") => {
-            names.extend(["getSessionMessages", "stopSession", "cancelTurn"]);
-            None
-        }
+        Ok("job") => None,
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
-    let profile = Profile::new("hermes", &names).unwrap().with_launcher_caps(&["externalReceipts", "noSessionConvert", "observedCliOutput", "quotaFallback"]);
-    let mut job = Job::default();
+    let names = profile::advertised(gateway.is_some());
+    let profile = Profile::new("hermes", &names)
+        .unwrap()
+        .with_launcher_caps(&[
+            "externalReceipts",
+            "noSessionConvert",
+            "observedCliOutput",
+            "quotaFallback",
+        ]);
+    let env_of = |key: &str| env::var(key).ok();
+    let (tx, rx) = std::sync::mpsc::channel();
+    pump_stdin(tx.clone());
+    let mut job = Job::new(tx);
+    let inputs = std::iter::from_fn(move || rx.recv().ok().flatten());
+    let mode = Delivery::from_setting(env::var("AHAP_EVENT_DELIVERY").ok().as_deref());
     let handle = rt.handle().clone();
     rt.block_on(async move {
         tokio::task::spawn_blocking(move || {
-            let result = stdio::serve(&profile, io::stdin().lock(), io::stdout().lock(), |c| {
-                match (c.method(), &gateway) {
-                    ("init", _) => Ok(Value::Null),
-                    (m, Some(g)) => handle.block_on(g.call(m, &c.params, &host, &store)),
-                    (m, None) => handle.block_on(job.call(m, &c.params, &host, &store)),
+            let result = serve_stream(&profile, mode, inputs, io::stdout().lock(), |c| {
+                let method = c.method();
+                if method == "init" {
+                    return Observation::Reply(Ok(Value::Null));
                 }
+                if let Some(reply) = methods::stateless(method, gateway.is_some(), &env_of) {
+                    return Observation::Reply(Ok(reply));
+                }
+                Observation::Reply(match &gateway {
+                    Some(g) => handle.block_on(g.call(method, &c.params, &host, &store)),
+                    None => handle.block_on(job.call(method, &c.params, &host, &store)),
+                })
             });
             handle.block_on(job.shutdown());
             result
         })
         .await?
     })
+}
+
+/// One thread reads stdin frames into the shared queue; `None` marks EOF.
+fn pump_stdin(tx: sink::Tx) {
+    std::thread::spawn(move || {
+        for frame in stdio::frames(io::stdin().lock()) {
+            if tx.send(Some(frame)).is_err() {
+                return;
+            }
+        }
+        let _ = tx.send(None);
+    });
 }

@@ -1,0 +1,133 @@
+use super::*;
+
+/// Calls of herder's own machinery (web panel, hooks, peers, rollout, exclusive
+/// claims of release tooling and supervised processes). They work
+/// by name but are not in `tools/list`: an agent has no use for them.
+pub(super) const FLAT_ROWS_INTERNAL: &[Flat] = &[
+    Flat {
+        name: "session_watch_snapshot",
+        tool: "session",
+        action: Some("watch_snapshot"),
+        description: "Read the owner snapshot used for session watch decisions.",
+        read_only: true,
+    },
+    Flat {
+        name: "session_queue_get",
+        tool: "session",
+        action: Some("queue_get"),
+        description: "Read the queued delivery state for a native session.",
+        read_only: true,
+    },
+    Flat {
+        name: "session_queue_resume",
+        tool: "session",
+        action: Some("queue_resume"),
+        description: "Resume one queued delivery by its revision and input key.",
+        read_only: false,
+    },
+    Flat {
+        name: "session_create_named",
+        tool: "create",
+        action: Some("named"),
+        description: "Create a named session in an owner workspace.",
+        read_only: false,
+    },
+    Flat {
+        name: "deliver_envelope",
+        tool: "deliver",
+        action: None,
+        description: "Deliver an attributed cross-host envelope using inputId as its idempotency key.",
+        read_only: false,
+    },
+    Flat {
+        name: "automation_wait_status",
+        tool: "automation",
+        action: Some("wait_status"),
+        description: "Read the status of an automation wait route.",
+        read_only: true,
+    },
+    Flat {
+        name: "automation_reconcile",
+        tool: "automation",
+        action: Some("reconcile"),
+        description: "Reconcile one automation child event.",
+        read_only: false,
+    },
+    Flat {
+        name: "automation_reconcile_process",
+        tool: "automation",
+        action: Some("reconcile_process"),
+        description: "Reconcile a durable process automation.",
+        read_only: false,
+    },
+    Flat {
+        name: "workflow_trigger",
+        tool: "workflow",
+        action: Some("trigger"),
+        description: "Trigger saved workflows from an event.",
+        read_only: false,
+    },
+    Flat {
+        name: "workflow_graph",
+        tool: "workflow",
+        action: Some("graph"),
+        description: "Read a derived inspection graph for a definition or execution.",
+        read_only: true,
+    },
+    Flat {
+        name: "resource_get",
+        tool: "resource",
+        action: Some("get"),
+        description: "Read one registered resource.",
+        read_only: true,
+    },
+    Flat {
+        name: "resource_register",
+        tool: "resource",
+        action: Some("register"),
+        description: "Register a resource identity and authority.",
+        read_only: false,
+    },
+    Flat {
+        name: "resource_update",
+        tool: "resource",
+        action: Some("update"),
+        description: "Update a resource at its expected revision.",
+        read_only: false,
+    },
+    Flat {
+        name: "resource_command",
+        tool: "resource",
+        action: Some("command"),
+        description: "For tools that run commands for agents, before the start: marks what the command changes (a service on its host, a deployment, a release, the folder of a build) as taken by holder for ttl seconds. taken lists the leases to give back with resource_lease_release (with queue_id) at the end, warnings what to show the agent when somebody else has it. Never a reason not to run the command. repo is the address of the git remote.",
+        read_only: false,
+    },
+    Flat {
+        name: "resource_claim",
+        tool: "resource",
+        action: Some("claim"),
+        description: "Exclusive claim of a resource for release tooling. To tell others that you are using something, call resource_acquire.",
+        read_only: false,
+    },
+    Flat {
+        name: "resource_renew",
+        tool: "resource",
+        action: Some("renew"),
+        description: "Renew an owned resource claim.",
+        read_only: false,
+    },
+    Flat {
+        name: "resource_release",
+        tool: "resource",
+        action: Some("release"),
+        description: "Release an owned resource claim.",
+        read_only: false,
+    },
+    Flat {
+        name: "resource_bind",
+        tool: "resource",
+        action: Some("bind"),
+        description: "Bind a resource claim to a supervised execution.",
+        read_only: false,
+    },
+];

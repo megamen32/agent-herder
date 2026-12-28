@@ -1,9 +1,11 @@
+pub(super) use super::message_values::chatgpt_values;
+use super::message_values::message;
 use super::{
-    BrowserActivity, BrowserAttachment, BrowserFile, BrowserSubmitError, Config, Provider,
+    BrowserActivity, BrowserAttachment, BrowserSubmitError, Config, Provider,
     RecoveryInput, page::PageConnection, protocol::RpcError,
 };
 use crate::adapters::{
-    chatgpt::{ChatGptReadError, ChatGptReader, Role as ChatGptRole},
+    chatgpt::{ChatGptReadError, ChatGptReader},
     deepseek::{DeepSeekReadError, DeepSeekReader, Role as DeepSeekRole},
     zai::{Role as ZaiRole, ZaiReadError, ZaiReader},
 };
@@ -52,7 +54,7 @@ impl From<DeepSeekReadError> for RpcError {
 impl Page {
     pub(super) async fn anchor(config: &Config) -> Result<Self, RpcError> {
         match &config.extension {
-            Some(link) => Ok(Self::from_extension(
+            Some(link) => Ok(Self::from_connection(
                 config,
                 PageConnection::anchor(link.clone(), config.identity.clone()),
                 false,
@@ -63,11 +65,11 @@ impl Page {
         }
     }
 
-    pub(super) fn from_extension(config: &Config, transport: PageConnection, created: bool) -> Self {
+    pub(super) fn from_connection(config: &Config, transport: PageConnection, created: bool) -> Self {
         let scope = &config.scope;
         match config.provider {
             Provider::ChatGpt => {
-                Self::ChatGpt(ChatGptReader::from_extension(transport, scope, created))
+                Self::ChatGpt(ChatGptReader::from_connection(transport, scope, created))
             }
             Provider::DeepSeek => {
                 Self::DeepSeek(DeepSeekReader::from_connection(transport, scope, created))
@@ -80,6 +82,8 @@ impl Page {
         Self::verified_bezbrowser_owner(config, target, None, None).await
     }
     pub(super) async fn verified_bezbrowser_owner(config: &Config, target: Option<&str>, owner: Option<&str>, expected: Option<Value>) -> Result<Self, RpcError> {
+        // One claim per gone tab per runner life, checked here for every path (attach, exact open, hold, sweep): no bridge call, no log.
+        if let Some(target) = target && super::dead_targets::is_dead(target) { super::cause::note("tab_claim_failed"); return Err(RpcError::Unavailable); }
         let mcp = config.bezbrowser.clone().ok_or(RpcError::Unavailable)?;
         let browser_id = config.browser_id.clone().ok_or(RpcError::Unavailable)?;
         let connection = PageConnection::claim_bezbrowser(
@@ -91,8 +95,14 @@ impl Page {
             owner, expected,
         )
         .await
-        .map_err(|error| if matches!(error, crate::adapters::cdp::CdpError::InvalidIdentity) { RpcError::Missing } else { RpcError::Unavailable })?;
-        let created = connection.owns_target(); let mut page = Self::from_extension(config, connection, created);
+        .map_err(|error| {
+            crate::adapters::chatgpt::diag_emit(&format!("chatgpt tab claim failed target={} error={error:?}", target.unwrap_or("new")));
+            // The bridge says the tab is gone: the chat bound to it is not tried against it again.
+            if let (Some(target), crate::adapters::cdp::CdpError::TabNotFound) = (target, &error) { super::dead_targets::mark(target); }
+            error
+        })
+        .map_err(|error| if matches!(error, crate::adapters::cdp::CdpError::InvalidIdentity) { super::cause::note("tab_identity_failed"); RpcError::Missing } else { super::cause::note("tab_claim_failed"); RpcError::Unavailable })?;
+        let created = connection.owns_target(); let mut page = Self::from_connection(config, connection, created);
         if let Err(error) = page.verify_scope(config).await {
             if !created {
                 page.release().await;
@@ -112,7 +122,7 @@ impl Page {
         let connection = PageConnection::claim(link.clone(), config.identity.clone(), target)
             .await
             .map_err(|_| RpcError::Unavailable)?;
-        let mut page = Self::from_extension(config, connection, target.is_none());
+        let mut page = Self::from_connection(config, connection, target.is_none());
         if let Err(error) = page.verify_scope(config).await {
             page.close_created().await;
             return Err(error);
@@ -125,7 +135,10 @@ impl Page {
             return Self::verified_extension(config, link, Some(target)).await;
         }
         if config.bezbrowser.is_some() {
-            return Self::verified_bezbrowser(config, Some(target)).await;
+            // A tab found by its id that herder's record names is ours (a restored chat, a read tab): its script outlives the lease.
+            let ours = target.strip_prefix("bezbrowser-tab-").and_then(|tab| tab.parse::<u64>().ok())
+                .is_some_and(|tab| super::tab_open::memory(config).is_ok_and(|memory| memory.holds(tab)));
+            return super::page::OURS.scope(ours, Self::verified_bezbrowser(config, Some(target))).await;
         }
         let mut identity = config.identity.clone();
         identity.target_id = target.to_owned();
@@ -263,15 +276,7 @@ impl Page {
         if location["origin"].as_str() != Some(provider.origin()) {
             return Err(RpcError::Identity);
         }
-        let prefix = if matches!(provider, Provider::DeepSeek) {
-            "/a/chat/s/"
-        } else {
-            "/c/"
-        };
-        Ok(location["path"]
-            .as_str()
-            .and_then(|path| path.strip_prefix(prefix))
-            == Some(id))
+        Ok(location["path"].as_str() == Some(provider.route_path(id).as_str()))
     }
 
     /// Recover a pre-existing chat tab after the subprocess restarts. Never
@@ -281,11 +286,7 @@ impl Page {
         config: &Config,
         remote: &str,
     ) -> Result<String, RpcError> {
-        let route = if matches!(config.provider, Provider::DeepSeek) {
-            format!("/a/chat/s/{remote}")
-        } else {
-            format!("/c/{remote}")
-        };
+        let route = config.provider.route_path(remote);
         let targets = self
             .connection()
             .list_targets()
@@ -328,6 +329,14 @@ impl Page {
             Self::DeepSeek(page) => page.close_created_chat().await,
             Self::Zai(page) => page.close_created_chat().await,
         }
+    }
+
+    pub(super) async fn release_checked(self) -> Result<(), RpcError> {
+        match self {
+            Self::ChatGpt(page) => page.close_checked().await,
+            Self::DeepSeek(page) => page.close_checked().await,
+            Self::Zai(page) => page.close_checked().await,
+        }.map_err(|_| RpcError::Unavailable)
     }
 
     pub(super) async fn release(self) {
@@ -404,32 +413,15 @@ impl Page {
     ) -> Result<Value, RpcError> {
         let rows = match self {
             Self::ChatGpt(page) => {
-                let rows = page.read_conversation(remote).await.map_err(|error| match error {
+                let rows = page.read_conversation_limited(remote, limit).await.map_err(|error| match error {
                     ChatGptReadError::ProviderStatus(429) => RpcError::RateLimited(None),
                     ChatGptReadError::RateLimited(ms) => RpcError::RateLimited(Some(ms)),
+                    ChatGptReadError::Cdp(crate::adapters::cdp::CdpError::RateLimited { retry_after_ms }) => {
+                        RpcError::RateLimited(Some(retry_after_ms))
+                    }
                     other => RpcError::from(other),
                 })?;
-                let skip = rows.len().saturating_sub(limit);
-                rows.into_iter()
-                    .skip(skip)
-                    .map(|m| {
-                        let role = match m.role {
-                            ChatGptRole::User => "user",
-                            ChatGptRole::Assistant => "assistant",
-                        };
-                        let evidence = json!({"phase":m.phase,"completionStatus":m.completion_status,"endTurn":m.end_turn});
-                        let mut row = message(session, m.id, role, m.text, m.model, m.attachments);
-                        // The AHAP presentation boundary strips this field or
-                        // moves it to the explicitly requested internal sidecar.
-                        row["_herder_index"] = evidence;
-                        if let Some(t) = m.create_time.and_then(|s| {
-                            chrono::DateTime::from_timestamp_millis((s * 1000.0) as i64)
-                        }) {
-                            row["timestamp"] = json!(t.to_rfc3339());
-                        }
-                        row
-                    })
-                    .collect()
+                chatgpt_values(rows, session, limit)
             }
             Self::DeepSeek(page) => {
                 let (rows, activity) = page.read_chat_snapshot(remote).await?;
@@ -487,11 +479,10 @@ impl Page {
         text: &str,
         files: &[BrowserAttachment],
         recovery: Option<&RecoveryInput>,
-        input: &str,
     ) -> Result<(String, String), BrowserSubmitError> {
         match self {
             Self::ChatGpt(page) => {
-                page.submit_guarded(remote, text, files, recovery, Some(input))
+                page.submit_guarded(remote, text, files, recovery)
                     .await
             }
             Self::DeepSeek(_) if !files.is_empty() || recovery.is_some() => {
@@ -503,11 +494,14 @@ impl Page {
         }
     }
 
+    pub(super) fn take_dot_warning(&mut self) -> Option<Value> {
+        match self { Self::ChatGpt(page) => page.dot_warning.take(), _ => None }
+    }
+
     pub(super) async fn submit_first<F>(
         &mut self,
         text: &str,
         files: &[BrowserAttachment],
-        input: &str,
         prior_home: Option<(Vec<String>, i64)>,
         arm_attempt: F,
     ) -> Result<(String, String), BrowserSubmitError>
@@ -522,7 +516,6 @@ impl Page {
                     text,
                     files,
                     None,
-                    Some(input),
                     prior_home,
                     Some(&mut arm_attempt),
                 )
@@ -534,10 +527,21 @@ impl Page {
         }
     }
 
+    /// The model in this tab may still ask for a call that herder has to press.
+    pub(super) fn tools_run(&self) -> bool {
+        matches!(self, Self::DeepSeek(page) if page.tools_run())
+    }
+
+    pub(super) async fn press_tool(&mut self) {
+        if let Self::DeepSeek(page) = self {
+            page.press_tool().await;
+        }
+    }
+
     pub(super) async fn cancel(&mut self, remote: &str, input: &str) -> Result<bool, RpcError> {
         match self {
             Self::ChatGpt(page) => Ok(page.cancel_turn(remote, input).await?),
-            Self::DeepSeek(_) => Ok(false),
+            Self::DeepSeek(page) => Ok(page.cancel_turn(remote, input).await?),
             Self::Zai(page) => Ok(page.cancel_turn(remote, input).await?),
         }
     }
@@ -554,30 +558,4 @@ impl Page {
             Self::Zai(page) => Ok(page.read_attachment(remote, message, attachment).await?),
         }
     }
-}
-
-fn message(
-    session: &str,
-    id: String,
-    role: &str,
-    text: String,
-    model: Option<String>,
-    files: Vec<BrowserFile>,
-) -> Value {
-    let parts: Vec<_> = (!text.is_empty())
-        .then(|| json!({"type":"text","text":text}))
-        .into_iter()
-        .chain(files.into_iter().map(|file| {
-            json!({
-            "type": if file.image || file.mime_type.starts_with("image/") { "image" } else { "file" },
-                "attachment_id":file.id,"name":file.name,"mime_type":file.mime_type
-            })
-        }))
-        .collect();
-    let mut row = json!({"id":id,"nativeMessageId":id,"role":role,"sessionId":session,
-        "text":text,"parts":parts});
-    if let Some(model) = model {
-        row["model"] = Value::String(model);
-    }
-    row
 }

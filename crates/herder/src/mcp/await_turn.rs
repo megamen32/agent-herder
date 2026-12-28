@@ -56,6 +56,7 @@ pub fn timeout_ms(requested: Option<u64>) -> u64 {
 pub fn probe(kind: &AwaitKind) -> catalog::Request {
     match kind {
         AwaitKind::Session { session_ref } => catalog::Request::Session(catalog::Session::Status {
+            include_limit: None,
             session_ref: session_ref.clone(),
         }),
         AwaitKind::WorkflowRun {

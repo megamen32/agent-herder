@@ -10,15 +10,6 @@ export type WaitForQuotaSettings = {
   waitForQuotaSource: WaitForQuotaSource;
   waitForQuotaOverride?: boolean | null;
 };
-export type QuotaRecoveryWait = {
-  state: string;
-  reason?: string;
-  resetAt?: string;
-  nextAttemptAt?: string;
-  currentModel?: string;
-  selectedModel?: string;
-};
-
 export const QUOTA_RECOVERY_HARNESSES = ["opencode", "zcode", "codex"] as const;
 const HARNESS_LABELS: Record<(typeof QUOTA_RECOVERY_HARNESSES)[number], string> = {
   opencode: "OpenCode",
@@ -102,71 +93,11 @@ export async function writeWaitForQuota(scope: WaitForQuotaScope, value: boolean
   };
 }
 
-export function quotaWaitStatusPath(session: QuotaRecoverySession): string {
-  const query = new URLSearchParams({ harness: session.harness, sessionId: session.id, cwd: session.cwd });
-  return `/api/quota-recovery/waits?${query.toString()}`;
-}
-
-export async function readQuotaWaitStatus(session: QuotaRecoverySession, signal?: AbortSignal): Promise<QuotaRecoveryWait | null> {
-  const response = await fetch(quotaWaitStatusPath(session), { headers: { accept: "application/json" }, cache: "no-store", signal });
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  const body = await response.json() as { wait?: unknown; waits?: unknown };
-  const candidate = body.wait ?? (Array.isArray(body.waits) ? body.waits[0] : undefined)
-    ?? (typeof (body as Record<string, unknown>).state === "string" ? body : undefined);
-  if (candidate === undefined || candidate === null) return null;
-  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) throw new Error("Invalid quota wait response");
-  const wait = candidate as Record<string, unknown>;
-  if (typeof wait.state !== "string") throw new Error("Invalid quota wait state");
-  return {
-    state: wait.state,
-    ...(typeof wait.reason === "string" ? { reason: wait.reason } : {}),
-    ...(typeof wait.resetAt === "string" ? { resetAt: wait.resetAt } : {}),
-    ...(typeof wait.nextAttemptAt === "string" ? { nextAttemptAt: wait.nextAttemptAt } : {}),
-    ...(typeof wait.currentModel === "string" ? { currentModel: wait.currentModel } : {}),
-    ...(typeof wait.selectedModel === "string" ? { selectedModel: wait.selectedModel } : {}),
-  };
+function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 const UNKNOWN_QUOTA_HELP = "Если квоту проверить нельзя, включённый режим разрешает одну ограниченную попытку для каждой модели с интервалом между проверками. Подтверждённое исчерпание квоты откладывает попытку. Принятый или неизвестный результат отправки останавливает повторы до проверки квитанции.";
-
-const WAIT_STATE_LABELS: Record<string, string> = {
-  waiting: "Ожидает проверки квоты",
-  reset_due: "Наступило время проверки",
-  probing: "Проверяется состояние квоты",
-  ready: "Готово к безопасному продолжению",
-  dispatching: "Продолжение отправляется",
-  accepted: "Продолжение принято агентом",
-  held: "Приостановлено",
-  exhausted: "Запасные модели исчерпаны",
-  delivery_unknown: "Результат продолжения уточняется",
-  completed: "Продолжение принято",
-  cancelled: "Ожидание отменено",
-};
-
-export function quotaWaitStateLabel(state: string): string | undefined {
-  return WAIT_STATE_LABELS[state];
-}
-
-/** Cancels superseded status reads and identifies which response may update the UI. */
-export class LatestQuotaStatusRequest {
-  private active?: { id: number; controller: AbortController };
-  private nextId = 0;
-
-  begin() {
-    this.active?.controller.abort();
-    const request = { id: ++this.nextId, controller: new AbortController() };
-    this.active = request;
-    return {
-      signal: request.controller.signal,
-      isCurrent: () => this.active?.id === request.id && !request.controller.signal.aborted,
-    };
-  }
-
-  cancel() {
-    this.active?.controller.abort();
-    this.active = undefined;
-  }
-}
 
 function sourceLabel(source: WaitForQuotaSource): string {
   if (source === "session") return "сессия";
@@ -175,41 +106,18 @@ function sourceLabel(source: WaitForQuotaSource): string {
   return "значение по умолчанию";
 }
 
-function describeTime(value: string): string {
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString("ru-RU", { dateStyle: "medium", timeStyle: "short" });
-}
-
-function statusLine(wait: QuotaRecoveryWait | null) {
-  if (!wait) return <p className="settings-help" role="status">Нет ожидающего восстановления по квоте.</p>;
-  return <div className="quota-recovery-wait" role="status">
-    <strong>{quotaWaitStateLabel(wait.state) ?? "Состояние ожидания обновлено"}</strong>
-    {wait.reason && <p>{wait.reason}</p>}
-    {wait.nextAttemptAt && <p>Следующая проверка или попытка: {describeTime(wait.nextAttemptAt)}</p>}
-    {wait.resetAt && <p>Ориентир сброса квоты: {describeTime(wait.resetAt)}. Это не подтверждение её восстановления.</p>}
-    {wait.currentModel && <p>Исходная модель: <code>{wait.currentModel}</code></p>}
-    {wait.selectedModel && <p>Выбранная модель: <code>{wait.selectedModel}</code></p>}
-    {!quotaWaitStateLabel(wait.state) && <small>Код состояния: {wait.state}</small>}
-  </div>;
-}
-
 /**
  * Reusable controls for the existing autocontinue settings and session inspector.
  * The caller mounts one copy without a session for global/harness switches and
- * another with the selected session for its independent override and live status.
+ * another with the selected session for its independent override.
  */
 export function QuotaRecoveryControls({ session }: { session?: QuotaRecoverySession }) {
   const [globalSetting, setGlobalSetting] = React.useState<WaitForQuotaSettings>();
   const [harnessSettings, setHarnessSettings] = React.useState<Partial<Record<string, WaitForQuotaSettings>>>({});
   const [sessionSetting, setSessionSetting] = React.useState<WaitForQuotaSettings>();
-  const [waitStatus, setWaitStatus] = React.useState<QuotaRecoveryWait | null>(null);
-  const [statusError, setStatusError] = React.useState(false);
   const [loading, setLoading] = React.useState(true);
-  const [statusLoading, setStatusLoading] = React.useState(false);
   const [saving, setSaving] = React.useState<string>();
   const [error, setError] = React.useState<string>();
-  const statusRequest = React.useRef<LatestQuotaStatusRequest | null>(null);
-  if (statusRequest.current === null) statusRequest.current = new LatestQuotaStatusRequest();
 
   const refreshSettings = React.useCallback(async () => {
     setLoading(true);
@@ -232,30 +140,7 @@ export function QuotaRecoveryControls({ session }: { session?: QuotaRecoverySess
     }
   }, [session?.harness, session?.id, session?.cwd]);
 
-  const refreshStatus = React.useCallback(async () => {
-    if (!session) return;
-    const request = statusRequest.current!.begin();
-    setStatusLoading(true);
-    setStatusError(false);
-    setWaitStatus(null);
-    try {
-      const result = await readQuotaWaitStatus(session, request.signal);
-      if (request.isCurrent()) setWaitStatus(result);
-    } catch {
-      if (request.isCurrent()) {
-        setWaitStatus(null);
-        setStatusError(true);
-      }
-    } finally {
-      if (request.isCurrent()) setStatusLoading(false);
-    }
-  }, [session?.harness, session?.id, session?.cwd]);
-
   React.useEffect(() => { void refreshSettings(); }, [refreshSettings]);
-  React.useEffect(() => {
-    if (session) void refreshStatus();
-    return () => statusRequest.current?.cancel();
-  }, [refreshStatus]);
 
   const save = async (scope: WaitForQuotaScope, key: string, value: boolean | null, fallbackForQuota?: boolean | null) => {
     setSaving(key);
@@ -265,7 +150,6 @@ export function QuotaRecoveryControls({ session }: { session?: QuotaRecoverySess
       if (scope.kind === "global") setGlobalSetting(saved);
       else if (scope.kind === "harness") setHarnessSettings((current) => ({ ...current, [scope.harness]: saved }));
       else setSessionSetting(saved);
-      if (scope.kind === "session") await refreshStatus();
     } catch {
       setError("Не удалось сохранить настройку ожидания квоты.");
     } finally {
@@ -302,10 +186,6 @@ export function QuotaRecoveryControls({ session }: { session?: QuotaRecoverySess
           onClick={() => void save({ kind: "session", session }, "session", null, null)}>Использовать настройку среды</button>}
       </>}
       {error && <p className="autopilot-error" role="alert">{error}</p>}
-      <div className="settings-save-row"><strong>Состояние ожидания</strong>
-        <button type="button" className="quiet-button" disabled={statusLoading} onClick={() => void refreshStatus()}>{statusLoading ? "Обновляем…" : "Обновить"}</button>
-      </div>
-      {statusError ? <p className="autopilot-error" role="alert">Не удалось прочитать состояние ожидания для этой сессии.</p> : statusLine(waitStatus)}
     </fieldset>;
   }
 
@@ -350,4 +230,29 @@ export function QuotaRecoveryControls({ session }: { session?: QuotaRecoverySess
     </div>
     {error && <p className="autopilot-error" role="alert">{error}</p>}
   </fieldset>;
+}
+
+
+// This line represents the scanner's current wait policy, not a guaranteed
+// future run or an account reset estimate. Never infer it from HTTP 429.
+export function quotaStopText(value: unknown, timestamps: readonly (string | undefined)[], now: number, pending: boolean, held: unknown, status: unknown): string | undefined {
+  if (typeof status !== "string" || !status || status === "running" || held !== false || pending || !record(value) || value.state !== "waiting_for_quota"
+    || typeof value.observedAtMs !== "number" || !Number.isSafeInteger(value.observedAtMs) || value.observedAtMs <= 0
+    || now < value.observedAtMs || now - value.observedAtMs >= 120_000) return undefined;
+  const at = value.observedAtMs;
+  if (timestamps.some(timestamp => typeof timestamp === "string" && Date.parse(timestamp) > at)) return undefined;
+  return "Лимит исчерпан. Автопродолжение ждёт обновления лимита.";
+}
+
+export function QuotaStopLine({proof, timestamps, pending, held, status}: {proof: unknown; timestamps: readonly (string | undefined)[]; pending: boolean; held: unknown; status: unknown}) {
+  const [, refresh] = React.useState(0);
+  React.useEffect(() => {
+    if (!record(proof) || typeof proof.observedAtMs !== "number" || !Number.isSafeInteger(proof.observedAtMs)) return;
+    const delay = proof.observedAtMs + 120_000 - Date.now();
+    if (delay <= 0 || delay > 120_000) return;
+    const timer = setTimeout(() => refresh(n => n + 1), delay);
+    return () => clearTimeout(timer);
+  }, [proof]);
+  const text = quotaStopText(proof, timestamps, Date.now(), pending, held, status);
+  return text ? <p className="settings-help" role="status">{text}</p> : null;
 }

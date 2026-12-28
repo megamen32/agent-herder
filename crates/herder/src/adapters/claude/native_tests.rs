@@ -54,3 +54,25 @@ fn event_mentions_need_parent_confirmation() {
     assert_eq!(rows.as_array().unwrap().len(), 2);
     assert_eq!(merge(vec![local.clone()], Ok(json!([web])), Some("/work")), json!([local]));
 }
+
+/// In a claude.ai project an agent answers through a tool call; the row shape
+/// is the one the live events API returned for a project thread.
+#[test]
+fn a_project_thread_answer_is_read_from_the_tool_it_speaks_through() {
+    let row = |content| json!({"type":"assistant","uuid":"u","message":{"role":"assistant","content":content}});
+    let call = |name: &str, input| json!({"type":"tool_use","id":"toolu_1","name":name,"input":input});
+    let said = call("mcp__hearthbot__post_message", json!({"text":"Готово","update_type":"result"}));
+    let ask = json!({"question":"Катить?","context":"Тесты зелёные","options":[{"label":"Да"},{"label":"Нет"}]});
+    let long = json!([{"type":"text","text":"note"}, said]);
+    for (content, expected) in [
+        (json!([said]), Some("Готово")),
+        (long, Some("note Готово")),
+        (json!([call("mcp__hearthbot__request_decision", ask)]), Some("Катить?\nТесты зелёные\n- Да\n- Нет")),
+        (json!([call("Bash", json!({"text":"ls"}))]), None),
+        (json!([call("post_message", json!({"text":"other tool"}))]), None),
+        (json!([call("mcp__hearthbot__post_message", json!({"text":7}))]), None),
+    ] {
+        let read = message(row(content), "session_A", 0);
+        assert_eq!(read.as_ref().and_then(|m| m["text"].as_str()), expected);
+    }
+}

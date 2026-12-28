@@ -10,6 +10,36 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+/// What the adapter's answer proves: the stored state and the caller's result.
+/// A failure keeps the harness's own words, also where its effect stays unknown.
+fn archive_outcome(
+    receipt: Result<Value, ()>,
+    session: &str,
+    native_id: &str,
+    archived: bool,
+) -> (&'static str, Value) {
+    let receipt = receipt.unwrap_or(Value::Null);
+    if receipt["sessionId"] == native_id && receipt["ok"] == true {
+        let mut value = json!({"session_ref":session,"archived":archived,"effect":"confirmed"});
+        // A registry-level archive names where the row went.
+        if let Some(reason) = receipt.get("reason") {
+            value["reason"] = reason.clone();
+        }
+        return ("confirmed", value);
+    }
+    let failed = receipt["ok"] == false;
+    let (state, code, effect) = if failed && receipt["effect"] == "none" {
+        ("rejected", "archive_refused", "none")
+    } else {
+        ("unknown", "archive_outcome_unknown", "unknown")
+    };
+    let mut value = json!({"session_ref":session,"code":code,"effect":effect});
+    if let Some(reason) = receipt["reason"].as_str().filter(|_| failed) {
+        value["reason"] = reason.into();
+    }
+    (state, value)
+}
+
 impl ScopedAuthority {
     /// Native callback is bounded and must never retry. The authority gate covers
     /// identity/STOP validation, dispatch and receipt persistence, as for send.
@@ -43,6 +73,29 @@ impl ScopedAuthority {
         archived: bool,
         native: impl FnOnce(&str) -> Result<Value, ()>,
     ) -> Result<Value, GateError> {
+        self.set_archived_with(
+            identity,
+            grants,
+            session,
+            instance,
+            request_key,
+            archived,
+            |_, id| native(id),
+        )
+    }
+
+    /// `effect` runs once under the authority gate with its open writer: either
+    /// the adapter's native call or a reversible write into the herder registry.
+    pub fn set_archived_with(
+        &self,
+        identity: &ConnectionIdentity,
+        grants: &[Grant],
+        session: &SessionRef,
+        instance: &InstanceRef,
+        request_key: &str,
+        archived: bool,
+        effect: impl FnOnce(&mut crate::store::Writer, &str) -> Result<Value, ()>,
+    ) -> Result<Value, GateError> {
         if request_key.is_empty()
             || request_key.len() > 4096
             || request_key.chars().any(char::is_control)
@@ -53,11 +106,7 @@ impl ScopedAuthority {
             return Err(GateError::Invalid);
         };
         let (address, generation) = self.resolve_session(identity, grants, session, instance)?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| GateError::Unavailable)?
-            .as_millis()
-            .to_string();
+        let now = super::mcp_deliver::utc_now().map_err(|_| GateError::Unavailable)?;
         let digest = |v: Value| {
             Sha256::digest(v.to_string().as_bytes())
                 .iter()
@@ -117,24 +166,15 @@ impl ScopedAuthority {
         {
             return Err(GateError::Unavailable);
         }
-        let receipt = native(&address.native_session_id);
-        let confirmed = receipt.as_ref().is_ok_and(|r| {
-            r.get("ok") == Some(&Value::Bool(true))
-                && r.get("sessionId").and_then(Value::as_str)
-                    == Some(address.native_session_id.as_str())
-        });
-        let result = if confirmed {
-            json!({"session_ref":session.0,"archived":archived,"effect":"confirmed"})
-        } else {
-            json!({"session_ref":session.0,"code":"archive_outcome_unknown","effect":"unknown"})
-        };
+        let receipt = effect(&mut writer, &address.native_session_id);
+        let (state, result) = archive_outcome(receipt, &session.0, &address.native_session_id, archived);
         let tx = writer
             .connection_mut()
             .transaction()
             .map_err(|_| GateError::Store)?;
         tx.execute(
             "UPDATE intents SET state=?2,updated_at=?3 WHERE intent_id=?1",
-            params![intent, if confirmed { "confirmed" } else { "unknown" }, now],
+            params![intent, state, now],
         )
         .map_err(|_| GateError::Store)?;
         tx.execute(

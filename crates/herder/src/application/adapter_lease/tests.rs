@@ -2,6 +2,133 @@ use super::*;
 use Backend::*;
 use Step::*;
 
+#[test]
+fn only_another_http_launcher_can_replace_an_exact_start() {
+    let old = Journal {
+        resource: "p".into(), generation: 7, revision: 8, owner: Rust,
+        phase: Phase::Starting, cursor: 0, delivered: BTreeMap::new(),
+        aliases: BTreeMap::new(), sessions: BTreeMap::new(), receipts: BTreeMap::new(),
+        pending: None, http_start: Some((7, "previous".into())),
+    };
+    let next = http::replacement(&old, &old, "new").unwrap();
+    assert_eq!(next.generation, 8);
+    assert_eq!(next.http_start, Some((8, "new".into())));
+    assert!(http::replacement(&old, &old, "previous").is_err());
+    assert!(http::replacement(&next, &old, "third").is_err());
+    assert!(matches!(claim::plan(&old, claim::Lock::Acquired), claim::Plan::Refuse(_)));
+    let mut legacy = serde_json::to_value(&old).unwrap();
+    legacy.as_object_mut().unwrap().remove("http_start");
+    let native: Journal = serde_json::from_value(legacy).unwrap();
+    assert!(!native.http_starting());
+    assert!(matches!(claim::plan(&native, claim::Lock::Acquired), claim::Plan::Moves(_)));
+    for invalid in [
+        Journal { http_start: None, ..old.clone() },
+        Journal { generation: 8, ..old.clone() },
+        Journal { owner: Ts, ..old.clone() },
+        Journal { pending: Some("send".into()), ..old.clone() },
+        Journal { phase: Phase::Active, ..old.clone() },
+    ] {
+        assert!(!invalid.http_starting());
+        assert!(http::replacement(&invalid, &invalid, "new").is_err());
+    }
+}
+
+#[test]
+fn http_recovery_requires_the_same_directory_and_free_writer_lock() {
+    use crate::cli::launcher::claim_panel;
+    let private = || {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        fs::set_permissions(d.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(d.path().join("unfinished-sessions.json"), r#"{"version":1,"sessions":[]}"#).unwrap();
+        d
+    };
+    let dir = private();
+    let other = private();
+    let store = Store::new(dir.path(), "host", "panel").unwrap();
+    let stopped = store.lifecycle(&store.load().unwrap(), || Ok(FreshReader)).unwrap();
+    let first = claim_panel(dir.path(), Some("rust")).unwrap();
+    let (start, guard) = store.start_http(&stopped, &first).unwrap();
+    assert!(claim_panel(dir.path(), Some("rust")).is_err());
+    drop(first);
+    let second = claim_panel(dir.path(), Some("rust")).unwrap();
+    assert!(store.start_http(&start, &second).is_err());
+    drop(guard);
+    let wrong = claim_panel(other.path(), Some("rust")).unwrap();
+    assert!(store.start_http(&start, &wrong).is_err());
+    assert_eq!(store.load().unwrap(), start);
+    let mut pending = start.clone();
+    pending.pending = Some("send".into());
+    store.save(&pending).unwrap();
+    assert!(store.start_http(&start, &second).is_err());
+    assert_eq!(store.load().unwrap(), pending);
+}
+
+#[test]
+fn panel_claim_waits_for_a_briefly_inherited_directory_lock() {
+    use crate::cli::launcher::claim_panel;
+    use std::{os::unix::fs::PermissionsExt, sync::mpsc, thread, time::Duration};
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(dir.path().join("unfinished-sessions.json"), r#"{"version":1,"sessions":[]}"#).unwrap();
+    let owner = fs::File::open(dir.path()).unwrap();
+    owner.try_lock().unwrap();
+    // Model the transient inherited file description without forking or touching a live directory.
+    let inherited = owner.try_clone().unwrap();
+    drop(owner);
+    let path = dir.path().to_owned();
+    let (started, ready) = mpsc::channel();
+    let (finished, result) = mpsc::channel();
+    let contender = thread::spawn(move || {
+        started.send(()).unwrap();
+        finished.send(claim_panel(&path, Some("rust")).map(|_| ()).map_err(|error| error.to_string())).unwrap();
+    });
+    ready.recv_timeout(Duration::from_secs(2)).unwrap();
+    let early = result.recv_timeout(Duration::from_millis(150));
+    drop(inherited);
+    let outcome = match early {
+        Ok(outcome) => outcome,
+        Err(mpsc::RecvTimeoutError::Timeout) => result.recv_timeout(Duration::from_secs(2)).unwrap(),
+        Err(error) => panic!("claim did not report: {error}"),
+    };
+    contender.join().unwrap();
+    assert!(outcome.is_ok(), "briefly inherited directory lock: {outcome:?}");
+}
+
+#[test]
+fn panel_publication_observes_the_saved_claim_and_failed_save_publishes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path(), "host", "panel").unwrap();
+    let mut starting = store.load().unwrap();
+    starting.owner = Rust;
+    starting.phase = Phase::Starting;
+    store.save(&starting).unwrap();
+    let path = dir.path().join(store.journal_name());
+    let mut called = false;
+    let failed = store.bind_panel_with(&starting, |_| Err(io::Error::other("save failed")), || {
+        called = true;
+        Ok(())
+    });
+    assert!(failed.is_err() && !called);
+    let partial = store.bind_panel_with(&starting, |next| {
+        store.save(next)?;
+        Err(io::Error::other("directory sync failed after rename"))
+    }, || {
+        called = true;
+        Ok(())
+    });
+    assert!(partial.is_err() && !called);
+    assert_eq!(store.load().unwrap(), starting);
+    assert!(store.bind_panel(&starting, || Err(io::Error::other("driver stopped"))).is_err());
+    assert_eq!(store.load().unwrap(), starting);
+    store.bind_panel(&starting, || {
+        let saved: Journal = serde_json::from_reader(fs::File::open(&path)?)?;
+        assert_eq!(saved.phase, Phase::PanelActive);
+        Ok(())
+    }).unwrap();
+}
+
 const QUIET: Step = Drained {
     turn_idle: true,
     permissions_clear: true,
@@ -117,6 +244,7 @@ fn identities_are_unambiguous() {
 fn transition_guards_and_recovery() {
     use Action::*;
     let mut j = Journal {
+        http_start: None,
         resource: "p".into(),
         generation: 7,
         revision: 0,
@@ -283,4 +411,123 @@ fn transition_guards_and_recovery() {
     }
     j = decide(&j, &j, Observe(READY)).unwrap();
     assert!(decide(&j, &stale, Event).is_err());
+}
+
+/// A process forked by another thread inherits the open lock descriptor until it execs,
+/// so the lock can look held for a moment after its real holder is gone.
+#[test]
+fn a_fork_in_flight_does_not_make_the_lease_look_held() {
+    use std::os::unix::process::CommandExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::{process::Command, sync::Arc, thread, time::Duration};
+    let dir = tempfile::tempdir().unwrap();
+    let lease = Store::new(dir.path(), "host", "account").unwrap();
+    lease.load().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let forker = {
+        let stop = stop.clone();
+        thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let mut cmd = Command::new("true");
+                // Between fork and exec the child still holds every inherited descriptor.
+                unsafe { cmd.pre_exec(|| Ok(thread::sleep(Duration::from_millis(40)))) };
+                cmd.spawn().unwrap().wait().unwrap();
+            }
+        })
+    };
+    let failures = (0..4000).filter(|_| lease.load().is_err()).count();
+    stop.store(true, Ordering::Relaxed);
+    forker.join().unwrap();
+    assert_eq!(failures, 0);
+}
+
+#[test]
+fn writer_ready_opens_sends_only_for_the_starting_rust_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let lease = Store::new(dir.path(), "host", "zcode-official").unwrap();
+    let fresh = lease.load().unwrap();
+    let fresh = lease.lifecycle(&fresh, || Ok(FreshReader)).unwrap();
+    let starting = lease.start(&fresh, Rust, |_| Ok(())).unwrap();
+    assert!(lease.send(&starting, "s1", "i0", || Ok("r0".into())).is_err(), "Starting refuses sends");
+    let active = lease.lifecycle(&starting, || Ok(WriterReady)).unwrap();
+    assert_eq!(active.phase, Phase::Active);
+    assert!(lease.lifecycle(&active, || Ok(WriterReady)).is_err(), "ready is reported once");
+    let settled = lease.send(&active, "s1", "i1", || Ok("r1".into())).unwrap();
+    assert_eq!(settled.receipts.get("i1").map(String::as_str), Some("r1"));
+
+    let other = tempfile::tempdir().unwrap();
+    let ts = Store::new(other.path(), "host", "zcode-official").unwrap();
+    let fresh = ts.load().unwrap();
+    let fresh = ts.lifecycle(&fresh, || Ok(FreshReader)).unwrap();
+    let ts_starting = ts.start(&fresh, Ts, |_| Ok(())).unwrap();
+    assert!(ts.lifecycle(&ts_starting, || Ok(WriterReady)).is_err());
+}
+
+#[test]
+fn writer_exit_is_proven_only_for_a_rust_writer_that_is_not_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let lease = Store::new(dir.path(), "host", "zcode-official").unwrap();
+    let fresh = lease.load().unwrap();
+    let fresh = lease.lifecycle(&fresh, || Ok(FreshReader)).unwrap();
+    let starting = lease.start(&fresh, Rust, |_| Ok(())).unwrap();
+    let stopped = lease.lifecycle(&starting, || Ok(WriterExited)).unwrap();
+    assert_eq!(stopped.phase, Phase::Stopped);
+    assert!(lease.lifecycle(&stopped, || Ok(WriterExited)).is_err());
+    let again = lease.start(&stopped, Rust, |_| Ok(())).unwrap();
+    assert_eq!(again.generation, 2);
+    let active = lease.lifecycle(&again, || Ok(READY)).unwrap();
+    assert!(lease.send(&active, "s1", "i1", || Err(io::Error::other("unknown outcome"))).is_err());
+    let pending = lease.load().unwrap();
+    assert_eq!(pending.pending.as_deref(), Some("i1"));
+    assert!(lease.lifecycle(&pending, || Ok(WriterExited)).is_err());
+
+    let other = tempfile::tempdir().unwrap();
+    let ts = Store::new(other.path(), "host", "zcode-official").unwrap();
+    let fresh = ts.load().unwrap();
+    let fresh = ts.lifecycle(&fresh, || Ok(FreshReader)).unwrap();
+    let ts_starting = ts.start(&fresh, Ts, |_| Ok(())).unwrap();
+    assert!(ts.lifecycle(&ts_starting, || Ok(WriterExited)).is_err());
+}
+
+#[test]
+fn an_unknown_create_closes_its_own_key_and_never_a_send() {
+    use Action::*;
+    let mut j = Journal {
+        http_start: None,
+        resource: "p".into(),
+        generation: 7,
+        revision: 0,
+        owner: Rust,
+        phase: Phase::Active,
+        cursor: 0,
+        delivered: BTreeMap::new(),
+        pending: None,
+        sessions: BTreeMap::new(),
+        receipts: BTreeMap::new(),
+        aliases: BTreeMap::new(),
+    };
+    let idle = j.clone();
+    j = decide(&j, &j, Send("draft".into(), "create:t1".into())).unwrap();
+    let closed = decide(
+        &j,
+        &j,
+        Observe(Closed { input: "create:t1".into(), receipt: "create-unknown".into() }),
+    )
+    .unwrap();
+    assert!(closed.pending.is_none());
+    assert_eq!(closed.sessions["create:t1"], "draft");
+    assert_eq!(closed.receipts["create:t1"], "create-unknown");
+    let send = decide(&idle, &idle, Send("native".into(), "send-1".into())).unwrap();
+    assert!(
+        decide(
+            &send,
+            &send,
+            Observe(Closed { input: "send-1".into(), receipt: "x".into() })
+        )
+        .is_err(),
+        "a pending send is never closed as unknown"
+    );
+    assert!(
+        decide(&j, &j, Observe(Closed { input: "create:t1".into(), receipt: " ".into() })).is_err()
+    );
 }

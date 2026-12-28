@@ -6,6 +6,7 @@ use crate::domain::auto_continue::{
     self as policy, Mode, NOT_CONFIRMED, NOT_DELIVERED, Observation, Plan,
 };
 use crate::domain::stall_watchdog::Status;
+use super::continues::{cloud_parent, notify_parent};
 
 pub(super) use policy::KEY;
 
@@ -61,72 +62,8 @@ pub(super) struct Turn {
 pub(super) fn save(writer: &Writer, scope: &str, session: &str, s: &State, now: u64) -> Result<()> {
     let raw = serde_json::to_string(s).map_err(|_| "invalid_stall_state")?;
     writer
-        .connection()
-        .execute(
-            "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at)
-             VALUES(?1,?2,?3,1,?4) ON CONFLICT(scope,setting_key) DO UPDATE SET
-             value_json=excluded.value_json,revision=revision+1,updated_at=excluded.updated_at",
-            rusqlite::params![scope, session, raw, now.to_string()],
-        )
-        .map_err(|_| "store_unavailable")?;
-    Ok(())
-}
-
-/// Only a session with a parent to notify continues on its own by default. A
-/// claude.ai parent qualifies too: its sender is not an attributed session but a
-/// `cloud-completion` enrollment, and it reads the callback in its thread while
-/// the watchdog continues the run between callbacks.
-fn notify_parent(record: &AttributionRecord, cloud_parent: bool) -> bool {
-    !record.callback_disabled
-        && (cloud_parent
-            || [&record.created_by_session, &record.parent_session]
-                .into_iter()
-                .flatten()
-                .next()
-                .is_some())
-}
-
-/// Whether a claude.ai parent enrolled a callback for this session.
-fn cloud_parent(c: &rusqlite::Connection, session: &str) -> Result<bool> {
-    c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM settings WHERE scope=?1)",
-        rusqlite::params![json!(["cloud-completion", session]).to_string()],
-        |r| r.get(0),
-    )
-    .map_err(|_| "store_unavailable")
-}
-
-impl Watchdog {
-    /// Only a capable adapter, and by default only a session created with
-    /// `on_complete=notify_parent` for a parent session.
-    pub(super) fn enabled(
-        &self,
-        harness: &str,
-        c: &rusqlite::Connection,
-        session: &str,
-    ) -> Result<bool> {
-        use crate::adapters::ahap_dispatch::manifest;
-        let caps = manifest::caps(harness);
-        if !(caps.single_turn || caps.idle_continuation) {
-            return Ok(false);
-        }
-        let raw: Option<String> = c
-            .query_row(
-                "SELECT value_json FROM settings WHERE scope=?1 AND setting_key='created_by'",
-                rusqlite::params![json!(["attribution", session]).to_string()],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|_| "store_unavailable")?;
-        let record = raw
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<AttributionRecord>(raw).ok());
-        let cloud = cloud_parent(c, session)?;
-        Ok(policy::enabled(
-            self.auto.mode,
-            record.as_ref().map(|record| notify_parent(record, cloud)),
-        ))
-    }
+        .put_progress(scope, session, &raw, &now.to_string())
+        .map_err(|_| "store_unavailable")
 }
 
 /// What the tick does after looking at a continuation sent on an earlier tick.
@@ -151,6 +88,17 @@ pub(super) fn reconcile(
     use Reconciled::*;
     use policy::Pending::*;
     let key = s.pending.clone().unwrap_or_default();
+    if super::settle::stale_unknown(
+        writer.connection(),
+        principal,
+        &turn.session,
+        "create-prompt:",
+        turn.now,
+    )
+    .is_ok_and(|n| n > 0)
+    {
+        warn("continuation_unknown_settled");
+    }
     let delivery: Option<(String, String)> = writer
         .connection()
         .query_row(
@@ -176,18 +124,39 @@ pub(super) fn reconcile(
         )
     });
     // Another input took over only when the latest one is neither ours nor the one we watched.
-    match policy::pending(
+    let outcome = policy::pending(
         input.1 == key,
         input.0 != s.input && input.1 != key,
         delivery.as_ref().map(|(_, state)| state.as_str()),
         receipt,
-    ) {
+        s.auto.waits,
+    );
+    if outcome == Unproven
+        && super::refusal::held(
+            writer.connection(),
+            principal,
+            &turn.session,
+            &key,
+            turn.now,
+        )
+    {
+        s.due = turn.now.saturating_add(policy::POLL);
+        save(writer, &turn.scope, &turn.session, s, turn.now)?;
+        return Ok(Stop);
+    }
+    if outcome == Unproven {
+        warn("continuation_unproven; going on");
+    }
+    // A send that went nowhere (rejected, effect none) does not use up the answer it was decided for.
+    if delivery.as_ref().is_some_and(|(_, state)| state == "rejected") {
+        s.sent_for = None;
+    }
+    match outcome {
         // The continuation is the latest input now; its history carries over.
-        Delivered => {
+        Delivered | Unproven => {
             s.pending = None;
             s.input = input.0.clone();
-            s.auto.attempts = 0;
-            s.auto.waits = 0;
+            s.auto = policy::after_delivery(&s.auto, outcome);
             return Ok(Proceed);
         }
         Displaced => {
@@ -200,6 +169,10 @@ pub(super) fn reconcile(
             return Ok(Redeliver);
         }
         Wait => s.due = turn.now.saturating_add(policy::POLL),
+        Settling => {
+            s.auto.waits = s.auto.waits.saturating_add(1);
+            s.due = turn.now.saturating_add(policy::POLL)
+        }
         // The parent can reconcile this handoff without resending the input.
         HandingOff => {
             s.auto.waits = s.auto.waits.saturating_add(1);
@@ -385,6 +358,16 @@ pub(super) fn retry(turn: &Turn, writer: &Writer, s: &mut State) -> Result<Optio
     Ok(Some(key))
 }
 
+/// The last eight characters of a session ref, for the log.
+pub(super) fn session_tail(session: &str) -> &str {
+    session.get(session.len().saturating_sub(8)..).unwrap_or("")
+}
+
+pub(super) fn continuation_key(turn: &Turn, intent: &str) -> String {
+    let id = json!([turn.scope, turn.session, intent, turn.revision]);
+    format!("{KEY}{}", hex(&Sha256::digest(id.to_string())))
+}
+
 /// The caller persists the decision before delivering any continuation.
 pub(super) fn admit(
     turn: &Turn,
@@ -405,24 +388,41 @@ pub(super) fn admit(
         &hex(&Sha256::digest(answer.as_bytes())),
         &s.auto,
         turn.max,
+        !idle_only,
     );
-    record_readiness(
-        writer,
-        &turn.session,
-        intent,
-        turn.now,
-        finished_readiness(plan, answer, idle_only),
-    );
+    let (plan, history) = policy::unless_old(plan, history, park::stale(park::last_sent_age(writer.connection(), &turn.session, turn.now)));
+    // A later Wait of the same input never replaces the result already settled for it.
+    if !(plan == Plan::Wait && readiness_recorded(writer, &turn.session, intent)) {
+        record_readiness(
+            writer,
+            &turn.session,
+            intent,
+            turn.now,
+            finished_readiness(plan, policy::callback_text(answer, &s.auto), idle_only),
+        );
+    }
+    // One continuation per answer: the same answer a continuation was already sent after is not continued again, whatever
+    // else a restart forgot.
+    let digest = hex(&Sha256::digest(answer.as_bytes()));
+    let (plan, history) = if plan == Plan::Continue && !policy::may_continue_on(s.sent_for.as_deref(), &digest, s.auto.continued) {
+        (Plan::Wait, s.auto.clone())
+    } else {
+        (plan, history)
+    };
     let asked = std::mem::replace(&mut s.auto, history).asked;
+    if plan == Plan::Continue {
+        s.sent_for = Some(digest.clone());
+        crate::application::log_queue::line(format!("INFO stall watchdog: continuation path=read session=…{} answer={}", session_tail(&turn.session), &digest[..8.min(digest.len())]));
+    }
+    // The time of the continuation decided on a read answer: the blind path (no answer to tell turns apart) waits for the
+    // deadline after it. The read path needs no spacing: a new answer is a new turn, a repeated one is stopped by `plan`.
+    if plan == Plan::Continue {
+        s.auto.sent_at = turn.now;
+    }
     s.due = turn
         .now
         .saturating_add(policy::delay(true, plan == Plan::Continue, turn.interval));
-    let key = format!(
-        "{KEY}{}",
-        hex(&Sha256::digest(
-            json!([turn.scope, turn.session, intent, turn.revision]).to_string()
-        ))
-    );
+    let key = continuation_key(turn, intent);
     // Only a real delivery may enter receipt recovery.
     if plan == Plan::Continue {
         s.pending = Some(key.clone());
@@ -440,7 +440,7 @@ pub(super) fn admit(
 /// Why the run is ready for its parent: the plan for a finished answer, or the
 /// watchdog handing an unresolved continuation back to its parent.
 #[derive(Clone, Copy)]
-enum Readiness<'a> {
+pub(super) enum Readiness<'a> {
     Planned(Plan, &'a str),
     GaveUp(&'a str),
 }
@@ -472,10 +472,16 @@ fn readiness_callback(readiness: Readiness<'_>) -> Option<(&'static str, String)
     }
 }
 
+/// Whether a callback is already settled for this input.
+fn readiness_recorded(writer: &Writer, session: &str, event: &str) -> bool {
+    let scope = json!(["stall-readiness", session]).to_string();
+    writer.get_setting(&scope, event).ok().flatten().is_some()
+}
+
 /// The run reached readiness: the parent hears one callback, not one per turn.
 /// The record is a request for the callback scan, which renders and sends it.
 /// Best effort: without a readable parent attribution nothing is recorded.
-fn record_readiness(
+pub(super) fn record_readiness(
     writer: &Writer,
     session: &str,
     event: &str,
@@ -500,22 +506,33 @@ fn record_readiness(
         return;
     }
     let scope = json!(["stall-readiness", session]).to_string();
-    let value = json!({"plan": plan, "detail": detail, "name": record.created_by_label}).to_string();
+    let value =
+        json!({"plan": plan, "detail": detail, "name": record.created_by_label}).to_string();
     if writer.get_setting(&scope, event).ok().flatten().as_ref() == Some(&value) {
         return;
     }
     // Only the newest run keeps a record; an older one is settled history.
-    let Ok(tx) = connection.unchecked_transaction() else { return };
-    if tx.execute(
-        "DELETE FROM settings WHERE scope=?1 AND setting_key<>?2",
-        rusqlite::params![scope, event],
-    ).is_err() { return; }
-    if tx.execute(
-        "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at)
+    let Ok(tx) = connection.unchecked_transaction() else {
+        return;
+    };
+    if tx
+        .execute(
+            "DELETE FROM settings WHERE scope=?1 AND setting_key<>?2",
+            rusqlite::params![scope, event],
+        )
+        .is_err()
+    {
+        return;
+    }
+    if tx
+        .execute(
+            "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at)
          VALUES(?1,?2,?3,1,?4) ON CONFLICT(scope,setting_key) DO UPDATE SET
          value_json=excluded.value_json,revision=revision+1,updated_at=excluded.updated_at",
-        rusqlite::params![scope, event, value, now.to_string()],
-    ).is_ok() {
+            rusqlite::params![scope, event, value, now.to_string()],
+        )
+        .is_ok()
+    {
         let _ = tx.commit();
     }
 }
@@ -527,6 +544,7 @@ pub(super) fn settled_from_history(
     address: &SessionAddress,
     input: &str,
 ) -> Option<Value> {
+    crate::application::read_census::record_internal(crate::application::read_census::InternalOrigin::WatchdogHistory);
     let turn = reader.observed_turn(address, input).ok()?;
     let turn = turn.filter(|turn| turn.turn_id == input && turn.status.terminal())?;
     Some(json!({
@@ -537,80 +555,6 @@ pub(super) fn settled_from_history(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::mcp::catalog::DeliveryPeer;
-
-    fn record(parent: Option<(&str, &str)>, callback_disabled: bool) -> AttributionRecord {
-        let peer = parent.map(|(harness, host_id)| DeliveryPeer {
-            host_id: host_id.into(),
-            harness: harness.into(),
-            native_session_id: "session_parent".into(),
-        });
-        AttributionRecord {
-            callback_disabled,
-            created_by_session: peer.clone(),
-            parent_session: peer,
-            first_delivered_by_session: None,
-            created_by_label: None,
-        }
-    }
-
-    mod readiness;
-
-    #[test]
-    fn a_parent_attribution_continues_and_a_muted_or_root_session_does_not() {
-        let agent = record(Some(("codex", "node")), false);
-        let (root, silent, chat, muted_chat, misplaced) = (
-            record(None, false),
-            record(Some(("codex", "node")), true),
-            record(Some(("claude", "claude-web")), false),
-            record(Some(("claude", "claude-web")), true),
-            record(Some(("claude", "node")), false),
-        );
-        for (record, notify) in [
-            (&agent, true),
-            (&root, false),
-            (&silent, false),
-            (&chat, true),
-            (&muted_chat, false),
-            (&misplaced, true),
-        ] {
-            assert_eq!(notify_parent(record, false), notify, "{record:?}");
-        }
-    }
-
-    #[test]
-    fn a_claude_web_enrollment_is_a_parent_unless_callbacks_are_off() {
-        // session_create from a claude.ai thread attributes no session parent;
-        // the thread is only the sender of its cloud-completion enrollment.
-        assert!(notify_parent(&record(None, false), true));
-        assert!(!notify_parent(&record(None, true), true));
-        assert!(!notify_parent(&record(None, false), false));
-    }
-
-    #[test]
-    fn a_finished_answer_or_a_watchdog_that_gave_up_asks_for_one_callback() {
-        for (readiness, expected) in [
-            (Readiness::Planned(Plan::Continue, "x"), None),
-            (Readiness::Planned(Plan::Wait, "x"), None),
-            (
-                Readiness::Planned(Plan::Stop, " done \n"),
-                Some(("stop", "done".to_owned())),
-            ),
-            (
-                Readiness::GaveUp(NOT_DELIVERED),
-                Some(("ask", NOT_DELIVERED.to_owned())),
-            ),
-            (
-                Readiness::GaveUp(NOT_CONFIRMED),
-                Some(("ask", NOT_CONFIRMED.to_owned())),
-            ),
-        ] {
-            assert_eq!(readiness_callback(readiness), expected);
-        }
-    }
-}
-
-#[cfg(test)]
 mod terminal_tests;
+#[cfg(test)]
+mod tests;

@@ -368,7 +368,7 @@ impl WorkflowRepository {
         let parent = self.path.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let mut output = tempfile::NamedTempFile::new_in(parent)?;
         let envelope = WorkflowEnvelope { workflows: (), herder_workflows_v2: file };
-        serde_json::to_writer(&mut output, &envelope).map_err(invalid_data)?;
+        crate::json_file::to_writer(&mut output, &envelope).map_err(invalid_data)?;
         std::io::Write::flush(&mut output)?;
         output.as_file().sync_all()?;
         output.persist(&self.path).map_err(|error| error.error)?;

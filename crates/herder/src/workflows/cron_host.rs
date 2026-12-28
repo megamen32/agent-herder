@@ -71,18 +71,15 @@ impl WorkflowRepository {
         }) else { return Ok(()); };
         // Recover the durable admission before compiling or starting the current definition.
         let request_key = occurrence.request_key(&definition.name);
-        let jobs = jobs.list()?;
-        let existing = jobs.iter().find(|job| {
-            job.kind == "workflow" && job.request_key == request_key
-        });
+        let existing = jobs.find("workflow", &request_key)?;
         let legacy_key = occurrence.legacy_request_key(&definition.name);
         let matches_receipt = |run: &JobRecord| occurrence.matches_admission(run, |revision| {
             revision > 0 && revision <= occurrence.definition_revision
         });
-        let legacy = if existing.is_none() { jobs.iter().find(|run| {
-                run.kind == "workflow" && run.request_key == legacy_key && matches_receipt(run)
-            }) } else { None };
-        let run = match cron_receipt_decision(existing.map(|run| (run, matches_receipt(run))), legacy) {
+        let legacy = if existing.is_none() {
+            jobs.find("workflow", &legacy_key)?.filter(|run| matches_receipt(run))
+        } else { None };
+        let run = match cron_receipt_decision(existing.as_ref().map(|run| (run, matches_receipt(run))), legacy.as_ref()) {
             CronReceiptDecision::UseReceipt(run) => Some(run.clone()),
             CronReceiptDecision::Admit => admit(definition).filter(|run| occurrence.matches_run(run)),
             CronReceiptDecision::Skip => None,

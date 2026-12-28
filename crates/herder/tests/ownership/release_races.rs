@@ -10,17 +10,9 @@ use crate::ownership::release_receipt::{self, ReceiptStatus, spawn_admitted};
 use crate::ownership::release_runner::TargetExecutionLock;
 use std::fs;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 fn fixture() -> (std::path::PathBuf, StorageAuthority, ResourceRef) {
-    let root = std::env::temp_dir().join(format!(
-        "herder-release-race-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let root = std::env::temp_dir().join(super::fixture_root::unique("herder-release-race"));
     let resource_ref = ResourceRef("target-a".into());
     let resource_dir = root.join("resources/target-a");
     fs::create_dir_all(&resource_dir).unwrap();

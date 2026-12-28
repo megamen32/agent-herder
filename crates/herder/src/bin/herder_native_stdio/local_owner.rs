@@ -1,6 +1,7 @@
 //! Shared trusted-profile composition for local transports.
-#[path = "claude_web_sessions.rs"]
-mod claude_web_sessions;
+#[cfg(test)]
+#[path = "test_support.rs"]
+pub(crate) mod test_support;
 #[path = "native_reader.rs"]
 mod native_reader;
 #[path = "owner_claude.rs"]
@@ -13,6 +14,8 @@ mod owner_coordination;
 pub mod owner_enroll;
 #[path = "owner_extra_harnesses.rs"]
 mod owner_extra_harnesses;
+#[path = "owner_exec.rs"]
+mod owner_exec;
 #[path = "owner_launch.rs"]
 pub mod owner_launch;
 #[path = "owner_multi.rs"]
@@ -23,6 +26,8 @@ mod owner_native_opencode;
 mod owner_opencode;
 #[path = "owner_policy.rs"]
 mod owner_policy;
+#[path = "owner_refresh.rs"]
+pub mod owner_refresh;
 #[path = "owner_rag.rs"]
 mod owner_rag;
 #[path = "owner_reads.rs"]
@@ -40,15 +45,24 @@ pub mod scoped_profile;
 mod owner_watch;
 #[path = "registry_cleanup.rs"]
 mod registry_cleanup;
+#[path = "archive_fallback.rs"]
+mod archive_fallback;
 #[path = "chat_registry.rs"]
 mod chat_registry;
+#[path = "registry_archive.rs"]
+mod registry_archive;
 
 #[path = "owner_callback_turns.rs"]
 mod owner_callback_turns;
 
+mod outboxes;
 #[path = "owner_callbacks.rs"]
 mod owner_callbacks;
-mod outboxes;
+
+/// The process was asked to stop: running parent-callback scans end after the child they are on.
+pub fn stop_callback_scans() {
+    owner_callbacks::stopping::request();
+}
 
 #[path = "transcript_archive.rs"]
 mod transcript_archive;
@@ -66,6 +80,7 @@ pub async fn server(
 ) -> Result<(ScopedTaskServer, impl Send + Sync), Box<dyn std::error::Error>> {
     let registry = Arc::new(DependencyRegistry::new());
     let message_prefix = opened.owner.callback_message_prefix.clone();
+    let list_slots = herder::application::scoped_stop::mcp_task_server::node_list_slots::configured_node_list_slots(opened.owner.session_list_node_slots.as_ref());
     let fallback = opened.clone();
     let result = if opened.owner.is_extra_harness() {
         owner_unavailable::build(opened, registry.clone())
@@ -76,37 +91,80 @@ pub async fn server(
     } else {
         owner_launch::build_with_registry(opened, registry.clone())
     };
-    let binding = match result {
+    let mut binding = match result {
         Ok(binding) => binding,
         Err(error) => {
             let reason = error.to_string();
-            eprintln!("owner adapter startup unavailable cause={reason}");
+            herder::qlog!("owner adapter startup unavailable cause={reason}");
             owner_unavailable::build_with_reason(fallback, registry.clone(), reason)?
         }
     };
+    binding
+        .server
+        .set_node_slots(Arc::new(tokio::sync::Semaphore::new(8)));
+    binding
+        .server
+        .set_node_list_slots(Arc::new(tokio::sync::Semaphore::new(list_slots)));
     registry.configure(vec![binding.source.clone()])?;
     automation_driver::start(vec![binding.driver_owner()])?;
-    let bindings = Arc::new(vec![binding]);
-    configure_callback_delivery(&bindings, message_prefix);
-    outboxes::start(Arc::downgrade(&bindings));
-    owner_callbacks::start(Arc::downgrade(&bindings));
-    Ok((bindings[0].server.clone(), bindings))
+    // A single-profile process does not grow: its owner set stays as started.
+    let roster = Arc::new(owner_multi::roster::Roster::new(vec![binding]));
+    configure_callback_delivery(roster.owners().iter().map(|b| b.as_ref()), message_prefix);
+    outboxes::start();
+    owner_callbacks::start(Arc::downgrade(&roster));
+    let server = roster.owners()[0].server.clone();
+    Ok((server, roster))
 }
 
 /// create answers from this whether a named parent can be notified.
-pub(super) fn configure_callback_delivery(
-    bindings: &[owner_opencode::BoundOwner],
+pub(super) fn configure_callback_delivery<'a>(
+    owners: impl IntoIterator<Item = &'a owner_opencode::BoundOwner>,
     message_prefix: Option<String>,
 ) {
     herder::application::completion::configure_callback_delivery(
-        bindings
-            .iter()
-            .filter(|binding| binding.adapter_available)
-            .map(|binding| herder::application::completion::CallbackRoute {
-                host: binding.instance.node.0.clone(),
-                harness: binding.harness.clone(),
-            })
-            .collect(),
+        callback_routes(owners),
         message_prefix,
     );
+}
+
+/// The callback routes of the owners whose adapter is up.
+pub(super) fn callback_routes<'a>(
+    owners: impl IntoIterator<Item = &'a owner_opencode::BoundOwner>,
+) -> Vec<herder::application::completion::CallbackRoute> {
+    routes_from(owners.into_iter().map(|owner| {
+        (
+            owner.adapter_available,
+            owner.instance.node.0.clone(),
+            owner.harness.clone(),
+        )
+    }))
+}
+
+/// Pure: one route per row whose adapter is up.
+fn routes_from(
+    rows: impl Iterator<Item = (bool, String, String)>,
+) -> Vec<herder::application::completion::CallbackRoute> {
+    rows.filter(|(available, _, _)| *available)
+        .map(|(_, host, harness)| herder::application::completion::CallbackRoute { host, harness })
+        .collect()
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    #[test]
+    fn only_owners_with_an_adapter_get_a_route() {
+        let rows = || {
+            [
+                (true, "a".to_string(), "opencode".to_string()),
+                (false, "b".to_string(), "codex".to_string()),
+            ]
+            .into_iter()
+        };
+        let routes = routes_from(rows());
+        assert_eq!(routes.len(), 1);
+        assert_eq!((routes[0].host.as_str(), routes[0].harness.as_str()), ("a", "opencode"));
+        assert!(routes_from(std::iter::empty()).is_empty());
+    }
 }

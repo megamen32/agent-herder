@@ -73,7 +73,7 @@ impl Context {
 
     fn evaluate(&self, operation: &str, options: Value) -> Option<Value> {
         let expression = format!(
-            "/*herder.answer_ready.{operation}*/\n({SCRIPT_SOURCE}).{operation}({options})"
+            "/*herder.answer_ready.{operation}*/\n({}).{operation}({options})", &*SCRIPT_SOURCE
         );
         let mut args = json!({
             "browserId": self.lease.browser_id, "tabId": self.lease.tab_id,
@@ -336,37 +336,37 @@ mod owned_tests {
         json!({"owner":"fixture-owner","documentId":"doc","deadlineMs":15100})
     }
 
+    use std::sync::{Condvar, atomic::Ordering};
+    use tokio::{sync::Notify, time::timeout};
+
+    #[derive(Default)]
+    struct Inspection {
+        calls: Mutex<Vec<Value>>,
+        entered: Notify,
+        released: Mutex<bool>,
+        release: Condvar,
+        settled: AtomicBool,
+    }
+    impl BrowserMcp for Inspection {
+        fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+            assert_eq!(tool, "browser_cdp");
+            assert!(args["params"]["expression"].as_str().unwrap().contains("herder.answer_ready.inspect"));
+            assert!(args.get("requestId").is_none());
+            assert_eq!(args["browserId"], "b");
+            assert_eq!(args["tabId"], 7);
+            assert_eq!(args["leaseId"], "owned-lease");
+            self.calls.lock().unwrap().push(args);
+            self.entered.notify_one();
+            let mut released = self.released.lock().unwrap();
+            while !*released { released = self.release.wait(released).unwrap(); }
+            let mut value = proof();
+            value["settled"] = json!(self.settled.load(Ordering::SeqCst));
+            Ok(json!({"result":{"value":value}}))
+        }
+    }
+
     #[tokio::test]
     async fn unresolved_hint_recovers_with_one_read_only_background_inspection() {
-        use std::sync::{Condvar, atomic::Ordering};
-        use tokio::{sync::Notify, time::timeout};
-
-        #[derive(Default)]
-        struct Inspection {
-            calls: Mutex<Vec<Value>>,
-            entered: Notify,
-            released: Mutex<bool>,
-            release: Condvar,
-            settled: AtomicBool,
-        }
-        impl BrowserMcp for Inspection {
-            fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
-                assert_eq!(tool, "browser_cdp");
-                assert!(args["params"]["expression"].as_str().unwrap().contains("herder.answer_ready.inspect"));
-                assert!(args.get("requestId").is_none());
-                assert_eq!(args["browserId"], "b");
-                assert_eq!(args["tabId"], 7);
-                assert_eq!(args["leaseId"], "owned-lease");
-                self.calls.lock().unwrap().push(args);
-                self.entered.notify_one();
-                let mut released = self.released.lock().unwrap();
-                while !*released { released = self.release.wait(released).unwrap(); }
-                let mut value = proof();
-                value["settled"] = json!(self.settled.load(Ordering::SeqCst));
-                Ok(json!({"result":{"value":value}}))
-            }
-        }
-
         let browser = Arc::new(Inspection::default());
         let context = context(browser.clone());
         context.cleanup_attempted.store(true, Ordering::SeqCst);
@@ -410,6 +410,36 @@ mod owned_tests {
             assert_eq!(options["documentId"], "doc");
             assert_eq!(options["deadlineMs"], 15100);
         }
+    }
+
+    #[tokio::test]
+    async fn cancelled_settle_wait_rejoins_the_same_reconciliation() {
+        let browser = Arc::new(Inspection::default());
+        let context = context(browser.clone());
+        context.cleanup_attempted.store(true, Ordering::SeqCst);
+        assert!(context.probe.set(Probe {
+            document: "doc".into(), deadline_ms: 15100,
+            not_before: Instant::now() - Duration::from_secs(1),
+        }).is_ok());
+        let mut hint = OwnedHint {
+            context: Arc::new(context), worker: None, result: Some(Outcome::Unresolved),
+            retry_not_before: None,
+        };
+        let first = tokio::time::timeout_at(tokio::time::Instant::now(), hint.settle()).await;
+        let entered = timeout(Duration::from_secs(5), browser.entered.notified()).await;
+        let second = tokio::time::timeout_at(tokio::time::Instant::now(), hint.settle()).await;
+        let retained = hint.worker.is_some();
+        let calls_while_held = browser.calls.lock().unwrap().len();
+        browser.settled.store(true, Ordering::SeqCst);
+        *browser.released.lock().unwrap() = true;
+        browser.release.notify_all();
+        hint.settle().await;
+        assert!(entered.is_ok());
+        assert!(first.is_err() && second.is_err());
+        assert!(retained);
+        assert_eq!(calls_while_held, 1);
+        assert!(hint.receipt().is_some());
+        assert_eq!(browser.calls.lock().unwrap().len(), 1);
     }
 
     #[test]

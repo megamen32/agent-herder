@@ -16,8 +16,8 @@ async fn main() -> io::Result<()> {
                 io::Error::other("usage: import_cadence <cadence.json> <herder MCP target>")
             })?;
     let path = PathBuf::from(path).canonicalize()?;
-    let relay =
-        Relay::configured().ok_or_else(|| io::Error::other("configured fleet relay required"))?;
+    let link = Relay::link();
+    let relay = link.relay().map_err(io::Error::other)?;
     let store = Store::new(path);
     for call in prepare(&store, chrono::Utc::now().timestamp_millis(), &target)? {
         let name = call["name"].as_str().unwrap();

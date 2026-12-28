@@ -6,6 +6,8 @@ use herder::{
         opencode::{
             connection::{OpenCodeAuth, OpenCodeConnection},
             create::OpenCodeCreateControl,
+            extension_set,
+            extensions::{self, ExtensionReadError},
             read::{OpenCodeSession, OpenCodeSessionPage, OpenCodeSessionReader},
         },
     },
@@ -14,7 +16,7 @@ use herder::{
         target::{NativeCreateControl, NativeCreateOutcome},
     },
     config,
-    domain::address::{InstanceRef, NodeRef, SessionAddress},
+    domain::{address::{InstanceRef, NodeRef, SessionAddress}, extensions::ExtensionKind},
 };
 use serde_json::{Value, json};
 use std::{env, io};
@@ -41,6 +43,8 @@ const METHODS: &[&str] = &[
     "getRawTranscript",
     "readModelCatalog",
     "listModels",
+    "listExtensions",
+    "applyExtension",
     "createSession",
     "sendMessage",
     "stopSession",
@@ -184,7 +188,7 @@ fn project(method: &str, rows: &[Value], limit: usize) -> Reply {
     Ok(Value::Array(views))
 }
 
-fn session(s: OpenCodeSession) -> Reply {
+fn session(s: OpenCodeSession, has_job: bool) -> Reply {
     let updated = chrono::DateTime::from_timestamp_millis(s.time.updated as i64).ok_or(FAILED)?;
     let mut meta = json!({});
     if let Some(p) = s.parent_session_id {
@@ -195,7 +199,7 @@ fn session(s: OpenCodeSession) -> Reply {
     }
     let status = if s.needs_permission == Some(true) {
         "needs_input"
-    } else if s.time.is_busy() == Some(true) {
+    } else if has_job || s.time.is_busy() == Some(true) {
         "running"
     } else {
         "idle"
@@ -279,6 +283,7 @@ fn valid(id: &str) -> bool {
 
 #[derive(Default)]
 struct Listing {
+    jobs: std::collections::BTreeSet<String>,
     seen: std::collections::HashSet<String>,
     rows: Vec<Value>,
 }
@@ -291,7 +296,8 @@ impl Listing {
     ) -> Result<Option<String>, Fault> {
         for s in page.sessions {
             if cwd.is_none_or(|dir| dir == s.directory) {
-                self.rows.push(session(s)?)
+                let has_job = self.jobs.contains(&s.address.native_session_id);
+                self.rows.push(session(s, has_job)?)
             }
             if self.rows.len() == limit {
                 return Ok(None);
@@ -329,7 +335,7 @@ async fn invoke(peer: &OpenCodeConnection, c: &Call) -> Reply {
             let o: wire::ListSessionsOptions = serde_json::from_value(opts).map_err(|_| BAD)?;
             let limit = o.limit.map_or(50, |n| n.get() as usize);
             let mut cursor = None;
-            let mut listing = Listing::default();
+            let mut listing = Listing { jobs: reader.job_sessions(None).await, ..Default::default() };
             loop {
                 let page = reader
                     .list_recent_sessions(method, cursor.as_deref(), limit.min(100) as u32)
@@ -343,6 +349,26 @@ async fn invoke(peer: &OpenCodeConnection, c: &Call) -> Reply {
         }
         "listModels" | "readModelCatalog" => {
             return model_action(method, &catalog(peer).await.ok_or(FAILED)?, None);
+        }
+        "listExtensions" => {
+            let o: wire::ListExtensionsOptions = serde_json::from_value(opts).map_err(|_| BAD)?;
+            let kinds = o.kind.map_or(ExtensionKind::ALL.to_vec(), |kind| vec![kind]);
+            return match extensions::list(peer, &kinds, o.cwd.as_deref()).await {
+                Ok(rows) => serde_json::to_value(rows).map_err(|_| FAILED),
+                Err(ExtensionReadError::ProjectNotFound) => Err(Fault { message: "Project directory not found", ..BAD }),
+                Err(ExtensionReadError::Unavailable) => Err(FAILED),
+            };
+        }
+        "applyExtension" => {
+            let change = serde_json::from_value(opts).map_err(|_| BAD)?;
+            return match extension_set::apply(peer, &change).await {
+                Ok(receipt) => serde_json::to_value(receipt).map_err(|_| FAILED),
+                Err(code) => Err(Fault {
+                    message: code,
+                    data: Some(json!({"outcome":"not_submitted","notSubmitted":true,"admitted":false,"reason":code})),
+                    ..FAILED
+                }),
+            };
         }
         "createSession" => {
             let o: wire::CreateSessionOptions = serde_json::from_value(opts).map_err(|_| BAD)?;
@@ -359,7 +385,7 @@ async fn invoke(peer: &OpenCodeConnection, c: &Call) -> Reply {
             return created
                 .ok()
                 .filter(|s| s.directory == o.cwd)
-                .and_then(|s| session(s).ok())
+                .and_then(|s| session(s, false).ok())
                 .ok_or(Fault { data: Some(json!({"sessionId":native_session_id})), ..unknown });
         }
         _ => (),
@@ -382,7 +408,7 @@ async fn invoke(peer: &OpenCodeConnection, c: &Call) -> Reply {
             Ok(control::lookup(id, c.params.input_id.as_deref().ok_or(BAD)?, raw["data"].as_array().ok_or(FAILED)?))
         }
         "getSession" => match reader.get_session(&addr, method).await {
-            Ok(s) => session(s),
+            Ok(s) => session(s, reader.has_job(id).await),
             Err(_) if reader.confirms_missing_session(id).await => Ok(Value::Null),
             Err(_) => Err(FAILED),
         },
@@ -424,7 +450,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .map(|p| OpenCodeAuth::new(env::var("OPENCODE_SERVER_USERNAME").unwrap_or_else(|_| "opencode".into()), p));
     let peer = OpenCodeConnection::open(instance, &config, auth).await?;
-    let profile = Profile::new("opencode", METHODS).map_err(|e| e.message)?.with_local_manifest().with_launcher_caps(&["liveEmptyValid", "liveEmptyComplete", "coldErrorRecovery", "stopFence", "operatorQuestion", "suppressNonpersonalNotice", "quotaFallback", "inventory", "nativeInventory"]);
+    let profile = Profile::new("opencode", METHODS).map_err(|e| e.message)?.with_local_manifest().with_launcher_caps(&["liveEmptyValid", "liveEmptyComplete", "coldErrorRecovery", "stopFence", "operatorQuestion", "suppressNonpersonalNotice", "quotaFallback", "inventory", "nativeInventory", "permissionReplyReadbackV1", "permissionReplyDetailV1", "renameSessionExpectedTitleV1"]);
     events::serve(profile.with_synthetic_queue(peer.api().has_synthetic_queue), peer).await?;
     Ok(())
 }

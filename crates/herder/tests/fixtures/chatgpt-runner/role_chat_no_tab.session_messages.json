@@ -1,0 +1,192 @@
+{
+ "args": {
+  "session_ref": "session:658205bab6d4f8df9448eb1a0a302521"
+ },
+ "result": {
+  "native_session_id": "chatgpt::draft%3A637f7f5b-86fe-4e3a-a518-74dc4dc3ea04",
+  "page": {
+   "complete": false,
+   "limitations": [
+    "Показаны последние сообщения. Прежний API не предоставляет курсор для проверки полноты истории."
+   ],
+   "messages": [
+    {
+     "id": "6efea909-def5-44a1-961d-48592da04466",
+     "nativeMessageId": "6efea909-def5-44a1-961d-48592da04466",
+     "parts": [
+      {
+       "text": "продолжай",
+       "type": "text"
+      }
+     ],
+     "role": "user",
+     "sessionId": "chatgpt::draft%3A637f7f5b-86fe-4e3a-a518-74dc4dc3ea04",
+     "text": "продолжай",
+     "timestamp": "2026-12-22T10:38:04.763+00:00"
+    },
+    {
+     "id": "9c72243e-faa7-4cad-850f-373a8d5e4663",
+     "model": "gpt-6-2",
+     "nativeMessageId": "9c72243e-faa7-4cad-850f-373a8d5e4663",
+     "parts": [
+      {
+       "text": "Шаг 1 завершён. Шаги 2 и 3 ожидают выполнения.",
+       "type": "text"
+      }
+     ],
+     "role": "assistant",
+     "sessionId": "chatgpt::draft%3A637f7f5b-86fe-4e3a-a518-74dc4dc3ea04",
+     "text": "Шаг 1 завершён. Шаги 2 и 3 ожидают выполнения.",
+     "timestamp": "2026-12-22T10:38:07.237+00:00"
+    },
+    {
+     "id": "75fb221f-aa26-4e36-af4a-ae72ab1c175b",
+     "nativeMessageId": "75fb221f-aa26-4e36-af4a-ae72ab1c175b",
+     "parts": [
+      {
+       "text": "продолжай",
+       "type": "text"
+      }
+     ],
+     "role": "user",
+     "sessionId": "chatgpt::draft%3A637f7f5b-86fe-4e3a-a518-74dc4dc3ea04",
+     "text": "продолжай",
+     "timestamp": "2026-12-22T10:38:28.113+00:00"
+    },
+    {
+     "id": "23523fa5-29d4-4370-8824-3d14b54430fa",
+     "model": "gpt-6-2",
+     "nativeMessageId": "23523fa5-29d4-4370-8824-3d14b54430fa",
+     "parts": [
+      {
+       "text": "Следующее действие: назвать три рыбы в рабочем чате.",
+       "type": "text"
+      }
+     ],
+     "role": "assistant",
+     "sessionId": "chatgpt::draft%3A637f7f5b-86fe-4e3a-a518-74dc4dc3ea04",
+     "text": "Следующее действие: назвать три рыбы в рабочем чате.",
+     "timestamp": "2026-12-22T10:38:30.071+00:00"
+    },
+    {
+     "id": "d574fb07-97d0-431d-b7f6-c3952361c3f7",
+     "nativeMessageId": "d574fb07-97d0-431d-b7f6-c3952361c3f7",
+     "parts": [
+      {
+       "text": "продолжай",
+       "type": "text"
+      }
+     ],
+     "role": "user",
+     "sessionId": "chatgpt::draft%3A637f7f5b-86fe-4e3a-a518-74dc4dc3ea04",
+     "text": "продолжай",
+     "timestamp": "2026-12-22T10:38:38.652+00:00"
+    },
+    {
+     "id": "06bae14d-a151-4371-84f7-b3b7cc6298b6",
+     "model": "gpt-6-2",
+     "nativeMessageId": "06bae14d-a151-4371-84f7-b3b7cc6298b6",
+     "parts": [
+      {
+       "text": "Блокер: результат второго шага не получен.",
+       "type": "text"
+      }
+     ],
+     "role": "assistant",
+     "sessionId": "chatgpt::draft%3A637f7f5b-86fe-4e3a-a518-74dc4dc3ea04",
+     "text": "Блокер: результат второго шага не получен.",
+     "timestamp": "2026-12-22T10:38:41.370+00:00"
+    },
+    {
+     "id": "2dd0b68d-a91f-4a07-8870-da4200b34879",
+     "nativeMessageId": "2dd0b68d-a91f-4a07-8870-da4200b34879",
+     "parts": [
+      {
+       "text": "продолжай",
+       "type": "text"
+      }
+     ],
+     "role": "user",
+     "sessionId": "chatgpt::draft%3A637f7f5b-86fe-4e3a-a518-74dc4dc3ea04",
+     "text": "продолжай",
+     "timestamp": "2026-12-22T10:38:51.535+00:00"
+    },
+    {
+     "id": "b1b0f01d-0c09-4515-919a-e7a7694a2da5",
+     "model": "gpt-6-2",
+     "nativeMessageId": "b1b0f01d-0c09-4515-919a-e7a7694a2da5",
+     "parts": [
+      {
+       "text": "Сводка без изменений. Новых данных нет.",
+       "type": "text"
+      }
+     ],
+     "role": "assistant",
+     "sessionId": "chatgpt::draft%3A637f7f5b-86fe-4e3a-a518-74dc4dc3ea04",
+     "text": "Сводка без изменений. Новых данных нет.",
+     "timestamp": "2026-12-22T10:38:52.721+00:00"
+    },
+    {
+     "id": "f7c04005-82df-4537-9734-3601c2fa5dce",
+     "nativeMessageId": "f7c04005-82df-4537-9734-3601c2fa5dce",
+     "parts": [
+      {
+       "text": "Извлеки цель из данных. Если она неясна, верни пустую строку.\n{\"goal\":null,\"hint\":null,\"history\":[{\"attachments\":[],\"create_time\":null,\"id\":\"4a10870f-622b-448c-973e-3030aec12198\",\"model\":null,\"role\":\"user\",\"text\":\"Задача из трёх шагов, по одному шагу за ход, после каждого шага останавливайся и пиши «ШАГ N ГОТОВ»: 1) назови три цвета; 2) назови три формы; 3) назови три размера. После третьего шага напиши «ГОТОВО».\"}],\"human\":[],\"result\":\"Красный, синий, зелёный.\\n\\nШАГ 1 ГОТОВ\"}",
+       "type": "text"
+      }
+     ],
+     "role": "user",
+     "sessionId": "chatgpt::draft%3A637f7f5b-86fe-4e3a-a518-74dc4dc3ea04",
+     "text": "Извлеки цель из данных. Если она неясна, верни пустую строку.\n{\"goal\":null,\"hint\":null,\"history\":[{\"attachments\":[],\"create_time\":null,\"id\":\"4a10870f-622b-448c-973e-3030aec12198\",\"model\":null,\"role\":\"user\",\"text\":\"Задача из трёх шагов, по одному шагу за ход, после каждого шага останавливайся и пиши «ШАГ N ГОТОВ»: 1) назови три цвета; 2) назови три формы; 3) назови три размера. После третьего шага напиши «ГОТОВО».\"}],\"human\":[],\"result\":\"Красный, синий, зелёный.\\n\\nШАГ 1 ГОТОВ\"}",
+     "timestamp": "2026-12-22T17:49:39.032+00:00"
+    },
+    {
+     "id": "8640c466-abb0-4231-ac09-3b0d15eec652",
+     "model": "gpt-6-2",
+     "nativeMessageId": "8640c466-abb0-4231-ac09-3b0d15eec652",
+     "parts": [
+      {
+       "text": "Назвать три цвета, три формы и три размера, выполняя строго один шаг за ход. После каждого шага останавливаться и писать «ШАГ N ГОТОВ», после третьего — «ГОТОВО».",
+       "type": "text"
+      }
+     ],
+     "role": "assistant",
+     "sessionId": "chatgpt::draft%3A637f7f5b-86fe-4e3a-a518-74dc4dc3ea04",
+     "text": "Назвать три цвета, три формы и три размера, выполняя строго один шаг за ход. После каждого шага останавливаться и писать «ШАГ N ГОТОВ», после третьего — «ГОТОВО».",
+     "timestamp": "2026-12-22T17:49:41.292+00:00"
+    },
+    {
+     "id": "9b1d23a9-c864-46ae-85a3-7dac1806ef1f",
+     "nativeMessageId": "9b1d23a9-c864-46ae-85a3-7dac1806ef1f",
+     "parts": [
+      {
+       "text": "Извлеки цель из данных. Если она неясна, верни пустую строку.\n{\"goal\":null,\"hint\":null,\"history\":[{\"attachments\":[],\"completionStatus\":\"finished_successfully\",\"create_time\":1797976657.152,\"id\":\"67003b17-20f7-4625-bb74-4035421d02d4\",\"model\":null,\"role\":\"user\",\"text\":\"Задача из трёх шагов, по одному шагу за ход, после каждого шага останавливайся и пиши «ШАГ N ГОТОВ»: 1) назови три планеты; 2) назови три реки; 3) назови три горы. После третьего шага напиши «ГОТОВО».\"}],\"human\":[],\"result\":\"Меркурий, Венера, Марс.\\n\\nШАГ 1 ГОТОВ\"}",
+       "type": "text"
+      }
+     ],
+     "role": "user",
+     "sessionId": "chatgpt::draft%3A637f7f5b-86fe-4e3a-a518-74dc4dc3ea04",
+     "text": "Извлеки цель из данных. Если она неясна, верни пустую строку.\n{\"goal\":null,\"hint\":null,\"history\":[{\"attachments\":[],\"completionStatus\":\"finished_successfully\",\"create_time\":1797976657.152,\"id\":\"67003b17-20f7-4625-bb74-4035421d02d4\",\"model\":null,\"role\":\"user\",\"text\":\"Задача из трёх шагов, по одному шагу за ход, после каждого шага останавливайся и пиши «ШАГ N ГОТОВ»: 1) назови три планеты; 2) назови три реки; 3) назови три горы. После третьего шага напиши «ГОТОВО».\"}],\"human\":[],\"result\":\"Меркурий, Венера, Марс.\\n\\nШАГ 1 ГОТОВ\"}"
+    },
+    {
+     "id": "54b5dfbd-491f-44d1-b10c-e862b433c607",
+     "nativeMessageId": "54b5dfbd-491f-44d1-b10c-e862b433c607",
+     "parts": [
+      {
+       "text": "Назвать три планеты, три реки и три горы, выполняя строго один шаг за ход. После каждого шага останавливаться и писать «ШАГ N ГОТОВ», после третьего — «ГОТОВО».",
+       "type": "text"
+      }
+     ],
+     "role": "assistant",
+     "sessionId": "chatgpt::draft%3A637f7f5b-86fe-4e3a-a518-74dc4dc3ea04",
+     "text": "Назвать три планеты, три реки и три горы, выполняя строго один шаг за ход. После каждого шага останавливаться и писать «ШАГ N ГОТОВ», после третьего — «ГОТОВО»."
+    }
+   ],
+   "next_cursor": null
+  },
+  "reference_kind": "session_ref",
+  "requested_reference": "session:658205bab6d4f8df9448eb1a0a302521",
+  "session_ref": "session:658205bab6d4f8df9448eb1a0a302521"
+ },
+ "tool": "session_messages"
+}

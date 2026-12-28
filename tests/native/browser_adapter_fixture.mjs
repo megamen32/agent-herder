@@ -9,20 +9,21 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { buffer as readBytes, json as readJson } from "node:stream/consumers";
-import { build as buildExtension } from "../../integrations/chrome/agent-herder/build.mjs";
+import { buffer as readBytes, json as readJson } from "node:stream/consumers"; import { eventStream, conversationRequestBody } from "./browser_fixture_event_stream.mjs";
+import { build as buildExtension } from "../../integrations/chrome/agent-herder/build.mjs"; import { initialPickerState, modelPickerHtml } from "./fixture_model_picker.mjs"; import { createDots } from "./fixture_dots.mjs";
 
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright-core");
 const [harness, originPort, evidenceDir, ...options] = process.argv.slice(2);
-let useExtension = false;
-let replyMode;
+let useExtension = false, useBezbrowser = false, modelPicker = false, dotsOn = false, dotsLocale = "en", replyMode;
 for (let i = 0; i < options.length; i++) {
-  if (options[i] === "--echo") replyMode = options[i];
-  else if (options[i] === "--extension") useExtension = true;
+  if (["--echo", "--repeat"].includes(options[i])) replyMode = options[i];
+  else if (options[i] === "--extension") useExtension = true; else if (options[i] === "--bezbrowser") useBezbrowser = true; else if (options[i] === "--model-picker") modelPicker = true; else if (options[i] === "--dots") dotsOn = true;
+  else if (options[i] === "--dots-ru") { dotsOn = true; dotsLocale = "ru"; }
   else throw Error("unknown fixture option: " + options[i]);
 }
 const origin = { chatgpt: "https://chatgpt.com", zai: "https://chat.z.ai" }[harness];
 assert.ok(origin && /^[1-9]\d*$/.test(originPort));
+assert.ok(!useExtension || harness === "zai", "Herder extension transport is Z.ai only");
 const { hostname } = new URL(origin);
 const fixtures = new URL("../../acceptance/native/", import.meta.url);
 const seeds = JSON.parse(await readFile(new URL("z-ai/recent-two-chats.json", fixtures)));
@@ -31,8 +32,8 @@ const seedIds = [
   "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
 ];
 const accountName = "local-" + harness + "-fixture";
-let account = accountName;
-const chats = new Map();
+let account = accountName; const dots = createDots(dotsOn, () => account, dotsLocale);
+const chats = new Map(), chatCreated = new Map();
 const sends = [];
 const files = new Map();
 const uploads = [];
@@ -60,8 +61,7 @@ function storeFile(name, mime_type, bytes) {
   return meta;
 }
 
-// These originals exist only at the provider. A local cache of sent inputs
-// cannot satisfy a download from the assistant's message.
+// These originals exist only at the provider: a local cache of sent inputs cannot satisfy a download.
 const replyOriginals = [
   { name: "answer.png", mime_type: "image/png",
     data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADUlEQVR4nGNwOWMMRAAI/gKHQDGqxAAAAABJRU5ErkJggg==" },
@@ -76,8 +76,8 @@ function zaiRunStatus(id) {
 
 function inventory() {
   return [...chats.keys()].map((id, i) => ({
-    id, title: "Fixture " + (i + 1), create_time: 1700000000 + i,
-    update_time: 1700000000 + i, updated_at: 1700000000 + i,
+    id, title: "Fixture " + (i + 1), create_time: chatCreated.get(id) ?? 1700000000 + i,
+    update_time: chatCreated.get(id) ?? 1700000000 + i, updated_at: chatCreated.get(id) ?? 1700000000 + i,
     ...(harness === "chatgpt" ? { async_status: active.has(id) ? 1 : 0 }
       : { last_run: { status: zaiRunStatus(id) } }),
   }));
@@ -97,7 +97,7 @@ function chatgptConversation(id, rows) {
     mapping[row.id] = { id: row.id, parent, children: [], message: {
       id: row.id, author: { role: row.role }, create_time: row.time ?? 1700000000 + i,
       content: { content_type: images.length ? "multimodal_text" : "text", parts: [...images, row.text] },
-      metadata: { attachments: attached.map(({ id, name, mime_type, size }) => ({ id, name, mime_type, size })) },
+      metadata: { attachments: attached.map(({ id, name, mime_type, size }) => ({ id, name, mime_type, size })), ...(row.model ? { model_slug: row.model } : {}) },
       status: row.httpStatus === 429 ? "failed" : running ? "in_progress" : "finished_successfully",
       end_turn: !running && row.httpStatus !== 429, recipient: "all",
     } };
@@ -133,7 +133,14 @@ function zaiMessages(id, rows) {
 
 // Runs in Chrome. Only actual File objects from the picker's change event
 // reach the upload endpoint, and only form submission links them to a message.
-function installPage(harness, initialRows, activeInput, supersede) {
+function installPage(harness, initialRows, activeInput, supersede, pageData, conversationRequestBody) {
+  if (pageData) {
+    window.__reactRouterDataRouter={state:{loaderData:{root:{sidebarHistory:pageData.sidebar}}}};
+    if (pageData.conversation) {
+      const data=pageData.conversation, at=Date.now();
+      document.querySelector("main")["__reactFiber$fixture"]={return:null,memoizedProps:{client:{getQueryCache:()=>({getAll:()=>[{queryKey:["chatgpt-conversation",data.conversation_id],isActive:()=>true,state:{status:"success",isInvalidated:false,fetchStatus:"idle",data,dataUpdatedAt:at}}]})}}};
+    }
+  }
   const form = document.querySelector("form");
   const composer = form.querySelector("[contenteditable],textarea");
   const picker = document.querySelector("input[type=file]");
@@ -160,7 +167,7 @@ function installPage(harness, initialRows, activeInput, supersede) {
     const node = document.createElement("article");
     node.className = row.role + "-message";
     node.dataset.messageAuthorRole = row.role;
-    node.dataset.messageId = row.id;
+    node.dataset.messageId = row.id; if (harness === "chatgpt" && row.role === "user") node.dataset.acceptedPromptId = row.id; // the site marks the bubble it accepted
     node.id = "message-" + row.id;
     node.textContent = row.text;
     for (const file of row.files ?? []) {
@@ -228,14 +235,13 @@ function installPage(harness, initialRows, activeInput, supersede) {
   form.onsubmit = async event => {
     event.preventDefault();
     if (submit.disabled || activeInput) return;
-    const result = await post("/__fixture/send", {
-      id: chatId(), text: composer.value ?? composer.innerText, files: uploaded.slice(),
-    });
+    const result = await post("/__fixture/send", { id: chatId(), text: composer.value ?? composer.innerText, files: uploaded.slice(), model: document.querySelector("[data-model-slug]")?.dataset.modelSlug ?? null });
+    if (harness === "chatgpt") { await (await fetch("/backend-api/f/conversation", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(conversationRequestBody(chatId(), result)) })).text(); const data = await fetch("/backend-api/conversation/" + result.id).then(r => r.ok ? r.json() : null, () => null); if (data) document.querySelector("main")["__reactFiber$fixture"] = { return: null, memoizedProps: { client: { getQueryCache: () => ({ getAll: () => [{ queryKey: ["chatgpt-conversation", result.id], isActive: () => true, state: { status: "success", isInvalidated: false, fetchStatus: "idle", data, dataUpdatedAt: Date.now() } }] }) } } }; } // the page then holds the chat it made, as the site does in its query cache
     history.replaceState({}, "", "/c/" + result.id);
     if ("value" in composer) composer.value = ""; else composer.textContent = "";
     uploaded.length = 0;
     chips.replaceChildren();
-    result.rows.forEach(append);
+    if (!result.withholdVisibleReceipt) result.rows.forEach(append);
     activeInput = result.activeInput;
     controls();
   };
@@ -264,16 +270,18 @@ function renderPage(id) {
   const stop = harness === "chatgpt"
     ? '<button type="button" data-testid="stop-button" aria-label="Stop generating" hidden>Stop</button>'
     : '<button type="button" hidden><span class="block size-3 rounded-xs bg-text-inverted">■</span></button>';
-  const state = JSON.stringify([harness, chats.get(id) ?? [], active.get(id) ?? null, supersedeOnInput === id])
+  const pageData=useBezbrowser?{sidebar:{accountId:account,chats:{offset:0,total:chats.size,items:inventory()}},
+    conversation:chats.has(id)?chatgptConversation(id,chats.get(id)):null}:null;
+  const state = JSON.stringify([harness, chats.get(id) ?? [], active.get(id) ?? null, supersedeOnInput === id, pageData])
     .replaceAll("<", "\\u003c");
   const picker = harness === "chatgpt" ? '<input id="upload-files" type="file" multiple hidden>'
     : '<input type="file" multiple hidden>';
-  return `<!doctype html><meta charset="utf-8"><title>Local browser fixture</title>
-    <nav id="chat-group-tab-zai-web"></nav><main></main>
+  return `<!doctype html>${harness === "chatgpt" && (modelPicker || useBezbrowser) ? `<html data-theme-account-id="${account}" data-theme-user-id="fixture-user">` : ""}<meta charset="utf-8"><title>Local browser fixture</title>
+    <nav id="chat-group-tab-zai-web"></nav><main></main>${harness === "chatgpt" && modelPicker ? modelPickerHtml(initialPickerState()) : ""}
     ${harness === "zai" ? picker : ""}<form>${composer}${harness === "chatgpt" ? picker : ""}
     <div class="attachments${harness === "zai" ? " _upload-files-scope" : ""}"></div>
     <button id="send-message-button" data-testid="send-button" aria-label="Send message" type="submit">Send</button>${stop}</form>
-    <script>(${installPage})(...${state});</script>`;
+    <script>(${installPage})(...${state}, (${conversationRequestBody}));</script>`;
 }
 
 async function serve(request, response) {
@@ -289,7 +297,8 @@ async function serve(request, response) {
     count("withheldReceipt");
     return json({ error: "fixture receipt unavailable" }, 503);
   };
-  if (url.origin === origin) {
+  if (url.origin === origin) { if (harness === "chatgpt" && await dots.route(method, path, request, json, response)) return;
+    if (method === "GET" && path === "/chat") return response.writeHead(302, { location: "/" }).end();
     if (method === "GET" && (path === "/" || /^\/c\/[a-f\d-]+$/.test(path))) {
       count("document");
       documents.push(path);
@@ -322,31 +331,33 @@ async function serve(request, response) {
       active.delete(id);
       return json({ stopped: true });
     }
+    if (harness === "chatgpt" && method === "POST" && path === "/backend-api/f/conversation") { const want = (await readJson(request)).fixture_chat; return eventStream(response, sends.findLast(x => x.id === want), receiptUnavailable); }
     if (method === "POST" && path === "/__fixture/send") {
       count("submit");
-      const { id: addressed, text, files: selected } = await readJson(request);
+      const { id: addressed, text, files: selected, model } = await readJson(request);
       const id = addressed ?? randomUUID();
       if (addressed && !chats.has(id)) return json({ error: "unknown conversation" }, 404);
       if (active.has(id)) return json({ error: "chat is generating" }, 409);
-      const turn = sends.length + 1;
+      const turn = sends.length + 1, now = Date.now() / 1000; // real clock: first-send receipts must be within minutes of the click
       const attached = selected.map(key => files.get(key).meta);
       if (!text.trim() && (harness === "zai" || !attached.length)) return json({ error: "empty submit" }, 400);
       const replyFiles = !addressed && attached.length
         ? replyOriginals.map(f => storeFile(f.name, f.mime_type, Buffer.from(f.data_base64, "base64"))) : [];
       const rows = [
-        { id: randomUUID(), role: "user", text, files: attached },
-        { id: randomUUID(), role: "assistant", text: replyMode === "--echo" ? "Fixture received " + text : "Fixture answer " + turn, files: replyFiles },
+        { id: randomUUID(), role: "user", text, files: attached, time: now },
+        { id: randomUUID(), role: "assistant", text: replyMode === "--echo" ? "Fixture received " + text : "Fixture answer " + turn, files: replyFiles, time: now + 0.001, model },
       ];
+      if (replyMode === "--repeat") rows[1].text = "E2E-OK 42";
       if (failNext) {
         Object.assign(rows[1], {httpStatus: 429, time: Date.now() / 1000, text: "Fixture provider returned HTTP 429"});
         failNext = false;
       }
-      sends.push({ id, addressed, account, rows });
-      if (!addressed) chats.set(id, []);
+      sends.push({ id, addressed, account, rows, model });
+      if (!addressed) { chats.set(id, []); chatCreated.set(id, now); }
       chats.get(id).push(...rows);
       if (holdNext) active.set(id, rows[0].id);
       holdNext = false;
-      return json({ id, rows, activeInput: active.get(id) ?? null });
+      return json({ id, rows, activeInput: active.get(id) ?? null, withholdVisibleReceipt: useBezbrowser && receiptUnavailable(id) });
     }
     // Both download services identify the original by file ID alone. The
     // adapter must prove chat/message membership before contacting one.
@@ -509,7 +520,7 @@ try {
       AHAP_BROWSER_ACCOUNT_SCOPE: scope,
     };
   } else {
-    browser = await chromium.launch({ channel: "chrome", headless: true, args: launchArgs });
+    browser = await chromium.launch({ channel: "chrome", headless: true, args: launchArgs, executablePath: process.env.HERDER_FIXTURE_CHROMIUM || undefined });
     context = await browser.newContext({ serviceWorkers: "block" });
   }
   context.on("request", request => {
@@ -570,27 +581,15 @@ try {
         }
         break;
       }
-      case "snapshot": result = { sends, requests, uploads, downloads, stops, active: Object.fromEntries(active),
+      case "snapshot": result = { dots: dots.snapshot(), sends, requests, uploads, downloads, stops, active: Object.fromEntries(active),
         chatIds: [...chats.keys()], submitClicks: await page.evaluate(() => Number(localStorage.getItem("fixtureSubmitClicks"))),
         extensionCalls: worker ? await worker.evaluate(() => globalThis.fixtureCalls) : null,
-        documents, unexpected, extension: useExtension, superseded, pinnedRoute: new URL(page.url()).pathname }; break;
-      case "loseExtensionAck":
-        await worker.evaluate(() => {
-          const send = WebSocket.prototype.send;
-          WebSocket.prototype.send = function (data) {
-            const reply = JSON.parse(data);
-            if (reply?.ok && reply.result?.status === "sent" && reply.result?.messageId) {
-              WebSocket.prototype.send = send;
-              this.close();
-              return;
-            }
-            return send.call(this, data);
-          };
-        });
-        result = true;
-        break;
-      case "switchAccount": account = accountName + "-other"; result = true; break;
-      case "holdNext": holdNext = true; result = true; break;
+        documents, unexpected, extension: useExtension, bezbrowser: useBezbrowser, superseded, pinnedRoute: new URL(page.url()).pathname }; break;
+      case "switchAccount":
+        account = accountName + "-other";
+        if (useBezbrowser) for (const tab of context.pages()) await tab.evaluate(id=>document.documentElement.dataset.themeAccountId=id, account);
+        result = true; break;
+      case "holdNext": holdNext = true; result = true; break; case "dotDraft": result = dots.draft(params.text); break;
       case "failNext": failNext = true; result = true; break;
       case "supersedeOnInput": supersedeOnInput = params.id; result = true; break;
       case "failedTurn": {
@@ -601,6 +600,18 @@ try {
           httpStatus: 429, time: Date.now() / 1000};
         rows.push(input, failed);
         result = {inputId: input.id, turnId: failed.id, httpStatus: failed.httpStatus};
+        break;
+      }
+      case "mountChat": {
+        assert.ok(useBezbrowser && chats.has(params.id), "mount only an exact synthetic ChatGPT chat");
+        const url=origin+"/c/"+params.id, tabs=context.pages().filter(tab=>tab.url()===url);
+        assert.ok(tabs.length<=1, "ambiguous synthetic chat tab");
+        const mounted=tabs[0]??await context.newPage();
+        await mounted.goto(url);
+        result=await mounted.evaluate(()=>{
+          const data=document.querySelector("main")?.["__reactFiber$fixture"]?.memoizedProps?.client?.getQueryCache().getAll()[0]?.state?.data;
+          return {id:data?.conversation_id,head:data?.current_node};
+        });
         break;
       }
       case "withholdReceipt":

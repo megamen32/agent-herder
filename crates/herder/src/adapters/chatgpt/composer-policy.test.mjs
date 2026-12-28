@@ -33,6 +33,20 @@ test('fresh baseline uses only prior evidence, even when the new prompt matches'
     assert.equal(editor.value, allowed ? '' : value);
   }
 });
+test('a leftover of a refused fill is taken out of the chat it was typed into, and of no other', async () => {
+  for (const [id, shown, expected] of [['chat', 'chat', true], ['chat', 'other', false], [null, 'chat', false]]) {
+    const form = {querySelector: () => null};
+    const editor = {value: 'ours', closest: () => form, getAttribute: () => null, focus() {},
+      select() { this.selectionStart = 0; this.selectionEnd = this.value.length; }};
+    const document = {activeElement: editor, querySelector: () => null, querySelectorAll: () => [],
+      execCommand() { editor.value = ''; }};
+    const run = runInNewContext(source + '\nuseChatGptComposer', {document, setTimeout: f => f()});
+    const result = await run({op: 'clearDraft', scope: 'one', id, text: 'ours'}, {exact: target => target === shown,
+      surface: () => ({editor, buttons: []}), sameAccount: async () => assert.fail('native already authenticated explicit cleanup')});
+    assert.equal(result, expected, `${id} on ${shown}`);
+    assert.equal(editor.value, expected ? '' : 'ours');
+  }
+});
 test('home cleanup rechecks the selected editor immediately before delete', async () => {
   for (const change of ['foreign', 'attachment', 'route', 'selection', 'retyped', 'none']) {
     let route = true, attached = false, deletes = 0;
@@ -136,6 +150,24 @@ test('a send is neither held nor refused when the mode switch is gone', async ()
   assert.equal(await run({...request, op: 'click'}, api), true);
   assert.equal(clicked, 1);
 });
+test('a fill retries while a fresh editor ignores the insert and gives up only after the last try', async () => {
+  for (const [ignored, filled] of [[0, true], [3, true], [50, 'refused:input_ignored']]) {
+    let listener, calls = 0;
+    const form = {querySelector: () => null, addEventListener() {}};
+    const editor = {innerText: '', textContent: '', closest: () => form, getAttribute: () => null,
+      focus() { document.activeElement = this; }, addEventListener(_, fn) { listener = fn; }, removeEventListener() {}};
+    const button = {form, getAttribute: key => key === 'type' ? 'submit' : null, click() {}};
+    const document = {querySelector: () => null, querySelectorAll: () => [], addEventListener() {},
+      execCommand(_, __, value) { if (++calls > ignored) { editor.innerText = editor.textContent = value; listener(); } }};
+    const run = runInNewContext(source + '\nuseChatGptComposer', {document, navigation: {addEventListener() {}},
+      AbortController, setTimeout: f => f()});
+    const api = {exact: () => true, surface: () => ({editor, buttons: [button]}), sameAccount: async () => true,
+      visible: () => true, firstInventory: read => read(), list: async () => ({items: []}), fail: (_, reason) => { throw Error(reason); }};
+    const request = {scope: 'one', id: null, text: 'hello', ticket: 'ticket'};
+    await run({...request, op: 'baseline'}, api);
+    assert.equal(await run({...request, op: 'fill'}, api), filled, `ignored ${ignored}`);
+  }
+});
 test('Chrome paragraphs preserve blank lines and code indentation without flattening rich drafts', () => {
   const p = textContent => ({tagName: 'P', textContent, children: textContent ? [] : [{tagName: 'BR'}]});
   const childNodes = [p('Код'), p(''), p('  a < b')];
@@ -182,6 +214,17 @@ test('a fresh home editor can appear before its busy control settles', () => {
     [true, true, true, true], [true, true, false, false],
     [false, true, true, false], [false, false, false, true],
   ]) assert.equal(composer.waitForComposer(home, {editor, busy}), wait);
+});
+
+test('a fresh home editor that is in the DOM but not yet usable is still waited for', () => {
+  // [home, editor, busy, usable, wait]: usable = controls(target).editor exists (form present, not disabled).
+  for (const [home, editor, busy, usable, wait] of [
+    [true, true, false, false, true],   // hydrating: editor visible, no form or still disabled
+    [true, true, false, true, false],   // settled
+    [true, false, false, true, true],   // no editor yet
+    [false, true, false, false, false], // an existing conversation keeps its old, immediate decision
+    [true, true, true, true, true],
+  ]) assert.equal(composer.waitForComposer(home, {editor, busy}, usable), wait, JSON.stringify({home, editor, busy, usable}));
 });
 
 test('baseline identifies the first blocker without exposing composer content', () => {
@@ -322,4 +365,90 @@ test('partial-inventory first-send receipt allows clock skew in either direction
     ['missing click time', {clickedMs: undefined}, false],
     ['non-finite click time', {clickedMs: Infinity}, false],
   ]) assert.equal(composer.firstSendReceiptFresh({...facts, ...overrides}), expected, name);
+});
+test('an unconfirmed click blocks the tab only until it is old enough', () => {
+  const clicked = 1_000_000, old = clicked + 120_000;
+  for (const [state, expected] of [
+    [{}, false],
+    [{outsideSend: true, nowMs: old * 9}, true],
+    [{batchPending: true, nowMs: old * 9}, true],
+    [{clicked, confirmed: true, nowMs: clicked + 1}, false],
+    [{clicked, nowMs: clicked + 1}, true],
+    [{clicked, nowMs: old - 1}, true],
+    [{clicked, nowMs: old}, false],
+    [{clicked, nowMs: old * 9}, false],
+    [{clicked: true, nowMs: old * 9}, true],
+  ]) assert.equal(composer.submissionUnsettled(state), expected, JSON.stringify(state));
+});
+test('a click is settled once the page accepted a newer user message', () => {
+  const clicked = 1_000, nowMs = 5_000;
+  assert.equal(composer.landedSince(new Set(['a']), ['a']), false);
+  assert.equal(composer.landedSince(new Set(['a']), ['a', 'b']), true);
+  assert.equal(composer.landedSince(undefined, ['b']), false);
+  for (const [state, expected] of [
+    [{clicked, nowMs}, true],
+    [{clicked, nowMs, landed: true}, false],
+    [{clicked, nowMs, confirmed: true}, false],
+    [{clicked, nowMs: clicked + 120_000}, false],
+    [{clicked, nowMs, landed: true, outsideSend: true}, true],
+    [{clicked, nowMs, landed: true, batchPending: true}, true],
+  ]) assert.equal(composer.submissionUnsettled(state), expected, JSON.stringify(state));
+});
+
+// The page's own suggestion lives in an inert ProseMirror widget inside the editor (live 22.12, pro100: "продолжай" +
+// "Press Tab to accept" made every deliver into the chat refuse with draft_present).
+const text = data => ({nodeType: 3, data});
+const node = (tag, attrs, children = []) => ({
+  nodeType: 1, tagName: tag, children: children.filter(child => child.nodeType === 1), childNodes: children,
+  classList: {contains: name => (attrs.class ?? '').split(' ').includes(name)},
+  hasAttribute: name => name in attrs, getAttribute: name => attrs[name] ?? null,
+  get textContent() { return children.map(child => child.nodeType === 3 ? child.data : child.textContent).join(''); },
+  get innerText() { return this.textContent; },
+});
+const suggestion = () => node('SPAN', {class: 'select-none ProseMirror-widget', 'data-cumberbatch': '', inert: '', 'aria-hidden': 'true', contenteditable: 'false'},
+  [node('SPAN', {}, [text('продолжай')]), node('SPAN', {}, [text('Press Tab to accept')])]);
+const editorOf = paragraphs => {
+  const editor = node('DIV', {contenteditable: 'true'}, paragraphs);
+  editor.querySelector = selector => paragraphs.flatMap(p => p.children).find(child => selector.includes('.ProseMirror-widget') && child.classList.contains('ProseMirror-widget')) ?? null;
+  return editor;
+};
+test('a suggestion of the page alone leaves the composer empty', () => {
+  const editor = editorOf([node('P', {'data-empty-paragraph': 'true'}, [suggestion(), node('BR', {})])]);
+  assert.equal(composer.isEmpty(editor), true);
+  assert.equal(composer.composerText(editor), '');
+  assert.equal(composer.draft(editor), '');
+});
+test('a real draft next to the suggestion is the draft, and only the draft', () => {
+  const editor = editorOf([node('P', {}, [text('мой черновик'), suggestion()])]);
+  assert.equal(composer.isEmpty(editor), false);
+  assert.equal(composer.composerText(editor), 'мой черновик');
+  assert.equal(composer.draft(editor), 'мой черновик');
+});
+test('our own text matches after typing even with the suggestion still shown', () => {
+  const editor = editorOf([node('P', {}, [text('первая'), suggestion()]), node('P', {}, [text('вторая')])]);
+  assert.equal(composer.draft(editor), 'первая\nвторая');
+});
+// The icon the site draws in front of every link is a widget too: a pasted prompt of several lines with a link read back
+// without its line breaks and was refused (live 26.12, maha).
+test('a text with a link and its icon keeps its line breaks', () => {
+  const literal = (...parts) => node('SPAN', {'data-prompt-literal-paste': ''}, parts);
+  const url = 'https://a.example/b_c';
+  const icon = node('SPAN', {class: 'x ProseMirror-widget', 'aria-hidden': 'true', contenteditable: 'false'}, [node('SPAN', {})]);
+  const link = node('SPAN', {'data-rich-text-generated-autolink': '', 'text-link-href': url}, [node('SPAN', {}, [literal(icon, text(url))])]);
+  const br = () => node('BR', {}), last = () => node('BR', {class: 'ProseMirror-trailingBreak'});
+  for (const [children, expected] of [
+    [[literal(text('раз'), br(), br(), text('два'), br()), link, literal(br(), text('три'))], `раз\n\nдва\n${url}\nтри`],
+    [[literal(text('см. ')), link, literal(br()), last()], `см. ${url}\n`],
+    [[link], url],
+  ]) {
+    const editor = editorOf([node('P', {}, children)]);
+    editor.querySelector = selector => selector.includes('.ProseMirror-widget') ? icon : null;
+    assert.equal(composer.draft(editor), expected);
+  }
+});
+test('a foreign draft is never confused with the suggestion and a plain value editor is unchanged', () => {
+  assert.equal(composer.isEmpty({value: ''}), true);
+  assert.equal(composer.isEmpty({value: 'чужой'}), false);
+  assert.equal(composer.draft({value: 'чужой'}), 'чужой');
+  assert.equal(composer.isEmpty(editorOf([node('P', {}, [text('чужой черновик')])])), false);
 });

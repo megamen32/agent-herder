@@ -1,14 +1,17 @@
 use super::native::{message, transcript};
+pub(super) mod limit;
+use super::times::{ended, said_at, time_coverage, timed};
 use crate::{
     adapters::ahap_dispatch::{Call, Fault},
     application::claude_web_parent::valid_session,
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{Client, redirect::Policy};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{collections::BTreeMap, path::{Path, PathBuf}, time::Duration};
 
 const API: &str = "https://api.anthropic.com/v1/sessions/";
-const ERROR: Fault = Fault { code: -32000, message: "Claude Web unavailable or result unknown", data: None };
+pub(super) const ERROR: Fault = Fault { code: -32000, message: "Claude Web unavailable or result unknown", data: None };
 
 pub(super) fn web_id(id: &str) -> bool {
     id.starts_with("session_") && valid_session(id)
@@ -16,12 +19,13 @@ pub(super) fn web_id(id: &str) -> bool {
 
 pub(super) fn session(row: &Value, now: &str) -> Option<Value> {
     let id = row["id"].as_str().filter(|s| web_id(s))?;
-    let status = if row["connection_status"] == "connected" { "running" } else { "stopped" };
+    // A session without a live container still accepts messages: nobody stopped it.
+    let status = if row["connection_status"] == "connected" { "running" } else { "idle" };
     let mut value = json!({"id":id,"harness":"claude","hostId":"claude-web","status":status,
         "needsPermission":false,"cwd":row["session_context"]["cwd"].as_str().unwrap_or_default(),
         "title":row["title"].as_str().filter(|s| !s.is_empty()).unwrap_or("Untitled session"),
         "lastActivity":row["updated_at"].as_str().or(row["created_at"].as_str()).unwrap_or(now),
-        "meta":{"claudeWeb":true,"origin":row["origin"],"parentSessionId":row["parent_session_id"]}});
+        "meta":{"claudeWeb":true,"createdAt":row["created_at"],"origin":row["origin"],"parentSessionId":row["parent_session_id"]}});
     if row["configured_model"].is_string() {
         value["model"] = row["configured_model"].clone();
     }
@@ -35,13 +39,36 @@ pub(super) fn children(rows: &[Value], parent: &str, now: &str) -> BTreeMap<Stri
         .collect()
 }
 
-struct Web {
+#[derive(Clone)]
+pub(super) struct Web {
     client: Client,
     token: String,
-    api: String,
+    pub(super) api: String,
+    /// Where the rooms that no list shows are kept.
+    pub(super) rooms: Option<PathBuf>,
+    /// How long one chat is read back for.
+    patience: Duration,
 }
+
+/// A long chat holds thousands of events between a few messages. What was found
+/// in time is an answer; all of it too late is none.
+fn read_on(found: usize, enough: usize, spent: Duration, patience: Duration) -> bool {
+    found < enough && (found == 0 || spent < patience)
+}
+
 impl Web {
-    async fn fetch(&self, path: &str, query: &[(&str, &str)], interrupt: bool) -> Result<Value, Fault> {
+    #[cfg(test)]
+    pub(super) fn at(api: String) -> Self {
+        let client = Client::builder().no_proxy().build().unwrap();
+        Self { client, token: "fixture".into(), api, rooms: None, patience: PATIENCE }
+    }
+
+    pub(super) async fn fetch(&self, path: &str, query: &[(&str, &str)], interrupt: bool) -> Result<Value, Fault> {
+        self.fetch_checked(path, query, interrupt).await.map_err(|_| ERROR)
+    }
+
+    pub(super) async fn fetch_checked(&self, path: &str, query: &[(&str, &str)], interrupt: bool) -> Result<Value, super::link::Failure> {
+        use super::link::Failure;
         let url = format!("{}{path}", self.api);
         let req = if interrupt {
             self.client.post(url).json(&json!({}))
@@ -54,21 +81,28 @@ impl Web {
             .header("anthropic-beta", "ccr-byoc-2025-07-29")
             .send()
             .await
-            .map_err(|_| ERROR)?;
+            .map_err(|_| Failure::Unavailable)?;
         if !response.status().is_success() {
-            return Err(ERROR);
+            return Err(match response.status().as_u16() {
+                401 => Failure::Expired,
+                402 | 403 => Failure::Refused,
+                404 => Failure::Missing,
+                429 => Failure::Wait(response.headers().get("retry-after")
+                    .and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(30)),
+                _ => Failure::Unavailable,
+            });
         }
         if interrupt {
             return Ok(json!({"ok":true}));
         }
         let mut buf = vec![];
-        while let Some(bytes) = response.chunk().await.map_err(|_| ERROR)? {
+        while let Some(bytes) = response.chunk().await.map_err(|_| Failure::Invalid)? {
             if buf.len() + bytes.len() > 4 * 1024 * 1024 {
-                return Err(ERROR);
+                return Err(Failure::Invalid);
             }
             buf.extend_from_slice(&bytes);
         }
-        serde_json::from_slice(&buf).map_err(|_| ERROR)
+        serde_json::from_slice(&buf).map_err(|_| Failure::Invalid)
     }
 
     async fn get(&self, id: &str) -> Result<Value, Fault> {
@@ -103,15 +137,59 @@ impl Web {
         Err(ERROR)
     }
 
-    async fn execute(&self, call: &Call, now: &str) -> Result<Value, Fault> {
+    /// The newest events first, so a long session costs no more than its tail.
+    /// The flag tells whether the start of the session was reached.
+    async fn recent(&self, id: &str, enough: usize, pages: usize) -> Result<(Vec<Value>, bool), Fault> {
+        let path = format!("../code/sessions/{}/events", id.replacen("session_", "cse_", 1));
+        let started = tokio::time::Instant::now();
+        let (mut found, mut cursor, mut turn_end) = (vec![], None::<String>, None);
+        for _ in 0..pages {
+            let mut query = vec![("limit", "100"), ("sort_order", "desc")];
+            if let Some(cursor) = cursor.as_deref() {
+                query.push(("cursor", cursor));
+            }
+            let mut page = self.fetch(&path, &query, false).await?;
+            for mut event in page["data"].as_array_mut().ok_or(ERROR)?.drain(..) {
+                let at = event["sequence_num"].as_str().and_then(|n| n.parse().ok()).unwrap_or(0);
+                let time = said_at(&event);
+                if event["payload"]["type"] == "result" {
+                    turn_end = Some(event["payload"]["is_error"] == true);
+                }
+                found.extend(message(event["payload"].take(), id, at).map(|said| ended(&mut turn_end, timed(said, time))));
+            }
+            cursor = match &page["next_cursor"] {
+                Value::String(next) if !next.is_empty() => Some(next.clone()),
+                Value::Number(next) => Some(next.to_string()),
+                _ => None,
+            };
+            if cursor.is_none() || !read_on(found.len(), enough, started.elapsed(), self.patience) {
+                break;
+            }
+        }
+        found.truncate(enough);
+        found.reverse();
+        Ok((found, cursor.is_none()))
+    }
+
+    pub(super) async fn execute(&self, call: &Call, account: &Path, now: &str) -> Result<Value, Fault> {
         let id = call.params.id.as_deref().unwrap_or_default();
+        if call.method() == "getSession" && call.params.options.as_ref().is_some_and(|o| o["includeLimit"] == true) {
+            return self.with_limit(call, id, now).await;
+        }
+        if let Some(at) = super::channels::address(id) {
+            return self.channel_call(at, call).await;
+        }
         if call.method() != "listSessions" && !web_id(id) {
             return Err(ERROR);
         }
         let events = format!("{id}/events");
         match call.method() {
             "listSessions" => {
-                Ok(Value::Array(self.pages("", None).await?.iter().filter_map(|r| session(r, now)).collect()))
+                let (own, mut rows) = tokio::join!(self.pages("", None), self.catalog(account));
+                if rows.is_empty() || own.is_ok() {
+                    rows.extend(own?.iter().filter_map(|r| session(r, now)));
+                }
+                Ok(Value::Array(rows))
             }
             "getSession" => session(&self.get(id).await?, now).ok_or(ERROR),
             "getParent" => {
@@ -130,23 +208,38 @@ impl Web {
                 Ok(Value::Array(found.into_values().collect()))
             }
             "cancelTurn" => self.fetch(&format!("{id}/interrupt"), &[], true).await,
-            "getSessionMessages" | "getTranscript" => {
-                let mut messages: Vec<_> = self
-                    .pages(&events, None)
-                    .await?
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(i, r)| message(r, id, i))
-                    .collect();
-                if call.method() == "getTranscript" {
-                    return Ok(transcript(&messages));
-                }
-                let n = call.params.limit.unwrap_or(u32::MAX) as usize;
-                Ok(Value::Array(messages.split_off(messages.len().saturating_sub(n))))
+            "getSessionMessages" => {
+                let enough = call.params.limit.unwrap_or(u32::MAX) as usize;
+                Ok(Value::Array(self.recent(id, enough, 50).await?.0))
             }
+            "getTranscript" => Ok(transcript(&self.recent(id, usize::MAX, 20).await?.0)),
+            "getRawTranscript" => Ok(web_raw(id, &self.recent(id, usize::MAX, 20).await?.0)),
             _ => Ok(Value::Null),
         }
     }
+}
+
+/// Room for the text in one frame to the owner, base64 included.
+const RAW_LIMIT: usize = 2 * 1024 * 1024;
+
+/// Search and export read a session as raw text: one message per line, the
+/// newest that fit. Tool calls and reasoning stay on claude.ai, so it never
+/// claims to be complete.
+pub(super) fn web_raw(id: &str, messages: &[Value]) -> Value {
+    let mut size = 0;
+    let mut lines: Vec<_> = messages
+        .iter()
+        .rev()
+        .map(Value::to_string)
+        .take_while(|line| {
+            size += line.len() + 1;
+            size <= RAW_LIMIT
+        })
+        .collect();
+    lines.reverse();
+    json!({"bytes_base64":STANDARD.encode(lines.join("\n")),"complete":false,"timestampCoverage":time_coverage(messages),
+        "limitations":["Messages only: tool calls, tool results and reasoning are not included."],
+        "source":{"kind":"native-api","location":id,"format":"jsonl"}})
 }
 
 pub(super) fn references(events: &[Value], parent: &str, found: &BTreeMap<String, Value>) -> Vec<String> {
@@ -177,36 +270,141 @@ pub(super) fn merge(mut local: Vec<Value>, remote: Result<Value, Fault>, cwd: Op
     Value::Array(local)
 }
 
+/// Claude Web profiles, in the order they are tried: the plural setting
+/// (colon-separated, like the callback transport) wins over the single one.
+pub(crate) fn web_dirs(plural: Option<&str>, single: Option<&str>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let listed = plural.filter(|s| !s.trim().is_empty()).map(|s| s.split(':').collect::<Vec<_>>());
+    for dir in listed.unwrap_or_else(|| single.into_iter().collect()) {
+        let dir = PathBuf::from(dir.trim());
+        if dir.is_absolute() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// One listing over every account: rows of the accounts that answered.
+/// It fails only when no account answered, so one expired login does not
+/// hide the sessions of the others.
+pub(super) fn combine(results: Vec<Result<Value, Fault>>) -> Result<Value, Fault> {
+    let mut rows = Vec::new();
+    let mut answered = false;
+    for result in results {
+        if let Ok(Value::Array(found)) = result {
+            answered = true;
+            rows.extend(found);
+        }
+    }
+    if answered { Ok(Value::Array(rows)) } else { Err(ERROR) }
+}
+
+/// How a call is spread over the configured accounts.
+#[derive(Debug, PartialEq)]
+pub(super) enum Plan {
+    /// Ask every account at once; keep the ones that answered in time.
+    EveryAccount,
+    /// Reads: the first account that answers owns the session.
+    FirstThatAnswers,
+    /// Mutations: find the owner with a read, then send exactly once and
+    /// report that one outcome, never retrying on another account.
+    OwnerThenOnce,
+}
+
+pub(super) fn plan(method: &str) -> Plan {
+    match method {
+        "listSessions" => Plan::EveryAccount,
+        "cancelTurn" => Plan::OwnerThenOnce,
+        _ => Plan::FirstThatAnswers,
+    }
+}
+
+/// Each account gets its own deadline, so a stalled one cannot hide the rest.
+const ACCOUNT: Duration = Duration::from_secs(15);
+/// Leaves room within that for the login and the last page.
+const PATIENCE: Duration = Duration::from_secs(8);
+
+pub(super) async fn web(api: &str, dir: &Path) -> Result<Web, Fault> {
+    let cli = PathBuf::from(std::env::var_os("CLAUDE_BIN").unwrap_or_else(|| "claude".into()));
+    super::login::renew(&cli, dir).await;
+    existing_login(api, dir).await
+}
+
+async fn existing_login(api: &str, dir: &Path) -> Result<Web, Fault> {
+    let bytes = tokio::fs::read(dir.join(".credentials.json")).await.map_err(|_| ERROR)?;
+    let auth: Value = serde_json::from_slice(&bytes).map_err(|_| ERROR)?;
+    let token = auth["claudeAiOauth"]["accessToken"].as_str().filter(|s| !s.is_empty()).ok_or(ERROR)?.to_owned();
+    let client =
+        Client::builder().redirect(Policy::none()).retry(reqwest::retry::never()).build().map_err(|_| ERROR)?;
+    Ok(Web { client, token, api: api.into(), rooms: super::channels::memory(), patience: PATIENCE })
+}
+
+async fn bounded<T>(task: impl std::future::Future<Output = Result<T, Fault>>) -> Result<T, Fault> {
+    tokio::time::timeout(ACCOUNT, task).await.unwrap_or(Err(ERROR))
+}
+
+async fn one(api: &str, dir: &Path, call: &Call) -> Result<Value, Fault> {
+    bounded(async { web(api, dir).await?.execute(call, dir, &chrono::Utc::now().to_rfc3339()).await }).await
+}
+
 pub(in crate::adapters) async fn request(
-    dir: &Path,
+    dirs: Vec<PathBuf>,
     rpc: Value,
     call: Call,
     local: Vec<Value>,
 ) -> (Value, Call, Result<Value, Fault>) {
-    let task = async {
-        let bytes = tokio::fs::read(dir.join(".credentials.json")).await.map_err(|_| ERROR)?;
-        let auth: Value = serde_json::from_slice(&bytes).map_err(|_| ERROR)?;
-        let token =
-            auth["claudeAiOauth"]["accessToken"].as_str().filter(|s| !s.is_empty()).ok_or(ERROR)?.to_owned();
-        let client = Client::builder()
-            .redirect(Policy::none())
-            .retry(reqwest::retry::never())
-            .build()
-            .map_err(|_| ERROR)?;
-        Web { client, token, api: API.into() }.execute(&call, &chrono::Utc::now().to_rfc3339()).await
-    };
-    let mut result = tokio::time::timeout(Duration::from_secs(30), task).await.unwrap_or(Err(ERROR));
-    if call.method() == "listSessions" {
-        result = Ok(merge(local, result, call.params.options.as_ref().and_then(|o| o["cwd"].as_str())));
+    if call.method() == "getSession" && call.params.options.as_ref().is_some_and(|o| o["exportLink"] == true) {
+        let id = call.params.id.clone().unwrap_or_default();
+        let receipt = super::link::run(API, dirs, &id).await;
+        return (rpc, call, Ok(json!({"id":id,"export":receipt})));
     }
+    let result = across(API, &dirs, &call).await;
+    let result = if call.method() == "listSessions" {
+        Ok(merge(local, result, call.params.options.as_ref().and_then(|o| o["cwd"].as_str())))
+    } else {
+        result
+    };
     (rpc, call, result)
 }
+
+async fn across(api: &str, dirs: &[PathBuf], call: &Call) -> Result<Value, Fault> {
+    if call.method() == "listHistory" {
+        let webs = futures_util::future::join_all(dirs.iter().map(|dir| bounded(web(api, dir)))).await;
+        let webs: Vec<_> = webs.into_iter().flatten().collect();
+        return super::span::history(&webs, call, super::span::WAIT).await;
+    }
+    match plan(call.method()) {
+        Plan::EveryAccount => {
+            combine(futures_util::future::join_all(dirs.iter().map(|dir| one(api, dir, call))).await)
+        }
+        Plan::FirstThatAnswers => {
+            for dir in dirs {
+                if let Ok(value) = one(api, dir, call).await {
+                    return Ok(value);
+                }
+            }
+            Err(ERROR)
+        }
+        Plan::OwnerThenOnce => {
+            let id = call.params.id.as_deref().unwrap_or_default();
+            for dir in dirs {
+                if bounded(async { web(api, dir).await?.get(id).await }).await.is_ok() {
+                    return one(api, dir, call).await;
+                }
+            }
+            Err(ERROR)
+        }
+    }
+}
+
+#[cfg(test)]
+mod account_tests;
 
 #[tokio::test]
 async fn web_interrupt_posts_once_to_the_selected_session() {
     use crate::adapters::ahap_dispatch::{Action, Phase, Profile};
     use std::io::{BufRead, BufReader, Read, Write};
-    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let socket = crate::test_ports::loopback_listener();
     let api = format!("http://{}/v1/sessions/", socket.local_addr().unwrap());
     let server = std::thread::spawn(move || {
         let (mut stream, _) = socket.accept().unwrap();
@@ -225,8 +423,43 @@ async fn web_interrupt_posts_once_to_the_selected_session() {
     let profile = Profile::new("claude", &["init", "cancelTurn"]).unwrap().with_local_manifest().with_launcher_caps(&["quotaFallback"]);
     let input = br#"{"jsonrpc":"2.0","id":1,"method":"cancelTurn","params":{"id":"session_ABC"}}"#;
     let (_, Ok(Action::Invoke(call))) = profile.dispatch(Phase::Ready, input) else { panic!() };
-    let client = Client::builder().no_proxy().build().unwrap();
-    let web = Web { client, token: "fixture".into(), api };
-    assert_eq!(web.execute(&call, "now").await.unwrap(), json!({"ok":true}));
+    let web = Web::at(api);
+    assert_eq!(web.execute(&call, Path::new("/account"), "now").await.unwrap(), json!({"ok":true}));
     server.join().unwrap();
+}
+
+// The owner list is synchronous and can itself run inside a Tokio runtime.
+// Keep this bounded read on its own thread, sharing the page budget across jobs.
+pub(crate) fn cost_pages() -> impl FnMut(&str, Option<&str>) -> Option<Value> {
+    let mut dirs = web_dirs(
+        std::env::var("HERDER_CLAUDE_WEB_CONFIG_DIRS").ok().as_deref(),
+        std::env::var("HERDER_CLAUDE_WEB_CONFIG_DIR").ok().as_deref(),
+    );
+    if dirs.is_empty() && let Some(home) = std::env::home_dir() {
+        dirs = [".claude-web", ".claude-rc2", ".claude-rc", ".claude-web2"].map(|d|home.join(d))
+            .into_iter().filter(|p|p.join(".credentials.json").is_file()).collect();
+    }
+    let mut budget = 4;
+    move |id, after| {
+        if !web_id(id) || budget == 0 || dirs.is_empty() { return None; }
+        let path = format!("../code/sessions/{}/events", id.replacen("session_", "cse_", 1));
+        std::thread::scope(|scope| scope.spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+            runtime.block_on(async {
+                for dir in &dirs {
+                    if budget == 0 { break; }
+                    budget -= 1;
+                    let read = async {
+                        let mut query = vec![("limit", "100"), ("sort_order", "desc")];
+                        if let Some(cursor) = after { query.push(("cursor", cursor)); }
+                        let page = existing_login(API, dir).await?.fetch(&path, &query, false).await?;
+                        page["data"].as_array().ok_or(ERROR)?;
+                        Ok::<_,Fault>(page)
+                    };
+                    if let Ok(Ok(page)) = tokio::time::timeout(Duration::from_secs(2), read).await { return Some(page); }
+                }
+                None
+            })
+        }).join().ok().flatten())
+    }
 }

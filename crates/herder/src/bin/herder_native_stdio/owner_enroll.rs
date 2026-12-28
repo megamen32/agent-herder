@@ -128,7 +128,7 @@ fn run_selected(
     }];
     // One pinned native client for this CLI invocation. Do not hold a shared
     // authority gate across the loop or reuse a list snapshot between entries.
-    let (adapter, _) = owner_opencode::open_adapter(&opened.owner, &instance)?;
+    let (adapter, _) = owner_opencode::open_adapter(&opened.owner, &instance, None)?;
     for approval in approvals {
         let receipt = opened.authority.enroll_existing_session(
             &identity, &grants, &instance, approval, &Ids, &Ids,

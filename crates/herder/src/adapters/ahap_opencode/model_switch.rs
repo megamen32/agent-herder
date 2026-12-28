@@ -36,3 +36,30 @@ fn requested_model_reaches_only_adapters_that_switch_models() {
     assert_eq!(requested_model(&switch, Some(&settings(Some(" ")))), Some(" "));
     assert_eq!(requested_model(&switch, Some(&settings(Some("")))), Some(""));
 }
+
+/// A requested model absent from the actual wire options was not applied.
+pub(super) fn unapplied_warning(settings: Option<&crate::domain::turn_settings::TurnSettings>, applied: bool) -> Option<Value> {
+    let model = settings?.model.as_ref()?;
+    (!applied).then(|| serde_json::json!({"code":"model_not_applied", "text":"Requested model was not applied; the provider's own choice is used.", "requested_model":model}))
+}
+
+pub(super) fn combine_warning(local: Option<Value>, adapter: Option<Value>) -> Option<Value> {
+    match (local, adapter) {
+        (Some(mut local), Some(adapter)) => { local["previous_warning"] = adapter; Some(local) }
+        (local, adapter) => local.or(adapter),
+    }
+}
+
+#[test]
+fn warning_decisions_preserve_provider_warning() {
+    use crate::domain::turn_settings::TurnSettings;
+    let settings = TurnSettings { model: Some("wanted".into()), ..Default::default() };
+    assert!(unapplied_warning(None, false).is_none());
+    assert!(unapplied_warning(Some(&settings), true).is_none());
+    let local = unapplied_warning(Some(&settings), false).unwrap();
+    assert_eq!(local["code"], "model_not_applied");
+    let adapter = json!({"code":"existing"});
+    assert_eq!(combine_warning(None, Some(adapter.clone())), Some(adapter.clone()));
+    assert_eq!(combine_warning(Some(local.clone()), None), Some(local.clone()));
+    assert_eq!(combine_warning(Some(local), Some(adapter.clone())).unwrap()["previous_warning"], adapter);
+}

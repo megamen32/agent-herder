@@ -1,5 +1,6 @@
 //! Host-local candidate registry. A route is desired state, never a lease.
 //! Only the supervisor may connect it after the old owner has drained.
+pub mod backend_log;
 use super::{
     ahap::{AhapClient, AhapConfig, AhapError},
     ahap_contract::Capabilities,
@@ -33,6 +34,18 @@ struct Entry {
     #[serde(default)]
     env: BTreeMap<String, String>,
     request_timeout_ms: Option<u64>,
+}
+
+impl Backend {
+    /// Backend used when a profile does not choose one. The browser harnesses
+    /// (chatgpt, zai) stay on TypeScript until bezbrowser moves to Rust.
+    pub fn default_for(harness: &str) -> Self {
+        match harness {
+            "codex" | "claude" | "opencode" | "minimax-code" | "fast-agent" | "acp" | "zcode"
+            | "hermes" | "qoder" => Self::Rust,
+            _ => Self::Ts,
+        }
+    }
 }
 
 pub struct Registry(Vec<Entry>);
@@ -117,12 +130,37 @@ impl Registry {
     ) -> Result<Route, AhapError> {
         match adapter_backend {
             None if matches!(harness, "chatgpt" | "zai") => return Ok(Route::Ts),
+            // Rust by default. Fail open: without a usable Rust candidate the
+            // existing route keeps serving instead of refusing.
+            None if Backend::default_for(harness) == Backend::Rust => {
+                return Ok(self
+                    .candidate(harness, instance_id, Backend::Rust, default_cwd)
+                    .map_or(Route::Existing, Route::Rust));
+            }
             None => return Ok(Route::Existing),
             Some(Backend::Ts) => return Ok(Route::Ts),
             Some(Backend::Rust) => (),
         }
         self.candidate(harness, instance_id, Backend::Rust, default_cwd)
             .map(Route::Rust)
+    }
+
+    /// `resolve` plus one structured log line per harness per process start.
+    pub fn resolve_logged(
+        &self,
+        harness: &str,
+        instance_id: &str,
+        adapter_backend: Option<Backend>,
+        default_cwd: &Path,
+    ) -> Result<Route, AhapError> {
+        let route = self.resolve(harness, instance_id, adapter_backend, default_cwd);
+        let rust_candidate = matches!(route, Ok(Route::Rust(_)));
+        backend_log::log_once(&backend_log::backend_record(
+            harness,
+            adapter_backend,
+            rust_candidate,
+        ));
+        route
     }
 
     /// Resolve a provisioned process from the selected backend's registry.
@@ -201,7 +239,7 @@ impl Candidate {
 
     pub fn connect(self, required: &[&str]) -> Result<Connected, AhapError> {
         let client = AhapClient::open_lazy_init(self.0)?;
-        admit(client.harness(), client.capabilities(), required)?;
+        admit(client.harness(), &client.capabilities(), required)?;
         client.call("init", serde_json::json!({}))?;
         Ok(Connected(client))
     }
@@ -211,7 +249,7 @@ pub struct PendingReader(AhapClient);
 
 impl PendingReader {
     pub fn read(&self, id: &str) -> Result<Value, AhapError> {
-        admit(self.0.harness(), self.0.capabilities(), &["getSession"])?;
+        admit(self.0.harness(), &self.0.capabilities(), &["getSession"])?;
         self.0.call("getSession", serde_json::json!({"id":id}))
     }
 }

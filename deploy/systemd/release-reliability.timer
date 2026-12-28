@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly figures of callback reliability in the herder release pages
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=300
+Persistent=true
+
+[Install]
+WantedBy=timers.target

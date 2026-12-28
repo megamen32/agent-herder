@@ -1,4 +1,4 @@
-import type {SessionInventoryPage} from '../../mesh/session-page.js';
+import type {SessionInventoryPage} from './FleetCabinet.js';
 import type {FleetView,FleetCreateReceipt,FleetCreateRequest,FleetHost} from '../../mesh/fleet-contract.js';
 import type {FleetSessionControl} from '../../mesh/fleet-session-control.js';
 import {remoteSessionRequest} from './session-control.js';

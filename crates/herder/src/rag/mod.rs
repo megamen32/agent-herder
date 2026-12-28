@@ -1,33 +1,65 @@
 //! Vector search over transcript chunks. The caller supplies the permitted document IDs.
 use reqwest::Client;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{env, fs, path::PathBuf, time::Duration};
 
 /// The TS backend allows three minutes for an embedding request.
 pub const SEARCH_TIMEOUT: Duration = Duration::from_secs(180);
-pub const COLLECTION: &str = "agent_herder_sessions_v1_kalm3840_v2";
-const MODEL: &str = "kalm-embedding-gemma3-12b-q6";
-const DIMENSIONS: usize = 3840;
+pub const COLLECTION: &str = "agent_herder_sessions_v1_qwen1024_v1";
+pub const MODEL: &str = "qwen3-embedding-fast-1024-v1";
+pub const DIMENSIONS: usize = 1024;
 
 fn path(variable: &str, default: &str) -> PathBuf {
     env::var_os(variable)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(default))
 }
+fn qwen_state_path(legacy: &std::path::Path) -> PathBuf {
+    let mut name = legacy.as_os_str().to_os_string();
+    name.push(".qwen1024-v1");
+    PathBuf::from(name)
+}
+fn legacy_options_only(legacy: &Value) -> Value {
+    match legacy.get("options").filter(|value| value.is_object()) {
+        Some(options) => json!({"options":options}),
+        None => Value::Null,
+    }
+}
+fn read_json_state(bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes).unwrap_or(Value::Null)
+}
+fn settings_for_path(legacy: &std::path::Path) -> Value {
+    let versioned = qwen_state_path(legacy);
+    match fs::symlink_metadata(&versioned) {
+        Ok(_) => scope::read_private_activation(&versioned)
+            .map(|bytes| read_json_state(&bytes))
+            .unwrap_or(Value::Null),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::read(legacy)
+            .ok()
+            .map(|bytes| legacy_options_only(&read_json_state(&bytes)))
+            .unwrap_or(Value::Null),
+        Err(_) => Value::Null,
+    }
+}
+pub fn payload_matches_embedding(payload: &Value) -> bool {
+    payload["embedding_model"] == MODEL
+        && payload["embedding_dimensions"].as_u64() == Some(DIMENSIONS as u64)
+}
+pub fn migration_active(state: &Value) -> bool {
+    collection_contract::activated(state)
+}
 pub fn settings() -> Value {
-    fs::read(path(
+    settings_for_path(&path(
         "AGENT_HERDER_RAG_STATE",
         ".local/state/agent-herder/rag.json",
     ))
-    .ok()
-    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-    .unwrap_or(Value::Null)
 }
 /// UI projection of the existing opt-in, without exposing checkpoint keys.
 pub fn settings_view() -> Value {
     let state = settings();
-    let background = indexing::background_enabled();
+    let active = migration_active(&state);
+    let background = active && indexing::background_enabled();
     let mut run = state
         .get("run")
         .cloned()
@@ -35,7 +67,7 @@ pub fn settings_view() -> Value {
     if !background {
         run["status"] = json!("paused");
     }
-    json!({"enabled":state["options"]["enabled"]==true,"backgroundIndexing":background,
+    json!({"enabled":active && state["options"]["enabled"]==true,"qwenActivation":active,"backgroundIndexing":background,
         "harnesses":state["options"].get("harnesses").cloned().unwrap_or(json!({"codex":true,"zcode":true,"opencode":true})),
         "collection":COLLECTION,"dimensions":DIMENSIONS,"model":MODEL,"run":run})
 }
@@ -105,7 +137,8 @@ impl QdrantConnection {
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(180))
             .no_proxy()
-            .redirect(reqwest::redirect::Policy::none());
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never());
         if let Some(path) = env::var_os("AGENT_HERDER_QDRANT_CA_FILE") {
             builder = builder
                 .add_root_certificate(reqwest::Certificate::from_pem(&fs::read(path).ok()?).ok()?);
@@ -130,16 +163,16 @@ pub async fn qdrant_ready() -> bool {
         Some(token) => request.bearer_auth(token),
         None => request,
     };
-    readiness_status(
-        request
-            .send()
-            .await
-            .ok()
-            .map(|response| response.status().as_u16()),
-    )
-}
-fn readiness_status(status: Option<u16>) -> bool {
-    status.is_some_and(|code| (200..300).contains(&code))
+    let Ok(response) = request.send().await else {
+        return false;
+    };
+    let status = response.status().as_u16();
+    if status != 200 {
+        return false;
+    }
+    response.json::<Value>().await.is_ok_and(|body| {
+        collection_contract::collection_compatible(status, &body)
+    })
 }
 fn validated_qdrant_token(base: &str, token: Option<String>) -> Option<Option<String>> {
     let Some(token) = token else {
@@ -157,20 +190,7 @@ fn validated_qdrant_token(base: &str, token: Option<String>) -> Option<Option<St
 }
 #[cfg(test)]
 mod qdrant_configuration_tests {
-    use super::{readiness_status, validated_qdrant_token};
-    #[test]
-    fn readiness_requires_a_successful_http_response() {
-        for (status, expected) in [
-            (None, false),
-            (Some(200), true),
-            (Some(204), true),
-            (Some(307), false),
-            (Some(401), false),
-            (Some(503), false),
-        ] {
-            assert_eq!(readiness_status(status), expected);
-        }
-    }
+    use super::validated_qdrant_token;
     #[test]
     fn credential_requires_secure_transport_or_loopback() {
         for (url, token, accepted) in [
@@ -187,20 +207,34 @@ mod qdrant_configuration_tests {
         }
     }
 }
+fn embedding_endpoint(raw: &str) -> Option<String> {
+    let url = reqwest::Url::parse(raw).ok()?;
+    if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some()
+        || url.path() != "/v1/embeddings" { return None; }
+    let expected = url.scheme() == "https" && url.host_str() == Some("embeddings.bezrabotnyi.com") && url.port().is_none();
+    let local = url.scheme() == "http" && url.host_str() == Some("127.0.0.1");
+    (expected || local).then(|| url.to_string())
+}
 impl VectorIndex {
     pub fn configured() -> Option<Self> {
+        if !migration_active(&settings()) {
+            return None;
+        }
         let connection = QdrantConnection::configured()?;
         Some(Self {
             client: Client::builder()
                 .connect_timeout(Duration::from_secs(5))
                 .timeout(Duration::from_secs(180))
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
                 .build()
                 .ok()?,
             qdrant_client: connection.client,
             collection: connection.collection,
             qdrant_token: connection.token,
-            embeddings: env::var("AGENT_HERDER_EMBEDDING_URL")
-                .unwrap_or_else(|_| "https://embeddings.bezrabotnyi.com/v1/embeddings".into()),
+            embeddings: embedding_endpoint(&env::var("AGENT_HERDER_EMBEDDING_URL")
+                .unwrap_or_else(|_| "https://embeddings.bezrabotnyi.com/v1/embeddings".into()))?,
             token: token()?,
         })
     }
@@ -211,15 +245,7 @@ impl VectorIndex {
         }
     }
     async fn embed(&self, input: &[String]) -> Result<Vec<Vec<f32>>, String> {
-        #[derive(Deserialize)]
-        struct Row {
-            embedding: Vec<f32>,
-        }
-        #[derive(Deserialize)]
-        struct Reply {
-            data: Vec<Row>,
-        }
-        let reply: Reply = self
+        let reply: embedding_reply::Reply = self
             .client
             .post(&self.embeddings)
             .bearer_auth(&self.token)
@@ -231,12 +257,7 @@ impl VectorIndex {
             .json()
             .await
             .map_err(|e| failure("embedding response", e))?;
-        if reply.data.len() != input.len()
-            || reply.data.iter().any(|r| r.embedding.len() != DIMENSIONS)
-        {
-            return Err("invalid embedding shape".into());
-        }
-        Ok(reply.data.into_iter().map(|row| row.embedding).collect())
+        reply.verified(input.len())
     }
     pub async fn search(
         &self,
@@ -248,22 +269,33 @@ impl VectorIndex {
         struct Reply {
             result: Vec<Hit>,
         }
+        if !migration_active(&settings()) {
+            return Err("Qwen migration not activated".into());
+        }
         let collection = self
             .qdrant(self.qdrant_client.get(&self.collection))
             .send()
             .await
             .map_err(|e| failure("Qdrant collection", e))?;
-        if !collection.status().is_success() {
-            return Err(format!(
-                "Qdrant collection: HTTP {}",
-                collection.status().as_u16()
-            ));
+        let status = collection.status().as_u16();
+        if status != 200 {
+            return Err(format!("Qdrant collection: HTTP {status}"));
+        }
+        let body = collection.json::<Value>().await.map_err(|e| failure("Qdrant collection", e))?;
+        if !collection_contract::collection_compatible(status, &body) {
+            return Err("incompatible collection".into());
+        }
+        if !migration_active(&settings()) {
+            return Err("Qwen migration not activated".into());
         }
         let vector = self
             .embed(&[scrub(query)])
             .await?
             .pop()
             .ok_or("empty embedding")?;
+        if !migration_active(&settings()) {
+            return Err("Qwen migration not activated".into());
+        }
         let response = self.qdrant(self.qdrant_client.post(format!("{}/points/search",self.collection)))
             .json(&json!({"vector":vector,"filter":{"must":must},"with_payload":true,"limit":(limit*10).min(100)}))
             .send().await.map_err(|e|failure("Qdrant search",e))?;
@@ -308,4 +340,33 @@ pub fn scrub(text: &str) -> String {
     PATTERNS[2].replace_all(&t, "${1}[redacted]").into_owned()
 }
 
+mod collection_contract;
+mod embedding_reply;
+mod index_receipt;
 pub mod indexing;
+pub mod scope;
+
+#[cfg(test)]
+mod qwen_embedding_identity_tests {
+    use super::*;
+    #[test]
+    fn collection_and_model_are_versioned_and_incompatible_with_kalm() {
+        assert_eq!(COLLECTION, "agent_herder_sessions_v1_qwen1024_v1");
+        assert_eq!(MODEL, "qwen3-embedding-fast-1024-v1");
+        assert_eq!(DIMENSIONS, 1024);
+    }
+    #[test]
+    fn migration_preserves_only_opt_in_not_old_checkpoints_or_run() {
+        let old = json!({"options":{"enabled":true,"harnesses":{"codex":false,"zcode":true}},"checkpoints":{"old":10},"run":{"status":"done","indexed":200},"qwen_activation":{"verified":true}});
+        assert_eq!(legacy_options_only(&old), json!({"options":old["options"]}));
+        assert_eq!(
+            legacy_options_only(&json!({"options":{"enabled":false}})),
+            json!({"options":{"enabled":false}})
+        );
+        assert_eq!(legacy_options_only(&json!({"checkpoints":{}})), Value::Null);
+        assert_eq!(
+            qwen_state_path(std::path::Path::new("/synthetic/rag.json")),
+            PathBuf::from("/synthetic/rag.json.qwen1024-v1")
+        );
+    }
+}

@@ -81,11 +81,14 @@ impl Drop for Fixture {
 }
 impl Fixture {
     fn new(harness: &str) -> Self {
+        Self::with_native_id(&format!("{harness}::draft%3Aisolated"))
+    }
+    fn with_native_id(native_session_id: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "herder-browser-interrupt-{}-{}",
             std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
@@ -97,7 +100,7 @@ impl Fixture {
                     node: NodeRef("node".into()),
                     instance_id: "profile".into(),
                 },
-                native_session_id: format!("{harness}::draft%3Aisolated"),
+                native_session_id: native_session_id.into(),
             },
         };
         let mut w = Writer::create_file(&f.dir.join("state.db")).unwrap();
@@ -270,6 +273,31 @@ async fn stop<C: BoundedNativeInterrupt + Send + Sync + 'static>(
         .unwrap()
 }
 
+#[tokio::test]
+async fn stop_persists_rfc3339_time_for_store_readers() {
+    let f = Fixture::new("chatgpt");
+    f.input("latest", "owner", Some("latest-message"), true);
+    let app = f.app("chatgpt");
+
+    let result = stop(&app, "owner", "arbitrary-stop-key").await;
+    assert_eq!(result["effect"], "confirmed");
+
+    let w = f.writer();
+    let written: Vec<(String, Option<String>)> = w
+        .connection()
+        .prepare("SELECT updated_at, strftime('%s', updated_at) FROM humanstop_interrupts")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(written.len(), 1, "{written:?}");
+    let (updated, seconds) = &written[0];
+    assert!(chrono::DateTime::parse_from_rfc3339(updated).is_ok(), "store timestamp must be RFC 3339, got {updated:?}");
+    assert!(seconds.is_some(), "store timestamp must be understood by SQLite date readers");
+}
+
+mod opencode_native;
 mod watchdog;
 
 #[tokio::test]
@@ -299,7 +327,7 @@ async fn browser_interrupt_uses_latest_input_and_replays_its_receipt_after_resta
         let ack = stop(&app, "owner", "arbitrary-stop-key").await;
         assert_eq!(
             ack,
-            json!({"session_ref":"s","hold":"active","native_interrupt":"acknowledged"})
+            json!({"session_ref":"s","hold":"active","native_interrupt":"acknowledged","effect":"confirmed"})
         );
         drop(app);
         let reopened = f.app(harness);
@@ -525,4 +553,25 @@ fn browser_interrupt_requires_a_configured_native_browser_and_advertised_control
         InterruptAttempt::DefinitelyNotSent
     );
     assert!(f.calls().is_empty());
+}
+
+#[test]
+fn title_change_alone_is_not_a_possible_stop_handoff() {
+    use crate::application::scoped_stop::StopDisposition;
+    let f=Fixture::new("opencode");
+    let mut w=f.writer();
+    let i=format!("rename:{}","a".repeat(64));
+    w.prepare_intent(&NewIntent{intent_id:&i,task_id:&format!("task:{i}"),principal:"owner",target:"s",
+        request_key:"panel-rename-v1:11111111-2222-4333-8444-555555555555",
+        payload_hash:&format!("rename-v1:{}","b".repeat(64)),now:"now",retain_until:"later"}).unwrap();
+    w.connection().execute("UPDATE intents SET state='unknown' WHERE intent_id=?1",[&i]).unwrap();
+    drop(w);
+    let authority=ScopedAuthority::new(f.dir.join("state.db"),f.dir.join("gate"),"authority".into()).unwrap();
+    let grants=[Grant{principal:PrincipalId("owner".into()),action:Action::Write,resource:PrivateResource::Session(SessionRef("s".into()))}];
+    assert_eq!(authority.stop(&identity("owner"),&grants,"session:s","test","now").unwrap(),StopDisposition::HeldBeforeHandoff);
+    // A real handoff still counts even with otherwise rename-shaped metadata.
+    let w=f.writer();
+    w.connection().execute("INSERT INTO humanstop_dispatches VALUES(?1,'generation','handing_off','now')",[&i]).unwrap();
+    drop(w);
+    assert_eq!(authority.stop(&identity("owner"),&grants,"session:s","test","now").unwrap(),StopDisposition::InterruptOrReconcileRequired);
 }

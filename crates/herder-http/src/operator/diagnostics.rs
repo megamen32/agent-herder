@@ -1,17 +1,20 @@
 //! Optional owner diagnostics; provider failure carries no admission authority.
 mod activity;
-mod logs;
 mod health;
+mod logs;
+mod quota_guard;
 mod quota_store;
+mod state_separation;
 use axum::{
     Json, Router,
     extract::{MatchedPath, Path, State},
     http::{StatusCode, header},
     routing::{get, post},
 };
-use herder::application::{model_quotas, scoped_stop::mcp_task_server::ScopedTaskServer};
+use herder::application::model_quotas;
+use herder_http::primary::Primary;
 use serde_json::{Value, json};
-use std::{env, path::PathBuf, sync::Arc};
+use std::{env, path::PathBuf};
 
 async fn unavailable(route: MatchedPath) -> (StatusCode, Json<Value>) {
     (
@@ -19,6 +22,12 @@ async fn unavailable(route: MatchedPath) -> (StatusCode, Json<Value>) {
         Json(
             json!({"available":false,"ok":false,"error":"owner_capability_unavailable","route":route.as_str()}),
         ),
+    )
+}
+fn failed(code: &str) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({"available":false,"error":code})),
     )
 }
 fn configured_path(home: &std::path::Path, key: &str, default: &str) -> PathBuf {
@@ -66,12 +75,7 @@ async fn quota(
             ),
         };
     }
-    let auth = home.join(".codex");
-    let profile = env::var_os("QUOTA_LENS_CODEX_AUTH")
-        .filter(|v| !v.is_empty())
-        .is_none()
-        .then_some(auth.as_path());
-    let reading = model_quotas::read_provider("codex", profile).await;
+    let reading = codex_reading(&home).await;
     if reading["state"] != "reported" {
         return (
             StatusCode::OK,
@@ -103,10 +107,19 @@ async fn quota(
     }
     (StatusCode::OK, Json(result))
 }
+/// The Codex quota reading that the lens and the quota guard share.
+pub(super) async fn codex_reading(home: &std::path::Path) -> Value {
+    let auth = home.join(".codex");
+    let profile = env::var_os("QUOTA_LENS_CODEX_AUTH")
+        .filter(|v| !v.is_empty())
+        .is_none()
+        .then_some(auth.as_path());
+    model_quotas::read_provider("codex", profile).await
+}
 async fn lease() -> Json<Value> {
     let at: chrono::DateTime<chrono::Utc> = std::time::SystemTime::now().into();
     let mut result = json!({"resource":"s21","resourceHost":"roomhacker-server-100","status":"unavailable","actor":null,"expiresAt":null,"remainingSeconds":null,"observedAt":at.to_rfc3339(),"message":"Не удалось проверить аренду телефона на сервере управления."});
-    if let Ok(Some(v)) = tokio::task::spawn_blocking(lease_status).await {
+    if let Some(v) = lease_status().await {
         if v["status"] == "free" {
             result["status"] = json!("free");
             result["message"] = Value::Null;
@@ -120,27 +133,55 @@ async fn lease() -> Json<Value> {
     }
     Json(result)
 }
-fn lease_status() -> Option<Value> {
+/// S21 lives on server-100. Elsewhere the lease is read from server-100's
+/// herder over meshd; SSH stays only as the explicit, warned fallback.
+async fn lease_status() -> Option<Value> {
+    if is_lease_host(&std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default()) {
+        return tokio::task::spawn_blocking(local_lease_status).await.ok()?;
+    }
+    let client = herder::application::fleet::meshd::MeshdClient::from_env();
+    herder::application::fleet::meshd::route(
+        client.as_ref(),
+        LEASE_HOST,
+        LEASE_TOOL,
+        &json!({}),
+        Some("SSH"),
+        || async {
+            tokio::task::spawn_blocking(|| run_lease(&SSH_LEASE))
+                .await
+                .ok()
+                .flatten()
+                .ok_or("lease_unavailable")
+        },
+    )
+    .await
+    .ok()
+}
+pub(crate) const LEASE_HOST: &str = "roomhacker-server-100";
+/// Tool name the herder meshd service answers on the lease host.
+pub(crate) const LEASE_TOOL: &str = "s21_lease_status";
+const LOCAL_LEASE: [&str; 2] = ["/usr/local/bin/s21-lease", "status"];
+const SSH_LEASE: [&str; 5] = [
+    "/usr/bin/ssh",
+    "-oBatchMode=yes",
+    "-oConnectTimeout=3",
+    "roomhacker@192.168.2.100",
+    r#"test "$(hostname)" = roomhacker-server-100 && exec /usr/local/bin/s21-lease status"#,
+];
+fn is_lease_host(hostname: &str) -> bool {
+    hostname.trim() == LEASE_HOST
+}
+/// Runs `s21-lease status` on this host; None where it is not installed.
+pub(crate) fn local_lease_status() -> Option<Value> {
+    run_lease(&LOCAL_LEASE)
+}
+fn run_lease(argv: &[&str]) -> Option<Value> {
     use std::{
         io::Read,
         process::{Command, Stdio},
     };
-    let local = std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .ok()
-        .is_some_and(|s| s.trim() == "roomhacker-server-100");
     let mut cmd = Command::new("/usr/bin/timeout");
-    cmd.args(["-k", "1", "5"]);
-    if local {
-        cmd.args(["/usr/local/bin/s21-lease", "status"]);
-    } else {
-        cmd.args([
-            "/usr/bin/ssh",
-            "-oBatchMode=yes",
-            "-oConnectTimeout=3",
-            "roomhacker@192.168.2.100",
-            r#"test "$(hostname)" = roomhacker-server-100 && exec /usr/local/bin/s21-lease status"#,
-        ]);
-    }
+    cmd.args(["-k", "1", "5"]).args(argv);
     let mut child = cmd
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -153,6 +194,15 @@ fn lease_status() -> Option<Value> {
         return None;
     }
     serde_json::from_slice(&bytes).ok()
+}
+#[cfg(test)]
+mod lease_host_tests {
+    #[test]
+    fn only_server_100_reads_the_lease_locally() {
+        assert!(super::is_lease_host("roomhacker-server-100\n"));
+        assert!(!super::is_lease_host("server-44"));
+        assert!(!super::is_lease_host(""));
+    }
 }
 fn lease_actor(v: &Value) -> Option<Value> {
     if v["status"] != "held" || v["remaining_seconds"].as_u64()? > 14400 {
@@ -221,20 +271,24 @@ fn lease_actor(v: &Value) -> Option<Value> {
     }
     Some(actor)
 }
-pub fn routes(home: PathBuf, _host: String, _server: Arc<ScopedTaskServer>) -> Router {
+pub fn routes(home: PathBuf, _host: String, _server: Primary) -> Router {
+    let activity = activity::router(home.clone());
     Router::new()
         .route("/api/quota-lens/{view}", get(quota))
         .route("/api/resources/s21-lease", get(lease))
-        .route("/api/codex-quota-guard", get(unavailable).put(unavailable))
-        .route("/api/quota-recovery/waits", get(unavailable))
+        .route(
+            "/api/codex-quota-guard",
+            get(quota_guard::read).put(quota_guard::write),
+        )
         .route(
             "/api/quota-recovery/operator-cohort/enroll",
             post(unavailable),
         )
         .route("/api/health/remediation", post(health::remediate))
-        .route("/api/state-separation", get(unavailable))
+        .route("/api/state-separation", get(state_separation::read))
         .route("/api/logs", get(logs::logs))
-        .route("/api/statistics/activity", get(activity::stats))
+        .with_state(home)
+        .merge(activity)
         .layer(axum::middleware::map_response(
             |mut r: axum::response::Response| async move {
                 r.headers_mut().insert(
@@ -244,5 +298,4 @@ pub fn routes(home: PathBuf, _host: String, _server: Arc<ScopedTaskServer>) -> R
                 r
             },
         ))
-        .with_state(home)
 }

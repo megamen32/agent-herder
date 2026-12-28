@@ -198,7 +198,7 @@ fn read(path: &Path, cap: u64) -> Result<String, Fault> {
 
 fn store(path: &Path, data: &Value) -> Result<(), Fault> {
     let mut f = tempfile::NamedTempFile::new_in(path.parent().ok_or(BAD)?).map_err(|_| BAD)?;
-    serde_json::to_writer(&mut f, data).map_err(|_| BAD)?;
+    crate::json_file::to_writer(&mut f, data).map_err(|_| BAD)?;
     f.persist(path).map_err(|_| BAD)?;
     Ok(())
 }
@@ -269,8 +269,9 @@ impl Edge {
             if o["origin"] != "human" {
                 store(&self.stops, &next)?;
             }
-            Command::new(&self.instance.executable)
-                .args(argv)
+            let mut command = Command::new(&self.instance.executable);
+            crate::child_env::strip_owner_credentials(command.as_std_mut());
+            command.args(argv)
                 .current_dir(row["cwd"].as_str().ok_or(BAD)?)
                 .env("CODEX_HOME", &self.instance.code_home)
                 .kill_on_drop(true)
@@ -309,7 +310,7 @@ impl Edge {
         };
         let job = tokio::spawn(async move {
             let (_keep, stop) = oneshot::channel();
-            crate::adapters::qoder_port::runtime::run(child, stop, 300)
+            crate::adapters::qoder_port::runtime::run(child, stop, 300_000)
                 .await
                 .is_ok()
         });

@@ -1,12 +1,30 @@
 #[cfg(test)]
 mod capacity_integration;
+mod active;
+mod autopilot;
+mod autostart;
+mod busy;
+mod actions;
+mod attachments;
+#[cfg(test)]
+mod attachment_delivery_tests;
 mod chats;
 mod listing;
+mod job_costs;
+mod session_filter;
+mod session_stop_read;
+pub(crate) use session_stop_read::SessionStopRead;
+mod neighbour_rows;
 #[cfg(test)]
 mod listing_integration;
-pub use listing::Source;
+pub use listing::{Source, Sources, matches_owner};
+#[cfg(test)]
+pub use listing::fixed_sources;
 mod events;
+mod inspect;
 mod rag;
+mod readiness;
+mod transcript;
 mod workflows;
 
 use axum::{
@@ -17,15 +35,16 @@ use axum::{
     response::Response,
     routing::{get, post},
 };
-use herder::{application::scoped_stop::mcp_task_server::ScopedTaskServer, mcp::catalog};
+use herder::{mcp::catalog};
+use herder_http::primary::Primary;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct Panel {
-    pub sources: Arc<Vec<Source>>,
-    pub server: Arc<ScopedTaskServer>,
+    pub sources: Sources,
+    pub server: Primary,
     pub harness: String,
     pub host: String,
 }
@@ -35,6 +54,18 @@ fn error(status: StatusCode, code: &str) -> Error {
 }
 impl Panel {
     async fn call(&self, name: &str, args: Value) -> Result<Value, Error> {
+        for attempt in 0.. {
+            match self.call_once(name, args.clone()).await {
+                Err(e) if busy::retry_read(name, e.1.0["error"].as_str().unwrap_or(""), attempt) => {
+                    let delay = busy::READ_RETRY_DELAYS_MS[attempt];
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                }
+                done => return done,
+            }
+        }
+        unreachable!()
+    }
+    async fn call_once(&self, name: &str, args: Value) -> Result<Value, Error> {
         let request = if name == "session_list" {
             listing::snapshot_request()
         } else {
@@ -87,12 +118,7 @@ impl Panel {
                 fields.insert("parentSessionKey".into(), json!(parent));
             }
         }
-        if let Some(held) = row.pointer("/human_stop/held").and_then(Value::as_bool) {
-            let meta = native.entry("meta").or_insert_with(|| json!({}));
-            if let Some(fields) = meta.as_object_mut() {
-                fields.insert("humanStopHeld".into(), json!(held));
-            }
-        }
+        session_filter::project_human_stop(&mut native, row.pointer("/human_stop/held").and_then(Value::as_bool));
         native.entry("title").or_insert(json!(id));
         native.entry("status").or_insert(json!("unknown"));
         Ok(Value::Object(native))
@@ -117,8 +143,8 @@ impl Panel {
             }
         })?;
         let owner = &mapping["owner"];
-        let source = self
-            .sources
+        let sources = self.sources();
+        let source = sources
             .iter()
             .find(|s| {
                 matches_owner(
@@ -129,28 +155,13 @@ impl Panel {
             })
             .ok_or_else(|| error(StatusCode::CONFLICT, "unverified owner"))?;
         let panel = Self {
-            server: source.server.clone(),
+            server: source.server.clone().into(),
             host: source.host.clone(),
             harness: source.harness.clone(),
             sources: self.sources.clone(),
         };
         Ok((panel, mapping))
     }
-}
-
-fn matches_owner(
-    owner: &Value,
-    source: (&str, &str, &str),
-    target: (Option<&str>, &str, &str),
-) -> bool {
-    let (instance, node, kind) = source;
-    let (host, harness, id) = target;
-    kind == harness
-        && host.is_none_or(|h| h == node)
-        && owner["instance_ref"] == instance
-        && owner["node_ref"] == node
-        && owner["native_session_id"] == id
-        && owner["harness"] == harness
 }
 
 /// The panel key of the session that created or spawned this one: the
@@ -205,37 +216,25 @@ fn owner_requires_exact_registration() {
     ));
 }
 
-#[derive(Deserialize)]
-struct Filter {
-    status: Option<String>,
-    harness: Option<String>,
-    limit: Option<usize>,
-}
 async fn list(
     State(panel): State<Panel>,
-    Query(filter): Query<Filter>,
+    Query(filter): Query<session_filter::Filter>,
 ) -> Result<Json<Value>, Error> {
-    let value = panel.listing().await;
-    let mut rows = Vec::new();
-    for row in value.rows {
-        if filter
-            .harness
-            .as_ref()
-            .is_none_or(|h| row["harness"] == h.as_str())
-            && filter
-                .status
-                .as_ref()
-                .is_none_or(|s| row["status"] == s.as_str())
-        {
-            rows.push(row)
-        }
-    }
-    let total = rows.len();
-    rows.truncate(filter.limit.unwrap_or(total));
-    Ok(Json(
-        json!({"sessions":rows,"total":total,"complete":value.degraded.is_empty(),
-            "partial":!value.degraded.is_empty(),"degraded":value.degraded}),
-    ))
+    Ok(Json(session_filter::project(panel.listing().await, &filter)))
+}
+
+/// The first configured source of `wanted`: each owner profile serves one
+/// harness, and the model catalog is per harness, not per default source.
+fn source_for_harness<'a>(mut harnesses: impl Iterator<Item = &'a str>, wanted: &str) -> Option<usize> {
+    harnesses.position(|h| h == wanted)
+}
+
+#[test]
+fn models_come_from_the_source_of_the_requested_harness() {
+    let sources = ["opencode", "chatgpt", "chatgpt"];
+    assert_eq!(source_for_harness(sources.into_iter(), "chatgpt"), Some(1));
+    assert_eq!(source_for_harness(sources.into_iter(), "opencode"), Some(0));
+    assert_eq!(source_for_harness(sources.into_iter(), "codex"), None);
 }
 
 #[derive(Deserialize)]
@@ -247,9 +246,20 @@ async fn models(
     State(panel): State<Panel>,
     Query(query): Query<ModelQuery>,
 ) -> Result<Json<Value>, Error> {
-    if query.harness != panel.harness {
-        return Err(error(StatusCode::NOT_FOUND, "unknown harness"));
-    }
+    let panel = if query.harness == panel.harness {
+        panel
+    } else {
+        let sources = panel.sources();
+        let index = source_for_harness(sources.iter().map(|s| s.harness.as_str()), &query.harness)
+            .ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown harness"))?;
+        let source = &sources[index];
+        Panel {
+            server: source.server.clone().into(),
+            host: source.host.clone(),
+            harness: source.harness.clone(),
+            sources: panel.sources.clone(),
+        }
+    };
     let instances = panel
         .call("discover_instances", json!({"node_ref":panel.host}))
         .await?;
@@ -265,12 +275,9 @@ async fn models(
     if matching.next().is_some() {
         return Err(error(StatusCode::CONFLICT, "ambiguous instance"));
     }
-    Ok(Json(
-        panel
-            .call("discover_models", json!({"instance_ref":instance}))
-            .await?,
-    ))
+    model_pages::for_panel(&panel, instance).await.map(Json)
 }
+mod model_pages;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Detail {
@@ -303,26 +310,21 @@ async fn details(
         })
         .ok_or_else(|| error(StatusCode::CONFLICT, "unverified session"))?;
     let session = panel.row(row)?;
-    let result = panel
-        .call(
-            "session_messages",
-            json!({"session_ref":context["session_ref"]}),
-        )
-        .await?;
+    let (result, attachment_delivery) = tokio::join!(
+        panel.call("session_messages", json!({"session_ref":context["session_ref"]})),
+        attachments::detail_view(&panel, &harness, &id, &context, &session),
+    );
+    let result = result?;
     let messages = result
         .pointer("/page/messages")
         .or_else(|| result.get("messages"))
         .and_then(Value::as_array)
         .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid messages"))?;
     let start = messages.len().saturating_sub(query.limit.unwrap_or(200));
-    let mut messages = messages[start..].to_vec();
-    for message in &mut messages {
-        if let Some(fields) = message.as_object_mut() {
-            fields.entry("parts").or_insert_with(|| json!([]));
-        }
-    }
+    let messages: Vec<_> = messages[start..].iter().map(herder_http::history::displayed).collect();
+    let source = if result.pointer("/page/draft_history_unknown")==Some(&Value::Bool(true)) && messages.is_empty() { "unknown-draft" } else { "native" };
     Ok(Json(
-        json!({"session":session,"messages":messages,"history":{"source":"native","complete":start==0 && result.pointer("/page/complete")==Some(&Value::Bool(true))}}),
+        json!({"session":session,"messages":messages,"attachmentDelivery":attachment_delivery,"history":{"source":source,"complete":source!="unknown-draft" && start==0 && result.pointer("/page/complete")==Some(&Value::Bool(true))}}),
     ))
 }
 #[derive(Deserialize)]
@@ -333,6 +335,7 @@ struct Message {
     input_id: String,
     host_id: Option<String>,
     human_requested: bool,
+    attachment_ids: Option<Vec<String>>,
 }
 fn missing_message_host(sources: usize, host: Option<&str>) -> bool {
     sources > 1 && host.is_none_or(|value| value.trim().is_empty())
@@ -354,28 +357,33 @@ async fn message(
     State(panel): State<Panel>,
     Path((harness, id)): Path<(String, String)>,
     axum::Extension(events): axum::Extension<events::Journal>,
+    axum::Extension(dir): axum::Extension<attachments::Directory>,
     Json(input): Json<Message>,
 ) -> Result<Json<Value>, Error> {
     if !input.human_requested || input.input_id.trim().is_empty() {
         return Err(error(StatusCode::BAD_REQUEST, "explicit input required"));
     }
+    let ids = attachments::validate_ids(input.attachment_ids.as_deref())?;
     let mode = match input.mode.as_str() {
         "steer" => "current",
         "queue" => "queue",
         _ => return Err(error(StatusCode::BAD_REQUEST, "unknown delivery mode")),
     };
-    if missing_message_host(panel.sources.len(), input.host_id.as_deref()) {
+    if missing_message_host(panel.sources().len(), input.host_id.as_deref()) || (ids.is_some() && input.host_id.as_deref().is_none_or(|host|host.trim().is_empty())) {
         return Err(error(StatusCode::BAD_REQUEST, "explicit host required"));
     }
     let (panel, target) = panel
         .target(&harness, input.host_id.as_deref(), &id)
         .await?;
-    let args = json!({
+    let mut args = json!({
         "session_ref": target["session_ref"],
         "message": input.message,
         "request_key": input.input_id,
         "mode": mode
     });
+    if let Some(ids) = ids {
+        args["attachments"] = json!(attachments::resolve_files(&panel,&harness,&id,&target,dir,ids).await?);
+    }
     let result = panel.call("deliver_message", args).await?;
     if result["outcome"] == "confirmed" {
         events.changed("herder://sessions");
@@ -417,12 +425,19 @@ fn workflow_owner_response(result: Result<(), crate::oauth::Denied>) -> Option<R
     result.err().map(crate::oauth::oauth_error)
 }
 
+/// The one sign-in besides the owner's that may look at the panel, and only look.
+fn panel_reader<'a>(method: &axum::http::Method, configured: Option<&'a str>) -> Option<&'a str> {
+    configured.filter(|name| !name.trim().is_empty() && method.is_safe())
+}
+
 async fn workflow_owner(
     State(oauth): State<Arc<crate::oauth::OAuthService>>,
     request: Request,
     next: Next,
 ) -> Response {
-    if let Some(response) = workflow_owner_response(oauth.check_owner(request.headers()).await) {
+    let reader = std::env::var("AGENT_HERDER_SSO_READER").ok();
+    let admitted = oauth.check_panel(request.headers(), panel_reader(request.method(), reader.as_deref()));
+    if let Some(response) = workflow_owner_response(admitted.await) {
         return response;
     }
     next.run(request).await
@@ -432,19 +447,31 @@ pub fn routes(
     panel: Panel,
     workflow_sso: Option<Arc<crate::oauth::OAuthService>>,
     guard_sessions: bool,
+    service_grants: bool,
 ) -> Router {
+    routes_with_store(panel,workflow_sso,guard_sessions,service_grants,attachments::directory())
+}
+fn routes_with_store(panel:Panel,workflow_sso:Option<Arc<crate::oauth::OAuthService>>,guard_sessions:bool,service_grants:bool,dir:attachments::Directory) -> Router {
     let sessions = Router::new()
         .route("/api/events", get(events::list))
         .route("/api/events/stream", get(events::subscribe))
         .route("/api/fleet/chats", get(chats::list))
         .route("/api/sessions/rescan", post(chats::rescan))
         .route("/api/sessions", get(list))
+        .route("/api/job-costs", get(job_costs::read))
         .route("/api/sessions/{harness}/{id}/details", get(details))
+        .route("/api/sessions/{harness}/{id}/transcript", get(transcript::transcript))
         .route("/api/sessions/{harness}/{id}/message", post(message))
         .route(
             "/api/sessions/{harness}/{id}/message-status",
             get(message_status),
-        );
+        )
+        .merge(active::routes())
+        .merge(autopilot::routes())
+        .merge(autostart::routes())
+        .merge(inspect::routes())
+        .merge(attachments::routes())
+        .merge(actions::routes());
     let sessions = if guard_sessions {
         sessions.route_layer(middleware::from_fn_with_state(
             workflow_sso.clone().expect("OAuth owner service"),
@@ -454,7 +481,7 @@ pub fn routes(
         sessions
     };
     let readiness = Router::new().route(
-        "/api/rag/qdrant-ready",
+        readiness::PATH,
         get(|| async {
             if herder::rag::qdrant_ready().await {
                 (StatusCode::OK, Json(json!({"ready":true})))
@@ -467,7 +494,7 @@ pub fn routes(
         }),
     );
     let readiness = if let Some(oauth) = workflow_sso.clone() {
-        readiness.route_layer(middleware::from_fn_with_state(oauth, workflow_owner))
+        readiness.route_layer(middleware::from_fn_with_state((oauth, service_grants), readiness::guard))
     } else {
         readiness
     };
@@ -489,6 +516,7 @@ pub fn routes(
         .route("/api/models", get(models))
         .merge(workflows)
         .layer(axum::Extension(events::Journal::new()))
+        .layer(axum::Extension(dir))
         .with_state(panel)
 }
 
@@ -512,6 +540,21 @@ mod workflow_access_tests {
                 serde_json::from_slice::<Value>(&body).unwrap(),
                 json!({"error": code})
             );
+        }
+    }
+
+    #[test]
+    fn panel_reader_is_named_and_only_reads() {
+        use axum::http::Method;
+        for (method, configured, expected) in [
+            (Method::GET, Some("agent-qa"), Some("agent-qa")),
+            (Method::HEAD, Some("agent-qa"), Some("agent-qa")),
+            (Method::POST, Some("agent-qa"), None),
+            (Method::DELETE, Some("agent-qa"), None),
+            (Method::GET, None, None),
+            (Method::GET, Some(" "), None),
+        ] {
+            assert_eq!(panel_reader(&method, configured), expected, "{method} {configured:?}");
         }
     }
 

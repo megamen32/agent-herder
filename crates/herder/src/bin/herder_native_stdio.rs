@@ -12,11 +12,21 @@ use herder::{
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if herder::process::worker_cli::is_local_worker_invocation() {
+        herder::process::worker_cli::worker_main();
+        return Ok(());
+    }
     let mut args = env::args_os().skip(1);
     match args.next() {
         None => transport::serve_stdio().await,
         Some(flag) if flag == "--harness" => {
-            herder::adapters::browser::run(std::iter::once(flag).chain(args)).await
+            let rest: Vec<_> = std::iter::once(flag).chain(args).collect();
+            let text: Vec<String> = rest.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            if herder::adapters::claude::runner_args(&text) {
+                return Ok(herder::adapters::claude::serve().await?);
+            }
+            herder::adapters::browser::run(rest.into_iter()).await
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Some(flag) if flag == "--run-codex-recovery" => {
@@ -42,6 +52,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let path = args.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput,
                     "--trusted-owner-profile requires a path"))?;
                 profiles.push(scoped_profile::open_owner(std::path::Path::new(&path))?);
+            }
+            for profile in &mut profiles {
+                profile.enable_service_account_exec();
             }
             if profiles.len() == 1 {
                 owner_launch::serve(profiles.remove(0)).await

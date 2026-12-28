@@ -70,13 +70,17 @@ fn grant_diagnostic(code: &'static str) -> Diagnostic {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CreatePromptOutcome {
     CreateUnknown,
-    CreateDefinitelyNotSent,
+    /// `reason` is the adapter's caller-facing reason. A repeated request reads it back from
+    /// the durable rejection.
+    CreateDefinitelyNotSent {
+        reason: Option<String>,
+    },
     CreatePending,
     CreateQueued,
     CreateQueueFailed {
         code: &'static str,
         effect: &'static str,
-        reason: Option<&'static str>,
+        reason: Option<serde_json::Value>,
     },
     Conflict,
     BindingQuestion {
@@ -87,13 +91,14 @@ pub enum CreatePromptOutcome {
     DeliveryUnknownOrBlocked {
         session: SessionRef,
     },
+    DeliveryTurnFailed { session: SessionRef, diagnostic: serde_json::Value },
     DeliveryBrowserOutcomeUnknown {
         session: SessionRef,
         diagnostic: BrowserSendDiagnostic,
     },
     DeliveryDefinitelyNotSent {
         session: SessionRef,
-        reason: Option<&'static str>,
+        reason: Option<String>,
     },
     DeliveryNotSent {
         session: SessionRef,
@@ -259,8 +264,8 @@ where
     )?;
     let session = match recovered {
         RecoveredCreate::Created { session, .. } => session,
-        RecoveredCreate::DefinitelyNotSent { .. } => {
-            return Ok(CreatePromptOutcome::CreateDefinitelyNotSent);
+        RecoveredCreate::DefinitelyNotSent { diagnostic, .. } => {
+            return Ok(super::create_recovery::not_sent_outcome(diagnostic.as_deref()));
         }
         RecoveredCreate::Pending => return Ok(CreatePromptOutcome::CreatePending),
         RecoveredCreate::Unknown => return Ok(CreatePromptOutcome::CreateUnknown),
@@ -281,20 +286,20 @@ where
             };
             match create {
                 CreateResult::Created(session) => {
-                    let caller = explicit_parent
-                        .cloned()
-                        .or_else(|| authority.caller_session().cloned());
+                    let caller = authority.caller_session().cloned();
                     let _ = authority.record_attribution(
                         &session.0,
                         caller.as_ref(),
-                        explicit_parent.is_some(),
+                        explicit_parent,
                         None,
                         callback_disabled,
                     );
                     session
                 }
-                CreateResult::DefinitelyNotSent => {
-                    return Ok(CreatePromptOutcome::CreateDefinitelyNotSent);
+                CreateResult::DefinitelyNotSent { reason } => {
+                    return Ok(CreatePromptOutcome::CreateDefinitelyNotSent {
+                        reason: Some(reason),
+                    });
                 }
                 CreateResult::Unknown => return Ok(CreatePromptOutcome::CreateUnknown),
                 CreateResult::Existing => match authority.recover_create_with_options(
@@ -306,8 +311,8 @@ where
                     options,
                 )? {
                     RecoveredCreate::Created { session, .. } => session,
-                    RecoveredCreate::DefinitelyNotSent { .. } => {
-                        return Ok(CreatePromptOutcome::CreateDefinitelyNotSent);
+                    RecoveredCreate::DefinitelyNotSent { diagnostic, .. } => {
+                        return Ok(super::create_recovery::not_sent_outcome(diagnostic.as_deref()));
                     }
                     RecoveredCreate::Pending => return Ok(CreatePromptOutcome::CreatePending),
                     RecoveredCreate::Conflict => return Ok(CreatePromptOutcome::Conflict),
@@ -424,13 +429,13 @@ where
             {
                 return Ok(Some(CreatePromptOutcome::DeliveryDefinitelyNotSent {
                     session: session.clone(),
-                    reason: value
-                        .get("reason")
-                        .or_else(|| value.pointer("/structuredContent/reason"))
-                        .and_then(|v| v.as_str())
-                        .and_then(crate::error::safe_refusal_reason),
+                    reason: crate::error::recovered_delivery_reason(&value),
                 }));
             }
+        }
+        if state == "confirmed" && task_status == "completed"
+            && let Some(diagnostic) = super::turn_failed::stored(raw_diagnostic.as_deref()) {
+            return Ok(Some(CreatePromptOutcome::DeliveryTurnFailed {session:session.clone(),diagnostic}));
         }
         if matches!(state.as_str(), "admitted" | "confirmed") {
             let binding = ReceiptBinding {
@@ -537,6 +542,9 @@ where
             session,
             receipt,
             recovered: false,
+        },
+        Ok(DurableDispatch::TurnFailed {receipt,reason}) => CreatePromptOutcome::DeliveryTurnFailed {
+            session, diagnostic:super::turn_failed::diagnostic(&reason,receipt.as_ref().map(|r|r.native_id.as_str())),
         },
         Ok(DurableDispatch::DefinitelyNotSent(reason)) => {
             CreatePromptOutcome::DeliveryDefinitelyNotSent { session, reason }

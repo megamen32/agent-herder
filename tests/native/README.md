@@ -93,34 +93,11 @@ loopback GitHub. It covers disabled startup, signature and target denial,
 STOP before the write permit, delivery deduplication, and a concurrent head
 change. It does not write to GitHub or start the production webhook.
 
-## Candidate runtime
-
-`candidate_driver.py` combines the Herder HTTP journey, paginated transcript
-validation and MCP search for Codex and OpenCode. It requires an already
-running disposable stand in a private loopback-only network namespace, with
-an isolated project, fixture model and candidate process. Arguments are the
-absolute candidate dist, project, Herder origin, model origin, Codex binary and
-OpenCode binary; `HERDER_CI_TOKEN` supplies the stand's test-only MCP token.
-It checks the network's interfaces and routes, but the caller must also create
-and verify filesystem and network isolation before starting the stand. The
-result is always `INCOMPLETE`: it does not prove the installed process or the
-remaining required environments. The receipt verifies the source SHA and complete
-release file/link fingerprint against the bundle manifest before and after the
-journey, and fingerprints the mounted dependency-store file bytes and link text
-both times. Nested symlink targets are not separately attested; the store digest
-is an observation and is not compared to a signed dependency manifest. To create the stand and run this driver:
-
-```sh
-python3 tests/native/launch.py --candidate /absolute/fleet/releases/RELEASE -- /usr/bin/python3 "$PWD/tests/native/candidate_stand.py" /absolute/fleet/releases/RELEASE /absolute/path/to/codex /absolute/path/to/opencode
-```
+## Launcher isolation
 
 The launcher exposes the named release and its detected shared dependency
 store read-only, creates a synthetic user and temporary HOME, and removes its
-own processes and state afterward. The stand checks isolation before writing
-any configuration. Its quota and fleet-admission overrides apply only inside
-that disposable environment. Release-gate integration remains separate work.
-An `INCOMPLETE` result exits with status 2, so a CI caller cannot treat
-candidate-only checks as successful acceptance.
+own processes and state afterward.
 Use an absolute executable path if it is outside the minimal PATH; explicitly
 configure each test client to use the provided endpoint. No credentials or
 existing profiles are inherited through the environment. Arbitrary project

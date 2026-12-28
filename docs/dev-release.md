@@ -1,5 +1,7 @@
 # Короткий dev-release контур
 
+На server-100 всё это делает одна команда, [`herder-rollout`](rollout.md); ниже описаны шаги, из которых она состоит.
+
 Для первого изолированного запуска из исходников см. [документ про dev-инстанс](dev-instance.md).
 
 Короткие команды поверх существующего guarded rollout:
@@ -26,6 +28,16 @@ Rollback между Rust-релизами восстанавливает сох�
 drop-in целиком; текущие параметры origin, порта и профилей их не заменяют.
 Без полного снимка откат не выполняется.
 
+### Остановка юнита и срок скрипта
+
+`rollout-rust-http.py` после `systemctl stop` ждёт настоящего конца остановки до 240 с сверх самой команды
+(`TimeoutStopSec=30` у unit, затем SIGKILL и ещё ~30 с до `failed`): поток в `fsync` ядро не прерывает даже
+SIGKILL, процесс выходит только когда вернётся диск. Состояния systemd разбираются чистой функцией
+`stop_verdict` (`check-rust-http.py`): идёт остановка — ждать; `failed` без процесса — `reset-failed`; `auto-restart`
+после таймаута — ещё один `stop`; `active` — отказ (запустил кто-то другой); живой процесс до конца срока — прежний
+`unit_not_stoppable`. Так же и при откате. Внешний `timeout` вокруг скрипта ставьте не меньше 900 с (выкат и возможный
+откат ждут остановку по очереди), само значение `TimeoutStopSec` не менялось.
+
 ## Необязательная пара исполнителя и process-config
 
 HTTP-релиз может содержать `herder_process_worker` и `process-config.json`.
@@ -41,6 +53,32 @@ python3 deploy/fleet/dev-release.py \
   --trusted-owner-profile /absolute/owner-one.json \
   --trusted-owner-profile /absolute/owner-two.json \
   build --sha "$actual_source_sha"
+```
+
+Готовые файлы собирает GitHub на push в `main` (job «Rust core release
+build and external door»), на server-100 Cargo для выката не нужен. Если коммиты
+идут подряд, полный прогон получает не каждый: идущий доходит до конца, а из
+ожидающих остаётся самый свежий. Выкатывайте последний зелёный `main`:
+
+```bash
+run=$(gh run list -R megamen32/agent-herder -w fleet-session.yml -s success -c "$actual_source_sha" --json databaseId -q '.[0].databaseId')
+gh run download "$run" -R megamen32/agent-herder -n release-binaries -D "$scratch"
+tar --zstd -C "$scratch" -xf "$scratch/release-binaries.tar.zst"
+(cd "$scratch" && sha256sum -c SHA256SUMS && test "$(cat SOURCE_SHA)" = "$actual_source_sha")
+```
+
+Внутри `herder-http`, `herder_native_stdio`, `herder_process_worker`,
+`herder_state_migrate`, `herder_zcode_ahap` и `ahap-owner-bootstrap`. Они хранятся 14 дней. Следующий push в `main`
+идущую сборку не отменяет.
+
+Нужны файлы пропущенного коммита (срочный выкат, поиск виновного): запустите тот
+же прогон на временной ветке, затем скачайте файлы командами выше.
+
+```bash
+gh api repos/megamen32/agent-herder/git/refs -f ref="refs/heads/build-$actual_source_sha" -f sha="$actual_source_sha"
+gh workflow run fleet-session.yml -R megamen32/agent-herder --ref "build-$actual_source_sha"
+# после прогона
+gh api -X DELETE "repos/megamen32/agent-herder/git/refs/heads/build-$actual_source_sha"
 ```
 
 Это упаковка уже собранных файлов, а не запуск Cargo. Оба бинарника должны
@@ -61,8 +99,9 @@ python3 deploy/fleet/dev-release.py \
 существующих ссылок в их родительских каталогах манифест отдельно закрепляет
 реальный путь файла, device/inode, UID/mode, размер, времена изменения, хеш
 и идентичность/содержимое каждого промежуточного symlink. Наблюдение снимается
-до и после чтения. Замена или перенаправление ссылки, самого файла либо его
-байтов блокирует admission, повторную проверку перед записью и откат.
+до и после чтения. Выкат и откат сравнивают то, что имеет значение: путь, куда ведут ссылки,
+права и байты. Владелец должен быть root или тем, кто выкатывает. Новый владелец, inode или время
+при тех же байтах (chown, копия, восстановление) ничему не мешают.
 Ссылка на месте самого файла профиля не допускается. Это исключение только
 для проверенных путей профилей; worker, config и каталоги данных по-прежнему
 обязаны быть каноническими. Сравнение с прежним argv не разрешает незаметно
@@ -124,3 +163,37 @@ node/store/authority/administrators/remote settings. Откат восстана
 выбор конфигурации. Это также позволяет вернуть прежний релиз без пары,
 если именно такой снимок был сохранён. История и политика хранилища при
 откате не удаляются.
+
+## Раннер ChatGPT выкатывается отдельно
+
+Адаптер ChatGPT и его страничные скрипты (`crates/herder/src/adapters/chatgpt/**`, в том числе `composer.js`) исполняет не
+`herder-http`, а бинарь `herder_native_stdio`: `herder-http` запускает его четыре экземпляра (`chatgpt-maha`,
+`chatgpt-pro100`, `chatgpt-maha-srv`, `chatgpt-pro100-srv`) из пути, который указан в профилях владельцев. Выкат
+`herder-http` этот бинарь не заменяет. Поэтому после PR под `crates/herder/src/adapters/**` (и другого кода, который
+собирается в раннер) нужен выкат раннера вместе с обычным unpaired-promote:
+
+    cargo build --locked --release --bin herder_native_stdio --manifest-path crates/herder/Cargo.toml
+    # положить в ~/herder-artifacts/browser-runners/<sha>/herder_native_stdio (не пишется группе и остальным)
+    python3 deploy/fleet/rollout-rust-http.py ... --chatgpt-runner <путь> <старый sha256> <новый sha256> --apply
+
+Проверка после выката: хэш работающих раннеров должен совпасть с собранным бинарём.
+
+    python3 deploy/fleet/check-runners.py crates/herder/target/release/herder_native_stdio
+
+Скрипт печатает `current` или `OLD` по каждому экземпляру и завершается с кодом 1, если какой-то раннер работает на другом
+бинаре. Без этой проверки правка адаптера может неделями не попадать в прод, пока сторож в `herder-http` уже новый.
+
+## Веб-UI: один каталог для nginx и herder-http
+
+Публичный сайт (nginx) и herder-http читают один и тот же каталог
+`/var/www/agent-herder-ui/current`: неизменяемый релиз `<sha>` и указатель
+на него. Каталог принадлежит пользователю, который выкатывает (`roomhacker`), root не нужен. `dist/web-static` в
+checkout, это символическая ссылка на `current` (herder-http по-прежнему стартует с
+`--web-root .../dist/web-static`), отдельной копии статики больше нет.
+
+UI ставит команда [`herder-rollout`](rollout.md) после рестарта (`crates/herder-rollout/src/ui.rs`): готовые файлы из CI
+(артефакт `web-static`) ложатся релизом `/var/www/agent-herder-ui/<sha>` (0755/0644), его файлы остаются и в
+`retained/assets` для уже открытых страниц, `current` переключается. Страница, которой не хватает собранного файла, не
+ставится: остаётся прежняя. Ошибка этого шага видна строкой `attention:`, но выкат не
+отменяет. На сервере UI не собирается. `herder-rollout back` возвращает и UI. Сам `rollout-rust-http.py` UI не трогает.
+Вручную: `cd /var/www/agent-herder-ui && ln -s <прежний> .next && mv -T .next current`.

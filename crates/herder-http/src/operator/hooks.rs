@@ -1,4 +1,4 @@
-mod store;
+pub(super) mod store;
 mod timeouts;
 use axum::{
     Extension, Json, Router,

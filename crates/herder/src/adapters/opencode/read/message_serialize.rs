@@ -20,12 +20,14 @@ impl Serialize for OpenCodeMessage {
         {
             if let Some(error) = &self.error {
                 let safe = crate::application::provider_failure::describe(error);
-                message.serialize_field(
-                    "terminal_failure",
-                    &serde_json::json!({
-                        "cause": safe["cause"], "httpStatus": safe["httpStatus"]
-                    }),
-                )?;
+                let mut failure = serde_json::json!({
+                    "cause": safe["cause"], "httpStatus": safe["httpStatus"]
+                });
+                // The turn was broken off, by a human or a restart: no provider refused it.
+                if error["type"] == "aborted" {
+                    failure["interrupted"] = true.into();
+                }
+                message.serialize_field("terminal_failure", &failure)?;
             }
         }
         message.end()

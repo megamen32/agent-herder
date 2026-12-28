@@ -1,6 +1,37 @@
 use super::*;
 
+/// Pure: the name of the chat of one step. Generation 0 keeps the historical name.
+fn session_name(id: &str, key: &str, generation: u64) -> String {
+    let base = format!("wf_{id}_{}_deepseek", key.replace(':', "_"));
+    if generation == 0 { base } else { format!("{base}_g{generation}") }
+}
+
+/// Pure: the delivery key of one round of a step. Generation 0 keeps the historical key.
+fn request_key(id: &str, key: &str, round: u16, generation: u64) -> String {
+    let base = format!("workflow:{id}:{key}:deepseek-round-{round}");
+    if generation == 0 { base } else { format!("{base}:g{generation}") }
+}
+
+#[test]
+fn a_rerun_is_named_after_its_generation_and_the_first_run_as_ever() {
+    for (generation, name, key) in [
+        (0, "wf_job_0_agent.ask_deepseek", "workflow:job:0:agent.ask:deepseek-round-2"),
+        (1, "wf_job_0_agent.ask_deepseek_g1", "workflow:job:0:agent.ask:deepseek-round-2:g1"),
+        (2, "wf_job_0_agent.ask_deepseek_g2", "workflow:job:0:agent.ask:deepseek-round-2:g2"),
+    ] {
+        assert_eq!(session_name("job", "0:agent.ask", generation), name);
+        assert_eq!(request_key("job", "0:agent.ask", 2, generation), key);
+    }
+}
+
 impl WorkflowApplication {
+    /// Which rerun of the step this is. A rerun admitted before the names carried it has no `named_generations` and keeps
+    /// the historical names: its chat may exist already.
+    fn named_generation(&self, id: &str, key: &str) -> Result<u64, String> {
+        let job = self.jobs.get(id).map_err(|error| error.to_string())?;
+        Ok(job.and_then(|job| job.metadata).and_then(|metadata| metadata["named_generations"][key].as_u64()).unwrap_or(0))
+    }
+
     pub(super) async fn create_deepseek_session(
         &self,
         id: &str,
@@ -21,13 +52,14 @@ impl WorkflowApplication {
                 }
                 (Arc::clone(&host.create), host.instance_ref.clone())
             };
+        let generation = self.named_generation(id, &call.key)?;
         let result = port
             .call(
                 &host.identity,
                 catalog::Request::Create(catalog::Create::Named {
                     recover_only: false,
                     instance_ref,
-                    name: format!("wf_{}_{}_deepseek", id, call.key.replace(':', "_")),
+                    name: session_name(id, &call.key, generation),
                     title: Some(self.child_session_title(id, &call.key, &call.args)),
                     cwd: host.cwd.clone(),
                     model: None,
@@ -63,7 +95,7 @@ impl WorkflowApplication {
             .cloned()
             .unwrap_or_else(|| Arc::clone(&host.deliver));
         let sent_at = unix_ms();
-        let request_key = format!("workflow:{id}:{}:deepseek-round-{round}", call.key);
+        let request_key = request_key(id, &call.key, round, self.named_generation(id, &call.key)?);
         let result = port
             .call(
                 &host.identity,
@@ -73,7 +105,7 @@ impl WorkflowApplication {
                     message: prompt,
                     attachments: None,
                     mode: catalog::DeliveryMode::Start,
-                    request_key,
+                    request_key: request_key.clone(),
                     sender: None,
                     expected_turn: None,
                 }),
@@ -97,7 +129,7 @@ impl WorkflowApplication {
                     .ok()
             })
             .unwrap_or_default();
-        self.persist_deepseek(id, &call.key, session_ref, &state, "awaiting", None, json!({"event":"prompt_sent","round":round,"request_key":format!("workflow:{id}:{}:deepseek-round-{round}", call.key),"sent_at":sent_at}));
+        self.persist_deepseek(id, &call.key, session_ref, &state, "awaiting", None, json!({"event":"prompt_sent","round":round,"request_key":request_key,"sent_at":sent_at}));
         let _ = self.jobs.update(id, |job| {
             if let Some(result) = job.result.as_mut() {
                 result["dispatch"][&call.key]["sent_at"] = json!(sent_at);
@@ -119,6 +151,7 @@ impl WorkflowApplication {
                     catalog::Request::Session(catalog::Session::Messages {
                         session_ref: session_ref.to_owned(),
                         cursor: None,
+                        last: None,
                     }),
                 )
                 .await
@@ -260,6 +293,9 @@ impl WorkflowApplication {
         call: &ToolCall,
         request_key: Option<&str>,
     ) -> Result<Value, String> {
+        if writes_as_read(&call.tool, &call.arguments) {
+            return Err("herder goal_set is not available to DeepSeek; declare the mcp tool for it".into());
+        }
         let mut args = call.arguments.clone();
         if let (Some(key), Some(object)) = (request_key, args.as_object_mut()) {
             object.entry("requestKey").or_insert_with(|| json!(key));
@@ -273,4 +309,28 @@ impl WorkflowApplication {
         .await
     }
 
+}
+
+/// `herder` calls of DeepSeek run as reads: in parallel, without receipts and
+/// again after a restart. Keep both coordination writes out of that path.
+fn writes_as_read(name: &str, args: &Value) -> bool {
+    name == "herder" && matches!(args["tool"].as_str(), Some("goal_set" | "mailbox_join" | "mailbox_post"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_write_of_herder_is_kept_out_of_reads() {
+        for (name, tool, expected) in [
+            ("herder", "goal_set", true),
+            ("herder", "mailbox_post", true),
+            ("herder", "mailbox_join", true),
+            ("herder", "goal_list", false),
+            ("mcp", "goal_set", false),
+        ] {
+            assert_eq!(writes_as_read(name, &json!({"tool": tool, "args": {}})), expected, "{name} {tool}");
+        }
+    }
 }

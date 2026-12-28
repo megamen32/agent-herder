@@ -4,7 +4,7 @@ import { LogsPage, LOGS_PAGE_HREF } from "../src/web-ui/logs-console.js";
 import { describe, expect, it } from "vitest";
 import {
   chipFields, filterEvents, formatLogTime, inferLevel, levelClass, lineToRow, logFacets, mergeEvents, messageTemplate,
-  parseKeyValues, parseMessage, splitOutcome, readLogWindow, responseRows, sessionRefs, summarizePatterns, tailWindow, toEvent,
+  normalizeComponent, parseKeyValues, parseMessage, splitOutcome, readLogWindow, responseRows, sessionRefs, summarizePatterns, tailWindow, toEvent,
   type LogFilter, type LogLevel, type LogRow,
 } from "../src/web-ui/logs-console.js";
 
@@ -45,6 +45,18 @@ describe("parseMessage", () => {
     expect(parseMessage("plain words")).toEqual({ component: "", text: "plain words", fields: [] });
     expect(parseMessage("warning: could not persist").component).toBe("");
     expect(parseMessage("{broken").text).toBe("{broken");
+  });
+  it("drops a leading level word from the component", () => {
+    expect(parseMessage("WARN stall watchdog: session=abc snapshot=skipped")).toMatchObject({
+      component: "stall watchdog",
+      fields: [["session", "abc"], ["snapshot", "skipped"]],
+    });
+    expect(normalizeComponent("info stall watchdog")).toBe("stall watchdog");
+    expect(normalizeComponent("warn")).toBe("warn");
+  });
+  it("strips a trailing separator from unquoted values", () => {
+    expect(parseKeyValues("owner=x stage=target; n=1,").fields).toEqual([["owner", "x"], ["stage", "target"], ["n", "1"]]);
+    expect(parseKeyValues("path=a;b").fields).toEqual([["path", "a;b"]]);
   });
   it("unquotes quoted values", () => {
     expect(parseKeyValues('a="x y" b=\\q')).toEqual({ text: "", fields: [["a", "x y"], ["b", "\\q"]] });

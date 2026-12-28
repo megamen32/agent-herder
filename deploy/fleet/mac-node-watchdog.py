@@ -994,7 +994,7 @@ class ChildStderrDiagnostic:
         'mesh/fleet-owner-http-transport.js','mesh/fleet-direct-transport.js',
         'mesh/fleet-service.js','mesh/fleet-api.js','mesh/fleet-node.js',
         'mcp-tools/handlers.js','adapters/codex-app-server.js','adapters/codex.js',
-        'adapters/opencode.js','adapters/zcode.js')
+        'adapters/opencode.js')
 
     def __init__(self,pipe,dist_root=None):
         self.pipe=pipe;self._stop=threading.Event();self._tail=b'';self._frames=[]

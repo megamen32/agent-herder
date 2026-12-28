@@ -18,7 +18,6 @@ process.env.XDG_STATE_HOME = join(root, "state");
 process.env.XDG_DATA_HOME = join(root, "data");
 process.env.XDG_CACHE_HOME = join(root, "cache");
 
-process.env.AGENT_HERDER_DEFERRED_MESSAGES ??= join(root, "deferred-messages.json");
 // The native Codex config of the host is live operator state (its default
 // model decides quota-guard exemptions); a test reads its own empty home.
 process.env.CODEX_HOME ??= join(root, "codex-home");

@@ -1,0 +1,55 @@
+{
+  "session": {
+    "harness": "opencode",
+    "id": "ses_1",
+    "lastActivity": null,
+    "status": "idle"
+  },
+  "steerEndpoint": "",
+  "transcript": {
+    "complete": false,
+    "events": [
+      {
+        "author": {
+          "kind": "assistant",
+          "sourceRole": "assistant"
+        },
+        "displayMessage": {
+          "id": "m1",
+          "parts": [],
+          "role": "assistant",
+          "text": "t1"
+        },
+        "eventId": "m1",
+        "kind": "message",
+        "text": "t1"
+      },
+      {
+        "author": {
+          "kind": "human",
+          "sourceRole": "user"
+        },
+        "displayMessage": {
+          "id": "m2",
+          "parts": [],
+          "role": "user",
+          "text": "t2"
+        },
+        "eventId": "m2",
+        "kind": "message",
+        "text": "t2"
+      }
+    ],
+    "nativeComplete": false,
+    "nextCursor": "tail:2",
+    "order": "latest",
+    "scope": {
+      "harness": "opencode",
+      "hostId": "h1",
+      "nativeSessionId": "ses_1"
+    },
+    "source": "native-complete-export",
+    "totalEvents": 3,
+    "unknownRoleCount": 0
+  }
+}

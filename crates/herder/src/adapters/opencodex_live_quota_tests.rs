@@ -134,3 +134,47 @@ fn pool_keeps_count_units_separate_from_percentages() {
         7.0
     );
 }
+
+#[test]
+fn insufficient_balance_excludes_fresh_windows_from_ocx_summary_not_account_detail() {
+    let now = 1000;
+    let mut body = json!({"schema":"ocx.quota-pool/1","providers":[{"provider":"openai","accounts":[
+        {"accountRef":"blocked-rich","state":"credits_exhausted","windows":[
+            {"id":"5h","usedPercent":5,"observedAt":"1970-01-01T00:00:01Z","resetsAt":"1970-01-01T01:00:01Z"}]},
+        {"accountRef":"blocked-spent","state":"insufficient_balance","windows":[
+            {"id":"5h","usedPercent":95,"observedAt":"1970-01-01T00:00:01Z","resetsAt":"1970-01-01T01:00:01Z"}]},
+        {"accountRef":"healthy","state":"available","windows":[
+            {"id":"5h","usedPercent":40,"observedAt":"1970-01-01T00:00:01Z","resetsAt":"1970-01-01T02:00:01Z"}]}
+    ]}]});
+    let result = parse_pool(&body, now).unwrap();
+    for (index, used) in [(0, 5.0), (1, 95.0)] {
+        let row = &result["accounts"][index];
+        assert_eq!(row["error_class"], "insufficient_balance");
+        assert_eq!(row["eligible"], false);
+        assert_eq!(row["windows"][0]["state"], "reported");
+        assert_eq!(row["windows"][0]["used_percent"], used);
+    }
+    assert_eq!(result["state"], "reported");
+    assert_eq!(result["used_percent"], 40.0);
+    assert_eq!(result["reset_at"], 7201);
+    assert_eq!(result["windows"][0]["remaining_sum_percent"], 60.0);
+    assert_eq!(
+        result["windows"][0]["best_backend_id"],
+        result["accounts"][2]["backend_id"]
+    );
+    // If the only fresh windows are from balance-blocked accounts, there is
+    // no usable headline/summary, but the individual observations still exist.
+    body["providers"][0]["accounts"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    let blocked = parse_pool(&body, now).unwrap();
+    assert_eq!(blocked["state"], "unknown");
+    assert_eq!(blocked["error_class"], "insufficient_balance");
+    assert!(blocked["used_percent"].is_null());
+    assert!(blocked["windows"].as_array().unwrap().is_empty());
+    assert_eq!(
+        blocked["accounts"][0]["windows"][0]["remaining_percent"],
+        95.0
+    );
+}

@@ -1,16 +1,16 @@
-import {baselineCases} from './first-baseline.test.mjs';
+import {fillSelectors as fillFrom} from '../../../../../integrations/chrome/agent-herder/build.mjs'; import {baselineCases} from './first-baseline.test.mjs';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {readFile} from 'node:fs/promises';
+import {readFile} from 'node:fs/promises'; import {readFileSync} from 'node:fs';
 import {after, before, test} from 'node:test';
 
 const {chromium} = await import(process.env.PLAYWRIGHT_MODULE || 'playwright-core');
 const [native, composer, read, cancel, download, prepareInput] = await Promise.all(
   ['native.js', 'composer.js', 'read.js', 'cancel.js', 'download.js', 'input.js'].map(file => readFile(new URL(file, import.meta.url), 'utf8'))
 );
+const fillSelectors = source => fillFrom(source, readFileSync(new URL('./dom_selectors.rs', import.meta.url), 'utf8'));
 const composerOperation = '(() => {\n' + composer + '\nreturn useChatGptComposer;\n})()';
-const origin = 'https://chatgpt.com';
-const scope = createHash('sha256').update('fixture').digest('hex');
+const origin = 'https://chatgpt.com'; const scope = createHash('sha256').update('fixture').digest('hex');
 const text = 'same prompt';
 let browser;
 before(async () => {
@@ -50,7 +50,7 @@ async function fixture(t, id = null) {
     document.addEventListener('input', e => { if (e.target.matches('textarea')) inputs++; });
     document.querySelector('form').onsubmit = e => { e.preventDefault(); clicks++; };
   });
-  const operations = {activity: read, read, recovery: read, cancel, download};
+  const operations = {activity: read, read, recovery: read, cancel: fillSelectors(cancel), download};
   const call = (op, args = {}) => page.evaluate(
     '(' + native + ')(' + (operations[op] || composerOperation) + ',' +
     JSON.stringify({op, id, text, scope, maxBytes: 2 * 1024 * 1024, ...args}) + ')'
@@ -84,9 +84,9 @@ test('pending attachments preserve an empty draft and block navigation, input an
   const {page, call} = await fixture(t);
   const file = page.locator('input[type=file]');
   await file.setInputFiles({name: 'draft.txt', mimeType: 'text/plain', buffer: Buffer.from('draft')});
-  assert.equal((await call('open', {id: 'old'})).error, 'preflight');
+  assert.deepEqual(await call('open', {id: 'old'}).then(r => [r.error, r.blocker]), ['preflight', 'open_unclean']);
   assert.equal((await call('baseline')).error, 'preflight');
-  assert.equal((await call('fill')).value, false);
+  assert.equal((await call('fill')).value, 'refused:before');
   assert.equal(page.url(), origin + '/');
   assert.deepEqual(await page.evaluate(() => [
     inputs, clicks, document.querySelector('textarea').value, document.querySelector('input').files[0].name, account,
@@ -116,7 +116,7 @@ test('ambiguous send controls and a changed account preserve the draft', async t
   const duplicate = () => page.locator('form').evaluate(form => form.append(form.querySelector('button').cloneNode(true)));
   await duplicate();
   assert.equal((await call('baseline')).error, 'preflight');
-  assert.equal((await call('fill')).value, false);
+  assert.equal((await call('fill')).value, 'refused:before');
   assert.equal(await page.evaluate(() => inputs), 0);
   await page.locator('button').last().evaluate(button => button.remove());
   assert.deepEqual((await call('baseline')).value, ['old-user']);
@@ -506,7 +506,7 @@ test('a missing attachment picker refuses before inserting text into an existing
     attachments: [{name: 'note.txt', mime_type: 'text/plain', data_base64: 'aGVsbG8K'}]});
   await page.waitForFunction(() => typeof window.releasePickerWait === 'function');
   await page.evaluate(() => releasePickerWait());
-  assert.equal((await filling).value, false);
+  assert.equal((await filling).value, 'refused:hydrated');
   assert.deepEqual(await page.evaluate(() => [document.querySelector('textarea').value, inputs, clicks]),
     ['', 0, 0]);
 });
@@ -547,7 +547,7 @@ test('a draft typed during picker hydration is preserved without automated inser
     document.querySelector('input').disabled = false;
     releasePickerWait();
   });
-  assert.equal((await filling).value, false);
+  assert.equal((await filling).value, 'refused:picker');
   assert.deepEqual(await page.evaluate(() => [document.querySelector('textarea').value, inputs, clicks]),
     ['a person is typing', 1, 0]);
 });
@@ -730,7 +730,7 @@ test('bezbrowser rejects missing files, changed names and same-size changed byte
       await page.waitForFunction(() => uploads.length === 1);
       await page.evaluate(() => finishUpload());
     }
-    assert.equal((await call('fill', args)).value, false);
+    assert.equal((await call('fill', args)).value, 'refused:before');
     assert.equal((await call('click', args)).value, false);
     assert.equal(await page.evaluate(() => clicks), 0);
   }
@@ -757,7 +757,7 @@ test('bezbrowser upload without a provider preview never reaches Send', async t 
   await call('baseline', args);
   const selector = (await call('picker', {...args, attachments: [uploadMetadata]})).value;
   await page.locator(selector).setInputFiles(uploadFile);
-  assert.equal((await call('fill', args)).value, false);
+  assert.equal((await call('fill', args)).value, 'refused:no_send_button');
   assert.equal((await call('click', args)).value, false);
   assert.equal(await page.evaluate(() => clicks), 0);
 });
@@ -958,10 +958,9 @@ async function stopFixture(t) {
   await ctx.page.evaluate(() => {
     document.body.insertAdjacentHTML('afterbegin',
       '<article data-chatgpt-search-message-ids=\'["old-user"]\'><div data-user-message-bubble>prompt</div></article>');
-    document.querySelector('form').insertAdjacentHTML('beforeend', '<button type="button" data-testid="stop-button">Stop</button>');
-    const stop = document.querySelector('[data-testid="stop-button"]');
-    chats.old.is_generating = true;
-    chats.old.messages.push({id: 'a1', author: {role: 'assistant'}, status: 'in_progress', end_turn: false});
+    document.querySelector('form').insertAdjacentHTML('beforeend', '<button type="button" id="stop" aria-label="Stop">Stop</button>');
+    const stop = document.querySelector('#stop');
+    chats.other = {conversation_id: 'other', messages: chats.old.messages.slice()}; chats.old.is_generating = true; chats.old.messages.push({id: 'a1', author: {role: 'assistant'}, status: 'in_progress', end_turn: false});
     window.stops = 0;
     stop.onclick = () => {
       stops++;
@@ -975,17 +974,18 @@ async function stopFixture(t) {
 }
 
 test('Stop confirms the selected native input, returns false for an idle or unrelated turn', async t => {
-  const {page, cancel} = await stopFixture(t);
+  const {page, call, cancel} = await stopFixture(t); // a bare label and no test id, as the site draws it since 26.12
+  assert.deepEqual([(await call('activity')).value.activity, (await call('read')).value.page_busy, (await call('read', {id: 'other'})).value.page_busy], ['busy', true, false]);
   assert.equal((await cancel('another-input')).value.stopped, false);
   assert.equal((await cancel('old-user', {id: 'another-chat'})).value.stopped, false);
   await page.locator('[data-user-message-bubble]').evaluate(el => { el.dataset.messageId = 'conflicting-input'; });
   assert.equal((await cancel('old-user')).error, 'unconfirmed');
   await page.locator('[data-user-message-bubble]').evaluate(el => { delete el.dataset.messageId; });
-  await page.locator('[data-testid="stop-button"]').evaluate(el => el.after(el.cloneNode(true)));
+  await page.locator('#stop').evaluate(el => el.after(el.cloneNode(true)));
   assert.equal((await cancel('old-user')).error, 'unconfirmed');
-  await page.locator('[data-testid="stop-button"]').last().evaluate(el => el.remove());
+  await page.locator('#stop').last().evaluate(el => el.remove());
   assert.deepEqual((await cancel('old-user')).value, {id: 'old', inputMessageId: 'old-user', stopped: true});
-  assert.equal((await cancel('old-user')).value.stopped, false);
+  assert.deepEqual([(await cancel('old-user')).value.stopped, (await call('read')).value.page_busy], [false, false]);
   assert.equal(await page.evaluate(() => stops), 1);
 });
 

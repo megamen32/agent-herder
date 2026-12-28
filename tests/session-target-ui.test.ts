@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { sessionTargetOutcome, workTargetHostLabel, workTargetRequestBody, type SessionTargetReceipt } from "../src/web-ui/session-work-target.js";
 
 const component = readFileSync(new URL("../src/web-ui/session-work-target.tsx", import.meta.url), "utf8");
-const main = readFileSync(new URL("../src/web-ui/main.tsx", import.meta.url), "utf8");
+const header = readFileSync(new URL("../src/web-ui/session-sidebar.tsx", import.meta.url), "utf8");
 
 const receipt = (overrides: Partial<SessionTargetReceipt> = {}): SessionTargetReceipt => ({
   sessionId: "s1",
@@ -33,8 +33,8 @@ describe("work target block of the chat", () => {
   it("applies through the shared route and refreshes the session", () => {
     expect(component).toContain('fetch("/api/session-target"');
     expect(component).toContain("onApplied?.(receipt)");
-    expect(main).toContain("<SessionWorkTarget");
-    expect(main).toContain("void loadSessions(); if (activeKey) void loadDetails(activeKey);");
+    expect(header).toContain("<SessionWorkTarget");
+    expect(header).toContain("void loadSessions(); if (activeKey) void loadDetails(activeKey);");
   });
 
   it("keeps the old place when the server refused the change", () => {

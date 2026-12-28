@@ -71,6 +71,6 @@ describe("npm package metadata", () => {
     expect(read("landing/index.html")).toContain("npm start -- --trusted-owner-profile /protected/owner.json");
     expect(read("landing/index.html")).toContain(">BezHands ↗</a>");
     expect(JSON.parse(read("integrations/chrome/agent-herder/manifest.json")).name).toBe("BezHarness");
-    expect(JSON.parse(read(".codex-plugin/plugin.json")).interface.displayName).toBe("BezHarness");
+    expect(JSON.parse(read(".agents/plugins/marketplace.json")).interface.displayName).toBe("BezHarness");
   });
 });

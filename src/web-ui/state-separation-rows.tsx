@@ -21,6 +21,7 @@ import React from "react";
  */
 
 export type HeldSession = { id: string; harness: string; title?: string };
+export type HeldSessionList = { sessions: HeldSession[]; complete: boolean };
 
 export type QuotaGuardPolicy = {
   enabled?: boolean;
@@ -29,7 +30,7 @@ export type QuotaGuardPolicy = {
 };
 
 /** The sessions of this machine: the source of the held sessions. */
-export const SESSIONS_ENDPOINT = "/api/sessions?quick=1&limit=100";
+export const SESSIONS_ENDPOINT = "/api/sessions?humanStopHeld=true";
 /** The quota guard of Codex: the source of the quota policy. */
 export const QUOTA_GUARD_ENDPOINT = "/api/codex-quota-guard";
 /** The route that separates the five states: the source of the emergency pause. */
@@ -67,13 +68,14 @@ export interface SeparatedStateView {
 }
 
 /** The stop of the sessions, as the owner reads it. */
-export function sessionStopText(held: HeldSession[] | null, failed: boolean): string {
+export function sessionStopText(held: HeldSessionList | null, failed: boolean): string {
   if (failed) return "состояние не прочитано";
   if (!held) return "состояние читается…";
-  if (held.length === 0) return "остановленных сессий в списке нет";
-  const names = held.slice(0, 5).map((session) => session.title?.trim() || `${session.harness}:${session.id.slice(0, 8)}`);
-  const rest = held.length > names.length ? ` и ещё ${held.length - names.length}` : "";
-  return `остановлено сессий: ${held.length} (${names.join(", ")}${rest})`;
+  const { sessions, complete } = held;
+  if (sessions.length === 0) return complete ? "остановленных сессий в списке нет" : "данные неполные: состояние остановленных сессий неизвестно";
+  const names = sessions.slice(0, 5).map((session) => session.title?.trim() || `${session.harness}:${session.id.slice(0, 8)}`);
+  const rest = sessions.length > names.length ? ` и ещё ${sessions.length - names.length}` : "";
+  return `${complete ? "" : "данные неполные: в полученном списке "}остановлено сессий: ${sessions.length} (${names.join(", ")}${rest})`;
 }
 
 /** The prohibitions of the hooks, as the owner reads them. */
@@ -140,14 +142,24 @@ export function networkPauseRowText(input: {
 type SessionRow = { id?: string; harness?: string; title?: string; meta?: { humanStopHeld?: boolean } };
 
 /** The held sessions of this machine, as the list of the owner reads it. */
-export async function loadHeldSessions(fetchImpl: typeof fetch = fetch): Promise<HeldSession[]> {
+type SessionPage = { sessions?: SessionRow[]; total?: number; complete?: boolean; partial?: boolean; degraded?: unknown[]; error?: string };
+
+/** A malformed, truncated or degraded answer never proves the absence of held sessions. */
+export function heldSessionList(body: SessionPage): HeldSessionList {
+  const rows = Array.isArray(body?.sessions) ? body.sessions : [];
+  const sessions = rows
+    .filter((session) => session?.meta?.humanStopHeld === true && typeof session.id === "string" && session.id.trim() && typeof session.harness === "string" && session.harness.trim())
+    .map((session) => ({ id: session.id!, harness: session.harness!, title: typeof session.title === "string" ? session.title : undefined }));
+  const complete = Array.isArray(body?.sessions) && body.complete === true && body.partial === false
+    && body.total === rows.length && rows.length === sessions.length && Array.isArray(body.degraded) && body.degraded.length === 0;
+  return { sessions, complete };
+}
+
+export async function loadHeldSessions(fetchImpl: typeof fetch = fetch): Promise<HeldSessionList> {
   const response = await fetchImpl(SESSIONS_ENDPOINT, { cache: "no-store" });
-  const body = await response.json() as { sessions?: SessionRow[]; error?: string };
+  const body = await response.json() as SessionPage;
   if (!response.ok) throw new Error(body?.error ?? `herder ответил ${response.status}`);
-  const sessions = Array.isArray(body?.sessions) ? body.sessions : [];
-  return sessions
-    .filter((session) => session?.meta?.humanStopHeld === true)
-    .map((session) => ({ id: String(session.id ?? ""), harness: String(session.harness ?? ""), title: session.title }));
+  return heldSessionList(body);
 }
 
 /** The quota guard of Codex, as the panel reads it. */
@@ -182,7 +194,7 @@ export type SeparationRow = { label: string; value: string };
  * levers, and one state never speaks for another one.
  */
 export function stateSeparationRows(input: {
-  held: HeldSession[] | null;
+  held: HeldSessionList | null;
   heldFailed: boolean;
   quota: QuotaGuardPolicy | null;
   quotaFailed: boolean;
@@ -283,7 +295,7 @@ export function StateSeparationRows({
   hooksEnabled: boolean | undefined;
   prohibitionsEnabled: boolean | undefined;
 }): React.ReactElement {
-  const [held, setHeld] = React.useState<HeldSession[] | null>(null);
+  const [held, setHeld] = React.useState<HeldSessionList | null>(null);
   const [heldFailed, setHeldFailed] = React.useState(false);
   const [quota, setQuota] = React.useState<QuotaGuardPolicy | null>(null);
   const [quotaFailed, setQuotaFailed] = React.useState(false);
@@ -359,4 +371,117 @@ export function StateSeparationRows({
       </button>
     </section>
   );
+}
+
+// Named session evidence is intentionally separate from the fleet summary and
+// native runtime status. Request only on an explicit click: the existing
+// diagnostic route also probes the other four dimensions.
+type NamedStopTarget = {hostId:string;harness:string;sessionId:string};
+type NamedStopValue = "held" | "clear" | "unknown";
+export function namedStopPath(target:NamedStopTarget):string|undefined {
+  const valid=(value:string)=>typeof value==="string" && Boolean(value) && value===value.trim()
+    && new TextEncoder().encode(value).length<=4096 && !/[\x00-\x1f\x7f-\x9f]/u.test(value);
+  if(![target.hostId,target.harness,target.sessionId].every(valid))return undefined;
+  return STATE_SEPARATION_ENDPOINT+"?"+new URLSearchParams({hostId:target.hostId,harness:target.harness,sessionId:target.sessionId});
+}
+export function decodeNamedStop(raw:unknown):NamedStopValue {
+  if(!raw||typeof raw!=="object"||Array.isArray(raw))return "unknown";
+  const view=raw as SeparatedStateView;
+  if(view.ok!==true||!Array.isArray(view.dimensions))return "unknown";
+  const rows=view.dimensions.filter(row=>row?.key==="session_stop");
+  if(rows.length!==1)return "unknown";
+  const row=rows[0];
+  if(row.known!==true||row.source!=="session_context (human_stop.held)")return "unknown";
+  if(row.state==="active"&&row.active===true&&row.facts?.held===true)return "held";
+  if(row.state==="inactive"&&row.active===false&&row.facts?.held===false)return "clear";
+  return "unknown";
+}
+export function NamedSessionStopStatus({target,verified}:{target:NamedStopTarget;verified:boolean}):React.ReactElement {
+  const path=verified?namedStopPath(target):undefined;
+  return <NamedStopReading key={JSON.stringify([target.hostId,target.harness,target.sessionId,path??null])} path={path}/>;
+}
+function NamedStopReading({path}:{path?:string}):React.ReactElement {
+  const [result,setResult]=React.useState<NamedStopValue|"loading"|"unread"|"failed">("unread");
+  const [readAt,setReadAt]=React.useState<Date|null>(null);
+  const [now,setNow]=React.useState(()=>new Date());
+  const pending=React.useRef<AbortController|null>(null);
+  React.useEffect(()=>()=>pending.current?.abort(),[]);
+  React.useEffect(()=>{
+    if(!readAt)return;
+    const timer=window.setInterval(()=>setNow(new Date()),10_000);
+    return ()=>window.clearInterval(timer);
+  },[readAt]);
+  const read=async()=>{
+    if(!path||pending.current)return;
+    const controller=new AbortController();pending.current=controller;
+    setReadAt(null);setResult("loading");
+    try{
+      const response=await fetch(path,{method:"GET",cache:"no-store",signal:controller.signal});
+      if(!response.ok)throw Error("named stop unavailable");
+      const value=decodeNamedStop(await response.json());
+      if(controller.signal.aborted)return;
+      const at=new Date();setNow(at);setReadAt(at);setResult(value);
+    }catch{
+      if(!controller.signal.aborted)setResult("failed");
+    }finally{if(pending.current===controller)pending.current=null;}
+  };
+  const stale=readAt!==null&&now.getTime()-readAt.getTime()>=STATE_SEPARATION_STALE_MS;
+  const message=!path?"Владелец сессии не подтверждён":result==="loading"?"Состояние читается…":stale?"Данные устарели — состояние неизвестно":result==="held"?"Остановка действует":result==="clear"?"Остановка не действует":result==="unknown"?"Состояние неизвестно":result==="failed"?"Состояние не прочитано":"Состояние ещё не запрошено";
+  return <section className="settings-block" aria-label="Явная остановка сессии">
+    <span className="eyebrow">ЯВНАЯ ОСТАНОВКА СЕССИИ</span>
+    <p role="status">{message}</p>
+    <small className="settings-hint">Только состояние удержания у владельца сессии, не режим работы агента.{readAt? " "+stateSeparationReadAtText(readAt,now):""}</small>
+    <button type="button" className="quiet-button" disabled={!path||result==="loading"} onClick={()=>void read()}>Проверить остановку</button>
+  </section>;
+}
+
+
+type Target = { hostId: string; harness: string; sessionId: string };
+type ChoiceStatus = {target: Target & {instanceRef:string}; message:string};
+const MESSAGE = "Автопилот ждёт вашего выбора. Ответьте в этом чате, и он продолжит.";
+const sameTarget = (left:Target, right:Target) => left.hostId===right.hostId && left.harness===right.harness && left.sessionId===right.sessionId;
+
+export function decodeChoiceStatus(value:unknown, target:Target):ChoiceStatus|undefined {
+  const receipt=value as ChoiceStatus|undefined;
+  if (receipt?.target && sameTarget(receipt.target,target) && typeof receipt.target.instanceRef==="string" && receipt.target.instanceRef.trim() && receipt.message===MESSAGE)
+    return receipt;
+  return undefined;
+}
+
+export async function readChoiceStatus(target:Target, signal:AbortSignal, fetcher:typeof fetch=fetch):Promise<ChoiceStatus|undefined> {
+  if(signal.aborted)return undefined;
+  const url=`/api/autopilot/sessions/${encodeURIComponent(target.harness)}/${encodeURIComponent(target.sessionId)}/choice-status?hostId=${encodeURIComponent(target.hostId)}`;
+  try {
+    const response=await fetcher(url,{method:"GET",credentials:"same-origin",cache:"no-store",signal});
+    if(!response.ok||signal.aborted)return undefined;
+    const data=await response.json();
+    return signal.aborted?undefined:decodeChoiceStatus(data,target);
+  } catch { return undefined; }
+}
+
+export function AutopilotChoiceStatusView({target,state}:{target:Target;state?:ChoiceStatus}) {
+  return state&&sameTarget(state.target,target)?<p className="cached-view-notice" role="status">{state.message}</p>:null;
+}
+
+export function AutopilotChoiceStatus({target}:{target:Target}) {
+  const [state,setState]=React.useState<ChoiceStatus>();
+  const {hostId,harness,sessionId}=target;
+  React.useEffect(()=>{
+    const controller=new AbortController();
+    let pending=false;
+    setState(undefined);
+    const read=async()=>{
+      if(pending||controller.signal.aborted)return;
+      pending=true;
+      try{
+        const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(5_000)]);
+        const next=await readChoiceStatus({hostId,harness,sessionId},signal);
+        if(!controller.signal.aborted)setState(next);
+      }finally{pending=false;}
+    };
+    void read();
+    const timer=setInterval(()=>void read(),10_000);
+    return()=>{controller.abort();clearInterval(timer);};
+  },[hostId,harness,sessionId]);
+  return <AutopilotChoiceStatusView target={target} state={state}/>;
 }

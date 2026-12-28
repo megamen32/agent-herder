@@ -1,0 +1,55 @@
+//! One coordination channel for every agent: coordination notes, ownership
+//! questions and the shared mailbox are records in the same channel.
+//!
+//! A channel is one append-only JSON Lines file, and that file is the only
+//! source of truth: the state is always `fold` over its lines, so agents may
+//! keep appending to the file while herder is down and herder sees the same
+//! channel after it comes back. Every channel is a topic; a working folder
+//! only picks its default topic (`topic_for_workspace`), so agents in the same
+//! project find each other without being told where to talk. Everything in this module is pure; reading and
+//! appending files, clocks and randomness live in the edge adapters.
+//! Spec: https://claude.ai/artifact/SoNSsU7Uxwt4DbbdGJvrSi
+
+pub mod address;
+mod attend;
+mod decide;
+mod deferred;
+mod follow;
+mod goal;
+mod memory;
+mod model;
+mod owner_ask;
+mod parse;
+mod plan;
+pub mod session;
+mod tag;
+mod task;
+mod trial;
+mod wake;
+
+pub use attend::{Finished, Work, coordinator, key as session_key};
+pub use decide::{
+    Code, JoinDecision, Outcome, PostDecision, PostInput, decide_answer, decide_claim,
+    decide_delete, decide_edit, decide_join, decide_post, decide_read, events_after, key_hash,
+    key_matches, topic_for_workspace, unread_for, validate_member, validate_topic, visible,
+};
+pub use deferred::{HOLD_MS, Standing, busy, due_lines, offers, quiet_for, standing};
+pub use follow::follow_hint;
+pub use goal::{Goal, GoalLine, GoalState, Todo, TodoState, decide_goal};
+pub use memory::{Anchor, Bound, Memory, MemoryKind, MemoryLine, decide_memory};
+pub use model::{
+    Answer, Channel, Edit, Entry, Kind, MAX_TEXT_BYTES, Member, Post, Question, Target,
+};
+pub use address::{AddressKind, AddressLine, RoleStatus, TERM_MS, decide_aliases, decide_role, find_project, renewal};
+pub use tag::{TAGS, Tag};
+pub use plan::{Gain, Size, chains, gains, plan_hint};
+pub use task::{Clock, Task, TaskLine, decide_task};
+pub use trial::Trial;
+pub use owner_ask::{Choice, OwnerAsk, owner_hint};
+pub use parse::{Parsed, fold, line_id, parse_line, render_entry};
+pub use wake::{
+    FULL_CHARS, OUTCOME_UNKNOWN, Pending, Step, Waits, Wake, after_delivery, calls_for, can_wait, due_wakes, may_try, tell_unreachable, wakes_for,
+};
+
+#[cfg(test)]
+mod tests;

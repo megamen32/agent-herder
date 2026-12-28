@@ -27,7 +27,7 @@ pub fn account_row(cred: &Credential, reading: &Value) -> Value {
         "state": reading["state"], "error_class": reading["error_class"],
         "used_percent": reading["used_percent"], "reset_at": reading["reset_at"],
         "limit_reached": reading["limit_reached"], "allowed": reading["allowed"],
-        "windows": reading["windows"],
+        "windows": reading["windows"], "plan_type": reading["plan_type"],
     })
 }
 
@@ -204,6 +204,9 @@ pub async fn read(provider: &'static str, home: Option<&std::path::Path>) -> Val
         rows.push(account_row(cred, &primary));
     }
     if extras.is_empty() {
+        if let Some(row) = rows.first() {
+            primary["backend_id"] = row["backend_id"].clone();
+        }
         return primary;
     }
     let Some(endpoint) = endpoint(provider) else {
@@ -274,6 +277,29 @@ mod tests {
         assert_eq!(pool["best_backend_id"], "a");
         // One dead key must not claim the whole pool is spent.
         assert!(pool["limit_reached"].is_null());
+    }
+
+    #[test]
+    fn exhausted_short_window_blocks_account_in_every_pool_window() {
+        for used in [100., 105.] {
+            let mut a = reported("a", used, false);
+            let mut b = reported("b", 40., false);
+            a["windows"].as_array_mut().unwrap().push(json!({"window":"weekly", "used_percent":5.}));
+            b["windows"].as_array_mut().unwrap().push(json!({"window":"weekly", "used_percent":50.}));
+            let pool = pool_summary(&[a, b]);
+            assert_eq!(pool["best_backend_id"], "b");
+            for w in pool["windows"].as_array().unwrap() {
+                assert_eq!(w["best_backend_id"], "b");
+                assert_eq!(w["accounts"], 2);
+                if w["window"] == "weekly" {
+                    assert_eq!(w["used_percent"], 27.5);
+                    assert_eq!(w["remaining_sum_percent"], 145.);
+                } else {
+                    assert_eq!(w["used_percent"], (used + 40.) / 2.);
+                    assert_eq!(w["remaining_sum_percent"], 60.);
+                }
+            }
+        }
     }
 
     #[test]

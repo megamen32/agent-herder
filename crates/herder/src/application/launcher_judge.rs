@@ -412,9 +412,8 @@ mod tests {
     async fn local_transport() {
         use tokio::{
             io::{AsyncReadExt, AsyncWriteExt},
-            net::TcpListener,
         };
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = crate::test_ports::loopback_listener_async();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let req = Request {

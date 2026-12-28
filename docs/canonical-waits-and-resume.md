@@ -39,7 +39,7 @@ Local legacy TS gates also read pending timer/session waits from `automation:can
 
 ## One canonical backend for timers and scheduled delivery
 
-The TypeScript client sends `wait_register` directly to the configured native authority. There is no local scheduler or fallback. See [sealed import and rollback](resume-after.md).
+Follow the [resume-after guide](resume-after.md): resolve the owner with `session_resolve`, pass the exact reference to [`wait_register`](../crates/herder/src/mcp/catalog/flat_rows_b.rs), and end the turn after confirmation. The Rust authority records the rule and receipt. There is no local scheduler or fallback.
 
 Rust translates `wait_register` into a Timer or SessionCompletion rule. Timer delay is admitted and converted to a due instant only in the native authority. Dependencies resolve to exact scoped SessionRefs through `session.resolve`; the native authority captures real native turn identities and validates cross-profile cycles. Session idle alone is not a completion proof. A stable compatibility request key excludes the migration epoch, so a lost response, facade restart or epoch rotation cannot create another timer. Get/List read the same records; cancellation uses revision CAS and retains the tombstone.
 
@@ -77,7 +77,7 @@ Canonical TS judges and continuation fences always query `automation.wait_status
 
 ## Retained state is evidence, not an import queue
 
-`src/canonical-migration.ts` reads the original legacy wait files against an immutable inventory. The wait directory is sealed mode 0500 with its device/inode recorded, and each original JSON file is mode 0400 with an exact hash. The inventory lists every file. Extra entries, missing records or changed bytes block activation. Retained records remain queryable with their original outcome and explicit `migration.retained` / `dispatchBlocked` metadata. The facade never imports, rewrites, cancels or dispatches them.
+**Legacy TypeScript migration.** The former `src/canonical-migration.ts` read the original legacy wait files against an immutable inventory. The safeguards below also apply when assessing retained evidence. The wait directory is sealed mode 0500 with its device/inode recorded, and each original JSON file is mode 0400 with an exact hash. The inventory lists every file. Extra entries, missing records or changed bytes block activation. Retained records remain queryable with their original outcome and explicit `migration.retained` / `dispatchBlocked` metadata. The facade never imports, rewrites, cancels or dispatches them.
 
 The pinned writer-drain proof records the actual hostname, platform, source inventory, previous writer executable digests, PID/boot/start identities and provider observations that those identities exited. Linux activation independently checks that none of the exact prior process identities is still live. File permissions alone are insufficient: an old writer may have already passed its save-before-send point and still finish native handoff. The proof must cover all writers and every configured retained wait/receipt source. Darwin activation requires a corresponding reviewed birth-identity verifier; the current migration verifier rejects it explicitly even though the native Darwin process worker is supported separately.
 
@@ -87,7 +87,9 @@ Source changes and passing fixture tests do not activate this migration. The ret
 
 ## Paired production cutover
 
-The public native MCP child and the existing TypeScript `agent-herder.service` are separate installed surfaces. Updating only the native selector would leave an older TS scheduler able to continue an agent without consulting canonical process waits. `deploy/fleet/process-leases-rollout.py` therefore requires a paired TS readiness proof before changing the selector. Candidate build/check and isolated native canaries do not enter this production coordinator and remain available independently.
+This section records the cutover requirements for installations with the legacy TypeScript service. It does not establish which services are installed today.
+
+The public native MCP child and the existing TypeScript `agent-herder.service` are separate installed surfaces. Updating only the native selector would leave an older TS scheduler able to continue an agent without consulting canonical process waits. Candidate build/check and isolated native canaries do not enter this production coordinator and remain available independently.
 
 The TS service is installed first through the existing release procedure. It must run the canonical facade and the canonical process-wait gate from the same source commit as the proposed native candidate. Its calls can fail closed while the old native core lacks the new API. Preflight does not require that old core to accept `automation.wait_status`, and it does not resume an agent to test readiness.
 
@@ -135,7 +137,7 @@ The candidate helper also refuses a baseline carrying `core_release`, `products`
 
 ## Source audit and validation
 
-Canonical mode does not construct `ReceiptLedger` in `src/resume-transport.ts` or `src/resume/core-transport.ts`. Direct compatibility sends and receipt queries use the same native authority, with one attempt and subsequent read-only reconciliation. The principal-wide compatibility key binding lives inside the existing resource authority and prevents the same old key from being reused for another session or payload. It is not a TypeScript receipt registry.
+**Historical TypeScript audit.** In canonical mode the former `src/resume-transport.ts` and `src/resume/core-transport.ts` did not construct `ReceiptLedger`. Direct compatibility sends and receipt queries used the same native authority, with one attempt and subsequent read-only reconciliation. The resource authority bound compatibility keys across the principal, preventing reuse of an old key for another session or payload without a TypeScript receipt registry.
 
 The former standalone MCP and CLI retain lookup/receipt-reading utilities. Their effect aliases return `agent_resume_standalone_retired` unless a trusted Herder facade was explicitly injected. No production entrypoint constructs `JobRegistry`; the old five-second sweep has been removed. These retired aliases are not a claim of automatic migration for old process jobs.
 
@@ -147,10 +149,10 @@ The following source checks passed on server-100 on 2026-11-13 and 2026-11-14. T
 | Fleet transport/public context and OpenCode runner/family | 39 tests passed | Native exact-route allowlist without a legacy quota call, legacy quota policy preserved, capability marker, existing Queue/Steer behavior. |
 | Local canonical SQLite wait reader | 15 tests passed | Registration before WaitState, process finalization, Timer/SessionCompletion, exact intent, HumanStop, inode/authority mismatch and read-only state. |
 | Remote completion reader | 8 tests passed | Separate controller/executor identities, immutable terminal proof, exact pins/handle/correlation, missing or changed evidence blocked. |
-| TypeScript compiler | `tsc --noEmit --pretty false` passed | Current source/type integration. |
+| TypeScript compiler | `tsc --noEmit --pretty false` passed | Source/type integration at the time of the audit. |
 | Candidate/launcher contracts, paired adapter migration and held rollout coordinator | 17 + 12 + 22 tests passed | Optional remote bridge pin, real fresh compiler and single-entry dependency closure, preserved Node/profile pins, component ancestry and mandatory paired scheduler evidence. |
 | Paired TS runtime proof verifier | 10 tests passed | Real isolated Linux Node PID/socket, immutable files, drained writer identity, stale/cross-PID/cross-epoch refusal, persistent service pins, unpinned preload refusal and complete actual gate evidence. |
 
 The remote completeness regression now distinguishes verified absence (`configured:true`, complete read, no matching binding) from an explicitly configured but unavailable authority (`configured:false`). Only the former permits automatic continuation. Native acceptance and rollout approval remain separate evidence, including the failed OpenCode v2 duplicate-turn canary described above.
 
-The candidate builder also packages `src/herder-process-remote-bridge.ts` as an immutable single-entry ESM companion when that entry exists in the clean source commit. It reuses the exact V1 Rolldown implementation and the same fresh workspace compilation as selected adapters. `manifest.process_remote_bridge`, its SHA256, component source commit and source/compiled/bundler evidence are checked by the helper and pinned launcher; the coordinator checks its independent ancestry. The existing Node binary pin and protected profiles remain unchanged. Packaging this file does not provision an executor, change the remote capability list or dispatch work. Already configured `remote_executors` cannot silently disappear during a later rollout.
+**Legacy TypeScript bridge.** When the clean source commit contained `src/herder-process-remote-bridge.ts`, the candidate builder packaged it as an immutable single-entry ESM companion. It reused the exact V1 Rolldown implementation and the same fresh workspace compilation as selected adapters. The helper and pinned launcher checked `manifest.process_remote_bridge`, its SHA256, component source commit and source/compiled/bundler evidence; the coordinator checked its independent ancestry. The existing Node binary pin and protected profiles remained unchanged. Packaging this file did not provision an executor, change the remote capability list or dispatch work. Already configured `remote_executors` cannot silently disappear during a later rollout.

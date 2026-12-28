@@ -1,7 +1,7 @@
 // Режимы доставки и очередь отправленных сообщений композера.
 // Чистые помощники состояния: без React и fetch — App подключает их к UI.
 
-import type { UploadedImage } from "../session-images.js";
+import type { UploadedImage } from "./composer-queue.js";
 
 export type DeliveryMode = "steer" | "queue";
 export type OutboxStatus = "ready" | "sending" | "accepted" | "delivered" | "deferred" | "pending" | "unknown" | "failed";

@@ -1,0 +1,496 @@
+//! Which models get an item of each size: one list for all projects, and what
+//! a project changes in it. People edit it while herder runs, so it is read
+//! again on every use. The names are for whoever hands out the work; nothing
+//! here refuses an item.
+
+use super::channel::{Size, topic_for_workspace};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[cfg(unix)]
+mod newer;
+
+type Lists = BTreeMap<Size, Vec<Level>>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Level {
+    One(String),
+    Together(Vec<String>),
+}
+
+impl Level {
+    fn names(self) -> Vec<String> {
+        match self {
+            Self::One(name) => vec![name],
+            Self::Together(group) => group,
+        }
+    }
+}
+
+/// The first model of a list is asked first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerModels {
+    #[serde(default)]
+    pub accounts: BTreeMap<String, BTreeMap<String, String>>,
+    /// Inactive workflow-created chats to archive after this many minutes; zero disables it.
+    #[serde(default, skip_serializing_if = "is_zero", rename = "archiveAfterMinutes")]
+    pub archive_after_minutes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub off: Vec<String>,
+    #[serde(default = "default_parallel", skip_serializing_if = "is_default_parallel")]
+    pub parallel: usize,
+    #[serde(default)]
+    pub sizes: Lists,
+    #[serde(default)]
+    pub projects: BTreeMap<String, Project>,
+    /// Where each name of the lists runs. A name without a place is only
+    /// advice: herder cannot start it.
+    #[serde(default)]
+    pub places: BTreeMap<String, Place>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", rename = "accountPlans")]
+    pub account_plans: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", rename = "planSizes")]
+    pub plan_sizes: BTreeMap<String, BTreeMap<String, serde_json::Number>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Place {
+    pub instance: String,
+    /// A model id of that instance; without it the instance picks its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Project {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(rename = "handOut", skip_serializing_if = "is_enabled")]
+    pub hand_out: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parallel: Option<usize>,
+    /// Lists that replace the common ones.
+    #[serde(default)]
+    pub sizes: Lists,
+    /// Parts of model names this project does not use, e.g. `GPT`.
+    #[serde(default)]
+    pub without: Vec<String>,
+    /// The folder its workers start in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+}
+
+impl Default for Project {
+    fn default() -> Self {
+        Self { account: None, hand_out: true, parallel: None, sizes: Lists::default(), without: vec![], folder: None }
+    }
+}
+
+fn is_enabled(value: &bool) -> bool { *value }
+fn is_zero(value: &u64) -> bool { *value == 0 }
+
+fn default_parallel() -> usize {
+    5
+}
+
+fn is_default_parallel(value: &usize) -> bool {
+    *value == default_parallel()
+}
+
+/// The owner's lists of 28.12.2026: Luna has more limits than MiniMax and GLM.
+impl Default for WorkerModels {
+    fn default() -> Self {
+        let list = |names: &[&str]| names.iter().map(|name| Level::One(name.to_string())).collect();
+        let sizes = [
+            (Size::S, list(&["ChatGPT Dot", "ChatGPT Instant", "GPT Luna", "MiniMax M3.1 Flash", "Claude Haiku", "GLM 5.3 Flash"])),
+            (Size::M, list(&["ChatGPT Dot", "ChatGPT Instant", "GPT Astra", "GPT Luna", "GLM 5.4", "Claude Sonnet", "GPT Terra"])),
+            (Size::L, list(&["GPT Astra", "MiniMax M4", "Claude Sonnet"])),
+        ];
+        Self { accounts: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new() }
+    }
+}
+
+fn one_line(name: &str) -> String {
+    name.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn filled(text: Option<String>) -> Option<String> {
+    text.map(|text| text.trim().to_owned()).filter(|text| !text.is_empty())
+}
+
+fn names(list: Vec<String>) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for name in list {
+        let name = one_line(&name);
+        if !name.is_empty() && !kept.contains(&name) {
+            kept.push(name);
+        }
+    }
+    kept
+}
+
+fn lists(lists: Lists) -> Lists {
+    let kept = lists.into_iter().map(|(size, list)| {
+        let mut seen = std::collections::BTreeSet::new();
+        let levels: Vec<_> = list.into_iter().filter_map(|level| {
+            let mut group = names(level.names());
+            group.retain(|name| seen.insert(name.clone()));
+            match group.len() {
+                0 => None,
+                1 => group.pop().map(Level::One),
+                _ => Some(Level::Together(group)),
+            }
+        }).collect();
+        (size, levels)
+    });
+    kept.filter(|(_, list)| !list.is_empty()).collect()
+}
+
+/// The setting as it is kept: no blanks, no project that changes nothing, and
+/// a project under the name of its topic. An empty list means the usual one.
+pub fn tidy(models: WorkerModels) -> WorkerModels {
+    let mut sizes = WorkerModels::default().sizes;
+    sizes.extend(lists(models.sizes));
+    let projects = models.projects.into_iter().filter_map(|(name, project)| {
+        let project = Project { account: filled(project.account), hand_out: project.hand_out, parallel: project.parallel.map(|n| n.max(1)), sizes: lists(project.sizes), without: names(project.without), folder: filled(project.folder) };
+        (project != Project::default()).then_some((topic_for_workspace(&name)?, project))
+    });
+    let places = models.places.into_iter().filter_map(|(name, place)| {
+        let place = Place { instance: filled(Some(place.instance))?, model: filled(place.model) };
+        Some((one_line(&name), place)).filter(|(name, _)| !name.is_empty())
+    });
+    WorkerModels { accounts: models.accounts, archive_after_minutes: models.archive_after_minutes, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes }
+}
+
+/// Where herder can start an item given to these models, in their order.
+pub fn route<'a>(models: &'a WorkerModels, names: &[String]) -> Vec<&'a Place> {
+    names.iter().filter_map(|name| models.places.get(name)).collect()
+}
+
+fn account_model(accounts: &BTreeMap<String, BTreeMap<String, String>>, alias: Option<&str>, model: &str) -> String {
+    if let Some((provider, id)) = model.split_once('/')
+        && let Some(alias) = alias
+        && accounts.get(alias).is_some_and(|map| map.contains_key(provider)) {
+        return format!("{provider}-herder-{alias}/{id}");
+    }
+    model.to_owned()
+}
+
+pub fn variants(models: &WorkerModels) -> impl Iterator<Item=(String, String)> + '_ {
+    models.places.iter().filter_map(|(name,p)| Some((name,p.model.as_deref()?))).flat_map(move |(name, model)| {
+        std::iter::once((name.clone(),model.to_owned())).chain(models.accounts.keys().filter_map(move |alias| {
+            let pinned = account_model(&models.accounts, Some(alias), model);
+            (pinned != model).then(|| (format!("{alias}/{name}"), pinned))
+        }))
+    })
+}
+
+pub fn project_route(models: &WorkerModels, topic: &str, names: &[String]) -> Vec<Place> {
+    let alias = models.projects.get(topic).and_then(|p| p.account.as_deref());
+    route(models, names).into_iter().cloned().map(|mut place| {
+        place.model = place.model.map(|m| account_model(&models.accounts, alias, &m));
+        place
+    }).collect()
+}
+
+/// Sort only a working copy. Saving settings must retain the owner's tie order.
+pub fn ranked(mut models: WorkerModels, limits: &serde_json::Value, now: i64) -> WorkerModels {
+    let sort = |sizes: &mut Lists, alias: Option<&str>| {
+        let limit_for = |name: &String| {
+            let Some(model) = models.places.get(name).and_then(|p| p.model.as_deref()) else { return (-1.0, None) };
+            let limit = &limits[account_model(&models.accounts, alias, model)];
+            let Some(left) = limit["remainingPercent"].as_f64() else { return (-1.0, None) };
+            if left <= 0.0 { return (-2.0, None); }
+            let (left, size, reset) = match limit["weekLeft"].as_f64() {
+                Some(week) => (week, limit["weekSize"].as_f64().unwrap_or(1.0), &limit["weekReset"]),
+                None => (left, limit["windowSize"].as_f64().unwrap_or(1.0), &limit["resetAt"]),
+            };
+            let Some(reset) = reset.as_i64().filter(|r| *r > now) else { return (-1.0, None) };
+            let share = limit["baseItemPercent"].as_f64().or_else(|| limit["itemPercent"].as_f64());
+            (left / size.max(f64::MIN_POSITIVE) * 3600.0 / (reset - now) as f64, share)
+        };
+        for level in sizes.values_mut().flatten() {
+            if let Level::Together(group) = level {
+                let measured: Vec<_> = group.iter().filter_map(|name| {
+                    let (rank, share) = limit_for(name);
+                    (rank >= 0.0).then_some((name, share))
+                }).collect();
+                let use_shares = !measured.is_empty() && measured.iter().all(|(_, share)| share.is_some_and(|v| v > 0.0));
+                group.sort_by(|a, b| {
+                    let (rank_a, share_a) = limit_for(a);
+                    let (rank_b, share_b) = limit_for(b);
+                    let score = |rank: f64, share: Option<f64>| if use_shares { rank / share.unwrap_or(1.0) } else { rank };
+                    score(rank_b, share_b).total_cmp(&score(rank_a, share_a))
+                });
+            }
+        }
+    };
+    for project in models.projects.values_mut() {
+        if project.account.is_some() {
+            for (size, levels) in &models.sizes {
+                project.sizes.entry(*size).or_insert_with(|| levels.clone());
+            }
+        }
+        sort(&mut project.sizes, project.account.as_deref());
+    }
+    sort(&mut models.sizes, None);
+    models
+}
+
+/// Who may do an item of this size in the project, the first choice first.
+pub fn for_item(models: &WorkerModels, topic: &str, size: Size) -> Vec<String> {
+    let project = models.projects.get(topic);
+    let own = project.and_then(|project| project.sizes.get(&size));
+    let list = own.or_else(|| models.sizes.get(&size)).cloned().unwrap_or_default();
+    let without = project.map_or(&[][..], |project| &project.without);
+    let banned = |name: &String| {
+        let name = name.to_lowercase();
+        without.iter().any(|part| name.contains(&part.to_lowercase()))
+    };
+    list.into_iter().flat_map(Level::names).filter(|name| !models.off.contains(name) && !banned(name)).collect()
+}
+
+#[cfg(unix)]
+pub mod file {
+    use super::{WorkerModels, newer, tidy};
+    use crate::application::coordination::channel_store::ChannelStore;
+    use std::{
+        fs::{self, DirBuilder, OpenOptions},
+        io::{self, Write},
+        os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+        path::PathBuf,
+        sync::{
+            Mutex,
+            atomic::{AtomicU64, Ordering},
+        },
+    };
+
+    fn path(store: &ChannelStore) -> PathBuf {
+        store.root().join("worker-models.json")
+    }
+
+    fn parse(bytes: &[u8]) -> serde_json::Result<(WorkerModels, newer::Kept)> {
+        let (readable, kept) = newer::split(serde_json::from_slice(bytes)?);
+        Ok((tidy(serde_json::from_value(readable)?), kept))
+    }
+
+    /// One journal line for each new finding, not one for every reading.
+    fn tell(kept: &newer::Kept) {
+        static TOLD: Mutex<String> = Mutex::new(String::new());
+        let places: Vec<_> = kept.iter().map(|(path, _)| path.join(".")).collect();
+        let places = places.join(", ");
+        let mut told = TOLD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *told != places {
+            if !places.is_empty() {
+                eprintln!("worker-models.json: this herder cannot read {places}; the usual setting stands in, the file keeps them");
+            }
+            *told = places;
+        }
+    }
+
+    /// The setting, and what is wrong with the file when the usual lists had
+    /// to stand in for all of it. Entries of a newer herder are no such fault.
+    pub fn read(store: &ChannelStore) -> (WorkerModels, Option<String>) {
+        let parsed = match fs::read(path(store)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Default::default(),
+            Err(error) => Err(error.to_string()),
+            Ok(bytes) => parse(&bytes).map_err(|error| error.to_string()),
+        };
+        match parsed {
+            Ok((models, kept)) => {
+                tell(&kept);
+                (models, None)
+            }
+            Err(error) => (WorkerModels::default(), Some(error)),
+        }
+    }
+
+    pub fn write(store: &ChannelStore, models: WorkerModels) -> io::Result<WorkerModels> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let models = tidy(models);
+        DirBuilder::new().recursive(true).mode(0o700).create(store.root())?;
+        let mut value = serde_json::to_value(&models).map_err(io::Error::other)?;
+        if let Some((before, kept)) = fs::read(path(store)).ok().and_then(|bytes| parse(&bytes).ok()) {
+            let before = serde_json::to_value(before).map_err(io::Error::other)?;
+            value = newer::put_back(&before, value, kept);
+        }
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let fresh = store.root().join(format!(".worker-models-{}-{n}.tmp", std::process::id()));
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&fresh)?;
+        let text = serde_json::to_string_pretty(&value).map_err(io::Error::other)?;
+        let done = writeln!(file, "{text}").and_then(|()| fs::rename(&fresh, path(store)));
+        if done.is_err() {
+            let _ = fs::remove_file(&fresh);
+        }
+        done.map(|()| models)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn models(value: Value) -> WorkerModels {
+        tidy(serde_json::from_value(value).unwrap())
+    }
+
+    #[test]
+    fn inherited_ties_use_the_project_account() {
+        let set = models(json!({"accounts":{"side":{"p":"other"}},"projects":{"app":{"account":"side"}},
+            "places":{"A":{"instance":"oc","model":"p/m"},"B":{"instance":"oc","model":"q/m"}},"sizes":{"S":[["A","B"]]}}));
+        assert_eq!(variants(&set).count(), 3);
+        let limits = json!({"p/m":{"remainingPercent":90,"resetAt":10},"q/m":{"remainingPercent":50,"resetAt":10},
+            "p-herder-side/m":{"remainingPercent":0,"resetAt":10}});
+        let set = ranked(set, &limits, 0);
+        for (topic, expected) in [("app", ["B", "A"]), ("usual", ["A", "B"])] {
+            assert_eq!(for_item(&set, topic, Size::S), expected);
+        }
+    }
+
+    #[test]
+    fn levels_keep_boundaries_and_break_ties_stably() {
+        let set = models(json!({"sizes":{"L":["first",["a","b","c","d"],"last"]},
+            "places":{"a":{"instance":"i","model":"a"},"b":{"instance":"i","model":"b"},
+                "c":{"instance":"i","model":"c"},"d":{"instance":"i","model":"d"}}}));
+        for (limits, order) in [
+            (json!({}), ["a","b","c","d"]),
+            (json!({"a":{"remainingPercent":50,"resetAt":1,"weekLeft":60,"weekReset":100},"b":{"remainingPercent":70,"resetAt":100}}), ["b","a","c","d"]),
+            (json!({"a":{"remainingPercent":0,"resetAt":1,"weekLeft":90,"weekReset":100},"b":{"remainingPercent":1,"resetAt":100}}), ["b","c","d","a"]),
+            (json!({"a":{"window":"session","remainingPercent":10,"resetAt":2},"b":{"remainingPercent":8,"resetAt":1}}), ["b","a","c","d"]),
+            (json!({"a":{"remainingPercent":1,"resetAt":10},"b":{"remainingPercent":2,"resetAt":10}}), ["b","a","c","d"]),
+            (json!({"a":{"remainingPercent":1,"resetAt":10},"b":{"remainingPercent":1,"resetAt":5}}), ["b","a","c","d"]),
+            (json!({"a":{"remainingPercent":2,"resetAt":10},"b":{"remainingPercent":1,"resetAt":10,"itemPercent":0.1}}), ["a","b","c","d"]),
+            (json!({"a":{"remainingPercent":0},"d":{"remainingPercent":1,"resetAt":5}}), ["d","b","c","a"]),
+        ] {
+            let ordered = ranked(set.clone(), &limits, 0);
+            assert_eq!(for_item(&ordered, "p", Size::L), ["first",order[0],order[1],order[2],order[3],"last"]);
+        }
+    }
+
+    #[test]
+    fn mixed_share_levels_use_plain_week_fraction_and_per_window_rate() {
+        let set = models(json!({"sizes":{"M":[["GPT","Claude"]]},"places":{
+            "GPT":{"instance":"i","model":"gpt"},"Claude":{"instance":"i","model":"claude"}}}));
+        for (claude_left, order) in [(69.0, ["Claude", "GPT"]), (5.0, ["GPT", "Claude"])] {
+            let limits = json!({
+                "gpt":{"remainingPercent":81,"weekLeft":81 * 20,"weekSize":20,"weekReset":90 * 3600,"baseItemPercent":0.0016},
+                "claude":{"remainingPercent":claude_left,"weekLeft":claude_left,"weekSize":1,"weekReset":41 * 3600}
+            });
+            let ranked = ranked(set.clone(), &limits, 0);
+            assert_eq!(for_item(&ranked, "p", Size::M), order);
+        }
+    }
+
+    #[test]
+    fn hand_out_defaults_and_disabled_names_round_trip() {
+        let old = models(json!({"projects":{"p":{"folder":"/p"}}}));
+        assert_eq!(old.parallel, 5);
+        let saved = serde_json::to_value(old).unwrap();
+        assert!(saved.get("parallel").is_none() && saved.get("off").is_none());
+        assert!(saved["projects"]["p"].get("handOut").is_none());
+        let set = models(json!({"parallel":0,"off":[" Dot "],"projects":{"p":{"handOut":true,"parallel":0},"disabled":{"handOut":false},
+            "q":{"sizes":{"S":["Dot","Dot Plus"]}}}}));
+        assert_eq!(set.parallel, 1);
+        assert!(set.projects["p"].hand_out);
+        assert_eq!(set.projects["p"].parallel, Some(1));
+        assert!(json!(set)["projects"]["p"].get("handOut").is_none());
+        assert_eq!(json!(set)["projects"]["disabled"]["handOut"], false);
+        assert_eq!(for_item(&set, "q", Size::S), ["Dot Plus"]);
+        assert_eq!(json!(set.projects["q"].sizes[&Size::S]), json!(["Dot", "Dot Plus"]));
+    }
+
+    #[test]
+    fn defaults_keep_the_owners_model_order() {
+        let defaults = WorkerModels::default();
+        assert_eq!(json!(defaults.sizes[&Size::S]), json!(["ChatGPT Dot", "ChatGPT Instant", "GPT Luna", "MiniMax M3.1 Flash", "Claude Haiku", "GLM 5.3 Flash"]));
+        assert_eq!(json!(defaults.sizes[&Size::M]), json!(["ChatGPT Dot", "ChatGPT Instant", "GPT Astra", "GPT Luna", "GLM 5.4", "Claude Sonnet", "GPT Terra"]));
+        assert_eq!(json!(defaults.sizes[&Size::L]), json!(["GPT Astra", "MiniMax M4", "Claude Sonnet"]));
+    }
+
+    #[test]
+    fn a_project_changes_only_what_it_names() {
+        let set = models(json!({
+            "sizes": {"S": ["Dot", "GPT Mini"], "L": ["GPT Astra", "Claude Sonnet"]},
+            "projects": {
+                "no-gpt": {"without": ["gpt"]},
+                "/home/x/Own": {"sizes": {"S": ["GLM"]}},
+            }
+        }));
+        for (topic, size, expected) in [
+            ("other", Size::S, &["Dot", "GPT Mini"][..]),
+            ("no-gpt", Size::S, &["Dot"]),
+            ("no-gpt", Size::L, &["Claude Sonnet"]),
+            ("no-gpt", Size::M, &["GLM 5.4", "Claude Sonnet"]),
+            ("own", Size::S, &["GLM"]),
+            ("own", Size::L, &["GPT Astra", "Claude Sonnet"]),
+        ] {
+            assert_eq!(for_item(&set, topic, size), expected, "{topic} {size:?}");
+        }
+    }
+
+    #[test]
+    fn a_route_keeps_the_order_and_leaves_out_names_without_a_place() {
+        let set = models(json!({
+            "sizes": {"S": ["Dot", "Advice only", "GLM"]},
+            "projects": {"p": {"folder": " /srv/p "}, "q": {"folder": " "}},
+            "places": {" GLM ": {"instance": "oc", "model": "zai/glm"}, "Dot": {"instance": "pro100", "model": ""}, "X": {"instance": ""}}
+        }));
+        let route = route(&set, &for_item(&set, "p", Size::S));
+        assert_eq!(json!(route), json!([{"instance": "pro100"}, {"instance": "oc", "model": "zai/glm"}]));
+        assert_eq!(set.projects["p"].folder.as_deref(), Some("/srv/p"));
+        assert!(!set.projects.contains_key("q") && !set.places.contains_key("X"));
+    }
+
+    #[test]
+    fn blanks_mean_the_usual_lists() {
+        assert_eq!(models(json!({})), WorkerModels::default());
+        let set = models(json!({"sizes": {"S": [" "], "M": [" a  b ", "a b"]}, "projects": {"p": {"without": [""]}}}));
+        assert_eq!(set.sizes[&Size::S], WorkerModels::default().sizes[&Size::S]);
+        assert_eq!(json!(set.sizes[&Size::M]), json!(["a b"]));
+        assert!(set.projects.is_empty());
+    }
+
+    #[test]
+    fn a_file_of_a_newer_herder_is_read_and_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::application::coordination::channel_store::ChannelStore::new(root.path());
+        let path = root.path().join("worker-models.json");
+        let file = json!({"parallel":7,"futureTop":{"x":1},
+            "projects":{"p":{"futureProject":true,"without":["GPT"]},"q":{"futureProject":1}},
+            "places":{"a":{"instance":"i","futurePlace":2}},
+            "sizes":{"S":["kept"],"M":[[["b"]]],"L":[{"new":"form"}]}});
+        std::fs::write(&path, file.to_string()).unwrap();
+
+        let (mut set, problem) = file::read(&store);
+        assert_eq!((set.parallel, problem), (7, None));
+        assert_eq!(for_item(&set, "p", Size::S), ["kept"]);
+        assert_eq!(set.sizes[&Size::M], WorkerModels::default().sizes[&Size::M]);
+        assert_eq!(set.places["a"].instance, "i");
+
+        set.parallel = 8;
+        set.sizes.insert(Size::L, vec![Level::One("mine".into())]);
+        file::write(&store, set).unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for (at, expected) in [
+            ("/parallel", json!(8)),
+            ("/futureTop", json!({"x":1})),
+            ("/projects/p/futureProject", json!(true)),
+            ("/projects/p/without", json!(["GPT"])),
+            ("/projects/q/futureProject", json!(1)),
+            ("/places/a/futurePlace", json!(2)),
+            ("/sizes/S", json!(["kept"])),
+            ("/sizes/M", json!([[["b"]]])),
+            ("/sizes/L", json!(["mine"])),
+        ] {
+            assert_eq!(saved.pointer(at), Some(&expected), "{at}");
+        }
+
+        std::fs::write(&path, "[1]").unwrap();
+        assert!(file::read(&store).1.is_some(), "a broken file is still named");
+    }
+}

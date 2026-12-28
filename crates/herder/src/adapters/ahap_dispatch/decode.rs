@@ -1,4 +1,8 @@
 use super::*;
+use crate::{
+    adapters::ahap_contract::{Extension, ExtensionReceipt, HistoryOptions, HistorySpan, ListExtensionsOptions},
+    domain::{extension_change::ExtensionChange, extensions::valid_project},
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::de::DeserializeOwned;
 
@@ -28,7 +32,7 @@ pub(super) fn params(method: &str, mut v: Value, browser: bool) -> Result<Params
         | "subscribeEvents"
         | "pollEvents"
         | "listProjects" => ("", ""),
-        "listSessions" => ("", "options"),
+        "listSessions" | "listExtensions" => ("", "options"),
         "validateTurnModel" => ("model", ""),
         "findNamedSessions" => ("name cwd", ""),
         "getSession" => ("id", "options"),
@@ -37,12 +41,12 @@ pub(super) fn params(method: &str, mut v: Value, browser: bool) -> Result<Params
         "getCodexHistoryPage" => ("id limit", "cursor"),
         "getSessionMessages" | "getSessionMessagesPage" => ("id", "limit"),
         "readModelCatalog" => ("", "forceRefresh"),
-        "createSession" | "createSessionWithOptions" => ("options", ""),
+        "createSession" | "createSessionWithOptions" | "applyExtension" | "listHistory" => ("options", ""),
         "renameSession" | "sendMessage" | "sendActiveMessage" | "compactSession"
         | "setPermissions" => ("id options", ""),
         "stopSession" | "cancelTurn" => ("id", "inputId"),
         "recover" | "forkSession" => ("id", "message"),
-        "respondPermission" => ("id permissionId response", "remember"),
+        "respondPermission" => ("id permissionId response", "remember expectedDetail"),
         "setServiceTier" => ("id tier", ""),
         "changeModel" => ("id model", ""),
         "setSessionPinned" => ("id pinned", ""),
@@ -69,15 +73,22 @@ pub(super) fn params(method: &str, mut v: Value, browser: bool) -> Result<Params
                 && o.get("cwd")
                     .is_none_or(|x| x.as_str().is_some_and(|s| s.starts_with('/')))
         }
+        "listExtensions" => {
+            typed::<Option<ListExtensionsOptions>>(o)
+                && o.get("cwd")
+                    .is_none_or(|x| x.as_str().is_some_and(valid_project))
+        }
+        "applyExtension" => typed::<ExtensionChange>(o),
+        "listHistory" => typed::<HistoryOptions>(o),
         "createSession" | "createSessionWithOptions" => {
             exact(&o["name"]) && o["cwd"].as_str().is_some_and(|s| s.starts_with('/'))
         }
-        "renameSession" => exact(&o["title"]),
+        "renameSession" => exact(&o["title"]) && o.get("expectedPriorTitle").is_none_or(exact),
         "compactSession" => exact(&o["inputId"]),
         "sendMessage" | "sendActiveMessage" => {
             o["message"]
                 .as_str()
-                .is_some_and(|s| !s.is_empty() && (!browser || s.encode_utf16().count() <= 16000))
+                .is_some_and(|s| !s.is_empty() && (!browser || crate::domain::attachment::browser_message_fits(s)))
                 && o.get("queue").is_none_or(Value::is_boolean)
                 && o.get("inputId").is_none_or(exact)
                 && (method != "sendActiveMessage"
@@ -91,7 +102,7 @@ pub(super) fn params(method: &str, mut v: Value, browser: bool) -> Result<Params
         _ => true,
     };
     let p: Params = serde_json::from_value(v).map_err(|_| PARAMS)?;
-    if !valid || p.limit.is_some_and(|n| n == 0 || (browser && n > 200)) {
+    if !valid || p.expected_detail.as_ref().is_some_and(|detail| !detail.valid() || p.remember == Some(true)) || p.limit.is_some_and(|n| n == 0 || (browser && n > 200)) {
         return Err(PARAMS);
     }
     Ok(p)
@@ -113,6 +124,8 @@ pub(super) fn result(call: &Call, mut v: Value) -> Result<Value, Fault> {
         "isReady" => v.is_boolean(),
         "getExecutionProfile" => v.is_object() && typed::<BTreeMap<String, String>>(&v),
         "listModels" => typed::<Vec<String>>(&v),
+        "listExtensions" => typed::<Vec<Extension>>(&v),
+        "applyExtension" => typed::<ExtensionReceipt>(&v),
         "pollEvents" => v.is_object() && typed::<EventBatch>(&v),
         "getTranscript" | "getCoordinationActiveTurnId" => v.is_null() || v.is_string(),
         "listSessions" | "listActiveSessions" | "findNamedSessions" | "listProjects" => {
@@ -132,6 +145,7 @@ pub(super) fn result(call: &Call, mut v: Value) -> Result<Value, Fault> {
         "createSession" | "createSessionWithOptions" => exact(&v["id"]),
         "listChildren" => rows(&v),
         "getSessionMessages" => v.is_null() || rows(&v),
+        "listHistory" => typed::<HistorySpan>(&v),
         "getSessionMessagesPage" => {
             v.is_null()
                 || (v["sessionId"].as_str() == id

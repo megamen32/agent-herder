@@ -23,7 +23,7 @@ pub fn policy(risk: Risk) -> Decision {
 /// Only static reason codes go to stderr, never a draft, answer or provider handle.
 pub fn warn(code: &'static str) {
     if policy(Risk::Routine) == Decision::WarnAndContinue {
-        eprintln!("WARN escalation: {code}; continuing without owner input");
+        crate::application::log_queue::line(format!("WARN escalation: {code}; continuing without owner input"));
     }
 }
 

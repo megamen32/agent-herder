@@ -44,6 +44,8 @@ pub struct ConnectionIdentity {
     caller: Caller,
     self_binding: Option<VerifiedSelfBinding>,
     caller_session: Option<crate::mcp::catalog::DeliveryPeer>,
+    declared_session: Option<String>,
+    caller_mark: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +61,8 @@ impl ConnectionIdentity {
             caller,
             self_binding,
             caller_session: None,
+            declared_session: None,
+            caller_mark: None,
         }
     }
 
@@ -72,6 +76,27 @@ impl ConnectionIdentity {
 
     pub fn caller_session(&self) -> Option<&crate::mcp::catalog::DeliveryPeer> {
         self.caller_session.as_ref()
+    }
+
+    /// The session the client names in request metadata, as `harness:native id`.
+    /// Where to send a notice, never a permission or a self binding.
+    pub fn with_declared_session(mut self, session: Option<String>) -> Self {
+        self.declared_session = session;
+        self
+    }
+
+    /// What tells the client's chat from others when it names no session.
+    pub fn with_caller_mark(mut self, mark: Option<String>) -> Self {
+        self.caller_mark = mark;
+        self
+    }
+
+    pub fn caller_mark(&self) -> Option<&str> {
+        self.caller_mark.as_deref()
+    }
+
+    pub fn declared_session(&self) -> Option<&str> {
+        self.declared_session.as_deref()
     }
 
     pub fn caller(&self) -> &Caller {

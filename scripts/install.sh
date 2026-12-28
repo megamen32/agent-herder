@@ -1,0 +1,90 @@
+#!/bin/sh
+# Install or update Agent Herder from a release channel. Linux x86_64.
+#
+#   curl -fsSL https://github.com/megamen32/agent-herder/releases/latest/download/install.sh | sh
+#   install.sh --channel dev     follow main: every build that passed the full CI
+#   install.sh --channel stable  follow released versions (the default)
+#   install.sh                   update on the channel chosen earlier
+#   install.sh --rollback        go back to the version installed before this one
+#
+# It only writes under AGENT_HERDER_HOME (default ~/.local/share/agent-herder): releases/<version>
+# and the links `current` and `previous`. It never starts, stops or restarts a service.
+set -eu
+
+fail() { echo "install.sh: $*" >&2; exit 1; }
+
+# Channel -> where its files are. "latest" on GitHub never points to a prerelease.
+channel_url() {
+    case "$1" in
+        stable) echo "$base/latest/download" ;;
+        dev) echo "$base/download/dev" ;;
+        *) fail "unknown channel '$1': use stable or dev" ;;
+    esac
+}
+
+# The link is replaced by rename, so `current` always points to a complete version.
+point() {
+    ln -s "$2" "$home/.$1.$$"
+    mv -T "$home/.$1.$$" "$home/$1"
+}
+
+main() {
+    base=${AGENT_HERDER_RELEASES_URL:-https://github.com/megamen32/agent-herder/releases}
+    home=${AGENT_HERDER_HOME:-$HOME/.local/share/agent-herder}
+    bundle=agent-herder-x86_64-unknown-linux-gnu.tar.gz
+    channel=
+    rollback=
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --channel) [ $# -ge 2 ] || fail "--channel needs stable or dev"; channel=$2; shift 2 ;;
+            --rollback) rollback=1; shift ;;
+            *) fail "unknown option '$1'" ;;
+        esac
+    done
+
+    if [ -n "$rollback" ]; then
+        [ -L "$home/previous" ] || fail "no previous version to go back to"
+        now=$(readlink "$home/current")
+        back=$(readlink "$home/previous")
+        point current "$back"
+        point previous "$now"
+        echo "Agent Herder: back to ${back#releases/}. Restart herder-http to use it."
+        return
+    fi
+
+    [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] ||
+        fail "ready builds exist for Linux x86_64 only; build from source: README.md"
+    if [ -z "$channel" ]; then
+        channel=stable
+        [ ! -f "$home/channel" ] || channel=$(cat "$home/channel")
+    fi
+    url=$(channel_url "$channel")
+
+    mkdir -p "$home/releases"
+    tmp=$(mktemp -d "$home/.download.XXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+    for file in "$bundle" "$bundle.sha256"; do
+        curl -fsSL --retry 3 -o "$tmp/$file" "$url/$file" ||
+            fail "cannot download $url/$file; the installed version is unchanged"
+    done
+    (cd "$tmp" && sha256sum -c --quiet "$bundle.sha256") ||
+        fail "checksum mismatch (a new build may be uploading, try again in a minute); the installed version is unchanged"
+    tar -xzf "$tmp/$bundle" -C "$tmp"
+    version=$(cat "$tmp/agent-herder/VERSION")
+    case "$version" in ''|.*|*[!A-Za-z0-9._-]*) fail "bad version '$version' in the bundle" ;; esac
+
+    [ -d "$home/releases/$version" ] || mv "$tmp/agent-herder" "$home/releases/$version"
+    echo "$channel" > "$home/channel"
+    now=$(readlink "$home/current" 2>/dev/null || true)
+    if [ "$now" = "releases/$version" ]; then
+        echo "Agent Herder $version ($channel) is already installed."
+        return
+    fi
+    [ -z "$now" ] || point previous "$now"
+    point current "releases/$version"
+    echo "Agent Herder $version ($channel) is in $home/current."
+    [ -z "$now" ] || echo "It replaced ${now#releases/}; restart herder-http to use it, or run install.sh --rollback."
+}
+
+main "$@"

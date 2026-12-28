@@ -91,7 +91,7 @@ export interface CodexHistoryItem {
 }
 export type CodexHistoryPage =
   | { data: CodexHistoryItem[]; nextCursor?: string | null }
-  | { events: Omit<import("../integrator-transcript.js").NativeTranscriptEvent, "sequence">[]; nextCursor: string | null };
+  | { events: Omit<import("../web-ui/fleet/RemoteSessionView.js").NativeTranscriptEvent, "sequence">[]; nextCursor: string | null };
 
 /** A native history page whose completeness is backed by its owner store. */
 export interface SessionMessageHistoryPage {
@@ -435,7 +435,6 @@ export interface SessionSnapshotReceipt {
 }
 
 export interface HarnessAdapter {
-  readonly fleetCodexHealth?: import("../mesh/fleet-codex-health.js").FleetCodexProbe;
   readCompletionState?(id: string): Promise<import("../session-completion.js").CodexTurnState | null>;
   /** Harness type identifier */
   readonly type: HarnessType;

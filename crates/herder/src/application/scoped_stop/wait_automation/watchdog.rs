@@ -1,8 +1,17 @@
 use super::*;
 mod advance;
+mod anchor;
+mod settle;
 mod sample;
+mod refusal;
+mod parent;
+mod park;
 mod auto_continue;
+mod continues;
+mod fail_open;
 mod pending;
+mod store;
+use store::{rejected, undelivered_ack};
 use crate::application::{
     human_request::{Scope, Store, escalation::warn},
     reconcile::{ReceiptBinding, StoredReceipt, load_native_receipt},
@@ -14,6 +23,8 @@ use crate::application::{
 use crate::domain::auto_continue::{delay, retry_due};
 use crate::domain::stall_watchdog::{Action, Config, History, Snapshot, Status, Strategy, decide};
 
+mod candidates;
+mod configuration;
 mod handoff;
 mod idle;
 mod targets;
@@ -30,7 +41,7 @@ pub(super) struct Watchdog {
     handoff: std::sync::Mutex<String>,
     idle_stall: idle::Schedule,
     idle_handoff: idle::Schedule,
-    empty_ticks: std::sync::atomic::AtomicUsize,
+    empty_ticks: std::sync::atomic::AtomicUsize, gate_busy: tick::GateBusy,
     failures: std::sync::Mutex<tick::FailureLog>,
     auto: auto_continue::Config,
 }
@@ -60,23 +71,9 @@ struct State {
     unbound: Option<(u64, String)>,
     #[serde(default)]
     auto: crate::domain::auto_continue::History,
-}
-
-fn rejected(writer: &Writer, principal: &str, session: &str, key: &str) -> Result<bool> {
-    writer.connection().query_row("SELECT EXISTS(SELECT 1 FROM intents WHERE principal=?1 AND target=?2 AND request_key=?3 AND state='rejected')",rusqlite::params![principal,session,key],|r|r.get(0)).map_err(|_|"store_unavailable")
-}
-fn undelivered_ack(writer: &Writer, principal: &str, session: &str, key: &str) -> Result<bool> {
-    let c = writer.connection();
-    let attempted:bool=c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM intents WHERE principal=?1 AND target=?2 AND request_key=?3)",
-        rusqlite::params![principal,session,key],|r|r.get(0)
-    ).map_err(|_|"store_unavailable")?;
-    if attempted {
-        return Ok(false);
-    }
-    crate::application::scoped_stop::mcp_stop::stall::cancelled(c, principal, session, key)
-        .map(|blocked| !blocked)
-        .map_err(|_| "store_unavailable")
+    /// Digest of the answer a continuation was last sent after. Kept across a restart; it only forbids (see `may_continue_on`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sent_for: Option<String>,
 }
 
 impl AutomationTick for WaitAutomationApplication {
@@ -89,104 +86,6 @@ impl AutomationTick for WaitAutomationApplication {
 }
 
 impl WaitAutomationApplication {
-    pub fn with_owner_watchdog(self, control: Arc<dyn BrowserInputInterrupt>) -> Self {
-        let targets = std::env::var("AGENT_HERDER_STALL_WATCHDOG").ok();
-        let prefix = format!("AGENT_HERDER_{}_AUTO_CONTINUE", self.source.harness().to_ascii_uppercase());
-        self.with_stall_watchdog(control, targets.as_deref()).with_auto_continue(
-            std::env::var(&prefix).ok().as_deref(),
-            std::env::var(format!("{prefix}_LIMIT")).ok().as_deref(),
-        )
-    }
-    pub fn with_stall_watchdog(
-        mut self,
-        control: Arc<dyn BrowserInputInterrupt>,
-        raw: Option<&str>,
-    ) -> Self {
-        // A GenUI handoff is watched even when the stall watchdog itself is off.
-        if crate::adapters::ahap_dispatch::manifest::caps(self.source.harness()).gen_ui_handoff {
-            self.watchdog = Some(Watchdog {
-                initial_order: None,
-                control: control.clone(),
-                targets: Targets::Explicit(Vec::new()),
-                cursors: Default::default(),
-                handoff: Default::default(),
-                idle_stall: Default::default(),
-                idle_handoff: Default::default(),
-                empty_ticks: Default::default(),
-                failures: Default::default(),
-                auto: Default::default(),
-            });
-        }
-        let caps = crate::adapters::ahap_dispatch::manifest::caps(self.source.harness());
-        if (caps.single_turn || caps.idle_continuation)
-            && let Some(raw) = raw
-        {
-            if !control.watchdog_supported() {
-                eprintln!(
-                    "stall watchdog disabled: transport lacks required observation or delivery support"
-                );
-                return self;
-            }
-            let Some(targets) = parse_targets(raw) else {
-                eprintln!("Invalid AGENT_HERDER_STALL_WATCHDOG targets");
-                return self;
-            };
-            // Fast turns can finish between ticks. Never wake old resting inputs on startup.
-            let initial_order = if caps.idle_continuation {
-                self.authority.read_snapshot().ok().and_then(|writer| writer.connection()
-                    .query_row("SELECT coalesce(max(rowid),0) FROM intents", [], |r| r.get(0)).ok())
-            } else { None };
-            if caps.idle_continuation && initial_order.is_none() {
-                eprintln!("stall watchdog: initial input order unavailable; watching observed turns only");
-            }
-            self.watchdog = Some(Watchdog {
-                initial_order,
-                control,
-                targets,
-                cursors: Default::default(),
-                handoff: Default::default(),
-                idle_stall: Default::default(),
-                idle_handoff: Default::default(),
-                empty_ticks: Default::default(),
-                failures: Default::default(),
-                auto: Default::default(),
-            });
-        }
-        self
-    }
-    /// Follows `with_stall_watchdog`, which owns the configuration.
-    pub fn with_auto_continue(mut self, mode: Option<&str>, max: Option<&str>) -> Self {
-        if let Some(watchdog) = self.watchdog.as_mut() {
-            watchdog.auto = auto_continue::Config {
-                mode: crate::domain::auto_continue::Mode::parse(mode),
-                max: crate::domain::auto_continue::parse_max(max),
-            };
-        }
-        self
-    }
-    /// Whether the stall watchdog continues finished turns of this session on
-    /// its own. The callback scan keeps such interim turns quiet: the parent
-    /// hears one readiness callback per run instead of one per turn.
-    pub fn auto_continues_session(
-        &self,
-        harness: &str,
-        db: &std::path::Path,
-        session: &str,
-    ) -> bool {
-        let Some(watchdog) = &self.watchdog else {
-            return false;
-        };
-        let caps = crate::adapters::ahap_dispatch::manifest::caps(harness);
-        if !(caps.single_turn || caps.idle_continuation)
-            || !watchdog.targets.covers(session)
-        {
-            return false;
-        }
-        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .ok()
-            .and_then(|connection| watchdog.enabled(harness, &connection, session).ok())
-            .unwrap_or(false)
-    }
     // Same registered corpus as session_list. Browser listSessions is capped and
     // reports unknown for bound drafts; get activity from the mounted cache below.
     fn registered_candidates(
@@ -201,37 +100,17 @@ impl WaitAutomationApplication {
             .authority
             .read_snapshot()
             .map_err(|_| "scope_unavailable")?;
-        let mut stmt = writer
-            .connection()
-            .prepare(
-                "SELECT b.session_ref, json_extract(s.value_json,'$.pending') IS NOT NULL
-             FROM session_bindings b
-             JOIN lineage l USING(session_ref) JOIN humanstop_sessions h USING(session_ref)
-             LEFT JOIN settings s ON s.scope=?5 AND s.setting_key=b.session_ref
-             WHERE l.creator_ref=?1 AND b.node_ref=?2 AND b.instance_id=?3
-               AND h.authority_generation=?4
-               AND b.session_ref IN (SELECT target FROM intents WHERE principal=?1
-                   AND state IN ('dispatching','admitted','confirmed','unknown'))
-               AND COALESCE(json_extract(s.value_json,'$.due'),0)<=?6
-             ORDER BY b.session_ref",
-            )
-            .map_err(|_| "store_unavailable")?;
-        let rows = stmt
-            .query_map(
-                rusqlite::params![
-                    principal,
-                    instance.node.0,
-                    instance.instance_id,
-                    self.authority.generation,
-                    json!(["stall", principal, instance.instance_id]).to_string(),
-                    Utc::now().timestamp()
-                ],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
-            )
+        let owner = candidates::Owner {
+            principal,
+            node: &instance.node.0,
+            instance: &instance.instance_id,
+            generation: &self.authority.generation,
+        };
+        let scope = json!(["stall", principal, instance.instance_id]).to_string();
+        let rows = candidates::due(writer.connection(), &owner, &scope, Utc::now().timestamp())
             .map_err(|_| "store_unavailable")?;
         let mut queues = [Vec::new(), Vec::new()];
-        for row in rows {
-            let (id, pending) = row.map_err(|_| "store_unavailable")?;
+        for (id, pending) in rows {
             queues[usize::from(!pending)].push(id);
         }
         w.idle_stall.filter(&mut queues[1], Utc::now().timestamp() as u64);
@@ -334,9 +213,9 @@ impl WaitAutomationApplication {
         let mut again = None;
         let input_order;
         let input = {
-            let (_gate, writer) = self.authority.lock().map_err(gate_failure)?;
+            let ((_gate, writer), _) = w.gate_busy.gated(|wait| self.authority.lock_bounded(wait))?;
             self.source.validate_locked(&proof, &writer)?;
-            enabled = w.enabled(self.source.harness(), writer.connection(), &session.0)?;
+            enabled = w.enabled(self.source.harness(), writer.connection(), &session.0, &continues::held_candidates(&session.0, Some(address.native_session_id.as_str())))?;
             if questions.has_outstanding(&human)?
                 || !Self::blocking_rules_locked(
                     &writer,
@@ -414,7 +293,12 @@ impl WaitAutomationApplication {
         if s.generation != generation
             || (s.input != input.0 && s.pending.as_ref() != Some(&input.1))
         {
+            // A restart (a new generation) must not let go of the time of the last continuation: the spacing of blind
+            // continuations holds across it (four ten seconds apart after a restart, live 23.12). A new input starts afresh.
+            let (kept, kept_for) = if s.generation != generation { (s.auto.sent_at, s.sent_for.clone()) } else { (0, None) };
             s = State::default();
+            s.auto.sent_at = kept;
+            s.sent_for = kept_for;
         }
         s.auto = auto_continue::observe_order(s.auto, order, input_order, w.initial_order);
         s.generation = generation;
@@ -432,12 +316,19 @@ impl WaitAutomationApplication {
         };
         let idle_only = crate::adapters::ahap_dispatch::manifest::caps(self.source.harness()).idle_continuation;
         if idle_only && !enabled { return Ok(()); }
+        if questions.has_outstanding(&human)? { return Ok(()); } // an open question holds the session: no chat read for it
         let control = w.control.clone();
-        let observation = tokio::task::spawn_blocking(move || control.watchdog_observe(&address))
+        let observation = tokio::task::spawn_blocking(move || sample::observe(control.as_ref(), &address))
             .await
             .map_err(|_| "observation_failed")?;
-        let key = {
-            let (_gate, writer) = self.authority.lock().map_err(gate_failure)?;
+        // Native history can take tens of seconds to read, so it is never read while the
+        // write gate is held: the first pass asks for it, releases the gate, and the
+        // second pass decides with the answer.
+        let mut history: Option<Option<Value>> = None;
+        let key = loop {
+        let backup = s.clone();
+        let pass: std::result::Result<String, (SessionAddress, String)> = 'decided: {
+            let ((_gate, writer), busy) = w.gate_busy.gated(|wait| self.authority.lock_bounded(wait))?;
             let held = match self.source.validate_locked(&proof, &writer) {
                 Ok(()) => false,
                 Err("human_stop_active") => true,
@@ -467,10 +358,13 @@ impl WaitAutomationApplication {
             }
             let selection = select(matches!(w.targets, Targets::Auto), sample, now, interval);
             match selection {
-                Selection::Skip => return Ok(()),
+                Selection::Skip => {
+                    s.due = park::park_until(now, park::last_sent_age(writer.connection(), &session.0, now));
+                    return save(&writer, &s);
+                }
                 Selection::Defer(due) => {
                     if idle_only && observation.is_none() && !s.interrupted_sample {
-                        eprintln!("stall watchdog: no verified terminal answer; retrying observation");
+                        crate::application::log_queue::line(format!("stall watchdog: no verified terminal answer; retrying observation"));
                     }
                     s.interrupted_sample = true;
                     s.due = due;
@@ -479,41 +373,51 @@ impl WaitAutomationApplication {
                 Selection::Inspect | Selection::Track(_) => {}
             }
             let observed_address = proof.owner.address();
-            let binding = ReceiptBinding {
-                intent_id: &input.0,
-                principal,
-                target_ref: &session.0,
-                request_key: &input.1,
-                address: &observed_address,
-            };
-            let stored = load_native_receipt(writer.connection(), &binding)
-                .map_err(|_| "store_unavailable")?;
-            let expected = match stored {
-                StoredReceipt::Found(r) => w.control.input_message_id(&r.native_id),
-                _ => None,
-            };
+            let expected = anchor::expected(&writer, w, principal, &session.0, &input, &s.input, &observed_address, observation.as_ref());
             let reason = sample::classify(observation.as_ref(), expected.as_deref());
             if reason != sample::Reason::Bound && !idle_only {
                 let recorded = sample::unbound(&mut s, observation.as_ref(), now);
-                eprintln!("{}", sample::diagnostic(&session.0, reason, recorded));
+                crate::application::log_queue::line(format!("{}", sample::diagnostic(&session.0, reason, recorded)));
             }
-            let value = observation.filter(|_| reason == sample::Reason::Bound).or_else(|| {
+            let observed = crate::domain::unobserved::observed(
+                observation.as_ref().and_then(|v| v["status"].as_str()),
+            );
+            let mut need_history = None;
+            let value = observation.clone().filter(|_| reason == sample::Reason::Bound).or_else(|| {
                 if idle_only && s.failures == 0 {
-                    eprintln!("stall watchdog: latest input receipt not confirmed; retrying observation");
+                    crate::application::log_queue::line(format!("stall watchdog: latest input receipt not confirmed; retrying observation"));
                 }
                 s.failures = (s.failures + 1).min(10);
                 if s.failures < 3 { return None; }
-                auto_continue::settled_from_history(
-                    self.source.reader.as_ref(), &observed_address, expected.as_deref()?,
-                )
+                let expected = expected.as_deref()?;
+                match &history {
+                    Some(answer) => answer.clone(),
+                    None => {
+                        need_history = Some(expected.to_owned());
+                        None
+                    }
+                }
             });
+            if let Some(expected) = need_history {
+                break 'decided Err((observed_address.clone(), expected));
+            }
             let Some(value) = value else {
-                s.due = sample::retry(&s, enabled, now, interval);
+                // Sent to a day ago or more and unreadable: no blind continuation, no look sooner than half an hour.
+                let stale = park::stale(park::last_sent_age(writer.connection(), &session.0, now));
+                match fail_open::step(&turn, &writer, &mut s, &input.0, observed, enabled && !stale, busy)? {
+                    fail_open::Step::Deliver(key) => break 'decided Ok(key),
+                    fail_open::Step::Saved => return Ok(()),
+                    fail_open::Step::Retry => {}
+                }
+                s.due = sample::skip_until(&s, &session.0, reason, observation.as_ref(), enabled, now, interval);
+                if stale {
+                    s.due = s.due.max(now.saturating_add(park::STALE_PARK));
+                }
                 s.interrupted_sample = true;
                 return save(&writer, &s);
             };
             s.unbound = None;
-            s.failures = 0;
+            s.failures = 0; s.auto.blind_since = 0;
             if value["status"] == "running" {
                 s.auto.fresh = true;
                 if let Selection::Track(due) = selection {
@@ -562,7 +466,7 @@ impl WaitAutomationApplication {
             };
             // A crash after the interrupt ACK may leave an idle page and no delivery intent.
             // Resume only that exact handoff; never infer an ACK from idle alone.
-            if let Some(key) = retry.or(continuation) {
+            Ok(if let Some(key) = retry.or(continuation) {
                 key
             } else if idle_only {
                 return Ok(());
@@ -603,7 +507,22 @@ impl WaitAutomationApplication {
                     }
                     _ => return save(&writer, &next),
                 }
+            })
+        };
+        match pass {
+            Ok(key) => break key,
+            Err((address, expected)) => {
+                s = backup;
+                let reader = self.source.reader.clone();
+                history = Some(
+                    tokio::task::spawn_blocking(move || {
+                        auto_continue::settled_from_history(reader.as_ref(), &address, &expected)
+                    })
+                    .await
+                    .map_err(|_| "observation_failed")?,
+                );
             }
+        }
         };
         self.deliver_continuation(delivery, &key, questions).await
     }

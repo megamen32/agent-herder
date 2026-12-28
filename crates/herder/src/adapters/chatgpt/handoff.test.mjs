@@ -225,6 +225,7 @@ test('the expression the adapter sends runs inside native.js and returns the env
   assert.deepEqual(plain(await page.run('clickHandoff', {id: M, key, dismissLabels: DISMISS})),
     {origin: 'https://chatgpt.com', scope, value: {clicked: true, key, text: 'Продолжить разработку PR 1', confirmed: true}});
   assert.equal(button.clicks, 1);
-  // Looking needs no network: the page account pin and the DOM are enough. A click verifies the account first.
-  assert.equal(page.fetches(), 1);
+  // Neither looking nor clicking asks the site: the account the document names and the DOM are enough (a request of ours
+  // is made only for a token that an own request of ours needs, and the handoff makes none).
+  assert.equal(page.fetches(), 0);
 });

@@ -23,7 +23,16 @@ fn proc_stat(pid: u32) -> io::Result<ProcStat> {
     if pid == 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pid"));
     }
-    parse_proc_stat(&fs::read(format!("/proc/{pid}/stat"))?)
+    parse_proc_stat(&fs::read(format!("/proc/{pid}/stat")).map_err(vanished_as_not_found)?)
+}
+/// Reading /proc/<pid>/stat of a process that exits mid-read fails with ESRCH,
+/// which std reports as Uncategorized; a gone process is simply NotFound.
+fn vanished_as_not_found(error: io::Error) -> io::Error {
+    if error.raw_os_error() == Some(3) {
+        io::Error::new(io::ErrorKind::NotFound, error)
+    } else {
+        error
+    }
 }
 fn parse_proc_stat(raw: &[u8]) -> io::Result<ProcStat> {
     // comm is arbitrary kernel bytes, including ')' and invalid UTF-8. Only
@@ -399,6 +408,14 @@ mod tests {
         assert!(child_from_snapshot(&parent, &parent, 41, &foreign).is_none());
         let accepted = child_from_snapshot(&parent, &parent, 41, &child).unwrap();
         assert_eq!((accepted.pid, accepted.start_ticks), (41, 200));
+    }
+
+    #[test]
+    fn vanished_process_error_becomes_not_found_and_others_pass_through() {
+        let gone = vanished_as_not_found(io::Error::from_raw_os_error(3));
+        assert_eq!(gone.kind(), io::ErrorKind::NotFound);
+        let denied = vanished_as_not_found(io::Error::from_raw_os_error(13));
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[test]

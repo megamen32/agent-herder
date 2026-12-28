@@ -1,31 +1,78 @@
 name: Fleet session browser fixtures
 
 on:
+  # The loopback chatgpt.com fixture (tests/native/browser_adapter_fixture.mjs)
+  # runs on every pull request that can change the browser path, so a break at
+  # the seams between herder, the page and the provider is caught before merge.
+  # No `paths` filter: the workflow always starts, so "Browser fixture and ChatGPT recovery"
+  # always reports and can be a required check. The relevance
+  # decision is scripts/browser-fixture-needed.py, a pure function of the changed files.
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_dispatch:
-    inputs:
-      installed_source_sha:
-        description: 'Optional installed runtime commit; only a main ancestor with no runtime/UI/CI source changes is accepted'
-        required: false
-        type: string
   schedule:
     - cron: '17 2 * * *'
+  # Part of the full tier on main and on releases (fleet-session.yml).
+  workflow_call:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-fleet-browser-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   native-recovery-browser:
+    # The required check of main. One machine on purpose: when GitHub's queue is long, every extra job waits for a
+    # machine again. The three lanes run at once (tests/native/browser_fixture_lanes.sh).
     name: Browser fixture and ChatGPT recovery
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      # One profile for every crate, so the two builds below share compiled dependencies.
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-browser
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Does this change need the browser fixture
+        id: needed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          python3 tests/native/test_browser_fixture_needed.py
+          run=true
+          permission_ui=true
+          if [ -n "$PR" ]; then
+            gh api "repos/${{ github.repository }}/pulls/$PR/files" --paginate --jq '.[].filename' > "$RUNNER_TEMP/changed.txt"
+            run=$(python3 scripts/browser-fixture-needed.py "$LABELS" < "$RUNNER_TEMP/changed.txt")
+            permission_ui=$(python3 scripts/browser-fixture-needed.py "$LABELS" permission-ui < "$RUNNER_TEMP/changed.txt")
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "permission_ui=$permission_ui" >> "$GITHUB_OUTPUT"
+          echo "browser fixture needed: $run; permission UI: $permission_ui"
       - uses: actions/setup-node@v4
+        if: steps.needed.outputs.run == 'true' || steps.needed.outputs.permission_ui == 'true'
         with:
           node-version: '22'
+      - name: Fetch browser-chat-kit next to the checkout (build.mjs reads ../browser-chat-kit)
+        if: steps.needed.outputs.run == 'true'
+        run: |
+          # Pinned revision: bump it deliberately when the kit changes.
+          kit="$GITHUB_WORKSPACE/../browser-chat-kit"
+          git init -q "$kit"
+          git -C "$kit" fetch --depth 1 https://github.com/megamen32/browser-chat-kit b4badbd2732245504333921ea745564d08af5c8a
+          git -C "$kit" checkout -q FETCH_HEAD
       - name: Install the Linux fixture tools and pinned harness binaries
+        if: steps.needed.outputs.run == 'true'
         shell: bash
         run: |
           sudo apt-get update -qq
@@ -35,94 +82,63 @@ jobs:
           fi
           npm install --prefix "$RUNNER_TEMP/herder-recovery-cli" --ignore-scripts --no-save --no-audit --no-fund \
             'codex-native@npm:@openai/codex@0.170.0-linux-x64' '@opencode/cli-linux-x64@2.3.0' 'playwright-core@1.61.1'
-      - name: Build the Rust owner
-        run: |
-          cargo build --locked --manifest-path crates/herder/Cargo.toml \
-            --target-dir "$RUNNER_TEMP/herder-recovery-core" --bin herder_native_stdio --bin herder-browser
-      - name: Verify browser delivery and ChatGPT recovery through the Herder extension
-        shell: bash
-        run: |
-          cargo build --locked --manifest-path deploy/fleet/owner-bootstrap/Cargo.toml \
-            --target-dir "$RUNNER_TEMP/herder-recovery-core"
-          export PLAYWRIGHT_MODULE="$RUNNER_TEMP/herder-recovery-cli/node_modules/playwright-core/index.mjs"
-          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/herder-playwright-browsers"
-          node "$RUNNER_TEMP/herder-recovery-cli/node_modules/playwright-core/cli.js" install chromium --no-shell
-          node --test crates/herder/src/adapters/chatgpt/native.test.mjs
-          for harness in chatgpt zai; do
-            /usr/bin/python3 -uB tests/native/browser_adapter_smoke.py \
-              --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" --extension \
-              --harness "$harness" --surface mcp --content text --iterations 1 \
-              --output "$RUNNER_TEMP/browser-delivery-$harness"
-          done
-          for scenario in success failed-retry lost-receipt lost-ack stale zai-refusal; do
-            /usr/bin/python3 -uB tests/native/browser_adapter_smoke.py \
-              --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" --extension --recovery "$scenario" \
-              --output "$RUNNER_TEMP/browser-recovery-$scenario"
-          done
-
-
-  installed-browser:
-    name: Installed Vibe functional smoke
-    if: >-
-      github.repository == 'megamen32/agent-herder' &&
-      github.ref == 'refs/heads/main' &&
-      (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
-    # This exact label is registered by provision-installed-smoke-runner.py.
-    runs-on: [self-hosted, Linux, X64, agent-herder-installed-server100]
-    timeout-minutes: 40
-    concurrency:
-      group: agent-herder-installed-production
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@v4
+      - name: Install only the pinned Playwright for permission UI changes
+        if: steps.needed.outputs.run != 'true' && steps.needed.outputs.permission_ui == 'true'
+        run: npm install --prefix "$RUNNER_TEMP/herder-recovery-cli" --ignore-scripts --no-save --no-audit --no-fund 'playwright-core@1.61.1'
+      # A PR only reads the cache of main: a cache saved by a PR is invisible to other PRs and evicts the shared one.
+      - uses: Swatinem/rust-cache@v2
+        if: steps.needed.outputs.run == 'true'
         with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Run fixed installed runtime and Vibe collector
+          workspaces: |
+            crates/herder -> ../../target-browser
+            deploy/fleet/owner-bootstrap -> ../../../target-browser
+          shared-key: browser-debug
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the Rust owner, its bootstrap and the registration test
+        if: steps.needed.outputs.run == 'true'
+        run: |
+          cargo build --locked --manifest-path crates/herder/Cargo.toml --bin herder_native_stdio --bin herder-browser
+          cargo build --locked --manifest-path deploy/fleet/owner-bootstrap/Cargo.toml
+          cargo test --locked --manifest-path crates/herder/Cargo.toml --test browser_registration --no-run
+      - name: Install the pinned Chromium
+        if: steps.needed.outputs.run == 'true' || steps.needed.outputs.permission_ui == 'true'
         shell: bash
         run: |
-          python3 - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-          import subprocess
-          import sys
-          import re
-          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-          requested = os.environ["GITHUB_SHA"]
-          installed = event.get("inputs", {}).get("installed_source_sha") or requested
-          if not isinstance(installed, str) or not re.fullmatch(r"[0-9a-f]{40}", installed):
-              raise SystemExit("Invalid installed source SHA")
-          paths = ["src", "packages", "tests", "deploy", "scripts", "crates", ".cargo", ":(glob)Cargo.*", ".github/workflows/fleet-session.yml",
-                   ":(glob)package*.json", ":(glob)tsconfig*.json", "vite.config.ts", "vitest.config.ts"]
-          subprocess.run(["git", "merge-base", "--is-ancestor", installed, requested], check=True)
-          subprocess.run(["git", "diff", "--quiet", installed, requested, "--", *paths], check=True)
-          request = {
-              "run_id": "gha-" + os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"],
-              "expected_source_sha": installed,
-          }
-          completed = subprocess.run(
-              ["sudo", "-n", "-u", "roomhacker", "/usr/local/libexec/agent-herder-ci-smoke"],
-              input=json.dumps(request), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-              timeout=2100, check=False,
-          )
-          # The fixed helper emits status/check codes only. Raw browser/native
-          # evidence and credentials remain in its protected host run directory.
-          try:
-              summary = json.loads(completed.stdout)
-          except ValueError:
-              summary = {"mode": "installed-browser", "status": "FAIL", "error_code": "helper_output_invalid"}
-          summary.update(requested_commit_sha=requested, runtime_source_sha=installed, source_tree_equivalent=True)
-          Path("installed-browser-summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-          print(json.dumps(summary, sort_keys=True))
-          sys.exit(0 if completed.returncode == 0 and summary.get("status") == "PASS" else 1)
-          PY
-      - name: Keep sanitized installed smoke summary
-        if: always()
+          echo "PLAYWRIGHT_MODULE=$RUNNER_TEMP/herder-recovery-cli/node_modules/playwright-core/index.mjs" >> "$GITHUB_ENV"
+          echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/herder-playwright-browsers" >> "$GITHUB_ENV"
+          PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/herder-playwright-browsers" \
+            node "$RUNNER_TEMP/herder-recovery-cli/node_modules/playwright-core/cli.js" install chromium --no-shell
+      - name: Verify informed permission and session inspector panels using pinned Chromium
+        if: steps.needed.outputs.permission_ui == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          npm ci --ignore-scripts
+          npm run build:core
+          npx --no-install vite build --config vite.config.ts
+          export HERDER_FIXTURE_CHROMIUM="$(node --input-type=module -e 'const {chromium}=await import(process.env.PLAYWRIGHT_MODULE); console.log(chromium.executablePath())')"
+          mkdir -p "$RUNNER_TEMP/browser-fixture"
+          node tests/native/web_ui_permission_reply.mjs | tee "$RUNNER_TEMP/browser-fixture/permission-panel.log"
+          node tests/native/web_ui_workflow_run_receipt.mjs | tee "$RUNNER_TEMP/browser-fixture/workflow-run-receipt.log"
+          node tests/native/web_ui_session_inspector.mjs | tee "$RUNNER_TEMP/browser-fixture/session-inspector.log"
+          node tests/native/web_ui_outbox_poll.mjs | tee "$RUNNER_TEMP/browser-fixture/outbox-poll.log"
+          node tests/native/web_ui_rag_search.mjs | tee "$RUNNER_TEMP/browser-fixture/rag-search.log"
+          node tests/native/web_ui_jobs_statistics.mjs | tee "$RUNNER_TEMP/browser-fixture/jobs-statistics.log"
+          node tests/native/web_ui_session_pagination.mjs | tee "$RUNNER_TEMP/browser-fixture/session-pagination.log"
+          node tests/native/web_ui_quota_wait.mjs | tee "$RUNNER_TEMP/browser-fixture/quota-wait.log"
+          node tests/native/web_ui_unfinished_empty.mjs | tee "$RUNNER_TEMP/browser-fixture/unfinished-empty.log"
+      - name: Deliveries, recovery, sends and pages at once
+        if: steps.needed.outputs.run == 'true'
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/browser-fixture"
+          BIN_DIR="$CARGO_TARGET_DIR/debug" OUT="$RUNNER_TEMP/browser-fixture" tests/native/browser_fixture_lanes.sh
+      - name: Keep fixture receipts for diagnosis
+        if: always() && (steps.needed.outputs.run == 'true' || steps.needed.outputs.permission_ui == 'true')
         uses: actions/upload-artifact@v4
         with:
-          name: installed-browser-summary
-          path: installed-browser-summary.json
-          if-no-files-found: error
-          retention-days: 14
+          name: browser-fixture-receipts
+          path: ${{ runner.temp }}/browser-fixture
+          if-no-files-found: ignore
+          retention-days: 7

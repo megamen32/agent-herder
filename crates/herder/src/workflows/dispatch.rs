@@ -1,5 +1,6 @@
 use super::dispatch_decide::{self, Dispatch};
 use super::*;
+use workflows_core::journal::step_journal_value;
 
 impl WorkflowApplication {
     pub(super) async fn advance_with_cursor(
@@ -11,10 +12,7 @@ impl WorkflowApplication {
     ) {
         let stored = self.jobs.get(&id).ok().flatten();
         // Existing runs need the scheme that generated their journal keys.
-        let stable_ask_keys = stored
-            .as_ref()
-            .and_then(|job| job.metadata.as_ref())
-            .is_some_and(|metadata| metadata["stable_ask_keys"] == true);
+        let key_scheme = key_scheme(stored.as_ref().and_then(|job| job.metadata.as_ref()));
         let stable_exec_order = stored
             .as_ref()
             .and_then(|job| job.metadata.as_ref())
@@ -86,13 +84,13 @@ impl WorkflowApplication {
             }
             #[cfg(test)]
             let synchronous_test_gate = self.synchronous_test_gate.clone();
-            let (step, elapsed) = tokio::task::spawn_blocking(move || {
+            let joined = tokio::task::spawn_blocking(move || {
                 let started = Instant::now();
                 let step = run_step_interruptible(
                     &step_source,
                     &step_journal,
                     &step_args,
-                    stable_ask_keys,
+                    key_scheme,
                     abort,
                     Some((used, step_limit)),
                     Some(native_loader),
@@ -104,13 +102,12 @@ impl WorkflowApplication {
                     started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
                 )
             })
-            .await
-            .unwrap_or_else(|error| {
-                (
-                    StepResult::Failed(format!("workflow step failed: {error}")),
-                    0,
-                )
-            });
+            .await;
+            let Some((step, elapsed)) =
+                dispatch_decide::ended_step(joined.map_err(|error| (error.is_cancelled(), error.to_string())))
+            else {
+                return;
+            };
             let _ = self.jobs.update(&id, |job| {
                 let metadata = job.metadata.get_or_insert_with(|| json!({}));
                 metadata["cpu_ms"] = json!(used.saturating_add(elapsed));
@@ -155,6 +152,16 @@ impl WorkflowApplication {
                     return;
                 }
                 StepResult::Suspended(pending) => {
+                    if stored.as_ref().and_then(|job| job.result.as_ref()).is_some_and(|saved| {
+                        resume_dispatch_guard::positional_call_requires_reconciliation(saved, &pending)
+                    }) {
+                        let (_, metadata) = self.snapshot(
+                            &id, &source, &journal, &events, &args, None, completion_cursor,
+                        );
+                        self.record(&id, JobState::Failed,
+                            Some("workflow_resume_requires_reconciliation".into()), None, metadata);
+                        return;
+                    }
                     if let Some(kind) = pending
                         .iter()
                         .filter(|call| call.kind == "wait")
@@ -186,6 +193,14 @@ impl WorkflowApplication {
                     for call in &pending {
                         let before = journal.len();
                         match dispatch_decide::dispatch(&call.kind, &call.args) {
+                            Dispatch::Decide => {
+                                // Old saved recipes can still resume with a pending decision.
+                                let entry = JournalValue::Err {
+                                    ok: false, error: "unknown decision".into(), rev: 0, issued_rev: 0,
+                                };
+                                stamp_journal(&mut journal, call, entry);
+                                changed = true;
+                            }
                             Dispatch::Now => {
                                 stamp_journal(
                                     &mut journal,
@@ -218,20 +233,7 @@ impl WorkflowApplication {
                                 changed = true;
                             }
                             Dispatch::Step => {
-                                stamp_journal(
-                                    &mut journal,
-                                    call,
-                                    JournalValue::Ok {
-                                        ok: true,
-                                        value: call
-                                            .args
-                                            .get("value")
-                                            .cloned()
-                                            .unwrap_or(Value::Null),
-                                        rev: 0,
-                                        issued_rev: 0,
-                                    },
-                                );
+                                stamp_journal(&mut journal, call, step_journal_value(&call.args));
                                 changed = true;
                             }
                             Dispatch::Artifact => {

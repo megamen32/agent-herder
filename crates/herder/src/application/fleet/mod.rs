@@ -1,5 +1,6 @@
 //! Browser projections of registered sessions returned by protected owner profiles.
 pub mod owner_http;
+pub mod meshd;
 pub mod relay;
 
 pub const LEGACY_TOOL_REQUIRED: &str = "legacy_tool_required";

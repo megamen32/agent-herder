@@ -18,6 +18,19 @@ pub enum Reader {
     External,
 }
 
+/// Names a Rust runner needs to write under the owner's lease. The owner claims the
+/// generation and passes it in these variables; the runner takes no part in the claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeaseWriter {
+    /// Journal instance: the owner and the runner key the lease by (host, this id).
+    pub journal_instance: &'static str,
+    pub host_env: &'static str,
+    pub state_dir_env: &'static str,
+    pub generation_env: &'static str,
+    /// Writer methods the runner must advertise before its journal opens for sends.
+    pub methods: &'static [&'static str],
+}
+
 #[derive(Default)]
 pub struct AdapterProfile {
     pub session_keys: bool,
@@ -30,15 +43,30 @@ pub struct AdapterProfile {
     pub enroll: bool,
     pub callback_inputs: bool,
     pub observe_messages: bool,
+    /// Native message limit counts the visible normalized tail, not raw rows.
+    pub native_message_tail: bool,
     pub cached_status: bool,
     pub rollout: bool,
+    /// Global search covers the messages that herder has read from this harness.
     pub indexed_search: bool,
+    /// A search may read transcripts to refresh the index: local and cheap, so
+    /// never a web page of an account.
+    pub search_refresh: bool,
     pub jobs: bool,
     pub native_queue: bool,
     pub task_index: bool,
     pub web_inventory: bool,
+    /// `listSessions` names every session of the connected accounts, so the
+    /// owner registers what it does not know yet without being asked.
+    pub self_registering: bool,
+    /// The shipped Rust runner serves this harness without a separate script.
+    pub native_runner: bool,
+    /// The Rust runner writes under a lease that the owner claims at start.
+    pub lease_writer: Option<LeaseWriter>,
     pub thread_binding: bool,
     pub http_binding: bool,
+    /// `createSession` takes the model the caller asks for, one of `listModels`.
+    pub model_at_create: bool,
     pub reference: bool,
     pub reader: Reader,
     pub label: Option<&'static str>,
@@ -54,6 +82,7 @@ pub fn profile(name: &str) -> AdapterProfile {
             thread_binding: true,
             rollout: true,
             indexed_search: true,
+            search_refresh: true,
             reference: true,
             label: Some("Codex"),
             ..P::default()
@@ -64,6 +93,7 @@ pub fn profile(name: &str) -> AdapterProfile {
             delivery_audit: true,
             http_binding: true,
             indexed_search: true,
+            search_refresh: true,
             reference: true,
             label: Some("OpenCode"),
             sqlite: Some(("OPENCODE_DB_PATH", ".local/share/opencode/opencode.db")),
@@ -74,8 +104,17 @@ pub fn profile(name: &str) -> AdapterProfile {
             registration: true,
             jobs: true,
             native_queue: true,
+            model_at_create: true,
+            lease_writer: Some(LeaseWriter {
+                journal_instance: crate::adapters::zcode::ahap_config::INSTANCE_ID,
+                host_env: "AHAP_HOST_ID",
+                state_dir_env: "AHAP_ZCODE_STATE_DIR",
+                generation_env: "AHAP_ZCODE_LEASE_GENERATION",
+                methods: crate::adapters::zcode::write_serve::METHODS,
+            }),
             task_index: true,
             indexed_search: true,
+            search_refresh: true,
             reference: true,
             sqlite: Some(("ZCODE_DB_PATH", ".zcode/cli/db/db.sqlite")),
             ..P::default()
@@ -84,6 +123,10 @@ pub fn profile(name: &str) -> AdapterProfile {
             session_keys: true,
             registration: true,
             web_inventory: true,
+            indexed_search: true,
+            self_registering: true,
+            native_runner: true,
+            model_at_create: true,
             reference: true,
             ..P::default()
         },
@@ -101,7 +144,10 @@ pub fn profile(name: &str) -> AdapterProfile {
             enroll: name == ENROLL_OWNER,
             callback_inputs: name == ENROLL_OWNER,
             observe_messages: name == ENROLL_OWNER,
+            native_message_tail: name == ENROLL_OWNER,
             cached_status: name == ENROLL_OWNER,
+            indexed_search: name == ENROLL_OWNER,
+            self_registering: name == ENROLL_OWNER,
             reference: true,
             ..P::default()
         },
@@ -231,8 +277,24 @@ fn offline_sources_and_reader_aliases() {
         assert_eq!(p.reader, reader);
         assert!(!p.indexed_search && !p.rollout && p.sqlite.is_none());
     }
+    for (name, indexed, refresh) in [
+        ("codex", true, true),
+        ("opencode", true, true),
+        ("zcode", true, true),
+        ("chatgpt", true, false),
+        ("claude", true, false),
+        ("zai", false, false),
+    ] {
+        let p = profile(name);
+        assert_eq!((p.indexed_search, p.search_refresh), (indexed, refresh), "{name}");
+    }
     assert!(profile("codex").rollout);
     assert!(profile("claude").web_inventory);
+    assert!(profile("claude").self_registering);
+    assert!(profile("chatgpt").self_registering);
+    assert!(!profile("zai").self_registering);
+    assert!(profile("claude").native_runner);
+    assert!(!profile("chatgpt").native_runner);
     for (name, env) in [("opencode", "OPENCODE_DB_PATH"), ("zcode", "ZCODE_DB_PATH")] {
         assert_eq!(profile(name).sqlite.unwrap().0, env);
         assert!(profile(name).indexed_search);
@@ -255,5 +317,13 @@ fn adapter_contracts() {
             (p.browser, p.enroll, p.jobs, p.reference),
             (browser, enroll, jobs, reference)
         );
+    }
+}
+
+#[test]
+fn only_the_zcode_runner_declares_a_writer_lease() {
+    assert_eq!(profile("zcode").lease_writer.map(|w| w.journal_instance), Some(crate::adapters::zcode::ahap_config::INSTANCE_ID));
+    for name in ["codex", "opencode", "claude", "chatgpt", "unknown"] {
+        assert_eq!(profile(name).lease_writer, None, "{name}");
     }
 }

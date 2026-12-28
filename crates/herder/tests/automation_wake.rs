@@ -1,4 +1,6 @@
 #![cfg(target_os = "linux")]
+#[path = "support/fixture_root.rs"]
+mod fixture_root;
 use herder::{
     application::{
         scoped_stop::{
@@ -36,7 +38,6 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 struct Fixture {
@@ -51,14 +52,7 @@ impl Drop for Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "herder-automation-wake-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = std::env::temp_dir().join(fixture_root::unique("herder-automation-wake"));
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         let db = root.join("state.db");

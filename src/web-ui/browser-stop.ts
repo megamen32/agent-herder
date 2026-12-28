@@ -28,7 +28,7 @@ export async function requestBrowserStop(
     if ((acknowledged || notSent) && storage.getItem(key) === intent) storage.removeItem(key);
     if (acknowledged) return;
     if (result.nativeInterrupt === "not_attempted_no_known_handoff") throw new Error("Продолжение заблокировано. У владельца сессии нет подтверждённого ввода для прерывания.");
-    if (notSent) throw new Error("Продолжение заблокировано. Команда прерывания не отправлена.");
+    if (notSent) throw new Error("Продолжение заблокировано. Прерывание не отправлено: возможно, ход уже завершился.");
     if (result.nativeInterrupt === "required_or_reconcile") throw new Error("Продолжение заблокировано. Исход прерывания требует сверки.");
   }
   throw new Error(unconfirmed);

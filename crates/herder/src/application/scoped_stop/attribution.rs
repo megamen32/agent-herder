@@ -83,15 +83,16 @@ pub fn selected(
 /// not notify it twice. A bound caller session stays the creator.
 pub fn create_record(
     caller: Option<&DeliveryPeer>,
-    explicit_sender: bool,
+    explicit_parent: Option<&DeliveryPeer>,
     label: Option<&str>,
     callback_disabled: bool,
 ) -> AttributionRecord {
-    let cloud = explicit_sender && caller.is_some_and(crate::application::claude_web_parent::is_claude_web);
     AttributionRecord {
         callback_disabled,
-        created_by_session: caller.filter(|_| !cloud).cloned(),
-        parent_session: caller.cloned(),
+        created_by_session: caller
+            .or_else(|| explicit_parent.filter(|parent| !crate::application::claude_web_parent::is_claude_web(parent)))
+            .cloned(),
+        parent_session: explicit_parent.or(caller).cloned(),
         first_delivered_by_session: None,
         created_by_label: label.map(str::to_owned),
     }
@@ -106,9 +107,8 @@ pub fn with_enrolled_parent(mut record: AttributionRecord, sender: Option<Delive
     record
 }
 
-/// Who a create's completion callback goes to. The request that admits the
-/// prompt decides: an opt-out wins (the caller reads nothing); a recovered create falls
-/// back to the parent the stored attribution names, unless it disabled callbacks.
+/// The admitting request decides. A stored opt-out disables only the fallback
+/// to the interrupted attempt's parent, never a newly named sender.
 pub fn callback_target(
     opted_out: bool,
     recovered: bool,
@@ -117,12 +117,10 @@ pub fn callback_target(
 ) -> Option<DeliveryPeer> {
     if opted_out {
         None
-    } else if recovered {
-        stored
-            .filter(|record| !record.callback_disabled)
-            .and_then(|record| record.parent_session)
-    } else {
+    } else if sender.is_some() || !recovered {
         sender
+    } else {
+        stored.filter(|record| !record.callback_disabled)?.parent_session
     }
 }
 
@@ -169,7 +167,7 @@ impl ScopedAuthority {
         &self,
         session_ref: &str,
         caller: Option<&DeliveryPeer>,
-        explicit_sender: bool,
+        explicit_parent: Option<&DeliveryPeer>,
         fallback_label: Option<&str>,
         callback_disabled: bool,
     ) -> Result<(), ()> {
@@ -177,13 +175,18 @@ impl ScopedAuthority {
             || session_ref.len() > 4096
             || session_ref.chars().any(char::is_control)
             || caller.is_some_and(|peer| !valid_peer(peer))
+            || explicit_parent.is_some_and(|peer| !valid_peer(peer))
             || fallback_label.is_some_and(|label| !valid_label(label))
         {
             return Err(());
         }
-        let record = create_record(caller, explicit_sender, fallback_label, callback_disabled);
+        let record = create_record(caller, explicit_parent, fallback_label, callback_disabled);
         let scope = scope_key(session_ref);
-        let (_gate, mut writer) = self.lock().map_err(|_| ())?;
+        // The creator record decides whether the watchdog may continue the session at all, and the
+        // caller drops this result: a gate that is merely busy right after a restart must not lose it.
+        let (_gate, mut writer) = self.lock_bounded(ENROLL_WAIT).map_err(|_| {
+            crate::application::log_queue::line(format!("create attribution: the write gate stayed busy for {ENROLL_WAIT:?}"));
+        })?;
         let old: Option<String> = writer
             .connection()
             .query_row(
@@ -349,9 +352,13 @@ impl ScopedAuthority {
     }
 }
 
+/// How long an enrollment waits for the gate before it is given up and logged.
+const ENROLL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl ScopedAuthority {
     /// Fence each short outbox transaction with the configured generation.
     /// No network or harness call may run while this closure holds the gate.
+    #[track_caller]
     pub fn callback_store<T>(
         &self,
         f: impl FnOnce(crate::store::Writer) -> T,
@@ -360,7 +367,22 @@ impl ScopedAuthority {
         Ok(f(writer))
     }
 
+    /// Like `callback_store`, for a write that must not be lost to a busy gate, such as the
+    /// enrollment of a callback: it queues behind the holder for a bounded time.
+    #[track_caller]
+    pub fn enroll_store<T>(
+        &self,
+        f: impl FnOnce(crate::store::Writer) -> T,
+    ) -> Result<T, &'static str> {
+        let (_gate, writer) = self.lock_bounded(ENROLL_WAIT).map_err(|_| {
+            crate::application::log_queue::line(format!("callback enrollment: the write gate stayed busy for {ENROLL_WAIT:?}"));
+            "callback_store_busy"
+        })?;
+        Ok(f(writer))
+    }
+
     /// Persist the transport outcome even if another local writer holds the gate.
+    #[track_caller]
     pub fn settle_callback<T>(
         &self,
         f: impl FnOnce(crate::store::Writer) -> T,
@@ -391,13 +413,15 @@ mod tests {
         };
         let agent = peer("agent");
         let cases = [
-            (Some(&cloud), true, None, Some(&cloud)),
-            (Some(&cloud), false, Some(&cloud), Some(&cloud)),
-            (Some(&agent), true, Some(&agent), Some(&agent)),
-            (None, false, None, None),
+            (Some(&cloud), None, Some(&cloud), Some(&cloud)),
+            (Some(&agent), Some(&cloud), Some(&agent), Some(&cloud)),
+            (Some(&agent), None, Some(&agent), Some(&agent)),
+            (None, Some(&cloud), None, Some(&cloud)),
+            (None, Some(&agent), Some(&agent), Some(&agent)),
+            (None, None, None, None),
         ];
-        for (caller, explicit, created, parent) in cases {
-            let record = create_record(caller, explicit, Some("label"), true);
+        for (caller, parent_sender, created, parent) in cases {
+            let record = create_record(caller, parent_sender, Some("label"), true);
             assert_eq!(record.created_by_session.as_ref(), created);
             assert_eq!(record.parent_session.as_ref(), parent);
             assert!(record.callback_disabled);
@@ -430,9 +454,15 @@ mod tests {
             (true, false, Some("sender"), None, None),
             (false, false, Some("sender"), Some(stored(false)), Some("sender")),
             (false, false, None, None, None),
-            (false, true, Some("sender"), Some(stored(false)), Some("stored")),
+            (false, true, Some("sender"), Some(stored(false)), Some("sender")),
+            (false, true, None, Some(stored(false)), Some("stored")),
+            (true, true, None, Some(stored(false)), None),
             (false, true, None, Some(stored(true)), None),
             (false, true, None, None, None),
+            // The recovering request's sender stands in when the stored record names no parent.
+            (false, true, Some("sender"), None, Some("sender")),
+            (false, true, Some("sender"), Some(AttributionRecord::default()), Some("sender")),
+            (false, true, Some("sender"), Some(stored(true)), Some("sender")),
         ];
         for (opted_out, recovered, sender, record, expected) in cases {
             let target = callback_target(opted_out, recovered, sender.map(peer), record.clone());

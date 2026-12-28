@@ -34,7 +34,7 @@ export function hasRestrictedProviderToken(modelId: string): boolean {
  * The guard of the OpenCode integration is the source of truth
  * (`integrations/opencode/agent-herder-autopilot.js`, `restrictedProjectRoots`),
  * and the launcher repeats the list for the recovery of the operator cohort
- * (`src/autopilot/unfinished-session-launcher.ts`). The list is repeated here
+ * (the Rust launcher, `crates/herder/src/application/launcher_*.rs`). The list is repeated here
  * only so the panel and the server name the same projects; the rule of the
  * guard itself is never touched by either of them.
  */
@@ -70,7 +70,7 @@ function normalizeProjectPath(value: string): string {
 
 /** True when the path is one of the closed projects of the rule of the owner. */
 export function isRestrictedProjectPath(project: string): boolean {
-  // The comparison of the launcher (`src/autopilot/unfinished-session-launcher.ts`,
+  // The comparison of the launcher (the Rust launcher,
   // `isCodexClaudeRestrictedCohortProject`): the path of the platform, the
   // slashes of the path, no trailing slash, and the case does not matter. The
   // panel and the guard must name the same projects, or the panel promises a

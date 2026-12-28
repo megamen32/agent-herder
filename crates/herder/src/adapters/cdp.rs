@@ -46,6 +46,8 @@ pub enum CdpError {
     Closed,
     Protocol,
     OutcomeUnknown { request_id: u64 },
+    /// The bridge refused for a profile cooldown and named how long it lasts, in ms.
+    RateLimited { retry_after_ms: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

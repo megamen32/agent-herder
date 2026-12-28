@@ -257,7 +257,7 @@ fn ahap_reads_only_live_leases_and_canonical_workspace() {
     assert_eq!(replies[4]["error"]["code"], -32601);
 
     use std::io::{BufRead, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = crate::test_ports::loopback_listener();
     fs::create_dir(root.join("run")).unwrap();
     fs::write(
         root.join("run/mcode-diagnostic.json"),

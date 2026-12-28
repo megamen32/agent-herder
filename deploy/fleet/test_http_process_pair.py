@@ -66,6 +66,22 @@ class PairRules(unittest.TestCase):
         self.assertEqual(pair.validate_pair(manifest, RELEASE, config, profiles, observed, 1000), config)
         self.assertEqual((manifest, config, profiles, observed), saved)
 
+    def test_a_binding_lasts_through_new_owners_inodes_and_times_only(self):
+        link = {"path": "/a", "target": "/b", "device": 1, "inode": 2, "uid": 1000, "ctime_ns": "3"}
+        binding = {**fixture()[2][0]["binding"], "links": [link]}
+        moved = {**binding, "uid": 0, "device": 8, "inode": 99, "mtime_ns": "9", "ctime_ns": "9",
+                 "links": [{**link, "device": 8, "inode": 9, "uid": 0, "ctime_ns": "9"}]}
+        self.assertEqual(pair.lasting(binding), pair.lasting(moved))
+        for change in ({"path": "/x"}, {"resolved_path": "/x"}, {"mode": 0o666}, {"size": 11}, {"sha256": "0" * 64},
+                       {"links": []}, {"links": [{**link, "target": "/x"}]}):
+            with self.subTest(change=change):
+                self.assertNotEqual(pair.lasting(binding), pair.lasting({**binding, **change}))
+        one = {"source_sha": SHA, "process_runtime": {"worker": "/w", "owner_profiles": [binding]}}
+        self.assertTrue(pair.same_manifest(one, {**one, "process_runtime": {"worker": "/w", "owner_profiles": [moved]}}))
+        self.assertFalse(pair.same_manifest(one, {**one, "process_runtime": {"worker": "/x", "owner_profiles": [binding]}}))
+        self.assertTrue(pair.same_manifest({"source_sha": SHA}, {"source_sha": SHA}))
+        self.assertFalse(pair.same_manifest(one, {"source_sha": SHA}))
+
     def test_rejects_pair_and_shape_drift(self):
         mutations = [
             lambda m, c, p, o: m["process_runtime"].pop("config_sha256"),
@@ -126,6 +142,110 @@ class PairRules(unittest.TestCase):
         for key in ("port", "profiles", "auth_config", "web_root", "public_origin"):
             with self.subTest(field=key), self.assertRaises(ValueError):
                 pair.preserve_launch_settings(launch, dict(launch, **{key: "changed"}))
+
+    def test_runner_profile_swap_is_the_only_allowed_profile_change(self):
+        a, b = "a" * 64, "b" * 64
+        base = "/auth/profile-chatgpt-maha-srv-"
+        other = "/auth/profile-opencode-production.json"
+        self.assertTrue(pair.only_runner_profile_swap([other, base + a + ".json"], [other, base + b + ".json"]))
+        self.assertTrue(pair.only_runner_profile_swap([other], [other]))
+        self.assertFalse(pair.only_runner_profile_swap([other], ["/auth/profile-other.json"]))
+        self.assertFalse(pair.only_runner_profile_swap([base + a + ".json"], ["/auth/profile-chatgpt-pro100-srv-" + b + ".json"]))
+        self.assertFalse(pair.only_runner_profile_swap([other], [other, other]))
+
+    def test_explicitly_named_profiles_may_only_be_appended(self):
+        a, b = "a" * 64, "b" * 64
+        base = "/auth/profile-chatgpt-maha-srv-"
+        other, claude = "/auth/profile-opencode-production.json", "/auth/profile-claude-web.json"
+        prev = [other, base + a + ".json"]
+        launch = {"port": 18787, "profiles": prev, "auth_config": None, "web_root": "/web",
+                  "public_origin": "https://example.test", "process_config": None}
+        grown = dict(launch, profiles=[other, base + b + ".json", claude], process_config="/paired")
+        # Without the explicit flag the growth stays refused (the old guard is unchanged).
+        with self.assertRaises(ValueError): pair.preserve_launch_settings(launch, grown)
+        pair.preserve_launch_settings(launch, grown, added=[claude])
+        # Appending is also fine with no runner swap at all.
+        pair.preserve_launch_settings(launch, dict(launch, profiles=prev + [claude]), added=[claude])
+        refused = {
+            "not named": (dict(launch, profiles=prev + [claude]), ["/auth/other.json"]),
+            "inserted in front": (dict(launch, profiles=[claude] + prev), [claude]),
+            "inserted in the middle": (dict(launch, profiles=[other, claude, prev[1]]), [claude]),
+            "dropped existing": (dict(launch, profiles=[claude]), [claude]),
+            "replaced other profile": (dict(launch, profiles=["/auth/x.json", prev[1], claude]), [claude]),
+            "duplicate of existing": (dict(launch, profiles=prev + [other]), [other]),
+            "extra unnamed tail": (dict(launch, profiles=prev + [claude, "/auth/y.json"]), [claude]),
+            "relative path": (dict(launch, profiles=prev + ["rel.json"]), ["rel.json"]),
+        }
+        for name, (selected, added) in refused.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                pair.preserve_launch_settings(launch, selected, added=added)
+        # The other launch settings stay frozen even while a profile is added.
+        with self.assertRaises(ValueError):
+            pair.preserve_launch_settings(launch, dict(grown, port=1), added=[claude])
+
+    def test_a_runner_profile_may_be_named_too(self):
+        old, new = ["/auth/profile-chatgpt-maha-srv-" + c * 64 + ".json" for c in "ab"]
+        swap = pair.ProfileSwap(old, new, True, True)
+        self.assertTrue(pair.swapped_profiles_only([old], [new], [swap]))
+        self.assertFalse(pair.swapped_profiles_only([old], [new], [swap._replace(same_instance=False)]))
+
+    def test_only_the_named_profile_may_leave_the_start(self):
+        a, b, c, b2 = "/auth/a.json", "/auth/b.json", "/auth/c.json", "/auth/b2.json"
+        launch = {"port": 18787, "profiles": [a, b, c], "auth_config": None, "web_root": "/web",
+                  "public_origin": "https://example.test", "process_config": None}
+        swap = pair.ProfileSwap(b, b2, True, True)
+        for name, selected, dropped, swaps, good in (
+                ("named", [a, b], [c], [], True),
+                ("named, beside a swap", [a, b2], [c], [swap], True),
+                ("not named", [a, b], [], [], False),
+                ("another one is missing", [a, c], [c], [], False),
+                ("named but kept", [a, b, c], [c], [], False),
+                ("never there", [a, b, c], ["/auth/x.json"], [], False),
+                ("named twice", [a, b], [c, c], [], False)):
+            with self.subTest(name):
+                change = dict(launch, profiles=selected)
+                if good:
+                    pair.preserve_launch_settings(launch, change, swaps=swaps, dropped=dropped)
+                else:
+                    with self.assertRaisesRegex(ValueError, "public_configuration_changed"):
+                        pair.preserve_launch_settings(launch, change, swaps=swaps, dropped=dropped)
+
+    def test_named_profile_swap_replaces_exactly_the_named_pair(self):
+        h = "c" * 64
+        other = "/auth/profile-opencode-production.json"
+        old, new = "/auth/profile-process-leases-aaaa.json", "/auth/profile-zcode-local-" + h + ".json"
+        launch = {"port": 18787, "profiles": [other, old], "auth_config": None, "web_root": "/web",
+                  "public_origin": "https://example.test", "process_config": None}
+        swapped = dict(launch, profiles=[other, new], process_config="/paired")
+        ok = pair.ProfileSwap(old, new, name_matches_content=True, same_instance=True)
+        # Without the flag the replacement stays refused: the old guard is unchanged.
+        with self.assertRaises(ValueError): pair.preserve_launch_settings(launch, swapped)
+        pair.preserve_launch_settings(launch, swapped, swaps=[ok])
+        refused = {
+            "name does not match content": (swapped, [pair.ProfileSwap(old, new, False, True)]),
+            "other instance": (swapped, [pair.ProfileSwap(old, new, True, False)]),
+            "named pair not in the launch": (dict(swapped, profiles=[other, "/auth/x.json"]), [ok]),
+            "pair named but not applied": (dict(launch, process_config="/paired"), [ok]),
+            "other profile replaced too": (dict(swapped, profiles=["/auth/y.json", new]), [ok]),
+            "dropped profile": (dict(swapped, profiles=[new]), [ok]),
+            "appended profile": (dict(swapped, profiles=[other, new, "/auth/z.json"]), [ok]),
+            "settings changed": (dict(swapped, port=1), [ok]),
+        }
+        for name, (selected, swaps) in refused.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                pair.preserve_launch_settings(launch, selected, swaps=swaps)
+        # A swap cannot be combined with appending.
+        with self.assertRaises(ValueError):
+            pair.preserve_launch_settings(launch, dict(swapped, profiles=[other, new, "/auth/z.json"]),
+                                          added=["/auth/z.json"], swaps=[ok])
+
+    def test_swap_argument_is_old_equals_new_absolute_and_distinct(self):
+        self.assertEqual(pair.parse_swaps(["/a/old.json=/a/new.json"]), [("/a/old.json", "/a/new.json")])
+        for bad in ("/a/old.json", "rel.json=/a/new.json", "/a/old.json=rel.json", "/a/x.json=/a/x.json", "="):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                pair.parse_swaps([bad])
+        with self.assertRaises(ValueError):
+            pair.parse_swaps(["/a/o.json=/a/n.json", "/a/o.json=/a/m.json"])
 
     def test_resource_authority_requires_its_preexisting_marker(self):
         m, c, p, o = fixture()

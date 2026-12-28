@@ -1,4 +1,6 @@
 //! Functional native-process policy, instantiated only by the protected owner launcher.
+#[path = "native_policy_owner.rs"]
+mod owner_default;
 use super::native_exec::{ExecError, ExecOptions};
 use crate::{
     application::process_bindings::ProcessRuntimeConfig,

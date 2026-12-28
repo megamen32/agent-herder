@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from pathlib import PurePosixPath
 import re
+from typing import NamedTuple
 
 
 def group_empty(events: list[str] | None, directory_exists: bool) -> bool:
@@ -116,6 +117,26 @@ def profile_binding(binding: dict) -> None:
             number(link[key], 1 if key == "inode" else 0)
         require(isinstance(link["ctime_ns"], str) and re.fullmatch(r"[0-9]{1,20}", link["ctime_ns"]) is not None,
                 "invalid_profile_timestamp")
+
+
+def lasting(binding: dict) -> dict:
+    """What makes a profile the same one: its path, where the links lead, mode and content.
+
+    Owners, inodes and times change with a chown, a copy or a restored backup that changes nothing else, and must
+    not stand between a running release and its next rollout or its way back. Who may own them now is asked by
+    validate_profile.
+    """
+    return {**{key: binding[key] for key in ("path", "resolved_path", "mode", "size", "sha256")},
+            "links": [{key: link[key] for key in ("path", "target")} for link in binding["links"]]}
+
+
+def same_manifest(left: dict, right: dict) -> bool:
+    def comparable(manifest):
+        runtime = manifest.get("process_runtime")
+        if runtime is None:
+            return manifest
+        return {**manifest, "process_runtime": {**runtime, "owner_profiles": [lasting(b) for b in runtime["owner_profiles"]]}}
+    return comparable(left) == comparable(right)
 
 
 def validate_profile(profile: dict, observations: dict, uid: int) -> None:
@@ -274,7 +295,8 @@ def validate_pair(manifest: dict, release: str, config: dict | None, profiles: l
         require(config is None, "undeclared_configuration")
         return None
     require(isinstance(config, dict) and config.get("worker") == runtime["worker"], "config_worker_mismatch")
-    require(runtime["owner_profiles"] == [p["binding"] for p in profiles], "profile_binding_changed")
+    require([lasting(b) for b in runtime["owner_profiles"]] == [lasting(p["binding"]) for p in profiles],
+            "profile_binding_changed")
     pinned_file(runtime["worker"], runtime["worker_sha256"], observations, uid, executable=True)
     pinned_file(runtime["config"], runtime["config_sha256"], observations, uid)
     validate_config(config, profiles, observations, uid, release)
@@ -310,11 +332,13 @@ def parse_launch(command: bytes, binary: str) -> dict:
         selected = absolute(match[1]); line = "ExecStart=" + match[2]
     match = re.fullmatch(re.escape("ExecStart=" + binary + " --listen 127.0.0.1:")
                          + r"([0-9]+) ((?:--trusted-owner-profile [^\s]+ )*) *"
+                         r"(?:--owner-profile-list ([^\s]+) )?"
                          r"(?:--auth-config ([^\s]+) )?--web-root ([^\s]+) --public-origin ([^\s]+)", line)
     if match is None or not 0 < int(match[1]) <= 65535:
         raise ValueError("rust_launch_snapshot_invalid")
     return {"port": int(match[1]), "profiles": re.findall(r"--trusted-owner-profile ([^\s]+)", match[2]),
-            "auth_config": match[3], "web_root": match[4], "public_origin": match[5], "process_config": selected}
+            "owner_list": match[3], "auth_config": match[4], "web_root": match[5], "public_origin": match[6],
+            "process_config": selected}
 
 
 def validate_launch_selection(runtime: dict | None, launch: dict) -> None:
@@ -323,6 +347,86 @@ def validate_launch_selection(runtime: dict | None, launch: dict) -> None:
         require(launch["profiles"] == [p["path"] for p in runtime["owner_profiles"]], "launch_profiles_mismatch")
 
 
-def preserve_launch_settings(previous: dict, selected: dict) -> None:
-    for key in ("port", "profiles", "auth_config", "web_root", "public_origin"):
+RUNNER_PROFILE = re.compile(r"(.*/profile-chatgpt-[a-z0-9]+-srv)-[0-9a-f]{64}\.json")
+
+
+def only_runner_profile_swap(previous: list[str], selected: list[str]) -> bool:
+    """Pure: the lists differ only in content-addressed ChatGPT runner profiles of the same instance."""
+    if len(previous) != len(selected):
+        return False
+    for old, new in zip(previous, selected):
+        if old == new:
+            continue
+        a, b = RUNNER_PROFILE.fullmatch(old), RUNNER_PROFILE.fullmatch(new)
+        if not (a and b and a[1] == b[1]):
+            return False
+    return True
+
+
+def appended_profiles_only(previous: list[str], selected: list[str], added: list[str]) -> bool:
+    """Pure: selected is previous (runner swaps allowed) followed by exactly the explicitly named new profiles."""
+    if not added or len(set(added)) != len(added) or not all(p.startswith("/") for p in added):
+        return False
+    if set(added) & set(previous) or len(selected) != len(previous) + len(added):
+        return False
+    return selected[len(previous):] == list(added) and only_runner_profile_swap(previous, selected[:len(previous)])
+
+
+def named_additions(args) -> list[str]:
+    """Pure: owner profiles the operator explicitly allowed to be appended (--add-owner-profile)."""
+    return [str(p) for p in getattr(args, "add_owner_profiles", None) or []]
+
+
+class ProfileSwap(NamedTuple):
+    """One operator-named replacement of an owner profile, with the facts the edge verified."""
+    old: str
+    new: str
+    name_matches_content: bool
+    same_instance: bool
+
+
+def parse_swaps(values: list[str] | None) -> list[tuple[str, str]]:
+    """Pure: ``OLD=NEW`` operands, both absolute and different, each old path named once."""
+    pairs = []
+    for value in values or []:
+        old, separator, new = value.partition("=")
+        if not (separator and old.startswith("/") and new.startswith("/") and old != new):
+            raise ValueError("process_pair_swap_argument_invalid")
+        pairs.append((old, new))
+    if len({old for old, _ in pairs}) != len(pairs) or len({new for _, new in pairs}) != len(pairs):
+        raise ValueError("process_pair_swap_argument_invalid")
+    return pairs
+
+
+def swapped_profiles_only(previous: list[str], selected: list[str], swaps: list[ProfileSwap]) -> bool:
+    """Pure: same list, only the named verified pairs (and content-addressed runner swaps) differ; every pair is used."""
+    if len(previous) != len(selected) or not swaps:
+        return False
+    named = {(swap.old, swap.new): swap for swap in swaps}
+    used = set()
+    for old, new in zip(previous, selected):
+        swap = named.get((old, new))
+        if swap is None and only_runner_profile_swap([old], [new]):
+            continue
+        if swap is None or not (swap.name_matches_content and swap.same_instance):
+            return False
+        used.add((old, new))
+    return used == set(named)
+
+
+def preserve_launch_settings(previous: dict, selected: dict, added: list[str] | tuple = (),
+                             swaps: list[ProfileSwap] | tuple = (), dropped: list[str] | tuple = ()) -> None:
+    for key in ("port", "auth_config", "web_root", "public_origin"):
         require(previous[key] == selected[key], "public_configuration_changed")
+    require(not (added and swaps), "public_configuration_changed")
+    # A profile leaves the start only when the operator names it (--drop-owner-profile).
+    before = [p for p in previous["profiles"] if p not in dropped]
+    require(len(before) + len(dropped) == len(previous["profiles"]), "public_configuration_changed")
+    require(not set(dropped) & set(selected["profiles"]), "public_configuration_changed")
+    if swaps:
+        allowed = swapped_profiles_only(before, selected["profiles"], list(swaps))
+    elif added:
+        allowed = appended_profiles_only(before, selected["profiles"], list(added))
+    else:
+        allowed = only_runner_profile_swap(before, selected["profiles"])
+    require(allowed, "public_configuration_changed")

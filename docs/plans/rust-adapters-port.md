@@ -116,8 +116,8 @@
 |Семейство|TS: файлы, экспорт, поведение|Rust: файлы, проверенная граница|
 |---|---|---|
 |Fast Agent|`fast-agent` 629 `FastAgentFileAdapter`: инвентарь, история, модели, создание и запуск своего runtime; чужой persisted home только для чтения, stop отказывает|`fast_agent/mod` 91 `FastAgentReader::read_messages`: проверяет `session.json`, читает `history_*.json`, не запускает runtime|
-|Hermes|`hermes/adapter` 955 `HermesAdapter`, `hermes/index` 2 реэкспорт: MCP, задачи gateway и локальные CLI jobs, прогресс, остановка, ответвление и события|`hermes/mod` 65 `HermesReader::open/list`, MCP initialize, `conversations_list`, `read_messages` через tools/call, история `complete:false`; нет владельца job|
-|Qoder|`qoder` 296 `QoderAdapter`: файлы проектов, продолжение CLI, остановка, локальный выбор модели|`qoder/mod` 86 `QoderReader::read_messages` проецирует роли, текст и UUID; это вход для экспорта, не готовый 20/21|
+|Hermes (TS удалён)|`hermes/adapter` 955 `HermesAdapter`, `hermes/index` 2 реэкспорт (удалены, см. `hermes-rust-parity.md`): MCP, задачи gateway и локальные CLI jobs, прогресс, остановка, ответвление и события|`hermes/mod` 65 `HermesReader::open/list`, MCP initialize, `conversations_list`, `read_messages` через tools/call, история `complete:false`; нет владельца job|
+|Qoder (TS удалён)|`qoder` 296 `QoderAdapter` (удалён, см. `qoder-rust-parity.md`): файлы проектов, продолжение CLI, остановка, локальный выбор модели|`qoder/mod` 86 `QoderReader::read_messages` проецирует роли, текст и UUID; это вход для экспорта, не готовый 20/21|
 |ACP|`acp` 533 `AcpAdapter`: дочерний процесс, согласование возможностей, загрузка, prompt, отмена, события, ответы на запросы прав|`acp/stdio` 85 `open/notify/request`; `acp/mod` 87 `AcpReader` проверяет возможности `session/list` и `session/load`, собирает только `session/update` нужной сессии; не отвечает на разрешения|
 
 ### BrowserChat, ChatGPT и Z.ai

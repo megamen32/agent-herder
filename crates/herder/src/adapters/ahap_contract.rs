@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 mod wire;
 pub use wire::*;
+pub mod readonly_permission;
 
 // Describe what senders emit, not the wider set tolerated by Serde readers.
 fn schema<T: JsonSchema>() -> Value {
@@ -123,7 +124,7 @@ methods![
         "ahap_get_session",
         Required,
         Read,
-        GetSession, Option<AgentSession>
+        GetSession, Option<GetSessionResult>
     ),
     (
         "getNativeWorkspaceDirectory",
@@ -217,6 +218,13 @@ methods![
         Messages, Option<Vec<SessionMessageView>>
     ),
     (
+        "listHistory",
+        "ahap_list_history",
+        Optional,
+        Read,
+        ReadHistory, HistorySpan
+    ),
+    (
         "getSessionMessagesPage",
         "ahap_get_session_messages_page",
         Optional,
@@ -250,6 +258,20 @@ methods![
         Optional,
         Read,
         Empty, Vec<String>
+    ),
+    (
+        "listExtensions",
+        "ahap_list_extensions",
+        Optional,
+        Read,
+        ListExtensions, Vec<Extension>
+    ),
+    (
+        "applyExtension",
+        "ahap_apply_extension",
+        Optional,
+        Mutation,
+        ApplyExtension, ExtensionReceipt
     ),
     (
         "invalidateHistory",
@@ -527,6 +549,8 @@ pub struct Params {
     pub response: Option<PermissionResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remember: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_detail: Option<PermissionReplyDetail>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -4,6 +4,8 @@
 //! native input projection for an attachment, exact interrupt routing, and
 //! serialized history without contacting a real model.
 
+#[path = "support/fixture_root.rs"]
+mod fixture_root;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -11,18 +13,10 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     process::{Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 fn fixture_root() -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "herder-codex-cli-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ))
+    std::env::temp_dir().join(fixture_root::unique("herder-codex-cli"))
 }
 
 fn fixture_script() -> &'static str {

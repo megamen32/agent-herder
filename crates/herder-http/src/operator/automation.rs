@@ -28,7 +28,7 @@ use std::{
 #[derive(Clone)]
 struct Context {
     server:
-        Option<std::sync::Arc<herder::application::scoped_stop::mcp_task_server::ScopedTaskServer>>,
+        Option<herder_http::primary::Primary>,
     harness: String,
     dir: PathBuf,
     host: String,
@@ -46,7 +46,7 @@ pub(super) fn launch_policy_view(home: &Path) -> Value {
 pub(super) fn routes(
     home: PathBuf,
     host: String,
-    server: std::sync::Arc<herder::application::scoped_stop::mcp_task_server::ScopedTaskServer>,
+    server: herder_http::primary::Primary,
     harness: String,
 ) -> Router {
     let dir = state_dir(&home);

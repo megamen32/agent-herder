@@ -9,6 +9,8 @@ session reads promise zero provider-history calls.
 
 ## MCP tools
 
+`session_search` is retired: call `search_transcripts` with `session_ref` and the same arguments.
+
 Both tools are flat names in the catalog and advertise `readOnlyHint: true`.
 
 ### session_search
@@ -35,6 +37,7 @@ The response also reports `coverage` (`complete` or
 `partial`) and whether numbers describe the full normalized transcript or only
 observed messages.
 
+A store that is still on schema v4 returns `index_upgrade_required` (see the migration below).
 A known session without indexed message rows returns `index_empty`; an unknown
 or unavailable session returns `session_unavailable`. A valid query that has no
 match in a nonempty index returns an empty match list.
@@ -75,7 +78,42 @@ provider to fill gaps or obtain messages that have not yet been observed.
 Normal Codex transcript reads may make one bounded completion-metadata observation
 when a changed page lacks finality evidence. Repeated unchanged final pages reuse
 cached proof. Native creation timestamps are retained separately from completion
-times so the existing global date filter continues to work.
+times, for searches by time.
+
+## What agents did at a given time
+
+`search_transcripts` with `from` or `to` answers "who worked then, and on what":
+
+```json
+{"query":"webmin","from":"2026-12-13T09:09:00+03:00","to":"2026-12-13T18:46:00+03:00"}
+```
+
+| Argument | Meaning |
+| --- | --- |
+| `from`, `to` | A date (a whole UTC day) or a time. A time without a zone is UTC. |
+| `query` | Words, phrases, `AND`, `OR`, `NOT` and parentheses, as without dates. A word is also found inside a longer one, `NEAR(…)` only asks for its words in one message, and `^` is ignored. Empty: every session that worked in the span, quoted by its first request and last answer. Tool input is searched too, tool output is not. |
+| `harnesses`, `project` | Narrow the search; a harness that is not named is not asked. |
+| `limit` | 1–200; 12 for a query, 50 for an empty one. |
+
+OpenCode, ZCode and Codex keep their own history on this machine, and those hours are read from it
+(`source: "harness_history"`). Nothing is indexed beforehand and nothing runs in the background.
+A session herder never registered is found as well: its `session_ref` is null and `session_id` is the
+native id. Only the owner of the instance gets such answers, and secrets are removed from quotes.
+The store is used only if it holds sessions registered for the instance, so a harness on another
+machine is not answered from this one.
+
+Claude's sessions live on claude.ai. The account's list tells when each one began and was last active,
+and only those that could have worked in the span are asked, only for its hours (`listHistory` of the
+adapter), if the span is no longer than three days. What takes longer than the answer may wait goes on
+being read: `limitations` says how many, and the same question half a minute later has them. Past hours
+are kept in memory and not asked for twice.
+
+ChatGPT, and a harness whose store is out of reach, answer from the messages herder has read
+(`source: "herder_index"`). Their coverage is always `partial`; `unread_sessions` counts those of which
+nothing is known. The pages of ChatGPT are never opened.
+
+Results stand in the order the sessions began to work in the span. `continue_from` says where the list
+was cut, `read_up_to` where reading stopped for lack of time.
 
 ## Existing search and migration
 
@@ -97,10 +135,18 @@ cargo run --locked --manifest-path crates/herder/Cargo.toml \
 
 The command verifies the authority generation, pinned database/gate identity,
 and exact source schema. It consumes the old writer and verifies the new schema
-before reporting success. Repeating it on a validated v5 authority reports
+before reporting success. The store's directory may be reached through a symlink.
+A failure prints `error` (the step) and `detail` (its cause), and leaves the store
+on its old schema. Repeating it on a validated v5 authority reports
 `changed: false`. Opening or querying a store never implicitly migrates it.
 Existing v3/v4 stores remain readable by their established paths until an explicit
 upgrade; v5 message indexing requires the new schema.
+
+Global search covers Codex, OpenCode, ZCode, ChatGPT and Claude sessions. It
+refreshes a few transcripts of the local harnesses before answering; ChatGPT and
+Claude chats are found only by the messages herder has already read, because a
+search never opens their pages. `semantic: "not_indexed"` means that a harness
+has no vectors, and its exact matches are the whole answer.
 
 Global search retains session-oriented results and authorization before counting
 or pagination. Ordinary multiword queries and explicit `AND`, `OR`, `NOT`, and

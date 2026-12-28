@@ -1,15 +1,17 @@
 //! Owner cabinet projections. Only explicit owner capabilities may apply changes.
 mod runtime;
 mod scheduled;
+use super::adapter_listing;
 use axum::{
     Json, Router,
     extract::{MatchedPath, Path, State},
     http::StatusCode,
     routing::{get, post},
 };
-use herder::{application::scoped_stop::mcp_task_server::ScopedTaskServer, mcp::catalog};
+use herder::mcp::catalog;
+use herder_http::primary::Primary;
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
+use std::path::PathBuf;
 
 type Error = (StatusCode, Json<Value>);
 fn error(status: StatusCode, code: &str) -> Error {
@@ -45,7 +47,7 @@ fn require_local(
 #[derive(Clone)]
 struct Owner {
     host: String,
-    server: Arc<ScopedTaskServer>,
+    server: Primary,
     runtime: PathBuf,
 }
 impl Owner {
@@ -74,14 +76,7 @@ impl Owner {
 }
 async fn adapters(State(owner): State<Owner>) -> Result<Json<Value>, Error> {
     let instances = owner.instances().await?;
-    let ids: BTreeSet<_> = instances
-        .iter()
-        .filter_map(|i| i["harness"].as_str())
-        .collect();
-    let rows:Vec<_>=ids.into_iter().map(|id|json!({"id":id,"name":id,"status":"registered","enabled":null,"active":null,"ready":null,"capabilities":null})).collect();
-    Ok(Json(
-        json!({"adapters":rows,"eventSources":[],"eventSourcesAvailable":false,"complete":false}),
-    ))
+    Ok(Json(adapter_listing::listing(&instances)))
 }
 async fn projects(
     State(owner): State<Owner>,
@@ -112,19 +107,15 @@ async fn projects(
     }).collect();
     Ok(Json(json!({"projects":projects,"complete":v["complete"]})))
 }
-pub fn routes(home: PathBuf, host: String, server: Arc<ScopedTaskServer>) -> Router {
+pub fn routes(home: PathBuf, host: String, server: Primary) -> Router {
     Router::new()
         .route("/api/harness-runtime", get(runtime::get).put(runtime::set))
         .route("/api/adapters", get(adapters))
-        .route("/api/adapters/events", get(unavailable))
-        .route("/api/adapters/{id}", post(unavailable))
-        .route("/api/automation/project-launch", post(unavailable))
         .route("/api/sessions/{harness}/projects", get(projects))
         .route(
             "/api/sessions/{harness}/{id}/move-to-project",
             post(unavailable),
         )
-        .route("/api/rag/index", post(unavailable).delete(unavailable))
         .route("/api/scheduled-tasks", get(scheduled::list))
         .route("/api/scheduled-tasks/{kind}/{id}", post(scheduled::cancel))
         .with_state(Owner {
@@ -132,4 +123,65 @@ pub fn routes(home: PathBuf, host: String, server: Arc<ScopedTaskServer>) -> Rou
             host,
             server,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use herder::{
+        application::scoped_stop::{ScopedAuthority, mcp_task_server::ScopedTaskServer},
+        auth::identity::{Caller, ConnectionIdentity, PrincipalId, VerifiedPrincipal},
+        mcp::transport::{ApplicationFuture, ApplicationPort},
+    };
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    struct NoIndexOwner(AtomicUsize);
+    impl ApplicationPort for NoIndexOwner {
+        fn call<'a>(&'a self, _identity: &'a ConnectionIdentity, _request: catalog::Request) -> ApplicationFuture<'a> {
+            Box::pin(async move {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                None
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn retired_adapter_events_get_and_retired_posts_are_not_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = Arc::new(ScopedAuthority::new(dir.path().join("db"),dir.path().join("gate"),"fixture".into()).unwrap());
+        let fixture = Arc::new(NoIndexOwner(AtomicUsize::new(0)));
+        let owner = Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal {id:PrincipalId("fixture-owner".into())}),None),vec![],authority,fixture.clone()));
+        let router = routes(dir.path().to_path_buf(),"fixture-host".into(),owner.into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}",listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {axum::serve(listener,router).await.unwrap()});
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let retired_get = client.get(format!("{base}/api/adapters/events")).send().await.unwrap().status();
+        let retired_adapter_post = client.post(format!("{base}/api/adapters/fixture-adapter")).send().await.unwrap().status();
+        let retired_project_launch = client.post(format!("{base}/api/automation/project-launch")).send().await.unwrap().status();
+        assert_eq!(fixture.0.load(Ordering::SeqCst),0);
+        assert_eq!(retired_adapter_post,reqwest::StatusCode::NOT_FOUND);
+        assert_eq!(retired_project_launch,reqwest::StatusCode::NOT_FOUND);
+        assert_eq!(retired_get,reqwest::StatusCode::NOT_FOUND);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn retired_manual_rag_index_methods_do_not_call_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = Arc::new(ScopedAuthority::new(dir.path().join("db"),dir.path().join("gate"),"fixture".into()).unwrap());
+        let fixture = Arc::new(NoIndexOwner(AtomicUsize::new(0)));
+        let owner = Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal {id:PrincipalId("fixture-owner".into())}),None),vec![],authority,fixture.clone()));
+        let router = routes(dir.path().to_path_buf(),"fixture-host".into(),owner.into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}",listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {axum::serve(listener,router).await.unwrap()});
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for method in [reqwest::Method::POST,reqwest::Method::DELETE] {
+            let response = client.request(method, format!("{base}/api/rag/index")).json(&json!({})).send().await.unwrap();
+            assert_eq!(response.status(),reqwest::StatusCode::NOT_FOUND);
+        }
+        assert_eq!(fixture.0.load(Ordering::SeqCst),0);
+        server.abort();
+    }
 }

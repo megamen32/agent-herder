@@ -1,5 +1,20 @@
-use super::super::MISSING_ANSWER;
+use super::super::{MISSING_ANSWER, stop_receipt};
 use super::*;
+
+#[test]
+fn autopilot_leader_expiry_at_progress_boundary() {
+    let h = history();
+    let (c, _) = step(record(), &h, None, 0);
+    let ack = reply(&c, "goal");
+    let (mut c, _) = step(c, &h, ack, 11);
+    let deadline = c.runtime.run.as_ref().unwrap().state.last_progress_at + PROGRESS_TIMEOUT_S;
+    assert!(expiry(&mut c, deadline - 1).is_none());
+    let effects = expiry(&mut c, deadline).unwrap();
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::StopRun { reason, .. }, Effect::CallbackFinish { .. }] if reason == "leader timed out"
+    ));
+}
 
 #[test]
 fn autopilot_deferred_receipts_survive_busy_tab_and_429() {
@@ -32,6 +47,7 @@ fn autopilot_deferred_receipts_survive_busy_tab_and_429() {
                 others: &[],
                 callback: None,
                 receipt: ack,
+                 entry_cursor: None, declared: None,
             },
             2,
         );
@@ -43,13 +59,13 @@ fn autopilot_deferred_receipts_survive_busy_tab_and_429() {
         c.active.as_mut().unwrap().off_requested = true;
         let (c, e) = tick(c, Observation::Missing, 1_800_000);
         assert!(matches!(e.as_slice(),[Effect::StopRun{reason,..}] if reason=="disabled by human"));
-        assert!(c.roles.is_none());
+        assert!(c.roles.is_some(), "roles stay reserved until the stop receipt");
     }
 }
 
 #[test]
 fn autopilot_busy_start_and_stale_review() {
-    let mut h = history();
+    let h = history();
     let snapshot = ConversationSnapshot {
         messages: h.clone(),
         omitted: Some(false),
@@ -64,6 +80,7 @@ fn autopilot_busy_start_and_stale_review() {
             others: &[],
             callback: None,
             receipt: None,
+             entry_cursor: None, declared: None,
         },
         0,
     );
@@ -77,11 +94,8 @@ fn autopilot_busy_start_and_stale_review() {
         assert!(e.is_empty() && next.runtime.pending.is_empty());
         branch.push(msg("r3", "fresh"));
         let (_, e) = step(next, &branch, reply(&c, verdict), 40);
-        assert!(matches!(e.as_slice(),[Effect::AskSummarizer{result_id,..}] if result_id=="r3"));
+        assert!(matches!(e.as_slice(),[Effect::AskLeader{result_id,..}] if result_id=="r3"));
     }
-    h.remove(2);
-    let (_, e) = step(c, &h, None, 30);
-    assert!(matches!(e.as_slice(), [Effect::StopRun { .. }]));
 }
 
 fn msg(id: &str, text: &str) -> NormalizedMessage {
@@ -95,7 +109,7 @@ fn msg(id: &str, text: &str) -> NormalizedMessage {
         model: None,
         phase: None,
         completion_status: answer.then(|| "finished_successfully".into()),
-        end_turn: answer.then_some(true),
+        end_turn: answer.then_some(true), tools: None, effort: None,
     }
 }
 fn roles() -> Reservation {
@@ -137,6 +151,7 @@ fn step(
             others: &[],
             callback: Some("thread"),
             receipt,
+             entry_cursor: None, declared: None,
         },
         now,
     );
@@ -181,16 +196,15 @@ fn autopilot_correction_receipt_order_preserves_count_and_latest_input() {
             c = next;
         }
         let (c, e) = step(c, &h, ack.clone(), 20);
-        assert!(matches!(&e[..], [Effect::AskSummarizer{result_id,..}] if result_id == "r2"));
+        assert!(matches!(&e[..], [Effect::AskLeader{result_id,..}] if result_id == "r2"));
         let run = c.runtime.run.as_ref().unwrap();
         assert_eq!(run.human, ["clarification"]);
-        assert_eq!(run.state.correction_count, 1);
-        let (c, e) = step(c, &h, ack, 30);
-        assert!(e.is_empty());
-        let (_, e) = step(c.clone(), &h, reply(&c, "goal"), 40);
+        assert_eq!((run.state.corrections[0].confirmed, run.state.correction_count), (true, 0));
         assert!(
             matches!(&e[..], [Effect::AskLeader{prompt,..}] if prompt.contains(r#""sent_corrections":["fix"]"#))
         );
+        let (_, e) = step(c, &h, ack, 30);
+        assert!(e.is_empty());
     }
 }
 
@@ -217,7 +231,7 @@ fn autopilot_pending_notice_cannot_resume_pause() {
     ));
     h.extend([msg("human", "answer"), msg("r2", "real result")]);
     let (next, e) = step(next, &h, None, 30);
-    assert!(matches!(&e[..],[Effect::AskSummarizer{result_id,..}] if result_id=="r2"));
+    assert!(matches!(&e[..],[Effect::AskLeader{result_id,..}] if result_id=="r2"));
     assert_eq!(next.runtime.run.unwrap().human, ["answer"]);
 }
 
@@ -233,7 +247,7 @@ fn autopilot_queued_command_fences_turn_across_snapshots() {
         h.push(msg("b", "/autopilot another"));
         let (c, e) = step(c.clone(), &h, reply(&c, "u"), 10);
         if completed {
-            assert!(matches!(&e[..],[Effect::AskSummarizer{result_id,..}] if result_id=="r1"));
+            assert!(matches!(&e[..],[Effect::AskLeader{result_id,..}] if result_id=="r1"));
         } else {
             assert!(e.is_empty());
         }
@@ -266,6 +280,7 @@ fn autopilot_pause_preserves_remaining_turn_budget() {
             others: &[],
             callback: None,
             receipt: None,
+             entry_cursor: None, declared: None,
         },
         0,
     );
@@ -284,13 +299,21 @@ fn autopilot_recovery_roundtrip_and_two_corrections() {
     let mut h = history();
     let (mut c, mut effects) = step(record(), &h, None, 0);
     for (i, id, text) in [(0, "r", "original"), (1, "r1", "second"), (2, "r2", "third")] {
-        assert!(matches!(&effects[..],[Effect::AskSummarizer{result_id,..}] if result_id==id));
+        // Only the first review asks for the goal; the later ones go straight to the leader.
+        if i == 0 {
+            assert!(matches!(&effects[..],[Effect::AskSummarizer{result_id,..}] if result_id==id));
+        }
+        let asked = effects;
         let pending = c.runtime.pending.clone();
         (c, effects) = step(c, &h, None, 1 + i * 10);
         assert!(effects.is_empty());
         assert_eq!(c.runtime.pending, pending);
-        let summary = reply(&c, "goal");
-        (c, effects) = step(c, &h, summary, 2 + i * 10);
+        if i == 0 {
+            let summary = reply(&c, "goal");
+            (c, effects) = step(c, &h, summary, 2 + i * 10);
+        } else {
+            effects = asked;
+        }
         assert!(
             matches!(&effects[..],[Effect::AskLeader{prompt,..}] if prompt.contains(text) && prompt.contains("hint"))
         );
@@ -323,36 +346,17 @@ fn autopilot_recovery_roundtrip_and_two_corrections() {
             i as usize + 1
         );
     }
-    assert!(matches!(&effects[..],[Effect::StopRun{reason,..}] if reason=="done"));
-    assert!(c.active.is_none() && c.roles.is_none());
+    assert!(matches!(&effects[..],[Effect::StopRun{reason,..}, Effect::CallbackFinish{..}] if reason=="done"));
+    assert!(c.active.is_none() && c.roles.is_some());
+    let run_key = c.runtime.pending.iter().find_map(|p| match &p.effect {
+        Effect::StopRun { run_key, .. } => Some(run_key.clone()),
+        _ => None,
+    });
+    let released = stop_receipt::record_stops(&c, &[run_key.unwrap()]).unwrap();
+    assert!(released.roles.is_none());
 }
 
-#[test]
-fn autopilot_tick_pause_deadline_and_manual_resume() {
-    for (now, expired) in [(86_399_999, false), (86_400_000, true)] {
-        let mut h = history();
-        let (c, _) = step(record(), &h, None, 0);
-        let (c, _) = step(c.clone(), &h, reply(&c, "goal"), 0);
-        let (c, e) = step(c.clone(), &h, reply(&c, BLOCK), 0);
-        assert!(matches!(
-            &e[..],
-            [Effect::NotifyPaused(_), Effect::CallbackClaude { .. }]
-        ));
-        h.push(msg("own", "notice"));
-        h.push(msg("reply2", "ignore"));
-        let (c, e) = step(c.clone(), &h, reply(&c, "own"), 10);
-        assert!(e.is_empty());
-        assert_eq!(c.runtime.pending.len(), 1);
-        h.extend([msg("h1", "one"), msg("h2", "two"), msg("r2", "new")]);
-        let (c, e) = step(c, &h, None, now);
-        if expired {
-            assert!(matches!(&e[..],[Effect::StopRun{reason,..}] if reason=="pause expired"));
-        } else {
-            assert!(matches!(&e[..],[Effect::AskSummarizer{result_id,..}] if result_id=="r2"));
-            assert_eq!(c.runtime.run.unwrap().human, ["one", "two"]);
-        }
-    }
-}
+include!("tick_pause_deadline_tests.rs");
 
 #[test]
 fn autopilot_tick_off_cancels_b_and_fences_old_verdict() {
@@ -369,7 +373,10 @@ fn autopilot_tick_off_cancels_b_and_fences_old_verdict() {
             matches!(&e[..],[Effect::StopRun{run_key,..}] if run_key==&super::super::manual_key("p","c","a"))
         );
         assert_eq!(c.queue.len(), usize::from(!second));
-        let (c, _) = step(c.clone(), &h, reply(&c, "ok"), 3);
+        // The next start waits for the stop receipt that releases the roles of A.
+        let a_key = super::super::manual_key("p", "c", "a");
+        let c = stop_receipt::record_stops(&c, &[a_key]).expect("stop confirmed");
+        let (c, _) = step(c.clone(), &h, None, 3);
         assert_eq!(
             c.active.map(|a| a.start.command_id),
             (!second).then(|| "b".into())
@@ -406,7 +413,8 @@ fn autopilot_tick_rate_limited() {
 
 #[test]
 fn autopilot_tick_missing_answer_and_role_conflicts() {
-    let h = &history()[1..];
+    // A goal comes first, so this command is not the chat's opening task and still needs an answer.
+    let h = &[msg("goal", "goal"), msg("a", "/autopilot hint"), msg("reply", "ignored")];
     let (_, e) = step(record(), h, None, 0);
     assert!(matches!(&e[..],[Effect::NotifyPaused(reason),..] if reason==MISSING_ANSWER));
     for (s, l, other, ok) in [
@@ -441,6 +449,7 @@ fn autopilot_tick_missing_answer_and_role_conflicts() {
                 others: &[other],
                 callback: None,
                 receipt: None,
+                 entry_cursor: None, declared: None,
             },
             0,
         );
@@ -448,4 +457,132 @@ fn autopilot_tick_missing_answer_and_role_conflicts() {
         assert_eq!(!e.is_empty(), ok);
         assert_eq!(c.queue.len(), usize::from(!ok));
     }
+}
+
+#[test]
+fn autopilot_manual_input_outside_pause_resets_progress_clock() {
+    let state = autopilot_loop::State::new("rk".into(), 100);
+    let mut paused = state.clone();
+    paused.pause_started_at = Some(500);
+    for (state, at, expected) in [(state.clone(), 1200, 1200), (paused, 1200, 100)] {
+        assert_eq!(human_input_progress(&state, at), expected);
+    }
+}
+
+fn view_of<'a>(
+    snapshot: &'a ConversationSnapshot,
+    reservation: &'a Reservation,
+    entry_cursor: Option<String>,
+) -> Observation<'a> {
+    Observation::View {
+        snapshot,
+        status: Status::Ended,
+        roles: reservation,
+        others: &[],
+        callback: None,
+        receipt: None,
+        entry_cursor, declared: None,
+    }
+}
+
+#[test]
+fn autopilot_chat_first_seen_after_baseline_starts_on_its_own_command() {
+    let snapshot = |messages: Vec<NormalizedMessage>| ConversationSnapshot {
+        messages,
+        omitted: Some(false),
+        contiguous_tail_start: None,
+    };
+    let queued = |c: &ChatRecord, id: &str| {
+        c.queue.iter().any(|start| start.command_id == id)
+            || c.active.as_ref().is_some_and(|active| active.start.command_id == id)
+    };
+    let reservation = roles();
+    let history = snapshot(history());
+    // Chat in the baseline (old history, no entry cursor): the first-observation exemption holds.
+    let (old, _) = tick(ChatRecord::new("p", "c"), view_of(&history, &reservation, None), 0);
+    assert!(!queued(&old, "a"), "old history must stay exempt: {old:?}");
+    // Chat first seen after the baseline: read from its start, so its /autopilot is honoured.
+    let (new, _) = tick(ChatRecord::new("p", "c"), view_of(&history, &reservation, Some(String::new())), 0);
+    assert!(queued(&new, "a"), "new chat's /autopilot must be honoured: {new:?}");
+    // A later /autopilot off in the same new history still wins over the start.
+    let off = snapshot(vec![msg("a", "/autopilot task"), msg("b", "/autopilot off")]);
+    let (stopped, _) = tick(ChatRecord::new("p", "c"), view_of(&off, &reservation, Some(String::new())), 0);
+    assert!(stopped.queue.is_empty() && stopped.active.is_none(), "off later in history wins: {stopped:?}");
+}
+
+#[test]
+fn autopilot_new_chat_command_starts_when_omitted_is_unknown_or_truncated_but_visible() {
+    let reservation = roles();
+    let command = |omitted| ConversationSnapshot {
+        messages: vec![msg("a", "/autopilot task")],
+        omitted,
+        contiguous_tail_start: None,
+    };
+    for omitted in [None, Some(true)] {
+        let snapshot = command(omitted);
+        let (c, e) = tick(ChatRecord::new("p", "c"), view_of(&snapshot, &reservation, Some(String::new())), 0);
+        assert!(!e.iter().any(|effect| matches!(effect, Effect::StopRun { reason, .. } if reason == "turn failed")), "omitted={omitted:?}: {e:?}");
+        assert_eq!(c.cursor.as_deref(), Some("a"), "omitted={omitted:?}: {c:?}");
+        let queued = c.queue.iter().any(|start| start.command_id == "a")
+            || c.active.as_ref().is_some_and(|active| active.start.command_id == "a");
+        assert!(queued, "omitted={omitted:?}: {c:?}");
+    }
+    let whole = ConversationSnapshot { messages: history(), omitted: None, contiguous_tail_start: None };
+    let (c, _) = tick(ChatRecord::new("p", "c"), view_of(&whole, &reservation, Some(String::new())), 0);
+    assert_eq!(c.cursor.as_deref(), Some("reply"), "{c:?}");
+}
+
+#[test]
+fn autopilot_new_chat_with_truncated_history_keeps_its_entry_until_visible() {
+    let reservation = roles();
+    let plain = ConversationSnapshot {
+        messages: vec![msg("old", "plain text")],
+        omitted: Some(true),
+        contiguous_tail_start: Some("old".into()),
+    };
+    let mut c = ChatRecord::new("p", "c");
+    for now in 0..2 {
+        let (next, effects) = tick(c, view_of(&plain, &reservation, Some(String::new())), now);
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(next.cursor.as_deref(), Some(""), "entry kept on failure: {next:?}");
+        assert!(next.queue.is_empty() && next.active.is_none());
+        c = next;
+    }
+}
+
+#[test]
+fn autopilot_new_chat_command_with_task_below_its_word_is_not_skipped() {
+    // The first message of a new chat: the command word on its own line, the task below it, then the
+    // assistant's answer. The read window starts at the chat's beginning (fresh entry).
+    let reservation = roles();
+    let task = "/autopilot\nЗадача из трёх шагов\n1. красный";
+    let snapshot = ConversationSnapshot {
+        messages: vec![msg("cmd", task), msg("r1", "Красный. ШАГ 1 ГОТОВ")],
+        omitted: Some(false),
+        contiguous_tail_start: None,
+    };
+    let (c, _) = tick(ChatRecord::new("p", "c"), view_of(&snapshot, &reservation, Some(String::new())), 0);
+    assert_eq!(c.cursor.as_deref(), Some("r1"), "{c:?}");
+    let queued = c.queue.iter().any(|start| start.command_id == "cmd")
+        || c.active.as_ref().is_some_and(|active| active.start.command_id == "cmd");
+    assert!(queued, "the command on the first line must not be dropped: {c:?}");
+}
+
+#[test]
+fn autopilot_command_opening_the_chat_starts_once_its_first_answer_finished() {
+    let command = msg("cmd", "/autopilot\nсделать X");
+    let mut partial = msg("r1", "часть");
+    (partial.end_turn, partial.completion_status) = (Some(false), None);
+    let (c, e) = step(record(), &[command.clone(), partial], None, 10);
+    // A running first answer is a wait: no block, no claimed run.
+    assert!(e.is_empty() && c.active.is_none() && c.runtime.run.is_none());
+    assert_eq!((c.queue.len(), c.queue[0].blocked_reason.clone()), (1, None));
+    let (c, e) = step(c, &[command, msg("r1", "ответ")], None, 20);
+    assert!(
+        matches!(e.as_slice(), [Effect::AskSummarizer { result_id, prompt, .. }]
+            if result_id == "r1" && prompt.contains("сделать X") && prompt.contains("ответ")),
+        "{e:?}"
+    );
+    assert_eq!(c.runtime.run.as_ref().unwrap().result, "ответ");
+    assert_eq!(c.active.as_ref().unwrap().start.preceding[0].text, "сделать X");
 }

@@ -51,6 +51,27 @@ Cron и запуск обрабатывают команды строго по �
 - Обрабатывать заблокированную голову очереди так, чтобы она не останавливала корректные последующие команды.
 - Восстанавливать либо освобождать резерв без задания после обрыва между CAS и допуском.
 
+## Таблица переиспользования: эффект -> существующая функция
+
+Аудит main (после #694). Эффекты из `workflows/autopilot/tick.rs`; шаг исполнителя из
+`workflows/autopilot/executor.rs` (чистая функция `step`, эффектов нет). Новое только там, где
+существующего аналога нет.
+
+| Эффект | Существующая функция | Что добавить |
+|---|---|---|
+| `AskSummarizer` / `AskLeader` | `workflows/autopilot/ask_queue.rs` (`enqueue`, `next`, `complete`) — очередь на сессию; `workflows/app_tick.rs` и `app_ask_poll.rs` — штатный `agent.ask` | адресный вызов `agent.ask` по `session_ref` из очереди; ключ шага = ключ намерения. Шаг: `executor::step` -> `Enqueue`, владелец хода: `executor::owns_turn` |
+| `SendCorrection { delivery_key }` | `adapters/chatgpt/native.rs` `submit_guarded(_with_attempt)` с `request_key`; сверка неоднозначного исхода — `confirm_submission`; ключ — `autopilot_loop::delivery_key` | передать `delivery_key` как `request_key`; вкладку брать только из уже открытой через `passive/lease.rs` (`borrow_for`), без новой вкладки |
+| `NotifyPaused(reason)` | тот же путь `submit_guarded` в рабочий чат; текст — `executor::pause_text` | ключ `intent.key` (квитанция на эпизод паузы) |
+| `CallbackClaude { thread }` | `application/scoped_stop/mcp_task_server/server.rs` `callback_deliver` (стабильный ключ `callback:<sha256>`) | ключ = ключ эпизода паузы (`intent.key`), не ключ тика |
+| `StopRun { run_key }` | `workflows/native_stop.rs` `cancel`, `workflows/app_cancel.rs` `cancel` | сопоставление по `run_key` = `manual_key` активного запуска |
+| `Backoff { until }` | `workflows/autopilot/backoff.rs` (`rate_limited`, `poll`, `success`) | `executor::gate` — фоновый запрос только после `Poll::Now`; 429 -> `rate_limited` с экспоненциальной задержкой |
+| чтение хода | `adapters/chatgpt/passive.rs` `observe`, `observe_cached`, `read_conversation_snapshot`, `snapshot_complete` (не создают вкладку) | ничего: только уже открытые вкладки; `observe` -> `None` значит «ждать», не открывать |
+| срок ожидания хода | `adapters/chatgpt/autopilot_turn.rs` `classify_turn` с `last_progress_at` | ничего; `domain/stall_watchdog.rs` относится к wait-automation и не используется для чата |
+| ключ доставки | `autopilot_loop::delivery_key(run_key, result_id)` | не использовать `application/delivery_keys.rs`: это ключи совместимости, он не отправляет |
+| цикл `off` и ручной ввод | `tick.rs` (`apply_messages`, `HumanInput`), `autopilot_loop::advance` | сброс `last_progress_at` на время ввода вне паузы: `tick::human_input_progress` |
+
+Cron-обнаружение управляется настройкой `autopilot.enabled` (по умолчанию выключено); см. ниже.
+
 ## Один шаг запуска
 
 В журнале хранить `State` либо восстанавливать его по событиям с исходным временем в секундах.
@@ -129,3 +150,70 @@ Herder на Mac, обновить и перезапустить его до вк
 профиля, общую очередь, цепочку уточнение → ответ → ревью и callback в тестовый Claude-тред.
 Перезапустить исполнитель между отправкой и квитанцией, сверить историю без дубля; проверить
 off при позднем вердикте и отсутствие активного запуска. Только затем включить рабочий cron.
+
+## Статус монтажа (production)
+
+Реализовано в `workflows/autopilot/production_edges.rs` (`Production`):
+- `deliver` (SendCorrection) и `notify` (NotifyPaused): `session_edge::session_of_chat` находит сессию herder
+  по адресу страницы `/c/<чат>`, затем обычная доставка herder (`Deliver::Session`), как у вопросов ролям.
+  Отказ с `effect: none` повторяется на следующей минуте под новым ключом, неизвестный исход только
+  уточняется под тем же ключом. Причина отказа видна в предупреждениях обхода.
+- `stop` (StopRun): job по `request_key` `name:manual:digest(run_key)` -> `jobs.cancel` -> `app.cancel`.
+
+- `enqueue` (AskSummarizer/AskLeader): `production_ask.rs` -> `ask_run.rs`. Открытые `autopilot-ask`
+  запуски (`start_run_with_request_key`, ключ запуска = ключ ask) образуют очередь по сессии; старт
+  только за головой сессии (`executor::owns_turn`). Тело запуска: один `ask(args.prompt)`, ответ —
+  результат запуска. Квитанция для тика: `ask_run::receipt_for` (только завершённый запуск).
+  Ограничение: ask за головой сессии возвращает ошибку «behind», и ничто его не перезапускает, пока
+  цикл тика не будет подключён (см. ниже).
+- `callback` (CallbackClaude): `production_callback.rs`, тот же запрос `Deliver::Session` и ключ
+  `callback:<sha256(ключ эпизода)>`, что у `McpTaskServer::callback_deliver`, но через
+  `WorkflowHost.deliver` (процесс владельца не нужен). Режим `Start`. Неоднозначный исход — ошибка без повтора.
+
+Смонтировано в `workflows/autopilot/tick_edge.rs`. Настройки читаются из секции `autopilot` файла
+runtime-настроек (`harness-runtime-settings.json`, тот же, что пишет оператор) через
+`workflows/autopilot/settings.rs`; переменных окружения для автопилота нет:
+- Секция `autopilot`: `enabled` (по умолчанию `false`) и `accounts[]` с полями
+  `{profile, account, worker, summarizer, leader, callback?}`. Неизвестные поля дают предупреждение и
+  не отключают аккаунт; аккаунт без обязательного поля или с повторяющимся профилем пропускается с
+  предупреждением. Предупреждения возвращаются в результате тика.
+- Cron `autopilot-discovery` (`* * * * *`) регистрируется при старте владельца только при
+  `autopilot.enabled` (`register`). При выключенной настройке (или нечитаемом документе) существующие
+  автоматизации `autopilot-discovery` отключаются через `set_automation`; пустой репозиторий не
+  записывается. Предупреждения настроек печатаются при старте владельца и возвращаются в ответе тика
+  и при выключенной настройке. Регистрация вызывается из `open_workflow_host` при старте обоих владельцев
+  (`register_autopilot_discovery_at_startup`). Перечитки настройки в рантайме для регистрации нет:
+  включение `autopilot.enabled` вступает в силу после перезапуска владельца. Нечитаемый документ
+  настроек пишет предупреждение в stderr и не мешает запуску владельца. Тело — TypeScript-заглушка с одним вызовом `autopilot()`, это native-вид `autopilot.tick`
+  (`dispatch_decide` External, `app_immediate` -> `tick_edge::run_native`). Настройка проверяется первой.
+- `run_native`: аккаунты из секции; bezbrowser каждого аккаунта берётся из `ahap_env` его профиля `chatgpt-<profile>-srv` среди доверенных профилей владельца (`--trusted-owner-profile` из argv, `autopilot/bezbrowser.rs`), без переменной окружения. Аккаунт без читаемого конфига пропускается с предупреждением.
+  Один `cron::tick` (обнаружение только открытых вкладок, 429 -> backoff), затем на каждый найденный
+  чат `live_run::run_once` с наблюдением `tick_loop::observe` (чистая функция).
+- `WorkflowEdge` — CAS-хранилище записи чата; квитанция асков — `tick_loop::pick_receipt` поверх
+  `ask_run::receipt_for`; ask, который стоял за головой сессии, повторно входит на следующем тике
+  (`tick_loop::redrive_asks`), если ни одного запуска с его ключом ещё не было.
+- `Chat::send` выполняет отправку на отдельном потоке со своим runtime: future адаптера ChatGPT
+  не `Send`, а job, вызывающий тик, должен оставаться spawn-able.
+
+- Допуск запуска: после тика шаг `Step::Admit` (`live.rs` -> `live_admit.rs`) вызывает
+  `DiscoveryEdge::admit` для захваченного старта без `run_id` и CAS-записывает `Active.run_id`.
+  Задание запуска — отдельное определение `autopilot-chat-run` (`chat_run.rs`), а не cron: его тело
+  опрашивает нативный `autopilot.run` с `args.start` и живёт, пока этот старт активен в чате. Отмена
+  задания — это `Stop`. Новый запуск требует текущего определения обнаружения (как `admit_selected`);
+  повтор возвращает уже созданное задание того же старта, даже после смены определения обнаружения.
+  `live_admit::Outcome` различает сохранено, больше не нужно и исчерпан CAS; последний — ошибка шага.
+- Резерв ролей и остановка (`stop_receipt.rs`): CAS, которым завершается запуск (`off`, `done`,
+  сбой), сохраняет роли и записывает `StopRun`. Эффект отмены задания выполняется после сохранения;
+  только запись квитанции (`record_stops`) снимает роли. Незакрытая остановка выдаётся снова на
+  каждом тике, поэтому обрыв между CAS и отменой не освобождает роли.
+
+Не смонтировано:
+- Идентичность CDP для bezbrowser выводится из `host.instance_ref` и имени браузера; placeholder
+  `target_id` заполняется при захвате вкладки. Проверено только тестами, живой проверки не было.
+- Аккаунты и роли задаются секцией `autopilot` runtime-настроек; настройка через `config_set` не сделана.
+- Чтение `GET /api/harness-runtime` (`herder-http` `connections/runtime.rs`) отдаёт секцию `autopilot`
+  без имени аккаунта и адреса Claude: вместо них `accountConfigured` и `callbackConfigured`. Маршрут
+  стоит за слоем доступа `access::prepare`: режим `none` — только loopback, `forward-auth` — заголовок
+  доверенного прокси, `oauth` — bearer-токен. Любой клиент с доступом в этих режимах читал бы имена и
+  адреса, поэтому они скрыты.
+  Запись секцию не принимает, поэтому скрытые значения нельзя вернуть через PUT.

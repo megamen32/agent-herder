@@ -5,7 +5,7 @@ use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
 const REMOTE: &str = "c0010000-0000-4000-8000-000000000001";
 
 #[derive(Default)]
-struct Browser(AtomicUsize, std::sync::atomic::AtomicBool, AtomicUsize, AtomicUsize);
+pub(super) struct Browser(pub(super) AtomicUsize, std::sync::atomic::AtomicBool, AtomicUsize, pub(super) AtomicUsize);
 
 #[tokio::test]
 async fn cold_send_uses_bound_conversation_without_home_or_new_tab() {
@@ -107,7 +107,7 @@ async fn full_profile_fails_open_by_evicting_the_oldest_read_tab_or_asking() {
                     return Ok(json!({"result":{"value":{"origin":"https://chatgpt.com","path":"/c/c0010000-0000-4000-8000-000000000006","href":"https://chatgpt.com/c/c0010000-0000-4000-8000-000000000006"}}}));
                 }
                 if expr.contains("data-chatgpt-selection-message-id") {
-                    return Ok(json!({"result":{"value":{"marker":self.1,"href":"https://chatgpt.com/c/c0010000-0000-4000-8000-000000000007","role":"assistant","id":self.3,"editors":[0],"files":0,"busy":self.0.1.load(Ordering::SeqCst),"user":false}}}));
+                    return Ok(json!({"result":{"value":{"marker":self.1,"href":"https://chatgpt.com/c/c0010000-0000-4000-8000-000000000007","role":"assistant","id":self.3,"editors":[0],"files":0,"stop":[self.0.1.load(Ordering::SeqCst)],"user":false}}}));
                 }
                 if expr.starts_with("/* herder.chatgpt.read */") {
                     let id = format!("c0010000-0000-4000-8000-{:012}", args["tabId"].as_u64().unwrap_or_default());
@@ -115,8 +115,8 @@ async fn full_profile_fails_open_by_evicting_the_oldest_read_tab_or_asking() {
                 }
             }
             if tool == "browser_tabs" && args["action"] == "list" {
-                let tabs: Vec<_> = (1..=8).filter(|id| *id != 7 || self.0.3.load(Ordering::SeqCst)==0)
-                    .map(|id| json!({"tabId":id,"leased":id==7 && self.2.load(Ordering::SeqCst),"windowId":1,"url":format!("https://chatgpt.com/c/c0010000-0000-4000-8000-00000000000{id}")})).collect();
+                let tabs: Vec<_> = (1..=super::super::tab_open::HARD_CEILING as u64).filter(|id| *id != 7 || self.0.3.load(Ordering::SeqCst)==0)
+                    .map(|id| json!({"tabId":id,"leased":id==7 && self.2.load(Ordering::SeqCst),"windowId":1,"url":format!("https://chatgpt.com/c/c0010000-0000-4000-8000-{id:012}")})).collect();
                 return Ok(json!({"tabs":tabs,"leases":[]}));
             }
             if tool == "browser_tabs" && args["action"] == "close" {assert_eq!(args["tabId"],7);}
@@ -133,7 +133,7 @@ async fn full_profile_fails_open_by_evicting_the_oldest_read_tab_or_asking() {
     for (id,read_at) in [(6,30),(7,10)] {
         let draft=store.create("fixture").unwrap();
         store.begin(&draft.id).unwrap();
-        let remote=format!("c0010000-0000-4000-8000-00000000000{id}");
+        let remote=format!("c0010000-0000-4000-8000-{id:012}");
         store.bind(&draft.id,&remote,"input",&format!("bezbrowser-tab-{id}")).unwrap();
         memory.remember_tab(&draft.id,id).unwrap();
         memory.remember_tab(&format!("idle:{remote}:answer"),read_at).unwrap();
@@ -219,7 +219,22 @@ async fn repeated_drafts_evict_reserved_tabs_before_opening_more() {
     assert_eq!(sessions.reserved.len(), 1);
 }
 
-fn config(home: &std::path::Path, browser: Arc<Browser>) -> Config {
+/// Live 24.12: an account whose store held 100 chats could not create a chat any more, and the caller saw only an
+/// unknown outcome. The number of earlier chats never stops a create, and the earlier chats stay readable.
+#[tokio::test]
+async fn an_account_with_a_hundred_earlier_chats_still_creates_one() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path(), Arc::new(Browser::default()));
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    let first = sessions.drafts.create("first").unwrap();
+    for n in 1..100 { sessions.drafts.create(&n.to_string()).unwrap(); }
+    sessions.create(&config, "the next one").await.unwrap();
+    let listed = sessions.drafts.list().unwrap();
+    assert_eq!((listed.len(), listed[0].title.as_str()), (101, "the next one"));
+    assert_eq!(sessions.drafts.get(&first.id).unwrap(), first);
+}
+
+pub(super) fn config(home: &std::path::Path, browser: Arc<Browser>) -> Config {
     Config {
         provider: Provider::ChatGpt,
         identity: crate::adapters::cdp::CdpTargetIdentity {
@@ -371,3 +386,9 @@ async fn send_without_a_reserved_tab_never_creates() {
     let _ = sessions.send(&config, &id, "input", "hello", &[], None, None).await;
     assert_eq!(browser.0.load(Ordering::SeqCst), 1, "only the explicit anchor setup creates");
 }
+
+mod no_tab;
+mod receipt_hold;
+mod recent_tabs;
+
+mod read_labels;

@@ -1,0 +1,133 @@
+use super::super::parse::fold;
+use super::*;
+
+fn line(text: Option<&str>, state: Option<GoalState>) -> GoalLine {
+    GoalLine {
+        from: "a".into(),
+        text: text.map(Into::into),
+        state,
+        ..GoalLine::default()
+    }
+}
+
+fn todo(text: &str, state: TodoState) -> Todo {
+    Todo {
+        text: text.into(),
+        state,
+    }
+}
+
+#[test]
+fn a_line_changes_only_what_it_names() {
+    let start = GoalLine {
+        check: Some("tests pass".into()),
+        todos: Some(vec![todo("one", TodoState::Pending)]),
+        session: Some("session:1".into()),
+        at: Some("t1".into()),
+        ..line(Some("ship"), None)
+    };
+    let goal = next_goal(None, start).unwrap();
+    assert_eq!(goal.state, GoalState::Active);
+
+    let blocked = GoalLine {
+        note: Some("no access".into()),
+        at: Some("t2".into()),
+        ..line(None, Some(GoalState::Blocked))
+    };
+    let goal = next_goal(Some(&goal), blocked).unwrap();
+    assert_eq!(goal.text, "ship");
+    assert_eq!(goal.check.as_deref(), Some("tests pass"));
+    assert_eq!(goal.todos.len(), 1);
+    assert_eq!(goal.note.as_deref(), Some("no access"));
+    assert_eq!(goal.since.as_deref(), Some("t1"));
+    assert_eq!(goal.at.as_deref(), Some("t2"));
+
+    let resumed = next_goal(Some(&goal), line(None, Some(GoalState::Active))).unwrap();
+    assert_eq!(resumed.note, None, "the old reason goes with the old state");
+
+    let other = next_goal(Some(&goal), line(Some("next"), None)).unwrap();
+    assert_eq!((other.state, other.todos.len()), (GoalState::Active, 0));
+    assert_eq!(other.check, None);
+    assert_eq!(other.session.as_deref(), Some("session:1"));
+}
+
+#[test]
+fn a_closed_goal_reopens_by_its_text_but_not_by_a_repeated_report() {
+    let done = next_goal(None, line(Some("ship"), Some(GoalState::Done))).unwrap();
+    let again = next_goal(Some(&done), line(Some("ship"), None)).unwrap();
+    assert_eq!(again.state, GoalState::Active);
+    let report = next_goal(Some(&done), line(Some("ship"), Some(GoalState::Done))).unwrap();
+    assert_eq!(report, done);
+    assert_eq!(next_goal(None, line(None, Some(GoalState::Done))), None);
+}
+
+#[test]
+fn the_same_call_writes_once() {
+    let set = GoalLine {
+        at: Some("t1".into()),
+        ..line(Some("ship"), None)
+    };
+    let (_, written) = decide_goal(&Channel::default(), set.clone()).unwrap();
+    let channel = fold(&written.unwrap());
+    let later = GoalLine {
+        at: Some("t2".into()),
+        ..set
+    };
+    let (goal, written) = decide_goal(&channel, later).unwrap();
+    assert_eq!(written, None);
+    assert_eq!(goal.at.as_deref(), Some("t1"));
+}
+
+#[test]
+fn refusals_name_the_reason() {
+    let channel = Channel::default();
+    let code = |line: GoalLine| decide_goal(&channel, line).unwrap_err();
+    assert_eq!(code(line(None, Some(GoalState::Done))), "goal_not_set");
+    assert_eq!(code(line(Some(" "), None)), "empty_text");
+    assert_eq!(
+        code(line(Some(&"x".repeat(MAX_TEXT_BYTES + 1)), None)),
+        "text_too_long"
+    );
+    let todos = |todos| GoalLine {
+        todos: Some(todos),
+        ..line(Some("ship"), None)
+    };
+    assert_eq!(
+        code(todos(vec![todo("", TodoState::Pending)])),
+        "invalid_todo"
+    );
+    assert_eq!(
+        code(todos(vec![todo("x", TodoState::Pending); MAX_TODOS + 1])),
+        "too_many_todos"
+    );
+    let stranger = GoalLine {
+        from: "a b".into(),
+        ..line(Some("ship"), None)
+    };
+    assert_eq!(code(stranger), "invalid_member");
+}
+
+#[test]
+fn hand_written_lines_fold_beside_letters() {
+    let channel = fold(concat!(
+        r#"{"from":"b","text":"hi"}"#,
+        "\n",
+        r#"{"type":"goal","from":"a","text":"ship","todos":[{"text":"one","state":"done"},{"text":"two"}]}"#,
+        "\n",
+        r#"{"type":"goal","from":"c","state":"done"}"#,
+        "\n",
+        r#"{"type":"goal","from":"a","state":"completed"}"#,
+    ));
+    assert_eq!(channel.skipped, vec![3], "c has no goal to close");
+    assert_eq!((channel.posts.len(), channel.last_seq), (1, 1));
+    let goal = &channel.goals["a"];
+    assert_eq!(goal.state, GoalState::Done);
+    assert_eq!(
+        goal.todos,
+        vec![
+            todo("one", TodoState::Completed),
+            todo("two", TodoState::Pending)
+        ]
+    );
+    assert!(channel.members.contains_key("a"), "others can write to a");
+}

@@ -1,8 +1,10 @@
+use super::StepResult;
 use serde_json::Value;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Dispatch {
     Now,
+    Decide,
     Event,
     Step,
     Artifact,
@@ -15,11 +17,13 @@ pub(super) enum Dispatch {
 pub(super) fn dispatch(kind: &str, args: &Value) -> Dispatch {
     match kind {
         "now" => Dispatch::Now,
+        "decide" => Dispatch::Decide,
         "log" | "phase" | "report" => Dispatch::Event,
         "step" => Dispatch::Step,
         "artifact" => Dispatch::Artifact,
-        "mcp" | "deliver" | "callback" | "git" | "herder" => Dispatch::External,
-        "http" | "browser" | "state.get" | "state.list" | "state.set" | "state.delete" => {
+        "mcp" | "deliver" | "callback" | "git" | "herder" | "autopilot.tick" => Dispatch::External,
+        // `autopilot.run` only reads the chat record, so a look cut by a restart is asked again. A tick sends: never twice.
+        "http" | "browser" | "autopilot.run" | "state.get" | "state.list" | "state.set" | "state.delete" => {
             Dispatch::Immediate
         }
         "sleep" => Dispatch::Timer,
@@ -45,15 +49,38 @@ pub(super) fn retry_limit_reached(retries: usize, limit: usize) -> bool {
     retries >= limit
 }
 
+/// What a step's task left: its result and milliseconds, or `(cancelled, error)`.
+/// `None` means nothing to save. Only the stop of the runtime cancels a step, so the run stays
+/// `running` in the store and the next start of herder continues it from its saved journal.
+pub(super) fn ended_step(task: Result<(StepResult, u64), (bool, String)>) -> Option<(StepResult, u64)> {
+    match task {
+        Ok(done) => Some(done),
+        Err((true, _)) => None,
+        Err((false, error)) => Some((StepResult::Failed(format!("workflow step failed: {error}")), 0)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
     #[test]
+    fn only_a_cancelled_step_leaves_nothing_to_save() {
+        let done = (StepResult::Completed(json!(42)), 7);
+        assert_eq!(ended_step(Ok(done.clone())), Some(done));
+        assert_eq!(ended_step(Err((true, "task 5 was cancelled".into()))), None);
+        assert_eq!(
+            ended_step(Err((false, "task 5 panicked".into()))),
+            Some((StepResult::Failed("workflow step failed: task 5 panicked".into()), 0))
+        );
+    }
+
+    #[test]
     fn dispatch_table() {
         for (kind, args, expected) in [
             ("now", json!({}), Dispatch::Now),
+            ("decide", json!({}), Dispatch::Decide),
             ("log", json!({}), Dispatch::Event),
             ("phase", json!({}), Dispatch::Event),
             ("report", json!({}), Dispatch::Event),
@@ -64,6 +91,8 @@ mod tests {
             ("callback", json!({}), Dispatch::External),
             ("git", json!({}), Dispatch::External),
             ("herder", json!({}), Dispatch::External),
+            ("autopilot.tick", json!({}), Dispatch::External),
+            ("autopilot.run", json!({}), Dispatch::Immediate),
             ("http", json!({}), Dispatch::Immediate),
             ("browser", json!({}), Dispatch::Immediate),
             ("state.get", json!({}), Dispatch::Immediate),
@@ -101,6 +130,7 @@ mod tests {
             ("state.delete", true),
             ("state.get", false),
             ("state.list", false),
+            ("autopilot.run", false),
         ] {
             assert_eq!(guarded(kind), expected);
         }

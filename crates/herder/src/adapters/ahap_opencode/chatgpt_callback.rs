@@ -15,13 +15,20 @@ pub(super) fn read(
     session: &str,
     user: &str,
 ) -> Result<Option<NativeTurn>, ReadError> {
-    let history = port.raw_call(
-        "getSessionMessages",
-        json!({
-            "id": session, "limit": 200, "includeIndexObservation": true
-        }),
-    )?;
+    let history = port.raw_call("getSessionMessages", history_request(session))?;
     Ok(completed(&history, session, user))
+}
+
+/// Pure: the read of herder's own round over the chats it waits for. It says so (`background`), so that the runner lets a
+/// read somebody asked for go in between.
+fn history_request(session: &str) -> Value {
+    json!({"id": session, "limit": 200, "includeIndexObservation": true, "background": true})
+}
+
+/// Pure: the read that asks whether one message landed. A chat's history may not show it until its turn ends, so the runner
+/// may answer from the receipt of its own send (`confirmMessageId`).
+pub(super) fn receipt_request(session: &str, message: &str) -> Value {
+    json!({"id": session, "limit": 200, "confirmMessageId": message})
 }
 
 // Browser history is the active branch. Only explicit non-final commentary
@@ -45,8 +52,13 @@ fn completed(history: &Value, session: &str, user: &str) -> Option<NativeTurn> {
             || row["nativeMessageId"] != id
             || !valid_native_id(id)
             || !seen.insert(id)
-            || answer.is_some()
         {
+            return None;
+        }
+        if answer.is_some() {
+            if row["role"] == "user" {
+                break;
+            }
             return None;
         }
         if !enrolled {
@@ -84,6 +96,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_callback_round_names_itself_as_background() {
+        assert_eq!(receipt_request("chat", "m-1"), json!({"id":"chat","limit":200,"confirmMessageId":"m-1"}));
+        assert_eq!(history_request("chat"), json!({"id":"chat","limit":200,"includeIndexObservation":true,"background":true}));
+    }
+
+    #[test]
     fn chatgpt_cloud_completion_uses_one_native_input_for_auto_and_manual_enrollment() {
         for (raw, expected) in [
             (
@@ -100,6 +118,46 @@ mod tests {
         ] {
             assert_eq!(chatgpt_callback_input(raw).as_deref(), expected);
         }
+    }
+
+
+    #[test]
+    fn final_answer_survives_a_later_user_message_but_not_later_assistant() {
+        let base = json!({
+            "messages":[
+                {"sessionId":"s","nativeMessageId":"u","id":"u","role":"user"},
+                {"sessionId":"s","nativeMessageId":"a","id":"a","role":"assistant","text":"answer"}
+            ],
+            "index_observations":[
+                {"id":"a","metadata":{"phase":"final","completionStatus":"finished_successfully","endTurn":true}}
+            ]
+        });
+        let mut user_after = base.clone();
+        user_after["messages"].as_array_mut().unwrap().push(json!({
+            "sessionId":"s","nativeMessageId":"u2","id":"u2","role":"user","text":"next"
+        }));
+        assert_eq!(completed(&user_after, "s", "u").unwrap().last_assistant.as_deref(), Some("answer"));
+
+        let mut assistant_after = base.clone();
+        assistant_after["messages"].as_array_mut().unwrap().push(json!({
+            "sessionId":"s","nativeMessageId":"a2","id":"a2","role":"assistant","text":"later"
+        }));
+        assert!(completed(&assistant_after, "s", "u").is_none());
+
+        let mut user_then_assistant = user_after.clone();
+        user_then_assistant["messages"].as_array_mut().unwrap().push(json!({
+            "sessionId":"s","nativeMessageId":"a2","id":"a2","role":"assistant","text":"later"
+        }));
+        assert_eq!(completed(&user_then_assistant, "s", "u").unwrap().last_assistant.as_deref(), Some("answer"));
+
+        let only_users = json!({
+            "messages":[
+                {"sessionId":"s","nativeMessageId":"u","id":"u","role":"user"},
+                {"sessionId":"s","nativeMessageId":"u2","id":"u2","role":"user"}
+            ],
+            "index_observations":[]
+        });
+        assert!(completed(&only_users, "s", "u").is_none());
     }
 
     #[test]

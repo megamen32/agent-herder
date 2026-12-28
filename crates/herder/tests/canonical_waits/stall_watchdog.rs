@@ -1,5 +1,7 @@
 use super::*;
 use sha2::{Digest, Sha256};
+#[path = "../support/read_census_fixture.rs"]
+mod read_census_fixture;
 use herder::application::scoped_stop::{InterruptAttempt, mcp_stop::BrowserInputInterrupt};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -14,6 +16,7 @@ enum Case {
     NotSent,
     Reject,
     Stale,
+    NoObservation,
 }
 struct Browser(AtomicUsize, Arc<Native>, Case);
 impl BrowserInputInterrupt for Browser {
@@ -25,6 +28,9 @@ impl BrowserInputInterrupt for Browser {
             "fixture-{}",
             self.1.last_key.lock().unwrap().as_ref().unwrap()
         );
+        if self.2 == Case::NoObservation {
+            return None;
+        }
         let input = if self.2 == Case::Stale {
             "earlier".to_string()
         } else {
@@ -318,3 +324,97 @@ async fn watchdog_proven_unsent_retries_and_rejected_delivery_escalates() {
 // A finished turn continues on the same tick; the stand is shared.
 #[path = "auto_continue.rs"]
 mod auto_continue;
+
+/// A browser that cannot observe the session makes the watchdog fall back to the
+/// native history. That read can take tens of seconds on a large history, so it must
+/// never run while the write gate is held (the 24-hour authority log shows 23 s holds).
+#[tokio::test]
+async fn watchdog_reads_native_history_outside_the_write_gate() {
+    if read_census_fixture::parent(module_path!(), "watchdog_reads_native_history_outside_the_write_gate") { return; }
+    struct CountingBrowser(Browser, Arc<AtomicUsize>);
+    impl BrowserInputInterrupt for CountingBrowser {
+        fn watchdog_supported(&self) -> bool { self.0.watchdog_supported() }
+        fn watchdog_observe(&self, address: &SessionAddress) -> Option<Value> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.watchdog_observe(address)
+        }
+        fn input_message_id(&self, id: &str) -> Option<String> { self.0.input_message_id(id) }
+        fn interrupt_input(&self, address: &SessionAddress, input: &str) -> InterruptAttempt {
+            self.0.interrupt_input(address, input)
+        }
+    }
+    let mut o = Owner::new("stall");
+    o.source = Arc::new(DependencySource::new(
+        o.store.authority(),
+        o.instance.clone(),
+        "chatgpt".into(),
+        PrincipalId("alice".into()),
+        Owner::grants_for(&o.instance),
+        o.policy.clone(),
+        o.native.clone(),
+    ));
+    let initial = Arc::new(
+        ScopedDeliverApplication::new(
+            o.store.authority(),
+            o.instance.clone(),
+            Owner::grants_for(&o.instance),
+            o.native.clone(),
+            o.native.clone(),
+            "9999-12-31T23:59:59Z".into(),
+        )
+        .unwrap()
+        .with_delivery_mode(SendMode::Start)
+        .unwrap()
+        .with_policy(o.policy.clone()),
+    );
+    initial
+        .call(
+            &identity(),
+            catalog::Request::Deliver(catalog::Deliver::Session {
+                settings: None,
+                attachments: None,
+                session_ref: o.session.clone(),
+                message: "start".into(),
+                mode: catalog::DeliveryMode::Start,
+                request_key: "first".into(),
+                sender: None,
+                expected_turn: None,
+            }),
+        )
+        .await;
+    assert_eq!(o.native.submits.load(Ordering::SeqCst), 1);
+    o.native
+        .must_not_hold_gates
+        .lock()
+        .unwrap()
+        .push(o.store.gate.clone());
+    let o = Arc::new(o);
+    let observed = Arc::new(AtomicUsize::new(0));
+    let before = o.native.history_reads.load(Ordering::SeqCst);
+    let browser = Arc::new(CountingBrowser(Browser(AtomicUsize::new(0), o.native.clone(), Case::NoObservation), observed.clone()));
+    let watcher = WaitAutomationApplication::new(
+        o.source.clone(),
+        registry(&[&o]),
+        initial.clone(),
+        catalog::DeliveryMode::Start,
+        Arc::new(ScopedReceiptReconciler::new(
+            o.store.authority(),
+            o.native.clone(),
+        )),
+        o.policy.clone(),
+    )
+    .with_stall_watchdog(browser, Some(r#"[{"session_ref":"session-stall"}]"#));
+    watcher.tick(&identity()).await;
+    for _ in 0..6 {
+        o.store.change("UPDATE settings SET value_json=json_set(value_json,'$.due',0,'$.at',1,'$.last_restart',1) WHERE setting_key='session-stall'");
+        watcher.tick(&identity()).await;
+    }
+    assert!(
+        o.native.history_reads.load(Ordering::SeqCst) > 0,
+        "the watchdog never fell back to the native history"
+    );
+    let history = o.native.history_reads.load(Ordering::SeqCst) - before;
+    assert!(history > 0);
+    assert!(observed.load(Ordering::SeqCst) > 0);
+    read_census_fixture::finish(&[("watchdog:observe", observed.load(Ordering::SeqCst)), ("watchdog:history", history)]);
+}

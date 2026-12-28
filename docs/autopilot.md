@@ -6,8 +6,7 @@ The durable current-session switch has one owner per harness:
 
 | Harness | Control |
 |---|---|
-| Codex | `/autopilot` skill, Codex Stop hook |
-| Claude Code | `.claude-plugin` `/autopilot`, Claude Code Stop hook |
+| Codex, Claude Code | the panel or `autopilot_set` of BezHarness; no hook of their own |
 | Hermes | extension `register_command`, Hermes completion hook |
 | OpenCode 2 | BezHarness `autopilot_set` MCP tool, native turn event |
 | OpenCode 1 (legacy servers) | `integrations/opencode/agent-herder-autopilot.js`, `session.idle` event |
@@ -26,9 +25,6 @@ judgement is triggered by BezHarness's own subscriber to the native
 lists `opencode`, so a session is on by default unless the store or policy says
 otherwise.
 
-Codex loads the bundled `autopilot` skill and keeps using its native `Stop`
-hook. Claude Code loads the native `.claude-plugin` package, captures the exact
-`CLAUDE_CODE_SESSION_ID`, and invokes the shared judge from its `Stop` hook.
 Hermes loads the extension under `integrations/hermes/agent-herder-autopilot/`,
 registers the real slash command with `register_command`, and invokes the same
 judge at `on_session_end`.
@@ -47,6 +43,67 @@ toggle. It does not create a second policy: changes made on the website are
 immediately visible to `/autopilot status`, to `autopilot_set status`, and to
 the next Codex Stop hook, Claude Code Stop hook, OpenCode turn event, or Hermes
 completion hook for that exact session.
+
+## A goal in an OpenCode or ChatGPT session
+
+`/goal <text>` starts a supervised run toward that text; the text may take several lines. The leader reviews every
+finished answer and either accepts the result, sends the executor what is missing, or pauses the run. `/goal off`
+stops it, and another `/goal <text>` replaces it. A session a human stopped ends its run within a minute, without a callback. `/autopilot` still works: there the goal is derived from the chat. Text after either command may begin on its line and take several lines.
+Sessions that existed before are never picked up, only a command sent after the feature was switched on starts a run.
+If the provider refuses the first turn (no login, quota, an outage), the callback thread hears it once, within a minute, with the reason.
+The goal is kept: its run begins with the first answer in that session. A turn a human broke off is not reported. Only OpenCode names such a failure so far.
+
+- If the agent declared its goal with `goal_set` and its `session`, the leader sees the declared state, note and to-do
+  list as the model's own claim. When the leader returns the work, the goal becomes `active` again; when it accepts the
+  result, `done`; after an off, `cancelled`. A goal last changed before the command belongs to an earlier task and is not shown.
+  This works in accounts whose chats are herder sessions (`instance` is set); a ChatGPT browser profile runs `/goal` without it.
+- The `session` in `goal_set` is what the agent says about itself, like every id in the mailbox: a claim, not a proof. It gives the
+  leader facts to check and never counts as the owner's words.
+- Before a review herder collects facts itself: the branch, uncommitted files and unpushed commits of the folder the session was
+  opened in, the state and checks of the pull requests the answer links (`gh` of herder's user), and whether the files it names
+  exist. What could not be read is `unknown` and stops nothing.
+- `mention` of an account in the `autopilot` runtime settings is the name of the app the executor works through, with or
+  without `@`: every new correction then starts with «Продолжай через @name.» (a pause notice does not, and a
+  repeated delivery keeps the text it was created with). Users name their app differently, so there is no default, and
+  without the setting nothing is added. The file is read on every sweep.
+- `model` of an account with a ChatGPT browser profile is a label of the model picker, model and level, for example
+  `6.2 Sol Instant`. Every message of the autopilot to a work chat names it, a pause notice and the first message of a chat the
+  task moves to as well. Without it they stay on the level the person's own turn ran on
+  (Instant, Medium or High, read from the model and thinking effort of its answer, and
+  remembered until their next turn); when that is not known they go out on
+  herder's default, the free Instant. The questions to the summarizer and the leader do not take the level. A level above
+  Instant spends the account's paid limits.
+- Every chat with an open run is read every minute, up to 5 chats a tick; of the other chats one is read a minute.
+- A work chat whose tab is closed is opened again, one chat a minute. Until then its run is
+  kept by the stored record: a correction that is already decided is sent, and the time limit still counts. An answer of
+  the summarizer or the leader waits for the tab, because a person may have written in the chat meanwhile.
+- A new chat is held the same way until its first read, for at most an hour after the sweep first saw it: its
+  `/autopilot` is not known before that read. Chats that were open when the autopilot was first turned on are not.
+- One leader reviews every chat. If it gives no answer to a result for 4 minutes, the chat is told to go on with its next
+  step, up to 3 results in a row; an answer that comes later is ignored. A result the executor itself declared done or blocked
+  always waits for the leader, and a question that never reached the leader is asked again instead.
+- A ChatGPT chat may stop seeing its tools. When the executor says so twice in a row, the leader answers `new_chat`: the run ends
+  without a report, and herder opens a new chat of the same account with the goal and what is done. A task moves at most twice; then
+  the run pauses and asks. A chat that came up without its first message gets it in place. If the
+  new chat or its first message is never confirmed, the thread gets a report that says so. A session of another
+  harness starts the task anew in place.
+- ChatGPT may see its app and still call nothing (26.12.2026: about 4 of 14 new chats called at once). When the settings name the
+  app (`mention`) and a finished turn had no tool call at all (a look at the list of its own tools, `functions.exec`, is not one), the executor is told at once, without the leader, to call it now, up
+  to 4 turns in a row; the next such turn goes to the leader. A read that does not know, as with a reasoning model that
+  hides its calls, changes nothing.
+- A tool or service the executor works through may be down for a while (429, 502, 503, 504, `owner_unavailable`), or a CI check may still
+  be running with nothing else to do. The leader answers `wait`, and the run goes on by itself after 2, 5, 10, 20, 30 and 60 minutes in a row; nobody is asked before that. A message in
+  the session goes on at once. After the last wait the run pauses and asks.
+- An answer may break off: the site ends the turn without a final message. When the page has not worked on the turn for five minutes, the
+  executor is told to go on from what is done, without asking the leader. After three such words in a row the next broken turn pauses the run and asks.
+- A long prompt or reason of the leader is cut, never refused.
+- A question to the leader or the summarizer always fits one message (15000 of the 24000 UTF-16 units a page takes). What is too long
+  loses its oldest corrections first, then the middle of the result, and the middle of the goal last; a gap names its size.
+- The executor's words about the owner are not the owner. The leader can end the run as stopped by the owner only with the id of a
+  message a person wrote in the session; otherwise it is asked once more, and then the thread that gave the task is.
+- After 5 returned "done" or "blocked" claims the run pauses and asks that thread.
+- The run pauses and asks the thread that gave the task after 60 corrections in a row, or after 3 results in a row that
+  change nothing. Any message in the session resumes it and starts both counts again; without one it ends in 24 hours.
 
 ## Explicit stops in Codex and ZCode
 
@@ -88,13 +145,6 @@ An automatic cleanup caller must independently verify the completed readonly
 controller receipt, resolved incident and absence of active jobs before using
 this endpoint; the endpoint does not infer those facts from a session title.
 
-Install the Claude Code surface through its supported plugin control plane:
-
-```bash
-claude plugin marketplace add /path/to/agent-herder --scope user
-claude plugin install agent-herder@agent-herder-local --scope user
-```
-
 ZCode uses the native plugin under
 `integrations/zcode/agent-herder-autopilot/`. Its `Stop` hook returns ZCode's
 native continuation output for automatic next goals; it never starts an
@@ -105,27 +155,26 @@ choice consumer; the hook does not hold the native turn open.
 
 ## Browser chats (Z.ai and ChatGPT)
 
-Browser harnesses publish no native Stop hook and no turn events, so their
-sessions reach Autopilot through the herder's own browser turn bridge instead
-(`src/autopilot/browser-turn-observer.ts`). The bridge watches the adapters'
-inventory: a session observed running and then idle has finished exactly one
-remote turn, and the fingerprint of its newest messages becomes the immutable
-turn identity of the durable Stop submission. The consumer then re-verifies
-status, human stops, policy and staleness exactly as for hook-driven
-harnesses, and a selected continuation is delivered through the same
-supervisor send path with a stable idempotency key.
+**Account tick.** When enabled, `autopilot.tick` processes configured accounts.
+An account with `instance` reads Herder sessions through `session_tick::run_account`.
+An account without `instance` uses its bezbrowser binding to sweep ChatGPT tabs
+through `browser_tick::run_account`. This sweep does not cover Z.ai tabs.
+See `workflows/app_immediate.rs` and `workflows/autopilot/tick_edge.rs::run_native`
+(all paths below `crates/herder/src/`).
 
-The same bridge owns the browser autocontinue watchdog. A running turn whose
-remote update timestamp has not advanced for
-`AGENT_HERDER_BROWSER_AUTOCONTINUE_STALL_MS` (default 20 minutes) counts as
-stalled: one bounded continuation nudge per stalled burst goes through the
-normal automation send path, so human stops and the automation admission
-apply unchanged. Sessions without a real remote update timestamp carry no
-honest stall evidence and are never nudged.
+**Session recovery.** The native owner builds `SessionRecovery` separately when
+`browser_recovery` is configured (`bin/herder_native_stdio/owner_opencode/build.rs`).
+Both providers can read a recovery boundary (`adapters/browser/port.rs::recovery_boundary`).
+Only ChatGPT advertises guarded submission (`adapters/browser/mod.rs::supports_guarded_recovery`).
+The owner rejects a recovery profile if `guarded_recovery_supported` fails
+(`adapters/ahap_opencode/recovery_control.rs`), including for Z.ai.
 
-`AGENT_HERDER_BROWSER_AUTOCONTINUE=0` turns the watchdog off while turn
-judging stays on. The bridged harness list defaults to `zai,chatgpt` and is
-overridden with `AGENT_HERDER_BROWSER_AUTOPILOT_HARNESSES`.
+**Stall watchdog.** `with_owner_watchdog` reads `AGENT_HERDER_STALL_WATCHDOG`
+for targets and checks harness and transport support
+(`application/scoped_stop/wait_automation/watchdog.rs`). The ChatGPT path requires
+browser interrupt support and `watchdogObserve` (`adapters/ahap_opencode/browser_interrupt.rs`).
+The browser adapter exposes that observation only for ChatGPT over bezbrowser
+(`adapters/browser/protocol/methods.rs`), so this watchdog does not monitor Z.ai.
 
 ## Crash recovery (Autocontinue)
 
@@ -139,6 +188,19 @@ enabled by default), plus a separate `watchdogEnabled` timeout option (off by
 default). A timeout is an explicit heuristic for a turn with no observed
 progress, not proof that every long model call has failed. Existing explicit
 watchdog settings are preserved.
+
+`recoverWithinMinutes` (default 60, at most 2880) limits recovery by the age of
+the session's last work: a human message or agent output. A failed recovery
+attempt is not work, so a session that keeps failing also ages out. The owner
+reads the setting before every start and before every send; no restart is needed.
+`PUT /api/session-autostart` with only this field changes it.
+
+At most three attempts follow one piece of work: at once, then after 2 and 10
+minutes. A human message or agent output starts a new count. A refused account
+or model (HTTP 401, 403 or 404, `provider.auth`, Codex `unauthorized`) is not
+retried at all, because only a person can repair it. An overloaded Codex service
+keeps its own growing pause instead of this limit. ChatGPT gets neither rule yet:
+its adapter reports no HTTP status and dates the last work by the failed turn.
 
 Recovery requires observed native turn identity and durable failure evidence.
 Normal completion supersedes that evidence. Running sessions, pending human
@@ -179,9 +241,6 @@ of activity and follows the cursor across polling cycles. Bind the existing
 `human_stops`, `human_requests`, `choices` and `unfinished_sessions` files.
 Start with the private `activation_file` absent. A wait-status decision of
 `rust_recovery_handoff` fences the compatibility writer for that thread.
-Stage the profile with the release coordinator's
-`process-leases-candidate.py build --native-recovery-profile` option. This
-build reuses the installed remote bridge pin and compiles the Rust binaries.
 Verify this decision through the installed gate and reconcile outstanding
 admissions from the previous owner, then atomically publish JSON `true` at
 the activation path. Rust rereads existing holds and pending admissions
@@ -251,46 +310,6 @@ overrides, explicit human-stop fences, cancellations, pending input/permission,
 and human-verification gates still block delivery. With Autopilot disabled the
 same inventory remains a read-only explicit audit.
 
-## Agent Plugin package
-
-BezHarness ships an [Agent Plugins 1.0](https://agent-plugins.org/) package.
-The portable root is `plugin.json`; the existing BezHarness MCP server is
-declared in `mcp.json` and uses the same built `dist/` runtime.
-
-Agent Plugins 1.0 does not standardize lifecycle hooks. Codex loads the thin
-adapter declared under `extensions.com.openai` from
-`com.openai/hooks/hooks.json`; the judge, receipts, NoticePlace choices, and
-continuation logic stay in the shared BezHarness runtime. The
-`.codex-plugin/plugin.json` file is a thin compatibility manifest for Codex
-marketplaces that still discover that location directly.
-
-The launcher contains no credentials. It reuses the existing local OmniRoute
-and NoticePlace environment files when present, defaults to the
-`autopilot-live` state directory shared with the callback service, and enables
-all-session supervision for the installed plugin. Set
-`AGENT_HERDER_AUTOPILOT_ALL_SESSIONS=0` in the hook environment to roll back to
-the armed-session allowlist.
-
-This is an additive Codex `Stop` hook. Codex still owns the session and its
-native continuation mechanism; BezHarness only judges the stop event and
-returns a continuation reason when the judge says `continue`.
-
-The standalone hook command remains opt-in per session unless its environment
-sets `AGENT_HERDER_AUTOPILOT_ALL_SESSIONS=1`. The installed Agent Plugin launcher
-sets that value by default because its intended mode is zero-click supervision
-of every Codex session.
-
-After the hook command is available, arm exactly one session with the explicit
-local command:
-
-```bash
-agent-herder-autopilot-hook --arm-session <codex-session-id>
-```
-
-`--help` prints the same arm/configuration surface. The arm record is written
-to `armed-sessions.json` beside the receipts and is additive; attempting to
-arm a different second session fails closed.
-
 ## Install the package command
 
 Build and make the package command available to the Codex process:
@@ -303,9 +322,8 @@ npm link
 Merge [`codex-hooks.json`](./codex-hooks.json) into the existing Codex hook
 configuration. This is a merge, not a replacement: retain all existing hooks.
 
-If `hooks/list` or `/hooks` does not list the enabled plugin's Codex
-`UserPromptSubmit` callback, install that callback through the supported user
-hook configuration:
+Install the Codex `UserPromptSubmit` callback through the supported user hook
+configuration:
 
 ```bash
 node scripts/install-codex-coordination-hook.mjs
@@ -360,17 +378,14 @@ credential file inside the hook process.
 
 ## All-session mode
 
-The installed Agent Plugin launcher evaluates every Codex session without an
-`armed-sessions.json` entry. For a standalone or legacy global Stop hook, enable
-the same behavior explicitly in the environment inherited by the hook process:
+To evaluate every Codex session without an `armed-sessions.json` entry, set this
+in the environment inherited by the hook process:
 
 ```text
 AGENT_HERDER_AUTOPILOT_ALL_SESSIONS=1
 ```
 
-Only the exact value `1` enables this mode in the hook runtime. The packaged
-launcher supplies `1` when the variable is unset; an explicit value such as `0`
-keeps the armed-session allowlist behavior.
+Only the exact value `1` enables this mode in the hook runtime.
 
 The all-session mode keeps the existing safety limits: the per-session
 continuation budget (three by default), filesystem locking, and
@@ -583,36 +598,15 @@ next authorized useful step in the original session. A choice judge can supply
 requires human authority/input. Multiple implementation approaches do not by
 themselves require another approval.
 
-Autocompact is maintenance on the Autocontinue page, independently configurable.
-It uses the native ZCode `session/compact` capability without a task prompt or
-replacement session. Automatic eligibility requires a quiet, warm large context
-and resumption interest: a native pin, or a current unfinished inventory verdict,
-with either Autopilot or Autocontinue enabled. The independent thresholds default
-to **35% of the native model context window** and **5 real human messages**.
-Both are configurable; generated continuation prompts and synthetic/model-only
-messages do not count toward human engagement. Native SQLite turn receipts are
-used when the live snapshot omits terminal event history. Human stops, pending input,
-permissions and active turns postpone it. Admission is durable and handled by
-the normal harness delivery path. Unknown admission remains eligible for
-automatic technical continuation. Completion is confirmed by a smaller observed
-native context, rather than the acknowledgement alone.
-
-The start target subtracts the measured recent maximum compact duration (at
-least 60 seconds), a 30-second finish margin and one 15-second poll from the cache
-window. Z.AI [cache documentation](https://docs.z.ai/guides/capabilities/cache)
-publishes no fixed TTL: the 300-second default for GLM is an editable scheduling
-estimate, **not a verified five-minute retention guarantee**. Exact model/harness
-`AGENT_HERDER_CACHE_TTL_MINUTES` overrides take precedence. Compaction consumes
-model tokens; it is not a keepalive or a guarantee of the next request's cache hit.
+Herder's former ZCode auto-compact scheduler and its configuration panel are retired.
+The Rust panel does not schedule context compaction or change existing native harness
+behavior. Native compaction remains a harness concern, independent of Autocontinue.
+Previously saved auto-compact settings and operation history are not migrated or deleted.
 
 The old fleet Codex campaign registry is not ZCode task authorization; native
 ZCode work retains its existing mandatory systemd descendant budget. Its
 same-session Autopilot admission is independent of that historical registry.
-Automatic compact failures use the existing Notice Place incident sink. A native
-failed compact turn settles its own operation immediately and records the native
-failure detail as the cause; the 15-minute confirmation window remains only for an
-outcome the harness never reports, and the notice names the known cause instead of
-claiming the result was merely unconfirmed.
+
 ## Human questions, answers and one resume per answer
 
 A `human` judge decision and a `choice` decision are both real questions, not
@@ -806,73 +800,7 @@ a confirmed match.
 "exhausted"` with reason `accepted` or `admission_unknown` means an executor
 already exists or may exist and no fallback is allowed.
 
-## One project launch consumer
-
-`POST /api/automation/project-launch` is the only place a project launch runs.
-A Notice consumer must call it instead of choosing a harness on its own.
-
-```json
-POST /api/automation/project-launch
-{ "project": "tg-commentator", "cwd": "/abs/workspace", "message": "…", "operation_id": "…" }
-```
-
-```json
-200 {
-  "operation_id": "…",
-  "project": "/home/roomhacker/PycharmProjects/TelegramAuto",
-  "outcome": "accepted",
-  "selected_harness": "zcode",
-  "model": "account:zai-individual-coding-plan/GLM-5.3-Flash$high",
-  "mode": "create",
-  "session_id": "zcode-1",
-  "routing_reason": "OpenCode не запустилась до подтверждения приёма: quota exhausted. Выбираем следующую среду маршрута. Среда ZCode приняла запуск.",
-  "attempts": [{ "harness": "opencode", "outcome": "pre_admission_rejected", "input_id": "herder-launch:opencode:…" }]
-}
-```
-
-- `attempts` is the durable ordered log at
-  `project-launch-attempts.json` in the Autopilot state directory. It is the
-  authority: a repeated `operation_id` is answered from that log and touches no
-  harness again. It is keyed by the configured route key, so an alias, a path
-  spelling or a case variant of the same project share one authority.
-- Each attempt is **reserved durably before the native call** and completed
-  after it, keeping the complete `NamedSessionResult`, including `turnId`,
-  admission flags, pending state and delivery. First response and replay use
-  one projector; actual launch mode follows native `created`. Legacy attempt
-  records retain their known receipt fields. The reservation is exclusive under one lock and returns
-  `{claimed, record}`: only the claiming caller may call the native writer.
-  OpenCode has no native input-id deduplication, so this durable claim is the
-  only thing preventing a second POST; Codex and ZCode additionally deduplicate
-  natively. A concurrent or restarted caller gets `outcome: "in_flight"` with a
-  visible reason and no native call.
-- A configured project is authoritative: its route decides the harness, the
-  model and the workspace. `harness` and `model` from a caller profile are
-  ignored for that project and reported as overridden in `routing_reason`; the
-  profile applies only to a project without a route.
-- Only a definite pre-admission rejection (`pre_admission_rejected`,
-  `quota_exhausted` or `unavailable`) advances to the next harness of the route.
-- For an explicit project route selecting OpenCode and exact model
-  `minimax-coding-plan/MiniMax-M3.1-Flash`, the production named runner
-  performs one minimal direct MiniMax probe before creating or messaging a
-  session. It reuses the protected `MINIMAX_API_KEY` already loaded by the
-  service and the existing direct Anthropic endpoint. Timeout is five seconds,
-  response is bounded to 16 KiB, concurrent probes coalesce, and the cache lasts
-  at most 30 seconds. Only the verified subscription quota code `4292056`
-  (HTTP 429 with native code `2056`) records `quota_exhausted` /
-  `not_attempted` and advances the configured route. Missing auth, generic rate
-  limits and uncertain probes keep the explicit OpenCode policy. Unconfigured
-  defaults do not probe or change provider. Accepted or unknown business input
-  never falls back based on a later model failure.
-- For new-session route selection, `accepted`, `admission_unknown` and
-  `human_hold` stop that launch chain. This rule belongs to business-input
-  admission. Native technical recovery uses the separate invariant
-  `technical_error -> continue`, and a pending human answer or HumanStop is
-  handled by its own recovery gate.
-- `mode: "handoff_required"` means the project already has a live session on
-  another harness. The caller must use the existing context-preserving handoff;
-  BezHarness does not clone a running session.
-- `409` with `outcome: "no_harness"` means the route cannot launch: no allowed
-  runtime, no route entry left, or an explicit harness outside the route.
+## Composer delivery
 
 The human composer sends OpenCode queue delivery through native
 `/prompt_async`; its successful receipt marks input admitted while the model

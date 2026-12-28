@@ -1,13 +1,16 @@
 //! Mount only inside the authenticated local owner cabinet.
+mod adapter_listing;
 mod automation;
 mod common;
 mod connection_settings;
 mod connections;
 mod diagnostics;
+pub(crate) use diagnostics::{LEASE_TOOL, local_lease_status};
 mod document;
 mod hooks;
 mod jobs;
 mod settings;
+mod worker_models;
 use axum::{
     Json, Router,
     extract::Request,
@@ -18,13 +21,13 @@ use axum::{
 };
 use std::path::PathBuf;
 
-use herder::application::scoped_stop::mcp_task_server::ScopedTaskServer;
-use std::sync::Arc;
+use herder::application::coordination::channel_store::ChannelStore;
+use herder_http::primary::Primary;
 
 pub fn routes(
     home: PathBuf,
     host: String,
-    server: Arc<ScopedTaskServer>,
+    server: Primary,
     harness: String,
 ) -> Router {
     let indexing_path = std::env::var_os("AGENT_HERDER_INDEXING_SETTINGS")
@@ -37,6 +40,7 @@ pub fn routes(
             get(settings::get).put(settings::set),
         )
         .with_state(indexing_path)
+        .merge(worker_models::routes(ChannelStore::from_env()))
         .merge(automation::routes(
             home.clone(),
             host.clone(),

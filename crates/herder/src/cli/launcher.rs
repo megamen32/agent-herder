@@ -41,6 +41,17 @@ fn decision(owner: Option<&str>, r: &Value) -> &'static str {
     }
 }
 
+/// An UNKNOWN delivery must stop anything that could resend it (a send run
+/// with a provider, or a rollback to the TS owner). Claiming the panel for
+/// Rust without a send is safe: `decision` never sends UNKNOWN rows.
+fn freeze_on_unknown(action: &str, port: Option<u16>) -> bool {
+    match action {
+        "shadow" => false,
+        "rollback" => true,
+        _ => port.is_some(),
+    }
+}
+
 fn accepted(mut row: Value, at: &str) -> Value {
     row.as_object_mut()
         .expect("validated session")
@@ -74,7 +85,7 @@ fn persist(dir: &Path, name: &str, file: &Value) -> std::io::Result<()> {
         .write(true)
         .mode(0o600)
         .open(&tmp)?;
-    serde_json::to_writer(&mut out, file)?;
+    crate::json_file::to_writer(&mut out, file)?;
     out.sync_all()?;
     fs::rename(tmp, dir.join(name))?;
     File::open(dir)?.sync_all()
@@ -178,8 +189,15 @@ fn run(
         let plan = decision(owner, r);
         log.push(json!({"sessionId":r["sessionId"],"decision":plan}));
     }
-    if log.iter().any(|r| r["decision"] == "unknown") && action != "shadow" {
+    let unknown = log.iter().filter(|r| r["decision"] == "unknown").count();
+    if unknown > 0 && freeze_on_unknown(action, port) {
         return Err("UNKNOWN: freeze both owners until reconciled".into());
+    }
+    if unknown > 0 && action != "shadow" {
+        // Fail open: the Rust owner never resends an UNKNOWN delivery, so claiming
+        // the panel is safe; those sessions wait for reconciliation instead of
+        // blocking the whole owner.
+        eprintln!("launcher: {unknown} session(s) with UNKNOWN delivery are held for reconciliation, not resent");
     }
     if action == "rollback" && owner == Some("rust") {
         return Err("stop Rust and unset owner first".into());
@@ -230,8 +248,9 @@ fn production_owner(
     owner: Option<&str>,
     action: &str,
 ) -> Result<&'static str, &'static str> {
-    if flag != Some("rust") {
-        return Err("isolated profile required or set AGENT_HERDER_PRODUCTION_OWNER=rust");
+    // Rust owns the launcher by default; only an explicit other value refuses.
+    if flag.is_some_and(|f| f != "rust") {
+        return Err("AGENT_HERDER_PRODUCTION_OWNER must be rust or unset");
     }
     let desired = if action == "rollback" { "ts" } else { "rust" };
     if owner.is_some_and(|o| o != desired) {
@@ -259,8 +278,21 @@ fn next_generation(previous: Option<&Value>, owner: &str) -> Result<u64, &'stati
 /// generation, the cross-process lock and the persistent TS exclusion fence.
 pub struct PanelLauncher {
     _guard: File,
+    acquisition: Option<String>,
     pub generation: u64,
     pub registry: std::path::PathBuf,
+}
+
+impl PanelLauncher {
+    pub(crate) fn acquisition_for(&self, dir: &Path) -> std::io::Result<&str> {
+        use std::os::unix::fs::MetadataExt;
+        let held = self._guard.metadata()?;
+        let target = dir.metadata()?;
+        if (held.dev(), held.ino()) != (target.dev(), target.ino()) {
+            return Err(std::io::Error::other("wrong launcher directory"));
+        }
+        self.acquisition.as_deref().ok_or_else(|| std::io::Error::other("panel launcher required"))
+    }
 }
 
 pub fn claim_panel(
@@ -279,7 +311,10 @@ pub fn claim_panel(
     if expected != path || !path.symlink_metadata()?.is_file() {
         return Err("launcher registry does not match configured TS store".into());
     }
-    claim(dir, "run", owner)
+    let acquisition = crate::process::remote::random_id()?;
+    let mut panel = claim(dir, "run", owner)?;
+    panel.acquisition = Some(acquisition);
+    Ok(panel)
 }
 
 fn claim(
@@ -292,7 +327,9 @@ fn claim(
     if !dir.is_absolute() || guard.metadata()?.mode() & 0o077 != 0 {
         return Err("private absolute launcher directory required".into());
     }
-    guard.try_lock()?;
+    // An inherited descriptor can briefly retain the lock after its owner drops it.
+    // The existing bounded helper still refuses a holder that keeps the lock.
+    crate::application::lock_blip::try_lock(&guard)?;
     let name = ".launcher-owner.json";
     let previous = match fs::read(dir.join(name)) {
         Ok(bytes) => Some(serde_json::from_slice::<Value>(&bytes)?),
@@ -334,6 +371,7 @@ fn claim(
     }
     Ok(PanelLauncher {
         _guard: guard,
+        acquisition: None,
         generation,
         registry: dir.join(registry),
     })
@@ -493,8 +531,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn production_requires_explicit_owner_and_fences_old_generations() {
-        assert!(production_owner(None, Some("rust"), "run").is_err());
+    fn unknown_deliveries_freeze_only_what_could_resend_them() {
+        assert!(!freeze_on_unknown("shadow", None));
+        assert!(!freeze_on_unknown("run", None));
+        assert!(freeze_on_unknown("run", Some(1)));
+        assert!(freeze_on_unknown("rollback", None));
+    }
+
+    #[test]
+    fn production_defaults_to_rust_and_fences_old_generations() {
+        assert_eq!(production_owner(None, None, "run"), Ok("rust"));
+        assert!(production_owner(Some("ts"), None, "run").is_err());
         assert!(production_owner(Some("rust"), Some("ts"), "run").is_err());
         assert_eq!(production_owner(Some("rust"), None, "run"), Ok("rust"));
         assert_eq!(production_owner(Some("rust"), None, "rollback"), Ok("ts"));

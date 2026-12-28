@@ -21,11 +21,16 @@ async function chatGptNative(operation, request) {
     account:{id:theme.themeAccountId}, user:{id:theme.themeUserId},
   };
   const denied = {origin, scope:request.scope, error:'invalid'};
+  // The page names its account and user in the document (every operation, not only the cached reads): asking
+  // `/api/auth/session` for them is a request of ours; the token that endpoint also gives is needed only by our own
+  // requests, which are made lazily (see `get`).
+  const dataset = globalThis.document?.documentElement?.dataset;
+  const known = dataset?.themeAccountId && dataset.themeUserId && {account:{id:dataset.themeAccountId}, user:{id:dataset.themeUserId}};
   if (passive && !page && request.gateDenied) return denied;
-  let session = page || await loadSession().catch(() => null);
+  let session = page || known || await loadSession().catch(() => null);
   if (limited) return limited;
   const account = session?.account?.id;
-  if (typeof account !== 'string' || !account || (!page && !session.accessToken)) {
+  if (typeof account !== 'string' || !account || (!page && !known && !session.accessToken)) {
     return {origin, error: 'account'};
   }
   const encoder = new TextEncoder();
@@ -111,9 +116,9 @@ async function chatGptNative(operation, request) {
   const get = async path => {
     const hit = recent(path);
     if (hit) return hit;
-    if (passive && request.gateDenied) fail('cache_miss');
-    if (page && !unchanged()) fail('account');
-    if (session === page) {
+    if (request.gateDenied) fail('cache_miss');
+    if ((page || known) && !unchanged()) fail('account');
+    if (!session.accessToken) {
       session = await loadSession();
       if (!session?.accessToken || session.account?.id !== account || session.user?.id !== user) fail('account');
     }
@@ -138,6 +143,19 @@ async function chatGptNative(operation, request) {
     if (!validId(id)) fail('invalid');
     return identified(id, await get('/backend-api/conversation/' + encodeURIComponent(id)));
   };
+  // The page's query cache survives an account switch inside the same tab.
+  // Decision: query data is reusable only if it was fetched after the current
+  // identity was first seen here. Unknown identity time means "no restriction".
+  const identityKey = page ? account + '\n' + (user ?? '') : null;
+  const epochSlot = Symbol.for('agent-herder.chatgpt.identity-epoch');
+  if (page) {
+    const seen = globalThis[epochSlot];
+    if (seen?.key !== identityKey) {
+      globalThis[epochSlot] = {key: identityKey, since: seen ? Date.now() : performance.timeOrigin};
+    }
+  }
+  const identitySince = page ? globalThis[epochSlot]?.since : null;
+  const reactDataCurrent = updatedAt => identitySince == null || updatedAt > identitySince;
   const cachedConversation = id => {
     if (!page || !exact(id)) return;
     const node = document.querySelector('main') || document.body;
@@ -154,7 +172,8 @@ async function chatGptNative(operation, request) {
         // data for display, never to advance an autopilot cursor or infer idle.
         const mounted = passive.mounted && row?.isActive?.();
         if (state?.status === 'success' && !state.isInvalidated && state.fetchStatus !== 'fetching' &&
-            age >= 0 && (age < passive.maxAge || mounted) && data?.conversation_id === id && data.mapping?.[data.current_node]) return data;
+            age >= 0 && (age < passive.maxAge || mounted) && reactDataCurrent(state.dataUpdatedAt) &&
+            data?.conversation_id === id && data.mapping?.[data.current_node]) return data;
         return;
       }
     }
@@ -173,10 +192,13 @@ async function chatGptNative(operation, request) {
       if (data?.conversation_id === id && data.mapping?.[data.current_node]) return data;
     }
   };
-  const conversation = async (id, turns, legacy = false) => {
+  // `offline`: only what the page itself loaded; a request of ours is never made (the receipt of a send: a request of ours
+  // got a 429 of the provider and a cooldown of the profile, live 24.12, while the page's own send had succeeded).
+  const conversation = async (id, turns, legacy = false, fresh = false, offline = false) => {
     if (!validId(id)) fail('invalid');
-    const cached = cachedConversation(id) || await observedConversation(id);
+    const cached = !fresh && (cachedConversation(id) || await observedConversation(id));
     if (cached) return cached;
+    if (offline) fail('cache_miss');
     try {
       return identified(id, await get('/backend-api/conversations/' + encodeURIComponent(id) +
         '?num_turns=' + turns + '&include_has_versions=true'));
@@ -186,7 +208,7 @@ async function chatGptNative(operation, request) {
     }
   };
   const list = async (offset, limit) => {
-    if (page && offset === 0 && (performance.now() < passive.maxAge || passive.sidebar)) {
+    if (page && offset === 0 && (performance.now() < passive.maxAge || passive.sidebar || request.listLocalOnly)) {
       const loaders = window.__reactRouterDataRouter?.state?.loaderData;
       const history = Object.values(loaders || {}).find(v => v?.sidebarHistory)?.sidebarHistory;
       if (history?.accountId === account) {
@@ -198,6 +220,8 @@ async function chatGptNative(operation, request) {
         }
       }
     }
+    // A profile of the browser bridge lists the sidebar the page itself loaded; our own `GET /conversations` is not made.
+    if (request.listLocalOnly) fail('cache_miss');
     const data = await get('/backend-api/conversations?offset=' + offset + '&limit=' + limit + '&order=updated');
     if (!Array.isArray(data?.items)) fail('invalid');
     return data;
@@ -317,7 +341,7 @@ async function chatGptNative(operation, request) {
     const editor = editors.length === 1 ? editors[0] : null;
     const buttons = Array.from(document.querySelectorAll('button')).filter(visible);
     const stops = buttons.filter(b => b.getAttribute('data-testid') === 'stop-button' ||
-      /^(Stop generating|Stop response|Остановить генерацию|Остановить ответ|Остановить)$/i.test(b.getAttribute('aria-label') || ''));
+      /^(Stop|Stop generating|Stop response|Остановить генерацию|Остановить ответ|Остановить)$/i.test(b.getAttribute('aria-label') || ''));
     return {editor, busy: stops.length > 0, buttons, stops};
   };
   const nativeActivity = entry => {
@@ -354,7 +378,7 @@ async function chatGptNative(operation, request) {
   };
   try {
     const sameAccount = async () => {
-      if (page) return unchanged();
+      if (page || known) return unchanged();
       const observed = await loadSession();
       return observed?.account?.id === account && (!userioBound || observed.user?.id === user);
     };

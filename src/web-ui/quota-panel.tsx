@@ -1,7 +1,37 @@
 // Панель «Линза квоты»: окна Codex, расход по моделям и ключам, история основного окна.
 // Включается на сервере; когда панель выключена, ручки отдают enabled:false.
 import React from "react";
-import type { AgentActivityStatistics, DistributionSummary as StatisticsDistribution } from "../session-statistics.js";
+export type ActivitySource={harness:'codex'|'opencode'|'zcode';state:'ready'|'unavailable'|'partial'|'pending';reason?:string};
+export type ActivityProgress={processed:number;total:number;harness:'codex'|'opencode'|'zcode'};
+
+export type DistributionSummary = {
+  count: number;
+  percentilesSec: { p50: number; p75: number; p90: number; p95: number; p99: number };
+  coverage: Array<{ seconds: number; percent: number }>;
+  histogram: Array<{ label: string; percent: number }>;
+};
+export type NumericSummary = { count: number; mean: number; median: number; p95: number };
+type ActivitySample = {
+  sessionFiles: number; sessionsWithPatches: number; toolCalls: number; patchCalls: number; pathWriteEvents: number; repeatedFileSeries: number;
+};
+type SessionTotals = {
+  sessions: number; tokenCoveragePercent: number; modelCoveragePercent: number; durationCoveragePercent: number;
+  tokens: NumericSummary; durationSec: NumericSummary; models: Array<{ name: string; count: number }>; sessionsByDay: Array<{ day: string; count: number }>;
+};
+type ActivityNumbers = { sample: ActivitySample; activityGaps: DistributionSummary; sameFileRevisits: DistributionSummary; deep: SessionTotals };
+
+/** The answer of /api/statistics/activity, counted in crates/herder/src/adapters/activity_statistics. */
+export type AgentActivityStatistics = ActivityNumbers & {
+  schemaVersion: 3;
+  generatedAt: string;
+  windowDays: number;
+  source: { caveatRu: string };
+  recommendation: { inactivityLeaseSec: number };
+  byHarness: Array<ActivityNumbers & { harness: ActivitySource["harness"]; source: ActivitySource }>;
+  refreshing?: boolean;
+  refreshError?: string;
+  progress?: ActivityProgress;
+};
 
 type Summary = { model: string; provider: string; calls: number; tokens: number; keys: number; errors: number };
 type KeySummary = { key: string; calls: number; tokens: number };
@@ -283,6 +313,62 @@ export function QuotaPanel() {
   );
 }
 
+type StatisticsApi = <T>(path: string, init?: RequestInit) => Promise<T>;
+
+export function statisticsRetryDelay(error: unknown, force: boolean, aborted: boolean, attempt: number): number | undefined {
+  if (force || aborted || attempt >= 2 || !((error instanceof TypeError) || (error instanceof DOMException && ["TimeoutError","NetworkError"].includes(error.name)))) return undefined;
+  return (attempt + 1) * 1000;
+}
+
+/** Keep the selected statistics request, its poll and cancellation in the statistics owner. */
+export function useStatistics(api: StatisticsApi, showStatistics: boolean) {
+  const [statistics, setStatistics] = React.useState<AgentActivityStatistics>();
+  const [statisticsLoading, setStatisticsLoading] = React.useState(false);
+  const [statisticsError, setStatisticsError] = React.useState<string>();
+  const [statisticsDays, setStatisticsDays] = React.useState(30);
+  const statisticsRequest = React.useRef<AbortController | undefined>(undefined);
+  React.useEffect(() => () => statisticsRequest.current?.abort(), []);
+  React.useEffect(() => { if (!showStatistics) statisticsRequest.current?.abort(); }, [showStatistics]);
+  const loadStatistics = React.useCallback(async (days = statisticsDays, refresh = false) => {
+    statisticsRequest.current?.abort();
+    const controller = new AbortController();
+    statisticsRequest.current = controller;
+    setStatistics((previous) => previous?.windowDays === days ? previous : undefined);
+    setStatisticsLoading(true); setStatisticsError(undefined);
+    try {
+      const get = async (force = false): Promise<AgentActivityStatistics> => {
+        for (let attempt = 0; ; attempt++) {
+          try { return await api<AgentActivityStatistics>(`/api/statistics/activity?days=${days}${force ? "&refresh=1" : ""}`, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]) }); }
+          catch (error) {
+            const delay = statisticsRetryDelay(error, force, controller.signal.aborted, attempt);
+            if (delay === undefined) throw error;
+            await new Promise<void>(resolve => window.setTimeout(resolve, delay));
+            controller.signal.throwIfAborted();
+          }
+        }
+      };
+      let result = await get(refresh);
+      if (controller.signal.aborted) return;
+      setStatistics(result);
+      while (result.refreshing && !controller.signal.aborted) {
+        await new Promise<void>((resolve) => {
+          const done = () => { window.clearTimeout(timer); controller.signal.removeEventListener("abort", done); resolve(); };
+          const timer = window.setTimeout(done, 1000);
+          controller.signal.addEventListener("abort", done, { once: true });
+        });
+        if (controller.signal.aborted) return;
+        result = await get();
+        if (controller.signal.aborted) return;
+        setStatistics(result);
+      }
+    } catch (error) { if (!controller.signal.aborted) setStatisticsError((error as Error).message); }
+    finally { if (!controller.signal.aborted) setStatisticsLoading(false); }
+  }, [api, statisticsDays]);
+  React.useEffect(() => { if (showStatistics) void loadStatistics(statisticsDays); }, [showStatistics]);
+  const changeStatisticsDays = (days: number) => { setStatisticsDays(days); void loadStatistics(days); };
+  return {statistics, statisticsLoading, statisticsError, statisticsDays, loadStatistics, changeStatisticsDays};
+}
+
 const formatStatDuration = (seconds: number) => {
   if (!Number.isFinite(seconds)) return "—";
   if (seconds < 60) return `${seconds < 10 ? seconds.toFixed(1) : Math.round(seconds)} с`;
@@ -291,7 +377,7 @@ const formatStatDuration = (seconds: number) => {
 };
 const formatStatCount = (value: number) => new Intl.NumberFormat(undefined, { notation: value >= 10_000 ? "compact" : "standard", maximumFractionDigits: 1 }).format(value);
 const formatPercent = (value: number) => `${value.toFixed(value >= 10 ? 0 : 1)}%`;
-const coverageFor = (distribution: StatisticsDistribution, seconds: number) => distribution.coverage.find((item) => item.seconds === seconds)?.percent || 0;
+const coverageFor = (distribution: DistributionSummary, seconds: number) => distribution.coverage.find((item) => item.seconds === seconds)?.percent || 0;
 
 export function StatisticsView({ statistics, loading, error, days, onDays, onRefresh }: {
   statistics?: AgentActivityStatistics; loading: boolean; error?: string; days: number; onDays: (days: number) => void; onRefresh: () => void;
@@ -313,19 +399,20 @@ export function StatisticsView({ statistics, loading, error, days, onDays, onRef
   const maxHistogram = Math.max(1, ...data.sameFileRevisits.histogram.map((item) => item.percent));
   const p = data.sameFileRevisits.percentilesSec;
   const ap = data.activityGaps.percentilesSec;
-  const deep = selected?.deep || statistics.deep || statistics.codexDeep;
+  const deep = data.deep;
   const totalSessions = sources.reduce((sum, item) => sum + item.deep.sessions, 0);
   const topHarnessMax = Math.max(1, ...sources.map((item) => item.deep.sessions));
   const topModelMax = Math.max(1, ...deep.models.slice(0, 8).map((item) => item.count));
   const dayMax = Math.max(1, ...(deep.sessionsByDay || []).map((item) => item.count));
   const leaseSec = ap.p95 > 0 ? Math.max(60, Math.min(180, Math.ceil(ap.p95 / 15) * 15)) : 60;
+  const counted = new Date(statistics.generatedAt).toLocaleString("ru-RU", { day: "numeric", month: "long", hour: "2-digit", minute: "2-digit" });
   return <div className="statistics-scroll"><div className="statistics-page">
     <div className="statistics-hero">
-      <div><span className="eyebrow">АКТИВНОСТЬ АГЕНТОВ</span><h2>Статистика</h2><p>Общие показатели по сохранённым сессиям Codex, OpenCode и ZCode. Выберите среду, чтобы увидеть её вклад и покрытие данных.</p></div>
+      <div><span className="eyebrow">АКТИВНОСТЬ АГЕНТОВ</span><h2>Статистика</h2><p>Общие показатели по сохранённым сессиям Codex, OpenCode и ZCode. Выберите среду, чтобы увидеть её вклад и покрытие данных.</p><small>Посчитано {counted}</small></div>
       <div className="statistics-controls">{ranges}<button className="quiet-button" disabled={loading} onClick={onRefresh}>{loading ? `Обновляю ${days} дн.…` : "Обновить"}</button></div>
      </div>
      <div className="statistics-controls" style={{ marginBottom: 14 }}><div className="statistics-range" role="group" aria-label="Среда статистики"><button className={harness === "all" ? "active" : ""} aria-pressed={harness === "all"} onClick={() => setHarness("all")}>Все среды</button>{sources.map((item) => <button key={item.harness} className={harness === item.harness ? "active" : ""} aria-pressed={harness === item.harness} onClick={() => setHarness(item.harness)}>{harnessName(item.harness)}</button>)}</div></div>
-     {(error || statistics.refreshError) && <div className="statistics-warning">Последнее обновление не удалось: {error || statistics.refreshError}</div>}
+     {(error || statistics.refreshError) && <div className="statistics-warning">Обновить не удалось: {error || statistics.refreshError}. Показан расчёт от {counted}.</div>}
      {loading && <div className="history-loading-banner" role="status"><span className="inline-loading-dot" /> Обновляю данные за {days} дней. Пока показан последний расчёт за {statistics.windowDays} дней.{statistics.progress && ` ${harnessName(statistics.progress.harness)}: ${formatStatCount(statistics.progress.processed)} из ${formatStatCount(statistics.progress.total)}.`}</div>}
      {sources.filter((item) => item.source.state !== "ready").map((item) => <div className="statistics-warning" key={item.harness}>{harnessName(item.harness)}: {item.source.state === "partial" ? "данные доступны частично" : "источник недоступен"}{item.source.reason ? `. ${item.source.reason}` : ""}</div>)}
     <div className="statistics-cards">
@@ -378,9 +465,50 @@ export function StatisticsView({ statistics, loading, error, days, onDays, onRef
 
     <section className="statistics-panel statistics-method">
       <div><span className="eyebrow">МЕТОДИКА</span><h3>Что именно измеряется</h3></div>
-      <p>{statistics.source.caveatRu || statistics.source.caveat}</p>
+      <p>{statistics.source.caveatRu}</p>
       <p>Сводка рассчитана по доступным сохранённым источникам на этом сервере. Данные других сред и отсутствующие истории не считаются нулевым расходом.</p>
-      <div className="method-facts"><span><b>{formatStatCount(data.sample.toolCalls)}</b> вызовов инструментов</span><span><b>{formatStatCount(data.activityGaps.count)}</b> интервалов активности</span><span><b>{formatStatCount(data.sample.repeatedFileSeries)}</b> многократно правленных файлов</span><span><b>{new Date(statistics.generatedAt).toLocaleTimeString()}</b> сформировано</span></div>
+      <div className="method-facts"><span><b>{formatStatCount(data.sample.toolCalls)}</b> вызовов инструментов</span><span><b>{formatStatCount(data.activityGaps.count)}</b> интервалов активности</span><span><b>{formatStatCount(data.sample.repeatedFileSeries)}</b> многократно правленных файлов</span><span><b>{counted}</b> сформировано</span></div>
     </section>
   </div></div>;
+}
+
+
+type Amount = { calls: number; subagentCalls: number; apiUsd: number; unpriced: boolean };
+type Branch = { session: string; parent?: string; models: Record<string, Amount> };
+type Job = { root: string; line: string; apiUsd: number; branches: Branch[] };
+type Report = { jobs: Job[]; issues: string[] };
+const target = { minHeight: 44, minWidth: 44, cursor: "pointer", whiteSpace: "normal" } as const;
+
+export function JobCosts({ request }: { request: <T>(path: string) => Promise<T> }) {
+  const [days, setDays] = React.useState(1);
+  const [refresh, reload] = React.useReducer((n: number) => n + 1, 0);
+  const [report, setReport] = React.useState<Report | null>();
+  React.useEffect(() => {
+    let active = true;
+    setReport(undefined);
+    request<Report>(`/api/job-costs?cost_days=${days}`).then(data => {
+      if (active) setReport(data?.jobs ? data : null);
+    }).catch(() => { if (active) setReport(null); });
+    return () => { active = false; };
+  }, [days, refresh, request]);
+  return <CostSection days={days} setDays={setDays} reload={reload} report={report} />;
+}
+
+export function CostSection({ days, setDays, reload, report }: {
+  days: number; setDays: (days: number) => void; reload: () => void; report?: Report | null;
+}) {
+  return <section style={{ minWidth: 0, maxWidth: "100%", overflowWrap: "anywhere", overflowY: "auto", flex: "0 1 auto", padding: 12, boxSizing: "border-box" }}>
+    <h2>Сколько стоили дела</h2>
+    {[1, 7].map(n => <button key={n} style={target} aria-pressed={days === n} onClick={() => setDays(n)}>{n === 1 ? "Сегодня" : "7 дней"}</button>)}
+    <button style={target} onClick={reload}>Обновить</button>
+    <div role="status">{report === undefined ? "Считаем…" : !report ? "Расходы недоступны" : report.jobs.length ? "По тарифам API · UTC" : "Нет данных за период"}</div>
+    {report?.issues.length ? <small>{report.issues.join(" · ")}</small> : null}
+    {report?.jobs.map(job => <details key={job.root}>
+      <summary style={target}>${job.apiUsd.toFixed(4)} · {job.line}</summary>
+      {job.branches.map(b => <div key={b.session} style={{ padding: "6px 12px" }}>
+        <strong>{b.parent ? `${b.parent} → ` : ""}{b.session}</strong>
+        {Object.entries(b.models).map(([model, a]) => <div key={model}>{model} · {a.unpriced ? "нет цены" : `$${a.apiUsd.toFixed(4)}`} · вызовов: {a.calls - a.subagentCalls}, у подагентов: {a.subagentCalls}</div>)}
+      </div>)}
+    </details>)}
+  </section>;
 }

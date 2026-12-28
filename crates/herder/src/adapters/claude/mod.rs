@@ -1,9 +1,17 @@
 //! Claude Code's native boundary is the existing scoped AHAP transport.
 //! Claude-specific operations remain capability-driven by the runner handshake.
 
+mod channels;
 pub mod inventory;
+pub(crate) mod login;
 pub(super) mod native;
+mod span;
+mod times;
 mod web;
+pub(super) mod worker;
+#[cfg(test)]
+pub(crate) use web::limit::observation as limit_observation;
+pub(crate) use web::{cost_pages, web_dirs};
 // The SDK owns a persistent query, canUseTool callbacks and per-input replay
 // receipts. A spawned CLI child proves neither admission nor turn ownership.
 pub(crate) fn cli_selected(sdk: Option<&str>) -> bool {
@@ -17,11 +25,22 @@ pub async fn serve() -> std::io::Result<()> {
             "Claude SDK requires the TS backend; set ENABLE_CLAUDE_SDK=false only for CLI/Web",
         ));
     }
+    if std::env::var_os("CLAUDE_WORKER_PERMISSION_MODE").is_some() {
+        return worker::serve();
+    }
     super::qoder_port::serve_claude().await
 }
 #[cfg(test)]
 mod native_tests;
 pub const HARNESS: &str = "claude";
+
+/// The shipped runner binary serves Claude when the owner launches it with
+/// `--harness claude --node N --instance I`, like the browser harnesses.
+pub fn runner_args(args: &[String]) -> bool {
+    args.len() == 6
+        && args.chunks(2).all(|pair| matches!(pair[0].as_str(), "--harness" | "--node" | "--instance"))
+        && args.chunks(2).any(|pair| pair[0] == "--harness" && pair[1] == HARNESS)
+}
 
 pub fn supported_models(methods: &[String]) -> bool {
     methods.iter().any(|method| method == "supportedModels")
@@ -32,8 +51,21 @@ mod tests {
     use super::supported_models;
 
     #[test]
+    fn only_a_claude_launch_selects_the_claude_runner() {
+        let args = |h: &str| ["--harness", h, "--node", "n", "--instance", "i"].map(String::from).to_vec();
+        assert!(super::runner_args(&args("claude")));
+        assert!(!super::runner_args(&args("chatgpt")));
+        assert!(!super::runner_args(&args("claude")[..2]));
+        let odd = ["--harness", "claude", "--cwd", "/x", "--instance", "i"].map(String::from).to_vec();
+        assert!(!super::runner_args(&odd));
+    }
+
+    #[test]
     fn model_discovery_requires_runner_capability() {
         assert!(!supported_models(&["listSessions".into()]));
         assert!(supported_models(&["supportedModels".into()]));
     }
 }
+#[cfg(test)]
+mod link_tests;
+pub mod link;

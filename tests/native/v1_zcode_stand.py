@@ -21,6 +21,7 @@ import subprocess
 import sys
 
 from ahap_opencode_stand import RpcProcess, parse_fresh_seed, persist_evidence, validate_stand_isolation, rpc_tool, wait_task, message_texts
+from zcode_host_client import HostClient
 
 
 
@@ -82,65 +83,60 @@ def prepare_official_fixture(home, official_entry, model_url):
     config = home / '.zcode/v2'
     config.mkdir(mode=0o700, parents=True)
     (config / 'provider_config.json').write_text(json.dumps(personal))
+    secret = os.open(config / 'credential-secret', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(secret, 'w') as out:
+        out.write(os.urandom(32).hex())
     return entry
 
 
-def require_exact_project(tree, root):
+def projects_with_root(tree, root):
     projects = tree.get('projects') if isinstance(tree, dict) else None
     if not isinstance(projects, list):
         raise ValueError('official project tree is invalid')
-    matches = [item for item in projects if isinstance(item, dict) and
-               any(isinstance(r, dict) and r.get('rootPath') == root
-                   for r in item.get('roots', []) if isinstance(item.get('roots'), list))]
+    return [item for item in projects if isinstance(item, dict) and isinstance(item.get('roots'), list)
+            and any(isinstance(r, dict) and r.get('rootPath') == root for r in item['roots'])]
+
+
+def has_root(tree, root):
+    return bool(projects_with_root(tree, root))
+
+
+def require_exact_project(tree, root):
+    matches = projects_with_root(tree, root)
     if len(matches) != 1 or not isinstance(matches[0].get('id'), str) or not matches[0]['id']:
         raise ValueError('official project tree must contain exactly one matching root')
     return matches[0]['id']
 
 
-# Existing Herder protocol client used by the retained official ZCode probe.
-
-OFFICIAL_PROJECT_JS = r"""
-import {pathToFileURL} from 'node:url';
-import {join} from 'node:path';
-const [dist, root] = process.argv.slice(1);
-const {ZcodeAppServerClient} = await import(pathToFileURL(join(dist, 'adapters/zcode-protocol.js')));
-const {connectZcodeOfficialWebSocket} = await import(pathToFileURL(join(dist, 'adapters/zcode-server-control.js')));
-const client = new ZcodeAppServerClient({command:'unused', connectWebSocket:connectZcodeOfficialWebSocket});
-try {
-  await client.start();
-  const before = await client.call('project', 'readTree', []);
-  if (!Array.isArray(before.projects)) throw Error('invalid native project tree');
-  const matches = before.projects.filter(item => item.roots?.some(r => r.rootPath === root));
-  if (matches.length !== 0) throw Error('fresh fixture project root already registered');
-  const saved = await client.call('project', 'saveProject', [{name:'Herder CI', roots:[root], primaryRoot:root}]);
-  const after = await client.call('project', 'readTree', []);
-  process.stdout.write(JSON.stringify({before, saved, after}) + '\n');
-} finally { await client.close(); }
-"""
-
-
-def setup_official_project(node, home, project, protected, client_dist):
-    evidence_path = protected / 'zcode-v1-project-setup.json'
-    record = {'phase':'before_project_save', 'project_root':str(project),
+def setup_official_project(home, project, protected):
+    evidence_path = Path(protected) / 'zcode-v1-project-setup.json'
+    root = str(project)
+    record = {'phase':'before_project_save', 'project_root':root,
               'result':'UNKNOWN', 'no_replay':True}
     persist_evidence(evidence_path, record)
-    env = dict(os.environ, HOME=str(home))
     try:
-        result = subprocess.run([str(node), '--input-type=module', '-e', OFFICIAL_PROJECT_JS,
-                                 str(client_dist), str(project)], env=env, cwd=project,
-                                text=True, capture_output=True, timeout=30, check=False)
-        if result.returncode:
-            raise RuntimeError('official project setup failed: ' + result.stderr[-1200:])
-        output = json.loads(result.stdout)
-        project_id = require_exact_project(output['after'], str(project))
+        with HostClient(home) as client:
+            if has_root(client.call('project', 'readTree', []), root):
+                raise ValueError('fresh fixture project root already registered')
+            client.call('project', 'saveProject', [{'name':'Herder CI', 'roots':[root], 'primaryRoot':root}])
+            tree = client.call('project', 'readTree', [])
+        project_id = require_exact_project(tree, root)
         record.update(phase='project_verified', result='CONFIRMED', project_id=project_id,
-                      native_project_tree=output['after'])
+                      native_project_tree=tree)
         persist_evidence(evidence_path, record)
         return record
     except Exception as exc:
         record['error'] = str(exc)[:1500]
         persist_evidence(evidence_path, record)
         raise
+
+
+def owner_profile(manifest, instance, home, project):
+    """The Rust adapter is the executable itself: no node and no runner script."""
+    return {'kind':'zcode', 'principal':'isolated-zcode-owner', 'node':'isolated-native-node',
+            'instance':instance, 'executable':manifest['adapters']['zcode'],
+            'code_home':str(home), 'cwd':str(project),
+            'ahap_env':{'AHAP_ZCODE_TRANSPORT':'official-server', 'AHAP_ZCODE_CWD':str(project)}}
 
 
 def run(args):
@@ -193,7 +189,7 @@ def run(args):
             time.sleep(.1)
         else:
             raise RuntimeError('official supervisor readiness timeout')
-        project_receipt = setup_official_project(node, home, project, protected, Path(args.client_dist))
+        project_receipt = setup_official_project(home, project, protected)
         run_public(args, manifest, protected, project, home, runtime, server_root, project_receipt, instance)
     finally:
         try:
@@ -214,10 +210,7 @@ def run_public(args, manifest, protected, project, home, runtime, server_root, p
     seed = parse_fresh_seed(bootstrap.stdout, protected)
     profile = Path(seed['profile_seed']).parent / 'zcode-profile.json'
     value = {'database': seed['database'], 'gate': seed['gate'], 'generation': seed['generation'],
-             'owner': {'kind':'zcode', 'principal':'isolated-zcode-owner', 'node':'isolated-native-node',
-                       'instance':instance, 'executable':manifest['node'],
-                       'ahap_script':manifest['adapters']['zcode'], 'code_home':str(home), 'cwd':str(project),
-                       'ahap_env':{'AHAP_ZCODE_TRANSPORT':'official-server', 'AHAP_ZCODE_CWD':str(project)}}}
+             'owner': owner_profile(manifest, instance, home, project)}
     fd = os.open(profile, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, 'w') as out:
         json.dump(value, out)
@@ -468,16 +461,15 @@ def config_argv(config):
     expected=required_string(config,'manifest_sha256','config')
     data=validate_manifest(manifest,expected)
     runtime=Path(required_string(config,'zcode_runtime','config')).resolve(strict=True)
-    client=Path(required_string(config,'zcode_client_dist','config')).resolve(strict=True)
-    for p in (runtime/'node',runtime/'zcode.cjs',runtime/'server-cli.js',runtime/'server-core.js',client/'adapters/zcode-protocol.js',client/'adapters/zcode-server-control.js',client.parent/'package.json',client.parent/'node_modules/ws'):
+    for p in (runtime/'node',runtime/'zcode.cjs',runtime/'server-cli.js',runtime/'server-core.js'):
         if not p.exists(): raise ConfigError('required ZCode fixture component missing: '+str(p))
     retained=Path(required_string(config,'retain_root','config'))
     if not retained.is_absolute() or retained.exists() or retained.is_symlink():
         raise ConfigError('retain_root must be an unused absolute path')
     argv=[python,launcher,'--retain-on-failure',str(retained)]
-    for path in (Path(data['artifact_root']),runtime.parent,client,client.parent/'node_modules/ws',client.parent/'package.json'):
+    for path in (Path(data['artifact_root']),runtime.parent):
         argv.extend(['--ro-bind',str(path)])
-    argv.extend(['--',python,stand,'--manifest',manifest,'--manifest-sha256',expected,'--runtime',str(runtime),'--client-dist',str(client),'--run-case'])
+    argv.extend(['--',python,stand,'--manifest',manifest,'--manifest-sha256',expected,'--runtime',str(runtime),'--run-case'])
     return {'argv':argv,'manifest_sha256':expected,'source_commit':data.get('source_commit')}
 
 
@@ -488,14 +480,13 @@ def main():
     parser.add_argument('--manifest')
     parser.add_argument('--runtime')
     parser.add_argument('--manifest-sha256')
-    parser.add_argument('--client-dist')
     parser.add_argument('--run-case', action='store_true')
     args = parser.parse_args()
     if args.config and args.dry_run:
         print(json.dumps(config_argv(json.loads(Path(args.config).read_text())),sort_keys=True))
         return
-    if not all((args.manifest,args.manifest_sha256,args.runtime,args.client_dist)):
-        parser.error('manifest, manifest-sha256, runtime and client-dist are required')
+    if not all((args.manifest,args.manifest_sha256,args.runtime)):
+        parser.error('manifest, manifest-sha256 and runtime are required')
     run(args)
 
 

@@ -1,7 +1,23 @@
 //! Opt-in ZCode observer. No workspace initialization, cold load or queue mutation.
+use super::archive;
+use super::create_model;
+use super::cold_continuation::{self, Continuation, Probe, Step};
+use super::cold_read::{self, ColdQueue};
 use super::connection::{ZcodeConnection, ZcodeInstance, workspace::observe_instance};
+use super::directory::bare;
+use super::message_view::{message_views, resolve_message_limit, session_entry};
+use super::native_api;
+use super::native_transcript::{self, Failure};
+use super::native_transcript_db;
+use super::official_overlay;
+use super::official_running_edge;
+use super::permission_rpc;
+use super::raw_transcript;
+use super::read::ZcodeSessionReader;
 use crate::adapters::ahap_contract::{AgentSession, AgentStatus, Project};
-use crate::adapters::ahap_dispatch::{Call, Fault, Profile, stdio};
+#[cfg(test)]
+use crate::adapters::ahap_dispatch::stdio;
+use crate::adapters::ahap_dispatch::{Call, Fault, Profile};
 use crate::domain::address::SessionAddress;
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -10,27 +26,18 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+mod serve;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+use serve::{METHODS, profile};
 
-const METHODS: &[&str] = &[
-    "init",
-    "listSessions",
-    "getSession",
-    "listActiveSessions",
-    "listProjects",
-];
 const BAD: Fault = Fault {
     code: -32000,
     message: "Invalid or unavailable ZCode observation",
     data: None,
 };
 type Reply = Result<Value, Fault>;
-
-fn profile() -> Profile<'static> {
-    Profile::new("zcode", METHODS).expect("known AHAP methods")
-        .with_launcher_caps(&["quickSnapshot", "quickDirectFirst", "noSessionConvert", "coldTransportRecovery", "stopFence", "stopCheckIdle", "observeHeld", "resumeLoaded", "fleetBypass", "semanticRecovery", "quotaFallback", "inventory", "nativeInventory", "reconcileInventory"])
-}
 
 fn status(
     raw: &str,
@@ -145,6 +152,7 @@ pub struct Observer {
     pub tasks: PathBuf,
     pub native: PathBuf,
     pub window_ms: i64,
+    pub cold_queue: Option<ColdQueue>,
 }
 
 fn last_turn(db: &Connection, id: &str) -> Result<Option<Value>, Fault> {
@@ -222,20 +230,6 @@ fn summary(
 }
 
 impl Observer {
-    pub fn serve(&self, lifecycle: impl Fn(&str) -> Option<(AgentStatus, i64)>) -> io::Result<()> {
-        let profile = profile();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        stdio::serve(&profile, io::stdin().lock(), io::stdout().lock(), |call| {
-            rt.block_on(async {
-                tokio::time::timeout(Duration::from_secs(15), self.invoke(call, &lifecycle))
-                    .await
-                    .map_err(|_| BAD)?
-            })
-        })
-    }
-
     async fn invoke(
         &self,
         call: &Call,
@@ -260,25 +254,94 @@ impl Observer {
                 let _ = conn.close().await;
                 return projects(&result.map_err(|_| BAD)?.payload);
             }
+            // The live registry a create checks its model against, not the saved config.
+            "listModels" => {
+                let mut conn = ZcodeConnection::open(self.instance.clone())
+                    .await
+                    .map_err(|_| BAD)?;
+                let view = conn
+                    .request("model-selection", "getView", json!([]), Duration::from_secs(5))
+                    .await;
+                let _ = conn.close().await;
+                return Ok(json!(create_model::pins(&view.map_err(|_| BAD)?.payload)));
+            }
+            "archiveSession" => {
+                return archive::archive(
+                    self.instance.clone(),
+                    &self.tasks,
+                    &self.native,
+                    call.params.id.as_deref(),
+                )
+                .await;
+            }
+            "getPermissionState" => {
+                let id = call.params.id.as_deref().ok_or(BAD)?;
+                return Ok(permission_rpc::state(
+                    self.instance.clone(),
+                    &self.tasks,
+                    &self.native,
+                    id,
+                )
+                .await);
+            }
+            "respondPermission" => {
+                let p = &call.params;
+                let (Some(id), Some(request), Some(response)) =
+                    (p.id.as_deref(), p.permission_id.as_deref(), p.response)
+                else {
+                    return Err(BAD);
+                };
+                return Ok(permission_rpc::respond(
+                    self.instance.clone(),
+                    &self.tasks,
+                    &self.native,
+                    id,
+                    request,
+                    response,
+                    p.remember.unwrap_or(false),
+                )
+                .await);
+            }
+            "setPermissions" => {
+                let id = call.params.id.as_deref().ok_or(BAD)?;
+                let options = call.params.options.as_ref().unwrap_or(&Value::Null);
+                return Ok(permission_rpc::set_permissions(
+                    self.instance.clone(),
+                    &self.tasks,
+                    &self.native,
+                    id,
+                    options,
+                )
+                .await);
+            }
+            "getRawTranscript" => return self.raw_transcript(call, lifecycle).await,
+            "getQueuedContinuationState" => return self.cold_state(call, lifecycle).await,
+            "getSessionMessages" => return self.session_messages(call, lifecycle).await,
             _ => {}
         }
-        let open =
-            |path: &Path| Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY);
-        let tasks = open(&self.tasks).map_err(|_| BAD)?;
-        let native = open(&self.native).ok();
-        if let Some(db) = &native {
-            db.execute_batch("BEGIN").map_err(|_| BAD)?;
-        }
-        let now = DateTime::<Utc>::from(SystemTime::now()).timestamp_millis();
-        let rows = self.sessions(&tasks, native.as_ref(), call, now, lifecycle)?;
-        drop(native);
-        drop(tasks);
+        let rows = self.session_rows(call, lifecycle)?;
         match call.method() {
-            "getSession" => Ok(json!(rows.first())),
-            "listSessions" => Ok(json!(rows)),
+            "getSession" => {
+                let rows = self.official_rows(rows);
+                let found = rows
+                    .into_iter()
+                    .find(|s| Some(s.id.as_str()) == call.params.id.as_deref());
+                Ok(json!(found))
+            }
+            "listSessions" => {
+                let options = call.params.options.as_ref().unwrap_or(&Value::Null);
+                let cwd = options["cwd"].as_str();
+                let limit = options["limit"].as_u64().map(|n| n as usize);
+                Ok(json!(official_overlay::scope(
+                    self.official_rows(rows),
+                    cwd,
+                    limit
+                )))
+            }
             "listActiveSessions" => {
+                let options = call.params.options.as_ref().unwrap_or(&Value::Null);
                 let mut found = vec![];
-                for row in rows
+                for row in official_overlay::scope(rows, options["cwd"].as_str(), None)
                     .into_iter()
                     .filter(|s| matches!(s.status, AgentStatus::Running | AgentStatus::NeedsInput))
                 {
@@ -298,6 +361,126 @@ impl Observer {
         }
     }
 
+    /// Observed rows with the proven official running overlay. Fail open: an
+    /// unavailable supervisor leaves the observed rows as they are.
+    fn official_rows(&self, rows: Vec<AgentSession>) -> Vec<AgentSession> {
+        let now = official_running_edge::now_ms();
+        let running = official_running_edge::read(&self.instance.server_root, &self.native).ok();
+        official_overlay::merge(rows, running.as_ref(), &self.instance.reference.node.0, now)
+    }
+
+    /// Observed rows from the read-only task and native stores. Both handles are
+    /// released before any later await.
+    fn session_rows(
+        &self,
+        call: &Call,
+        lifecycle: &impl Fn(&str) -> Option<(AgentStatus, i64)>,
+    ) -> Result<Vec<AgentSession>, Fault> {
+        let open =
+            |path: &Path| Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY);
+        let tasks = open(&self.tasks).map_err(|_| BAD)?;
+        let native = open(&self.native).ok();
+        if let Some(db) = &native {
+            db.execute_batch("BEGIN").map_err(|_| BAD)?;
+        }
+        let now = DateTime::<Utc>::from(SystemTime::now()).timestamp_millis();
+        self.sessions(&tasks, native.as_ref(), call, now, lifecycle)
+    }
+
+    /// Exact native transcript: the unbounded native snapshot first, then the
+    /// persisted store. Session-scoped failures keep the closed TS diagnostic
+    /// codes; nothing is activated or repaired.
+    async fn raw_transcript(
+        &self,
+        call: &Call,
+        lifecycle: &impl Fn(&str) -> Option<(AgentStatus, i64)>,
+    ) -> Reply {
+        let id = call.params.id.as_deref().ok_or(BAD)?;
+        let row = self
+            .session_rows(call, lifecycle)
+            .ok()
+            .and_then(|rows| rows.into_iter().next());
+        if let Some(row) = row {
+            if let Some(bytes) = native_api::raw_snapshot(self.instance.clone(), &row).await {
+                return raw_transcript::export(&bytes, "native-api", native_api::SNAPSHOT_LOCATION);
+            }
+        }
+        let failure = |code| raw_transcript::failure_fault(code);
+        let db = Connection::open_with_flags(&self.native, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|_| {
+                let missing = !self.native.exists();
+                failure(if missing {
+                    Failure::SourceMissing
+                } else {
+                    Failure::SourceUnreadable
+                })
+            })?;
+        let bytes =
+            native_transcript_db::read(&db, id, native_transcript::MAX_BYTES).map_err(failure)?;
+        raw_transcript::export(&bytes, "native-file", &self.native.to_string_lossy())
+    }
+
+    /// Queue admission read. The live runtime answers first; an unloaded session is reported
+    /// cold only when the persisted proof matches before and after it. Never activates.
+    async fn cold_state(
+        &self,
+        call: &Call,
+        lifecycle: &impl Fn(&str) -> Option<(AgentStatus, i64)>,
+    ) -> Reply {
+        let cold = self.cold_queue.as_ref().ok_or(BAD)?;
+        let id = call.params.id.clone().ok_or(BAD)?;
+        let session = json!(self.session_rows(call, lifecycle)?.into_iter().next());
+        if session.is_null() || cold_continuation::already_loaded(&session) {
+            return Ok(session);
+        }
+        let before = cold_read::preflight(&self.native, &id);
+        let workspace = cold_continuation::probe_workspace(&before, &session).ok_or(BAD)?;
+        let live = cold_read::read_live(self.instance.clone(), workspace, &id).await;
+        let probe = match &live {
+            Ok(payload) => cold_continuation::probe_from_payload(&id, payload),
+            Err(message) => cold_continuation::probe_from_remote_error(message),
+        };
+        let held = match probe {
+            Probe::RuntimeNotReady => (cold.held)(&id),
+            Probe::Loaded | Probe::Unavailable => None,
+        };
+        let outcome = match (cold_continuation::probe_step(probe, held), &before) {
+            (Step::Loaded, _) => {
+                let fresh = json!(self.session_rows(call, lifecycle)?.into_iter().next());
+                let status = live.as_ref().ok().and_then(cold_continuation::live_status);
+                return Ok(cold_continuation::mark_loaded(fresh, status));
+            }
+            (Step::Unavailable, _) | (Step::CompareFresh, Err(_)) => Continuation::Unavailable,
+            (Step::HumanStop, _) => Continuation::HumanStop,
+            (Step::CompareFresh, Ok(before)) => {
+                cold_continuation::verdict(before, &cold_read::preflight(&self.native, &id))
+            }
+        };
+        // Stamped after the fresh proof, right before annotate: the consumer trusts this time.
+        let now = DateTime::<Utc>::from(SystemTime::now()).timestamp_millis();
+        Ok(cold_continuation::annotate(session, &outcome, &id, now))
+    }
+
+    /// Normalized messages through the existing exact, existing-only native read.
+    /// The limit is validated before any I/O.
+    async fn session_messages(
+        &self,
+        call: &Call,
+        lifecycle: &impl Fn(&str) -> Option<(AgentStatus, i64)>,
+    ) -> Reply {
+        let limit = resolve_message_limit(call.params.limit)?;
+        let Some(row) = self.session_rows(call, lifecycle)?.into_iter().next() else {
+            return Ok(Value::Null);
+        };
+        let reader = ZcodeSessionReader::new(self.instance.clone(), PathBuf::from(&row.cwd))
+            .map_err(|_| BAD)?;
+        let entry = session_entry(self.instance.reference.clone(), &row.id, &row.cwd);
+        let messages = native_api::session_messages(&reader, &entry, &self.native, limit)
+            .await
+            .map_err(|_| BAD)?;
+        Ok(message_views(&messages, &row.id))
+    }
+
     fn sessions(
         &self,
         tasks: &Connection,
@@ -306,7 +489,6 @@ impl Observer {
         now: i64,
         lifecycle: &impl Fn(&str) -> Option<(AgentStatus, i64)>,
     ) -> Result<Vec<AgentSession>, Fault> {
-        let options = call.params.options.as_ref().unwrap_or(&Value::Null);
         let mut stmt=tasks.prepare("select task_id,workspace_path,coalesce(title,''),coalesce(task_status,''),coalesce(nullif(updated_at,0),created_at,0),model
             from tasks where coalesce(deleted,0)=0 and coalesce(archived,0)=0 and (?1 is null or task_id=?1)
             order by updated_at desc,task_id,rowid desc").map_err(|_|BAD)?;
@@ -321,7 +503,8 @@ impl Observer {
             if !seen.insert(id.clone()) {
                 continue;
             }
-            let mut cwd: String = row.get(1).map_err(|_| BAD)?;
+            // The index repeats the registered root; a live session is found by the bare directory.
+            let mut cwd = bare(&row.get::<_, String>(1).map_err(|_| BAD)?).to_owned();
             let title: String = row.get(2).map_err(|_| BAD)?;
             let raw: String = row.get(3).map_err(|_| BAD)?;
             let task: i64 = row.get(4).map_err(|_| BAD)?;
@@ -340,7 +523,7 @@ impl Observer {
                     .map_err(|_| BAD)?
                 {
                     if let Some(path) = path.filter(|s| !s.is_empty()) {
-                        cwd = path;
+                        cwd = bare(&path).to_owned();
                     }
                     updated = time.unwrap_or_default();
                 }
@@ -360,9 +543,6 @@ impl Observer {
             if !Path::new(&cwd).is_absolute() {
                 return Err(BAD);
             }
-            if options["cwd"].as_str().is_some_and(|s| s != cwd) {
-                continue;
-            }
             let status = status(
                 &raw,
                 task,
@@ -375,9 +555,6 @@ impl Observer {
             let at = DateTime::from_timestamp_millis(task.max(updated)).ok_or(BAD)?;
             let session = json!({"id":id,"hostId":self.instance.reference.node.0,"harness":"zcode","cwd":cwd,"title":title,"model":model,"status":status,"needsPermission":status==AgentStatus::NeedsInput,"lastActivity":at.to_rfc3339(),"meta":meta});
             rows.push(serde_json::from_value(session).map_err(|_| BAD)?);
-            if options["limit"].as_u64() == Some(rows.len() as u64) {
-                break;
-            }
         }
         Ok(rows)
     }

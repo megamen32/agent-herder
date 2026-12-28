@@ -1,3 +1,5 @@
+#[path = "../support/fixture_root.rs"]
+mod fixture_root;
 use super::*;
 use crate::domain::address::{NodeRef, SessionRef};
 use crate::domain::resource::{ResourceDescriptor, ResourceKind};
@@ -15,14 +17,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "herder-lease-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = std::env::temp_dir().join(fixture_root::unique("herder-lease"));
         fs::create_dir_all(&root).unwrap();
         let authority = StorageAuthority {
             storage_id: StorageId("lease-test".into()),

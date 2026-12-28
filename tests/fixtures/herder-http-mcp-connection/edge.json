@@ -1,0 +1,7 @@
+{
+  "body": {
+    "available": false,
+    "error": "mcp_oauth_managed_at_edge"
+  },
+  "status": 503
+}

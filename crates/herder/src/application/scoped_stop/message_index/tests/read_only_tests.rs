@@ -10,7 +10,7 @@ async fn readonly_snapshot_does_not_observe_or_write_messages() {
     });
     let count = || fixture.authority.read_snapshot().unwrap().connection().query_row("SELECT count(*) FROM session_search_messages", [], |row| row.get::<_, i64>(0)).unwrap();
     let before = count();
-    let request = catalog::Request::Session(catalog::Session::Messages {session_ref: fixture.session.0.clone(), cursor: Some("message-read-only-v1".into())});
+    let request = catalog::Request::Session(catalog::Session::Messages {session_ref: fixture.session.0.clone(), cursor: Some("message-read-only-v1".into()), last: None });
     let result = app.call(&fixture.identity, request).await.unwrap();
     assert_ne!(result.is_error, Some(true));
     app.finish_index_observation().await;

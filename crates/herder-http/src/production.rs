@@ -1,5 +1,6 @@
 //! Ownership belongs to the normal HTTP process; no second listener or runner.
 use crate::{fleet_api::Peer, preflight::Reader};
+use herder::local_owner::owner_multi::LiveOwners;
 use herder::{
     adapters::external_registry::Backend,
     application::adapter_lease::{Journal, Phase, Step, Store},
@@ -19,7 +20,12 @@ fn rust_owner(enabled: bool, kind: &str, url: bool, native_codex: bool) -> bool 
         }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod shutdown;
+
 struct Binding {
+    _http_writer: Option<fs::File>,
+    startup: Option<OpenedOwner>,
     node: String,
     instance: String,
     kind: String,
@@ -33,10 +39,27 @@ fn orphaned_panel(phase: Phase, owner: Backend, pending: bool) -> bool {
 
 #[derive(Default)]
 pub struct Ownership {
+    #[cfg(all(test, target_os = "linux"))]
+    before_exit: Option<std::sync::mpsc::SyncSender<()>>,
     pub drain: crate::drain::Drain,
     launcher: Option<PanelLauncher>,
     bindings: Vec<Binding>,
     activation: Option<PathBuf>,
+}
+
+/// Rust owns production by default. An explicit value other than `rust`
+/// (for example `ts`) opts out; without a configured autopilot state
+/// directory there is nothing to claim, so it stays off instead of failing.
+pub fn owner_enabled(flag: Option<&str>, state_dir_configured: bool) -> bool {
+    match flag {
+        Some(f) => f == "rust",
+        None => state_dir_configured,
+    }
+}
+
+/// A claim failure is tolerated only when the owner came from the default.
+pub fn fail_open_claim(explicit: bool) -> bool {
+    !explicit
 }
 
 impl Ownership {
@@ -44,8 +67,37 @@ impl Ownership {
         self.launcher.is_some()
     }
 
+    /// Rust owns production by default, but a default must never take the
+    /// service down: when the owner was not requested explicitly and the claim
+    /// fails (private directory, registry, lock), warn and keep running on the
+    /// existing owner. An explicit `AGENT_HERDER_PRODUCTION_OWNER=rust` still fails loudly.
     pub fn claim(&mut self, profiles: &mut [OpenedOwner]) -> Result<()> {
-        let enabled = env::var("AGENT_HERDER_PRODUCTION_OWNER").as_deref() == Ok("rust");
+        let explicit = env::var_os("AGENT_HERDER_PRODUCTION_OWNER").is_some();
+        let scripts: Vec<_> = profiles
+            .iter()
+            .map(|o| o.owner.ahap_script.clone())
+            .collect();
+        let outcome = self.claim_owner(profiles);
+        if let Err(e) = &outcome
+            && fail_open_claim(explicit)
+        {
+            herder::qlog!("herder-http: Rust owner not claimed, keeping the existing owner: {e}");
+            for (o, script) in profiles.iter_mut().zip(scripts) {
+                o.owner.ahap_script = script;
+            }
+            self.launcher = None;
+            self.bindings.clear();
+            self.activation = None;
+            return Ok(());
+        }
+        outcome
+    }
+
+    fn claim_owner(&mut self, profiles: &mut [OpenedOwner]) -> Result<()> {
+        let enabled = owner_enabled(
+            env::var("AGENT_HERDER_PRODUCTION_OWNER").ok().as_deref(),
+            env::var_os("AGENT_HERDER_AUTOPILOT_STATE_DIR").is_some(),
+        );
         if !enabled {
             return Ok(());
         }
@@ -85,12 +137,15 @@ impl Ownership {
             let journal = store.load()?;
             if journal.pending.is_some()
                 || !(journal.phase == Phase::Stopped
+                    || journal.http_starting()
                     || journal.phase == Phase::Draining && journal.generation == 0
                     || orphaned_panel(journal.phase, journal.owner, journal.pending.is_some()))
             {
                 return Err("adapter generation requires reconciliation".into());
             }
             candidates.push(Binding {
+                _http_writer: None,
+                startup: None,
                 node: p.node.clone(),
                 instance: p.instance.clone(),
                 kind: p.kind.clone(),
@@ -125,14 +180,14 @@ impl Ownership {
             "AGENT_HERDER_AUTOPILOT_CHOICE_STORE",
             dir.join("choices.json"),
         );
-        for opened in profiles {
+        for opened in profiles.iter_mut() {
             let p = &mut opened.owner;
-            if !candidates
-                .iter()
-                .any(|b| b.node == p.node && b.instance == p.instance && b.kind == p.kind)
-            {
+            let Some(binding) = candidates
+                .iter_mut()
+                .find(|b| b.node == p.node && b.instance == p.instance && b.kind == p.kind)
+            else {
                 continue;
-            }
+            };
             let recovery = if p.kind == "opencode" {
                 &mut p.opencode_recovery
             } else {
@@ -151,8 +206,12 @@ impl Ownership {
                 *recovery = Some(profile);
                 self.activation = Some(activation.clone());
             }
+            if binding.kind == "opencode" {
+                // Only the already claimed profile carries the exact recovery scope.
+                binding.startup = Some(opened.clone());
+            }
         }
-        self.launcher = Some(launcher);
+        let launcher = self.launcher.insert(launcher);
         for mut b in candidates {
             // Only this HTTP owner writes PanelBound. The directory lock held
             // through runtime drop proves the former panel has exited; lifecycle
@@ -163,7 +222,7 @@ impl Ownership {
                 b.journal.pending.is_some(),
             ) {
                 b.journal = b.store.lifecycle(&b.journal, || Ok(Step::PanelExited))?;
-                eprintln!(
+                herder::qlog!(
                     "herder-http: reconciled exited panel generation {}",
                     b.journal.generation
                 );
@@ -171,18 +230,61 @@ impl Ownership {
             if b.journal.phase == Phase::Draining {
                 b.journal = b.store.lifecycle(&b.journal, || Ok(Step::FreshReader))?;
             }
-            b.journal = b.store.start(&b.journal, Backend::Rust, |_| Ok(()))?;
+            let (journal, writer) = b.store.start_http(&b.journal, launcher)?;
+            b.journal = journal;
+            b._http_writer = Some(writer);
             self.bindings.push(b);
+        }
+        // Attach the fence only after all claims succeeded, before constructing any seat.
+        for opened in profiles {
+            let p = &opened.owner;
+            if p.has_native_codex_binding()
+                && let Some(b) = self.bindings.iter().find(|b| {
+                    b.kind == "codex" && b.kind == p.kind && b.node == p.node && b.instance == p.instance
+                })
+            {
+                opened.codex_http_start = Some(b.journal.clone());
+            }
         }
         Ok(())
     }
 
-    pub async fn bind(&mut self, primary: &Peer, readers: &[Reader]) -> Result<Option<Value>> {
+    pub fn embedded_opencode(&self) -> bool {
+        self.bindings.iter().any(|b| b.startup.is_some())
+    }
+
+    pub async fn bind(
+        &mut self,
+        primary: &Peer,
+        readers: &[Reader],
+        live: Option<&LiveOwners>,
+        retry: bool,
+    ) -> Result<Option<Value>> {
         let Some(launcher) = &self.launcher else {
             return Ok(None);
         };
         let mut adapters = vec![];
         for b in &mut self.bindings {
+            if b.journal.phase == Phase::PanelActive {
+                adapters.push(b.report());
+                continue;
+            }
+            if let Some(profile) = &b.startup {
+                let owners = live.ok_or("missing embedded owner roster")?;
+                let bound = owners.bind_startup(profile, &b.store, &b.journal, retry,
+                    |v| verified(v, &b.node, &b.instance, &b.kind)).await;
+                match bound {
+                    Ok(Some(journal)) => {
+                        b.journal = journal;
+                        b.startup = None;
+                        adapters.push(b.report());
+                    }
+                    Ok(None) => (),
+                    Err(error) if retry => herder::qlog!("herder-http: OpenCode still unavailable: {error}"),
+                    Err(error) => return Err(error.into()),
+                }
+                continue;
+            }
             let args = json!({"node_ref":b.node});
             let discovery = async {
                 if readers.is_empty() {
@@ -207,11 +309,31 @@ impl Ownership {
                 return Err("production adapter unavailable or mismatched".into());
             }
             b.journal = b.store.lifecycle(&b.journal, || Ok(Step::PanelBound))?;
-            adapters.push(json!({"node":b.node,"instance":b.instance,"harness":b.kind,"owner":"rust","generation":b.journal.generation}));
+            b.startup = None;
+            adapters.push(b.report());
         }
         Ok(Some(
             json!({"launcher":"rust","generation":launcher.generation,"adapters":adapters}),
         ))
+    }
+
+    pub async fn refresh(
+        &mut self,
+        live: Option<LiveOwners>,
+        primary: &Peer,
+        readers: crate::preflight::Readers,
+        report: tokio::sync::watch::Sender<Option<Value>>,
+    ) {
+        let Some(live) = live else { return };
+        while self.embedded_opencode() {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            match self.bind(primary, &readers(), Some(&live), true).await {
+                Ok(value) => {
+                    report.send_replace(value);
+                }
+                Err(error) => herder::qlog!("herder-http: owner refresh failed: {error}"),
+            }
+        }
     }
 
     pub fn activate(&self) -> io::Result<()> {
@@ -228,6 +350,11 @@ impl Ownership {
         Ok(())
     }
 
+    pub fn active_panels(&self) -> Vec<String> {
+        self.bindings.iter().filter(|b| b.journal.phase == Phase::PanelActive)
+            .map(|b| b.store.journal_name().to_owned()).collect()
+    }
+
     pub fn finish(self) -> Result<()> {
         if let Some(path) = self.activation
             && path.try_exists()?
@@ -235,9 +362,25 @@ impl Ownership {
             fs::remove_file(path)?;
         }
         for b in self.bindings {
+            #[cfg(all(test, target_os = "linux"))]
+            if b.instance == "second" && let Some(reached) = &self.before_exit {
+                reached.send(()).unwrap();
+                loop {
+                    std::thread::park();
+                }
+            }
             b.store.lifecycle(&b.journal, || Ok(Step::PanelExited))?;
+            if b.journal.phase == Phase::PanelActive {
+                self.drain.panel_exited();
+            }
         }
         Ok(())
+    }
+}
+
+impl Binding {
+    fn report(&self) -> Value {
+        json!({"node":self.node,"instance":self.instance,"harness":self.kind,"owner":"rust","generation":self.journal.generation})
     }
 }
 
@@ -252,6 +395,17 @@ fn verified(v: &Value, node: &str, id: &str, kind: &str) -> bool {
         && row.get("availability").is_none_or(|a| a == "available")
 }
 
+/// Effect: ends the runners of all owners within `left` and names the ones that did not leave.
+pub fn dismiss_runners(left: std::time::Duration) {
+    use herder::adapters::ahap;
+    let started = std::time::Instant::now();
+    let stuck = ahap::dismiss_all(ahap::patience(left));
+    herder::qlog!(
+        "herder-http: runners dismissed in {} ms, still there: {stuck:?}",
+        started.elapsed().as_millis()
+    );
+}
+
 pub fn shutdown(enabled: bool) -> io::Result<impl Future<Output = ()>> {
     use tokio::signal::unix::{SignalKind, signal};
     let term = enabled
@@ -263,6 +417,8 @@ pub fn shutdown(enabled: bool) -> io::Result<impl Future<Output = ()>> {
         } else {
             let _ = tokio::signal::ctrl_c().await;
         }
+        // A running callback scan must not hold the stop for its whole pass.
+        herder::local_owner::stop_callback_scans();
     })
 }
 
@@ -314,5 +470,21 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod owner_default_tests {
+    use super::owner_enabled;
+
+    #[test]
+    fn rust_is_default_when_state_dir_is_configured() {
+        assert!(owner_enabled(None, true));
+        assert!(!owner_enabled(None, false));
+        assert!(owner_enabled(Some("rust"), false));
+        assert!(!owner_enabled(Some("ts"), true));
+        assert!(!owner_enabled(Some(""), true));
+        assert!(super::fail_open_claim(false));
+        assert!(!super::fail_open_claim(true));
     }
 }

@@ -1,9 +1,78 @@
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
     process::{Command, Stdio},
 };
+
+#[test]
+fn configured_qoder_prefix() {
+    use herder::adapters::external_registry::{Backend, Registry};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let runner = root.join("runner");
+    let configured = root.join("configured");
+    let session = root.join("session");
+    let projects = root.join("projects/work");
+    for dir in [&runner, &configured, &session, &projects] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let row = json!({"type":"user","cwd":session,"message":{"content":"Inspect"}});
+    fs::write(projects.join("qs_test.jsonl"), format!("{row}\n")).unwrap();
+    let cli = root.join("cli");
+    let src = root.join("cli.rs");
+    fs::write(
+        &src,
+        r#"fn main() {
+        let args: Vec<_> = std::env::args().skip(1).collect();
+        let name = if args.ends_with(&["--version".into()]) { "version" }
+            else if args.ends_with(&["--list-models".into()]) {
+                println!("MODEL\nUltimate\nLite"); "catalog"
+            } else { "resume" };
+        let marker = std::env::var("FAKE_QODER_MARKER").unwrap();
+        std::fs::write(name, format!("{marker}\0{}", args.join("\0"))).unwrap();
+    }"#,
+    )
+    .unwrap();
+    assert!(Command::new("rustc")
+        .arg(src)
+        .arg("-o")
+        .arg(&cli)
+        .status()
+        .unwrap()
+        .success());
+    let config = json!([{
+        "harness":"qoder", "command":env!("CARGO_BIN_EXE_herder_qoder_ahap"), "cwd":runner,
+        "env":{"HOME":root,"QODER_DIR":root,"QODER_BIN":cli,"QODER_CWD":configured,
+               "FAKE_QODER_MARKER":"dummy","QODER_ARGS":json!(["--dummy", "a b;$HOME"]).to_string()}
+    }]);
+    let client = Registry::parse(Some(&config.to_string()))
+        .unwrap()
+        .candidate("qoder", "fixture", Backend::Rust, root)
+        .unwrap()
+        .connect(&[])
+        .unwrap();
+    assert_eq!(
+        client.call("listModels", json!({})).unwrap(),
+        json!(["Ultimate", "Lite"])
+    );
+    let send = json!({"id":"qs_test","options":{"message":"Continue"}});
+    assert_eq!(client.call("sendMessage", send).unwrap()["ok"], true);
+    client.stop_verified().unwrap();
+    for (path, tail) in [
+        (configured.join("version"), "--version"),
+        (configured.join("catalog"), "--list-models"),
+        (
+            session.join("resume"),
+            "-p\0Continue\0--resume\0qs_test\0--output-format\0json",
+        ),
+    ] {
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            format!("dummy\0--dummy\0a b;$HOME\0{tail}")
+        );
+    }
+}
 
 #[test]
 fn qoder_stdio() {
@@ -63,7 +132,12 @@ fn qoder_stdio() {
     assert_eq!(rpc!("initialize",{"harness":"qoder","ahapVersion":"0.1"})["harness"], "qoder");
     assert!(rpc!("init", {}).is_null());
     assert_eq!(rpc!("listModels", {}), json!(["Ultimate", "Lite"]));
-    assert_eq!(rpc!("listSessions", {}).as_array().unwrap().len(), 2);
+    let sessions = rpc!("listSessions", {});
+    let sessions = sessions.as_array().unwrap();
+    assert_eq!(sessions.len(), 3);
+    // Qoder keeps a fallback session even when every transcript line is malformed.
+    let bad = sessions.iter().find(|s| s["id"] == "bad").unwrap();
+    assert_eq!(bad["title"], "Untitled Qoder session");
     assert_eq!(rpc!("getSession",{"id":"qs_test"})["model"], "Lite");
     assert_eq!(rpc!("getSessionMessages",{"id":"qs_test","limit":1})[0]["id"], "reply");
     assert_eq!(rpc!("resumeSession",{"id":"missing"})["ok"], false);

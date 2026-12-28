@@ -1,0 +1,253 @@
+{
+ "mcp_first": {
+  "location": {
+   "directory": "/home/u/work/other"
+  },
+  "data": []
+ },
+ "skill_first": {
+  "location": {
+   "directory": "/home/u/work/other"
+  },
+  "data": [
+   {
+    "id": "opencode",
+    "name": "OpenCode",
+    "description": "Use this skill for any question about OpenCode itself, inclu",
+    "path": "skill://opencode/SKILL.md",
+    "content": "BODY"
+   },
+   {
+    "id": "report",
+    "name": "Report",
+    "description": "Use when the user wants to report an opencode issue or bug. ",
+    "path": "skill://report/SKILL.md",
+    "content": "BODY"
+   }
+  ]
+ },
+ "missing": {
+  "_tag": "LocationNotFoundError",
+  "location": {
+   "directory": "/nonexistent/x"
+  },
+  "message": "Location not found: /nonexistent/x"
+ },
+ "mcp_project": {
+  "location": {
+   "directory": "/home/u/work/proj/sub"
+  },
+  "data": [
+   {
+    "name": "both",
+    "status": {
+     "status": "disabled"
+    }
+   },
+   {
+    "name": "glob",
+    "status": {
+     "status": "disabled"
+    },
+    "integrationID": "mcp_cb529d9d60467fbc"
+   },
+   {
+    "name": "nobin",
+    "status": {
+     "status": "failed",
+     "error": "NotFound: ChildProcess.spawn (/opt/none/absent-bin --key SECRET)"
+    }
+   },
+   {
+    "name": "proj",
+    "status": {
+     "status": "failed",
+     "error": "Version negotiation probe failed: ECONNREFUSED: Unable to connect. Is the computer able to access the url?"
+    },
+    "integrationID": "mcp_0bdae4ba84085b11"
+   },
+   {
+    "name": "rt",
+    "status": {
+     "status": "disabled"
+    },
+    "integrationID": "mcp_355689ec9ecdaabe"
+   }
+  ]
+ },
+ "mcp_default": {
+  "location": {
+   "directory": "/home/u"
+  },
+  "data": []
+ },
+ "config_project": [
+  {
+   "type": "document",
+   "path": "/home/u/.config/opencode/opencode.json",
+   "info": {
+    "mcp": {
+     "servers": {
+      "glob": {
+       "type": "remote",
+       "url": "http://127.0.0.1:9/mcp?k=SECRET",
+       "headers": {
+        "Authorization": "Bearer SECRET"
+       },
+       "disabled": true
+      },
+      "both": {
+       "type": "local",
+       "command": [
+        "true",
+        "SECRET"
+       ],
+       "environment": {
+        "T": "SECRET"
+       },
+       "disabled": true
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "directory",
+   "path": "/home/u/.config/opencode"
+  },
+  {
+   "type": "document",
+   "path": "/home/u/work/proj/opencode.json",
+   "info": {
+    "mcp": {
+     "servers": {
+      "proj": {
+       "type": "remote",
+       "url": "http://127.0.0.1:9/mcp?token=SECRET",
+       "headers": {
+        "X": "SECRET"
+       }
+      },
+      "nobin": {
+       "type": "local",
+       "command": [
+        "/opt/none/absent-bin",
+        "--key",
+        "SECRET"
+       ]
+      },
+      "both": {
+       "type": "local",
+       "command": [
+        "true"
+       ],
+       "disabled": true
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "directory",
+   "path": "/home/u/work/proj/.opencode"
+  }
+ ],
+ "config_default": [
+  {
+   "type": "document",
+   "path": "/home/u/.config/opencode/opencode.json",
+   "info": {
+    "mcp": {
+     "servers": {
+      "glob": {
+       "type": "remote",
+       "url": "http://127.0.0.1:9/mcp?k=SECRET",
+       "headers": {
+        "Authorization": "Bearer SECRET"
+       },
+       "disabled": true
+      },
+      "both": {
+       "type": "local",
+       "command": [
+        "true",
+        "SECRET"
+       ],
+       "environment": {
+        "T": "SECRET"
+       },
+       "disabled": true
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "directory",
+   "path": "/home/u/.config/opencode"
+  }
+ ],
+ "skill_project": {
+  "location": {
+   "directory": "/home/u/work/proj/sub"
+  },
+  "data": [
+   {
+    "id": "opencode",
+    "name": "OpenCode",
+    "description": "Use this skill for any question about OpenCode itself, inclu",
+    "path": "skill://opencode/SKILL.md",
+    "content": "BODY"
+   },
+   {
+    "id": "report",
+    "name": "Report",
+    "description": "Use when the user wants to report an opencode issue or bug. ",
+    "path": "skill://report/SKILL.md",
+    "content": "BODY"
+   },
+   {
+    "id": "browser",
+    "name": "Browser",
+    "description": "Use the in-app browser: open and read pages, click and fill ",
+    "path": "skill://browser/SKILL.md",
+    "content": "BODY"
+   },
+   {
+    "id": "ga",
+    "name": "ga",
+    "description": "d",
+    "path": "/home/u/.agents/skills/ga/SKILL.md",
+    "content": "BODY"
+   },
+   {
+    "id": "pa",
+    "name": "pa",
+    "description": "d",
+    "path": "/home/u/work/proj/.opencode/skills/pa/SKILL.md",
+    "content": "BODY"
+   }
+  ]
+ },
+ "skill_default": {
+  "location": {
+   "directory": "/home/u"
+  },
+  "data": [
+   {
+    "id": "opencode",
+    "name": "OpenCode",
+    "description": "Use this skill for any question about OpenCode itself, inclu",
+    "path": "skill://opencode/SKILL.md",
+    "content": "BODY"
+   },
+   {
+    "id": "report",
+    "name": "Report",
+    "description": "Use when the user wants to report an opencode issue or bug. ",
+    "path": "skill://report/SKILL.md",
+    "content": "BODY"
+   }
+  ]
+ }
+}

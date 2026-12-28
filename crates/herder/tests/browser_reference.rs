@@ -341,7 +341,7 @@ async fn exercise() {
     };
     tokio::task::spawn_blocking(move || {
         let client = AhapClient::open_lazy_init(cfg).unwrap();
-        check_profile(client.capabilities().clone()).unwrap();
+        check_profile((*client.capabilities()).clone()).unwrap();
         for current in ["first", "updated"] {
             fresh.store(current == "updated", Ordering::SeqCst);
             let rows = client

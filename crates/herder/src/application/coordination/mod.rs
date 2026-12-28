@@ -7,9 +7,52 @@ use std::{
     time::Duration,
 };
 
+pub mod channel;
+#[cfg(unix)]
+pub mod channel_store;
 pub mod coordinator;
+#[cfg(unix)]
+pub mod first_answer;
+pub mod first_facts;
+pub mod goals;
+pub mod hand_out;
+pub mod harness_lists;
+#[cfg(unix)]
+pub mod handover;
+#[cfg(unix)]
+pub mod letter_judge;
+pub mod lessons;
+pub mod limit_relay;
+pub mod mailbox;
+#[cfg(unix)]
+pub mod mailbox_address;
+pub mod mailbox_cold;
+pub mod mailbox_choice;
+pub mod mailbox_home;
+#[cfg(unix)]
+pub mod mailbox_page;
+#[cfg(unix)]
+pub(crate) mod mailbox_marks;
+#[cfg(unix)]
+mod mailbox_notice;
+#[cfg(unix)]
+pub mod mailbox_said;
+pub mod mailbox_session;
+pub mod mailbox_view;
+#[cfg(unix)]
+pub mod mailbox_wake;
+#[cfg(unix)]
+pub(crate) mod newcomers;
+pub mod offers;
+pub mod memory_check;
 pub mod notes;
+#[cfg(unix)]
 pub mod project_memory;
+pub mod take;
+pub mod turn_end;
+pub mod worker_models;
+#[cfg(unix)]
+pub mod worker_limits;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -49,7 +92,8 @@ fn now_ms() -> i64 {
     chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp_millis()
 }
 
-fn timestamp(ms: i64) -> String {
+/// A moment as the mail files write it.
+pub fn timestamp(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms)
         .expect("bounded coordination timestamp")
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)

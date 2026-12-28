@@ -20,7 +20,8 @@ pub(super) fn native_warning(raw: Option<&str>) -> Option<Value> {
 
 impl ScopedAuthority {
     /// Finalize and read a delivery task using the authoritative store. The
-    /// terminal status/result are persisted together and never overwritten.
+    /// terminal status/result are persisted together. A typed, provisional
+    /// admission readback may be refined only by its exact in-flight failed turn.
     /// The authenticated principal needs the exact session read grant.
     pub fn get_delivery_task(
         &self,
@@ -125,20 +126,14 @@ impl ScopedAuthority {
                                 "resolve the authorized HumanStop hold before using a new request key",
                             )
                         } else if diagnostic["outcome"] == "rejected" {
-                            (
-                                "adapter_refused",
-                                None,
-                                "check the configured adapter and request before using a new request key",
-                            )
+                            let (field, expected) = crate::error::refusal_advice(diagnostic["reason"].as_str());
+                            ("adapter_refused", field, expected)
                         } else {
                             return Err(GateError::Store);
                         };
                         serde_json::to_value(Diagnostic {
                             code,
-                            reason: diagnostic
-                                .get("reason")
-                                .and_then(|v| v.as_str())
-                                .and_then(crate::error::safe_refusal_reason),
+                            reason: crate::error::recovered_delivery_reason(&diagnostic),
                             field,
                             received: None,
                             expected: Some(vec![expected]),
@@ -157,10 +152,7 @@ impl ScopedAuthority {
                 "confirmed" => {
                     match load_native_receipt(&tx, &binding).map_err(|_| GateError::Store)? {
                         StoredReceipt::Found(receipt) => {
-                            let mut body = json!({"outcome":"confirmed","native_receipt_id":receipt.native_id});
-                            if let Some(warning) = native_warning(stored.as_deref()) {
-                                body["warning"] = warning;
-                            }
+                            let body = json!({"outcome":"confirmed","native_receipt_id":receipt.native_id});
                             Some(CallToolResult::structured(body))
                         }
                         StoredReceipt::Unknown => Some(CallToolResult::structured_error(
@@ -178,10 +170,12 @@ impl ScopedAuthority {
                     // receipt projection before persisting a transition.
                     return Err(GateError::Busy);
                 }
-                if let (Some(decision), Some(mut body)) =
-                    (&decision, result.structured_content.clone())
+                let warning = native_warning(stored.as_deref());
+                if (decision.is_some() || warning.is_some())
+                    && let Some(mut body) = result.structured_content.clone()
                 {
-                    body["settingsDecision"] = decision.clone();
+                    if let Some(decision) = &decision { body["settingsDecision"] = decision.clone(); }
+                    if let Some(warning) = warning { body["warning"] = warning; }
                     result = if result.is_error == Some(true) {
                         CallToolResult::structured_error(body)
                     } else {

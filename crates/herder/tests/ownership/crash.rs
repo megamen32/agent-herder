@@ -1,18 +1,12 @@
+#[path = "../support/fixture_root.rs"]
+mod fixture_root;
 use super::*;
 use crate::domain::address::{Availability, NodeRef, SessionRef};
 use crate::domain::resource::{Attachment, ResourceDescriptor, ResourceKind};
 use crate::ownership::manifest::{AuthorityRoute, ResourceMarker, StorageId, StorageMarker};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 fn fixture() -> (std::path::PathBuf, StorageAuthority) {
-    let root = std::env::temp_dir().join(format!(
-        "herder-crash-claim-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let root = std::env::temp_dir().join(fixture_root::unique("herder-crash-claim"));
     let resource_dir = root.join("resources/r");
     fs::create_dir_all(&resource_dir).unwrap();
     let authority = StorageAuthority {

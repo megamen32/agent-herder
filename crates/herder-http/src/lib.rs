@@ -3,6 +3,16 @@
 #[cfg(unix)]
 pub mod authority_channel;
 pub mod fleet_api;
+pub mod history;
+#[cfg(unix)]
+pub mod lease_hold;
+pub mod mailbox;
+#[cfg(unix)]
+pub mod mailbox_first;
+pub mod mailbox_limit;
+#[cfg(unix)]
+pub mod mailbox_said;
+pub mod primary;
 
 /// Collect the trusted owner profiles passed to the HTTP runtime.
 pub fn profile_paths(args: &[&str]) -> Result<Vec<std::path::PathBuf>, &'static str> {
@@ -19,6 +29,7 @@ pub fn profile_paths(args: &[&str]) -> Result<Vec<std::path::PathBuf>, &'static 
             | "--auth-config"
             | "--web-root"
             | "--public-origin"
+            | "--owner-profile-list"
             | "--issue-oauth-token" => {
                 index += 2;
             }
@@ -40,14 +51,13 @@ use axum::{
 };
 use herder::{
     auth::identity::{ConnectionIdentity, OAuthAuthority, OAuthPolicy, authenticate_oauth_request},
-    mcp::{catalog, transport::ApplicationPort},
+    mcp::{catalog, transport::{ApplicationPort, window}},
 };
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, ListToolsResult,
-        PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig, Tool,
-        ToolAnnotations,
+        PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig,
     },
     service::RequestContext,
     transport::streamable_http_server::{
@@ -139,8 +149,11 @@ struct HttpServer {
     app: Arc<dyn ApplicationPort>,
 }
 impl ServerHandler for HttpServer {
+    herder::hand_out_guide!();
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        ServerConfig::new(ServerCapabilities::builder().enable_tools()
+            .enable_resources().enable_skills().enable_prompts().build())
+            .with_instructions(herder::mcp::transport::guide::INSTRUCTIONS)
             .with_server_info(Implementation::new("agent-herder", "0.1.0"))
     }
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
@@ -156,18 +169,7 @@ impl ServerHandler for HttpServer {
             return Err(ErrorData::invalid_params("unknown cursor", None));
         }
         let result = ListToolsResult {
-            tools: catalog::discovery()
-            .into_iter()
-            .map(|d| {
-                let mut tool = Tool::new(
-                    d.name,
-                    d.description,
-                    d.input_schema.as_object().expect("schema object").clone(),
-                );
-                tool.annotations = Some(ToolAnnotations::new().read_only(d.read_only_hint));
-                tool
-            })
-            .collect(),
+            tools: herder::mcp::transport::tools(),
             ..Default::default()
         };
         Ok(result)
@@ -187,7 +189,7 @@ impl ServerHandler for HttpServer {
         let raw_input = Value::Object(request.arguments.clone().unwrap_or_default());
         let deprecated = catalog::legacy_deprecation(&request.name, &raw_input);
         if let Some(deprecated) = &deprecated {
-            eprintln!(
+            herder::qlog!(
                 "deprecated herder MCP tool caller=oauth tool={} use={} removed_after={}",
                 request.name,
                 deprecated["use"].as_str().unwrap_or("unknown"),
@@ -207,6 +209,9 @@ impl ServerHandler for HttpServer {
                 json!({"code":"self_binding_required","effect":"none"}),
             )
             .into());
+        }
+        if matches!(&parsed.request, catalog::Request::Coordination { name, .. } if *name == window::TOOL) {
+            return Ok(window::opened().into());
         }
         let result = self
             .app

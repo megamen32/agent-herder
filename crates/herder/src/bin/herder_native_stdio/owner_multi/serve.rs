@@ -1,0 +1,570 @@
+use super::*;
+use super::roster::Roster;
+use herder::application::scoped_stop::{
+    automation_driver::{self, GrowableDriver},
+    mcp_task_server::node_list_slots::configured_node_list_slots,
+    wait_automation::DependencyRegistry,
+};
+use std::collections::HashMap;
+use crate::local_owner::owner_refresh::{plan::Seat, runner::Launch};
+use herder::adapters::ahap::{ReplaceError, RunnerLaunch};
+use herder::workflows::{InstanceSource, publish_running_source};
+use std::time::Duration;
+
+#[path = "publication.rs"]
+mod publication;
+
+/// Why a runner swap did not happen.
+#[derive(Debug)]
+pub enum SwapError {
+    /// Another swap or a call in flight outlasted the patience. Not a failure: try again.
+    Busy,
+    /// The new runner started but was rolled back: the old one was stopped and started again.
+    Refused(String),
+    Failed(String),
+}
+
+/// The planner's view of one running owner.
+fn seat_of(binding: &BoundOwner) -> Seat {
+    Seat {
+        instance: binding.instance.instance_id.clone(),
+        principal: binding.policy.principal.0.clone(),
+        fingerprint: binding.seat.fingerprint.clone(),
+        launch: binding.seat.ahap.as_ref().map(|client| Launch {
+            executable: client.runner_executable(),
+            args: client.runner_args(),
+        }),
+        available: binding.adapter_available,
+        runner: binding.seat.runner(),
+        reason: binding.startup_reason.clone(),
+    }
+}
+
+/// Pure: whether one more owner may join a running process. All owners share
+/// one principal, each instance appears once, and the owner limit holds.
+pub(super) fn admissible(
+    existing: &[(&str, &str)],
+    new: (&str, &str),
+) -> Result<(), &'static str> {
+    if existing.len() >= automation_driver::MAX_AUTOMATION_OWNERS {
+        return Err("invalid_owner_count");
+    }
+    if existing.first().is_some_and(|(principal, _)| *principal != new.0) {
+        return Err("ambiguous_owner_profile");
+    }
+    if existing.iter().any(|(_, instance)| *instance == new.1) {
+        return Err("duplicate_instance");
+    }
+    Ok(())
+}
+
+/// Session-list limits per canonical host. The last profile of a host wins.
+fn list_configs(profiles: &[OpenedOwner]) -> HashMap<String, serde_json::Value> {
+    profiles
+        .iter()
+        .filter_map(|p| {
+            p.owner
+                .session_list_node_slots
+                .clone()
+                .map(|v| (canonical_host_id(&p.owner.node).to_owned(), v))
+        })
+        .collect()
+}
+
+/// Node-wide limits shared by every owner of one canonical host, so an owner
+/// added later draws from the same semaphores as the owners at start.
+#[derive(Default)]
+pub(super) struct NodeLimits {
+    slots: HashMap<String, Arc<tokio::sync::Semaphore>>,
+    list_slots: HashMap<String, Arc<tokio::sync::Semaphore>>,
+}
+
+impl NodeLimits {
+    fn apply(
+        &mut self,
+        binding: &mut BoundOwner,
+        list_config: &HashMap<String, serde_json::Value>,
+    ) {
+        let host = canonical_host_id(&binding.instance.node.0).to_owned();
+        let slots = self
+            .slots
+            .entry(host.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(8)))
+            .clone();
+        let list_slots = self
+            .list_slots
+            .entry(host.clone())
+            .or_insert_with(|| {
+                Arc::new(tokio::sync::Semaphore::new(configured_node_list_slots(
+                    list_config.get(&host),
+                )))
+            })
+            .clone();
+        binding.server.set_node_slots(slots);
+        binding.server.set_node_list_slots(list_slots);
+    }
+}
+
+/// Builds one owner from its profile. A profile whose adapter fails to start
+/// comes up as an unavailable owner, so the other owners keep serving.
+fn build_one(
+    profile: OpenedOwner,
+    registry: Arc<DependencyRegistry>,
+    runtime: &tokio::runtime::Handle,
+) -> Result<BoundOwner, String> {
+    let fingerprint = profile.fingerprint.clone();
+    let ahap_runner = crate::local_owner::owner_refresh::run::runs_ahap(&profile.owner);
+    let seat = move |mut binding: BoundOwner| {
+        binding.seat.fingerprint = fingerprint.clone();
+        binding.seat.ahap_runner = ahap_runner;
+        binding
+    };
+    let fallback = profile.clone();
+    let harness = profile.owner.kind.clone();
+    let instance = profile.owner.instance.clone();
+    let result = if profile.owner.is_extra_harness() {
+        super::super::owner_unavailable::build(profile, registry.clone())
+    } else if profile.owner.has_native_codex_binding() {
+        owner_launch::build_with_registry(profile, registry.clone())
+    } else if owner_launch::has_native_opencode_binding(&profile.owner) {
+        runtime.block_on(owner_native_opencode::build(profile, registry.clone()))
+    } else {
+        owner_opencode::build_with_registry(profile, registry.clone())
+    }
+    .map_err(|error| error.to_string());
+    match result {
+        Ok(binding) => Ok(seat(binding)),
+        Err(error) => {
+            let reason = error.to_string();
+            herder::qlog!(
+                "owner adapter startup unavailable harness={} instance={} cause={reason}",
+                harness, instance
+            );
+            super::super::owner_unavailable::build_with_reason(fallback, registry, reason)
+                .map(seat)
+                .map_err(|error| error.to_string())
+        }
+    }
+}
+
+/// Capture the actual launch profile, before it is consumed by the owner builder.
+fn launched_source(profile: &OpenedOwner) -> InstanceSource {
+    InstanceSource::launched(&profile.owner.instance, &profile.owner.ahap_env, &profile.owner.code_home)
+}
+
+/// What a multi-owner start produces before anything serves.
+struct Assembled {
+    bindings: Vec<BoundOwner>,
+    registry: Arc<DependencyRegistry>,
+    driver: GrowableDriver,
+    limits: NodeLimits,
+}
+
+async fn assemble(
+    mut profiles: Vec<OpenedOwner>,
+) -> Result<Assembled, Box<dyn std::error::Error>> {
+    let principal = &profiles
+        .first()
+        .ok_or("owner profiles required")?
+        .owner
+        .principal;
+    let mut instances = HashSet::new();
+    // Validate the complete set before starting any adapter.
+    for profile in &profiles {
+        let native_binding = profile.owner.is_extra_harness()
+            || profile.owner.has_native_codex_binding()
+            || owner_launch::has_native_opencode_binding(&profile.owner);
+        if &profile.owner.principal != principal
+            || (!native_binding && !profile.owner.has_ahap_runner())
+            || !instances.insert(profile.owner.instance.clone())
+        {
+            return Err(
+                "multi-owner requires one principal and distinct AHAP instance refs".into(),
+            );
+        }
+    }
+    // Match the legacy store's first Codex owner when profiles share a database.
+    let mut codex: Vec<_> = profiles
+        .iter_mut()
+        .filter(|profile| profile.legacy_workflow_owner)
+        .collect();
+    codex.sort_by(|a, b| a.owner.instance.cmp(&b.owner.instance));
+    let mut databases = HashSet::new();
+    for profile in codex {
+        profile.legacy_workflow_owner = databases.insert(profile.database.clone());
+    }
+    let registry = Arc::new(DependencyRegistry::new());
+    // Read before the profiles move into their owners.
+    let message_prefix = profiles
+        .iter()
+        .find_map(|profile| profile.owner.callback_message_prefix.clone());
+    let list_config = list_configs(&profiles);
+    let sources: Vec<_> = profiles.iter().map(launched_source).collect();
+    // Independent owner handshakes share wall-clock startup time. Keep the
+    // MCP runtime free to drive async native owners while AHAP waits on pipes.
+    let runtime = tokio::runtime::Handle::current();
+    let pending = profiles
+        .into_iter()
+        .map(|profile| {
+            let registry = registry.clone();
+            let runtime = runtime.clone();
+            tokio::task::spawn_blocking(move || build_one(profile, registry, &runtime))
+        })
+        .collect::<Vec<_>>();
+    // Join every startup before propagating a static configuration failure.
+    let results = futures_util::future::join_all(pending).await;
+    let mut limits = NodeLimits::default();
+    let mut bindings = Vec::with_capacity(results.len());
+    for result in results {
+        let mut binding = result??;
+        limits.apply(&mut binding, &list_config);
+        bindings.push(binding);
+    }
+    registry.configure(bindings.iter().map(|b| b.source.clone()).collect())?;
+    crate::local_owner::configure_callback_delivery(bindings.iter(), message_prefix);
+    for (binding, source) in bindings.iter().zip(sources) {
+        if binding.adapter_available { publish_running_source(source); }
+    }
+    let driver = automation_driver::start_growable(
+        bindings.iter().map(BoundOwner::driver_owner).collect(),
+    )?;
+    Ok(Assembled {
+        bindings,
+        registry,
+        driver,
+        limits,
+    })
+}
+
+/// The owners of one multi-owner process. `add` starts one more while the
+/// process serves; each request reads the owners as they are at that moment.
+#[derive(Clone)]
+pub struct LiveOwners {
+    retries: Arc<std::sync::RwLock<HashMap<String, String>>>,
+    desired_profiles: Arc<std::sync::RwLock<Option<std::collections::HashMap<String, String>>>>,
+    roster: Arc<Roster<BoundOwner>>,
+    caller_instances: Arc<std::sync::RwLock<Option<std::collections::HashSet<String>>>>,
+    registry: Arc<DependencyRegistry>,
+    driver: Arc<GrowableDriver>,
+    waker: super::super::owner_callbacks::CallbackWaker,
+    limits: Arc<std::sync::Mutex<NodeLimits>>,
+    admission: Arc<tokio::sync::Mutex<()>>,
+    runtime: tokio::runtime::Handle,
+}
+
+/// Pure: an owner counts as a caller when no owner list was loaded yet, or when
+/// the list names its instance. A removed runner is not in the list any more.
+fn caller_owner_counts(
+    caller_instances: Option<&std::collections::HashSet<String>>,
+    instance_id: &str,
+) -> bool {
+    caller_instances.is_none_or(|ids| ids.contains(instance_id))
+}
+
+impl LiveOwners {
+    pub(crate) fn set_desired_profiles(&self, profiles: std::collections::HashMap<String, String>) {
+        *self.desired_profiles.write().unwrap_or_else(|e| e.into_inner()) = Some(profiles);
+    }
+
+    // Removed runners stay alive until restart, but cannot vouch for new callers.
+    pub(crate) fn set_caller_instances(&self, instances: std::collections::HashSet<String>) {
+        *self.caller_instances.write().unwrap_or_else(|e| e.into_inner()) = Some(instances);
+    }
+
+    /// Match the harness, node and principal of an admitted, still configured owner.
+    pub fn any_caller_owner(&self, matches: impl Fn(&str, &str, &str) -> bool) -> bool {
+        let owners = self.roster.owners();
+        let configured = self.caller_instances.read().unwrap_or_else(|e| e.into_inner());
+        owners.iter().any(|b| {
+            caller_owner_counts(configured.as_ref(), &b.instance.instance_id)
+                && matches(&b.harness, &b.instance.node.0, &b.policy.principal.0)
+        })
+    }
+
+    /// A handler over the owners as they are now.
+    pub fn server_handler(&self) -> impl ServerHandler + use<> {
+        MultiOwner {
+            bindings: self.roster.owners(),
+        }
+    }
+
+    /// The owner that answers when no single owner is named.
+    pub fn primary(&self) -> Arc<ScopedTaskServer> {
+        Arc::new(primary_of(&self.roster.owners()).server.clone())
+    }
+
+    /// (node, instance, harness, server) of each owner as they are now.
+    pub fn readers(&self) -> Vec<(String, String, String, ScopedTaskServer)> {
+        self.roster
+            .owners()
+            .iter()
+            .map(|b| {
+                (
+                    b.instance.node.0.clone(),
+                    b.instance.instance_id.clone(),
+                    b.harness.clone(),
+                    b.server.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// Starts one more owner. Nothing is left half added on error: the owner is
+    /// pushed to the roster last, after every registration has succeeded.
+    pub async fn add(&self, profile: OpenedOwner) -> Result<(), String> {
+        self.check_add(&profile.owner.principal, &profile.owner.instance)?;
+        let list_config = list_configs(std::slice::from_ref(&profile));
+        let source = launched_source(&profile);
+        let registry = self.registry.clone();
+        let runtime = self.runtime.clone();
+        let mut binding = tokio::task::spawn_blocking(move || build_one(profile, registry, &runtime))
+            .await
+            .map_err(|error| error.to_string())??;
+        if !binding.adapter_available {
+            return Err(unavailable_reason(&binding));
+        }
+        let _admission = self.admission.lock().await;
+        self.check_add(&binding.policy.principal.0, &binding.instance.instance_id)?;
+        self.admit_new(&mut binding, &list_config)?;
+        self.roster.push(binding);
+        publish_running_source(source);
+        super::port::FleetPort::attach(&self.roster);
+        Ok(())
+    }
+
+    fn check_add(&self, principal: &str, instance: &str) -> Result<(), String> {
+        let current = self.roster.owners();
+        let existing: Vec<(&str, &str)> = current
+            .iter()
+            .map(|b| (b.policy.principal.0.as_str(), b.instance.instance_id.as_str()))
+            .collect();
+        admissible(&existing, (principal, instance)).map_err(str::to_owned)
+    }
+
+    fn admit_new(&self, binding: &mut BoundOwner, list_config: &HashMap<String, serde_json::Value>) -> Result<(), String> {
+        self.limits
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .apply(binding, list_config);
+        // The registry is the first registration: it can still refuse the owner.
+        self.registry
+            .add(binding.source.clone())
+            .map_err(str::to_owned)?;
+        self.driver
+            .add(binding.driver_owner())
+            .map_err(str::to_owned)?;
+        herder::application::completion::extend_callback_delivery(
+            crate::local_owner::callback_routes(std::iter::once(&*binding)),
+        );
+        self.waker.admit(binding);
+        Ok(())
+    }
+
+    /// The owners as the planner sees them now.
+    pub fn seats(&self) -> Vec<Seat> {
+        self.roster.owners().iter().map(|binding| seat_of(binding)).collect()
+    }
+
+    /// Replaces the runner behind one owner. Runs off the async runtime: the wait for a call in
+    /// flight blocks.
+    pub async fn swap(&self, instance: &str, launch: Launch, patience: Duration) -> Result<(), SwapError> {
+        let owner = self
+            .roster
+            .owners()
+            .iter()
+            .find(|binding| binding.instance.instance_id == instance)
+            .cloned()
+            .ok_or_else(|| SwapError::Failed("no such owner".into()))?;
+        let client = owner
+            .seat
+            .ahap
+            .clone()
+            .ok_or_else(|| SwapError::Failed("owner has no AHAP runner".into()))?;
+        let replacement = RunnerLaunch { executable: launch.executable, args: launch.args };
+        let result = tokio::task::spawn_blocking(move || client.replace_runner(replacement, patience))
+            .await
+            .map_err(|error| SwapError::Failed(error.to_string()))?;
+        match result {
+            Ok(()) => Ok(()),
+            Err(ReplaceError::Busy) => Err(SwapError::Busy),
+            Err(error @ ReplaceError::RolledBack(_)) => Err(SwapError::Refused(error.to_string())),
+            Err(error) => Err(SwapError::Failed(error.to_string())),
+        }
+    }
+
+    /// Rebuilds one owner from its profile. Nothing changes unless the new owner is available;
+    /// otherwise the old seat stays and the reason comes back.
+    pub async fn reconnect(&self, profile: OpenedOwner) -> Result<(), String> {
+        let instance = profile.owner.instance.clone();
+        let snapshot = self.roster.owners();
+        let index = snapshot
+            .iter()
+            .position(|binding| binding.instance.instance_id == instance)
+            .ok_or_else(|| "no such owner".to_owned())?;
+        let list_config = list_configs(std::slice::from_ref(&profile));
+        let source = launched_source(&profile);
+        let registry = self.registry.clone();
+        let runtime = self.runtime.clone();
+        let built = tokio::task::spawn_blocking(move || build_one(profile, registry, &runtime))
+            .await
+            .map_err(|error| error.to_string())?;
+        let binding = built?;
+        if !binding.adapter_available {
+            return Err(unavailable_reason(&binding));
+        }
+        let _admission = self.admission.lock().await;
+        if !Arc::ptr_eq(&snapshot[index], &self.roster.owners()[index]) {
+            return Err("owner changed during reconnect".into());
+        }
+        self.replace(index, binding, list_config, source)
+    }
+
+    fn replace(&self, index: usize, mut binding: BoundOwner, list_config: HashMap<String, serde_json::Value>, source: InstanceSource) -> Result<(), String> {
+        self.limits
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .apply(&mut binding, &list_config);
+        self.registry
+            .replace_after(binding.source.clone(), || self.driver.replace(binding.driver_owner()))
+            .map_err(str::to_owned)?;
+        herder::application::completion::extend_callback_delivery(
+            crate::local_owner::callback_routes(std::iter::once(&binding)),
+        );
+        self.waker.admit(&binding);
+        self.roster.replace_at(index, binding);
+        publish_running_source(source);
+        super::port::FleetPort::attach(&self.roster);
+        Ok(())
+    }
+}
+
+/// The reason an owner is not available: its startup failure.
+fn unavailable_reason(binding: &BoundOwner) -> String {
+    binding
+        .startup_reason
+        .clone()
+        .unwrap_or_else(|| "adapter unavailable".to_owned())
+}
+
+/// Pure: the index of the owner that answers for the process. The first one whose
+/// adapter is up, else the first one at all.
+fn primary_index(available: impl Iterator<Item = bool>) -> usize {
+    available.enumerate().find(|(_, up)| *up).map_or(0, |(index, _)| index)
+}
+
+fn primary_of(owners: &[Arc<BoundOwner>]) -> &BoundOwner {
+    &owners[primary_index(owners.iter().map(|owner| owner.adapter_available))]
+}
+
+pub async fn build_http(
+    profiles: Vec<OpenedOwner>,
+) -> Result<LiveOwners, Box<dyn std::error::Error>> {
+    let Assembled {
+        bindings,
+        registry,
+        driver,
+        limits,
+    } = assemble(profiles).await?;
+    let roster = Arc::new(Roster::new(bindings));
+    super::super::outboxes::start();
+    let waker = super::super::owner_callbacks::start(Arc::downgrade(&roster));
+    super::port::FleetPort::attach(&roster);
+    Ok(LiveOwners {
+        retries: Default::default(),
+        desired_profiles: Default::default(),
+        roster,
+        caller_instances: Arc::new(std::sync::RwLock::new(None)),
+        registry,
+        driver: Arc::new(driver),
+        waker,
+        limits: Arc::new(std::sync::Mutex::new(limits)),
+        admission: Arc::new(tokio::sync::Mutex::new(())),
+        runtime: tokio::runtime::Handle::current(),
+    })
+}
+
+pub async fn serve(profiles: Vec<OpenedOwner>) -> Result<(), Box<dyn std::error::Error>> {
+    let assembled = assemble(profiles).await?;
+    serve_bindings(assembled.bindings).await
+}
+pub(in super::super) async fn serve_bindings(
+    bindings: Vec<BoundOwner>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let roster = Arc::new(Roster::new(bindings));
+    let _waker = super::super::owner_callbacks::start(Arc::downgrade(&roster));
+    super::port::FleetPort::attach(&roster);
+    let owners = roster.owners();
+    if let Some(address) = std::env::var_os("AGENT_HERDER_WORKFLOW_HOOK_ADDR") {
+        let address = address.to_string_lossy().into_owned();
+        let secret = std::env::var_os("AGENT_HERDER_GITHUB_WEBHOOK_SECRET_FILE")
+            .map(std::path::PathBuf::from)
+            .ok_or("AGENT_HERDER_GITHUB_WEBHOOK_SECRET_FILE is required with workflow hooks")?;
+        let server = primary_of(&owners).server.clone();
+        super::super::owner_launch::start_workflow_hook_server(&address, secret, server).await?;
+    }
+    MultiOwner { bindings: owners }
+        .serve(rmcp::transport::stdio())
+        .await?
+        .waiting()
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn primary_is_the_first_owner_that_is_up() {
+        let cases: Vec<(Vec<bool>, usize)> = vec![
+            (vec![true], 0),
+            (vec![false, true, true], 1),
+            (vec![false, false], 0),
+            (vec![], 0),
+        ];
+        for (available, want) in cases {
+            assert_eq!(primary_index(available.into_iter()), want);
+        }
+    }
+
+    #[test]
+    fn admission_table() {
+        let names: Vec<String> = (0..64).map(|i| format!("i{i}")).collect();
+        let full: Vec<(&str, &str)> = names.iter().map(|n| ("p", n.as_str())).collect();
+        let almost_full = &full[..63];
+        let cases: Vec<(&str, Vec<(&str, &str)>, (&str, &str), Result<(), &'static str>)> = vec![
+            ("first owner", vec![], ("p", "a"), Ok(())),
+            ("second instance", vec![("p", "a")], ("p", "b"), Ok(())),
+            ("same instance", vec![("p", "a")], ("p", "a"), Err("duplicate_instance")),
+            (
+                "another principal",
+                vec![("p", "a")],
+                ("q", "b"),
+                Err("ambiguous_owner_profile"),
+            ),
+            ("room for one more", almost_full.to_vec(), ("p", "z"), Ok(())),
+            ("at the limit", full, ("p", "z"), Err("invalid_owner_count")),
+        ];
+        for (name, existing, new, want) in cases {
+            assert_eq!(admissible(&existing, new), want, "{name}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod caller_owner_tests {
+    use super::*;
+
+    #[test]
+    fn caller_owner_counts_table() {
+        let listed = std::collections::HashSet::from(["kept".to_owned()]);
+        let cases: Vec<(&str, Option<&std::collections::HashSet<String>>, &str, bool)> = vec![
+            ("no list loaded yet", None, "kept", true),
+            ("instance in the list", Some(&listed), "kept", true),
+            ("instance removed from the list", Some(&listed), "removed", false),
+        ];
+        for (name, list, instance, want) in cases {
+            assert_eq!(caller_owner_counts(list, instance), want, "{name}");
+        }
+    }
+}

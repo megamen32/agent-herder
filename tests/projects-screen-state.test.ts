@@ -204,7 +204,7 @@ describe("the screen of the projects", () => {
   });
 
   it("says once how the order of the environments is read", () => {
-    const help = "Herder идёт по списку сверху вниз";
+    const help = "BezHarness идёт по списку сверху вниз";
     expect(page.split(help)).toHaveLength(2);
   });
 

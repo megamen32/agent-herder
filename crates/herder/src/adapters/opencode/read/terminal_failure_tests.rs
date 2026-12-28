@@ -26,6 +26,11 @@ fn terminal_failure_is_bounded_and_only_for_completed_assistants() {
         json!({"cause": "auth", "httpStatus": 401})
     );
     assert_eq!(failed["parent_id"], "user");
+    let broken_off = json!({"type": "aborted", "message": "Step interrupted"});
+    assert_eq!(
+        projected(Some(2.0), false, Some(broken_off))["terminal_failure"],
+        json!({"cause": "other", "httpStatus": null, "interrupted": true})
+    );
     for private in [
         "secret",
         "example.com",

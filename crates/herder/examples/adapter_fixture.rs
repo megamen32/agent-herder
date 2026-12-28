@@ -22,6 +22,7 @@ fn main() -> io::Result<()> {
             tasks,
             native: root.join("missing"),
             window_ms: 300000,
+            cold_queue: None,
         }
         .serve(|_| None);
     }

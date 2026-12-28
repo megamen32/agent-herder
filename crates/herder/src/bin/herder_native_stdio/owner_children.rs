@@ -180,7 +180,7 @@ mod tests {
             parent: Some(CLOUD.into()),
             limit: None,
             status: None,
-            panel_snapshot: false,
+            panel_snapshot: false, cost_days: None,
         });
         let native = |_: &str, _: Value| {
             Ok(json!([{"id":"native-owned"},{"id":"native-new"},{"id":"native-old"}]))
@@ -199,7 +199,7 @@ mod tests {
         assert!(children(&f).is_empty());
         // Created now: the parent is recorded at create.
         f.create("alice", "new", &f.policy.instance, "native-new");
-        let record = create_record(Some(&cloud()), true, None, false);
+        let record = create_record(None, Some(&cloud()), None, false);
         put(&f, json!(["attribution", "new"]), "created_by", serde_json::to_string(&record).unwrap());
         // Created earlier: only the callback enrollment names the parent.
         f.create("alice", "old", &f.policy.instance, "native-old");

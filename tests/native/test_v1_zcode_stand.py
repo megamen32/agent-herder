@@ -29,6 +29,10 @@ class FixturePreparation(unittest.TestCase):
             rule = personal['config']['providerConfigRules']['providerRules'][0]
             self.assertEqual(rule['config']['api']['baseUrl'], 'http://127.0.0.1:1234/v1')
             self.assertEqual(rule['providerId'], 'fixture')
+            # ZCode 4.1.2 does not start without a private credential secret of its own home.
+            secret = home / '.zcode/v2/credential-secret'
+            self.assertEqual(secret.stat().st_mode & 0o777, 0o600)
+            self.assertTrue(32 <= secret.stat().st_size <= 4096)
 
     def test_refuses_non_loopback_model(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -178,20 +182,17 @@ class SuccessReceipt(unittest.TestCase):
 
 
 class PublicRuntimeRegression(unittest.TestCase):
-    @unittest.skipUnless(os.environ.get('ZCODE_V1_RUNTIME') and os.environ.get('ZCODE_V1_MANIFEST') and os.environ.get('ZCODE_V1_CLIENT_DIST'),
+    @unittest.skipUnless(os.environ.get('ZCODE_V1_RUNTIME') and os.environ.get('ZCODE_V1_MANIFEST'),
                          'set ZCODE_V1_RUNTIME and ZCODE_V1_MANIFEST for isolated public integration')
     def test_official_runtime_initializes_public_core(self):
         manifest = Path(os.environ['ZCODE_V1_MANIFEST']).resolve(strict=True)
         runtime = Path(os.environ['ZCODE_V1_RUNTIME']).resolve(strict=True)
-        client_dist = Path(os.environ['ZCODE_V1_CLIENT_DIST']).resolve(strict=True)
         native = Path(__file__).resolve().parent
         command = [sys.executable, str(native / 'launch.py'),
                    '--ro-bind', str(manifest.parent), '--ro-bind', str(runtime.parent),
-                   '--ro-bind', str(client_dist),
-                   '--ro-bind', str(client_dist.parent / 'node_modules/ws'),
-                   '--ro-bind', str(client_dist.parent / 'package.json'), '--',
+                   '--',
                    sys.executable, str(native / 'v1_zcode_stand.py'),
-                   '--manifest', str(manifest), '--manifest-sha256',stand.digest(manifest), '--client-dist',str(client_dist), '--runtime', str(runtime)]
+                   '--manifest', str(manifest), '--manifest-sha256',stand.digest(manifest), '--runtime', str(runtime)]
         result = subprocess.run(command, text=True, capture_output=True, timeout=45)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         report = json.loads(result.stdout.strip().splitlines()[-1])

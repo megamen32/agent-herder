@@ -57,7 +57,7 @@ Each row gives the TS purpose, top-level argument names across overloads, and th
 | session_convert_async | yes | Start a Herder-owned background session conversion and return immediately with a pollable job resource. | sessionId, from, to, projectPath, searchPaths, ownerSessionId | — | MISSING / L | src/mcp/background-tools.ts:40 |
 | watch_url | yes | Read a configured URL revision or wait up to 50 seconds for it to change | url, revision, timeoutMs | — | MISSING / L | src/mcp/url-watch.ts:9 |
 | human_messages | yes | Read original accepted goal messages with citation identifiers, author and time | harness, sessionId, cwd / envelope | — | MISSING / M | src/mcp/coordinator-tools.ts:67 |
-| project_memory | yes | Read a shared project document or replace it with an atomic revision check | project, action / project, action, ifMatch, text | — | MISSING / M | src/mcp/coordinator-tools.ts:86 |
+| project_memory_read, project_memory_write | yes | Records of a project tied to code fragments, owner decisions or dates | see tool schema | — | Rust: `application/coordination/project_memory.rs` | topic file | coordination |
 | worker | yes | List project assignments, update their coordinator-declared state and PRs, resolve or reopen | project, action / project, harness, sessionId, action, state, prs / project, harness, sessionId, action | — | MISSING / M | src/mcp/coordinator-tools.ts:124 |
 | message_reaction | yes | Record or read acknowledgements for a worker message | project, harness, sessionId, messageId, ack | — | MISSING / M | src/mcp/coordinator-tools.ts:209 |
 | project_digest | yes | Hold project updates until human activity goes quiet | project, action, quietMs / project, action, id, text / project, action, batchId, send | — | MISSING / M | src/mcp/coordinator-tools.ts:245 |
@@ -188,9 +188,9 @@ DONE below denotes the specific bounded capability in that row. Full harness par
 |Claude SDK owned turns|PARTIAL / L|Rust receipt/readback specialization at `adapters/ahap_opencode.rs:1025`; the SDK query, input stream and model switch belong to `src/adapters/claude-sdk.ts:58,328`. See plan below.|
 |OpenCode|PARTIAL / M|Native owner selected by `owner_launch.rs:651`; direct CRUD/read and recovery in `owner_native_opencode.rs:223,288`. Reader parses remote previous cursor but does not take it on the next call (`adapters/opencode/read.rs:337–374`).|
 |ZCode|PARTIAL / L|Native create and message read in `adapters/zcode/create.rs:51`, `read.rs:161`; AHAP queue regression in `ahap_opencode.rs:1560`. Full workspace lifecycle, config models, history and cold continuation require parity checks against `src/adapters/zcode-*.ts`.|
-|Qoder|MISSING / L|TS `src/adapters/qoder.ts`; no owner kind in `scoped_profile.rs:449` or Rust adapter.|
+|Qoder|PORTED (AHAP) / L|TS `src/adapters/qoder.ts` удалён; Rust `adapters/qoder_port` и бинарь `herder_qoder_ahap`. Owner kind в `scoped_profile.rs:449` по-прежнему отсутствует.|
 |Fast Agent|MISSING / L|TS `src/adapters/fast-agent.ts`; same owner registry. Include explicit model configuration.|
-|Hermes|MISSING / L|TS `src/adapters/hermes/adapter.ts`; same owner registry.|
+|Hermes|PORTED (AHAP) / L|TS `src/adapters/hermes/adapter.ts` удалён; Rust `adapters/hermes_port` и бинарь `herder_hermes_ahap`. Owner registry по-прежнему отсутствует.|
 |ACP|MISSING / L|TS `src/adapters/acp.ts`; no generic ACP owner in Rust. AHAP and ACP have different contracts.|
 |ChatGPT / CDP / UserIO|PARTIAL / L|Rust `adapters/chatgpt/{mod,native}.rs`, shared `adapters/browser`, owner validation `scoped_profile.rs:450`. Full TS account archive, wake and history surfaces are distinct registry rows.|
 |Z.ai / CDP / UserIO|PARTIAL / M|Rust `adapters/zai/{native,chrome_tests}.rs`, browser profile binding at the same owner boundary. Fleet and browser acceptance for installed artifacts remains open.|
@@ -333,8 +333,7 @@ Literal API paths referenced by TS web server modules. Dynamic-prefix dispatch c
 - MISSING · `/api/session-images` · `src/web/server.ts:2624`
 - MISSING · `/api/session-files` · `src/web/server.ts:2635`
 - MISSING · `/api/session-autocompact` · `src/web/server.ts:2654`
-- MISSING · `/api/automation/project-launch` · `src/web/server.ts:2664`
-- MISSING · `/api/quota-recovery/waits` · `src/web/server.ts:2707`
+- RETIRED · `/api/automation/project-launch` · #1561, 404
 - MISSING · `/api/native-model-route-proof` · `src/web/server.ts:2719`
 - MISSING · `/api/model-launch-verdict` · `src/web/server.ts:2755`
 - MISSING · `/api/human-stop/status` · `src/web/server.ts:2785`

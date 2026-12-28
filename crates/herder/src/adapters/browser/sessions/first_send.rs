@@ -13,10 +13,12 @@ impl Sessions {
         files: &[BrowserAttachment],
     ) -> Result<String, BrowserSubmitError> {
         use BrowserSubmitError::BeforeSend;
-        let _home = (config.provider == Provider::ChatGpt)
-            .then(|| self.drafts.home_lease())
-            .transpose()
-            .map_err(|_| BeforeSend)?;
+        let _home = if config.provider == Provider::ChatGpt {
+            let until = (Instant::now() + super::lease_wait::QUEUE_WAIT).min(deadline);
+            Some(super::lease_wait::acquire(until, || self.drafts.home_lease()).await.map_err(|_| BeforeSend)?)
+        } else {
+            None
+        };
         if config.provider == Provider::ChatGpt {
             self.restore_previous_foreign(config, key).await?;
         }
@@ -34,7 +36,7 @@ impl Sessions {
         if config.provider == Provider::ChatGpt
             && matches!(result, Ok(_) | Err(BrowserSubmitError::Unknown))
         {
-            self.finish_foreign(config, key, text, &result).await;
+            self.finish_foreign(config, key, &result).await;
         }
         self.foreign_copy = None;
         result
@@ -67,6 +69,7 @@ impl Sessions {
             }
         };
         let fresh = owned.as_mut().unwrap_or(&mut self.anchor);
+        let sent_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
         fresh.set_model(self.model.as_deref());
         let target = fresh.target().to_owned();
         // Set only after the attempt is durably armed; a later read error must
@@ -104,6 +107,10 @@ impl Sessions {
                 .await
             }
         };
+        // The new chat's turn keeps the tab's lease until the page's `done` (see `page::hold`), not only until the chat is bound.
+        if let Ok((remote, _)) = &submitted && valid_route(remote) && config.provider.reports_turn_end(remote) {
+            fresh.connection().hold_for_turn(remote, sent_ms);
+        }
         let foreign_refusal = if config.provider == Provider::ChatGpt {
             super::foreign_draft::restore_refused(
                 fresh,
@@ -113,6 +120,7 @@ impl Sessions {
                 armed.get(),
                 &submitted,
                 &mut self.foreign_copy,
+                &mut self.foreign_warning,
             )
             .await
         } else {
@@ -181,10 +189,7 @@ impl Sessions {
                         Ok(None) if self.foreign_copy.is_none() => {
                             clear_home_draft(config, text, cleanup).await
                         }
-                        _ => {
-                            self.finish_foreign(config, key, text, &Ok(message.clone()))
-                                .await
-                        }
+                        _ => self.finish_foreign(config, key, &Ok(message.clone())).await,
                     }
                     // Reopen the chat in a fresh tab that loads the cleaned
                     // state, so Stop and the next send find it at once.

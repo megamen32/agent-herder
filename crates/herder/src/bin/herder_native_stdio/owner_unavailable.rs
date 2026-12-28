@@ -136,6 +136,7 @@ impl ApplicationPort for App {
                 catalog::Request::Session(catalog::Session::Messages {
                     session_ref,
                     cursor,
+                    ..
                 }),
             ) = (&self.messages, &request)
             {
@@ -162,6 +163,9 @@ impl ApplicationPort for App {
                                 if let Some(expected) = &revision {
                                     super::owner_reads::observe_messages_at(identity, &self.policy, &reference, &rows, message_page_complete(&self.policy.harness, &page), expected);
                                 }
+                                // The private evidence leaves the public page: name the replies the index holds final first.
+                                let mut page = page;
+                                page["ended_message_ids"] = json!(herder::search::observation::final_message_ids(&rows));
                                 json!({"session_ref":reference.0,"page":herder::search::observation::public_page(page)})
                             })
                             .map_err(|_| "source_unavailable")
@@ -174,7 +178,7 @@ impl ApplicationPort for App {
                     }
                 });
             }
-            if let Some(mut result) = self.policy.discover_instance(identity, &request, None) {
+            if let Some(mut result) = self.policy.discover_instance(identity, &request, None, None) {
                 if self.messages.is_none()
                     && result.is_error != Some(true)
                     && let Some(mut data) = result.structured_content.take()
@@ -281,13 +285,18 @@ pub(super) fn build_with_reason(
             .authority
             .with_caller_session(opened.owner.caller_session.clone()),
     );
-    let native_exec = super::owner_launch::open_native_exec(
-        opened.owner.native_exec.clone(),
+    let native_exec = super::owner_exec::open_or_degrade(
+        (
+            opened.owner.native_exec.clone(),
+            opened
+                .owner_host_exec
+                .then_some(opened.owner.cwd.as_path()),
+        ),
         runtime.as_ref(),
         &policy,
         &authority,
         &identity,
-    )?;
+    );
     let workflows = native_exec
         .map(|native| {
             let application = Arc::new(
@@ -316,7 +325,7 @@ pub(super) fn build_with_reason(
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),
-            registry,
+            registry.clone(),
             refuse.clone(),
             catalog::DeliveryMode::Queue,
             Arc::new(NoReconciliation),
@@ -333,12 +342,13 @@ pub(super) fn build_with_reason(
         refuse,
         reason: reason.clone(),
     });
-    let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
+    let app = super::owner_coordination::mount(app, registry, &instance.node.0, authority.caller_session());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
         .with_request_limit(opened.owner.request_limit)
         .with_owner_label(instance.instance_id.clone())
         .with_create_policy(policy.clone());
     Ok(BoundOwner {
+        seat: Default::default(),
         canonical_chat_owner: false,
         workflow_engine,
         legacy_workflow_owner: false,

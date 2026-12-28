@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use super::owner_opencode::BoundOwner;
 use crate::application::scoped_stop::ScopedAuthority;
 use serde_json::{Value, json};
@@ -106,7 +107,7 @@ fn save_links(
 }
 
 pub(super) fn project(
-    bindings: &[BoundOwner],
+    bindings: &[Arc<BoundOwner>],
     field: &str,
     args: &serde_json::Map<String, Value>,
     rows: &mut Vec<Value>,
@@ -214,5 +215,37 @@ mod tests {
             2
         );
         assert!(merge(vec![main], &preferred).1.is_empty());
+    }
+
+    #[test]
+    fn a_draft_and_a_route_of_one_chat_collapse_on_the_canonical_owner() {
+        // Registry shapes read on 2026-12-20: an admitted draft on the bezbrowser
+        // owner and the same conversation bound by route on a legacy profile.
+        let chat = "6b2043af-ed50-83eb-a252-52a47172dae7";
+        let row = |instance: &str, id: &str, native: &str| {
+            json!({"session_ref":id,"id":native,"title":"Herder","status":"idle",
+                "address":{"instance":{"instance_id":instance}},
+                "native":{"meta":{"pendingRemoteCreation":false,
+                    "sourceRoute":format!("https://chatgpt.com/c/{chat}")}},
+                "human_stop":{"held":false}})
+        };
+        let canonical = row("chatgpt-pro100-srv", "session:new", "chatgpt::draft%3A06a3b2b0");
+        let legacy = row("chatgpt-pro100", "session:old", &format!("chatgpt::{chat}"));
+        for rows in [
+            vec![legacy.clone(), canonical.clone()],
+            vec![canonical.clone(), legacy.clone()],
+        ] {
+            let (active, archive) = merge(rows, &BTreeSet::from(["chatgpt-pro100-srv"]));
+            assert_eq!(active.len(), 1);
+            assert_eq!(active[0]["session_ref"], "session:new");
+            assert_eq!(archive[0]["session_ref"], "session:old");
+            assert_eq!(archive[0]["duplicate_of"], "session:new");
+            assert_eq!(archive[0]["archived"], true);
+        }
+        // Without the canonical owner both rows stay visible: nothing is lost.
+        assert_eq!(
+            merge(vec![legacy, canonical], &BTreeSet::new()).0.len(),
+            2
+        );
     }
 }

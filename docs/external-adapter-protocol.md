@@ -57,6 +57,78 @@ but the protocol is general: any language can implement it.
 5. Reply to `shutdown({})` with null, release listeners and exit. Also handle
    EOF/termination: clients may close without a graceful shutdown RPC.
 
+### Replacing a runner
+
+A runner process can be replaced without restarting herder. The new process
+gets the same config with only the executable and args changed, and must
+answer `initialize` within 7 s (or the config timeout, if shorter). Then:
+
+1. The new runner must keep every method the old one advertised, and the
+   values herder reads once per owner must not change: `deliveryModes`,
+   `nativeProtocol`, `nativeStartAdmission`, `nativeAutomaticContinuation`,
+   `browserFeatures.guardedRecovery`. Other capabilities may be added or
+   changed. A mismatch keeps the old runner and reports the method or key.
+2. The swap waits up to the caller's patience for a call in flight, which
+   finishes on the old runner. Reads that may overtake a call wait during the
+   swap; reads already on the old side get 5 s to finish.
+3. The old runner is retired before the new one gets any other call: stdin is
+   closed (EOF), it has 10 s to exit, then its own process group is killed.
+4. If the old runner had completed `init`, the new one runs `init` now. If that
+   fails, the new runner is killed and the old config is started again.
+   Otherwise `init` stays pending on the new runner, as with lazy init.
+
+A runner that cannot be retired leaves the old state marked for restart: the
+next read starts the old config again. Mutations are refused until then.
+
+## Updating an adapter without restarting herder
+
+`herder-http --owner-profile-list PATH` (optional, once) watches a list file:
+`{"version":1,"profiles":["/abs/profile-a.json", ...]}`. Every 3 seconds herder
+stats the list and the listed profiles and reads them again only when one
+changed. Each listed profile passes the checks of a `--trusted-owner-profile`
+file (owner uid, no group or other bits, no symlink, safe parents, at most
+64 KiB). A listed profile replaces the argument profile of the same instance;
+other listed profiles are added. A broken list or profile is logged and the
+rest keeps running.
+
+A change applies in place when only `owner.executable` or `owner.ahap_script`
+differs from the running profile (the fingerprint of the rest of the profile
+must match):
+
+- The runner is replaced with `replace_runner` (see above). A call in flight
+  finishes on the old runner; the swap waits up to 600 seconds.
+- A seat that is down (its runner failed at start, or later) is rebuilt from
+  its profile. The new owner is seated only when its adapter is available.
+  An owner that herder serves itself (native Codex, OpenCode URL binding) is
+  not rebuilt: its production claim is made only at start. The status says
+  `failed` with the reason, and it needs a restart.
+- A new instance is added when it needs no production claim.
+
+These still need a restart. The owner keeps serving; the status says
+`needs_restart` with a reason: a changed profile setting, a runner that holds
+a writer lease, a runner that cannot be replaced, an instance removed from the
+list, and an instance that needs a production claim (native Codex or OpenCode
+URL binding).
+
+The status file `<list>.status.json` is written atomically (mode 0600) after
+each change and lists every seat:
+
+```json
+{"version":1,"instances":[{"instance":"a","executable":"/r/v2","runner":"swappable","state":"current","at_ms":1798176146447}]}
+```
+
+States: `current`, `updating`, `waiting` (the runner was busy; retried),
+`failed` (with a `reason`; retried after 30 s, 60 s, 120 s, at most 300 s, and
+a changed list resets the wait), `needs_restart` (with a `reason`). A new runner
+that was rolled back is not tried again by time alone, because each try stops the
+working runner: it stays `failed` until the list or a listed profile changes.
+`runner` says what a list change can do: `swappable`, `leased` (writer lease, needs
+a restart) or `none`. A listed profile that could not be read appears in `unread`
+(`{"profile":path,"reason":...}`) and is read again by itself.
+`deploy/fleet/adapter_refresh.py` updates, adds and rolls back adapters through this
+file. The rows
+of `discover_instances` for AHAP owners carry `"runner":{"executable":...}`.
+
 ## Version and capabilities
 
 `initialize` is the first and only handshake per connection. Require
@@ -78,6 +150,10 @@ Other capability fields are optional:
 - `stopHook: {"ingressId":"example-v1"}` identifies the adapter's stop ingress for judge selectors. Omission disables stop-hook judging.
 - `singleTurn: true` declares single-turn operation. Omission means false. This flag alone does not enable automatic continuation.
 - `genUiHandoff: true` declares that a finished turn can end in a GenUI handoff button which the owner may click through `sessionHandoff` / `clickHandoff`. Omission means false.
+- `registryArchive: true` declares that `session_archive` / `session_unarchive` are served by the owner as a reversible hide of the registry row with a stored reason. The adapter is not called and the remote chat stays as it is. Omission means false.
+
+- `extensions: {"mcp":{"scopes":["global","project"],"transports":["stdio","http"],"actions":["list","add"]},"skill":{…}}` declares which MCP servers and skills the adapter can attach to its harness. `scopes` and `actions` list only what works: `list` means `listExtensions` is served; `add`, `remove`, `enable` and `disable` mean `applyExtension` accepts that change; `project` means a project directory is accepted. An omitted kind is unsupported, and `extension_list` answers `supported:false` for it. A row never carries headers, environment, command arguments or a full URL.
+- `applyExtension` puts one change into effect and answers with what the harness itself shows afterwards: `working`, `needs_login`, `not_connected`, `disabled`, `removed` or `not_confirmed`. It is repeatable: the same change twice answers `changed:false`. With `needs_login` the adapter may name the tab that waits for the login: `login: {url, browserId, tabId}`, where `url` has no query. The adapter never asks for a password and never types one; the caller logs in there and repeats the same call to confirm. A refusal that proves nothing was changed carries `error.data` `{"outcome":"not_submitted","notSubmitted":true,"admitted":false,"reason":"<code>"}`; herder shows the code to the caller. Never put header or environment values into an answer or an error.
 
 - `deliveryModes`: subset of `queue`, `sync`, `steer`, `start`.
 - `controlCapabilities`: partial boolean map of `stableInputIdRequired`,
@@ -159,7 +235,7 @@ reread target state. A JSON-RPC ID is not a deduplication key.
 | `listActiveSessions` | — | AgentSession[] | O | read |
 | `getSessionSnapshotReceipt` | — | SessionSnapshotReceipt | O | read |
 | `findNamedSessions` | name, cwd | AgentSession[] | O | read |
-| `getSession` | id, options?:{includeMetrics?:boolean} | AgentSession? | R | read |
+| `getSession` | id, options?:{includeMetrics?:boolean, includeLimit?:boolean, attachmentDeliveryOnly?:boolean} | AgentSession? (Claude Web: meta.limit on request); SessionAttachmentMetadata only with the opt-in attachment option | R | read |
 | `getNativeWorkspaceDirectory` | id | {hostId,harness,sessionId,cwd}? | O | read |
 | `getParent` | id | AgentSession? | O | read |
 | `listChildren` | id | AgentSession[] | O | read |
@@ -173,11 +249,14 @@ reread target state. A JSON-RPC ID is not a deduplication key.
 | `getRawTranscript` | id | {bytes_base64,complete:boolean,source,timestampCoverage,limitations?}? | O | read |
 | `getCodexHistoryPage` | id, limit:number, cursor? | CodexHistoryPage? | O | read |
 | `getSessionMessages` | id, limit?:number, recoverInputId? (Claude) | SessionMessageView[]? | O | read |
+| `listHistory` | options:{ids,fromMs,toMs,after?:{id:number}} | {entries:{id,atMs,role,text}[],read:id[],pending:id[],next?:{id:number}}: what the sessions said and which tools they called in the span; `pending` ones are ready on a later call, and `next` counts the entries already given of a session that goes on, to be passed back in `after` | O | read |
 | `getSessionMessagesPage` | id, limit?:number | SessionMessageHistoryPage? | O | read |
 | `getFirstUserMessage` | id | SessionMessageView? | O | read |
 | `getNativeMessageLinkage` | id | {latestUserId?,finalAssistantId?,finalAssistantNativeParentMessageId?}? | O | read |
 | `readModelCatalog` | forceRefresh?:boolean | ModelObservation | O | read |
 | `listModels` | — | string[] | O | read |
+| `listExtensions` | options?:{kind?, cwd?} (kind is mcp or skill, cwd an absolute directory) | Extension[] | O | read |
+| `applyExtension` | options:{change, kind, name, project?, server?, content?, force?} (change is add, remove, enable or disable; server is a remote `{url, headers?}` or a local `{command, environment?, cwd?}`; content is SKILL.md) | ExtensionReceipt {outcome, changed, scope, status?, error?, source?, login?} | O | once |
 | `invalidateHistory` | id | null | O | once |
 | `createSession` | options:CreateSessionOptions | AgentSession | O | once |
 | `renameSession` | id, options:{title} | SessionRenameOutcome | O | once |
@@ -204,6 +283,13 @@ reread target state. A JSON-RPC ID is not a deduplication key.
 | `listProjects` | — | project array | O | read |
 | `createSessionWithOptions` | options:CreateSessionOptions | AgentSession | O | once |
 | `getQueuedContinuationState` | id | AgentSession? | O | read |
+
+For a declared `permissionReplyReadbackV1:true` capability, a non-remembered response additionally returns `permissionReplyReceipt` with `receiptType:permission-reply-readback-v1`, exact `sessionId`, `permissionId`, attempted `response`, literal `acknowledged` and `state:request_gone|unknown`. `request_gone` requires a successful addressed reply and a complete exact session post-read that no longer includes the ID; it does **not** prove which decision was applied. Unverifiable results stay unknown and non-retryable. The legacy `ok` remains the transport acknowledgement, not this evidence; no automatic or opposite retry is authorized by either.
+
+The owner web panel uses this capability only for an exact current owner/session binding with both read and write grants. The existing permission-mode summary remains count-only. A separate owner-only selected-session actionability read returns only the first answerable pending ID in native order, its one-based native ordinal and total pending count (including requests answerable only in the native UI), and its bounded literal tool/reason/command facts and exact resource arrays when available, with an opaque detail hash (or unavailable/unsupported); it never enumerates candidate requests. An unanswerable request may be skipped, but a current first answerable request with a retained uncertain reply is not automatically advanced past. The user must explicitly answer each exact request; no allow-all or auto-answer. No meaningful bounded description means no panel approval. The read verifies the current scope and both grants before and after native I/O, outside the exclusive write gate during the slow native read. Explicit allow/deny is always non-remembered. A new separate `permissionReplyDetailV1:true` capability declares support for optional AHAP `expectedDetail`, matched to the latest exact pending native row (including the unjoined resource array) before the native reply; callers that omit it retain legacy behavior. The panel requires both capabilities. Before dispatch the owner re-reads the exact pending request under the existing authority gate, compares the displayed detail hash, and durably claims the request ID independently of the decision; only a proven pre-claim detail change permits explicit fresh approval after reread. The adapter checks the full expected detail again before the native reply. A stale, changed, missing or non-first selected ID never shifts the mutation to a different pending ID; even an exact targeted read or a previously valid detail hash cannot skip earlier answerable work. Retained already-admitted receipts are read back without a new native call. The same or opposite answer cannot create a second native write, including after an unknown response or restart. The panel reports only acknowledged request disappearance, not proof of the applied decision; unsupported owners and ambiguous/multiple pending requests must be handled in the native UI.
+
+
+A declared `renameSessionExpectedTitleV1:true` capability supports optional literal `expectedPriorTitle` on existing `renameSession.options`, checked against the exact current native row before any write. Only a declared capable adapter is used by the separate owner-panel rename path; a label save never calls it. The panel previews exact current title and an editable title proposed from the saved label, verifies both read/write grants and exact current owner binding, checks prior title, durably claims the explicit operation, and dispatches once. The guarded AHAP OpenCode adapter returns `renameReceiptType:rename-expected-title-v1`, exact `sessionId` and title, plus `state:confirmed|not_attempted|unknown`. A confirmed result includes exact `previousTitle` and matching post-read title; a pre-write mismatch reports `expectedPriorTitle` with `not_attempted`. The same operation ID always returns its retained receipt and never dispatches twice. A retained unknown is shown as `priorUnknown:true` on fresh exact preview; it does not permanently disable a later explicit operation with a different ID and current expected prior title. The explicit POST binds the literal `priorUnknownAcknowledged` warning and rechecks retained uncertainty under the claim gate; a stale pre-warning preview cannot submit a new operation if an unknown appeared meanwhile. The preview is not proof that the old operation had no effect: a delayed old write may race a new one. No automatic retry; the native window remains an alternative. Native OpenCode currently uses GET then PATCH then GET: this is not an atomic provider compare-and-set, so independent concurrent native renames can race; confirmation proves the observed post-read title, not exclusive attribution. No additional public MCP action is introduced.
 
 `pollEvents` is a pull extension for supervisors without a notification sink.
 Subscribe first, then drain the bounded connection queue; `dropped` counts
@@ -266,6 +352,19 @@ reconciliation. A result with `ok:false` is an application receipt. Preserve
 `notSubmitted`, `nonRetryable`, `admission`, quota details and native IDs.
 Reject unsupported methods before effects; never switch providers after an
 ambiguous write.
+
+For `sendMessage` only, an adapter may return `-32000` with
+`error.data:{admitted:true,nonRetryable:true,reason:"..."}` when the input was
+admitted and its turn failed. Optional `nativeInputMessageId`, `inputId`,
+`sessionId` and `harness` belong to this invocation; contradictory or unrelated
+fields are not admission evidence. The owner preserves a bounded reason and
+only a genuine native receipt. It records the delivery effect as confirmed,
+but the task result is a terminal error `native_turn_failed` with
+`admitted:true,nonRetryable:true,retry:"forbidden"`, never a successful turn or
+permission to send again. Missing receipt is not a before-send refusal;
+a supplied malformed, stale or mismatched receipt is UNKNOWN instead.
+The workflow host retains terminal admission evidence through finalization
+and refuses same-run resume that could send the already admitted input again.
 
 ## What moves out of the TS heap
 
@@ -343,3 +442,22 @@ routes every driver with an on-disk session store to its Go adapter: codex,
 opencode, zcode, hermes and claude share
 `external-adapters/go/session-reader/session-reader-adapter`, and minimax-code
 keeps its dedicated `external-adapters/go/minimax-code/minimax-code-adapter`.
+
+### Exact session attachment delivery (optional v1)
+
+An adapter may declare `controlCapabilities.sessionAttachmentDeliveryV1: true`.
+This does not declare instance-wide image or file support. An existing session
+row may then publish `meta.attachmentDelivery` with literal booleans
+`imageInput`, `fileInput` and positive integer `maxFiles`, `maxTotalBytes`.
+The owner verifies the exact session and instance before exposing it. For an
+explicit attachment upload or an attached message, the existing authorized
+`session_context` read rechecks this declaration: the adapter answers
+`getSession` with `options.attachmentDeliveryOnly: true` using the exact id
+and the same metadata, without opening a page. The owner rejects a mismatched,
+missing or malformed v1 response before dispatch. The panel keeps its existing
+per-owner blob binding and caps the budget at 16 files / 2 MiB total (or less
+if declared). Legacy adapters without this opt-in retain their existing
+instance declaration; text-only sends do not request attachment metadata.
+The ChatGPT native adapter declares ordinary conversation routes and existing
+admitted drafts bound to an ordinary route; Dot rooms and task topics, and
+pending/uncertain/unverified drafts are not attachment-capable.

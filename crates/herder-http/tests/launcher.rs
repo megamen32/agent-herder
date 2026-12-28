@@ -9,7 +9,10 @@ use std::{
     process::Command,
 };
 
-fn scenario(mode: &str) {
+#[path = "fixtures/grants.rs"]
+mod grants;
+
+fn isolated_root() -> tempfile::TempDir {
     let root = tempfile::Builder::new()
         .prefix("herder-http-")
         .tempdir_in(std::env::var_os("HOME").unwrap())
@@ -52,12 +55,17 @@ fn scenario(mode: &str) {
         .unwrap();
     writer.migrate_search_v4(&pin).unwrap();
     drop(pin);
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     fs::copy(
         env!("CARGO_BIN_EXE_http-test-peer"),
         root.path().join("peer"),
     )
     .unwrap();
+    root
+}
+
+fn scenario(mode: &str) {
+    let root = isolated_root();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let status = Command::new("python3")
         .arg(fixtures.join("serving.py"))
         .arg(env!("CARGO_BIN_EXE_herder-http"))

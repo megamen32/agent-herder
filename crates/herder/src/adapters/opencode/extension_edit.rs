@@ -1,0 +1,134 @@
+//! Edits one MCP server inside the text of an OpenCode config.
+//!
+//! People keep comments in this file, so the rest of the text stays as it is.
+use crate::domain::extension_change::McpServer;
+use jsonc_parser::{
+    ParseOptions,
+    cst::{CstInputValue, CstObject, CstObjectProp, CstRootNode},
+};
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Edit<'a> {
+    Put { server: &'a Value, force: bool },
+    Remove,
+    Enabled(bool),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditError {
+    /// Not the JSON with comments that OpenCode reads: a rewrite would lose something.
+    Unreadable,
+    NameTaken,
+    NotFound,
+}
+
+/// The server as OpenCode 2 writes it.
+pub fn server_json(server: &McpServer) -> Value {
+    let mut value = match &server.url {
+        Some(url) => json!({"type":"remote","url":url}),
+        None => json!({"type":"local","command":server.command}),
+    };
+    if !server.headers.is_empty() {
+        value["headers"] = json!(server.headers);
+    }
+    if !server.environment.is_empty() {
+        value["environment"] = json!(server.environment);
+    }
+    if let Some(cwd) = &server.cwd {
+        value["cwd"] = json!(cwd);
+    }
+    value
+}
+
+fn input(value: &Value) -> CstInputValue {
+    match value {
+        Value::Null => CstInputValue::Null,
+        Value::Bool(flag) => CstInputValue::Bool(*flag),
+        Value::Number(number) => CstInputValue::Number(number.to_string()),
+        Value::String(text) => CstInputValue::String(text.clone()),
+        Value::Array(items) => CstInputValue::Array(items.iter().map(input).collect()),
+        Value::Object(fields) => {
+            CstInputValue::Object(fields.iter().map(|(key, value)| (key.clone(), input(value))).collect())
+        }
+    }
+}
+
+struct Found {
+    entry: CstObjectProp,
+    /// OpenCode 1 kept servers directly under `mcp` and switched them with `enabled`.
+    legacy: bool,
+}
+
+fn find(root: &CstObject, name: &str) -> Option<Found> {
+    let mcp = root.object_value("mcp")?;
+    if let Some(entry) = mcp.object_value("servers").and_then(|servers| servers.get(name)) {
+        return Some(Found { entry, legacy: false });
+    }
+    let entry = mcp.get(name)?;
+    let server = entry.value()?.to_serde_value()?;
+    matches!(server["type"].as_str(), Some("local" | "remote")).then_some(Found { entry, legacy: true })
+}
+
+fn set(server: &CstObject, key: &str, value: Option<bool>) {
+    match (server.get(key), value) {
+        (Some(field), Some(value)) => field.set_value(value.into()),
+        (Some(field), None) => field.remove(),
+        (None, Some(value)) => drop(server.append(key, value.into())),
+        (None, None) => {}
+    }
+}
+
+/// `None`: the file already says so.
+pub fn edit(text: &str, name: &str, edit: Edit) -> Result<Option<String>, EditError> {
+    let options = ParseOptions {
+        allow_loose_object_property_names: false,
+        allow_missing_commas: false,
+        allow_single_quoted_strings: false,
+        allow_hexadecimal_numbers: false,
+        allow_unary_plus_numbers: false,
+        ..ParseOptions::default()
+    };
+    let root = CstRootNode::parse(text, &options).map_err(|_| EditError::Unreadable)?;
+    let object = root.object_value_or_create().ok_or(EditError::Unreadable)?;
+    let found = find(&object, name);
+    match (edit, found) {
+        (Edit::Put { server, .. }, None) => {
+            object
+                .object_value_or_create("mcp")
+                .and_then(|mcp| mcp.object_value_or_create("servers"))
+                .ok_or(EditError::Unreadable)?
+                .append(name, input(server));
+        }
+        (Edit::Put { server, force }, Some(found)) => {
+            let current = found.entry.value().and_then(|value| value.to_serde_value());
+            if current.as_ref() == Some(server) {
+                return Ok(None);
+            }
+            if !force {
+                return Err(EditError::NameTaken);
+            }
+            found.entry.set_value(input(server));
+        }
+        (Edit::Remove, None) => return Ok(None),
+        // The name may stand both in the new and in the old place.
+        (Edit::Remove, Some(found)) => {
+            found.entry.remove();
+            while let Some(other) = find(&object, name) {
+                other.entry.remove();
+            }
+        }
+        (Edit::Enabled(_), None) => return Err(EditError::NotFound),
+        (Edit::Enabled(on), Some(found)) => {
+            let server = found.entry.object_value().ok_or(EditError::Unreadable)?;
+            let (key, off) = if found.legacy { ("enabled", false) } else { ("disabled", true) };
+            set(&server, key, (!on).then_some(off));
+        }
+    }
+    let edited = root.to_string();
+    Ok((edited != text).then_some(edited))
+}
+
+#[cfg(test)]
+#[path = "extension_edit_tests.rs"]
+mod tests;
