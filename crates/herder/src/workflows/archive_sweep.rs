@@ -47,7 +47,9 @@ impl Sweep {
             let reader = app.clone();
             let Ok(Ok(mut cache)) = tokio::task::spawn_blocking(move || {
                 if !cache.loaded {
-                    for job in reader.jobs.list()? {
+                    for job in reader.jobs.newest(Newest::Updated, usize::MAX, |job| {
+                        job.kind == "workflow" && reader.owns_job(job) && snapshot(job).is_some()
+                    })? {
                         cache.record(&reader, &job);
                     }
                     cache.loaded = true;
@@ -68,18 +70,22 @@ impl Sweep {
     }
 }
 
+fn snapshot(job: &JobRecord) -> Option<&Value> {
+    // A completed workflow's result is arbitrary guest output. Only engine snapshots own sessions.
+    let saved = if job.state.terminal() {
+        job.metadata.as_ref()
+    } else {
+        job.result.as_ref()
+    }?;
+    saved["dispatch"].is_object().then_some(saved)
+}
+
 impl Cache {
     fn record(&mut self, app: &WorkflowApplication, job: &JobRecord) {
-        if !app.owns_job(job) {
+        if job.kind != "workflow" || !app.owns_job(job) {
             return;
         }
-        // A completed workflow's result is arbitrary guest output. Only engine snapshots own sessions.
-        let saved = if job.state.terminal() {
-            job.metadata.as_ref()
-        } else {
-            job.result.as_ref()
-        };
-        let Some(saved) = saved else { return };
+        let Some(saved) = snapshot(job) else { return };
         let Some(rows) = saved["dispatch"].as_object() else {
             return;
         };
