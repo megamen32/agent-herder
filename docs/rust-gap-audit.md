@@ -333,7 +333,7 @@ Literal API paths referenced by TS web server modules. Dynamic-prefix dispatch c
 - MISSING · `/api/session-images` · `src/web/server.ts:2624`
 - MISSING · `/api/session-files` · `src/web/server.ts:2635`
 - MISSING · `/api/session-autocompact` · `src/web/server.ts:2654`
-- MISSING · `/api/automation/project-launch` · `src/web/server.ts:2664`
+- RETIRED · `/api/automation/project-launch` · #1561, 404
 - MISSING · `/api/native-model-route-proof` · `src/web/server.ts:2719`
 - MISSING · `/api/model-launch-verdict` · `src/web/server.ts:2755`
 - MISSING · `/api/human-stop/status` · `src/web/server.ts:2785`
