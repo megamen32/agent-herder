@@ -712,7 +712,8 @@ mod tests {
         project.folder = Some(repo.display().to_string());
 
         let problem = sync(&global, &models, &Value::Null).unwrap();
-        assert!(problem.contains("исключениям Git"));
+        assert!(problem.contains("настройки OpenCode обновлены"));
+        assert!(problem.contains("исключени") && problem.contains(" Git"));
         assert!(!problem.contains("формат JSONC"));
     }
     #[test]
