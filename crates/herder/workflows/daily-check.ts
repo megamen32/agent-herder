@@ -1,5 +1,5 @@
 // Save as daily-check on opencode-noticeplace-local. UTC cron: 09:00 Moscow.
-// Requires trusted exec for ps and Python 3.11 (local MCP client and delivery journal).
+// Requires trusted exec for ps and Python 3.11 in ~/.local/bin (local MCP client and delivery journal).
 export const on = { cron: '0 6 * * *' };
 const day = 86400000;
 const topic = 'agent-herder', me = 'daily-check';
@@ -36,8 +36,12 @@ for path in root.glob('*.jsonl'):
         else: pending.discard(key)
 print(len(pending))`;
 
+// exec sees only the system PATH, without the user's own Python.
+const python = (...args: string[]) => local(['bash','-c','exec ~/.local/bin/python3.11 "$@"','python3.11','-c',...args]);
+
+// The default time limit: it runs from the admission, and a busy engine needs half a minute to start a process.
 async function local(argv: string[]) {
-  const r = await exec({argv, timeoutMs: 15000});
+  const r = await exec({argv});
   if (r.exitCode !== 0 || !r.stdout.trim() || r.truncated) throw Error('local probe failed');
   return r.stdout.trim();
 }
@@ -57,7 +61,7 @@ export default async function main() {
     if (n) faults[key] = `${key}: ${n}`;
   };
   await probe('tools', async () => {
-    const n = metrics.tools = Number(await local(['python3.11','-c',tools]));
+    const n = metrics.tools = Number(await python(tools));
     if (!n || n < previous?.tools) faults.tools = `tools: ${n}, yesterday ${previous?.tools ?? 'unknown'}`;
   });
   for (const [name,args] of Object.entries({session_list:{}, mailbox_list:{me}, goal_list:{topic}, search_sessions:{query:me}})) {
@@ -105,7 +109,7 @@ export default async function main() {
     metrics.nightlyOK = Number(last?.updated_at_ms >= since && check?.kind === 'ok');
     if (!metrics.nightlyOK) faults.nightly = `nightly-live-path: 0 fresh passes; ${check?.step ?? last?.state ?? 'missing'} ${check?.code ?? ''}`;
   });
-  await probe('undelivered', async () => count('undelivered',Number(await local(['python3.11','-c',letters,String(since)]))));
+  await probe('undelivered', async () => count('undelivered',Number(await python(letters,String(since)))));
   await probe('grepmesh', async () => {
     const call = async (tool:string,args:any) => parsed(await mcp('mcp:shell:server-100:grepmesh',tool,args));
     let r = await call('search',{query:'nightly-live-path.ts',hosts:'*',mode:'literal',max_matches:3,wait_ms:3000});

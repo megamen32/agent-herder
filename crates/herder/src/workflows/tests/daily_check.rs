@@ -6,6 +6,13 @@ fn iso(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms).unwrap().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+// What the system PATH of exec offers: no python3.11 of its own. The letters are read since a time.
+fn python(argv: &[Value]) -> &'static str {
+    assert_eq!((&argv[0], &argv[1]), (&json!("bash"), &json!("-c")), "{argv:?}");
+    assert!(argv[2].as_str().unwrap().contains("~/.local/bin/python3.11"), "{argv:?}");
+    if argv.len() == 7 { "0" } else { "88" }
+}
+
 // One morning in the engine of server-100, not in node: what the coordinator gets and what is saved.
 fn morning(at: i64, tasks: &Value) -> (Value, Value, String) {
     let source = compile_workflow(include_str!("../../../workflows/daily-check.ts")).unwrap();
@@ -26,7 +33,8 @@ fn morning(at: i64, tasks: &Value) -> (Value, Value, String) {
                 }
                 ("exec", _) => {
                     let argv = call.args["argv"].as_array().unwrap();
-                    let stdout = if argv[0] == "ps" { "2.5 1024 3600" } else if argv.len() == 4 { "0" } else { "88" };
+                    assert_eq!(call.args["timeoutMs"], Value::Null, "a busy engine starts a process late: {argv:?}");
+                    let stdout = if argv[0] == "ps" { "2.5 1024 3600" } else { python(argv) };
                     json!({"exitCode": 0, "stdout": stdout, "truncated": false})
                 }
                 ("mcp", _) => json!({"state": "done", "host_status": {"local": {"ok": true}}}),

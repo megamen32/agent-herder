@@ -8,7 +8,7 @@ test('one item per open fault, independent probes and a letter even on recovery'
   const tasks: any[] = [], letters: any[] = [], saved = new Map();
   vi.stubGlobal('now', async () => time);
   vi.stubGlobal('state', { get: (k: string) => saved.get(k), set: (k: string,v: any) => saved.set(k,v) });
-  vi.stubGlobal('exec', async ({argv}: any) => ({exitCode:0, stdout:argv[0] === 'ps' ? '2 1024 3600' : argv.length === 4 ? '0' : '100'}));
+  vi.stubGlobal('exec', async ({argv}: any) => ({exitCode:0, stdout:argv[0] === 'ps' ? '2 1024 3600' : argv.length === 7 ? '0' : '100'}));
   const mesh = vi.fn(async () => ({host_status:{local:{state:'done'}}}));
   vi.stubGlobal('mcp', mesh);
   vi.stubGlobal('herder', async (name: string, args: any) => {
