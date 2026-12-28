@@ -34,6 +34,8 @@ fn callback_outcome_table() {
 fn release_decision_table() {
     for (cloud, code, retry_at, expected) in [
         (true, "cloud_send_failed", None, (true, "failed")),
+        (true, crate::application::claude_web_parent::CLOUD_MESSAGE_NOT_ACCEPTED, None, (false, "failed")),
+        (true, "Socket is closed", None, (true, "failed")),
         (true, "cloud_sender_unreachable", None, (false, "failed")),
         (true, "cloud_send_failed", Some(42), (false, "retrying")),
         (false, "cloud_send_failed", None, (false, "failed")),
