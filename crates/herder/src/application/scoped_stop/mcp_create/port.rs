@@ -237,20 +237,14 @@ where
             let admission = crate::mcp::transport::QUEUED_CREATE
                 .try_with(Clone::clone)
                 .ok();
-            if reasoning_effort.as_deref().is_some_and(|s| {
-                owner.is_none()
-                    || !matches!(
-                        s,
-                        "none" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
-                    )
-            }) {
-                return Some(input_error(
-                    "invalid_reasoning_effort",
-                    "reasoningEffort",
-                    "unsupported reasoning effort",
-                    "Codex reasoning effort",
-                    "Choose a supported effort for the Codex owner.",
-                ));
+            match super::helpers::reasoning_effort_refusal(owner.is_some(), reasoning_effort.as_deref()) {
+                None => {}
+                Some(super::helpers::EffortRefusal::InstanceTakesNoEffort) => {
+                    return Some(super::helpers::effort_without_owner_error());
+                }
+                Some(super::helpers::EffortRefusal::Unknown) => {
+                    return Some(super::helpers::unknown_effort_error());
+                }
             }
             if service_tier
                 .as_deref()
