@@ -186,10 +186,11 @@ export function Editor(props: Props) {
             ...places, [name]: { ...place, [field]: event.target.value },
           } })} />
         </label>)}
-        {Object.entries(props.limits[name]?.accounts ?? {}).map(([id, account], index) => <label key={id}>
+        {Object.entries(props.limits[name]?.accounts ?? {}).map(([id, account], index) => account.reported
+          ? <small key={id}>Тариф: {account.name}</small> : <label key={id}>
           Тариф аккаунта {index + 1}
-          <select aria-label={`Тариф ${name}: ${index + 1}`} disabled={account.reported}
-            value={(account.reported ? account.name : models.accountPlans?.[id]) ?? ""}
+          <select aria-label={`Тариф ${name}: ${index + 1}`}
+            value={models.accountPlans?.[id] ?? ""}
             onChange={event => change({ ...models, accountPlans: { ...models.accountPlans, [id]: event.target.value } })}>
             <option value="">Неизвестен (×1)</option>
             {account.options.map(option => <option key={option}>{option}</option>)}

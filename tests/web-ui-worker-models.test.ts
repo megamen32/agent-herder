@@ -88,4 +88,6 @@ test("approximate cost and account plan selection", () => {
   const change = vi.fn();
   find(Editor({ models, change, limits: { D: limit } }), "Тариф D: 1").onChange({ target: { value: "prolite" } });
   expect(change).toHaveBeenCalledWith({ ...models, accountPlans: { key: "prolite" } });
+  const reported = { ...limit, accounts: { key: { ...limit.accounts.key, name: "pro", reported: true } } };
+  expect(find(Editor({ models, change, limits: { D: reported } }), "Тариф D: 1")).toBeUndefined();
 });

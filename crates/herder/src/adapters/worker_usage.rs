@@ -1,7 +1,9 @@
 //! Read-only local usage inputs for the worker model settings.
 mod codex;
+mod routes;
 use super::quota_providers::model_plan;
 use crate::application::router_quota::{backend_id, path};
+pub(crate) use routes::{Routes, tier};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::{
@@ -30,11 +32,7 @@ pub(crate) fn defaults(provider: &str) -> Value {
 
 pub(crate) fn model_id(model: &str) -> Option<&str> {
     let (_, id) = model.split_once('/')?;
-    match id.split('#').next()? {
-        // OpenCode's worker alias has modelID main/gpt-6-luna.
-        "gpt-6-luna-worker" => Some("gpt-6-luna"),
-        id => Some(id),
-    }
+    id.split('#').next()
 }
 
 pub(crate) fn price(prices: &Value, model: &str) -> Option<Tokens> {
@@ -156,24 +154,88 @@ pub(crate) fn usage(root: &Path, provider: &str, resets: &[i64]) -> Vec<Usage> {
     all
 }
 
-pub(crate) fn router_plans() -> Option<BTreeMap<String, String>> {
+struct ConnectionPlan {
+    provider: String,
+    id: String,
+    key_id: String,
+    fallback: Option<String>,
+}
+
+fn connections() -> Option<Vec<ConnectionPlan>> {
     let db = Connection::open_with_flags(
         path("OMNIROUTE_HOME", ".omniroute", "storage.sqlite")?,
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .ok()?;
-    let mut stmt=db.prepare("SELECT id, coalesce(nullif(access_token,''),api_key,''),json_extract(provider_specific_data,'$.workspacePlanType') FROM provider_connections WHERE is_active=1 AND json_valid(provider_specific_data) AND json_extract(provider_specific_data,'$.workspacePlanType') IS NOT NULL").ok()?;
+    let mut stmt=db.prepare("SELECT provider,id,coalesce(nullif(access_token,''),api_key,''),
+        CASE WHEN json_valid(provider_specific_data) THEN json_extract(provider_specific_data,'$.workspacePlanType') END
+        FROM provider_connections WHERE is_active=1 AND provider IN ('codex','glm','minimax','claude') LIMIT 64").ok()?;
+    stmt.query_map([], |r| {
+        Ok(ConnectionPlan {
+            provider: r.get(0)?,
+            id: r.get(1)?,
+            key_id: backend_id("key", &r.get::<_, String>(2)?),
+            fallback: r.get(3)?,
+        })
+    })
+    .ok()?
+    .collect::<Result<Vec<_>, _>>()
+    .ok()
+}
+
+fn router_client() -> Option<(reqwest::Client, u16, String)> {
+    let file = path("OMNIROUTE_HOME", ".omniroute", ".env")?;
+    let (port, key) = super::omniroute_credits::settings(
+        &super::opencodex_live_quota::read_small(&file, 256 * 1024)?,
+    )?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(3))
+        .build()
+        .ok()?;
+    Some((client, port, key))
+}
+
+pub(crate) async fn router_plans() -> BTreeMap<String, String> {
     let mut plans = BTreeMap::new();
-    let mut rows = stmt.query([]).ok()?;
-    while let Some(row) = rows.next().ok()? {
-        let plan: String = row.get(2).ok()?;
-        plans.insert(
-            backend_id("omni", &row.get::<_, String>(0).ok()?),
-            plan.clone(),
-        );
-        plans.insert(backend_id("key", &row.get::<_, String>(1).ok()?), plan);
+    let mut requests = tokio::task::JoinSet::new();
+    let client = router_client();
+    for row in connections().unwrap_or_default() {
+        let omni = backend_id("omni", &row.id);
+        if let Some(plan) = row.fallback.as_deref().and_then(|n| tier(&row.provider, n)) {
+            plans.insert(omni.clone(), plan.clone());
+            plans.insert(row.key_id.clone(), plan);
+        }
+        let Some((client, port, key)) = client.clone() else {
+            continue;
+        };
+        requests.spawn(async move {
+            let mut url =
+                reqwest::Url::parse(&format!("http://127.0.0.1:{port}/api/usage/")).ok()?;
+            url.path_segments_mut().ok()?.push(&row.id);
+            let response = client
+                .get(url)
+                .bearer_auth(key)
+                .send()
+                .await
+                .ok()?
+                .error_for_status()
+                .ok()?;
+            let data = super::opencodex_live_quota::response_json(response)
+                .await
+                .ok()?;
+            let name = tier(&row.provider, data["plan"].as_str()?)?;
+            Some((omni, row.key_id, name))
+        });
     }
-    Some(plans)
+    while let Some(result) = requests.join_next().await {
+        if let Ok(Some((omni, key, name))) = result {
+            plans.insert(omni, name.clone());
+            plans.insert(key, name);
+        }
+    }
+    plans
 }
 
 #[test]

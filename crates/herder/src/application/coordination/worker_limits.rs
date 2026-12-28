@@ -165,11 +165,12 @@ fn pools(
         .unwrap_or(std::slice::from_ref(plan));
     for row in rows {
         let id = row["backend_id"].as_str().unwrap_or(provider);
-        let observed = reported
-            .get(id)
-            .map(String::as_str)
-            .or_else(|| row["plan_type"].as_str())
-            .filter(|value| defaults.get(value.to_lowercase()).is_some());
+        let direct = row["plan_type"]
+            .as_str()
+            .and_then(|n| inputs::tier(provider, n));
+        let observed = direct
+            .as_deref()
+            .or_else(|| reported.get(id).map(String::as_str));
         let plan_name = observed
             .or_else(|| settings.account_plans.get(id).map(String::as_str))
             .unwrap_or_default()
@@ -291,10 +292,11 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
     if inputs::fresh(&file, TTL) || lock.as_ref().is_some_and(|file| file.try_lock().is_err()) {
         return old;
     }
-    let (mut plans, extra, prices) = tokio::join!(
+    let (mut plans, extra, prices, reported) = tokio::join!(
         read_plans(Duration::from_secs(10)),
         inputs::extra_plan(),
-        inputs::prices(root)
+        inputs::prices(root),
+        inputs::router_plans()
     );
     if let (Some(array), Some(plan)) = (plans.as_array_mut(), extra) {
         array.push(plan);
@@ -302,30 +304,40 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
     let root = root.to_owned();
     let models = models.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let reported = inputs::router_plans().unwrap_or_default();
+        let routes = inputs::Routes::read();
+        let mut history = BTreeMap::new();
         let mut limits = json!({});
         for plan in plans.as_array().into_iter().flatten() {
             let Some(provider) = plan["provider"].as_str() else {
                 continue;
             };
-            let (pools, accounts) = pools(plan, &models, &reported);
-            let Some(mut limit) = tightest(&pools) else {
-                continue;
-            };
-            limit["accounts"] = accounts;
-            let week = pools.get("weekly").filter(|w| !w.resets.is_empty());
-            let rows = week
-                .map(|w| inputs::usage(&root, provider, &w.resets))
-                .unwrap_or_default();
             for model in models
                 .places
                 .values()
                 .filter_map(|p| p.model.as_deref())
                 .filter(|m| model_plan(m) == provider)
             {
-                let mut reading = limit.clone();
+                let route = routes.reachable(plan, model, &reported);
+                let (pools, accounts) = pools(&route, &models, &reported);
+                let Some(mut reading) = tightest(&pools) else {
+                    continue;
+                };
+                reading["accounts"] = accounts;
+                let week = pools.get("weekly").filter(|w| !w.resets.is_empty());
                 if let Some(w) = week {
-                    let measured = measurement(model, &prices, &rows, 100. * w.size - w.left);
+                    let (prefix, real) = routes.resolve(model);
+                    let rows = history
+                        .entry((provider.to_owned(), prefix.clone(), w.resets.clone()))
+                        .or_insert_with(|| {
+                            let mut rows = inputs::usage(&root, provider, &w.resets);
+                            rows.retain_mut(|row| {
+                                let (account, resolved) = routes.resolve(&row.model);
+                                row.model = resolved;
+                                account.is_empty() || prefix.is_empty() || account == prefix
+                            });
+                            rows
+                        });
+                    let measured = measurement(&real, &prices, rows, 100. * w.size - w.left);
                     include_share(&mut reading, w, &old["limits"][model], measured);
                 }
                 limits[model] = reading;
