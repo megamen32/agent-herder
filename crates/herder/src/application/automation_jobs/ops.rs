@@ -1,5 +1,10 @@
 use super::{archive::{self, Newest}, registry::{JobRegistry, job_id}, types::{JobRecord, JobState}, helpers::{lock_error, must_reach_disk, now_ms}};
-use std::{fs::TryLockError, io};
+use std::{fs::TryLockError, io, sync::Arc};
+
+/// The jobs that `keep` accepts, as records of their own.
+fn owned(jobs: Vec<Arc<JobRecord>>, keep: impl Fn(&JobRecord) -> bool) -> Vec<JobRecord> {
+    jobs.into_iter().filter(|job| keep(job)).map(Arc::unwrap_or_clone).collect()
+}
 
 impl JobRegistry {
     /// Release a continuation lease only after its task has stopped. A later
@@ -13,7 +18,7 @@ impl JobRegistry {
 
     pub fn get(&self, id: &str) -> io::Result<Option<JobRecord>> {
         let (_guard, store) = self.load_job(id)?;
-        Ok(store.jobs.iter().find(|job| job.id == id).cloned())
+        Ok(store.jobs.iter().find(|job| job.id == id).map(|job| JobRecord::clone(job)))
     }
 
     /// Check peer jobs and claim an effect-free queued job in one transaction.
@@ -44,7 +49,7 @@ impl JobRegistry {
             }
         }
         drop(owned);
-        let job = &mut store.jobs[index];
+        let job = Arc::make_mut(&mut store.jobs[index]);
         job.state = JobState::Running;
         job.updated_at_ms = now_ms();
         activate(job);
@@ -53,7 +58,7 @@ impl JobRegistry {
     }
 
     /// Every job that can still change, and the recently finished ones.
-    pub(crate) fn live(&self) -> io::Result<Vec<JobRecord>> {
+    pub(crate) fn live(&self) -> io::Result<Vec<Arc<JobRecord>>> {
         let (_guard, store) = self.load()?;
         Ok(store.jobs)
     }
@@ -66,15 +71,14 @@ impl JobRegistry {
     /// bounded reads below, and only for tests.
     #[cfg(test)]
     pub(crate) fn list(&self) -> io::Result<Vec<JobRecord>> {
-        let live = self.live()?;
+        let live = owned(self.live()?, |_| true);
         Ok(archive::merge(archive::read_all(&self.path)?, live))
     }
 
     /// Jobs whose request key is `wanted`, finished ones included, as `list`
     /// orders them. Reads only their records, so a tick may ask for it.
     pub(crate) fn list_keyed(&self, wanted: impl Fn(&str) -> bool) -> io::Result<Vec<JobRecord>> {
-        let mut live = self.live()?;
-        live.retain(|job| wanted(&job.request_key));
+        let live = owned(self.live()?, |job| wanted(&job.request_key));
         let archived = self.archived.lock().map_err(lock_error)?.keyed(&self.path, wanted)?;
         Ok(archive::merge(archived, live))
     }
@@ -82,10 +86,10 @@ impl JobRegistry {
     /// The newest `limit` jobs that `keep` accepts, finished ones included,
     /// newest first. Holds no other record of the history in memory.
     pub(crate) fn newest(&self, by: Newest, limit: usize, keep: impl Fn(&JobRecord) -> bool) -> io::Result<Vec<JobRecord>> {
-        let mut jobs = self.live()?;
+        let jobs = self.live()?;
         let live = jobs.iter().map(|job| job.id.as_str()).collect();
         let places = self.archived.lock().map_err(lock_error)?.newest(&self.path, by, &live)?;
-        jobs.retain(&keep);
+        let mut jobs = owned(jobs, &keep);
         if let Some(places) = places {
             jobs.extend(places.read(limit, keep)?);
         }
@@ -122,6 +126,7 @@ impl JobRegistry {
                 Err(TryLockError::Error(error)) => return Err(error),
             }
         };
+        let job = Arc::make_mut(job);
         if !activate(job) {
             if acquired { owned.remove(id); }
             return Ok(false);
@@ -157,6 +162,7 @@ impl JobRegistry {
             Err(TryLockError::WouldBlock) => return Ok(None),
             Err(TryLockError::Error(error)) => return Err(error),
         }
+        let job = Arc::make_mut(job);
         job.state = JobState::Interrupted;
         job.updated_at_ms = now_ms();
         job.error = Some("workflow claim has no active owner; recovering its saved journal".into());
@@ -179,7 +185,7 @@ impl JobRegistry {
             .jobs
             .iter_mut()
             .find(|job| job.id == id)
-            .and_then(|job| job.metadata.as_mut())
+            .and_then(|job| Arc::make_mut(job).metadata.as_mut())
             && reconcile(metadata)
         {
             self.persist(guard, &store, true)?;
@@ -218,13 +224,14 @@ impl JobRegistry {
             return Ok(None);
         };
         if job.state.terminal() {
-            return Ok(Some(job.clone()));
+            return Ok(Some(JobRecord::clone(job)));
         }
-        let before = job.clone();
+        let before = Arc::clone(job);
+        let job = Arc::make_mut(job);
         change(job);
         // A tick may confirm the same facts for hours; the store is written whole.
-        if *job == before {
-            return Ok(Some(before));
+        if *job == *before {
+            return Ok(Some(JobRecord::clone(&before)));
         }
         job.updated_at_ms = now_ms();
         let result = job.clone();
@@ -276,6 +283,7 @@ impl JobRegistry {
         let Some(job) = store.jobs.iter_mut().find(|job| job.id == id) else {
             return Ok(None);
         };
+        let job = Arc::make_mut(job);
         change(job);
         job.updated_at_ms = now_ms();
         let result = job.clone();
@@ -314,9 +322,10 @@ impl JobRegistry {
             return Ok(None);
         };
         if job.state.terminal() && job.state != JobState::Interrupted {
-            return Ok(Some(job.clone()));
+            return Ok(Some(JobRecord::clone(job)));
         }
-        let before = job.clone();
+        let before = Arc::clone(job);
+        let job = Arc::make_mut(job);
         change(job);
         job.updated_at_ms = now_ms();
         let result = job.clone();
@@ -338,7 +347,7 @@ impl JobRegistry {
     #[cfg(test)]
     pub(crate) fn last_failed_publication(&self, id: &str) -> Option<JobRecord> {
         self.last_failed_publication.lock().unwrap().as_ref()?
-            .jobs.iter().find(|job| job.id == id).cloned()
+            .jobs.iter().find(|job| job.id == id).map(|job| JobRecord::clone(job))
     }
 
 }
