@@ -42,7 +42,7 @@ async fn builtin_definitions_are_prefixed_marked_and_reserved() {
     let list = application
         .call(
             &principal(),
-            catalog::Request::Workflow(catalog::Workflow::List { instance_ref: None }),
+            catalog::Request::Workflow(catalog::Workflow::List { instance_ref: None, archived: None }),
         )
         .await
         .unwrap();
@@ -109,9 +109,10 @@ async fn builtin_definitions_are_prefixed_marked_and_reserved() {
                 catalog::Request::Workflow(catalog::Workflow::Save {
                     instance_ref: None,
                     name: name.into(),
-                    source: user_copy.into(),
+                    source: Some(user_copy.into()),
                     triggers: None,
                     expected_revision: None,
+                    keep_days: None,
                 }),
             )
             .await
