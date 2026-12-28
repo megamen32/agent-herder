@@ -610,6 +610,6 @@ fn marked_failed_reply_returns_error() {
         {"role":"user","id":"prompt","text":"prompt"},
         {"role":"assistant","id":"answer","text":"bad","endTurn":true,"completionStatus":"failed"}
     ]}});
-    let result = remote_answer(&serde_json::json!({"status":"running"}), &messages, None, Some(&receipt("prompt")));
+    let result = remote_answer(&serde_json::json!({"status":"running"}), &messages, None, Some(&format!("ahap-receipt:v1:{}", serde_json::json!({"kind":"message","native_id":"prompt"}))));
     assert!(result.is_err());
 }
