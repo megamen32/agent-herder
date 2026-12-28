@@ -35,6 +35,7 @@ impl ScopedAuthority {
     /// exclusive write gate, so one adapter inside a native handoff cannot make
     /// an unrelated session unreadable. The pinned gate and database identity
     /// are still verified exactly as for a write.
+    #[track_caller]
     pub fn read_snapshot(&self) -> Result<Writer, GateError> {
         let gm = std::fs::symlink_metadata(&self.gate).map_err(|_| GateError::Unavailable)?;
         let dm = std::fs::symlink_metadata(&self.db).map_err(|_| GateError::Unavailable)?;

@@ -556,3 +556,15 @@ fn v5_upgrade_refusal_names_its_reason() {
     let error = Writer::open_file(&path).unwrap().migrate_search_v5(&other_gate).unwrap_err();
     assert!(error.to_string().contains("directory of its gate"), "{error}");
 }
+
+#[test]
+fn open_read_only_records_the_callers_site() {
+    let (_root, path, _gate) = v4_fixture();
+    let writer = Writer::open_read_only(&path).unwrap();
+    let site = writer.holder_site().expect("reader site recorded");
+    assert!(
+        site.file().ends_with("store/tests.rs"),
+        "reader site should identify its caller, got {}",
+        site.file()
+    );
+}
