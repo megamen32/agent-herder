@@ -150,8 +150,6 @@ pub mod application {
     pub mod completion;
     pub mod completion_message;
     pub mod coordination;
-    pub mod deferred;
-    pub mod deferred_storage;
     pub mod delivery_keys;
     pub mod found_keys;
     pub mod found_keys_hook;
