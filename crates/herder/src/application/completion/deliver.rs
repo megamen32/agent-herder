@@ -8,11 +8,18 @@ pub(super) const FINAL_CALLBACK_ERRORS: [&str; 1] = ["callback_parent_unknown"];
 /// Two short gate sections per row: nothing holds the owner's gate while a
 /// parent is contacted.
 pub trait OutboxStore {
+    fn look<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str>;
     fn read<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str>;
     fn settle<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str>;
 }
 
 impl OutboxStore for crate::application::scoped_stop::ScopedAuthority {
+    #[track_caller]
+    fn look<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str> {
+        let writer = self.read_snapshot().map_err(|_| "scope_unavailable")?;
+        Ok(f(writer))
+    }
+
     #[track_caller]
     fn read<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str> {
         self.callback_store(f)
@@ -50,9 +57,13 @@ pub fn deliver_due_if<S: OutboxStore>(
         .filter(|value| *value > 0)
         .unwrap_or(5)
         .saturating_mul(60_000);
-    let Ok(Ok(ready)) = store.read(|writer| super::routes::ready_records(writer.connection(), now())) else {
+    let Ok(Ok(ready)) = store.look(|writer| super::routes::ready_records(writer.connection(), now())) else {
         return 0;
     };
+    let ready: Vec<_> = ready
+        .into_iter()
+        .filter(|record| !must_refuse_unsettled_cloud(record))
+        .collect();
     let mut sent = 0;
     let mut busy_parents = HashSet::new();
     for plan in plans(&ready) {
@@ -129,9 +140,14 @@ pub fn deliver_due_if<S: OutboxStore>(
     }
     // A due row may have just learned that its parent is busy. Judge the
     // stored observation before making a failure notice, not before the probe.
-    if let Some(line) =
-        overdue_notice_failure(store.read(|writer| enqueue_overdue_notices(writer, &now, timeout)))
-    {
+    let overdue = store.look(|writer| overdue_notice_items(writer.connection(), &now, timeout));
+    let overdue = match overdue {
+        Ok(Ok(items)) if items.is_empty() => Ok(Ok(())),
+        Ok(Ok(items)) => store.read(|writer| enqueue_overdue_notices(writer, items, &now)),
+        Ok(Err(error)) => Ok(Err(error)),
+        Err(reason) => Err(reason),
+    };
+    if let Some(line) = overdue_notice_failure(overdue) {
         note(line);
     }
     sent
@@ -153,14 +169,13 @@ pub(super) fn overdue_notice_failure(
     }
 }
 
-pub(super) fn enqueue_overdue_notices<F: Fn() -> u64>(
-    writer: Writer,
-    now: &F,
+pub(super) fn overdue_notice_items(
+    connection: &rusqlite::Connection,
+    now: u64,
     timeout: u64,
-) -> Result<(), OutboxError> {
+) -> Result<Vec<OutboxItem>, OutboxError> {
     let records = {
-        let mut statement = writer
-            .connection()
+        let mut statement = connection
             .prepare("SELECT setting_key,value_json FROM settings WHERE scope=?1")
             .map_err(|_| OutboxError::StoreUnavailable)?;
         let rows = statement
@@ -172,14 +187,22 @@ pub(super) fn enqueue_overdue_notices<F: Fn() -> u64>(
             // An inconsistent item also cannot authorize an overdue notice
             // to the wrong child or parent.
             let Ok(record)=decode_record(&key,&raw) else { continue; };
-            if needs_overdue_notice(&record, now(), timeout) {
+            if needs_overdue_notice(&record, now, timeout) {
                 records.push(record.item);
             }
         }
         records
     };
+    Ok(records.into_iter().map(|record| record.item).collect())
+}
+
+pub(super) fn enqueue_overdue_notices<F: Fn() -> u64>(
+    writer: Writer,
+    items: Vec<OutboxItem>,
+    now: &F,
+) -> Result<(), OutboxError> {
     let mut core = CompletionCore::new(writer, now);
-    for item in records {
+    for item in items {
         let event = ChildCompletion {
             event_id: format!("delivery-failure:{}", item.request_key),
             child: item.child.clone(),
