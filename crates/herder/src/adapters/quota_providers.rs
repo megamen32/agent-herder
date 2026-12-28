@@ -109,6 +109,9 @@ fn normalize(provider: &str, status: u16, body: &Value, now_ms: i64) -> Value {
         );
         return unavailable(provider, reason);
     }
+    result["plan_type"] = ["plan_type", "level", "planName", "plan_name", "current_plan_title", "plan"]
+        .into_iter().find_map(|k| data[k].as_str().or_else(||body[k].as_str()))
+        .map_or(Value::Null, |name| json!(name));
     let mut windows = Vec::new();
     let mut limited = false;
     let mut complete = true;
@@ -369,7 +372,9 @@ pub async fn read() -> Value {
 }
 /// The Codex plan pool includes OpenCodex's ChatGPT accounts (plan_pool::read).
 pub fn model_plan(model: &str) -> &'static str {
-    match adapter(model.split('/').next().unwrap_or_default(), None) {
+    let provider = model.split('/').next().unwrap_or_default();
+    if matches!(provider, "claude" | "anthropic") { return "claude"; }
+    match adapter(provider, None) {
         "ocx" => "codex",
         plan => plan,
     }
@@ -500,6 +505,12 @@ mod tests {
     }
     #[test]
     fn quota_windows_follow_official_fields() {
+        for (provider, body, expected) in [
+            ("codex",json!({"plan_type":"pro"}),"pro"),
+            ("glm",json!({"data":{"level":"max"}}),"max"),
+            ("glm",json!({"data":{"planName":"pro"}}),"pro"),
+            ("minimax",json!({"current_plan_title":"Explore"}),"Explore"),
+        ] {assert_eq!(normalize(provider,200,&body,0)["plan_type"],expected);}
         let c = normalize(
             "codex",
             200,

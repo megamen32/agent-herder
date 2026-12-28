@@ -24,6 +24,15 @@ function find(tree: React.ReactNode, label: string): any {
   }
 }
 
+test("join and split adjacent models", () => {
+  const change = vi.fn();
+  const click = (draft: typeof models) => find(Cards({ models: draft, change, limits: {} }), "B наравне с предыдущей").onChange();
+  click(models);
+  expect(change.mock.calls[0][0].sizes.S).toEqual([["A", "B"]]);
+  click(change.mock.calls[0][0]);
+  expect(change.mock.calls[1][0]).toEqual(models);
+});
+
 test("pointer drag, arrows, global switch and inherited project list", () => {
   const change = vi.fn();
   const cards = Cards({ models, change, limits: {}, project: "app" });
@@ -70,4 +79,15 @@ test("failed save keeps the complete draft for retry", async () => {
     expect(put.mock.calls).toEqual([[models], [models]]);
     expect(status).toHaveBeenLastCalledWith("saved");
   } finally { vi.useRealTimers(); }
+});
+
+test("approximate cost and account plan selection", () => {
+  const limit = { remainingPercent: 405, window: "weekly", itemPercent: 0.001, estimated: true,
+    accounts: { key: { reported: false, options: ["plus", "prolite", "pro"] } } };
+  expect(limitText(limit)).toContain("одно дело ≈ 0,001 % недели (по цене)");
+  const change = vi.fn();
+  find(Editor({ models, change, limits: { D: limit } }), "Тариф D: 1").onChange({ target: { value: "prolite" } });
+  expect(change).toHaveBeenCalledWith({ ...models, accountPlans: { key: "prolite" } });
+  const reported = { ...limit, accounts: { key: { ...limit.accounts.key, name: "pro", reported: true } } };
+  expect(find(Editor({ models, change, limits: { D: reported } }), "Тариф D: 1")).toBeUndefined();
 });

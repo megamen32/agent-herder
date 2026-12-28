@@ -1,0 +1,388 @@
+#[test]
+fn tightest_plan_window_by_model() {
+    let plans = json!([
+        {"provider":"glm","windows":[{"window":"session","used_percent":1},
+            {"window":"weekly","used_percent":47.5,"remaining_sum_percent":105,"accounts":2}]},
+        {"provider":"minimax","windows":[{"window":"weekly","used_percent":44},
+            {"window":"session","used_percent":6}]},
+        {"provider":"codex","windows":[{"window":"primary_window","limit_window_seconds":604800,
+            "used_percent":4,"reset_at":1799020972}]}
+    ]);
+    for (model, left) in [
+        ("zai-coding-plan/glm", 52.5),
+        ("minimax-coding-plan/m", 56.0),
+        ("opencodex/luna", 96.0),
+    ] {
+        let limit = model_limit(model, &plans).unwrap();
+        assert_eq!(limit["remainingPercent"], left);
+        assert_eq!(limit["window"], "weekly");
+    }
+    assert_eq!(
+        model_limit("opencodex/luna", &plans).unwrap()["resetAt"],
+        1799020972
+    );
+    let short = json!([{"provider":"codex","windows":[{"window":"primary_window",
+        "limit_window_seconds":18000,"used_percent":5}]}]);
+    assert_eq!(
+        model_limit("opencodex/luna", &short).unwrap()["window"],
+        "session"
+    );
+    assert!(model_limit("unknown/dot", &plans).is_none());
+    assert!(model_limit("zai/glm", &short).is_none());
+}
+
+use super::{
+    channel_store::ChannelStore,
+    worker_models::{WorkerModels, ranked},
+};
+use crate::{
+    adapters::worker_usage::{self as inputs, Tokens, Usage},
+    application::model_quotas::{model_plan, read_plans},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    time::{Duration, SystemTime},
+};
+
+fn share(used: f64, total: f64, items: usize, value: f64) -> Option<f64> {
+    (items >= 3 && total > 0. && used > 0. && value > 0.)
+        .then(|| used * value / items as f64 / total)
+}
+
+#[test]
+fn measured_sessions_include_other_clients() {
+    for (used, total, mean, expected) in [
+        (19., 428., 1.83, 0.08124),
+        (19., 428., 0.0225, 0.001),
+        (46., 18.07, 0.11, 0.28),
+    ] {
+        assert!((share(used, total, 3, mean * 3.).unwrap() - expected).abs() < 0.0001);
+        assert_eq!(share(used, total, 2, mean * 2.), None);
+    }
+}
+
+fn cost(tokens: Tokens, price: Tokens) -> f64 {
+    tokens
+        .into_iter()
+        .zip(price)
+        .map(|(n, p)| n * p)
+        .sum::<f64>()
+        / 1e6
+}
+
+fn measurement(model: &str, prices: &Value, rows: &[Usage], used: f64) -> Option<(f64, bool)> {
+    let target = inputs::price(prices, model)?;
+    let mut total = 0.;
+    let mut items = BTreeMap::<&str, (usize, Tokens)>::new();
+    let wanted = inputs::model_id(model)?;
+    for row in rows {
+        if row.tokens.iter().all(|n| *n == 0.) {
+            continue;
+        }
+        let price = inputs::price(prices, &row.model)?;
+        total += cost(row.tokens, price);
+        if row.item {
+            let group = items.entry(inputs::model_id(&row.model)?).or_default();
+            group.0 += 1;
+            for (sum, n) in group.1.iter_mut().zip(row.tokens) {
+                *sum += n;
+            }
+        }
+    }
+    let exact = items.get_key_value(wanted);
+    let (_, (count, tokens)) = exact.or_else(|| items.iter().max_by_key(|(_, v)| v.0))?;
+    // Reprice a measured workload with the target model's input/output mix.
+    Some((
+        share(used, total, *count, cost(*tokens, target))?,
+        exact.is_none(),
+    ))
+}
+
+#[test]
+fn measured_and_estimated_from_the_same_workload() {
+    let prices = json!({"models":{
+        "openai/a":{"models_dev":{"model":{"cost":{"input":1,"output":1}}}},
+        "openai/b":{"models_dev":{"model":{"cost":{"input":2,"output":2}}}}
+    }});
+    let mut rows: Vec<_> = (0..3)
+        .map(|_| Usage {
+            model: "opencodex/a".into(),
+            tokens: [1_830_000., 0., 0., 0.],
+            item: true,
+        })
+        .collect();
+    rows.push(Usage {
+        model: "codex/a".into(),
+        tokens: [422_510_000., 0., 0., 0.],
+        item: false,
+    });
+    let (value, estimated) = measurement("opencodex/a", &prices, &rows, 19.).unwrap();
+    assert!(!estimated && (value - 0.08124).abs() < 0.0001);
+    assert_eq!(
+        measurement("opencodex/b", &prices, &rows, 19.),
+        Some((value * 2., true))
+    );
+    assert_eq!(measurement("opencodex/missing", &prices, &rows, 19.), None);
+    assert_eq!(measurement("opencodex/a", &prices, &rows[..2], 19.), None);
+}
+
+fn kind(w: &Value) -> Option<&str> {
+    match w["limit_window_seconds"].as_u64() {
+        Some(604800) => Some("weekly"),
+        Some(18000) => Some("session"),
+        _ => match w["window"].as_str()? {
+            "interval" => Some("session"),
+            name => Some(name),
+        },
+    }
+}
+
+#[derive(Default)]
+struct Pool {
+    left: f64,
+    size: f64,
+    resets: Vec<i64>,
+}
+
+fn pools(
+    plan: &Value,
+    settings: &WorkerModels,
+    reported: &BTreeMap<String, String>,
+) -> (BTreeMap<String, Pool>, Value) {
+    let provider = plan["provider"].as_str().unwrap_or_default();
+    let defaults = inputs::defaults(provider);
+    let mut pools = BTreeMap::<String, Pool>::new();
+    let mut accounts = json!({});
+    let rows = plan["accounts"]
+        .as_array()
+        .filter(|a| {
+            a.iter()
+                .any(|r| r["windows"].as_array().is_some_and(|w| !w.is_empty()))
+        })
+        .map(Vec::as_slice)
+        .unwrap_or(std::slice::from_ref(plan));
+    for row in rows {
+        let id = row["backend_id"].as_str().unwrap_or(provider);
+        let direct = row["plan_type"]
+            .as_str()
+            .and_then(|n| inputs::tier(provider, n));
+        let observed = direct
+            .as_deref()
+            .or_else(|| reported.get(id).map(String::as_str));
+        let plan_name = observed
+            .or_else(|| settings.account_plans.get(id).map(String::as_str))
+            .unwrap_or_default()
+            .to_lowercase();
+        let key = format!("{provider}/{plan_name}");
+        let options = defaults
+            .as_object()
+            .into_iter()
+            .flat_map(|obj| obj.keys())
+            .collect::<Vec<_>>();
+        let known = defaults.get(&plan_name).is_some();
+        accounts[id] = json!({"name":known.then_some(&plan_name),"reported":observed.is_some() && known,"options":options});
+        let mut windows = BTreeMap::new();
+        let list = row["windows"]
+            .as_array()
+            .filter(|w| !w.is_empty())
+            .or_else(|| row["pool"]["windows"].as_array());
+        for w in list.into_iter().flatten() {
+            let Some(name) = kind(w) else { continue };
+            let Some(used) = w["used_percent"].as_f64() else {
+                continue;
+            };
+            let used = if w["limit_reached"] == true {
+                100.
+            } else {
+                used
+            };
+            let entry = windows.entry(name).or_insert((used, w));
+            if used > entry.0 {
+                *entry = (used, w);
+            }
+        }
+        for (name, (used, w)) in windows {
+            let weight = settings
+                .plan_sizes
+                .get(&key)
+                .and_then(|sizes| sizes.get(name))
+                .and_then(|v| v.as_f64())
+                .filter(|v| *v > 0.)
+                .or_else(|| defaults[&plan_name].as_f64())
+                .unwrap_or(1.);
+            let pool = pools.entry(name.to_string()).or_default();
+            pool.left += (100. - used).max(0.) * weight;
+            pool.size += weight;
+            if let Some(reset) = w["reset_at"].as_i64() {
+                pool.resets.push(reset);
+            }
+        }
+    }
+    (pools, accounts)
+}
+
+fn tightest(pools: &BTreeMap<String, Pool>) -> Option<Value> {
+    let (name, pool) = pools
+        .iter()
+        .min_by(|(_, a), (_, b)| (a.left / a.size).total_cmp(&(b.left / b.size)))?;
+    Some(json!({"remainingPercent":pool.left,"window":name,"resetAt":pool.resets.iter().min()}))
+}
+
+#[cfg(test)]
+fn model_limit(model: &str, plans: &Value) -> Option<Value> {
+    let plan = plans
+        .as_array()?
+        .iter()
+        .find(|p| p["provider"] == model_plan(model))?;
+    tightest(&pools(plan, &WorkerModels::default(), &BTreeMap::new()).0)
+}
+
+fn include_share(limit: &mut Value, week: &Pool, old: &Value, measured: Option<(f64, bool)>) {
+    let reset = week.resets.iter().min().copied();
+    limit["weekReset"] = json!(reset);
+    limit["weekSize"] = json!(week.size);
+    let previous = old["baseItemPercent"].as_f64().filter(|_| {
+        reset.is_some()
+            && old["weekReset"] == limit["weekReset"]
+            && (old["weekSize"] != limit["weekSize"] || old["converted"] == true)
+    });
+    let result = previous.map(|base| (base, true)).or(measured);
+    if let Some((base, estimated)) = result {
+        limit["baseItemPercent"] = json!(base);
+        limit["itemPercent"] = json!(base / week.size);
+        limit["estimated"] = json!(estimated && previous.is_none());
+        limit["converted"] = json!(previous.is_some());
+    }
+}
+
+#[test]
+fn weighted_stock_and_plan_conversion() {
+    let plan = json!({"provider":"codex","accounts":[
+        {"backend_id":"a","plan_type":"prolite","windows":[{"window":"weekly","used_percent":20,"reset_at":20}]},
+        {"backend_id":"b","windows":[{"window":"weekly","used_percent":50,"reset_at":20}]}]});
+    let (pools, accounts) = pools(&plan, &WorkerModels::default(), &BTreeMap::new());
+    assert!(accounts["b"]["name"].is_null());
+    let mut limit = tightest(&pools).unwrap();
+    assert_eq!(limit["remainingPercent"], 450.);
+    include_share(
+        &mut limit,
+        &pools["weekly"],
+        &json!({"weekReset":20,"weekSize":1,"baseItemPercent":0.6}),
+        None,
+    );
+    assert!((limit["itemPercent"].as_f64().unwrap() - 0.1).abs() < 1e-9);
+}
+
+const CACHE: &str = "worker-limits.json";
+const TTL: u64 = 180;
+
+pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
+    let file = root.join(CACHE);
+    if inputs::fresh(&file, TTL) {
+        return inputs::load(&file);
+    }
+    static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = REFRESH.lock().await;
+    let _ = std::fs::create_dir_all(root);
+    // The HTTP server and the workflow runner may be separate processes.
+    let lock = std::fs::File::create(root.join("worker-limits.lock")).ok();
+    let old = inputs::load(&file);
+    if inputs::fresh(&file, TTL) || lock.as_ref().is_some_and(|file| file.try_lock().is_err()) {
+        return old;
+    }
+    let (mut plans, extra, prices, reported) = tokio::join!(
+        read_plans(Duration::from_secs(10)),
+        inputs::extra_plan(),
+        inputs::prices(root),
+        inputs::router_plans()
+    );
+    if let (Some(array), Some(plan)) = (plans.as_array_mut(), extra) {
+        array.push(plan);
+    }
+    let root = root.to_owned();
+    let models = models.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let routes = inputs::Routes::read();
+        let mut history = BTreeMap::new();
+        let mut limits = json!({});
+        for plan in plans.as_array().into_iter().flatten() {
+            let Some(provider) = plan["provider"].as_str() else {
+                continue;
+            };
+            for model in models
+                .places
+                .values()
+                .filter_map(|p| p.model.as_deref())
+                .filter(|m| model_plan(m) == provider)
+            {
+                let route = routes.reachable(plan, model, &reported);
+                let (pools, accounts) = pools(&route, &models, &reported);
+                let Some(mut reading) = tightest(&pools) else {
+                    continue;
+                };
+                reading["accounts"] = accounts;
+                let week = pools.get("weekly").filter(|w| !w.resets.is_empty());
+                if let Some(w) = week {
+                    let (prefix, real) = routes.resolve(model);
+                    let rows = history
+                        .entry((provider.to_owned(), prefix.clone(), w.resets.clone()))
+                        .or_insert_with(|| {
+                            let mut rows = inputs::usage(&root, provider, &w.resets);
+                            rows.retain_mut(|row| {
+                                let (account, resolved) = routes.resolve(&row.model);
+                                row.model = resolved;
+                                account.is_empty() || prefix.is_empty() || account == prefix
+                            });
+                            rows
+                        });
+                    let measured = measurement(&real, &prices, rows, 100. * w.size - w.left);
+                    include_share(&mut reading, w, &old["limits"][model], measured);
+                }
+                limits[model] = reading;
+            }
+        }
+        let now: chrono::DateTime<chrono::Utc> = SystemTime::now().into();
+        json!({"checkedAt":now.to_rfc3339(),"limits":limits})
+    })
+    .await
+    .unwrap_or_default();
+    if result.is_object() {
+        inputs::save(&file, &result);
+    }
+    result
+}
+
+pub(super) fn for_start(store: &ChannelStore, models: WorkerModels, now: i64) -> WorkerModels {
+    let root = store.root().to_owned();
+    let file = root.join(CACHE);
+    let cached = if inputs::fresh(&file, 900) {
+        inputs::load(&file)
+    } else {
+        Value::Null
+    };
+    let grouped = std::iter::once(&models.sizes)
+        .chain(models.projects.values().map(|p| &p.sizes))
+        .flat_map(|sizes| sizes.values())
+        .flatten()
+        .any(|level| matches!(level, super::worker_models::Level::Together(_)));
+    if grouped && !models.places.is_empty() && !inputs::fresh(&file, TTL) {
+        let draft = models.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                snapshot(&root, &draft).await;
+            });
+        } else {
+            let _ = std::thread::Builder::new().spawn(move || {
+                if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    runtime.block_on(snapshot(&root, &draft));
+                }
+            });
+        }
+    }
+    ranked(models, &cached["limits"], now)
+}
