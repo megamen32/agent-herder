@@ -86,8 +86,11 @@ for line in sys.stdin:
   with open(os.path.join(home,'archived'),'a') as out:out.write('1')
   v={'ok':True,'sessionId':p['id']}
  elif m=='getRawTranscript':
-  if harness=='claude':
+  if harness=='claude' and not os.path.exists(os.path.join(home,'raw_status_probe')):
+   open(os.path.join(home,'raw_status_probe'),'w').write('1')
    print(json.dumps({'jsonrpc':'2.0','id':r['id'],'error':{'code':-32000,'message':'raw transcript must not be used for status'}}),flush=True); continue
+  if harness=='claude':
+   with open(os.path.join(home,'raw_calls'),'a') as out:out.write('1')
   v={'bytes_base64':base64.b64encode(json.dumps(messages()).encode()).decode(),'complete':True,'source':{'kind':'native-api','location':'fixture-session','format':'json'},'timestampCoverage':'none'}
  else:raise Exception(m)
  print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':v}),flush=True)
@@ -293,6 +296,13 @@ for line in sys.stdin:
         exported["result"]["structuredContent"]["complete"], true,
         "{exported}"
     );
+    if kind == "claude" {
+        assert_eq!(
+            fs::read_to_string(f.root.join("raw_calls")).unwrap(),
+            "1",
+            "ordinary session_export must call getRawTranscript: {exported}"
+        );
+    }
     let searched = call(
         &mut input,
         &mut output,

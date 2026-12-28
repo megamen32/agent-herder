@@ -81,7 +81,7 @@ pub(super) fn session_snapshot(provider: &str, owner: &str, id: &str, read: Resu
         "lastActivityAt":value["lastActivity"], "currentTask":value["currentTask"],
         "source":"session", "complete":false,
         "status_authoritative":status != "unknown",
-        "limitations":["Status only: this adapter exports no transcript. Read session_messages for the answer."]})
+        "limitations":["Status only. Read session_messages for the answer."]})
 }
 
 #[test]
