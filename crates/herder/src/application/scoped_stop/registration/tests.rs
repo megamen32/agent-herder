@@ -226,12 +226,15 @@ fn registration_waits_for_a_short_gate_writer_and_then_succeeds() {
         drop(guard);
     });
     ready_rx.recv().unwrap();
+    let (asked_tx, asked_rx) = std::sync::mpsc::channel();
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
     let db = fixture.db.clone();
     let gate = fixture.gate.clone();
     let register = std::thread::spawn(move || {
         let authority = ScopedAuthority::new(db, gate, "authority".into()).unwrap();
-        let probe = Probe::new("profile");
-        authority.register_existing(
+        let mut probe = Probe::new("profile");
+        probe.asked = Some(asked_tx);
+        let result = authority.register_existing(
             &identity("owner"),
             &instance_grants("owner", probe.instance()),
             &probe,
@@ -240,12 +243,16 @@ fn registration_waits_for_a_short_gate_writer_and_then_succeeds() {
                 workspace: None,
                 request_key: "bounded",
                 now: "now",
-                        wait: std::time::Duration::ZERO,
-                    },
-        )
+                wait: std::time::Duration::from_millis(50),
+            },
+        );
+        result_tx.send(result).unwrap();
     });
+    asked_rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+    assert!(result_rx.recv_timeout(std::time::Duration::from_millis(100)).is_err());
     release_tx.send(()).unwrap();
-    let result = register.join().unwrap();
+    let result = result_rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+    register.join().unwrap();
     holder.join().unwrap();
     assert!(result.is_ok(), "{result:?}");
 }
