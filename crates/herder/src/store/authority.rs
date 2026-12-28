@@ -334,6 +334,16 @@ impl AuthorityStore for Sqlite {
     }
 }
 
+fn note_opening(stats: &mut Stats, by_site: &mut HashMap<Site, (u64, u64)>, site: Site, read: bool) {
+    if read {
+        stats.reader_opens += 1;
+        by_site.entry(site).or_default().0 += 1;
+    } else {
+        stats.writer_opens += 1;
+        by_site.entry(site).or_default().1 += 1;
+    }
+}
+
 pub(crate) struct Reservation {
     wait: Wait,
     pool: Option<Arc<Pool>>,
@@ -358,13 +368,10 @@ impl Reservation {
             let db = state.lane(self.role).idle.pop();
             if db.is_some() {
                 state.stats.reuses += 1;
-            } else if read {
-                state.stats.reader_opens += 1;
             } else {
-                state.stats.writer_opens += 1;
+                let state = &mut *state;
+                note_opening(&mut state.stats, &mut state.openings_by_site, self.site, read);
             }
-            let counts = state.openings_by_site.entry(self.site).or_default();
-            if read { counts.0 += 1; } else { counts.1 += 1; }
             let s = state.stats;
             let report = (s.reader_opens + s.writer_opens + s.reuses).is_multiple_of(1024);
             let mut opening_counts = if report { std::mem::take(&mut state.openings_by_site) } else { HashMap::new() };
@@ -578,6 +585,20 @@ fn site_reports_order_and_reset_for_refusals_and_openings() {
     assert!(line.find("=3/2/1").unwrap() < line.find("=1/1/0").unwrap());
     assert!(openings.is_empty());
     assert_eq!(pool_line(Stats::default(), "", ""), "authority operation=pool reader_opens=0 writer_opens=0 reuses=0 waits=0 timeouts=0 writer_try_busy=0");
+}
+
+#[test]
+fn opening_site_counts_only_real_opens() {
+    let site = test_site();
+    let mut stats = Stats::default();
+    let mut openings = HashMap::new();
+
+    note_opening(&mut stats, &mut openings, site, false);
+    stats.reuses += 1;
+
+    assert_eq!(stats.writer_opens, 1);
+    assert_eq!(stats.reuses, 1);
+    assert_eq!(opening_sites(&mut openings), format!("{}=1/0/1", site_name(site)));
 }
 
 #[test]
