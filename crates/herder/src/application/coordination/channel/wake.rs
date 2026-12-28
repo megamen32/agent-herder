@@ -246,6 +246,14 @@ pub fn after_delivery(pending: Option<Pending>, outcome: Result<(), &str>, now_m
         }),
         _ => Step::Record(Some(reason.into())),
     }
+
+    #[test]
+    fn repeated_refusal_alert_stays_silent_until_the_fifteen_minute_mark() {
+        assert!(!should_alert(0, 14 * 60_000, false));
+        assert!(should_alert(0, 15 * 60_000, false));
+        assert!(!should_alert(0, 16 * 60_000, true));
+        assert!(!should_alert(16 * 60_000, 16 * 60_000, false));
+    }
 }
 
 #[cfg(test)]
