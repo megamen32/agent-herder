@@ -162,6 +162,44 @@ async fn hand_out_guide_is_discoverable_and_readable_over_http() {
     }
 }
 
+/// MCP Apps (`io.modelcontextprotocol/ui`): the tool names a page, the client
+/// reads it and shows it in the chat. The page asks for the data itself.
+#[tokio::test]
+async fn the_progress_window_is_offered_read_and_opened_over_http() {
+    let door = door().await;
+    let client = reqwest::Client::new();
+    let headers = [("mcp-protocol-version", "2025-11-25")];
+    let (_, reply) = post(&client, &door.url, &headers, rpc("tools/list", json!({}))).await;
+    let tools = reply["result"]["tools"].as_array().unwrap();
+    let tool = tools.iter().find(|tool| tool["name"] == "progress_show").expect("progress_show is listed");
+    assert_eq!(tool["annotations"]["readOnlyHint"], true, "{tool}");
+    let uri = tool["_meta"]["ui"]["resourceUri"].as_str().expect("the tool names its window");
+    assert!(uri.starts_with("ui://"), "{uri}");
+    let windows = tools.iter().filter(|tool| tool["_meta"]["ui"].is_object()).count();
+    assert_eq!(windows, 1, "no other tool opens a window");
+
+    let (_, reply) = post(&client, &door.url, &headers, rpc("resources/list", json!({}))).await;
+    let listed = reply["result"]["resources"].as_array().unwrap();
+    assert!(listed.iter().any(|item| item["uri"] == uri && item["mimeType"] == "text/html;profile=mcp-app"), "{reply}");
+    let (_, reply) = post(&client, &door.url, &headers, rpc("resources/read", json!({"uri":uri}))).await;
+    let page = &reply["result"]["contents"][0];
+    assert_eq!((&page["uri"], &page["mimeType"]), (&json!(uri), &json!("text/html;profile=mcp-app")), "{reply}");
+    let html = page["text"].as_str().unwrap();
+    assert!(html.starts_with("<!DOCTYPE html>"));
+    // The page may call only tools that exist, and loads nothing from outside.
+    for name in ["goal_list", "workflow_runs"] {
+        assert!(html.contains(name) && tools.iter().any(|tool| tool["name"] == name), "{name}");
+    }
+    assert!(!html.contains("src=\"http") && !html.contains("rel=\"stylesheet\""));
+
+    let open = rpc("tools/call", json!({"name":"progress_show","arguments":{"topic":"agent-herder"}}));
+    let (_, reply) = post(&client, &door.url, &headers, open).await;
+    let result = &reply["result"];
+    assert_ne!(result["isError"], true, "{reply}");
+    assert!(result.to_string().len() < 400, "the answer costs the model almost nothing: {result}");
+    assert_eq!(door.app.0.load(Ordering::SeqCst), 0, "opening the window reads nothing");
+}
+
 #[tokio::test]
 async fn standard_initialize_clients_enter_the_sessionless_door() {
     let door = door().await;

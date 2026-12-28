@@ -1,7 +1,9 @@
 use super::*;
 
     /// Raise it only for a tool that no advertised one can cover, and say so in the PR.
-    const MAX_ADVERTISED_TOOLS: usize = 88;
+    /// 89: `progress_show` opens the progress window; the page belongs to a tool of
+    /// its own because clients would open it at every call of `goal_list`.
+    const MAX_ADVERTISED_TOOLS: usize = 89;
 
     #[test]
     fn the_advertised_list_does_not_grow_unnoticed() {

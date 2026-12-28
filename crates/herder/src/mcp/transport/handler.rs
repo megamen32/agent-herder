@@ -66,7 +66,8 @@ fn annotations(name: &str, read_only: bool) -> ToolAnnotations {
     }
 }
 
-fn tools() -> Vec<Tool> {
+/// The advertised tools, the same on every door.
+pub fn tools() -> Vec<Tool> {
     catalog::discovery()
         .into_iter()
         .map(|definition| {
@@ -80,6 +81,7 @@ fn tools() -> Vec<Tool> {
                     .clone(),
             );
             tool.annotations = Some(annotations(definition.name, definition.read_only_hint));
+            tool.meta = window::tool_meta(definition.name);
             tool
         })
         .collect()
@@ -251,6 +253,9 @@ impl ServerHandler for NativeServer {
                 .await_target(application, target, *timeout_ms, ctx.ct.cancelled())
                 .await;
             return Ok(deprecated_result(result, deprecated).into());
+        }
+        if matches!(&parsed.request, catalog::Request::Coordination { name, .. } if *name == window::TOOL) {
+            return Ok(window::opened().into());
         }
         if let Some(application) = &self.application {
             if parsed.access == catalog::Access::Mutate
