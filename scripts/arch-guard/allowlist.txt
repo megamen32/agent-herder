@@ -1,4 +1,6 @@
 # Full-path patterns; * matches any sequence including directory separators.
+# Browser UI split from runtime-section.tsx (PR #1544).
+src/web-ui/settings/worker-models.tsx
 *.lock
 *lock.json
 *lock.yaml
