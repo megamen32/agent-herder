@@ -13,7 +13,7 @@ use crate::primary::Primary;
 use herder::{
     application::{
         coordination::{
-            channel::{OUTCOME_UNKNOWN, Pending, Step, Waits, after_delivery, may_try, should_alert},
+            channel::{OUTCOME_UNKNOWN, Pending, Step, Waits, after_delivery, may_try, tell_unreachable},
             channel_store::ChannelStore,
             mailbox::Context,
             mailbox, mailbox_cold, mailbox_choice,
@@ -132,12 +132,6 @@ struct Sending {
     pending: Option<Pending>,
 }
 
-#[derive(Clone, Debug)]
-struct RefusalAlert {
-    first_failed_ms: i64,
-    failures: usize,
-    told: bool,
-}
 
 /// Whether letters to a session that can wait stay for now.
 pub type Holds = Arc<dyn Fn(String, Waits) -> BoxFuture<'static, bool> + Send + Sync>;
@@ -315,44 +309,10 @@ impl Waker {
             return Ok(true);
         };
         let outcome = outcome.as_ref().copied().map_err(|reason| reason.as_str());
-        if outcome.is_ok() {
-            self.refusal_alerts.remove(&id);
-        } else if let Err(reason) = &outcome
-            && reason.starts_with("adapter_refused")
-        {
-            let alert = self.refusal_alerts.entry(id.clone()).or_insert(RefusalAlert {
-                first_failed_ms: started_ms,
-                failures: 0,
-                told: false,
-            });
-            alert.failures += 1;
-            if should_alert(alert.first_failed_ms, now_ms, alert.told) {
-                let text = format!(
-                    "mailbox wake refusal: member={} since={} reason={} refusals={} letters_waiting={}",
-                    id.1,
-                    alert.first_failed_ms,
-                    reason.chars().take(200).collect::<String>(),
-                    alert.failures,
-                    due.letters.len(),
-                );
-                let notice = json!({
-                    "topic": "agent-herder",
-                    "me": "herder-http",
-                    "to": ["coordinator@agent-herder"],
-                    "tag": "important",
-                    "nonce": format!("wake-refusal:{}:{}:{}", id.0, id.1, alert.first_failed_ms),
-                    "text": text,
-                });
-                alert.told = true;
-                let sent = Context::now("wake-alert".into())
-                    .map_err(|error| error.to_string())
-                    .and_then(|ctx| mailbox::call(store, "mailbox_post", notice, &ctx).map(drop).map_err(str::to_owned));
-                if let Err(error) = sent {
-                    herder::qlog!("mailbox refusal alert not kept: {error}");
-                }
-            }
-        }
         let step = after_delivery(pending, outcome, now_ms);
+        if tell_unreachable(&step) {
+            post_refusal_alert(store, &id, &due, outcome.as_deref(), now_ms);
+        }
         if let Err(reason) = &outcome {
             let what = if *reason == OUTCOME_UNKNOWN { "unconfirmed" } else { "failed" };
             herder::qlog!(
@@ -390,6 +350,40 @@ impl Waker {
 
 fn will_retry(step: &Step) -> bool {
     matches!(step, Step::Retry(_))
+}
+
+fn post_refusal_alert(
+    store: &ChannelStore,
+    id: &(String, String),
+    due: &TopicWake,
+    reason: Option<&str>,
+    now_ms: i64,
+) {
+    let reason = reason.unwrap_or("adapter refusal");
+    let hint = reason.to_ascii_lowercase().contains("browser").then_some(
+        " If the reason names the browser, look at systemctl --user status chrome-desktop on server-100.",
+    ).unwrap_or("");
+    let text = format!(
+        "Letters to {} have not arrived for about 20 minutes: {}. {} letters wait; herder keeps trying.{}",
+        id.1,
+        reason.chars().take(200).collect::<String>(),
+        due.letters.len(),
+        hint,
+    );
+    let notice = json!({
+        "topic": "agent-herder",
+        "me": "herder-http",
+        "to": ["coordinator@agent-herder"],
+        "tag": "important",
+        "nonce": format!("unreachable:{}:{}", id.1, now_ms / 21_600_000),
+        "text": text,
+    });
+    let sent = Context::now("wake-alert".into())
+        .map_err(|error| error.to_string())
+        .and_then(|ctx| mailbox::call(store, "mailbox_post", notice, &ctx).map(drop).map_err(str::to_owned));
+    if let Err(error) = sent {
+        herder::qlog!("mailbox refusal alert not kept: {error}");
+    }
 }
 
 fn id(due: &TopicWake) -> (String, String) {
