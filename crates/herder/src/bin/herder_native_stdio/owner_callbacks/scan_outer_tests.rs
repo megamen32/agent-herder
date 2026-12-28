@@ -246,6 +246,51 @@ fn mismatched_receipt_remains_unresolved_at_the_real_discovery_and_delivery_edge
 }
 
 #[test]
+fn recorded_callback_does_not_take_writer_slot_on_rediscovery() {
+    let _guard = stopping::test_guard();
+    let temp = tempfile::tempdir().unwrap();
+    let (owner, authority) = owner(temp.path());
+    register(&owner, &authority, 1);
+    let child = tracked_children(&owner).unwrap().pop().unwrap();
+    let key = registration_key(
+        &owner.policy.db,
+        &owner.policy.generation,
+        &owner.policy.principal.0,
+        &child,
+    );
+    let work = || Work {
+        owner: 0,
+        key: key.clone(),
+        child: child.clone(),
+        native: true,
+        stamp: None,
+        previous: None,
+        explicit: Arc::new(HashSet::new()),
+    };
+
+    assert!(!execute_work(&owner, work()).retry);
+    let before = authority.pool_stats().unwrap();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let held = authority.clone();
+    let holder = std::thread::spawn(move || {
+        held.callback_store(|_| {
+            ready_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        }).unwrap();
+    });
+    ready_rx.recv().unwrap();
+
+    let result = execute_work(&owner, work());
+    assert!(!result.retry, "a recorded turn must not try callback_store");
+    let after = authority.pool_stats().unwrap();
+    assert_eq!(after.writer_try_busy, before.writer_try_busy);
+
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+}
+
+#[test]
 fn enrolled_cloud_turn_is_not_repeated_by_creator_scan() {
     let _guard = stopping::test_guard();
     let temp = tempfile::tempdir().unwrap();
