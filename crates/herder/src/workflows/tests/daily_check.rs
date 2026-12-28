@@ -18,7 +18,7 @@ fn failed(id: &str, name: &str, at: i64) -> Value {
 }
 
 // One morning in the engine of server-100, not in node: what the coordinator gets and what is saved.
-fn morning(at: i64, tasks: &Value, refused: bool) -> (Value, Value, String) {
+fn morning(at: i64, tasks: &Value, refused: bool, costs: bool) -> (Value, Value, String) {
     let source = compile_workflow(include_str!("../../../workflows/daily-check.ts")).unwrap();
     let (mut journal, mut letter, mut saved) = (Journal::new(), Value::Null, String::new());
     for _ in 0..60 {
@@ -30,6 +30,7 @@ fn morning(at: i64, tasks: &Value, refused: bool) -> (Value, Value, String) {
         for call in calls {
             let value = match (call.kind.as_str(), call.args["tool"].as_str()) {
                 ("now", _) => json!(at),
+                ("state.get", _) if costs && call.args["key"] == "jobCostSettings" => json!({"manyCalls":30,"smallOutputMedian":300,"dearShare":0.5,"outlierMultiplier":5,"planWeekShare":1,"maxJobs":3}),
                 ("state.get", _) => Value::Null,
                 ("state.set", _) => {
                     saved = call.args["key"].as_str().unwrap().to_owned();
@@ -54,6 +55,11 @@ fn morning(at: i64, tasks: &Value, refused: bool) -> (Value, Value, String) {
                     continue;
                 }
                 ("herder", Some("goal_list")) => json!({"tasks": tasks}),
+                ("herder", Some("session_list")) if costs => json!({"jobCosts":{"jobs":[
+                    {"id":"opus-presses-minimax-buttons","yesterdayUsd":12,"weekUsd":12,"medianJobUsd7d":4,"planWeekPercent":2,"models":{"anthropic/opus":{"calls":40,"medianOutputTokens":200,"apiUsd":8},"minimax/m1":{"calls":60,"medianOutputTokens":500,"apiUsd":4}}},
+                    {"id":"dear-normal","yesterdayUsd":2,"weekUsd":3,"medianJobUsd7d":4,"planWeekPercent":0.2,"models":{"anthropic/opus":{"calls":35,"medianOutputTokens":800,"apiUsd":2}}},
+                    {"id":"normal","yesterdayUsd":1,"weekUsd":1,"medianJobUsd7d":4,"planWeekPercent":0.1,"models":{"minimax/m1":{"calls":2,"medianOutputTokens":90,"apiUsd":1}}}
+                ]}}),
                 ("herder", Some("workflow_runs")) if call.args["args"]["name"] == "daily-check" => json!({"runs": [{"id": "job-now", "state": "running", "created_at_ms": at - 1000}]}),
                 ("herder", Some("workflow_runs")) if call.args["args"]["name"] == "hand-out" => json!({"runs": [failed("job-3", "hand-out", at)]}),
                 ("herder", Some("workflow_runs")) if call.args["args"]["state"] == "failed" && refused => json!({"runs":
@@ -84,7 +90,7 @@ fn a_good_morning_runs_in_the_engine_and_is_filed_under_its_moscow_day() {
         ("2028-03-01T06:00:00Z", "2028-03-01"),
     ] {
         let at = chrono::DateTime::parse_from_rfc3339(at).unwrap().timestamp_millis();
-        let (result, letter, saved) = morning(at, &json!([]), false);
+        let (result, letter, saved) = morning(at, &json!([]), false, false);
         assert_eq!(result["faults"], json!({}), "{result}");
         assert_eq!((result["date"].as_str(), saved.as_str()), (Some(day), day));
         assert_eq!(letter["nonce"], format!("daily-check:{}", iso(at)));
@@ -98,7 +104,7 @@ fn an_item_is_stale_after_a_day_without_a_change() {
         {"id": "old", "from": "a", "state": "open", "at": iso(at - DAY)},
         {"id": "fresh", "from": "a", "state": "open", "at": iso(at - DAY + 1)},
         {"id": "closed", "from": "a", "state": "done", "at": iso(at - 9 * DAY)},
-    ]), false);
+    ]), false, false);
     assert_eq!(result["faults"], json!({"stale": "1 unchanged for 24h: old"}), "{result}");
 }
 
@@ -108,7 +114,7 @@ fn only_what_is_broken_now_becomes_an_item_and_says_what_failed() {
     let at = 1_798_437_600_000;
     let (result, letter, _) = morning(at, &json!([
         {"id": "archive-finished-workers", "from": "a", "state": "blocked", "note": "Waits for OpenCode after 2.6.7", "at": iso(at - 2 * DAY)},
-    ]), true);
+    ]), true, false);
     let faults = result["faults"].as_object().unwrap();
     assert_eq!(faults.keys().collect::<Vec<_>>(), ["failed-hand-out", "meshFailures", "search_sessions"], "{result}");
     assert_eq!(faults["meshFailures"], "meshFailures: server-88 (no route)");
@@ -117,4 +123,12 @@ fn only_what_is_broken_now_becomes_an_item_and_says_what_failed() {
     let text = letter["text"].as_str().unwrap();
     assert!(text.contains("waiting: archive-finished-workers (Waits for OpenCode after 2.6.7)"), "{text}");
     assert!(text.contains("undelivered: 2 (yesterday —)") && text.contains("GrepMesh out of time on server-100 (index search timed out)"), "{text}");
+}
+#[test]
+fn daily_letter_names_the_expensive_button_pressing_job_only() {
+    let at = 1_798_437_600_000;
+    let (_, letter, _) = morning(at, &json!([]), false, true);
+    let text = letter["text"].as_str().unwrap();
+    assert!(text.contains("opus-presses-minimax-buttons") && text.contains("let the cheap model press the buttons itself"), "{text}");
+    assert!(!text.contains("dear-normal") && !text.contains("normal:"), "{text}");
 }

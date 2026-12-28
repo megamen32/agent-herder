@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from 'vitest';
-import main, { continuation, iso, on, reason, superseded } from '../crates/herder/workflows/daily-check.js';
+import main, { continuation, iso, jobCostLines, on, reason, superseded } from '../crates/herder/workflows/daily-check.js';
 
 afterEach(() => vi.unstubAllGlobals());
 test('one item per open fault, independent probes and a letter even on recovery', async () => {
@@ -90,4 +90,19 @@ test('only what the second look sees too is reported, with nothing left of the f
   expect([looks,searches,pauses]).toEqual([2,2,2]);
   expect(letters[0].match(/GrepMesh out of time/g)).toHaveLength(1);
   expect(letters[0]).toMatch(/w19 \(waits\); 10 more$/m);
+});
+test('daily letter calls out the dear-button-pressing job, not ordinary or tiny jobs', () => {
+  const settings = { manyCalls: 30, smallOutputMedian: 300, dearShare: 0.5, outlierMultiplier: 5, planWeekShare: 1, maxJobs: 3 };
+  const jobs = [
+    { id:'opus-presses-minimax-buttons', yesterdayUsd:12, weekUsd:12, medianJobUsd7d:4, planWeekPercent:2,
+      models:{'anthropic/opus':{calls:40,medianOutputTokens:200,apiUsd:8},'minimax/m1':{calls:60,medianOutputTokens:500,apiUsd:4}} },
+    { id:'dear-normal', yesterdayUsd:2, weekUsd:3, medianJobUsd7d:4, planWeekPercent:0.2,
+      models:{'anthropic/opus':{calls:35,medianOutputTokens:800,apiUsd:2}} },
+    ...Array.from({length:10},(_,i)=>({id:`small-${i}`,yesterdayUsd:0.01,weekUsd:0.01,medianJobUsd7d:4,planWeekPercent:0.01,models:{'minimax/m1':{calls:2,medianOutputTokens:90,apiUsd:0.01}}})),
+  ];
+  expect(jobCostLines(jobs,settings)).toEqual([
+    expect.stringContaining('opus-presses-minimax-buttons'),
+  ]);
+  expect(jobCostLines(jobs,settings)[0]).toContain('let the cheap model press the buttons itself');
+  expect(jobCostLines([{id:'ordinary',yesterdayUsd:1,weekUsd:1,medianJobUsd7d:1,planWeekPercent:0.1,models:{'minimax/m1':{calls:2,medianOutputTokens:90,apiUsd:1}}}],settings)).toEqual([]);
 });
