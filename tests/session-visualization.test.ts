@@ -1,6 +1,6 @@
 import { runInNewContext } from "node:vm";
 import { describe, expect, it } from "vitest";
-import { renderSessionGraph } from "../src/session-visualization.js";
+import { commandPaths, renderSessionGraph } from "../src/session-visualization.js";
 import type { SessionDetails } from "../src/types/index.js";
 
 function details(harness: SessionDetails["session"]["harness"]): SessionDetails {
@@ -14,6 +14,12 @@ function details(harness: SessionDetails["session"]["harness"]): SessionDetails 
 }
 
 describe("canonical session visualization", () => {
+  it("recognizes absolute paths in tool commands for file evidence", () => {
+    expect(commandPaths("apply_patch /home/roomhacker/agents-projects/agent-herder/src/app.ts")).toEqual([
+      "/home/roomhacker/agents-projects/agent-herder/src/app.ts",
+    ]);
+    expect(commandPaths("cat /tmp/report.json")).toEqual(["/tmp/report.json"]);
+  });
   it("clears an answer selected after the current playback moment", () => {
     const base = details("opencode");
     const html = renderSessionGraph({ ...base, session: { ...base.session, lastActivity: "2026-08-18T12:02:00.000Z" }, messages: [

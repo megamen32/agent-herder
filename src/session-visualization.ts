@@ -54,7 +54,7 @@ export function toolCommand(part: SessionMessagePart): string {
 
 /** File paths a command mentions, without the surrounding shell noise. */
 export function commandPaths(command: string): string[] {
-  const found = command.match(/(?:^|[\s"'])((?:\.?\/|~\/)[^\s"']+|(?:src|test|tests|app|lib|packages|integrations)\/[A-Za-z0-9_./-]+\.[A-Za-z0-9_-]+)(?=$|[\s"',;:)])/g) || [];
+  const found = command.match(/(?:^|[\s"'])(?:(?:\.?\/|~\/|\/)[^\s"']+|[A-Za-z]:[\\/][^\s"']+|(?:src|test|tests|app|lib|packages|integrations)\/[A-Za-z0-9_./-]+\.[A-Za-z0-9_-]+)(?=$|[\s"',;:)])/g) || [];
   return [...new Set(found.map((value) => value.trim().replace(/^["']/, "").replace(/["',;:)]+$/, "")))].filter((value) => /\.[A-Za-z0-9_-]+$/.test(value));
 }
 
