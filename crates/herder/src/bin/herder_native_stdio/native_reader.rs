@@ -415,7 +415,6 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn reader_checks_profile_target_and_exact_receipt_over_rpc() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!(
             "herder-reader-{}-{:?}",
             std::process::id(),
@@ -423,7 +422,7 @@ for line in sys.stdin:
         ));
         std::fs::create_dir(&dir).unwrap();
         let script = dir.join("codex");
-        super::test_support::write_executable(&script, &receipt_server("completed", true));
+        crate::local_owner::test_support::write_executable(&script, &receipt_server("completed", true));
         let r = receipt();
         let process = CodexInstance {
             instance_id: "i".into(),
