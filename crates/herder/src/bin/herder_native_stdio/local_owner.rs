@@ -1,5 +1,4 @@
 //! Shared trusted-profile composition for local transports.
-#[cfg(test)]
 #[path = "test_support.rs"]
 mod test_support;
 #[path = "native_reader.rs"]
