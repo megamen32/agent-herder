@@ -1,18 +1,16 @@
 {
-  "name": "agent-herder-local",
+  "name": "agent-herder",
   "owner": {
     "name": "BezHarness contributors"
   },
   "metadata": {
-    "description": "Local development marketplace for BezHarness",
-    "version": "0.2.2"
+    "description": "Hooks of BezHarness (agent-herder) for coding agents"
   },
   "plugins": [
     {
       "name": "agent-herder",
-      "description": "Coordinate and supervise coding-agent sessions with MCP messaging, TTL notes, and autopilot.",
-      "version": "0.2.2",
-      "source": "./"
+      "description": "Lets the herder of this machine answer the hooks of a session: at the end of a turn it asks once whether the item in work is finished.",
+      "source": "./plugins/agent-herder"
     }
   ]
 }

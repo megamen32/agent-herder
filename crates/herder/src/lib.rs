@@ -153,6 +153,7 @@ pub mod application {
     pub mod found_keys;
     pub mod found_keys_hook;
     pub mod fleet;
+    pub mod harness_hook;
     pub mod human_request;
     pub mod interface_quota;
     pub mod launcher_admission;
