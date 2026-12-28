@@ -42,6 +42,8 @@ pub struct AdapterProfile {
     pub browser: bool,
     pub enroll: bool,
     pub callback_inputs: bool,
+    /// Callback turns use native message IDs while watchdog receipts use input intents.
+    pub callback_input_intent: bool,
     pub observe_messages: bool,
     /// Native message limit counts the visible normalized tail, not raw rows.
     pub native_message_tail: bool,
@@ -96,6 +98,7 @@ pub fn profile(name: &str) -> AdapterProfile {
             search_refresh: true,
             reference: true,
             label: Some("OpenCode"),
+            callback_input_intent: true,
             sqlite: Some(("OPENCODE_DB_PATH", ".local/share/opencode/opencode.db")),
             ..P::default()
         },

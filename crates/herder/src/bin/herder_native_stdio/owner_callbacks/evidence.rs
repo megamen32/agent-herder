@@ -39,8 +39,7 @@ fn readiness_rows(db:&rusqlite::Connection,references:&HashSet<&str>)->rusqlite:
 impl Evidence {
     pub(super) fn load(owner: &BoundOwner, children: &mut [TrackedChild]) -> Result<Self, &'static str> {
         let db = read_store(&owner.policy)?;
-        // OpenCode observes a message id; the watchdog settles its input intent.
-        if owner.harness == "opencode" {
+        if herder::adapters::profiles::profile(&owner.harness).callback_input_intent {
             let targets: Vec<_> = children.iter().filter(|c| c.completion.is_some())
                 .map(|c| c.reference.as_str()).collect();
             let mut statement = db.prepare(
