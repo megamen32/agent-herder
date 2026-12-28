@@ -138,7 +138,8 @@ async fn unchanged_activity_skips_messages_but_new_activity_is_taken() {
         let calls = &calls;
         async move {
             calls.lock().unwrap().push("session_status");
-            let status = json!({"status":"idle","lastActivityAt":2000});
+            let activity = if heard.last_activity_ms().is_some_and(|at| at == 2000) { 2000 } else { 300_000 };
+            let status = json!({"status":"running","lastActivityAt":activity});
             if !has_new_words(&status, listen.woken_at_ms, heard.last_activity_ms(), heard.was_running(), heard.needs_retry()) {
                 return Some(Shown { status, page: json!({"messages":[]}), last: None });
             }
@@ -153,6 +154,9 @@ async fn unchanged_activity_skips_messages_but_new_activity_is_taken() {
     let mut listener = Listener::default();
     listener.round(&store, 40_000, read).await.unwrap();
     listener.round(&store, 100_000, read).await.unwrap();
-    listener.round(&store, 200_000, read).await.unwrap();
-    assert_eq!(*calls.lock().unwrap(), ["session_status", "session_messages", "session_status", "session_status"]);
+    listener.round(&store, 220_000, read).await.unwrap();
+    assert_eq!(*calls.lock().unwrap(), [
+        "session_status", "session_messages", "session_status", "session_status",
+        "session_messages"
+    ]);
 }
