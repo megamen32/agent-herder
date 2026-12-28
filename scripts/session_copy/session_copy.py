@@ -235,7 +235,6 @@ def store(root: Path, db, host: str, header: dict, body: bytes, source, now: dt.
     db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                (key, host, harness, session, header["mark"], relative, hashlib.sha256(packed).hexdigest(),
                 len(packed), raw, json.dumps(header["meta"], ensure_ascii=False), now.isoformat(timespec="seconds")))
-    db.commit()
     return len(packed)
 
 
@@ -291,8 +290,11 @@ def collect(root: Path, home: Path, host: str, remotes: list) -> dict:
             for header, body, source in read(known_of(db, name)):
                 done["bytes"] += store(root, db, name, header, body, source, dt.datetime.now(dt.timezone.utc))
                 done["copied"] += 1
+                if done["copied"] % 200 == 0:  # each commit waits for a busy disk
+                    db.commit()
         except (OSError, EOFError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
             done["error"] = f"{type(error).__name__}: {error}"  # another machine still gets its turn
+        db.commit()
         report[name] = done
         print(json.dumps({name: done}, ensure_ascii=False), flush=True)
     return report
