@@ -55,29 +55,26 @@ pub fn choice(
     }
 }
 
-pub fn journal(topic: &str, member: &str, status: &Value, now: i64) -> String {
+fn idle_before(status: &Value, started_ms: i64) -> Option<i64> {
+    let times = status["meta"]["turnTimes"].as_array().filter(|times| !times.is_empty());
+    let candidates = times.map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(&status["lastActivityAt"]));
+    candidates.iter().filter_map(activity_ms)
+        .filter_map(|at| i64::try_from(at).ok())
+        .filter(|&at| at <= started_ms)
+        .max().map(|at| started_ms - at)
+}
+
+pub fn journal(topic: &str, member: &str, status: &Value, started_ms: i64) -> String {
     let section = mailbox_cold::settings().unwrap_or_default();
     let model = status["model"].as_str().unwrap_or_default();
     let context = status["meta"]["contextTokens"].as_u64();
-    let age = |value: &Value| {
-        activity_ms(value)
-            .and_then(|v| i64::try_from(v).ok())
-            .filter(|at| *at <= now)
-            .map(|at| now - at)
-    };
-    let previous = age(&status["meta"]["lastTurnEnd"]);
-    let idle = age(&status["lastActivityAt"]).or(previous);
+    let idle = idle_before(status, started_ms);
     let threshold = mailbox_cold::parse(&section).0.after_ms(model);
     let chars = status["meta"]["cutChars"].as_u64();
-    let known = if mailbox_cold::is_quiet(status) {
+    let known = if mailbox_cold::is_quiet(status)
+        || (status["status"] == "running" && status["status_authoritative"] != false)
+    {
         idle
-    } else if status["status"] == "running" && status["status_authoritative"] != false {
-        // Only a completed turn before the letter can establish prior inactivity.
-        if age(&status["lastActivityAt"]).is_none() {
-            previous.or(Some(0))
-        } else {
-            Some(0)
-        }
     } else {
         None
     };

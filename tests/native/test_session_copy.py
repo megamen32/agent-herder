@@ -126,3 +126,5 @@ def test_names_and_months():
     assert sc.file_name("a/b") != sc.file_name("a_b")
     assert sc.session_of_rollout(f"rollout-2026-12-01-{ID}.jsonl.zst") == ID
     assert sc.month_of({"time_created": 1790000000000}, 0) == "2026-09"
+    # Codex wrote microseconds into this column for some threads.
+    assert sc.month_of({"created_at_ms": 1780503224000000}, 0) == "2026-06"

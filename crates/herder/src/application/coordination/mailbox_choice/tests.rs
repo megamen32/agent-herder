@@ -2,6 +2,26 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn journal_prices_activity_before_delivery() {
+    let start = 10_000_000;
+    let cold = start - 7_200_000;
+    for (state, times, activity, expected, minutes) in [
+        ("running", vec![start + 1, cold], start + 1, "HandOver old=2.4", "120"),
+        ("running", vec![cold, start - 60000], start, "Wake old=0.06", "1"),
+        ("running", vec![start + 1], cold, "Wake old=unknown", "unknown"),
+        ("idle", vec![cold], start, "HandOver old=2.4", "120"),
+        ("idle", vec![], cold, "HandOver old=2.4", "120"),
+        ("idle", vec![], start + 1, "Wake old=unknown", "unknown"),
+    ] {
+        let status = json!({"status":state,"model":"opus-5-6","lastActivityAt":activity,
+            "meta":{"turnTimes":times,"contextTokens":300000,"cutChars":2900}});
+        let line = journal("topic", "member", &status, start);
+        assert!(line.contains(&format!("choice={expected} new=0.656 ")), "{line}");
+        assert!(line.ends_with(&format!("idle_minutes={minutes}")), "{line}");
+    }
+}
+
+#[test]
 fn cold_and_strictly_cheaper() {
     let rates = prices(&json!({}), "x-opus-5-6");
     for (context, idle, price, expected) in [

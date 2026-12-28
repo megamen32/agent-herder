@@ -48,18 +48,14 @@ impl Web {
         let mut limit = observation(&page, now);
         if limit["status"] == "unknown" { limit["warning"] = json!("No usable Claude limit observation"); }
         row["meta"]["limit"] = limit;
-        if let Some(events) = page.get_mut("data").and_then(Value::as_array_mut)
-            && let Some(tokens) = context_tokens(events)
-        {
+        if let Some(events) = page.get_mut("data").and_then(Value::as_array_mut) {
+            row["meta"]["turnTimes"] = json!(events.iter().take(100)
+                .filter(|e| matches!(e["payload"]["type"].as_str(), Some("result" | "assistant")))
+                .map(|e| &e["created_at"]).collect::<Vec<_>>());
+            let Some(tokens) = context_tokens(events) else { return Ok(row) };
             row["meta"]["contextTokens"] = json!(tokens);
             if let Some(last) = events.iter().find(|e| e["payload"]["type"] == "assistant") {
                 if !row["model"].is_string() { row["model"] = last["payload"]["message"]["model"].clone(); }
-            }
-            // A just-delivered letter can already have advanced the session clock.
-            if let Some(end) = events.iter().find(|e| matches!(e["payload"]["type"].as_str(), Some("result" | "assistant")))
-                && end["payload"]["type"] == "result"
-            {
-                row["meta"]["lastTurnEnd"] = json!(said_at(end));
             }
             events.reverse();
             row["meta"]["cutChars"] = json!(cut(events).chars().count());

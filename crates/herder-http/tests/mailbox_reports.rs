@@ -184,3 +184,28 @@ async fn the_turn_in_a_queue_wakes() {
     let sent = mail.delivered().await;
     assert!(sent.iter().any(|(_, text)| text.contains("Your turn: phone")), "{sent:?}");
 }
+
+/// The owner, 28.12: `/take` in a Dot's chat makes it theirs, letters wait; `/work`
+/// gives it back and the waiting letters come as one message.
+#[tokio::test(flavor = "multi_thread")]
+async fn letters_wait_while_the_owner_has_the_chat_and_then_come_together() {
+    let mut mail = Mail::new();
+    let has = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let asked = has.clone();
+    let waker = std::mem::take(&mut mail.waker);
+    mail.waker = waker.leaving(Arc::new(move |session| {
+        let taken = session == "session:warm" && asked.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move { taken })
+    }));
+    mail.letter("a", "warm", "important", "first", None);
+    mail.letter("a", "busy", "important", "for another chat", None);
+    let sessions: Vec<String> = mail.delivered().await.into_iter().map(|(session, _)| session).collect();
+    assert_eq!(sessions, ["session:busy"]);
+    mail.letter("a", "warm", "question", "second", None);
+    assert_eq!(mail.delivered().await, [], "a new letter does not get through either");
+    has.store(false, std::sync::atomic::Ordering::SeqCst);
+    mail.waker = Waker::default();
+    let sent = mail.delivered().await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].1.contains("first") && sent[0].1.contains("second"), "{}", sent[0].1);
+}

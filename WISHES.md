@@ -8,6 +8,8 @@
 
 ## Требования владельца
 
+- 2026-12-28 · Модели одного уровня herder выбирает по остатку лимита и по тому, сколько процентов подписки съедает одно дело.
+
 - 2026-12-28 · Раздача дел работает во всех проектах, и для каждого проекта владелец сам задаёт всё на странице настроек.
 
 - OpenCode background jobs keep asks, status and stall detection busy until result delivery, with age limits and no change to human message delivery.
@@ -136,3 +138,4 @@
 - 2026-12-27 · Claude, проект auto-gram, тред нового ядра · Поле `asleep` полезно; добавить запасной способ разбудить держателя роли.
 - 2026-12-28 · Владелец · Luna должна идти перед MiniMax и GLM в hand-out.
 - 2026-12-28 · Owner · Configure automatic hand-out, disabled models and per-project concurrency together in worker-models.json.
+- 2026-12-28 · Владелец · Команды в чате Дота: `/take` («моё», письма агентов туда не приходят), `/work` («работа», письма приходят снова). Через час после последнего сообщения владельца чат сам возвращается в `/work`.

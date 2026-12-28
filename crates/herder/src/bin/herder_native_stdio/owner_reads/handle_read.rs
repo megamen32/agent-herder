@@ -91,7 +91,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             Ok(json!({"session_ref":session_ref,"status":row["status"],"limit":row["meta"]["limit"],
                 "model":row["model"],"lastActivityAt":row["lastActivity"],"status_authoritative":row["status_authoritative"],
                 "meta":{"contextTokens":row["meta"]["contextTokens"],"cutChars":row["meta"]["cutChars"],
-                    "lastTurnEnd":row["meta"]["lastTurnEnd"]}}))
+                    "turnTimes":row["meta"]["turnTimes"]}}))
         }
         Request::Export(Export::Export {
             session_ref,

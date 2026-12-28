@@ -1,0 +1,150 @@
+//! Resolve OpenCode model aliases before pricing or selecting reachable accounts.
+use super::{backend_id, model_plan, path};
+use crate::adapters::{opencode_auth, quota_providers};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+#[test]
+fn pins_and_prices_follow_model_id() {
+    let config = json!({"providers":{"opencodex":{"models":{"night":{"modelID":"main/gpt-6.3-astra"},"side":{"modelID":"p4a08eb/gpt-6.3-astra"}}}}});
+    let plans = json!({"provider":"codex","accounts":[{"plan_type":"Pro Lite","backend_id":"other"},{"plan_type":"Pro","backend_id":"primary"}]});
+    let routes = Routes {
+        config,
+        ..Default::default()
+    };
+    for (id, expected) in [("night", "primary"), ("side", "other")] {
+        let key = format!("opencodex/{id}");
+        assert_eq!(routes.resolve(&key).1, "opencodex/gpt-6.3-astra");
+        let selected = routes.reachable(&plans, &key, &BTreeMap::new());
+        assert_eq!(selected["accounts"].as_array().unwrap().len(), 1);
+        assert_eq!(selected["accounts"][0]["backend_id"], expected);
+    }
+}
+
+#[test]
+fn reported_tiers_use_their_provider_scale() {
+    for (provider, name, weight) in [
+        ("codex", "Pro", 20.),
+        ("codex", "Pro Lite", 5.),
+        ("glm", "GLM Max", 14.),
+        ("glm", "Pro", 6.),
+        ("minimax", "MiniMax Explore", 3.),
+    ] {
+        let id = tier(provider, name).unwrap();
+        assert_eq!(super::defaults(provider)[&id].as_f64(), Some(weight));
+    }
+}
+
+pub(crate) fn tier(provider: &str, name: &str) -> Option<String> {
+    let normalized: String = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_lowercase();
+    super::defaults(provider)
+        .as_object()?
+        .keys()
+        .filter(|k| normalized.ends_with(k.as_str()) || normalized.starts_with(k.as_str()))
+        .max_by_key(|k| k.len())
+        .cloned()
+}
+
+#[derive(Default)]
+pub(crate) struct Routes {
+    config: Value,
+    direct: BTreeMap<String, String>,
+}
+
+impl Routes {
+    pub(crate) fn read() -> Self {
+        let config = ["opencode.jsonc", "opencode.json"]
+            .into_iter()
+            .find_map(|file| {
+                let text =
+                    std::fs::read_to_string(path("OPENCODE_CONFIG_DIR", ".config/opencode", file)?)
+                        .ok()?;
+                jsonc_parser::parse_to_ast(&text, &Default::default(), &Default::default())
+                    .ok()?
+                    .value
+                    .map(Value::from)
+            })
+            .unwrap_or_default();
+        let direct = ["glm", "minimax"]
+            .into_iter()
+            .filter_map(|provider| {
+                let key = opencode_auth::read(provider, quota_providers::credential_file)?;
+                Some((provider.to_owned(), backend_id("key", &key)))
+            })
+            .collect();
+        Self { config, direct }
+    }
+
+    pub(crate) fn resolve(&self, model: &str) -> (String, String) {
+        let Some((provider, id)) = model.split_once('/') else {
+            return (String::new(), model.to_owned());
+        };
+        let id = id.split('#').next().unwrap_or(id);
+        let entry = self.config["providers"][provider]["models"]
+            .get(id)
+            .unwrap_or(&self.config["provider"][provider]["models"][id]);
+        let resolved = entry["modelID"]
+            .as_str()
+            .or_else(|| entry["id"].as_str())
+            .unwrap_or(id);
+        let (prefix, real) = resolved.rsplit_once('/').unwrap_or(("", resolved));
+        (prefix.to_owned(), format!("{provider}/{real}"))
+    }
+
+    pub(crate) fn reachable(
+        &self,
+        plan: &Value,
+        model: &str,
+        reported: &BTreeMap<String, String>,
+    ) -> Value {
+        let provider = model_plan(model);
+        let (prefix, _) = self.resolve(model);
+        let target = match (provider, prefix.as_str()) {
+            ("codex", "main") => Some("pro"),
+            ("codex", "p4a08eb") => Some("prolite"),
+            _ => None,
+        };
+        let mut result = plan.clone();
+        if let Some(target) = target
+            && plan["accounts"].as_array().is_none_or(Vec::is_empty)
+            && plan["plan_type"]
+                .as_str()
+                .and_then(|n| tier(provider, n))
+                .is_some_and(|v| v != target)
+        {
+            return Value::Null;
+        }
+        let Some(accounts) = plan["accounts"].as_array().filter(|rows| !rows.is_empty()) else {
+            return result;
+        };
+        let selected = accounts.iter().find(|a| {
+            let id = a["backend_id"].as_str().unwrap_or_default();
+            if let Some(target) = target {
+                return a["plan_type"]
+                    .as_str()
+                    .and_then(|n| tier(provider, n))
+                    .or_else(|| reported.get(id).cloned())
+                    .as_deref()
+                    == Some(target);
+            }
+            self.direct.get(provider).is_some_and(|v| v == id)
+        });
+        if let Some(account) = selected {
+            // Do not fall back to the primary account when a pinned read failed.
+            result["windows"] = Value::Null;
+            result["pool"] = Value::Null;
+            result["accounts"] = json!([account]);
+        } else if target.is_some() {
+            return Value::Null;
+        } else if self.direct.contains_key(provider)
+            && plan["windows"].as_array().is_some_and(|a| !a.is_empty())
+        {
+            result["accounts"] = Value::Null;
+        }
+        result
+    }
+}
