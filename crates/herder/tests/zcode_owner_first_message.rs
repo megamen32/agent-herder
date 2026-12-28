@@ -163,6 +163,29 @@ fn running_app_session_overrides_completed_index_and_accepts_one_queue_input() {
 }
 
 #[test]
+fn active_app_turn_waiting_for_approval_reports_needs_input() {
+    let fixture = private_fixture();
+    let cwd = &fixture.cwd;
+    let fake = Fake::spawn(&fixture.server_root(), Scenario {
+        running: true, pending_approval: true, ..Scenario::default()
+    });
+    register_projects(&fixture.server_root(), &[("p-work", cwd.to_str().unwrap())]);
+    index_completed_task(&fixture);
+    let mut owner = Owner::start(&profile(&fixture, cwd), &fixture.stops);
+    let registered = owner.tool(false, "session_register", json!({
+        "instance_ref":"zcode-fixture", "native_session_id":FREE, "request_key":"register-approval"
+    }));
+    let session = &registered["structuredContent"]["session_ref"];
+    assert!(session.is_string(), "{registered}");
+    let status = owner.tool(false, "session_status", json!({"session_ref":session}));
+    drop(owner);
+    assert_eq!(status["structuredContent"]["status"], "needs_input", "{status}");
+    assert_eq!(status["structuredContent"]["source"], "zcode_live_session", "{status}");
+    assert_eq!(fake.reads(), 1);
+    assert_eq!(fake.subscribes(), 0);
+}
+
+#[test]
 fn unloaded_app_session_uses_its_completed_task_index_status() {
     let fixture = private_fixture();
     let cwd = fixture.cwd.clone();

@@ -352,6 +352,11 @@ fn resolve_status(
     indexed: Option<&str>,
     active_turn: bool,
 ) -> (String, &'static str) {
+    // A turn can remain active while the user is being asked for approval.
+    // Preserve the normalized live status before inferring activity.
+    if live == Some("needs_input") {
+        return ("needs_input".into(), "zcode_live_session");
+    }
     if active_turn {
         return ("running".into(), "zcode_live_session");
     }
@@ -373,6 +378,7 @@ mod status_tests {
         for (live, unloaded, indexed, active, expected) in [
             (Some("idle"), false, Some("completed"), false, ("idle", "zcode_live_session")),
             (Some("needs_input"), false, Some("completed"), false, ("needs_input", "zcode_live_session")),
+            (Some("needs_input"), false, Some("completed"), true, ("needs_input", "zcode_live_session")),
             (Some("running"), true, Some("completed"), false, ("running", "zcode_live_session")),
             (None, true, Some("completed"), false, ("completed", "zcode_tasks_index_sqlite")),
             (None, false, Some("completed"), false, ("unknown", "zcode_runtime_unknown")),
