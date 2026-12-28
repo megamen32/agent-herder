@@ -37,6 +37,8 @@ pub(crate) mod mailbox_marks;
 #[cfg(unix)]
 mod mailbox_notice;
 #[cfg(unix)]
+pub use mailbox_notice::is_letter;
+#[cfg(unix)]
 pub mod mailbox_said;
 pub mod mailbox_session;
 pub mod mailbox_view;
