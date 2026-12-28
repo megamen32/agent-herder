@@ -1,5 +1,6 @@
 use serde_json::{Value, json};
 
+use crate::adapters::codex::connection::RpcError;
 use crate::domain::{
     adapter::SubmitError,
     address::SessionAddress,
@@ -107,19 +108,23 @@ impl CodexControl {
 
     pub fn set_thread_archived(&self, native_id: &str, archived: bool) -> Result<Value, ()> {
         let mut state = self.state.lock().map_err(|_| ())?;
-        state
-            .connection
-            .request(
-                if archived {
-                    "thread/archive"
-                } else {
-                    "thread/unarchive"
-                },
-                json!({"threadId":native_id}),
-                self.timeout,
-            )
-            .map_err(|_| ())?;
-        Ok(json!({"ok":true,"sessionId":native_id}))
+        let answer = state.connection.request(
+            if archived {
+                "thread/archive"
+            } else {
+                "thread/unarchive"
+            },
+            json!({"threadId":native_id}),
+            self.timeout,
+        );
+        match answer {
+            Ok(_) => Ok(json!({"ok":true,"sessionId":native_id})),
+            // An answered error is proof; only a lost answer leaves it unknown.
+            Err(RpcError::Remote { message, .. }) => {
+                Ok(json!({"ok":false,"sessionId":native_id,"refused":message}))
+            }
+            Err(_) => Err(()),
+        }
     }
 
     /// Rename one existing native thread in place. Codex exposes this as

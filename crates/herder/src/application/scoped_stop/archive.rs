@@ -10,6 +10,35 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+/// What the adapter's answer proves: the stored state and the caller's result.
+/// `refused` carries the harness's own words and means that nothing changed.
+fn archive_outcome(
+    receipt: Result<Value, ()>,
+    session: &str,
+    native_id: &str,
+    archived: bool,
+) -> (&'static str, Value) {
+    let receipt = receipt.unwrap_or(Value::Null);
+    if receipt["sessionId"] == native_id && receipt["ok"] == true {
+        let mut value = json!({"session_ref":session,"archived":archived,"effect":"confirmed"});
+        // A registry-level archive names where the row went.
+        if let Some(reason) = receipt.get("reason") {
+            value["reason"] = reason.clone();
+        }
+        return ("confirmed", value);
+    }
+    match receipt["refused"].as_str().filter(|_| receipt["ok"] == false) {
+        Some(reason) => (
+            "rejected",
+            json!({"session_ref":session,"code":"archive_refused","effect":"none","reason":reason}),
+        ),
+        None => (
+            "unknown",
+            json!({"session_ref":session,"code":"archive_outcome_unknown","effect":"unknown"}),
+        ),
+    }
+}
+
 impl ScopedAuthority {
     /// Native callback is bounded and must never retry. The authority gate covers
     /// identity/STOP validation, dispatch and receipt persistence, as for send.
@@ -141,29 +170,14 @@ impl ScopedAuthority {
             return Err(GateError::Unavailable);
         }
         let receipt = effect(&mut writer, &address.native_session_id);
-        let confirmed = receipt.as_ref().is_ok_and(|r| {
-            r.get("ok") == Some(&Value::Bool(true))
-                && r.get("sessionId").and_then(Value::as_str)
-                    == Some(address.native_session_id.as_str())
-        });
-        let result = if confirmed {
-            let mut value =
-                json!({"session_ref":session.0,"archived":archived,"effect":"confirmed"});
-            // A registry-level archive names where the row went.
-            if let Some(reason) = receipt.ok().and_then(|r| r.get("reason").cloned()) {
-                value["reason"] = reason;
-            }
-            value
-        } else {
-            json!({"session_ref":session.0,"code":"archive_outcome_unknown","effect":"unknown"})
-        };
+        let (state, result) = archive_outcome(receipt, &session.0, &address.native_session_id, archived);
         let tx = writer
             .connection_mut()
             .transaction()
             .map_err(|_| GateError::Store)?;
         tx.execute(
             "UPDATE intents SET state=?2,updated_at=?3 WHERE intent_id=?1",
-            params![intent, if confirmed { "confirmed" } else { "unknown" }, now],
+            params![intent, state, now],
         )
         .map_err(|_| GateError::Store)?;
         tx.execute(
