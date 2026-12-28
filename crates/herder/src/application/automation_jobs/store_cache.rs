@@ -3,14 +3,37 @@
 //! Every operation on a job looks at the whole store, most of them change
 //! nothing, and one waiting workflow can weigh ten megabytes: parsing it again
 //! each time cost the idle owner more than a core.
-use super::{helpers::invalid_store, types::Store};
+use super::{archive::Index, helpers::invalid_store, types::Store};
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     fs::{File, Metadata},
     io::{self, Read},
-    path::Path,
-    sync::Arc,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError, Weak},
 };
+
+/// One copy for all registries of a file in this process. Every harness opens
+/// its own on the same file: with a copy each, a write by one made all others
+/// parse the whole store again.
+#[derive(Default)]
+pub(super) struct Shared {
+    pub(super) store: Mutex<StoreCache>,
+    pub(super) archived: Mutex<Index>,
+}
+
+/// The copy of the store at `path`, gone with its last holder.
+pub(super) fn shared(path: &Path) -> Arc<Shared> {
+    static OPEN: Mutex<BTreeMap<PathBuf, Weak<Shared>>> = Mutex::new(BTreeMap::new());
+    let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(shared) = open.get(path).and_then(Weak::upgrade) {
+        return shared;
+    }
+    open.retain(|_, shared| shared.strong_count() > 0);
+    let shared = Arc::<Shared>::default();
+    open.insert(path.to_owned(), Arc::downgrade(&shared));
+    shared
+}
 
 /// Which bytes a file holds. Writers replace the file, so its number changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,7 +90,8 @@ pub(super) struct StoreCache {
 }
 
 impl StoreCache {
-    /// The store in the file at `path`; the caller holds the store lock.
+    /// The store in the file at `path`. Writers hold the store lock; a reader without it gets the
+    /// store before or after a change, never a mix.
     pub(super) fn read(&mut self, path: &Path) -> io::Result<Store> {
         let mut file = match File::open(path) {
             Ok(file) => file,

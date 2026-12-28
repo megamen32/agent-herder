@@ -2,7 +2,7 @@ use super::*;
 use std::fs;
 
 fn parses(registry: &JobRegistry) -> usize {
-    registry.cache.lock().unwrap().parses
+    registry.shared.store.lock().unwrap().parses
 }
 
 fn registry(path: &std::path::Path) -> JobRegistry {
@@ -29,10 +29,28 @@ fn an_unchanged_store_is_parsed_once_and_own_changes_not_at_all() {
 }
 
 #[test]
-fn a_change_by_another_process_is_seen_and_kept() {
+fn owners_of_one_file_in_a_process_parse_it_once_together() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("jobs.json");
     let (one, two) = (registry(&path), registry(&path));
+    let id = one.start("workflow", "big", None).unwrap().id;
+    let before = parses(&one);
+    for progress in 1..=20 {
+        one.update(&id, |job| job.progress = progress).unwrap();
+        assert_eq!(two.get(&id).unwrap().unwrap().progress, progress);
+        assert_eq!(JobRegistry::read_job(&path, &id).unwrap().unwrap().progress, progress);
+    }
+    assert_eq!((parses(&one), parses(&two)), (before, before));
+    let elsewhere = registry(&directory.path().join("other.json"));
+    assert!(elsewhere.live().unwrap().is_empty());
+}
+
+#[test]
+fn a_change_by_another_process_is_seen_and_kept() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("jobs.json");
+    let (one, mut two) = (registry(&path), registry(&path));
+    two.shared = Default::default();
     let (first, second) = (one.start("a", "1", None).unwrap(), two.start("a", "2", None).unwrap());
     // Same length, right after each other: only the file itself is another one.
     for progress in 1..=9 {
@@ -79,6 +97,7 @@ fn a_kept_job_reads_as_the_one_in_the_file() {
     ];
     for (result, metadata) in cases {
         owner.update(&id, |job| (job.result, job.metadata) = (result, metadata)).unwrap();
-        assert_eq!(owner.get(&id).unwrap(), JobRegistry::read_job(&path, &id).unwrap());
+        let stored = JobRegistry::read_store(&path).unwrap().jobs.remove(0);
+        assert_eq!(owner.get(&id).unwrap(), Some(JobRecord::clone(&stored)));
     }
 }
