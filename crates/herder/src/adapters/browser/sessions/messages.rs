@@ -8,6 +8,8 @@ impl Sessions {
     }
 
     pub(in crate::adapters::browser) async fn get(&mut self, config: &Config, id: &str) -> Result<Value, RpcError> {
+        if config.provider == Provider::DeepSeek && let Some(row) = Self::listed_row(config, id).or_else(|| Self::local_row(config, id).ok())
+            && row["meta"]["wait"].is_object() { return Ok(row); }
         match config.provider.parse_id(id)? {
             SessionId::Remote(remote) => {
                 let activity = self.activity(config, remote, None).await?;

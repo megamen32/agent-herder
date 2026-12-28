@@ -66,9 +66,13 @@ impl DeepSeekReader {
 
     /// Presses the call that waits for it, if there is one.
     pub(crate) async fn press_tool(&mut self) {
+        let _ = timeout(PATIENCE, self.tool_tick()).await;
+    }
+
+    async fn tool_tick(&mut self) {
         let Some(watch) = self.tools else { return };
-        if !matches!(timeout(PATIENCE, self.ready_screen()).await, Ok(Ok(true))) { return; }
-        if !matches!(timeout(PATIENCE, self.snapshot()).await, Ok(Ok(_))) { return; }
+        if !matches!(self.ready_screen().await, Ok(true)) { return; }
+        if self.snapshot().await.is_err() { return; }
         let aimed = self.aim().await;
         self.tools = match watch.after(aimed) {
             Step::Press(next) => {

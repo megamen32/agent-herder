@@ -43,27 +43,34 @@ fn load(account: &str, name: &str) -> Option<Value> {
     serde_json::from_slice(&fs::read(pace::path(account).ok()?.with_extension(name)).ok()?).ok()
 }
 
+fn wait_file(chat: &str) -> String {
+    if super::valid_id(chat) { format!("{chat}.wait") } else { "wait".into() }
+}
+
 pub(crate) fn status(account: &str, chat: &str) -> Option<Value> {
-    load(account, "owner")
-        .or_else(|| load(account, "wait").filter(|v| v["chat"] == chat || v["chat"] == ""))
+    let mut wait = load(account, "owner").or_else(|| load(account, &wait_file(chat)))?;
+    wait.as_object_mut()?.remove("target");
+    Some(wait)
 }
 
 impl DeepSeekReader {
     fn record(&self, reason: &str, since: u64, until: Option<u64>) -> io::Result<()> {
-        let path = pace::path(&self.account_scope)?.with_extension("wait");
+        let name = wait_file(&self.route);
+        let path = pace::path(&self.account_scope)?.with_extension(&name);
         let wait = json!({"reason":reason,"since":since,"until":until,"chat":self.route});
-        if load(&self.account_scope, "wait").as_ref() != Some(&wait) {
+        if load(&self.account_scope, &name).as_ref() != Some(&wait) {
             pace::save(&path, &wait)?;
         }
         Ok(())
     }
 
     fn clear_wait(&self) {
-        if let Some(wait) = load(&self.account_scope, "wait")
+        let name = wait_file(&self.route);
+        if let Some(wait) = load(&self.account_scope, &name)
             && wait["chat"] == self.route
             && let Ok(path) = pace::path(&self.account_scope)
         {
-            let _ = fs::remove_file(path.with_extension("wait"));
+            let _ = fs::remove_file(path.with_extension(name));
         }
     }
 
@@ -72,7 +79,7 @@ impl DeepSeekReader {
             return Ok(false);
         }
         if let Some(until) = pace::reserve(&self.account_scope)? {
-            let since = load(&self.account_scope, "wait")
+            let since = load(&self.account_scope, &wait_file(&self.route))
                 .filter(|v| v["chat"] == self.route && v["reason"] == "pace")
                 .and_then(|v| v["since"].as_u64())
                 .unwrap_or_else(pace::now);
@@ -190,6 +197,8 @@ impl DeepSeekReader {
 
 #[test]
 fn precedence_and_retry_deadlines() {
+    assert_eq!(wait_file(""), "wait");
+    assert_eq!(wait_file("abcdefghijkl"), "abcdefghijkl.wait");
     let refusal = json!({"key":"-2"});
     for (screen, attempts, now, expected) in [
         (

@@ -156,6 +156,10 @@ def run(stack, bins, root):
         sent = len(world.rows('send'))
         world.flag(flag)
         exact(wait_for(lambda: len(notices) == n, 20), True, 'one owner request')
+        for method in ('session_status', 'session_messages'):
+            wait = tool(rpc, method, session_ref=paused)['wait']
+            exact(wait['reason'], 'captcha' if flag == 'captcha' else 'sign_in', 'owner wait reason')
+            check(wait['since'] > 0 and wait['until'] is None, 'until owner clears the page')
         exact(wait_for(lambda: len(world.rows('call')) > 2+n, 8), False, 'no press during owner wait')
         exact(len(world.rows('send')), sent, 'no send during owner wait')
         world.flag(flag, on=False)

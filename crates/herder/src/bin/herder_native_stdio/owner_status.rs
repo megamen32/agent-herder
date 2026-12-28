@@ -83,6 +83,9 @@ pub(super) fn session_snapshot(provider: &str, owner: &str, id: &str, read: Resu
         "lastActivityAt":activity_ms(&value["lastActivity"]), "currentTask":value["currentTask"],
         "source":"session", "status_authoritative":known,
         "limitations":["Status only. Read session_messages for the answer."]});
+    if provider == "deepseek" && value["meta"]["wait"].is_object() {
+        out["wait"] = value["meta"]["wait"].clone();
+    }
     if !known {
         out["complete"] = json!(false);
     }
@@ -97,6 +100,9 @@ pub(super) fn session_snapshot(provider: &str, owner: &str, id: &str, read: Resu
 
 #[test]
 fn a_session_without_a_transcript_still_has_a_status() {
+    let wait = json!({"reason":"captcha","since":123,"until":null});
+    let paused = session_snapshot("deepseek", "a", "x", Ok(json!({"id":"x","status":"running","meta":{"wait":wait}})));
+    assert_eq!(paused["wait"], wait);
     let of = |read| session_snapshot("web", "a", "x", read);
     for (status, key, value) in [("idle", "event", "completed"), ("failed", "failure", "quota exhausted")] {
         let seen = of(Ok(json!({"id":"x","status":status,(key):value})));

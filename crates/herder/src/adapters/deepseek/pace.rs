@@ -88,7 +88,8 @@ pub(super) fn reserve(account: &str) -> io::Result<Option<u64>> {
     times.sort_unstable();
     let wait = until(&times, now, limits);
     if wait.is_none() {
-        times.push(now);
+        // The bridge posts the result shortly after Enter. Keep a margin for its delayed key event.
+        times.push(now.saturating_add(1_000));
         save(&path, &times)?;
     }
     Ok(wait)
