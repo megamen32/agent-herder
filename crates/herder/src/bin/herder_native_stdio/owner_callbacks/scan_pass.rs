@@ -130,7 +130,8 @@ fn observe_scan(bindings: &[std::sync::Arc<BoundOwner>], kind: ScanKind<'_>, que
             let children=keyed.into_iter().map(|(key,child)| ObservedChild {
                 stamp:stamps.get(&child.target.native_session_id).copied(),
                 recorded:evidence.recorded(&child),
-                readiness:evidence.readiness(&child.reference),
+                // Matches the worker: a confirmed input intent owns the callback.
+                readiness:evidence.readiness(&child.reference) && child.input_intent.is_none(),
                 sent:evidence.last_send(&child.reference),
                 backoff:backoff.get(&key).copied(),
                 key,child,
@@ -251,6 +252,12 @@ fn admission_needs_retry(admission: &Result<Result<completion::Admission,complet
 /// One scheduled observation. The delivery worker still owns sending, receipt
 /// settlement and uncertain outcomes; this edge only admits durable rows.
 fn execute_work(child_owner: &BoundOwner, work: Work) -> WorkResult {
+    execute_work_with(child_owner, work, &readiness::gate)
+}
+
+type GateOf<'a> = &'a dyn Fn(&BoundOwner, &str, &DeliveryPeer) -> readiness::Gate;
+
+fn execute_work_with(child_owner: &BoundOwner, work: Work, gate_of: GateOf<'_>) -> WorkResult {
     let mut result = WorkResult::default();
     if stopping::requested() { return result; }
     let Work { key,child,native,stamp,previous,explicit,.. } = work;
@@ -259,12 +266,13 @@ fn execute_work(child_owner: &BoundOwner, work: Work) -> WorkResult {
         else { return result; };
     let TrackedChild { reference,parent,target,completion,input_intent } = child;
     // Only selected pending work reaches this gate, never the whole inventory.
-    let mut gate = readiness::gate(child_owner,&reference,&parent);
-    readiness::emit(child_owner,&authority,&reference,&target.native_session_id,&parent,&gate);
-    // An exact OpenCode completion and a later watchdog readiness share one outbox key.
+    let mut gate = gate_of(child_owner,&reference,&parent);
+    // A confirmed OpenCode input settles under its own intent. The watchdog
+    // readiness row of the same run has another key, so it must not emit too.
     if input_intent.is_some() {
         gate.continuation = false;
     }
+    readiness::emit(child_owner,&authority,&reference,&target.native_session_id,&parent,&gate);
     let controlled = child_owner.callback_control.is_some();
     let Some(((child,address),Ok(observation))) = scan_work(
         native,controlled,
@@ -424,13 +432,21 @@ pub(super) fn dispatch_plan(
 #[cfg(test)]
 pub(super) fn scan(bindings:&[std::sync::Arc<BoundOwner>], seen:&mut HashMap<RegistrationKey,CallbackStamp>,
     pending:&mut VecDeque<RegistrationKey>, kind:ScanKind<'_>) -> (usize,usize) {
+    scan_gated(bindings,seen,pending,kind,&readiness::gate)
+}
+
+/// The same pass with an explicit watchdog gate, for runs the fixture
+/// cannot make the real watchdog continue.
+#[cfg(test)]
+pub(super) fn scan_gated(bindings:&[std::sync::Arc<BoundOwner>], seen:&mut HashMap<RegistrationKey,CallbackStamp>,
+    pending:&mut VecDeque<RegistrationKey>, kind:ScanKind<'_>, gate_of:GateOf<'_>) -> (usize,usize) {
     let mut state = ScanState {seen:std::mem::take(seen),pending:std::mem::take(pending),..Default::default()};
     let plan = plan_scan(bindings,&mut state,kind);
     let mut reads=0;
     for work in plan.work {
         let owner=work.owner;
         let key=work.key.clone();
-        let result=execute_work(&bindings[owner],work);
+        let result=execute_work_with(&bindings[owner],work,gate_of);
         reads+=result.reads;
         finish_work(&mut state,owner,key,result);
     }
