@@ -337,6 +337,17 @@ pub(in super::super) fn project_registered_listing(
     )
 }
 
+fn codex_metadata_ms(count: usize, fleet_overview: bool) -> u64 {
+    // The fleet still returns every registered row and reports native coverage separately.
+    if fleet_overview { 2_000 } else { (count as u64 * 10).clamp(2_000, 8_000) }
+}
+
+#[test]
+fn fleet_metadata_leaves_time_for_merging_large_registries() {
+    assert_eq!(codex_metadata_ms(1037, true), 2000);
+    assert_eq!(codex_metadata_ms(1037, false), 8000);
+}
+
 pub(in super::super) fn codex_registered_list(
     identity: &ConnectionIdentity,
     caller_session: Option<&DeliveryPeer>,
@@ -352,6 +363,7 @@ pub(in super::super) fn codex_registered_list(
         scope,
         archived,
         parent,
+        panel_snapshot,
         ..
     }) = request
     else {
@@ -380,18 +392,16 @@ pub(in super::super) fn codex_registered_list(
         REGISTRY_LIMIT,
         |corpus| {
             let mut rows = BTreeMap::new();
-            // One thread read costs a few milliseconds. The budget grows with
-            // the registry and stays bounded for a busy controller.
-            let budget = (corpus.sessions.len() as u64 * 10).clamp(2_000, 8_000);
+            let fleet_overview = *panel_snapshot && instance_ref.is_none() && project_ref.is_none()
+                && parent.is_none() && scope.is_none() && node_ref.is_none() && archived.is_none();
+            let budget = codex_metadata_ms(corpus.sessions.len(), fleet_overview);
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(budget);
-            let lock_deadline =
-                std::time::Instant::now() + std::time::Duration::from_millis(budget);
             // A reader held by a concurrent message read must not silently
             // downgrade every row to "unknown"; wait for it within the budget.
             let mut reader = loop {
                 match reader.try_lock() {
                     Ok(reader) => break reader,
-                    Err(_) if std::time::Instant::now() < lock_deadline => {
+                    Err(_) if std::time::Instant::now() < deadline => {
                         std::thread::sleep(std::time::Duration::from_millis(5));
                     }
                     Err(_) => return Ok(rows),
