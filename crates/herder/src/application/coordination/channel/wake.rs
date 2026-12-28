@@ -10,6 +10,7 @@ use super::session::canonical;
 use super::tag::Tag;
 use crate::application::coordination::first_answer::{askable, is_answered};
 use crate::application::coordination::handover::handed;
+use crate::application::coordination::letter_judge::{is_later, judged};
 use crate::application::claude_web_parent::session_refused;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -48,7 +49,8 @@ pub struct Wake {
     pub roles: Vec<String>,
     /// Set if all letters can wait for a better moment (`mailbox_cold`).
     pub waits: Option<Waits>,
-    /// Questions that a cheap model may try first (`first_answer`).
+    /// What a cheap model is asked about first: questions it may answer
+    /// (`first_answer`), or important letters it judges (`letter_judge`).
     pub asks: Vec<u64>,
     /// Set if the member has no work in hand (`attend`): then it is woken only
     /// for what nobody else can answer.
@@ -123,7 +125,11 @@ pub fn wakes_for(channel: &Channel, work: &Work, now_ms: i64) -> Vec<Wake> {
                 .cloned()
                 .collect();
             let waits = waits(channel, me, &letters);
-            let asks = askable(channel, &letters, |post| can_wait(channel, me, post));
+            let waiting = |post: &Post| can_wait(channel, me, post);
+            let mut asks = askable(channel, &letters, waiting);
+            if asks.is_empty() {
+                asks = judged(channel, &letters, waiting);
+            }
             Some(Wake {
                 member: me.into(),
                 session: session.into(),
@@ -154,7 +160,7 @@ pub fn can_wait(channel: &Channel, me: &str, post: &Post) -> bool {
         Some(Tag::Question) => !is_answered(channel, post.seq),
         Some(Tag::Report | Tag::Log) | None => false,
     };
-    handed(channel, me, post.seq) || (!wakes && !awaited(channel, me, post))
+    handed(channel, me, post.seq) || is_later(channel, me, post.seq) || (!wakes && !awaited(channel, me, post))
 }
 
 /// `None` when a letter cannot wait or nobody knows how long it already does.
@@ -168,6 +174,14 @@ fn waits(channel: &Channel, me: &str, letters: &[&Post]) -> Option<Waits> {
         since_ms: times?.into_iter().min()?,
         news: true,
     })
+}
+
+impl Wake {
+    /// The letters that a cheap model is asked about, when it is to judge them.
+    pub fn to_judge(&self) -> Vec<&Post> {
+        let asked = self.letters.iter().filter(|post| self.asks.contains(&post.seq));
+        asked.filter(|post| post.tag == Some(Tag::Important)).collect()
+    }
 }
 
 /// Roles that the letters address, sorted and without repeats.
