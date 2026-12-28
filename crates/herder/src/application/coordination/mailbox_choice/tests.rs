@@ -1,0 +1,70 @@
+use super::*;
+use serde_json::json;
+
+#[test]
+fn journal_prices_activity_before_delivery() {
+    let start = 10_000_000;
+    let cold = start - 7_200_000;
+    for (state, times, activity, expected, minutes) in [
+        ("running", vec![start + 1, cold], start + 1, "HandOver old=2.4", "120"),
+        ("running", vec![cold, start - 60000], start, "Wake old=0.06", "1"),
+        ("running", vec![start + 1], cold, "Wake old=unknown", "unknown"),
+        ("idle", vec![cold], start, "HandOver old=2.4", "120"),
+        ("idle", vec![], cold, "HandOver old=2.4", "120"),
+        ("idle", vec![], start + 1, "Wake old=unknown", "unknown"),
+    ] {
+        let status = json!({"status":state,"model":"opus-5-6","lastActivityAt":activity,
+            "meta":{"turnTimes":times,"contextTokens":300000,"cutChars":2900}});
+        let line = journal("topic", "member", &status, start);
+        assert!(line.contains(&format!("choice={expected} new=0.656 ")), "{line}");
+        assert!(line.ends_with(&format!("idle_minutes={minutes}")), "{line}");
+    }
+}
+
+#[test]
+fn cold_and_strictly_cheaper() {
+    let rates = prices(&json!({}), "x-opus-5-6");
+    for (context, idle, price, expected) in [
+        (Some(300000), Some(3600000), rates, HandOver),
+        (Some(300000), Some(3599999), rates, Wake),
+        (Some(135000), Some(3600000), rates, Wake),
+        (None, Some(3600000), rates, Wake),
+        (Some(300000), None, rates, Wake),
+        (Some(300000), Some(3600000), None, Wake),
+    ] {
+        assert_eq!(choice(context, idle, Some(3600000), 0, price).action, expected);
+    }
+    let warm = choice(Some(300000), Some(1), Some(3600000), 2900, rates);
+    assert_eq!((warm.old, warm.new), (Some(0.06), Some(0.656)));
+    assert_eq!(
+        prices(&json!({"prices":{"x":{"read":1,"write":2}}}), "X"),
+        Some((2., 1.))
+    );
+}
+
+#[test]
+fn keeps_owner_across_summaries_and_only_visible_blocks() {
+    let user = |text: &str| json!({"payload":{"type":"user","message":{"content":text}}});
+    let owner = "keep  this\n".repeat(400);
+    let text = cut(&[
+        user(&format!(r#"<cited author="user">{owner}</cited>obsolete"#)),
+        user("This session is being continued old"),
+        user("This session is being continued latest"),
+        user(r#"<message trust="principal" from="human">decision</message>"#),
+        json!({"payload":{"type":"user","message":{"content":[{"type":"tool_result","content":"private"}]}}}),
+        user("token=hidden"),
+    ]);
+    assert!(text.contains(&owner) && text.contains("decision") && text.contains("latest"));
+    for excluded in ["obsolete", " old", "private", "hidden"] {
+        assert!(!text.contains(excluded));
+    }
+    for (name, count) in [("shell", 160), ("mailbox_post", 1500), ("memory_write", 1500)] {
+        let event = json!({"payload":{"type":"assistant","message":{"content":[
+            {"type":"tool_use","name":name,"input":{"text":"я".repeat(2000)}},
+            {"type":"text","text":"a".repeat(3000)}]}}});
+        let text = cut(&[event]);
+        assert_eq!(text.matches('я').count(), count);
+        assert!(text.contains(&"a".repeat(2500)) && !text.contains(&"a".repeat(2501)));
+    }
+    assert_eq!(cut(&[user(&"ю".repeat(4000))]).matches('ю').count(), 3000);
+}

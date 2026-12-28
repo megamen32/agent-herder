@@ -72,7 +72,7 @@ pub fn parse(section: &Value) -> (Cooling, Vec<String>) {
 
 impl Cooling {
     /// The longest entry that is part of the model id wins. `None`: never cold.
-    fn after_ms(&self, model: &str) -> Option<i64> {
+    pub(super) fn after_ms(&self, model: &str) -> Option<i64> {
         let model = model.to_lowercase();
         let named = self.minutes.iter().filter(|(name, _)| model.contains(name.as_str()));
         let any = || self.minutes.iter().find(|(name, _)| name == ANY);
