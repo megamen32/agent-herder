@@ -307,16 +307,17 @@ export function WorkerModelsSection() {
     }).catch(() => { if (active) setProblem("Не удалось загрузить модели."); });
     return () => { active = false; };
   }, []);
-  const loaded = !!models;
+  // Again after each save: another model in a place has another limit and strength.
+  const settled = !!models && (state === "idle" || state === "saved");
   React.useEffect(() => {
-    if (!loaded) return;
+    if (!settled) return;
     void fetch(`${endpoint}/limits`).then(async response => {
       if (!response.ok) return;
       const answer = await response.json();
       setLimits(answer.limits ?? {});
       setStrength(answer.strength ?? {});
     }).catch(() => {});
-  }, [loaded]);
+  }, [settled]);
   return <section className="worker-models" aria-label="Кому раздавать дела">
     <h2>Кому раздавать дела</h2>
     <p><a href="https://huggingface.co/datasets/lmarena-ai/leaderboard-dataset" target="_blank" rel="noreferrer">Место в рейтинге Arena для агентов</a>, меньше значит сильнее.</p>
