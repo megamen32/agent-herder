@@ -128,3 +128,25 @@ def test_names_and_months():
     assert sc.month_of({"time_created": 1790000000000}, 0) == "2026-09"
     # Codex wrote microseconds into this column for some threads.
     assert sc.month_of({"created_at_ms": 1780503224000000}, 0) == "2026-06"
+
+
+def test_a_database_nobody_has_open_is_read_on_a_mac(tmp_path, monkeypatch):
+    """Apple's SQLite refuses a read-only WAL database whose -wal and -shm files are gone."""
+    path = tmp_path / "a.db"
+    db = sqlite3.connect(path)
+    db.executescript("PRAGMA journal_mode=wal; CREATE TABLE t (a); INSERT INTO t VALUES (7);")
+    db.close()
+    real = sqlite3.connect
+
+    def apple(name, **options):
+        if "immutable" not in name and not Path(f"{path}-wal").exists():
+            name = f"file:{tmp_path}/missing.db?mode=ro"
+        return real(name, **options)
+
+    monkeypatch.setattr(sc.sqlite3, "connect", apple)
+    assert sc.open_ro(path).execute("SELECT a FROM t").fetchone()["a"] == 7
+
+
+@pytest.mark.parametrize("wal,expected", [(True, ["mode=ro"]), (False, ["mode=ro", "mode=ro&immutable=1"])])
+def test_only_a_database_without_a_log_is_read_as_unchanging(wal, expected):
+    assert sc.ways_to_open(wal) == expected
