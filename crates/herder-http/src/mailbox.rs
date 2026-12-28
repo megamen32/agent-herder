@@ -13,10 +13,10 @@ use crate::primary::Primary;
 use herder::{
     application::{
         coordination::{
-            channel::{OUTCOME_UNKNOWN, Pending, Step, Waits, after_delivery, may_try},
+            channel::{OUTCOME_UNKNOWN, Pending, Step, Waits, after_delivery, may_try, should_alert},
             channel_store::ChannelStore,
             mailbox::Context,
-            mailbox_cold, mailbox_choice,
+            mailbox, mailbox_cold, mailbox_choice,
             mailbox_page::{Page, Params, handle},
             mailbox_session::canonical,
             mailbox_wake::{self, Lookup, TopicWake, Use, next_lookup},
@@ -132,6 +132,13 @@ struct Sending {
     pending: Option<Pending>,
 }
 
+#[derive(Clone, Debug)]
+struct RefusalAlert {
+    first_failed_ms: i64,
+    failures: usize,
+    told: bool,
+}
+
 /// Whether letters to a session that can wait stay for now.
 pub type Holds = Arc<dyn Fn(String, Waits) -> BoxFuture<'static, bool> + Send + Sync>;
 
@@ -176,6 +183,8 @@ pub struct Waker {
     kept: HashMap<String, i64>,
     tasks: JoinSet<Ended>,
     sending: HashMap<task::Id, Sending>,
+    /// Refusal streaks that have not yet notified the coordinator.
+    refusal_alerts: BTreeMap<(String, String), RefusalAlert>,
     /// Something ended, so letters held back by it may go.
     rescan: bool,
 }
@@ -306,6 +315,43 @@ impl Waker {
             return Ok(true);
         };
         let outcome = outcome.as_ref().copied().map_err(|reason| reason.as_str());
+        if outcome.is_ok() {
+            self.refusal_alerts.remove(&id);
+        } else if let Err(reason) = &outcome
+            && reason.starts_with("adapter_refused")
+        {
+            let alert = self.refusal_alerts.entry(id.clone()).or_insert(RefusalAlert {
+                first_failed_ms: started_ms,
+                failures: 0,
+                told: false,
+            });
+            alert.failures += 1;
+            if should_alert(alert.first_failed_ms, now_ms, alert.told) {
+                let text = format!(
+                    "mailbox wake refusal: member={} since={} reason={} refusals={} letters_waiting={}",
+                    id.1,
+                    alert.first_failed_ms,
+                    reason.chars().take(200).collect::<String>(),
+                    alert.failures,
+                    due.letters.len(),
+                );
+                let notice = json!({
+                    "topic": "agent-herder",
+                    "me": "herder-http",
+                    "to": ["coordinator@agent-herder"],
+                    "tag": "important",
+                    "nonce": format!("wake-refusal:{}:{}:{}", id.0, id.1, alert.first_failed_ms),
+                    "text": text,
+                });
+                alert.told = true;
+                let sent = Context::now("wake-alert".into())
+                    .map_err(|error| error.to_string())
+                    .and_then(|ctx| mailbox::call(store, "mailbox_post", notice, &ctx).map(drop).map_err(str::to_owned));
+                if let Err(error) = sent {
+                    herder::qlog!("mailbox refusal alert not kept: {error}");
+                }
+            }
+        }
         let step = after_delivery(pending, outcome, now_ms);
         if let Err(reason) = &outcome {
             let what = if *reason == OUTCOME_UNKNOWN { "unconfirmed" } else { "failed" };
