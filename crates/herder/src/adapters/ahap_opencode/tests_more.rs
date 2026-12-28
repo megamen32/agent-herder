@@ -61,6 +61,7 @@ fn automatic_clone_refuses_without_the_explicit_native_capability() {
 #[test]
 fn remote_codex_create_options_reach_only_a_capable_executor() {
     let options = crate::application::scoped_stop::CodexCreateOptions {
+        parent: None,
         name: None,
         model: Some("gpt-6.2-sol".into()),
         cwd: Some("/target/project".into()),

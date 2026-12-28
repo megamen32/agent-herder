@@ -163,6 +163,14 @@ impl ScopedAuthority {
         {
             return Err(GateError::Invalid);
         }
+        let parent = if let Some(reference) = &options.parent {
+            let session = SessionRef(reference.clone());
+            let (address, _) = self.resolve_session(identity, grants, &session, instance)?;
+            if !control.supports_child_create() || self.human_stop_held(identity, grants, &session, instance)? {
+                return Ok(CreateResult::DefinitelyNotSent {reason:"Parent unavailable or stopped".into()});
+            }
+            Some(address.native_session_id)
+        } else { None };
         let intent = NewCreateLineageIntent {
             intent_id: request.intent_id,
             task_id: request.task_id,
@@ -220,8 +228,15 @@ impl ScopedAuthority {
         // claimed intent and its request key.
         drop(writer);
         drop(gate);
-        let created =
-            control.create_root_with_options(request.request_key, specification.text, options);
+        let mut input = None;
+        let created = if let Some(parent) = parent {
+            control.create_child(&parent, request.intent_id, specification.text).map(|receipt| {
+                input = Some(receipt.native_id);
+                receipt.target
+            })
+        } else {
+            control.create_root_with_options(request.request_key, specification.text, options)
+        };
         // Re-acquire the gate to commit the mapping of the created session.
         let (gate, mut writer) = self.lock_bounded(Self::CONTENTION_WAIT)?;
         let address = match created {
@@ -246,7 +261,13 @@ impl ScopedAuthority {
                 return Ok(CreateResult::Unknown);
             }
         };
-        let receipt=serde_json::json!({"version":1,"request_key":request.request_key,"instance":address.instance,"native_session_id":address.native_session_id,"session_ref":session.0,"parent_ref":null}).to_string();
+        // Native nesting is independent of the caller's delegation and callback lineage.
+        let mut receipt=serde_json::json!({"version":1,"request_key":request.request_key,"instance":address.instance,"native_session_id":address.native_session_id,"session_ref":session.0,"parent_ref":null});
+        if let Some(input) = input {
+            receipt["native_parent"] = serde_json::json!(options.parent);
+            receipt["native_input"] = serde_json::json!(input);
+        }
+        let receipt = receipt.to_string();
         match writer.commit_created_scoped_root(
             &gate,
             &intent,

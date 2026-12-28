@@ -99,9 +99,16 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
   const closer = () => labelled('Close replies', 'Закрыть ветку ответов', 'Закрыть ответы')[0];
   // Told by what it holds, not by the name of its close button: that differs between languages, and a task that is not
   // seen open would take a message meant for the room.
-  const opened = () => Array.from(document.querySelectorAll('[role="dialog"][aria-label]'))
+  const chain = () => document.querySelectorAll('[data-role="reply-chain-scroll"]')[0];
+  const rootOf = log => log?.querySelector('article[data-message-id]')?.dataset.messageId;
+  const opened = () => chain()?.closest('[role="dialog"]') || Array.from(document.querySelectorAll('[role="dialog"][aria-label]'))
     .find(dialog => dialog.querySelector('article.message-row, [contenteditable="true"][role="textbox"]'));
-  const wanted = element => { const task = opened(); return request.task ? !!task?.contains(element) : !task?.contains(element); };
+  const wanted = element => {
+    if (request.root) return !!closer() && rootOf(chain()) === request.root &&
+      (element.matches('article') ? chain().contains(element) : chain().closest('[role="dialog"]')?.contains(element));
+    const task = opened();
+    return request.task ? !!task?.contains(element) : !task && !closer();
+  };
   // One operation ends well before the 20 s its caller waits for it (what it opened is closed after that).
   const last = performance.now() + 14000;
   const until = async (test, ms, end = Math.min(performance.now() + ms, last)) => {
@@ -122,6 +129,20 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
   const editors = () => Array.from(document.querySelectorAll('[contenteditable="true"][role="textbox"]')).filter(visible).filter(wanted);
   const sends = () => Array.from(document.querySelectorAll('button[aria-label="Send"],button[aria-label="Отправить"]')).filter(visible).filter(wanted);
   if (request.op === 'dotTaskClose') return {closed: await closeTask()};
+  if (request.op === 'dotTasks' && request.topic?.includes('~CalpicoMessage~')) {
+    if (!await closeTask()) return {task:null};
+    const root = request.topic;
+    const button = await until(() => Array.from(document.querySelectorAll('article[data-message-id]'))
+      .find(row => row.dataset.messageId === root)?.querySelector('button[data-action="reply"]'), 4000);
+    if (!button) return {task:null};
+    button.click();
+    request.task = true;
+    request.root = root;
+    const ready = await until(() => editors().length === 1 && rows()[0]?.id === root, 5000);
+    const task = ready ? {rows:rows()} : null;
+    if (!ready || !request.keep) await closeTask();
+    return {task};
+  }
   if (request.op === 'dotTasks') {
     // The page loads the tasks itself when its Summary panel opens, and a task's transcript when the task is opened
     // there: open them, look at the answers it gets, and close them again. No request of ours.
