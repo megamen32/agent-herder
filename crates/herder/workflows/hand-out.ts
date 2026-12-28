@@ -1,7 +1,8 @@
 // Carries the items of a plan to the models of their size and the answers back. herder decides
 // what starts, with which words, and what an answer means (application/coordination/hand_out.rs).
 // Save a copy under your own name to run it every minute.
-// In worker-models.json, set handOut on each project to run; parallel limits each project.
+// Every topic participates unless handOut is false. Project parallel overrides the common limit.
+// Workers use the configured folder, the item cwd or a unique matching OpenChamber project.
 export const on = { cron: "* * * * *" };
 
 const SCHEMA = {

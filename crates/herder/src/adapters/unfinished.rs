@@ -4,6 +4,7 @@
 mod claude;
 mod codex;
 mod openchamber;
+pub use openchamber::project_folders;
 mod opencode;
 mod root;
 mod shelf;

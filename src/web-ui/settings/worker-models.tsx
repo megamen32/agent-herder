@@ -4,14 +4,15 @@ const endpoint = "/api/settings/worker-models";
 const titles = { S: "Рутина", M: "Понятная работа", L: "Сложная работа" };
 type Size = keyof typeof titles;
 type Lists = Partial<Record<Size, string[]>>;
-type Project = { sizes: Lists; folder?: string; handOut?: boolean; without?: string[] };
+type Project = { sizes: Lists; folder?: string; handOut?: boolean; parallel?: number; without?: string[] };
 type Place = { instance: string; model?: string };
 type Models = {
   sizes: Lists; off?: string[]; parallel?: number;
   projects: Record<string, Project>; places: Record<string, Place>;
 };
 type Limit = { remainingPercent: number; window: string; resetAt?: number };
-type Props = { models: Models; limits: Record<string, Limit>; change: (next: Models) => void };
+type KnownProjects = Record<string, { folder?: string | null; openSized: number }>;
+type Props = { knownProjects?: KnownProjects; models: Models; limits: Record<string, Limit>; change: (next: Models) => void };
 
 export function move(list: string[], from: number, to: number) {
   if (from === to || from < 0 || from >= list.length || to < 0 || to >= list.length) return list;
@@ -36,7 +37,7 @@ export function limitText(limit?: Limit) {
 }
 
 export function Cards({ models, limits, change, project }: Props & { project?: string }) {
-  const own = project === undefined ? undefined : models.projects[project];
+  const own: Project | undefined = project === undefined ? undefined : models.projects[project] ?? { sizes: {} };
   const off = models.off ?? [];
   return <div className="worker-models-grid">{(Object.keys(titles) as Size[]).map(size => {
     const override = own?.sizes[size];
@@ -108,26 +109,34 @@ function AddName({ label, taken, create }: { label: string; taken: object; creat
 }
 
 export function Editor(props: Props) {
-  const { models, change } = props;
+  const { models, change, knownProjects = {} } = props;
   const { projects, places } = models;
+  const all = { ...knownProjects, ...projects };
   return <>
     <Cards {...props} />
     <h3>Проекты</h3>
-    {Object.entries(projects).map(([name, project]) => {
+    {Object.keys(all).map(name => {
+      const project: Project = projects[name] ?? { sizes: {} };
+      const found = knownProjects[name];
       const update = (patch: Partial<Project>) => change({ ...models, projects: { ...projects, [name]: { ...project, ...patch } } });
-      const ready = Boolean(project.folder?.trim());
+      const ready = project.folder?.trim() || found?.folder;
       return <div className="worker-card" key={name}>
         <div className="worker-line"><strong>{name}</strong>
-          <label><input type="checkbox" role="switch" aria-label={`Раздавать дела: ${name}`} disabled={!ready}
-            checked={ready && !!project.handOut} onChange={event => update({ handOut: event.target.checked })} /> Раздавать дела</label>
-          {!ready && <small>Укажите папку в разделе «Свои модели»</small>}
+          <small>Открытых дел с размером: {found?.openSized ?? 0}</small>
+          <label><input type="checkbox" role="switch" aria-label={`Раздавать дела: ${name}`}
+            checked={project.handOut !== false} onChange={event => update({ handOut: event.target.checked })} /> Раздавать дела</label>
+          {!ready && <small>Пока папка не указана, дела не раздаются.</small>}
         </div>
         <details><summary>Свои модели</summary>
           <div className="worker-line">
-            <label>Папка<input value={project.folder ?? ""} onChange={event => {
-              const folder = event.target.value;
-              update(folder.trim() ? { folder } : { folder, handOut: false });
-            }} /></label>
+            <label>Папка<input aria-label={`Папка: ${name}`} value={project.folder ?? ""} placeholder={found?.folder ?? ""}
+              onChange={event => update({ folder: event.target.value })} /></label>
+            <label>Одновременно дел<input aria-label={`Одновременно дел: ${name}`} type="number" min="1"
+              placeholder={String(models.parallel ?? 5)} defaultValue={project.parallel ?? ""}
+              onChange={event => {
+                const input = event.target;
+                if (input.validity.valid) update({ parallel: input.value ? input.valueAsNumber : undefined });
+              }} onBlur={event => { event.target.value = String(project.parallel ?? ""); }} /></label>
             <label>Не использовать<input placeholder="Названия через запятую" defaultValue={project.without?.join(", ") ?? ""}
               onChange={event => update({ without: event.target.value.split(",").map(item => item.trim()).filter(Boolean) })} /></label>
           </div>
@@ -135,7 +144,7 @@ export function Editor(props: Props) {
         </details>
       </div>;
     })}
-    <AddName label="Добавить проект" taken={projects} create={name => change({ ...models, projects: { ...projects, [name]: { sizes: {} } } })} />
+    <AddName label="Добавить проект" taken={all} create={name => change({ ...models, projects: { ...projects, [name]: { sizes: {} } } })} />
     <label>Одновременно дел в проекте <input type="number" min="1" defaultValue={models.parallel ?? 5}
       onChange={event => { if (event.target.validity.valid && event.target.value) change({ ...models, parallel: event.target.valueAsNumber }); }}
       onBlur={event => { event.target.value = String(models.parallel ?? 5); }} /></label>
@@ -188,7 +197,7 @@ export function SaveStatus({ state, retry }: { state: State; retry: () => void }
     : state === "saved" ? "Сохранено" : state === "saving" ? "Сохраняю…" : null}</div>;
 }
 
-async function request(init?: RequestInit): Promise<{ models: Models; problem?: string }> {
+async function request(init?: RequestInit): Promise<{ knownProjects?: KnownProjects; models: Models; problem?: string }> {
   const response = await fetch(endpoint, init);
   const answer = await response.json();
   if (!response.ok || !answer.models || (init && answer.problem)) throw new Error("Настройка моделей недоступна.");
@@ -196,6 +205,7 @@ async function request(init?: RequestInit): Promise<{ models: Models; problem?: 
 }
 
 export function WorkerModelsSection() {
+  const [knownProjects, setKnownProjects] = React.useState<KnownProjects>({});
   const [models, setModels] = React.useState<Models>();
   const [limits, setLimits] = React.useState<Props["limits"]>({});
   const [problem, setProblem] = React.useState<string>();
@@ -206,7 +216,7 @@ export function WorkerModelsSection() {
   React.useEffect(() => {
     let active = true;
     void request().then(answer => {
-      if (active) { setModels(answer.models); setProblem(answer.problem); }
+      if (active) { setKnownProjects(answer.knownProjects ?? {}); setModels(answer.models); setProblem(answer.problem); }
     }).catch(() => { if (active) setProblem("Не удалось загрузить модели."); });
     return () => { active = false; };
   }, []);
@@ -223,7 +233,7 @@ export function WorkerModelsSection() {
     {problem && state === "idle" && <p role="alert">{problem}</p>}
     {models && <>
       <SaveStatus state={state} retry={() => save(models)} />
-      <Editor models={models} limits={limits} change={next => { setModels(next); save(next); }} />
+      <Editor knownProjects={knownProjects} models={models} limits={limits} change={next => { setModels(next); save(next); }} />
     </>}
   </section>;
 }

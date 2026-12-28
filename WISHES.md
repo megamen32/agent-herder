@@ -8,6 +8,8 @@
 
 ## Требования владельца
 
+- 2026-12-28 · Раздача дел работает во всех проектах, и для каждого проекта владелец сам задаёт всё на странице настроек.
+
 - OpenCode background jobs keep asks, status and stall detection busy until result delivery, with age limits and no change to human message delivery.
 
 ### Само управляет агентами и харнессами

@@ -6,6 +6,13 @@ use crate::domain::unfinished::{Evidence, Todo, project};
 use serde_json::Value;
 use std::{io::ErrorKind, path::Path};
 
+pub fn project_folders() -> Vec<String> {
+    let Some(home) = std::env::home_dir() else { return vec![] };
+    let settings = json(&home.join(".config/openchamber/settings.json")).unwrap_or_default();
+    settings["projects"].as_array().into_iter().flatten()
+        .filter_map(|p| p["path"].as_str()).map(str::to_owned).collect()
+}
+
 pub(super) fn read(config: &Path) -> Read {
     let lists = config.join("projects");
     let folders = match std::fs::read_dir(&lists) {
