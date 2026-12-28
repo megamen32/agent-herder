@@ -141,9 +141,11 @@ fn claude_turns_reset_and_share_one_job() {
         events.push(json!({"type":"result","modelUsage":{"sonnet":{"outputTokens":n,"costUSD":n}},"subagent_stats":{"spawned":2}}));
     }
     for after in [0, 7] {
-        let r = report_with_events(home, home, &rows, 1798416010, 1, |_, seq| {
-            assert_eq!(seq, after);
-            Some((events.iter().enumerate().skip(seq as usize).map(|(i,p)|json!({"sequence_num":(i+1).to_string(),"created_at":"2026-12-28T00:00:00Z","payload":p})).collect(),false))
+        let r = report_with_events(home, home, &rows, 1798416010, 1, |_, cursor| {
+            assert_eq!(cursor, None);
+            Some(
+                json!({"data":events.iter().enumerate().rev().map(|(i,p)|json!({"sequence_num":(i+1).to_string(),"created_at":"2026-12-28T00:00:00Z","payload":p})).collect::<Vec<_>>() }),
+            )
         });
         assert_eq!(r["jobs"].as_array().unwrap().len(), 1);
         let job = &r["jobs"][0];
@@ -157,5 +159,39 @@ fn claude_turns_reset_and_share_one_job() {
         if after > 0 {
             assert_eq!(r["newRecords"], 0);
         }
+    }
+}
+
+#[test]
+fn todays_claude_cost_precedes_five_thousand_old_events() {
+    use herder::adapters::worker_usage::jobs::report_with_events;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let rows = [json!({"id":"session_long"})];
+    let events = (1..=5001).rev().map(|i| {
+        let (time,usd) = match i {
+            5001 => ("2026-12-28T00:00:00Z", 23),
+            4902.. => ("2026-12-27T00:00:00Z", 20),
+            _ => ("2026-12-20T00:00:00Z", 10),
+        };
+        json!({"sequence_num":i,"created_at":time,"payload":{"type":"result","text":"private chat","modelUsage":{"sonnet":{"costUSD":usd}}}})
+    }).collect::<Vec<_>>();
+    for (days, expected, cost) in [(1, None, 3.), (7, Some("older/+"), 13.)] {
+        let mut pages = 0;
+        let report = report_with_events(home, home, &rows, 1798416010, days, |_, cursor| {
+            pages += 1;
+            assert_eq!(cursor, expected);
+            let start = if cursor.is_none() { 0 } else { 100 };
+            Some(
+                json!({"data":&events[start..start+100],"next_cursor":if start==0 {"older/+"} else {"more"}}),
+            )
+        });
+        assert_eq!(pages, 1);
+        assert_eq!(report["jobs"][0]["apiUsd"], cost);
+        assert!(
+            !fs::read_to_string(home.join("job-costs.json"))
+                .unwrap()
+                .contains("private chat")
+        );
     }
 }

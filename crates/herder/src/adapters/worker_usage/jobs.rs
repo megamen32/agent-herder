@@ -199,7 +199,7 @@ pub fn report_with_events(
     rows: &[Value],
     now: i64,
     days: u8,
-    mut events: impl FnMut(&str, u64) -> Option<(Vec<Value>, bool)>,
+    mut events: impl FnMut(&str, Option<&str>) -> Option<Value>,
 ) -> Value {
     let mut nodes = listing(rows);
     edges::connect(root, rows, &mut nodes);
