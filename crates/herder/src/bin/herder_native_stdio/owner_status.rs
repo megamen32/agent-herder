@@ -1,6 +1,6 @@
 use herder::adapters::ahap::ReadFailure;
 use herder::application::scoped_stop::watchlist::excerpt;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 pub(super) async fn with_quota(mut value: Value) -> Value {
     let model = value["model"].as_str().unwrap_or("");
@@ -43,6 +43,13 @@ pub(super) fn snapshot(
             "complete":false,"cacheMiss":"write_in_flight","assistant":null,
             "limitations":["В этот профиль сейчас идёт отправка сообщения: статус временно недоступен, повторите чтение."]});
     }
+    if status == "unknown"
+        && let Some(reason) = value["cacheMiss"].as_str()
+    {
+        return json!({"status":"unknown","runtimeStatus":"unknown","provider":provider,
+            "complete":false,"cacheMiss":reason,"assistant":null,
+            "limitations":[format!("Status unknown: {reason}. No browser claim was attempted.")]});
+    }
     let assistant = value["assistant"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -59,7 +66,12 @@ pub(super) fn snapshot(
 }
 
 /// The status of a session whose adapter has no transcript to export: what `getSession` says.
-pub(super) fn session_snapshot(provider: &str, owner: &str, id: &str, read: Result<Value, ReadFailure>) -> Value {
+pub(super) fn session_snapshot(
+    provider: &str,
+    owner: &str,
+    id: &str,
+    read: Result<Value, ReadFailure>,
+) -> Value {
     let value = match read {
         Ok(Value::Null) => return ReadFailure::Missing.diagnostic(owner),
         Ok(value) if value["id"] == id => value,
@@ -99,21 +111,36 @@ fn a_session_without_a_transcript_still_has_a_status() {
 fn a_cached_status_is_authoritative_only_with_the_pages_own_turn() {
     let idle = |extra: Value| {
         let mut read = json!({"id": "x", "status": "idle", "assistant": "old"});
-        read.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        read.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
         snapshot("web", "a", "x", Ok(read))
     };
     assert_eq!(idle(json!({}))["status_authoritative"], false);
     assert_eq!(idle(json!({"turn": "ended"}))["status_authoritative"], true);
-    assert_eq!(idle(json!({"turn": "running"}))["status_authoritative"], true);
-    assert_eq!(idle(json!({"turn": "garbage"}))["status_authoritative"], false);
+    assert_eq!(
+        idle(json!({"turn": "running"}))["status_authoritative"],
+        true
+    );
+    assert_eq!(
+        idle(json!({"turn": "garbage"}))["status_authoritative"],
+        false
+    );
 }
 
 #[test]
 fn a_status_read_during_a_send_says_so_and_stays_unknown() {
-    let r = snapshot("web", "a", "x", Ok(json!({"id":"x","status":"unknown","cacheMiss":"write_in_flight"})));
+    let r = snapshot(
+        "web",
+        "a",
+        "x",
+        Ok(json!({"id":"x","status":"unknown","cacheMiss":"write_in_flight"})),
+    );
     assert_eq!(r["status"], "unknown");
     assert_eq!(r["cacheMiss"], "write_in_flight");
-    assert!(r["limitations"][0].as_str().is_some_and(|l| l.contains("отправка")));
+    assert!(r["limitations"][0]
+        .as_str()
+        .is_some_and(|l| l.contains("отправка")));
 }
 
 #[test]
@@ -144,3 +171,19 @@ fn only_matching_cached_activity_is_a_status() {
     }
 }
 
+#[test]
+fn dot_cache_miss_reason_survives_status_projection() {
+    let value = snapshot(
+        "chatgpt",
+        "owner",
+        "dot_abc",
+        Ok(serde_json::json!({
+            "id":"dot_abc","status":"unknown","cacheMiss":"dot_room_status_unavailable"
+        })),
+    );
+    assert_eq!(value["cacheMiss"], "dot_room_status_unavailable");
+    assert!(value["limitations"][0]
+        .as_str()
+        .unwrap()
+        .contains("dot_room_status_unavailable"));
+}
