@@ -56,10 +56,10 @@ fn a_turn_without_a_tool_call_is_repeated_at_once_without_the_leader() {
 }
 
 #[test]
-fn a_known_no_call_is_repeated_even_when_the_app_name_is_not_configured() {
-    let (sent, phase, asked) = after_turn(Some(false), None, 0);
+fn app_named_no_call_is_still_repeated_at_the_old_give_up_boundary() {
+    let (sent, phase, asked) = after_turn(Some(false), Some("gptadmin"), 4);
     assert_eq!((sent.len(), phase, asked), (1, Phase::Waiting, false), "{sent:?}");
-    assert!(sent[0].contains(idle_turn::CALL_NOW), "{sent:?}");
+    assert!(sent[0].contains("@gptadmin") && sent[0].contains(idle_turn::CALL_NOW), "{sent:?}");
 }
 
 #[test]
