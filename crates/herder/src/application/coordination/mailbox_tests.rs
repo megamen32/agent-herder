@@ -151,6 +151,35 @@ fn file_round_trip_survives_hand_edits() {
 }
 
 #[test]
+fn mailbox_list_counts_members_without_their_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    for (me, role) in [("a", None), ("b", Some("coordinator")), ("c", None)] {
+        let mut args = json!({"topic":"t","me":me});
+        if let Some(role) = role {
+            args["role"] = json!(role);
+        }
+        call(&store, "mailbox_join", args, &ctx("j")).unwrap();
+    }
+    call(
+        &store,
+        "mailbox_post",
+        json!({"topic":"t","me":"a","text":"hello","to":["b"]}),
+        &ctx("m1"),
+    )
+    .unwrap();
+    let listed = call(&store, "mailbox_list", json!({"me":"b"}), &ctx("l")).unwrap();
+    let row = &listed["topics"][0];
+    assert_eq!(row["topic"], "t");
+    assert_eq!(row["members"], 3, "{row}");
+    assert!(row["members"].is_number(), "{row}");
+    assert_eq!(row["lastSeq"], 1);
+    assert!(row["lastAt"].is_string(), "{row}");
+    assert_eq!(row["unread"], 1);
+    assert_eq!(row["roles"]["coordinator"]["holder"], "b");
+}
+
+#[test]
 fn schema_valid_nulls_are_accepted() {
     let args = json!({"topic":"t","me":"a","text":"x","to":null,"replyTo":null,"nonce":null});
     assert!(decode::<PostArgs>(args).is_ok());

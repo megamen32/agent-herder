@@ -140,6 +140,16 @@ async fn mounted_owner_settings() {
     assert!(snapshot["checkedAt"].is_string());
     assert_eq!(client.get(&limits).send().await.unwrap().json::<serde_json::Value>().await.unwrap(), snapshot);
 
+    let topics = root.path().join(".local/state/agent-herder/channels/topics");
+    std::fs::create_dir_all(&topics).unwrap();
+    std::fs::write(topics.join("lessons.jsonl"), concat!(
+        r#"{"type":"memory","from":"a","id":"network","kind":"lesson","text":"look first","source":"five builds"}"#, "\n",
+        r#"{"type":"task","id":"i","from":"a","text":"t","state":"done","trial":{"with":["lessons/network"],"again":1,"workedMs":120000,"finished":true}}"#, "\n",
+    )).unwrap();
+    let lessons = client.get(format!("{endpoint}/lessons")).send().await.unwrap().json::<serde_json::Value>().await.unwrap();
+    assert_eq!(lessons["lessons"], json!([{"key":"lessons/network","text":"look first","source":"five builds","verdict":"early",
+        "with":{"items":1,"trouble":1,"minutes":2},"without":{"items":0,"trouble":0,"minutes":0}}]));
+
     let mut grouped = wanted.clone();
     grouped["sizes"]["S"] = json!([["Dot", "Astra"]]);
     grouped["places"]["Astra"] = json!({"instance":"oc","model":"opencodex/astra"});

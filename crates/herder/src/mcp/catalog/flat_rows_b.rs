@@ -222,7 +222,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "mailbox_list",
         tool: "mailbox_list",
         action: None,
-        description: "List shared mailbox topics with members, last letter time and unread counts for me; roles show who the coordinator of each project is, its term and the letters waiting for it.",
+        description: "List shared mailbox topics with member counts (ids come from mailbox_read), last letter time and unread counts for me; roles show who the coordinator of each project is, its term and the letters waiting for it.",
         read_only: true,
     },
     Flat {

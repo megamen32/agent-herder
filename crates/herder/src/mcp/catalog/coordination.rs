@@ -190,6 +190,9 @@ pub(super) enum MemoryKindArg {
     Code,
     Decision,
     Fact,
+    /// A rule for later workers; source says what it was learned from. The
+    /// hand-out gives it to half of the items. Topic `lessons`: for all projects.
+    Lesson,
 }
 #[derive(JsonSchema)]
 #[allow(dead_code)]
@@ -394,6 +397,8 @@ pub(super) struct GoalSet {
 pub(super) struct GoalAnswer {
     outcome: GoalOutcome,
     result: String,
+    /// How many times you had to ask the worker again.
+    again: Option<u32>,
 }
 #[derive(JsonSchema)]
 #[serde(rename_all = "snake_case")]

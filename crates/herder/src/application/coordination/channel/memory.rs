@@ -18,6 +18,8 @@ pub enum MemoryKind {
     Code,
     /// The owner decided it; only another decision of the owner changes it.
     Decision,
+    /// A rule from earlier work that the hand-out gives to half of the items, to see whether it helps.
+    Lesson,
     /// A fact outside the code: limits, servers, services.
     #[default]
     Fact,
@@ -188,6 +190,7 @@ pub fn next_memory(current: Option<&Memory>, line: MemoryLine) -> Result<Option<
         match kind {
             MemoryKind::Code if line.anchors.is_empty() => return Err("code_needs_anchors"),
             MemoryKind::Decision if line.source.is_none() => return Err("decision_needs_source"),
+            MemoryKind::Lesson if line.source.is_none() => return Err("lesson_needs_source"),
             _ => {}
         }
         return Ok(Some(Memory {
