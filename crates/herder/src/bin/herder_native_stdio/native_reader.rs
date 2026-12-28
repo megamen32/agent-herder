@@ -397,7 +397,7 @@ for line in sys.stdin:
             ));
             std::fs::create_dir(&dir).unwrap();
             let script = dir.join("codex");
-            super::test_support::write_executable(&script, &receipt_server(status, with_user));
+            crate::local_owner::test_support::write_executable(&script, &receipt_server(status, with_user));
             let r = receipt();
             let process = CodexInstance {
                 instance_id: "i".into(),
