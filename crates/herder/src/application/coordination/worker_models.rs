@@ -166,23 +166,42 @@ pub fn route<'a>(models: &'a WorkerModels, names: &[String]) -> Vec<&'a Place> {
 
 /// Sort only a working copy. Saving settings must retain the owner's tie order.
 pub fn ranked(mut models: WorkerModels, limits: &serde_json::Value, now: i64) -> WorkerModels {
-    let rank = |name: &String| {
-        let Some(model) = models.places.get(name).and_then(|p| p.model.as_deref()) else { return -1.0 };
+    let places = models.places.clone();
+    let rank = |name: &String, use_shares: bool| {
+        let Some(model) = places.get(name).and_then(|p| p.model.as_deref()) else { return -1.0 };
         let limit = &limits[model];
         let Some(left) = limit["remainingPercent"].as_f64() else { return -1.0 };
         if left <= 0.0 { return -2.0; }
-        let (left, reset) = match limit["weekLeft"].as_f64() {
-            Some(week) => (week, &limit["weekReset"]),
-            None => (left, &limit["resetAt"]),
+        let (left, size, reset) = match limit["weekLeft"].as_f64() {
+            Some(week) => (week, limit["weekSize"].as_f64().unwrap_or(1.0), &limit["weekReset"]),
+            None => (left, limit["windowSize"].as_f64().unwrap_or(1.0), &limit["resetAt"]),
         };
         let Some(reset) = reset.as_i64().filter(|r| *r > now) else { return -1.0 };
-        let share = limit["baseItemPercent"].as_f64().or_else(|| limit["itemPercent"].as_f64()).filter(|v| *v > 0.0).unwrap_or(1.0);
-        left / share * 3600.0 / (reset - now) as f64
+        let fraction_per_hour = left / size.max(f64::MIN_POSITIVE) * 3600.0 / (reset - now) as f64;
+        if use_shares {
+            let Some(share) = limit["baseItemPercent"].as_f64().or_else(|| limit["itemPercent"].as_f64()).filter(|v| *v > 0.0) else { return -1.0 };
+            fraction_per_hour / share
+        } else {
+            fraction_per_hour
+        }
     };
     let lists = std::iter::once(&mut models.sizes).chain(models.projects.values_mut().map(|p| &mut p.sizes));
     for level in lists.flat_map(|sizes| sizes.values_mut()).flatten() {
         if let Level::Together(group) = level {
-            group.sort_by(|a, b| rank(b).total_cmp(&rank(a)));
+            let measured: Vec<_> = group.iter().filter_map(|name| {
+                let model = places.get(name)?.model.as_deref()?;
+                let limit = &limits[model];
+                (limit["remainingPercent"].as_f64().is_some_and(|left| left > 0.0)
+                    && limit["weekLeft"].as_f64().or_else(|| limit["remainingPercent"].as_f64()).is_some()
+                    && limit["weekReset"].as_i64().or_else(|| limit["resetAt"].as_i64()).is_some_and(|reset| reset > now))
+                    .then_some(name)
+            }).collect();
+            let use_shares = !measured.is_empty() && measured.iter().all(|name| {
+                let model = places[*name].model.as_deref().unwrap();
+                let limit = &limits[model];
+                limit["baseItemPercent"].as_f64().or_else(|| limit["itemPercent"].as_f64()).is_some_and(|share| share > 0.0)
+            });
+            group.sort_by(|a, b| rank(b, use_shares).total_cmp(&rank(a, use_shares)));
         }
     }
     models
@@ -268,11 +287,25 @@ mod tests {
             (json!({"a":{"window":"session","remainingPercent":10,"resetAt":2},"b":{"remainingPercent":8,"resetAt":1}}), ["b","a","c","d"]),
             (json!({"a":{"remainingPercent":1,"resetAt":10},"b":{"remainingPercent":2,"resetAt":10}}), ["b","a","c","d"]),
             (json!({"a":{"remainingPercent":1,"resetAt":10},"b":{"remainingPercent":1,"resetAt":5}}), ["b","a","c","d"]),
-            (json!({"a":{"remainingPercent":2,"resetAt":10},"b":{"remainingPercent":1,"resetAt":10,"itemPercent":0.1}}), ["b","a","c","d"]),
+            (json!({"a":{"remainingPercent":2,"resetAt":10},"b":{"remainingPercent":1,"resetAt":10,"itemPercent":0.1}}), ["a","b","c","d"]),
             (json!({"a":{"remainingPercent":0},"d":{"remainingPercent":1,"resetAt":5}}), ["d","b","c","a"]),
         ] {
             let ordered = ranked(set.clone(), &limits, 0);
             assert_eq!(for_item(&ordered, "p", Size::L), ["first",order[0],order[1],order[2],order[3],"last"]);
+        }
+    }
+
+    #[test]
+    fn mixed_share_levels_use_plain_week_fraction_and_per_window_rate() {
+        let set = models(json!({"sizes":{"M":[["GPT","Claude"]]},"places":{
+            "GPT":{"instance":"i","model":"gpt"},"Claude":{"instance":"i","model":"claude"}}}));
+        for (claude_left, order) in [(69.0, ["Claude", "GPT"]), (5.0, ["GPT", "Claude"])] {
+            let limits = json!({
+                "gpt":{"remainingPercent":81,"weekLeft":81 * 20,"weekSize":20,"weekReset":90 * 3600,"baseItemPercent":0.0016},
+                "claude":{"remainingPercent":claude_left,"weekLeft":claude_left,"weekSize":1,"weekReset":41 * 3600}
+            });
+            let ranked = ranked(set.clone(), &limits, 0);
+            assert_eq!(for_item(&ranked, "p", Size::M), order);
         }
     }
 
