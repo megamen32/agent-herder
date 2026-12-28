@@ -21,7 +21,8 @@ test.each([
   ["the author gets half an hour", { endedMs: time - 60000 }, [], {}, "leave"],
   ["old failures stay", { endedMs: time - 15 * day }, [], {}, "leave"],
   ["somebody is at it, from an older run", {}, [item("ci-app-7-50", "active")], {}, "leave"],
-  ["this run had its repair", {}, [item("ci-app-7-55", "done")], {}, "leave"],
+  ["this run had its repair", {}, [item("ci-app-7-55.2", "done")], {}, "leave"],
+  ["the same run failed once more", { attempt: 3 }, [item("ci-app-7-55.2", "done")], {}, "repair"],
   ["a new run after a repair", {}, [item("ci-app-7-50", "done")], { "ci-app-7-": [time - day] }, "repair"],
   ["another workflow does not count", {}, [item("ci-app-77-50", "active")], {}, "repair"],
   ["two repairs did not help", {}, [], { "ci-app-7-": [time - day, time - 2 * day] }, "stuck"],
@@ -81,7 +82,7 @@ function world(runs: Run[], { answer, tasks = [] as any[] }: { answer: () => any
 test("a first failure costs no model and files nothing", async () => {
   expect(on.cron).toBe("*/30 * * * *");
   const { sets, ask, commands } = world([{ ...run, attempt: 1 }], { answer: () => null });
-  expect((await main()).told).toEqual({ "ci-app-7-55": "rerun" });
+  expect((await main()).told).toEqual({ "ci-app-7-55.1": "rerun" });
   expect(commands[0]).toContain("gh run rerun");
   expect(ask).not.toHaveBeenCalled();
   expect(sets).toEqual([]);
@@ -91,14 +92,14 @@ test("free ChatGPT reads the log, then a small item goes to the cheap models", a
   const { sets, ask, saved } = world([run], { answer: () => ({ kind: "code", cause: "typo", fix: "rename" }) });
   await main();
   expect(ask.mock.calls[0][1].route.map((step: any) => step.instance)).toEqual(["chatgpt-pro100-srv", "chatgpt-maha-srv"]);
-  expect(sets).toMatchObject([{ topic: "ci-repair", id: "ci-app-7-55", size: "S", text: expect.stringContaining("typo") }]);
+  expect(sets).toMatchObject([{ topic: "ci-repair", id: "ci-app-7-55.2", size: "S", text: expect.stringContaining("typo") }]);
   expect(saved.get("tries")).toEqual({ [prefix(run)]: [time] });
 });
 
 test("no answer from ChatGPT does not stop the repair, and one look starts two at most", async () => {
   const { sets } = world([run, { ...run, workflow: 8 }, { ...run, workflow: 9 }], { answer: () => { throw Error("busy"); } });
   await main();
-  expect(sets.map(set => set.id)).toEqual(["ci-app-7-55", "ci-app-8-55"]);
+  expect(sets.map(set => set.id)).toEqual(["ci-app-7-55.2", "ci-app-8-55.2"]);
 });
 
 test("what only the owner can cure starts no worker", async () => {
@@ -108,7 +109,7 @@ test("what only the owner can cure starts no worker", async () => {
   expect(sets[0].size).toBeUndefined();
 });
 
-const finished = item("ci-app-7-55", "done", { note: "https://github.com/me/App/pull/9\nall checks green" });
+const finished = item("ci-app-7-55.2", "done", { note: "https://github.com/me/App/pull/9\nall checks green" });
 test("a green repair is read once more and merged at the head that was read", async () => {
   const { commands, saved } = world([run], { answer: () => ({ ok: true, why: "fine" }), tasks: [finished] });
   await main();
@@ -120,7 +121,7 @@ test("a repair that only silences the check goes back", async () => {
   const { commands, sets } = world([run], { answer: () => ({ ok: false, why: "test skipped" }), tasks: [finished] });
   await main();
   expect(commands.some(command => command.includes("pr merge"))).toBe(false);
-  expect(sets).toMatchObject([{ id: "ci-app-7-55", state: "open", size: "M", note: expect.stringContaining("test skipped") }]);
+  expect(sets).toMatchObject([{ id: "ci-app-7-55.2", state: "open", size: "M", note: expect.stringContaining("test skipped") }]);
 });
 
 test("an unchanged repository is asked for free and keeps its last answer", async () => {
