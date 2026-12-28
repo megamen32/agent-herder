@@ -17,10 +17,12 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 
 impl ServerHandler for ScopedTaskServer {
+    crate::hand_out_guide!();
     fn get_info(&self) -> ServerConfig {
         let mut info = self.inner.get_info();
         info.capabilities = catalog_watch::announce(
-            ServerCapabilities::builder().enable_tools().enable_tasks().build(),
+            ServerCapabilities::builder().enable_tools().enable_tasks()
+                .enable_resources().enable_skills().enable_prompts().build(),
         );
         info
     }
