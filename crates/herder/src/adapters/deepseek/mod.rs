@@ -325,6 +325,9 @@ impl DeepSeekReader {
             return Err(DeepSeekReadError::WrongOrigin);
         }
         let snapshot = Snapshot::from(&heard);
+        if let Some(chat) = snapshot.chat() {
+            press::observe(&self.account_scope, chat, heard.sends());
+        }
         if heard.tools && self.tools.is_none() {
             // The tab did not answer for a while (see `Step::Lost`), and the model still works with its tools.
             self.tools = press::Watch::of(1);

@@ -3,6 +3,8 @@
 //! The owner allowed it (25.12) for the chats that herder's own `@mcp` message gave the tools.
 
 use serde::Deserialize;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use tokio::time::{Duration, timeout};
 
 use super::{DeepSeekReader, operation};
@@ -13,6 +15,39 @@ const MISSES: u32 = 30;
 
 /// How long a look or a press may take: requests wait meanwhile.
 const PATIENCE: Duration = Duration::from_secs(5);
+const MESSAGE_LIMIT: usize = 8;
+const MESSAGE_WINDOW_MS: u64 = 60_000;
+static SENDS: OnceLock<Mutex<HashMap<String, HashMap<(String, u64), u64>>>> = OnceLock::new();
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pace {
+    Press,
+    WaitUntil(u64),
+}
+
+/// Pure account-window decision; expired messages do not count.
+fn pace(send_times: &[u64], now: u64) -> Pace {
+    let recent: Vec<u64> = send_times.iter().copied().filter(|at| now.saturating_sub(*at) < MESSAGE_WINDOW_MS).collect();
+    if recent.len() < MESSAGE_LIMIT { Pace::Press } else { Pace::WaitUntil(recent.into_iter().min().unwrap_or(now) + MESSAGE_WINDOW_MS) }
+}
+
+pub(super) fn observe(account: &str, chat: &str, sends: impl IntoIterator<Item = (u64, u64)>) {
+    let mut all = SENDS.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let profile = all.entry(account.to_owned()).or_default();
+    for (turn, at) in sends { profile.insert((chat.to_owned(), turn), at); }
+    profile.retain(|_, at| now_ms().saturating_sub(*at) < MESSAGE_WINDOW_MS);
+}
+
+fn account_pace(account: &str) -> Pace {
+    let now = now_ms();
+    let all = SENDS.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let times = all.get(account).map(|profile| profile.values().copied().collect::<Vec<_>>()).unwrap_or_default();
+    pace(&times, now)
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis().min(u64::MAX as u128) as u64
+}
 
 /// What the next look at the page needs to know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +102,8 @@ impl DeepSeekReader {
     /// Presses the call that waits for it, if there is one.
     pub(crate) async fn press_tool(&mut self) {
         let Some(watch) = self.tools else { return };
+        let _ = timeout(PATIENCE, self.snapshot()).await;
+        if !matches!(account_pace(&self.account_scope), Pace::Press) { return; }
         let aimed = self.aim().await;
         self.tools = match watch.after(aimed) {
             Step::Press(next) => {
@@ -99,6 +136,17 @@ impl DeepSeekReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn table_the_next_press_waits_until_fewer_than_eight_recent_messages() {
+        let now = 100_000;
+        for (times, expected) in [
+            (vec![41_000, 42_000, 43_000, 44_000, 45_000, 46_000, 47_000], Pace::Press),
+            (vec![41_000, 42_000, 43_000, 44_000, 45_000, 46_000, 47_000, 48_000], Pace::WaitUntil(101_000)),
+            (vec![40_000, 41_000, 42_000, 43_000, 44_000, 45_000, 46_000, 47_000], Pace::Press),
+        ] {
+            assert_eq!(pace(&times, now), expected, "{times:?}");
+        }
+    }
 
     #[test]
     fn table_a_call_is_pressed_when_the_page_aims_at_it() {

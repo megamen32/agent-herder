@@ -31,7 +31,7 @@
     if (path === "/api/v0/chat/stop_stream") { const turn = chatOf(id).turns.at(-1); if (turn) turn.stopped = true; return; }
     // Any request of the page that is answered with the stream of a message: a question, another try, a stream taken up again.
     if (!/^\/api\/v0\/chat\/(completion|regenerate|edit_message|continue|resume_stream)$/.test(path)) return;
-    const turn = { n: ++state.turn, prompt: request.prompt ?? null, parent: request.parent_message_id ?? null, text: "", status: 0, open: true, stopped: false, at: Date.now() };
+    const turn = { n: ++state.turn, sent_at: Date.now(), prompt: request.prompt ?? null, parent: request.parent_message_id ?? null, text: "", status: 0, open: true, stopped: false, at: Date.now() };
     chatOf(id).turns.push(turn); if (state.tools) state.tools.chat ??= id;
     const hear = () => { try { turn.text = xhr.responseText ?? ""; turn.at = Date.now(); } catch { /* not text */ } };
     xhr.addEventListener("progress", hear);
