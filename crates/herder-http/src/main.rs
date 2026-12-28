@@ -448,6 +448,7 @@ async fn serve_http<S: ServerHandler + 'static>(
         host: node.clone(),
     };
     let mut routes = Router::new()
+        .merge(panel::progress_routes(service.clone(), workflow_sso.clone()))
         .nest_service("/mcp", service)
         .merge(preflight::routes(fleet.clone(), readers, production))
         .merge(fleet_api::cabinet(fleet))

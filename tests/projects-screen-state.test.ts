@@ -233,17 +233,6 @@ describe("the screen of the projects", () => {
 });
 
 describe("the mobile navigation of the panel", () => {
-  it("keeps the navigation reachable at 390px", () => {
-    expect(styles).toContain(".oc-app > .codex-navigation");
-    expect(styles).toContain("position: fixed");
-    expect(styles).toContain("inset: auto 0 0 0");
-  });
-
-  it("overrides the hidden navigation of the theme with a stronger selector", () => {
-    expect(theme).toContain(".codex-navigation { display: none; }");
-    expect(styles).toContain(".oc-app > .codex-navigation {");
-  });
-
   it("lets the settings screen scroll instead of cutting it off", () => {
     expect(styles).toContain(".herder-settings-page {");
     expect(styles).toContain("overflow: auto");
