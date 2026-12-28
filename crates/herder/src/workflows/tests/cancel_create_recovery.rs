@@ -68,6 +68,19 @@ async fn an_unconfirmed_stop_is_not_asked_for_on_every_tick() {
     let run = application.jobs.get(&job.id).unwrap().unwrap();
     assert_eq!(run.metadata.unwrap()["events"][1]["session_ref"], "session:late");
     assert_eq!((port.0.load(Ordering::SeqCst), run.state), (asked + 1, JobState::Cancelling));
+    // Live 28.12: a run cancelled on 25.12 still waited after 660 tries for a chat that was gone.
+    application.jobs.update(&job.id, |job| {
+        for event in job.metadata.as_mut().unwrap()["events"].as_array_mut().unwrap() {
+            event["tries"] = json!(300);
+            event["tried_at_ms"] = json!(0);
+        }
+    }).unwrap();
+    application.tick();
+    wait_for_cancel_attempt(&application, &job.id).await;
+    let run = application.jobs.get(&job.id).unwrap().unwrap();
+    assert_eq!((port.0.load(Ordering::SeqCst), run.state), (asked + 1, JobState::Cancelled));
+    let events = run.metadata.unwrap()["events"].clone();
+    assert_eq!((&events[0]["outcome"], &events[1]["outcome"]), (&json!("unconfirmed"), &json!("unconfirmed")), "the run says what nobody confirmed");
 }
 
 #[tokio::test]
