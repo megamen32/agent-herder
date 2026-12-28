@@ -10,11 +10,15 @@ fn iso(ms: i64) -> String {
 fn python(argv: &[Value]) -> &'static str {
     assert_eq!((&argv[0], &argv[1]), (&json!("bash"), &json!("-c")), "{argv:?}");
     assert!(argv[2].as_str().unwrap().contains("~/.local/bin/python3.11"), "{argv:?}");
-    if argv.len() == 7 { "0" } else { "88" }
+    if argv.len() == 7 { r#"{"failed":{"cloud_session_archived":2},"unconfirmed":9}"# } else { "88" }
+}
+
+fn failed(id: &str, name: &str, at: i64) -> Value {
+    json!({"id": id, "state": "failed", "updated_at_ms": at - 120_000, "metadata": {"workflow_name": name}})
 }
 
 // One morning in the engine of server-100, not in node: what the coordinator gets and what is saved.
-fn morning(at: i64, tasks: &Value) -> (Value, Value, String) {
+fn morning(at: i64, tasks: &Value, refused: bool) -> (Value, Value, String) {
     let source = compile_workflow(include_str!("../../../workflows/daily-check.ts")).unwrap();
     let (mut journal, mut letter, mut saved) = (Journal::new(), Value::Null, String::new());
     for _ in 0..60 {
@@ -37,8 +41,21 @@ fn morning(at: i64, tasks: &Value) -> (Value, Value, String) {
                     let stdout = if argv[0] == "ps" { "2.5 1024 3600" } else { python(argv) };
                     json!({"exitCode": 0, "stdout": stdout, "truncated": false})
                 }
-                ("mcp", _) => json!({"state": "done", "host_status": {"local": {"ok": true}}}),
+                ("sleep", _) => Value::Null,
+                // The search takes longer than one call: its answer is fetched under the id of the first.
+                ("mcp", _) if call.args["args"]["bezhands_continue"]["id"] == "q_1" => json!({"state": "done", "host_status": {"local": {"ok": true}}}),
+                ("mcp", _) => json!({"status": "working", "message": "3 hits so far", "next_call": {"name": "exec", "arguments":
+                    {"code": r#"return await mcp.call("mcp:shell:server-100:grepmesh", "search", {"bezhands_continue":{"id":"q_1"}})"#}}}),
+                ("herder", Some("workflow_list")) => json!({"workflows": [{"name": "daily-check"}, {"name": "hand-out"}]}),
+                ("herder", Some("search_sessions")) if refused => {
+                    journal.insert(call.key.clone(), JournalValue::Err { ok: false, error: "refused: source_unavailable".into(), rev: 0, issued_rev: 0 });
+                    continue;
+                }
                 ("herder", Some("goal_list")) => json!({"tasks": tasks}),
+                ("herder", Some("workflow_runs")) if call.args["args"]["name"] == "daily-check" => json!({"runs": [{"id": "job-now", "state": "running"}]}),
+                ("herder", Some("workflow_runs")) if call.args["args"]["name"] == "hand-out" => json!({"runs": [failed("job-3", "hand-out", at)]}),
+                ("herder", Some("workflow_runs")) if call.args["args"]["state"] == "failed" && refused => json!({"runs":
+                    [failed("job-1", "daily-check", at), failed("job-2", "gone-one-off", at), failed("job-3", "hand-out", at)]}),
                 ("herder", Some("workflow_runs")) if call.args["args"]["name"].is_string() =>
                     json!({"runs": [{"state": "completed", "updated_at_ms": at, "metadata": {}, "result": {"check": {"kind": "ok"}}}]}),
                 ("herder", Some("workflow_runs")) => json!({"runs": []}),
@@ -65,7 +82,7 @@ fn a_good_morning_runs_in_the_engine_and_is_filed_under_its_moscow_day() {
         ("2028-03-01T06:00:00Z", "2028-03-01"),
     ] {
         let at = chrono::DateTime::parse_from_rfc3339(at).unwrap().timestamp_millis();
-        let (result, letter, saved) = morning(at, &json!([]));
+        let (result, letter, saved) = morning(at, &json!([]), false);
         assert_eq!(result["faults"], json!({}), "{result}");
         assert_eq!((result["date"].as_str(), saved.as_str()), (Some(day), day));
         assert_eq!(letter["nonce"], format!("daily-check:{day}"));
@@ -79,6 +96,22 @@ fn an_item_is_stale_after_a_day_without_a_change() {
         {"id": "old", "from": "a", "state": "open", "at": iso(at - DAY)},
         {"id": "fresh", "from": "a", "state": "open", "at": iso(at - DAY + 1)},
         {"id": "closed", "from": "a", "state": "done", "at": iso(at - 9 * DAY)},
-    ]));
+    ]), false);
     assert_eq!(result["faults"], json!({"stale": "1 unchanged for 24h: old"}), "{result}");
+}
+
+// Letter 285 of 28.12.2026 made repair work of a wait, of a failure that a newer run had replaced and of a one-off.
+#[test]
+fn only_what_is_broken_now_becomes_an_item_and_says_what_failed() {
+    let at = 1_798_437_600_000;
+    let (result, letter, _) = morning(at, &json!([
+        {"id": "archive-finished-workers", "from": "a", "state": "blocked", "note": "Waits for OpenCode after 2.6.7", "at": iso(at - 2 * DAY)},
+    ]), true);
+    let faults = result["faults"].as_object().unwrap();
+    assert_eq!(faults.keys().collect::<Vec<_>>(), ["failed-hand-out", "search_sessions"], "{result}");
+    let search = faults["search_sessions"].as_str().unwrap();
+    assert!(search.contains(r#"herder search_sessions {"query":"daily-check"} failed twice"#) && search.contains("source_unavailable"), "{search}");
+    let text = letter["text"].as_str().unwrap();
+    assert!(text.contains("waiting: archive-finished-workers (Waits for OpenCode after 2.6.7)"), "{text}");
+    assert!(text.contains("undelivered: 2 (yesterday —)") && text.contains("hosts: 1 "), "{text}");
 }
