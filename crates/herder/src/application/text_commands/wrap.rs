@@ -31,10 +31,11 @@ pub fn output_path(key: &str) -> String {
 pub fn script(script: &str, folder: &str, key: &str) -> String {
     let (folder, key) = (quoted(folder), quoted(key));
     format!(
-        r#"d="$HOME/{DIR}"; k={key}; mkdir -p "$d" || exit 96
+        r#"d="$HOME/{DIR}"; k={key}; mkdir -p -m 700 "$d" && chmod 700 "$d" || exit 96
 report() {{ c=$(cat "$d/$k.exit" 2>/dev/null || echo running); tail -c {TAIL_OUT} "$d/$k.out" 2>/dev/null; tail -c {TAIL_ERR} "$d/$k.err" >&2 2>/dev/null
 printf '\n\037herder-run %s %s %s\n' "$c" "$(wc -c <"$d/$k.out" 2>/dev/null || echo 0)" "$(wc -c <"$d/$k.err" 2>/dev/null || echo 0)"; }}
 if ! mkdir "$d/$k.lock" 2>/dev/null; then i=0; while [ ! -e "$d/$k.exit" ] && [ $i -lt {READ_WAIT} ]; do sleep 1; i=$((i+1)); done; report; exit 0; fi
+find "$d" -maxdepth 1 -type f \( -name '*.out' -o -name '*.err' -o -name '*.exit' \) -mmin +10080 -delete
 cd -- {folder} 2>"$d/$k.err" || {{ : >"$d/$k.out"; echo 97 >"$d/$k.exit"; report; exit 0; }}
 (
 {script}
@@ -75,6 +76,32 @@ mod tests {
         for (id, expected) in [("1a2b-3c", "1a2b-3c"), ("../../x y", "xy"), ("a/b\nc", "abc")] {
             assert_eq!(key(id), expected, "{id:?}");
         }
+    }
+
+    #[test]
+    fn only_the_lock_owner_expires_old_output_and_preserves_the_block_umask() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(DIR);
+        let run = |key| {
+            let text = script("umask", "/", key);
+            let result = std::process::Command::new("bash").env("HOME", home.path())
+                .args(["-c", &format!("umask 022\n{text}")]).output().unwrap();
+            assert!(result.status.success());
+            assert_eq!(std::fs::read_to_string(dir.join(format!("{key}.out"))).unwrap(), "0022\n");
+        };
+        run("one");
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        for name in ["old.out", "old.err", "old.exit", "keep.txt"] {
+            std::fs::File::create(dir.join(name)).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        }
+        run("one");
+        assert!(dir.join("old.out").exists());
+        run("two");
+        for name in ["old.out", "old.err", "old.exit"] {
+            assert!(!dir.join(name).exists());
+        }
+        assert!(dir.join("one.out").exists() && dir.join("keep.txt").exists());
     }
 
     #[test]

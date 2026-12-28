@@ -214,6 +214,14 @@ mod tests {
     }
 
     #[test]
+    fn a_ledger_before_uncertain_sends_still_loads() {
+        let old = r#"{"blocks":{"a":{"state":"sent"}},"reminded":["b"]}"#;
+        let ledger: Ledger = serde_json::from_str(old).unwrap();
+        assert_eq!(ledger.blocks["a"], Record::Sent);
+        assert_eq!(ledger.reminded, ["b"]);
+    }
+
+    #[test]
     fn the_ledger_survives_a_restart() {
         let dir = std::env::temp_dir().join(format!("text-run-{}", std::process::id()));
         let path = ledger_path(&dir, "chatgpt", "ab/../cd");

@@ -6,8 +6,6 @@ use std::borrow::Cow;
 pub const WORD: &str = "@run";
 /// The command of the autopilot may stand on the line before it.
 pub const AUTOPILOT: &str = "/autopilot";
-/// The first words of the instruction: a text that already has it is not given it twice.
-const OPENING: &str = "You work on ";
 
 /// Where the blocks of a chat run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,7 +59,7 @@ pub fn asked(text: &str) -> Option<Asked<'_>> {
 pub fn instruction(target: &Target) -> String {
     let Target { host, folder } = target;
     format!(
-        "{OPENING}{host} through a shell that you use by text. Write what you think first, as long as you need, and then end \
+        "You work on {host} through a shell that you use by text. Write what you think first, as long as you need, and then end \
 your message with exactly one block:\n\n```run\n<bash, one or several commands>\n```\n\nThe block runs in {folder} as soon \
 as your message ends, and its output is the next message you get. Do not use your own tools or apps for this work: the \
 block is the only way that works here. Never guess an output; stop after the block. Print at most about 200 lines at a \
@@ -73,10 +71,14 @@ time (sed -n, tail). When the whole task is done, end with a line that begins wi
 /// after a restart, and has the instruction in front of its task.
 pub fn with_instruction(text: &str) -> Cow<'_, str> {
     match asked(text) {
-        Some(asked) if !asked.task.starts_with(OPENING) => {
+        Some(asked) => {
+            let instruction = instruction(&asked.target);
+            if asked.task.starts_with(&instruction) {
+                return Cow::Borrowed(text);
+            }
             let Target { host, folder } = &asked.target;
             let head = if asked.autopilot { format!("{AUTOPILOT}\n") } else { String::new() };
-            Cow::Owned(format!("{head}{WORD} {host}:{folder}\n{}\n\nThe task:\n{}", instruction(&asked.target), asked.task))
+            Cow::Owned(format!("{head}{WORD} {host}:{folder}\n{instruction}\n\nThe task:\n{}", asked.task))
         }
         _ => Cow::Borrowed(text),
     }
@@ -111,6 +113,9 @@ mod tests {
 
     #[test]
     fn table_the_instruction_goes_in_front_of_the_task_once() {
+        let task = with_instruction("@run h:/w\nYou work on tests.");
+        assert!(task.ends_with("The task:\nYou work on tests."));
+        assert_eq!(with_instruction(&task), task);
         let sent = with_instruction("@run server-100:/w\nПочини тест.");
         assert!(sent.starts_with("@run server-100:/w\nYou work on server-100 through a shell"), "{sent}");
         assert!(sent.contains("The block runs in /w as soon") && sent.ends_with("The task:\nПочини тест."), "{sent}");

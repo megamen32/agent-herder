@@ -74,7 +74,7 @@ impl Sessions {
                         Some((route,page)) if route==id => page,
                         _ => &mut self.anchor,
                     };
-                    let rechecked = page.activity(id).await.ok();
+                    let rechecked = page.activity(id).await.ok().map(|read| self.text_status(id, read));
                     if let Some(value) = rechecked { observed::record(config, id, value, observed::Kind::Observed); }
                     return Ok(native_hint_recheck_status(status, rechecked));
                 }

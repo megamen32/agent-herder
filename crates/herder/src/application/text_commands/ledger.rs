@@ -11,6 +11,8 @@ pub enum Record {
     Started { task: Option<String> },
     /// The result message is formed and waits to be sent.
     Ready { message: String },
+    /// Retry only if a fresh read still ends at this answer.
+    Unsure { message: String },
     /// The result message is in the chat.
     Sent,
 }
@@ -32,7 +34,7 @@ pub fn action(record: Option<&Record>) -> Action<'_> {
     match record {
         None => Action::Start,
         Some(Record::Started { task }) => Action::Read { task: task.as_deref() },
-        Some(Record::Ready { message }) => Action::Send { message },
+        Some(Record::Ready { message } | Record::Unsure { message }) => Action::Send { message },
         Some(Record::Sent) => Action::Nothing,
     }
 }
@@ -41,6 +43,7 @@ pub fn action(record: Option<&Record>) -> Action<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sent {
     Delivered,
+    Unknown,
     /// The site or the runner refused it for now (limit, busy): the same result goes again later.
     Refused,
 }
@@ -49,6 +52,7 @@ pub enum Sent {
 pub fn after_send(message: &str, sent: Sent) -> Record {
     match sent {
         Sent::Delivered => Record::Sent,
+        Sent::Unknown => Record::Unsure { message: message.to_owned() },
         Sent::Refused => Record::Ready { message: message.to_owned() },
     }
 }
@@ -56,6 +60,18 @@ pub fn after_send(message: &str, sent: Sent) -> Record {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uncertain_sends_retry_only_when_the_same_answer_is_still_due() {
+        for message in ["[Output of your block]\nexit 0", super::super::output::REMINDER] {
+            let record = after_send(message, Sent::Unknown);
+            assert!(matches!(&record, Record::Unsure { .. }));
+            let bytes = serde_json::to_vec(&record).unwrap();
+            let saved = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(action(Some(&saved)), Action::Send { message });
+        }
+        assert_eq!(serde_json::from_str::<Record>(r#"{"state":"sent"}"#).unwrap(), Record::Sent);
+    }
 
     #[test]
     fn table_each_block_runs_once() {

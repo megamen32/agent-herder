@@ -111,8 +111,16 @@ fn site(ledger: &Ledger) -> Site {
 impl Sessions {
     /// A read of `remote` found these rows: whether its turn still works, kept so the tick takes it up.
     pub(super) fn note_text_run(&mut self, config: &Config, remote: &str, session: &str, rows: &Value) -> bool {
-        let works = config.provider == Provider::ChatGpt && turn::next(&messages(rows)).works();
+        if config.provider != Provider::ChatGpt {
+            return false;
+        }
+        let next = turn::next(&messages(rows));
+        if next == Next::Incomplete {
+            return self.text_runs.contains_key(remote);
+        }
+        let works = next.works();
         if works {
+            observed::record(config, remote, BrowserActivity::Busy, observed::Kind::Observed);
             self.text_runs.entry(remote.to_owned()).or_insert_with(|| TextRun {
                 session: session.to_owned(),
                 next_look: Instant::now(),
@@ -121,6 +129,9 @@ impl Sessions {
             });
         } else if self.text_runs.get(remote).is_some_and(|run| run.job.is_none()) {
             self.text_runs.remove(remote);
+            if next == Next::End {
+                observed::record(config, remote, BrowserActivity::Idle, observed::Kind::Observed);
+            }
         }
         works
     }
@@ -135,9 +146,12 @@ impl Sessions {
         }
     }
 
-    /// The status of a chat whose turn ended with a block is that it works.
+    pub(in crate::adapters::browser) fn text_running(&self, remote: &str) -> bool {
+        self.text_runs.contains_key(remote)
+    }
+
     pub(super) fn text_status(&self, remote: &str, status: BrowserActivity) -> BrowserActivity {
-        if status == BrowserActivity::Idle && self.text_runs.contains_key(remote) { BrowserActivity::Busy } else { status }
+        if self.text_running(remote) { BrowserActivity::Busy } else { status }
     }
 
     /// Why herder stopped sending in the chats of this account, when the site stopped it.
@@ -190,7 +204,7 @@ impl Sessions {
             }
         }
         let session = run.session.clone();
-        let rows = match self.read_messages_for_remote(config, (remote, remote), &session, 60).await {
+        let rows = match self.read_messages_for_remote(config, (remote, remote), &session, turn::READ_LIMIT).await {
             Ok(rows) => rows,
             Err(_) => return self.look_later(remote, LOOK * 3),
         };
@@ -230,9 +244,15 @@ impl Sessions {
                 if ledger.reminded.contains(&answer) {
                     return self.look_later(remote, LOOK);
                 }
-                self.send_text(config, settings, path, ledger, remote, &session, &format!("remind:{answer}"), output::REMINDER).await;
+                let key = format!("remind:{answer}");
+                let message = match book::action(ledger.blocks.get(&key)) {
+                    Action::Start => output::REMINDER.to_owned(),
+                    Action::Send { message } => message.to_owned(),
+                    _ => return self.look_later(remote, LOOK),
+                };
+                self.send_text(config, settings, path, ledger, remote, &session, &key, &message).await;
             }
-            Next::Wait => self.look_later(remote, LOOK),
+            Next::Wait | Next::Incomplete => self.look_later(remote, LOOK),
             Next::End | Next::Off => {
                 self.text_runs.remove(remote);
             }
@@ -260,7 +280,7 @@ impl Sessions {
             Err(BrowserSubmitError::Unknown) => {
                 // It may have gone: the next read tells, and only then may it go again.
                 self.look_later(remote, AFTER_UNKNOWN_SEND);
-                Sent::Delivered
+                Sent::Unknown
             }
             Err(_) => Sent::Refused,
         };
@@ -268,12 +288,11 @@ impl Sessions {
             ledger.sent_s.push(now);
             ledger.stopped = None;
         }
-        match reminder {
-            Some(answer) if outcome == Sent::Delivered => ledger.reminded.push(answer.to_owned()),
-            Some(_) => {}
-            None => {
-                ledger.blocks.insert(key.to_owned(), book::after_send(message, outcome));
-            }
+        if let Some(answer) = reminder && outcome == Sent::Delivered {
+            ledger.reminded.push(answer.to_owned());
+            ledger.blocks.remove(key);
+        } else {
+            ledger.blocks.insert(key.to_owned(), book::after_send(message, outcome));
         }
         if text_run::save(path, &ledger).is_err() {
             crate::adapters::chatgpt::diag_emit("text commands: the ledger could not be written after a send");

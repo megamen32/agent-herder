@@ -6,6 +6,8 @@ use super::output::{is_output, is_reminder};
 
 /// At most this many blocks run for one `@run` message; the answer after the last one ends the turn.
 pub const MAX_ROUNDS: usize = 60;
+/// Ask, up to a reminder exchange and a block exchange per round, then the final exchange.
+pub const READ_LIMIT: usize = 1 + 4 * MAX_ROUNDS + 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Author {
@@ -27,6 +29,8 @@ pub struct Message<'a> {
 pub enum Next<'a> {
     /// The chat has no `@run` message in its last turn: nothing in it is run.
     Off,
+    /// Only herder's own user messages are visible. Keep the previous tracking decision.
+    Incomplete,
     /// The model still writes, or herder's last message has no answer yet.
     Wait,
     /// The block that ends the answer `key` runs on `target`.
@@ -46,23 +50,26 @@ impl Next<'_> {
 
 /// The `@run` message the last messages of the user go back to through results and reminders, and how many results
 /// were sent since it.
-fn origin<'a>(messages: &[Message<'a>]) -> Option<(Target, usize, bool)> {
+fn origin<'a>(messages: &[Message<'a>]) -> Result<(Target, usize, bool), Next<'a>> {
     let mut users = messages.iter().rev().filter(|m| m.author == Author::User);
-    let last = users.clone().next()?;
+    let last = users.clone().next().ok_or(Next::Off)?;
     let mut rounds = 0;
     for message in &mut users {
         if is_output(message.text) {
             rounds += 1;
         } else if !is_reminder(message.text) {
-            return asked(message.text).map(|asked| (asked.target, rounds, is_reminder(last.text)));
+            return asked(message.text).map(|asked| (asked.target, rounds, is_reminder(last.text))).ok_or(Next::Off);
         }
     }
-    None
+    Err(Next::Incomplete)
 }
 
 /// Pure: what follows the messages of a chat.
 pub fn next<'a>(messages: &[Message<'a>]) -> Next<'a> {
-    let Some((target, rounds, reminded)) = origin(messages) else { return Next::Off };
+    let (target, rounds, reminded) = match origin(messages) {
+        Ok(origin) => origin,
+        Err(next) => return next,
+    };
     let Some(answer) = messages.last().filter(|m| m.author == Author::Assistant) else { return Next::Wait };
     if !answer.finished {
         return Next::Wait;
@@ -103,6 +110,8 @@ mod tests {
         for (name, messages, expected) in [
             ("no @run", vec![user("u1", "Привет"), answer("a1", BLOCK)], Next::Off),
             ("an empty chat", vec![], Next::Off),
+            ("only results visible", vec![user("u", output), answer("a", BLOCK)], Next::Incomplete),
+            ("only reminder visible", vec![user("u", reminder)], Next::Incomplete),
             ("the ask has no answer yet", vec![user("u1", ASK)], Next::Wait),
             ("the answer is still written", vec![user("u1", ASK), writing], Next::Wait),
             ("an answer with a block", vec![user("u1", ASK), answer("a1", BLOCK)], run("a1")),
@@ -120,6 +129,17 @@ mod tests {
             assert_eq!(next(&messages), expected, "{name}");
             assert_eq!(next(&messages).works(), matches!(expected, Next::Wait | Next::Run { .. } | Next::Remind), "{name}");
         }
+    }
+
+    #[test]
+    fn the_runner_can_read_every_round_even_with_reminders() {
+        let mut rows = vec![user("u", ASK)];
+        for _ in 0..MAX_ROUNDS {
+            rows.extend([answer("a", "thinking"), user("r", super::super::output::REMINDER),
+                answer("b", BLOCK), user("o", "[Output of your block]\nexit 0\n")]);
+        }
+        rows.extend([answer("a", "thinking"), user("r", super::super::output::REMINDER), answer("last", BLOCK)]);
+        assert_eq!(next(&rows[rows.len().saturating_sub(READ_LIMIT)..]), Next::End);
     }
 
     #[test]
