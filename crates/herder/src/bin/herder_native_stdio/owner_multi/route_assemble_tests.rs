@@ -276,7 +276,7 @@ fn shared_notes_lift_once_and_partial_notes_stay() {
 
 #[test]
 fn finish_listing_lifts_notes_every_source_shares() {
-    let args = json!({"query":"x","from":"2026-12-13"});
+    let args = json!({"query":"x"});
     let rows = vec![json!({"session_ref":"s","session_id":"s","source":"exact",
         "first_at":"2026-12-13T07:00:00Z","score":1,"excerpt":"e"})];
     let sources = vec![
