@@ -195,7 +195,7 @@ mod tests {
             ("other", Size::S, &["Dot", "GPT Mini"][..]),
             ("no-gpt", Size::S, &["Dot"]),
             ("no-gpt", Size::L, &["Claude Sonnet"]),
-            ("no-gpt", Size::M, &["GLM 5.4"]),
+            ("no-gpt", Size::M, &["GLM 5.4", "Claude Sonnet"]),
             ("own", Size::S, &["GLM"]),
             ("own", Size::L, &["GPT Astra", "Claude Sonnet"]),
         ] {
