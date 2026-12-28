@@ -310,7 +310,7 @@ pub fn build_with_registry(
     )
     .map_err(|_| "invalid create policy")?
     .with_named_cwd(opened.owner.restrict_cwd.then(|| opened.owner.cwd.clone()));
-    let create = Arc::new(match local {
+    let create = Arc::new(match &local {
         p if p.thread_binding => {
             create.with_codex_owner(policy.principal.0.clone(), opened.owner.restrict_cwd)
         }
