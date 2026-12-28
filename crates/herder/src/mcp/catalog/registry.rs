@@ -15,7 +15,7 @@ catalog! {
     "workflow" => Workflow(Workflow) { read: ["list", "get", "status", "revisions", "runs", "automations", "state_list", "graph", "artifact"], mutate: ["save", "run", "cancel", "trigger", "delete", "automation_update", "state_set", "state_delete", "resume", "answer"] },
     "workflow_block" => Block(Block) { read: ["list", "get"], mutate: ["save"] },
     "wait" => Wait(Wait) { read: ["await"], mutate: ["register"] },
-    "resource" => Resource(Resource) { read: ["list", "get", "status"], mutate: ["register", "update", "claim", "renew", "release", "declare", "bind", "acquire", "heartbeat", "lease_release", "cancel"] },
+    "resource" => Resource(Resource) { read: ["list", "get", "status"], mutate: ["register", "update", "claim", "renew", "release", "declare", "bind", "acquire", "command", "heartbeat", "lease_release", "cancel"] },
     "configure" => Configure(Configure) { read: ["get"], mutate: ["set","set_session"] },
     "permission" => Permission(Permission) { read: ["get"], mutate: ["respond"] },
     "accounts" => Accounts(Accounts) { read: ["list"], mutate: [] },

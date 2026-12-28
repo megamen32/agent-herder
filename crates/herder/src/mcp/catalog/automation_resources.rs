@@ -97,6 +97,8 @@ pub enum Declaration {
 }
 actions!(Resource {
     Acquire { resource_ref: ResourceRef, holder: String, ttl: Option<u64>, info: Option<crate::domain::lease_holder::HolderInfo>, until: Option<String> },
+    /// Marks what a shell command changes as taken by `holder` while it runs.
+    Command { command: String, host: String, folder: String, repo: Option<String>, holder: String, ttl: Option<u64> },
     Heartbeat { resource_ref: ResourceRef, holder: String },
     LeaseRelease { resource_ref: ResourceRef, holder: String, queue_id: Option<String> },
     Status { resource_ref: Option<ResourceRef> },

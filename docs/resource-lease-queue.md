@@ -86,6 +86,27 @@ The same request works from a shell while Herder is down:
 echo '{"resource":"herder-restart","action":"acquire","session":"my-id","ttl":900,"now":'$(date +%s)',"id":"'$(uuidgen)'","announce":true,"info":{"purpose":"why"}}' | herder-http --named-lease
 ```
 
+## Commands that mark themselves
+
+`resource_command {command, host, folder, repo?, holder, ttl?}` is for a tool that runs commands for
+agents (it answers by name and is not in `tools/list`). Before the start it takes what the command
+changes, by a short table ([lease_command.rs](../crates/herder/src/application/lease_command.rs)):
+
+| command | resource |
+| --- | --- |
+| `systemctl restart/stop/start …` | `service:<host>/<unit>` (`herder-restart` for herder itself) |
+| `kubectl set image / rollout restart / scale …` | `k8s:<namespace>/<kind>/<name>` |
+| `kubectl apply -f x.yaml` | `k8s:<namespace>/x.yaml` |
+| `docker compose up/down …`, `docker restart …` | `compose:<host>/<project>`, `container:<host>/<name>` |
+| `npm/cargo publish`, `gh release …` | `publish:<git remote>` |
+| builds and tests | `folder:<host>:<folder>` |
+
+So a restart is seen from every worktree and a build blocks no other one. The answer has `taken` (give
+each back by `resource_lease_release` with its `queue_id` when the command ends; `ttl`, 900 s unless
+given, ends it in any case) and `warnings` to show the agent. A command never waits in the queue, is
+never refused, is written nowhere, and no letter goes out. An unknown command changes nothing shared;
+who needs another name calls `resource_acquire`. `herder-rollout` takes `herder-restart` itself.
+
 ## Join directly while Herder is down
 
 For the resource named `deploy`, `deploy.lease` contains zero or one JSON line,
