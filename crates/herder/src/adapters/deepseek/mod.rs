@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use tokio::time::{Duration, sleep};
 
 mod heard;
+pub mod pace;
 mod press;
 mod tools;
 
@@ -325,9 +326,6 @@ impl DeepSeekReader {
             return Err(DeepSeekReadError::WrongOrigin);
         }
         let snapshot = Snapshot::from(&heard);
-        if let Some(chat) = snapshot.chat() {
-            press::observe(&self.account_scope, chat, heard.sends());
-        }
         if heard.tools && self.tools.is_none() {
             // The tab did not answer for a while (see `Step::Lost`), and the model still works with its tools.
             self.tools = press::Watch::of(1);
@@ -406,6 +404,9 @@ impl DeepSeekReader {
             None if self.fresh_blank => (None, 0),
             None => return Err(BrowserSubmitError::BeforeSend),
         };
+        while pace::reserve(&self.account_scope).map_err(|_| BrowserSubmitError::BeforeSend)?.is_some() {
+            sleep(Duration::from_millis(500)).await;
+        }
         self.fill(text).await?;
         self.tools = press::Watch::of(rounds);
         let clicked = self.cdp.site("click", Value::Null, || operation(&format!("click({rounds})"))).await.map_err(|_| BrowserSubmitError::Unknown)?;
