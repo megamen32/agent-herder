@@ -21,6 +21,26 @@ pub struct Start {
     pub folder: String,
 }
 
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Held {
+    pub topic: String,
+    pub id: String,
+    pub me: String,
+    pub run_id: String,
+}
+
+/// The workflow checks these holders before choosing new work. Human and other
+/// agent claims are intentionally absent from this recovery list.
+pub fn held(channel: &Channel, topic: &str) -> Vec<Held> {
+    channel.tasks.values().filter_map(|task| {
+        let me = task.assignee.as_deref()?;
+        let run_id = me.strip_prefix(HANDS)?;
+        (task.goal.state == GoalState::Active && !run_id.is_empty()).then(|| Held {
+            topic: topic.into(), id: task.id.clone(), me: me.into(), run_id: run_id.into(),
+        })
+    }).collect()
+}
+
 /// A manual request selects one project even if automatic hand-out is off.
 pub fn limit(models: &WorkerModels, topic: &str, named: bool, start: usize) -> usize {
     let project = models.projects.get(topic);
@@ -266,6 +286,16 @@ mod tests {
         let busy = file + &item("run", r#","size":"S","state":"active","assignee":"herder-hands-r0""#);
         assert_eq!(ids(&busy, "p", 2), ["first"]);
         assert!(ids(&busy, "p", 1).is_empty());
+    }
+
+    #[test]
+    fn recovery_candidates_are_only_active_hand_out_holders() {
+        let file = item("dead", r#","size":"S","state":"active","assignee":"herder-hands-run-1""#)
+            + &item("person", r#","size":"S","state":"active","assignee":"lead""#)
+            + &item("open", r#","size":"S","assignee":"herder-hands-run-2""#);
+        assert_eq!(held(&fold(&file), "p"), [Held {
+            topic: "p".into(), id: "dead".into(), me: "herder-hands-run-1".into(), run_id: "run-1".into(),
+        }]);
     }
 
     #[test]

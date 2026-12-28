@@ -417,15 +417,17 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                 let (models, _) = worker_models::file::read(store);
                 let models = super::worker_limits::for_start(store, models, ctx.now_ms / 1000);
                 let mut start = Vec::new();
+                let mut held = Vec::new();
                 for topic in &topics {
                     let parallel = hand_out::limit(&models, topic, picked.is_some(), requested);
-                    if parallel == 0 { continue; }
                     let Some(path) = store.topic_path(topic) else { continue };
                     let channel = match store.read(&path) {
                         Ok(channel) => channel,
                         Err(_) if picked.is_none() => continue,
                         Err(error) => return Err(io(error)),
                     };
+                    held.extend(hand_out::held(&channel, topic));
+                    if parallel == 0 { continue; }
                     let resolve = |models: &WorkerModels, topic: &str, task: &Task| {
                         folders.find(models, topic, task.cwd.as_deref())
                             .filter(|path| std::path::Path::new(path).is_dir()).map(str::to_owned)
@@ -433,7 +435,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     start.extend(hand_out::startable(resolve, &channel, topic, &models, parallel,
                         ctx.now_ms, &ctx.new_id, args.follows_checks.unwrap_or(false)));
                 }
-                return Ok(json!({"start": start}));
+                return Ok(json!({"start": start, "held": held}));
             }
             let harnesses = lists_json(&(ctx.harnesses)(), picked.as_deref());
             let mut goals = Vec::new();

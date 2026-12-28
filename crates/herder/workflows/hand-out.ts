@@ -65,6 +65,16 @@ export function advance(f: Follower, seen: Seen): Move {
   return { move: "repair", note: decision, next: { ...f, errors: 0 } };
 }
 
+type Held = { topic: string; id: string; me: string; run_id: string };
+export function deadRunNote(item: Held, run: any): string | undefined {
+  if (!item.me.startsWith("herder-hands-") || item.me !== `herder-hands-${item.run_id}`
+      || !["failed", "cancelled"].includes(run?.state)) return;
+  const error = run.error || run.result?.error || "no error recorded";
+  const text = typeof run.result === "string" ? run.result : JSON.stringify(run.result ?? "");
+  const pr = text.match(/https:\/\/github\.com\/[^\s)]+\/pull\/\d+/)?.[0];
+  return `Hand-out run ${item.run_id} ended ${run.state}: ${error}${pr ? `; PR ${pr}` : ""}`;
+}
+
 async function followChecks(answer: any, prompt: string, run: (text: string) => Promise<any>) {
   const pr = answer.pr;
   const minute = 60000;
@@ -114,5 +124,10 @@ export default async function main() {
     return { id: start.id, outcome: answer.outcome };
   };
   const list = await call("goal_list", { start: 100, followsChecks: true });
+  for (const item of list.held ?? []) {
+    const run = (await call("workflow_status", { run_id: item.run_id }))?.run;
+    const note = deadRunNote(item, run);
+    if (note) await call("goal_set", { topic: item.topic, id: item.id, me: item.me, state: "open", note });
+  }
   return Promise.all(list.start.map((start: any) => work(start.topic, start)));
 }
