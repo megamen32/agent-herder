@@ -28,7 +28,17 @@ actions!(Discover {
     ModelQuotas {},
     Nodes {},
     Instances { node_ref: Option<String> },
-    Models { instance_ref: String },
+    Models {
+        instance_ref: String,
+        /// Search all model IDs by case-insensitive substring.
+        name: Option<String>,
+        /// Include routed models outside the native catalog.
+        include_all: Option<bool>,
+        /// Page size (default 20, maximum 100).
+        limit: Option<usize>,
+        /// Opaque next_cursor string from the previous page with the same filters.
+        cursor: Option<String>,
+    },
     Projects { instance_ref: Option<String> },
     Extensions {
         instance_ref: String,

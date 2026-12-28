@@ -469,15 +469,15 @@ where
                     Err(error) if queued => {
                         let (code, effect, reason) = match &error {
                             GateError::InvalidAttachments(reason) => {
-                                ("invalid_attachments", "none", Some(*reason))
+                                ("invalid_attachments", "none", Some(json!(reason)))
                             }
-                            GateError::SettingsUnsupported => (
+                            GateError::SettingsUnsupported(body) => (
                                 "turn_settings_unsupported",
                                 "none",
-                                Some("turn_settings_unsupported"),
+                                Some(body.clone()),
                             ),
                             GateError::AttachmentsUnsupported(reason) => {
-                                ("attachments_unsupported", "none", Some(*reason))
+                                ("attachments_unsupported", "none", Some(json!(reason)))
                             }
                             _ => ("create_outcome_unknown", "unknown", None),
                         };
@@ -556,9 +556,7 @@ where
                         Diagnostic::invalid_attachments(reason)
                     )))
                 }
-                Ok(Err(GateError::SettingsUnsupported)) => Some(CallToolResult::structured_error(
-                    json!({"code":"turn_settings_unsupported","effect":"none"}),
-                )),
+                Ok(Err(GateError::SettingsUnsupported(body))) => Some(CallToolResult::structured_error(body)),
                 Ok(Err(GateError::AttachmentsUnsupported(reason))) => {
                     Some(CallToolResult::structured_error(json!(
                         Diagnostic::attachments_unsupported(reason)

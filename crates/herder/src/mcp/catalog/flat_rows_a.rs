@@ -19,7 +19,7 @@ pub(super) const FLAT_ROWS_A: &[Flat] = &[
         name: "discover_models",
         tool: "discover",
         action: Some("models"),
-        description: "Discover models available on one owner instance.",
+        description: "List native models as rows with id. Search all by name or set include_all=true. Pass next_cursor as cursor with the same filters.",
         read_only: true,
     },
     Flat {

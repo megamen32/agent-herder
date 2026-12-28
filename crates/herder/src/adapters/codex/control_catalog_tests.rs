@@ -103,6 +103,25 @@ fn journal(root: &Path) -> Vec<String> {
 }
 
 #[test]
+fn create_distinguishes_contention_from_poison_before_start() {
+    let (control, root) = control(None);
+    let guard = control.state.lock().unwrap();
+    let busy = create(&control, &root, None);
+    drop(guard);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = control.state.lock().unwrap();
+        panic!("simulate failed control worker");
+    }));
+    let broken = create(&control, &root, None);
+    let log = journal(&root);
+    drop(control);
+    let _ = fs::remove_dir_all(root);
+    assert!(matches!(busy, Err(SubmitError::DefinitelyNotSent { reason }) if reason.contains("busy") && reason.contains("retry after")));
+    assert!(matches!(broken, Err(SubmitError::DefinitelyNotSent { reason }) if reason.contains("poisoned") && !reason.contains("busy")));
+    assert!(!log.iter().any(|line| line.starts_with("thread/start")));
+}
+
+#[test]
 fn create_with_unknown_model_is_refused_before_thread_start() {
     let (control, root) = control(None);
     let result = create(&control, &root, Some("gpt-9-nope"));

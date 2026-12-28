@@ -385,9 +385,7 @@ where
                         Diagnostic::invalid_attachments(reason)
                     )))
                 }
-                Ok(Err(GateError::SettingsUnsupported)) => Some(CallToolResult::structured_error(
-                    json!({"code":"turn_settings_unsupported","effect":"none"}),
-                )),
+                Ok(Err(GateError::SettingsUnsupported(body))) => Some(CallToolResult::structured_error(body)),
                 Ok(Err(GateError::AttachmentsUnsupported(reason))) => {
                     Some(CallToolResult::structured_error(json!(
                         Diagnostic::attachments_unsupported(reason)
