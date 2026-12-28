@@ -23,6 +23,9 @@ case "$name $*" in
   *"artifacts/2/zip"*)
     if [ -e "$M/torn" ]; then rm "$M/torn"; head -c 20 "$M/bin.zip"; exit 1; fi; cat "$M/bin.zip";;
   "git "*"worktree add"*) mkdir -p "$M/agents-projects/agent-herder/.worktrees/rollout";;
+  "git "*"ls-tree"*) printf '%s\n' crates/herder/workflows/hand-out.ts crates/herder/workflows/daily-check.ts crates/herder/workflows/lead-branch-debt.ts;;
+  "git "*"log"*) printf '%s\n' @NEW@ @OLD@;;
+  "git "*"show"*) spec=${!#}; rev=${spec%%:*}; path=${spec#*:}; name=${path##*/}; name=${name%.ts}; cat "$M/workflow-history/$name.$rev";;
   "sudo "*) exit 1;;
   "systemctl "*MainPID*) echo 100;;
   "systemctl "*InvocationID*) echo run-old;;
@@ -43,8 +46,40 @@ case "$name $*" in
     rm -rf "$M/proc"; mv "$M/proc-new" "$M/proc"
     echo 'noise'; echo '{"state":"completed"}';;
   "python3 "*rollout-rust-http.py*) echo '{"state":"planned"}';;
+  "curl "*) exec @PYTHON@ "$M/mcp_stub.py";;
 esac
 "##;
+
+const MCP_STUB: &str = r#"import json, pathlib, sys
+m = pathlib.Path(__file__).parent
+req = json.load(sys.stdin)
+method = req.get("method")
+if method == "initialize":
+    result = {"protocolVersion":"2025-11-25", "capabilities":{"tools":{}}, "serverInfo":{"name":"test","version":"1"}}
+elif method == "notifications/initialized":
+    result = None
+elif method == "tools/call":
+    call = req["params"]
+    name, args = call["name"], call["arguments"]
+    if name == "workflow_list":
+        result = json.loads((m / "workflow-list.json").read_text())
+    elif name == "workflow_get":
+        result = json.loads((m / ("workflow-" + args["name"] + ".json")).read_text())
+    elif name == "workflow_save":
+        (m / ("saved-" + args["name"] + ".json")).write_text(json.dumps(args))
+        if (m / ("conflict-" + args["name"])).exists():
+            result = {"isError":True, "structuredContent":{"code":"workflow_revision_conflict"}}
+        else:
+            result = {"structuredContent":{"workflow":args}}
+    else:
+        raise RuntimeError(name)
+else:
+    raise RuntimeError(method)
+if result is None:
+    print("{}")
+else:
+    print(json.dumps({"jsonrpc":"2.0", "id":req.get("id"), "result":result}))
+"#;
 
 struct Machine {
     home: tempfile::TempDir,
@@ -108,13 +143,14 @@ impl Machine {
         symlink(OLD, self.at("web/current")).unwrap();
         self.children("proc", OLD, &["runner", "elsewhere"]);
         self.children("proc-new", NEW, &["runner", "runner"]);
-        for name in ["gh", "git", "nice", "python3", "systemctl", "systemd-run", "journalctl", "sudo"] {
+        for name in ["gh", "git", "nice", "python3", "curl", "systemctl", "systemd-run", "journalctl", "sudo"] {
             let path = self.at(&format!("tools/{name}"));
             let home = self.home.path().to_string_lossy().into_owned();
             let code = TOOL.replace("@M@", &home).replace("@OLD@", OLD).replace("@NEW@", NEW).replace("@PYTHON@", &python());
             file(&path, code.as_bytes());
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
+        file(&me.at("mcp_stub.py"), MCP_STUB.as_bytes());
     }
 
     /// What CI built; the page loads `script`.
@@ -367,4 +403,72 @@ fn only_a_panic_of_the_new_version_makes_a_rollout_bad() {
     file(&m.at("journal"), (line("run-old") + &line("run-new")).as_bytes());
     let (code, said) = m.run(&["apply"]);
     assert!(code == 1 && said.contains("attention: 1 panics in the log since the restart"), "{said}");
+}
+
+#[test]
+fn rollout_reconciles_only_historical_workflow_text_and_keeps_going_on_conflict() {
+    let m = Machine::new();
+    let script = |text: &str| format!("export default async function main() {{ return '{text}'; }}");
+    let cases = [
+        ("hand-out", "previous hand-out", "release hand-out", "previous hand-out", 6),
+        ("daily-check", "old daily check", "release daily check", "owner edit", 9),
+        ("lead-branch-debt", "old lead", "release lead", "old lead", 4),
+    ];
+    for (name, old, new, saved, revision) in cases {
+        file(&m.at(&format!("workflow-history/{name}.{OLD}")), script(old).as_bytes());
+        file(&m.at(&format!("workflow-history/{name}.{NEW}")), script(new).as_bytes());
+        let triggers = if name == "hand-out" { json!([{"cron":"15 8 * * 1-5"}]) } else { json!([]) };
+        file(&m.at(&format!("workflow-{name}.json")), json!({
+            "structuredContent": {"workflow": {
+                "name":name, "source":script(saved), "triggers":triggers, "revision":revision, "builtin":false
+            }}
+        }).to_string().as_bytes());
+    }
+    file(&m.at("workflow-list.json"), json!({"structuredContent":{"workflows":[
+        {"name":"hand-out","builtin":false},
+        {"name":"daily-check","builtin":false},
+        {"name":"lead-branch-debt","builtin":false}
+    ]}}).to_string().as_bytes());
+    file(&m.at("conflict-lead-branch-debt"), b"");
+
+    let (code, said) = m.run(&["apply"]);
+    assert_eq!(code, 0, "a workflow conflict must not fail the rollout: {said}");
+    assert!(said.contains("saved workflow updated: hand-out"), "{said}");
+    assert!(said.contains("attention: saved workflow daily-check differs from its file history; left unchanged"), "{said}");
+    assert!(said.contains("attention: saved workflow lead-branch-debt update conflicted; left unchanged"), "{said}");
+
+    let updated: Value = serde_json::from_slice(&fs::read(m.at("saved-hand-out.json")).unwrap()).unwrap();
+    assert_eq!(updated["expected_revision"], 6);
+    assert_eq!(updated["source"], script("release hand-out"));
+    assert_eq!(updated["triggers"], json!([{"cron":"15 8 * * 1-5"}]));
+    assert!(!m.at("saved-daily-check.json").exists(), "hand-edited text is never saved");
+    let conflicted: Value = serde_json::from_slice(&fs::read(m.at("saved-lead-branch-debt.json")).unwrap()).unwrap();
+    assert_eq!(conflicted["expected_revision"], 4);
+}
+
+#[test]
+fn back_saves_the_restored_workflow_text_with_its_current_revision() {
+    let m = Machine::new();
+    file(&m.at("agents-projects/.fleet-candidate/node-config.json"), json!({"sourceSha": NEW}).to_string().as_bytes());
+    let old = "export default async function main() { return 'old release'; }";
+    let new = "export default async function main() { return 'new release'; }";
+    for name in ["hand-out", "daily-check", "lead-branch-debt"] {
+        for (revision, source) in [(OLD, old), (NEW, new)] {
+            file(&m.at(&format!("workflow-history/{name}.{revision}")), source.as_bytes());
+        }
+    }
+    let triggers = json!([{"cron":"0 9 * * 1-5"}]);
+    file(&m.at("workflow-list.json"), json!({"structuredContent":{"workflows":[
+        {"name":"daily-check","builtin":false}
+    ]}}).to_string().as_bytes());
+    file(&m.at("workflow-daily-check.json"), json!({"structuredContent":{"workflow":{
+        "name":"daily-check", "source":new, "triggers":triggers, "revision":11, "builtin":false
+    }}}).to_string().as_bytes());
+
+    let (code, said) = m.run(&["back"]);
+    assert_eq!(code, 0, "{said}");
+    let saved: Value = serde_json::from_slice(&fs::read(m.at("saved-daily-check.json")).unwrap()).unwrap();
+    assert_eq!(saved["expected_revision"], 11);
+    assert_eq!(saved["source"], old);
+    assert_eq!(saved["triggers"], triggers);
 }

@@ -3,7 +3,7 @@ use crate::edge::{self, Place, Res};
 use crate::ui;
 use crate::plan::{self, Launch, Release};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -202,6 +202,125 @@ fn move_listed(place: &Place, sha: &str) -> Res<Vec<String>> {
     Ok(notes)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkflowDecision { Missing, Current, Update, Attention }
+
+fn workflow_decision(saved: Option<&str>, history: &[String], next: &str) -> WorkflowDecision {
+    match saved {
+        None => WorkflowDecision::Missing,
+        Some(source) if source == next => WorkflowDecision::Current,
+        Some(source) if history.iter().any(|known| known == source) => WorkflowDecision::Update,
+        Some(_) => WorkflowDecision::Attention,
+    }
+}
+
+#[derive(Debug)]
+struct ReleaseWorkflow {
+    name: String,
+    source: String,
+    history: Vec<String>,
+}
+
+fn git(place: &Place, args: &[String]) -> Res<String> {
+    let tree = edge::text(&place.sources());
+    let mut full = vec!["-C".to_owned(), tree];
+    full.extend_from_slice(args);
+    edge::run("git", &full.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+fn release_workflows(place: &Place, target: &str, history: &str) -> Res<Vec<ReleaseWorkflow>> {
+    let paths = git(place, &[
+        "ls-tree".into(), "-r".into(), "--name-only".into(), target.into(), "--".into(),
+        "crates/herder/workflows".into(),
+    ])?;
+    let mut result = Vec::new();
+    for path in paths.lines().filter(|path| path.ends_with(".ts")) {
+        let source = git(place, &["show".into(), format!("{target}:{path}")])?;
+        let commits = git(place, &[
+            "log".into(), "--format=%H".into(), history.into(), "--".into(), path.into(),
+        ])?;
+        let mut texts = BTreeSet::from([source.clone()]);
+        for commit in commits.lines().filter(|commit| !commit.is_empty()) {
+            if let Ok(old) = git(place, &["show".into(), format!("{commit}:{path}")]) {
+                texts.insert(old);
+            }
+        }
+        let name = Path::new(path).file_stem().and_then(|stem| stem.to_str())
+            .ok_or_else(|| format!("workflow filename is not UTF-8: {path}"))?;
+        result.push(ReleaseWorkflow { name: name.to_owned(), source, history: texts.into_iter().collect() });
+    }
+    Ok(result)
+}
+
+fn sync_saved_workflows(place: &Place, target: &str, history_sha: &str) -> Vec<String> {
+    let port = match edge::read(&place.dropin()).and_then(|text| plan::launch(&text).map(|launch| launch.port)) {
+        Ok(port) => port,
+        Err(error) => return vec![format!("attention: saved workflows were not checked: {error}")],
+    };
+    let releases = match release_workflows(place, target, history_sha) {
+        Ok(releases) => releases,
+        Err(error) => return vec![format!("attention: saved workflows were not checked: {error}")],
+    };
+    let listed = match edge::mcp_call(&port, "workflow_list", serde_json::json!({})) {
+        Ok(result) if result["isError"] != true => match result["structuredContent"]["workflows"].as_array() {
+            Some(rows) => rows.clone(),
+            None => return vec!["attention: saved workflows could not be listed: response had no workflow list".into()],
+        },
+        Ok(result) => return vec![format!("attention: saved workflows could not be listed: {result}")],
+        Err(error) => return vec![format!("attention: saved workflows could not be listed: {error}")],
+    };
+    let mut notes = Vec::new();
+    for release in releases {
+        if !listed.iter().any(|item| item["name"] == release.name && item["builtin"] != true) {
+            continue;
+        }
+        let definition = match edge::mcp_call(&port, "workflow_get", serde_json::json!({"name": release.name})) {
+            Ok(result) if result["isError"] != true => result["structuredContent"]["workflow"].clone(),
+            Ok(result) => {
+                notes.push(format!("attention: saved workflow {} could not be read: {result}", release.name));
+                continue;
+            }
+            Err(error) => {
+                notes.push(format!("attention: saved workflow {} could not be read: {error}", release.name));
+                continue;
+            }
+        };
+        let saved = definition["source"].as_str().unwrap_or_default();
+        match workflow_decision(Some(saved), &release.history, &release.source) {
+            WorkflowDecision::Missing | WorkflowDecision::Current => {}
+            WorkflowDecision::Attention => notes.push(format!(
+                "attention: saved workflow {} differs from its file history; left unchanged", release.name
+            )),
+            WorkflowDecision::Update => {
+                let Some(revision) = definition["revision"].as_u64() else {
+                    notes.push(format!("attention: saved workflow {} has no revision; left unchanged", release.name));
+                    continue;
+                };
+                let triggers = definition["triggers"].as_array().cloned().unwrap_or_default();
+                let result = edge::mcp_call(&port, "workflow_save", serde_json::json!({
+                    "name": release.name,
+                    "source": release.source,
+                    "triggers": triggers,
+                    "expected_revision": revision,
+                }));
+                match result {
+                    Ok(result) if result["isError"] != true => say(&format!("saved workflow updated: {}", release.name)),
+                    Ok(result) if result.to_string().contains("workflow_revision_conflict") => notes.push(format!(
+                        "attention: saved workflow {} update conflicted; left unchanged", release.name
+                    )),
+                    Ok(result) => notes.push(format!(
+                        "attention: saved workflow {} update failed; left unchanged: {result}", release.name
+                    )),
+                    Err(error) => notes.push(format!(
+                        "attention: saved workflow {} update failed; left unchanged: {error}", release.name
+                    )),
+                }
+            }
+        }
+    }
+    notes
+}
+
 fn programs_of(folder: &Path) -> Res<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     for entry in edge::at(folder, std::fs::read_dir(folder))?.flatten() {
@@ -240,6 +359,9 @@ pub fn apply(place: &Place, ready: &Ready) -> Res<bool> {
         notes.extend(web_ui(place, &ready.sha));
         own_copy(place, &ready.sha);
         notes.extend(move_listed(place, &ready.sha).unwrap_or_else(|e| vec![format!("the adapters of the list: {e}")]));
+        for note in sync_saved_workflows(place, &ready.sha, &ready.sha) {
+            say(&note);
+        }
     }
     notes.iter().for_each(|n| say(&format!("attention: {n}")));
     if next == plan::Next::Return {
@@ -315,6 +437,7 @@ fn own_copy(place: &Place, sha: &str) {
 }
 
 pub fn back(place: &Place) -> Res<bool> {
+    let before = running(place)?;
     let launch = plan::launch(&edge::read(&place.dropin())?)?;
     let args = ["--catalog", &edge::text(&place.catalog()), "--port", &launch.port, "rollback", "--apply"];
     let result = script(place, "dev-release.py", &args.map(str::to_owned))?;
@@ -323,8 +446,32 @@ pub fn back(place: &Place) -> Res<bool> {
         say(&format!("attention: the return failed: {result}"));
     }
     let now = running(place)?;
+    if good && now != before {
+        for note in sync_saved_workflows(place, &now, &before) {
+            say(&note);
+        }
+    }
     let note = web_ui(place, &now);
     note.iter().for_each(|n| say(&format!("attention: {n}")));
     say(&format!("now running: {now}"));
     Ok(good && note.is_none())
+}
+
+#[cfg(test)]
+mod workflow_reconcile_tests {
+    use super::*;
+
+    #[test]
+    fn saved_workflow_decision_table() {
+        for (saved, history, next, expected) in [
+            (None, vec!["old"], "new", WorkflowDecision::Missing),
+            (Some("new"), vec!["old", "new"], "new", WorkflowDecision::Current),
+            (Some("old"), vec!["old", "older"], "new", WorkflowDecision::Update),
+            (Some("older"), vec!["old", "older"], "new", WorkflowDecision::Update),
+            (Some("manual"), vec!["old"], "new", WorkflowDecision::Attention),
+        ] {
+            let history = history.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            assert_eq!(workflow_decision(saved, &history, next), expected);
+        }
+    }
 }

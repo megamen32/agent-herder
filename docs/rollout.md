@@ -34,8 +34,14 @@ What `apply` does, in order:
    that failed or vanished with the restart, and panics of the new version. Whatever is not as it should be is an `attention:` line and a non-zero code.
 
 8. Moves the adapters that herder reads from its own list (`--owner-profile-list`) and that run a release program:
-   `adapter_refresh.py update`, without another restart. One that does not come up keeps its old program, which goes
-   on working, and is an `attention:` line. `back` leaves them on the newer program.
+    `adapter_refresh.py update`, without another restart. One that does not come up keeps its old program, which goes
+    on working, and is an `attention:` line. `back` leaves them on the newer program.
+
+   After a successful apply, the command calls the local loopback MCP `workflow_list`, `workflow_get` and
+   `workflow_save` tools. It updates only a saved copy whose exact source matches a Git version of the same workflow
+   file, passing its current revision and triggers; a hand-edited copy is left alone and named in one `attention:`
+   line. Conflicts and other save failures are also attention lines and never roll back the release. `back` uses the
+   same route, comparing the saved text against the newer release's file history before saving the restored file.
 
 `apply` and `back` run in a systemd unit of their own, `herder-rollout`, because the restart ends every process that
 herder started, and an agent that asked for the rollout may be one of them. The output is also in

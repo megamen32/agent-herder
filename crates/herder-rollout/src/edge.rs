@@ -138,6 +138,70 @@ pub fn output(command: &mut Command) -> Res<(bool, String, String)> {
     Ok((done.status.success(), text(&done.stdout), text(&done.stderr)))
 }
 
+/// Calls the local Herder MCP endpoint with its existing loopback-only access path.
+pub fn mcp_call(port: &str, name: &str, arguments: Value) -> Res<Value> {
+    const VERSION: &str = "2025-11-25";
+    let request = |id, method: &str, params: Value| {
+        let mut value = serde_json::json!({"jsonrpc":"2.0", "method":method});
+        if !params.is_null() {
+            value["params"] = params;
+        }
+        if let Some(id) = id {
+            value["id"] = Value::from(id);
+        }
+        value
+    };
+    let post = |body: &Value, initialized: bool| -> Res<Value> {
+        let endpoint = format!("http://127.0.0.1:{port}/mcp");
+        let mut request = command("curl", &[]);
+        request.args([
+            "--noproxy", "*", "--fail-with-body", "--connect-timeout", "2", "--max-time", "10",
+            "-sS", "-X", "POST",
+            &endpoint,
+            "-H", "Content-Type: application/json",
+            "-H", "Accept: application/json, text/event-stream",
+        ]);
+        if initialized {
+            request.args(["-H", &format!("MCP-Protocol-Version: {VERSION}")]);
+        }
+        let mut child = request
+            .args(["--data-binary", "@-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("local workflow MCP: {error}"))?;
+        child.stdin.take().ok_or("local workflow MCP stdin is unavailable")?
+            .write_all(body.to_string().as_bytes())
+            .map_err(|error| format!("local workflow MCP request: {error}"))?;
+        let output = child.wait_with_output().map_err(|error| format!("local workflow MCP: {error}"))?;
+        if !output.status.success() {
+            return Err(format!("local workflow MCP: {}", String::from_utf8_lossy(&output.stderr).trim()));
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let json = text.lines().filter_map(|line| line.strip_prefix("data: ")).last().unwrap_or(&text);
+        if json.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(json).map_err(|error| format!("local workflow MCP response: {error}"))
+    };
+
+    let initialized = post(&request(Some(1), "initialize", serde_json::json!({
+        "protocolVersion": VERSION,
+        "capabilities": {},
+        "clientInfo": {"name":"herder-rollout", "version":"1"}
+    })), false)?;
+    if initialized["error"].is_object() {
+        return Err(format!("local workflow MCP initialize failed: {}", initialized["error"]));
+    }
+    post(&request(None, "notifications/initialized", Value::Null), true)?;
+    let response = post(&request(Some(2), "tools/call", serde_json::json!({"name":name, "arguments":arguments})), true)?;
+    if response["error"].is_object() {
+        return Err(format!("local workflow MCP {name} failed: {}", response["error"]));
+    }
+    Ok(response["result"].clone())
+}
+
 fn tail(text: &str) -> String {
     let lines: Vec<&str> = text.trim().lines().collect();
     lines[lines.len().saturating_sub(4)..].join(" | ")
