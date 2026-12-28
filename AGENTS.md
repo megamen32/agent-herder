@@ -1,104 +1,45 @@
-## Состояние проекта
+# Rules for every agent in this repository
 
-Повторные пробуждения ведёт [рецепт workflow](docs/cadence-scheduler.md). Старый файл нужен только для переноса и отката; не запускайте два владельца одновременно.
+One line per topic. Read the linked page before you do that kind of work. Whoever hands out work passes the rules on in the brief. Write agent texts in English; what the owner reads is in Russian.
 
-Перед работой прочитай [текущее состояние Agent Herder](docs/AGENT-HERDER-CURRENT-STATE.md). Сверяй установленную версию и сохранённые результаты перед повторной проверкой.
-Порядок первого изолированного запуска из исходников описан в [docs/dev-instance.md](docs/dev-instance.md).
+## Before you start
 
-Продолжай существующую работу в её изолированном checkout: сначала проверь владельца и сохранённые результаты, затем исправляй подтверждённые замечания ревью на месте, не создавая дубликат.
+- State: read [the current state](docs/AGENT-HERDER-CURRENT-STATE.md); check the installed version and saved results before you repeat a check. First isolated run from source: [dev-instance](docs/dev-instance.md). What herder can do: [overview](docs/overview.md).
+- Continue existing work in its isolated checkout: first find its owner and saved results, then fix confirmed review findings there. No duplicates.
+- Choose by gain to the owner: what they notice or asked for ([WISHES.md](WISHES.md)), then what keeps herder working, tidying last. Set `gain` in `goal_set`. [Details](docs/agents/delivery.md#what-to-do-first)
+- The owner states a requirement about this project: add it to [WISHES.md](WISHES.md) in the same turn and get the commit to the main branch. Your own proposals go there too, in a separate section with the author's name. The repository is public: no secrets, addresses or private matters. The roadmap is built from that file.
 
-## Каналы и выпуск
-
-`main` — интеграционная ветка и канал `dev`; `stable` — версии по тегам `vX.Y.Z`. На PR короткий CI, на `main` и при выпуске полный. Правила: [docs/release-channels.md](docs/release-channels.md).
-
-## Что делать первым и как вливать
-
-Выбирай работу по пользе для владельца. Сначала то, что он заметит: не работает, медленно, неудобно, просил сам ([WISHES.md](WISHES.md)). Потом то, без чего herder перестанет работать. Нарезка файлов, вынос тестов и правка текстов идут последними, когда другой работы нет; исключение: файл мешает текущей правке или перешёл жёсткий предел. Общему делу ставь `gain` (`goal_set`): по нему herder раздаёт дела.
-
-Вливай пачкой: собери готовые зелёные PR, влей их ветки вместе со свежим `main` в одну временную ветку и один раз прогони `cargo check --lib --tests` затронутых крейтов (два зелёных PR вместе могут не собраться). Собралось: влей все PR подряд, не дожидаясь полного CI `main` после каждого, и дождись одного прогона на последнем коммите; его и выкатывай. Не собралось: убери виновный PR из пачки, остальные влей. Мелкие правки одного рода делай одним PR. Срочное исправление пачку не ждёт.
-
-## Проверка Rust-крейта перед слиянием
-
-Для многошаговой поставки запускай OpenChamber Workflow, который подхватывает существующую работу и подтверждённые операции без повторов. Фазы: реализация и исправления, детерминированные тесты, независимое ревью, интеграция и обязательный релиз. Релиз сверяет актуальный `main`, сливает одобренное изменение, публикует `main`, выполняет защищённый деплой с откатом и подтверждает результат на реальном пользовательском пути. Ошибка возвращает в исправление внутри того же workflow; сохраняй STOP, чужой WIP и сверяй исход UNKNOWN перед повтором. PR, CI, артефакт и деплой без живой приёмки не означают «готово». Пропуск слияния или деплоя — только по явному исключению владельца.
-
-Rust не компилируем и не тестируем на server-100; это делают GitHub Checks или другая машина. Без модуля TypeScript три теста движка не компилируют скрипты, без приватного `TMPDIR` тесты с приватным каталогом падают на режиме папки. Три теста флапят под нагрузкой в полном прогоне и зелёные отдельно: `adapters::codex::create::tests::timeout_is_unknown_and_thread_start_is_not_repeated`, `application::lease_queue::tests::concurrent_writers_observe_a_single_holder`, `application::process_resources::tests::declarations_are_advisory_and_removal_checks_exact_principal`. Сравнивай множество падающих тестов с базой, а не жди абсолютной зелёности.
-
-Правки в сборке бинарника (`crates/herder/src/bin/…`) юнит-тесты не накрывают: принимай их `cargo check --bins` и одной живой проверкой на изолированном dev-инстансе. Живую проверку на dev-инстансе ведёт сам исполнитель codex (sol или terra через хердер): его песочница даёт слушать локальный порт (проверено 06.12.2026 на 127.0.0.1:14883); порт бери из своего диапазона, 18787 и порты других исполнителей не трогай.
-
+## Strict rules
 
 <!-- owner-rule:no-personal-phone-tests:2026-10-23:begin -->
-## СТРОГОЕ ПРАВИЛО ВЛАДЕЛЬЦА: тестовые звонки только Matrix
-Решение владельца от 23.10.2026 02:36 UTC. Действует постоянно, в любое время суток, для всех агентов, дочерних сессий, проверок, демонстраций, канареек и приёмки. Это более позднее ограничение заменяет прежние общие разрешения на голосовые тесты.
-
-1. Запрещено звонить на реальный телефон владельца или любого человека ради разработки, проверки, отладки, демонстрации, приёмки или проверки эскалации. Нельзя использовать PSTN/GSM/SIM/внешний SIP, Android dialer, телефонный fallback или перенаправление для такого теста. Нельзя будить владельца звонком, сигналом вызова либо уведомлением о тесте.
-2. Голосовые тесты проводятся только между отдельными тестовыми бот-аккаунтами Matrix/MatrixRTC в изолированной тестовой комнате: агент звонит тестовому агенту/самому себе. Личный аккаунт Matrix владельца, его рабочая комната и его мобильный клиент не являются тестовым собеседником. Перед вызовом подтвердить тестовые account_ref, target и room_id и отсутствие телефонного маршрута/fallback. Если изоляция неизвестна, вызов не выполнять.
-3. Немедленно прекратить уже идущий тестовый вызов человеку и отменить относящиеся к нему ожидающие/повторные вызовы. UNKNOWN/accepted вызов не повторять; читать квитанцию и состояние. Не делать новый звонок для проверки этого запрета.
-4. Общие фразы «протестируй», «проверь end-to-end», «разрешаю тесты», старые QA-разрешения и наличие контакта/токена не дают разрешения звонить человеку. Исключение возможно только по НОВОМУ явному указанию владельца на конкретный реальный адресат и конкретный звонок. Не запрашивать его ради продолжения обычных тестов: использовать Matrix.
-5. Не маркировать тест как боевой инцидент для обхода правила. Тестовые события должны идти в тестовые контакты/комнаты без эскалации на телефон. Настоящие нетестовые инциденты и явно заказанные владельцем реальные звонки сохраняют отдельную действующую политику; не отключать всю связь или чужие вызовы.
-6. Руководитель передаёт это правило каждому уже назначенному голосовому/уведомительному исполнителю и включает его в существующий TEST_ACCESS/план приёмки. Доказательство приёмки: тестовые Matrix-участники и квитанция; реальных телефонных наборов/уведомлений владельцу ноль.
+- **Test calls go only through Matrix, between test bots in an isolated test room.** Never call or ring the real phone of the owner or anyone else for a test, demo or acceptance, by any route or fallback, at any hour. "Test it end to end" is no permission. If isolation is unknown, don't call. Before any work on calls or notifications read [test-calls](docs/agents/test-calls.md).
 <!-- owner-rule:no-personal-phone-tests:2026-10-23:end -->
-
-## Инструменты MCP и срок жизни старого кода
-
-Что умеет herder, описано в [docs/overview.md](docs/overview.md). Новый инструмент MCP добавляй, только если его не покрывает существующий. Устаревшему ставь срок удаления: инструменту в `flat_rows_retired.rs`, остальному коду комментарием `REMOVE_AFTER(ГГГГ-ММ-ДД): что удалить и чем заменено`. Просроченное красит PR: удали его, а не продлевай без причины.
-
-## Fail open по умолчанию
-
-При сомнении, неизвестном состоянии или неудаче не отказывай автоматически: запроси решение через `human_request` и по подтверждению продолжи либо продолжи с явным предупреждением. Перед необратимой потерей данных запрашивай конкретное согласие. Fail closed допустим только для защиты секретов и прав доступа; даже там предоставляй понятный штатный путь подтверждения, не обходящий проверку прав. Отказ без возможности подтвердить требует отдельного обоснования в PR. Не повторяй уже возможную отправку: сверяй её квитанцию.
-
-## Общие ресурсы: занял — отметь
-
-Перед рестартом herder или моста bezbrowser, прогоном на профиле Chrome и работой с телефоном вызови `resource_acquire` (`resource_ref`: `herder-restart`, `bezbrowser-restart`, `chrome-maha`, `chrome-pro100`, остальное покажет `resource_status` без аргументов; `holder` — твой id в почте; `ttl` в секундах; `info.purpose` — зачем; `until` — чего ждёшь: `session:…`, `run:…` или `item:тема/дело`). Запрет словами («не перезапускать, пока я не подтвержу») не пиши: возьми ресурс с `until`, и herder снимет запрет сам, даже если ты спишь. Запись в тему `agents` делается сама и никого не будит. Нужно дольше — вызови `resource_acquire` ещё раз. Закончил или больше не ждёшь — `resource_lease_release`. Это предупреждение, а не запрет: если ресурс занят, ответ покажет кем, до какого времени и зачем, а решение ждать или продолжить остаётся за тобой. Встал в очередь — переключись на другую работу, которая есть: herder сам напишет в твою сессию, когда подойдёт очередь. Не опрашивай; заканчивай ход и жди, только если другой работы не осталось. Код, который проверяет занятость, ЗАПРЕЩЕНО делать блокирующим: занятый, просроченный или недоступный ресурс не останавливает ни выкат, ни рестарт. Подробности: [docs/resource-lease-queue.md](docs/resource-lease-queue.md).
-
-## Почта агентов: как можно меньше писем
-
-Обратимое (слияние, выкат, рестарт) делай сразу и молча: готовое выкатывай сам командой `herder-rollout apply`, не жди чужого выката и не согласовывай. Пиши, только если сломалось то, чем пользуется другой (`important`), или твоя работа стоит без его ответа (`question`); зато в письмо клади весь контекст сразу. Запретить или велеть ждать может только владелец. Спрашивай его перед удалением данных, тратами, сменой ключей и остановкой общего сервиса.
-
-## Ждёшь чужую работу — подпишись
-
-Не опрашивай и не проси написать тебе: `goal_set` с `follow: true` на дело этой работы (нет дела: новое с `id`, `text` и `assignee`). Закончил работу, на которую подписаны, — закрой дело один раз, herder разбудит всех сам. Подробности: «Событие» в [docs/system/coordination.md](docs/system/coordination.md).
-
-## Строгие правила архитектуры
-
-1. Новый код ОБЯЗАН писать на Rust. Исключения — браузерный UI (`src/web-ui/`: TSX, HTML, CSS) и скрипты сборки и проверки документации вне `src/`. Во всём `src/`, включая UI, ЗАПРЕЩЕНО создавать или наращивать `.ts`: существующие только удаляй или переноси на Rust.
-2. Новый харнесс ОБЯЗАН подключать только внешним процессом через [AHAP](docs/external-adapter-protocol.md). ЗАПРЕЩЕНО добавлять встроенные адаптеры или обходить протокол. AHAP — единый полный интерфейс Herder для любого адаптера. Каждый метод `HarnessAdapter` (включая `stopTurn`, `respondPermission`, `changeModel`, `listActiveSessions`, `renameSession`, `getPermissionState`) ОБЯЗАН быть доступен через AHAP. Если метода нет, сначала расширь протокол.
-3. ОБЯЗАН соблюдать правила функционального ядра, тестирования и размера файлов ниже.
-4. Проводить больше трёх кругов ревью ЗАПРЕЩЕНО. Исправь замечания в том же PR. После одобрения и зелёного CI слей PR.
-5. Обходить ограничения ЗАПРЕЩЕНО. Заметил нарушение — ОБЯЗАН добавить пункт в [ROADMAP.md](ROADMAP.md).
-
+- **Fail open.** In doubt, in an unknown state or after a failure don't refuse by yourself: ask through `human_request` and go on once confirmed, or go on with a clear warning. Before data is lost for good, ask for specific consent. Fail closed only to protect secrets and access rights, and even there offer a clear regular way to confirm that doesn't bypass the rights check. A refusal nobody can confirm away needs its own reason in the PR. Don't repeat a send that may have happened: check its receipt.
+- **New code is Rust.** Exceptions: browser UI (`src/web-ui/`: TSX, HTML, CSS) and build or docs-check scripts outside `src/`. Never create or grow a `.ts` anywhere in `src/`, UI included. [Details](docs/agents/code-rules.md#architecture)
+- **New harnesses connect only as an external process through [AHAP](docs/external-adapter-protocol.md)**, never built in or around it. A method is missing: extend the protocol first. [Details](docs/agents/code-rules.md#architecture)
 <!-- owner-rule:functional-style:2026-12-10:begin -->
-## ПРАВИЛО ВЛАДЕЛЬЦА: функциональный стиль (functional core, imperative shell)
-Действует для всех агентов и воркеров (Claude, Codex, OpenCode, ChatGPT) и для нового кода во всех репозиториях проекта; в herder это прежде всего Rust (`crates/herder`).
-
-1. Решения (отмена, повтор, маршрут, fallback, парсинг, классификация ошибок, состояние, выбор следующего шага) принимают чистые функции: данные на входе, значение-решение на выходе. Без I/O, без чтения часов и окружения, без случайности внутри. Время (`now_ms`), конфигурация и наблюдения передаются аргументами.
-2. Эффекты (процессы, сеть, файлы, БД, браузер, время, случайность, логи) живут только на краях в тонких адаптерах: прочитать -> вызвать чистую функцию -> применить результат. Адаптер не содержит ветвлений бизнес-логики.
-3. Каждая чистая функция покрыта юнит-тестом без I/O: таблица входов и ожидаемых результатов, без tempdir, сети, процессов, `sleep` и фейковых таймеров.
-4. Интеграционные тесты с настоящими процессами, сетью или файлами минимальны, по одному на сквозной путь. Каждый использует свой уникальный временной каталог (никаких общих путей), не зависит от порядка и не опирается на таймауты как на синхронизацию.
-5. Правя старый код со смешанной логикой, сначала вынеси решение в чистую функцию за прежним интерфейсом, зафиксируй текущее поведение тестом, затем меняй. Одно правило за изменение.
-6. Новый код, нарушающий это правило, не мержим. Исполнитель обязан передать это правило каждому своему воркеру в брифе. Подробности и список долга: `docs/functional-core.md`, `docs/plans/functional-refactor.md` (agent-herder).
+- **Functional core, imperative shell.** Pure functions decide (no I/O, clock, environment or randomness inside; time and settings are arguments), thin adapters at the edges do effects. A unit test without I/O for every pure function; as few integration tests as possible, each with its own unique temp folder. Code that breaks this is not merged. [Details](docs/agents/code-rules.md#functional-style)
 <!-- owner-rule:functional-style:2026-12-10:end -->
-
 <!-- owner-rule:file-size:2026-12-12:begin -->
-## ПРАВИЛО ВЛАДЕЛЬЦА: размер файла
-Действует для всего исходного кода (код и тесты) всех агентов и воркеров. Причина: огромные файлы дают конфликты между параллельными PR и плохо читаются целиком (пример: `crates/herder/src/workflows.rs`, ~20 тыс. строк).
-
-1. Ориентир для нового файла — 400–600 строк, жёсткий предел — 800. ЗАПРЕЩЕНО увеличивать файл сверх предела, даже если он уже превышен. Выноси новый код в отдельный модуль.
-2. Проверка CI `scripts/arch-guard` (отдельный PR) блокирует новые и выросшие `.ts` в `src/`, новые файлы длиннее 800 строк и рост существующих файлов сверх 800 строк.
-3. Крупные файлы разбивай отдельными PR без смены поведения: один файл или связка за PR. Сначала зафиксируй поведение тестом.
-4. Исключения: сгенерированные файлы, lock-файлы, фикстуры и данные, документы планов и архивные доказательства в `.agents/`.
-5. Исполнитель передаёт это правило каждому своему воркеру в брифе.
+- **File size:** aim for 400–600 lines, hard limit 800, tests included. Never grow a file past the limit, even one already over it: put new code in its own module. [Details](docs/agents/code-rules.md#file-size)
 <!-- owner-rule:file-size:2026-12-12:end -->
-
 <!-- owner-rule:ts-removal-with-port:2026-12-18:begin -->
-## ПРАВИЛО ВЛАДЕЛЬЦА: PR переноса на Rust удаляет свой TS
-Действует для всех агентов и воркеров. Причина: от TypeScript отказываемся, а его проверки в CI не должны висеть на коде, который уже заменён Rust.
-
-1. PR, переносящий модуль с TS на Rust, в том же PR удаляет заменённый `.ts`/`.tsx`, его тесты и все ссылки на них: записи в `.github/workflows/routing.yml` (vitest-списки), `package.json`, `vite.config.ts`, deploy-скрипты.
-2. Удаляй только то, что реально покрыто Rust (проверь импорты, загрузку воркеров по строке и `index.ts`-реэкспорты). Не покрытое оставляй и называй в описании PR.
-3. Когда в `src/` не останется TS, убрать из быстрого уровня CI `tsc` и vitest целиком. Пока TS есть, быстрый уровень гоняет их только при диффе с `.ts/.tsx/.mjs` или `package*.json`.
-4. Исполнитель передаёт это правило каждому своему воркеру в брифе.
+- **A PR that ports TS to Rust deletes the replaced TS, its tests and every reference to them** in the same PR. [Details](docs/agents/code-rules.md#porting-ts-to-rust)
 <!-- owner-rule:ts-removal-with-port:2026-12-18:end -->
+- **At most three review rounds.** Fix findings in the same PR; approved and green: merge.
+- **Don't get round restrictions.** Saw a violation: add an item to [ROADMAP.md](ROADMAP.md).
 
-## Требования владельца — в WISHES.md
+## Checking, merging, releasing
 
-Услышал требование владельца об этом проекте — в том же ходу допиши его в [WISHES.md](WISHES.md) и доведи коммит до основной ветки. Свои предложения пиши туда же, в отдельный раздел с именем автора. Репозиторий публичный: без секретов, адресов и личного. Roadmap строится из этого файла.
+- Never compile or test Rust on server-100: GitHub Checks or another machine does it. Flaky tests, binaries and live checks: [checking Rust](docs/agents/delivery.md#checking-rust).
+- `main` is the integration branch and channel `dev`; `stable` is the `vX.Y.Z` tags. Short CI on a PR, full on `main` and at release: [release-channels](docs/release-channels.md).
+- Merge ready green PRs in a batch, after one joint `cargo check --lib --tests`; an urgent fix doesn't wait. [Details](docs/agents/delivery.md#merging-in-a-batch)
+- Done means accepted live on the user's real path; PR, CI, artifact and deploy alone are not. Only the owner's explicit exception allows skipping merge or deploy. Multi-step delivery: [workflow](docs/agents/delivery.md#multi-step-delivery).
+- Add an MCP tool only if no existing one covers the need. Give deprecated things a removal date: a tool in `flat_rows_retired.rs`, other code by a comment `REMOVE_AFTER(YYYY-MM-DD): what to delete and what replaces it`. Overdue turns PRs red: delete it, don't extend without a reason.
+- Repeated wake-ups belong to the [workflow recipe](docs/cadence-scheduler.md). The old file is only for migration and rollback; never run two owners at once.
+
+## Working beside other agents
+
+- Before a herder or bezbrowser restart, a run on a Chrome profile or work with a phone: `resource_acquire`; afterwards `resource_lease_release`. It warns and never blocks. [Details](docs/agents/together.md#shared-resources)
+- What can be undone (merge, rollout, restart) you do at once and silently; roll out yourself with `herder-rollout apply`. Write a letter only when something others use is broken (`important`) or your work stands still without the answer (`question`), with the whole context in it. Only the owner can forbid or order waiting. Ask them before deleting data, spending, changing keys or stopping a shared service.
+- Waiting for somebody's work: `goal_set` with `follow: true` on its item, no polling. [Details](docs/agents/together.md#waiting-for-other-work)

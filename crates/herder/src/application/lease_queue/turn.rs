@@ -133,7 +133,7 @@ mod tests {
         assert!(long["nonce"].as_str().unwrap().len() <= 128, "the mailbox takes no longer one");
         let text = letter["text"].as_str().unwrap();
         for part in [
-            "chrome-maha is kept for you until 16:10 МСК 24.12",
+            "chrome-maha is kept for you until 16:10 MSK 24.12",
             r#"resource_lease_release {"holder":"claude deploy","queue_id":"q-1","resource_ref":"chrome-maha"}"#,
             r#"resource_acquire {"holder":"claude deploy","resource_ref":"chrome-maha","ttl":60}"#,
         ] {
