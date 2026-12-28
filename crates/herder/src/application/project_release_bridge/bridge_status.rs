@@ -240,7 +240,9 @@ impl Bridge {
                     &payload,
                 )? {
                     Decision::Busy => return self.busy(mapping, current.as_ref(), now),
-                    Decision::Quarantine => self.quarantine_stale_binding(mapping)?,
+                    Decision::Quarantine => {
+                        self.quarantine_stale_binding(mapping)?;
+                    }
                     Decision::ReadFence => {}
                     _ => unreachable!("admission decision"),
                 }
