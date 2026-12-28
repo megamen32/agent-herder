@@ -8,24 +8,15 @@ pub const WORKFLOW_TURN_CURSOR: &str = "workflow-turn";
 pub(crate) async fn read_remote_workflow_messages<F>(
     read: impl Fn(catalog::Request) -> F,
     session_ref: &str,
-    cursor: String,
 ) -> Value
 where
     F: Future<Output = Value>,
 {
-    let request = |cursor| {
-        catalog::Request::Session(catalog::Session::Messages {
-            session_ref: session_ref.to_owned(),
-            cursor,
-            last: None,
-        })
-    };
-    let messages = read(request(Some(cursor))).await;
-    if messages["code"] == "unsupported_cursor" {
-        read(request(None)).await
-    } else {
-        messages
-    }
+    read(catalog::Request::Session(catalog::Session::Messages {
+        session_ref: session_ref.to_owned(),
+        cursor: None,
+        last: None,
+    })).await
 }
 
 /// The answer of a child session on another instance, read from the generic

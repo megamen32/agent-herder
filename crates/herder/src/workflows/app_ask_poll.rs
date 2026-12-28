@@ -306,17 +306,13 @@ impl WorkflowApplication {
                         .unwrap_or(Value::Null)
                 }
             };
-            let cursor = dispatch["turn_id"].as_str().map_or_else(
-                || WORKFLOW_TURN_CURSOR.into(),
-                |turn| format!("{WORKFLOW_TURN_CURSOR}:{turn}"),
-            );
             let messages = if observed_only {
                 read(catalog::Request::Session(catalog::Session::Messages {
                     session_ref:session_ref.clone(),cursor:None,
                     last: None,
                 })).await
             } else {
-                read_remote_workflow_messages(&read, &session_ref, cursor).await
+                read_remote_workflow_messages(&read, &session_ref).await
             };
             let evidence_current = !observed_only || super::ask_accepted::reconcile::reconcile(
                 &dispatch["ask_delivery_baseline"], &messages, unix_ms()

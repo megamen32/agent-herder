@@ -83,38 +83,32 @@ fn workflow_parallel_ask_retry_keys_survive_replay_order() {
 }
 
 #[tokio::test]
-async fn workflow_remote_message_cursor_falls_back_only_if_unsupported() {
-    for code in ["unsupported_cursor", "unauthorized"] {
-        let calls = Mutex::new(Vec::new());
-        let messages = read_remote_workflow_messages(
-            |request| {
-                let catalog::Request::Session(catalog::Session::Messages { cursor, .. }) =
-                    request
-                else {
-                    unreachable!()
-                };
-                let mut calls = calls.lock().unwrap();
-                let response = if cursor.is_some() {
-                    json!({"code":code})
-                } else {
-                    json!({"messages":[]})
-                };
-                calls.push(cursor);
-                std::future::ready(response)
-            },
-            "child",
-            "workflow-turn:original".into(),
-        )
-        .await;
-        let mut expected = vec![Some("workflow-turn:original".into())];
-        if code == "unsupported_cursor" {
-            expected.push(None);
-            assert_eq!(messages, json!({"messages":[]}));
-        } else {
-            assert_eq!(messages["code"], "unauthorized");
-        }
-        assert_eq!(calls.into_inner().unwrap(), expected);
-    }
+async fn workflow_remote_message_read_avoids_unsupported_cursor_and_keeps_answer() {
+    let calls = Mutex::new(Vec::new());
+    let messages = read_remote_workflow_messages(
+        |request| {
+            let catalog::Request::Session(catalog::Session::Messages { cursor, .. }) = request else {
+                unreachable!()
+            };
+            let response = if cursor.is_some() {
+                json!({"code":"unsupported_cursor"})
+            } else {
+                json!({
+                    "page": {
+                        "messages": [{"role":"assistant","text":"answer"}],
+                        "next_cursor": null,
+                        "complete": false
+                    }
+                })
+            };
+            calls.lock().unwrap().push(cursor);
+            std::future::ready(response)
+        },
+        "child",
+    )
+    .await;
+    assert_eq!(messages["page"]["messages"][0]["text"], "answer");
+    assert_eq!(calls.into_inner().unwrap(), vec![None]);
 }
 
 #[test]
