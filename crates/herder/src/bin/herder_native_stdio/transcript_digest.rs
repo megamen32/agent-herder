@@ -175,6 +175,10 @@ impl Records {
 /// Read-only watch projection over the same parsed native records as export.
 pub(super) fn observation(bytes: &[u8], raw: &Value, status: &str) -> Value {
     let records = parse_document(bytes, raw["source"]["format"].as_str().unwrap_or(""));
+    observe_records(&records, raw, status)
+}
+
+pub(super) fn observe_records(records: &Records, raw: &Value, status: &str) -> Value {
     let messages = records
         .rows
         .iter()

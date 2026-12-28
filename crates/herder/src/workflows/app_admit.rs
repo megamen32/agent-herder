@@ -20,7 +20,7 @@ impl WorkflowApplication {
         cpu_limit: Option<u64>,
         leader: Option<Value>,
     ) -> Result<JobRecord, &'static str> {
-        self.admit_workflow_run_with_leader(name, source, args, cpu_limit, None, None, leader)
+        self.admit_workflow_run_with_leader(name, source, args, cpu_limit, None, None, leader, None)
     }
 
     pub(super) fn start_run_with_request_key(
@@ -52,12 +52,12 @@ impl WorkflowApplication {
         manual_key: Option<String>,
         cron: Option<&CronOccurrence>,
     ) -> Result<JobRecord, &'static str> {
-        self.admit_workflow_run_with_leader(name, source, args, cpu_limit, manual_key, cron, None)
+        self.admit_workflow_run_with_leader(name, source, args, cpu_limit, manual_key, cron, None, None)
     }
 
     pub(super) fn admit_workflow_run_with_leader(
         &self, name: String, source: String, args: Value, cpu_limit: Option<u64>,
-        manual_key: Option<String>, cron: Option<&CronOccurrence>, leader: Option<Value>,
+        manual_key: Option<String>, cron: Option<&CronOccurrence>, leader: Option<Value>, cost_caller: Option<&str>,
     ) -> Result<JobRecord, &'static str> {
         if manual_key.as_ref().is_some_and(|key| key.is_empty() || key.len() > 200) { return Err("workflow_request_key_invalid"); }
         let args_key = format!(
@@ -140,6 +140,7 @@ impl WorkflowApplication {
         // Admission and its exact compiled source are one durable write. A
         // Queued run has not claimed a guest step and can safely be recovered.
         let mut metadata = json!({
+            "cost_caller": cost_caller,
             "args": args,
             "source": source,
             "workflow": name,

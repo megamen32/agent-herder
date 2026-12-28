@@ -33,6 +33,10 @@ impl CodexReader {
         let t = result
             .get("thread")
             .filter(|t| t["id"].as_str() == Some(id))?;
+        Some(Self::registered_row(id, t))
+    }
+
+    pub(super) fn registered_row(id: &str, t: &Value) -> (Value, Option<std::path::PathBuf>) {
         let status = t["status"]
             .as_str()
             .or_else(|| t["status"]["type"].as_str());
@@ -58,13 +62,13 @@ impl CodexReader {
         let flags = t["status"]["activeFlags"]
             .as_array()
             .map(|flags| flags.iter().filter_map(Value::as_str).collect::<Vec<_>>());
-        Some((
+        (
             json!({"id":id,"native_session_id":id,"status":status,"runtime_status":status,"active_flags":flags,
-            "cwd":t["cwd"].as_str(),"updated_at_ms":t["updatedAt"].as_i64().and_then(|s|s.checked_mul(1000)),
+            "cwd":t["cwd"].as_str(),"updated_at_ms":t["updatedAtMs"].as_i64().or_else(||t["updatedAt"].as_i64().and_then(|s|s.checked_mul(1000))),
             "name":t["name"].as_str().or_else(||t["preview"].as_str()).map(|v|v.chars().take(160).collect::<String>()),
             "parentThreadId":t["parentThreadId"], "model":t["model"]}),
             t["path"].as_str().map(std::path::PathBuf::from),
-        ))
+        )
     }
 
     pub fn inventory_runtime(&mut self, cwd: Option<&str>) -> (Vec<Value>, bool) {
@@ -72,6 +76,24 @@ impl CodexReader {
             return (Vec::new(), false);
         }
         let deadline = Instant::now() + Duration::from_secs(2);
+        let (ids, mut complete) = self.loaded_ids(deadline);
+        let mut rows = Vec::new();
+        for id in ids {
+            match self.inventory_thread_metadata(&id, deadline) {
+                Some(t) if cwd.is_none() || t["cwd"].as_str() == cwd => rows.push(t),
+                Some(_) => {}
+                None => {
+                    complete = false;
+                    if cwd.is_none() {
+                        rows.push(json!({"native_session_id":id,"status":null}));
+                    }
+                }
+            }
+        }
+        (rows, complete)
+    }
+
+    pub(super) fn loaded_ids(&mut self, deadline: Instant) -> (Vec<String>, bool) {
         let mut seen = HashSet::new();
         let mut cursors = HashSet::new();
         let mut ids = Vec::new();
@@ -120,19 +142,6 @@ impl CodexReader {
                 }
             }
         }
-        let mut rows = Vec::new();
-        for id in ids {
-            match self.inventory_thread_metadata(&id, deadline) {
-                Some(t) if cwd.is_none() || t["cwd"].as_str() == cwd => rows.push(t),
-                Some(_) => {}
-                None => {
-                    complete = false;
-                    if cwd.is_none() {
-                        rows.push(json!({"native_session_id":id,"status":null}));
-                    }
-                }
-            }
-        }
-        (rows, complete)
+        (ids, complete)
     }
 }

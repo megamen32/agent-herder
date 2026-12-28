@@ -444,6 +444,7 @@ pub(super) fn start_opencode_owner(
 
     let resources = f.root.join("resources");
     fs::create_dir(&resources).unwrap();
+    fs::set_permissions(&resources, fs::Permissions::from_mode(0o700)).unwrap();
     let authority = StorageAuthority {
         storage_id: StorageId("opencode-wake-fixture".into()),
         authority_node: NodeRef("local".into()),
@@ -460,6 +461,7 @@ pub(super) fn start_opencode_owner(
         .unwrap(),
     )
     .unwrap();
+    fs::set_permissions(resources.join("storage.json"), fs::Permissions::from_mode(0o600)).unwrap();
     fs::write(&f.config, json!({"version":1,"node_ref":"local","resources":authority,
         "worker":env!("CARGO_BIN_EXE_herder_process_worker"),"execution_root":f.root.join("executions"),
         "administrators":["owner"]}).to_string()).unwrap();

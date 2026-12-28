@@ -84,12 +84,60 @@ pub(super) fn rollout(home: &Path, path: &Path, id: &str) -> io::Result<Vec<u8>>
     Ok(bytes)
 }
 
+#[cfg(test)]
+thread_local! {static TAIL_READS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};}
+
+pub(super) fn rollout_summary(home: &Path, path: &Path, id: &str) -> io::Result<Value> {
+    use std::{
+        collections::HashMap,
+        os::unix::fs::MetadataExt,
+        path::PathBuf,
+        sync::{LazyLock, Mutex},
+    };
+    type Stamp = (u64, u64, u64, std::time::SystemTime, i64, i64);
+    type Cache = HashMap<PathBuf, (String, Stamp, Value)>;
+    static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
+    let file = rollout_file(home, path)?;
+    let meta = file.metadata()?;
+    let stamp = (
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.modified()?,
+        meta.ctime(),
+        meta.ctime_nsec(),
+    );
+    if let Ok(cache) = CACHE.lock()
+        && let Some((owner, version, summary)) = cache.get(path)
+        && owner == id
+        && *version == stamp
+    {
+        return Ok(summary.clone());
+    }
+    let (_, records) = read_tail(file, id)?;
+    // Runtime and model fallback are merged from the current row by listing.
+    let summary = super::transcript_digest::observe_records(&records, &Value::Null, "unknown");
+    if let Ok(mut cache) = CACHE.lock() {
+        if cache.len() >= 4096 && !cache.contains_key(path) {
+            cache.clear();
+        }
+        cache.insert(path.to_owned(), (id.to_owned(), stamp, summary.clone()));
+    }
+    Ok(summary)
+}
+
+#[cfg(test)]
+fn rollout_tail(home: &Path, path: &Path, id: &str) -> io::Result<Vec<u8>> {
+    read_tail(rollout_file(home, path)?, id).map(|(bytes, _)| bytes)
+}
+
 /// Read a bounded tail for listing, after verifying the first record's native identity.
 /// The window grows in bounded steps until it reaches the turn's last boundary
 /// event: a fixed 128 KiB tail cannot tell an open turn from a finished one when
 /// the turn itself is longer than the window.
-pub(super) fn rollout_tail(home: &Path, path: &Path, id: &str) -> io::Result<Vec<u8>> {
-    let mut file = rollout_file(home, path)?;
+fn read_tail(mut file: File, id: &str) -> io::Result<(Vec<u8>, super::transcript_digest::Records)> {
+    #[cfg(test)]
+    TAIL_READS.set(TAIL_READS.get() + 1);
     let mut first = Vec::new();
     std::io::BufReader::new((&file).take(256 * 1024)).read_until(b'\n', &mut first)?;
     let meta: Value = serde_json::from_slice(&first)?;
@@ -110,7 +158,7 @@ pub(super) fn rollout_tail(home: &Path, path: &Path, id: &str) -> io::Result<Vec
         }
         let records = super::transcript_digest::parse(&bytes);
         if start == 0 || records.boundary_seen() {
-            return Ok(bytes);
+            return Ok((bytes, records));
         }
     }
     Err(io::Error::other("rollout tail has no turn boundary"))
@@ -337,6 +385,31 @@ mod tests {
         }
         std::fs::write(&path, text).unwrap();
         (home, path)
+    }
+
+    #[test]
+    fn registered_batch_reuses_only_unchanged_rollouts() {
+        let id = "0199aaaa-0000-4000-8000-000000000003";
+        let (home, path) = long_open_turn(id);
+        let read = || rollout_summary(&home, &path, id).unwrap();
+        let first = read();
+        assert_eq!(first["event"], "running");
+        let count = TAIL_READS.get();
+        assert_eq!(read(), first);
+        assert_eq!(TAIL_READS.get(), count);
+        assert!(rollout_summary(&home, &path, "other").is_err());
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"event_msg","payload":{"type":"task_complete"}})
+        )
+        .unwrap();
+        assert_eq!(read()["event"], "completed");
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

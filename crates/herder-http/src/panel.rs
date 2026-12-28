@@ -10,6 +10,7 @@ mod attachments;
 mod attachment_delivery_tests;
 mod chats;
 mod listing;
+mod job_costs;
 mod session_filter;
 mod session_stop_read;
 pub(crate) use session_stop_read::SessionStopRead;
@@ -457,6 +458,7 @@ fn routes_with_store(panel:Panel,workflow_sso:Option<Arc<crate::oauth::OAuthServ
         .route("/api/fleet/chats", get(chats::list))
         .route("/api/sessions/rescan", post(chats::rescan))
         .route("/api/sessions", get(list))
+        .route("/api/job-costs", get(job_costs::read))
         .route("/api/sessions/{harness}/{id}/details", get(details))
         .route("/api/sessions/{harness}/{id}/transcript", get(transcript::transcript))
         .route("/api/sessions/{harness}/{id}/message", post(message))
