@@ -46,6 +46,7 @@ impl Writer {
     /// Open an existing supported database for reading only. A read snapshot
     /// never needs the exclusive write gate, so it stays available while one
     /// adapter is inside a native handoff.
+    #[track_caller]
     pub fn open_read_only(path: &Path) -> Result<Self> {
         authority::store(path).reader(path,authority::Wait::bounded(std::time::Duration::from_secs(5)))
     }
