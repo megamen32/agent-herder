@@ -255,7 +255,7 @@ describe("mobile chat and session controls", () => {
   it("exposes Machines from the navigation without selecting or creating a chat", () => {
     expect(codexNavigation).toContain('{ id: "machines", label: "Машины", action: props.onMachines, href: pageHref("machines") }');
     const render = main.slice(main.indexOf("<CodexNavigation "));
-    expect(render).toContain('onMachines={() => { setShowSearch(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setShowProjects(false); setMobileView("chat"); setFleetCreationMode(false);setShowFleet(true); setAutomationSettings(undefined); setShowWorkflows(false); }}');
+    expect(render).toContain('onMachines={() => { setShowSearch(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setShowProjects(false); setMobileView("chat"); setFleetCreationMode(false);setShowFleet(true); setAutomationSettings(undefined); setWorkSection(undefined); }}');
   });
 
   it("keeps the existing chat menu available throughout mobile and tablet widths", () => {

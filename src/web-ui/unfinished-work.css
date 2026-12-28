@@ -1,13 +1,12 @@
-.unfinished-page { box-sizing: border-box; height: 100dvh; overflow: auto; padding: var(--space-3) max(var(--space-4), calc((100% - 860px) / 2)) var(--space-6); color: var(--text); background: var(--bg); }
-.unfinished-page nav .quiet-button { padding-left: 0; }
-.unfinished-page h1 { margin: var(--space-3) 0 var(--space-1); font-size: var(--text-xl); }
-.unfinished-page header p { margin: 0 0 var(--space-4); color: var(--text-2); font-size: var(--text-md); }
+.unfinished-work { max-width: 980px; margin: 0 auto; padding: 0 12px var(--space-6); }
+.unfinished-work > summary { min-height: 44px; padding: 9px 0; color: var(--text); font-size: 18px; font-weight: 700; cursor: pointer; }
+.unfinished-lead { margin: 0 0 var(--space-4); color: var(--text-2); font-size: var(--text-md); }
 .unfinished-degraded, .unfinished-error { margin-bottom: var(--space-3); padding: var(--space-2) var(--space-3); border-radius: var(--radius-s); background: color-mix(in srgb, var(--status-waiting) 14%, transparent); font-size: var(--text-sm); }
 .unfinished-degraded p { margin: 2px 0; }
 .unfinished-filters { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); padding-bottom: var(--space-3); border-bottom: 1px solid var(--border); font-size: var(--text-sm); }
 .unfinished-harnesses { display: flex; flex-wrap: wrap; gap: var(--space-1); }
-.unfinished-page button { min-height: 32px; padding: 4px 10px; border-radius: var(--radius-s); background: transparent; color: var(--text-2); font-size: var(--text-sm); cursor: pointer; }
-.unfinished-page button:hover { background: var(--surface-hover); }
+.unfinished-work button { min-height: 32px; padding: 4px 10px; border-radius: var(--radius-s); background: transparent; color: var(--text-2); font-size: var(--text-sm); cursor: pointer; }
+.unfinished-work button:hover { background: var(--surface-hover); }
 .unfinished-harnesses button[aria-pressed="true"] { background: var(--accent-soft); color: var(--text); }
 .unfinished-harnesses small { color: var(--muted); font-size: var(--text-xs); }
 .unfinished-filters label { color: var(--muted); }
@@ -28,9 +27,4 @@
 .unfinished-items .unfinished-more { color: var(--muted); }
 .unfinished-items .unfinished-more::before { content: ""; }
 .unfinished-empty { padding: var(--space-5) 0; color: var(--muted); }
-.unfinished-page .unfinished-next { margin-top: var(--space-4); border: 1px solid var(--border-2); }
-.shared-tasks { margin-bottom: var(--space-6); }
-.shared-task-group { margin: var(--space-4) 0 0; color: var(--text-2); font-size: var(--text-md); font-weight: 600; }
-.shared-task-group small { color: var(--muted); font-weight: 400; }
-.shared-task-text { min-width: 0; font-size: var(--text-lg); font-weight: 500; line-height: 1.4; overflow-wrap: anywhere; }
-.shared-task-note { margin: 6px 0 0; color: var(--text-2); font-size: var(--text-md); line-height: 1.5; overflow-wrap: anywhere; white-space: pre-line; }
+.unfinished-work .unfinished-next { margin-top: var(--space-4); border: 1px solid var(--border-2); }
