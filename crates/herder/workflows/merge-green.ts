@@ -220,9 +220,12 @@ export default async function main() {
         } catch { return false; }
       };
       if (p.checkedMs < time - stale || await beside()) {
-        reruns[`${key}@beside`] = time;
         const answer = await shell(`gh api -X PUT "repos/$1/pulls/$2/update-branch" -f expected_head_sha="$3" 2>&1 || true`, p.repo, String(p.number), p.head);
-        if (!/no new commits/i.test(answer)) return /Updating/i.test(answer) ? "brought up to date, checks run again" : `not updated: ${answer.slice(0, 200)}`;
+        if (/Updating/i.test(answer)) {
+          reruns[`${key}@beside`] = time;
+          return "brought up to date, checks run again";
+        }
+        if (!/no new commits/i.test(answer)) return `not updated: ${answer.slice(0, 200)}`;
       }
       const said = await merge(p, pulls);
       return requested(text.body) ? said : `${said}, its description does not say by whose request`;

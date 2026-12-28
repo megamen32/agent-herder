@@ -152,6 +152,13 @@ test("green apart, red together: main changed the same folder, so the checks run
   expect(calls.map(call => call[0])).toEqual(["update-branch", "/merge", "refs/heads"]);
 });
 
+test("an update that GitHub refused is tried again, not taken for done", async () => {
+  const { calls } = world([pull], { files: { ours: ["flows/new.ts"], theirs: ["flows/list.txt"] }, update: "Server Error (HTTP 502)" });
+  await main();
+  await main();
+  expect(calls.map(call => call[0])).toEqual(["update-branch", "update-branch"]);
+});
+
 test("GitHub does not tell the changed files: the merge goes on", async () => {
   const { calls } = world([pull], { files: null });
   await main();
