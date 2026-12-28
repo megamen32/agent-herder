@@ -157,6 +157,7 @@ pub(super) fn paged_answer(
         "coverage":if complete {"complete"} else {"partial"},"complete":complete && next.is_none(),
         "has_more":next.is_some(),"next_cursor":next,"scope":"configured_owner_instances","sources":sources});
     result[field] = json!(&rows[offset..end]);
+    lift_shared_notes(&mut result);
     Ok(result)
 }
 

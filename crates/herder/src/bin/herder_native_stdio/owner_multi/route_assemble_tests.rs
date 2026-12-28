@@ -170,6 +170,30 @@ fn paged_answer_rejects_a_foreign_cursor_and_pages_fifty() {
 }
 
 #[test]
+fn paged_answer_lifts_shared_notes_and_keeps_its_cursor() {
+    let args = Map::new();
+    let rows: Vec<Value> = (0..120).map(|i| json!({"i":i})).collect();
+    let sources = vec![
+        json!({"instance_ref":"a","result":{"limitations":["same"],"searchError":"down","complete":true}}),
+        json!({"instance_ref":"b","result":{"limitations":["same"],"searchError":"down","complete":true}}),
+    ];
+    let first = paged_answer("sessions", &args, &rows, &sources, true, "p").unwrap();
+    assert_eq!(first["limitations"], json!(["same"]));
+    assert_eq!(first["searchError"], json!("down"));
+    assert_eq!(first["sessions"].as_array().unwrap().len(), 50);
+    for source in first["sources"].as_array().unwrap() {
+        assert!(source["result"].get("limitations").is_none());
+        assert!(source["result"].get("searchError").is_none());
+    }
+    let mut next = Map::new();
+    next.insert("cursor".into(), first["next_cursor"].clone());
+    let second = paged_answer("sessions", &next, &rows, &sources, true, "p").unwrap();
+    assert_eq!(second["limitations"], json!(["same"]));
+    assert_eq!(second["searchError"], json!("down"));
+    assert_eq!(second["sessions"][0], json!({"i":50}));
+}
+
+#[test]
 fn plain_listing_totals_only_for_hits_and_indexed() {
     let args = Map::new();
     let rows = vec![json!({"id":1})];
