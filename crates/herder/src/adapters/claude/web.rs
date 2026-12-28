@@ -22,7 +22,6 @@ pub(super) fn session(row: &Value, now: &str) -> Option<Value> {
     // A session without a live container still accepts messages: nobody stopped it.
     let status = if row["connection_status"] == "connected" { "running" } else { "idle" };
     let mut value = json!({"id":id,"harness":"claude","hostId":"claude-web","status":status,
-        "turn": if status == "idle" { "ended" } else { "running" },
         "needsPermission":false,"cwd":row["session_context"]["cwd"].as_str().unwrap_or_default(),
         "title":row["title"].as_str().filter(|s| !s.is_empty()).unwrap_or("Untitled session"),
         "lastActivity":row["updated_at"].as_str().or(row["created_at"].as_str()).unwrap_or(now),

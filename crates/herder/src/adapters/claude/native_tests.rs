@@ -39,16 +39,6 @@ fn native_history_preserves_identity_and_bytes() {
 }
 
 #[test]
-fn idle_web_session_is_an_ended_turn_but_connected_is_running() {
-    let idle = session(&json!({"id":"session_idle","connection_status":"disconnected"}), "now").unwrap();
-    assert_eq!(idle["status"], "idle");
-    assert_eq!(idle["turn"], "ended");
-    let running = session(&json!({"id":"session_running","connection_status":"connected"}), "now").unwrap();
-    assert_eq!(running["status"], "running");
-    assert_eq!(running["turn"], "running");
-}
-
-#[test]
 fn event_mentions_need_parent_confirmation() {
     assert!(!web_id("session_/interrupt"));
     let child = json!({"id":"session_B","parent_session_id":"session_A","connection_status":"connected"});
