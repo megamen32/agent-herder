@@ -32,6 +32,8 @@ pub struct Runtime {
     /// owed does not block the next run, and a human reply does not clear it.
     #[serde(default)]
     pub callbacks: Vec<Intent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<super::chat_level::ChatLevel>,
     /// The settings name the app the executor works through (`idle_turn`).
     #[serde(default)]
     pub app: bool,

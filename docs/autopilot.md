@@ -73,7 +73,8 @@ The goal is kept: its run begins with the first answer in that session. A turn a
 - `model` of an account with a ChatGPT browser profile is a label of the model picker, model and level, for example
   `6.2 Sol Instant`. Every message of the autopilot to a work chat names it, a pause notice and the first message of a chat the
   task moves to as well. Without it they stay on the level the person's own turn ran on
-  (Instant, Medium or High, read from the model and thinking effort of its answer); when that is not known they go out on
+  (Instant, Medium or High, read from the model and thinking effort of its answer, and
+  remembered until their next turn); when that is not known they go out on
   herder's default, the free Instant. The questions to the summarizer and the leader do not take the level. A level above
   Instant spends the account's paid limits.
 - Every chat with an open run is read every minute, up to 5 chats a tick; of the other chats one is read a minute.
