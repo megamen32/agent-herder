@@ -232,3 +232,75 @@ use super::*;
             ["initialize", "thread/start", "turn/start"]
         );
     }
+
+
+#[test]
+fn codex_turn_start_carries_png_as_protocol_image_input() {
+    let _fixture = fixture_lock();
+    let script = fixture_server(
+        "if m == 'turn/start':\n  assert p['input'] == [{'type':'text','text':'look'}, {'type':'image','imageUrl':'data:image/png;base64,iVBORw0KGgo='}]\n  result={'turn':{'id':'turn-image'}}",
+    );
+    let fixture = fake_control(&script, Duration::from_secs(2));
+    let control = &fixture.control;
+    let target = SessionAddress { instance: control.instance().clone(), native_session_id: "thread-1".into() };
+    let file = crate::domain::attachment::InlineAttachment {
+        name: "shot.png".into(),
+        mime_type: "image/png".into(),
+        data_base64: "iVBORw0KGgo=".into(),
+    };
+    let files = [file];
+    let payload = crate::domain::adapter::SendPayload::new("look", &files).unwrap();
+    let admission = <CodexControl as crate::application::scoped_stop::BoundedNativeHandoff>::submit_bounded_payload(
+        control,
+        DispatchPlan { target, mode: SendMode::Start, expected_turn: None },
+        payload,
+        &RequestKey("image-request".into()),
+    )
+    .unwrap();
+    assert_eq!(admission.receipt.native_id, "turn-image");
+}
+
+
+#[test]
+fn codex_rejects_non_image_attachment_before_native_send() {
+    let _fixture = fixture_lock();
+    let fixture = fake_control(&fixture_server("assert False, 'native send must not be reached'"), Duration::from_secs(2));
+    let control = &fixture.control;
+    let target = SessionAddress { instance: control.instance().clone(), native_session_id: "thread-1".into() };
+    let file = crate::domain::attachment::InlineAttachment {
+        name: "notes.txt".into(),
+        mime_type: "text/plain".into(),
+        data_base64: "aGk=".into(),
+    };
+    let files = [file];
+    let payload = crate::domain::adapter::SendPayload::new("look", &files).unwrap();
+    let error = <CodexControl as crate::application::scoped_stop::BoundedNativeHandoff>::submit_bounded_payload(
+        control,
+        DispatchPlan { target, mode: SendMode::Start, expected_turn: None },
+        payload,
+        &RequestKey("file-request".into()),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        SubmitError::DefinitelyNotSent { reason } if reason == "Codex attachments accept image/* only"
+    ));
+}
+
+
+#[test]
+fn codex_text_submit_keeps_existing_input_item_byte_for_byte() {
+    let _fixture = fixture_lock();
+    let script = fixture_server(
+        "if m == 'turn/start':\n  assert p['input'] == [{'type':'text','text':'hello'}]\n  result={'turn':{'id':'turn-text'}}",
+    );
+    let fixture = fake_control(&script, Duration::from_secs(2));
+    let control = &fixture.control;
+    let target = SessionAddress { instance: control.instance().clone(), native_session_id: "thread-1".into() };
+    let result = control.submit_bounded(
+        DispatchPlan { target, mode: SendMode::Start, expected_turn: None },
+        "hello",
+        &RequestKey("text-request".into()),
+    );
+    assert_eq!(result.unwrap().receipt.native_id, "turn-text");
+}
