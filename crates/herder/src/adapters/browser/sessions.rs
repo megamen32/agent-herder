@@ -11,6 +11,7 @@ mod anchor_pause;
 pub(super) mod reread;
 mod observed;
 mod foreign_draft;
+pub(crate) use foreign_draft::notify_deepseek;
 pub(super) mod completed;
 mod normalize;
 mod reservation; pub(in crate::adapters::browser) mod handoff;
@@ -150,21 +151,27 @@ fn session(
     activity: BrowserActivity,
     remote: Option<&str>,
 ) -> Value {
+    let wait = config.session_wait(remote.unwrap_or_default());
     let status = match activity {
+        _ if wait.as_ref().is_some_and(|w| w["failed"] == true) => "failed",
+        _ if wait.is_some() => "running",
         BrowserActivity::Idle => "idle",
         BrowserActivity::Busy => "running",
         BrowserActivity::Unknown => "unknown",
     };
     let mut meta =
         json!({"pendingRemoteCreation":remote.is_none(),"browserProvider":config.provider.name()});
+    if let Some(wait) = wait { meta["wait"] = wait; }
     if let Some(route) = remote {
         meta["sourceRoute"] = json!(format!("{}{}", config.provider.origin(), config.provider.route_path(route)));
     }
     if let Some(caps) = attachment_delivery(config.provider, id, None, config.bezbrowser.is_some()) { meta["attachmentDelivery"] = caps; }
     let title = if config.provider == Provider::ChatGpt && remote.is_some_and(crate::adapters::chatgpt::dots::is_session) { "Dot" } else { title };
-    json!({"id":id,"harness":config.provider.name(),"title":title,"cwd":config.cwd,
+    let mut row = json!({"id":id,"harness":config.provider.name(),"title":title,"cwd":config.cwd,
         "hostId":config.identity.node_id,"status":status,"needsPermission":false,
-        "meta":meta})
+        "meta":meta});
+    if status == "failed" { row["failure"] = row["meta"]["wait"]["reason"].clone(); }
+    row
 }
 
 fn local_activity(draft: &Draft) -> BrowserActivity {

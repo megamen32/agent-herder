@@ -46,6 +46,7 @@ impl From<DeepSeekReadError> for RpcError {
     fn from(value: DeepSeekReadError) -> Self {
         match value {
             DeepSeekReadError::AccountMismatch | DeepSeekReadError::WrongOrigin => Self::Identity,
+            DeepSeekReadError::Paused(reason, ms) => Self::Paused(reason, ms),
             _ => Self::Unavailable,
         }
     }

@@ -6,6 +6,16 @@ use axum::{
 use herder::application::settings::indexing;
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use herder::adapters::deepseek::pace;
+
+pub(super) async fn pace_get(State(path): State<PathBuf>) -> Result<Json<pace::Limits>, StatusCode> {
+    pace::read(&path).map(Json).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+pub(super) async fn pace_set(State(path): State<PathBuf>, Json(value): Json<pace::Limits>) -> Result<Json<pace::Limits>, StatusCode> {
+    pace::save(&path, &value).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(value))
+}
 
 pub(super) async fn get(State(path): State<PathBuf>) -> Json<Value> {
     Json(indexing::read(&path))

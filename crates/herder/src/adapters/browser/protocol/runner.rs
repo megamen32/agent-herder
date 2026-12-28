@@ -111,8 +111,28 @@ impl Runner {
         if method == "watchdogObserve" {
             return watchdog::observe(config, params, self.sessions.as_mut()).await;
         }
+        if method == "getSession" && config.has_session_waits() {
+            let id = session_id(params)?;
+            if let Some(row) = Sessions::listed_row(config, id).or_else(|| Sessions::local_row(config, id).ok())
+                && row["meta"]["wait"].is_object() { return Ok(row); }
+        }
+        if let Some(wait) = config.session_wait("") && wait["readsPaused"] == true {
+            if method == "listSessions" {
+                return super::serve::busy_read(config, method, params).unwrap_or(Err(RpcError::Unavailable));
+            }
+            if method == "getSessionMessages" && params.get("recoverInputId").is_none() && params.get("confirmMessageId").is_none() {
+                Sessions::cached_route(config, session_id(params)?)?;
+                return Ok(json!({"messages":[],"index_observations":[],"wait":wait}));
+            }
+        }
         if keeps_own_anchor(config.provider, config.bezbrowser.is_some()) {
             if let Err(error) = self.hold_anchor().await {
+                if matches!(error, RpcError::Paused(..)) {
+                    if method == "listSessions" {
+                        return super::serve::busy_read(&self.config, method, params).unwrap_or(Err(error));
+                    }
+                    return Err(error);
+                }
                 match without_anchor(method, &error) {
                     NoAnchor::NotSent => return methods::cold_refusal(self.config.provider, params),
                     NoAnchor::ListKept => (),
@@ -311,6 +331,12 @@ impl Runner {
                     Err(
                         error @ (BrowserSubmitError::BeforeSend | BrowserSubmitError::Refused(_)),
                     ) => {
+                        if config.has_session_waits() {
+                            let chat = Sessions::cached_route(config, id).unwrap_or_default();
+                            if let Some((code, ms)) = config.retry_delay(&chat) {
+                                return Err(RpcError::Paused(code, ms));
+                            }
+                        }
                         result["reason"] = json!(error.refusal_reason());
                         result["ok"] = Value::Bool(false);
                         result["notSubmitted"] = Value::Bool(true);
