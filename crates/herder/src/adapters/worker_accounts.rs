@@ -448,12 +448,24 @@ fn sync(global: &Path, models: &WorkerModels, known: &Value) -> Option<String> {
         });
         for tree in trees {
             let local_file = tree.join(LOCAL);
-            if tree.join(".git").exists() && tracked(&local_file)? {
-                problems.push(format!(
-                    "{topic} ({}): .opencode/opencode.jsonc отслеживается Git, настройки не изменены",
-                    tree.display()
-                ));
-                continue;
+            if tree.join(".git").exists() {
+                match tracked(&local_file) {
+                    Ok(true) => {
+                        problems.push(format!(
+                            "{topic} ({}): .opencode/opencode.jsonc отслеживается Git, настройки не изменены",
+                            tree.display()
+                        ));
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(_) => {
+                        problems.push(format!(
+                            "{topic} ({}): не удалось проверить .opencode/opencode.jsonc в Git",
+                            tree.display()
+                        ));
+                        continue;
+                    }
+                }
             }
             if let Err(err) =
                 local(&local_file, pin).and_then(|written| exclude_written(&tree, &written))
@@ -687,5 +699,62 @@ mod tests {
         fs::write(&linked, "untouched").unwrap();
         sync(&global, &models, &Value::Null);
         assert_eq!(fs::read_to_string(linked).unwrap(), "untouched");
+    }
+
+    #[test]
+    fn tracked_project_config_is_reported_and_left_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("project");
+        let config = repo.join(LOCAL);
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(
+            &config,
+            r#"{"providers":{"opencodex":{"models":{"g":{"modelID":"main/g"}}}}}"#,
+        )
+        .unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec![
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test",
+                "add",
+                LOCAL,
+            ],
+            vec![
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test",
+                "commit",
+                "-qm",
+                "tracked config",
+            ],
+        ] {
+            assert!(Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let original = fs::read_to_string(&config).unwrap();
+        let global = tmp.path().join("global.jsonc");
+        fs::write(
+            &global,
+            r#"{"providers":{"opencodex":{"name":"GPT","models":{"g":{"modelID":"main/g"}}}}}"#,
+        )
+        .unwrap();
+        let mut models = WorkerModels::default();
+        models.accounts =
+            serde_json::from_value(json!({"pro100":{"opencodex":"p4a08eb"}})).unwrap();
+        let project = models.projects.entry("project".into()).or_default();
+        project.account = Some("pro100".into());
+        project.folder = Some(repo.display().to_string());
+
+        let problem = sync(&global, &models, &Value::Null).unwrap();
+        assert!(problem.contains("отслеживается Git"));
+        assert_eq!(fs::read_to_string(config).unwrap(), original);
     }
 }
