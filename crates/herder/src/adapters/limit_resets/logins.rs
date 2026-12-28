@@ -1,6 +1,6 @@
-//! Finds the sign-ins this host already has. Nothing here signs in anew; the
-//! only renewal is the one the Claude CLI does itself.
-use super::{Provider, listed, omniroute::{self, Router}, send};
+//! Finds the sign-ins this host already has. Nothing here signs in anew. The
+//! Claude CLI renews its own token; the one of MiniMax Code is renewed here.
+use super::{Provider, listed, minimax_login, omniroute::{self, Router}, send};
 use crate::{
     adapters::quota_providers::credential_file,
     application::{
@@ -50,14 +50,18 @@ impl Login {
         matches!(self.source, Source::ClaudeDir(_) | Source::Ready(Access::Claude { .. }))
     }
 
-    pub async fn open(&self, now: i64) -> Result<Access, Failure> {
+    pub async fn open(&self, provider: &Provider, now: i64) -> Result<Access, Failure> {
         match &self.source {
             Source::Ready(access) => Ok(access.clone()),
             Source::ClaudeDir(dir) => {
                 crate::adapters::claude::login::renew(&claude_cli(), dir).await;
                 claude_access(&json_file(&dir.join(".credentials.json")).unwrap_or_default(), dir, now)
             }
-            Source::MiniMaxFile(path) => minimax_access(json_file(path).as_ref(), now),
+            Source::MiniMaxFile(path) => {
+                let renewal = minimax_login::renew(&provider.http, &provider.ends.minimax_account, path, now).await;
+                // A token that still lives is used, whatever the renewal said.
+                minimax_access(json_file(path).as_ref(), now).map_err(|dead| minimax_reason(renewal, dead))
+            }
         }
     }
 }
@@ -101,6 +105,15 @@ fn minimax_access(auth: Option<&Value>, now: i64) -> Result<Access, Failure> {
         None => Err(Failure::new("login_required")),
         Some((expires, _)) if expires <= now => Err(Failure::new("login_expired")),
         Some((_, token)) => Ok(Access::MiniMax { token: token.into() }),
+    }
+}
+
+/// Pure: why there is no live token. A server that could not be asked, or a lock
+/// held by MiniMax Code, passes by itself; a refused renewal needs the owner.
+fn minimax_reason(renewal: Result<(), Failure>, dead: Failure) -> Failure {
+    match renewal {
+        Err(failure) if failure.reason != "auth" && failure.reason != "http_400" => failure,
+        _ => dead,
     }
 }
 
@@ -297,5 +310,12 @@ mod tests {
         assert_eq!(reason(minimax_access(None, 5)).as_deref(), Some("login_required"));
         assert_eq!(reason(minimax_access(Some(&minimax(5)), 5)).as_deref(), Some("login_expired"));
         assert_eq!(reason(minimax_access(Some(&minimax(6)), 5)), None);
+        for (renewal, expected) in [
+            (Ok(()), "login_expired"),
+            (Err(Failure::new("http_400")), "login_expired"),
+            (Err(Failure::new("provider_unreachable")), "provider_unreachable"),
+        ] {
+            assert_eq!(minimax_reason(renewal, Failure::new("login_expired")).reason, expected);
+        }
     }
 }
