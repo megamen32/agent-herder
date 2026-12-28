@@ -78,6 +78,8 @@ struct State {
     readers: Lane,
     writer: Lane,
     stats: Stats,
+    writer_try_busy_by_site: HashMap<Site, u64>,
+    openings_by_site: HashMap<Site, (u64, u64)>,
 }
 impl State {
     fn lane(&mut self, role: Role) -> &mut Lane {
@@ -89,6 +91,7 @@ impl State {
 }
 
 type Identity = (u64, u64);
+type Site = &'static std::panic::Location<'static>;
 #[cfg(unix)]
 fn identity(path: &Path) -> Option<Identity> {
     use std::os::unix::fs::MetadataExt;
@@ -140,6 +143,32 @@ pub(crate) fn store(
 
 fn busy() -> Error {
     Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY), None)
+}
+
+fn site_name(site: Site) -> String {
+    format!("{}:{}", site.file().rsplit('/').next().unwrap_or(""), site.line())
+}
+
+fn refusal_sites(by_site: &mut HashMap<Site, u64>) -> String {
+    let mut rows: Vec<_> = by_site.iter().collect();
+    rows.sort_by(|a, b| b.1.cmp(a.1).then(a.0.file().cmp(b.0.file())).then(a.0.line().cmp(&b.0.line())));
+    let line = rows.into_iter().take(3).map(|(site, count)| format!("{}={count}", site_name(site))).collect::<Vec<_>>().join(" ");
+    by_site.clear();
+    line
+}
+
+fn opening_sites(by_site: &mut HashMap<Site, (u64, u64)>) -> String {
+    let mut rows: Vec<_> = by_site.iter().collect();
+    rows.sort_by(|a, b| (b.1.0 + b.1.1).cmp(&(a.1.0 + a.1.1)).then(a.0.file().cmp(b.0.file())).then(a.0.line().cmp(&b.0.line())));
+    let line = rows.into_iter().take(5).map(|(site, (readers, writers))| format!("{}={}/{}/{}", site_name(site), readers + writers, readers, writers)).collect::<Vec<_>>().join(" ");
+    by_site.clear();
+    line
+}
+
+fn pool_line(s: Stats, opening_sites: &str, refusal_sites: &str) -> String {
+    let openings = (!opening_sites.is_empty()).then(|| format!(" open_sites={opening_sites}")).unwrap_or_default();
+    let refusals = (!refusal_sites.is_empty()).then(|| format!(" writer_try_busy_sites={refusal_sites}")).unwrap_or_default();
+    format!("authority operation=pool reader_opens={} writer_opens={} reuses={} waits={} timeouts={} writer_try_busy={}{}{}", s.reader_opens, s.writer_opens, s.reuses, s.waits, s.timeouts, s.writer_try_busy, openings, refusals)
 }
 
 #[derive(Debug, PartialEq)]
@@ -239,6 +268,7 @@ impl Sqlite {
                 Admission::Reject => {
                     if role == Role::Writer {
                         state.stats.writer_try_busy += 1;
+                        *state.writer_try_busy_by_site.entry(site).or_default() += 1;
                         let count = state.stats.writer_try_busy;
                         if count.is_power_of_two() || count.is_multiple_of(1024) {
                             drop(state);
@@ -333,18 +363,15 @@ impl Reservation {
             } else {
                 state.stats.writer_opens += 1;
             }
+            let counts = state.openings_by_site.entry(self.site).or_default();
+            if read { counts.0 += 1; } else { counts.1 += 1; }
             let s = state.stats;
-            if (s.reader_opens + s.writer_opens + s.reuses).is_multiple_of(1024) {
-                drop(state);
-                crate::application::log_queue::line(format!(
-                    "authority operation=pool reader_opens={} writer_opens={} reuses={} waits={} timeouts={} writer_try_busy={}",
-                    s.reader_opens,
-                    s.writer_opens,
-                    s.reuses,
-                    s.waits,
-                    s.timeouts,
-                    s.writer_try_busy
-                ));
+            let report = (s.reader_opens + s.writer_opens + s.reuses).is_multiple_of(1024);
+            let mut opening_counts = if report { std::mem::take(&mut state.openings_by_site) } else { HashMap::new() };
+            let mut refusal_counts = if report { std::mem::take(&mut state.writer_try_busy_by_site) } else { HashMap::new() };
+            drop(state);
+            if report {
+                crate::application::log_queue::line(pool_line(s, &opening_sites(&mut opening_counts), &refusal_sites(&mut refusal_counts)));
             }
             db
         } else {
@@ -534,6 +561,23 @@ fn observe_transactions(db: &Connection) {
             slow("transaction_rollback", Role::Writer, t, None);
         }
     })).ok();
+}
+
+#[track_caller]
+fn test_site() -> Site { std::panic::Location::caller() }
+
+#[test]
+fn site_reports_order_and_reset_for_refusals_and_openings() {
+    let (a, b) = (test_site(), test_site());
+    let mut refusals = HashMap::from([(a, 1), (b, 3)]);
+    let line = refusal_sites(&mut refusals);
+    assert!(line.find("=3").unwrap() < line.find("=1").unwrap());
+    assert!(refusals.is_empty());
+    let mut openings = HashMap::from([(a, (1, 0)), (b, (2, 1))]);
+    let line = opening_sites(&mut openings);
+    assert!(line.find("=3/2/1").unwrap() < line.find("=1/1/0").unwrap());
+    assert!(openings.is_empty());
+    assert_eq!(pool_line(Stats::default(), "", ""), "authority operation=pool reader_opens=0 writer_opens=0 reuses=0 waits=0 timeouts=0 writer_try_busy=0");
 }
 
 #[test]
