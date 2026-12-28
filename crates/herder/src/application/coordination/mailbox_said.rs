@@ -317,7 +317,8 @@ mod tests {
         let new = Heard::of(None, &listens(&fold(TOPIC), "t", 2000).remove(0));
         let read = |state: &str, failed| new.after(&status(state, 1500), failed, 2000);
         for (heard, status, expected, why) in [
-            (new, status("idle", 1000), false, "nothing since the wake"),
+            (new, status("idle", 1000), true, "provider time may be stale on first read"),
+            (new, status("running", 999), true, "provider time may precede the wake"),
             (new, status("running", 1500), true, "never read"),
             (read("running", false), status("running", 1500), false, "the same words"),
             (read("running", false), status("running", 1501), true, "newer words"),
