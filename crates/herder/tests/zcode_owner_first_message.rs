@@ -163,7 +163,7 @@ fn running_app_session_overrides_completed_index_and_accepts_one_queue_input() {
 }
 
 #[test]
-fn active_app_turn_waiting_for_approval_reports_needs_input() {
+fn running_app_session_overrides_completed_index_and_accepts_one_queue_input_while_approval_pending() {
     let fixture = private_fixture();
     let cwd = &fixture.cwd;
     let fake = Fake::spawn(&fixture.server_root(), Scenario {
@@ -186,7 +186,7 @@ fn active_app_turn_waiting_for_approval_reports_needs_input() {
 }
 
 #[test]
-fn unloaded_app_session_uses_its_completed_task_index_status() {
+fn running_app_session_overrides_completed_index_and_accepts_one_queue_input_while_runtime_unloaded() {
     let fixture = private_fixture();
     let cwd = fixture.cwd.clone();
     let fake = Fake::spawn(&fixture.server_root(), Scenario { cold: true, ..Scenario::default() });
