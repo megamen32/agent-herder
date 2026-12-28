@@ -53,7 +53,8 @@ fn lead(channel: &Channel, wake: &Wake, post: &Post, now_ms: i64) -> Option<Stri
     let here = || coordinator(channel, now_ms).filter(|id| other(id));
     let there = || {
         let finished = wake.finished.as_ref()?;
-        finished.lead.clone().filter(|_| finished.lead_is.as_ref() != Some(&session_key(channel, &post.from)))
+        let writer = |lead: &String| *lead == post.from || *lead == session_key(channel, &post.from);
+        finished.lead.clone().filter(|_| !finished.lead_is.as_ref().is_some_and(writer))
     };
     worker.or_else(here).or_else(there)
 }
@@ -163,6 +164,10 @@ mod tests {
     fn a_lead_does_not_get_its_own_letter() {
         let far = json!({"type":"join","from":"far","session":"session:far"});
         let letters = [far, letter("far", "important", "x")];
+        assert_eq!(handed_over(&topic(&letters), Some("coordinator@p")), (vec![], false));
+        // The other project knows no session of its coordinator, only the id.
+        let far = json!({"type":"join","from":"session:far","session":"s:1"});
+        let letters = [far, letter("session:far", "important", "x")];
         assert_eq!(handed_over(&topic(&letters), Some("coordinator@p")), (vec![], false));
     }
 
