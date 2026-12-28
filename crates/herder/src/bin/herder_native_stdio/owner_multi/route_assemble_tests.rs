@@ -1,6 +1,6 @@
 use super::route_assemble::{
-    WaitItem, classify_wait_status, finish_listing, merge_rows, paged_answer, source_complete,
-    wait_status_answer,
+    WaitItem, classify_wait_status, finish_listing, lift_shared_notes, merge_rows, paged_answer,
+    source_complete, wait_status_answer,
 };
 use serde_json::{Map, Value, json};
 
@@ -170,6 +170,30 @@ fn paged_answer_rejects_a_foreign_cursor_and_pages_fifty() {
 }
 
 #[test]
+fn paged_answer_lifts_shared_notes_and_keeps_its_cursor() {
+    let args = Map::new();
+    let rows: Vec<Value> = (0..120).map(|i| json!({"i":i})).collect();
+    let sources = vec![
+        json!({"instance_ref":"a","result":{"limitations":["same"],"searchError":"down","complete":true}}),
+        json!({"instance_ref":"b","result":{"limitations":["same"],"searchError":"down","complete":true}}),
+    ];
+    let first = paged_answer("sessions", &args, &rows, &sources, true, "p").unwrap();
+    assert_eq!(first["limitations"], json!(["same"]));
+    assert_eq!(first["searchError"], json!("down"));
+    assert_eq!(first["sessions"].as_array().unwrap().len(), 50);
+    for source in first["sources"].as_array().unwrap() {
+        assert!(source["result"].get("limitations").is_none());
+        assert!(source["result"].get("searchError").is_none());
+    }
+    let mut next = Map::new();
+    next.insert("cursor".into(), first["next_cursor"].clone());
+    let second = paged_answer("sessions", &next, &rows, &sources, true, "p").unwrap();
+    assert_eq!(second["limitations"], json!(["same"]));
+    assert_eq!(second["searchError"], json!("down"));
+    assert_eq!(second["sessions"][0], json!({"i":50}));
+}
+
+#[test]
 fn plain_listing_totals_only_for_hits_and_indexed() {
     let args = Map::new();
     let rows = vec![json!({"id":1})];
@@ -201,4 +225,111 @@ fn a_dated_answer_joins_the_owners_in_order_and_says_where_it_was_cut() {
 
     let cut_by_owner = answer(3, &[json!({"result":{"continue_from":"2026-12-13T13:00:00Z"}})]);
     assert_eq!(cut_by_owner["continue_from"], "2026-12-13T13:00:00Z");
+}
+
+#[test]
+fn shared_notes_lift_once_and_partial_notes_stay() {
+    let src = |result: Value| json!({"instance_ref":"i","result":result});
+    let cases = [
+        (
+            "all equal",
+            vec![
+                src(json!({"limitations":["same"],"searchError":"down","count":1})),
+                src(json!({"limitations":["same"],"searchError":"down","count":2})),
+            ],
+            Some(json!(["same"])),
+            Some(json!("down")),
+            vec![
+                json!({"instance_ref":"i","result":{"count":1}}),
+                json!({"instance_ref":"i","result":{"count":2}}),
+            ],
+        ),
+        (
+            "one differs",
+            vec![
+                src(json!({"limitations":["one"],"searchError":"down"})),
+                src(json!({"limitations":["two"],"searchError":"down"})),
+            ],
+            None,
+            Some(json!("down")),
+            vec![
+                json!({"instance_ref":"i","result":{"limitations":["one"]}}),
+                json!({"instance_ref":"i","result":{"limitations":["two"]}}),
+            ],
+        ),
+        (
+            "one source failed",
+            vec![
+                src(json!({"limitations":["same"],"searchError":"down"})),
+                json!({"instance_ref":"j","error":{"code":"source_unavailable"}}),
+            ],
+            Some(json!(["same"])),
+            Some(json!("down")),
+            vec![
+                json!({"instance_ref":"i","result":{}}),
+                json!({"instance_ref":"j","error":{"code":"source_unavailable"}}),
+            ],
+        ),
+        (
+            "single source",
+            vec![src(json!({"limitations":["only"],"searchError":"down"}))],
+            Some(json!(["only"])),
+            Some(json!("down")),
+            vec![json!({"instance_ref":"i","result":{}})],
+        ),
+        (
+            "no notes",
+            vec![src(json!({"count":1})), src(json!({"count":2}))],
+            None,
+            None,
+            vec![
+                json!({"instance_ref":"i","result":{"count":1}}),
+                json!({"instance_ref":"i","result":{"count":2}}),
+            ],
+        ),
+    ];
+    for (name, sources, limitations, search_error, expected_sources) in cases {
+        let mut answer = json!({"complete":true,"sources":sources});
+        lift_shared_notes(&mut answer);
+        assert_eq!(answer.get("limitations").cloned(), limitations, "{name}");
+        assert_eq!(answer.get("searchError").cloned(), search_error, "{name}");
+        assert_eq!(answer["sources"], json!(expected_sources), "{name}");
+        assert_eq!(answer["complete"], json!(true), "{name}");
+    }
+}
+
+#[test]
+fn finish_listing_lifts_notes_every_source_shares() {
+    let args = json!({"query":"x"});
+    let rows = vec![json!({"session_ref":"s","session_id":"s","source":"exact",
+        "first_at":"2026-12-13T07:00:00Z","score":1,"excerpt":"e"})];
+    let sources = vec![
+        json!({"instance_ref":"a","result":{"limitations":["same"],"searchError":"down",
+            "semantic":"available","complete":true,"continue_from":null}}),
+        json!({"instance_ref":"b","result":{"limitations":["same"],"searchError":"down",
+            "semantic":"available","complete":true,"continue_from":null}}),
+    ];
+    let answer = finish_listing(
+        "results",
+        true,
+        args.as_object().unwrap(),
+        &rows,
+        &sources,
+        false,
+        false,
+        1,
+    );
+    assert_eq!(answer["limitations"], json!(["same"]));
+    assert_eq!(answer["searchError"], json!("down"));
+    assert_eq!(answer["complete"], json!(false));
+    assert_eq!(answer["coverage"], json!("partial"));
+    assert_eq!(answer["semantic"], json!("available"));
+    assert_eq!(answer["total_hits"], json!(1));
+    assert_eq!(answer["has_more"], json!(false));
+    assert_eq!(answer["hits"], json!([{"session_ref":"s","excerpt":"e"}]));
+    for source in answer["sources"].as_array().unwrap() {
+        assert!(source["result"].get("limitations").is_none());
+        assert!(source["result"].get("searchError").is_none());
+        assert_eq!(source["result"]["semantic"], json!("available"));
+    }
 }
