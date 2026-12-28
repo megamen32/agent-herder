@@ -38,11 +38,24 @@ export async function fillKeys(event, ask = askHerder) {
   if (answer.updatedInput) event.input = answer.updatedInput
 }
 
+const isFile = (item) => item?.type === "file"
+
+/** A result without its pictures and files: their data is no text to look for keys in. */
+export const withoutFiles = (result) =>
+  Array.isArray(result?.content) ? { ...result, content: result.content.filter((item) => !isFile(item)) } : result
+
+/** The changed result with the pictures and files of the first one in their places. */
+export function withFiles(changed, first) {
+  if (!Array.isArray(first?.content) || !Array.isArray(changed?.content)) return changed
+  const texts = [...changed.content]
+  return { ...changed, content: first.content.map((item) => (isFile(item) ? item : texts.shift())) }
+}
+
 /** After a tool, a failed one too: marks in place of the keys. */
 export async function hideKeys(event, ask = askHerder) {
   const part = event.status === "error" ? "error" : "result"
-  const answer = await ask({ hook_event_name: "PostToolUse", tool_name: event.tool, tool_response: event[part] })
-  if (answer.updatedToolOutput) event[part] = answer.updatedToolOutput
+  const answer = await ask({ hook_event_name: "PostToolUse", tool_name: event.tool, tool_response: withoutFiles(event[part]) })
+  if (answer.updatedToolOutput) event[part] = withFiles(answer.updatedToolOutput, event[part])
 }
 
 export default {

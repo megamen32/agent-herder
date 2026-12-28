@@ -32,6 +32,12 @@ it('hides keys in a result and in the message of a failed tool',async()=>{
  await hideKeys(failed,herder({updatedToolOutput:{message:mark}}) as any);
  expect(failed.error).toEqual({message:mark});
 });
+it('keeps pictures and files of a result as they are and does not send them',async()=>{
+ const file={type:'file',uri:'data:image/png;base64,KEY',mime:'image/png'};
+ const event:any={tool:'read',status:'completed',result:{content:[{type:'text',text:'KEY'},file,{type:'text',text:'end'}]}};
+ await hideKeys(event,(async(e:any)=>({updatedToolOutput:JSON.parse(JSON.stringify(e.tool_response).replaceAll('KEY','MARK'))})) as any);
+ expect(event.result).toEqual({content:[{type:'text',text:'MARK'},file,{type:'text',text:'end'}]});
+});
 it('changes nothing without herder or with a broken answer',async()=>{
  for(const script of ['exit 1','echo nonsense','cat >/dev/null; echo null']) expect(await askHerder({},script)).toEqual({});
  const event:any={tool:'read',status:'completed',result:{content:'text'}};
