@@ -38,6 +38,12 @@ let sends = 0;
 
 // ---- the model
 function reply(text) {
+  // A chat that works through commands it writes (`@run`): one block, and the end once its output has come.
+  if (text.startsWith("[Output of your block]")) return text.includes("text-commands-ok") ? "Вывод пришёл.\n\nDONE: блок выполнен" : "Вывода нет.";
+  if (text.startsWith("@run ")) {
+    const slow = text.includes("медленно") ? "echo begun >> began.txt\nsleep 8\n" : "";
+    return "Посмотрю, где я.\n\n```run\n" + slow + "echo text-commands-ok\npwd\necho ran >> runs.txt\n```";
+  }
   if (text.includes("Извлеки из данных цель")) return "Выполнить три шага, по одному за ответ: река, дерево, планета. После третьего шага написать «ГОТОВО».";
   if (text.includes("Проверь последний результат")) {
     const result = /"executor_model_result":"((?:[^"\\]|\\.)*)"/.exec(text)?.[1] ?? "";

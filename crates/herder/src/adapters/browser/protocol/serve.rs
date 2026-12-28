@@ -84,10 +84,13 @@ impl Dispatcher for Runner {
         Runner::tab_ask(self, id).await
     }
     fn restless(&self) -> bool {
-        !self.closing.active() && self.sessions.as_ref().is_some_and(Sessions::tools_run)
+        !self.closing.active() && self.sessions.as_ref().is_some_and(|sessions| sessions.tools_run() || sessions.text_runs_wait())
     }
     async fn tick(&mut self) {
-        if !self.closing.active() && let Some(sessions) = &mut self.sessions { sessions.press_tools().await; }
+        if !self.closing.active() && let Some(sessions) = &mut self.sessions {
+            sessions.press_tools().await;
+            sessions.step_text_runs(&self.config).await;
+        }
     }
     async fn finish(&mut self) -> io::Result<()> {
         // Transport errors also reconcile the owned task before this scope ends.

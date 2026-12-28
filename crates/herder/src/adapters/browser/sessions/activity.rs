@@ -9,7 +9,8 @@ impl Sessions {
     ) -> Result<BrowserActivity, RpcError> {
         // Native state remains authoritative and does not wait behind an
         // optional observer on this sequential AHAP connection.
-        let status = self.read_activity(config, id, target).await?;
+        let read = self.read_activity(config, id, target).await?;
+        let status = self.text_status(id, read);
         observed::record(config, id, status, observed::Kind::Observed);
         let binding = self.answer_binding(config, id);
         if let Some(hint) = &mut self.answer_ready

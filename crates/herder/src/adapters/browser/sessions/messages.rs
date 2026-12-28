@@ -13,6 +13,9 @@ impl Sessions {
                 let activity = self.activity(config, remote, None).await?;
                 let mut row = session(config, id, remote, activity, Some(remote));
                 super::tasks::decorate(config, remote, &mut row);
+                if activity == BrowserActivity::Busy && let Some(reason) = Self::text_stopped(config) {
+                    row["textCommandsStopped"] = json!(reason);
+                }
                 Ok(row)
             }
             SessionId::Draft(key) => {

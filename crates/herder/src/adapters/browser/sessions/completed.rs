@@ -176,8 +176,11 @@ impl Sessions {
         } else {
             self.anchor.messages(place, session, limit).await.map_err(|e| super::read_step::anchor_failed(e))?
         };
+        // A turn that ended with a block is not over: its tab stays, and herder answers it (`text_runs`).
+        let works = self.note_text_run(config, remote, session, &rows);
         if config.provider == Provider::ChatGpt
             && config.bezbrowser.is_some()
+            && !works
             && let Some(answer) = final_answer(&rows)
             && let Ok(Some(target)) = self.saved_target(config, remote)
             && let Ok(memory) = tab_open::memory(config)

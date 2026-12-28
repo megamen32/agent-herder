@@ -129,6 +129,14 @@ fn a_task_whose_first_turn_called_nothing_starts_anew_in_a_new_chat() {
     assert_eq!((restarts(&opened(&created[0])), created[0].matches(TASK).count()), (2, 1), "{created:?}");
 }
 
+/// A chat that works through commands it writes (`/autopilot` + `@run`) calls no app by design: its answer goes to the
+/// leader, and no new chat is opened.
+#[test]
+fn a_chat_that_works_through_written_commands_is_not_started_anew() {
+    let (created, sent, asked) = first_answer(&format!("/autopilot\n@run server-100:/w\n{TASK}"), 1);
+    assert_eq!((created.len(), sent.len(), asked), (0, 0, true), "{created:?} {sent:?}");
+}
+
 #[test]
 fn a_moved_task_keeps_its_moves_when_it_starts_anew() {
     let moved = new_chat::first_message(TASK, "Тест написан", 1);
