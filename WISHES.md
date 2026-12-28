@@ -9,6 +9,7 @@
 ## Требования владельца
 
 - 2026-12-28 · Раздача дел работает во всех проектах, и для каждого проекта владелец сам задаёт всё на странице настроек.
+- 2026-12-28 · Чаты законченных дел уходят в архив сами через заданное время, продолжить их можно и после.
 
 - OpenCode background jobs keep asks, status and stall detection busy until result delivery, with age limits and no change to human message delivery.
 
