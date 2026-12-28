@@ -113,6 +113,28 @@ pub(super) fn sent_after(entry: Option<(u32,u64)>, sent_ms: Option<u64>) -> bool
     entry.is_some_and(|(_, at)| sent_ms.is_some_and(|sent| sent > at))
 }
 
+
+/// Pure age-based pause for callback-input owners. A parent that waited longer
+/// gets proportionally longer between reads, capped at 64 minutes.
+pub(super) fn pause_by_age(sent: Option<u64>, read_at: u64) -> u64 {
+    sent.map_or(960_000, |sent| (read_at.saturating_sub(sent) / 10).min(3_840_000))
+}
+
+/// Pure due rule for callback-input owners.
+pub(super) fn due_by_age(entry: Option<(u32, u64)>, now: u64, sent: Option<u64>) -> bool {
+    entry.is_none_or(|(_, read_at)| {
+        sent.is_some_and(|sent| sent > read_at)
+            || now >= read_at.saturating_add(pause_by_age(sent, read_at))
+    })
+}
+
+/// Callback-input reads are always recorded, while preserving any failure count.
+pub(super) fn settle_callback_input(key: &RegistrationKey, now: u64) {
+    let Ok(mut book) = book().lock() else { return; };
+    let failures = book.get(key).map_or(0, |(failures, _)| *failures);
+    book.insert(key.clone(), (failures, now));
+}
+
 /// One book observation for the registration keys in this owner's snapshot.
 pub(super) fn entries(keys: &std::collections::HashSet<RegistrationKey>) -> HashMap<RegistrationKey,(u32,u64)> {
     book().lock().map(|book| keys.iter().filter_map(|key| book.get(key).copied().map(|entry|(key.clone(),entry))).collect())
@@ -189,6 +211,30 @@ mod tests {
         let registered = 3;
         let reads = run_passes(registered, 50, |_, _| None);
         assert_eq!(reads.len(), registered);
+    }
+
+    #[test]
+    fn callback_pause_by_age_table() {
+        assert_eq!(pause_by_age(None, 100), 960_000);
+        assert_eq!(pause_by_age(Some(0), 300_000), 30_000);
+        assert_eq!(pause_by_age(Some(0), 36_000_000), 3_840_000);
+        assert_eq!(pause_by_age(Some(100), 100), 0);
+    }
+
+    #[test]
+    fn callback_input_read_books_an_entry() {
+        let key = RegistrationKey {
+            db: std::path::PathBuf::from("/tmp/callback-input-book-test"),
+            generation: "generation".into(),
+            principal: "owner".into(),
+            reference: "child".into(),
+            native: "native".into(),
+            parent: herder::mcp::catalog::DeliveryPeer { host_id: "node".into(), harness: "codex".into(), native_session_id: "parent".into() },
+            completion: Some(("turn".into(), None)),
+        };
+        settle_callback_input(&key, 42);
+        let keys = std::collections::HashSet::from([key.clone()]);
+        assert_eq!(entries(&keys).get(&key), Some(&(0, 42)));
     }
 
     #[test]
