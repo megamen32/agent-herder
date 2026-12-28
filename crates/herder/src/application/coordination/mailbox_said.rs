@@ -98,38 +98,12 @@ fn bounded(text: &str) -> String {
 
 /// Whether the session has ended a turn after it was woken, by its
 /// `session_status`: then all it had to say is said.
-fn activity_ms(status: &Value) -> Option<i64> {
-    crate::application::session_children::activity_ms(&status["lastActivityAt"])
-        .and_then(|at| i64::try_from(at).ok())
-}
-
-/// Whether a status can contain words not seen by the last successful read.
-/// Missing or malformed activity is read again: this gate fails open.
-pub fn has_new_words(
-    status: &Value,
-    woken_at_ms: i64,
-    last_activity_ms: Option<i64>,
-    was_running: bool,
-    needs_retry: bool,
-) -> bool {
-    if needs_retry {
-        return true;
-    }
-    let Some(activity) = activity_ms(status) else {
-        return true;
-    };
-    if activity <= woken_at_ms {
-        return false;
-    }
-    if !is_over(status, woken_at_ms) {
-        return last_activity_ms.is_none_or(|previous| activity > previous);
-    }
-    last_activity_ms.is_none_or(|previous| activity > previous || was_running)
-}
-
 pub fn is_over(status: &Value, woken_at_ms: i64) -> bool {
-    super::mailbox_cold::is_quiet(status)
-        && activity_ms(status).is_some_and(|at| at > woken_at_ms)
+    super::mailbox_cold::is_quiet(status) && activity_ms(status).is_some_and(|at| at > woken_at_ms)
+}
+
+fn activity_ms(status: &Value) -> Option<i64> {
+    crate::application::session_children::activity_ms(&status["lastActivityAt"]).and_then(|at| i64::try_from(at).ok())
 }
 
 /// The finished words of the agent on a `session_messages` page. While it still
@@ -198,25 +172,15 @@ pub struct Heard {
     tries: usize,
     /// `None` when its turn is over and read.
     next_ms: Option<i64>,
-    /// Last activity successfully read from the session status.
-    last_activity_ms: Option<i64>,
-    /// The previous successful read saw the turn still running.
-    was_running: bool,
-    /// A send failed; do not suppress the next read.
-    needs_retry: bool,
+    /// What the status showed when the words were last read and sent: the last
+    /// activity, and whether the turn was over.
+    read: Option<(i64, bool)>,
 }
 
 impl Heard {
     /// What is known about the member; a newer wake begins anew.
     pub fn of(known: Option<Self>, listen: &Listen) -> Self {
-        let first = Self {
-            woken_at_ms: listen.woken_at_ms,
-            tries: 1,
-            next_ms: Some(next_try(0, listen.woken_at_ms)),
-            last_activity_ms: None,
-            was_running: false,
-            needs_retry: false,
-        };
+        let first = Self { woken_at_ms: listen.woken_at_ms, tries: 1, next_ms: Some(next_try(0, listen.woken_at_ms)), read: None };
         known.filter(|known| known.woken_at_ms == listen.woken_at_ms).unwrap_or(first)
     }
 
@@ -224,31 +188,21 @@ impl Heard {
         self.next_ms.is_some_and(|at| at <= now_ms)
     }
 
-    pub fn last_activity_ms(&self) -> Option<i64> {
-        self.last_activity_ms
+    /// Whether the session may hold words that were not read yet. Words older
+    /// than the wake answer nothing. The end of a turn is always read, since
+    /// the last message of a running one is left out. Without a time: read.
+    pub fn has_new_words(&self, status: &Value) -> bool {
+        activity_ms(status)
+            .is_none_or(|at| at > self.woken_at_ms && self.read != Some((at, is_over(status, self.woken_at_ms))))
     }
 
-    pub fn was_running(&self) -> bool {
-        self.was_running
-    }
-
-    pub fn needs_retry(&self) -> bool {
-        self.needs_retry
-    }
-
-    /// Record a successful status read. A failed send preserves the old
-    /// activity so the next due round reads the session again.
+    /// After a try: `status` as it was read, `failed` when the session could not
+    /// be read or an answer in it could not be sent. Then all is read again.
     pub fn after(self, status: &Value, failed: bool, now_ms: i64) -> Self {
         let over = is_over(status, self.woken_at_ms);
         let next_ms = (!over || failed).then(|| next_try(self.tries, now_ms));
-        Self {
-            tries: self.tries + 1,
-            next_ms,
-            last_activity_ms: if failed { self.last_activity_ms } else { activity_ms(status) },
-            was_running: if failed { self.was_running } else { !over },
-            needs_retry: failed,
-            ..self
-        }
+        let read = activity_ms(status).filter(|_| !failed).map(|at| (at, over));
+        Self { tries: self.tries + 1, next_ms, read, ..self }
     }
 }
 
@@ -320,12 +274,12 @@ mod tests {
         let listen = listens(&fold(TOPIC), "t", 2000).remove(0);
         let first = Heard::of(None, &listen);
         assert!(!first.is_due(30_999) && first.is_due(31_000));
-        let running = json!({"status":"running","lastActivityAt":31_001});
-        let idle = json!({"status":"idle","lastActivityAt":31_001});
+        let [running, idle] = ["running", "idle"].map(|state| json!({"status":state,"lastActivityAt":31_000}));
         let second = first.after(&running, false, 31_000);
         assert!(!second.is_due(90_999) && second.is_due(91_000));
         assert!(!first.after(&idle, false, 31_000).is_due(i64::MAX), "all is read");
         assert!(first.after(&idle, true, 31_000).is_due(91_000), "the answer is still to be sent");
+        assert!(first.after(&Value::Null, true, 31_000).is_due(91_000), "an unreadable session is not asked at once again");
         assert_eq!(Heard::of(Some(second), &listen), second);
         let woken = Listen { woken_at_ms: 500_000, ..listen };
         assert_eq!(Heard::of(Some(second.after(&idle, false, 0)), &woken), Heard::of(None, &woken));
@@ -339,17 +293,22 @@ mod tests {
         assert!(line(TOPIC).unwrap().contains("\"replyTo\":1"));
         assert_eq!(line(&format!("{TOPIC}\n{}", r#"{"from":"b","text":"y","replyTo":1}"#)), None);
     }
-    #[test]
-    fn activity_gate_reads_only_new_or_ended_words() {
-        let status = |state: &str, at: i64| json!({"status": state, "lastActivityAt": at});
-        assert!(!has_new_words(&status("idle", 10), 10, None, false, false));
-        assert!(!has_new_words(&status("idle", 10), 10, Some(10), false, false));
-        assert!(has_new_words(&status("idle", 11), 10, None, false, false));
-        assert!(has_new_words(&Value::Null, 10, Some(11), false, false), "missing activity fails open");
-        assert!(has_new_words(&status("running", 11), 10, None, false, false));
-        assert!(!has_new_words(&status("running", 11), 10, Some(11), true, false));
-        assert!(has_new_words(&status("idle", 11), 10, Some(11), true, false), "running then over must be read");
-        assert!(has_new_words(&status("idle", 11), 10, Some(11), false, true), "failed send retries");
-    }
 
+    #[test]
+    fn a_session_is_read_only_when_it_may_hold_new_words() {
+        let status = |state: &str, at: i64| json!({"status":state,"lastActivityAt":at});
+        let new = Heard::of(None, &listens(&fold(TOPIC), "t", 2000).remove(0));
+        let read = |state: &str, failed| new.after(&status(state, 1500), failed, 2000);
+        for (heard, status, expected, why) in [
+            (new, status("idle", 1000), false, "nothing since the wake"),
+            (new, status("running", 1500), true, "never read"),
+            (read("running", false), status("running", 1500), false, "the same words"),
+            (read("running", false), status("running", 1501), true, "newer words"),
+            (read("running", false), status("idle", 1500), true, "the last message is finished now"),
+            (read("running", true), status("running", 1500), true, "the last try failed"),
+            (read("running", false), json!({"status":"running"}), true, "no time: read"),
+        ] {
+            assert_eq!(heard.has_new_words(&status), expected, "{why}");
+        }
+    }
 }

@@ -116,10 +116,9 @@ async fn a_slow_session_does_not_hold_the_answers_of_the_others() {
     }
 }
 
-
-/// Unchanged completed activity is checked by status only; a new activity still reads.
+/// A chat in which nothing happened costs one `session_status` per try.
 #[tokio::test(flavor = "multi_thread")]
-async fn unchanged_activity_skips_messages_but_new_activity_is_taken() {
+async fn an_unchanged_chat_is_not_read_again_and_its_answer_is_still_taken() {
     let dir = tempfile::tempdir().unwrap();
     let store = ChannelStore::new(dir.path());
     let context = Context::now("mcp:test".into()).unwrap();
@@ -133,36 +132,25 @@ async fn unchanged_activity_skips_messages_but_new_activity_is_taken() {
     file.push_str("{\"type\":\"wake\",\"from\":\"b\",\"upTo\":1,\"atMs\":1000,\"given\":[1]}\n");
     std::fs::write(&path, file).unwrap();
 
-    let calls = Mutex::new(Vec::<&'static str>::new());
-    let status_reads = Mutex::new(0usize);
-    let read = |listen: Listen, heard: Heard| {
-        let calls = &calls;
-        let status_reads = &status_reads;
-        shown(listen, heard, move |tool, _args| {
-            async move {
-                calls.lock().unwrap().push(tool);
-                if tool == "session_status" {
-                    let n = {
-                        let mut n = status_reads.lock().unwrap();
-                        *n += 1;
-                        *n
-                    };
-                    let activity = if n <= 2 { 2000 } else { 300_000 };
-                    Some(json!({"status":"running","lastActivityAt":activity}))
-                } else {
-                    Some(json!({"page":{"messages":[
-                        {"role":"assistant","text":"Answer t#1: yes"}
-                    ],"next_cursor":null}}))
-                }
-            }
-        })
+    let calls = Mutex::new(Vec::new());
+    let chat = Mutex::new((json!({"status":"running","lastActivityAt":2000}), "Looking"));
+    let ask = |tool: &'static str, _: Value| {
+        calls.lock().unwrap().push(tool);
+        let (status, words) = chat.lock().unwrap().clone();
+        std::future::ready(Some(match tool {
+            "session_status" => status,
+            _ => json!({"page":{"messages":[{"role":"assistant","text":words}],"next_cursor":null}}),
+        }))
     };
+    let read = |listen, heard| shown(listen, heard, ask);
     let mut listener = Listener::default();
-    listener.round(&store, 40_000, read).await.unwrap();
-    listener.round(&store, 100_000, read).await.unwrap();
-    listener.round(&store, 220_000, read).await.unwrap();
-    assert_eq!(*calls.lock().unwrap(), [
-        "session_status", "session_messages", "session_status", "session_status",
-        "session_messages"
-    ]);
+    for now in [40_000, 200_000, 500_000] {
+        listener.round(&store, now, read).await.unwrap();
+    }
+    assert_eq!(*calls.lock().unwrap(), ["session_status", "session_messages", "session_status", "session_status"]);
+
+    *chat.lock().unwrap() = (json!({"status":"idle","lastActivityAt":2000}), "Answer t#1: 80");
+    listener.round(&store, 2_000_000, read).await.unwrap();
+    assert_eq!(calls.lock().unwrap()[4..], ["session_status", "session_messages"]);
+    assert!(std::fs::read_to_string(&path).unwrap().contains(r#""replyTo":1"#));
 }
