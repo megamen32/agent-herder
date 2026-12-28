@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::Mutex,
-    time::Duration,
+    sync::{Mutex, MutexGuard, TryLockError},
+    time::{Duration, Instant},
 };
 
 use crate::domain::{
@@ -53,4 +53,23 @@ pub struct CodexControl {
     pub(super) process: CodexInstance,
     pub(super) timeout: Duration,
     pub(super) state: Mutex<ControlState>,
+}
+
+impl CodexControl {
+    /// The one connection of this control, waiting for another call to finish.
+    /// Many sessions share it, so a send that meets a read is ordinary, and a
+    /// refusal at that moment costs a retry a minute later. `None` when it
+    /// stays taken for the whole request allowance, or is poisoned.
+    pub(in crate::adapters::codex) fn next_turn(&self) -> Option<MutexGuard<'_, ControlState>> {
+        let started = Instant::now();
+        loop {
+            match self.state.try_lock() {
+                Ok(state) => return Some(state),
+                Err(TryLockError::Poisoned(_)) => return None,
+                Err(TryLockError::WouldBlock) => {
+                    std::thread::sleep(crate::application::lock_blip::pause(started.elapsed(), self.timeout)?);
+                }
+            }
+        }
+    }
 }

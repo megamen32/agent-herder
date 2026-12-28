@@ -320,9 +320,13 @@ where
                 ) {
                     return Ok(("task", warning));
                 }
-                // Otherwise the durable intent is the reconciliation surface.
+                // Otherwise the durable intent is the reconciliation surface. The
+                // hash of a send into a running turn covers that turn, which the
+                // caller did not name: a sure refusal of this very send is not a
+                // conflict, and calling it one loses the letter.
+                let refused = matches!(result, Ok(crate::application::reconcile::DurableDispatch::DefinitelyNotSent(_)));
                 match lookup()? {
-                    Some(hash) if conflicts(&hash) => without_warning("conflict"),
+                    Some(hash) if !refused && conflicts(&hash) => without_warning("conflict"),
                     Some(_) => without_warning(if authority
                         .get_delivery_task(&identity, &grants, &lookup_inside)?
                         .is_some()

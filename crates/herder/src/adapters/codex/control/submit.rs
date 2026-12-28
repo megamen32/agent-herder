@@ -125,7 +125,7 @@ impl CodexControl {
             }
         }
         let result = {
-            let mut state = self.state.try_lock().map_err(|_| SubmitError::DefinitelyNotSent {
+            let mut state = self.next_turn().ok_or_else(|| SubmitError::DefinitelyNotSent {
                 reason: "Codex control connection is busy or unavailable".into(),
             })?;
             if method == "turn/start" && !state.owned_threads.contains(&plan.target.native_session_id) {

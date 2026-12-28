@@ -118,6 +118,43 @@ use super::*;
         assert_eq!(settings.service_tier, None, "an unknown tier is left to the delivery policy");
     }
 
+    /// Many sessions share one connection. A send that meets another call waits
+    /// for it; only one that finds it taken all the time is refused, unsent.
+    #[test]
+    fn a_send_waits_for_the_call_that_holds_the_connection() {
+        let _fixture = fixture_lock();
+        let server = r#"if m == 'thread/read': result={'thread':{'id':'thread-1','serviceTier':'default','model':'gpt-x'}}
+ if m == 'turn/steer': result={'turnId':p['expectedTurnId']}"#;
+        let fixture = fake_control(&fixture_server(server), Duration::from_secs(2));
+        let control = &fixture.control;
+        let target = SessionAddress { instance: control.instance().clone(), native_session_id: "thread-1".into() };
+        let send = || {
+            control.submit_with_settings(
+                DispatchPlan { target: target.clone(), mode: SendMode::Current, expected_turn: Some("turn-now".into()) },
+                json!([{"type":"text","text":"letter"}]),
+                &RequestKey("letter-1".into()),
+                None,
+            )
+        };
+        let while_held = |work: &(dyn Fn() + Sync)| {
+            let held = control.state.lock().unwrap();
+            std::thread::scope(|scope| {
+                let sending = scope.spawn(work);
+                std::thread::sleep(Duration::from_millis(60));
+                drop(held);
+                sending.join().unwrap();
+            });
+        };
+        while_held(&|| assert_eq!(control.current_settings(&target).unwrap().model.as_deref(), Some("gpt-x")));
+        while_held(&|| assert_eq!(send().unwrap().receipt.native_id, "turn-now"));
+
+        let _held = control.state.lock().unwrap();
+        std::thread::scope(|scope| {
+            let refused = scope.spawn(send).join().unwrap();
+            assert!(matches!(refused, Err(SubmitError::DefinitelyNotSent { .. })), "{refused:?}");
+        });
+    }
+
     #[tokio::test]
     async fn queue_is_rejected_before_native_submission() {
         let _fixture = fixture_lock();

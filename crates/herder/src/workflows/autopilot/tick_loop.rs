@@ -57,7 +57,7 @@ impl Account {
 
     /// Pure: how the messages to a chat of this account are written.
     pub fn voice(&self) -> Voice<'_> {
-        Voice { mention: self.mention.as_deref(), model: self.model.as_deref() }
+        Voice { mention: self.mention.as_deref(), model: self.model.as_deref(), seen: None }
     }
 }
 
