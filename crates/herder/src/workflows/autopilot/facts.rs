@@ -96,14 +96,18 @@ fn pull_fact(url: &str, answer: &Value) -> Value {
     let (mut passed, mut failed, mut pending) = (0usize, Vec::new(), Vec::new());
     for (name, check) in newest {
         match check_result(check) {
-            Some("SUCCESS" | "NEUTRAL" | "SKIPPED") => passed += 1,
+            Some("SUCCESS") => passed += 1,
+            Some("NEUTRAL" | "SKIPPED") => pending.push(name),
             None | Some("PENDING" | "EXPECTED") => pending.push(name),
             Some(_) => failed.push(json!({"name": name, "detailsUrl": check["detailsUrl"].as_str().or(check["targetUrl"].as_str())})),
         }
     }
     json!({
         "url": url, "state": answer["state"], "draft": answer["isDraft"], "branch": answer["headRefName"],
-        "mergeable": answer["mergeable"], "checks": {"passed": passed, "failed": failed, "pending": pending},
+        "mergeable": answer["mergeable"],
+        "conflict": if answer["mergeable"] == "CONFLICTING" || answer["mergeStateStatus"] == "DIRTY" { json!(true) }
+            else if answer["mergeable"] == "MERGEABLE" { json!(false) } else { Value::Null },
+        "base": answer["baseRefName"], "checks": {"passed": passed, "failed": failed, "pending": pending},
     })
 }
 
@@ -143,7 +147,7 @@ pub(crate) async fn pull(url: &str, gh: &Path) -> Result<Value, String> {
         return Err("invalid PR address: expected https://github.com/OWNER/REPO/pull/N".into());
     }
     let command = tokio::process::Command::new(gh)
-        .args(["pr", "view", url, "--json", "state,isDraft,headRefName,mergeable,statusCheckRollup"])
+        .args(["pr", "view", url, "--json", "state,isDraft,headRefName,baseRefName,mergeable,mergeStateStatus,statusCheckRollup"])
         .env("GH_PROMPT_DISABLED", "1")
         .stdin(Stdio::null())
         .kill_on_drop(true)
@@ -269,8 +273,22 @@ fi
             {"name": "lint", "conclusion": "", "status": "IN_PROGRESS"}, {"context": "legacy", "state": "ERROR"}, {"name": "skip", "conclusion": "SKIPPED"},
         ]});
         let fact = pull_fact("u", &answer);
-        assert_eq!(leader_fact("u", Ok(fact))["checks"], json!({"passed": 2, "failed": ["e2e", "legacy"], "pending": ["lint"]}));
+        assert_eq!(leader_fact("u", Ok(fact))["checks"], json!({"passed": 1, "failed": ["e2e", "legacy"], "pending": ["lint", "skip"]}));
         assert_eq!(leader_fact("u", Err("offline".into())), json!({"url": "u", "state": "unknown"}));
+    }
+
+    #[test]
+    fn pull_fact_reports_conflict_base_and_unknown_mergeability() {
+        let pull = |mergeable: Value, merge_state: Value| pull_fact("u", &json!({"state":"OPEN", "mergeable":mergeable,
+            "mergeStateStatus":merge_state, "baseRefName":"main", "statusCheckRollup":[
+                {"name":"CodeRabbit", "conclusion":"NEUTRAL"}
+            ]}));
+        let conflict = pull(json!("CONFLICTING"), json!("DIRTY"));
+        assert_eq!((conflict["conflict"].clone(), conflict["base"].clone(), conflict["checks"].clone()),
+            (json!(true), json!("main"), json!({"passed":0,"failed":[],"pending":["CodeRabbit"]})));
+        assert_eq!(pull(json!("MERGEABLE"), json!("CLEAN"))["conflict"], json!(false));
+        assert_eq!(pull(Value::Null, json!("UNKNOWN"))["conflict"], Value::Null);
+        assert_eq!(pull(json!("MERGEABLE"), json!("DIRTY"))["conflict"], json!(true));
     }
     fn message(id: &str, role: Role, text: &str) -> crate::adapters::chatgpt::NormalizedMessage {
         crate::adapters::chatgpt::NormalizedMessage {

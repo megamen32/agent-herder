@@ -5,9 +5,10 @@ afterEach(() => vi.unstubAllGlobals());
 
 const pr = "https://github.com/team/project/pull/8";
 const done = { outcome: "done", result: "pushed", pr };
-const empty = { state: "OPEN", checks: { passed: 0, failed: [], pending: [] } };
-const bad = { state: "OPEN", checks: { ...empty.checks, failed: [{ name: "build", detailsUrl: "https://example.org/build" }] } };
-const good = { state: "OPEN", checks: { ...empty.checks, passed: 1 } };
+const empty = { state: "OPEN", conflict: false, base: "main", checks: { passed: 0, failed: [], pending: [] } };
+const bad = { ...empty, checks: { ...empty.checks, failed: [{ name: "build", detailsUrl: "https://example.org/build" }] } };
+const good = { ...empty, checks: { ...empty.checks, passed: 1 } };
+const neutral = { state: "OPEN", checks: { ...empty.checks, passed: 0, failed: [], pending: [] } };
 const failure = "build: https://example.org/build";
 const base = { deadlineMs: 5400000, delayMs: 300000, errors: 0, repairs: 0, base: `pushed\n${pr}\n` };
 test.each([
@@ -19,6 +20,12 @@ test.each([
   [{}, { kind: "read", pull: { ...bad, state: "MERGED" } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nall checks green` }],
   [{}, { kind: "read", pull: { ...empty, state: "CLOSED" } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nthe PR was closed` }],
   [{}, { kind: "read", pull: bad }, { move: "repair", note: failure, next: base }],
+  [{}, { kind: "read", pull: { ...empty, conflict: true, base: "main" } }, { move: "repair", note: "The PR conflicts with main: merge origin/main into the branch, keep both sides, push", next: base }],
+  [{}, { kind: "read", pull: { ...good, conflict: true, base: "main" } }, { move: "repair", note: "The PR conflicts with main: merge origin/main into the branch, keep both sides, push", next: base }],
+  [{}, { kind: "read", pull: { ...empty, conflict: null, base: "main" } }, { move: "sleep", next: { ...base, delayMs: 180000 } }],
+  [{ repairs: 2 }, { kind: "read", pull: { ...empty, conflict: true, base: "main" } }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nPR conflicts with main` }],
+  [{}, { kind: "read", pull: { ...neutral, conflict: true, base: "main" } }, { move: "repair", note: "The PR conflicts with main: merge origin/main into the branch, keep both sides, push", next: base }],
+  [{}, { kind: "read", pull: neutral }, { move: "sleep", next: { ...base, delayMs: 180000 } }],
   [{ repairs: 2 }, { kind: "read", pull: bad }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nFailed checks:\n${failure}` }],
   [{}, { kind: "repaired", outcome: "not_done", result: "tests fail" }, { move: "finish", outcome: "not_done", result: "tests fail" }],
   [{}, { kind: "repaired", outcome: "done", result: "again" }, { move: "sleep", next: { ...base, repairs: 1, delayMs: 180000 } }],
@@ -54,6 +61,16 @@ test("repair the same PR and follow the new head", async () => {
   expect(asked).toHaveLength(2);
   for (const text of ["do a", pr, failure, "same branch"]) expect(asked[1].prompt).toContain(text);
   expect(answer.result).toContain("all checks green");
+});
+
+test("repair a conflict and finish after the fake GitHub reports green", async () => {
+  const conflict = { ...neutral, conflict: true, base: "main" };
+  const green = { ...good, conflict: false, base: "main" };
+  const { answer, asked, git } = await follow([conflict, green], [done, done]);
+  expect(asked).toHaveLength(2);
+  expect(asked[1].prompt).toContain("The PR conflicts with main");
+  expect(git).toHaveBeenCalledTimes(2);
+  expect(answer).toMatchObject({ outcome: "done", result: expect.stringContaining("all checks green") });
 });
 
 test("stop after two repairs", async () => {
