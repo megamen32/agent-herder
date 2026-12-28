@@ -103,3 +103,82 @@ fn the_hand_out_works_on_the_shared_list_itself() {
     assert!(trials[1].get("startedMs").is_none() && trials[1].get("finished").is_none(), "{file}");
     assert_eq!((&item["state"], &item["assignee"]), (&json!("blocked"), &json!("lead")), "{list}");
 }
+
+/// A route of one Dot (a member of the mail bound in "roadmap"), then a model
+/// place that does not exist. Short member limits come as named run args.
+fn with_a_dot(f: &Fixture) {
+    let models = json!({"sizes":{"S":["Dot","Nobody"]},
+        "places":{"Dot":{"members":["pro100-dot"]},"Nobody":{"instance":"no-such-instance","model":"none"}}});
+    fs::create_dir(f.root.join("channels")).unwrap();
+    fs::write(f.root.join("channels/worker-models.json"), models.to_string()).unwrap();
+}
+
+fn run_hand_out(call: &mut dyn FnMut(&str, serde_json::Value) -> serde_json::Value, args: serde_json::Value,
+    mut meanwhile: impl FnMut(&mut dyn FnMut(&str, serde_json::Value) -> serde_json::Value)) -> serde_json::Value {
+    let source = include_str!("../../workflows/hand-out.ts");
+    call("workflow_save", json!({"name":"hand-out","source":source,"triggers":[]}));
+    let started = call("workflow_run", json!({"name":"hand-out","args":args.to_string()}));
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let run = call("workflow_status", json!({"run_id":started["run_id"]}))["run"].clone();
+        if matches!(run["state"].as_str(), Some("completed" | "failed")) || Instant::now() > deadline {
+            return run;
+        }
+        meanwhile(&mut *call);
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn letters_to_the_dot(f: &Fixture, tag: &str) -> usize {
+    let file = fs::read_to_string(f.root.join("channels/topics/roadmap.jsonl")).unwrap();
+    file.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|row| row["to"] == json!(["pro100-dot"]) && row["tag"] == tag).count()
+}
+
+#[test]
+fn a_dot_gets_the_item_by_one_letter_and_closes_it() {
+    let f = Fixture::new_in(&std::env::temp_dir());
+    with_a_dot(&f);
+    let (_server, mut owner, _) = start_opencode_fixture(&f);
+    let mut call = |name: &str, args| call_opencode_fixture(&mut owner.0, name, args);
+    call("mailbox_join", json!({"topic":"roadmap","me":"pro100-dot","session":"session:pro100-dot"}));
+    call("goal_set", json!({"me":"lead","topic":"plan","cwd":f.root,"id":"one","text":"Fix hand_out.rs startable","size":"S","state":"open"}));
+    let mut said = 0;
+    let run = run_hand_out(&mut call, json!({"lookMs":100}), |call| {
+        let item = call("goal_list", json!({"topic":"plan"}))["tasks"][0].clone();
+        if item["assignee"] != "pro100-dot" || said == 2 { return; }
+        // The Dot does what the letter says: active, then done with the result.
+        let state = if said == 0 { json!({"state":"active"}) } else { json!({"state":"done","note":"checked by hand"}) };
+        let mut args = json!({"me":"pro100-dot","topic":"plan","id":"one"});
+        args.as_object_mut().unwrap().extend(state.as_object().unwrap().clone());
+        call("goal_set", args);
+        said += 1;
+    });
+    assert_eq!(run["result"], json!([{"id":"one","outcome":"done"}]), "{run}");
+    let item = call("goal_list", json!({"topic":"plan","all":true}))["tasks"][0].clone();
+    assert_eq!(item["state"], "done", "{item}");
+    assert!(item["note"].as_str().unwrap().contains("checked by hand"), "{item}");
+    assert_eq!(letters_to_the_dot(&f, "important"), 1, "exactly one letter, in the topic where the Dot is bound");
+}
+
+#[test]
+fn a_silent_dot_gives_the_item_to_the_next_place() {
+    let f = Fixture::new_in(&std::env::temp_dir());
+    with_a_dot(&f);
+    let (_server, mut owner, _) = start_opencode_fixture(&f);
+    let mut call = |name: &str, args| call_opencode_fixture(&mut owner.0, name, args);
+    call("mailbox_join", json!({"topic":"roadmap","me":"pro100-dot","session":"session:pro100-dot"}));
+    call("goal_set", json!({"me":"lead","topic":"plan","cwd":f.root,"id":"one","text":"Fix hand_out.rs startable","size":"S","state":"open"}));
+    let run = run_hand_out(&mut call, json!({"takeMs":300,"lookMs":100}), |_| {});
+    // The model place does not exist, so nobody answers there either.
+    assert_eq!(run["result"], json!([{"id":"one","outcome":"lost"}]), "{run}");
+    let file = fs::read_to_string(f.root.join("channels/topics/plan.jsonl")).unwrap();
+    let rows: Vec<serde_json::Value> = file.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let given = rows.iter().position(|row| row["assignee"] == "pro100-dot").expect(&file);
+    let back = rows.iter().position(|row| row["from"].as_str().is_some_and(|from| from.starts_with("herder-hands-"))
+        && row["note"].as_str().is_some_and(|note| note.contains("pro100-dot did not take it"))).expect(&file);
+    assert!(given < back, "{file}");
+    assert_eq!((letters_to_the_dot(&f, "important"), letters_to_the_dot(&f, "log")), (1, 1), "the request, then that it went on");
+    let item = call("goal_list", json!({"topic":"plan"}))["tasks"][0].clone();
+    assert_eq!((&item["state"], &item["assignee"]), (&json!("blocked"), &json!("lead")), "{item}");
+}

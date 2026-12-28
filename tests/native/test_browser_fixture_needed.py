@@ -88,10 +88,11 @@ class Needed(unittest.TestCase):
         self.assertEqual(workflow.count("npm run build:core"),1)
 
     def test_workflow_receipt_fixture_uses_same_static_browser_lane(self):
-        for f in ("src/web-ui/workflow-api.ts", "src/web-ui/workflow-screen.tsx", "tests/native/web_ui_workflow_run_receipt.mjs", "tests/workflow-web-ui.test.tsx"):
+        for f in ("src/web-ui/workflow-api.ts", "src/web-ui/workflow-screen.tsx", "tests/native/web_ui_workflow_first_screen.mjs", "tests/native/web_ui_workflow_run_receipt.mjs", "tests/workflow-web-ui.test.tsx"):
             self.assertTrue(m.permission_needed([f], []), f)
         self.assertFalse(m.needed(["src/web-ui/workflow-screen.tsx"], []))
         workflow=(ROOT / ".github/workflows/fleet-session-browser.yml").read_text()
+        self.assertEqual(workflow.count("node tests/native/web_ui_workflow_first_screen.mjs | tee"),1)
         self.assertEqual(workflow.count("node tests/native/web_ui_workflow_run_receipt.mjs | tee"),1)
         self.assertEqual(workflow.count("npm run build:core"),1)
 
