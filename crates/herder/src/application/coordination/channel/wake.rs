@@ -21,6 +21,14 @@ pub const FULL_CHARS: usize = super::model::MAX_TEXT_BYTES;
 /// Delays after a failed delivery; then the wake is given up and recorded.
 const RETRY_MS: [i64; 5] = [60_000, 300_000, 900_000, 1_800_000, 3_600_000];
 
+/// Refusal streaks become coordinator-visible after fifteen minutes.
+pub const REFUSAL_ALERT_MS: i64 = 15 * 60_000;
+
+/// Pure alert gate: one alert per streak, reset by a successful wake.
+pub fn should_alert(first_failed_ms: i64, now_ms: i64, told: bool) -> bool {
+    !told && now_ms.saturating_sub(first_failed_ms) >= REFUSAL_ALERT_MS
+}
+
 /// The delivery code for "it may have been sent".
 pub const OUTCOME_UNKNOWN: &str = "outcome_unknown";
 
@@ -245,6 +253,14 @@ pub fn after_delivery(pending: Option<Pending>, outcome: Result<(), &str>, now_m
             retry_at_ms: now_ms.saturating_add(*delay),
         }),
         _ => Step::Record(Some(reason.into())),
+    }
+
+    #[test]
+    fn repeated_refusal_alert_stays_silent_until_the_fifteen_minute_mark() {
+        assert!(!should_alert(0, 14 * 60_000, false));
+        assert!(should_alert(0, 15 * 60_000, false));
+        assert!(!should_alert(0, 16 * 60_000, true));
+        assert!(!should_alert(16 * 60_000, 16 * 60_000, false));
     }
 }
 
