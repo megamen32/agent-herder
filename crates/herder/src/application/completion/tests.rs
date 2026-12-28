@@ -319,3 +319,18 @@ fn busy_deferral_requires_an_exact_due_unsettled_free_row() {
         assert_eq!(can_defer_busy(&record, &SessionRef(parent.into()), now), expected);
     }
 }
+
+#[test]
+fn only_explicitly_unsettled_cloud_rows_are_refused_without_store_lookup() {
+    for (parent, unsettled, expected) in [
+        ("claude-web:parent", Some(true), true),
+        ("claude-web:parent", Some(false), false),
+        ("claude-web:parent", None, false),
+        ("callback-parent:opencode:host:parent", Some(true), false),
+    ] {
+        let mut record = busy_fixture_record();
+        record.item.parent = SessionRef(parent.into());
+        record.cloud_dispatch_unsettled = unsettled;
+        assert_eq!(must_refuse_unsettled_cloud(&record), expected);
+    }
+}
