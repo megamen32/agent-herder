@@ -31,7 +31,7 @@ impl RequestId {
     fn from_headers(request: &Request) -> Self {
         Self {
             id: uuid::Uuid::new_v4().simple().to_string(),
-            host: clean(request.headers().get("host").and_then(|value| value.to_str().ok())),
+            host: clean_host(request.headers().get("host").and_then(|value| value.to_str().ok())),
             agent: clean_agent(request.headers().get("user-agent").and_then(|value| value.to_str().ok())),
             origin_host: clean_origin_host(request.headers().get("origin").and_then(|value| value.to_str().ok())),
             origin_rejected: false,
@@ -46,8 +46,11 @@ impl RequestId {
             .unwrap_or_else(|| Self::from_headers(request))
     }
 
-    pub(crate) fn origin_rejected(mut self, rejected: bool) -> Self {
-        self.origin_rejected = rejected;
+    pub(crate) fn origin_rejected(mut self, rejected: Option<&str>) -> Self {
+        self.origin_rejected = rejected.is_some();
+        if let Some(value) = rejected {
+            self.origin_host = clean_origin_host(Some(value));
+        }
         self
     }
 
@@ -94,6 +97,10 @@ fn clean_agent(value: Option<&str>) -> String {
     clean(value.and_then(|value| value.split_whitespace().next()))
 }
 
+fn clean_host(value: Option<&str>) -> String {
+    clean(value.map(|value| value.rsplit_once('@').map_or(value, |(_, host)| host)))
+}
+
 fn clean_origin_host(value: Option<&str>) -> String {
     let Some(value) = value else { return "none".into(); };
     let authority = value
@@ -102,7 +109,7 @@ fn clean_origin_host(value: Option<&str>) -> String {
         .split(['/', '?', '#'])
         .next()
         .unwrap_or_default();
-    clean(Some(authority))
+    clean_host(Some(authority))
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for RequestId {
@@ -185,6 +192,11 @@ mod tests {
             "foreign.example:443"
         );
         assert_eq!(clean_origin_host(None), "none");
+        assert_eq!(
+            clean_origin_host(Some("https://user:secret@foreign.example/x")),
+            "foreign.example"
+        );
+        assert_eq!(clean_host(Some("user:secret@foreign.example")), "foreign.example");
     }
 
     #[test]

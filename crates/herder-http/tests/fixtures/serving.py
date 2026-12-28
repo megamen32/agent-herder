@@ -365,6 +365,7 @@ def oauth_lock():
         assert status == 403, status
         watch(headers, "mcp_entry", status, "host_or_origin_rejected", route="/mcp",
               fields={"host": "agent.bezrabotnyi.com", "agent": "none", "origin_host": "foreign.example"})
+        sensitive.append("fixture-private-secret")
         bad_headers = (("Host", "127.0.0.1:18787"), ("User-Agent", "python-httpx/0.27"),
                        ("Origin", origin), ("Authorization", "Bearer fixture-private-secret"),
                        ("Accept", "application/json, text/event-stream"), ("Content-Type", "application/json"))
@@ -372,7 +373,13 @@ def oauth_lock():
         assert status == 403, status
         watch(headers, "mcp_entry", status, "host_or_origin_rejected", route="/mcp",
               fields={"host": "127.0.0.1:18787", "agent": "python-httpx/0.27"})
-        assert "fixture-private-secret" not in json.dumps(stderr.events())
+        multi_origin = (("Host", "agent.bezrabotnyi.com"), ("Origin", origin),
+                        ("Origin", "https://foreign.example"))
+        status, headers, _ = request("POST", "/mcp", multi_origin, initialize)
+        assert status == 403, status
+        watch(headers, "mcp_entry", status, "host_or_origin_rejected", route="/mcp",
+              fields={"host": "agent.bezrabotnyi.com", "agent": "none",
+                      "origin_host": "foreign.example"})
 
         for value, reason in [("Bearer", "malformed_authorization"), ("Bearer " + placeholder, "placeholder_credential"),
                               ("Bearer " + unknown_bearer, "bearer_rejected")]:
