@@ -14,13 +14,14 @@ use std::path::PathBuf;
 const KEPT_KEYS: usize = 1000;
 const LONGEST_KEY: usize = 16 * 1024;
 /// Arguments that say a tool runs a command or works on a file.
-const PLACES: [&str; 6] = [
+const PLACES: [&str; 7] = [
     "command",
     "cmd",
     "file_path",
     "path",
     "notebook_path",
     "filePath",
+    "patchText",
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

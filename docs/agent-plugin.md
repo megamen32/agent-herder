@@ -18,13 +18,17 @@ The shapes are a copy of BezHands' `found_key_shapes.json`; change them there. T
 `$XDG_RUNTIME_DIR/agent-herder-found-keys.json`: in memory, for this user only, gone after a restart of the machine.
 Then a tool call with an old mark is refused and says to read the place again. In doubt the text stays visible.
 
-Checked 28.12.2026 on Codex 0.170 and 0.180 and Claude Code 2.1.358 with a made-up model behind them. What the harnesses do
-not allow:
+OpenCode has no such plugin; its integration (`integrations/opencode/agent-herder-autopilot.js`) runs the same script
+of the plugin from herder's checkout, with the same answers.
+
+Checked 28.12.2026 on Codex 0.170 and 0.180, Claude Code 2.1.358 and OpenCode 1.19.6 with a made-up model behind them.
+What the harnesses do not allow:
 
 - Claude Code: a hook cannot change the result of a command that **failed**, so a key printed by it is visible.
 - Claude Code compares `old_string` of `Edit` with the file before the hook runs, so an edit of the very line with the
   mark is refused. A command, `Write`, or a mark in `new_string` alone works.
-- Codex: a result with a hidden key comes without its exit code, and inside a script of code mode the call throws an
+- Codex hides a result everywhere only by `decision: "block"` with a reason; `continue: false` leaves it visible inside
+  a script of code mode. So a result with a hidden key comes without its exit code, and in such a script the call throws an
   error that holds the text. The text says that the call has run.
 
 ## Install
