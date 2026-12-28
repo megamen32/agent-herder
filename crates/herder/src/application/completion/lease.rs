@@ -15,7 +15,7 @@ impl<F: Fn() -> u64> CompletionCore<F> {
         if cloud_callback(&record) {
             // The CLI does not send an idempotency key. A restart can lose
             // the acknowledgement after the parent has received the message.
-            if record.cloud_dispatch_unsettled == Some(true)
+            if must_refuse_unsettled_cloud(&record)
                 || (record.cloud_dispatch_unsettled.is_none()
                     && record.attempts > 0
                     && self.legacy_unsettled_cloud_dispatch(&key, record.ready_at)?)
