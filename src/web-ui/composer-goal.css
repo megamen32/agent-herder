@@ -4,5 +4,5 @@
   margin: 0 0 6px;
   padding: 3px 12px;
   color: var(--text-2);
-  font-size: 12px;
+  font-size: var(--text-xs);
 }

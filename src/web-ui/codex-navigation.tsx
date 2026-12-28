@@ -1,72 +1,100 @@
 import * as React from "react";
-import { LOGS_PAGE_HREF, LOGS_NEW_TAB_LABEL, LogsPage } from "./logs-console.js";
-import type { WorkSection } from "./session-metadata.js";
 
-export { LOGS_PAGE_HREF, LOGS_NEW_TAB_LABEL } from "./logs-console.js";
+/** Разделы сайта: название, пояснение и место в меню. Чистые данные, общие для меню и заголовков. */
+export type SectionId = "chat" | "unfinished" | "workflows" | "jobs" | "search" | "machines" | "statistics" | "quota" | "logs" | "projects" | "settings";
 
-/** Страницы со своим адресом, которые не поднимают рабочее место с чатами. */
-export function standalonePage(search: string): React.ReactElement | null {
-  switch (new URLSearchParams(search).get("page")) {
-    case "logs": return <LogsPage />;
-    default: return null;
-  }
+export const SECTIONS: Record<SectionId, { label: string; lead: string }> = {
+  chat: { label: "Чаты", lead: "Разговоры с агентами на всех машинах." },
+  unfinished: { label: "Дела", lead: "Что делают агенты, что застряло и что ждёт вашего решения." },
+  workflows: { label: "Процессы", lead: "Сценарии, которые пастух запускает и доводит до конца сам." },
+  jobs: { label: "Расписание", lead: "Что запустится само и что уже выполнено в фоне." },
+  search: { label: "Поиск", lead: "По словам и смыслу во всех разговорах с агентами." },
+  machines: { label: "Машины", lead: "Где работают агенты и есть ли с ними связь." },
+  statistics: { label: "Статистика", lead: "Сколько работали агенты, на каких моделях и как долго." },
+  quota: { label: "Лимиты", lead: "Сколько осталось у подписок и на что ушло." },
+  logs: { label: "Журнал", lead: "Что происходит внутри пастуха прямо сейчас." },
+  projects: { label: "Проекты", lead: "Какие модели и среды можно запускать в каждом проекте." },
+  settings: { label: "Настройки", lead: "Как пастух раздаёт дела и что ему разрешено." },
+};
+
+export type NavigationId = SectionId | "new" | "menu";
+/** Порядок меню. Между группами отступ. */
+export const NAVIGATION_GROUPS: readonly (readonly NavigationId[])[] = [
+  ["new", "chat", "unfinished", "workflows", "jobs"],
+  ["search", "machines", "statistics", "quota", "logs"],
+  ["projects", "settings", "menu"],
+];
+/** На телефоне внизу помещаются пять кнопок, остальное открывает «Ещё». */
+export const PHONE_NAVIGATION: readonly NavigationId[] = ["chat", "unfinished", "new", "workflows", "menu"];
+export const phoneMenuSections = (): SectionId[] =>
+  NAVIGATION_GROUPS.flat().filter((id): id is SectionId => id in SECTIONS && !PHONE_NAVIGATION.includes(id));
+
+/** Какой пункт меню подсветить для адреса страницы. */
+export function sectionOfPage(page: string): SectionId {
+  if (page in SECTIONS) return page as SectionId;
+  return ["harnesses", "hooks"].includes(page) ? "settings" : "chat";
+}
+export const sectionHref = (id: SectionId, path = "/"): string => id === "chat" ? path : `${path}?page=${id}`;
+
+export const SETTINGS_TABS = ["projects", "settings", "harnesses", "hooks"] as const;
+export const AUTOMATION_PAGES = ["autocontinue", "autopilot", "launch-policy"] as const;
+export type HerderPage = SectionId | (typeof SETTINGS_TABS)[number] | (typeof AUTOMATION_PAGES)[number];
+
+/** Что открыто на адресе страницы. Всегда открыт ровно один экран. */
+export const screensOf = (page: HerderPage) => ({
+  work: (["workflows", "unfinished", "logs"] as const).find(item => item === page),
+  settingsTab: SETTINGS_TABS.find(item => item === page),
+  automation: AUTOMATION_PAGES.find(item => item === page),
+  search: page === "search", fleet: page === "machines", jobs: page === "jobs", statistics: page === "statistics", quota: page === "quota",
+});
+
+/** Заголовок экрана: одинаковый на всех страницах. Свои title и lead нужны только вложенным экранам. */
+export function PageHead({ section, title, lead, children }: { section?: SectionId; title?: string; lead?: React.ReactNode; children?: React.ReactNode }) {
+  const own = section && SECTIONS[section];
+  const text = lead ?? own?.lead;
+  return <header className="page-head">
+    <div><h1>{title ?? own?.label}</h1>{text && <p>{text}</p>}</div>
+    {children && <div className="page-actions">{children}</div>}
+  </header>;
+}
+
+/** Экран раздела: своя прокрутка, общая ширина и заголовок. */
+export function PageFrame({ section, label, children }: { section?: SectionId; label?: string; children: React.ReactNode }) {
+  return <section className={`page-scroll${section ? ` page-${section}` : ""}`} aria-label={label ?? (section && SECTIONS[section].label)}>
+    <div className="page">{section && <PageHead section={section} />}{children}</div>
+  </section>;
 }
 
 type NavigationProps = {
-  active: "chat" | "jobs" | "workflows" | "unfinished" | "statistics" | "machines" | "search" | "projects" | "settings" | "logs";
+  active: SectionId;
   chatsOpen: boolean;
   menuOpen: boolean;
-  onSettings: () => void;
-  onChat: () => void;
+  onSection: (id: SectionId) => void;
   onNew: () => void;
-  onJobs: () => void;
-  onWorkSection: (section: WorkSection) => void;
-  onStatistics: () => void;
-  onMachines: () => void;
-  onSearch: () => void;
-  onProjects: () => void;
   onMenu: () => void;
 };
 
-const paths = {
-  chat: "M3 10 12 3l9 7v10H15v-6H9v6H3Z",
+const paths: Record<NavigationId, string> = {
+  chat: "M4 5h16v11H11l-5 4v-4H4Z",
   new: "M12 5v14M5 12h14",
-  jobs: "M8 4H5v17h14V4h-3M8 3h8v4H8ZM8 12h8M8 16h5",
+  jobs: "M4 6h16v14H4ZM4 10h16M8 3v5M16 3v5M12 13v3l2 1",
   workflows: "M5 5h5v5H5ZM14 5h5v5h-5ZM9 15h6v5H9ZM10 7.5h4M16.5 10v3.5H12M7.5 10v3.5H12",
-  unfinished: "M12 3a9 9 0 1 0 9 9M12 7v5l3 2M16 4h5v5",
+  unfinished: "M4 6l1.5 1.5L8 5M4 12.5 5.5 14 8 11.5M4 19l1.5 1.5L8 18M12 6.5h8M12 13h8M12 19.5h8",
   statistics: "M4 20V12M10 20V4M16 20V9M22 20H2",
   machines: "M3 4h18v12H3ZM8 21h8M12 16v5",
   search: "M10.5 3a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15ZM16 16l5 5",
   projects: "M3 6h7v6H3ZM14 6h7v6h-7ZM3 16h7v4H3ZM14 16h7v4h-7Z",
   settings: "M4 6h16M4 12h16M4 18h16M8 3v6M16 9v6M10 15v6",
+  quota: "M4 18a8 8 0 1 1 16 0M12 18l4-6",
   logs: "M4 4h16v12H4ZM8 20h8M12 16v4M7 8h10M7 12h6",
   menu: "M4 6h16M4 12h16M4 18h16",
 };
 
-// Каждому разделу — свой адрес (?page=<раздел>): ссылку можно открыть в новой
-// вкладке или в отдельном окне, а адресная строка всегда отражает экран.
-const pageHref = (page: "chat" | "projects" | "machines" | "search" | "jobs" | "workflows" | "unfinished" | "statistics" | "logs" | "settings"): string => {
-  const url = new URL(window.location.href);
-  if (page === "chat") url.searchParams.delete("page"); else url.searchParams.set("page", page);
-  url.hash = "";
-  return `${url.pathname}${url.search}`;
-};
+const labelOf = (id: NavigationId): string => id === "new" ? "Новый чат" : id === "menu" ? "Ещё" : SECTIONS[id].label;
 
 export function CodexNavigation(props: NavigationProps) {
-  const items: Array<{ id: keyof typeof paths; label: string; shortLabel?: string; action: () => void; href?: string }> = [
-    { id: "chat", label: "Чаты", action: props.onChat, href: pageHref("chat") },
-    { id: "new", label: "Новый чат", action: props.onNew },
-    { id: "projects", label: "Проекты", action: props.onProjects, href: pageHref("projects") },
-    { id: "machines", label: "Машины", action: props.onMachines, href: pageHref("machines") },
-    { id: "search", label: "Поиск", action: props.onSearch, href: pageHref("search") },
-    { id: "jobs", label: "Запланированные задачи", shortLabel: "Задачи", action: props.onJobs, href: pageHref("jobs") },
-    { id: "workflows", label: "Рабочие процессы", shortLabel: "Процессы", action: () => props.onWorkSection("workflows"), href: pageHref("workflows") },
-    { id: "unfinished", label: "Общий список дел", shortLabel: "Дела", action: () => props.onWorkSection("unfinished"), href: pageHref("unfinished") },
-    { id: "statistics", label: "Статистика", action: props.onStatistics, href: pageHref("statistics") },
-    { id: "logs", label: LOGS_NEW_TAB_LABEL, shortLabel: "Логи", action: () => window.open(LOGS_PAGE_HREF, "_blank", "noopener"), href: LOGS_PAGE_HREF },
-    { id: "settings", label: "Настройки", action: props.onSettings, href: pageHref("settings") },
-    { id: "menu", label: "Ещё", action: props.onMenu },
-  ];
+  const run = (id: NavigationId) => id === "new" ? props.onNew() : id === "menu" ? props.onMenu() : props.onSection(id);
+  const items = NAVIGATION_GROUPS.flat().map(id => ({ id, label: labelOf(id), action: () => run(id) }));
   const dialog = React.useRef<HTMLDialogElement>(null);
   const [query, setQuery] = React.useState("");
   const matches = items.filter(item => item.label.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
@@ -89,25 +117,23 @@ export function CodexNavigation(props: NavigationProps) {
     dialog.current?.close();
     action();
   };
+  const entry = (id: NavigationId, index: number, group: number) => {
+    const label = labelOf(id);
+    const selected = id === "menu" ? props.menuOpen : id === props.active && (id !== "chat" || props.chatsOpen);
+    const className = `nav-item nav-item-${id}${id === "menu" ? " nav-menu-toggle" : ""}${group > 0 && index === 0 ? " nav-gap" : ""}${PHONE_NAVIGATION.includes(id) ? " nav-on-phone" : ""}${selected ? " active" : ""}`;
+    const content = <><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d={paths[id]} /></svg><span className="nav-label">{label}</span></>;
+    const order = { "--phone-order": PHONE_NAVIGATION.indexOf(id) } as React.CSSProperties;
+    if (id === "new" || id === "menu") return <button key={id} type="button" style={order} aria-expanded={id === "menu" ? props.menuOpen : undefined} className={className} onClick={() => run(id)}>{content}</button>;
+    // Настоящая ссылка: обычный клик переключает экран без перезагрузки,
+    // а средний клик / «открыть в новой вкладке» открывает раздел по адресу.
+    return <a key={id} href={sectionHref(id, window.location.pathname)} style={order} aria-current={selected ? "page" : undefined} aria-controls={id === "chat" ? "herder-chat-list" : undefined} className={className}
+      onClick={(event) => { if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); run(id); }}>{content}</a>;
+  };
   return <><nav className="codex-navigation" aria-label="Основная навигация">
-    <div className="codex-navigation-items">{items.map((item) => {
-      const selected = item.id === "chat"
-        ? props.active === "chat" && props.chatsOpen
-        : item.id === "menu"
-          ? props.menuOpen
-          : item.id === props.active;
-      const className = `nav-item-${item.id} ${item.id === "menu" ? "nav-menu-toggle " : ""}${selected ? "active" : ""}`;
-      const icon = <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d={paths[item.id]} /></svg>;
-      const label = <span className="nav-label">{item.shortLabel ?? item.label}</span>;
-      const href = item.href;
-      if (href === undefined) return <button key={item.id} type="button" title={item.label} aria-label={item.label} aria-controls={item.id === "chat" ? "herder-chat-list" : undefined} aria-expanded={item.id === "chat" ? props.chatsOpen : item.id === "menu" ? props.menuOpen : undefined} aria-pressed={item.id === "menu" ? undefined : selected} className={className} onClick={item.action}>{icon}{label}</button>;
-      if (item.id === "logs") return <a key={item.id} href={href} target="_blank" rel="noopener" title={item.label} aria-label={item.label} className={className}>{icon}{label}</a>;
-      // Настоящая ссылка: обычный клик переключает экран без перезагрузки,
-      // а средний клик / «открыть в новой вкладке» открывает раздел по адресу.
-      return <a key={item.id} href={href} title={item.label} aria-label={item.label} aria-controls={item.id === "chat" ? "herder-chat-list" : undefined} aria-expanded={item.id === "chat" ? props.chatsOpen : undefined} aria-current={selected ? "page" : undefined} className={className} onClick={(event) => { if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); item.action(); }}>{icon}{label}</a>;
-    })}</div>
+    <div className="nav-brand"><img src="/assets/herder-icon.svg" alt="" />Пастух</div>
+    <div className="codex-navigation-items">{NAVIGATION_GROUPS.map((group, number) => group.map((id, index) => entry(id, index, number)))}</div>
     <button type="button" className="command-trigger" aria-label="Палитра команд" aria-keyshortcuts="Meta+K Control+K" title="Палитра команд (⌘K / Ctrl+K)" onClick={openCommands}>
-      <span aria-hidden="true">⌘</span><span className="nav-label">Команды</span>
+      Перейти к… <kbd aria-hidden="true">⌘K</kbd>
     </button>
   </nav>
     <dialog ref={dialog} className="command-dialog" aria-label="Палитра команд"

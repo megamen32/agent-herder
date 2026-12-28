@@ -556,9 +556,6 @@ export function ProgressScreen(): React.ReactElement {
   </div>;
 }
 
-/** Разделы про общую работу: одновременно открыт один. */
-export type WorkSection = "workflows" | "unfinished";
-export const workSectionOf = (page: string): WorkSection | undefined => page === "workflows" || page === "unfinished" ? page : undefined;
 
 /** Events may arrive faster than a native history read. Keep that read current until it settles; only explicit
  * reloads or session changes supersede it. An event during the read asks for one more read; a timer poll does not. */

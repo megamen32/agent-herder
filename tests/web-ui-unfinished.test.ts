@@ -5,7 +5,6 @@ import {
   NO_PROJECT, UnfinishedList, countBy, degradedText, filterItems, progressText, readUnfinished, sessionHref, stateLabel,
   type UnfinishedAnswer, type UnfinishedItem,
 } from "../src/web-ui/session-metadata.js";
-import { standalonePage } from "../src/web-ui/codex-navigation.js";
 
 const item = (patch: Partial<UnfinishedItem> = {}): UnfinishedItem => ({
   harness: "codex", id: "t1", title: "Магазин", goal: "Запустить магазин", state: "blocked", cwd: "/work/shop", project: "shop",
@@ -82,9 +81,5 @@ describe("unfinished work screen", () => {
   });
   it("reports a refused read instead of an empty list", async () => {
     await expect(readUnfinished(async () => new Response("", { status: 503 }))).rejects.toThrow("unfinished_503");
-  });
-  it("is a section inside the ordinary screen, unlike the logs", () => {
-    expect(standalonePage("?page=unfinished")).toBeNull();
-    expect(standalonePage("?page=logs")).not.toBeNull();
   });
 });
