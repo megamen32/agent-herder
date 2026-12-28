@@ -1,14 +1,14 @@
 {
-  "name": "agent-herder-local",
+  "name": "agent-herder",
   "interface": {
-    "displayName": "BezHarness Local"
+    "displayName": "BezHarness"
   },
   "plugins": [
     {
       "name": "agent-herder",
       "source": {
         "source": "local",
-        "path": "."
+        "path": "./plugins/agent-herder"
       },
       "policy": {
         "installation": "AVAILABLE",

@@ -49,7 +49,7 @@ for line in sys.stdin:
   if harness=='claude':v['capabilities']['statusFromSession']=True
  elif m=='init':v=None
  elif m=='createSession':v={'id':'sesABC','harness':harness}
- elif m=='getSession':v={'id':'sesABC','harness':harness,'status':'idle','cwd':home,'currentTask':'fixture-task','lastActivity':1798416000000}
+ elif m=='getSession':v={'id':'sesABC','harness':harness,'status':'idle','cwd':home,'currentTask':'fixture-task','lastActivity':'2026-12-28T00:00:00Z'}
  elif m=='listSessions':v=[{'id':'sesABC','harness':harness,'status':'idle','cwd':home}]
  elif m=='sendMessage':
   assert p['id']=='sesABC' and p['options']['queue'] is (harness!='opencode') and p['options']['activeTurnOnly'] is False and p['options']['inputId']
@@ -161,6 +161,7 @@ for line in sys.stdin:
         assert_eq!(status["result"]["structuredContent"]["status"], "idle", "{status}");
         assert_eq!(status["result"]["structuredContent"]["currentTask"], "fixture-task", "{status}");
         assert_eq!(status["result"]["structuredContent"]["lastActivityAt"], 1798416000000u64, "{status}");
+        assert!(status["result"]["structuredContent"].get("complete").is_none(), "a known status is whole: {status}");
         assert!(!f.root.join("raw_calls").exists(), "observation-only status must not call getRawTranscript: {status}");
     }
     let read = call(

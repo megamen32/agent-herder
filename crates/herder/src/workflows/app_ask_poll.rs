@@ -331,6 +331,8 @@ impl WorkflowApplication {
                 }))
                 .await
             };
+            let turn_id = dispatch["turn_id"].as_str().map(str::to_owned)
+                .or_else(|| super::sent_prompt::sent_prompt(&messages, &dispatch["sent_prompt"]));
             // Whether the turn runs, as the child's own status says (None: it says nothing, e.g. a chat with no tab).
             let turn = super::ask_accepted::child_turn(&status, dispatch["dispatched_at"].as_u64().unwrap_or(u64::MAX));
             let mut observed = AskObservation {
@@ -348,7 +350,7 @@ impl WorkflowApplication {
                         .as_bytes(),
                     )
                 }),
-                last_assistant: (!observed_only).then(|| reply_for_ask(&messages, dispatch["turn_id"].as_str())).flatten(),
+                last_assistant: (!observed_only).then(|| reply_for_ask(&messages, turn_id.as_deref())).flatten(),
                 terminal_turn: !observed_only && matches!(
                     status["event"].as_str(),
                     Some("completed" | "failed" | "stopped")
@@ -363,7 +365,7 @@ impl WorkflowApplication {
                             observed_prompt.as_deref().expect("validated observed prompt"))
                     } else { Ok(None) }
                 } else {
-                    remote_answer(&status, &messages, last_message_id.as_deref(), dispatch["turn_id"].as_str())
+                    remote_answer(&status, &messages, last_message_id.as_deref(), turn_id.as_deref())
                 },
             };
             if observed_only {

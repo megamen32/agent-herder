@@ -208,9 +208,12 @@ fn plan_observed(
                 queued:queued.contains(&key),
                 explicit:child.completion.is_some(),recorded,controlled:owner.controlled,
                 changed:!unchanged(&state.seen,&key,stamp.as_ref()),
-                // Non-polled owners normally have no entry; an invalid
-                // local receipt can put even them on a bounded rediscovery pause.
-                due:read_backoff::due_or_sent(backoff,at,||sent),
+                // Callback-input owners use age-based pacing; other owners keep today's rule.
+                due:if owner.callback_inputs {
+                    read_backoff::due_by_age(backoff,at,sent)
+                } else {
+                    read_backoff::due_or_sent(backoff,at,||sent)
+                },
                 readiness,new_send:read_backoff::sent_after(backoff,sent),
             };
             let Some(choice)=schedule::choose(facts) else { continue; };
@@ -276,7 +279,9 @@ fn execute_work(child_owner: &BoundOwner, work: Work) -> WorkResult {
             result.reads += 1;
             let stamp = stamp.filter(|_| controlled && address.native_session_id == target.native_session_id);
             let observation = child_owner.callback_turns(address,child,completion.as_ref().map(|callback|callback.turn_id.as_str()));
-            if read_backoff::polled(child_owner) {
+            if profiles::profile(&child_owner.harness).callback_inputs {
+                read_backoff::settle_callback_input(&key, now());
+            } else if read_backoff::polled(child_owner) {
                 let recorded:Vec<bool> = observation.as_ref().map(|observed| {
                     let db = read_store(policy).ok();
                     observed.turns.iter().map(|turn| db.as_ref().is_some_and(|db|

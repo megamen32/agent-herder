@@ -1,6 +1,6 @@
 use super::native::{message, transcript};
 pub(super) mod limit;
-use super::times::{said_at, time_coverage, timed};
+use super::times::{ended, said_at, time_coverage, timed};
 use crate::{
     adapters::ahap_dispatch::{Call, Fault},
     application::claude_web_parent::valid_session,
@@ -142,7 +142,7 @@ impl Web {
     async fn recent(&self, id: &str, enough: usize, pages: usize) -> Result<(Vec<Value>, bool), Fault> {
         let path = format!("../code/sessions/{}/events", id.replacen("session_", "cse_", 1));
         let started = tokio::time::Instant::now();
-        let (mut found, mut cursor) = (vec![], None::<String>);
+        let (mut found, mut cursor, mut turn_end) = (vec![], None::<String>, None);
         for _ in 0..pages {
             let mut query = vec![("limit", "100"), ("sort_order", "desc")];
             if let Some(cursor) = cursor.as_deref() {
@@ -152,7 +152,10 @@ impl Web {
             for mut event in page["data"].as_array_mut().ok_or(ERROR)?.drain(..) {
                 let at = event["sequence_num"].as_str().and_then(|n| n.parse().ok()).unwrap_or(0);
                 let time = said_at(&event);
-                found.extend(message(event["payload"].take(), id, at).map(|said| timed(said, time)));
+                if event["payload"]["type"] == "result" {
+                    turn_end = Some(event["payload"]["is_error"] == true);
+                }
+                found.extend(message(event["payload"].take(), id, at).map(|said| ended(&mut turn_end, timed(said, time))));
             }
             cursor = match &page["next_cursor"] {
                 Value::String(next) if !next.is_empty() => Some(next.clone()),

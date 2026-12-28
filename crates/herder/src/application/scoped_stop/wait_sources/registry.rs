@@ -126,6 +126,12 @@ impl DependencyRegistry {
     fn sources(&self) -> Result<Arc<Vec<Arc<DependencySource>>>> {
         self.read().clone().ok_or("dependency_registry_unavailable")
     }
+    pub fn lists_local_projects(&self, host: &str, instance: &str) -> bool {
+        self.sources().is_ok_and(|sources| sources.iter().any(|source| {
+            source.instance.node.0 == host && source.instance.instance_id == instance
+                && source.lists_local_projects
+        }))
+    }
     pub(in super::super) fn all_sources(&self) -> Result<Vec<Arc<DependencySource>>> {
         Ok(self.sources()?.to_vec())
     }

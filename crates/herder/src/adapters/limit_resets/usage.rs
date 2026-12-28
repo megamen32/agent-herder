@@ -55,7 +55,9 @@ pub fn claude(output: &str) -> Result<Usage, Failure> {
         .map(|event| event["rate_limit_info"].clone())
         .unwrap_or_default();
     let window = |name: &str| {
-        let window = &info["unifiedWindows"][name];
+        let window = info["unifiedWindows"].get(name).unwrap_or_else(|| {
+            if info["rateLimitType"] == name { &info } else { &Value::Null }
+        });
         let used = window["utilization"].as_f64().map(|share| share * 100.0);
         let hit = window["status"] == "rejected" || (info["status"] == "rejected" && info["rateLimitType"] == name);
         let resets_at_ms = claude_reset_ms(window).or_else(|| claude_reset_ms(&info).filter(|_| hit));

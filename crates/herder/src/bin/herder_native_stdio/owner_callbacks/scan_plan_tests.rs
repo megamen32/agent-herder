@@ -21,6 +21,31 @@ fn row(id:&str,parent:&str,recorded:bool)->ObservedChild {
 fn group(index:usize,children:Vec<ObservedChild>)->ObservedOwner {
     ObservedOwner{index,instance:instance(index),event_feed:false,callback_inputs:false,controlled:false,children}
 }
+fn callback_group(index:usize,children:Vec<ObservedChild>)->ObservedOwner {
+    ObservedOwner{index,instance:instance(index),event_feed:false,callback_inputs:true,controlled:false,children}
+}
+
+#[test]
+fn callback_input_age_due_rows_a_to_d() {
+    let now=36_000_000;
+    let mut a=row("a","root",false);
+    a.sent=Some(0); a.backoff=Some((0, now-60_000));
+    assert_eq!(plan_observed(vec![callback_group(0,vec![a])],&mut ScanState::default(),ScanKind::InputPolling,now).scheduled_reads(),0);
+
+    let now=300_000;
+    let mut b=row("b","root",false);
+    b.sent=Some(0); b.backoff=Some((0, now-40_000));
+    assert_eq!(plan_observed(vec![callback_group(0,vec![b])],&mut ScanState::default(),ScanKind::InputPolling,now).scheduled_reads(),1);
+
+    let now=100_000;
+    let mut c=row("c","root",false);
+    c.sent=Some(70_000); c.backoff=Some((0, now-40_000));
+    assert_eq!(plan_observed(vec![callback_group(0,vec![c])],&mut ScanState::default(),ScanKind::InputPolling,now).scheduled_reads(),1);
+
+    let mut d=row("d","root",false);
+    d.sent=None; d.backoff=None;
+    assert_eq!(plan_observed(vec![callback_group(0,vec![d])],&mut ScanState::default(),ScanKind::InputPolling,1).scheduled_reads(),1);
+}
 
 #[test]
 fn pure_pass_ignores_recorded_enrollments_before_selecting_pending_work() {

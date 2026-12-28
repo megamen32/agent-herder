@@ -372,15 +372,14 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             // it for both count and excerpts. A second policy/authority open
             // here would observe a different snapshot and restore the race.
             let mut allowed = Vec::new();
+            let grants = policy.list_grants(&db, identity, instance)?;
             for (session, address) in &allowed_rows {
-                if !policy
-                    .is_member(&db, session)
-                    .map_err(|_| "scope_unavailable")?
-                {
+                if grants(session)?.is_none() {
                     continue;
                 }
-                let exact: bool = db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM session_bindings WHERE session_ref=?1 AND node_ref=?2 AND instance_id=?3 AND native_session_id=?4)",
+                let exact: bool = db.prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM session_bindings WHERE session_ref=?1 AND node_ref=?2 AND instance_id=?3 AND native_session_id=?4)"
+                ).map_err(|_| "scope_unavailable")?.query_row(
                     params![session.0, instance.node.0, instance.instance_id, address.native_session_id],
                     |r| r.get(0),
                 ).map_err(|_| "scope_unavailable")?;
@@ -388,6 +387,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                     allowed.push(address.clone());
                 }
             }
+            drop(grants);
             let fresh_complete = !corpus.truncated
                 && failures.is_empty()
                 && refreshed == allowed.len()

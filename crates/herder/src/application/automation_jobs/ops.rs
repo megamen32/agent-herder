@@ -79,7 +79,7 @@ impl JobRegistry {
     /// orders them. Reads only their records, so a tick may ask for it.
     pub(crate) fn list_keyed(&self, wanted: impl Fn(&str) -> bool) -> io::Result<Vec<JobRecord>> {
         let live = owned(self.live()?, |job| wanted(&job.request_key));
-        let archived = self.archived.lock().map_err(lock_error)?.keyed(&self.path, wanted)?;
+        let archived = self.shared.archived.lock().map_err(lock_error)?.keyed(&self.path, wanted)?;
         Ok(archive::merge(archived, live))
     }
 
@@ -88,7 +88,7 @@ impl JobRegistry {
     pub(crate) fn newest(&self, by: Newest, limit: usize, keep: impl Fn(&JobRecord) -> bool) -> io::Result<Vec<JobRecord>> {
         let jobs = self.live()?;
         let live = jobs.iter().map(|job| job.id.as_str()).collect();
-        let places = self.archived.lock().map_err(lock_error)?.newest(&self.path, by, &live)?;
+        let places = self.shared.archived.lock().map_err(lock_error)?.newest(&self.path, by, &live)?;
         let mut jobs = owned(jobs, &keep);
         if let Some(places) = places {
             jobs.extend(places.read(limit, keep)?);
@@ -215,6 +215,17 @@ impl JobRegistry {
     where
         F: FnOnce(&mut JobRecord),
     {
+        self.update_shared(id, |job| change(Arc::make_mut(job)))
+            .map(|saved| saved.map(Arc::unwrap_or_clone))
+    }
+
+    /// Keep observation and mutation under the same lock; copy only on mutation.
+    pub(crate) fn update_shared(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut Arc<JobRecord>),
+    ) -> io::Result<Option<Arc<JobRecord>>>
+    {
         #[cfg(test)]
         if self.fail_next_update_load.swap(false, std::sync::atomic::Ordering::SeqCst) {
             return Err(io::Error::other("injected registry load failure"));
@@ -224,17 +235,16 @@ impl JobRegistry {
             return Ok(None);
         };
         if job.state.terminal() {
-            return Ok(Some(JobRecord::clone(job)));
+            return Ok(Some(Arc::clone(job)));
         }
         let before = Arc::clone(job);
-        let job = Arc::make_mut(job);
         change(job);
         // A tick may confirm the same facts for hours; the store is written whole.
-        if *job == *before {
-            return Ok(Some(JobRecord::clone(&before)));
+        if Arc::ptr_eq(job, &before) || **job == *before {
+            return Ok(Some(before));
         }
-        job.updated_at_ms = now_ms();
-        let result = job.clone();
+        Arc::make_mut(job).updated_at_ms = now_ms();
+        let result = Arc::clone(job);
         let archived = self.publish(&store)?;
         // Whoever reopens the finished job next must find its lease free.
         if result.state.terminal() {

@@ -129,6 +129,7 @@ pub fn profile(name: &str) -> AdapterProfile {
             indexed_search: true,
             self_registering: true,
             native_runner: true,
+            model_at_create: true,
             reference: true,
             ..P::default()
         },

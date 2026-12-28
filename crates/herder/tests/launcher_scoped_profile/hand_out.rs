@@ -1,5 +1,47 @@
 use super::*;
 use serde_json::json;
+
+#[test]
+fn starting_a_local_item_lists_its_project_once_and_survives_settings_errors() {
+    let f = Fixture::new();
+    let worktree = f.root.join("linked");
+    fs::create_dir(&worktree).unwrap();
+    fs::write(worktree.join(".git"), format!("gitdir: {}/.git/worktrees/linked\n", f.root.display())).unwrap();
+    let dir = f.root.join(".config/openchamber");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("settings.json");
+    let original = json!({"projects":[{"id":"other","path":"/other"}],"unknown":{"keep":true}});
+    fs::write(&file, original.to_string()).unwrap();
+    fs::create_dir(f.root.join("channels")).unwrap();
+    fs::write(f.root.join("channels/worker-models.json"), json!({"sizes":{"S":["Here"]},
+        "places":{"Here":{"instance":"native-opencode"}}}).to_string()).unwrap();
+    let (_server, mut owner, _) = start_opencode_fixture(&f);
+    call_opencode_fixture(&mut owner.0, "goal_set", json!({"me":"lead","topic":"plan","cwd":worktree,
+        "id":"one","text":"do it","size":"S","state":"open"}));
+    let mut start = || {
+        let answer = call_opencode_fixture(&mut owner.0, "goal_list", json!({"start":1}));
+        assert_eq!(answer["start"][0]["id"], "one", "{answer}");
+    };
+    start();
+    let first = fs::read(&file).unwrap();
+    assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    let mut settings: serde_json::Value = serde_json::from_slice(&first).unwrap();
+    let added = settings["projects"].as_array_mut().unwrap().pop().unwrap();
+    assert_eq!(added["path"], json!(f.root));
+    assert_eq!(added["label"], "plan");
+    assert_eq!(settings, original);
+    start();
+    assert_eq!(fs::read(&file).unwrap(), first);
+    settings["removedProjectIds"] = json!([added["id"]]);
+    let lock = dir.join("settings.json.lock");
+    for (body, busy) in [(settings.to_string(), false), (original.to_string(), true), ("{".into(), false)] {
+        fs::write(&file, &body).unwrap();
+        if busy { fs::write(&lock, "held").unwrap(); }
+        start();
+        assert_eq!(fs::read_to_string(&file).unwrap(), body);
+        if busy { fs::remove_file(&lock).unwrap(); }
+    }
+}
 use std::{
     thread,
     time::{Duration, Instant},
