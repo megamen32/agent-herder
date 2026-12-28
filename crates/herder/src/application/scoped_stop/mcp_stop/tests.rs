@@ -87,8 +87,8 @@ impl Fixture {
         let dir = std::env::temp_dir().join(format!(
             "herder-browser-interrupt-{}-{}",
             std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
@@ -275,35 +275,26 @@ async fn stop<C: BoundedNativeInterrupt + Send + Sync + 'static>(
 
 #[tokio::test]
 async fn stop_persists_rfc3339_time_for_store_readers() {
-    let f = Fixture::new("opencode");
+    let f = Fixture::new("chatgpt");
     f.input("latest", "owner", Some("latest-message"), true);
-    let app = f.app("opencode");
+    let app = f.app("chatgpt");
 
     let result = stop(&app, "owner", "arbitrary-stop-key").await;
     assert_eq!(result["effect"], "confirmed");
 
     let w = f.writer();
-    let updated: String = w
+    let written: Vec<(String, Option<String>)> = w
         .connection()
-        .query_row(
-            "SELECT updated_at FROM intents WHERE request_key='latest'",
-            [],
-            |row| row.get(0),
-        )
+        .prepare("SELECT updated_at, strftime('%s', updated_at) FROM humanstop_interrupts")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
         .unwrap();
-    assert!(
-        chrono::DateTime::parse_from_rfc3339(&updated).is_ok(),
-        "store timestamp must be RFC3339, got {updated:?}"
-    );
-    let parseable: bool = w
-        .connection()
-        .query_row(
-            "SELECT strftime('%s', updated_at) IS NOT NULL FROM intents WHERE request_key='latest'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(parseable, "store timestamp must be understood by SQLite date readers");
+    assert_eq!(written.len(), 1, "{written:?}");
+    let (updated, seconds) = &written[0];
+    assert!(chrono::DateTime::parse_from_rfc3339(updated).is_ok(), "store timestamp must be RFC 3339, got {updated:?}");
+    assert!(seconds.is_some(), "store timestamp must be understood by SQLite date readers");
 }
 
 mod opencode_native;

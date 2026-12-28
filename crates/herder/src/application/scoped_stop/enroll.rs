@@ -415,6 +415,8 @@ mod tests {
         assert!(row.0.starts_with("owner-enroll-v1:"));
         assert_eq!(row.1, "confirmed");
         assert_eq!(row.2, 2);
+        let at: Option<String> = c.query_row("SELECT strftime('%s', updated_at) FROM intents", [], |r| r.get(0)).unwrap();
+        assert!(at.is_some(), "the date readers of the store must understand the time of an intent");
     }
     #[test]
     fn permission_native_failure_and_old_generation_have_no_effect() {
