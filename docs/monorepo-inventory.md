@@ -4,7 +4,7 @@
 > packages/agent-resume остаётся внутренней зависимостью общей сборки.
 > Его старые самостоятельные effectful MCP и CLI больше не запускают watcher.
 > Штатная процедура описана в [supervised-jobs.md](supervised-jobs.md),
-> а переключение установленных версий в [process-leases-runtime.md](process-leases-runtime.md).
+> а переключение установленных версий проходит через штатный release coordinator.
 > Таблица ниже сохраняет историю переноса клиентских протоколов.
 
 
