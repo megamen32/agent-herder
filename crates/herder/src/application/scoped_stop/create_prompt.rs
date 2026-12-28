@@ -80,7 +80,7 @@ pub enum CreatePromptOutcome {
     CreateQueueFailed {
         code: &'static str,
         effect: &'static str,
-        reason: Option<&'static str>,
+        reason: Option<serde_json::Value>,
     },
     Conflict,
     BindingQuestion {

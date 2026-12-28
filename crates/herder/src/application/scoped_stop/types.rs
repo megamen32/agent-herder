@@ -58,12 +58,15 @@ pub trait BoundedNativeHandoff {
     }
 
     fn check_attachment_support(&self, payload: SendPayload<'_>) -> Result<(), GateError> {
+        let accepts_model = self.accepts_model_request();
         if !turn_settings_gate::settings_supported(
             payload.settings,
             self.codex_turn_settings(),
-            self.accepts_model_request(),
+            accepts_model,
         ) {
-            return Err(GateError::SettingsUnsupported);
+            return Err(GateError::SettingsUnsupported(turn_settings_gate::refusal(
+                payload.settings, accepts_model,
+            )));
         }
         if payload.attachments().is_empty() {
             return Ok(());
@@ -227,7 +230,7 @@ pub enum GateError {
     Invalid,
     InvalidAttachments(&'static str),
     AttachmentsUnsupported(&'static str),
-    SettingsUnsupported,
+    SettingsUnsupported(serde_json::Value),
     IdempotencyConflict,
     Store,
 }

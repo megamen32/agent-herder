@@ -143,7 +143,7 @@ pub fn plan<'a>(
     Ok(targets)
 }
 
-/// Use one row index across parallel arrays (e.g. models and modelDetails).
+/// Use one row index across parallel arrays.
 /// Retry a smaller prefix if the actual JSON envelope including cursors does not fit.
 pub fn bounded(tool: &str, mut replies: Vec<Reply<'_>>) -> Result<Value, &'static str> {
     let mut limit = usize::MAX;

@@ -12,11 +12,22 @@ pub(super) fn settings_supported(
     }
 }
 
+pub(super) fn refusal(settings: Option<&crate::domain::turn_settings::TurnSettings>, model: bool) -> serde_json::Value {
+    use serde_json::json;
+    let allowed = if model { vec!["model"] } else { vec![] };
+    let supplied = json!(settings);
+    let unsupported = supplied.as_object().into_iter().flat_map(|fields| fields.keys())
+        .filter(|field| !allowed.contains(&field.as_str())).collect::<Vec<_>>();
+    json!({"code":"turn_settings_unsupported", "effect":"none", "unsupported":unsupported, "allowed":allowed})
+}
+
 #[test]
 fn only_a_model_reaches_a_model_switching_adapter() {
     use crate::domain::turn_settings::TurnSettings;
     let model = TurnSettings { model: Some("6.2 Sol Instant".into()), ..TurnSettings::default() };
     let effort = TurnSettings { reasoning_effort: Some("low".into()), ..model.clone() };
+    assert_eq!(refusal(Some(&model), false)["unsupported"], serde_json::json!(["model"]));
+    assert_eq!(refusal(Some(&effort), true)["unsupported"], serde_json::json!(["reasoningEffort"]));
     for (settings, codex, switch, expected) in [
         (None, false, false, true),
         (Some(&effort), true, false, true),

@@ -21,7 +21,7 @@ fn scan_interval_preserves_completed_and_failed_page_cooldowns() {
         Some(GateError::AttachmentsUnsupported(
             "adapter_does_not_support_attachments",
         )),
-        Some(GateError::SettingsUnsupported),
+        Some(GateError::SettingsUnsupported(json!({}))),
         Some(GateError::IdempotencyConflict),
         Some(GateError::Store),
     ] {
