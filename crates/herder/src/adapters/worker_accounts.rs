@@ -4,12 +4,12 @@ use crate::application::{
     coordination::{
         channel_store::ChannelStore,
         hand_out::known_projects,
-        worker_models::{file, WorkerModels},
+        worker_models::{WorkerModels, file},
     },
     router_quota::path,
 };
 use jsonc_parser::cst::{CstInputValue as Input, CstObject, CstRootNode};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -66,7 +66,9 @@ fn pinned(base: &Value, alias: &str, prefix: &str, known: &[&str]) -> io::Result
         .strip_suffix(')')
         .and_then(|trimmed| trimmed.rsplit_once(" (").map(|(base, _)| base))
         .unwrap_or(name);
-    result["name"] = json!(format!("{name} · {alias}"));
+    result["name"] = json!(format!(
+        "{name} · {alias}"
+    ));
     Ok(result)
 }
 fn override_text(text: &str, provider: &str, pin: &Value) -> io::Result<String> {
@@ -298,7 +300,7 @@ fn local(file: &Path, pins: Option<&Value>) -> io::Result<Vec<&'static str>> {
     Ok(written)
 }
 fn exclude_written(tree: &Path, paths: &[&str]) -> io::Result<()> {
-    if paths.is_empty() {
+    if paths.is_empty() || !tree.join(".git").exists() {
         return Ok(());
     }
     let output = Command::new("git")
@@ -345,6 +347,9 @@ fn exclude_written(tree: &Path, paths: &[&str]) -> io::Result<()> {
         new.push('\n');
     }
     replace(&exclude, old.as_deref(), &new)
+}
+fn needs_sync(pin: Option<&Value>, marker_exists: bool) -> bool {
+    pin.is_some() || marker_exists
 }
 fn tracked(file: &Path) -> io::Result<bool> {
     let relative = Path::new(".opencode/opencode.jsonc");
@@ -440,6 +445,20 @@ fn sync(global: &Path, models: &WorkerModels, known: &Value) -> Option<String> {
             }
             continue;
         };
+        let marker = folder.join(LOCAL).with_extension("jsonc.herder-pins");
+        let has_marker = match marker.try_exists() {
+            Ok(exists) => exists,
+            Err(_) => {
+                problems.push(format!(
+                    "{topic} ({}): не удалось проверить настройки OpenCode",
+                    folder.display()
+                ));
+                continue;
+            }
+        };
+        if !needs_sync(pin, has_marker) {
+            continue;
+        }
         let trees = worktrees(folder).unwrap_or_else(|_| {
             problems.push(format!(
                 "{topic}: не удалось получить список рабочих деревьев Git"
@@ -448,6 +467,20 @@ fn sync(global: &Path, models: &WorkerModels, known: &Value) -> Option<String> {
         });
         for tree in trees {
             let local_file = tree.join(LOCAL);
+            let tree_marker = local_file.with_extension("jsonc.herder-pins");
+            let has_marker = match tree_marker.try_exists() {
+                Ok(exists) => exists,
+                Err(_) => {
+                    problems.push(format!(
+                        "{topic} ({}): не удалось проверить настройки OpenCode",
+                        tree.display()
+                    ));
+                    continue;
+                }
+            };
+            if !needs_sync(pin, has_marker) {
+                continue;
+            }
             if tree.join(".git").exists() {
                 match tracked(&local_file) {
                     Ok(true) => {
@@ -467,16 +500,32 @@ fn sync(global: &Path, models: &WorkerModels, known: &Value) -> Option<String> {
                     }
                 }
             }
-            if let Err(err) =
-                local(&local_file, pin).and_then(|written| exclude_written(&tree, &written))
+            let written = match local(&local_file, pin) {
+                Ok(written) => written,
+                Err(err) => {
+                    let reason = match err.kind() {
+                        io::ErrorKind::PermissionDenied => "нет доступа",
+                        io::ErrorKind::Other | io::ErrorKind::InvalidData => {
+                            "проверьте формат JSONC"
+                        }
+                        _ => "ошибка чтения или записи",
+                    };
+                    problems.push(format!(
+                        "{topic} ({}): настройки OpenCode не обновлены, {reason}",
+                        tree.display()
+                    ));
+                    continue;
+                }
+            };
+            if tree.join(".git").exists()
+                && let Err(err) = exclude_written(&tree, &written)
             {
                 let reason = match err.kind() {
-                    io::ErrorKind::PermissionDenied => "нет доступа",
-                    io::ErrorKind::Other | io::ErrorKind::InvalidData => "проверьте формат JSONC",
-                    _ => "ошибка чтения или записи",
+                    io::ErrorKind::PermissionDenied => "нет доступа к исключениям Git",
+                    _ => "не удалось обновить исключения Git",
                 };
                 problems.push(format!(
-                    "{topic} ({}): настройки OpenCode не обновлены, {reason}",
+                    "{topic} ({}): настройки OpenCode обновлены, {reason}",
                     tree.display()
                 ));
             }
@@ -565,19 +614,85 @@ mod tests {
             project.account = Some("a".into());
             project.folder = Some(folder.display().to_string());
         }
-        assert!(sync(&global, &models, &Value::Null)
-            .unwrap()
-            .contains("working"));
+        assert!(
+            sync(&global, &models, &Value::Null)
+                .unwrap()
+                .contains("working")
+        );
         fs::write(&global, r#"{"providers":{"p":{"models":{"g":{}}}}}"#).unwrap();
         let broken = tmp.path().join("broken").join(LOCAL);
         fs::write(&broken, "{").unwrap();
-        assert!(sync(&global, &models, &Value::Null)
-            .unwrap()
-            .contains("broken"));
+        assert!(
+            sync(&global, &models, &Value::Null)
+                .unwrap()
+                .contains("broken")
+        );
         assert_eq!(fs::read_to_string(broken).unwrap(), "{");
-        assert!(fs::read_to_string(tmp.path().join("working").join(LOCAL))
+        assert!(
+            fs::read_to_string(tmp.path().join("working").join(LOCAL))
+                .unwrap()
+                .contains("prefix/g")
+        );
+    }
+
+    #[test]
+    fn non_git_project_directory_can_receive_a_pin_without_git_exclude() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("plain-project");
+        fs::create_dir_all(&folder).unwrap();
+        let global = tmp.path().join("global.jsonc");
+        fs::write(
+            &global,
+            r#"{"providers":{"p":{"name":"GPT","models":{"g":{"modelID":"main/g"}}}}}"#,
+        )
+        .unwrap();
+        let mut models = WorkerModels::default();
+        models.accounts = serde_json::from_value(json!({"a":{"p":"prefix"}})).unwrap();
+        let project = models.projects.entry("plain".into()).or_default();
+        project.account = Some("a".into());
+        project.folder = Some(folder.display().to_string());
+
+        assert!(sync(&global, &models, &Value::Null).is_none());
+        assert!(fs::read_to_string(folder.join(LOCAL))
             .unwrap()
             .contains("prefix/g"));
+    }
+
+    #[test]
+    fn projects_without_an_account_or_marker_are_skipped_before_git() {
+        assert!(!needs_sync(None, false));
+        assert!(needs_sync(None, true));
+        assert!(needs_sync(Some(&Value::Null), false));
+    }
+
+    #[test]
+    fn git_exclude_write_failure_is_not_reported_as_jsonc_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("project");
+        fs::create_dir_all(&repo).unwrap();
+        assert!(Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        let common = repo.join(".git");
+        fs::create_dir_all(common.join("info/exclude")).unwrap();
+        let global = tmp.path().join("global.jsonc");
+        fs::write(
+            &global,
+            r#"{"providers":{"p":{"name":"GPT","models":{"g":{"modelID":"main/g"}}}}}"#,
+        )
+        .unwrap();
+        let mut models = WorkerModels::default();
+        models.accounts = serde_json::from_value(json!({"a":{"p":"prefix"}})).unwrap();
+        let project = models.projects.entry("project".into()).or_default();
+        project.account = Some("a".into());
+        project.folder = Some(repo.display().to_string());
+
+        let problem = sync(&global, &models, &Value::Null).unwrap();
+        assert!(problem.contains("исключений Git"));
+        assert!(!problem.contains("формат JSONC"));
     }
     #[test]
     fn aliases_keep_model_options_and_local_comments() {
@@ -637,12 +752,14 @@ mod tests {
             ],
             vec!["worktree", "add", "-q", "--detach", "../../linked"],
         ] {
-            assert!(Command::new("git")
-                .current_dir(&repo)
-                .args(args)
-                .status()
-                .unwrap()
-                .success());
+            assert!(
+                Command::new("git")
+                    .current_dir(&repo)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
         }
         let mut models = WorkerModels::default();
         models.accounts = serde_json::from_value(
@@ -661,9 +778,11 @@ mod tests {
         }
         let global = home.join("opencode.jsonc");
         fs::write(&global, old).unwrap();
-        assert!(sync(&global, &models, &Value::Null)
-            .unwrap()
-            .contains("missing"));
+        assert!(
+            sync(&global, &models, &Value::Null)
+                .unwrap()
+                .contains("missing")
+        );
         let linked = home.join("linked").join(LOCAL);
         assert!(fs::read_to_string(&linked).unwrap().contains("p4a08eb/g"));
         let config = parse(&fs::read_to_string(&global).unwrap())
@@ -675,9 +794,11 @@ mod tests {
             "main/g"
         );
         models.projects.get_mut("telegramauto").unwrap().account = Some("maha".into());
-        assert!(sync(&global, &models, &Value::Null)
-            .unwrap()
-            .contains("missing"));
+        assert!(
+            sync(&global, &models, &Value::Null)
+                .unwrap()
+                .contains("missing")
+        );
         assert!(fs::read_to_string(&linked).unwrap().contains("main/g"));
         assert_eq!(
             fs::read_to_string(repo.join(LOCAL).with_extension("jsonc.herder.bak")).unwrap(),
