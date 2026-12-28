@@ -369,6 +369,9 @@ pub async fn read() -> Value {
 }
 /// The Codex plan pool includes OpenCodex's ChatGPT accounts (plan_pool::read).
 pub fn model_plan(model: &str) -> &'static str {
+    if matches!(model, "opus" | "sonnet" | "haiku") || model.starts_with("claude-") {
+        return "claude";
+    }
     match adapter(model.split('/').next().unwrap_or_default(), None) {
         "ocx" => "codex",
         plan => plan,
@@ -418,7 +421,9 @@ pub async fn read_plans(budget: Duration) -> Value {
     };
     let glm = joined(glm, glm_pool, "glm");
     let minimax = joined(minimax, minimax_pool, "minimax");
-    json!([glm, minimax, codex])
+    let mut plans = vec![glm, minimax, codex];
+    plans.extend(super::claude::worker::cached_plan());
+    Value::Array(plans)
 }
 
 async fn read_uncached() -> Value {
