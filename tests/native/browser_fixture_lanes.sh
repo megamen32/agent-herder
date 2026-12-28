@@ -7,7 +7,9 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 : "${BIN_DIR:?}" "${OUT:?}"
 native=tests/native
-lane_names=(delivery recovery dots sends pages closed_read pages_late)
+lane_names=(delivery recovery dots sends pages closed_read pages_late pace)
+
+lane_pace() { smoke deepseek_smoke.py deepseek-pace; }
 
 run() { "$@"; }
 
