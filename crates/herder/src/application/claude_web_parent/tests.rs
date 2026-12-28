@@ -318,6 +318,51 @@ fn cli_sender_falls_back_only_for_a_missing_session_and_caches_the_profile() {
 
 #[cfg(unix)]
 #[test]
+fn cli_sender_retries_exact_plan_refusal_on_the_next_call() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let script = home.path().join("sender");
+    let state = home.path().join("state");
+    let log = home.path().join("sender.log");
+    let profile = home.path().join("profile");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$CLAUDE_CONFIG_DIR\" >> '{}'\nif [ ! -f '{}' ]; then touch '{}'; printf '%s\\n' \"Claude can't run in this project on the current plan. (HTTP 400)\" >&2; exit 1; fi\nprintf '%s' '{{\"ok\":true,\"session_id\":\"session_plan\"}}'\n",
+            log.display(),
+            state.display(),
+            state.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sender = ClaudeCliCloudSessionSender {
+        executable: script.to_string_lossy().into_owned(),
+        config_dir: profile.clone(),
+    };
+    let first = sender
+        .send_message_with_profiles(
+            "session_plan",
+            "first",
+            std::slice::from_ref(&profile),
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+    assert_eq!(first.code, CLOUD_MESSAGE_NOT_ACCEPTED);
+    let second = sender
+        .send_message_with_profiles(
+            "session_plan",
+            "second",
+            std::slice::from_ref(&profile),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+    assert_eq!(second["session_id"], "session_plan");
+    assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
 fn cli_sender_does_not_fall_back_after_timeout() {
     use std::os::unix::fs::PermissionsExt;
     let suffix = format!("{}-timeout", std::process::id());
