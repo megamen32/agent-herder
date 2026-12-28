@@ -240,7 +240,8 @@ impl WorkflowApplication {
                 }
                 let session = session.expect("reconciled create has a session");
                 let mut started = false;
-                let mut already_confirmed = false;
+                // Confirmed, or asked for so often that nobody will confirm it.
+                let mut settled = false;
                 let persisted = application.jobs.update(&id, |job| {
                     if job.state != JobState::Cancelling { return; }
                     let metadata = job.metadata.get_or_insert_with(|| json!({}));
@@ -249,7 +250,13 @@ impl WorkflowApplication {
                     if let Some(event) = events.iter_mut().find(|event| event["kind"] == "cancel" && event["key"] == key) {
                         if event["session_ref"] != session { return; }
                         if event["outcome"] == "confirmed" {
-                            already_confirmed = true;
+                            settled = true;
+                            return;
+                        }
+                        if cancel_pause::given_up(event) {
+                            // The run ends and its event keeps saying that this stop was never confirmed.
+                            event["outcome"] = json!("unconfirmed");
+                            settled = true;
                             return;
                         }
                         event["outcome"] = json!("started");
@@ -263,11 +270,11 @@ impl WorkflowApplication {
                 });
                 // A failed load, missing job, rejected transition or failed
                 // publication is not an acknowledgement from the child.
-                if !matches!(persisted, Ok(Some(_))) || (!started && !already_confirmed) {
+                if !matches!(persisted, Ok(Some(_))) || (!started && !settled) {
                     reconciled = false;
                     continue;
                 }
-                if already_confirmed {
+                if settled {
                     continue;
                 }
                 let port = if remote {
