@@ -712,7 +712,7 @@ mod tests {
         project.folder = Some(repo.display().to_string());
 
         let problem = sync(&global, &models, &Value::Null).unwrap();
-        assert!(problem.contains("исключений Git"));
+        assert!(problem.contains("исключениям Git"));
         assert!(!problem.contains("формат JSONC"));
     }
     #[test]
