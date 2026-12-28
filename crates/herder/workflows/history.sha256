@@ -1,4 +1,3 @@
-# sha256 of every Git version of each crates/herder/workflows/*.ts file; the startup sync of saved copies trusts these texts.
 # 00605b7e… is the text of #1661 as it was saved on server-100 by hand, with one comment line on top.
 # A changed workflow file needs its new line here: sha256sum < crates/herder/workflows/NAME.ts
 6b9e019551c9071639df27650ba89534e63b62efa9ff5bda7f3d0a8b5b76de39 bezbrowser-inbox
@@ -14,6 +13,7 @@ e7f807e13afe82cadc54f05077acdc33dfa0ca1879a35fb502ef6bcec22eb8dc daily-check
 a45d739f67d0b951e8191adcb466e68e40e337408cd7dbe60aec4727dbd141a3 hand-out
 c9a645a674519acccebde0fbf82a37f6818f796b443eb7039bd29de9e853233e hand-out
 ca9bbc61aea25fbed02d79a794316d1b5b7d22a2b116a92f69fe8c01d7fd1010 hand-out
+cfda9d3263641cac01b00d8817f64c1c3dd71207bbe86c469922304fe494a4cb hand-out
 df7fac2010f6c6ad62083b77fa1422820b409eeee485329f63baa30a39c0e253 hand-out
 f03332c4938a909c0af94ba123e34eeba92480cc3c6016656b5f4e0d129a0d35 hand-out
 feae6a96868c7759cb5fdb8f21a780bf94eb0f16235ca8521bf17ceb4b45b957 hand-out
@@ -26,5 +26,7 @@ ff986b7ed91fa41468c8d161d9c8c359efd6b94cb15c329deb656e8f29a8f7a4 hand-out
 50efd6ce4ec171c22c6f53f96b2cda28c4f64e2337487005704980f9d3fabd54 limit-handover
 c92efa9c453ed2715b1478b50e51c1a37188fc0f9ce694af578deec1895a7e8f limit-handover
 f01b9a01c052dcf8b6334e2b84e33afa29c2865cabf7ab0b6c504899810f0ea0 limit-handover
+fd7749e18d54e7e9d43456f69b43c0529a0e331b4a1558d66d93dcb1ba28e295 merge-green
 e3d5da1cc084355cefb1e6ae438f72dd88f51671bb5aa93ee4dc2fe3e82c6946 nightly-live-path
 ebfa0c629de5b3abb96f65d09b82c01902ba5e8031e32dae5c27559cf1ba3981 nightly-live-path
+# sha256 of every Git version of each crates/herder/workflows/*.ts file; the startup sync of saved copies trusts these texts.
