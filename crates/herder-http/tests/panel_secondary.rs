@@ -152,7 +152,7 @@ fn seed_letter(root: &Path, native: &str) {
     fs::create_dir_all(&topics).unwrap();
     let lines = [
         json!({"type":"join","from":"duet","session":session}),
-        json!({"from":"claude","to":["duet"],"text":"wake up"}),
+        json!({"from":"claude","to":["duet"],"tag":"important","text":"wake up"}),
     ];
     fs::write(
         topics.join("wake.jsonl"),
@@ -192,7 +192,7 @@ async fn mail_finds_the_caller(url: &str, posts: &mut tokio::sync::mpsc::Unbound
     assert_eq!(sent["post"]["tag"], "report", "{sent}");
     let room = json!({"topic":"wake","me":"room","session":"second:ses_Page48"});
     tool(url, "mailbox_join", room, json!({})).await;
-    let ask = json!({"topic":"wake","me":"shared","text":"ответьте","to":["reader","writer","room"]});
+    let ask = json!({"topic":"wake","me":"shared","tag":"question","text":"ответьте","to":["reader","writer","room"]});
     let sent = tool(url, "mailbox_post", ask, json!({})).await;
     assert_eq!(sent["wakes"], json!(["reader", "room", "writer"]));
     assert!(sent["wake"]["ask"].as_str().unwrap().contains("mailbox_join"), "{sent}");

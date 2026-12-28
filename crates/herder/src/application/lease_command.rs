@@ -182,17 +182,18 @@ fn changed(words: &[&str], place: Place) -> Vec<String> {
 }
 
 fn services(words: &[&str], place: Place) -> Vec<String> {
-    let words = plain(words, &["-M", "--machine", "-t"]);
+    let host = option(words, &["-H", "--host"]).and_then(|name| name.rsplit('@').next()).unwrap_or(place.host);
+    let words = plain(words, &["-H", "--host", "-M", "--machine", "-t"]);
     let Some((verb, units)) = words.split_first() else { return Vec::new() };
     let changes = ["restart", "try-restart", "reload-or-restart", "stop", "start", "reload", "disable", "enable"];
     if !changes.contains(verb) {
         return Vec::new();
     }
-    let home = place.host == place.own || place.own.ends_with(&format!("-{}", place.host));
+    let home = host == place.own || place.own.ends_with(&format!("-{host}"));
     let key = |unit: &&str| match unit.trim_end_matches(".service") {
         // The name that rollouts of herder take.
         "agent-herder" if home => "herder-restart".to_owned(),
-        unit => format!("service:{}/{unit}", place.host),
+        unit => format!("service:{host}/{unit}"),
     };
     units.iter().map(key).collect()
 }
@@ -285,6 +286,8 @@ mod tests {
             ("systemctl --user restart agent-herder.service", vec!["herder-restart"]),
             ("sudo -u root systemctl restart nginx redis", vec!["service:server-100/nginx", "service:server-100/redis"]),
             ("XDG_RUNTIME_DIR=/run/user/1000 timeout 30 systemctl --user stop x", vec!["service:server-100/x"]),
+            ("systemctl -H me@server-44 restart nginx", vec!["service:server-44/nginx"]),
+            ("systemctl --host=server-44 --user restart agent-herder", vec!["service:server-44/agent-herder"]),
             ("systemctl status nginx", vec![]),
             ("systemctl --user daemon-reload", vec![]),
             ("ssh -p 22 me@server-44 'systemctl restart agent-herder'", vec!["service:server-44/agent-herder"]),
