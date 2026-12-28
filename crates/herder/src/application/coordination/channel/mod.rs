@@ -25,7 +25,7 @@ mod tag;
 mod task;
 mod wake;
 
-pub use attend::{Finished, Work, coordinator};
+pub use attend::{Finished, Work, coordinator, key as session_key};
 pub use decide::{
     Code, JoinDecision, Outcome, PostDecision, PostInput, decide_answer, decide_claim,
     decide_delete, decide_edit, decide_join, decide_post, decide_read, events_after, key_hash,

@@ -96,13 +96,14 @@ export function jobCostLines(jobs: any[], overrides?: any, weekCosts?: number[])
     const dear = entries.find(([,m]) => m.calls >= settings.manyCalls
       && m.apiUsd > j.apiUsd * settings.dearShare
       && entries.some(([,other]) => other.calls > 0 && m.apiUsd / m.calls > other.apiUsd / other.calls))?.[1];
-    const buttons = dear && Number.isFinite(dear.medianOutputTokens) && dear.medianOutputTokens < settings.smallOutputMedian;
+    const output = dear?.medianOutputTokens ?? dear?.averageOutputTokens;
+    const buttons = Number.isFinite(output) && output < settings.smallOutputMedian;
     const plans = Object.values<number>(j.weekPercent ?? {});
     const high = j.apiUsd > baseline * settings.outlierMultiplier;
     const outlier = high && plans.some(p => p > settings.planWeekShare);
-    const missing = (dear && !Number.isFinite(dear.medianOutputTokens)) || (high && !plans.length) || j.missing?.length;
+    const missing = (dear && !Number.isFinite(output)) || (high && !plans.length) || j.missing?.length;
     if (!buttons && !outlier && !(dear && missing) && !(high && !plans.length)) return [];
-    const models = entries.map(([name,m]) => `${name} ${m.calls} calls, $${m.apiUsd.toFixed(2)}${buttons && m===dear ? `, median ${m.medianOutputTokens} output tokens` : ''}`).join('; ');
+    const models = entries.map(([name,m]) => `${name} ${m.calls} calls, $${m.apiUsd.toFixed(2)}${buttons && m===dear ? `, ${m.medianOutputTokens == null ? 'average' : 'median'} ${Math.round(output)} output tokens` : ''}`).join('; ');
     const remedy = buttons ? 'let the cheap model press the buttons itself' : 'review the job scope and plan usage';
     return [{cost:buttons || outlier ? j.apiUsd : -1,line:`${title}: $${j.apiUsd.toFixed(2)} yesterday UTC; ${models || 'model usage not visible'}; ${missing ? 'some usage not visible; ' : ''}likely remedy: ${remedy}`}];
   }).sort((a,b) => b.cost-a.cost).slice(0,Math.min(costDefaults.maxJobs,settings.maxJobs)).map(r => r.line.replace(/[\r\n]+/g,' '));
@@ -154,10 +155,17 @@ export default async function main() {
   }
   // The first page projects all authorized rows. Cost failures never file repairs.
   try {
-    const report = parsed(await herder('session_list',{cost_days:7})).jobCosts;
-    costLines = Array.isArray(report?.weekCosts)
-      ? jobCostLines(report.yesterday,await state.get('jobCostSettings'),report.weekCosts) : [invisible];
-    if (!costLines.length && report.issues?.length) costLines = ['Some job cost usage not visible.'];
+    const pending = (reason:string) => /partial: more records pending|не полностью|ещё не прочитан|расход предварительный/.test(reason);
+    costLines = ['Job cost usage still partial after 20 reads; no outliers assessed.'];
+    for (let read=0; read<20; read++) {
+      const report = parsed(await herder('session_list',{cost_days:7})).jobCosts;
+      if (report?.issues?.some(pending) || [report?.jobs,report?.yesterday].some(rows =>
+        rows?.some((job:any) => job.missing?.some(pending)))) continue;
+      costLines = Array.isArray(report?.weekCosts)
+        ? jobCostLines(report.yesterday,await state.get('jobCostSettings'),report.weekCosts) : [invisible];
+      if (!costLines.length && report.issues?.length) costLines = ['Some job cost usage not visible.'];
+      break;
+    }
   } catch { costLines = [invisible]; }
   await probe('process', 'ps -C herder-http', async () => {
     const values = (await local(['ps','-C','herder-http','-o','pcpu=,rss=,etimes=','--sort=-etimes'])).split('\n')[0].split(/\s+/).map(Number);

@@ -12,7 +12,8 @@ test.each([
 ])("list operation %j gives %j", (actual, expected) => expect(actual).toEqual(expected));
 
 test.each([[undefined, "лимит неизвестен"], [{ remainingPercent: 0, window: "weekly" }, "осталось 0 % на неделю"],
-  [{ remainingPercent: 94, window: "session" }, "осталось 94 % на сессию"]] as const)("limit %j", (limit, text) => expect(limitText(limit)).toBe(text));
+  [{ remainingPercent: 94, window: "session" }, "осталось 94 % на сессию"],
+  [{ remainingPercent: 69, window: "weekly" }, "осталось 69 % на неделю"]] as const)("limit %j", (limit, text) => expect(limitText(limit)).toBe(text));
 
 // Walk the actual JSX handlers without a browser dependency.
 function find(tree: React.ReactNode, label: string): any {

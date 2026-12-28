@@ -211,8 +211,24 @@ test.each([[5,2,false],[6,1,false],[6,1.1,true]])('weekly comparison: $%i, plan 
   expect(lines.join()).not.toContain('press the buttons');
 });
 
+test.each([[4000,true],[60000,false]] as const)('Claude total output %i', (total,expected)=>{
+  const job = {title:'Claude',apiUsd:10,models:{opus:{calls:40,medianOutputTokens:null,averageOutputTokens:total/40,apiUsd:8},mini:{calls:60,apiUsd:2}}};
+  const lines = jobCostLines([job]);
+  expect(lines.length).toBe(expected?1:0);
+  if (expected) expect(lines[0]).toContain('average 100');
+});
+
+test.each([2,20])('read partial cost pages before judging (%i)',async pending=>{
+  const page = vi.fn(()=>({weekCosts:[1],yesterday:[],...(pending-- > 0 ? pending%2 ? {issues:['partial: more records pending']} : {jobs:[{missing:['Claude: новые события прочитаны не полностью']}]} : {})}));
+  const stuck = pending===20;
+  const {letters} = await regressionMorning({page});
+  expect(page).toHaveBeenCalledTimes(stuck?20:3);
+  expect(letters[0].includes('still partial')).toBe(stuck);
+});
+
 // Calls the real workflow entry point; all I/O, sleeps and writes are synthetic.
-async function regressionMorning({at=1800000000000,items=[],failed=[],recovery=[],lines,costJobs,costSettings,mesh}: {
+async function regressionMorning({at=1800000000000,items=[],failed=[],recovery=[],lines,costJobs,costSettings,mesh,page}: {
+  page?:()=>any,
   at?:number,items?:any[],failed?:any[],recovery?:any[],lines?:string[],costJobs?:any[],costSettings?:any,mesh?:(tool:string,args:any)=>any
 } = {}) {
   const letters:string[] = [], calls:any[] = [];
@@ -227,6 +243,7 @@ async function regressionMorning({at=1800000000000,items=[],failed=[],recovery=[
     return {exitCode:0,stdout:execFileSync('python3',['-c',script,argv[6]],{input:lines.join('\n'),encoding:'utf8'})};
   });
   vi.stubGlobal('herder',async (name:string,args:any)=>{
+    if (name==='session_list' && args?.cost_days===7 && page) return {jobCosts:page()};
     if (name==='session_list') return {jobCosts:{jobs:[],yesterday:costJobs??[],weekCosts:(costJobs??[]).map(j=>j.apiUsd)}};
     if (name==='goal_list') return {tasks:items};
     if (name==='workflow_list') return {workflows:[{name:'daily-check'}]};

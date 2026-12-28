@@ -65,6 +65,7 @@ fn plan(line: &str) -> Option<Value> {
 }
 fn publish(line: &str) -> io::Result<()> {
     if let (Some(path), Some(value)) = (cache(), plan(line)) {
+        let mut value = value;
         fs::create_dir_all(path.parent().unwrap())?;
         atomic(&path, &value)?;
     }

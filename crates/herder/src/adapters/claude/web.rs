@@ -430,7 +430,7 @@ async fn web_interrupt_posts_once_to_the_selected_session() {
 
 // The owner list is synchronous and can itself run inside a Tokio runtime.
 // Keep this bounded read on its own thread, sharing the page budget across jobs.
-pub(crate) fn cost_pages() -> impl FnMut(&str, u64) -> Option<(Vec<Value>, bool)> {
+pub(crate) fn cost_pages() -> impl FnMut(&str, Option<&str>) -> Option<Value> {
     let mut dirs = web_dirs(
         std::env::var("HERDER_CLAUDE_WEB_CONFIG_DIRS").ok().as_deref(),
         std::env::var("HERDER_CLAUDE_WEB_CONFIG_DIR").ok().as_deref(),
@@ -450,12 +450,11 @@ pub(crate) fn cost_pages() -> impl FnMut(&str, u64) -> Option<(Vec<Value>, bool)
                     if budget == 0 { break; }
                     budget -= 1;
                     let read = async {
-                        let cursor = after.to_string();
-                        let mut query = vec![("limit", "100"), ("sort_order", "asc")];
-                        if after > 0 { query.push(("cursor", &cursor)); }
-                        let mut page = existing_login(API, dir).await?.fetch(&path, &query, false).await?;
-                        let more = page["next_cursor"].as_str().is_some_and(|s|!s.is_empty()) || page["next_cursor"].is_number();
-                        Ok::<_,Fault>((std::mem::take(page["data"].as_array_mut().ok_or(ERROR)?), more))
+                        let mut query = vec![("limit", "100"), ("sort_order", "desc")];
+                        if let Some(cursor) = after { query.push(("cursor", cursor)); }
+                        let page = existing_login(API, dir).await?.fetch(&path, &query, false).await?;
+                        page["data"].as_array().ok_or(ERROR)?;
+                        Ok::<_,Fault>(page)
                     };
                     if let Ok(Ok(page)) = tokio::time::timeout(Duration::from_secs(2), read).await { return Some(page); }
                 }

@@ -91,6 +91,7 @@ struct Amount {
     #[serde(skip)]
     outputs: Vec<u64>,
     median_output_tokens: Option<f64>,
+    average_output_tokens: Option<f64>,
     tokens: Tokens,
     subagent_calls: u64,
     calls: u64,
@@ -164,6 +165,7 @@ fn summarize(nodes: &Nodes, prices: &Value, rates: &Value) -> Vec<Job> {
             let a = Amount {
                 outputs: sum.outputs.clone(),
                 median_output_tokens: None,
+                average_output_tokens: None,
                 calls: sum.calls,
                 tokens: sum.tokens,
                 subagent_calls: sum.subagent_calls,
@@ -196,6 +198,8 @@ fn summarize(nodes: &Nodes, prices: &Value, rates: &Value) -> Vec<Job> {
                 a.outputs.sort_unstable();
                 a.median_output_tokens =
                     Some((a.outputs[(n - 1) / 2] as f64 + a.outputs[n / 2] as f64) / 2.);
+            } else if a.calls > 0 && a.tokens[1] > 0. {
+                a.average_output_tokens = Some(a.tokens[1] / a.calls as f64);
             }
         }
         j.line = line(j);
@@ -215,7 +219,7 @@ pub fn report_with_events(
     rows: &[Value],
     now: i64,
     days: u8,
-    mut events: impl FnMut(&str, u64) -> Option<(Vec<Value>, bool)>,
+    mut events: impl FnMut(&str, Option<&str>) -> Option<Value>,
 ) -> Value {
     let mut nodes = listing(rows);
     edges::connect(root, rows, &mut nodes);
@@ -244,7 +248,7 @@ pub fn report_with_events(
         rows,
         &mut nodes,
         &mut cache,
-        first,
+        today - 7,
         today,
         &mut count,
         &mut issues,
@@ -267,7 +271,10 @@ pub fn report_with_events(
                 for (m, s) in models {
                     let sum = n.models.entry(routes.resolve(m).1).or_default();
                     sum.calls += s.calls;
-                    sum.outputs.extend_from_slice(&s.outputs);
+                    // Web and worker assistant events only contain the initial output count.
+                    if !c.claude.worker && !(m.starts_with("claude/") && id.starts_with("session_")) {
+                        sum.outputs.extend_from_slice(&s.outputs);
+                    }
                     sum.subagent_calls += s.subagent_calls;
                     if let Some(usd) = s.usd {
                         *sum.usd.get_or_insert(0.) += usd;
@@ -312,6 +319,30 @@ pub fn report_with_events(
     report
 }
 
+fn priced_report(
+    home: &Path,
+    root: &Path,
+    rows: &[Value],
+    now: i64,
+    days: u8,
+    refresh: impl Future<Output = Value> + Send,
+) -> Value {
+    if !super::fresh(&root.join("worker-prices.json"), super::PRICE_AGE) {
+        // Listing is synchronous and may already run inside a Tokio runtime.
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    rt.block_on(async {
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), refresh).await;
+                    });
+                    rt.shutdown_background();
+                }
+            });
+        });
+    }
+    report_with_events(home, root, rows, now, days, crate::adapters::claude::cost_pages())
+}
+
 pub fn attach(value: &mut Value, rows: &[Value], days: u8) {
     let Some(store) = ChannelStore::from_env() else {
         return;
@@ -320,19 +351,34 @@ pub fn attach(value: &mut Value, rows: &[Value], days: u8) {
         return;
     };
     if fs::create_dir_all(store.root()).is_ok() {
-        value["jobCosts"] = report_with_events(
+        value["jobCosts"] = priced_report(
             &home,
             store.root(),
             rows,
             chrono::Utc::now().timestamp(),
             days,
-            crate::adapters::claude::cost_pages(),
+            super::prices(store.root()),
         );
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cold_listing_prices_local_calls_before_reporting() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let logs = home.join(".claude/projects/p");
+        fs::create_dir_all(&logs).unwrap();
+        let event = json!({"timestamp":"2026-12-28T00:00:00Z","type":"assistant","message":{"id":"a","model":"claude-opus-5","usage":{"output_tokens":1000000}}});
+        fs::write(logs.join("local.jsonl"), format!("{event}\n")).unwrap();
+        let report = priced_report(home, home, &[json!({"id":"local"})], 1798416010, 7, async {
+            let prices = json!({"models":{"anthropic/claude-opus-5":{"models_dev":{"model":{"cost":{"input":1,"output":3}}}}}});
+            save(&home.join("worker-prices.json"), &prices);
+            prices
+        });
+        assert_eq!(report["jobs"][0]["apiUsd"], 3.0, "{report}");
+    }
     #[test]
     fn table() {
         for (parents, expected) in [

@@ -76,7 +76,7 @@ fn morning(at: i64, tasks: &Value, refused: bool) -> (Value, Value, String) {
                 }
                 ("herder", Some("session_list")) if call.args["args"]["cost_days"].is_number() => {
                     assert_eq!(call.args["args"]["cost_days"], 7);
-                    json!({"jobCosts":{"weekCosts":[1,2,12],"yesterday":[{"title":"buttons","apiUsd":12,"models":{"opus":{"calls":40,"apiUsd":10,"medianOutputTokens":90},"minimax":{"calls":20,"apiUsd":2}}}]}})
+                    json!({"jobCosts":{"weekCosts":[1,2,12],"yesterday":[{"title":"buttons","apiUsd":12,"models":{"opus":{"calls":40,"apiUsd":10,"averageOutputTokens":100},"minimax":{"calls":20,"apiUsd":2}}}]}})
                 }
                 ("herder", Some("workflow_list")) => json!({"workflows": [{"name": "daily-check"}, {"name": "hand-out"}]}),
                 ("herder", Some("search_sessions")) if refused => {

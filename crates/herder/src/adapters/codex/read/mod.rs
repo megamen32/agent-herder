@@ -18,6 +18,7 @@ mod inventory_runtime;
 mod models;
 mod reader;
 mod reader_threads;
+mod registered;
 mod types;
 #[cfg(test)]
 mod tests;
