@@ -320,13 +320,15 @@ mod tests {
         let listen = listens(&fold(TOPIC), "t", 2000).remove(0);
         let first = Heard::of(None, &listen);
         assert!(!first.is_due(30_999) && first.is_due(31_000));
-        let second = first.after(false, false, 31_000);
+        let running = json!({"status":"running","lastActivityAt":31_001});
+        let idle = json!({"status":"idle","lastActivityAt":31_001});
+        let second = first.after(&running, false, 31_000);
         assert!(!second.is_due(90_999) && second.is_due(91_000));
-        assert!(!first.after(true, false, 31_000).is_due(i64::MAX), "all is read");
-        assert!(first.after(true, true, 31_000).is_due(91_000), "the answer is still to be sent");
+        assert!(!first.after(&idle, false, 31_000).is_due(i64::MAX), "all is read");
+        assert!(first.after(&idle, true, 31_000).is_due(91_000), "the answer is still to be sent");
         assert_eq!(Heard::of(Some(second), &listen), second);
         let woken = Listen { woken_at_ms: 500_000, ..listen };
-        assert_eq!(Heard::of(Some(second.after(true, false, 0)), &woken), Heard::of(None, &woken));
+        assert_eq!(Heard::of(Some(second.after(&idle, false, 0)), &woken), Heard::of(None, &woken));
     }
 
     #[test]
