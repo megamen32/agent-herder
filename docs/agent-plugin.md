@@ -7,9 +7,25 @@ what herder does with it (server-100, 28.12.2026). `application/harness_hook.rs`
 
 - `Stop`: a session that still has an item in work is asked once whether it is finished or what it waits for
   ([coordination](system/coordination.md));
-- `PreToolUse`, `PostToolUse`: nothing yet. They are declared from the first version because a later addition would
-  switch every hook of the plugin off in Codex until it is confirmed again. They are meant for hiding keys in what a
-  tool prints.
+- `PostToolUse`: a key in what a tool prints (`sk-…`, `ghp_…`, a private key, `Bearer …`) becomes the mark
+  `<secret:found-KIND-ID>`;
+- `PreToolUse`: in a command, and in arguments beside a file path, the mark becomes the key again. A mark nobody
+  knows never reaches a file. Anywhere else, such as in a letter, a mark stays a mark.
+
+## Keys in what a tool prints
+
+The shapes are a copy of BezHands' `found_key_shapes.json`; change them there. The keys behind the marks lie in
+`$XDG_RUNTIME_DIR/agent-herder-found-keys.json`: in memory, for this user only, gone after a restart of the machine.
+Then a tool call with an old mark is refused and says to read the place again. In doubt the text stays visible.
+
+Checked 28.12.2026 on Codex 0.170 and 0.180 and Claude Code 2.1.358 with a made-up model behind them. What the harnesses do
+not allow:
+
+- Claude Code: a hook cannot change the result of a command that **failed**, so a key printed by it is visible.
+- Claude Code compares `old_string` of `Edit` with the file before the hook runs, so an edit of the very line with the
+  mark is refused. A command, `Write`, or a mark in `new_string` alone works.
+- Codex: a result with a hidden key comes without its exit code, and inside a script of code mode the call throws an
+  error that holds the text. The text says that the call has run.
 
 ## Install
 

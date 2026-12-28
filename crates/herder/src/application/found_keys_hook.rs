@@ -50,8 +50,12 @@ pub fn keep(kept: &mut Vec<Kept>, kind: &str, value: &str, id: &str) -> Option<S
     Some(mark)
 }
 
-/// The answer to `PostToolUse`. A harness that numbers its turns reads the
-/// replacement of a result from `stopReason`, the other from `updatedToolOutput`.
+/// Stands under a result that was replaced whole, where a harness gives the
+/// hook only the text.
+const REST_LOST: &str = "\n[This call has run. A key was hidden above, so its exit code is not shown.]";
+
+/// The answer to `PostToolUse`. A harness that numbers its turns takes the
+/// reason of a block in place of the result, the other reads `updatedToolOutput`.
 pub fn after(input: &Value, kept: &mut Vec<Kept>, id: &mut dyn FnMut() -> String) -> Value {
     let shown = &input["tool_response"];
     let result = map_strings(shown, &mut |text| {
@@ -64,7 +68,7 @@ pub fn after(input: &Value, kept: &mut Vec<Kept>, id: &mut dyn FnMut() -> String
         let text = result
             .as_str()
             .map_or_else(|| result.to_string(), str::to_owned);
-        return json!({"continue": false, "stopReason": text});
+        return json!({"decision": "block", "reason": text + REST_LOST});
     }
     json!({"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput": result}})
 }

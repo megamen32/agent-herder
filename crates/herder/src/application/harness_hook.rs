@@ -2,13 +2,14 @@
 //! Claude Code start `herder-http --hook` with their JSON on stdin and read the
 //! answer. `{}` means that herder has nothing to say.
 
-use super::coordination::turn_end;
+use super::{coordination::turn_end, found_keys_hook};
 use serde_json::{Value, json};
 
 pub fn run(input: &str) -> Value {
     let input: Value = serde_json::from_str(input).unwrap_or_default();
     match input["hook_event_name"].as_str() {
         Some("Stop") => turn_end::run(&input),
+        Some("PreToolUse" | "PostToolUse") => found_keys_hook::run(&input),
         _ => json!({}),
     }
 }

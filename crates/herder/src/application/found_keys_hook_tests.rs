@@ -35,12 +35,12 @@ fn a_result_keeps_its_form_and_a_key_its_mark() {
 }
 
 #[test]
-fn a_harness_with_turn_ids_gets_the_text_as_feedback() {
+fn a_harness_with_turn_ids_gets_the_text_as_a_reason() {
     let input = json!({"turn_id": "t", "tool_response": format!("key: {}", api_key())});
     let answer = after(&input, &mut Vec::new(), &mut ids());
     assert_eq!(
         answer,
-        json!({"continue": false, "stopReason": format!("key: {MARK}")})
+        json!({"decision": "block", "reason": format!("key: {MARK}{REST_LOST}")})
     );
 }
 
