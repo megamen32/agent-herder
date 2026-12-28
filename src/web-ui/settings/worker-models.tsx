@@ -10,7 +10,8 @@ function pack(groups: string[][]): Levels {
   return groups.filter(group => group.length).map(group => group.length === 1 ? group[0] : group);
 }
 type Project = { account?: string; sizes: Lists; folder?: string; handOut?: boolean; parallel?: number; without?: string[] };
-type Place = { instance: string; model?: string };
+// A place names an instance or members of the mail (Dots that take work by letter), never both.
+type Place = { instance?: string; model?: string; members?: string[] };
 type Models = {
   accounts?: Record<string, Record<string, string>>;
   sizes: Lists; off?: string[]; parallel?: number; archiveAfterMinutes?: number;
@@ -221,11 +222,16 @@ export function Editor(props: Props) {
     <details><summary>Где запускать</summary>
       {Object.entries(places).map(([name, place]) => <div key={name} className="worker-line">
         <strong>{name}</strong>
-        {(["instance", "model"] as const).map(field => <label key={field}>{field === "instance" ? "Экземпляр" : "Модель"}
+        {!place.members?.length && (["instance", "model"] as const).map(field => <label key={field}>{field === "instance" ? "Экземпляр" : "Модель"}
           <input value={place[field] ?? ""} onChange={event => change({ ...models, places: {
             ...places, [name]: { ...place, [field]: event.target.value },
           } })} />
         </label>)}
+        {!place.instance && <label>Участники почты
+          <input aria-label={`Участники почты: ${name}`} placeholder="pro100-dot, maha-dot" defaultValue={place.members?.join(", ") ?? ""}
+            onChange={event => change({ ...models, places: { ...places, [name]: {
+              members: event.target.value.split(",").map(member => member.trim()).filter(Boolean) } } })} />
+        </label>}
         {Object.entries(props.limits[name]?.accounts ?? {}).map(([id, account], index) => account.reported
           ? <small key={id}>Тариф: {account.name}</small> : <label key={id}>
           Тариф аккаунта {index + 1}
