@@ -49,35 +49,44 @@ async function local(argv: string[]) {
 
 // What a worker needs from an error, without keys and capability links.
 export const reason = (e: any) => String(e?.message ?? e)
-  .replace(/https?:\/\/\S+/g,'<url>').replace(/(bearer\s+|gptk_|(?:token|key|password|secret)\S*[=:]\s*)\S+/gi,'$1<cut>').slice(0,300);
+  .replace(/https?:\/\/\S+/g,'<url>').replace(/(bearer\s+|gptk_|(?:token|key|password|secret)[\w-]*[\\"']*\s*[=:]\s*[\\"']*)[^\s\\"']+/gi,'$1<cut>').slice(0,300);
 
 // The probes run in the background of their server: `working` carries the id under which the answer waits.
 export const continuation = (r: any): string | undefined =>
   r?.status === 'working' ? /bezhands_continue\W+id\W+([\w-]+)/.exec(JSON.stringify(r.next_call))?.[1] : undefined;
 
 // A newer run took the place of a failed one, or the one-off workflow is gone. Autopilot runs have no saved workflow.
-export const superseded = (run: any, name: string, latest: any, saved: Set<string>) => run.state === 'failed'
-  && ((latest && latest.id !== run.id) || (!saved.has(name) && !name.startsWith('autopilot')));
+export const superseded = (run: any, name: string, others: any[], saved: Set<string>) => run.state === 'failed'
+  && (others.some(r => r.created_at_ms > run.created_at_ms) || (!saved.has(name) && !name.startsWith('autopilot')));
 
 export default async function main() {
   const time = Number(await now()), since = time - day;
   const date = moscowDay(time);
   const yesterday = moscowDay(since);
   const metrics: Record<string, number> = {}, faults: Record<string,string> = {};
-  // Twice, because a restart or a short pause of a server is no fault.
-  const probe = async (key: string, call: string, run: () => Promise<void>) => {
-    try { return await run(); } catch { await sleep(30000); }
-    try { await run(); } catch (e) { faults[key] = `${key}: ${call} failed twice, last at ${iso(Number(await now()))}: ${reason(e)}`; }
-  };
   const notes: string[] = [];
+  // Twice, because a restart or a short pause of a server is no fault. Only the last look counts.
+  type Look = (faults: Record<string,string>, notes: string[]) => Promise<void>;
+  const probe = async (key: string, call: string, run: Look) => {
+    const look = async () => {
+      const found: Record<string,string> = {}, told: string[] = [];
+      try { await run(found,told); }
+      catch (e) { found[key] = `${key}: ${call} failed twice, last at ${iso(Number(await now()))}: ${reason(e)}`; }
+      return {found,told};
+    };
+    let last = await look();
+    if (Object.keys(last.found).length) { await sleep(30000); last = await look(); }
+    Object.assign(faults,last.found);
+    notes.push(...last.told);
+  };
   let previous: any, tasks: any[] | undefined, waiting: any[] = [];
   await probe('baseline', 'state.get', async () => { previous = await state.get(yesterday); });
-  await probe('tools', 'tools/list over the MCP address of ~/.codex/config.toml', async () => {
+  await probe('tools', 'tools/list over the MCP address of ~/.codex/config.toml', async (faults) => {
     const n = metrics.tools = Number(await python(tools));
     if (!n || n < previous?.tools) faults.tools = `tools: ${n}, yesterday ${previous?.tools ?? 'unknown'}`;
   });
   for (const [name,args] of Object.entries({session_list:{}, mailbox_list:{me}, goal_list:{topic}, search_sessions:{query:me}})) {
-    await probe(name, `herder ${name} ${JSON.stringify(args)}`, async () => {
+    await probe(name, `herder ${name} ${JSON.stringify(args)}`, async (faults) => {
       const start = Number(await now());
       const result = parsed(await herder(name,args));
       const ms = metrics[name+'Ms'] = Number(await now()) - start;
@@ -99,7 +108,7 @@ export default async function main() {
     [metrics.cpuPercent, metrics.rssKiB, metrics.uptimeSec] = values;
   });
   const runs = async (args: any) => parsed(await herder('workflow_runs',{instance_ref:owner,...args})).runs;
-  await probe('runs', 'herder workflow_runs', async () => {
+  await probe('runs', 'herder workflow_runs', async (faults) => {
     // The engine caps each list at 500; frequent successful runs would hide failures.
     const recent = [];
     for (const state of ['failed','running','queued']) {
@@ -113,27 +122,26 @@ export default async function main() {
     for (const r of [...failed,...stuck]) {
       const name = r.metadata.workflow_name ?? r.metadata.workflow;
       if (name === 'nightly-live-path') continue;
-      const [latest] = await runs({name,limit:1});
-      if (superseded(r,name,latest,saved)) continue;
+      if (superseded(r,name,await runs({name,limit:20}),saved)) continue;
       const kind = r.state === 'failed' ? 'failed' : 'stuck';
       faults[`${kind}-${name}`] = `${name}: ${kind}, run ${r.id}, inactive ${Math.floor((time-r.updated_at_ms)/60000)} min`;
     }
   });
   // Consume the saved nightly verdict; never start a chat or repeat its steps.
-  await probe('nightly', 'herder workflow_runs nightly-live-path', async () => {
+  await probe('nightly', 'herder workflow_runs nightly-live-path', async (faults) => {
     const [last] = await runs({name:'nightly-live-path',limit:1});
     const check = last?.result?.check;
     metrics.nightlyOK = Number(last?.updated_at_ms >= since && check?.kind === 'ok');
     if (!metrics.nightlyOK) faults.nightly = `nightly-live-path: 0 fresh passes; ${check?.step ?? last?.state ?? 'missing'} ${check?.code ?? ''}`;
   });
   // Some sessions can never be woken from here, so only more of them than yesterday is a fault.
-  await probe('undelivered', 'the wake lines of the mailbox files', async () => {
+  await probe('undelivered', 'the wake lines of the mailbox files', async (faults) => {
     const {failed,unconfirmed} = JSON.parse(await python(letters,String(since)));
     const n = metrics.undelivered = Object.values<number>(failed).reduce((a,b) => a + b, 0);
     metrics.unconfirmed = unconfirmed;
-    if (n > previous?.undelivered) faults.undelivered = `undelivered: ${n}, yesterday ${previous.undelivered}: ${JSON.stringify(failed)}`;
+    if (n > previous?.undelivered) faults.undelivered = `undelivered: ${n}, yesterday ${previous.undelivered}: ${reason(JSON.stringify(failed))}`;
   });
-  await probe('grepmesh', 'grepmesh search "nightly-live-path.ts" on all hosts', async () => {
+  await probe('grepmesh', 'grepmesh search "nightly-live-path.ts" on all hosts', async (faults,notes) => {
     const call = async (tool:string,args:any) => {
       let r = parsed(await mcp('mcp:shell:server-100:grepmesh',tool,args));
       for (let i = 0, id = continuation(r); id && i < 6; i++, id = continuation(r))
@@ -155,7 +163,10 @@ export default async function main() {
   });
   const fresh = metrics.uptimeSec < 900 ? ['cpuPercent','rssKiB'] : [];
   const lines = Object.entries(metrics).map(([key,n]) => `${key}: ${n} (${fresh.includes(key) ? 'just restarted' : `yesterday ${previous?.[key] ?? '—'}`})`);
-  if (waiting.length) lines.push(`waiting: ${waiting.map(t => `${t.id} (${t.note.trim().slice(0,120)})`).join('; ')}`);
+  // The mailbox refuses a letter over 16 KiB.
+  const told = waiting.slice(0,20).map(t => `${t.id} (${t.note.trim().slice(0,120)})`);
+  if (waiting.length > told.length) told.push(`${waiting.length - told.length} more`);
+  if (told.length) lines.push(`waiting: ${told.join('; ')}`);
   // If the list failed, defer writes until open items can be checked again.
   if (!tasks) notes.push('Open items unavailable; filing deferred.');
   else for (const [key,detail] of Object.entries(faults)) {

@@ -45,6 +45,11 @@ test('an error reaches the worker without addresses and keys', () => {
   expect(reason(Error('refused: source_unavailable'))).toBe('refused: source_unavailable');
   expect(reason('HTTP 401 for https://host/mcp?token=abc Bearer abc.def x-api-key: abc gptk_12_34'))
     .toBe('HTTP 401 for <url> Bearer <cut> x-api-key: <cut> gptk_<cut>');
+  for (const [raw,told] of [
+    ['{"token":"s3cret","code":"E401"}', '{"token":"<cut>","code":"E401"}'],
+    ['{\\"api_key\\": \\"s3cret\\", \\"code\\": 7}', '{\\"api_key\\": \\"<cut>\\", \\"code\\": 7}'],
+    ['password=s3cret for a', 'password=<cut> for a'],
+  ]) expect(reason(raw)).toBe(told);
   expect(reason('x'.repeat(999))).toHaveLength(300);
 });
 
@@ -55,9 +60,34 @@ test('an unfinished answer names the id of its continuation', () => {
 });
 
 test('a failed run is history when a newer one took its place or its workflow is gone', () => {
-  const saved = new Set(['w']), failed = {id:'1',state:'failed'};
-  for (const [run,name,latest,expected] of [
-    [failed,'w',{id:'1'},false], [failed,'w',{id:'2'},true], [failed,'gone',{id:'1'},true],
-    [failed,'autopilot-ask',{id:'1'},false], [{id:'1',state:'running'},'gone',{id:'2'},false],
-  ] as any) expect(superseded(run,name,latest,saved), name).toBe(expected);
+  const saved = new Set(['w']), at = (id: string, created_at_ms: number) => ({id,created_at_ms}), failed = {...at('1',5),state:'failed'};
+  for (const [run,name,others,expected] of [
+    [failed,'w',[at('1',5)],false], [failed,'w',[at('2',6)],true], [failed,'gone',[at('1',5)],true], [failed,'w',[],false],
+    // An older run that ended later proves nothing; behind it there can be a newer one.
+    [failed,'w',[at('0',4)],false], [failed,'w',[at('0',4),at('2',6)],true],
+    [failed,'autopilot-ask',[at('1',5)],false], [{...failed,state:'running'},'gone',[at('2',6)],false],
+  ] as any) expect(superseded(run,name,others,saved), `${name} ${JSON.stringify(others)}`).toBe(expected);
+});
+
+test('only what the second look sees too is reported, with nothing left of the first', async () => {
+  const time = 1800000000000, letters: any[] = [], items: any[] = [], notes = Array.from({length:30}, (_,n) => ({id:`w${n}`,state:'blocked',note:'waits',at:'2020'}));
+  let looks = 0, pauses = 0, searches = 0;
+  vi.stubGlobal('now', async () => time);
+  vi.stubGlobal('state', { get: () => ({tools:88}), set: () => 0 });
+  vi.stubGlobal('exec', async ({argv}: any) => ({exitCode:0, stdout:argv[0] === 'ps' ? '2 1024 3600' : argv.length === 7 ? '{"failed":{},"unconfirmed":0}' : looks++ ? '88' : '40'}));
+  vi.stubGlobal('sleep', async () => { pauses++; });
+  vi.stubGlobal('mcp', async () => ({host_status:[{host_id:'a',ok:false,state:'partial'},{host_id:'b',ok:searches++ > 0,state:'x'}]}));
+  vi.stubGlobal('herder', async (name: string, args: any) => {
+    if (name === 'goal_list') return {tasks:notes};
+    if (name === 'goal_set') items.push(args);
+    if (name === 'mailbox_post') letters.push(args.text);
+    if (name === 'workflow_list') return {workflows:[]};
+    if (name === 'workflow_runs') return {runs:args.name ? [{state:'completed',updated_at_ms:time,result:{check:{kind:'ok'}}}] : []};
+    return {};
+  });
+  expect((await main()).faults).toEqual({});
+  expect(items).toEqual([]);
+  expect([looks,searches,pauses]).toEqual([2,2,2]);
+  expect(letters[0].match(/GrepMesh out of time/g)).toHaveLength(1);
+  expect(letters[0]).toMatch(/w19 \(waits\); 10 more$/m);
 });

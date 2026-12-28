@@ -14,7 +14,7 @@ fn python(argv: &[Value]) -> &'static str {
 }
 
 fn failed(id: &str, name: &str, at: i64) -> Value {
-    json!({"id": id, "state": "failed", "updated_at_ms": at - 120_000, "metadata": {"workflow_name": name}})
+    json!({"id": id, "state": "failed", "created_at_ms": at - 180_000, "updated_at_ms": at - 120_000, "metadata": {"workflow_name": name}})
 }
 
 // One morning in the engine of server-100, not in node: what the coordinator gets and what is saved.
@@ -54,7 +54,7 @@ fn morning(at: i64, tasks: &Value, refused: bool) -> (Value, Value, String) {
                     continue;
                 }
                 ("herder", Some("goal_list")) => json!({"tasks": tasks}),
-                ("herder", Some("workflow_runs")) if call.args["args"]["name"] == "daily-check" => json!({"runs": [{"id": "job-now", "state": "running"}]}),
+                ("herder", Some("workflow_runs")) if call.args["args"]["name"] == "daily-check" => json!({"runs": [{"id": "job-now", "state": "running", "created_at_ms": at - 1000}]}),
                 ("herder", Some("workflow_runs")) if call.args["args"]["name"] == "hand-out" => json!({"runs": [failed("job-3", "hand-out", at)]}),
                 ("herder", Some("workflow_runs")) if call.args["args"]["state"] == "failed" && refused => json!({"runs":
                     [failed("job-1", "daily-check", at), failed("job-2", "gone-one-off", at), failed("job-3", "hand-out", at)]}),
