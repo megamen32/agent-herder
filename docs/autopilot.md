@@ -6,8 +6,7 @@ The durable current-session switch has one owner per harness:
 
 | Harness | Control |
 |---|---|
-| Codex | `/autopilot` skill, Codex Stop hook |
-| Claude Code | `.claude-plugin` `/autopilot`, Claude Code Stop hook |
+| Codex, Claude Code | the panel or `autopilot_set` of BezHarness; no hook of their own |
 | Hermes | extension `register_command`, Hermes completion hook |
 | OpenCode 2 | BezHarness `autopilot_set` MCP tool, native turn event |
 | OpenCode 1 (legacy servers) | `integrations/opencode/agent-herder-autopilot.js`, `session.idle` event |
@@ -26,9 +25,6 @@ judgement is triggered by BezHarness's own subscriber to the native
 lists `opencode`, so a session is on by default unless the store or policy says
 otherwise.
 
-Codex loads the bundled `autopilot` skill and keeps using its native `Stop`
-hook. Claude Code loads the native `.claude-plugin` package, captures the exact
-`CLAUDE_CODE_SESSION_ID`, and invokes the shared judge from its `Stop` hook.
 Hermes loads the extension under `integrations/hermes/agent-herder-autopilot/`,
 registers the real slash command with `register_command`, and invokes the same
 judge at `on_session_end`.
@@ -148,13 +144,6 @@ explicit unsupported error until they implement this optional operation.
 An automatic cleanup caller must independently verify the completed readonly
 controller receipt, resolved incident and absence of active jobs before using
 this endpoint; the endpoint does not infer those facts from a session title.
-
-Install the Claude Code surface through its supported plugin control plane:
-
-```bash
-claude plugin marketplace add /path/to/agent-herder --scope user
-claude plugin install agent-herder@agent-herder-local --scope user
-```
 
 ZCode uses the native plugin under
 `integrations/zcode/agent-herder-autopilot/`. Its `Stop` hook returns ZCode's
@@ -324,46 +313,6 @@ overrides, explicit human-stop fences, cancellations, pending input/permission,
 and human-verification gates still block delivery. With Autopilot disabled the
 same inventory remains a read-only explicit audit.
 
-## Agent Plugin package
-
-BezHarness ships an [Agent Plugins 1.0](https://agent-plugins.org/) package.
-The portable root is `plugin.json`; the existing BezHarness MCP server is
-declared in `mcp.json` and uses the same built `dist/` runtime.
-
-Agent Plugins 1.0 does not standardize lifecycle hooks. Codex loads the thin
-adapter declared under `extensions.com.openai` from
-`com.openai/hooks/hooks.json`; the judge, receipts, NoticePlace choices, and
-continuation logic stay in the shared BezHarness runtime. The
-`.codex-plugin/plugin.json` file is a thin compatibility manifest for Codex
-marketplaces that still discover that location directly.
-
-The launcher contains no credentials. It reuses the existing local OmniRoute
-and NoticePlace environment files when present, defaults to the
-`autopilot-live` state directory shared with the callback service, and enables
-all-session supervision for the installed plugin. Set
-`AGENT_HERDER_AUTOPILOT_ALL_SESSIONS=0` in the hook environment to roll back to
-the armed-session allowlist.
-
-This is an additive Codex `Stop` hook. Codex still owns the session and its
-native continuation mechanism; BezHarness only judges the stop event and
-returns a continuation reason when the judge says `continue`.
-
-The standalone hook command remains opt-in per session unless its environment
-sets `AGENT_HERDER_AUTOPILOT_ALL_SESSIONS=1`. The installed Agent Plugin launcher
-sets that value by default because its intended mode is zero-click supervision
-of every Codex session.
-
-After the hook command is available, arm exactly one session with the explicit
-local command:
-
-```bash
-agent-herder-autopilot-hook --arm-session <codex-session-id>
-```
-
-`--help` prints the same arm/configuration surface. The arm record is written
-to `armed-sessions.json` beside the receipts and is additive; attempting to
-arm a different second session fails closed.
-
 ## Install the package command
 
 Build and make the package command available to the Codex process:
@@ -376,9 +325,8 @@ npm link
 Merge [`codex-hooks.json`](./codex-hooks.json) into the existing Codex hook
 configuration. This is a merge, not a replacement: retain all existing hooks.
 
-If `hooks/list` or `/hooks` does not list the enabled plugin's Codex
-`UserPromptSubmit` callback, install that callback through the supported user
-hook configuration:
+Install the Codex `UserPromptSubmit` callback through the supported user hook
+configuration:
 
 ```bash
 node scripts/install-codex-coordination-hook.mjs
@@ -433,17 +381,14 @@ credential file inside the hook process.
 
 ## All-session mode
 
-The installed Agent Plugin launcher evaluates every Codex session without an
-`armed-sessions.json` entry. For a standalone or legacy global Stop hook, enable
-the same behavior explicitly in the environment inherited by the hook process:
+To evaluate every Codex session without an `armed-sessions.json` entry, set this
+in the environment inherited by the hook process:
 
 ```text
 AGENT_HERDER_AUTOPILOT_ALL_SESSIONS=1
 ```
 
-Only the exact value `1` enables this mode in the hook runtime. The packaged
-launcher supplies `1` when the variable is unset; an explicit value such as `0`
-keeps the armed-session allowlist behavior.
+Only the exact value `1` enables this mode in the hook runtime.
 
 The all-session mode keeps the existing safety limits: the per-session
 continuation budget (three by default), filesystem locking, and
@@ -858,73 +803,7 @@ a confirmed match.
 "exhausted"` with reason `accepted` or `admission_unknown` means an executor
 already exists or may exist and no fallback is allowed.
 
-## One project launch consumer
-
-`POST /api/automation/project-launch` is the only place a project launch runs.
-A Notice consumer must call it instead of choosing a harness on its own.
-
-```json
-POST /api/automation/project-launch
-{ "project": "tg-commentator", "cwd": "/abs/workspace", "message": "…", "operation_id": "…" }
-```
-
-```json
-200 {
-  "operation_id": "…",
-  "project": "/home/roomhacker/PycharmProjects/TelegramAuto",
-  "outcome": "accepted",
-  "selected_harness": "zcode",
-  "model": "account:zai-individual-coding-plan/GLM-5.3-Flash$high",
-  "mode": "create",
-  "session_id": "zcode-1",
-  "routing_reason": "OpenCode не запустилась до подтверждения приёма: quota exhausted. Выбираем следующую среду маршрута. Среда ZCode приняла запуск.",
-  "attempts": [{ "harness": "opencode", "outcome": "pre_admission_rejected", "input_id": "herder-launch:opencode:…" }]
-}
-```
-
-- `attempts` is the durable ordered log at
-  `project-launch-attempts.json` in the Autopilot state directory. It is the
-  authority: a repeated `operation_id` is answered from that log and touches no
-  harness again. It is keyed by the configured route key, so an alias, a path
-  spelling or a case variant of the same project share one authority.
-- Each attempt is **reserved durably before the native call** and completed
-  after it, keeping the complete `NamedSessionResult`, including `turnId`,
-  admission flags, pending state and delivery. First response and replay use
-  one projector; actual launch mode follows native `created`. Legacy attempt
-  records retain their known receipt fields. The reservation is exclusive under one lock and returns
-  `{claimed, record}`: only the claiming caller may call the native writer.
-  OpenCode has no native input-id deduplication, so this durable claim is the
-  only thing preventing a second POST; Codex and ZCode additionally deduplicate
-  natively. A concurrent or restarted caller gets `outcome: "in_flight"` with a
-  visible reason and no native call.
-- A configured project is authoritative: its route decides the harness, the
-  model and the workspace. `harness` and `model` from a caller profile are
-  ignored for that project and reported as overridden in `routing_reason`; the
-  profile applies only to a project without a route.
-- Only a definite pre-admission rejection (`pre_admission_rejected`,
-  `quota_exhausted` or `unavailable`) advances to the next harness of the route.
-- For an explicit project route selecting OpenCode and exact model
-  `minimax-coding-plan/MiniMax-M3.1-Flash`, the production named runner
-  performs one minimal direct MiniMax probe before creating or messaging a
-  session. It reuses the protected `MINIMAX_API_KEY` already loaded by the
-  service and the existing direct Anthropic endpoint. Timeout is five seconds,
-  response is bounded to 16 KiB, concurrent probes coalesce, and the cache lasts
-  at most 30 seconds. Only the verified subscription quota code `4292056`
-  (HTTP 429 with native code `2056`) records `quota_exhausted` /
-  `not_attempted` and advances the configured route. Missing auth, generic rate
-  limits and uncertain probes keep the explicit OpenCode policy. Unconfigured
-  defaults do not probe or change provider. Accepted or unknown business input
-  never falls back based on a later model failure.
-- For new-session route selection, `accepted`, `admission_unknown` and
-  `human_hold` stop that launch chain. This rule belongs to business-input
-  admission. Native technical recovery uses the separate invariant
-  `technical_error -> continue`, and a pending human answer or HumanStop is
-  handled by its own recovery gate.
-- `mode: "handoff_required"` means the project already has a live session on
-  another harness. The caller must use the existing context-preserving handoff;
-  BezHarness does not clone a running session.
-- `409` with `outcome: "no_harness"` means the route cannot launch: no allowed
-  runtime, no route entry left, or an explicit harness outside the route.
+## Composer delivery
 
 The human composer sends OpenCode queue delivery through native
 `/prompt_async`; its successful receipt marks input admitted while the model

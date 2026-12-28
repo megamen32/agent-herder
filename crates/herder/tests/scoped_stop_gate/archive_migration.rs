@@ -157,6 +157,41 @@ fn archive_is_scoped_durable_and_does_not_repeat_after_restart() {
 }
 
 #[test]
+fn a_failed_archive_says_why_and_a_new_key_tries_again() {
+    use serde_json::json;
+    let f = Fixture::new();
+    create(&f);
+    let (s, i) = (SessionRef("issued".into()), address().instance);
+    for (key, effect, code) in [
+        ("first", "none", "archive_refused"),
+        ("internal", "unknown", "archive_outcome_unknown"),
+    ] {
+        let failed = f
+            .authority()
+            .archive_session(&identity(), &grants(), &s, &i, key, |id| {
+                Ok(json!({"ok":false,"sessionId":id,"effect":effect,"reason":"Cross-device link"}))
+            })
+            .unwrap();
+        assert_eq!(
+            failed,
+            json!({"session_ref":"issued","code":code,"effect":effect,"reason":"Cross-device link"})
+        );
+        let replayed = f
+            .authority()
+            .archive_session(&identity(), &grants(), &s, &i, key, |_| panic!("replay"))
+            .unwrap();
+        assert_eq!(replayed, failed);
+    }
+    let second = f
+        .authority()
+        .archive_session(&identity(), &grants(), &s, &i, "second", |id| {
+            Ok(json!({"ok":true,"sessionId":id}))
+        })
+        .unwrap();
+    assert_eq!(second["effect"], "confirmed");
+}
+
+#[test]
 fn archive_preserves_unknown_and_respects_stop() {
     use serde_json::json;
     let f = Fixture::new();

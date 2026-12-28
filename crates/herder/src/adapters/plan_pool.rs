@@ -27,7 +27,7 @@ pub fn account_row(cred: &Credential, reading: &Value) -> Value {
         "state": reading["state"], "error_class": reading["error_class"],
         "used_percent": reading["used_percent"], "reset_at": reading["reset_at"],
         "limit_reached": reading["limit_reached"], "allowed": reading["allowed"],
-        "windows": reading["windows"],
+        "windows": reading["windows"], "plan_type": reading["plan_type"],
     })
 }
 
@@ -204,6 +204,9 @@ pub async fn read(provider: &'static str, home: Option<&std::path::Path>) -> Val
         rows.push(account_row(cred, &primary));
     }
     if extras.is_empty() {
+        if let Some(row) = rows.first() {
+            primary["backend_id"] = row["backend_id"].clone();
+        }
         return primary;
     }
     let Some(endpoint) = endpoint(provider) else {

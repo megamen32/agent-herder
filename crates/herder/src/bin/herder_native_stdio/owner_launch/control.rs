@@ -25,6 +25,14 @@ impl BoundedFreshRootCreate for Control {
     }
 }
 impl BoundedNativeHandoff for Control {
+    fn supports_attachments(&self) -> bool {
+        self.create.native_control().supports_attachments()
+    }
+
+    fn attachment_refusal_reason(&self) -> Option<&'static str> {
+        self.create.native_control().attachment_refusal_reason()
+    }
+
     fn preferred_delivery_mode(&self) -> Option<herder::domain::adapter::SendMode> {
         Some(herder::domain::adapter::SendMode::Start)
     }
@@ -44,9 +52,9 @@ impl BoundedNativeHandoff for Control {
         key: &RequestKey,
     ) -> Result<Admission, SubmitError> {
         if plan.mode == herder::domain::adapter::SendMode::Queue {
+            let input = herder::adapters::codex::control::turn_input(payload)?;
             let control = self.create.share_native_control();
             let target = plan.target.clone();
-            let message = payload.text.to_owned();
             let request_key = key.clone();
             let settings = payload.decided().cloned();
             let queued_plan = plan.clone();
@@ -64,7 +72,7 @@ impl BoundedNativeHandoff for Control {
                         plan.expected_turn = None;
                         control.submit_with_settings(
                             plan,
-                            serde_json::json!([{"type":"text","text":message}]),
+                            input,
                             &request_key,
                             settings.as_ref(),
                         )
@@ -81,12 +89,9 @@ impl BoundedNativeHandoff for Control {
                 native_id,
             }));
         }
-        self.create.native_control().submit_with_settings(
-            plan,
-            serde_json::json!([{"type":"text","text":payload.text}]),
-            key,
-            payload.decided(),
-        )
+        self.create
+            .native_control()
+            .submit_bounded_payload(plan, payload, key)
     }
 
     fn submit_bounded(

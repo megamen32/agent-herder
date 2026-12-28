@@ -3,15 +3,22 @@ import React from "react";
 const endpoint = "/api/settings/worker-models";
 const titles = { S: "Рутина", M: "Понятная работа", L: "Сложная работа" };
 type Size = keyof typeof titles;
-type Lists = Partial<Record<Size, string[]>>;
-type Project = { sizes: Lists; folder?: string; handOut?: boolean; without?: string[] };
+type Levels = (string | string[])[];
+type Lists = Partial<Record<Size, Levels>>;
+
+function pack(groups: string[][]): Levels {
+  return groups.filter(group => group.length).map(group => group.length === 1 ? group[0] : group);
+}
+type Project = { sizes: Lists; folder?: string; handOut?: boolean; parallel?: number; without?: string[] };
 type Place = { instance: string; model?: string };
 type Models = {
+  accountPlans?: Record<string, string>; planSizes?: Record<string, Record<string, number>>;
   sizes: Lists; off?: string[]; parallel?: number;
   projects: Record<string, Project>; places: Record<string, Place>;
 };
-type Limit = { remainingPercent: number; window: string; resetAt?: number };
-type Props = { models: Models; limits: Record<string, Limit>; change: (next: Models) => void };
+type Limit = { remainingPercent: number; window: string; resetAt?: number; itemPercent?: number; estimated?: boolean; weekEstimated?: boolean; accounts?: Record<string, { name?: string; reported: boolean; options: string[] }> };
+type KnownProjects = Record<string, { folder?: string | null; openSized: number }>;
+type Props = { knownProjects?: KnownProjects; models: Models; limits: Record<string, Limit>; change: (next: Models) => void };
 
 export function move(list: string[], from: number, to: number) {
   if (from === to || from < 0 || from >= list.length || to < 0 || to >= list.length) return list;
@@ -25,25 +32,54 @@ export const toggle = (list: string[], name: string) => list.includes(name) ? re
 
 export function available(models: Models, list: string[]) {
   const sets = [models, ...Object.values(models.projects)];
-  const names = sets.flatMap(({ sizes }) => Object.values(sizes).flat());
+  const names = sets.flatMap(({ sizes }) => Object.values(sizes).flat(2));
   return [...new Set([...Object.keys(models.places), ...names])].filter(name => !list.includes(name)).sort();
 }
 
 export function limitText(limit?: Limit) {
   if (!limit || !Number.isFinite(limit.remainingPercent)) return "лимит неизвестен";
   const period = limit.window === "weekly" ? " на неделю" : limit.window === "session" ? " на сессию" : "";
-  return `осталось ${limit.remainingPercent} %${period}`;
+  const share = limit.itemPercent?.toLocaleString("ru", { maximumSignificantDigits: 2 });
+  const unknown = Object.values(limit.accounts ?? {}).some(account => !account.name);
+  return `осталось ${limit.remainingPercent.toLocaleString("ru", { maximumFractionDigits: 2 })} %${period}` +
+    (limit.weekEstimated ? " · недельный остаток примерный" : "") +
+    (unknown ? " · тариф неизвестен" : "") +
+    (share ? ` · одно дело ≈ ${share} % недели${limit.estimated ? " (по цене)" : ""}` : "");
 }
 
 export function Cards({ models, limits, change, project }: Props & { project?: string }) {
-  const own = project === undefined ? undefined : models.projects[project];
+  const own: Project | undefined = project === undefined ? undefined : models.projects[project] ?? { sizes: {} };
   const off = models.off ?? [];
   return <div className="worker-models-grid">{(Object.keys(titles) as Size[]).map(size => {
     const override = own?.sizes[size];
-    const list = override ?? models.sizes[size] ?? [];
+    const levels = override ?? models.sizes[size] ?? [];
+    const groups = levels.map(level => [level].flat());
+    const list = groups.flat();
+    const positions = groups.flatMap((group, i) => group.map(() => i));
+    function join(index: number) {
+      const i = positions[index];
+      const next = groups.slice();
+      if (i === positions[index - 1]) {
+        const cut = index - positions.indexOf(i);
+        next.splice(i, 1, groups[i].slice(0, cut), groups[i].slice(cut));
+      } else next.splice(i - 1, 2, groups[i - 1].concat(groups[i]));
+      update(pack(next));
+    }
+    function reorder(from: number, to: number) {
+      const moved = move(list, from, to);
+      if (moved === list) return;
+      const ids = positions.filter((_, index) => index !== from);
+      ids.splice(to, 0, to > 0 && ids[to - 1] === ids[to] ? ids[to] : -1);
+      const next: string[][] = [];
+      moved.forEach((name, index) => {
+        if (ids[index] !== ids[index - 1]) next.push([]);
+        next[next.length - 1].push(name);
+      });
+      update(pack(next));
+    }
     const choices = available(models, list);
-    function update(next?: string[]) {
-      if (next === list) return;
+    function update(next?: Levels) {
+      if (next === levels) return;
       const sizes = { ...(own ?? models).sizes };
       if (next?.length) sizes[size] = next;
       else delete sizes[size];
@@ -54,12 +90,14 @@ export function Cards({ models, limits, change, project }: Props & { project?: s
     return <div className="worker-card" key={size}>
       <strong><small>{size}</small> {titles[size]}</strong>
       {own && (override ? <button type="button" onClick={() => update()}>Вернуть общий список</button> : <small>как у всех</small>)}
-      <ol>{list.map((name, index) => <li key={name} className={off.includes(name) ? "worker-off" : undefined}>
+      <ol>{list.map((name, index) => <li key={name}
+        data-joined={positions[index] === positions[index - 1] || undefined}
+        data-next={positions[index] === positions[index + 1] || undefined} className={off.includes(name) ? "worker-off" : undefined}>
         <button type="button" className="worker-grip" aria-label={`Переместить ${name}`} title="Перетащите или нажмите ↑ либо ↓"
           onKeyDown={event => {
             if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
             event.preventDefault();
-            update(move(list, index, index + (event.key === "ArrowUp" ? -1 : 1)));
+            reorder(index, index + (event.key === "ArrowUp" ? -1 : 1));
           }}
           onPointerDown={event => {
             if (event.button === 0) event.currentTarget.setPointerCapture(event.pointerId);
@@ -80,17 +118,19 @@ export function Cards({ models, limits, change, project }: Props & { project?: s
             if (!grip.hasPointerCapture(event.pointerId)) return;
             const rows = Array.from(grip.closest("ol")!.children);
             const target = rows.findIndex(row => event.clientY < row.getBoundingClientRect().bottom);
-            update(move(list, index, target < 0 ? rows.length - 1 : target));
+            reorder(index, target < 0 ? rows.length - 1 : target);
           }}>⠿</button>
         <span>{index + 1}. {name}<small>{limitText(limits[name])}</small>
           {!Object.hasOwn(models.places, name) && <small>herder сам не запускает</small>}
+          {index > 0 && <label><input type="checkbox" aria-label={`${name} наравне с предыдущей`}
+            checked={positions[index] === positions[index - 1]} onChange={() => join(index)} />наравне с предыдущей</label>}
         </span>
         <input type="checkbox" role="switch" aria-label={`${name} во всех списках`} title="Во всех списках"
           checked={!off.includes(name)} onChange={() => change({ ...models, off: toggle(off, name) })} />
-        <button type="button" aria-label={`Убрать ${name}`} onClick={() => update(remove(list, name))}>×</button>
+        <button type="button" aria-label={`Убрать ${name}`} onClick={() => update(pack(groups.map(group => remove(group, name))))}>×</button>
       </li>)}</ol>
       <select aria-label={`Добавить модель: ${titles[size]}`} value="" disabled={!choices.length}
-        onChange={event => update(add(list, event.target.value))}>
+        onChange={event => update([...levels, event.target.value])}>
         <option value="" disabled>Добавить модель</option>
         {choices.map(name => <option key={name}>{name}</option>)}
       </select>
@@ -108,26 +148,34 @@ function AddName({ label, taken, create }: { label: string; taken: object; creat
 }
 
 export function Editor(props: Props) {
-  const { models, change } = props;
+  const { models, change, knownProjects = {} } = props;
   const { projects, places } = models;
+  const all = { ...knownProjects, ...projects };
   return <>
     <Cards {...props} />
     <h3>Проекты</h3>
-    {Object.entries(projects).map(([name, project]) => {
+    {Object.keys(all).map(name => {
+      const project: Project = projects[name] ?? { sizes: {} };
+      const found = knownProjects[name];
       const update = (patch: Partial<Project>) => change({ ...models, projects: { ...projects, [name]: { ...project, ...patch } } });
-      const ready = Boolean(project.folder?.trim());
+      const ready = project.folder?.trim() || found?.folder;
       return <div className="worker-card" key={name}>
         <div className="worker-line"><strong>{name}</strong>
-          <label><input type="checkbox" role="switch" aria-label={`Раздавать дела: ${name}`} disabled={!ready}
-            checked={ready && !!project.handOut} onChange={event => update({ handOut: event.target.checked })} /> Раздавать дела</label>
-          {!ready && <small>Укажите папку в разделе «Свои модели»</small>}
+          <small>Открытых дел с размером: {found?.openSized ?? 0}</small>
+          <label><input type="checkbox" role="switch" aria-label={`Раздавать дела: ${name}`}
+            checked={project.handOut !== false} onChange={event => update({ handOut: event.target.checked })} /> Раздавать дела</label>
+          {!ready && <small>Пока папка не указана, дела не раздаются.</small>}
         </div>
         <details><summary>Свои модели</summary>
           <div className="worker-line">
-            <label>Папка<input value={project.folder ?? ""} onChange={event => {
-              const folder = event.target.value;
-              update(folder.trim() ? { folder } : { folder, handOut: false });
-            }} /></label>
+            <label>Папка<input aria-label={`Папка: ${name}`} value={project.folder ?? ""} placeholder={found?.folder ?? ""}
+              onChange={event => update({ folder: event.target.value })} /></label>
+            <label>Одновременно дел<input aria-label={`Одновременно дел: ${name}`} type="number" min="1"
+              placeholder={String(models.parallel ?? 5)} defaultValue={project.parallel ?? ""}
+              onChange={event => {
+                const input = event.target;
+                if (input.validity.valid) update({ parallel: input.value ? input.valueAsNumber : undefined });
+              }} onBlur={event => { event.target.value = String(project.parallel ?? ""); }} /></label>
             <label>Не использовать<input placeholder="Названия через запятую" defaultValue={project.without?.join(", ") ?? ""}
               onChange={event => update({ without: event.target.value.split(",").map(item => item.trim()).filter(Boolean) })} /></label>
           </div>
@@ -135,7 +183,7 @@ export function Editor(props: Props) {
         </details>
       </div>;
     })}
-    <AddName label="Добавить проект" taken={projects} create={name => change({ ...models, projects: { ...projects, [name]: { sizes: {} } } })} />
+    <AddName label="Добавить проект" taken={all} create={name => change({ ...models, projects: { ...projects, [name]: { sizes: {} } } })} />
     <label>Одновременно дел в проекте <input type="number" min="1" defaultValue={models.parallel ?? 5}
       onChange={event => { if (event.target.validity.valid && event.target.value) change({ ...models, parallel: event.target.valueAsNumber }); }}
       onBlur={event => { event.target.value = String(models.parallel ?? 5); }} /></label>
@@ -146,6 +194,16 @@ export function Editor(props: Props) {
           <input value={place[field] ?? ""} onChange={event => change({ ...models, places: {
             ...places, [name]: { ...place, [field]: event.target.value },
           } })} />
+        </label>)}
+        {Object.entries(props.limits[name]?.accounts ?? {}).map(([id, account], index) => account.reported
+          ? <small key={id}>Тариф: {account.name}</small> : <label key={id}>
+          Тариф аккаунта {index + 1}
+          <select aria-label={`Тариф ${name}: ${index + 1}`}
+            value={models.accountPlans?.[id] ?? ""}
+            onChange={event => change({ ...models, accountPlans: { ...models.accountPlans, [id]: event.target.value } })}>
+            <option value="">Неизвестен (×1)</option>
+            {account.options.map(option => <option key={option}>{option}</option>)}
+          </select>
         </label>)}
         <button type="button" aria-label={`Удалить место запуска ${name}`} onClick={() => {
           const next = { ...places };
@@ -188,7 +246,7 @@ export function SaveStatus({ state, retry }: { state: State; retry: () => void }
     : state === "saved" ? "Сохранено" : state === "saving" ? "Сохраняю…" : null}</div>;
 }
 
-async function request(init?: RequestInit): Promise<{ models: Models; problem?: string }> {
+async function request(init?: RequestInit): Promise<{ knownProjects?: KnownProjects; models: Models; problem?: string }> {
   const response = await fetch(endpoint, init);
   const answer = await response.json();
   if (!response.ok || !answer.models || (init && answer.problem)) throw new Error("Настройка моделей недоступна.");
@@ -196,6 +254,7 @@ async function request(init?: RequestInit): Promise<{ models: Models; problem?: 
 }
 
 export function WorkerModelsSection() {
+  const [knownProjects, setKnownProjects] = React.useState<KnownProjects>({});
   const [models, setModels] = React.useState<Models>();
   const [limits, setLimits] = React.useState<Props["limits"]>({});
   const [problem, setProblem] = React.useState<string>();
@@ -206,7 +265,7 @@ export function WorkerModelsSection() {
   React.useEffect(() => {
     let active = true;
     void request().then(answer => {
-      if (active) { setModels(answer.models); setProblem(answer.problem); }
+      if (active) { setKnownProjects(answer.knownProjects ?? {}); setModels(answer.models); setProblem(answer.problem); }
     }).catch(() => { if (active) setProblem("Не удалось загрузить модели."); });
     return () => { active = false; };
   }, []);
@@ -219,11 +278,11 @@ export function WorkerModelsSection() {
   }, [loaded]);
   return <section className="worker-models" aria-label="Кому раздавать дела">
     <h2>Кому раздавать дела</h2>
-    <p>Первую модель пробуем первой. Переключатель включает или выключает модель во всех списках.</p>
+    <p>Уровни пробуем по порядку. Внутри уровня выбираем по лимитам. Расход указан примерно: работа вне OpenCode завышает оценку. Переключатель включает или выключает модель во всех списках.</p>
     {problem && state === "idle" && <p role="alert">{problem}</p>}
     {models && <>
       <SaveStatus state={state} retry={() => save(models)} />
-      <Editor models={models} limits={limits} change={next => { setModels(next); save(next); }} />
+      <Editor knownProjects={knownProjects} models={models} limits={limits} change={next => { setModels(next); save(next); }} />
     </>}
   </section>;
 }

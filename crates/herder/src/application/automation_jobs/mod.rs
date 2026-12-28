@@ -9,12 +9,15 @@ mod helpers;
 mod mcp;
 mod ops;
 mod registry;
+mod store_cache;
 mod types;
 
 #[cfg(test)]
 mod history_tests;
 #[cfg(test)]
 mod slow_disk_tests;
+#[cfg(test)]
+mod store_cache_tests;
 #[cfg(test)]
 mod tests;
 

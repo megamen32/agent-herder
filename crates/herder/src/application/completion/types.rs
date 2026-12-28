@@ -54,6 +54,10 @@ pub(super) struct Record {
     pub(super) bundle_key: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(super) bundle_missing: bool,
+    /// How often a stored send was proven never to have reached the parent.
+    /// Each such answer is final under its key, so the next try needs a new one.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(super) resends: u64,
     #[serde(default)]
     pub(super) cloud_dispatch_unsettled: Option<bool>,
     pub(super) receipt: Option<Value>,
@@ -94,6 +98,8 @@ pub enum OutboxError {
 }
 
 pub(super) const SCOPE: &str = "completion-outbox-v1";
+/// The stored send of this key ended before anything was written to the parent.
+pub const STORED_SEND_REFUSED: &str = "stored_send_refused";
 pub(super) const PARENT_BUSY: &str = "parent_busy";
 pub(super) const PARENT_BUSY_RETRY_MS: u64 = 30_000;
 pub(super) const LEGACY_CLOUD_LEASE_MS: u64 = 600_000;

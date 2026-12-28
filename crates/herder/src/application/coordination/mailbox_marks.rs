@@ -3,7 +3,10 @@
 //! brings it back is that session, and its mark is remembered for all topics.
 
 use super::{
-    channel::Channel,
+    channel::{
+        Channel,
+        session::{CODE_LEN, split},
+    },
     channel_store::ChannelStore,
     mailbox::{Context, derive_key},
     mailbox_session::canonical,
@@ -11,7 +14,6 @@ use super::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-const CODE_LEN: usize = 16;
 
 /// One line of `callers.jsonl`; the last line about a mark counts.
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
@@ -25,15 +27,6 @@ pub fn code(secret: &str, session: &str) -> String {
     let mut code = derive_key(secret, &format!("caller:{}", canonical(session)), 0);
     code.truncate(CODE_LEN);
     code
-}
-
-/// `id~code` as the notice writes it. Anything else is a plain id.
-pub(super) fn split(me: &str) -> (&str, Option<&str>) {
-    let is_code = |code: &&str| code.len() == CODE_LEN && code.bytes().all(|b| b.is_ascii_hexdigit());
-    match me.trim().rsplit_once('~') {
-        Some((id, code)) if !id.is_empty() && is_code(&code) => (id, Some(code)),
-        _ => (me, None),
-    }
 }
 
 /// The plain id in what a notice told its reader to call itself.
@@ -75,14 +68,10 @@ struct Recognised {
 }
 
 /// A client that names its session is believed; otherwise its mark counts, and
-/// a code may teach herder whose mark it is. Only a member's id gets codes, so
-/// any other id that looks like one with a code is left whole.
+/// a code may teach herder whose mark it is. An id never keeps its code, else the
+/// same agent becomes a second member, in this topic or in the next one.
 fn recognised(seen: &Seen<'_>) -> Recognised {
-    let member = |id: &str| seen.channel.members.contains_key(id.trim());
-    let (me, given) = match split(seen.me) {
-        (id, given) if member(id) && !member(seen.me) => (id, given),
-        _ => (seen.me, None),
-    };
+    let (me, given) = split(seen.me);
     let mark = seen.mark.filter(|_| seen.declared.is_none());
     let member = seen.channel.members.get(me).and_then(|member| member.session.as_deref());
     let learned = mark.zip(given).zip(member).and_then(|((mark, given), session)| {
@@ -129,10 +118,7 @@ mod tests {
 
     #[test]
     fn a_caller_is_recognised_by_its_own_word_then_by_its_mark() {
-        let odd = "dot~0123456789abcdef";
-        let channel = fold(&format!(
-            "{{\"type\":\"join\",\"from\":\"dot\",\"session\":\"session:1\"}}\n{{\"type\":\"join\",\"from\":\"{odd}\"}}\n"
-        ));
+        let channel = fold(r#"{"type":"join","from":"dot","session":"session:1"}"#);
         let callers = r#"{"mark":"known","session":"session:9"}"#;
         let ask = |me: &str, declared, mark| {
             recognised(&Seen { me, declared, mark, channel: &channel, callers, secret: "s" })
@@ -146,8 +132,7 @@ mod tests {
         let stale = ask("dot~fedcba9876543210", None, Some("new"));
         assert_eq!((stale.me.as_str(), stale.session, stale.learned), ("dot", None, None));
         assert_eq!(ask("any", None, Some("known")).session.as_deref(), Some("session:9"));
-        assert_eq!(ask(odd, None, None).me, odd, "an id that only looks like one with a code");
-        assert_eq!(ask(&odd.replace("dot", "new"), None, None).me, odd.replace("dot", "new"));
+        assert_eq!(ask("new~0123456789abcdef", None, None).me, "new", "not yet a member of this topic");
         assert_eq!(ask("any", None, None).session, None);
     }
 

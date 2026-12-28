@@ -42,6 +42,8 @@ pub struct TaskLine {
     pub after: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<Size>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gain: Option<Gain>,
     /// `from` wants the news of it, or no more of them.
@@ -68,6 +70,8 @@ pub struct Task {
     pub after: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<Size>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gain: Option<Gain>,
     /// Who gets the news of it.
@@ -170,6 +174,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         assignee,
         due: kept(&line.due, current.and_then(|task| task.due.clone())),
         after: line.after.unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone())),
+        cwd: line.cwd.or_else(|| current.and_then(|task| task.cwd.clone())),
         size: line.size.or(current.and_then(|task| task.size)),
         gain: line.gain.or(current.and_then(|task| task.gain)),
         followers,

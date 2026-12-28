@@ -1,5 +1,46 @@
 use super::*;
 
+pub(in super::super) fn status_from_session<E, F>(
+    identity: &ConnectionIdentity,
+    request: &catalog::Request,
+    policy: &OwnerPolicy,
+    instance: &InstanceRef,
+    native: &F,
+) -> Option<CallToolResult>
+where
+    E: Into<ReadFailure>,
+    F: Fn(&str, Value) -> Result<Value, E>,
+{
+    let catalog::Request::Export(catalog::Export::Export {
+        session_ref,
+        format: _,
+        options,
+    }) = request else {
+        return None;
+    };
+    if !options.observation_only {
+        return None;
+    }
+    let (_, address, _) = match authorize_reference(identity, policy, instance, session_ref) {
+        Ok(value) => value,
+        Err(code) => return Some(error(code)),
+    };
+    let read = native("getSession", json!({"id": address.native_session_id}))
+        .map_err(Into::into);
+    let snapshot = owner_status::session_snapshot(
+        &policy.harness,
+        &instance.instance_id,
+        &address.native_session_id,
+        read,
+    );
+    Some(CallToolResult::structured(callback_status::observe(
+        policy,
+        session_ref,
+        snapshot,
+    )))
+}
+
+
 pub(in super::super) fn handle<E: Into<ReadFailure>>(
     identity: &ConnectionIdentity,
     caller_session: Option<&DeliveryPeer>,
@@ -373,15 +414,14 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             // it for both count and excerpts. A second policy/authority open
             // here would observe a different snapshot and restore the race.
             let mut allowed = Vec::new();
+            let grants = policy.list_grants(&db, identity, instance)?;
             for (session, address) in &allowed_rows {
-                if !policy
-                    .is_member(&db, session)
-                    .map_err(|_| "scope_unavailable")?
-                {
+                if grants(session)?.is_none() {
                     continue;
                 }
-                let exact: bool = db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM session_bindings WHERE session_ref=?1 AND node_ref=?2 AND instance_id=?3 AND native_session_id=?4)",
+                let exact: bool = db.prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM session_bindings WHERE session_ref=?1 AND node_ref=?2 AND instance_id=?3 AND native_session_id=?4)"
+                ).map_err(|_| "scope_unavailable")?.query_row(
                     params![session.0, instance.node.0, instance.instance_id, address.native_session_id],
                     |r| r.get(0),
                 ).map_err(|_| "scope_unavailable")?;
@@ -389,6 +429,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                     allowed.push(address.clone());
                 }
             }
+            drop(grants);
             let fresh_complete = !corpus.truncated
                 && failures.is_empty()
                 && refreshed == allowed.len()

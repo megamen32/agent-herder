@@ -121,12 +121,21 @@ fn task_json(channel: &Channel, topic: &str, task: &Task, now_ms: i64) -> Value 
 /// An open item with its size also says which models to give it to, where they
 /// can be started and in which folder.
 #[cfg(unix)]
-fn with_models(mut value: Value, models: &WorkerModels, topic: &str, task: &Task) -> Value {
+fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerModels, topic: &str, task: &Task) -> Value {
     if let Some(size) = task.size.filter(|_| task.goal.state.open()) {
         let names = worker_models::for_item(models, topic, size);
         value["route"] = json!(worker_models::route(models, &names));
         value["models"] = json!(names);
-        value["folder"] = json!(models.projects.get(topic).and_then(|project| project.folder.as_deref()));
+        let folder = folders.find(models, topic, task.cwd.as_deref());
+        value["folder"] = json!(folder);
+        if value["standing"] == "free" {
+            let enabled = models.projects.get(topic).is_none_or(|p| p.hand_out);
+            let exists = folder.is_some_and(|path| std::path::Path::new(path).is_dir());
+            let routed = value["route"].as_array().is_some_and(|route| !route.is_empty());
+            if let Some(reason) = hand_out::reason(enabled, folder, exists, routed) {
+                value["notStarted"] = json!(reason);
+            }
+        }
     }
     value
 }
@@ -330,6 +339,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     needs_owner: args.needs_owner,
                     due: args.due,
                     after: args.after,
+                    cwd: args.cwd.filter(|path| std::path::Path::new(path).is_absolute()),
                     size: args.size,
                     gain: args.gain,
                     follow: args.follow,
@@ -361,6 +371,9 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     // find. An address that is known already stays.
                     let _ = super::mailbox::bind_caller(store, &path, &me, &caller, true);
                 }
+                let task = if decided.task.size.is_some() && decided.task.goal.state.open() {
+                    with_models(&Default::default(), task, &worker_models::file::read(store).0, &topic, &decided.task)
+                } else { task };
                 let hint = follow_hint(&decided.task).filter(|_| follows);
                 let wake = follows.then(|| store.read(&path).ok()).flatten().map(|channel| wake_json(&channel, &topic, &me));
                 return Ok(json!({
@@ -395,20 +408,34 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
         "goal_list" => {
             let args: ListArgs = decode(args)?;
             let picked = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?;
+            let folders = hand_out::Folders::default();
+            let topics = match &picked {
+                Some(topic) => vec![topic.clone()],
+                None => store.topics().map_err(io)?,
+            };
             if let Some(requested) = args.start {
                 let (models, _) = worker_models::file::read(store);
+                let models = super::worker_limits::for_start(store, models, ctx.now_ms / 1000);
                 let mut start = Vec::new();
-                for (topic, parallel) in hand_out::projects(&models, picked.as_deref(), requested) {
-                    let channel = store.read(&store.topic_path(topic).ok_or("invalid_topic")?).map_err(io)?;
-                    start.extend(hand_out::startable(&channel, topic, &models, parallel, ctx.now_ms, &ctx.new_id, args.follows_checks.unwrap_or(false)));
+                for topic in &topics {
+                    let parallel = hand_out::limit(&models, topic, picked.is_some(), requested);
+                    if parallel == 0 { continue; }
+                    let Some(path) = store.topic_path(topic) else { continue };
+                    let channel = match store.read(&path) {
+                        Ok(channel) => channel,
+                        Err(_) if picked.is_none() => continue,
+                        Err(error) => return Err(io(error)),
+                    };
+                    let resolve = |models: &WorkerModels, topic: &str, task: &Task| {
+                        folders.find(models, topic, task.cwd.as_deref())
+                            .filter(|path| std::path::Path::new(path).is_dir()).map(str::to_owned)
+                    };
+                    start.extend(hand_out::startable(resolve, &channel, topic, &models, parallel,
+                        ctx.now_ms, &ctx.new_id, args.follows_checks.unwrap_or(false)));
                 }
                 return Ok(json!({"start": start}));
             }
             let harnesses = lists_json(&(ctx.harnesses)(), picked.as_deref());
-            let topics = match picked {
-                Some(topic) => vec![topic],
-                None => store.topics().map_err(io)?,
-            };
             let mut goals = Vec::new();
             let mut tasks = Vec::new();
             let mut areas = Vec::new();
@@ -421,7 +448,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                 let items = shown_tasks(&channel, args.all);
                 closed += channel.goals.len() - shown.len() + channel.tasks.len() - items.len();
                 tasks.extend(items.into_iter().map(|task| {
-                    with_models(task_json(&channel, topic, task, ctx.now_ms), &models, topic, task)
+                    with_models(&folders, task_json(&channel, topic, task, ctx.now_ms), &models, topic, task)
                 }));
                 areas.extend(areas_json(topic, &channel));
                 goals.extend(shown.into_iter().map(|goal| goal_json(topic, goal)));

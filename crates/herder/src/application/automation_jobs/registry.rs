@@ -1,13 +1,14 @@
-use super::{archive::{self, Archivable}, helpers::{hex_digest, invalid_store, lock_error, now_ms}, types::{JobRecord, JobState, Store, UnconfirmedPublication}};
-use std::{collections::HashMap, fs::{self, File, OpenOptions, TryLockError}, io, path::{Path, PathBuf}, sync::Mutex};
+use super::{archive::{self, Archivable}, helpers::{hex_digest, invalid_store, lock_error, now_ms}, store_cache::{self, Shared}, types::{JobRecord, JobState, Store, UnconfirmedPublication}};
+use std::{collections::HashMap, fs::{self, File, OpenOptions, TryLockError}, io::{self, Write}, path::{Path, PathBuf}, sync::{Arc, Mutex}};
 
 pub struct JobRegistry {
     #[cfg(test)]
     pub(crate) loads: std::sync::atomic::AtomicUsize,
     pub(super) path: PathBuf,
+    /// What this process knows of the files at `path`.
+    pub(super) shared: Arc<Shared>,
     pub(super) owned: Mutex<HashMap<String, File>>,
     archivable: Archivable,
-    pub(super) archived: Mutex<archive::Index>,
     #[cfg(test)]
     pub(super) fail_next_directory_sync: std::sync::atomic::AtomicBool,
     /// Runs where this registry waits for the disk.
@@ -48,13 +49,14 @@ impl JobRegistry {
         durable_queue: impl Fn(&JobRecord) -> bool,
         archivable: Archivable,
     ) -> io::Result<Self> {
+        let path = path.into();
         let registry = Self {
             #[cfg(test)]
             loads: Default::default(),
-            path: path.into(),
+            shared: store_cache::shared(&path),
+            path,
             owned: Mutex::default(),
             archivable,
-            archived: Mutex::default(),
             #[cfg(test)]
             fail_next_directory_sync: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -77,6 +79,7 @@ impl JobRegistry {
                     if job.kind == "workflow" && job.state == JobState::Cancelling {
                         continue;
                     }
+                    let job = Arc::make_mut(job);
                     job.updated_at_ms = now_ms();
                     if job.state == JobState::Cancelling {
                         job.state = JobState::Cancelled;
@@ -118,9 +121,11 @@ impl JobRegistry {
             .truncate(false)
             .open(self.path.with_extension("lock"))?;
         guard.lock()?;
-        Ok((guard, Self::read_store(&self.path)?))
+        let store = self.shared.store.lock().map_err(lock_error)?.read(&self.path)?;
+        Ok((guard, store))
     }
 
+    #[cfg(test)]
     pub(super) fn read_store(path: &Path) -> io::Result<Store> {
         match fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(invalid_store),
@@ -132,14 +137,16 @@ impl JobRegistry {
     pub(crate) fn read_job(path: &Path, id: &str) -> io::Result<Option<JobRecord>> {
         // Writers replace the whole file atomically, so routing needs no write lock.
         // A job leaves this file only after its archived line is complete.
-        match Self::read_store(path)?.jobs.into_iter().find(|job| job.id == id) {
-            Some(job) => Ok(Some(job)),
-            None => archive::Index::default().find(path, id),
+        let shared = store_cache::shared(path);
+        let store = shared.store.lock().map_err(lock_error)?.read(path)?;
+        match store.jobs.into_iter().find(|job| job.id == id) {
+            Some(job) => Ok(Some(Arc::unwrap_or_clone(job))),
+            None => shared.archived.lock().map_err(lock_error)?.find(path, id),
         }
     }
 
     pub(super) fn archived(&self, id: &str) -> io::Result<Option<JobRecord>> {
-        self.archived.lock().map_err(lock_error)?.find(&self.path, id)
+        self.shared.archived.lock().map_err(lock_error)?.find(&self.path, id)
     }
 
     /// The live store, with job `id` back in it when it was archived. The job
@@ -147,7 +154,7 @@ impl JobRegistry {
     pub(super) fn load_job(&self, id: &str) -> io::Result<(File, Store)> {
         let (guard, mut store) = self.load()?;
         if !store.jobs.iter().any(|job| job.id == id) {
-            store.jobs.extend(self.archived(id)?);
+            store.jobs.extend(self.archived(id)?.map(Arc::new));
         }
         Ok((guard, store))
     }
@@ -195,13 +202,13 @@ impl JobRegistry {
             .iter()
             .find(|job| job.kind == kind && job.request_key == request_key)
         {
-            return Ok((existing.clone(), false));
+            return Ok((JobRecord::clone(existing), false));
         }
         let id = job_id(&kind, &request_key)?;
         if let Some(existing) = self.archived(&id)? {
             return Ok((existing, false));
         }
-        if store.jobs.iter().any(conflicts) {
+        if store.jobs.iter().any(|job| conflicts(job)) {
             return Err(io::Error::from(io::ErrorKind::WouldBlock));
         }
         let now = now_ms();
@@ -221,7 +228,7 @@ impl JobRegistry {
         };
         let owner = self.owner_file(&job.id)?;
         crate::application::lock_blip::try_lock(&owner).map_err(io::Error::from)?;
-        store.jobs.push(job.clone());
+        store.jobs.push(Arc::new(job.clone()));
         let archived = self.publish(&store)?;
         self.owned.lock().map_err(lock_error)?.insert(job.id.clone(), owner);
         drop(guard);
@@ -249,14 +256,17 @@ impl JobRegistry {
                 .ok()
                 .map(|()| Store { jobs: live })
         });
-        let bytes = serde_json::to_vec(live.as_ref().unwrap_or(store)).map_err(invalid_store)?;
+        let visible = live.as_ref().unwrap_or(store);
+        let bytes = serde_json::to_vec(visible).map_err(invalid_store)?;
         // Opening can fail even when rename is permitted (e.g. mode 0300).
         // Establish that capability before publishing a different visible job.
         #[cfg(unix)]
         drop(self.directory()?);
         let temporary = self.path.with_extension("tmp");
-        fs::write(&temporary, &bytes)?;
+        let mut file = File::create(&temporary)?;
+        file.write_all(&bytes)?;
         fs::rename(temporary, &self.path)?;
+        self.shared.store.lock().map_err(lock_error)?.keep(file, visible);
         Ok(live.is_some())
     }
 

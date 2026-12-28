@@ -34,6 +34,7 @@ pub(super) fn allowed_adapter_env(kind: &str, name: &str) -> bool {
                 | "HERDER_CLAUDE_WEB_CONFIG_DIRS"
                 | "CLAUDE_CONFIG_DIR"
                 | "CLAUDE_BIN"
+                | "CLAUDE_WORKER_PERMISSION_MODE"
                 | "CLAUDE_CWD"
         ),
         p if p.browser => herder::adapters::browser::is_owner_env(name) || matches!(

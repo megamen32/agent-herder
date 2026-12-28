@@ -456,7 +456,8 @@ impl WorkflowApplication {
                 dispatch["last_assistant"] = json!(&text[..end]);
             }
         }
-        if changed || dispatch["read_retry_started_at"].is_number() {
+        let worth = changed && activity_worth_saving(&expected, observed.terminal_turn, unix_ms());
+        if worth || dispatch["read_retry_started_at"].is_number() {
             let _ = self.jobs.update(id, |job| {
                 if poll_matches(job, key, &expected)
                     && let Some(result) = job.result.as_mut().filter(|result| result.is_object())

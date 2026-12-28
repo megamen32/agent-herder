@@ -1,4 +1,5 @@
 use super::*;
+mod readiness;
 
 impl WorkflowApplication {
     pub(super) fn tick(&self) {
@@ -90,41 +91,21 @@ impl WorkflowApplication {
             let Some(source) = result["source"].as_str() else {
                 continue;
             };
-            let journal: Journal = match serde_json::from_value(result["journal"].clone()) {
-                Ok(journal) => journal,
-                Err(_) => continue,
-            };
-            if result["resume_intent"] == true || journal_has_unconfirmed_effect(&journal) {
-                self.spawn_advance(job.id.clone(), source.to_owned(), journal);
-                continue;
-            }
+            use readiness::Action;
             let pending: Vec<PendingCall> =
-                serde_json::from_value(result["pending"].clone()).unwrap_or_default();
-            if pending.iter().any(|call| {
-                matches!(call.kind.as_str(), "state.set" | "state.delete")
-                    || (matches!(call.kind.as_str(), "http" | "browser")
-                        && result["dispatch"][&call.key]["immediate_intent"] == true)
-            }) {
-                self.spawn_advance(job.id.clone(), source.to_owned(), journal);
-                continue;
-            }
-            // A due timer is a settled sibling, even if an exec is waiting for
-            // capacity. Commit it before the admission-only replay can occur.
-            if result["due_at"].as_u64().is_some_and(|due| due <= unix_ms()) {
-                let mut next = journal;
-                let mut due_calls: Vec<_> = pending.iter().filter(|call| {
-                    (call.kind == "sleep" || (call.kind == "wait" && call.args["kind"] == "timer"))
-                        && result["timer_deadlines"][&call.key].as_u64().is_none_or(|due| due <= unix_ms())
-                }).collect();
-                // If multiple timers expire between ticks, settle the earliest
-                // deadline first rather than arbitrarily picking source order.
-                due_calls.sort_by_key(|call| result["timer_deadlines"][&call.key].as_u64().unwrap_or(u64::MAX));
-                for call in due_calls {
-                    stamp_journal(&mut next, call, JournalValue::Ok {
-                        ok: true, value: Value::Null, rev: 0, issued_rev: 0,
-                    });
+                serde::Deserialize::deserialize(&result["pending"]).unwrap_or_default();
+            let now = unix_ms();
+            if readiness::action(result, &pending, now) == Action::Idle { continue; }
+            // Only a sleeping snapshot can skip validation. An invalid durable
+            // journal must not start or retry an external effect.
+            let Ok(mut journal) = readiness::decode(result) else { continue };
+            let action = readiness::validated_action(result, &pending, now, &journal);
+            if action == Action::Idle { continue; }
+            if matches!(action, Action::Resume | Action::Timer) {
+                if action == Action::Timer {
+                    readiness::settle_timers(result, &pending, &mut journal, now);
                 }
-                self.spawn_advance(job.id.clone(), source.to_owned(), next);
+                self.spawn_advance(job.id.clone(), source.to_owned(), journal);
                 continue;
             }
             let retry_native_admission = match self.drive_exec_calls(&job.id, source, &pending) {
@@ -135,16 +116,13 @@ impl WorkflowApplication {
             // An immediate completion may have been committed immediately before
             // a crash. Its continuation must resume from that saved settlement,
             // even when it did not involve an external wait or process.
-            if pending.is_empty()
-                || pending.iter().any(|call| journal.contains_key(&call.key))
-            {
+            if action == Action::Settled {
                 self.spawn_advance(job.id.clone(), source.to_owned(), journal);
                 continue;
             }
             if let Some(call) = pending.iter().find(|call| {
                 call.kind == "wait"
                     && call.args["kind"] == "mcpResource"
-                    && !journal.contains_key(&call.key)
                     && (self.resource_transport.is_none()
                         || call.args["deadlineMs"]
                             .as_u64()
@@ -162,8 +140,7 @@ impl WorkflowApplication {
                 let saved = self.jobs.update(&job.id, |job| {
                     if job.state == JobState::Waiting
                         && let Some(result) = job.result.as_mut()
-                        && let Ok(mut current) =
-                            serde_json::from_value::<Journal>(result["journal"].clone())
+                        && let Ok(mut current) = readiness::decode(result)
                         && !current.contains_key(&call.key)
                     {
                         stamp_journal(
@@ -185,14 +162,6 @@ impl WorkflowApplication {
                 {
                     self.spawn_advance(job.id.clone(), source.to_owned(), next);
                 }
-                continue;
-            }
-            if pending.iter().any(|call| {
-                call.kind == "wait"
-                    && call.args["kind"] == "mcpResource"
-                    && journal.contains_key(&call.key)
-            }) {
-                self.spawn_advance(job.id.clone(), source.to_owned(), journal);
                 continue;
             }
             for call in pending
@@ -430,23 +399,10 @@ impl WorkflowApplication {
             }) {
                 self.drive_question(&job.id, call, &result["dispatch"][&call.key]);
             }
-            let due_at = result["due_at"].as_u64();
-            if due_at.is_some_and(|due| due <= unix_ms()) {
+            let now = unix_ms();
+            if result["due_at"].as_u64().is_some_and(|due| due <= now) {
                 let mut next = journal;
-                for call in pending.iter().filter(|call| {
-                    call.kind == "sleep" || (call.kind == "wait" && call.args["kind"] == "timer")
-                }) {
-                    stamp_journal(
-                        &mut next,
-                        call,
-                        JournalValue::Ok {
-                            ok: true,
-                            value: Value::Null,
-                            rev: 0,
-                            issued_rev: 0,
-                        },
-                    );
-                }
+                readiness::settle_timers(result, &pending, &mut next, now);
                 self.spawn_advance(job.id.clone(), source.to_owned(), next);
             }
             // Admission-only replay must not preempt another ready scheduler,

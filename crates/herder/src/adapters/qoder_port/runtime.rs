@@ -174,7 +174,7 @@ async fn serve_cli(claude: bool) -> io::Result<()> {
     let profile = Profile::new(harness, &methods)
         .unwrap()
         .with_launcher_caps(if claude {
-            &["quotaFallback", "concurrentReads"]
+            &["quotaFallback", "concurrentReads", "statusFromSession"]
         } else {
             &["noSessionConvert", "quotaFallback"]
         });

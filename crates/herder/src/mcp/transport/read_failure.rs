@@ -22,7 +22,7 @@ fn reply_reports_stage_and_rounds_delays_up() {
             2,
         ),
     ] {
-        let d = reply(owner, code, Duration::from_nanos(nanos))
+        let d = reply(owner, code, Duration::from_nanos(nanos), "fixture_operation")
             .structured_content
             .unwrap();
         assert_eq!(d["code"], code);
@@ -34,7 +34,12 @@ fn reply_reports_stage_and_rounds_delays_up() {
     }
 }
 
-pub(super) fn reply(owner: Option<&str>, code: &str, delay: Duration) -> CallToolResult {
+pub(super) fn reply(
+    owner: Option<&str>,
+    code: &str,
+    delay: Duration,
+    operation: &str,
+) -> CallToolResult {
     let (stage, error, message) = match code {
         "owner_queue_full" => ("queue", "full", "Owner queue is full"),
         "owner_queue_timeout" => ("queue", "timeout", "Timed out waiting for an owner slot"),
@@ -46,7 +51,7 @@ pub(super) fn reply(owner: Option<&str>, code: &str, delay: Duration) -> CallToo
         ),
     };
     CallToolResult::structured_error(json!({
-        "code":code, "owner":owner, "stage":stage, "error":error, "effect":"none",
+        "code":code, "owner":owner, "stage":stage, "error":error, "operation":operation, "effect":"none",
         "retry_after_ms":delay.as_nanos().div_ceil(1_000_000), "message":message,
     }))
 }

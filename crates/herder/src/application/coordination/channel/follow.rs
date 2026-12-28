@@ -27,6 +27,7 @@ fn listens(line: &TaskLine) -> bool {
 /// Changes nothing but who follows, so it says nothing of how the work goes.
 pub(super) fn only_follows(line: &TaskLine) -> bool {
     let bare = TaskLine {
+        cwd: line.cwd.clone(),
         id: line.id.clone(),
         follow: line.follow,
         goal: GoalLine {

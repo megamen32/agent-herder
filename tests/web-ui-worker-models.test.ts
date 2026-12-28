@@ -24,6 +24,29 @@ function find(tree: React.ReactNode, label: string): any {
   }
 }
 
+test.each([
+  { name: 'A', y: 125, expected: ['B', 'C', 'A'] },
+  { name: 'C', y: 75, expected: [['A', 'C', 'B']] },
+])('drag $name preserves unrelated levels', ({ name, y, expected }) => {
+  const change = vi.fn();
+  const draft = { ...models, sizes: { S: [['A', 'B'], 'C'] } };
+  const handle = find(Cards({ models: draft, change, limits: {} }), `Переместить ${name}`);
+  const currentTarget = { setPointerCapture: vi.fn(), hasPointerCapture: () => true,
+    closest: () => ({ children: [50, 100, 150].map(bottom => ({ getBoundingClientRect: () => ({ bottom }) })) }) };
+  handle.onPointerDown({ currentTarget, pointerId: 1, button: 0 });
+  handle.onPointerUp({ currentTarget, pointerId: 1, clientY: y });
+  expect(change.mock.calls[0][0].sizes.S).toEqual(expected);
+});
+
+test("join and split adjacent models", () => {
+  const change = vi.fn();
+  const click = (draft: typeof models) => find(Cards({ models: draft, change, limits: {} }), "B наравне с предыдущей").onChange();
+  click(models);
+  expect(change.mock.calls[0][0].sizes.S).toEqual([["A", "B"]]);
+  click(change.mock.calls[0][0]);
+  expect(change.mock.calls[1][0]).toEqual(models);
+});
+
 test("pointer drag, arrows, global switch and inherited project list", () => {
   const change = vi.fn();
   const cards = Cards({ models, change, limits: {}, project: "app" });
@@ -40,7 +63,19 @@ test("pointer drag, arrows, global switch and inherited project list", () => {
   expect(change).toHaveBeenLastCalledWith({ ...models, off: ["A"] });
   find(Cards({ models: override, change, limits: {}, project: "app" }), "Вернуть общий список").onClick();
   expect(change).toHaveBeenLastCalledWith(models);
-  expect(find(Editor({ models, change, limits: {} }), "Раздавать дела: app").disabled).toBe(true);
+});
+
+test("discovered projects inherit defaults and only edited projects are saved", () => {
+  const change = vi.fn();
+  const knownProjects = { fresh: { openSized: 2 }, other: { openSized: 1, folder: "/other" } };
+  const editor = Editor({ models, change, limits: {}, knownProjects });
+  const toggle = find(editor, "Раздавать дела: fresh");
+  expect(toggle.checked).toBe(true);
+  expect(toggle.disabled).toBeFalsy();
+  expect(find(editor, "Папка: other").placeholder).toBe("/other");
+  expect(change).not.toHaveBeenCalled();
+  toggle.onChange({ target: { checked: false } });
+  expect(change).toHaveBeenCalledWith({ ...models, projects: { ...models.projects, fresh: { sizes: {}, handOut: false } } });
 });
 
 test("failed save keeps the complete draft for retry", async () => {
@@ -58,4 +93,15 @@ test("failed save keeps the complete draft for retry", async () => {
     expect(put.mock.calls).toEqual([[models], [models]]);
     expect(status).toHaveBeenLastCalledWith("saved");
   } finally { vi.useRealTimers(); }
+});
+
+test("approximate cost and account plan selection", () => {
+  const limit = { remainingPercent: 405, window: "weekly", itemPercent: 0.001, estimated: true,
+    accounts: { key: { reported: false, options: ["plus", "prolite", "pro"] } } };
+  expect(limitText(limit)).toContain("одно дело ≈ 0,001 % недели (по цене)");
+  const change = vi.fn();
+  find(Editor({ models, change, limits: { D: limit } }), "Тариф D: 1").onChange({ target: { value: "prolite" } });
+  expect(change).toHaveBeenCalledWith({ ...models, accountPlans: { key: "prolite" } });
+  const reported = { ...limit, accounts: { key: { ...limit.accounts.key, name: "pro", reported: true } } };
+  expect(find(Editor({ models, change, limits: { D: reported } }), "Тариф D: 1")).toBeUndefined();
 });

@@ -426,3 +426,9 @@
 @media (pointer: coarse), (max-width: 760px) {
   .worker-models :is(input, select, button) { min-height: 44px; min-width: 44px; font-size: 16px; }
 }
+
+.worker-models li:is([data-joined], [data-next]) { border-inline: 2px solid var(--accent); }
+.worker-models li[data-next]:not([data-joined]) { border-top: 2px solid var(--accent); }
+.worker-models li[data-joined]:not([data-next]) { border-bottom: 2px solid var(--accent); }
+.worker-models li label { font-size: 12px; flex-wrap: nowrap; cursor: pointer; }
+.worker-models li span { overflow-wrap: anywhere; }

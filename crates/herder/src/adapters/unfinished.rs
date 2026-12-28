@@ -4,8 +4,9 @@
 mod claude;
 mod codex;
 mod openchamber;
+pub use openchamber::project_folders;
 mod opencode;
-mod root;
+pub(super) mod root;
 mod shelf;
 mod sqlite;
 mod zcode;

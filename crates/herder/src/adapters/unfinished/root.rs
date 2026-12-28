@@ -2,7 +2,7 @@
 //! main checkout, whose name is the name of the project.
 use std::path::{Path, PathBuf};
 
-pub(super) fn of(cwd: &str) -> Option<String> {
+pub(in crate::adapters) fn of(cwd: &str) -> Option<String> {
     let found = Path::new(cwd).ancestors().find_map(|folder| {
         let git = folder.join(".git");
         let meta = git.metadata().ok()?;

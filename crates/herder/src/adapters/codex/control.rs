@@ -29,6 +29,7 @@ mod lookup;
 mod open;
 mod status;
 mod submit;
+pub use submit::{declared_capabilities, turn_input};
 mod threads;
 mod types;
 

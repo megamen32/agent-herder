@@ -1,0 +1,8 @@
+{
+  "name": "agent-herder",
+  "version": "1.0.0",
+  "description": "Lets the herder of this machine answer the hooks of a session: at the end of a turn it asks once whether the item in work is finished.",
+  "author": {
+    "name": "BezHarness contributors"
+  }
+}
