@@ -133,7 +133,7 @@ export default async function main() {
   const time = await now();
   const pulls: Pull[] = [];
   for (let next: string | null = ""; next !== null;) {
-    const [page, ...rows] = (await shell(scan, next)).split("\n").filter(Boolean).map(line => JSON.parse(line));
+    const [page, ...rows]: any[] = (await shell(scan, next)).split("\n").filter(Boolean).map(line => JSON.parse(line));
     pulls.push(...rows);
     next = page.next;
   }
