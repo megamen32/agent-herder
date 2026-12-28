@@ -314,6 +314,8 @@ pub fn decide_task(
     let current = channel.tasks.get(&task_key(&line.id));
     let late = owner_ask::too_late(current, &line);
     let mut line = follow::as_follower(current, owner_ask::settled(current, line));
+    // An answer became the note, which has the limit of any other text.
+    check_goal_line(&line.goal)?;
     let unchanged = |held_by: Option<&str>| {
         current.map(|task| TaskDecision {
             task: task.clone(),

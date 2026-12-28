@@ -93,3 +93,11 @@ fn a_question_needs_words_and_short_options() {
         assert_eq!(check(text, &options), Err("invalid_question"));
     }
 }
+
+#[test]
+fn an_answer_has_the_limit_of_any_other_text() {
+    let (file, _) = after(HELD, asks("worker"));
+    let long = "я".repeat(super::super::MAX_TEXT_BYTES);
+    let line = TaskLine { choice: Some(long), ..line("owner", "x") };
+    assert!(decide_task(&fold(&file), "vpn", line, &CLOCK).is_err());
+}
