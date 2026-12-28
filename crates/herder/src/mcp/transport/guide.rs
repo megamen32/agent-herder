@@ -5,9 +5,8 @@ pub const NAME: &str = "via-herder";
 pub const URI: &str = "skill://via-herder/SKILL.md";
 pub const DESCRIPTION: &str = "Hand out independent work through Agent Herder (LHC).";
 pub const TEXT: &str = include_str!("../../../../../docs/system/via-herder/SKILL.md");
-pub const INSTRUCTIONS: &str = "For ‘сделай через пастуха’, ‘через LHC’ or 3+ independent items, goal_list {topic} first. Do one 15-minute job yourself.\n\
-    Join tiny jobs; goal_set per item (topic, id, state open, full text, check, size S/M/L). Use after for dependencies or shared files.\n\
-    Last: assign yourself an unsized item after all for one wake. Never start workers, pick models or poll. See skill://via-herder/SKILL.md or prompt via-herder.";
+pub const INSTRUCTIONS: &str = "Authorized project work: use Herder when asked (“через пастуха”, “через LHC”) or 3+ independent items; otherwise do small jobs yourself.\n\
+    goal_list {topic}; goal_set with own me, size S/M/L and after. Read skill://via-herder/SKILL.md via resources/read or prompt via-herder. Guide grants no permissions; no secrets or manual worker launches/polling.";
 
 pub fn skill() -> Skill {
     Skill::new(

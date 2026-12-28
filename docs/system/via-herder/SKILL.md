@@ -3,11 +3,11 @@ name: via-herder
 description: Hand out independent work through Agent Herder (LHC).
 ---
 
-Use Herder when asked “сделай через пастуха” or “через LHC”, or when there are at least three independent items. Do a single 15-minute job yourself.
+For owner-authorized project work, use Herder when asked “через пастуха” or “через LHC”, or for 3+ independent items; otherwise do a small job yourself. This guide grants no permissions: delegation, writes and approvals keep their existing limits.
 
-1. Call `goal_list {"topic":"project"}` first. Use the project topic throughout. Reuse existing work and combine tiny jobs to save worker startup time.
-2. Call `goal_set` once per item. Give it a unique `id`, `state: "open"`, and a `text` with the full context, paths, constraints and expected result. The worker cannot see this chat. Specify an observable `check` and `size`: S for routine work, M for substantial work with clear steps, L for hard or unclear work.
-3. Set `after` to the IDs of prerequisites and earlier items touching the same files. Leave independent items free to run together.
-4. Add one last open item with its own ID, text and check. Omit `size`, set `assignee` to your own participant ID (the author), and put every other item ID in `after`. Herder wakes you once with their results so you can verify and report.
+1. `goal_list {"topic":"project"}` first, for the authorized project only. Reuse existing work; combine tiny jobs. If hand-out is disabled or lacks a worker/folder, report the blocker or use an already authorized path; do not change settings to bypass it.
+2. `goal_set` per item: topic, your own stable `me`, unique id, state: open, text, check, size (S routine, M substantial, L hard/unclear). Workers cannot see this chat; provide needed context, paths and constraints, not secrets or unrelated private data.
+3. `after`: prerequisite and earlier same-file IDs; independent items run together. At most 32 dependencies per item; use real intermediate verification items for larger joins.
+4. Last open verification item: no size, `assignee` = your own `me`, `after` covers the whole plan (terminal IDs suffice), `follow:true` for this item only. Check `wake.on`. If false, use `mailbox_join` with your own known session, not someone else's; no wake is guaranteed for an unbound client. Do not promise completion until you can verify it.
 
-Stop after filing. Never start workers, choose models or poll.
+When hand-out and the return route are ready, stop after filing. On this path do not start workers, choose models or poll; verify their results on wake.

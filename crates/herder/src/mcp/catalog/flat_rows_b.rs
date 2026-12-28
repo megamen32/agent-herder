@@ -250,7 +250,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "goal_set",
         tool: "goal_set",
         action: None,
-        description: "Personal goal: pass topic (project name, or use cwd), text, check and todos at start and on changes. Only supplied fields change; todos replaces the list, new text starts a new goal. Nobody is notified. Shared list ('закинь в roadmap'): pass topic, state open, text, check and area to notify its member. For later work add due and full context. Take with id and state active; finish with state done and proof in note. To wait, set follow:true on an item or a new one with assignee; closing wakes followers. To hand out work, goal_list {topic} first. Join tiny jobs. Per item pass topic, id, state open, text with all context (workers cannot see chat), check and size S/M/L. Put prerequisite or same-file IDs in after. Last open item: omit size, set assignee to your own participant ID and after to all other IDs for one wake. Never start workers, pick models or poll.",
+        description: "Personal goal: me, topic (or cwd), text, check, todos at start/on change. Updates only supplied fields; todos replaces the list, new text starts a new goal; no wake. Shared item: me, topic, state open, text, check and area (notifies its member); add due for later. Take id/state active; finish state done + proof in note. Wait via follow:true on an item (or new one with assignee); closing wakes registered followers. Hand-out: goal_list first; size S/M/L, after dependencies. Final item: no size, assignee=me, follow:true, check wake.on. Read skill://via-herder/SKILL.md.",
         read_only: false,
     },
     Flat {

@@ -127,11 +127,17 @@ async fn hand_out_guide_is_discoverable_and_readable_over_http() {
     let instructions = reply["result"]["instructions"].as_str().unwrap();
     let uri = "skill://via-herder/SKILL.md";
     assert!((2..=3).contains(&instructions.lines().count()));
-    for hint in ["goal_list", "goal_set", "after", uri] {
+    assert!(instructions.len() <= 400, "startup instructions grew: {instructions}");
+    for hint in ["Authorized project work", "goal_list", "goal_set", "own me", "after",
+        "Guide grants no permissions", uri] {
         assert!(instructions.contains(hint), "{instructions}");
     }
     let headers = [("mcp-protocol-version", "2025-11-25")];
     let guide = include_str!("../../../docs/system/via-herder/SKILL.md");
+    for hint in ["owner-authorized", "stable `me`", "32 dependencies", "wake.on",
+        "not secrets", "no permissions"] {
+        assert!(guide.contains(hint), "{guide}");
+    }
     let mut metadata = meta("2026-07-28");
     metadata["io.modelcontextprotocol/clientCapabilities"] =
         json!({"extensions":{"io.modelcontextprotocol/skills":{}}});
