@@ -67,16 +67,6 @@ META = {
     },
 }
 
-LEGACY_TOOL_NAMES = [
-    "discover", "sessions", "session", "create", "deliver", "resume", "stop",
-    "search", "watch", "export", "automation", "workflow", "workflow_block",
-    "wait", "resource", "configure", "permission", "accounts",
-    "human_request", "agent_herder_search", "session_queue",
-    "session_queue_processing_get", "session_queue_processing_resume",
-    "coordination_note", "project_digest", "project_memory", "worker",
-    "project_integration",
-]
-
 
 class BlackBoxError(Exception):
     """A checked expectation did not hold."""
@@ -1369,10 +1359,6 @@ def build_suite(owner, client, other=None, cli=None, only="", exclude=""):
                 f"{tool['name']} advertises a stub input schema",
             )
         advertised = {tool["name"] for tool in tools}
-        for legacy in LEGACY_TOOL_NAMES:
-            require(
-                legacy not in advertised, f"the legacy alias {legacy} is advertised"
-            )
         state["tools"] = tools
         return f"{len(tools)} tools advertised"
 

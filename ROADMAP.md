@@ -217,7 +217,7 @@ TS-адаптер `ZcodeAdapter` и раннер `src/ahap-zcode-runner.ts` уд
 
 # Удаление старых имён MCP (срок 2027-01-07)
 
-- [ ] До 07.01.2027 удалить старые мультиплексные имена (`LEGACY_TOOL_NAMES` в `crates/herder/src/mcp/catalog/flat.rs`) вместе с их разбором, тестами и `LEGACY_TOOL_NAMES_REMOVE_AFTER`. С 08.01 `scripts/check_remove_after.py` красит новые PR. Перед удалением проверить журнал: строк `deprecated herder MCP tool` с этими именами быть не должно.
+- [x] Удалены старые мультиплексные имена, разбор, тесты и legacy alias removal deadline в PR #1665 (28.12.2026). Bounded journal audit since 21.12: gptadmin-node@server-100.service и gptadmin-node@server-88.service дали 0 строк deprecated herder MCP tool; draft PR не мержить без зелёного CI.
 
 # Живой ночной прогон через веб-интерфейс (2026-12-24)
 
