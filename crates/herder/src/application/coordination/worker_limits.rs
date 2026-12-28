@@ -330,6 +330,12 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
                 let Some(mut reading) = tightest(&pools) else {
                     continue;
                 };
+                if plan["provider"] == "claude"
+                    && plan["item_cost_model"].as_str().is_some_and(|name| name == model)
+                    && plan["item_cost_usd"].as_f64().is_some()
+                {
+                    reading["itemCostUsd"] = plan["item_cost_usd"].clone();
+                }
                 reading["accounts"] = accounts;
                 let week = pools.get("weekly").filter(|w| !w.resets.is_empty());
                 if let Some(w) = week {
