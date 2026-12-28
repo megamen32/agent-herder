@@ -17,6 +17,20 @@ struct Cursor {
     sums: BTreeMap<i64, BTreeMap<String, Tokens>>,
 }
 
+pub(super) fn delta(info: &Value) -> Tokens {
+    let usage = &info["last_token_usage"];
+    let n = |key: &str| usage[key].as_f64().unwrap_or_default();
+    let read = n("cached_input_tokens");
+    let write = n("cache_write_input_tokens");
+    // Codex includes cached input and reasoning in its headline totals.
+    [
+        (n("input_tokens") - read - write).max(0.),
+        n("output_tokens"),
+        read,
+        write,
+    ]
+}
+
 fn event(mut cursor: Cursor, row: &Value) -> Cursor {
     let p = &row["payload"];
     if row["type"] == "turn_context" {
@@ -44,17 +58,7 @@ fn event(mut cursor: Cursor, row: &Value) -> Cursor {
     if !(reset - 604800..reset).contains(&at.timestamp()) || cursor.model.is_empty() {
         return cursor;
     }
-    let usage = &info["last_token_usage"];
-    let n = |key: &str| usage[key].as_f64().unwrap_or_default();
-    let read = n("cached_input_tokens");
-    let write = n("cache_write_input_tokens");
-    // Codex includes cached input and reasoning in its headline totals.
-    let delta = [
-        (n("input_tokens") - read - write).max(0.),
-        n("output_tokens"),
-        read,
-        write,
-    ];
+    let delta = delta(info);
     let sum = cursor
         .sums
         .entry(reset)

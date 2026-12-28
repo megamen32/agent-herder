@@ -28,7 +28,17 @@ actions!(Discover {
     ModelQuotas {},
     Nodes {},
     Instances { node_ref: Option<String> },
-    Models { instance_ref: String },
+    Models {
+        instance_ref: String,
+        /// Search all model IDs by case-insensitive substring.
+        name: Option<String>,
+        /// Include routed models outside the native catalog.
+        include_all: Option<bool>,
+        /// Page size (default 20, maximum 100).
+        limit: Option<usize>,
+        /// Opaque next_cursor string from the previous page with the same filters.
+        cursor: Option<String>,
+    },
     Projects { instance_ref: Option<String> },
     Extensions {
         instance_ref: String,
@@ -62,6 +72,9 @@ actions!(Sessions {
     List {
         project_ref: Option<String>, node_ref: Option<String>, instance_ref: Option<String>, cursor: Option<String>, scope: Option<String>, archived: Option<bool>, parent: Option<String>,
         #[serde(skip)] panel_snapshot: bool,
+        /// Include job costs for today (1) or seven UTC calendar days (7).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_days: Option<u8>,
         limit: Option<u32>,
         /// Keep only rows with this status, e.g. running, idle, completed, failed.
         status: Option<String>,

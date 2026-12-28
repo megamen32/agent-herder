@@ -136,6 +136,20 @@ pub fn moved_profile(profile: &Value, program: &str) -> Result<(String, Vec<u8>)
     Ok((format!("profile-{instance}-{}.json", hex(&bytes)), bytes))
 }
 
+/// Adapters that herder reads from its list, by the program to give them: those that run a release program,
+/// of whichever release (`runners` holds one folder a release), other than the new one.
+pub fn listed_moves(profiles: &[Value], runners: &str, sha: &str) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for profile in profiles {
+        let release = program(profile).and_then(|p| p.strip_prefix(runners)?.strip_prefix('/')?.split_once('/'));
+        let release = release.filter(|(of, name)| *of != sha && !name.contains('/'));
+        if let (Some((_, name)), Some(instance)) = (release, profile["owner"]["instance"].as_str()) {
+            out.entry(name.to_owned()).or_default().push(instance.to_owned());
+        }
+    }
+    out
+}
+
 /// Owner and permission bits of a path or of a folder above it.
 #[derive(Debug, Clone)]
 pub struct Access {

@@ -49,12 +49,6 @@ pub fn prepare(place: &Place, build: &plan::Build, previous: &str) -> Res<Ready>
     let bin = work.join("bin");
     let launch = plan::launch(&edge::read(&place.dropin())?)?;
     sources(place, &build.sha)?;
-    if let Some(list) = &launch.owner_list {
-        let listed = edge::json(Path::new(list)).map_or(0, |l| l["profiles"].as_array().map_or(0, Vec::len));
-        if listed > 0 {
-            say(&format!("warning: {list} names {listed} adapters of its own; the rollout does not change them"));
-        }
-    }
     let (selected, moves) = move_owners(place, &launch, &build.sha, previous, &bin)?;
     let config = work.join("process-input.json");
     let mut input = edge::json(Path::new(&launch.process_config))?;
@@ -167,6 +161,33 @@ fn move_owners(place: &Place, launch: &Launch, sha: &str, previous: &str, bin: &
     Ok((selected, moves))
 }
 
+/// Adapters of herder's own list are changed while the new version runs, without another restart.
+/// One that fails keeps its old program, which still works.
+fn move_listed(place: &Place, sha: &str) -> Res<Vec<String>> {
+    let launch = plan::launch(&edge::read(&place.dropin())?)?;
+    let Some(list) = launch.owner_list else { return Ok(vec![]) };
+    let list = edge::json(Path::new(&list))?;
+    let paths = list["profiles"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let profiles = paths.map(|p| edge::json(Path::new(p))).collect::<Res<Vec<_>>>()?;
+    let (runners, bin) = (place.runners(sha), place.work(sha).join("bin"));
+    let root = runners.parent().map(edge::text).unwrap_or_default();
+    let mut notes = vec![];
+    for (name, instances) in plan::listed_moves(&profiles, &root, sha) {
+        let next = runners.join(&name);
+        edge::install(&bin.join(&name), &next)?;
+        let mut args = vec!["update".to_owned(), "--apply".into(), "--unit".into(), edge::UNIT.into(),
+            "--runner".into(), edge::text(&next), edge::sha256(&next)?];
+        args.extend(instances.iter().flat_map(|i| ["--instance".to_owned(), i.clone()]));
+        let said = script(place, "adapter_refresh.py", &args)?;
+        let who = instances.join(", ");
+        match said["state"].as_str() {
+            Some("completed" | "unchanged") => say(&format!("adapters of the list moved: {who}")),
+            _ => notes.push(format!("adapters of the list keep their old program ({who}): {said}")),
+        }
+    }
+    Ok(notes)
+}
+
 fn programs_of(folder: &Path) -> Res<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     for entry in edge::at(folder, std::fs::read_dir(folder))?.flatten() {
@@ -204,6 +225,7 @@ pub fn apply(place: &Place, ready: &Ready) -> Res<bool> {
     if next == plan::Next::Finish {
         notes.extend(web_ui(place, &ready.sha));
         own_copy(place, &ready.sha);
+        notes.extend(move_listed(place, &ready.sha).unwrap_or_else(|e| vec![format!("the adapters of the list: {e}")]));
     }
     notes.iter().for_each(|n| say(&format!("attention: {n}")));
     if next == plan::Next::Return {

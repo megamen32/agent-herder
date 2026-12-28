@@ -1,5 +1,7 @@
 //! Pure discovery and admission state. No automation is registered here.
 #![allow(dead_code)]
+pub(super) use session_edge::{answer_of, list_request, read_session};
+pub(super) use session_source::{last_activity_ms, row_time_ms};
 mod baseline; mod broken_turn; mod idle_turn; mod finish; pub(super) mod followup; mod first_turn; mod effect_receipt; mod pace; mod working_reads; mod bezbrowser; mod edge; mod off; mod roles; mod discovery; mod backoff; mod ask_queue; mod tick; mod executor; mod cron; mod chat_level; mod live; mod live_run; mod live_admit; pub(crate) mod settings; mod cron_state; mod production_edges; pub(super) mod ask_run; mod ask_delivery; mod production_ask; mod production_callback; mod tick_loop; mod chat_run; mod stop_receipt; mod role_guard; mod read_deadline; pub(crate) mod failure_text; pub(crate) mod role_chats; mod visibility; mod work_tabs; mod browser_tick; mod leader_silent; mod new_chat; mod stale_active; pub(super) mod tick_edge; mod session_source; mod chat_route; mod session_pages; mod prompts; mod declared; mod facts; mod session_edge; mod session_tick;
 #[cfg(test)]
 mod session_e2e_tests;

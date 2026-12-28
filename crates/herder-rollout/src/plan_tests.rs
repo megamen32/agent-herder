@@ -187,3 +187,21 @@ fn an_absent_adapter_brings_the_old_version_back_and_a_failed_rollout_is_only_re
     assert_eq!(expected(twice.into_iter(), &["/old/a".to_owned()]), ["/new/a"], "one of two ran");
     assert_eq!(expected(twice.into_iter(), &["/old/a".to_owned(), "/old/a".to_owned()]).len(), 2);
 }
+
+#[test]
+fn adapters_of_the_list_move_when_they_run_a_program_of_another_release() {
+    let profile = |instance: &str, program: &str| json!({"owner": {"instance": instance, "executable": program}});
+    let profiles = [
+        profile("previous", "/r/old/native"),
+        profile("missed-last-time", "/r/older/native"),
+        profile("other-program", "/r/old/zcode"),
+        profile("already-new", "/r/new/native"),
+        profile("own-program", "/opt/native"),
+        profile("deeper", "/r/old/sub/native"),
+        json!({"owner": {"instance": "no-program"}}),
+        json!({"owner": {"executable": "/r/old/native"}}),
+    ];
+    let moves = listed_moves(&profiles, "/r", "new");
+    let expected = [("native", vec!["previous", "missed-last-time"]), ("zcode", vec!["other-program"])];
+    assert_eq!(moves, expected.map(|(name, who)| (name.to_owned(), who.into_iter().map(str::to_owned).collect())).into());
+}

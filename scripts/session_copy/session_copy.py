@@ -53,6 +53,8 @@ def meta_of(row: dict) -> dict:
 
 def month_of(meta: dict, mtime: float) -> str:
     ms = meta.get("time_created") or meta.get("created_at_ms") or mtime * 1000
+    if ms > 1e14:  # Codex wrote microseconds for some threads
+        ms /= 1000
     return dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc).strftime("%Y-%m")
 
 
@@ -82,8 +84,25 @@ def newest(files):
 
 # ---- reading the sources --------------------------------------------------
 
+def ways_to_open(has_log: bool) -> list:
+    """Without a log nobody is writing, and Apple's SQLite opens such a WAL database only as unchanging."""
+    return ["mode=ro"] if has_log else ["mode=ro", "mode=ro&immutable=1"]
+
+
+def connect_ro(path: Path):
+    ways = ways_to_open(Path(f"{path}-wal").exists())
+    for way in ways:
+        try:
+            db = sqlite3.connect(f"file:{path}?{way}", uri=True, timeout=30)
+            db.execute("SELECT 1 FROM sqlite_master").fetchone()
+            return db
+        except sqlite3.OperationalError:
+            if way == ways[-1]:
+                raise
+
+
 def open_ro(path: Path):
-    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
+    db = connect_ro(path)
     db.row_factory = sqlite3.Row
     db.text_factory = lambda b: b.decode("utf-8", "surrogateescape").encode("utf-8", "replace").decode()
     return db

@@ -1,0 +1,97 @@
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemState {
+    AwaitingAnswer,
+    Done,
+    Cancelled,
+    Blocked,
+    Failed,
+    Active,
+    NotHandedOut,
+}
+
+/// Archive only a quiet, idle workflow-owned session after its configured grace period.
+pub fn should_archive(
+    state: ItemState,
+    last_movement_ms: u64,
+    busy: bool,
+    owner_wrote_after_answer: bool,
+    now_ms: u64,
+    after_minutes: u64,
+) -> bool {
+    after_minutes > 0
+        && !busy
+        && !owner_wrote_after_answer
+        && matches!(state, ItemState::Done | ItemState::Cancelled | ItemState::NotHandedOut)
+        && now_ms.saturating_sub(last_movement_ms) >= after_minutes.saturating_mul(60_000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_policy_table() {
+        let after = 60;
+        let now = 3_700_000;
+        for (state, movement, busy, owner, minutes, expected) in [
+            (ItemState::Done, 100_000, false, false, after, true),
+            (ItemState::Cancelled, 100_000, false, false, after, true),
+            (ItemState::AwaitingAnswer, 100_000, false, false, after, false),
+            (ItemState::NotHandedOut, 100_000, false, false, after, true),
+            (ItemState::Blocked, 100_000, false, false, after, false),
+            (ItemState::Failed, 100_000, false, false, after, false),
+            (ItemState::Active, 100_000, false, false, after, false),
+            (ItemState::Done, 3_650_001, false, false, after, false),
+            (ItemState::Done, 100_000, true, false, after, false),
+            (ItemState::Done, 100_000, false, true, after, false),
+            (ItemState::Done, 100_000, false, false, 0, false),
+        ] {
+            assert_eq!(
+                should_archive(state, movement, busy, owner, now, minutes),
+                expected,
+                "{state:?}, {movement}, busy={busy}, owner={owner}, minutes={minutes}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_repair_receipt_distinguishes_delivery_from_owner_input() {
+        assert_eq!(
+            item("one: you do this one item of the shared list \"plan\".\n\nwork"),
+            Some(("plan", "one"))
+        );
+        assert_eq!(item("work"), None);
+        let messages = serde_json::json!([
+            {"role":"user","id":"prompt","created":1},
+            {"role":"assistant","id":"answer","created":2},
+            {"role":"user","id":"repair","created":3}
+        ]);
+        let rows = messages.as_array().unwrap();
+        assert!(owner_wrote(rows, Some("answer"), &[]));
+        assert!(!owner_wrote(rows, Some("answer"), &["repair".into()]));
+        assert!(!owner_wrote(rows, None, &["prompt".into(), "repair".into()]));
+    }
+}
+use serde_json::Value;
+
+/// The first line produced by coordination::hand_out::prompt. Ownership is checked separately.
+pub fn item(prompt: &str) -> Option<(&str, &str)> {
+    let (id, topic) = prompt
+        .lines()
+        .next()?
+        .split_once(": you do this one item of the shared list \"")?;
+    Some((topic.strip_suffix("\".")?, id))
+}
+
+pub fn owner_wrote(messages: &[Value], answer: Option<&str>, delivered: &[String]) -> bool {
+    let boundary = answer
+        .and_then(|id| messages.iter().find(|m| m["id"] == id && m["role"] == "assistant"))
+        .and_then(super::autopilot::row_time_ms);
+    messages.iter().any(|m| {
+        m["role"] == "user"
+            && !delivered.iter().any(|id| m["id"] == id.as_str())
+            && super::autopilot::row_time_ms(m)
+                .zip(boundary)
+                .is_none_or(|(at, end)| at >= end)
+    })
+}

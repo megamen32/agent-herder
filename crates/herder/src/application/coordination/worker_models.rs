@@ -29,6 +29,9 @@ impl Level {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerModels {
+    /// Inactive workflow-created chats to archive after this many minutes; zero disables it.
+    #[serde(default, skip_serializing_if = "is_zero", rename = "archiveAfterMinutes")]
+    pub archive_after_minutes: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub off: Vec<String>,
     #[serde(default = "default_parallel", skip_serializing_if = "is_default_parallel")]
@@ -81,6 +84,7 @@ impl Default for Project {
 }
 
 fn is_enabled(value: &bool) -> bool { *value }
+fn is_zero(value: &u64) -> bool { *value == 0 }
 
 fn default_parallel() -> usize {
     5
@@ -99,7 +103,7 @@ impl Default for WorkerModels {
             (Size::M, list(&["ChatGPT Dot", "ChatGPT Instant", "GPT Astra", "GPT Luna", "GLM 5.4", "Claude Sonnet", "GPT Terra"])),
             (Size::L, list(&["GPT Astra", "MiniMax M4", "Claude Sonnet"])),
         ];
-        Self { off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new() }
+        Self { archive_after_minutes: 0, off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new() }
     }
 }
 
@@ -152,7 +156,7 @@ pub fn tidy(models: WorkerModels) -> WorkerModels {
         let place = Place { instance: filled(Some(place.instance))?, model: filled(place.model) };
         Some((one_line(&name), place)).filter(|(name, _)| !name.is_empty())
     });
-    WorkerModels { off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes }
+    WorkerModels { archive_after_minutes: models.archive_after_minutes, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes }
 }
 
 /// Where herder can start an item given to these models, in their order.

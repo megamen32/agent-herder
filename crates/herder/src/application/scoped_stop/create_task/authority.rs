@@ -42,7 +42,10 @@ impl ScopedAuthority {
                 None,
                 None,
                 Some(result(
-                    json!({"code":code,"effect":effect,"reason":reason}),
+                    match reason {
+                        Some(body @ serde_json::Value::Object(_)) => body,
+                        reason => json!({"code":code,"effect":effect,"reason":reason}),
+                    },
                     true,
                 )?),
             ),

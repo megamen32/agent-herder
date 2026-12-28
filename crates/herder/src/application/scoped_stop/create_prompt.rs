@@ -80,7 +80,7 @@ pub enum CreatePromptOutcome {
     CreateQueueFailed {
         code: &'static str,
         effect: &'static str,
-        reason: Option<&'static str>,
+        reason: Option<serde_json::Value>,
     },
     Conflict,
     BindingQuestion {
@@ -265,9 +265,7 @@ where
     let session = match recovered {
         RecoveredCreate::Created { session, .. } => session,
         RecoveredCreate::DefinitelyNotSent { diagnostic, .. } => {
-            return Ok(CreatePromptOutcome::CreateDefinitelyNotSent {
-                reason: super::create_recovery::recorded_reason(diagnostic.as_deref()),
-            });
+            return Ok(super::create_recovery::not_sent_outcome(diagnostic.as_deref()));
         }
         RecoveredCreate::Pending => return Ok(CreatePromptOutcome::CreatePending),
         RecoveredCreate::Unknown => return Ok(CreatePromptOutcome::CreateUnknown),
@@ -314,9 +312,7 @@ where
                 )? {
                     RecoveredCreate::Created { session, .. } => session,
                     RecoveredCreate::DefinitelyNotSent { diagnostic, .. } => {
-                        return Ok(CreatePromptOutcome::CreateDefinitelyNotSent {
-                            reason: super::create_recovery::recorded_reason(diagnostic.as_deref()),
-                        });
+                        return Ok(super::create_recovery::not_sent_outcome(diagnostic.as_deref()));
                     }
                     RecoveredCreate::Pending => return Ok(CreatePromptOutcome::CreatePending),
                     RecoveredCreate::Conflict => return Ok(CreatePromptOutcome::Conflict),

@@ -133,6 +133,13 @@ impl MultiOwner {
         }
         sources.extend(failed_sources);
         super::super::chat_registry::project(&self.bindings, field, args, &mut rows, &mut sources);
+        let costs = |value: &mut Value| {
+            if field == "sessions" && args.get("cursor").is_none_or(Value::is_null)
+                && let Some(days @ (1 | 7)) = args.get("cost_days").and_then(Value::as_u64)
+            {
+                herder::adapters::worker_usage::jobs::attach(value, &rows, days as u8);
+            }
+        };
         if paged {
             return match paged_answer(
                 field,
@@ -142,13 +149,14 @@ impl MultiOwner {
                 complete,
                 &self.primary().policy.principal.0,
             ) {
-                Ok(value) => Ok(CallToolResult::structured(value).into()),
+                Ok(mut value) => { costs(&mut value); Ok(CallToolResult::structured(value).into()) },
                 Err(code) => Ok(denied(code)),
             };
         }
-        let value = finish_listing(
+        let mut value = finish_listing(
             field, indexed, args, &rows, &sources, complete, has_more, total_hits,
         );
+        costs(&mut value);
         Ok(CallToolResult::structured(value).into())
     }
 }

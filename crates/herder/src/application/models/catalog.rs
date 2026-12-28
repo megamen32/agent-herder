@@ -127,8 +127,7 @@ impl CatalogCache {
         let mut value = json!({"harness":harness,"name":harness,
             "observedAtMs":stamp.timestamp_millis(),
             "observedAt":stamp.to_rfc3339_opts(chrono::SecondsFormat::Millis,true),
-            "models":rows.iter().map(|m| &m.id).collect::<Vec<_>>(),
-            "modelDetails":rows, "source":source});
+            "models":rows, "source":source});
         let missed = error.is_some() || warning.is_some();
         if let Some(warning) = warning {
             value["warning"] = json!(warning);
