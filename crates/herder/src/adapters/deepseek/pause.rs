@@ -200,6 +200,13 @@ impl DeepSeekReader {
 }
 
 #[test]
+fn no_more_ticks_after_retry_exhaustion() {
+    let step = decide(&json!({"key":"-2"}), 3, 0, 0);
+    assert_eq!(task_state(&step), Some("failed"));
+    assert_eq!(task_state(&Step::Retry), None);
+}
+
+#[test]
 fn precedence_and_retry_deadlines() {
     assert_eq!(wait_file(""), "wait");
     assert_eq!(wait_file("abcdefghijkl"), "abcdefghijkl.wait");

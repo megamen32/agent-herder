@@ -6,6 +6,7 @@ button of the page, which is the BezHands bridge's. Nothing told that an answer 
 """
 import json
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
 
@@ -156,6 +157,10 @@ def run(stack, bins, root):
         sent = len(world.rows('send'))
         world.flag(flag)
         exact(wait_for(lambda: len(notices) == n, 20), True, 'one owner request')
+        started = time.monotonic()
+        tool(rpc, 'session_list', instance_ref=INSTANCE)
+        tool(rpc, 'session_messages', session_ref=session)
+        check(time.monotonic() - started < 5, 'sibling reads remain available')
         for method in ('session_status', 'session_messages'):
             wait = tool(rpc, method, session_ref=paused)['wait']
             exact(wait['reason'], 'captcha' if flag == 'captcha' else 'sign_in', 'owner wait reason')
@@ -163,6 +168,8 @@ def run(stack, bins, root):
         exact(wait_for(lambda: len(world.rows('call')) > 2+n, 8), False, 'no press during owner wait')
         exact(len(world.rows('send')), sent, 'no send during owner wait')
         world.flag(flag, on=False)
+        if flag == 'login':
+            world.ask({'sign_in_elsewhere': True})
         world.flag('slow', on=False)
         exact(wait_for(lambda: texts(rpc, paused)[-1:] == ['Нашёл: server-100.'], 40), True, 'owner cleared page')
         exact(len(notices), n, 'owner request was not repeated')
@@ -179,11 +186,24 @@ def run(stack, bins, root):
     exact(len(world.rows('call')), 20, 'fifteen calls')
     exact(world.rows('over-rate'), [], 'no rate refusals')
 
-    # A runner that knows nothing of the chat reads it from the page again.
+    world.flag('rate-four', on=False)
+    limits.write_text(json.dumps(dict(minute=40, hour=100)))
+    world.flag('slow')
+    mutate(rpc, 'session_create', {'instance_ref': INSTANCE, 'request_key': 'restart-pause',
+        'prompt': '@mcp Пауза перед перезапуском'})
+    world.flag('captcha')
+    exact(wait_for(lambda: len(notices) == 3, 20), True, 'captcha before restart')
     rpc.close()
+    world.ask({'only': [0]})
     again = RpcProcess(bins["herder_native_stdio"], profile, env)
     stack.callback(again.close)
     again.preflight()
+    world.flag('captcha', on=False)
+    world.flag('slow', on=False)
+    resumed = mutate(again, 'session_create', {'instance_ref': INSTANCE, 'request_key': 'after-pause',
+        'prompt': 'Продолжай.'})['create']['session_ref']
+    exact(wait_for(lambda: texts(again, resumed)[-1:] == ['Ответ: Продолжай.'], 30), True, 'new tab recovered')
+    exact(len(notices), 3, 'restart did not repeat the notice')
     exact(wait_for(lambda: texts(again, session)[:len(asked)] == asked, 30), True, "the chat is read after a restart")
     exact(world.rows("unexpected"), [], "herder makes no request of its own")
     return {"turns": 4}

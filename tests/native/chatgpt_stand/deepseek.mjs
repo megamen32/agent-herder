@@ -28,8 +28,7 @@ function pageMain(account) {
   let saved;
   setInterval(async () => {
     const { captcha, login } = await (await fetch('/fixture-state')).json();
-    if (login && !saved) { saved = location.pathname; history.replaceState({}, '', '/sign_in'); }
-    if (!login && saved) { history.replaceState({}, '', saved); saved = null; }
+    if (login && !saved) { saved = location.pathname; localStorage.removeItem('__appKit_userInfo'); history.replaceState({}, '', '/sign_in'); }
     if (captcha && !$('#challenge')) document.body.insertAdjacentHTML('beforeend', '<dialog open id="challenge">CHALLENGE_REQUIRED</dialog>');
     if (!captcha) $('#challenge')?.remove();
   }, 250);
@@ -114,6 +113,9 @@ function bridgeMain() {
   }), 200);
 }
 const render = () => `<!doctype html><meta charset="utf-8"><title>DeepSeek - В неизвестность</title>
+  <div style="visibility:hidden"><iframe src="about:blank#hcaptcha-challenge"></iframe></div>
+  <div style="opacity:0"><iframe src="about:blank#hcaptcha-challenge"></iframe></div>
+  <div style="position:fixed;left:-3000px"><iframe src="about:blank#hcaptcha-challenge"></iframe></div>
   <nav>${[...chats.keys()].map(id => `<a href="/a/chat/s/${id}">Чат</a>`).join("")}</nav><main><div class="ds-virtual-list-visible-items"></div><div class="ds-virtual-list-visible-items"></div></main>
   <div class="_77cefa5"><div class="_24fad49"><div class="ds-scroll-area__gutters"></div><textarea class="ds-scroll-area" placeholder="Сообщение для DeepSeek" rows="2" autocomplete="off" name="search"></textarea><div class="b13855df"></div></div>
   <div class="ec4f5d61"><div><div tabindex="0" aria-pressed="false" class="ds-toggle-button ds-toggle-button--m"><span>Глубокое мышление</span></div><div tabindex="0" aria-pressed="true" class="ds-toggle-button ds-toggle-button--m ds-toggle-button--selected"><span>Поиск</span></div></div>
