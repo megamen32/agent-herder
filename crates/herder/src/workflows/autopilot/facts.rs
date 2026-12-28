@@ -285,7 +285,7 @@ fi
             ]}));
         let conflict = pull(json!("CONFLICTING"), json!("DIRTY"));
         assert_eq!((conflict["conflict"].clone(), conflict["base"].clone(), conflict["checks"].clone()),
-            (json!(true), json!("main"), json!({"passed":0,"failed":[],"pending":["CodeRabbit"]})));
+            (json!(true), json!("main"), json!({"passed":0,"failed":[],"pending":[]})));
         assert_eq!(pull(json!("MERGEABLE"), json!("CLEAN"))["conflict"], json!(false));
         assert_eq!(pull(Value::Null, json!("UNKNOWN"))["conflict"], Value::Null);
         assert_eq!(pull(json!("MERGEABLE"), json!("DIRTY"))["conflict"], json!(true));
