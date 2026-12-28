@@ -307,6 +307,9 @@ class Staging(unittest.TestCase):
              mock.patch.object(rollout, "mcp_ready", return_value=True), \
              mock.patch.object(rollout.subprocess, "run", side_effect=run):
             attempt([])                                                      # the real refusal, no flag
+            args.drop_owner_profiles = [str(old_profile)]                    # named to leave, but another one appears
+            attempt([])
+            args.drop_owner_profiles = []
             args.swap_owner_profiles = [f"{old_profile}={new_profile}"]
             rollout.apply(args, mock.Mock())
             launch = rollout.pair.parse_launch(dropin.read_bytes(), json.loads(config.read_bytes())["binary"])

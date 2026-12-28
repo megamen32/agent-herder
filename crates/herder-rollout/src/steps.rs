@@ -42,12 +42,13 @@ pub fn target(sha: Option<&str>) -> Res<plan::Build> {
     plan::green_build(&edge::github(&path)?, sha)
 }
 
-pub fn prepare(place: &Place, build: &plan::Build, previous: &str) -> Res<Ready> {
+pub fn prepare(place: &Place, build: &plan::Build, previous: &str, drop: &[String]) -> Res<Ready> {
     let work = place.work(&build.sha);
     edge::private_dir(&work)?;
     download(&work, build)?;
     let bin = work.join("bin");
-    let launch = plan::launch(&edge::read(&place.dropin())?)?;
+    let mut launch = plan::launch(&edge::read(&place.dropin())?)?;
+    let dropped = leave_out(&mut launch, drop)?;
     sources(place, &build.sha)?;
     let (selected, moves) = move_owners(place, &launch, &build.sha, previous, &bin)?;
     let config = work.join("process-input.json");
@@ -57,7 +58,7 @@ pub fn prepare(place: &Place, build: &plan::Build, previous: &str) -> Res<Ready>
     let catalog = edge::text(&place.catalog());
     let release = Release {
         sha: &build.sha, previous, unit: edge::UNIT, catalog: &catalog,
-        launch: &launch, selected: &selected,
+        launch: &launch, selected: &selected, dropped: &dropped,
     };
     let common = plan::build_args(&release, &edge::text(&bin), &edge::text(&config));
     for action in ["build", "green"] {
@@ -123,6 +124,19 @@ fn sources(place: &Place, sha: &str) -> Res<()> {
 }
 
 /// Gives every owner that runs a program of the previous release the same program of the new one.
+/// Takes the named owners out of the start. Their profile and database stay, so the old start line brings them back.
+fn leave_out(launch: &mut Launch, drop: &[String]) -> Res<Vec<String>> {
+    if drop.is_empty() {
+        return Ok(vec![]);
+    }
+    let name = |path: &String| Ok(edge::json(Path::new(path))?["owner"]["instance"].as_str().map(str::to_owned));
+    let instances = launch.profiles.iter().map(name).collect::<Res<Vec<_>>>()?;
+    let (stay, gone) = plan::drop_owners(&launch.profiles, &instances, drop)?;
+    launch.profiles = stay;
+    gone.iter().for_each(|path| say(&format!("left out of the start: {path}")));
+    Ok(gone)
+}
+
 fn move_owners(place: &Place, launch: &Launch, sha: &str, previous: &str, bin: &Path) -> Res<(Vec<String>, Vec<Move>)> {
     let me = edge::chain(bin)?.first().map_or(0, |a| a.uid);
     let old = programs_of(&place.runners(previous))?;

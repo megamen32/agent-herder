@@ -415,14 +415,18 @@ def swapped_profiles_only(previous: list[str], selected: list[str], swaps: list[
 
 
 def preserve_launch_settings(previous: dict, selected: dict, added: list[str] | tuple = (),
-                             swaps: list[ProfileSwap] | tuple = ()) -> None:
+                             swaps: list[ProfileSwap] | tuple = (), dropped: list[str] | tuple = ()) -> None:
     for key in ("port", "auth_config", "web_root", "public_origin"):
         require(previous[key] == selected[key], "public_configuration_changed")
     require(not (added and swaps), "public_configuration_changed")
+    # A profile leaves the start only when the operator names it (--drop-owner-profile).
+    before = [p for p in previous["profiles"] if p not in dropped]
+    require(len(before) + len(dropped) == len(previous["profiles"]), "public_configuration_changed")
+    require(not set(dropped) & set(selected["profiles"]), "public_configuration_changed")
     if swaps:
-        allowed = swapped_profiles_only(previous["profiles"], selected["profiles"], list(swaps))
+        allowed = swapped_profiles_only(before, selected["profiles"], list(swaps))
     elif added:
-        allowed = appended_profiles_only(previous["profiles"], selected["profiles"], list(added))
+        allowed = appended_profiles_only(before, selected["profiles"], list(added))
     else:
-        allowed = only_runner_profile_swap(previous["profiles"], selected["profiles"])
+        allowed = only_runner_profile_swap(before, selected["profiles"])
     require(allowed, "public_configuration_changed")
