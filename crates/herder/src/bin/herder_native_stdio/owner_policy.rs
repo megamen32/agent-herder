@@ -198,24 +198,20 @@ impl OwnerPolicy {
         {
             return Err("unauthorized");
         }
-        let proofs = super::owner_enroll::profiles::profile(&self.harness).thread_binding
-            .then(|| {
-                herder::application::scoped_stop::registration::ListingProofs::load(
-                    db,
-                    &self.principal.0,
-                    &self.instance,
-                    &self.generation,
-                    &self.harness,
-                )
-            })
-            .transpose()
-            .map_err(|_| "policy_unavailable")?;
+        // One read of the instance's receipts for the whole list. A single `is_member`
+        // reads all of them, so asking it for each row costs the square of the list.
+        let proofs = herder::application::scoped_stop::registration::ListingProofs::load(
+            db,
+            &self.principal.0,
+            &self.instance,
+            &self.generation,
+            &self.harness,
+        )
+        .map_err(|_| "policy_unavailable")?;
         Ok(move |session: &SessionRef| {
-            let member = match &proofs {
-                Some(index) => index.member(session),
-                None => self.is_member(db, session),
-            }
-            .map_err(|_| "scope_unavailable")?;
+            // Enrolled sessions are few and also depend on the profile's allowlist.
+            let member = if proofs.is_enrolled(session) { self.is_member(db, session) } else { proofs.member(session) }
+                .map_err(|_| "scope_unavailable")?;
             Ok(member.then(|| self.member_grant(session, Action::Read)))
         })
     }
@@ -355,10 +351,58 @@ mod tests {
         ] {
             let (db, instance, session) = setup();
             db.execute_batch(change).unwrap();
-            let indexed = herder::application::scoped_stop::registration::ListingProofs::load(
-                &db, "owner", &instance, "g", "codex",
-            ).unwrap();
-            assert_eq!(indexed.member(&session).unwrap(), is_member(&db,"owner",&instance,"g",&session).unwrap(), "{change}");
+            let identity = owner();
+            for harness in ["codex", "opencode", "chatgpt"] {
+                let policy = policy(&instance, harness);
+                let grants = policy.list_grants(&db, &identity, &instance).unwrap();
+                assert_eq!(grants(&session).unwrap().is_some(), policy.is_member(&db, &session).unwrap(), "{harness}: {change}");
+            }
+        }
+    }
+
+    fn policy(instance: &InstanceRef, harness: &str) -> OwnerPolicy {
+        OwnerPolicy {
+            principal: herder::auth::identity::PrincipalId("owner".into()),
+            instance: instance.clone(),
+            harness: harness.into(),
+            generation: "g".into(),
+            db: Default::default(),
+            gate: Default::default(),
+            existing_sessions: Vec::new(),
+        }
+    }
+
+    fn owner() -> herder::auth::identity::ConnectionIdentity {
+        use herder::auth::identity::{Caller, ConnectionIdentity, PrincipalId, VerifiedPrincipal};
+        ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal { id: PrincipalId("owner".into()) }), None)
+    }
+
+    /// SQLite steps that granting a list of `count` sessions takes.
+    fn list_steps(harness: &str, count: usize) -> usize {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let (db, instance, _) = setup();
+        db.execute_batch("CREATE INDEX b ON session_bindings(session_ref); CREATE INDEX h ON humanstop_sessions(session_ref); CREATE INDEX l ON lineage(session_ref); CREATE INDEX s ON humanstop_scopes(session_ref);").unwrap();
+        for n in 1..count {
+            db.execute_batch(&format!("INSERT INTO session_bindings VALUES('s{n}','n','i','native{n}'); INSERT INTO humanstop_sessions VALUES('s{n}','g'); INSERT INTO lineage VALUES('s{n}','owner',NULL,NULL); INSERT INTO humanstop_scopes VALUES('s{n}','global'),('s{n}','session:s{n}'); INSERT INTO intents SELECT principal,target,state,payload_hash,json_set(native_receipt,'$.session_ref','s{n}','$.native_session_id','native{n}','$.request_key','k{n}'),'k{n}' FROM intents WHERE request_key='k';")).unwrap();
+        }
+        let steps = Arc::new(AtomicUsize::new(0));
+        let counter = steps.clone();
+        db.progress_handler(1, Some(move || { counter.fetch_add(1, Ordering::Relaxed); false })).unwrap();
+        let policy = policy(&instance, harness);
+        let identity = owner();
+        let grants = policy.list_grants(&db, &identity, &instance).unwrap();
+        for n in 0..count {
+            let session = SessionRef(if n == 0 { "s".into() } else { format!("s{n}") });
+            assert!(grants(&session).unwrap().is_some(), "{harness} {session:?}");
+        }
+        steps.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn the_cost_of_a_list_grows_with_its_length_not_with_its_square() {
+        for harness in ["codex", "opencode"] {
+            let (short, long) = (list_steps(harness, 20), list_steps(harness, 80));
+            assert!(long < short * 6, "{harness}: 20 sessions take {short} steps, 80 take {long}");
         }
     }
 
