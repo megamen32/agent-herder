@@ -17,7 +17,7 @@ type Models = {
   sizes: Lists; off?: string[]; parallel?: number;
   projects: Record<string, Project>; places: Record<string, Place>;
 };
-type Limit = { remainingPercent: number; window: string; resetAt?: number; itemPercent?: number; estimated?: boolean; accounts?: Record<string, { name?: string; reported: boolean; options: string[] }> };
+type Limit = { remainingPercent: number; window: string; resetAt?: number; itemPercent?: number; estimated?: boolean; weekEstimated?: boolean; accounts?: Record<string, { name?: string; reported: boolean; options: string[] }> };
 type KnownProjects = Record<string, { folder?: string | null; openSized: number }>;
 type Props = { knownProjects?: KnownProjects; models: Models; limits: Record<string, Limit>; change: (next: Models) => void };
 
@@ -43,6 +43,7 @@ export function limitText(limit?: Limit) {
   const share = limit.itemPercent?.toLocaleString("ru", { maximumSignificantDigits: 2 });
   const unknown = Object.values(limit.accounts ?? {}).some(account => !account.name);
   return `осталось ${limit.remainingPercent.toLocaleString("ru", { maximumFractionDigits: 2 })} %${period}` +
+    (limit.weekEstimated ? " · недельный остаток примерный" : "") +
     (unknown ? " · тариф неизвестен" : "") +
     (share ? ` · одно дело ≈ ${share} % недели${limit.estimated ? " (по цене)" : ""}` : "");
 }
@@ -67,7 +68,15 @@ export function Cards({ models, limits, change, project }: Props & { project?: s
     }
     function reorder(from: number, to: number) {
       const moved = move(list, from, to);
-      if (moved !== list) update(pack(groups.map((_, i) => moved.filter((_, j) => positions[j] === i))));
+      if (moved === list) return;
+      const ids = positions.filter((_, index) => index !== from);
+      ids.splice(to, 0, to > 0 && ids[to - 1] === ids[to] ? ids[to] : -1);
+      const next: string[][] = [];
+      moved.forEach((name, index) => {
+        if (ids[index] !== ids[index - 1]) next.push([]);
+        next[next.length - 1].push(name);
+      });
+      update(pack(next));
     }
     const choices = available(models, list);
     function update(next?: Levels) {
@@ -164,7 +173,7 @@ export function Editor(props: Props) {
             <option value="">как обычно</option>
             {Object.keys(models.accounts ?? {}).map(alias => {
               const limit = props.limits[`${alias}/`];
-              const plan = Object.values(limit?.accounts ?? {})[0]?.name;
+              const plan = models.accountPlans?.[alias] || Object.values(limit?.accounts ?? {})[0]?.name;
               return <option key={alias} value={alias}>{alias} · {plan ?? "тариф неизвестен"} · {limitText(limit)}</option>;
             })}
           </select>
@@ -252,7 +261,7 @@ export function SaveStatus({ state, retry }: { state: State; retry: () => void }
 async function request(init?: RequestInit): Promise<{ knownProjects?: KnownProjects; models: Models; problem?: string }> {
   const response = await fetch(endpoint, init);
   const answer = await response.json();
-  if (!response.ok || !answer.models || (init && answer.problem)) throw new Error("Настройка моделей недоступна.");
+  if (!response.ok || !answer.models) throw new Error("Настройка моделей недоступна.");
   return answer;
 }
 
@@ -263,7 +272,8 @@ export function WorkerModelsSection() {
   const [problem, setProblem] = React.useState<string>();
   const [state, setState] = React.useState<State>("idle");
   const [save] = React.useState(() => autosave(async draft => {
-    await request({ method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(draft) });
+    const answer = await request({ method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(draft) });
+    setProblem(answer.problem);
   }, setState));
   React.useEffect(() => {
     let active = true;
@@ -282,7 +292,7 @@ export function WorkerModelsSection() {
   return <section className="worker-models" aria-label="Кому раздавать дела">
     <h2>Кому раздавать дела</h2>
     <p>Уровни пробуем по порядку. Внутри уровня выбираем по лимитам. Расход указан примерно: работа вне OpenCode завышает оценку. Переключатель включает или выключает модель во всех списках.</p>
-    {problem && state === "idle" && <p role="alert">{problem}</p>}
+    {problem && (state === "idle" || state === "saved") && <p role="alert">{problem}</p>}
     {models && <>
       <SaveStatus state={state} retry={() => save(models)} />
       <Editor knownProjects={knownProjects} models={models} limits={limits} change={next => { setModels(next); save(next); }} />

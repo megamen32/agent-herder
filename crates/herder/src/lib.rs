@@ -155,6 +155,7 @@ pub mod application {
     pub mod deferred_storage;
     pub mod delivery_keys;
     pub mod fleet;
+    pub mod harness_hook;
     pub mod human_request;
     pub mod interface_quota;
     pub mod launcher_admission;

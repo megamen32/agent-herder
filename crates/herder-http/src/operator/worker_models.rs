@@ -76,6 +76,6 @@ async fn write(
             Json(json!({"error": format!("Настройка моделей не разобрана: {error}")})),
         )
     })?;
-    let models = herder::adapters::worker_accounts::save(&store.ok_or_else(unavailable)?, models).map_err(|_| unavailable())?;
-    Ok(Json(json!({"models": models, "problem": null})))
+    let (models, problem) = herder::adapters::worker_accounts::save(&store.ok_or_else(unavailable)?, models).map_err(|_| unavailable())?;
+    Ok(Json(json!({"models": models, "problem": problem})))
 }

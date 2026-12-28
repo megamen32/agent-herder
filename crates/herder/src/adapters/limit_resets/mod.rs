@@ -6,7 +6,7 @@ mod codex;
 pub mod logins;
 mod minimax;
 mod omniroute;
-mod usage;
+pub(super) mod usage;
 pub(super) use usage::claude_reset_ms;
 mod zai;
 

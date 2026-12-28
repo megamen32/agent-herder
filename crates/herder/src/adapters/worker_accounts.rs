@@ -2,10 +2,9 @@
 //! provider therefore cannot change the provider stored in a worker session.
 use crate::application::{
     coordination::{
-        channel::topic_for_workspace,
         channel_store::ChannelStore,
         hand_out::known_projects,
-        worker_models::{WorkerModels, file, tidy},
+        worker_models::{WorkerModels, file},
     },
     router_quota::path,
 };
@@ -19,7 +18,7 @@ use std::{
 
 const LOCAL: &str = ".opencode/opencode.jsonc";
 fn invalid() -> io::Error {
-    io::Error::other("invalid worker account or OpenCode configuration")
+    io::Error::other("неверный аккаунт или формат настроек OpenCode")
 }
 fn parse(text: &str) -> io::Result<CstRootNode> {
     CstRootNode::parse(text, &Default::default()).map_err(|_| invalid())
@@ -136,47 +135,89 @@ fn worktrees(folder: &Path) -> io::Result<Vec<PathBuf>> {
     }
     Ok(paths)
 }
-fn import(models: &mut WorkerModels, home: &Path) -> io::Result<()> {
-    models.accounts = serde_json::from_value(
-        json!({"maha":{"opencodex":"main"},"pro100":{"opencodex":"p4a08eb"}}),
-    )
-    .map_err(io::Error::other)?;
-    for name in ["video_watching", "TelegramAuto"] {
-        let folder = home.join("PycharmProjects").join(name);
-        let local = folder.join(LOCAL);
-        if !local.try_exists()? {
-            continue;
+fn clear(text: &str, pins: &Value) -> io::Result<String> {
+    let root = parse(text)?;
+    let Some(providers) = root
+        .object_value()
+        .and_then(|o| o.object_value("providers"))
+    else {
+        return Ok(text.into());
+    };
+    let remove = |obj: &CstObject, key: &str, expected: &Value| {
+        if let Some(prop) = obj.get(key)
+            && prop.value().and_then(|v| v.to_serde_value()).as_ref() == Some(expected)
+        {
+            prop.remove();
         }
-        let config = parse(&fs::read_to_string(local)?)?
-            .to_serde_value()
-            .ok_or_else(invalid)?;
-        let Some(rows) = config["providers"]["opencodex"]["models"].as_object() else {
+    };
+    for (id, pin) in pins.as_object().ok_or_else(invalid)? {
+        let Some(target) = providers.object_value(id) else {
             continue;
         };
-        let ids: Vec<_> = rows
-            .values()
-            .filter_map(|v| v["modelID"].as_str())
-            .collect();
-        if let Some((alias, _)) = models.accounts.iter().find(|(_, map)| {
-            !ids.is_empty()
-                && ids.iter().all(|id| {
-                    id.split_once('/')
-                        .is_some_and(|(prefix, _)| prefix == map["opencodex"])
-                })
-        }) {
-            let project = models
-                .projects
-                .entry(topic_for_workspace(name).ok_or_else(invalid)?)
-                .or_default();
-            project.account.get_or_insert_with(|| alias.clone());
-            project
-                .folder
-                .get_or_insert_with(|| folder.display().to_string());
+        remove(&target, "name", &pin["name"]);
+        if let Some(models) = target.object_value("models") {
+            for (name, row) in pin["models"].as_object().ok_or_else(invalid)? {
+                if let Some(model) = models.object_value(name) {
+                    remove(&model, "modelID", &row["modelID"]);
+                }
+            }
         }
+    }
+    Ok(root.to_string())
+}
+fn apply(mut text: String, pins: &Value) -> io::Result<String> {
+    for (provider, pin) in pins.as_object().ok_or_else(invalid)? {
+        text = override_text(&text, provider, pin)?;
+    }
+    Ok(text)
+}
+// Keep only the public fields written here, never provider credentials.
+fn local(file: &Path, pins: Option<&Value>) -> io::Result<()> {
+    let marker = file.with_extension("jsonc.herder-pins");
+    let previous = if marker.try_exists()? {
+        Some(fs::read_to_string(&marker)?)
+    } else {
+        None
+    };
+    if previous.is_none() && pins.is_none() {
+        return Ok(());
+    }
+    let state: Value = match previous.as_deref() {
+        Some(raw) => serde_json::from_str(raw).map_err(|_| invalid())?,
+        None => Value::Null,
+    };
+    let old = if file.try_exists()? {
+        Some(fs::read_to_string(file)?)
+    } else {
+        None
+    };
+    let created = old.is_none() || state["created"] == true;
+    if let Some(pins) = pins {
+        let before = old.as_deref().unwrap_or("{}");
+        let new = apply(before.to_owned(), pins)?;
+        replace(file, old.as_deref(), &new)?;
+        replace(
+            &marker,
+            previous.as_deref(),
+            &json!({"created":created,"pins":pins}).to_string(),
+        )?;
+    } else {
+        if let Some(text) = old.as_deref() {
+            if created && !file.is_symlink() && text == apply("{}".into(), &state["pins"])? {
+                fs::remove_file(file)?;
+            } else {
+                replace(file, Some(text), &clear(text, &state["pins"])?)?;
+            }
+        }
+        fs::remove_file(marker)?;
     }
     Ok(())
 }
-fn sync(global: &Path, models: &WorkerModels, known: &Value) -> io::Result<()> {
+fn providers(
+    global: &Path,
+    models: &WorkerModels,
+    problems: &mut Vec<String>,
+) -> io::Result<Value> {
     let text = fs::read_to_string(global)?;
     let root = parse(&text)?;
     let config = root.to_serde_value().ok_or_else(invalid)?;
@@ -184,98 +225,159 @@ fn sync(global: &Path, models: &WorkerModels, known: &Value) -> io::Result<()> {
         .object_value()
         .and_then(|o| o.object_value("providers"))
         .ok_or_else(invalid)?;
-    let mut edits = std::collections::BTreeMap::new();
+    let mut pins = json!({});
     for (alias, map) in &models.accounts {
         for (provider, prefix) in map {
-            if [alias, provider, prefix].iter().any(|s| {
-                s.is_empty()
-                    || !s
-                        .bytes()
+            let valid = [alias, provider, prefix].iter().all(|s| {
+                !s.is_empty()
+                    && s.bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            }) {
-                return Err(invalid());
-            }
-            let pin = pinned(&config["providers"][provider], alias, prefix)?;
+            });
+            let Some(pin) = pinned(&config["providers"][provider], alias, prefix)
+                .ok()
+                .filter(|_| valid)
+            else {
+                problems.push(format!("{alias}: провайдер {provider} не настроен"));
+                continue;
+            };
             put(&providers, &format!("{provider}-herder-{alias}"), &pin);
-            for (topic, project) in &models.projects {
-                if project.account.as_ref() != Some(alias) {
+            pins[alias][provider] = parse(&override_text("{}", provider, &pin)?)?
+                .to_serde_value()
+                .ok_or_else(invalid)?["providers"][provider]
+                .clone();
+        }
+    }
+    if replace(global, Some(&text), &root.to_string()).is_err() {
+        problems.push("Не удалось записать общие настройки OpenCode".into());
+    }
+    Ok(pins)
+}
+fn sync(global: &Path, models: &WorkerModels, known: &Value) -> Option<String> {
+    if models.accounts.is_empty() {
+        return None;
+    }
+    let mut problems = vec![];
+    let pins = providers(global, models, &mut problems).unwrap_or_else(|_| {
+        problems.push("Не удалось прочитать общие настройки OpenCode".into());
+        Value::Null
+    });
+    for (topic, project) in &models.projects {
+        let pin = match project.account.as_deref() {
+            Some(alias) => match pins.get(alias) {
+                Some(pin) => Some(pin),
+                None => {
+                    problems.push(format!("{topic}: нет настроек OpenCode для {alias}"));
                     continue;
                 }
-                let folder = project
-                    .folder
-                    .as_deref()
-                    .or_else(|| known[topic]["folder"].as_str())
-                    .ok_or_else(invalid)?;
-                for tree in worktrees(Path::new(folder))? {
-                    let file = tree.join(LOCAL);
-                    let old = if file.try_exists()? {
-                        Some(fs::read_to_string(&file)?)
-                    } else {
-                        None
-                    };
-                    let (original, content) =
-                        edits.entry(file).or_insert_with(|| (old, String::new()));
-                    let before = if content.is_empty() {
-                        original.as_deref().unwrap_or("{}")
-                    } else {
-                        content.as_str()
-                    };
-                    *content = override_text(before, provider, &pin)?;
-                }
+            },
+            None => None,
+        };
+        let folder = project
+            .folder
+            .as_deref()
+            .or_else(|| known[topic]["folder"].as_str())
+            .map(Path::new);
+        let Some(folder) = folder.filter(|p| p.is_dir()) else {
+            if pin.is_some() {
+                problems.push(format!("{topic}: папка проекта не найдена"));
+            }
+            continue;
+        };
+        let trees = worktrees(folder).unwrap_or_else(|_| {
+            problems.push(format!(
+                "{topic}: не удалось получить список рабочих деревьев Git"
+            ));
+            vec![folder.to_owned()]
+        });
+        for tree in trees {
+            if let Err(err) = local(&tree.join(LOCAL), pin) {
+                let reason = match err.kind() {
+                    io::ErrorKind::PermissionDenied => "нет доступа",
+                    io::ErrorKind::Other | io::ErrorKind::InvalidData => "проверьте формат JSONC",
+                    _ => "ошибка чтения или записи",
+                };
+                problems.push(format!(
+                    "{topic} ({}): настройки OpenCode не обновлены, {reason}",
+                    tree.display()
+                ));
             }
         }
     }
-    replace(global, Some(&text), &root.to_string())?;
-    for (file, (old, new)) in edits {
-        replace(&file, old.as_deref(), &new)?;
-    }
-    Ok(())
+    (!problems.is_empty()).then(|| problems.join("; "))
 }
-fn global() -> Option<PathBuf> {
-    path("OPENCODE_CONFIG_DIR", ".config/opencode", "opencode.jsonc")
+fn update(store: &ChannelStore, models: &WorkerModels) -> Option<String> {
+    if models.accounts.is_empty() {
+        return None;
+    }
+    let global =
+        path("OPENCODE_CONFIG_DIR", ".config/opencode", "opencode.jsonc").unwrap_or_default();
+    sync(
+        &global,
+        models,
+        &known_projects(store, models).unwrap_or_default(),
+    )
 }
 pub fn initialize(store: &ChannelStore) -> io::Result<()> {
-    let Some(config) = global().filter(|p| p.is_file()) else {
-        return Ok(());
-    };
-    let (mut models, error) = file::read(store);
-    if error.is_some() {
-        return Err(invalid());
-    }
-    if models.accounts.is_empty() {
-        import(
-            &mut models,
-            &PathBuf::from(std::env::var_os("HOME").ok_or_else(invalid)?),
-        )?;
-        save(store, models)?;
-    } else {
-        sync(&config, &models, &known_projects(store, &models)?)?;
+    let (models, error) = file::read(store);
+    if let Some(problem) = error.or_else(|| update(store, &models)) {
+        return Err(io::Error::other(problem));
     }
     Ok(())
 }
-pub fn save(store: &ChannelStore, models: WorkerModels) -> io::Result<WorkerModels> {
-    let models = tidy(models);
-    if models
-        .projects
-        .values()
-        .filter_map(|p| p.account.as_ref())
-        .any(|a| models.accounts.get(a).is_none_or(|m| m.is_empty()))
-    {
-        return Err(invalid());
+pub fn save(
+    store: &ChannelStore,
+    models: WorkerModels,
+) -> io::Result<(WorkerModels, Option<String>)> {
+    let (previous, _) = file::read(store);
+    let models = file::write(store, models)?;
+    // tidy drops a project when its account was the last custom setting.
+    let mut pending = models.clone();
+    for (topic, mut project) in previous.projects {
+        if project.account.take().is_some() {
+            pending.projects.entry(topic).or_insert(project);
+        }
     }
-    if !models.accounts.is_empty() {
-        sync(
-            &global().ok_or_else(invalid)?,
-            &models,
-            &known_projects(store, &models)?,
-        )?;
-    }
-    file::write(store, models)
+    let problem = update(store, &pending);
+    Ok((models, problem))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn disabled_accounts_skip_missing_config_and_broken_files_are_isolated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let global = tmp.path().join("global.jsonc");
+        let mut models = WorkerModels::default();
+        assert!(sync(&global, &models, &Value::Null).is_none());
+        models.accounts = serde_json::from_value(json!({"a":{"p":"prefix"}})).unwrap();
+        for name in ["broken", "working"] {
+            let folder = tmp.path().join(name);
+            fs::create_dir_all(folder.join(".opencode")).unwrap();
+            let project = models.projects.entry(name.into()).or_default();
+            project.account = Some("a".into());
+            project.folder = Some(folder.display().to_string());
+        }
+        assert!(
+            sync(&global, &models, &Value::Null)
+                .unwrap()
+                .contains("working")
+        );
+        fs::write(&global, r#"{"providers":{"p":{"models":{"g":{}}}}}"#).unwrap();
+        let broken = tmp.path().join("broken").join(LOCAL);
+        fs::write(&broken, "{").unwrap();
+        assert!(
+            sync(&global, &models, &Value::Null)
+                .unwrap()
+                .contains("broken")
+        );
+        assert_eq!(fs::read_to_string(broken).unwrap(), "{");
+        assert!(
+            fs::read_to_string(tmp.path().join("working").join(LOCAL))
+                .unwrap()
+                .contains("prefix/g")
+        );
+    }
     #[test]
     fn aliases_keep_model_options_and_local_comments() {
         let base = json!({"name":"GPT","settings":{"key":"private"},"models":{"short":{"modelID":"main/real","limit":12},"default":{}}});
@@ -298,7 +400,7 @@ mod tests {
         }
     }
     #[test]
-    fn imports_both_projects_and_updates_linked_trees_once() {
+    fn syncs_configured_projects_and_clears_only_owned_pins() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
         let old = r#"{"providers":{"opencodex":{"models":{"g":{"modelID":"p4a08eb/g"}}}}}"#;
@@ -332,17 +434,27 @@ mod tests {
             );
         }
         let mut models = WorkerModels::default();
-        import(&mut models, home).unwrap();
-        assert_eq!(models.projects.len(), 2);
-        assert!(
-            models
-                .projects
-                .values()
-                .all(|p| p.account.as_deref() == Some("pro100"))
-        );
+        models.accounts = serde_json::from_value(
+            json!({"maha":{"opencodex":"main"},"pro100":{"opencodex":"p4a08eb"}}),
+        )
+        .unwrap();
+        for name in ["missing", "video_watching", "TelegramAuto"] {
+            let project = models.projects.entry(name.to_lowercase()).or_default();
+            project.folder = Some(
+                home.join("PycharmProjects")
+                    .join(name)
+                    .display()
+                    .to_string(),
+            );
+            project.account = Some("pro100".into());
+        }
         let global = home.join("opencode.jsonc");
         fs::write(&global, old).unwrap();
-        sync(&global, &models, &Value::Null).unwrap();
+        assert!(
+            sync(&global, &models, &Value::Null)
+                .unwrap()
+                .contains("missing")
+        );
         let linked = home.join("linked").join(LOCAL);
         assert!(fs::read_to_string(&linked).unwrap().contains("p4a08eb/g"));
         let config = parse(&fs::read_to_string(&global).unwrap())
@@ -354,15 +466,31 @@ mod tests {
             "main/g"
         );
         models.projects.get_mut("telegramauto").unwrap().account = Some("maha".into());
-        sync(&global, &models, &Value::Null).unwrap();
+        assert!(
+            sync(&global, &models, &Value::Null)
+                .unwrap()
+                .contains("missing")
+        );
         assert!(fs::read_to_string(&linked).unwrap().contains("main/g"));
         assert_eq!(
             fs::read_to_string(repo.join(LOCAL).with_extension("jsonc.herder.bak")).unwrap(),
             old
         );
         models.projects.get_mut("telegramauto").unwrap().account = None;
+        let file = repo.join(LOCAL);
+        fs::write(
+            &file,
+            fs::read_to_string(&file)
+                .unwrap()
+                .replace("main/g", "custom/g"),
+        )
+        .unwrap();
+        sync(&global, &models, &Value::Null);
+        assert!(!linked.exists());
+        let kept = fs::read_to_string(file).unwrap();
+        assert!(kept.contains("custom/g") && !kept.contains("maha"));
         fs::write(&linked, "untouched").unwrap();
-        sync(&global, &models, &Value::Null).unwrap();
+        sync(&global, &models, &Value::Null);
         assert_eq!(fs::read_to_string(linked).unwrap(), "untouched");
     }
 }

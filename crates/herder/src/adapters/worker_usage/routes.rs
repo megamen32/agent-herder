@@ -1,6 +1,7 @@
 //! Resolve OpenCode model aliases before pricing or selecting reachable accounts.
 use super::{backend_id, model_plan, path};
 use crate::adapters::{opencode_auth, quota_providers};
+use crate::application::coordination::worker_models::WorkerModels;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -12,10 +13,19 @@ fn pins_and_prices_follow_model_id() {
         config,
         ..Default::default()
     };
+    let mut settings = WorkerModels::default();
+    settings.accounts =
+        serde_json::from_value(json!({"one":{"opencodex":"main"},"two":{"opencodex":"p4a08eb"}}))
+            .unwrap();
+    assert_eq!(
+        routes.reachable(&plans, "opencodex/night", &BTreeMap::new(), &settings),
+        plans
+    );
+    settings.account_plans = serde_json::from_value(json!({"one":"pro","two":"prolite"})).unwrap();
     for (id, expected) in [("night", "primary"), ("side", "other")] {
         let key = format!("opencodex/{id}");
         assert_eq!(routes.resolve(&key).1, "opencodex/gpt-6.3-astra");
-        let selected = routes.reachable(&plans, &key, &BTreeMap::new());
+        let selected = routes.reachable(&plans, &key, &BTreeMap::new(), &settings);
         assert_eq!(selected["accounts"].as_array().unwrap().len(), 1);
         assert_eq!(selected["accounts"][0]["backend_id"], expected);
     }
@@ -101,14 +111,24 @@ impl Routes {
         plan: &Value,
         model: &str,
         reported: &BTreeMap<String, String>,
+        settings: &WorkerModels,
     ) -> Value {
         let provider = model_plan(model);
         let (prefix, _) = self.resolve(model);
-        let target = match (provider, prefix.as_str()) {
-            ("codex", "main") => Some("pro"),
-            ("codex", "p4a08eb") => Some("prolite"),
-            _ => None,
-        };
+        let base = model
+            .split('/')
+            .next()
+            .unwrap_or_default()
+            .split("-herder-")
+            .next()
+            .unwrap_or_default();
+        let target = settings
+            .accounts
+            .iter()
+            .find(|(_, map)| !prefix.is_empty() && map.get(base) == Some(&prefix))
+            .and_then(|(alias, _)| settings.account_plans.get(alias))
+            .map(String::as_str)
+            .filter(|name| !name.is_empty());
         let mut result = plan.clone();
         if let Some(target) = target
             && plan["accounts"].as_array().is_none_or(Vec::is_empty)

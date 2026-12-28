@@ -373,7 +373,9 @@ pub async fn read() -> Value {
 /// The Codex plan pool includes OpenCodex's ChatGPT accounts (plan_pool::read).
 pub fn model_plan(model: &str) -> &'static str {
     let provider = model.split('/').next().unwrap_or_default().split("-herder-").next().unwrap_or_default();
-    if matches!(provider, "claude" | "anthropic") { return "claude"; }
+    if matches!(provider, "claude" | "anthropic" | "opus" | "sonnet" | "haiku") || model.starts_with("claude-") {
+        return "claude";
+    }
     match adapter(provider, None) {
         "ocx" => "codex",
         plan => plan,
@@ -411,10 +413,11 @@ pub async fn read_plans(budget: Duration) -> Value {
     };
     // The router's per-account windows join each plan reading; an absent
     // router store adds nothing.
-    let ((glm, glm_pool), (minimax, minimax_pool), codex) = tokio::join!(
+    let ((glm, glm_pool), (minimax, minimax_pool), codex, claude) = tokio::join!(
         async { tokio::join!(one("glm"), pool("glm", budget)) },
         async { tokio::join!(minimax_one("minimax"), pool("minimax", budget)) },
         one("codex"),
+        pool("claude", budget),
     );
     let joined = |direct: Value, pool: Option<Value>, provider: &str| {
         let mut row = crate::application::plan_accounts::merge(direct, pool);
@@ -423,7 +426,9 @@ pub async fn read_plans(budget: Duration) -> Value {
     };
     let glm = joined(glm, glm_pool, "glm");
     let minimax = joined(minimax, minimax_pool, "minimax");
-    json!([glm, minimax, codex])
+    let mut plans = vec![glm, minimax, codex];
+    plans.extend(super::claude::worker::cached_plan(claude));
+    Value::Array(plans)
 }
 
 async fn read_uncached() -> Value {

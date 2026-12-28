@@ -198,7 +198,11 @@ pub fn ranked(mut models: WorkerModels, limits: &serde_json::Value, now: i64) ->
             let limit = &limits[account_model(&models.accounts, alias, model)];
             let Some(left) = limit["remainingPercent"].as_f64() else { return -1.0 };
             if left <= 0.0 { return -2.0; }
-            let Some(reset) = limit["resetAt"].as_i64().filter(|r| *r > now) else { return -1.0 };
+            let (left, reset) = match limit["weekLeft"].as_f64() {
+                Some(week) => (week, &limit["weekReset"]),
+                None => (left, &limit["resetAt"]),
+            };
+            let Some(reset) = reset.as_i64().filter(|r| *r > now) else { return -1.0 };
             let share = limit["baseItemPercent"].as_f64().or_else(|| limit["itemPercent"].as_f64()).filter(|v| *v > 0.0).unwrap_or(1.0);
             left / share * 3600.0 / (reset - now) as f64
         };
@@ -308,6 +312,9 @@ mod tests {
                 "c":{"instance":"i","model":"c"},"d":{"instance":"i","model":"d"}}}));
         for (limits, order) in [
             (json!({}), ["a","b","c","d"]),
+            (json!({"a":{"remainingPercent":50,"resetAt":1,"weekLeft":60,"weekReset":100},"b":{"remainingPercent":70,"resetAt":100}}), ["b","a","c","d"]),
+            (json!({"a":{"remainingPercent":0,"resetAt":1,"weekLeft":90,"weekReset":100},"b":{"remainingPercent":1,"resetAt":100}}), ["b","c","d","a"]),
+            (json!({"a":{"window":"session","remainingPercent":10,"resetAt":2},"b":{"remainingPercent":8,"resetAt":1}}), ["b","a","c","d"]),
             (json!({"a":{"remainingPercent":1,"resetAt":10},"b":{"remainingPercent":2,"resetAt":10}}), ["b","a","c","d"]),
             (json!({"a":{"remainingPercent":1,"resetAt":10},"b":{"remainingPercent":1,"resetAt":5}}), ["b","a","c","d"]),
             (json!({"a":{"remainingPercent":2,"resetAt":10},"b":{"remainingPercent":1,"resetAt":10,"itemPercent":0.1}}), ["b","a","c","d"]),

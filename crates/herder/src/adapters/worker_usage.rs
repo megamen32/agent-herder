@@ -30,13 +30,46 @@ pub(crate) fn defaults(provider: &str) -> Value {
     }
 }
 
-pub(crate) fn model_id(model: &str) -> Option<&str> {
-    let (_, id) = model.split_once('/')?;
-    id.split('#').next()
+#[test]
+fn bare_models_follow_release_dates() {
+    for family in ["opus", "sonnet", "haiku"] {
+        let mut prices = json!({"models":{}});
+        for (version, date) in [("9", "2025-01-01"), ("5-6", "2026-01-01")] {
+            prices["models"][format!("anthropic/claude-{family}-{version}")] =
+                json!({"models_dev":{"model":{"release_date":date,"cost":{"input":1,"output":2}}}});
+        }
+        let full = format!("claude-{family}-5-6");
+        for model in [family, full.as_str()] {
+            assert_eq!(model_id(&prices, model), Some(full.as_str()));
+            assert_eq!(price(&prices, model), Some([1., 2., 1., 1.]));
+        }
+    }
+}
+
+pub(crate) fn model_id<'a>(prices: &'a Value, model: &'a str) -> Option<&'a str> {
+    let id = model
+        .split_once('/')
+        .map_or(model, |(_, id)| id)
+        .split('#')
+        .next()?;
+    if !matches!(id, "opus" | "sonnet" | "haiku") || model_plan(model) != "claude" {
+        return Some(id);
+    }
+    let prefix = format!("anthropic/claude-{id}-");
+    prices["models"]
+        .as_object()?
+        .iter()
+        .filter(|(key, _)| key.starts_with(&prefix))
+        .filter_map(|(key, entry)| {
+            let date = entry["models_dev"]["model"]["release_date"].as_str()?;
+            Some((date, key.strip_prefix("anthropic/")?))
+        })
+        .max()
+        .map(|(_, name)| name)
 }
 
 pub(crate) fn price(prices: &Value, model: &str) -> Option<Tokens> {
-    let id = model_id(model)?;
+    let id = model_id(prices, model)?;
     let vendor = match model_plan(model) {
         "codex" => "openai",
         "glm" => "zhipuai",
@@ -115,7 +148,11 @@ fn opencode(db: &Connection, start: i64) -> rusqlite::Result<Vec<Usage>> {
         json_extract(m.data,'$.tokens.input'),coalesce(json_extract(m.data,'$.tokens.output'),0)+coalesce(json_extract(m.data,'$.tokens.reasoning'),0),
         json_extract(m.data,'$.tokens.cache.read'),json_extract(m.data,'$.tokens.cache.write')
         FROM session_message m JOIN session_v2 s ON s.id=m.session_id
-        WHERE s.time_created<?1 AND m.time_created>=?1 AND m.type='assistant'")?;
+        WHERE s.time_created<?1 AND m.time_created>=?1 AND m.type='assistant'").or_else(|_| db.prepare("SELECT coalesce(json_extract(m.data,'$.model'),'{}'),coalesce(s.title LIKE 'hand-out %',0),
+        json_extract(m.data,'$.tokens.input'),coalesce(json_extract(m.data,'$.tokens.output'),0)+coalesce(json_extract(m.data,'$.tokens.reasoning'),0),
+        json_extract(m.data,'$.tokens.cache.read'),json_extract(m.data,'$.tokens.cache.write')
+        FROM session_message m JOIN session_v2 s ON s.id=m.session_id
+        WHERE m.time_created>=?1 AND m.type='assistant'"))?;
     let rows = query.query_map([start * 1000], |r| {
         let raw: String = r.get(0)?;
         let model: Value = serde_json::from_str(&raw).unwrap_or_default();
@@ -250,6 +287,15 @@ fn only_new_messages_of_old_sessions_contribute() {
     assert_eq!(rows[0].tokens[0], 2.);
 }
 
-pub(crate) async fn extra_plan() -> Option<Value> {
-    crate::application::plan_accounts::read("claude").await
+#[test]
+fn message_usage_with_metadata_only_sessions() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(r#"CREATE TABLE session_v2(id,title,time_created);
+        CREATE TABLE session_message(session_id,type,data,time_created);
+        INSERT INTO session_v2 VALUES(1,'hand-out item',1000);
+        INSERT INTO session_message VALUES(1,'assistant','{"model":{"providerID":"fixture","id":"a"},"tokens":{"input":5}}',2000);"#).unwrap();
+    let rows = opencode(&db, 1).unwrap();
+    assert_eq!(rows[0].model, "fixture/a");
+    assert!(rows[0].item);
+    assert_eq!(rows[0].tokens[0], 5.);
 }
