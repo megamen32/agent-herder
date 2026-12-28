@@ -74,6 +74,7 @@ mod tests {
     fn fleet_route_carries_the_new_chat_of_the_autopilot() {
         // Live 25.12.2026 17:43: every request for a new chat came back as no answer, and the task stopped.
         let create = Request::Create(crate::mcp::catalog::Create::Create {
+            parent: None,
             on_complete: None, sender: None, settings: None, instance_ref: "chatgpt-local".into(), project_ref: None, model: None,
             reasoning_effort: None, service_tier: None, prompt: "p".into(), attachments: None, request_key: "k".into(),
         });

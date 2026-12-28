@@ -58,6 +58,7 @@ pub enum RecoveredCreate {
         diagnostic: Option<String>,
     },
     Created {
+        native_input: Option<String>,
         task_id: String,
         session: SessionRef,
         address: SessionAddress,
@@ -102,6 +103,8 @@ pub(super) struct Receipt {
     pub(super) native_session_id: String,
     pub(super) session_ref: String,
     pub(super) parent_ref: Option<String>,
+    native_parent: Option<String>,
+    native_input: Option<String>,
 }
 
 impl ScopedAuthority {
@@ -198,6 +201,8 @@ impl ScopedAuthority {
                     || receipt.native_session_id.is_empty()
                     || receipt.session_ref.is_empty()
                     || receipt.parent_ref.is_some()
+                    || receipt.native_parent != options.parent
+                    || receipt.native_input.is_some() != options.parent.is_some()
                 {
                     return Err(GateError::Store);
                 }
@@ -206,6 +211,7 @@ impl ScopedAuthority {
                     return Err(GateError::Store);
                 }
                 Ok(RecoveredCreate::Created {
+                    native_input: receipt.native_input,
                     task_id,
                     session: SessionRef(receipt.session_ref),
                     address: SessionAddress {
