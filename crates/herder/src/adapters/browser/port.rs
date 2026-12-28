@@ -412,9 +412,13 @@ impl Page {
         session: &str,
         limit: usize,
     ) -> Result<Value, RpcError> {
+        self.messages_except(remote, session, limit, &[]).await
+    }
+
+    pub(super) async fn messages_except(&mut self, remote: &str, session: &str, limit: usize, roots: &[String]) -> Result<Value, RpcError> {
         let rows = match self {
             Self::ChatGpt(page) => {
-                let rows = page.read_conversation_limited(remote, limit).await.map_err(|error| match error {
+                let rows = page.read_conversation_limited(remote, limit, roots).await.map_err(|error| match error {
                     ChatGptReadError::ProviderStatus(429) => RpcError::RateLimited(None),
                     ChatGptReadError::RateLimited(ms) => RpcError::RateLimited(Some(ms)),
                     ChatGptReadError::Cdp(crate::adapters::cdp::CdpError::RateLimited { retry_after_ms }) => {

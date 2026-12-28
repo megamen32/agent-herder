@@ -33,7 +33,8 @@ pub(super) async fn passive(config: &Config, params: &Value) -> Option<Value> {
         // normal bounded read on the runner, never this busy path.
         let rows = match &mut page {
             super::super::port::Page::ChatGpt(reader) if crate::adapters::chatgpt::dots::is_session(&remote) => {
-                reader.read_conversation(&remote).await.ok().map(|rows| Value::Array(super::super::port::chatgpt_values(rows, session, size)))
+                let roots = super::super::sessions::tasks::child_roots(config, &remote);
+                reader.room_snapshot(&remote, &roots).await.ok().map(|snapshot| Value::Array(super::super::port::chatgpt_values(snapshot.messages, session, size)))
             }
             _ => page.messages(&remote, session, size).await.ok(),
         };
