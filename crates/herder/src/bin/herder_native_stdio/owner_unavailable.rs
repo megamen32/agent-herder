@@ -325,7 +325,7 @@ pub(super) fn build_with_reason(
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),
-            registry,
+            registry.clone(),
             refuse.clone(),
             catalog::DeliveryMode::Queue,
             Arc::new(NoReconciliation),
@@ -342,7 +342,7 @@ pub(super) fn build_with_reason(
         refuse,
         reason: reason.clone(),
     });
-    let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
+    let app = super::owner_coordination::mount(app, registry, &instance.node.0, authority.caller_session());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
         .with_request_limit(opened.owner.request_limit)
         .with_owner_label(instance.instance_id.clone())

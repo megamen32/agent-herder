@@ -359,7 +359,8 @@ impl WorkflowApplication {
         let fields = json!({"dispatched":true,"dispatched_at":now,"last_activity_at":now,
             "delivery_key":request_key,"awaiting_receipt":true,"turn_id":null,
             "last_message_id":inherited["last_message_id"],"effort":effort,"is_codex":is_codex,
-            "schema_attempts":0,"schema_retries":schema_retries,"schema":schema,"questions":questions});
+            "schema_attempts":0,"schema_retries":schema_retries,"schema":schema,"questions":questions,
+            "sent_prompt":super::sent_prompt::mark(&prompt, now)});
         let prompt_digest = digest(prompt.as_bytes());
         let deliver = catalog::Request::Deliver(catalog::Deliver::Session {
             settings,
@@ -465,6 +466,7 @@ impl WorkflowApplication {
                 if !needs_receipt { dispatch["ask_delivery_armed"] = Value::Null; }
                 let now = unix_ms();
                 dispatch["dispatched"] = json!(true);
+                dispatch["sent_prompt"] = fields["sent_prompt"].clone();
                 if !armed { dispatch["dispatched_at"] = json!(now); }
                 dispatch["last_activity_at"] = json!(now);
                 dispatch["delivery_key"] = json!(request_key);

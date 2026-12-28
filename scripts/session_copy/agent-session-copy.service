@@ -1,0 +1,15 @@
+[Unit]
+Description=Compressed copy of all agent sessions (scripts/session_copy, set up by its install.sh)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/.local/lib/agent-session-copy/session_copy.py collect /srv/storage/archives/agent-sessions --host server-100 --ssh server-44 88 mac-mini-2012 macm1 mac-intel
+UMask=0077
+Nice=15
+# Not the idle class: on a busy disk it never gets a turn and stalls inside the journal.
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+IOWeight=20
+CPUQuota=100%
+MemoryMax=4G
+TimeoutStartSec=12h

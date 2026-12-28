@@ -185,8 +185,13 @@ fn archive_scenario(lost: bool, mine: bool) {
     let mut archived = false;
     let mut repaired = false;
     let mut prompted = 0;
+    let lists = Arc::new(Mutex::new(0));
+    let observed = lists.clone();
     let port = fake_opencode::start(move |request| {
         let mode = *current.lock().unwrap();
+        if mode == "active" && request.method == "GET" && request.target.split('?').next() == Some("/api/session") {
+            *observed.lock().unwrap() += 1;
+        }
         let at = if mode == "new" {
             prompted
         } else if repaired {
@@ -254,6 +259,7 @@ fn archive_scenario(lost: bool, mine: bool) {
     }
     *phase.lock().unwrap() = "active";
     thread::sleep(Duration::from_secs(12));
+    assert_eq!(*lists.lock().unwrap(), 0, "no archive list for an active item");
     assert!(archives.lock().unwrap().is_empty());
     *phase.lock().unwrap() = "busy";
     let closed = call_opencode_fixture(

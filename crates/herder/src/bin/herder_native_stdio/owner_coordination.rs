@@ -17,10 +17,12 @@ use herder::{
     },
 };
 use rmcp::model::CallToolResult;
+use herder::application::scoped_stop::wait_automation::DependencyRegistry;
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
 
 pub struct OwnerCoordination {
+    registry: Arc<DependencyRegistry>,
     store: Option<Store>,
     channels: Option<ChannelStore>,
     local_host: String,
@@ -78,11 +80,26 @@ impl OwnerCoordination {
         let session = identity.declared_session().map(str::to_owned);
         let mark = identity.caller_mark().map(str::to_owned);
         let name = name.to_owned();
+        let registry = self.registry.clone();
+        let host = self.local_host.clone();
         let answer = tokio::task::spawn_blocking(move || {
             let mut context = mailbox::Context::now(via).map_err(|_| "coordination_unavailable")?;
             context.session = session;
             context.mark = mark;
-            mailbox::call(&channels, &name, args, &context)
+            let result = mailbox::call(&channels, &name, args, &context)?;
+            if name == "goal_list" {
+                for item in result["start"].as_array().into_iter().flatten() {
+                    let local = item["route"].as_array().into_iter().flatten()
+                        .filter_map(|place| place["instance"].as_str())
+                        .any(|instance| registry.lists_local_projects(&host, instance));
+                    if local && let (Some(folder), Some(topic)) = (item["folder"].as_str(), item["topic"].as_str())
+                        && let Err(error) = herder::adapters::openchamber_project::ensure(folder, topic, context.now_ms)
+                    {
+                        herder::qlog!("OpenChamber project registration failed: {}", error);
+                    }
+                }
+            }
+            Ok::<_, &'static str>(result)
         });
         Some(match answer.await {
             Ok(Ok(value)) => CallToolResult::structured(value),
@@ -190,6 +207,7 @@ impl OwnerCoordination {
 /// launch environment, never from an MCP request.
 pub(super) fn mount(
     inner: Arc<dyn ApplicationPort>,
+    registry: Arc<DependencyRegistry>,
     host: &str,
     caller: Option<&DeliveryPeer>,
 ) -> Arc<dyn ApplicationPort> {
@@ -210,6 +228,7 @@ pub(super) fn mount(
         return inner;
     }
     let mut coordinator = OwnerCoordination {
+        registry,
         store: database.map(Store::new),
         channels: None,
         local_host: host.into(),

@@ -8,6 +8,7 @@ pub(super) mod native;
 mod span;
 mod times;
 mod web;
+pub(super) mod worker;
 #[cfg(test)]
 pub(crate) use web::limit::observation as limit_observation;
 pub(crate) use web::web_dirs;
@@ -23,6 +24,9 @@ pub async fn serve() -> std::io::Result<()> {
             std::io::ErrorKind::Unsupported,
             "Claude SDK requires the TS backend; set ENABLE_CLAUDE_SDK=false only for CLI/Web",
         ));
+    }
+    if std::env::var_os("CLAUDE_WORKER_PERMISSION_MODE").is_some() {
+        return worker::serve();
     }
     super::qoder_port::serve_claude().await
 }
