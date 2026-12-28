@@ -13,6 +13,18 @@ pub(super) fn timed(mut message: Value, time: Option<String>) -> Value {
     message
 }
 
+/// Pure: the newest-first walk meets the event that ends a turn before the last words of that turn. `pending` holds
+/// how the turn ended (true: with an error) until those words are met; what the user said belongs to another turn.
+pub(super) fn ended(pending: &mut Option<bool>, mut message: Value) -> Value {
+    if message["role"] == "user" {
+        *pending = None;
+    } else if let Some(failed) = pending.take() {
+        message["endTurn"] = json!(true);
+        message["completionStatus"] = json!(if failed { "failed" } else { "finished_successfully" });
+    }
+    message
+}
+
 /// Pure: a transcript whose every message has its time says so.
 pub(super) fn time_coverage(messages: &[Value]) -> &'static str {
     let timed = messages.iter().filter(|message| message["timestamp"].is_string()).count();

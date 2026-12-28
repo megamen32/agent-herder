@@ -101,6 +101,7 @@ pub fn summarize(
     type Entry = (Vec<(String, f64)>, Option<i64>, usize);
     let mut pool: BTreeMap<String, Entry> = BTreeMap::new();
     let mut reported = 0;
+    let mut observed_ms = None;
     let mut limited = 0;
     let mut classes = Vec::new();
     // Accounts with any exhausted window are never the routing pick.
@@ -134,6 +135,7 @@ pub fn summarize(
             let exhausted = s.exhausted || left <= 0.;
             hit |= exhausted;
             if !matches!(status, "auth" | "insufficient_balance") {
+                observed_ms = observed_ms.max(millis(&s.created_at));
                 let entry = pool.entry(name.to_owned()).or_default();
                 entry.0.push((id.clone(), used));
                 entry.1 = match (entry.1, reset) {
@@ -196,6 +198,7 @@ pub fn summarize(
         "limit_reached": null, "allowed": null, "windows": windows, "accounts": rows,
     });
     if reported > 0 {
+        out["observed_ms"] = json!(observed_ms);
         out["state"] = json!("reported");
         // An account the router cannot read now may still have room; one
         // whose key or balance is gone cannot serve and does not count.

@@ -121,6 +121,11 @@ fn line(job: &Job) -> String {
     parts.extend(job.missing.iter().cloned());
     parts.join(" · ")
 }
+fn rate_key(prices: &Value, model: &str) -> String {
+    let id = super::model_id(prices, model).unwrap_or(model);
+    format!("{}/{id}", model_plan(model))
+}
+
 fn summarize(nodes: &Nodes, prices: &Value, rates: &Value) -> Vec<Job> {
     let mut jobs = BTreeMap::new();
     for (id, root) in roots(nodes) {
@@ -144,7 +149,7 @@ fn summarize(nodes: &Nodes, prices: &Value, rates: &Value) -> Vec<Job> {
             }
             job.calls += a.calls;
             job.api_usd += a.api_usd;
-            if let Some(rate) = rates[model].as_f64() {
+            if let Some(rate) = rates[rate_key(prices, model)].as_f64() {
                 *job.week_percent
                     .entry(model_plan(model).to_owned())
                     .or_default() += rate * a.api_usd;
@@ -214,13 +219,16 @@ pub fn report(home: &Path, root: &Path, rows: &[Value], now: i64, days: u8) -> V
         save(&file, &next);
     }
     let limits = load(&root.join("worker-limits.json"));
+    let prices = load(&root.join("worker-prices.json"));
     let mut rates = json!({});
     for (model, v) in limits["limits"].as_object().into_iter().flatten() {
-        if v["weekReset"].as_i64().is_some_and(|reset| reset > now) {
-            rates[&routes.resolve(model).1] = v["percentPerUsd"].clone();
+        if v["weekReset"].as_i64().is_some_and(|reset| reset > now)
+            && v["percentPerUsd"].is_number()
+        {
+            rates[rate_key(&prices, &routes.resolve(model).1)] = v["percentPerUsd"].clone();
         }
     }
-    json!({"jobs":summarize(&nodes,&load(&root.join("worker-prices.json")),&rates),"newRecords":count,"issues":issues,"fromUtc":first*86400,"throughUtc":now})
+    json!({"jobs":summarize(&nodes,&prices,&rates),"newRecords":count,"issues":issues,"fromUtc":first*86400,"throughUtc":now})
 }
 
 pub fn attach(value: &mut Value, rows: &[Value], days: u8) {
@@ -272,8 +280,8 @@ mod tests {
                 },
             );
         }
-        let p = json!({"models":{"anthropic/opus":{"models_dev":{"model":{"cost":{"input":9,"output":1}}}},"openai/gpt":{"models_dev":{"model":{"cost":{"input":1,"output":1}}}}}});
-        let j = &summarize(&nodes, &p, &json!({"claude/opus":1,"codex/gpt":2}))[0];
+        let p = json!({"models":{"anthropic/claude-opus-5":{"models_dev":{"model":{"release_date":"2026-01-01","cost":{"input":9,"output":1}}}},"openai/gpt":{"models_dev":{"model":{"cost":{"input":1,"output":1}}}}}});
+        let j = &summarize(&nodes, &p, &json!({"claude/claude-opus-5":1,"codex/gpt":2}))[0];
         assert_eq!(j.api_usd, 10.);
         assert_eq!(j.week_percent.len(), 2);
         assert!(j.line.contains("claude/opus 90 %"));

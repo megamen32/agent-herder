@@ -45,6 +45,12 @@ fn session_list_costs_are_scoped_incremental_and_deduplicated() {
         writeln!(file, "{}", event(n)).unwrap();
     }
     fs::write(home.join("worker-prices.json"),json!({"models":{"minimax/m":{"models_dev":{"model":{"cost":{"input":1,"output":2}}}},"openai/gpt":{"models_dev":{"model":{"cost":{"input":2,"output":1}}}}}}).to_string()).unwrap();
+    fs::write(
+        home.join("worker-limits.json"),
+        json!({"limits":{"opencodex/gpt":{"weekReset":at+60,"percentPerUsd":2}}}).to_string(),
+    )
+    .unwrap();
+    db.execute("INSERT INTO session_message VALUES('repair',2,'assistant',?1,?2)",rusqlite::params![at*1000,json!({"model":{"providerID":"opencodex","id":"gpt"},"tokens":{"input":10},"time":{"completed":1}}).to_string()]).unwrap();
     let rows = [
         json!({"id":"session_root","harness":"claude"}),
         json!({"id":"mini","parentSession":{"nativeSessionId":"session_root"}}),
@@ -58,10 +64,11 @@ fn session_list_costs_are_scoped_incremental_and_deduplicated() {
     let first = read();
     let job = &first["jobs"][0];
     assert_eq!(first["jobs"].as_array().unwrap().len(), 1, "{first}");
-    assert_eq!(job["calls"], 3);
+    assert_eq!(job["calls"], 4);
     assert_eq!(job["branches"].as_array().unwrap().len(), 4);
     assert_eq!(job["models"]["minimax-coding-plan/m"]["calls"], 2);
-    assert!((job["apiUsd"].as_f64().unwrap() - 0.00003).abs() < 1e-12);
+    assert!((job["apiUsd"].as_f64().unwrap() - 0.00005).abs() < 1e-12);
+    assert!((job["weekPercent"]["codex"].as_f64().unwrap() - 0.00006).abs() < 1e-12);
     assert!(
         job["line"]
             .as_str()
@@ -75,5 +82,5 @@ fn session_list_costs_are_scoped_incremental_and_deduplicated() {
         .unwrap();
     let next = read();
     assert_eq!(next["newRecords"], 2);
-    assert_eq!(next["jobs"][0]["calls"], 5);
+    assert_eq!(next["jobs"][0]["calls"], 6);
 }

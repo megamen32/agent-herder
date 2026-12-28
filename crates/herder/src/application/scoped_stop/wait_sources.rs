@@ -105,6 +105,7 @@ pub(super) struct SessionProof {
 }
 
 pub struct DependencySource {
+    lists_local_projects: bool,
     pub(super) authority: Arc<ScopedAuthority>,
     pub(super) instance: InstanceRef,
     harness: String,
@@ -114,6 +115,10 @@ pub struct DependencySource {
     pub(super) reader: Arc<dyn NativeTurnReader>,
 }
 impl DependencySource {
+    pub fn with_local_projects(mut self, enabled: bool) -> Self {
+        self.lists_local_projects = enabled;
+        self
+    }
     pub(super) fn check_automatic_continuation(&self) -> Option<ContinuationCheck<'_>> {
         self.reader.check_automatic_continuation()
     }
@@ -131,6 +136,7 @@ impl DependencySource {
         reader: Arc<dyn NativeTurnReader>,
     ) -> Self {
         Self {
+            lists_local_projects: false,
             authority,
             instance,
             harness,

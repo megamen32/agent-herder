@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { afterEach, expect, test, vi } from 'vitest';
 import main, { continuation, iso, on, reason, superseded } from '../crates/herder/workflows/daily-check.js';
 
@@ -10,7 +11,9 @@ test('one item per open fault, independent probes and a letter even on recovery'
   vi.stubGlobal('state', { get: (k: string) => saved.get(k), set: (k: string,v: any) => saved.set(k,v) });
   vi.stubGlobal('exec', async ({argv}: any) => ({exitCode:0, stdout:argv[0] === 'ps' ? '2 1024 3600' : argv.length === 7 ? '{"failed":{},"unconfirmed":0}' : '100'}));
   vi.stubGlobal('sleep', async () => null);
-  const mesh = vi.fn(async () => ({host_status:[{host_id:'local',ok:true,state:'ok'}]}));
+  const allHosts = ['server-100','server-44','server-88','local'];
+  const mesh = vi.fn(async (_:string,tool:string,args:any) => ({state:'done',host_status:
+    (tool==='list_locations'?allHosts:args.hosts).map((host_id:string)=>({host_id,ok:true,state:'ok'}))}));
   vi.stubGlobal('mcp', mesh);
   vi.stubGlobal('herder', async (name: string, args: any) => {
     if (name === 'session_list' && broken) throw Error('timeout');
@@ -31,7 +34,7 @@ test('one item per open fault, independent probes and a letter even on recovery'
   time += 86400000;
   await main();
   expect(tasks).toHaveLength(0);
-  expect(mesh).toHaveBeenCalledTimes(3);
+  expect(mesh).toHaveBeenCalledTimes(9);
   expect(letters).toHaveLength(3);
   expect(letters[2]).toMatchObject({tag:'question',to:['coordinator@agent-herder'],text:expect.stringContaining('faults: none')});
 });
@@ -70,13 +73,19 @@ test('a failed run is history when a newer one took its place or its workflow is
 });
 
 test('only what the second look sees too is reported, with nothing left of the first', async () => {
-  const time = 1800000000000, letters: any[] = [], items: any[] = [], notes = Array.from({length:30}, (_,n) => ({id:`w${n}`,state:'blocked',note:'waits',at:'2020'}));
+  const time = 1800000000000, letters: any[] = [], items: any[] = [], notes = Array.from({length:30}, (_,n) => ({id:`w${n}`,state:'blocked',standing:'waits',note:'Waiting for release',at:'2020'}));
   let looks = 0, pauses = 0, searches = 0;
   vi.stubGlobal('now', async () => time);
   vi.stubGlobal('state', { get: () => ({tools:88}), set: () => 0 });
   vi.stubGlobal('exec', async ({argv}: any) => ({exitCode:0, stdout:argv[0] === 'ps' ? '2 1024 3600' : argv.length === 7 ? '{"failed":{},"unconfirmed":0}' : looks++ ? '88' : '40'}));
   vi.stubGlobal('sleep', async () => { pauses++; });
-  vi.stubGlobal('mcp', async () => ({host_status:[{host_id:'a',ok:false,state:'partial'},{host_id:'b',ok:searches++ > 0,state:'x'}]}));
+  vi.stubGlobal('mcp', async (_:string,tool:string,args:any) => {
+    const servers = ['server-100','server-44','server-88'];
+    const status = (ids:string[])=>ids.map(host_id=>({host_id,ok:true,state:'ok'}));
+    if (tool==='list_locations') return {host_status:status([...servers,'a','b'])};
+    if (args.query==='localhost') return {host_status:status(servers)};
+    return {host_status:searches++===0 ? [{host_id:'a',ok:false,state:'partial'},{host_id:'b',ok:false,state:'error'}] : status(['a','b'])};
+  });
   vi.stubGlobal('herder', async (name: string, args: any) => {
     if (name === 'goal_list') return {tasks:notes};
     if (name === 'goal_set') items.push(args);
@@ -88,6 +97,108 @@ test('only what the second look sees too is reported, with nothing left of the f
   expect((await main()).faults).toEqual({});
   expect(items).toEqual([]);
   expect([looks,searches,pauses]).toEqual([2,2,2]);
-  expect(letters[0].match(/GrepMesh out of time/g)).toHaveLength(1);
-  expect(letters[0]).toMatch(/w19 \(waits\); 10 more$/m);
+  expect(letters[0]).not.toContain('GrepMesh out of time');
+  expect(letters[0]).toMatch(/w19 \(Waiting for release\); 10 more$/m);
 });
+
+test('documented dependency waits are listed but real blockers and overdue waits remain stale', async () => {
+  const at = 1800000000000, old = iso(at-86400000);
+  const items = [
+    {id:'release',state:'blocked',standing:'waits',note:'Waiting for OpenCode release',at:old},
+    {id:'fault',state:'blocked',standing:'waits',note:'API returns 503',at:old},
+    {id:'owner',state:'blocked',standing:'waits',needsOwner:true,note:'Waiting for approval',at:old},
+    {id:'overdue',state:'blocked',standing:'waits',due:iso(at-1000),note:'Waiting for release',at:old},
+    {id:'unknown',state:'blocked',note:'Waiting for release',at:old},
+    {id:'reopened',state:'open',standing:'free',note:'Waiting for release',at:old},
+  ];
+  const {report,letters} = await regressionMorning({at,items});
+  expect(report.faults.stale).toBe('5 unchanged for 24h: fault, owner, overdue, unknown, reopened');
+  expect(letters[0]).toContain('waiting: release (Waiting for OpenCode release)');
+});
+
+test('only a completed self-check STARTED after failure clears its active alert', async () => {
+  const at = 1800000000000, fail = {id:'fail',state:'failed',created_at_ms:at-10000,updated_at_ms:at-5000,metadata:{workflow_name:'daily-check'}};
+  for (const [run,clear] of [
+    [{id:'running',state:'running',created_at_ms:at-1000},false],
+    [{id:'old',state:'completed',created_at_ms:at-6000},false],
+    [{id:'equal',state:'completed',created_at_ms:at-5000},false],
+    [{id:'new',state:'completed',created_at_ms:at-1000},true],
+  ] as const) {
+    const {report} = await regressionMorning({at,failed:[fail],recovery:[run]});
+    expect(report.metrics.failed).toBe(1);
+    expect(Boolean(report.faults['failed-daily-check'])).toBe(!clear);
+  }
+  const {report} = await regressionMorning({at,failed:[fail],recovery:[]});
+  expect(report.faults['failed-daily-check']).toContain('run fail');
+});
+
+test('NUL padding is not a failure; malformed content is visible without losing valid wakes', async () => {
+  const at = 1800000000000;
+  const wake = {type:'wake',atMs:at,from:'test',upTo:1};
+  const rows = [JSON.stringify({...wake,failed:'transient'}),'\0'.repeat(890),JSON.stringify(wake),
+    JSON.stringify({...wake,from:'still-failed',failed:'no_route'}),JSON.stringify({...wake,from:'unconfirmed',unconfirmed:true})];
+  const clean = await regressionMorning({at,lines:rows});
+  expect(clean.report.metrics).toMatchObject({undelivered:1,unconfirmed:1});
+  expect(clean.report.faults.undeliveredJournal).toBeUndefined();
+  const corrupt = await regressionMorning({at,lines:[...rows,'{broken']});
+  expect(corrupt.report.metrics).toMatchObject({undelivered:1,unconfirmed:1,journalMalformed:1});
+  expect(corrupt.report.faults.undeliveredJournal).toContain('1 malformed');
+});
+
+test('scope Linux, preserve all peers, poll original pending job, and flag partial or missing hosts', async () => {
+  const servers = ['server-100','server-44','server-88'], peers = ['archive','mac-mini'];
+  const status = (ids:string[]) => ids.map(host_id=>({host_id,ok:true,state:'ok'}));
+  const healthy = await regressionMorning({mesh:(tool,args)=>{
+    if (tool==='list_locations') return {host_status:status([...servers,...peers])};
+    if (tool==='search_status') return {state:'done',host_status:status(peers)};
+    if (args.query==='localhost') return {state:'done',host_status:status(servers)};
+    return {state:'running',job_id:'original'};
+  }});
+  expect(healthy.report.faults).toEqual({});
+  expect(healthy.report.metrics).toMatchObject({hosts:5,meshFailures:0,meshPartial:0});
+  expect(healthy.calls).toContainEqual(['search',{hosts:servers,roots:['/etc'],path_globs:['**/hosts'],query:'localhost',mode:'literal',max_matches:3,wait_ms:3000}]);
+  expect(healthy.calls).toContainEqual(['search_status',{job_id:'original'}]);
+  const bad = await regressionMorning({mesh:(tool,args)=>{
+    if (tool==='list_locations') return {host_status:status([...servers,...peers])};
+    if (args.query==='localhost') return {state:'done',partial:true,host_status:[...status(servers.slice(0,2)),{host_id:'server-88',ok:false,state:'partial',error:'index timeout'}]};
+    return {state:'done',host_status:status(['archive'])};
+  }});
+  expect(bad.report.metrics).toMatchObject({hosts:5,meshFailures:2,meshPartial:1});
+  expect(bad.report.faults.meshFailures).toContain('server-88 (index timeout)');
+  expect(bad.report.faults.meshFailures).toContain('mac-mini (missing host status)');
+});
+
+// Calls the real workflow entry point; all I/O, sleeps and writes are synthetic.
+async function regressionMorning({at=1800000000000,items=[],failed=[],recovery=[],lines,mesh}: {
+  at?:number,items?:any[],failed?:any[],recovery?:any[],lines?:string[],mesh?:(tool:string,args:any)=>any
+} = {}) {
+  const letters:string[] = [], calls:any[] = [];
+  vi.stubGlobal('now',async()=>at);
+  vi.stubGlobal('state',{get:()=>null,set:()=>null});
+  vi.stubGlobal('sleep',async()=>null);
+  vi.stubGlobal('exec',async ({argv}:any)=>{
+    if (argv[0]==='ps') return {exitCode:0,stdout:'2 1024 3600'};
+    if (argv.length!==7) return {exitCode:0,stdout:'100'};
+    if (!lines) return {exitCode:0,stdout:'{"failed":{},"unconfirmed":0,"malformed":0}'};
+    const script = argv[5].replace("root.glob('*.jsonl')",'[root]').replace("path.open(errors='replace')",'sys.stdin').replace('assert root.is_dir()','');
+    return {exitCode:0,stdout:execFileSync('python3',['-c',script,argv[6]],{input:lines.join('\n'),encoding:'utf8'})};
+  });
+  vi.stubGlobal('herder',async (name:string,args:any)=>{
+    if (name==='goal_list') return {tasks:items};
+    if (name==='workflow_list') return {workflows:[{name:'daily-check'}]};
+    if (name==='workflow_runs') {
+      if (args.name==='nightly-live-path') return {runs:[{state:'completed',updated_at_ms:at,result:{check:{kind:'ok'}}}]};
+      if (args.name==='daily-check') return {runs:args.state==='completed'?recovery.filter(r=>r.state==='completed'):recovery};
+      return {runs:args.state==='failed'?failed:[]};
+    }
+    if (name==='mailbox_post') letters.push(args.text);
+    return {};
+  });
+  vi.stubGlobal('mcp',async (_target:string,tool:string,args:any)=>{
+    calls.push([tool,args]);
+    if (mesh) return mesh(tool,args);
+    const hosts = Array.isArray(args.hosts)?args.hosts:['server-100','server-44','server-88','archive'];
+    return {state:'done',host_status:hosts.map((host_id:string)=>({host_id,ok:true,state:'ok'}))};
+  });
+  return {report:await main(),letters,calls};
+}
