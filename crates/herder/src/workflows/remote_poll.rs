@@ -30,7 +30,7 @@ where
 
 /// The answer of a child session on another instance, read from the generic
 /// `session status` and `session messages` results.
-pub(crate) fn remote_answer(
+pub fn remote_answer(
     status: &Value,
     messages: &Value,
     last_message_id: Option<&str>,
@@ -67,6 +67,7 @@ fn remote_answer_bound(
             .unwrap_or_else(|| failure.to_string()));
     }
     let state = status["status"].as_str().unwrap_or_default();
+    if state == "stopped" { return Err("child turn stopped".into()); }
     if matches!(state, "failed" | "error" | "systemError") {
         if observed_prompt.is_some() { return Ok(None); }
         return Err(format!("child session reported {state}"));
@@ -78,10 +79,12 @@ fn remote_answer_bound(
     // A chat with no tab of ours has no stream and no status; its reply, read through a short-lived tab, must
     // itself say that it ended (see the check on the reply below).
     let unmounted = state == "unknown" && status["cacheMiss"] == "no_mounted_tab";
-    if !(matches!(state, "completed" | "finished")
+    // Any other idle or running child answers only by a reply to this very prompt that says itself that it ended: a
+    // claude.ai session stays `running` while its container lives.
+    let by_mark = !(matches!(state, "completed" | "finished")
         || state == "idle" && (status["event"] == "completed" || chat_turn_ended)
-        || unmounted)
-    {
+        || unmounted);
+    if by_mark && (normalized || !matches!(state, "idle" | "running")) {
         return Ok(None);
     }
     let list = messages["page"]["messages"]
@@ -90,7 +93,7 @@ fn remote_answer_bound(
     let Some(list) = list else {
         return Ok(None);
     };
-    if normalized && list.is_empty() {
+    if normalized && list.is_empty() || by_mark && observed_prompt.is_none() && prompt_window(list, turn_id).is_none() {
         return Ok(None);
     }
     let Some(last_user_index) = list
@@ -118,7 +121,7 @@ fn remote_answer_bound(
         prompt_window(list, turn_id)
     };
     // A chat page may show an old copy of the chat: without the prompt on it, the last answer is to an older prompt.
-    let needs_evidence = observed_prompt.is_some() || unmounted || status["turn_at_ms"].is_u64();
+    let needs_evidence = by_mark || observed_prompt.is_some() || unmounted || status["turn_at_ms"].is_u64();
     if needs_evidence && window.is_none() && turn_id.and_then(receipt_message_id).is_some() {
         return Ok(None);
     }
@@ -139,6 +142,9 @@ fn remote_answer_bound(
     // A turn that ended with a provider error answers the ask with that error: a later answer belongs to another turn.
     if !message["terminal_failure"].is_null() {
         return Err(format!("OpenCode turn reported an error: {}", message["terminal_failure"]));
+    }
+    if message["endTurn"] == true && message["completionStatus"] == "failed" && observed_prompt.is_none() {
+        return Err(format!("child turn ended with an error: {}", message["text"].as_str().unwrap_or_default().trim()));
     }
     // The end of the stream says the turn ended, not that the text read from a page that may lag is the whole answer: a
     // reply of a chat with no tab, or of a status that carries the time of its stream's end, must say itself that it ended.

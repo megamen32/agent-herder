@@ -126,6 +126,57 @@ impl Fixture {
         .unwrap()
     }
 }
+#[test]
+fn membership_skips_foreign_receipts() {
+    let f = Fixture::new();
+    let probe = Probe::new("profile-a");
+    let session = SessionRef(f.register(&probe, "first", None).unwrap().session_ref);
+    let writer = f.db();
+    let db = writer.connection();
+    db.execute_batch(
+        "BEGIN;
+         WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<20000)
+         INSERT INTO tasks(task_id,principal,status,created_at,updated_at)
+         SELECT 'foreign-'||x,'owner','confirmed','0','0' FROM n;
+         INSERT INTO intents SELECT t.task_id,t.task_id,i.principal,i.target,t.task_id,
+           CASE t.rowid%3 WHEN 0 THEN 'owner-enroll-v1:x' WHEN 1 THEN 'create-v1:x' ELSE 'register-v1:x' END,
+           'confirmed',json_object('session_ref',t.task_id),'0','0','0'
+         FROM tasks t CROSS JOIN intents i WHERE t.task_id LIKE 'foreign-%' AND i.request_key='first';
+         COMMIT;",
+    ).unwrap();
+    assert_eq!(db.query_row("SELECT count(*) FROM intents", [], |r| r.get::<_, i64>(0)).unwrap(), 20001);
+    index_receipts(db).unwrap();
+    Writer::validate_exact_v3(db).unwrap();
+    let steps = crate::store::count_steps(db);
+    assert_eq!(membership_source(db, "owner", probe.instance(), "authority", &session).unwrap(), Some("verified_native_registration"));
+    assert!(public_provenance_present(db, "owner", probe.instance(), &session).unwrap());
+    let steps = steps.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(steps < 1000, "membership took {steps} steps");
+    db.execute_batch(
+        "INSERT INTO tasks(task_id,principal,status,created_at,updated_at) VALUES ('second','owner','completed','0','0');
+         INSERT INTO intents SELECT 'second','second',principal,target,'second',payload_hash,state,
+           json_set(native_receipt,'$.request_key','second'),created_at,updated_at,retain_until
+         FROM intents WHERE request_key='first';",
+    ).unwrap();
+    assert_eq!(membership_source(db, "owner", probe.instance(), "authority", &session).unwrap(), None);
+}
+
+#[test]
+fn escaped_receipt_pointers_still_block_adoption() {
+    let db = crate::store::unfenced_schema();
+    index_receipts(&db).unwrap();
+    let instance = instance("profile-a");
+    db.execute(
+        r#"INSERT INTO intents VALUES
+           ('a','a','owner',?1,'a','owner-enroll-v1:x','confirmed','{"session_ref":"\u0073"}','0','0','0'),
+           ('b','b','owner',?1,'b','register-v1:x','confirmed','{"session_ref":"other","session_ref":"s"}','0','0','0')"#,
+        [serde_json::to_string(&instance).unwrap()],
+    ).unwrap();
+    let session = SessionRef("s".into());
+    assert!(enrollment_provenance_present(&db, "owner", &instance, &session).unwrap());
+    assert!(public_provenance_present(&db, "owner", &instance, &session).unwrap());
+}
+
 fn instance(profile: &str) -> InstanceRef {
     InstanceRef {
         node: NodeRef("browser-node".into()),

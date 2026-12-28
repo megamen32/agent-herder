@@ -1,0 +1,263 @@
+use herder::workflows::{Journal, JournalValue, StepResult, remote_answer, run_step};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::{Command, Stdio},
+    time::Duration,
+};
+use workflows_core::{
+    provider_error::{AskError, classify},
+    retry::retry_at,
+};
+
+fn runner(root: &Path) -> impl FnMut(&str, Value) -> Value + use<> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_herder_claude_ahap"))
+        .env_clear()
+        .env("HOME", root)
+        .env("ENABLE_CLAUDE_SDK", "false")
+        .env("CLAUDE_CONFIG_DIR", root)
+        .env("CLAUDE_BIN", root.join("claude"))
+        .env("CLAUDE_WORKER_PERMISSION_MODE", "dontAsk")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut rpc = move |method: &str, params: Value| {
+        writeln!(
+            child.stdin.as_mut().unwrap(),
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})
+        )
+        .unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert!(v.get("result").is_some(), "{v}");
+        v["result"].clone()
+    };
+    let init = rpc(
+        "initialize",
+        json!({"harness":"claude","ahapVersion":"0.1"}),
+    );
+    assert_eq!(init["capabilities"]["modelAtCreate"], true);
+    rpc("init", json!({}));
+    rpc
+}
+
+fn fixture(root: &Path) {
+    let cli = root.join("claude");
+    fs::write(&cli,r#"#!/bin/sh
+set -eu
+echo "$*" >> calls
+read -r prompt || :
+case "$prompt" in
+ wait) while [ ! -e release ]; do /bin/sleep .02; done;;
+ limit) echo '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":1900000000}}'; exit 1;;
+ crash) echo '{"type":"assistant"}'; exit 2;;
+ hold) exec /bin/sleep 20;;
+ inherited) /bin/sleep 20 & ;;
+esac
+echo '{"type":"result","subtype":"success","is_error":false,"result":"{\"ok\":true}"}'
+"#).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn worker_survives_runner_restart_and_recovers_with_fresh_inputs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let mut rpc = runner(root);
+    let create = json!({"options":{"name":"test","cwd":root,"model":"opus"}});
+    let id = rpc("createSession", create.clone())["id"].clone();
+    let key = json!({"id":id});
+    let send = |msg: &str| json!({"id":id,"options":{"message":msg,"inputId":msg}});
+    assert_eq!(rpc("sendMessage", send("wait"))["ok"], true);
+    drop(rpc);
+    let mut rpc = runner(root);
+    assert_eq!(rpc("getSession", key.clone())["status"], "running");
+    rpc("sendMessage", send("wait"));
+    fs::write(root.join("release"), "").unwrap();
+    for msg in [
+        "wait",
+        "correct",
+        "limit",
+        "inherited",
+        "crash",
+        "repair",
+        "hold",
+        "again",
+    ] {
+        let current = id.clone();
+        let k = json!({"id":current});
+        if msg != "wait" {
+            let mut p = send(msg);
+            p["id"] = current;
+            assert_eq!(rpc("sendMessage", p)["ok"], true);
+        }
+        if msg == "hold" {
+            assert_eq!(rpc("stopSession", k.clone())["ok"], true);
+        }
+        let mut row = Value::Null;
+        for _ in 0..250 {
+            row = rpc("getSession", k.clone());
+            if row["status"] != "running" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        match msg {
+            "limit" => assert!(row["failure"].as_str().unwrap().contains("quota exhausted")),
+            "crash" => {
+                assert_eq!(row["status"], "unknown");
+                assert_ne!(rpc("sendMessage", send(msg))["admitted"], true);
+            }
+            "hold" => {
+                assert_eq!(row["status"], "stopped");
+                assert!(
+                    remote_answer(&row, &Value::Null, None, None)
+                        .unwrap_err()
+                        .contains("stopped")
+                );
+            }
+            _ => {
+                assert_eq!(row["status"], "idle");
+                assert!(row["failure"].is_null());
+                let messages = rpc("getSessionMessages", k);
+                assert_eq!(
+                    messages.as_array().unwrap().last().unwrap()["text"],
+                    r#"{"ok":true}"#
+                );
+            }
+        }
+    }
+    let calls = fs::read_to_string(root.join("calls")).unwrap();
+    assert_eq!(
+        calls
+            .matches(&format!("--session-id {}", id.as_str().unwrap()))
+            .count(),
+        1
+    );
+    // Stop may arrive before the helper launches the CLI.
+    assert!(
+        (6..=7).contains(
+            &calls
+                .matches(&format!("--resume {}", id.as_str().unwrap()))
+                .count()
+        )
+    );
+    assert!(calls.contains("--model opus"));
+}
+
+#[test]
+fn orphan_is_durable_and_broken_sibling_does_not_hide_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut rpc = runner(root);
+    let id = rpc(
+        "createSession",
+        json!({"options":{"cwd":root,"model":"opus","name":"test"}}),
+    )["id"]
+        .clone();
+    let workers = root.join("herder-workers");
+    let path = workers.join(id.as_str().unwrap()).join("session");
+    let mut row: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    row["info"]["status"] = json!("running");
+    row["turn"] = json!("lost");
+    row["messages"] = json!([{"id":"lost","inputId":"once","text":"hello"}]);
+    fs::write(&path, row.to_string()).unwrap();
+    let reply = rpc(
+        "sendMessage",
+        json!({"id":id,"options":{"inputId":"once","message":"hello"}}),
+    );
+    assert_ne!(reply["admitted"], true);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap()["info"]["status"],
+        "unknown"
+    );
+    fs::create_dir(workers.join("00000000-0000-0000-0000-000000000000")).unwrap();
+    assert_eq!(rpc("listSessions", json!({"options":{}}))[0]["id"], id);
+}
+
+#[test]
+fn workflow_ask_replays_answer_or_dispatches_the_opencode_place() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let mut rpc = runner(root);
+    for prompt in ["answer", "limit"] {
+        let source=r#"async function main(){return await ask('PROMPT',{schema:{type:'object',properties:{ok:{type:'boolean'}},required:['ok'],additionalProperties:false},route:[{instance:'claude-code-local',model:'opus',cwd:DIR},{instance:'opencode-local',model:'opencodex/astra',cwd:DIR}]});}"#
+            .replace("PROMPT",prompt).replace("DIR",&json!(root).to_string());
+        let mut journal = Journal::new();
+        let StepResult::Suspended(calls) = run_step(&source, &journal, &Value::Null) else {
+            panic!("expected Claude dispatch")
+        };
+        let call = &calls[0];
+        let args = &call.args;
+        assert_eq!(args["instance"], "claude-code-local");
+        let session = rpc(
+            "createSession",
+            json!({"options":{"name":"ask","cwd":args["cwd"],"model":args["model"]}}),
+        );
+        let key = json!({"id":session["id"]});
+        let sent = rpc(
+            "sendMessage",
+            json!({"id":session["id"],"options":{"message":args["prompt"],"inputId":call.key}}),
+        );
+        let receipt = format!(
+            "ahap-receipt:v1:{}",
+            json!({"kind":"message","native_id":sent["nativeInputMessageId"]})
+        );
+        let mut status = Value::Null;
+        for _ in 0..250 {
+            status = rpc("getSession", key.clone());
+            if status["status"] != "running" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let messages = json!({"page":{"messages":rpc("getSessionMessages",key)}});
+        let entry = match remote_answer(&status, &messages, None, Some(&receipt)) {
+            Ok(Some(answer)) => JournalValue::Ok {
+                ok: true,
+                value: serde_json::from_str(&answer.text).unwrap(),
+                rev: 0,
+                issued_rev: 0,
+            },
+            Err(error) => {
+                let class = classify(&error);
+                assert_eq!(class, AskError::Quota);
+                assert_eq!(retry_at(call, class, &error, 0, "test"), None);
+                JournalValue::Err {
+                    ok: false,
+                    error: format!(
+                        "workflow_ask:{}",
+                        json!({"action":"fallback","error":error})
+                    ),
+                    rev: 0,
+                    issued_rev: 0,
+                }
+            }
+            _ => panic!("missing terminal response"),
+        };
+        journal.insert(call.key.clone(), entry);
+        let result = run_step(&source, &journal, &Value::Null);
+        if prompt == "answer" {
+            assert_eq!(result, StepResult::Completed(json!({"ok":true})));
+        } else {
+            let StepResult::Suspended(next) = result else {
+                panic!("expected fallback")
+            };
+            assert_eq!(next[0].args["instance"], "opencode-local");
+            let plan: Value = serde_json::from_slice(
+                &fs::read(root.join(".cache/agent-herder/claude-limit.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(plan["windows"][0]["used_percent"], 100.0);
+        }
+    }
+}

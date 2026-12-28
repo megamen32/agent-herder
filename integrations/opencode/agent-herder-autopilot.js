@@ -1,3 +1,5 @@
+import { spawn } from "node:child_process"
+
 const root = process.env.AGENT_HERDER_ROOT || new URL("../../", import.meta.url).pathname.replace(/\/$/, "")
 
 const coordinationEndpoint = process.env.AGENT_HERDER_URL || "http://127.0.0.1:18787"
@@ -590,14 +592,62 @@ async function invoke($, payload) {
   return JSON.parse(result.text())
 }
 
+/** Tools of OpenCode itself; any other may be of an MCP server, which can know marks of its own. */
+const OWN_TOOLS = new Set(["bash", "read", "edit", "multiedit", "write", "patch", "apply_patch", "grep", "glob", "list"])
+
+/**
+ * Asks the herder of this machine through the hook of its plugin, the same one
+ * Codex and Claude Code use (docs/agent-plugin.md). Any fault means no answer.
+ */
+function askHook(input) {
+  return new Promise((resolve) => {
+    const none = () => resolve({})
+    const child = spawn("sh", [`${root}/plugins/agent-herder/scripts/hook.sh`], { stdio: ["pipe", "pipe", "ignore"] })
+    const parts = []
+    child.on("error", none)
+    child.stdin.on("error", () => {})
+    child.stdout.on("data", (part) => parts.push(part))
+    child.on("close", () => {
+      try { resolve(JSON.parse(Buffer.concat(parts).toString("utf8")).hookSpecificOutput || {}) } catch { none() }
+    })
+    child.stdin.end(JSON.stringify(input))
+  })
+}
+
+/**
+ * Puts keys back in place of their marks; throws when a mark is no longer known.
+ * OpenCode shows the model the arguments a tool ran with, so the marks are kept
+ * in `written` to put them back later.
+ */
+async function fillKeys(tool, output, callID, written) {
+  if (!JSON.stringify(output.args ?? null).includes("<secret:found-")) return
+  const toolName = OWN_TOOLS.has(tool) ? tool : `mcp__${tool}`
+  const answer = await askHook({ hook_event_name: "PreToolUse", tool_name: toolName, tool_input: output.args })
+  if (answer.permissionDecision === "deny") throw new Error(answer.permissionDecisionReason)
+  if (!answer.updatedInput) return
+  written.set(callID, structuredClone(output.args))
+  Object.assign(output.args, answer.updatedInput)
+}
+
+/** Replaces the keys in a result by marks. Pictures and files stay as they are. */
+async function hideKeys(tool, output) {
+  if (!output) return
+  const { attachments: _files, ...shown } = output
+  const answer = await askHook({ hook_event_name: "PostToolUse", tool_name: tool, tool_response: shown })
+  if (answer.updatedToolOutput) Object.assign(output, answer.updatedToolOutput)
+}
+
 async function createHooks({ directory, $, client }, options = {}) {
   const contextFetch = (path, fetchOptions) => coordinationFetch(path, fetchOptions, options.observeContextFetch)
   const enabled = new Set()
   const controlTurns = new Set()
+  const written = new Map()
   const handleQuotaEvent = createQuotaEventHandler(client)
   return {
     // Supported native loop context hook. No prompt endpoint or persisted user message.
     "experimental.chat.messages.transform": async (_input,output)=>{
+      // A call that failed never reaches tool.execute.after.
+      for(const part of (output.messages||[]).flatMap(m=>m.parts||[]))if(part.state&&written.has(part.callID))part.state.input=written.get(part.callID);
       const user=[...(output.messages||[])].reverse().find(m=>m.info?.role==='user');
       const sessionID=user?.info?.sessionID,activeTurnId=user?.info?.id;
       const textPart=user?.parts?.findLast(p=>p.type==='text'&&typeof p.text==='string');
@@ -621,10 +671,13 @@ async function createHooks({ directory, $, client }, options = {}) {
         }
       } catch {}
     },
-    "tool.execute.before": async ({ sessionID, tool }, output) => {
+    "tool.execute.before": async ({ sessionID, tool, callID }, output) => {
       try { await recordCoordinationActivity(sessionID, directory, tool, output.args) } catch {}
+      await fillKeys(tool, output, callID, written)
     },
-    "tool.execute.after": async ({ sessionID, tool, args }) => {
+    "tool.execute.after": async ({ sessionID, tool, args, callID }, output) => {
+      if (written.has(callID)) Object.assign(args, written.get(callID))
+      await hideKeys(tool, output)
       try { await recordCoordinationActivity(sessionID, directory, tool, args) } catch {}
     },
     config: async (config) => {

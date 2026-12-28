@@ -1,15 +1,14 @@
-use super::{archive::{self, Archivable}, helpers::{hex_digest, invalid_store, lock_error, now_ms}, store_cache::StoreCache, types::{JobRecord, JobState, Store, UnconfirmedPublication}};
+use super::{archive::{self, Archivable}, helpers::{hex_digest, invalid_store, lock_error, now_ms}, store_cache::{self, Shared}, types::{JobRecord, JobState, Store, UnconfirmedPublication}};
 use std::{collections::HashMap, fs::{self, File, OpenOptions, TryLockError}, io::{self, Write}, path::{Path, PathBuf}, sync::{Arc, Mutex}};
 
 pub struct JobRegistry {
     #[cfg(test)]
     pub(crate) loads: std::sync::atomic::AtomicUsize,
     pub(super) path: PathBuf,
-    /// Taken only under the store lock.
-    pub(super) cache: Mutex<StoreCache>,
+    /// What this process knows of the files at `path`.
+    pub(super) shared: Arc<Shared>,
     pub(super) owned: Mutex<HashMap<String, File>>,
     archivable: Archivable,
-    pub(super) archived: Mutex<archive::Index>,
     #[cfg(test)]
     pub(super) fail_next_directory_sync: std::sync::atomic::AtomicBool,
     /// Runs where this registry waits for the disk.
@@ -50,14 +49,14 @@ impl JobRegistry {
         durable_queue: impl Fn(&JobRecord) -> bool,
         archivable: Archivable,
     ) -> io::Result<Self> {
+        let path = path.into();
         let registry = Self {
             #[cfg(test)]
             loads: Default::default(),
-            path: path.into(),
-            cache: Mutex::default(),
+            shared: store_cache::shared(&path),
+            path,
             owned: Mutex::default(),
             archivable,
-            archived: Mutex::default(),
             #[cfg(test)]
             fail_next_directory_sync: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -122,10 +121,11 @@ impl JobRegistry {
             .truncate(false)
             .open(self.path.with_extension("lock"))?;
         guard.lock()?;
-        let store = self.cache.lock().map_err(lock_error)?.read(&self.path)?;
+        let store = self.shared.store.lock().map_err(lock_error)?.read(&self.path)?;
         Ok((guard, store))
     }
 
+    #[cfg(test)]
     pub(super) fn read_store(path: &Path) -> io::Result<Store> {
         match fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(invalid_store),
@@ -137,14 +137,16 @@ impl JobRegistry {
     pub(crate) fn read_job(path: &Path, id: &str) -> io::Result<Option<JobRecord>> {
         // Writers replace the whole file atomically, so routing needs no write lock.
         // A job leaves this file only after its archived line is complete.
-        match Self::read_store(path)?.jobs.into_iter().find(|job| job.id == id) {
+        let shared = store_cache::shared(path);
+        let store = shared.store.lock().map_err(lock_error)?.read(path)?;
+        match store.jobs.into_iter().find(|job| job.id == id) {
             Some(job) => Ok(Some(Arc::unwrap_or_clone(job))),
-            None => archive::Index::default().find(path, id),
+            None => shared.archived.lock().map_err(lock_error)?.find(path, id),
         }
     }
 
     pub(super) fn archived(&self, id: &str) -> io::Result<Option<JobRecord>> {
-        self.archived.lock().map_err(lock_error)?.find(&self.path, id)
+        self.shared.archived.lock().map_err(lock_error)?.find(&self.path, id)
     }
 
     /// The live store, with job `id` back in it when it was archived. The job
@@ -264,7 +266,7 @@ impl JobRegistry {
         let mut file = File::create(&temporary)?;
         file.write_all(&bytes)?;
         fs::rename(temporary, &self.path)?;
-        self.cache.lock().map_err(lock_error)?.keep(file, visible);
+        self.shared.store.lock().map_err(lock_error)?.keep(file, visible);
         Ok(live.is_some())
     }
 

@@ -52,8 +52,13 @@ fn completed(history: &Value, session: &str, user: &str) -> Option<NativeTurn> {
             || row["nativeMessageId"] != id
             || !valid_native_id(id)
             || !seen.insert(id)
-            || answer.is_some()
         {
+            return None;
+        }
+        if answer.is_some() {
+            if row["role"] == "user" {
+                break;
+            }
             return None;
         }
         if !enrolled {
@@ -113,6 +118,46 @@ mod tests {
         ] {
             assert_eq!(chatgpt_callback_input(raw).as_deref(), expected);
         }
+    }
+
+
+    #[test]
+    fn final_answer_survives_a_later_user_message_but_not_later_assistant() {
+        let base = json!({
+            "messages":[
+                {"sessionId":"s","nativeMessageId":"u","id":"u","role":"user"},
+                {"sessionId":"s","nativeMessageId":"a","id":"a","role":"assistant","text":"answer"}
+            ],
+            "index_observations":[
+                {"id":"a","metadata":{"phase":"final","completionStatus":"finished_successfully","endTurn":true}}
+            ]
+        });
+        let mut user_after = base.clone();
+        user_after["messages"].as_array_mut().unwrap().push(json!({
+            "sessionId":"s","nativeMessageId":"u2","id":"u2","role":"user","text":"next"
+        }));
+        assert_eq!(completed(&user_after, "s", "u").unwrap().last_assistant.as_deref(), Some("answer"));
+
+        let mut assistant_after = base.clone();
+        assistant_after["messages"].as_array_mut().unwrap().push(json!({
+            "sessionId":"s","nativeMessageId":"a2","id":"a2","role":"assistant","text":"later"
+        }));
+        assert!(completed(&assistant_after, "s", "u").is_none());
+
+        let mut user_then_assistant = user_after.clone();
+        user_then_assistant["messages"].as_array_mut().unwrap().push(json!({
+            "sessionId":"s","nativeMessageId":"a2","id":"a2","role":"assistant","text":"later"
+        }));
+        assert_eq!(completed(&user_then_assistant, "s", "u").unwrap().last_assistant.as_deref(), Some("answer"));
+
+        let only_users = json!({
+            "messages":[
+                {"sessionId":"s","nativeMessageId":"u","id":"u","role":"user"},
+                {"sessionId":"s","nativeMessageId":"u2","id":"u2","role":"user"}
+            ],
+            "index_observations":[]
+        });
+        assert!(completed(&only_users, "s", "u").is_none());
     }
 
     #[test]
