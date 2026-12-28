@@ -1,0 +1,10 @@
+# Owner's strict rule: test calls only through Matrix
+
+The owner's decision of 2026-10-23 02:36 UTC. It holds always, at any hour, for all agents, child sessions, checks, demos, canaries and acceptance. It is later than the earlier general permissions for voice tests and replaces them.
+
+1. Never call the real phone of the owner or of any person for development, checking, debugging, a demo, acceptance or a test of escalation. Such a test may not use PSTN, GSM, SIM, external SIP, the Android dialer, a phone fallback or forwarding. Never wake the owner with a call, a ring or a notification about a test.
+2. Voice tests run only between separate test bot accounts of Matrix/MatrixRTC in an isolated test room: the agent calls a test agent or itself. The owner's personal Matrix account, working room and mobile client are not a test partner. Before the call confirm the test `account_ref`, `target` and `room_id`, and that there is no phone route or fallback. If the isolation is unknown, don't call.
+3. Stop a test call to a person that is already running at once, and cancel its waiting and repeated calls. Don't repeat a call that is UNKNOWN or accepted: read the receipt and the state. Don't make a new call to check this ban.
+4. General phrases such as "test it", "check end to end" or "I allow tests", old QA permissions, and having a contact or token give no permission to call a person. An exception needs a NEW explicit instruction of the owner for one specific real recipient and one specific call. Don't ask for it in order to go on with ordinary tests: use Matrix.
+5. Don't label a test as a real incident to get round the rule. Test events go to test contacts and rooms without escalation to a phone. Real incidents and real calls the owner clearly ordered keep their own policy in force; don't switch off all communication or other people's calls.
+6. Whoever leads passes this rule to every voice or notification worker already assigned and puts it into the existing TEST_ACCESS or acceptance plan. Proof of acceptance: the test Matrix participants and the receipt, and zero real phone calls or notifications to the owner.

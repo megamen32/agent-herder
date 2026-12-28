@@ -1,6 +1,7 @@
 use super::*;
 pub(super) mod file_format;
 mod repository;
+mod kinds;
 #[cfg(test)]
 #[path = "definition_tests.rs"]
 mod tests;

@@ -271,7 +271,7 @@ mod tests {
     fn sync_creates_one_automation_per_trigger_with_injected_cron() {
         let now = 1_000;
         let triggers = serde_json::from_value(json!([{"cron":"x"},{"webhook":{}}])).unwrap();
-        let definition = WorkflowDefinition { name: "w".into(), source: "s".into(), triggers: Some(triggers), revision: 1, updated_at_ms: now, builtin: false };
+        let definition = WorkflowDefinition { name: "w".into(), source: "s".into(), triggers: Some(triggers), revision: 1, updated_at_ms: now, builtin: false, keep_days: None, used_at_ms: None };
         let mut file = WorkflowFile::default();
         sync_automations(&mut file, &definition, now, false, &|trigger, after| Ok(trigger.cron.as_ref().map(|_| after + 60))).unwrap();
         let next: Vec<_> = file.automations.iter().map(|a| a.next_fire_at_ms).collect();

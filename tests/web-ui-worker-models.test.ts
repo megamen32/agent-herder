@@ -1,6 +1,6 @@
 import React from "react";
 import { expect, test, vi } from "vitest";
-import { add, available, Cards, Editor, limitText, move, remove, toggle, autosave, SaveStatus } from "../src/web-ui/settings/worker-models.js";
+import { add, available, Cards, Editor, limitText, strengthText, move, remove, toggle, autosave, SaveStatus } from "../src/web-ui/settings/worker-models.js";
 
 const models = { sizes: { S: ["A", "B"], M: ["B", "C"] }, places: { D: { instance: "local" } }, projects: { app: { sizes: { L: ["E"] }, future: true } }, extra: 42 };
 test.each([
@@ -138,4 +138,32 @@ test("a place keeps members of the mail instead of an instance", () => {
   expect(kept.places.Dot).toEqual({ members: ["pro100-dot", "maha-dot"] });
   expect(find(Editor({ models: kept, change, limits: {} }), "Участники почты: Dot").defaultValue).toBe("pro100-dot, maha-dot");
   expect(find(Editor({ models, change, limits: {} }), "Участники почты: D")).toBeUndefined();
+});
+
+test.each([
+  [{ rank: 8, of: 81, effort: "medium", ours: "low" }, "Сила: 8-е место из 81 (замер на Medium, у нас Low)"],
+  [{ rank: 4, of: 81, effort: "high", ours: "high" }, "Сила: 4-е место из 81"],
+  [{ rank: 22, of: 81, effort: null, ours: "low" }, "Сила: 22-е место из 81"],
+  [{ rank: 61, of: 81, effort: "medium", ours: null }, "Сила: 61-е место из 81"],
+  [{ rank: 2, of: 81, effort: "xhigh", ours: "max" }, "Сила: 2-е место из 81 (замер на xHigh, у нас Max)"],
+] as const)("strength %j", (strength, text) => expect(strengthText(strength)).toBe(text));
+
+test("a name with a place shows its strength, a name without one shows the note or why it gets nothing", () => {
+  const draft = { ...models, sizes: { S: ["A", "B", "D"] }, notes: { A: "Работает только в браузере" } };
+  const strength = { D: { rank: 8, of: 81, effort: "medium", ours: "low" } };
+  const text = JSON.stringify(Cards({ models: draft, change: vi.fn(), limits: {}, strength }));
+  expect(text).toContain("Сила: 8-е место из 81 (замер на Medium, у нас Low)");
+  expect(text).toContain("Работает только в браузере");
+  expect(text).toContain("Дела не получает: не указано, где запускать");
+  expect(text).not.toContain("herder сам не запускает");
+  expect(text.match(/Сила:/g)).toHaveLength(1);
+});
+
+test("a note is edited under the places only for listed names without a place", () => {
+  const change = vi.fn();
+  const editor = Editor({ models, change, limits: {} });
+  expect(find(editor, "Заметка: D")).toBeUndefined();
+  find(editor, "Заметка: A").onChange({ target: { value: "Только вручную" } });
+  expect(change).toHaveBeenLastCalledWith({ ...models, notes: { A: "Только вручную" } });
+  expect(find(editor, "Заметка: A").maxLength).toBe(200);
 });

@@ -66,9 +66,9 @@ mod tests {
             ),
             json!([
                 {"resource_ref":"broken","unavailable":true},
-                {"resource_ref":"herder-restart","what":"service","holder":"a","expires":"16:10 МСК 24.12","purpose":"rollout","until":"run:7","queue":["b"]},
+                {"resource_ref":"herder-restart","what":"service","holder":"a","expires":"16:10 MSK 24.12","purpose":"rollout","until":"run:7","queue":["b"]},
                 {"resource_ref":"phone","what":"Samsung"},
-                {"resource_ref":"unregistered","holder":"c","expires":"16:10 МСК 24.12"},
+                {"resource_ref":"unregistered","holder":"c","expires":"16:10 MSK 24.12"},
             ])
         );
     }

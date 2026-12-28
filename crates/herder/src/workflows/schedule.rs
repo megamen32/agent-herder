@@ -45,7 +45,7 @@ mod tests {
             let mut definition = WorkflowDefinition {
                 name: "sample".into(), source: "source".into(),
                 triggers: Some(triggers("1 * * * *", "2 * * * *")),
-                revision: 1, updated_at_ms: now, builtin: false,
+                revision: 1, updated_at_ms: now, builtin: false, keep_days: None, used_at_ms: None,
             };
             sync_automations(&mut file, &definition, now, false).unwrap();
             let disabled = &mut file.automations[0];

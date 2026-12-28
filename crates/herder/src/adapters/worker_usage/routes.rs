@@ -32,6 +32,27 @@ fn pins_and_prices_follow_model_id() {
 }
 
 #[test]
+fn effort_follows_the_model_settings_and_its_variant() {
+    let config = json!({"providers":{"opencodex":{"models":{
+        "gpt-6-luna":{"modelID":"main/gpt-6-luna","settings":{"reasoningEffort":"medium"}},
+        "listed":{"variants":[{"id":"max","settings":{"reasoningEffort":"max"}}]},
+        "keyed":{"variants":{"high":{"reasoningEffort":"high"}}}}}},
+        "provider":{"old":{"models":{"astra":{"options":{"reasoningEffort":"low"}}}}}});
+    let routes = Routes { config, ..Default::default() };
+    for (model, expected) in [
+        ("opencodex/gpt-6-luna", Some("medium")),
+        ("opencodex/listed#max", Some("max")),
+        ("opencodex/keyed#high", Some("high")),
+        ("opencodex/listed", None),
+        ("old/astra", Some("low")),
+        ("opencodex/missing", None),
+        ("bare", None),
+    ] {
+        assert_eq!(routes.effort(model).as_deref(), expected, "{model}");
+    }
+}
+
+#[test]
 fn reported_tiers_use_their_provider_scale() {
     for (provider, name, weight) in [
         ("codex", "Pro", 20.),
@@ -104,6 +125,25 @@ impl Routes {
         let (prefix, real) = resolved.rsplit_once('/').unwrap_or(("", resolved));
         let provider = provider.split("-herder-").next().unwrap_or(provider);
         (prefix.to_owned(), format!("{provider}/{real}"))
+    }
+
+    /// The effort OpenCode starts this model with, from its own settings or
+    /// those of the chosen variant.
+    pub(crate) fn effort(&self, model: &str) -> Option<String> {
+        let (provider, id) = model.split_once('/')?;
+        let (id, variant) = id.split_once('#').map_or((id, None), |(id, v)| (id, Some(v)));
+        let entry = self.config["providers"][provider]["models"]
+            .get(id)
+            .unwrap_or(&self.config["provider"][provider]["models"][id]);
+        let own = |entry: &Value| {
+            let settings = if entry["settings"].is_object() { &entry["settings"] } else { &entry["options"] };
+            settings["reasoningEffort"].as_str().or_else(|| entry["reasoningEffort"].as_str()).map(str::to_owned)
+        };
+        let Some(variant) = variant else {
+            return own(entry);
+        };
+        let chosen = entry["variants"].as_array().and_then(|rows| rows.iter().find(|row| row["id"] == variant));
+        chosen.or_else(|| entry["variants"].get(variant)).and_then(own).or_else(|| own(entry))
     }
 
     pub(crate) fn reachable(

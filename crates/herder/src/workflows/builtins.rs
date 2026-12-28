@@ -66,6 +66,8 @@ pub(super) fn builtin_workflows() -> Vec<WorkflowDefinition> {
             revision: 1,
             updated_at_ms: 0,
             builtin: true,
+            keep_days: Some(0),
+            used_at_ms: None,
         },
         WorkflowDefinition {
             name: format!("{BUILTIN_PREFIX}lead-branch-debt"),
@@ -74,6 +76,8 @@ pub(super) fn builtin_workflows() -> Vec<WorkflowDefinition> {
             revision: 1,
             updated_at_ms: 0,
             builtin: true,
+            keep_days: Some(0),
+            used_at_ms: None,
         },
         WorkflowDefinition {
             name: format!("{BUILTIN_PREFIX}lead-sessions-stalled"),
@@ -82,6 +86,8 @@ pub(super) fn builtin_workflows() -> Vec<WorkflowDefinition> {
             revision: 1,
             updated_at_ms: 0,
             builtin: true,
+            keep_days: Some(0),
+            used_at_ms: None,
         },
         WorkflowDefinition {
             name: format!("{BUILTIN_PREFIX}bezbrowser-inbox"),
@@ -90,6 +96,8 @@ pub(super) fn builtin_workflows() -> Vec<WorkflowDefinition> {
             revision: 1,
             updated_at_ms: 0,
             builtin: true,
+            keep_days: Some(0),
+            used_at_ms: None,
         },
         WorkflowDefinition {
             name: format!("{BUILTIN_PREFIX}hand-out"),
@@ -98,6 +106,8 @@ pub(super) fn builtin_workflows() -> Vec<WorkflowDefinition> {
             revision: 1,
             updated_at_ms: 0,
             builtin: true,
+            keep_days: Some(0),
+            used_at_ms: None,
         },
     ]
 }
