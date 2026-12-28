@@ -1,5 +1,26 @@
 use super::*;
 
+fn merge_rollout(row: &mut Value, obs: &Value) {
+    let live = matches!(row["runtime_status"].as_str(), Some("running" | "idle" | "failed" | "needs_input"));
+    for key in ["status", "model", "assistant", "event", "finishedAt", "lastActivityAt", "counts"] {
+        if !(key == "status" && live) && !obs[key].is_null() {
+            row[key] = obs[key].clone();
+        }
+    }
+}
+
+#[test]
+fn registered_batch_merges_current_runtime_and_model() {
+    let obs = json!({"status":"completed","assistant":"done"});
+    for state in ["running","idle","failed","needs_input","unknown"] {
+        let mut row = json!({"runtime_status":state,"status":state,"model":state});
+        merge_rollout(&mut row,&obs);
+        assert_eq!(row["status"], if state == "unknown" {"completed"} else {state});
+        assert_eq!(row["model"], state);
+        assert_eq!(row["assistant"], "done");
+    }
+}
+
 pub(in super::super) fn paginate_listing(
     mut value: Value,
     identity: &ConnectionIdentity,
@@ -366,6 +387,8 @@ pub(in super::super) fn codex_registered_list(
     {
         return Some(error("unsupported_scope"));
     }
+    let mut missed = 0;
+    let mut profile = None;
     let result = registered_listing(
         identity,
         caller_session,
@@ -379,9 +402,7 @@ pub(in super::super) fn codex_registered_list(
         parent.as_deref(),
         REGISTRY_LIMIT,
         |corpus| {
-            let mut rows = BTreeMap::new();
-            // One thread read costs a few milliseconds. The budget grows with
-            // the registry and stays bounded for a busy controller.
+            missed = corpus.sessions.len();
             let budget = (corpus.sessions.len() as u64 * 10).clamp(2_000, 8_000);
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(budget);
             let lock_deadline =
@@ -394,64 +415,47 @@ pub(in super::super) fn codex_registered_list(
                     Err(_) if std::time::Instant::now() < lock_deadline => {
                         std::thread::sleep(std::time::Duration::from_millis(5));
                     }
-                    Err(_) => return Ok(rows),
+                    Err(_) => return Ok(BTreeMap::new()),
                 }
             };
             if reader.connection_unavailable() {
                 // A proxy that died once must not stay dead for every later list.
                 let _ = reader.reopen();
             }
-            for (_, addr) in &corpus.sessions {
-                if let Some((mut row, path)) =
-                    reader.registered_thread_metadata(&addr.native_session_id, deadline)
-                {
-                    if let Some(bytes) = path.and_then(|path| {
-                        super::super::transcript_archive::rollout_tail(
-                            reader.profile_home(),
-                            &path,
-                            &addr.native_session_id,
-                        )
-                        .ok()
-                    }) {
-                        let obs = super::super::transcript_digest::observation(
-                            &bytes,
-                            &row,
-                            row["runtime_status"].as_str().unwrap_or("unknown"),
-                        );
-                        // A 128 KiB tail cannot prove a turn is still open, so a
-                        // live runtime state (running/idle/failed) always wins.
-                        let live = row["runtime_status"].as_str().is_some_and(|s| {
-                            matches!(s, "running" | "idle" | "failed" | "needs_input")
-                        });
-                        for key in [
-                            "status",
-                            "model",
-                            "assistant",
-                            "event",
-                            "finishedAt",
-                            "lastActivityAt",
-                            "counts",
-                        ] {
-                            if key == "status" && live {
-                                continue;
-                            }
-                            if !obs[key].is_null() {
-                                row[key] = obs[key].clone();
+            let ids = corpus.sessions.iter().map(|(_, addr)| addr.native_session_id.as_str());
+            let batch = reader.registered_batch(ids, deadline);
+            let home = reader.profile_home().to_owned();
+            profile = Some(home.clone());
+            drop(reader);
+            missed = corpus.sessions.iter().filter(|(_,a)| !batch.contains_key(&a.native_session_id)).count();
+            let mut rows: Vec<_> = batch.into_iter().collect();
+            let chunk = rows.len().div_ceil(4).max(64);
+            std::thread::scope(|scope| {
+                for group in rows.chunks_mut(chunk) {
+                    scope.spawn(|| {
+                        for (id,(row,path)) in group {
+                            if let Some(path) = path
+                                && let Ok(obs) = super::super::transcript_archive::rollout_summary(&home,path,id)
+                            {
+                                merge_rollout(row, &obs);
                             }
                         }
-                    }
-                    rows.insert(addr.native_session_id.clone(), row);
+                    });
                 }
-            }
-            Ok(rows)
+            });
+            Ok(rows.into_iter().map(|(id,(row,_))| (id,row)).collect())
         },
     );
     Some(match result {
         Ok(mut value) => {
-            let home = reader
-                .try_lock()
-                .ok()
-                .map(|reader| reader.profile_home().to_owned());
+            if missed > 0 {
+                value["complete"] = json!(false);
+                value["native_coverage_complete"] = json!(false);
+                if let Some(notes) = value["limitations"].as_array_mut() {
+                    notes.push(json!(format!("Codex metadata unavailable for {missed} registered threads.")));
+                }
+            }
+            let home = profile;
             let mut partial = false;
             if let Some(rows) = value["sessions"].as_array_mut() {
                 let states = home.as_deref().and_then(|home| {

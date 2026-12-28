@@ -315,6 +315,79 @@ fn admitted_receipt_deadline_includes_replacement_proxy_handshake() {
 }
 
 #[test]
+fn registered_batch_reads_only_loaded_threads() {
+    let TestDirectory(root) = &TestDirectory::new();
+    let socket = root.join("socket");
+    let listener = UnixListener::bind(&socket).unwrap();
+    write_test_proxy(root);
+    let db = rusqlite::Connection::open(root.join("state_5.sqlite")).unwrap();
+    db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY, cwd, title, model, updated_at, rollout_path, archived, source);
+        WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<298)
+        INSERT INTO threads SELECT i,'/work','title','m',7,'/rollout',i=4,NULL FROM n;
+        UPDATE threads SET source='{\"subagent\":{\"thread_spawn\":{\"parent_thread_id\":\"3\"}}}' WHERE id='5';").unwrap();
+    let home = root.clone();
+    let server = thread::spawn(move || {
+        let mut ws = accept_proxy(&listener);
+        let id = rpc(&mut ws, "initialize");
+        reply(&mut ws, id, json!({"codexHome":home}));
+        rpc(&mut ws, "initialized");
+        for _ in 0..2 {
+            let id = rpc(&mut ws, "thread/loaded/list");
+            reply(&mut ws, id, json!({"data":["0","1","2"]}));
+            for thread in ["0", "1", "2", "299"] {
+                let id = rpc(&mut ws, "thread/read");
+                let status = match thread {
+                    "0" => json!({"type":"active","activeFlags":["waitingOnApproval"]}),
+                    "299" => json!("notLoaded"),
+                    _ => json!("idle"),
+                };
+                reply(
+                    &mut ws,
+                    id,
+                    json!({"thread":{"id":thread,"cwd":"/work","name":"title","model":"m","updatedAt":7,"path":"/rollout","status":status}}),
+                );
+            }
+        }
+        let id = rpc(&mut ws, "thread/loaded/list");
+        reply(&mut ws, id, json!({"data":null}));
+        let id = rpc(&mut ws, "thread/read");
+        reply(&mut ws, id, json!({"thread":{"id":"3","status":"active"}}));
+    });
+    let mut reader = CodexReader::open(
+        CodexInstance {
+            instance_id: "fixture".into(),
+            executable: PathBuf::from("/usr/bin/python3"),
+            code_home: root.clone(),
+            cwd: root.clone(),
+            socket_path: Some(socket),
+        },
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let ids: Vec<_> = (0..300).map(|i| i.to_string()).collect();
+    for _ in 0..2 {
+        let rows = reader.registered_batch(
+            ids.iter().map(String::as_str),
+            Instant::now() + Duration::from_secs(3),
+        );
+        assert_eq!(rows.len(), 300);
+        assert_eq!(rows["0"].0["status"], "needs_input");
+        assert_eq!(rows["1"].0["status"], "idle");
+        assert_eq!(rows["5"].0["parentThreadId"], "3");
+        for key in ["3", "4"] {
+            let mut expected = rows["299"].clone();
+            expected.0["id"] = json!(key);
+            expected.0["native_session_id"] = json!(key);
+            assert_eq!(rows[key], expected);
+        }
+    }
+    let fallback =
+        reader.registered_batch(["3"].into_iter(), Instant::now() + Duration::from_secs(2));
+    assert_eq!(fallback["3"].0["status"], "running");
+    server.join().unwrap();
+}
+
+#[test]
 fn registered_thread_metadata_reads_the_live_runtime_status() {
     let TestDirectory(root) = &TestDirectory::new();
     let socket = root.join("socket");

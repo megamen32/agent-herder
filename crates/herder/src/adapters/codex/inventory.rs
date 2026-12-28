@@ -97,7 +97,7 @@ fn read_cursor(cursor: &str, scope: &str) -> Result<String, String> {
     Ok(id)
 }
 
-fn source_metadata(raw: Option<String>) -> (Option<String>, Option<String>) {
+pub(super) fn source_metadata(raw: Option<String>) -> (Option<String>, Option<String>) {
     let Some(raw) = raw else { return (None, None) };
     if !raw.starts_with('{') {
         return (Some(raw), None);
