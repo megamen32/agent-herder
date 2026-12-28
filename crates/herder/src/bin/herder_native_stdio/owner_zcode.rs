@@ -327,16 +327,65 @@ pub(super) async fn status(
         None => Value::Null,
     };
     let live = observation["liveStatus"].as_str();
+    let active_turn = observation["activeTurnId"].as_str().is_some_and(|id| !id.is_empty());
+    let (status, source) = resolve_status(
+        live,
+        observation["runtimeNotLoaded"] == true,
+        session.as_ref().map(|s| s.status.as_str()),
+        active_turn,
+    );
     CallToolResult::structured(json!({
         "session_ref": session_ref,
         "id": address.native_session_id,
         "harness": policy.harness,
         "cwd": cwd,
         "title": session.as_ref().and_then(|s| s.title.as_deref()),
-        "status": live.unwrap_or("unknown"),
+        "status": status,
         "lastActivity": session.as_ref().map(|s| s.updated_at_ms),
-        "source": live.map_or("zcode_runtime_unknown", |_| "zcode_live_session"),
+        "source": source,
     }))
+}
+
+fn resolve_status(
+    live: Option<&str>,
+    runtime_not_loaded: bool,
+    indexed: Option<&str>,
+    active_turn: bool,
+) -> (String, &'static str) {
+    if active_turn {
+        return ("running".into(), "zcode_live_session");
+    }
+    if let Some(live) = live.filter(|status| !status.is_empty()) {
+        return match live {
+            "running" => ("running".into(), "zcode_live_session"),
+            "idle" => ("idle".into(), "zcode_live_session"),
+            "error" => ("error".into(), "zcode_live_session"),
+            _ => ("unknown".into(), "zcode_runtime_unknown"),
+        };
+    }
+    if runtime_not_loaded && let Some(indexed) = indexed {
+        return (indexed.to_owned(), "zcode_tasks_index_sqlite");
+    }
+    ("unknown".into(), "zcode_runtime_unknown")
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::resolve_status;
+
+    #[test]
+    fn status_source_and_active_turn_precedence() {
+        for (live, unloaded, indexed, active, expected) in [
+            (Some("running"), true, Some("completed"), false, ("running", "zcode_live_session")),
+            (None, true, Some("completed"), false, ("completed", "zcode_tasks_index_sqlite")),
+            (None, false, Some("completed"), false, ("unknown", "zcode_runtime_unknown")),
+            (None, true, Some("failed"), false, ("failed", "zcode_tasks_index_sqlite")),
+            (Some("completed"), true, Some("completed"), true, ("running", "zcode_live_session")),
+            (None, true, None, false, ("unknown", "zcode_runtime_unknown")),
+        ] {
+            assert_eq!(resolve_status(live, unloaded, indexed, active), expected);
+        }
+    }
 }
 
 pub(super) struct NativeQueue {

@@ -158,6 +158,28 @@ fn running_app_session_overrides_completed_index_and_accepts_one_queue_input() {
     assert_eq!(fake.sent()[0]["payload"]["requestedDelivery"], "queue");
 }
 
+#[test]
+fn unloaded_app_session_uses_its_completed_task_index_status() {
+    let fixture = private_fixture();
+    let cwd = fixture.cwd.clone();
+    let fake = Fake::spawn(&fixture.server_root(), Scenario { cold: true, ..Scenario::default() });
+    register_projects(&fixture.server_root(), &[("p-work", cwd.to_str().unwrap())]);
+    index_task(&fixture.home, FREE, &cwd);
+    rusqlite::Connection::open(fixture.home.join(".zcode/v2/tasks-index.sqlite")).unwrap()
+        .execute("UPDATE tasks SET task_status='completed' WHERE task_id=?1", [FREE]).unwrap();
+    let mut owner = Owner::start(&profile(&fixture, &cwd), &fixture.stops);
+    let registered = owner.tool(false, "session_register", json!({
+        "instance_ref":"zcode-fixture", "native_session_id":FREE, "request_key":"register-cold"
+    }));
+    let session = &registered["structuredContent"]["session_ref"];
+    assert!(session.is_string(), "{registered}");
+    let status = owner.tool(false, "session_status", json!({"session_ref":session}));
+    drop(owner);
+    assert_eq!(status["structuredContent"]["status"], "completed", "{status}");
+    assert_eq!(status["structuredContent"]["source"], "zcode_tasks_index_sqlite", "{status}");
+    assert_eq!(fake.reads(), 1);
+}
+
 /// The first turn fails (as with a refused provider key), which must not close the session.
 #[test]
 fn the_first_prompt_and_a_queued_message_reach_the_native_server_once() {

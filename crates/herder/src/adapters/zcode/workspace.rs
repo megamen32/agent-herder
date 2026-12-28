@@ -60,6 +60,11 @@ fn project_runtime(id: &str, cwd: &str, snapshot: Option<&Value>) -> Value {
                 observation["eventSeq"] = seq.into();
                 observation["stateRevision"] = revision.into();
                 observation["pendingRequestCount"] = pending.len().into();
+                if let Some(status) = value.pointer("/session/status").and_then(Value::as_str)
+                    && !status.is_empty()
+                {
+                    observation["liveStatus"] = status.into();
+                }
                 if let Some(workspace) = value.pointer("/session/workspace") {
                     for key in ["workspacePath", "workspaceIdentity", "workspaceKey"] {
                         if let Some(field) = workspace.get(key) {
@@ -107,7 +112,17 @@ pub async fn observe_instance(
             Duration::from_secs(5),
         )
         .await;
-    let observation = project_runtime(id, cwd, response.as_ref().ok().map(|r| &r.payload));
+    let observation = match response {
+        Ok(response) => project_runtime(id, cwd, Some(&response.payload)),
+        Err(crate::adapters::zcode::connection::ZcodeConnectionError::RemoteRpcError(message))
+            if message == "Session runtime is not ready" =>
+        {
+            let mut observation = project_runtime(id, cwd, None);
+            observation["runtimeNotLoaded"] = true.into();
+            observation
+        }
+        Err(_) => project_runtime(id, cwd, None),
+    };
     let _ = connection.close().await;
     observation
 }
