@@ -42,27 +42,32 @@ fn put(object: &CstObject, key: &str, value: &Value) {
         object.append(key, input(value));
     }
 }
-fn pinned(base: &Value, alias: &str, prefix: &str) -> io::Result<Value> {
+fn pinned(base: &Value, alias: &str, prefix: &str, known: &[&str]) -> io::Result<Value> {
     let mut result = base.clone();
     let models = result
         .get_mut("models")
         .and_then(Value::as_object_mut)
         .ok_or_else(invalid)?;
-    for (name, model) in models {
-        if !model.is_object() {
-            return Err(invalid());
-        }
-        let id = model["modelID"]
-            .as_str()
-            .unwrap_or(name)
-            .rsplit('/')
-            .next()
-            .ok_or_else(invalid)?;
-        model["modelID"] = json!(format!("{prefix}/{id}"));
+    if models.values().any(|model| !model.is_object()) {
+        return Err(invalid());
     }
+    models.retain(|name, model| {
+        let id = model["modelID"].as_str().unwrap_or(name);
+        let suffix = match id.split_once('/') {
+            None => id,
+            Some((owner, suffix)) if known.contains(&owner) => suffix,
+            Some(_) => return false,
+        };
+        model["modelID"] = json!(format!("{prefix}/{suffix}"));
+        true
+    });
+    let name = base["name"].as_str().unwrap_or("GPT");
+    let name = name
+        .strip_suffix(')')
+        .and_then(|trimmed| trimmed.rsplit_once(" (").map(|(base, _)| base))
+        .unwrap_or(name);
     result["name"] = json!(format!(
-        "{} · {alias}",
-        base["name"].as_str().unwrap_or("GPT")
+        "{name} · {alias}"
     ));
     Ok(result)
 }
@@ -233,7 +238,12 @@ fn providers(
                     && s.bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
             });
-            let Some(pin) = pinned(&config["providers"][provider], alias, prefix)
+            let known = models
+                .accounts
+                .values()
+                .filter_map(|accounts| accounts.get(provider).map(String::as_str))
+                .collect::<Vec<_>>();
+            let Some(pin) = pinned(&config["providers"][provider], alias, prefix, &known)
                 .ok()
                 .filter(|_| valid)
             else {
@@ -380,10 +390,13 @@ mod tests {
     }
     #[test]
     fn aliases_keep_model_options_and_local_comments() {
-        let base = json!({"name":"GPT","settings":{"key":"private"},"models":{"short":{"modelID":"main/real","limit":12},"default":{}}});
+        let base = json!({"name":"GPT","settings":{"key":"private"},"models":{"short":{"modelID":"main/real","limit":12},"default":{},"foreign":{"modelID":"omniroute/x/y"},"own":{"modelID":"p4a08eb/z"},"nested":{"modelID":"main/a/b"}}});
         for prefix in ["one", "two"] {
-            let pin = pinned(&base, "alias", prefix).unwrap();
+            let pin = pinned(&base, "alias", prefix, &["main", "p4a08eb"]).unwrap();
             assert_eq!(pin["models"]["short"]["limit"], 12);
+            assert!(pin["models"].get("foreign").is_none());
+            assert_eq!(pin["models"]["own"]["modelID"], format!("{prefix}/z"));
+            assert_eq!(pin["models"]["nested"]["modelID"], format!("{prefix}/a/b"));
             let text = override_text(
                 "{ // kept\n\"providers\":{\"p\":{\"models\":{\"short\":{\"extra\":true}}}},}",
                 "p",
@@ -396,8 +409,17 @@ mod tests {
             assert_eq!(rows["short"]["extra"], true);
             assert_eq!(rows["short"]["modelID"], format!("{prefix}/real"));
             assert_eq!(rows["default"]["modelID"], format!("{prefix}/default"));
+            assert!(rows.get("foreign").is_none());
+            assert_eq!(rows["nested"]["modelID"], format!("{prefix}/a/b"));
             assert_eq!(override_text(&text, "p", &pin).unwrap(), text);
         }
+    }
+
+    #[test]
+    fn pin_name_drops_trailing_bracketed_account_name() {
+        let base = json!({"name":"OpenCodex (Maha)","models":{"m":{}}});
+        let pin = pinned(&base, "pro100", "p4a08eb", &["main", "p4a08eb"]).unwrap();
+        assert_eq!(pin["name"], "OpenCodex · pro100");
     }
     #[test]
     fn syncs_configured_projects_and_clears_only_owned_pins() {
