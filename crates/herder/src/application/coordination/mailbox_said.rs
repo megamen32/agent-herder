@@ -275,4 +275,16 @@ mod tests {
         assert!(line(TOPIC).unwrap().contains("\"replyTo\":1"));
         assert_eq!(line(&format!("{TOPIC}\n{}", r#"{"from":"b","text":"y","replyTo":1}"#)), None);
     }
+    #[test]
+    fn activity_gate_reads_only_new_or_ended_words() {
+        let status = |state: &str, at: i64| json!({"status": state, "lastActivityAt": at});
+        assert!(!has_new_words(&status("idle", 10), 10, None, false, false));
+        assert!(!has_new_words(&status("idle", 10), 10, Some(10), false, false));
+        assert!(has_new_words(&status("idle", 11), 10, None, false, false));
+        assert!(has_new_words(&Value::Null, 10, Some(11), false, false), "missing activity fails open");
+        assert!(has_new_words(&status("running", 11), 10, Some(11), false, false));
+        assert!(has_new_words(&status("idle", 11), 10, Some(11), true, false), "running then over must be read");
+        assert!(has_new_words(&status("idle", 11), 10, Some(11), false, true), "failed send retries");
+    }
+
 }
