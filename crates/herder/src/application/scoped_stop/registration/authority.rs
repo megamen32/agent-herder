@@ -6,7 +6,10 @@ use crate::store::{Writer, authority::Wait};
 impl ScopedAuthority {
     /// The write gate for one registration: queues behind a short writer for `wait`,
     /// a zero wait refuses at once. Store faults keep their SQLite class.
-    fn registration_lock(&self, wait: std::time::Duration) -> Result<(PinnedTargetGateGuard, Writer), RegistrationError> {
+    fn registration_lock(
+        &self,
+        wait: std::time::Duration,
+    ) -> Result<(PinnedTargetGateGuard, Writer), RegistrationError> {
         if wait.is_zero() {
             return self.lock_inner(false, RegistrationError::from);
         }
@@ -14,7 +17,8 @@ impl ScopedAuthority {
         loop {
             match self.lock_queued(Wait::Until(deadline), RegistrationError::from) {
                 Err(RegistrationError::Gate(GateError::Busy))
-                    if std::time::Instant::now() < deadline => {
+                    if std::time::Instant::now() < deadline =>
+                {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
                 other => return other,

@@ -1,4 +1,3 @@
-use std::{sync::mpsc, time::Duration};
 use super::*;
 use crate::{
     application::{
@@ -21,6 +20,7 @@ use std::{
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
+use std::{sync::mpsc, time::Duration};
 
 pub(super) struct Fixture {
     root: PathBuf,
@@ -102,8 +102,8 @@ impl Fixture {
                 workspace,
                 request_key: key,
                 now: "now",
-                        wait: Duration::ZERO,
-                    },
+                wait: Duration::ZERO,
+            },
         )
     }
     fn db(&self) -> Writer {
@@ -566,7 +566,6 @@ fn changing_configured_provider_cannot_adopt_the_registered_route() {
         Some(workspace("/original"))
     );
 }
-
 
 #[cfg(test)]
 mod workspace_and_projects;

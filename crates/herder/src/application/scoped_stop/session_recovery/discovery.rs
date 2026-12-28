@@ -402,8 +402,8 @@ impl SessionRecovery {
                     workspace: None,
                     request_key: &key,
                     now: &now,
-                        wait: std::time::Duration::ZERO,
-                    },
+                    wait: std::time::Duration::ZERO,
+                },
             )
             .map(|r| SessionRef(r.session_ref))
             .map_err(|_| GateError::Unavailable)
