@@ -122,6 +122,36 @@ pub(crate) fn ask_timeout(call: &PendingCall, dispatch: &Value) -> Option<String
         .then(|| format!("idle timeout: no child activity for {idle} ms"))
 }
 
+/// Saving a run writes the whole job file, and a working child moves about once a second.
+pub(crate) const ACTIVITY_SAVE_MS: u64 = 10_000;
+
+/// Pure: is newly seen child activity worth a write now? A turn that ended (or began again) is; plain movement only
+/// when the saved mark is old. A skipped movement still differs from the saved one, so a later look saves it, and the
+/// idle clock can only run late by `ACTIVITY_SAVE_MS`, never early.
+pub(crate) fn activity_worth_saving(saved: &Value, terminal_turn: bool, now_ms: u64) -> bool {
+    (saved["terminal_turn"] == true) != terminal_turn
+        || saved["activity"].is_null()
+        || saved["last_activity_at"].as_u64().is_none_or(|at| now_ms.abs_diff(at) >= ACTIVITY_SAVE_MS)
+}
+
+#[test]
+fn plain_movement_is_saved_only_when_the_saved_mark_is_old() {
+    let saved = |terminal: bool| json!({"activity": "a", "terminal_turn": terminal, "last_activity_at": 100_000});
+    let old = 100_000 + ACTIVITY_SAVE_MS;
+    for (saved, terminal, now, expected) in [
+        (saved(false), false, old - 1, false),
+        (saved(false), false, old, true),
+        (saved(false), true, 100_001, true),
+        (saved(true), false, 100_001, true),
+        (saved(true), true, 100_001, false),
+        (saved(false), false, 100_000 - ACTIVITY_SAVE_MS, true),
+        (json!({"last_activity_at": 100_000}), false, 100_001, true),
+        (json!({"activity": "a"}), false, 100_001, true),
+    ] {
+        assert_eq!(activity_worth_saving(&saved, terminal, now), expected, "{saved} {terminal} {now}");
+    }
+}
+
 pub(crate) fn is_question(text: &str) -> bool {
     text.trim_end().ends_with('?')
 }
