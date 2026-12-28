@@ -1,13 +1,61 @@
-import assert from "node:assert/strict";
-import { test } from "vitest";
-import { emptyProject, fromText, toText } from "../src/web-ui/settings/runtime-section.js";
+import React from "react";
+import { expect, test, vi } from "vitest";
+import { add, available, Cards, Editor, limitText, move, remove, toggle, autosave, SaveStatus } from "../src/web-ui/settings/worker-models.js";
 
-test("the lists survive editing as text", () => {
-  const models = { sizes: { S: ["Dot", "Claude Haiku"], M: ["GLM 5.4"], L: ["GPT Astra"] }, projects: { bez: { sizes: { S: ["GLM"] }, without: ["GPT", "Claude"], folder: "/srv/bez" } }, places: { "GLM 5.4": { instance: "oc", model: "zai/glm-5.4" }, Dot: { instance: "pro100" } } };
-  assert.deepEqual(fromText(toText(models)), models);
+const models = { sizes: { S: ["A", "B"], M: ["B", "C"] }, places: { D: { instance: "local" } }, projects: { app: { sizes: { L: ["E"] }, future: true } }, extra: 42 };
+test.each([
+  [move(["A", "B"], 0, 1), ["B", "A"]], [move(["A"], 0, -1), ["A"]],
+  [toggle([], "A"), ["A"]], [toggle(["A"], "A"), []],
+  [add([], "A"), ["A"]], [add(["A"], "A"), ["A"]],
+  [remove(["A", "B"], "A"), ["B"]], [remove([], "A"), []],
+  [available(models, ["A", "B"]), ["C", "D", "E"]], [available(models, []), ["A", "B", "C", "D", "E"]],
+])("list operation %j gives %j", (actual, expected) => expect(actual).toEqual(expected));
+
+test.each([[undefined, "лимит неизвестен"], [{ remainingPercent: 0, window: "weekly" }, "осталось 0 % на неделю"],
+  [{ remainingPercent: 94, window: "session" }, "осталось 94 % на сессию"]] as const)("limit %j", (limit, text) => expect(limitText(limit)).toBe(text));
+
+// Walk the actual JSX handlers without a browser dependency.
+function find(tree: React.ReactNode, label: string): any {
+  for (const child of React.Children.toArray(tree)) {
+    if (!React.isValidElement<any>(child)) continue;
+    if (child.props["aria-label"] === label || child.props.children === label) return child.props;
+    const result = find(child.props.children, label);
+    if (result) return result;
+  }
+}
+
+test("pointer drag, arrows, global switch and inherited project list", () => {
+  const change = vi.fn();
+  const cards = Cards({ models, change, limits: {}, project: "app" });
+  const handle = find(cards, "Переместить A");
+  const currentTarget = { setPointerCapture: vi.fn(), hasPointerCapture: () => true,
+    closest: () => ({ children: [50, 100].map(bottom => ({ getBoundingClientRect: () => ({ bottom }) })) }) };
+  handle.onPointerDown({ currentTarget, pointerId: 1, button: 0 });
+  handle.onPointerUp({ currentTarget, pointerId: 1, clientY: 75 });
+  const override = { ...models, projects: { app: { future: true, sizes: { L: ["E"], S: ["B", "A"] } } } };
+  expect(change).toHaveBeenCalledWith(override);
+  handle.onKeyDown({ key: "ArrowDown", preventDefault: vi.fn() });
+  expect(change).toHaveBeenCalledTimes(2);
+  find(cards, "A во всех списках").onChange();
+  expect(change).toHaveBeenLastCalledWith({ ...models, off: ["A"] });
+  find(Cards({ models: override, change, limits: {}, project: "app" }), "Вернуть общий список").onClick();
+  expect(change).toHaveBeenLastCalledWith(models);
+  expect(find(Editor({ models, change, limits: {} }), "Раздавать дела: app").disabled).toBe(true);
 });
 
-test("blank lines, unnamed projects and empty lists are left out", () => {
-  const text = { sizes: { S: " Dot \n\n", M: "", L: " " }, projects: [emptyProject(), { ...emptyProject(), name: " p ", without: "GPT, ,\nGLM" }], places: "no place\n A b=x \n" };
-  assert.deepEqual(fromText(text), { sizes: { S: ["Dot"] }, projects: { p: { sizes: {}, without: ["GPT", "GLM"] } }, places: { "A b": { instance: "x" } } });
+test("failed save keeps the complete draft for retry", async () => {
+  vi.useFakeTimers();
+  try {
+    const put = vi.fn().mockRejectedValueOnce(new Error()).mockResolvedValue(undefined);
+    const status = vi.fn();
+    const save = autosave(put, status);
+    save({ ...models, parallel: 1 });
+    save(models);
+    await vi.runAllTimersAsync();
+    expect(status).toHaveBeenLastCalledWith("failed");
+    find(SaveStatus({ state: status.mock.lastCall![0], retry: () => save(models) }), "Повторить").onClick();
+    await vi.runAllTimersAsync();
+    expect(put.mock.calls).toEqual([[models], [models]]);
+    expect(status).toHaveBeenLastCalledWith("saved");
+  } finally { vi.useRealTimers(); }
 });

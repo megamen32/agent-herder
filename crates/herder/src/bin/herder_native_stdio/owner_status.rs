@@ -43,6 +43,11 @@ pub(super) fn snapshot(
             "complete":false,"cacheMiss":"write_in_flight","assistant":null,
             "limitations":["В этот профиль сейчас идёт отправка сообщения: статус временно недоступен, повторите чтение."]});
     }
+    if status == "unknown" && value["cacheMiss"] == "dot_state_unknown" {
+        return json!({"status":"unknown","runtimeStatus":"unknown","provider":provider,
+            "complete":false,"cacheMiss":"dot_state_unknown","assistant":null,"lastActivity":value["lastActivity"],
+            "limitations":["Это чат Дота: занят ли он сейчас, без открытия его страницы не видно. Сообщения читаются как обычно."]});
+    }
     let assistant = value["assistant"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -50,6 +55,9 @@ pub(super) fn snapshot(
     let mut out = json!({"status":status, "runtimeStatus":status, "assistant":assistant,
         "provider":provider, "source":"page_cache", "complete":false,
         "limitations":["Page cache only; provider failure history is unavailable."]});
+    if value["lastActivity"].is_string() {
+        out["lastActivity"] = value["lastActivity"].clone();
+    }
     // The turn as the page's own stream reports it, when the runner holds that tab.
     herder::adapters::chatgpt::network_events::carry_turn(&mut out, &value);
     // The page cache of a tab can lag behind the page (a turn streamed into it never reaches the cache): its `idle` is
@@ -106,6 +114,15 @@ fn a_cached_status_is_authoritative_only_with_the_pages_own_turn() {
     assert_eq!(idle(json!({"turn": "ended"}))["status_authoritative"], true);
     assert_eq!(idle(json!({"turn": "running"}))["status_authoritative"], true);
     assert_eq!(idle(json!({"turn": "garbage"}))["status_authoritative"], false);
+}
+
+#[test]
+fn a_dot_without_a_known_state_says_why_and_a_listed_task_keeps_its_time() {
+    let at = "2026-12-28T00:00:00.000Z";
+    let room = snapshot("chatgpt", "a", "x", Ok(json!({"id":"x","status":"unknown","cacheMiss":"dot_state_unknown","lastActivity":at})));
+    assert_eq!((&room["status"], &room["cacheMiss"], &room["lastActivity"]), (&json!("unknown"), &json!("dot_state_unknown"), &json!(at)));
+    let task = snapshot("chatgpt", "a", "x", Ok(json!({"id":"x","status":"running","lastActivity":at})));
+    assert_eq!((&task["status"], &task["lastActivity"], &task["status_authoritative"]), (&json!("running"), &json!(at), &json!(false)));
 }
 
 #[test]

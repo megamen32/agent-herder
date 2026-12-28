@@ -13,11 +13,21 @@ const HANDS: &str = "herder-hands-";
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Start {
+    pub topic: String,
     pub id: String,
     pub me: String,
     pub prompt: String,
     pub route: Vec<Place>,
     pub folder: String,
+}
+
+/// A manual request selects one project even if automatic hand-out is off.
+pub fn projects<'a>(models: &'a WorkerModels, topic: Option<&'a str>, start: usize) -> Vec<(&'a str, usize)> {
+    let limit = start.min(models.parallel);
+    if let Some(topic) = topic {
+        return vec![(topic, limit)];
+    }
+    models.projects.iter().filter(|(_, project)| project.hand_out).map(|(name, _)| (name.as_str(), limit)).collect()
 }
 
 /// Items to start now, at most `parallel` in work: what is good for the owner first, then the longest chain.
@@ -35,6 +45,7 @@ pub fn startable(channel: &Channel, topic: &str, models: &WorkerModels, parallel
         let names = worker_models::for_item(models, topic, task.size?);
         let route: Vec<Place> = worker_models::route(models, &names).into_iter().cloned().collect();
         (!route.is_empty()).then(|| Start {
+            topic: topic.to_owned(),
             id: task.id.clone(),
             me: format!("{HANDS}{run}"),
             prompt: prompt(channel, topic, task, follows_checks),
@@ -123,6 +134,22 @@ mod tests {
             "places": {"GLM": {"instance": "oc", "model": "glm"}}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn explicit_topics_override_opt_in_but_share_the_limit() {
+        let models: WorkerModels = serde_json::from_value(json!({
+            "parallel":3, "projects":{"a":{"handOut":true},"b":{},"c":{"handOut":true}}
+        })).unwrap();
+        for (topic, start, expected) in [
+            (None, 100, vec![("a", 3), ("c", 3)]),
+            (None, 2, vec![("a", 2), ("c", 2)]),
+            (Some("b"), 100, vec![("b", 3)]),
+            (Some("b"), 1, vec![("b", 1)]),
+        ] {
+            assert_eq!(projects(&models, topic, start), expected);
+        }
+        assert!(projects(&WorkerModels::default(), None, 100).is_empty());
     }
 
     fn ids(file: &str, topic: &str, parallel: usize) -> Vec<String> {

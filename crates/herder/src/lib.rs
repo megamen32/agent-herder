@@ -170,6 +170,7 @@ pub mod application {
     pub mod launcher_settings;
     pub mod launcher_turn;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub mod lease_command;
     pub mod lease_queue;
     pub mod list;
     pub mod model_quotas;
