@@ -32,7 +32,12 @@ case "$name $*" in
   "journalctl "*) cat "$M/journal" 2>/dev/null;;
   "systemd-run "*)
     while [ $# -gt 0 ] && [ "${1#--}" != "$1" ]; do
-      case "$1" in *StandardOutput=append:*) log=${1#*append:};; esac; shift; done
+      case "$1" in
+        --setenv=PATH=*) PATH=${1#--setenv=PATH=}; export PATH;;
+        *StandardOutput=append:*) log=${1#*append:};;
+      esac
+      shift
+    done
     "$@" >> "$log" 2>&1;;
   "python3 "*dev-release.py*rollback*)
     echo '{"sourceSha":"@OLD@"}' > "$M/agents-projects/.fleet-candidate/node-config.json"; echo '{"state":"green"}';;
@@ -151,6 +156,7 @@ impl Machine {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
         file(&self.at("mcp_stub.py"), MCP_STUB.as_bytes());
+        file(&self.at("workflow-list.json"), br#"{"structuredContent":{"workflows":[]}}"#);
     }
 
     /// What CI built; the page loads `script`.
