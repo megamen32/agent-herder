@@ -220,7 +220,7 @@ pub fn ranked(mut models: WorkerModels, limits: &serde_json::Value, now: i64) ->
                 group.sort_by(|a, b| {
                     let (rank_a, share_a) = limit_for(a);
                     let (rank_b, share_b) = limit_for(b);
-                    let score = |rank, share| if use_shares { rank / share.unwrap_or(1.0) } else { rank };
+                    let score = |rank: f64, share: Option<f64>| if use_shares { rank / share.unwrap_or(1.0) } else { rank };
                     score(rank_b, share_b).total_cmp(&score(rank_a, share_a))
                 });
             }
