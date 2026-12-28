@@ -1,6 +1,14 @@
 use super::*;
 
     #[test]
+    fn child_create_parent_is_a_session_reference() {
+        for (parent, valid) in [(json!("session:room"), true), (json!({"id":"room"}), false)] {
+            let args = json!({"instance_ref":"i", "parent":parent, "prompt":"hello", "request_key":"k"});
+            assert_eq!(dispatch("session_create", args).is_ok(), valid);
+        }
+    }
+
+    #[test]
     fn ownership_claim_schema_requires_question_id() {
         let schema = coordination_schema("coordination_ownership_claim").unwrap();
         assert!(

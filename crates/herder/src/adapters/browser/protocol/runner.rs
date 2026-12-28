@@ -191,12 +191,11 @@ impl Runner {
             if self.sessions.is_none() {
                 self.sessions = Some(Sessions::open(config).await?);
             }
-            return self
-                .sessions
-                .as_mut()
-                .ok_or(RpcError::Protocol)?
-                .create(config, title)
-                .await;
+            let sessions = self.sessions.as_mut().ok_or(RpcError::Protocol)?;
+            if options.get("parent").is_some() {
+                return sessions.create_reply(config, options, title).await;
+            }
+            return sessions.create(config, title).await;
         }
         let sessions = self.sessions.as_mut().ok_or(RpcError::Protocol)?;
         match method {

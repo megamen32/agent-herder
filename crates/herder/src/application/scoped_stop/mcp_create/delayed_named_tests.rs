@@ -36,6 +36,15 @@ struct FixtureNative {
     refuse: bool,
 }
 impl BoundedFreshRootCreate for FixtureNative {
+    fn supports_child_create(&self) -> bool { !self.refuse }
+    fn create_child(&self, parent: &str, _: &str, prompt: &str) -> Result<NativeReceipt, SubmitError> {
+        assert_eq!((parent, prompt), ("fixture-native", "start"));
+        self.creates.fetch_add(1, Ordering::SeqCst);
+        Ok(NativeReceipt {
+            target: SessionAddress {instance:self.instance.clone(), native_session_id:"replies".into()},
+            native_id:"root-message".into(),
+        })
+    }
     fn instance(&self) -> &InstanceRef {
         &self.instance
     }
@@ -64,12 +73,12 @@ impl BoundedFreshRootCreate for FixtureNative {
 }
 impl SessionRefIssuer for FixtureNative {
     fn issue(&self) -> Result<SessionRef, RegistryUnavailable> {
-        Ok(SessionRef("fixture-issued".into()))
+        Ok(SessionRef(if self.creates.load(Ordering::SeqCst) == 0 { "fixture-issued" } else { "child" }.into()))
     }
 }
 impl ScopeGenerationIssuer for FixtureNative {
     fn issue(&self) -> Result<String, ()> {
-        Ok("scope-1".into())
+        Ok(format!("scope-{}", self.creates.load(Ordering::SeqCst)))
     }
 }
 impl BoundedNativeHandoff for FixtureNative {
@@ -101,6 +110,34 @@ fn named(recover_only: bool) -> Request {
         reasoning_effort: None,
         service_tier: None,
     })
+}
+
+#[tokio::test]
+async fn child_create_recovers_the_first_post_without_a_second_send() {
+    use crate::application::{scoped_stop::create_prompt::{create_with_options, CreatePromptOutcome}, target::CreateRequest};
+    let (_root, path, gate) = v4_fixture();
+    drop(gate);
+    owner_store(&path);
+    let authority = ScopedAuthority::new(path.clone(), path.with_file_name("gate"), "v5-fixture".into()).unwrap();
+    let instance = InstanceRef {node:NodeRef("fixture-node".into()), instance_id:"fixture-instance".into()};
+    let principal = PrincipalId("fixture-owner".into());
+    let identity = ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal {id:principal.clone()}), None);
+    let mut grants = vec![Grant {principal:principal.clone(), action:Action::Write,
+        resource:PrivateResource::Resource(format!("instance:{}",serde_json::to_string(&instance).unwrap()))}];
+    for (id, action) in [("fixture-issued", Action::Read), ("fixture-issued", Action::Write), ("child", Action::Write)] {
+        grants.push(Grant {principal:principal.clone(), action, resource:PrivateResource::Session(SessionRef(id.into()))});
+    }
+    let native = FixtureNative {instance, creates:AtomicUsize::new(0), refuse:false};
+    let parent = CreateRequest {intent_id:"parent",task_id:"parent-task",request_key:"room",specification:"fixture-child",now:"now",retain_until:"later"};
+    authority.create_bound_root(&identity,&grants,&native,&native,&native,&parent.into_payload_request(),
+        &CodexCreateOptions {name:Some("fixture-child".into()),..Default::default()}).unwrap();
+    let options = CodexCreateOptions {parent:Some("fixture-issued".into()),..Default::default()};
+    for replay in [false,true] {
+        let request = CreateRequest {intent_id:"inside",task_id:"child-task",request_key:"inside",specification:"start",now:"now",retain_until:"later"};
+        let outcome = create_with_options(&authority,&identity,&grants,&native,&native,&native,&native,&native,&NoAdditionalGrant,request,&options,true,None).await.unwrap();
+        assert!(matches!(&outcome, CreatePromptOutcome::Admitted {session,receipt,recovered} if session.0=="child" && receipt.native_id=="root-message" && *recovered==replay), "{outcome:?}");
+    }
+    assert_eq!(native.creates.load(Ordering::SeqCst),2);
 }
 
 #[tokio::test]
