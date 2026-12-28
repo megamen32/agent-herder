@@ -24,6 +24,12 @@ async fn unavailable(route: MatchedPath) -> (StatusCode, Json<Value>) {
         ),
     )
 }
+fn failed(code: &str) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({"available":false,"error":code})),
+    )
+}
 fn configured_path(home: &std::path::Path, key: &str, default: &str) -> PathBuf {
     env::var_os(key)
         .filter(|v| !v.is_empty())
@@ -266,6 +272,7 @@ fn lease_actor(v: &Value) -> Option<Value> {
     Some(actor)
 }
 pub fn routes(home: PathBuf, _host: String, _server: Primary) -> Router {
+    let activity = activity::router(home.clone());
     Router::new()
         .route("/api/quota-lens/{view}", get(quota))
         .route("/api/resources/s21-lease", get(lease))
@@ -280,7 +287,8 @@ pub fn routes(home: PathBuf, _host: String, _server: Primary) -> Router {
         .route("/api/health/remediation", post(health::remediate))
         .route("/api/state-separation", get(state_separation::read))
         .route("/api/logs", get(logs::logs))
-        .route("/api/statistics/activity", get(activity::stats))
+        .with_state(home)
+        .merge(activity)
         .layer(axum::middleware::map_response(
             |mut r: axum::response::Response| async move {
                 r.headers_mut().insert(
@@ -290,5 +298,4 @@ pub fn routes(home: PathBuf, _host: String, _server: Primary) -> Router {
                 r
             },
         ))
-        .with_state(home)
 }
