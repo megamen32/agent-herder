@@ -375,6 +375,15 @@ pub fn model_plan(model: &str) -> &'static str {
     }
 }
 
+async fn pool(provider: &'static str, budget: Duration) -> Option<Value> {
+    crate::application::interface_quota::bounded_with(budget, move || async move {
+        Ok(crate::application::plan_accounts::read(provider).await)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 pub async fn read_plans(budget: Duration) -> Value {
     use crate::application::interface_quota::bounded_with;
     // Every reader runs in parallel under its own bounded budget, so a slow or
@@ -397,17 +406,9 @@ pub async fn read_plans(budget: Duration) -> Value {
     };
     // The router's per-account windows join each plan reading; an absent
     // router store adds nothing.
-    let pool = |provider: &'static str| async move {
-        bounded_with(budget, move || async move {
-            Ok(crate::application::plan_accounts::read(provider).await)
-        })
-        .await
-        .ok()
-        .flatten()
-    };
     let ((glm, glm_pool), (minimax, minimax_pool), codex) = tokio::join!(
-        async { tokio::join!(one("glm"), pool("glm")) },
-        async { tokio::join!(minimax_one("minimax"), pool("minimax")) },
+        async { tokio::join!(one("glm"), pool("glm", budget)) },
+        async { tokio::join!(minimax_one("minimax"), pool("minimax", budget)) },
         one("codex"),
     );
     let joined = |direct: Value, pool: Option<Value>, provider: &str| {
@@ -448,7 +449,7 @@ async fn read_uncached() -> Value {
         read_plans(READ_BUDGET),
         ocx(),
         async {
-            tokio::join!(openrouter(), pool("openrouter"), async {
+            tokio::join!(openrouter(), pool("openrouter", READ_BUDGET), async {
                 bounded_with(READ_BUDGET, || async {
                     Ok(super::omniroute_credits::read().await)
                 })
