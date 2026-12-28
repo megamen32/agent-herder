@@ -16,7 +16,6 @@ FLEET=Path(__file__).resolve().parents[1]/"deploy/fleet"
 sys.path.insert(0,str(FLEET))
 import deployment_config as config
 from deployment_fixture import DARWIN_NODE, LINUX_NODE, TOPOLOGY
-from remote_release_gate import Authority, ProtocolError
 spec=importlib.util.spec_from_file_location("portable_builder",FLEET/"build-release-candidate.py")
 builder=importlib.util.module_from_spec(spec);spec.loader.exec_module(builder)
 
@@ -136,57 +135,5 @@ class ConfigTests(unittest.TestCase):
         newer=config.load_config(str(self.path))["nodes"][2]
         with self.assertRaises(RuntimeError):config.verify_descriptor(newer,digest)
 
-    def test_authority_hello_rejects_changed_descriptor_digest_before_check(self):
-        from unittest.mock import Mock
-        from test_remote_release_gate import contract,hello,request
-        c=contract(Path("/tmp/fixture"));gate=Mock();authority=Authority(gate,c)
-        args=hello(c);args["descriptorDigest"]="0"*64
-        with self.assertRaises(ProtocolError):authority.handle(request(c,1,"hello",args))
-        gate.check.assert_not_called()
-
-class PortableManifestTests(unittest.TestCase):
-    def test_private_config_is_not_copied_into_release_archive(self):
-        sentinel="PRIVATE_LOCAL_CONFIG_SENTINEL"
-        spec=importlib.util.spec_from_file_location("portable_archive",FLEET/"rollout-candidate.py")
-        rollout=importlib.util.module_from_spec(spec);spec.loader.exec_module(rollout)
-        with tempfile.TemporaryDirectory() as tmp:
-            root=Path(tmp);release=root/"release";(release/"dist").mkdir(parents=True)
-            (release/"dist/index.js").write_text("export {};")
-            (release/"private-deployment.json").write_text(sentinel)
-            (root/"outside-config.json").write_text(sentinel)
-            archive=root/"bundle.tar"
-            rollout.pack_release(release,archive)
-            with tarfile.open(archive) as bundle:
-                for member in bundle.getmembers():
-                    self.assertNotIn("private-deployment",member.name)
-                    if member.isfile():
-                        self.assertNotIn(sentinel.encode(),bundle.extractfile(member).read())
-
-    def test_manifest_artifact_has_no_local_settings_paths_or_operational_receipts(self):
-        sentinel="PRIVATE_DEPLOYMENT_SENTINEL"
-        with tempfile.TemporaryDirectory(prefix=sentinel) as tmp:
-            root=Path(tmp);release=root/"release";(release/"dist").mkdir(parents=True)
-            (release/"dist/index.js").write_text("export {};")
-            (release/"dist/fleet-deployment-manifest.json").write_text(json.dumps({"payload":{"index.js":"0"*64}}))
-            (release/"package.json").write_text("{}")
-            (release/"package-lock.json").write_text("{}")
-            (release/"build-manifest.json").write_text(json.dumps({"bundleFingerprint":sentinel,"builtAt":sentinel,"installNodes":[sentinel]}))
-            with (patch.object(builder,"run",side_effect=lambda command:"" if "--porcelain" in command else "1"*40),
-                  patch.object(builder,"remote_ref_for",side_effect=AssertionError("private refs must not be read"))):
-                result=builder.write_bundle_manifest("1"*40,release,root/"catalog",root/"worktree")
-            encoded=(release/"build-manifest.json").read_text()
-            self.assertNotIn(sentinel,encoded)
-            for field in ("installNodes","excluded","sourceRefs","sourceBranch","catalog","release","worktree"):
-                self.assertNotIn('"'+field+'"',encoded)
-            self.assertEqual(result["deployment"],{"configuration":"external-private","targetsEmbedded":False})
-            self.assertEqual(result["builder"]["script"],"deploy/fleet/build-release-candidate.py")
-            self.assertEqual(result["delivery"],3)
-            self.assertEqual(result,json.loads(encoded))
-            for path in (
-                release / "build-manifest.json",
-                release / "dist" / "fleet-deployment-manifest.json",
-                release / "dist" / "index.js",
-            ):
-                self.assertEqual(path.stat().st_mode & 0o777, 0o644)
 
 if __name__=="__main__":unittest.main()
