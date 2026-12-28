@@ -2,7 +2,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 fn key(id: &str) -> String {
-    format!("{:x}", Sha256::digest(id.as_bytes()))
+    Sha256::digest(id.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn filer(store: &ChannelStore, topic: &str, id: &str) -> Option<String> {
