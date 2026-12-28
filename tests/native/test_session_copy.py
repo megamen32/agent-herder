@@ -138,10 +138,10 @@ def test_a_database_nobody_has_open_is_read_on_a_mac(tmp_path, monkeypatch):
     db.close()
     real = sqlite3.connect
 
-    def apple(uri, **options):
-        if "immutable" not in uri and not Path(f"{path}-wal").exists():
-            uri = f"file:{tmp_path}/missing.db?mode=ro"
-        return real(uri, **options)
+    def apple(name, **options):
+        if "immutable" not in name and not Path(f"{path}-wal").exists():
+            name = f"file:{tmp_path}/missing.db?mode=ro"
+        return real(name, **options)
 
     monkeypatch.setattr(sc.sqlite3, "connect", apple)
     assert sc.open_ro(path).execute("SELECT a FROM t").fetchone()["a"] == 7
