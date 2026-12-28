@@ -131,8 +131,7 @@ mod tests {
     async fn accounts_do_not_wait_for_each_other() {
         let root = tempfile::tempdir().unwrap();
         let cli = root.path().join("claude");
-        std::fs::write(&cli, "#!/bin/sh\nexec sleep 2\n").unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::local_owner::test_support::write_executable(&cli, "#!/bin/sh\nexec sleep 2\n");
         let dirs = ["one", "two"].map(|name| root.path().join(name));
         for dir in &dirs {
             std::fs::create_dir(dir).unwrap();
