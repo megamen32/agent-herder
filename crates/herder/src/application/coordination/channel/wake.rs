@@ -21,7 +21,6 @@ pub const FULL_CHARS: usize = super::model::MAX_TEXT_BYTES;
 /// Delays after a failed delivery; then the wake is given up and recorded.
 const RETRY_MS: [i64; 5] = [60_000, 300_000, 900_000, 1_800_000, 3_600_000];
 
-
 /// The delivery code for "it may have been sent".
 pub const OUTCOME_UNKNOWN: &str = "outcome_unknown";
 
@@ -227,9 +226,10 @@ pub enum Step {
     Retry(Pending),
 }
 
-/// Tells once per streak: the fourth refusal has just been counted.
+/// Refused for about 20 minutes. Also true for the refusal after that, in case
+/// the first letter about it could not be written; its nonce keeps it single.
 pub fn tell_unreachable(step: &Step) -> bool {
-    matches!(step, Step::Retry(Pending { failures: 4, .. }))
+    matches!(step, Step::Retry(pending) if pending.failures >= 4)
 }
 
 pub fn may_try(pending: Option<Pending>, now_ms: i64) -> bool {
@@ -252,7 +252,6 @@ pub fn after_delivery(pending: Option<Pending>, outcome: Result<(), &str>, now_m
         }),
         _ => Step::Record(Some(reason.into())),
     }
-
 }
 
 #[cfg(test)]

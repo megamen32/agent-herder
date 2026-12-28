@@ -132,7 +132,6 @@ struct Sending {
     pending: Option<Pending>,
 }
 
-
 /// Whether letters to a session that can wait stay for now.
 pub type Holds = Arc<dyn Fn(String, Waits) -> BoxFuture<'static, bool> + Send + Sync>;
 
@@ -309,7 +308,7 @@ impl Waker {
         let outcome = outcome.as_ref().copied().map_err(|reason| reason.as_str());
         let step = after_delivery(pending, outcome, now_ms);
         if tell_unreachable(&step) {
-            post_refusal_alert(store, &id, &due, outcome.as_deref(), now_ms);
+            tell_coordinator(store, &due, outcome.err().unwrap_or_default(), now_ms);
         }
         if let Err(reason) = &outcome {
             let what = if *reason == OUTCOME_UNKNOWN { "unconfirmed" } else { "failed" };
@@ -350,37 +349,26 @@ fn will_retry(step: &Step) -> bool {
     matches!(step, Step::Retry(_))
 }
 
-fn post_refusal_alert(
-    store: &ChannelStore,
-    id: &(String, String),
-    due: &TopicWake,
-    reason: Option<&str>,
-    now_ms: i64,
-) {
-    let reason = reason.unwrap_or("adapter refusal");
-    let hint = reason.to_ascii_lowercase().contains("browser").then_some(
-        " If the reason names the browser, look at systemctl --user status chrome-desktop on server-100.",
-    ).unwrap_or("");
-    let text = format!(
-        "Letters to {} have not arrived for about 20 minutes: {}. {} letters wait; herder keeps trying.{}",
-        id.1,
-        reason.chars().take(200).collect::<String>(),
-        due.letters.len(),
-        hint,
-    );
+/// Several topics wait for one member at once: the nonce keeps it to one letter.
+fn tell_coordinator(store: &ChannelStore, due: &TopicWake, reason: &str, now_ms: i64) {
+    let member = &due.wake.member;
+    let reason: String = reason.chars().take(200).collect();
     let notice = json!({
         "topic": "agent-herder",
-        "me": "herder-http",
+        "me": "herder",
         "to": ["coordinator@agent-herder"],
         "tag": "important",
-        "nonce": format!("unreachable:{}:{}", id.1, now_ms / 21_600_000),
-        "text": text,
+        "nonce": format!("unreachable:{member}:{}", now_ms / 21_600_000),
+        "text": format!(
+            "Letters to {member} have not arrived for about 20 minutes: {reason}. {} wait in topic {}; herder keeps trying for two hours. If the reason names the browser, see whether the browser of that profile runs at all.",
+            due.wake.letters.len(), due.topic,
+        ),
     });
     let sent = Context::now("wake-alert".into())
         .map_err(|error| error.to_string())
         .and_then(|ctx| mailbox::call(store, "mailbox_post", notice, &ctx).map(drop).map_err(str::to_owned));
     if let Err(error) = sent {
-        herder::qlog!("mailbox refusal alert not kept: {error}");
+        herder::qlog!("mailbox unreachable member={member} not told: {error}");
     }
 }
 
@@ -638,6 +626,34 @@ mod tests {
         assert!(will_retry(&Step::Retry(Pending { failures: 1, retry_at_ms: 10 })));
         assert!(!will_retry(&Step::Record(Some("adapter_refused".into()))));
         assert!(!will_retry(&Step::Record(None)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_member_no_letter_reaches_is_told_to_the_coordinator_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChannelStore::new(dir.path().join("mail"));
+        let call = |name, args| mailbox::call(&store, name, args, &Context::now("mcp:test".into()).unwrap()).unwrap();
+        let mut waker = Waker::default();
+        for topic in ["one", "two"] {
+            call("mailbox_join", json!({"topic": topic, "me": "dot", "session": "session:dot"}));
+            call("mailbox_post", json!({"topic": topic, "me": "lead", "to": ["dot"], "tag": "important", "text": "do it"}));
+        }
+        let told = || {
+            let file = std::fs::read_to_string(store.topic_path("agent-herder").unwrap()).unwrap_or_default();
+            file.matches("have not arrived").count()
+        };
+        for failures in 0..5 {
+            for topic in ["one", "two"] {
+                if failures > 0 {
+                    waker.pending.insert((topic.into(), "dot".into()), Pending { failures, retry_at_ms: 0 });
+                }
+            }
+            for _ in 0..2 {
+                waker.round(&store, true, |_| std::future::ready(Err("browser_before_send".into()))).await.unwrap();
+                while waker.settle(&store).await.unwrap() {}
+            }
+            assert_eq!(told(), usize::from(failures >= 3), "after {} refusals", failures + 1);
+        }
     }
 
     #[test]
