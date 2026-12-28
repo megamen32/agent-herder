@@ -23,7 +23,7 @@ use super::offers::missing_context;
 #[cfg(unix)]
 use super::worker_models::{self, WorkerModels};
 #[cfg(unix)]
-use super::{hand_out, lessons};
+use super::{hand_out, hand_out_member, lessons};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -86,6 +86,40 @@ struct ListArgs {
     /// The calling workflow follows the PR checks itself, so workers may answer
     /// the PR address instead of waiting for CI.
     follows_checks: Option<bool>,
+    /// The hand-out asks which member of a place of the mail is free.
+    hand: Option<HandArgs>,
+    /// The hand-out asks what an item given to a member says now.
+    watch: Option<WatchArgs>,
+}
+
+#[cfg(unix)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HandArgs {
+    topic: String,
+    id: String,
+    members: Vec<String>,
+    /// `session_messages` of the members, read by the caller.
+    #[serde(default)]
+    rooms: serde_json::Map<String, Value>,
+    prompt: String,
+    folder: String,
+}
+
+#[cfg(unix)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WatchArgs {
+    topic: String,
+    id: String,
+    member: String,
+    given_ms: i64,
+    letter_topic: String,
+    letter_seq: Option<u64>,
+    take_ms: Option<i64>,
+    quiet_ms: Option<i64>,
+    #[serde(default)]
+    reminded: bool,
 }
 
 /// The named topic, else the one of the working folder.
@@ -390,6 +424,27 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                 Some(topic) => vec![topic.clone()],
                 None => store.topics().map_err(io)?,
             };
+            let key = |id: &str| id.trim().to_lowercase();
+            if let Some(hand) = args.hand {
+                let mut channels = Vec::new();
+                for topic in store.topics().map_err(io)? {
+                    let Some(path) = store.topic_path(&topic) else { continue };
+                    if let Ok(channel) = store.read(&path) { channels.push((topic, channel)); }
+                }
+                let seen = hand_out_member::seen(&hand.members, &channels, &hand.rooms, ctx.now_ms);
+                let task = channels.iter().find(|(topic, _)| *topic == hand.topic).and_then(|(_, channel)| channel.tasks.get(&key(&hand.id)));
+                let pick = seen.iter().find(|seen| seen.why.is_none());
+                let letter = pick.zip(task).map(|(pick, task)| hand_out_member::letter(task, &hand.topic, &pick.id, &hand.prompt, &hand.folder));
+                return Ok(json!({"hand": {"seen": seen, "pick": pick, "letter": letter}}));
+            }
+            if let Some(watch) = args.watch {
+                let read = |topic: &str| store.read(&store.topic_path(topic).ok_or("invalid_topic")?).map_err(io);
+                let (channel, letters) = (read(&watch.topic)?, read(&watch.letter_topic)?);
+                let given = hand_out_member::Given { member: &watch.member, given_ms: watch.given_ms, letter_seq: watch.letter_seq,
+                    reminded: watch.reminded,
+                    take_ms: watch.take_ms.unwrap_or(hand_out_member::TAKE_MS), quiet_ms: watch.quiet_ms.unwrap_or(hand_out_member::QUIET_MS) };
+                return Ok(json!({"watch": hand_out_member::step(channel.tasks.get(&key(&watch.id)), &letters, &given, ctx.now_ms)}));
+            }
             if let Some(requested) = args.start {
                 let (models, _) = worker_models::file::read(store);
                 let models = super::worker_limits::for_start(store, models, ctx.now_ms / 1000);

@@ -343,6 +343,7 @@ fn recover_exact_create_after_unknown_delivery_never_recreates_or_resends() {
             )
             .unwrap(),
         RecoveredCreate::Created {
+            native_input: None,
             task_id: "create-task".into(),
             session: SessionRef("issued".into()),
             address: target.clone()

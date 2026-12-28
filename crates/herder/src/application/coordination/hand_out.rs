@@ -85,8 +85,11 @@ pub fn known_projects(store: &super::channel_store::ChannelStore, models: &Worke
 /// An item without a size, a folder or a place to run is left alone.
 pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<String>, channel: &Channel, topic: &str, models: &WorkerModels, parallel: usize, now_ms: i64, run: &str, follows_checks: bool, common: &[Lesson]) -> Vec<Start> {
     let of = |wanted| move |task: &&Task| standing(channel, task, now_ms) == wanted;
-    let ours = |task: &&Task| task.assignee.as_deref().is_some_and(is_hands);
-    let busy = channel.tasks.values().filter(of(Standing::Held)).filter(ours).count();
+    // An item given to a member of the mail counts as well, asked or taken.
+    let members: Vec<&String> = models.places.values().flat_map(|place| &place.members).collect();
+    let ours = |task: &&Task| task.assignee.as_deref().is_some_and(|who| is_hands(who) || members.iter().any(|m| *m == who));
+    let working = |task: &&Task| matches!(standing(channel, task, now_ms), Standing::Held | Standing::Asked);
+    let busy = channel.tasks.values().filter(working).filter(ours).count();
     let (chains, gains) = (chains(channel), gains(channel));
     let mut free: Vec<(&String, &Task)> = channel.tasks.iter().filter(|(_, task)| of(Standing::Free)(task)).collect();
     free.sort_by_key(|(key, _)| (gains.get(*key).copied(), Reverse(chains.get(*key).copied())));
@@ -108,6 +111,11 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
     free.into_iter().filter_map(start).take(parallel.saturating_sub(busy)).collect()
 }
 
+/// Parts of every worker's prompt that a member of the mail is told otherwise.
+pub(super) const WORK_PART: &str = "Work in the current folder and follow its AGENTS.md.";
+pub(super) const LIST_PART: &str = " and do not change the shared list; that is done for you";
+pub(super) const ANSWER_PART: &str = "Answer outcome done with a result others can build on (what changed, where, the output of the check). If you could not finish, answer outcome not_done and say in result what stopped you.";
+
 /// What the worker needs and nothing else.
 fn prompt(channel: &Channel, topic: &str, task: &Task, follows_checks: bool, advice: &str) -> String {
     let before = task.after.iter().filter_map(|id| channel.tasks.get(&id.trim().to_lowercase()));
@@ -121,10 +129,10 @@ fn prompt(channel: &Channel, topic: &str, task: &Task, follows_checks: bool, adv
         part("Results of the items before it:", Some(&left)),
         part("Said about this item earlier: ", task.goal.note.as_deref()),
         part("Learned from earlier items, where it fits this one:", Some(advice)),
-        Some("Work in the current folder and follow its AGENTS.md. Do only this item. Other agents work beside you: use your own git worktree and branch for changes. One check of the result is enough. Do not ask the owner and do not change the shared list; that is done for you.".into()),
+        Some(format!("{WORK_PART} Do only this item. Other agents work beside you: use your own git worktree and branch for changes. One check of the result is enough. Do not ask the owner{LIST_PART}.")),
         Some(format!("A PR begins its description with whose request it is: `Requested: item {topic}/{}, filed by {}`, then the owner's own words if the item quotes them, and one line on what the user gets.", task.id, task.goal.from)),
         follows_checks.then(|| "If the item ends in a PR, answer as soon as it is open and pushed, with its address (https://github.com/OWNER/REPO/pull/N) in pr. Do not wait for CI. Herder follows the checks and comes back if a check fails.".to_string()),
-        Some("Answer outcome done with a result others can build on (what changed, where, the output of the check). If you could not finish, answer outcome not_done and say in result what stopped you.".into()),
+        Some(ANSWER_PART.into()),
     ];
     parts.into_iter().flatten().collect::<Vec<_>>().join("\n\n")
 }
@@ -288,6 +296,17 @@ mod tests {
         let busy = file + &item("run", r#","size":"S","state":"active","assignee":"herder-hands-r0""#);
         assert_eq!(ids(&busy, "p", 2), ["first"]);
         assert!(ids(&busy, "p", 1).is_empty());
+    }
+
+    #[test]
+    fn an_item_given_to_a_member_of_the_mail_counts_in_parallel() {
+        let set: WorkerModels = serde_json::from_value(json!({"sizes":{"S":["Dot","GLM"]},"projects":{"p":{"folder":"/srv/p"}},
+            "places":{"Dot":{"members":["pro100-dot","maha-dot"]},"GLM":{"instance":"oc","model":"glm"}}})).unwrap();
+        let given = item("given", r#","size":"S","assignee":"maha-dot","at":"1970-01-01T00:00:00Z""#);
+        let file = item("a", r#","size":"S""#) + &item("b", r#","size":"S""#) + &given;
+        let starts = startable(configured, &fold(&file), "p", &set, 2, 0, "r1", false, &[]);
+        assert_eq!(starts.len(), 1, "{starts:?}");
+        assert_eq!(json!(starts[0].route), json!([{"members":["pro100-dot","maha-dot"]},{"instance":"oc","model":"glm"}]));
     }
 
     #[test]

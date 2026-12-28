@@ -1,5 +1,27 @@
 use super::*;
 impl BoundedFreshRootCreate for AhapOpenCode {
+    fn supports_child_create(&self) -> bool {
+        self.capabilities()["createInsideSession"] == true && self.client.supports("createSession")
+    }
+
+    fn create_child(&self, parent: &str, key: &str, prompt: &str) -> Result<crate::domain::adapter::NativeReceipt, SubmitError> {
+        if !self.supports_child_create() || !self.mutation_ready() || !valid_native_id(parent) {
+            return Err(SubmitError::DefinitelyNotSent { reason: "Cannot create inside this session".into() });
+        }
+        let options = json!({"parent":parent,"requestKey":key,"prompt":prompt,"cwd":self.cwd,
+            "name":crate::domain::session_title::session_title(None, Some(prompt), key)});
+        let row = self.client.call("createSession", json!({"options":options})).map_err(transport_failure)?;
+        if row["notSubmitted"] == true {
+            return Err(SubmitError::DefinitelyNotSent { reason:row["reason"].as_str().unwrap_or("Parent rejected").into() });
+        }
+        let unknown = || SubmitError::OutcomeUnknown {receipt:None, reason:"Missing child creation receipt".into()};
+        let id = row["id"].as_str().filter(|id| valid_native_id(id) && *id != parent).ok_or_else(unknown)?;
+        if row["parentThreadId"] != parent || row["harness"] != self.policy.harness { return Err(unknown()); }
+        Ok(crate::domain::adapter::NativeReceipt {
+            target: SessionAddress {instance:self.instance.clone(), native_session_id:id.into()},
+            native_id:row["nativeInputMessageId"].as_str().filter(|id| valid_native_id(id)).ok_or_else(unknown)?.into(),
+        })
+    }
     fn instance(&self) -> &InstanceRef {
         &self.instance
     }

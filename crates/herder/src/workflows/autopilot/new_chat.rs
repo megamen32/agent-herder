@@ -109,6 +109,7 @@ pub fn report(intent: &Intent) -> Option<Intent> {
 /// Pure: the create request of the new chat. The key makes a repeated request the same creation.
 fn request(instance: &str, key: &str, text: &str, model: Option<&str>) -> catalog::Request {
     catalog::Request::Create(catalog::Create::Create {
+        parent: None,
         on_complete: Some(catalog::OnComplete::None),
         sender: None,
         settings: None,
