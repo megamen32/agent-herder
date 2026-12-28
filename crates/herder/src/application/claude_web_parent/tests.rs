@@ -237,14 +237,10 @@ fn cli_sender_kills_a_stalled_noninteractive_command() {
 #[test]
 fn cli_sender_keeps_the_cloud_command_receipt_as_json() {
     let script = std::env::temp_dir().join(format!("herder-claude-sender-{}", std::process::id()));
-    crate::local_owner::test_support::write_executable(&script, "#!/bin/sh\nprintf '%s' '{\"ok\":true,\"session_id\":\"session_test\"}'\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    crate::local_owner::test_support::write_executable(
+        &script,
+        "#!/bin/sh\nprintf '%s' '{\"ok\":true,\"session_id\":\"session_test\"}'\n",
+    );
     let receipt = ClaudeCliCloudSessionSender {
         executable: script.to_string_lossy().into_owned(),
         config_dir: std::env::temp_dir(),
