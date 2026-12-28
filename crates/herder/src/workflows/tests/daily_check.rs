@@ -43,7 +43,9 @@ fn morning(at: i64, tasks: &Value, refused: bool) -> (Value, Value, String) {
                 }
                 ("sleep", _) => Value::Null,
                 // The search takes longer than one call: its answer is fetched under the id of the first.
-                ("mcp", _) if call.args["args"]["bezhands_continue"]["id"] == "q_1" => json!({"state": "done", "host_status": {"local": {"ok": true}}}),
+                ("mcp", _) if call.args["args"]["bezhands_continue"]["id"] == "q_1" => json!({"state": "done", "host_status": [{"host_id": "archive", "ok": true, "state": "ok", "error": null},
+                    {"host_id": "server-100", "ok": false, "state": "partial", "error": "index search timed out"},
+                    {"host_id": "server-88", "ok": !refused, "state": if refused { "error" } else { "ok" }, "error": if refused { json!("no route") } else { Value::Null }}]}),
                 ("mcp", _) => json!({"status": "working", "message": "3 hits so far", "next_call": {"name": "exec", "arguments":
                     {"code": r#"return await mcp.call("mcp:shell:server-100:grepmesh", "search", {"bezhands_continue":{"id":"q_1"}})"#}}}),
                 ("herder", Some("workflow_list")) => json!({"workflows": [{"name": "daily-check"}, {"name": "hand-out"}]}),
@@ -108,10 +110,11 @@ fn only_what_is_broken_now_becomes_an_item_and_says_what_failed() {
         {"id": "archive-finished-workers", "from": "a", "state": "blocked", "note": "Waits for OpenCode after 2.6.7", "at": iso(at - 2 * DAY)},
     ]), true);
     let faults = result["faults"].as_object().unwrap();
-    assert_eq!(faults.keys().collect::<Vec<_>>(), ["failed-hand-out", "search_sessions"], "{result}");
+    assert_eq!(faults.keys().collect::<Vec<_>>(), ["failed-hand-out", "meshFailures", "search_sessions"], "{result}");
+    assert_eq!(faults["meshFailures"], "meshFailures: server-88 (no route)");
     let search = faults["search_sessions"].as_str().unwrap();
     assert!(search.contains(r#"herder search_sessions {"query":"daily-check"} failed twice"#) && search.contains("source_unavailable"), "{search}");
     let text = letter["text"].as_str().unwrap();
     assert!(text.contains("waiting: archive-finished-workers (Waits for OpenCode after 2.6.7)"), "{text}");
-    assert!(text.contains("undelivered: 2 (yesterday —)") && text.contains("hosts: 1 "), "{text}");
+    assert!(text.contains("undelivered: 2 (yesterday —)") && text.contains("GrepMesh out of time on server-100 (index search timed out)"), "{text}");
 }

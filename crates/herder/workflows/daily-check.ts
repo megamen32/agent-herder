@@ -69,12 +69,9 @@ export default async function main() {
     try { return await run(); } catch { await sleep(30000); }
     try { await run(); } catch (e) { faults[key] = `${key}: ${call} failed twice, last at ${iso(Number(await now()))}: ${reason(e)}`; }
   };
+  const notes: string[] = [];
   let previous: any, tasks: any[] | undefined, waiting: any[] = [];
   await probe('baseline', 'state.get', async () => { previous = await state.get(yesterday); });
-  const count = (key: string, n: number) => {
-    metrics[key] = n;
-    if (n) faults[key] = `${key}: ${n}`;
-  };
   await probe('tools', 'tools/list over the MCP address of ~/.codex/config.toml', async () => {
     const n = metrics.tools = Number(await python(tools));
     if (!n || n < previous?.tools) faults.tools = `tools: ${n}, yesterday ${previous?.tools ?? 'unknown'}`;
@@ -145,18 +142,21 @@ export default async function main() {
     };
     let r = await call('search',{query:'nightly-live-path.ts',hosts:'*',mode:'literal',max_matches:3,wait_ms:3000});
     if (r.state === 'running') r = await call('search_status',{job_id:r.job_id});
-    const hosts = Object.entries(r.host_status ?? {});
+    const hosts: any[] = r.host_status ?? [];
     if (!hosts.length || r.state === 'running' || r.error) throw Error(`no full answer: ${JSON.stringify(r.error ?? r.message ?? r.state ?? r.status)}`);
     metrics.hosts = hosts.length;
-    const bad = hosts.filter(([,v]:any) => v.ok === false || v.error);
-    count('meshFailures',bad.length);
-    if (bad.length) faults.meshFailures += ` hosts: ${bad.map(([host])=>host).join(', ')}`;
+    const told = (rows: any[]) => rows.map(h => `${h.host_id} (${reason(h.error ?? h.state)})`).join(', ');
+    // A partial host answered, but ran out of its time for so wide a search: told in the letter, no repair item.
+    const partial = hosts.filter(h => h.state === 'partial'), bad = hosts.filter(h => !h.ok && !partial.includes(h));
+    metrics.meshPartial = partial.length;
+    if (partial.length) notes.push(`GrepMesh out of time on ${told(partial)}`);
+    metrics.meshFailures = bad.length;
+    if (bad.length) faults.meshFailures = `meshFailures: ${told(bad)}`;
   });
   const fresh = metrics.uptimeSec < 900 ? ['cpuPercent','rssKiB'] : [];
   const lines = Object.entries(metrics).map(([key,n]) => `${key}: ${n} (${fresh.includes(key) ? 'just restarted' : `yesterday ${previous?.[key] ?? '—'}`})`);
   if (waiting.length) lines.push(`waiting: ${waiting.map(t => `${t.id} (${t.note.trim().slice(0,120)})`).join('; ')}`);
   // If the list failed, defer writes until open items can be checked again.
-  const notes: string[] = [];
   if (!tasks) notes.push('Open items unavailable; filing deferred.');
   else for (const [key,detail] of Object.entries(faults)) {
     const prefix = `${me}-${key}-`;

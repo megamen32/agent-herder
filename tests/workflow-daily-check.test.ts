@@ -10,7 +10,7 @@ test('one item per open fault, independent probes and a letter even on recovery'
   vi.stubGlobal('state', { get: (k: string) => saved.get(k), set: (k: string,v: any) => saved.set(k,v) });
   vi.stubGlobal('exec', async ({argv}: any) => ({exitCode:0, stdout:argv[0] === 'ps' ? '2 1024 3600' : argv.length === 7 ? '{"failed":{},"unconfirmed":0}' : '100'}));
   vi.stubGlobal('sleep', async () => null);
-  const mesh = vi.fn(async () => ({host_status:{local:{state:'done'}}}));
+  const mesh = vi.fn(async () => ({host_status:[{host_id:'local',ok:true,state:'ok'}]}));
   vi.stubGlobal('mcp', mesh);
   vi.stubGlobal('herder', async (name: string, args: any) => {
     if (name === 'session_list' && broken) throw Error('timeout');
