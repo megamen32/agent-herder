@@ -166,7 +166,7 @@ fn opening_sites(by_site: &mut HashMap<Site, (u64, u64)>) -> String {
 }
 
 fn pool_line(s: Stats, opening_sites: &str, refusal_sites: &str) -> String {
-    let openings = (!opening_sites.is_empty()).then(|| format!(" writer_sites={opening_sites}")).unwrap_or_default();
+    let openings = (!opening_sites.is_empty()).then(|| format!(" open_sites={opening_sites}")).unwrap_or_default();
     let refusals = (!refusal_sites.is_empty()).then(|| format!(" writer_try_busy_sites={refusal_sites}")).unwrap_or_default();
     format!("authority operation=pool reader_opens={} writer_opens={} reuses={} waits={} timeouts={} writer_try_busy={}{}{}", s.reader_opens, s.writer_opens, s.reuses, s.waits, s.timeouts, s.writer_try_busy, openings, refusals)
 }
