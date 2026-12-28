@@ -1,11 +1,12 @@
 use super::*;
 use sources::{append, files};
 use std::path::PathBuf;
+mod history;
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct State {
-    seq: u64,
-    checked: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history: Option<history::History>,
     side_offsets: BTreeMap<String, u64>,
     seen: BTreeSet<String>,
     last: BTreeMap<String, [f64; 5]>,
@@ -138,7 +139,7 @@ pub(super) fn update(
     today: i64,
     count: &mut usize,
     issues: &mut Vec<&'static str>,
-    events: &mut impl FnMut(&str, u64) -> Option<(Vec<Value>, bool)>,
+    events: &mut impl FnMut(&str, Option<&str>) -> Option<Value>,
 ) {
     let mut paths = BTreeMap::new();
     let mut workers = BTreeMap::new();
@@ -210,12 +211,12 @@ pub(super) fn update(
         .collect::<Vec<_>>();
     web.sort_by_key(|(id, row)| {
         (
-            cache.get(*id).map_or(0, |c| c.claude.checked),
+            history::priority(cache.get(*id), first),
             std::cmp::Reverse(row["lastActivity"].as_str()),
         )
     });
     let mut seen = BTreeSet::new();
-    let mut attempts = 0;
+    let mut budget = 4;
     for (id, row) in web {
         if !seen.insert(id)
             || row["lastActivity"]
@@ -227,32 +228,10 @@ pub(super) fn update(
         }
         let c = cache.entry(id.into()).or_default();
         let node = nodes.get_mut(id).unwrap();
-        let mut more = true;
-        if attempts < 4 {
-            c.claude.checked = chrono::Utc::now().timestamp_millis();
-            attempts += 1;
-        }
-        if let Some((page, partial)) = events(id, c.claude.seq) {
-            more = partial;
-            for v in page {
-                let Some(seq) = v["sequence_num"]
-                    .as_u64()
-                    .or_else(|| v["sequence_num"].as_str()?.parse().ok())
-                else {
-                    more = true;
-                    break;
-                };
-                if seq <= c.claude.seq {
-                    continue;
-                }
-                consume(c, &v, (today - 6) * 86400);
-                c.claude.seq = seq;
-                *count += 1;
-            }
-        }
-        if more {
-            node.missing
-                .insert("часть расхода Claude не видна: остались события".into());
+        if let Some(reason) = history::read(c, first, today, &mut budget, count, |cursor| {
+            events(id, cursor)
+        }) {
+            node.missing.insert(reason.into());
         }
         if c.claude.agents {
             node.missing
