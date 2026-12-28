@@ -4,6 +4,14 @@ pub(super) fn cloud_callback(record: &Record) -> bool {
     record.item.parent.0.starts_with("claude-web:")
 }
 
+/// A durable cloud dispatch whose receipt is ambiguous must never be sent
+/// again. The legacy `None` state still needs the store-time compatibility
+/// check in `acquire_lease`; this pure predicate is the safe fast path shared
+/// by discovery and leasing.
+pub(super) fn must_refuse_unsettled_cloud(record: &Record) -> bool {
+    cloud_callback(record) && record.cloud_dispatch_unsettled == Some(true)
+}
+
 pub(super) fn completed_outcome(receipt: Option<&str>) -> &'static str {
     match receipt {
         Some(code) if crate::application::claude_web_parent::session_refused(code) => "failed",
