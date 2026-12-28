@@ -5,6 +5,7 @@ mod claude;
 mod codex;
 pub mod logins;
 mod minimax;
+mod minimax_login;
 mod omniroute;
 pub(super) mod usage;
 pub(super) use usage::claude_reset_ms;
@@ -24,6 +25,7 @@ pub struct Endpoints {
     pub codex: String,
     pub zai: String,
     pub minimax: String,
+    pub minimax_account: String,
 }
 
 impl Default for Endpoints {
@@ -33,6 +35,7 @@ impl Default for Endpoints {
             codex: "https://chatgpt.com".into(),
             zai: "https://api.z.ai".into(),
             minimax: "https://platform.minimax.io".into(),
+            minimax_account: "https://account.minimax.io".into(),
         }
     }
 }
