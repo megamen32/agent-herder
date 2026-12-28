@@ -4,6 +4,17 @@ export const on = { cron: '0 6 * * *' };
 const day = 86400000;
 const topic = 'agent-herder', me = 'daily-check';
 const owner = 'opencode-noticeplace-local';
+// The sandbox has no Date: UTC time of an epoch ms, as the items carry it (civil-from-days).
+export function iso(ms: number) {
+  const days = Math.floor(ms / day), z = days + 719468, era = Math.floor(z / 146097), doe = z - era * 146097;
+  const yoe = Math.floor((doe - Math.floor(doe / 1460) + Math.floor(doe / 36524) - Math.floor(doe / 146096)) / 365);
+  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100)), mp = Math.floor((5 * doy + 2) / 153);
+  const month = mp < 10 ? mp + 3 : mp - 9, year = yoe + era * 400 + (month <= 2 ? 1 : 0), rest = ms - days * day;
+  const pad = (n: number, size = 2) => String(Math.floor(n)).padStart(size, '0');
+  return `${pad(year, 4)}-${pad(month)}-${pad(doy - Math.floor((153 * mp + 2) / 5) + 1)}`
+    + `T${pad(rest / 3600000)}:${pad(rest / 60000 % 60)}:${pad(rest / 1000 % 60)}.${pad(rest % 1000, 3)}Z`;
+}
+const moscowDay = (ms: number) => iso(ms + 10800000).slice(0,10);
 const parsed = (v: any) => typeof v === 'string' ? JSON.parse(v) : v;
 
 // Keep credentials and letter contents outside the workflow journal. Only counts leave the process.
@@ -33,8 +44,8 @@ async function local(argv: string[]) {
 
 export default async function main() {
   const time = Number(await now()), since = time - day;
-  const date = new Date(time + 10800000).toISOString().slice(0,10);
-  const yesterday = new Date(since + 10800000).toISOString().slice(0,10);
+  const date = moscowDay(time);
+  const yesterday = moscowDay(since);
   const metrics: Record<string, number> = {}, faults: Record<string,string> = {};
   const probe = async (key: string, run: () => Promise<void>) => {
     try { await run(); } catch { faults[key] = `${key}: 1 failed probe`; }
@@ -57,7 +68,7 @@ export default async function main() {
       if (ms > 5000) faults[name] = `${name}: ${ms} ms (>5000)`;
       if (name === 'goal_list') {
         tasks = result.tasks.filter((t:any) => !['done','cancelled'].includes(t.state));
-        const stale = tasks!.filter(t => Date.parse(t.at) <= since);
+        const stale = tasks!.filter(t => t.at <= iso(since));
         metrics.stale = stale.length;
         const unattended = stale.filter(t => t.from !== me);
         if (unattended.length) faults.stale = `${unattended.length} unchanged for 24h: ${unattended.slice(0,5).map(t=>t.id).join(', ')}`;
