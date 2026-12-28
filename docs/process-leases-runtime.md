@@ -49,13 +49,13 @@ The following observations were made on server-100 on 2026-11-13. Re-read the se
 
 After the Hub restart, a read-only check observed compat PID 1954122 and native core PID 1954772, with the core directly parented by that compat. Their exact executable paths, profile arguments, selector environment and core digest matched the baseline. Earlier PIDs 2606612 and 2607240 no longer existed. These numbers are historical observations, not rollout inputs.
 
-Use process-leases-rollout.py inspect to verify freshly observed PIDs. It checks UID, Linux boot ID, process start ticks, parent relation, the executable through /proc, exact trusted-profile arguments, selected configuration, and stable identity before and after the read. It does not print arbitrary environment values.
+Use the current release entry point and its read-only receipts to verify freshly observed PIDs. Historical Python rollout commands are retired.
 
 Do not use rollout-mcp-child.py for this release. That helper addresses an older TypeScript child. Preserve the separately retained local main change 98593d9c; an older checkout must not replace newer installed components.
 
 ## Candidate contract
 
-deploy/fleet/process-leases-candidate.py builds and checks a clean committed source tree. Its install and rollback functions require an in-process admission from the continuously held rollout coordinator. Calling those commands directly does not bypass release ownership.
+The current release entry point builds and checks a clean committed source tree under its normal admission. Direct ad-hoc installation remains unsupported.
 
 A candidate contains:
 
