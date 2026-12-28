@@ -12,19 +12,22 @@ use std::{
 fn the_hand_out_works_on_the_shared_list_itself() {
     let f = Fixture::new_in(&std::env::temp_dir());
     let models = json!({"sizes":{"S":["Off","Nobody"]},"off":["Off"],
-        "projects":{"plan":{"folder":f.root,"handOut":true},"manual":{"folder":f.root}},
+        "projects":{"manual":{"folder":f.root,"handOut":false}},
         "places":{"Off":{"instance":"disabled"},"Nobody":{"instance":"no-such-instance","model":"none"}}});
     fs::create_dir(f.root.join("channels")).unwrap();
     fs::write(f.root.join("channels/worker-models.json"), models.to_string()).unwrap();
     let (_server, mut owner, _) = start_opencode_fixture(&f);
     let mut call = |name: &str, args| call_opencode_fixture(&mut owner.0, name, args);
-    let filed = call("goal_set", json!({"me":"lead","topic":"plan","id":"one","text":"do it","size":"S","state":"open"}));
+    let filed = call("goal_set", json!({"me":"lead","topic":"plan","cwd":f.root,"id":"one","text":"do it","size":"S","state":"open"}));
     assert_eq!(filed["task"]["standing"], "free", "{filed}");
-    call("goal_set", json!({"me":"lead","topic":"manual","id":"two","text":"wait","size":"S","state":"open"}));
+    call("goal_set", json!({"me":"lead","topic":"plan","id":"one","note":"still ready"}));
+    let manual = call("goal_set", json!({"me":"lead","topic":"manual","id":"two","text":"wait","size":"S","state":"open"}));
+    assert!(manual["task"]["notStarted"].as_str().unwrap().contains("off"));
     assert_eq!(call("goal_list", json!({"topic":"manual","start":100}))["start"][0]["id"], "two");
     let list = call("goal_list", json!({"start":100}));
     let starts = list["start"].as_array().unwrap();
     assert_eq!(starts.len(), 1, "{list}");
+    assert_eq!(starts[0]["folder"], json!(f.root));
     assert_eq!(starts[0]["topic"], "plan");
     assert_eq!(starts[0]["route"], json!([{"instance":"no-such-instance","model":"none"}]));
     // The same source without its schedule, so that only this run takes the item.

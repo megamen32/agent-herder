@@ -36,11 +36,13 @@ pub struct Place {
     pub model: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Project {
-    #[serde(default, rename = "handOut", skip_serializing_if = "std::ops::Not::not")]
+    #[serde(rename = "handOut", skip_serializing_if = "is_enabled")]
     pub hand_out: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parallel: Option<usize>,
     /// Lists that replace the common ones.
     #[serde(default)]
     pub sizes: Lists,
@@ -51,6 +53,14 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
 }
+
+impl Default for Project {
+    fn default() -> Self {
+        Self { hand_out: true, parallel: None, sizes: Lists::default(), without: vec![], folder: None }
+    }
+}
+
+fn is_enabled(value: &bool) -> bool { *value }
 
 fn default_parallel() -> usize {
     5
@@ -103,7 +113,7 @@ pub fn tidy(models: WorkerModels) -> WorkerModels {
     let mut sizes = WorkerModels::default().sizes;
     sizes.extend(lists(models.sizes));
     let projects = models.projects.into_iter().filter_map(|(name, project)| {
-        let project = Project { hand_out: project.hand_out, sizes: lists(project.sizes), without: names(project.without), folder: filled(project.folder) };
+        let project = Project { hand_out: project.hand_out, parallel: project.parallel.map(|n| n.max(1)), sizes: lists(project.sizes), without: names(project.without), folder: filled(project.folder) };
         (project != Project::default()).then_some((topic_for_workspace(&name)?, project))
     });
     let places = models.places.into_iter().filter_map(|(name, place)| {
@@ -193,10 +203,13 @@ mod tests {
         let saved = serde_json::to_value(old).unwrap();
         assert!(saved.get("parallel").is_none() && saved.get("off").is_none());
         assert!(saved["projects"]["p"].get("handOut").is_none());
-        let set = models(json!({"parallel":0,"off":[" Dot "],"projects":{"p":{"handOut":true},
+        let set = models(json!({"parallel":0,"off":[" Dot "],"projects":{"p":{"handOut":true,"parallel":0},"disabled":{"handOut":false},
             "q":{"sizes":{"S":["Dot","Dot Plus"]}}}}));
         assert_eq!(set.parallel, 1);
         assert!(set.projects["p"].hand_out);
+        assert_eq!(set.projects["p"].parallel, Some(1));
+        assert!(json!(set)["projects"]["p"].get("handOut").is_none());
+        assert_eq!(json!(set)["projects"]["disabled"]["handOut"], false);
         assert_eq!(for_item(&set, "q", Size::S), ["Dot Plus"]);
         assert_eq!(set.projects["q"].sizes[&Size::S], ["Dot", "Dot Plus"]);
     }

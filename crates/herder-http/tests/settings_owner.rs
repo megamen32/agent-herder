@@ -114,7 +114,7 @@ async fn mounted_owner_settings() {
 
     let endpoint = format!("{origin}/api/settings/worker-models");
     let wanted = json!({"sizes":{"S":["Dot"]},"off":["Dot"],"parallel":3,
-        "projects":{"x":{"without":["GPT"]},"plan":{"handOut":true}},
+        "projects":{"x":{"without":["GPT"]},"plan":{"handOut":true,"parallel":2}},
         "places":{"Dot":{"instance":"oc","model":"unknown/dot"}}});
     let put = || client.put(&endpoint).json(&wanted);
     assert_eq!(put().send().await.unwrap().status(), 403);
@@ -124,7 +124,8 @@ async fn mounted_owner_settings() {
     assert_eq!(read["models"]["sizes"]["S"], json!(["Dot"]));
     assert_eq!(read["models"]["off"], json!(["Dot"]));
     assert_eq!(read["models"]["parallel"], 3);
-    assert_eq!(read["models"]["projects"]["plan"]["handOut"], true);
+    assert!(read["models"]["projects"]["plan"].get("handOut").is_none());
+    assert_eq!(read["knownProjects"]["plan"]["openSized"], 0);
     assert_eq!(read["models"]["projects"]["x"]["without"], json!(["GPT"]));
     assert!(root.path().join(".local/state/agent-herder/channels/worker-models.json").is_file());
 

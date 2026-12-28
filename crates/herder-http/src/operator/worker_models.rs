@@ -37,8 +37,10 @@ fn unavailable() -> (StatusCode, Json<Value>) {
 }
 
 async fn read(State(store): State<Store>) -> Answer {
-    let (models, problem) = file::read(&store.ok_or_else(unavailable)?);
-    Ok(Json(json!({"models": models, "problem": problem})))
+    let store = store.ok_or_else(unavailable)?;
+    let (models, problem) = file::read(&store);
+    let known = herder::application::coordination::hand_out::known_projects(&store, &models).map_err(|_| unavailable())?;
+    Ok(Json(json!({"models": models, "problem": problem, "knownProjects": known})))
 }
 
 async fn limits(State(store): State<Store>, Extension(cache): Extension<Cache>) -> Answer {

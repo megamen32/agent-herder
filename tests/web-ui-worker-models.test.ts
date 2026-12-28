@@ -40,7 +40,19 @@ test("pointer drag, arrows, global switch and inherited project list", () => {
   expect(change).toHaveBeenLastCalledWith({ ...models, off: ["A"] });
   find(Cards({ models: override, change, limits: {}, project: "app" }), "Вернуть общий список").onClick();
   expect(change).toHaveBeenLastCalledWith(models);
-  expect(find(Editor({ models, change, limits: {} }), "Раздавать дела: app").disabled).toBe(true);
+});
+
+test("discovered projects inherit defaults and only edited projects are saved", () => {
+  const change = vi.fn();
+  const knownProjects = { fresh: { openSized: 2 }, other: { openSized: 1, folder: "/other" } };
+  const editor = Editor({ models, change, limits: {}, knownProjects });
+  const toggle = find(editor, "Раздавать дела: fresh");
+  expect(toggle.checked).toBe(true);
+  expect(toggle.disabled).toBeFalsy();
+  expect(find(editor, "Папка: other").placeholder).toBe("/other");
+  expect(change).not.toHaveBeenCalled();
+  toggle.onChange({ target: { checked: false } });
+  expect(change).toHaveBeenCalledWith({ ...models, projects: { ...models.projects, fresh: { sizes: {}, handOut: false } } });
 });
 
 test("failed save keeps the complete draft for retry", async () => {

@@ -455,7 +455,7 @@ pub(super) struct GoalList {
     cwd: Option<String>,
     /// Also done and cancelled goals.
     all: Option<bool>,
-    /// Items to start now in the selected topic or, without topic/cwd, all handOut projects, with at most min(start, parallel) in work per project.
+    /// Items to start now in the selected topic or, without topic/cwd, every project except those with handOut false, with at most min(start, parallel) in work per project.
     start: Option<u32>,
     /// The calling workflow follows the PR checks itself, so the worker is
     /// asked to answer the PR address instead of waiting for CI.
