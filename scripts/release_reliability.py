@@ -119,8 +119,8 @@ def is_letter(entry):
 
 
 def offer_end(text, at):
-    """When the offer ends by its own words, `until 09:06 МСК 25.12`; that minute counts to its end."""
-    said = re.search(r"until (\d\d):(\d\d) МСК (\d\d)\.(\d\d)", text)
+    """When the offer ends by its own words, `until 09:06 MSK 25.12` (`МСК` before 29.12.2026); that minute counts to its end."""
+    said = re.search(r"until (\d\d):(\d\d) (?:MSK|МСК) (\d\d)\.(\d\d)", text)
     if not said:
         return at + OFFER_MS
     hour, minute, day_of, month = map(int, said.groups())

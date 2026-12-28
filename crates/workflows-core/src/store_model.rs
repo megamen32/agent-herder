@@ -33,6 +33,22 @@ pub struct WorkflowDefinition {
     /// True only for the definitions compiled into the binary.
     #[serde(default)]
     pub builtin: bool,
+    /// Kind: `None` (not recorded) and `0` are permanent; `N` keeps a temporary one N days unused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_days: Option<u32>,
+    /// Last manual run; it prolongs a temporary workflow without a new revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_at_ms: Option<u64>,
+}
+
+impl WorkflowDefinition {
+    pub fn lifetime(&self, now_ms: u64) -> crate::lifetime::Lifetime {
+        crate::lifetime::lifetime(self.keep_days, self.updated_at_ms, self.used_at_ms, now_ms)
+    }
+
+    pub fn is_archived(&self, now_ms: u64) -> bool {
+        self.lifetime(now_ms).is_archived()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -193,6 +209,46 @@ mod tests {
         for (revision, ok) in [(None, true), (Some(4), true), (Some(3), false)] {
             assert_eq!(check_state_lifetime(&file, "w", revision).is_ok(), ok);
         }
+    }
+
+    /// The definition exactly as herder wrote it before workflow kinds existed.
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct DefinitionBeforeKinds {
+        name: String,
+        source: String,
+        triggers: Option<Vec<WorkflowTrigger>>,
+        #[serde(default)]
+        revision: u64,
+        #[serde(default)]
+        updated_at_ms: u64,
+        #[serde(default)]
+        builtin: bool,
+    }
+
+    /// The new fields live inside definitions, so the top level keeps its exact shape.
+    #[derive(Debug, Deserialize)]
+    struct FileBeforeKinds {
+        workflows: Vec<DefinitionBeforeKinds>,
+        revisions: Vec<WorkflowRevision>,
+    }
+
+    #[test]
+    fn stores_open_across_a_rollback_with_and_without_kinds() {
+        let mut file = WorkflowFile::default();
+        let definition = |keep_days, used_at_ms| WorkflowDefinition {
+            name: "w".into(), source: "s".into(), triggers: None, revision: 2, updated_at_ms: 7,
+            builtin: false, keep_days, used_at_ms,
+        };
+        file.workflows = vec![definition(Some(14), Some(9)), definition(None, None)];
+        let new_text = serde_json::to_string(&file).unwrap();
+        let old: FileBeforeKinds = serde_json::from_str(&new_text).expect("older herder reads a new store");
+        assert_eq!(old.workflows[0].revision, 2);
+        assert!(old.revisions.is_empty());
+        let old_text = serde_json::to_string(&json!({"workflows": [old.workflows[1]]})).unwrap();
+        let read: WorkflowFile = serde_json::from_str(&old_text).expect("new herder reads an old store");
+        assert_eq!(read.workflows, vec![definition(None, None)]);
+        let unset = serde_json::to_value(definition(None, None)).unwrap();
+        assert!(unset.get("keep_days").is_none() && unset.get("used_at_ms").is_none(), "{unset}");
     }
 
     #[test]
