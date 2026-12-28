@@ -99,7 +99,8 @@ impl Work {
         }
         for task in channel.tasks.values() {
             let (author, at) = (&task.goal.from, moved(&task.goal));
-            let others = task.assignee.as_deref().is_some_and(|who| key(channel, who) != key(channel, author));
+            // Closing names the closer; an item left without anybody may be anyone's.
+            let others = task.assignee.as_deref().is_none_or(|who| key(channel, who) != key(channel, author));
             if task.goal.state.open() {
                 sign(author, Signs { holds: Some(at), ..Signs::default() });
             } else if others {

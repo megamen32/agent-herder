@@ -78,11 +78,13 @@ fn whoever_filed_an_item_hears_that_it_was_closed() {
     let line = |from: &str, id: &str, state: &str, hour: i64| format!(
         r#"{{"type":"task","from":"{from}","id":"{id}","text":"x","state":"{state}","at":"{}"}}"#, at(hour));
     let filed = |id: &str, state: &str, hour: i64| [line("b", id, "open", 70), line("w", id, "active", 71), line("w", id, state, hour)].join("\n");
+    let nobody = |hour: i64| line("w", "a", "done", hour).replace("\"at\"", "\"assignee\":\"\",\"at\"");
     let own = || item("own", "done", 99);
     // (lines, finished)
     for (lines, done) in [
         (vec![filed("a", "done", 98)], false),
         (vec![filed("a", "done", 98), own()], false),
+        (vec![line("b", "a", "open", 70), nobody(98), own()], false),
         (vec![filed("a", "done", 98), own(), filed("k", "active", 98)], false),
         (vec![filed("a", "done", 90), own()], true),
         (vec![filed("a", "done", 90), own(), filed("k", "active", 80)], false),
