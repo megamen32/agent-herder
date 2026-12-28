@@ -369,6 +369,7 @@ impl Reservation {
             if db.is_some() {
                 state.stats.reuses += 1;
             } else {
+                let state = &mut *state;
                 note_opening(&mut state.stats, &mut state.openings_by_site, self.site, read);
             }
             let s = state.stats;
@@ -585,7 +586,6 @@ fn site_reports_order_and_reset_for_refusals_and_openings() {
     assert!(openings.is_empty());
     assert_eq!(pool_line(Stats::default(), "", ""), "authority operation=pool reader_opens=0 writer_opens=0 reuses=0 waits=0 timeouts=0 writer_try_busy=0");
 }
-
 
 #[test]
 fn opening_site_counts_only_real_opens() {
