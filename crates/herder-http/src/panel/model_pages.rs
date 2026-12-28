@@ -7,14 +7,16 @@ pub(super) async fn for_panel(panel: &Panel, instance: &str) -> Result<Value, Er
     loop {
         let mut page = panel.call("discover_models", args.clone()).await?;
         ids.extend(model_ids(&page));
-        let Some(next) = page["next_cursor"].as_u64() else {
+        if page["next_cursor"].is_null() {
             page["models"] = json!(ids);
             return Ok(page);
-        };
-        if next <= args["cursor"].as_u64().unwrap_or(0) {
+        }
+        let next = page["next_cursor"].as_str().and_then(|cursor| cursor.parse::<usize>().ok());
+        let previous = args["cursor"].as_str().and_then(|cursor| cursor.parse::<usize>().ok()).unwrap_or(0);
+        if !next.is_some_and(|next| next > previous) {
             return Err(super::error(super::StatusCode::BAD_GATEWAY, "invalid model cursor"));
         }
-        args["cursor"] = json!(next);
+        args["cursor"] = page["next_cursor"].clone();
     }
 }
 

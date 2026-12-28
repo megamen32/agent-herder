@@ -13,10 +13,24 @@ fn native_pages_are_bounded_even_without_routed_models() {
     let catalog = json!({"models":rows});
     let first = page(catalog.clone(), |_| true, None, false, 20, 0);
     assert_eq!(first["models"].as_array().unwrap().len(), 20);
-    assert_eq!(first["next_cursor"], 20);
+    assert_eq!(first["next_cursor"], "20");
     let last = page(catalog, |_| true, None, false, 20, 20);
     assert_eq!(last["models"][0]["id"], "m20");
     assert!(last.get("next_cursor").is_none());
+}
+
+#[test]
+fn name_lookup_is_small_and_searches_hidden_rows_without_a_cursor() {
+    let rows: Vec<_> = (0..320).map(|i| json!({"id":format!("router/model-{i:03}"),"contextTokens":128000,"outputTokens":16000})).collect();
+    let old = json!({"models":rows.iter().map(|row| row["id"].clone()).collect::<Vec<_>>(),"modelDetails":rows});
+    let catalog = json!({"models":rows});
+    let found = page(catalog, |_| false, Some("MODEL-319"), false, 20, 0);
+    assert_eq!(found["models"], json!([{"id":"router/model-319","contextTokens":128000,"outputTokens":16000}]));
+    assert!(found["next_cursor"].is_null());
+    let before = serde_json::to_vec(&old).unwrap().len();
+    let after = serde_json::to_vec(&found).unwrap().len();
+    eprintln!("synthetic 320-model JSON payload before={before} bytes after={after} bytes");
+    assert!(after < before / 10);
 }
 
 const FAKE: &str = r#"
@@ -129,6 +143,9 @@ async fn discover_models_does_not_wait_for_the_shared_message_reader() {
     assert_eq!(first["models"][3]["id"], "router/other-0");
     let next = query(&models, &policy, json!({"include_all":true,"limit":4,"cursor":first["next_cursor"]})).await;
     assert_eq!(next["models"][0]["id"], "router/other-1");
+    let invalid = query(&models, &policy, json!({"cursor":"nope"})).await;
+    assert_eq!(invalid["code"], "invalid_cursor");
+    assert_eq!(invalid["effect"], "none");
     let found = query(&models, &policy, json!({"name":"OTHER-79"})).await;
     assert_eq!(found["models"], json!([{"id":"router/other-79"}]));
     let _ = std::fs::remove_dir_all(&root);

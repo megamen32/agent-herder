@@ -138,6 +138,12 @@ impl Reader {
                 json!({"code":"owner_profile_mismatch","effect":"none"}),
             ));
         }
+        let cursor = match cursor.as_deref().map(str::parse::<usize>).transpose() {
+            Ok(cursor) => cursor.unwrap_or(0),
+            Err(_) => return Some(CallToolResult::structured_error(
+                json!({"code":"invalid_cursor","effect":"none"}),
+            )),
+        };
         let mut value = self.1.observe_dynamic(&policy.harness, self.0.read()).await;
         value["instance_ref"] = json!(instance_ref);
         value["node_ref"] = json!(policy.instance.node.0);
@@ -146,7 +152,7 @@ impl Reader {
             _ => |_| true,
         };
         Some(CallToolResult::structured(page(value, native, name.as_deref(),
-            include_all.unwrap_or(false), limit.unwrap_or(20), cursor.unwrap_or(0))))
+            include_all.unwrap_or(false), limit.unwrap_or(20), cursor)))
     }
 }
 
@@ -173,7 +179,7 @@ fn page(mut value: Value, native: fn(&str) -> bool, name: Option<&str>, all: boo
         value["hint"] = json!("Omit name and set include_all=true to list all models.");
     }
     if more {
-        value["next_cursor"] = json!(end);
+        value["next_cursor"] = json!(end.to_string());
     }
     value
 }

@@ -36,8 +36,8 @@ actions!(Discover {
         include_all: Option<bool>,
         /// Page size (default 20, maximum 100).
         limit: Option<usize>,
-        /// next_cursor from the previous page with the same filters.
-        cursor: Option<usize>,
+        /// Opaque next_cursor string from the previous page with the same filters.
+        cursor: Option<String>,
     },
     Projects { instance_ref: Option<String> },
     Extensions {
