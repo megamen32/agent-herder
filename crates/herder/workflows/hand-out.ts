@@ -50,6 +50,12 @@ export function advance(f: Follower, seen: Seen): Move {
   const { state, checks } = seen.pull;
   if (state === "CLOSED") return finish(f.base, "the PR was closed");
   if (state === "MERGED") return finish(f.base, "all checks green");
+  if (seen.pull.conflict === true) {
+    const decision = `The PR conflicts with ${seen.pull.base}: merge origin/${seen.pull.base} into the branch, keep both sides, push`;
+    if (f.repairs === 2) return finish(f.base, `PR conflicts with ${seen.pull.base}`, "not_done");
+    return { move: "repair", note: decision, next: { ...f, errors: 0 } };
+  }
+  if (seen.pull.conflict == null) return { move: "sleep", next: { ...f, errors: 0, delayMs: interval } };
   if (checks.pending.length || (!checks.passed && !checks.failed.length)) {
     return { move: "sleep", next: { ...f, errors: 0, delayMs: interval } };
   }
@@ -71,7 +77,7 @@ async function followChecks(answer: any, prompt: string, run: (text: string) => 
     while (move.move !== "sleep") {
       if (move.move === "finish") return { outcome: move.outcome, result: move.result };
       if (move.move === "repair") {
-        const said = await run(`${prompt}\n\n${pr}\nFailed checks:\n${move.note}\nFix it on the same branch of the same PR, push, answer again.`);
+        const said = await run(`${prompt}\n\n${pr}\n${move.note.startsWith("The PR conflicts with ") ? "PR conflict:" : "Failed checks:"}\n${move.note}\nFix it on the same branch of the same PR, push, answer again.`);
         move = advance(move.next, { kind: "repaired", outcome: said.outcome, result: said.result });
       } else {
         let seen: Seen;

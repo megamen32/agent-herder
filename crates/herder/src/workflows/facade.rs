@@ -107,7 +107,8 @@ declare function review(options: { path: string; base: string; head: string; fil
 interface GitDiffFile { path: string; status: string; additions: number; deletions: number; }
 interface GitDiff { base_commit: string; head_commit: string; files: GitDiffFile[]; diff: string; truncated: boolean; omitted: string[]; }
 interface GitPull {
-  url: string; state: "OPEN" | "MERGED" | "CLOSED"; draft: boolean; branch: string; mergeable: string;
+  url: string; state: "OPEN" | "MERGED" | "CLOSED"; draft: boolean; branch: string; mergeable: string | null;
+  conflict: boolean | null; base: string;
   checks: { passed: number; failed: { name: string; detailsUrl: string | null }[]; pending: string[] };
 }
 declare function git(operation: { op: "pull"; url: string }): Promise<GitPull>;
