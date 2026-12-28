@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 export const HOST = "chat.deepseek.com";
 export const ACCOUNT = '{"value":"fixture-user","__version":"0"}';
 const chats = new Map(); // id -> messages as the site's history has them
+let attempts = [];
 
 const CALL = '```mcp\n{"target":"hub","tool":"discover","args":{"query":"shell"}}\n```';
 function reply(text) {
@@ -24,6 +25,13 @@ function pageMain(account) {
   const $ = selector => document.querySelector(selector), list = $("main .ds-virtual-list-visible-items"), box = $("textarea"), send = $("#send");
   const chatId = () => location.pathname.split("/a/chat/s/")[1] ?? null;
   let rows = [], running = null;
+  let saved;
+  setInterval(async () => {
+    const { captcha, login } = await (await fetch('/fixture-state')).json();
+    if (login && !saved) { saved = location.pathname; localStorage.removeItem('__appKit_userInfo'); history.replaceState({}, '', '/sign_in'); }
+    if (captcha && !$('#challenge')) document.body.insertAdjacentHTML('beforeend', '<dialog open id="challenge">CHALLENGE_REQUIRED</dialog>');
+    if (!captcha) $('#challenge')?.remove();
+  }, 250);
   const draw = () => {
     list.replaceChildren(...rows.slice(-3).map(row => {
       // As the live page: a row of a virtual list, a question under the negative number of its answer, and under a
@@ -69,7 +77,16 @@ function pageMain(account) {
     rows.push(ask, answer); const sending = request("POST", "/api/v0/chat/completion", { chat_session_id: id, parent_message_id: parent, model_type: "default", prompt, ref_file_ids: [], thinking_enabled: true, search_enabled: false }, text => {
       answer.fragments[0].content = text.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6))).filter(data => !/status/.test(data.p ?? "")).map(data => typeof data.v === "string" ? data.v : data.p === "response/fragments" ? data.v[0].content : "").join(""); draw();
     });
-    draw(); try { await sending; } catch { /* stopped or cut */ } running = null; draw();
+    draw(); let failure;
+    try { const xhr = await sending; if (xhr.responseText.startsWith('{')) failure = JSON.parse(xhr.responseText).failure; } catch { /* stopped or cut */ }
+    running = null;
+    if (failure) rows.pop();
+    draw();
+    if (failure) {
+      const row = list.lastElementChild;
+      row.insertAdjacentHTML('beforeend', `<small style="float:right">${failure}</small><button aria-label="Повторить" style="float:left;background:orange;border-radius:50%">↻</button>`);
+      row.querySelector('button').onclick = () => { rows.pop(); box.value = prompt; draw(); send.onclick(); };
+    }
   };
   if (chatId()) request("GET", "/api/v0/chat/history_messages?chat_session_id=" + chatId()).then(xhr => {
     const data = JSON.parse(xhr.responseText).data.biz_data; rows = data.chat_messages; keep(chatId(), data); draw();
@@ -96,6 +113,9 @@ function bridgeMain() {
   }), 200);
 }
 const render = () => `<!doctype html><meta charset="utf-8"><title>DeepSeek - В неизвестность</title>
+  <div style="visibility:hidden"><iframe src="about:blank#hcaptcha-challenge"></iframe></div>
+  <div style="opacity:0"><iframe src="about:blank#hcaptcha-challenge"></iframe></div>
+  <div style="position:fixed;left:-3000px"><iframe src="about:blank#hcaptcha-challenge"></iframe></div>
   <nav>${[...chats.keys()].map(id => `<a href="/a/chat/s/${id}">Чат</a>`).join("")}</nav><main><div class="ds-virtual-list-visible-items"></div><div class="ds-virtual-list-visible-items"></div></main>
   <div class="_77cefa5"><div class="_24fad49"><div class="ds-scroll-area__gutters"></div><textarea class="ds-scroll-area" placeholder="Сообщение для DeepSeek" rows="2" autocomplete="off" name="search"></textarea><div class="b13855df"></div></div>
   <div class="ec4f5d61"><div><div tabindex="0" aria-pressed="false" class="ds-toggle-button ds-toggle-button--m"><span>Глубокое мышление</span></div><div tabindex="0" aria-pressed="true" class="ds-toggle-button ds-toggle-button--m ds-toggle-button--selected"><span>Поиск</span></div></div>
@@ -107,6 +127,7 @@ export async function serve(q, s, { flag, log }) {
   const url = new URL(q.url, `https://${HOST}`), p = url.pathname;
   const json = body => s.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" }).end(JSON.stringify(body));
   if (q.method === "GET" && (p === "/" || p.startsWith("/a/chat/s/"))) { log("document", { p }); return s.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(render()); }
+  if (p === '/fixture-state') return json({captcha:flag('captcha'), login:flag('login')});
   if (p === "/bridge-call") { const chunks = []; for await (const chunk of q) chunks.push(chunk); log("call", JSON.parse(Buffer.concat(chunks))); return json({}); }
   if (p === "/favicon.ico") return s.writeHead(204).end();
   if (p === "/api/v0/chat_session/create") { const id = randomUUID(); chats.set(id, []); return json(envelope({ chat_session: { id } })); }
@@ -116,7 +137,12 @@ export async function serve(q, s, { flag, log }) {
   }
   if (p === "/api/v0/chat/completion") {
     const chunks = []; for await (const chunk of q) chunks.push(chunk);
-    const { chat_session_id: chat, parent_message_id: parent, prompt } = JSON.parse(Buffer.concat(chunks)), rows = chats.get(chat), text = reply(prompt);
+    const { chat_session_id: chat, parent_message_id: parent, prompt } = JSON.parse(Buffer.concat(chunks)), rows = chats.get(chat);
+    const text = rows[0]?.fragments[0].content.endsWith('Пятнадцать') && rows.length < 30 ? CALL : reply(prompt);
+    attempts = flag('rate-four') ? attempts.filter(at => Date.now() - at < 60000) : [];
+    attempts.push(Date.now());
+    if (flag('rate-four') && attempts.length > 4) { log('over-rate', {chat}); return json({failure:'Слишком частые сообщения. Повторите попытку позже.'}); }
+    if (flag('fail-result') && prompt.startsWith('[MCP Result:')) { log('failed-result', {chat}); return json({failure:'Отправка не удалась. Попробуйте позже.'}); }
     if (flag("refuse")) { log("refused", { chat }); return json({ code: 0, msg: "", data: { biz_code: 5, biz_msg: "Лимит сообщений исчерпан", biz_data: null } }); }
     log("send", { chat, text: prompt, reply: text });
     const ask = message((parent ?? 0) + 1, parent, "USER", prompt), answer = message(ask.message_id + 1, ask.message_id, "ASSISTANT", "", "WIP"); rows.push(ask, answer);

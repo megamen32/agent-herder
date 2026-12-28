@@ -59,14 +59,23 @@ impl Watch {
 }
 
 impl DeepSeekReader {
+    pub(crate) fn pending_route(&self) -> Option<&str> {
+        (self.tools.is_some() && !self.route.is_empty()).then_some(self.route.as_str())
+    }
     /// The model may still ask for a call in this tab.
     pub(crate) fn tools_run(&self) -> bool {
-        self.tools.is_some()
+        self.tools.is_some() || self.observing_owner()
     }
 
     /// Presses the call that waits for it, if there is one.
     pub(crate) async fn press_tool(&mut self) {
+        let _ = timeout(PATIENCE, self.tool_tick()).await;
+    }
+
+    async fn tool_tick(&mut self) {
+        if !matches!(self.ready_screen().await, Ok(true)) { return; }
         let Some(watch) = self.tools else { return };
+        if self.snapshot().await.is_err() { return; }
         let aimed = self.aim().await;
         self.tools = match watch.after(aimed) {
             Step::Press(next) => {
@@ -90,7 +99,7 @@ impl DeepSeekReader {
 
     /// The focus is set again right before the key: a person may have clicked somewhere else while the tab was made ready.
     async fn press(&mut self, watch: Watch) {
-        if self.cdp.ready_for_keys().await.is_ok() && matches!(watch.after(self.aim().await), Step::Press(_)) {
+        if self.cdp.ready_for_keys().await.is_ok() && matches!(watch.after(self.aim().await), Step::Press(_)) && self.reserve().unwrap_or(false) {
             let _ = self.cdp.press_enter().await;
         }
     }
