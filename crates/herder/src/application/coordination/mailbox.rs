@@ -393,7 +393,7 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context) ->
                     "topic": topic,
                     "lastSeq": channel.last_seq,
                     "lastAt": channel.posts.last().and_then(|post| post.at.clone()),
-                    "members": channel.members.keys().collect::<Vec<_>>(),
+                    "members": channel.members.len(),
                     "unread": args.me.as_deref().map(|me| unread_for(&channel, me, ctx.now_ms).len()),
                 });
                 let roles = mailbox_address::roles_json(&channel, ctx.now_ms);
