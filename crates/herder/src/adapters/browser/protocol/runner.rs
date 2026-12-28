@@ -117,17 +117,18 @@ impl Runner {
                 if let Some(row) = Sessions::listed_row(config, id).or_else(|| Sessions::local_row(config, id).ok())
                     && row["meta"]["wait"].is_object() { return Ok(row); }
             }
-            // A foreground request suspends the ordinary tick. Keep observing the challenged tab,
-            // otherwise a sibling anchor could wait forever for a clear it cannot itself report.
-            if let Some(sessions) = &mut self.sessions {
-                while sessions.tools_run() && crate::adapters::deepseek::pause::owner_wait(&config.scope) {
-                    sessions.press_tools().await;
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                }
+            if method == "listSessions" && crate::adapters::deepseek::pause::status(&config.scope, "").is_some() {
+                return super::serve::busy_read(config, method, params).unwrap_or(Err(RpcError::Unavailable));
             }
         }
         if keeps_own_anchor(config.provider, config.bezbrowser.is_some()) {
             if let Err(error) = self.hold_anchor().await {
+                if matches!(error, RpcError::Paused(..)) {
+                    if method == "listSessions" {
+                        return super::serve::busy_read(&self.config, method, params).unwrap_or(Err(error));
+                    }
+                    return Err(error);
+                }
                 match without_anchor(method, &error) {
                     NoAnchor::NotSent => return methods::cold_refusal(self.config.provider, params),
                     NoAnchor::ListKept => (),
@@ -326,6 +327,14 @@ impl Runner {
                     Err(
                         error @ (BrowserSubmitError::BeforeSend | BrowserSubmitError::Refused(_)),
                     ) => {
+                        if config.provider == Provider::DeepSeek {
+                            use crate::adapters::deepseek::{pause, pace};
+                            let chat = Sessions::cached_route(config, id).unwrap_or_default();
+                            if let Some(wait) = pause::status(&config.scope, &chat) && wait["failed"] != true {
+                                let (code, ms) = pause::delay(&wait, pace::now());
+                                return Err(RpcError::Paused(code, ms));
+                            }
+                        }
                         result["reason"] = json!(error.refusal_reason());
                         result["ok"] = Value::Bool(false);
                         result["notSubmitted"] = Value::Bool(true);

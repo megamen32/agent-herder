@@ -105,8 +105,13 @@
     if (written() && !blocked() && !failedRow() && enabled(composer().button)) composer().button.click();
     if (!await until(() => state.turn > turn, 10_000)) over();
   };
+  const visible = el => {
+    const r = el.getBoundingClientRect();
+    return el.checkVisibility({opacityProperty:true, visibilityProperty:true, checkOpacity:true, checkVisibilityCSS:true}) &&
+      r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
+  };
   const challenge = () => [...document.querySelectorAll('iframe[src*="hcaptcha"][src*="challenge"], [data-state="CHALLENGE_REQUIRED"], [role="dialog"], dialog[open]')]
-    .some(el => shown(el) && (el.matches('iframe,[data-state="CHALLENGE_REQUIRED"]') || el.textContent.includes('CHALLENGE_REQUIRED')));
+    .some(el => visible(el) && (el.matches('iframe,[data-state="CHALLENGE_REQUIRED"]') || el.textContent.includes('CHALLENGE_REQUIRED')));
   const blocked = () => location.pathname.startsWith('/sign_in') || challenge();
   const failedRow = () => {
     const row = [...document.querySelectorAll('[data-virtual-list-item-key^="-"]')].at(-1);
@@ -128,7 +133,12 @@
     watch, snapshot,
     screen() {
       const row = failedRow();
-      return {origin:location.origin, path:location.pathname, captcha:challenge(), key:row?.key, reason:row?.reason};
+      return {origin:location.origin, path:location.pathname, captcha:challenge(), key:row?.key, reason:row?.reason,
+        remaining:state.tools?.left, pressed:state.tools?.pressed, loaded:!!document.querySelector('.ds-message')};
+    },
+    resume(id, left) {
+      if (openChat() !== id || state.tools || blocked()) return false;
+      state.tools = {chat:id, left}; void toolStep(id); return true;
     },
     retry(key) {
       const row = failedRow();

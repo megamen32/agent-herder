@@ -153,6 +153,7 @@ fn session(
 ) -> Value {
     let wait = (config.provider == Provider::DeepSeek).then(|| crate::adapters::deepseek::pause::status(&config.scope, remote.unwrap_or_default())).flatten();
     let status = match activity {
+        _ if wait.as_ref().is_some_and(|w| w["failed"] == true) => "failed",
         _ if wait.is_some() => "running",
         BrowserActivity::Idle => "idle",
         BrowserActivity::Busy => "running",
@@ -166,9 +167,11 @@ fn session(
     }
     if let Some(caps) = attachment_delivery(config.provider, id, None, config.bezbrowser.is_some()) { meta["attachmentDelivery"] = caps; }
     let title = if config.provider == Provider::ChatGpt && remote.is_some_and(crate::adapters::chatgpt::dots::is_session) { "Dot" } else { title };
-    json!({"id":id,"harness":config.provider.name(),"title":title,"cwd":config.cwd,
+    let mut row = json!({"id":id,"harness":config.provider.name(),"title":title,"cwd":config.cwd,
         "hostId":config.identity.node_id,"status":status,"needsPermission":false,
-        "meta":meta})
+        "meta":meta});
+    if status == "failed" { row["failure"] = row["meta"]["wait"]["reason"].clone(); }
+    row
 }
 
 fn local_activity(draft: &Draft) -> BrowserActivity {

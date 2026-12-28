@@ -59,6 +59,9 @@ impl Watch {
 }
 
 impl DeepSeekReader {
+    pub(crate) fn pending_route(&self) -> Option<&str> {
+        (self.tools.is_some() && !self.route.is_empty()).then_some(self.route.as_str())
+    }
     /// The model may still ask for a call in this tab.
     pub(crate) fn tools_run(&self) -> bool {
         self.tools.is_some()

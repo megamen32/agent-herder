@@ -134,6 +134,7 @@ impl Sent<'_> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeepSeekReadError {
+    Paused(&'static str, u64),
     Cdp(CdpError),
     TargetCreate(CdpCreateError),
     WrongOrigin,
@@ -165,6 +166,7 @@ pub struct DeepSeekReader {
     tools: Option<press::Watch>,
     retry: Option<pause::Retry>,
     route: String,
+    returning: Option<(String, u64)>,
 }
 
 impl DeepSeekReader {
@@ -177,6 +179,7 @@ impl DeepSeekReader {
             tools: None,
             retry: None,
             route: String::new(),
+            returning: None,
         }
     }
     pub(crate) fn connection_mut(&mut self) -> &mut PageConnection {
@@ -414,11 +417,13 @@ impl DeepSeekReader {
             None if self.fresh_blank => (None, 0),
             None => return Err(BrowserSubmitError::BeforeSend),
         };
-        loop {
-            self.wait_screen().await.map_err(|_| BrowserSubmitError::Refused(Refusal::Site))?;
-            if self.reserve().map_err(|_| BrowserSubmitError::BeforeSend)? { break; }
-            sleep(Duration::from_millis(500)).await;
-        }
+        tokio::time::timeout(Duration::from_secs(18), async {
+            loop {
+                self.wait_screen().await.map_err(|_| BrowserSubmitError::Refused(Refusal::Site))?;
+                if self.reserve().map_err(|_| BrowserSubmitError::BeforeSend)? { return Ok(()); }
+                sleep(Duration::from_millis(500)).await;
+            }
+        }).await.map_err(|_| BrowserSubmitError::BeforeSend)??;
         self.fill(text).await?;
         self.tools = press::Watch::of(rounds);
         let clicked = self.cdp.site("click", Value::Null, || operation(&format!("click({rounds})"))).await.map_err(|_| BrowserSubmitError::Unknown)?;
@@ -427,7 +432,11 @@ impl DeepSeekReader {
         }
         let sent = Sent { remote, before: before.as_deref(), turn, text };
         for _ in 0..RECEIPT_POLLS {
-            self.wait_screen().await.map_err(|_| BrowserSubmitError::Refused(Refusal::Site))?;
+            if !self.ready_screen().await.map_err(|_| BrowserSubmitError::Unknown)? {
+                // A click already happened. Keep this page on the tick; never invite another send.
+                self.tools = press::Watch::of(1);
+                return Err(BrowserSubmitError::Unknown);
+            }
             if let Ok(snapshot) = self.snapshot().await {
                 match sent.outcome(&snapshot) {
                     Outcome::Taken(chat, message) => {

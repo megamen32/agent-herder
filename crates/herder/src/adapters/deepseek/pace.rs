@@ -56,7 +56,7 @@ fn until(times: &[u64], now: u64, limits: Limits) -> Option<u64> {
         .max()
 }
 
-pub(super) fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     std::time::UNIX_EPOCH
         .elapsed()
         .unwrap_or_default()
