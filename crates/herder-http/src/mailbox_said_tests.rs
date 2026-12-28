@@ -138,25 +138,24 @@ async fn unchanged_activity_skips_messages_but_new_activity_is_taken() {
     let read = |listen: Listen, heard: Heard| {
         let calls = &calls;
         let status_reads = &status_reads;
-        async move {
-            calls.lock().unwrap().push("session_status");
-            let n = {
-                let mut n = status_reads.lock().unwrap();
-                *n += 1;
-                *n
-            };
-            let activity = if n <= 2 { 2000 } else { 300_000 };
-            let status = json!({"status":"running","lastActivityAt":activity});
-            if !has_new_words(&status, listen.woken_at_ms, heard.last_activity_ms(), heard.was_running(), heard.needs_retry()) {
-                return Some(Shown { status, page: json!({"messages":[]}), last: None });
+        shown(listen, heard, move |tool, _args| {
+            async move {
+                calls.lock().unwrap().push(tool);
+                if tool == "session_status" {
+                    let n = {
+                        let mut n = status_reads.lock().unwrap();
+                        *n += 1;
+                        *n
+                    };
+                    let activity = if n <= 2 { 2000 } else { 300_000 };
+                    Some(json!({"status":"running","lastActivityAt":activity}))
+                } else {
+                    Some(json!({"page":{"messages":[
+                        {"role":"assistant","text":"Answer t#1: yes"}
+                    ],"next_cursor":null}}))
+                }
             }
-            calls.lock().unwrap().push("session_messages");
-            Some(Shown {
-                status,
-                page: json!({"messages":[{"role":"assistant","text":"Answer t#1: yes"}]}),
-                last: None,
-            })
-        }
+        })
     };
     let mut listener = Listener::default();
     listener.round(&store, 40_000, read).await.unwrap();
