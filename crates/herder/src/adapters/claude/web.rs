@@ -29,6 +29,9 @@ pub(super) fn session(row: &Value, now: &str) -> Option<Value> {
     if row["configured_model"].is_string() {
         value["model"] = row["configured_model"].clone();
     }
+    if status == "idle" {
+        value["turn"] = json!("ended");
+    }
     Some(value)
 }
 
@@ -419,4 +422,33 @@ async fn web_interrupt_posts_once_to_the_selected_session() {
     let web = Web::at(api);
     assert_eq!(web.execute(&call, Path::new("/account"), "now").await.unwrap(), json!({"ok":true}));
     server.join().unwrap();
+}
+
+#[cfg(test)]
+mod ask_status_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn idle_claude_session_ends_remote_answer() {
+        let row = json!({
+            "id": "session_ABC",
+            "connection_status": "disconnected",
+            "updated_at": "2026-12-28T01:00:00Z",
+            "created_at": "2026-12-28T00:00:00Z",
+            "session_context": {"cwd": "/tmp"},
+            "title": "fixture",
+            "origin": "chat",
+            "parent_session_id": null
+        });
+        let status = session(&row, "now").unwrap();
+        let messages = json!({"page":{"messages":[
+            {"role":"user","id":"u1","text":"ask"},
+            {"role":"assistant","id":"a1","text":"answer"}
+        ]}});
+        let answer = crate::workflows::remote_poll::remote_answer(&status, &messages, None, None)
+            .unwrap()
+            .expect("idle Claude reply should complete");
+        assert_eq!(answer.text, "answer");
+    }
 }
