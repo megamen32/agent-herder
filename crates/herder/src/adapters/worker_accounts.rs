@@ -394,6 +394,7 @@ fn providers(
                 .accounts
                 .values()
                 .filter_map(|accounts| accounts.get(provider).map(String::as_str))
+                .chain(std::iter::once("main"))
                 .collect::<Vec<_>>();
             let Some(pin) = pinned(&config["providers"][provider], alias, prefix, &known)
                 .ok()
@@ -666,6 +667,25 @@ mod tests {
     }
 
     #[test]
+    fn provider_pins_keep_models_from_the_default_provider() {
+        let tmp = tempfile::tempdir().unwrap();
+        let global = tmp.path().join("global.jsonc");
+        fs::write(
+            &global,
+            r#"{"providers":{"p":{"name":"GPT","models":{"g":{"modelID":"main/g"}}}}}"#,
+        )
+        .unwrap();
+        let mut models = WorkerModels::default();
+        models.accounts = serde_json::from_value(json!({"a":{"p":"prefix"}})).unwrap();
+        let mut problems = Vec::new();
+
+        let pins = providers(&global, &models, &mut problems).unwrap();
+
+        assert!(problems.is_empty());
+        assert_eq!(pins["a"]["p"]["models"]["g"]["modelID"], "prefix/g");
+    }
+
+    #[test]
     fn git_exclude_write_failure_is_not_reported_as_jsonc_failure() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("project");
@@ -677,6 +697,7 @@ mod tests {
             .unwrap()
             .success());
         let common = repo.join(".git");
+        fs::remove_file(common.join("info/exclude")).unwrap();
         fs::create_dir_all(common.join("info/exclude")).unwrap();
         let global = tmp.path().join("global.jsonc");
         fs::write(
