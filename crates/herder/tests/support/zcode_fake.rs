@@ -43,6 +43,8 @@ const RUNTIME_NOT_READY: &str = "Session runtime is not ready";
 #[derive(Clone, Copy, Default)]
 pub struct Scenario {
     pub running: bool,
+    /// A running turn is waiting for human approval.
+    pub pending_approval: bool,
     /// The session is not loaded: `readSession` answers runtime-not-ready until a subscribe
     /// (the lifecycle boundary) restores it.
     pub cold: bool,

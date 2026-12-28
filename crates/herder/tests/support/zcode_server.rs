@@ -103,6 +103,9 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
                 payload["session"]["status"] = json!("running");
                 payload["runtime"]["activeTurnId"] = json!("app-turn");
             }
+            if shared.scenario.pending_approval {
+                payload["runtime"]["pendingRequestIds"] = json!(["approval"]);
+            }
             if let Some(trace) = trace {
                 payload["session"]["traceId"] = if shared.scenario.changed_draft_trace && counters.sends.load(Ordering::SeqCst) != 0 {
                     json!("changed-trace")
