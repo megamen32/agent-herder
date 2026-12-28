@@ -74,6 +74,9 @@ async fn crashed_starting_endpoint_recovers_without_herder_restart() {
     panel(true, true, false, true).await;
 }
 
+// Keep the small sessionless HTTP contract suite in the fast CI target as well.
+mod initialize_http;
+
 #[cfg(target_os = "linux")]
 #[path = "fixtures/codex_cold.rs"]
 mod codex_cold;

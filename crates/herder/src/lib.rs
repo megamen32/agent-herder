@@ -40,6 +40,8 @@ pub mod adapters {
     pub mod plan_pool;
     pub mod quota_providers;
     #[cfg(unix)]
+    pub mod worker_accounts;
+    #[cfg(unix)]
     pub mod worker_usage;
     pub(crate) use legacy_autopilot::legacy_autopilot_harness;
     pub mod ahap;
@@ -150,8 +152,6 @@ pub mod application {
     pub mod completion;
     pub mod completion_message;
     pub mod coordination;
-    pub mod deferred;
-    pub mod deferred_storage;
     pub mod delivery_keys;
     pub mod found_keys;
     pub mod found_keys_hook;

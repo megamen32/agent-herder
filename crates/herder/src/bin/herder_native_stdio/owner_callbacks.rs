@@ -200,7 +200,6 @@ pub(super) fn start(bindings: Weak<Roster<BoundOwner>>) -> CallbackWaker {
                 wake = wake_rx.recv() => match wake {
                     Some(CallbackWake::Full) => (Request::Full,true),
                     Some(CallbackWake::Dirty(first)) => {
-                        super::outboxes::SESSION_CHANGED.notify_one();
                         let mut dirty = DirtySessions(HashSet::from([first]));
                         let mut force_full = false;
                         while let Ok(wake) = wake_rx.try_recv() {

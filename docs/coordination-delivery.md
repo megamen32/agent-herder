@@ -31,9 +31,9 @@ before reservation: ZCode's `runtime.activeTurnId` from an existing-only read;
 OpenCode v2's verified last root user message ID, used by its native loop across
 model/tool steps. A new user message invalidates that context identity.
 
-Records reuse the existing private DeferredMessageStore with an explicit active
-turn scope. Regular `list`, `take`, `withDeferred` and Stop inbox paths exclude
-them. Native ZCode Pre/PostToolUse returns additionalContext only with its exact
+Records use the scoped SQLite task/intent rows with an explicit active
+turn scope. The retired DeferredMessageStore and its Stop inbox paths are no
+longer part of the runtime. Native ZCode Pre/PostToolUse returns additionalContext only with its exact
 hook turn ID. OpenCode's official `experimental.chat.messages.transform` appends
 transient context for the exact current root user; it calls no prompt/start API
 and does not persist another native user message. The existing context route
@@ -196,9 +196,8 @@ With the existing session directory resolved, the bounded message, exact session
 and native status reads run concurrently. Returned session/directory and the
 latest user's native session ID must match; busy without a permission request is
 still required. Unknown, mismatched or failed reads refuse output. No native
-input, load, resume or API mutation is used. Qualification runs outside the
-shared DeferredMessageStore chain, so an awaiting native response does not block
-unrelated inbox operations. Inside the existing serialized mutation, the rows
+input, load, resume or API mutation is used. Qualification runs outside the scoped SQLite task/intent chain, so an awaiting
+native response does not block unrelated inbox operations. Inside the existing serialized mutation, the rows
 are read again and TTL, fresh persisted Stop and the HTTP connection are checked
 before the one durable offer and linked explicit-inbox transfer.
 

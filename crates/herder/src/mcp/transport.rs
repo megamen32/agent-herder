@@ -211,6 +211,7 @@ mod read_failure;
 mod admission;
 mod dispatch;
 mod handler;
+pub mod guide;
 mod native_server;
 #[cfg(test)]
 mod wire_protocol_tests;

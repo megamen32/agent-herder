@@ -31,7 +31,7 @@ fn tightest_plan_window_by_model() {
     assert!(model_limit("zai/glm", &short).is_none());
     let claude = json!([{"provider":"claude","windows":[{"window":"weekly","used_percent":75,"reset_at":42}]}]);
     for model in ["opus", "haiku", "sonnet", "claude-opus-4-6"] {
-        assert_eq!(model_limit(model, &claude).unwrap(), json!({"remainingPercent":25.0,"window":"weekly","windowSize":1.0,"resetAt":42}));
+        assert_eq!(model_limit(model, &claude).unwrap(), json!({"remainingPercent":25.0,"windowSize":1.0,"window":"weekly","resetAt":42}));
     }
 }
 
@@ -319,13 +319,9 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
             let Some(provider) = plan["provider"].as_str() else {
                 continue;
             };
-            for model in models
-                .places
-                .values()
-                .filter_map(|p| p.model.as_deref())
-                .filter(|m| model_plan(m) == provider)
-            {
-                let route = routes.reachable(plan, model, &reported);
+            for (_, key) in super::worker_models::variants(&models).filter(|(_, m)| model_plan(m) == provider) {
+                let model = key.as_str();
+                let route = routes.reachable(plan, model, &reported, &models);
                 let (pools, accounts) = pools(&route, &models, &reported);
                 let Some(mut reading) = tightest(&pools) else {
                     continue;

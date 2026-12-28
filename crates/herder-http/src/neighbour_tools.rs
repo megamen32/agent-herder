@@ -228,6 +228,7 @@ impl<H> Fleet<H> {
 }
 
 impl<H: ServerHandler> ServerHandler for Fleet<H> {
+    herder::hand_out_guide!();
     fn get_tool(&self, name: &str) -> Option<Tool> {
         self.own.get_tool(name)
     }

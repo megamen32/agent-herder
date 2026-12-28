@@ -120,6 +120,49 @@ fn tool_names(listing: &Value) -> Vec<&str> {
 }
 
 #[tokio::test]
+async fn hand_out_guide_is_discoverable_and_readable_over_http() {
+    let door = door().await;
+    let client = reqwest::Client::new();
+    let (_, reply) = post(&client, &door.url, &[], initialize("2025-11-25")).await;
+    let instructions = reply["result"]["instructions"].as_str().unwrap();
+    let uri = "skill://via-herder/SKILL.md";
+    assert!((2..=3).contains(&instructions.lines().count()));
+    assert!(instructions.len() <= 400, "startup instructions grew: {instructions}");
+    for hint in ["Authorized project work", "goal_list", "goal_set", "own me", "after",
+        "Guide grants no permissions", uri] {
+        assert!(instructions.contains(hint), "{instructions}");
+    }
+    let headers = [("mcp-protocol-version", "2025-11-25")];
+    let guide = include_str!("../../../docs/system/via-herder/SKILL.md");
+    for hint in ["owner-authorized", "stable `me`", "32 dependencies", "wake.on",
+        "not secrets", "no permissions"] {
+        assert!(guide.contains(hint), "{guide}");
+    }
+    let mut metadata = meta("2026-07-28");
+    metadata["io.modelcontextprotocol/clientCapabilities"] =
+        json!({"extensions":{"io.modelcontextprotocol/skills":{}}});
+    let (status, skills) = post(
+        &client,
+        &door.url,
+        &[("mcp-protocol-version", "2026-07-28"), ("mcp-method", "skills/list")],
+        rpc("skills/list", json!({"_meta":metadata})),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{skills}");
+    assert_eq!(skills["result"]["skills"][0]["uri"], uri, "{skills}");
+    for (method, params, pointer, expected) in [
+        ("resources/list", json!({}), "/resources/0/uri", uri),
+        ("resources/read", json!({"uri":uri}), "/contents/0/text", guide),
+        ("prompts/list", json!({}), "/prompts/0/name", "via-herder"),
+        ("prompts/get", json!({"name":"via-herder"}), "/messages/0/content/text", guide),
+    ] {
+        let (status, reply) = post(&client, &door.url, &headers, rpc(method, params)).await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{reply}");
+        assert_eq!(reply["result"].pointer(pointer), Some(&json!(expected)), "{reply}");
+    }
+}
+
+#[tokio::test]
 async fn standard_initialize_clients_enter_the_sessionless_door() {
     let door = door().await;
     let client = reqwest::Client::new();

@@ -4,9 +4,9 @@ pub mod jobs;
 mod routes;
 use super::quota_providers::model_plan;
 use crate::application::router_quota::{backend_id, path};
-pub(crate) use routes::{tier, Routes};
+pub(crate) use routes::{Routes, tier};
 use rusqlite::{Connection, OpenFlags};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs,
@@ -149,7 +149,11 @@ fn opencode(db: &Connection, start: i64) -> rusqlite::Result<Vec<Usage>> {
         json_extract(m.data,'$.tokens.input'),coalesce(json_extract(m.data,'$.tokens.output'),0)+coalesce(json_extract(m.data,'$.tokens.reasoning'),0),
         json_extract(m.data,'$.tokens.cache.read'),json_extract(m.data,'$.tokens.cache.write')
         FROM session_message m JOIN session_v2 s ON s.id=m.session_id
-        WHERE s.time_created<?1 AND m.time_created>=?1 AND m.type='assistant'")?;
+        WHERE s.time_created<?1 AND m.time_created>=?1 AND m.type='assistant'").or_else(|_| db.prepare("SELECT coalesce(json_extract(m.data,'$.model'),'{}'),coalesce(s.title LIKE 'hand-out %',0),
+        json_extract(m.data,'$.tokens.input'),coalesce(json_extract(m.data,'$.tokens.output'),0)+coalesce(json_extract(m.data,'$.tokens.reasoning'),0),
+        json_extract(m.data,'$.tokens.cache.read'),json_extract(m.data,'$.tokens.cache.write')
+        FROM session_message m JOIN session_v2 s ON s.id=m.session_id
+        WHERE m.time_created>=?1 AND m.type='assistant'"))?;
     let rows = query.query_map([start * 1000], |r| {
         let raw: String = r.get(0)?;
         let model: Value = serde_json::from_str(&raw).unwrap_or_default();
@@ -282,4 +286,17 @@ fn only_new_messages_of_old_sessions_contribute() {
     let rows = opencode(&db, 1).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].tokens[0], 2.);
+}
+
+#[test]
+fn message_usage_with_metadata_only_sessions() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(r#"CREATE TABLE session_v2(id,title,time_created);
+        CREATE TABLE session_message(session_id,type,data,time_created);
+        INSERT INTO session_v2 VALUES(1,'hand-out item',1000);
+        INSERT INTO session_message VALUES(1,'assistant','{"model":{"providerID":"fixture","id":"a"},"tokens":{"input":5}}',2000);"#).unwrap();
+    let rows = opencode(&db, 1).unwrap();
+    assert_eq!(rows[0].model, "fixture/a");
+    assert!(rows[0].item);
+    assert_eq!(rows[0].tokens[0], 5.);
 }

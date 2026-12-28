@@ -88,16 +88,36 @@ fn native_opencode_status_reports_callback_delivery() {
         confirmed: true,
         parent_stopped: false,
     };
-    CompletionCore::new(Writer::open_file(&f.db).unwrap(), || 100)
-        .accept_payload(&event, json!({"message":"fixture"}))
-        .unwrap();
+    let now = std::cell::Cell::new(100);
+    let mut core = CompletionCore::new(Writer::open_file(&f.db).unwrap(), || now.get());
+    core.accept_payload(&event, json!({"message":"fixture"})).unwrap();
     let result = call_opencode_fixture(
         &mut owner.0,
         "session_status",
         json!({"session_ref":session}),
     );
     assert_eq!(result["callbacks"][0]["state"], "queued", "{result}");
+    assert_eq!(result["callbacks"][0]["delivery_outcome"], "waiting", "{result}");
     assert_eq!(result["callbacks"][0]["attempts"], 0, "{result}");
+    let lease = core.acquire_lease(&event, 100).unwrap();
+    let error = herder::application::completion::ParentSinkError::unknown("offline");
+    assert!(core.release(&event, lease, &error).unwrap());
+    let retry = call_opencode_fixture(&mut owner.0, "session_status", json!({"session_ref":session}));
+    let callback = &retry["callbacks"][0];
+    assert_eq!(callback["state"], "queued");
+    assert_eq!(callback["delivery_outcome"], "retrying");
+    assert_eq!(callback["last_error"], "offline");
+    now.set(callback["next_try"].as_u64().unwrap());
+    let lease = core.acquire_lease(&event, 100).unwrap();
+    assert!(core.complete(&event, lease, Some(json!({"outcome":"confirmed"}))).unwrap());
+    drop(core);
+    let done = call_opencode_fixture(&mut owner.0, "session_status", json!({"session_ref":session}));
+    let callback = &done["callbacks"][0];
+    assert_eq!(callback["target"], "callback-parent:opencode:local:ses_parent");
+    assert_eq!(callback["state"], "acked");
+    assert_eq!(callback["delivery_outcome"], "delivered");
+    assert_eq!(callback["attempts"], 2);
+    assert!(callback["next_try"].is_null());
 }
 
 #[test]

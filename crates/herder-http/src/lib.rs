@@ -150,8 +150,11 @@ struct HttpServer {
     app: Arc<dyn ApplicationPort>,
 }
 impl ServerHandler for HttpServer {
+    herder::hand_out_guide!();
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        ServerConfig::new(ServerCapabilities::builder().enable_tools()
+            .enable_resources().enable_skills().enable_prompts().build())
+            .with_instructions(herder::mcp::transport::guide::INSTRUCTIONS)
             .with_server_info(Implementation::new("agent-herder", "0.1.0"))
     }
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {

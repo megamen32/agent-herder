@@ -124,7 +124,7 @@ fn task_json(channel: &Channel, topic: &str, task: &Task, now_ms: i64) -> Value 
 fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerModels, topic: &str, task: &Task) -> Value {
     if let Some(size) = task.size.filter(|_| task.goal.state.open()) {
         let names = worker_models::for_item(models, topic, size);
-        value["route"] = json!(worker_models::route(models, &names));
+        value["route"] = json!(worker_models::project_route(models, topic, &names));
         value["models"] = json!(names);
         let folder = folders.find(models, topic, task.cwd.as_deref());
         value["folder"] = json!(folder);

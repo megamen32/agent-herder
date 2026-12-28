@@ -3,6 +3,7 @@ use herder::mcp::catalog_watch;
 use rmcp::{model::SubscriptionFilter, service::SubscriptionContext};
 
 impl ServerHandler for MultiOwner {
+    herder::hand_out_guide!();
     fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
         self.primary().server.get_tool(name)
     }
