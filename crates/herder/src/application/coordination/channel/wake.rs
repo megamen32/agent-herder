@@ -1,12 +1,15 @@
 //! Who should be woken about new letters. Pure: the folded channel and the
 //! clock in, the wakes to deliver out.
 
+use super::attend::{Finished, Work};
 use super::address::{Standing, holder_of, role_of, role_wait, standing};
 use super::decide::unread_for;
+use super::deferred::HERDER;
 use super::model::{Channel, Member, Post};
 use super::session::canonical;
 use super::tag::Tag;
 use crate::application::coordination::first_answer::{askable, is_answered};
+use crate::application::coordination::handover::handed;
 use crate::application::claude_web_parent::session_refused;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -47,6 +50,9 @@ pub struct Wake {
     pub waits: Option<Waits>,
     /// Questions that a cheap model may try first (`first_answer`).
     pub asks: Vec<u64>,
+    /// Set if the member has no work in hand (`attend`): then it is woken only
+    /// for what nobody else can answer.
+    pub finished: Option<Finished>,
 }
 
 /// A letter calls for `me` when it names `me`, or answers `me` without naming
@@ -67,7 +73,13 @@ pub fn calls_for(channel: &Channel, post: &Post, me: &str) -> bool {
     })
 }
 
+/// The wakes of a topic, as if every member had work in hand.
 pub fn due_wakes(channel: &Channel, now_ms: i64) -> Vec<Wake> {
+    wakes_for(channel, &Work::default(), now_ms)
+}
+
+/// `work` is what all topics together say about who works.
+pub fn wakes_for(channel: &Channel, work: &Work, now_ms: i64) -> Vec<Wake> {
     let sessions = by_session(channel);
     channel
         .members
@@ -93,6 +105,12 @@ pub fn due_wakes(channel: &Channel, now_ms: i64) -> Vec<Wake> {
             // The refused letters go again; those an earlier notice covered do not.
             let again = ungiven.into_iter().filter(|post| refused.is_some_and(|refusal| post.seq > refusal.after));
             let letters: Vec<&Post> = again.chain(letters).collect();
+            // What herder itself writes is what the member asked it for.
+            let asked = letters.iter().any(|post| post.from == HERDER);
+            let finished = work.finished(channel, member, now_ms).filter(|_| !asked);
+            if finished.is_some() && letters.iter().all(|post| can_wait(channel, me, post)) {
+                return None;
+            }
             let addressed = addressed_roles(channel, &letters);
             let lapsed = addressed
                 .iter()
@@ -115,6 +133,7 @@ pub fn due_wakes(channel: &Channel, now_ms: i64) -> Vec<Wake> {
                 roles: addressed,
                 waits,
                 asks,
+                finished,
             })
         })
         .collect()
@@ -135,7 +154,7 @@ pub fn can_wait(channel: &Channel, me: &str, post: &Post) -> bool {
         Some(Tag::Question) => !is_answered(channel, post.seq),
         Some(Tag::Report | Tag::Log) | None => false,
     };
-    !wakes && !awaited(channel, me, post)
+    handed(channel, me, post.seq) || (!wakes && !awaited(channel, me, post))
 }
 
 /// `None` when a letter cannot wait or nobody knows how long it already does.

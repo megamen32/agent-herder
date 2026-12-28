@@ -1,0 +1,190 @@
+//! A letter that needs somebody now, to a session that has finished
+//! (`channel::attend`), goes to whoever leads the work, in the name of its
+//! writer. The finished session sleeps on; it is woken when nobody leads, or
+//! when the lead writes back that only it can answer. Only `send` touches the
+//! disk.
+
+use super::{
+    channel::{
+        Channel, GoalState, Kind, Outcome, Post, PostDecision, PostInput, Wake, can_wait, coordinator, decide_post,
+        session::canonical,
+    },
+    channel_store::ChannelStore,
+    limit_relay::quoted,
+    mailbox::Context,
+};
+
+/// Marks such a letter in the file; `via` is set by herder alone.
+pub const VIA: &str = "lead";
+
+fn nonce(seq: u64, me: &str) -> String {
+    format!("lead-{seq}-{me}")
+}
+
+/// Whether a lead got this letter to `me`.
+pub fn handed(channel: &Channel, me: &str, seq: u64) -> bool {
+    let nonce = nonce(seq, me);
+    channel.posts.iter().any(|post| post.via.as_deref() == Some(VIA) && post.nonce.as_ref() == Some(&nonce))
+}
+
+/// Whether the lead asks the finished session after all.
+fn asks_back(channel: &Channel, post: &Post) -> bool {
+    channel.posts.iter().any(|known| Some(known.seq) == post.reply_to && known.via.as_deref() == Some(VIA))
+}
+
+/// Ids of one plain word are too common in a text to mean the item.
+fn names(text: &str, id: &str) -> bool {
+    let telling = id.len() >= 4 && id.contains(|c: char| c == '-' || c.is_ascii_digit());
+    let part = |c: char| !(c.is_alphanumeric() || "-_.".contains(c));
+    telling && text.split(part).any(|word| word.trim_matches('.').eq_ignore_ascii_case(id))
+}
+
+/// Who answers for `wake`: whoever works on the item that the letter names,
+/// the coordinator here, or the one where the session worked last. Never the
+/// session itself under another name, nor the writer.
+fn lead(channel: &Channel, wake: &Wake, post: &Post, now_ms: i64) -> Option<String> {
+    let other = |id: &String| {
+        let session = channel.members.get(id).and_then(|member| member.session.as_deref());
+        let session = session.filter(|session| !session.is_empty());
+        *id != wake.member && *id != post.from && session.is_some_and(|session| canonical(session) != canonical(&wake.session))
+    };
+    let mut items = channel.tasks.values().filter(|task| task.goal.state == GoalState::Active && names(&post.text, &task.id));
+    let worker = items.find_map(|task| task.assignee.clone().filter(|id| other(id)));
+    let here = || coordinator(channel, now_ms).filter(|id| other(id));
+    let there = || wake.finished.as_ref().and_then(|finished| finished.lead.clone());
+    worker.or_else(here).or_else(there)
+}
+
+fn text(wake: &Wake, post: &Post) -> String {
+    let me = &wake.member;
+    let head = format!(
+        "{me} has finished its work and sleeps, so this letter comes to you, who lead it now. Answer {} yourself, or do what it \
+asks. Only if nobody but {me} can know it, ask {me}: a question to it with replyTo set to this letter wakes it. Letter #{}:\n",
+        post.from, post.seq,
+    );
+    quoted(&head, post)
+}
+
+/// The lines for the letters of a wake that need somebody now, and whether a
+/// lead has them all then.
+pub fn hand_over(channel: &Channel, wake: &Wake, ctx: &Context) -> (Vec<String>, bool) {
+    let urgent = wake.letters.iter().filter(|post| !can_wait(channel, &wake.member, post));
+    let line = |post: &Post| {
+        let to = lead(channel, wake, post, ctx.now_ms).filter(|_| !asks_back(channel, post))?;
+        let input = PostInput {
+            from: &post.from,
+            text: &text(wake, post),
+            kind: Kind::Message,
+            tag: post.tag,
+            to: vec![to],
+            reply_to: None,
+            paths: vec![],
+            ttl_ms: None,
+            nonce: Some(&nonce(post.seq, &wake.member)),
+            via: Some(VIA),
+            verified: false,
+        };
+        match decide_post(channel, input, ctx.now_ms, &ctx.at, &format!("{}-{}", ctx.new_id, post.seq)) {
+            Ok(PostDecision::Append { line, .. }) => Some(line),
+            _ => None,
+        }
+    };
+    let lines: Vec<Option<String>> = urgent.map(line).collect();
+    let all = lines.iter().all(Option::is_some);
+    (lines.into_iter().flatten().collect(), all)
+}
+
+/// Writes them; whether nobody needs to be woken any more.
+pub fn send(store: &ChannelStore, topic: &str, wake: &Wake, ctx: &Context) -> std::io::Result<bool> {
+    let path = store.topic_path(topic).ok_or_else(|| std::io::Error::other("invalid topic"))?;
+    store.transact(&path, |channel| {
+        let (lines, all) = hand_over(channel, wake, ctx);
+        Outcome { result: all, line: (!lines.is_empty()).then(|| lines.join("\n")) }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::channel::{Finished, fold};
+    use super::*;
+    use serde_json::{Value, json};
+
+    const NOW: i64 = 1_798_206_298_705;
+
+    fn topic(lines: &[Value]) -> Channel {
+        let member = |name: &str| json!({"type":"join","from":name,"session":format!("session:{name}")});
+        let all = ["old", "asker", "boss", "worker"].map(member).into_iter().chain(lines.iter().cloned());
+        fold(&all.map(|line| format!("{line}\n")).collect::<String>())
+    }
+
+    fn boss_leads() -> Value {
+        json!({"type":"address","from":"boss","name":"coordinator","kind":"role","holder":"boss","untilMs":NOW + 1000})
+    }
+
+    fn letter(from: &str, tag: &str, text: &str) -> Value {
+        json!({"from":from,"text":text,"to":["old"],"tag":tag})
+    }
+
+    /// Who gets the letters to `old`, and whether that is all of them.
+    fn handed_over(channel: &Channel, lead: Option<&str>) -> (Vec<Post>, bool) {
+        let letters = channel.posts.iter().filter(|post| post.to == ["old"]).cloned().collect();
+        let finished = Some(Finished { lead: lead.map(Into::into) });
+        let wake = Wake { member: "old".into(), session: "session:old".into(), up_to: 9, letters, lapsed: vec![], roles: vec![], waits: None, asks: vec![], finished };
+        let ctx = Context {
+            now_ms: NOW, at: "T".into(), new_id: "id".into(), new_key: String::new(), via: "t".into(),
+            session: None, mark: None, public_base: String::new(), harnesses: Default::default,
+        };
+        let (lines, all) = hand_over(channel, &wake, &ctx);
+        (fold(&lines.join("\n")).posts, all)
+    }
+
+    #[test]
+    fn the_worker_of_the_named_item_comes_first_then_the_coordinator_then_the_last_project() {
+        let item = json!({"type":"task","from":"worker","id":"fix-login","text":"x","state":"active"});
+        for (lines, last, to) in [
+            (vec![item.clone(), boss_leads(), letter("asker", "question", "is t/fix-login. done?")], None, Some("worker")),
+            (vec![item, boss_leads(), letter("asker", "question", "is the login done?")], None, Some("boss")),
+            (vec![letter("asker", "important", "x")], Some("coordinator@p"), Some("coordinator@p")),
+            (vec![letter("asker", "important", "x")], None, None),
+            (vec![boss_leads(), letter("boss", "question", "x")], None, None),
+        ] {
+            let (posts, all) = handed_over(&topic(&lines), last);
+            assert_eq!(posts.first().map(|post| post.to[0].as_str()), to, "{lines:?}");
+            assert_eq!(all, to.is_some(), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn the_copy_is_a_letter_of_its_writer_and_is_written_once() {
+        let mut lines = vec![boss_leads(), letter("asker", "question", "which port?"), letter("asker", "report", "done")];
+        let (posts, all) = handed_over(&topic(&lines), None);
+        assert!(all && posts.len() == 1, "a report needs nobody: {posts:?}");
+        assert_eq!((posts[0].from.as_str(), posts[0].via.as_deref()), ("asker", Some(VIA)));
+        assert!(posts[0].text.contains("which port?") && posts[0].text.contains("nobody but old"));
+        lines.push(serde_json::to_value(&posts[0]).unwrap());
+        let channel = topic(&lines);
+        assert!(handed(&channel, "old", 1) && !handed(&channel, "old", 2) && !handed(&channel, "boss", 1));
+        assert_eq!(handed_over(&channel, None), (vec![], true));
+    }
+
+    #[test]
+    fn what_only_the_finished_session_knows_goes_to_it() {
+        let copy = json!({"from":"asker","text":"x","to":["boss"],"tag":"question","via":"lead","nonce":"lead-9-old"});
+        let mut back = letter("asker", "question", "only you know");
+        back["replyTo"] = json!(1);
+        assert_eq!(handed_over(&topic(&[boss_leads(), copy, back]), None), (vec![], false));
+    }
+
+    #[test]
+    fn only_a_telling_id_names_an_item() {
+        for (text, id, named) in [
+            ("see items/fix-login, please", "fix-login", true),
+            ("(FIX-Login)", "fix-login", true),
+            ("fix-login-2 is done", "fix-login", false),
+            ("fix the mail", "mail", false),
+            ("x a-1", "a-1", false),
+        ] {
+            assert_eq!(names(text, id), named, "{text}");
+        }
+    }
+}

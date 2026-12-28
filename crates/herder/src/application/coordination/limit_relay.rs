@@ -63,9 +63,14 @@ fn for_deputy(wake: &Wake, post: &Post, until: &str) -> String {
 and what can be undone; leave the rest to {} and say so. Letter #{}:\n",
         wake.member, wake.member, post.seq,
     );
+    quoted(&head, post)
+}
+
+/// A letter handed on under `head`, no longer than a letter may be.
+pub(super) fn quoted(head: &str, post: &Post) -> String {
     let cut = format!("\n(cut here; mailbox_read shows letter #{} whole)", post.seq);
     if head.len() + post.text.len() <= MAX_TEXT_BYTES {
-        return head + &post.text;
+        return format!("{head}{}", post.text);
     }
     let end = post.text.floor_char_boundary(MAX_TEXT_BYTES.saturating_sub(head.len() + cut.len()));
     format!("{head}{}{cut}", &post.text[..end])
@@ -148,7 +153,7 @@ mod tests {
 
     fn written(channel: &Channel) -> Vec<Post> {
         let letters = channel.posts.iter().filter(|post| post.to == ["boss"]).cloned().collect();
-        let wake = Wake { member: "boss".into(), session: "session:boss".into(), up_to: 9, letters, lapsed: vec![], roles: vec![], waits: None, asks: vec![] };
+        let wake = Wake { member: "boss".into(), session: "session:boss".into(), up_to: 9, letters, lapsed: vec![], roles: vec![], waits: None, asks: vec![], finished: None };
         let ctx = Context {
             now_ms: NOW, at: "T".into(), new_id: "id".into(), new_key: String::new(), via: "t".into(),
             session: None, mark: None, public_base: String::new(), harnesses: Default::default,
