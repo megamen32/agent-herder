@@ -1,3 +1,7 @@
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import main, { decide, on, prefix, pullOf, pullStep, recovered, repairText, type Run } from "../crates/herder/workflows/ci-repair.js";
 
@@ -55,6 +59,7 @@ test("the worker gets the finding and the limits", () => {
 });
 
 function world(runs: Run[], { answer, tasks = [] as any[] }: { answer: () => any; tasks?: any[] }) {
+  const scans: string[] = [];
   const saved = new Map<string, any>(), commands: string[] = [], sets: any[] = [];
   vi.stubGlobal("now", async () => time);
   vi.stubGlobal("state", { get: async (k: string) => saved.get(k) ?? null, set: async (k: string, v: any) => saved.set(k, v) });
@@ -65,12 +70,12 @@ function world(runs: Run[], { answer, tasks = [] as any[] }: { answer: () => any
   vi.stubGlobal("exec", async ({ argv }: any) => {
     const script: string = argv[2];
     expect(script).toMatch(/^export HOME=~\n/); // the engine starts a process without HOME
-    if (!script.includes("user/repos")) commands.push(script);
+    (script.includes("user/repos") ? scans : commands).push(script);
     const stdout = script.includes("user/repos") ? [{ read: "me/App" }, ...runs].map(line => JSON.stringify(line)).join("\n")
       : script.includes("pr diff") ? "abc123\n+fix" : "error: typo";
     return { exitCode: 0, stdout, stderr: "", timedOut: false };
   });
-  return { saved, commands, sets, ask };
+  return { saved, commands, sets, ask, scans };
 }
 
 test("a first failure costs no model and files nothing", async () => {
@@ -116,4 +121,24 @@ test("a repair that only silences the check goes back", async () => {
   await main();
   expect(commands.some(command => command.includes("pr merge"))).toBe(false);
   expect(sets).toMatchObject([{ id: "ci-app-7-55", state: "open", size: "M", note: expect.stringContaining("test skipped") }]);
+});
+
+test("an unchanged repository is asked for free and keeps its last answer", async () => {
+  const { scans } = world([], { answer: () => null });
+  await main();
+  const home = mkdtempSync(join(tmpdir(), "ci-repair-")), bin = join(home, "bin");
+  mkdirSync(bin);
+  // Answers like GitHub: 304 without a body when the ETag is still the right one.
+  writeFileSync(join(bin, "gh"), `#!/bin/bash
+case "$*" in
+  *user/repos*) echo "me/App main" ;;
+  *'If-None-Match: W/"tag1"'*) printf 'HTTP/2.0 304 Not Modified\\r\\nEtag: W/"tag1"\\r\\n\\r\\n'; exit 1 ;;
+  *) printf 'HTTP/2.0 200 OK\\r\\nEtag: W/"tag1"\\r\\n\\r\\n'; printf '{"read":"me/App"}\\n{"run":55}\\n' ;;
+esac
+`);
+  chmodSync(join(bin, "gh"), 0o755);
+  const script = scans[0].replace("export HOME=~", "");
+  const look = () => execFileSync("bash", ["-c", script], { env: { HOME: home, PATH: `${bin}:${process.env.PATH}` }, encoding: "utf8" }).trim().split("\n");
+  expect(look()).toEqual(['{"paid":1}', '{"read":"me/App"}', '{"run":55}']);
+  expect(look()).toEqual(['{"read":"me/App"}', '{"run":55}']);
 });

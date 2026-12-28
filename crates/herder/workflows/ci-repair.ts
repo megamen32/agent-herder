@@ -75,9 +75,23 @@ Repair the cause. Never switch off, skip or loosen a check or a test to get it g
 Open a PR. Herder follows its checks and merges it.`;
 
 // The newest run of each workflow, green ones left out. {"read":repo} marks a repository that answered.
+// The last answer is kept with its ETag: GitHub does not charge for "nothing changed" (304).
+// {"paid":1} marks a request that was charged.
 const scan = `set -o pipefail
+export cache=~/.cache/agent-herder/ci-repair-v1
+mkdir -p "$cache" || exit 1
 repos=$(gh api --paginate 'user/repos?affiliation=owner&per_page=100' --jq '.[]|select((.archived or .fork or .private or .disabled)|not)|"\\(.full_name) \\(.default_branch)"') || exit 1
-look() { gh api "repos/$1/actions/runs?branch=$2&per_page=100&exclude_pull_requests=true" --jq '{read:"'"$1"'"}, ([.workflow_runs[]|select((.event|IN("push","schedule","workflow_dispatch")) and (.conclusion|IN("cancelled","skipped","neutral")|not))]|group_by(.workflow_id)[]|max_by(.run_number)|select(.conclusion!="success")|{repo:"'"$1"'",branch:.head_branch,workflow:.workflow_id,name,run:.id,attempt:.run_attempt,event,status,conclusion,endedMs:((.updated_at|fromdate)*1000),url:.html_url})' 2>/dev/null || true; }
+look() {
+  kept="$cache/\${1#*/}"; tag=$(head -n 1 "$kept" 2>/dev/null)
+  said=$(gh api -i \${tag:+-H "If-None-Match: $tag"} "repos/$1/actions/runs?branch=$2&per_page=100&exclude_pull_requests=true" --jq '{read:"'"$1"'"}, ([.workflow_runs[]|select((.event|IN("push","schedule","workflow_dispatch")) and (.conclusion|IN("cancelled","skipped","neutral")|not))]|group_by(.workflow_id)[]|max_by(.run_number)|select(.conclusion!="success")|{repo:"'"$1"'",branch:.head_branch,workflow:.workflow_id,name,run:.id,attempt:.run_attempt,event,status,conclusion,endedMs:((.updated_at|fromdate)*1000),url:.html_url})' 2>/dev/null | tr -d '\\r')
+  case "$said" in
+    HTTP/*" 200"*) echo '{"paid":1}'
+      { sed -n 's/^[Ee][Tt][Aa][Gg]: //p;/^$/q' <<<"$said"; sed '1,/^$/d' <<<"$said"; } >"$kept.$$" && mv "$kept.$$" "$kept" ;;
+    HTTP/*" 304"*) ;;
+    *) echo '{"paid":1}'; return 0 ;;
+  esac
+  tail -n +2 "$kept"
+}
 export -f look
 printf '%s\\n' "$repos" | xargs -P 8 -L 1 bash -c 'look "$0" "$1"'`;
 
@@ -169,5 +183,5 @@ export default async function main() {
   }
   await state.set("tries", tries);
   await state.set("settled", settled.slice(-200));
-  return { repos: repos.length, red: runs.filter(red).length, told };
+  return { repos: repos.length, paid: lines.filter(line => line.paid).length, red: runs.filter(red).length, told };
 }
