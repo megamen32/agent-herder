@@ -39,41 +39,23 @@ impl WorkflowApplication {
         suspended: Option<(&[PendingCall], Option<u64>)>,
         completion_cursor: Option<(&str, &str)>,
     ) -> (Value, Value) {
-        let mut dispatch = self
-            .jobs
-            .get(id)
-            .ok()
-            .flatten()
-            .and_then(|job| job.result)
+        // Each get locks and decodes the whole registry. Use one revision for every field.
+        let saved = self.jobs.get(id).ok().flatten();
+        let previous = saved.as_ref().and_then(|job| job.result.as_ref());
+        let saved_metadata = saved.as_ref().and_then(|job| job.metadata.as_ref());
+        let mut dispatch = previous
             .and_then(|result| result.get("dispatch").cloned())
             .unwrap_or_else(|| json!({}));
         // Artifact descriptors are engine metadata, never ordinary workflow output.
-        let artifacts = self
-            .jobs
-            .get(id)
-            .ok()
-            .flatten()
-            .and_then(|job| job.metadata)
+        let artifacts = saved_metadata
             .and_then(|metadata| metadata.get("artifacts").cloned())
             .unwrap_or_else(|| json!({}));
         if let Some((call_key, message_id)) = completion_cursor {
             dispatch[call_key]["last_message_id"] = json!(message_id);
         }
         // How often each ask was rerun: it is part of the delivery key, so a step must not lose it.
-        let generations = self
-            .jobs
-            .get(id)
-            .ok()
-            .flatten()
-            .and_then(|job| kept_generations(job.result.as_ref(), job.metadata.as_ref()));
-        let cpu_ms = self
-            .jobs
-            .get(id)
-            .ok()
-            .flatten()
-            .and_then(|job| job.metadata)
-            .and_then(|metadata| metadata["cpu_ms"].as_u64())
-            .unwrap_or(0);
+        let generations = kept_generations(previous, saved_metadata);
+        let cpu_ms = saved_metadata.and_then(|metadata| metadata["cpu_ms"].as_u64()).unwrap_or(0);
         let mut metadata = json!({
             "source": source,
             "journal": journal,
@@ -85,21 +67,10 @@ impl WorkflowApplication {
         if let Some(generations) = &generations {
             metadata["generations"] = generations.clone();
         }
-        let stable_exec_order = self
-            .jobs
-            .get(id)
-            .ok()
-            .flatten()
-            .and_then(|job| job.metadata)
-            .is_some_and(|metadata| metadata["stable_exec_order"] == true);
+        let stable_exec_order = saved_metadata.is_some_and(|metadata| metadata["stable_exec_order"] == true);
         let result = match suspended {
             Some((pending, due_at)) => {
-                let previous_pending: BTreeMap<String, u64> = self
-                    .jobs
-                    .get(id)
-                    .ok()
-                    .flatten()
-                    .and_then(|job| job.result)
+                let previous_pending: BTreeMap<String, u64> = previous
                     .and_then(|result| {
                         serde_json::from_value::<Vec<PendingCall>>(result["pending"].clone()).ok()
                     })
@@ -117,8 +88,7 @@ impl WorkflowApplication {
                         call
                     })
                     .collect();
-                let previous = self.jobs.get(id).ok().flatten().and_then(|job| job.result);
-                let timers = timer_deadlines(&pending, previous.as_ref(), due_at, unix_ms());
+                let timers = timer_deadlines(&pending, previous, due_at, unix_ms());
                 let due_at = timers.values().copied().min();
                 let pending: Vec<PendingCall> = pending
                     .iter()
@@ -127,7 +97,6 @@ impl WorkflowApplication {
                             return call.clone();
                         }
                         let hash = previous
-                            .as_ref()
                             .and_then(|result| result["pending"].as_array())
                             .and_then(|calls| {
                                 calls.iter().find(|saved| {
