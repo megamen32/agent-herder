@@ -3,6 +3,11 @@ use std::cell::Cell;
 
 struct Store(std::path::PathBuf);
 impl OutboxStore for Store {
+    fn look<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str> {
+        let writer = Writer::open_read_only(&self.0).map_err(|_| "unavailable")?;
+        Ok(f(writer))
+    }
+
     fn read<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str> {
         let writer = Writer::open_file(&self.0).map_err(|_| "unavailable")?;
         Ok(f(writer))
@@ -11,6 +16,57 @@ impl OutboxStore for Store {
         let writer = Writer::open_file(&self.0).map_err(|_| "unavailable")?;
         Ok(f(writer))
     }
+}
+
+struct CountingStore {
+    path: std::path::PathBuf,
+    writer_sections: Cell<usize>,
+}
+
+impl OutboxStore for CountingStore {
+    fn look<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str> {
+        let writer = Writer::open_read_only(&self.path).map_err(|_| "unavailable")?;
+        Ok(f(writer))
+    }
+
+    fn read<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str> {
+        self.writer_sections.set(self.writer_sections.get() + 1);
+        let writer = Writer::open_file(&self.path).map_err(|_| "unavailable")?;
+        Ok(f(writer))
+    }
+
+    fn settle<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str> {
+        self.writer_sections.set(self.writer_sections.get() + 1);
+        let writer = Writer::open_file(&self.path).map_err(|_| "unavailable")?;
+        Ok(f(writer))
+    }
+}
+
+#[test]
+fn unsettled_cloud_rows_use_no_writer_sections_in_a_delivery_pass() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let path = temp.path().join("unsettled.sqlite");
+    drop(Writer::create_file(&path).unwrap());
+    let now = Cell::new(100);
+    let event = ChildCompletion {
+        event_id: "unsettled".into(),
+        child: SessionRef("child".into()),
+        parent: Some(SessionRef("claude-web:parent".into())),
+        confirmed: true,
+        parent_stopped: false,
+    };
+    let mut core = CompletionCore::new(Writer::open_file(&path).unwrap(), || now.get());
+    core.accept_payload(&event, json!({"message":"already maybe delivered"})).unwrap();
+    let lease = core.acquire_lease(&event, 1_000).unwrap();
+    core.release(&event, lease, &ParentSinkError::unknown("delivery_unconfirmed")).unwrap();
+    now.set(100_000);
+
+    let store = CountingStore { path, writer_sections: Cell::new(0) };
+    let mut send = |_item: &OutboxItem| -> Result<Option<Value>, ParentSinkError> {
+        panic!("an unsettled cloud row must not be sent again")
+    };
+    assert_eq!(deliver_due(&store, || now.get(), &mut send, |_| {}), 0);
+    assert_eq!(store.writer_sections.get(), 0);
 }
 
 #[test]
@@ -523,6 +579,10 @@ struct LostBundleSettle {
 }
 
 impl OutboxStore for LostBundleSettle {
+    fn look<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str> {
+        self.store.look(f)
+    }
+
     fn read<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str> {
         self.store.read(f)
     }
