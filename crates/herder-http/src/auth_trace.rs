@@ -105,6 +105,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clean_header_value_keeps_only_safe_short_text() {
+        for (value, expected) in [
+            (Some("python-httpx/0.27"), "python-httpx/0.27"),
+            (Some(&"a".repeat(500)), &"a".repeat(60)),
+            (Some("bad\n\"quoted\""), "badquoted"),
+            (None, "none"),
+            (Some(""), "none"),
+        ] {
+            assert_eq!(clean(value), expected);
+        }
+    }
+
+    #[test]
+    fn origin_host_is_reduced_without_path_or_query() {
+        assert_eq!(
+            clean_origin_host(Some("https://foreign.example:443/path?q=secret")),
+            "foreign.example:443"
+        );
+        assert_eq!(clean_origin_host(None), "none");
+    }
+
+    #[test]
     fn only_a_public_client_id_can_be_logged() {
         assert!(is_public_client_id(&format!(
             "ahc_{}",
