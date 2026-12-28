@@ -10,7 +10,7 @@ fn unavailable_native_list_keeps_only_authorized_registry_rows_and_typed_reason(
         catalog::Request::Sessions(catalog::Sessions::List {
             project_ref: project.map(str::to_owned), node_ref: None, instance_ref: None,
             cursor: None, scope: scope.map(str::to_owned), archived: None,
-            parent: parent.map(str::to_owned), limit: None, status: None, panel_snapshot: false,
+            parent: parent.map(str::to_owned), limit: None, status: None, panel_snapshot: false, cost_days: None,
         })
     };
     let read = |request, failure| {
@@ -100,7 +100,7 @@ fn unavailable_native_list_keeps_only_authorized_registry_rows_and_typed_reason(
                 archived: None,
                 parent: parent.map(str::to_owned),
                 limit: None,
-                status: None, panel_snapshot: false,
+                status: None, panel_snapshot: false, cost_days: None,
             })
         };
         let native = |method: &str, _: Value| {
@@ -131,7 +131,7 @@ fn unavailable_native_list_keeps_only_authorized_registry_rows_and_typed_reason(
         }
         let request = catalog::Request::Sessions(catalog::Sessions::List {
             project_ref: None, node_ref: None, instance_ref: None, cursor: None, scope: None,
-            archived: None, parent: None, limit: None, status: None, panel_snapshot: false,
+            archived: None, parent: None, limit: None, status: None, panel_snapshot: false, cost_days: None,
         });
         let listed = payload(f.invoke(request, |_: &str, _: Value| Ok(json!([
             {"id":"chatgpt::dot_a","title":"Dot"},

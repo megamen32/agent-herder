@@ -6,6 +6,12 @@ use std::{collections::HashSet, time::Instant};
 const CATALOG_DEADLINE: &str = "model catalog deadline elapsed";
 
 impl CodexReader {
+    /// Router entries share model/list with the native OpenAI families.
+    pub fn native_model(id: &str) -> bool {
+        !id.contains('/') && (id.starts_with("gpt-") || id.starts_with("codex-")
+            || matches!(id.split('-').next(), Some("o1" | "o3" | "o4")))
+    }
+
     /// The instance catalog, or the reason it could not be read.
     pub fn observed_models(&mut self) -> Result<Vec<ObservedModel>, String> {
         let deadline = Instant::now() + MODEL_TIMEOUT;
@@ -67,6 +73,12 @@ fn pages(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn router_ids_stay_out_of_native_selection() {
+        assert!(CodexReader::native_model("gpt-6.2-astra"));
+        assert!(!CodexReader::native_model("router/gpt-6.2-astra"));
+        assert!(!CodexReader::native_model("other"));
+    }
     #[test]
     fn model_pages_preserve_native_ids_and_reject_cycles() {
         let result = pages(|cursor| Ok(match cursor {

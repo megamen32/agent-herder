@@ -19,7 +19,7 @@ pub(super) const FLAT_ROWS_A: &[Flat] = &[
         name: "discover_models",
         tool: "discover",
         action: Some("models"),
-        description: "Discover models available on one owner instance.",
+        description: "List native models as rows with id. Search all by name or set include_all=true. Pass next_cursor as cursor with the same filters.",
         read_only: true,
     },
     Flat {
@@ -54,7 +54,7 @@ pub(super) const FLAT_ROWS_A: &[Flat] = &[
         name: "session_list",
         tool: "sessions",
         action: Some("list"),
-        description: "List registered sessions. Your children: pass parent = your own native session ID (a claude.ai thread: its session_… ID); each row then carries activity (state, ageSeconds, doing) and the result a children summary of the returned page (follow next_cursor for more).",
+        description: "List registered sessions. Set cost_days to 1 or 7 for jobCosts on the first page. Your children: pass parent = your own native session ID (a claude.ai thread: its session_… ID); each row then carries activity (state, ageSeconds, doing) and the result a children summary of the returned page (follow next_cursor for more).",
         read_only: true,
     },
     Flat {

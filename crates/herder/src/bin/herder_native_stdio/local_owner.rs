@@ -107,7 +107,7 @@ pub async fn server(
     // A single-profile process does not grow: its owner set stays as started.
     let roster = Arc::new(owner_multi::roster::Roster::new(vec![binding]));
     configure_callback_delivery(roster.owners().iter().map(|b| b.as_ref()), message_prefix);
-    outboxes::start(Arc::downgrade(&roster));
+    outboxes::start();
     owner_callbacks::start(Arc::downgrade(&roster));
     let server = roster.owners()[0].server.clone();
     Ok((server, roster))

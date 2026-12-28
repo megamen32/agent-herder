@@ -24,6 +24,29 @@ function find(tree: React.ReactNode, label: string): any {
   }
 }
 
+test.each([
+  { name: 'A', y: 125, expected: ['B', 'C', 'A'] },
+  { name: 'C', y: 75, expected: [['A', 'C', 'B']] },
+])('drag $name preserves unrelated levels', ({ name, y, expected }) => {
+  const change = vi.fn();
+  const draft = { ...models, sizes: { S: [['A', 'B'], 'C'] } };
+  const handle = find(Cards({ models: draft, change, limits: {} }), `Переместить ${name}`);
+  const currentTarget = { setPointerCapture: vi.fn(), hasPointerCapture: () => true,
+    closest: () => ({ children: [50, 100, 150].map(bottom => ({ getBoundingClientRect: () => ({ bottom }) })) }) };
+  handle.onPointerDown({ currentTarget, pointerId: 1, button: 0 });
+  handle.onPointerUp({ currentTarget, pointerId: 1, clientY: y });
+  expect(change.mock.calls[0][0].sizes.S).toEqual(expected);
+});
+
+test("join and split adjacent models", () => {
+  const change = vi.fn();
+  const click = (draft: typeof models) => find(Cards({ models: draft, change, limits: {} }), "B наравне с предыдущей").onChange();
+  click(models);
+  expect(change.mock.calls[0][0].sizes.S).toEqual([["A", "B"]]);
+  click(change.mock.calls[0][0]);
+  expect(change.mock.calls[1][0]).toEqual(models);
+});
+
 test("pointer drag, arrows, global switch and inherited project list", () => {
   const change = vi.fn();
   const cards = Cards({ models, change, limits: {}, project: "app" });
@@ -55,6 +78,17 @@ test("discovered projects inherit defaults and only edited projects are saved", 
   expect(change).toHaveBeenCalledWith({ ...models, projects: { ...models.projects, fresh: { sizes: {}, handOut: false } } });
 });
 
+test("archive-after choice offers only the four supported delays and saves the selection", () => {
+  const change = vi.fn();
+  const editor = Editor({ models, change, limits: {} });
+  const choice = find(editor, "Убирать законченные чаты в архив");
+  expect(React.Children.toArray(choice.children).map((option: any) => [option.props.value, option.props.children])).toEqual([
+    [0, "никогда"], [60, "через 1 час"], [360, "через 6 часов"], [1440, "через сутки"],
+  ]);
+  choice.onChange({ target: { value: "360" } });
+  expect(change).toHaveBeenCalledWith({ ...models, archiveAfterMinutes: 360 });
+});
+
 test("failed save keeps the complete draft for retry", async () => {
   vi.useFakeTimers();
   try {
@@ -70,4 +104,27 @@ test("failed save keeps the complete draft for retry", async () => {
     expect(put.mock.calls).toEqual([[models], [models]]);
     expect(status).toHaveBeenLastCalledWith("saved");
   } finally { vi.useRealTimers(); }
+});
+
+test("approximate cost and account plan selection", () => {
+  const limit = { remainingPercent: 405, window: "weekly", itemPercent: 0.001, estimated: true,
+    accounts: { key: { reported: false, options: ["plus", "prolite", "pro"] } } };
+  expect(limitText(limit)).toContain("одно дело ≈ 0,001 % недели (по цене)");
+  const change = vi.fn();
+  find(Editor({ models, change, limits: { D: limit } }), "Тариф D: 1").onChange({ target: { value: "prolite" } });
+  expect(change).toHaveBeenCalledWith({ ...models, accountPlans: { key: "prolite" } });
+  const reported = { ...limit, accounts: { key: { ...limit.accounts.key, name: "pro", reported: true } } };
+  expect(find(Editor({ models, change, limits: { D: reported } }), "Тариф D: 1")).toBeUndefined();
+});
+
+test('project account survives edits and can be cleared', () => {
+  const configured = { ...models, accounts: { other: { fixture: 'second' } }, accountPlans: { other: 'prolite' } };
+  const select = find(Editor({ models: configured, limits: {}, change: vi.fn() }), 'Аккаунт GPT: app');
+  expect(JSON.stringify(select.children)).toContain('prolite');
+  const change = vi.fn();
+  const draft = { ...models, accounts: { other: { fixture: 'second' } } };
+  for (const value of ['other', '']) {
+    find(Editor({ models: change.mock.lastCall?.[0] ?? draft, limits: {}, change }), 'Аккаунт GPT: app').onChange({ target: { value } });
+    expect(change.mock.lastCall?.[0].projects.app).toEqual({ ...models.projects.app, account: value || undefined });
+  }
 });

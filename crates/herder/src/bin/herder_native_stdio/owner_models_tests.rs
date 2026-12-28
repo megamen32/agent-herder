@@ -7,6 +7,32 @@ use crate::{
 };
 use std::{sync::Mutex, time::Instant};
 
+#[test]
+fn native_pages_are_bounded_even_without_routed_models() {
+    let rows: Vec<_> = (0..35).map(|i| json!({"id":format!("m{i}")})).collect();
+    let catalog = json!({"models":rows});
+    let first = page(catalog.clone(), |_| true, None, false, 20, 0);
+    assert_eq!(first["models"].as_array().unwrap().len(), 20);
+    assert_eq!(first["next_cursor"], "20");
+    let last = page(catalog, |_| true, None, false, 20, 20);
+    assert_eq!(last["models"][0]["id"], "m20");
+    assert!(last.get("next_cursor").is_none());
+}
+
+#[test]
+fn name_lookup_is_small_and_searches_hidden_rows_without_a_cursor() {
+    let rows: Vec<_> = (0..320).map(|i| json!({"id":format!("router/model-{i:03}"),"contextTokens":128000,"outputTokens":16000})).collect();
+    let old = json!({"models":rows.iter().map(|row| row["id"].clone()).collect::<Vec<_>>(),"modelDetails":rows});
+    let catalog = json!({"models":rows});
+    let found = page(catalog, |_| false, Some("MODEL-319"), false, 20, 0);
+    assert_eq!(found["models"], json!([{"id":"router/model-319","contextTokens":128000,"outputTokens":16000}]));
+    assert!(found["next_cursor"].is_null());
+    let before = serde_json::to_vec(&old).unwrap().len();
+    let after = serde_json::to_vec(&found).unwrap().len();
+    eprintln!("synthetic 320-model JSON payload before={before} bytes after={after} bytes");
+    assert!(after < before / 10);
+}
+
 const FAKE: &str = r#"
 import json, os, sys
 for line in sys.stdin:
@@ -21,6 +47,7 @@ for line in sys.stdin:
         cursor = int(request["params"].get("cursor") or 0)
         rows = [{"model": "gpt-6.2-astra", "isDefault": cursor == 0},
                 {"model": "gpt-6.2-sol"}, {"model": "gpt-6.1-terra"}]
+        rows += [{"model": f"router/other-{i}"} for i in range(80)]
         result = {"data": rows, "nextCursor": "100" if cursor == 0 else None}
     else:
         result = {}
@@ -68,15 +95,19 @@ fn fixture() -> (CodexInstance, OwnerPolicy, PathBuf) {
 }
 
 async fn discover(models: &Reader, policy: &OwnerPolicy) -> Value {
+    query(models, policy, json!({})).await
+}
+
+async fn query(models: &Reader, policy: &OwnerPolicy, mut args: Value) -> Value {
     let identity = ConnectionIdentity::new(
         Caller::Principal(VerifiedPrincipal {
             id: policy.principal.clone(),
         }),
         None,
     );
-    let request = Request::Discover(Discover::Models {
-        instance_ref: policy.instance.instance_id.clone(),
-    });
+    args["action"] = json!("models");
+    args["instance_ref"] = json!(policy.instance.instance_id);
+    let request = Request::Discover(serde_json::from_value(args).unwrap());
     models
         .call(&identity, &request, policy)
         .await
@@ -105,6 +136,18 @@ async fn discover_models_does_not_wait_for_the_shared_message_reader() {
     drop(release);
     holder.join().unwrap();
     let retry = discover(&models, &policy).await;
+    assert!(value.get("modelDetails").is_none());
+    assert_eq!(value["hidden"], 80);
+    assert!(value["hint"].as_str().unwrap().contains("include_all"));
+    let first = query(&models, &policy, json!({"include_all":true,"limit":4})).await;
+    assert_eq!(first["models"][3]["id"], "router/other-0");
+    let next = query(&models, &policy, json!({"include_all":true,"limit":4,"cursor":first["next_cursor"]})).await;
+    assert_eq!(next["models"][0]["id"], "router/other-1");
+    let invalid = query(&models, &policy, json!({"cursor":"nope"})).await;
+    assert_eq!(invalid["code"], "invalid_cursor");
+    assert_eq!(invalid["effect"], "none");
+    let found = query(&models, &policy, json!({"name":"OTHER-79"})).await;
+    assert_eq!(found["models"], json!([{"id":"router/other-79"}]));
     let _ = std::fs::remove_dir_all(&root);
     eprintln!("while the message reader was busy ({elapsed:?}): {value}\nafter release: {retry}");
     assert_eq!(
@@ -113,7 +156,7 @@ async fn discover_models_does_not_wait_for_the_shared_message_reader() {
     );
     assert_eq!(
         value["models"],
-        json!(["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra"])
+        json!([{"id":"gpt-6.2-astra"}, {"id":"gpt-6.2-sol"}, {"id":"gpt-6.1-terra"}])
     );
     assert_eq!(value["defaultModel"], "gpt-6.2-astra");
     assert_eq!(
@@ -151,7 +194,7 @@ async fn owner_zcode_discovery_warns_when_native_profile_cannot_be_read() {
     let _ = std::fs::remove_dir_all(&root);
     assert_eq!(value["instance_ref"], "zcode-local");
     assert_eq!(value["source"], "config");
-    assert_eq!(value["models"], json!(["stale/model$high"]));
+    assert_eq!(value["models"][0]["id"], "stale/model$high");
     assert!(
         value["warning"]
             .as_str()

@@ -117,6 +117,17 @@ fn private_fixture() -> Fixture {
 /// ZCode 4.1.2 took 1.5 to 4.4 seconds to turn an accepted input into a message.
 const STORED_AFTER: Duration = Duration::from_secs(3);
 
+fn index_completed_task(fixture: &Fixture) {
+    index_task(&fixture.home, FREE, &fixture.cwd);
+    rusqlite::Connection::open(fixture.home.join(".zcode/v2/tasks-index.sqlite")).unwrap()
+        .execute_batch("ALTER TABLE tasks ADD workspace_identity;
+            ALTER TABLE tasks ADD cli_deleted DEFAULT 0;
+            ALTER TABLE tasks ADD cli_title;
+            ALTER TABLE tasks ADD cli_updated_at;
+            ALTER TABLE tasks ADD cli_last_outcome;
+            UPDATE tasks SET task_status='completed';").unwrap();
+}
+
 #[test]
 fn running_app_session_overrides_completed_index_and_accepts_one_queue_input() {
     let fixture = private_fixture();
@@ -125,14 +136,7 @@ fn running_app_session_overrides_completed_index_and_accepts_one_queue_input() {
         running: true, refuse_read_any_at: Some(2), ..Scenario::default()
     });
     register_projects(&fixture.server_root(), &[("p-work", cwd.to_str().unwrap())]);
-    index_task(&fixture.home, FREE, cwd);
-    rusqlite::Connection::open(fixture.home.join(".zcode/v2/tasks-index.sqlite")).unwrap()
-        .execute_batch("ALTER TABLE tasks ADD workspace_identity;
-            ALTER TABLE tasks ADD cli_deleted DEFAULT 0;
-            ALTER TABLE tasks ADD cli_title;
-            ALTER TABLE tasks ADD cli_updated_at;
-            ALTER TABLE tasks ADD cli_last_outcome;
-            UPDATE tasks SET task_status='completed';").unwrap();
+    index_completed_task(&fixture);
     let mut owner = Owner::start(&profile(&fixture, cwd), &fixture.stops);
     let registered = owner.tool(false, "session_register", json!({
         "instance_ref":"zcode-fixture", "native_session_id":FREE, "request_key":"register-app"
@@ -156,6 +160,49 @@ fn running_app_session_overrides_completed_index_and_accepts_one_queue_input() {
     assert_eq!(fake.sends(), 1, "{task}");
     assert_eq!(fake.sent()[0]["payload"]["text"], "follow up");
     assert_eq!(fake.sent()[0]["payload"]["requestedDelivery"], "queue");
+}
+
+#[test]
+fn running_app_session_overrides_completed_index_and_accepts_one_queue_input_while_approval_pending() {
+    let fixture = private_fixture();
+    let cwd = &fixture.cwd;
+    let fake = Fake::spawn(&fixture.server_root(), Scenario {
+        running: true, pending_approval: true, ..Scenario::default()
+    });
+    register_projects(&fixture.server_root(), &[("p-work", cwd.to_str().unwrap())]);
+    index_completed_task(&fixture);
+    let mut owner = Owner::start(&profile(&fixture, cwd), &fixture.stops);
+    let registered = owner.tool(false, "session_register", json!({
+        "instance_ref":"zcode-fixture", "native_session_id":FREE, "request_key":"register-approval"
+    }));
+    let session = &registered["structuredContent"]["session_ref"];
+    assert!(session.is_string(), "{registered}");
+    let status = owner.tool(false, "session_status", json!({"session_ref":session}));
+    drop(owner);
+    assert_eq!(status["structuredContent"]["status"], "needs_input", "{status}");
+    assert_eq!(status["structuredContent"]["source"], "zcode_live_session", "{status}");
+    assert_eq!(fake.reads(), 1);
+    assert_eq!(fake.subscribes(), 0);
+}
+
+#[test]
+fn running_app_session_overrides_completed_index_and_accepts_one_queue_input_while_runtime_unloaded() {
+    let fixture = private_fixture();
+    let cwd = fixture.cwd.clone();
+    let fake = Fake::spawn(&fixture.server_root(), Scenario { cold: true, ..Scenario::default() });
+    register_projects(&fixture.server_root(), &[("p-work", cwd.to_str().unwrap())]);
+    index_completed_task(&fixture);
+    let mut owner = Owner::start(&profile(&fixture, &cwd), &fixture.stops);
+    let registered = owner.tool(false, "session_register", json!({
+        "instance_ref":"zcode-fixture", "native_session_id":FREE, "request_key":"register-cold"
+    }));
+    let session = &registered["structuredContent"]["session_ref"];
+    assert!(session.is_string(), "{registered}");
+    let status = owner.tool(false, "session_status", json!({"session_ref":session}));
+    drop(owner);
+    assert_eq!(status["structuredContent"]["status"], "completed", "{status}");
+    assert_eq!(status["structuredContent"]["source"], "zcode_tasks_index_sqlite", "{status}");
+    assert_eq!(fake.reads(), 1);
 }
 
 /// The first turn fails (as with a refused provider key), which must not close the session.

@@ -14,12 +14,13 @@ pub(in super::super) fn paginate_listing(
     let catalog::Request::Sessions(mut scope) = request.clone() else {
         return Err("unsupported_cursor");
     };
-    let catalog::Sessions::List { cursor: bound, panel_snapshot, .. } = &mut scope else { return Err("unsupported_cursor"); };
+    let catalog::Sessions::List { cursor: bound, panel_snapshot, cost_days, .. } = &mut scope else { return Err("unsupported_cursor"); };
     let (policy, now) = (super::super::registry_cleanup::Policy::load(), super::super::registry_cleanup::now_ms());
     for row in value["sessions"].as_array_mut().into_iter().flatten() {
         policy.mark(row, now);
     }
     if *panel_snapshot && cursor.is_none() { return Ok(value); }
+    let days = *cost_days;
     *bound = None;
     let snapshot = URL_SAFE_NO_PAD.encode(Sha256::digest(
         json!([principal.id.0, caller_session, instance, scope, &value])
@@ -46,7 +47,13 @@ pub(in super::super) fn paginate_listing(
     let end = offset.saturating_add(PAGE_SIZE).min(rows.len());
     let next =
         (end < rows.len()).then(|| URL_SAFE_NO_PAD.encode(json!([snapshot, end]).to_string()));
-    value["sessions"] = json!(&rows[offset..end]);
+    let page = json!(&rows[offset..end]);
+    if offset == 0 && let Some(days @ (1 | 7)) = days {
+        let mut report = json!({});
+        herder::adapters::worker_usage::jobs::attach(&mut report, rows, days);
+        value["jobCosts"] = report["jobCosts"].take();
+    }
+    value["sessions"] = page;
     if next.is_some() {
         value["complete"] = json!(false);
     }

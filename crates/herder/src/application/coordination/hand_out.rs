@@ -91,7 +91,7 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
     free.sort_by_key(|(key, _)| (gains.get(*key).copied(), Reverse(chains.get(*key).copied())));
     let start = |(_, task): (&String, &Task)| {
         let names = worker_models::for_item(models, topic, task.size?);
-        let route: Vec<Place> = worker_models::route(models, &names).into_iter().cloned().collect();
+        let route: Vec<Place> = worker_models::project_route(models, topic, &names);
         if route.is_empty() { return None; }
         let folder = resolve(models, topic, task)?;
         Some(Start {

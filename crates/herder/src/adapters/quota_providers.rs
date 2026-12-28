@@ -109,6 +109,9 @@ fn normalize(provider: &str, status: u16, body: &Value, now_ms: i64) -> Value {
         );
         return unavailable(provider, reason);
     }
+    result["plan_type"] = ["plan_type", "level", "planName", "plan_name", "current_plan_title", "plan"]
+        .into_iter().find_map(|k| data[k].as_str().or_else(||body[k].as_str()))
+        .map_or(Value::Null, |name| json!(name));
     let mut windows = Vec::new();
     let mut limited = false;
     let mut complete = true;
@@ -369,10 +372,11 @@ pub async fn read() -> Value {
 }
 /// The Codex plan pool includes OpenCodex's ChatGPT accounts (plan_pool::read).
 pub fn model_plan(model: &str) -> &'static str {
-    if matches!(model, "opus" | "sonnet" | "haiku") || model.starts_with("claude-") {
+    let provider = model.split('/').next().unwrap_or_default().split("-herder-").next().unwrap_or_default();
+    if matches!(provider, "claude" | "anthropic" | "opus" | "sonnet" | "haiku") || model.starts_with("claude-") {
         return "claude";
     }
-    match adapter(model.split('/').next().unwrap_or_default(), None) {
+    match adapter(provider, None) {
         "ocx" => "codex",
         plan => plan,
     }
@@ -409,10 +413,11 @@ pub async fn read_plans(budget: Duration) -> Value {
     };
     // The router's per-account windows join each plan reading; an absent
     // router store adds nothing.
-    let ((glm, glm_pool), (minimax, minimax_pool), codex) = tokio::join!(
+    let ((glm, glm_pool), (minimax, minimax_pool), codex, claude) = tokio::join!(
         async { tokio::join!(one("glm"), pool("glm", budget)) },
         async { tokio::join!(minimax_one("minimax"), pool("minimax", budget)) },
         one("codex"),
+        pool("claude", budget),
     );
     let joined = |direct: Value, pool: Option<Value>, provider: &str| {
         let mut row = crate::application::plan_accounts::merge(direct, pool);
@@ -422,7 +427,7 @@ pub async fn read_plans(budget: Duration) -> Value {
     let glm = joined(glm, glm_pool, "glm");
     let minimax = joined(minimax, minimax_pool, "minimax");
     let mut plans = vec![glm, minimax, codex];
-    plans.extend(super::claude::worker::cached_plan());
+    plans.extend(super::claude::worker::cached_plan(claude));
     Value::Array(plans)
 }
 
@@ -505,6 +510,12 @@ mod tests {
     }
     #[test]
     fn quota_windows_follow_official_fields() {
+        for (provider, body, expected) in [
+            ("codex",json!({"plan_type":"pro"}),"pro"),
+            ("glm",json!({"data":{"level":"max"}}),"max"),
+            ("glm",json!({"data":{"planName":"pro"}}),"pro"),
+            ("minimax",json!({"current_plan_title":"Explore"}),"Explore"),
+        ] {assert_eq!(normalize(provider,200,&body,0)["plan_type"],expected);}
         let c = normalize(
             "codex",
             200,

@@ -72,6 +72,22 @@ impl Mail {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_shadow_handover_still_wakes_the_same_chat() {
+    let mut mail = Mail::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    mail.waker = mail.waker.observing(Arc::new(|_| Box::pin(async {
+        Some(json!({"model":"opus-5-6","status":"idle","lastActivityAt":1,
+            "meta":{"contextTokens":300000,"cutChars":2900},"limit":{"status":"unknown"}}))
+    })), Arc::new(move |line| { let _ = tx.send(line); }));
+    mail.letter("a", "warm", "important", "it broke", None);
+    let sent = mail.delivered().await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, "session:warm");
+    let line = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+    assert!(line.contains("mailbox wake choice topic=t member=warm choice=HandOver old=2.4 new=0.656"), "{line}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_report_wakes_nobody_and_comes_with_the_next_letter_that_does() {
     let mut mail = Mail::new();
     mail.letter("a", "warm", "report", "rolled out", None);
@@ -167,4 +183,29 @@ async fn the_turn_in_a_queue_wakes() {
     lease_turn::pass(&mail.store, &leases, &mut LiveScan::default(), 103);
     let sent = mail.delivered().await;
     assert!(sent.iter().any(|(_, text)| text.contains("Your turn: phone")), "{sent:?}");
+}
+
+/// The owner, 28.12: `/take` in a Dot's chat makes it theirs, letters wait; `/work`
+/// gives it back and the waiting letters come as one message.
+#[tokio::test(flavor = "multi_thread")]
+async fn letters_wait_while_the_owner_has_the_chat_and_then_come_together() {
+    let mut mail = Mail::new();
+    let has = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let asked = has.clone();
+    let waker = std::mem::take(&mut mail.waker);
+    mail.waker = waker.leaving(Arc::new(move |session| {
+        let taken = session == "session:warm" && asked.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move { taken })
+    }));
+    mail.letter("a", "warm", "important", "first", None);
+    mail.letter("a", "busy", "important", "for another chat", None);
+    let sessions: Vec<String> = mail.delivered().await.into_iter().map(|(session, _)| session).collect();
+    assert_eq!(sessions, ["session:busy"]);
+    mail.letter("a", "warm", "question", "second", None);
+    assert_eq!(mail.delivered().await, [], "a new letter does not get through either");
+    has.store(false, std::sync::atomic::Ordering::SeqCst);
+    mail.waker = Waker::default();
+    let sent = mail.delivered().await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].1.contains("first") && sent[0].1.contains("second"), "{}", sent[0].1);
 }

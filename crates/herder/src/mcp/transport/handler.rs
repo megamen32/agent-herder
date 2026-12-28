@@ -125,9 +125,12 @@ mod tests {
 }
 
 impl ServerHandler for NativeServer {
+    crate::hand_out_guide!();
     fn get_info(&self) -> ServerConfig {
-        let capabilities = catalog_watch::announce(ServerCapabilities::builder().enable_tools().build());
+        let capabilities = catalog_watch::announce(ServerCapabilities::builder()
+            .enable_tools().enable_resources().enable_skills().enable_prompts().build());
         ServerConfig::new(capabilities)
+            .with_instructions(guide::INSTRUCTIONS)
             .with_server_info(Implementation::new("agent-herder", crate::VERSION))
     }
     fn accepted_subscription_filter(&self, _: &SubscriptionFilter) -> Option<SubscriptionFilter> {

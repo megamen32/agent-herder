@@ -84,7 +84,12 @@ fn model_only_fallback_survives_key_bound_delivery() {
         let payload = SendPayload::from("hi").with_settings(Some(&model));
         assert!(fenced.check_attachment_support(payload).is_ok());
         let checked = fenced.check_attachment_support(SendPayload::from("hi").with_settings(Some(&extra)));
-        if codex { assert!(checked.is_ok()); } else { assert!(matches!(checked, Err(GateError::SettingsUnsupported))); }
+        if codex { assert!(checked.is_ok()); } else {
+            let Err(GateError::SettingsUnsupported(body)) = checked else { panic!() };
+            assert_eq!(body["unsupported"], json!(["reasoningEffort"]));
+            assert_eq!(body["allowed"], json!(["model"]));
+            assert_eq!(body["effect"], "none");
+        }
         let plan = DispatchPlan {
             target: SessionAddress { instance: InstanceRef { node: NodeRef("node".into()), instance_id: "profile".into() }, native_session_id: "s".into() },
             mode: SendMode::Queue, expected_turn: None,

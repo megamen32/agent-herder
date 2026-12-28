@@ -1,7 +1,7 @@
 use super::{fake_opencode::Request, *};
 use serde_json::{Value, json};
 use std::{
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -13,8 +13,8 @@ fn delivery_restores_only_archived_sessions_and_survives_a_failed_restore() {
     for (archived, status) in [(true, 204), (false, 204), (true, 500)] {
         let writes = Archives::default();
         let seen = writes.clone();
-        let port = fake_opencode::start(move |request| {
-            match (request.method.as_str(), request.target.as_str()) {
+        let port = fake_opencode::start(
+            move |request| match (request.method.as_str(), request.target.as_str()) {
                 ("GET", "/api/session/ses_Interrupted") if archived => {
                     let mut session = fake_opencode::session(fake_opencode::SESSION);
                     session["time"]["archived"] = json!(1020);
@@ -26,17 +26,24 @@ fn delivery_restores_only_archived_sessions_and_survives_a_failed_restore() {
                 }
                 ("POST", "/api/session/ses_Interrupted/prompt") => {
                     seen.lock().unwrap().push("prompt".into());
-                    Some((200, json!({"data":{"id":"msg_Followup",
-                        "sessionID":fake_opencode::SESSION,"delivery":"queue"}})))
+                    Some((
+                        200,
+                        json!({"data":{"id":"msg_Followup",
+                        "sessionID":fake_opencode::SESSION,"delivery":"queue"}}),
+                    ))
                 }
                 _ => None,
-            }
-        });
+            },
+        );
         let f = Fixture::new();
         let (mut owner, session) = start_opencode_owner(&f, fake_opencode::SESSION, port);
-        let reply = call_opencode_fixture(&mut owner.0, "deliver_message", json!({
-            "session_ref":session,"request_key":"follow-up","mode":"queue","message":"continue"
-        }));
+        let reply = call_opencode_fixture(
+            &mut owner.0,
+            "deliver_message",
+            json!({
+                "session_ref":session,"request_key":"follow-up","mode":"queue","message":"continue"
+            }),
+        );
         let mut expected = vec!["prompt"];
         if archived {
             expected.insert(0, r#"ses_Interrupted {"archived":false}"#);
@@ -62,32 +69,52 @@ fn answering_worker(archives: &Archives) -> u16 {
     answering_worker_with(move |request| archive(request, &seen))
 }
 
-fn answering_worker_with(mut other: impl FnMut(&Request) -> Option<fake_opencode::Reply> + Send + 'static) -> u16 {
+fn answering_worker_with(other: impl FnMut(&Request) -> Option<fake_opencode::Reply> + Send + 'static) -> u16 {
+    answering_worker_observed(other, |_| {})
+}
+
+fn answering_worker_observed(mut other: impl FnMut(&Request) -> Option<fake_opencode::Reply> + Send + 'static,
+    mut created: impl FnMut(&Value) + Send + 'static) -> u16 {
     let mut messages = json!([]);
-    fake_opencode::start(move |request| match (request.method.as_str(), request.target.as_str()) {
-        ("POST", "/api/session") => Some((200, json!({"data":{"id":"ses_Child"}}))),
-        ("POST", "/api/session/ses_Child/prompt") => {
-            let at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
-            messages = json!([
+    fake_opencode::start(
+        move |request| match (request.method.as_str(), request.target.as_str()) {
+            ("POST", "/api/session") => {
+                created(&request.body);
+                Some((200, json!({"data":{"id":"ses_Child"}})))
+            }
+            ("POST", "/api/session/ses_Child/prompt") => {
+                let at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+                messages = json!([
                 {"type":"assistant","id":"msg_Answer","content":[{"type":"text","text":"child answer"}],
                  "finish":"stop","time":{"created":at + 1,"completed":at + 1}},
                 {"type":"user","id":"msg_Prompt","text":"work","time":{"created":at}}]);
-            Some((200, json!({"data":{"id":"msg_Prompt","sessionID":"ses_Child","delivery":"queue"}})))
-        }
-        ("GET", target) if target.starts_with("/api/session/ses_Child/message") => {
-            Some((200, json!({"data":messages})))
-        }
-        _ => other(request),
-    })
+                Some((
+                    200,
+                    json!({"data":{"id":"msg_Prompt","sessionID":"ses_Child","delivery":"queue"}}),
+                ))
+            }
+            ("GET", target) if target.starts_with("/api/session/ses_Child/message") => {
+                Some((200, json!({"data":messages})))
+            }
+            _ => other(request),
+        },
+    )
 }
 
 /// Starts one `ask` on the first owner.
 fn start_ask(owner: &mut std::process::Child, ask: &str) -> Value {
     let source = format!("export default async function main() {{ return await {ask}; }}");
-    let saved = call_opencode_fixture(owner, "workflow_save",
-        json!({"name":"one-ask","source":source,"triggers":[],"instance_ref":ENGINE}));
+    let saved = call_opencode_fixture(
+        owner,
+        "workflow_save",
+        json!({"name":"one-ask","source":source,"triggers":[],"instance_ref":ENGINE}),
+    );
     assert_eq!(saved["workflow"]["revision"], 1, "{saved}");
-    call_opencode_fixture(owner, "workflow_run", json!({"name":"one-ask","args":"{}","instance_ref":ENGINE}))
+    call_opencode_fixture(
+        owner,
+        "workflow_run",
+        json!({"name":"one-ask","args":"{}","instance_ref":ENGINE}),
+    )
 }
 
 /// Runs one `ask` and returns what was archived.
@@ -95,7 +122,7 @@ fn archived_by_ask(owner: &mut std::process::Child, ask: &str, archives: &Archiv
     let started = start_ask(owner, ask);
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut run = Value::Null;
-    while Instant::now() < deadline && (run["state"] != "completed" || archives.lock().unwrap().is_empty()) {
+    while Instant::now() < deadline && run["state"] != "completed" {
         thread::sleep(Duration::from_millis(100));
         let read = json!({"run_id":started["run_id"],"instance_ref":ENGINE});
         run = call_opencode_fixture(owner, "workflow_status", read)["run"].clone();
@@ -104,48 +131,187 @@ fn archived_by_ask(owner: &mut std::process::Child, ask: &str, archives: &Archiv
     archives.lock().unwrap().clone()
 }
 
-/// A finished OpenCode session keeps its prompt cache warm for an hour and pays
-/// for it; an archived one does not.
 #[test]
-fn a_worker_is_archived_once_after_its_answer() {
+fn absent_setting_keeps_the_answer_visible() {
     let archives = Archives::default();
     let f = Fixture::new();
     let (mut owner, _) = start_opencode_owner(&f, fake_opencode::SESSION, answering_worker(&archives));
-    assert_eq!(archived_by_ask(&mut owner.0, "ask('work')", &archives), [r#"ses_Child {"archived":true}"#]);
+    assert!(archived_by_ask(&mut owner.0, "ask('work')", &archives).is_empty());
+    thread::sleep(Duration::from_secs(3));
+    assert!(archives.lock().unwrap().is_empty());
 }
 
 #[test]
-fn a_worker_of_another_instance_is_archived_too() {
+fn another_instance_also_keeps_the_answer_by_default() {
     let archives = Archives::default();
     let (engine, worker) = (Fixture::new(), Fixture::new());
-    write_opencode_profile(&engine, "native-opencode", fake_opencode::SESSION, fake_opencode::start(|_| None));
-    write_opencode_profile(&worker, "other-opencode", fake_opencode::SESSION, answering_worker(&archives));
+    write_opencode_profile(
+        &engine,
+        "native-opencode",
+        fake_opencode::SESSION,
+        fake_opencode::start(|_| None),
+    );
+    write_opencode_profile(
+        &worker,
+        "other-opencode",
+        fake_opencode::SESSION,
+        answering_worker(&archives),
+    );
     let mut owners = FixtureChild(launch_owners(&engine, None, &[&worker]));
     let ask = "ask('work', { route: [{ instance: 'other-opencode', model: 'fixture/main' }] })";
-    assert_eq!(archived_by_ask(&mut owners.0, ask, &archives), [r#"ses_Child {"archived":true}"#]);
+    assert!(archived_by_ask(&mut owners.0, ask, &archives).is_empty());
 }
 
-/// The core has one runtime thread: it must not wait there for the reply of OpenCode.
 #[test]
-fn a_slow_archive_does_not_hold_up_other_calls() {
-    let (arrived, archiving) = mpsc::channel();
-    let (release, released) = mpsc::channel::<()>();
-    let (finished, outcome) = mpsc::channel();
-    let port = answering_worker_with(move |request| {
-        (request.method == "PATCH").then(|| {
-            arrived.send(()).unwrap();
-            finished.send(released.recv_timeout(Duration::from_secs(10)).is_ok()).unwrap();
-            (204, Value::Null)
-        })
-    });
+fn a_closed_quiet_child_can_be_repaired_and_archived_again() {
+    archive_scenario(false, false);
+}
+
+#[test]
+fn closing_the_item_is_enough_after_a_lost_answer() {
+    archive_scenario(true, false);
+}
+
+#[test]
+fn a_later_owner_message_keeps_the_child_visible() {
+    archive_scenario(false, true);
+}
+
+fn archive_scenario(lost: bool, mine: bool) {
     let f = Fixture::new();
+    fs::create_dir_all(f.root.join("channels")).unwrap();
+    fs::write(
+        f.root.join("channels/worker-models.json"),
+        r#"{"archiveAfterMinutes":1}"#,
+    )
+    .unwrap();
+    let archives = Archives::default();
+    let seen = archives.clone();
+    let phase = Arc::new(Mutex::new("new"));
+    let current = phase.clone();
+    let mut sent = false;
+    let mut archived = false;
+    let mut repaired = false;
+    let mut prompted = 0;
+    let lists = Arc::new(Mutex::new(0));
+    let observed = lists.clone();
+    let port = fake_opencode::start(move |request| {
+        let mode = *current.lock().unwrap();
+        if mode == "active" && request.method == "GET" && request.target.split('?').next() == Some("/api/session") {
+            *observed.lock().unwrap() += 1;
+        }
+        let at = if mode == "new" {
+            prompted
+        } else if repaired {
+            5000
+        } else {
+            2000
+        };
+        let mut child = fake_opencode::session("ses_Child");
+        child["time"]["updated"] = json!(at + 2);
+        if archived {
+            child["time"]["archived"] = json!(at + 3);
+        }
+        if mode == "busy" {
+            child["time"]["busy"] = json!(at);
+        }
+        match (request.method.as_str(), request.target.split('?').next().unwrap()) {
+            ("POST", "/api/session") => Some((200, json!({"data":{"id":"ses_Child"}}))),
+            ("POST", "/api/session/ses_Child/prompt") => {
+                prompted = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+                repaired = sent;
+                sent = true;
+                let id = if repaired { "msg_Repair" } else { "msg_Prompt" };
+                Some((
+                    200,
+                    json!({"data":{"id":id,"sessionID":"ses_Child","delivery":"queue"}}),
+                ))
+            }
+            ("GET", "/api/session") if sent => Some((
+                200,
+                json!({"data":[child, fake_opencode::session(fake_opencode::SESSION)],"cursor":{"next":null}}),
+            )),
+            ("GET", "/api/session/active") if mode == "busy" => {
+                Some((200, json!({"data":{"ses_Child":{"type":"busy"}}})))
+            }
+            ("GET", "/api/session/ses_Child") if sent => Some((200, json!({"data":child}))),
+            ("GET", "/api/session/ses_Child/message") if sent => {
+                let mut rows = vec![json!({"type":"user","id":"msg_Prompt","text":"work","time":{"created":at}})];
+                if !lost {
+                    rows.insert(0, json!({"type":"assistant","id":"msg_Answer","content":[{"type":"text","text":"child answer"}],"finish":"stop","time":{"created":at+1,"completed":at+1}}));
+                }
+                if repaired || mode == "mine" {
+                    let id = if repaired { "msg_Repair" } else { "msg_Mine" };
+                    rows.insert(
+                        0,
+                        json!({"type":"user","id":id,"text":"continue","time":{"created":at+2}}),
+                    );
+                }
+                Some((200, json!({"data":rows})))
+            }
+            ("PATCH", _) => {
+                archived = request.body["archived"] == true;
+                archive(request, &seen)
+            }
+            _ => None,
+        }
+    });
     let (mut owner, _) = start_opencode_owner(&f, fake_opencode::SESSION, port);
-    start_ask(&mut owner.0, "ask('work')");
-    archiving.recv_timeout(Duration::from_secs(20)).unwrap();
-    let listed = call_opencode_fixture(&mut owner.0, "workflow_list", json!({}));
-    assert!(listed["workflows"].is_array(), "{listed}");
-    let _ = release.send(());
-    assert!(outcome.recv().unwrap(), "the other call was answered only after the archive");
+    let task = json!({"me":"lead","topic":"plan","id":"one","text":"work","state":"active"});
+    call_opencode_fixture(&mut owner.0, "goal_set", task);
+    let ask = r#"ask('one: you do this one item of the shared list "plan".\n\nwork')"#;
+    if lost {
+        start_ask(&mut owner.0, ask);
+    } else {
+        assert!(archived_by_ask(&mut owner.0, ask, &archives).is_empty());
+    }
+    *phase.lock().unwrap() = "active";
+    thread::sleep(Duration::from_secs(12));
+    assert_eq!(*lists.lock().unwrap(), 0, "no archive list for an active item");
+    assert!(archives.lock().unwrap().is_empty());
+    *phase.lock().unwrap() = "busy";
+    let closed = call_opencode_fixture(
+        &mut owner.0,
+        "goal_set",
+        json!({"me":"lead","topic":"plan","id":"one","state":"done","note":"finished"}),
+    );
+    thread::sleep(Duration::from_secs(12));
+    assert!(archives.lock().unwrap().is_empty(), "{closed}");
+    if mine {
+        *phase.lock().unwrap() = "mine";
+        thread::sleep(Duration::from_secs(12));
+        assert!(archives.lock().unwrap().is_empty());
+        return;
+    }
+    *phase.lock().unwrap() = "quiet";
+    let wait = |count| {
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while Instant::now() < deadline && archives.lock().unwrap().len() < count {
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(archives.lock().unwrap().len(), count, "{closed}");
+    };
+    wait(1);
+    assert_eq!(archives.lock().unwrap()[0], r#"ses_Child {"archived":true}"#);
+    if !lost {
+        let listed = call_opencode_fixture(&mut owner.0, "session_list", json!({"instance_ref":ENGINE}));
+        let session = listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "ses_Child")
+            .unwrap();
+        call_opencode_fixture(
+            &mut owner.0,
+            "deliver_message",
+            json!({"session_ref":session["session_ref"],"request_key":"repair","mode":"queue","message":"continue"}),
+        );
+        wait(3);
+        assert_eq!(
+            &archives.lock().unwrap()[1..],
+            &[r#"ses_Child {"archived":false}"#, r#"ses_Child {"archived":true}"#]
+        );
+    }
 }
 
 #[test]
@@ -159,9 +325,57 @@ fn an_opencode_session_is_archived_and_restored_by_its_own_api() {
         call_opencode_fixture(&mut owner.0, name, json!({"session_ref":session,"request_key":key}))
     };
     let archived = call("session_archive", "one");
-    assert_eq!((&archived["archived"], &archived["effect"]), (&json!(true), &json!("confirmed")), "{archived}");
+    assert_eq!(
+        (&archived["archived"], &archived["effect"]),
+        (&json!(true), &json!("confirmed")),
+        "{archived}"
+    );
     assert_eq!(call("session_archive", "one"), archived);
     let restored = call("session_unarchive", "two");
-    assert_eq!((&restored["archived"], &restored["effect"]), (&json!(false), &json!("confirmed")), "{restored}");
-    assert_eq!(*archives.lock().unwrap(), [r#"ses_Interrupted {"archived":true}"#, r#"ses_Interrupted {"archived":false}"#]);
+    assert_eq!(
+        (&restored["archived"], &restored["effect"]),
+        (&json!(false), &json!("confirmed")),
+        "{restored}"
+    );
+    assert_eq!(
+        *archives.lock().unwrap(),
+        [
+            r#"ses_Interrupted {"archived":true}"#,
+            r#"ses_Interrupted {"archived":false}"#
+        ]
+    );
+}
+
+#[test]
+fn project_provider_survives_a_location_change() {
+    use herder::application::coordination::worker_models::{project_route, WorkerModels};
+    let models: WorkerModels = serde_json::from_value(json!({
+        "accounts":{"pro100":{"fixture":"p4a08eb"}},"projects":{"app":{"account":"pro100"}},
+        "places":{"GPT":{"instance":ENGINE,"model":"fixture/main"}}
+    })).unwrap();
+    for (topic, provider) in [("app", "fixture-herder-pro100"), ("usual", "fixture")] {
+        let f = Fixture::new();
+        let archives = Archives::default();
+        let seen = archives.clone();
+        let session = Arc::new(Mutex::new(Value::Null));
+        let save = session.clone();
+        let port = answering_worker_observed(move |request| {
+            if request.method == "PATCH" && request.body.get("location").is_some() {
+                let mut current = session.lock().unwrap();
+                current["location"] = request.body["location"].clone();
+                return Some((200, json!({"data":*current})));
+            }
+            archive(request, &seen)
+        }, move |body| *save.lock().unwrap() = body.clone());
+        let (mut owner, _) = start_opencode_owner(&f, fake_opencode::SESSION, port);
+        let route = json!(project_route(&models, topic, &["GPT".into()]));
+        let ask = format!("ask('work', {{ route: {route} }})");
+        archived_by_ask(&mut owner.0, &ask, &archives);
+        let moved = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            reqwest::Client::new().patch(format!("http://127.0.0.1:{port}/api/session/ses_Child"))
+                .json(&json!({"location":{"directory":"/worktrees/app"}})).send().await.unwrap().json::<Value>().await.unwrap()
+        });
+        assert_eq!(moved["data"]["location"]["directory"], "/worktrees/app");
+        assert_eq!(moved["data"]["model"], json!({"providerID":provider,"id":"main"}));
+    }
 }

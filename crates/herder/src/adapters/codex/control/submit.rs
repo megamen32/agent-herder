@@ -211,7 +211,7 @@ impl crate::application::scoped_stop::BoundedNativeHandoff for CodexControl {
                 reason: match error {
                     crate::application::scoped_stop::GateError::AttachmentsUnsupported(reason) => reason.into(),
                     crate::application::scoped_stop::GateError::InvalidAttachments(reason) => reason.into(),
-                    crate::application::scoped_stop::GateError::SettingsUnsupported => "turn_settings_unsupported".into(),
+                    crate::application::scoped_stop::GateError::SettingsUnsupported(body) => body.to_string(),
                     _ => "attachment_check_refused".into(),
                 },
             });

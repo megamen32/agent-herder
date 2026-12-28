@@ -184,7 +184,7 @@ pub(crate) fn build_owner(
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),
-            registry,
+            registry.clone(),
             deliver.clone(),
             catalog::DeliveryMode::Start,
             reconciler.clone(),
@@ -291,7 +291,7 @@ pub(crate) fn build_owner(
         autopilot: autopilot.clone(),
         workflows: workflows.clone(),
     });
-    let app = super::super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
+    let app = super::super::owner_coordination::mount(app, registry, &instance.node.0, authority.caller_session());
     // After the mount, so that `herder()` in a workflow reaches mail and goals too.
     let _ = workflows.attach_reads(app.clone());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)

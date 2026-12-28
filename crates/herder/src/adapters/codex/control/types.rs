@@ -55,6 +55,13 @@ pub struct CodexControl {
     pub(super) state: Mutex<ControlState>,
 }
 
+pub(super) fn lock_reason<T>(error: TryLockError<T>) -> &'static str {
+    match error {
+        TryLockError::WouldBlock => "Codex control connection is busy; retry after 1 second",
+        TryLockError::Poisoned(_) => "Codex control connection failed: state lock poisoned by a worker panic",
+    }
+}
+
 impl CodexControl {
     /// The one connection of this control, waiting for another call to finish.
     /// Many sessions share it, so a send that meets a read is ordinary, and a

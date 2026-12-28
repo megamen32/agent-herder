@@ -26,7 +26,7 @@ async fn catalog_contract_per_profile() {
         cache.observe("fast-agent", "config", read())
     );
     assert_eq!(a, b);
-    assert_eq!(a["models"], json!(["provider.one", "provider/alias$high"]));
+    assert_eq!(a["models"], json!([{"id":"provider.one"}, {"id":"provider/alias$high"}]));
     assert_eq!(a["source"], "config");
     assert_eq!(
         a["observedAtMs"].as_i64(),
@@ -36,7 +36,7 @@ async fn catalog_contract_per_profile() {
                 .timestamp_millis()
         )
     );
-    assert!(a["modelDetails"][0].get("outputTokens").is_none());
+    assert!(a["models"][0].get("outputTokens").is_none());
     assert_eq!(reads.load(Ordering::Relaxed), 1);
     cache.0.lock().await.as_mut().unwrap().0 -= Duration::from_secs(61);
     let expired = cache
@@ -71,7 +71,7 @@ async fn timeout_is_local_and_logged_out_peer_returns_empty() {
                 ))
             })
             .await;
-        assert_eq!(z["models"], json!(["wire/a$high", "exact/wire.b"]));
+        assert_eq!(z["models"], json!([{"id":"wire/a$high"}, {"id":"exact/wire.b"}]));
         assert_eq!(z["source"], "config");
     });
     assert_eq!(s["error"], "Model catalog timed out");
@@ -95,7 +95,7 @@ async fn a_missed_catalog_carries_its_reason_and_is_not_served_for_a_minute() {
         })
         .await;
     assert_eq!(recovered["source"], "live");
-    assert_eq!(recovered["models"], json!(["gpt-6.1-terra"]));
+    assert_eq!(recovered["models"][0]["id"], "gpt-6.1-terra");
     assert!(recovered.get("error").is_none());
 }
 
@@ -112,7 +112,7 @@ async fn warned_config_fallback_is_not_cached_as_a_live_registry_for_a_minute() 
         })
         .await;
     assert_eq!(fallback["source"], "config");
-    assert_eq!(fallback["models"], json!(["stale/old$medium"]));
+    assert_eq!(fallback["models"], json!([{"id":"stale/old$medium"}]));
     assert!(
         fallback["warning"]
             .as_str()
@@ -126,7 +126,7 @@ async fn warned_config_fallback_is_not_cached_as_a_live_registry_for_a_minute() 
     assert_eq!(recovered["source"], "live");
     assert_eq!(
         recovered["models"],
-        json!(["live/fast$off", "live/fast$high"])
+        json!([{"id":"live/fast$off"}, {"id":"live/fast$high"}])
     );
     assert!(recovered.get("warning").is_none());
 }

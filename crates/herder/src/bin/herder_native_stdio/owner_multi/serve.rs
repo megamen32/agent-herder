@@ -466,7 +466,7 @@ pub async fn build_http(
         limits,
     } = assemble(profiles).await?;
     let roster = Arc::new(Roster::new(bindings));
-    super::super::outboxes::start(Arc::downgrade(&roster));
+    super::super::outboxes::start();
     let waker = super::super::owner_callbacks::start(Arc::downgrade(&roster));
     super::port::FleetPort::attach(&roster);
     Ok(LiveOwners {

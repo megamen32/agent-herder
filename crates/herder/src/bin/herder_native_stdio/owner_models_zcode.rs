@@ -86,7 +86,7 @@ mod tests {
         let live = cache.observe_dynamic("zcode", read_with(&config, None, async {
             Ok(json!({"providers":[{"providerId":"live","models":[{"modelId":"fast","config":{"optionSpecs":{"reasoningLevel":{"values":["off","high"]}}}}]}]}))
         })).await;
-        assert_eq!(live["models"], json!(["live/fast$off", "live/fast$high"]));
+        assert_eq!(live["models"], json!([{"id":"live/fast$off"}, {"id":"live/fast$high"}]));
         assert_eq!(live["source"], "live");
         assert!(live.get("warning").is_none());
 
@@ -99,7 +99,7 @@ mod tests {
                 }),
             )
             .await;
-        assert_eq!(fallback_value["models"], json!(["stale/old$medium"]));
+        assert_eq!(fallback_value["models"], json!([{"id":"stale/old$medium"}]));
         assert_eq!(fallback_value["source"], "config");
         assert!(
             fallback_value["warning"]

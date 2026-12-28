@@ -194,12 +194,11 @@ impl BoundedNativeHandoff for AhapOpenCode {
         if let Err(error) = self.check_attachment_support(payload) {
             return Err(SubmitError::DefinitelyNotSent {
                 reason: match error {
-                    GateError::AttachmentsUnsupported(reason) => reason,
-                    GateError::InvalidAttachments(_) => "attachment_caption_required",
-                    GateError::SettingsUnsupported => "turn_settings_unsupported",
-                    _ => "attachment_check_refused",
-                }
-                .into(),
+                    GateError::AttachmentsUnsupported(reason) => reason.into(),
+                    GateError::InvalidAttachments(_) => "attachment_caption_required".into(),
+                    GateError::SettingsUnsupported(body) => body.to_string(),
+                    _ => "attachment_check_refused".into(),
+                },
             });
         }
         if let Some(reason) = handoff_request_refusal(

@@ -16,10 +16,11 @@ use herder::{
             channel::{OUTCOME_UNKNOWN, Pending, Step, Waits, after_delivery, may_try},
             channel_store::ChannelStore,
             mailbox::Context,
-            mailbox_cold,
+            mailbox_cold, mailbox_choice,
             mailbox_page::{Page, Params, handle},
             mailbox_session::canonical,
             mailbox_wake::{self, Lookup, TopicWake, Use, next_lookup},
+            take,
         },
         fleet::meshd::fanout::unique,
         scoped_stop::mcp_task_server::ScopedTaskServer,
@@ -125,6 +126,7 @@ const FULL_SCAN_TICKS: u64 = 40;
 /// A running delivery: what it carries, the letters it gives in full, and the
 /// refusals before it.
 struct Sending {
+    started_ms: i64,
     due: TopicWake,
     given: Vec<u64>,
     pending: Option<Pending>,
@@ -133,17 +135,24 @@ struct Sending {
 /// Whether letters to a session that can wait stay for now.
 pub type Holds = Arc<dyn Fn(String, Waits) -> BoxFuture<'static, bool> + Send + Sync>;
 
+/// Whether the owner has taken the chat for themselves (`/take`).
+pub type Taken = Arc<dyn Fn(String) -> BoxFuture<'static, bool> + Send + Sync>;
+
 /// Whether the questions of a wake got an answer without waking anyone.
 pub type Tries = Arc<dyn Fn(TopicWake) -> BoxFuture<'static, bool> + Send + Sync>;
 
 /// What follows a letter that has gone to its addressee.
 pub type Follows = Arc<dyn Fn(TopicWake) -> BoxFuture<'static, ()> + Send + Sync>;
+pub type LimitRead = Arc<dyn Fn(String) -> BoxFuture<'static, Option<Value>> + Send + Sync>;
+pub type Journal = Arc<dyn Fn(String) + Send + Sync>;
 
 enum Ended {
     Tried(Result<(), String>),
     /// Nothing was sent: this is no moment to wake the chat, and the letters
     /// can wait or their questions are answered.
     Held,
+    /// Nothing was sent: the owner talks there.
+    Taken,
 }
 
 /// The waking state between rounds: seen files, deliveries on their way and
@@ -155,11 +164,16 @@ pub struct Waker {
     pending: BTreeMap<(String, String), Pending>,
     /// Without it every letter goes at once.
     holds: Option<Holds>,
+    /// Without it no chat is ever the owner's alone.
+    taken: Option<Taken>,
     /// Without it every question goes to its addressee.
     tries: Option<Tries>,
     follows: Option<Follows>,
+    observer: Option<(LimitRead, Journal)>,
     /// (topic, member) of letters that stay, and when to ask about them again.
     held: BTreeMap<(String, String), i64>,
+    /// Sessions the owner has taken, and when to look again: no letter goes there.
+    kept: HashMap<String, i64>,
     tasks: JoinSet<Ended>,
     sending: HashMap<task::Id, Sending>,
     /// Something ended, so letters held back by it may go.
@@ -171,6 +185,11 @@ impl Waker {
         Self { holds: Some(holds), ..Self::default() }
     }
 
+    /// `taken` is asked before every delivery.
+    pub fn leaving(self, taken: Taken) -> Self {
+        Self { taken: Some(taken), ..self }
+    }
+
     /// `tries` is asked only about chats that `holds` finds cold.
     pub fn trying(self, tries: Tries) -> Self {
         Self { tries: Some(tries), ..self }
@@ -179,6 +198,10 @@ impl Waker {
     /// `follows` runs beside the waker, which does not wait for it.
     pub fn following(self, follows: Follows) -> Self {
         Self { follows: Some(follows), ..self }
+    }
+
+    pub fn observing(self, read: LimitRead, log: Journal) -> Self {
+        Self { observer: Some((read, log)), ..self }
     }
 
     /// One pass: starts the deliveries that are due; `settle` records them.
@@ -195,7 +218,9 @@ impl Waker {
     {
         let context = Context::now("wake".into())?;
         let now_ms = context.now_ms;
-        let full = full || self.rescan || !self.pending.is_empty();
+        let kept = self.kept.len();
+        self.kept.retain(|_, ask_at| *ask_at > now_ms);
+        let full = full || self.rescan || !self.pending.is_empty() || self.kept.len() < kept;
         let due = tokio::task::block_in_place(|| self.scan.due(store, now_ms, full))?;
         self.rescan = false;
         self.pending.retain(|(topic, member), _| {
@@ -206,7 +231,9 @@ impl Waker {
         let mut busy: HashSet<String> =
             self.sending.values().map(|sending| sending.due.wake.session.clone()).collect();
         let pending = |due: &TopicWake| self.pending.get(&id(due)).copied();
-        let may_go = |due: &TopicWake| due.wake.waits.is_none() || !self.held.contains_key(&id(due));
+        let may_go = |due: &TopicWake| {
+            !self.kept.contains_key(&due.wake.session) && (due.wake.waits.is_none() || !self.held.contains_key(&id(due)))
+        };
         for due in mailbox_wake::startable(due, &busy, |due| may_try(pending(due), now_ms) && may_go(due)) {
             let pending = pending(&due);
             let refusals = pending.map_or(0, |pending| pending.failures);
@@ -223,10 +250,16 @@ impl Waker {
             let tries = self.tries.clone().filter(|_| (finished || !due.wake.asks.is_empty()) && refusals == 0);
             let waits = due.wake.waits.or(tries.as_ref().map(|_| Waits { since_ms: now_ms, news: false }));
             // Of a finished session it does not matter whether it is cold.
-            let held = self.holds.as_ref().zip(waits.filter(|_| !finished)).map(|(holds, waits)| holds(session, waits));
+            let held = self.holds.as_ref().zip(waits.filter(|_| !finished)).map(|(holds, waits)| holds(session.clone(), waits));
+            let taken = self.taken.as_ref().map(|taken| taken(session));
             let tried = tries.map(|tries| tries(due.clone()));
             let sent = deliver(args);
             let task = self.tasks.spawn(async move {
+                if let Some(taken) = taken
+                    && taken.await
+                {
+                    return Ended::Taken;
+                }
                 let may_stay = match held {
                     Some(held) => held.await,
                     None => finished,
@@ -242,7 +275,7 @@ impl Waker {
                 }
                 Ended::Tried(sent.await)
             });
-            self.sending.insert(task.id(), Sending { due, given, pending });
+            self.sending.insert(task.id(), Sending { started_ms: now_ms, due, given, pending });
         }
         Ok(())
     }
@@ -257,17 +290,21 @@ impl Waker {
             Some(Err(error)) => (error.id(), Ended::Tried(Err(OUTCOME_UNKNOWN.to_owned()))),
         };
         self.rescan = true;
-        let Some(Sending { due, given, pending }) = self.sending.remove(&task) else {
+        let Some(Sending { started_ms, due, given, pending }) = self.sending.remove(&task) else {
             return Ok(true);
         };
         let id = id(&due);
+        let now_ms = Context::now("wake".into())?.now_ms;
+        if matches!(outcome, Ended::Taken) {
+            herder::qlog!("mailbox wake left topic={} member={} up_to={}: the owner has the chat", id.0, id.1, due.wake.up_to);
+            self.kept.insert(due.wake.session, now_ms.saturating_add(take::RECHECK_MS));
+            return Ok(true);
+        }
         let Ended::Tried(outcome) = outcome else {
-            let now_ms = Context::now("wake".into())?.now_ms;
             herder::qlog!("mailbox wake held topic={} member={} up_to={}", id.0, id.1, due.wake.up_to);
             self.held.insert(id, now_ms.saturating_add(mailbox_cold::RECHECK_MS));
             return Ok(true);
         };
-        let now_ms = Context::now("wake".into())?.now_ms;
         let outcome = outcome.as_ref().copied().map_err(|reason| reason.as_str());
         let step = after_delivery(pending, outcome, now_ms);
         if let Err(reason) = &outcome {
@@ -286,6 +323,16 @@ impl Waker {
             Step::Record(failed) => {
                 self.pending.remove(&id);
                 mailbox_wake::record(store, &due, &given, failed.as_deref(), now_ms)?;
+                if let Some((read, log)) = self.observer.clone() {
+                    let first = move |seen: Option<&Value>| {
+                        let status = seen.cloned().unwrap_or_default();
+                        tokio::task::spawn_blocking(move || {
+                            log(mailbox_choice::journal(&id.0, &id.1, &status, started_ms));
+                        });
+                    };
+                    tokio::spawn(crate::mailbox_limit::observed(store.clone(), due.clone(),
+                        move |session| read(session), crate::mailbox_limit::AGAIN, first));
+                }
                 if let Some(follows) = &self.follows {
                     tokio::spawn(follows(due));
                 }
@@ -418,6 +465,8 @@ impl Owners {
 
 /// How long the last activity of a session may take to read.
 const OBSERVE: Duration = Duration::from_secs(30);
+/// How long the last messages of a chat may take before a letter goes there anyway.
+const LOOK: Duration = Duration::from_secs(10);
 
 impl Owners {
     /// The server that a session answers to, and herder's reference for it.
@@ -483,11 +532,16 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
             mailbox_cold::stays(cooling, status.as_ref(), waits, now.now_ms)
         })
     });
-    let (asked, mail) = (owners.clone(), store.clone());
-    let follows: Follows = Arc::new(move |due| {
-        let owners = asked.clone();
-        let status = move |session: String| owners.clone().status(session, json!({"include_limit": true}));
-        Box::pin(crate::mailbox_limit::relay(mail.clone(), due, status, crate::mailbox_limit::AGAIN))
+    let asked = owners.clone();
+    let read: LimitRead = Arc::new(move |session| Box::pin(asked.clone().status(session, json!({"include_limit": true}))));
+    let chats = owners.clone();
+    let taken: Taken = Arc::new(move |session| {
+        let owners = chats.clone();
+        Box::pin(async move {
+            let read = owners.read("session_messages", &session, json!({"last": take::LAST}));
+            let page = tokio::time::timeout(LOOK, read).await.ok().flatten().unwrap_or_default();
+            Context::now("wake".into()).is_ok_and(|now| take::taken(&page, now.now_ms.unsigned_abs()))
+        })
     });
     let edges = crate::mailbox_first::edges(owners.clone());
     let deliver = move |mut args: Value| {
@@ -516,7 +570,8 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
     let mail = store.clone();
     let tries: Tries = Arc::new(move |due| Box::pin(crate::mailbox_first::answered(mail.clone(), due, edges.clone())));
     tokio::spawn(async move {
-        let mut waker = Waker::holding(holds).trying(tries).following(follows);
+        let mut waker = Waker::holding(holds).leaving(taken).trying(tries)
+            .observing(read, Arc::new(herder::application::log_queue::line));
         for round in 0u64.. {
             let full = round.is_multiple_of(FULL_SCAN_TICKS);
             let mut outcome = waker.round(&store, full, &deliver).await;

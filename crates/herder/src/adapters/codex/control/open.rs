@@ -111,7 +111,7 @@ impl CodexControl {
         let mut state = self
             .state
             .try_lock()
-            .map_err(|_| "Codex control connection is busy or unavailable".to_owned())?;
+            .map_err(|error| lock_reason(error).to_owned())?;
         state
             .connection
             .listed_model(model, || self.timeout)

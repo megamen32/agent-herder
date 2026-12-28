@@ -28,8 +28,8 @@ impl CodexControl {
         let mut state = self
             .state
             .try_lock()
-            .map_err(|_| SubmitError::DefinitelyNotSent {
-                reason: "Codex control connection is busy or unavailable".into(),
+            .map_err(|error| SubmitError::DefinitelyNotSent {
+                reason: lock_reason(error).into(),
             })?;
         let mut params = json!({"cwd": cwd});
         if let Some(model) = &options.model {
