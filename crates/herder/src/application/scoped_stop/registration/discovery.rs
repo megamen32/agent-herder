@@ -74,6 +74,7 @@ impl ScopedAuthority {
                         workspace: None,
                         request_key: &key,
                         now: &now,
+                        wait: std::time::Duration::ZERO,
                     },
                 )
                 .is_ok()

@@ -33,6 +33,7 @@ pub struct RegistrationRequest<'a> {
     pub workspace: Option<&'a WorkspaceDeclaration>,
     pub request_key: &'a str,
     pub now: &'a str,
+    pub wait: std::time::Duration,
 }
 
 #[derive(Debug, PartialEq, Eq)]

@@ -90,7 +90,7 @@ fn register(owner: &BoundOwner, authority: &ScopedAuthority, count: usize) {
     for i in 0..count {
         let id = format!("child{i:04}");
         let row = authority.register_existing(&owner.identity, std::slice::from_ref(&grant), &probe,
-            RegistrationRequest {native_session_id:&id, workspace:None, request_key:&id, now:"now"}).unwrap();
+            RegistrationRequest {native_session_id:&id, workspace:None, request_key:&id, now:"now", wait: std::time::Duration::ZERO }).unwrap();
         authority.callback_store(|mut w| callback.enroll(&mut w, &SessionRef(row.session_ref), "now")).unwrap().unwrap();
     }
 }

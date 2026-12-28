@@ -101,7 +101,8 @@ impl Fixture {
                 workspace,
                 request_key: key,
                 now: "now",
-            },
+                        wait: std::time::Duration::ZERO,
+                    },
         )
     }
     fn db(&self) -> Writer {
@@ -239,7 +240,8 @@ fn registration_waits_for_a_short_gate_writer_and_then_succeeds() {
                 workspace: None,
                 request_key: "bounded",
                 now: "now",
-            },
+                        wait: std::time::Duration::ZERO,
+                    },
         )
     });
     release_tx.send(()).unwrap();
@@ -380,8 +382,7 @@ fn registration_rejects_ungranted_callers_bad_ids_and_reused_key_changes() {
         native_session_id: "native",
         workspace: None,
         request_key: "first",
-        now: "now",
-    };
+        now: "now",, wait: std::time::Duration::ZERO };
     assert_eq!(
         f.authority()
             .register_existing(&identity("owner"), &[], &probe, request()),
@@ -397,8 +398,7 @@ fn registration_rejects_ungranted_callers_bad_ids_and_reused_key_changes() {
                 &probe,
                 RegistrationRequest {
                     native_session_id: native,
-                    ..request()
-                }
+                    ..request(), wait: std::time::Duration::ZERO }
             ),
             Err(RegistrationError::InvalidInput)
         );
@@ -423,8 +423,7 @@ fn registration_rejects_ungranted_callers_bad_ids_and_reused_key_changes() {
                 native_session_id: "different",
                 workspace: Some(&workspace("/one")),
                 request_key: "first",
-                now: "now"
-            }
+                now: "now", wait: std::time::Duration::ZERO }
         ),
         Err(RegistrationError::RequestKeyConflict)
     );
@@ -438,8 +437,7 @@ fn registration_rejects_ungranted_callers_bad_ids_and_reused_key_changes() {
                 native_session_id: "native",
                 workspace: None,
                 request_key: "other",
-                now: "now"
-            }
+                now: "now", wait: std::time::Duration::ZERO }
         ),
         Err(RegistrationError::UnverifiedExistingSession)
     );

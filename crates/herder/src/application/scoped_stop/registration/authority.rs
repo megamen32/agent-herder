@@ -2,6 +2,26 @@ use super::*;
 
 const REGISTRATION_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+
+use crate::store::authority::Wait;
+
+impl ScopedAuthority {
+    fn registration_lock(&self, wait: std::time::Duration) -> Result<(PinnedTargetGateGuard, Writer), RegistrationError> {
+        if wait.is_zero() {
+            return self.lock_inner(false, RegistrationError::from);
+        }
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match self.lock_queued(Wait::Until(deadline), RegistrationError::from) {
+                Err(RegistrationError::Gate(GateError::Busy))
+                    if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                other => return other,
+            }
+        }
+    }
+}
 impl ScopedAuthority {
     /// Observe once through the configured adapter, then atomically retain one
     /// distinct registration proof with immutable route and sealed stop scopes.
@@ -51,7 +71,7 @@ impl ScopedAuthority {
             instance: instance.clone(),
             native_session_id: request.native_session_id.into(),
         };
-        let (_gate, mut writer) = self.lock_bounded(REGISTRATION_WAIT).map_err(RegistrationError::from)?;
+        let (_gate, mut writer) = self.registration_lock(request.wait)?;
         if let Some((payload, raw)) = previous_result(
             writer.connection(),
             &principal.id.0,
@@ -239,7 +259,7 @@ impl ScopedAuthority {
         let Caller::Principal(principal) = identity.caller() else {
             return Err(RegistrationError::Unauthorized);
         };
-        let (_gate, mut writer) = self.lock_bounded(REGISTRATION_WAIT).map_err(RegistrationError::from)?;
+        let (_gate, mut writer) = self.registration_lock(REGISTRATION_WAIT)?;
         let tx = writer
             .connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
