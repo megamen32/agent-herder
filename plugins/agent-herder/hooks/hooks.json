@@ -1,12 +1,34 @@
 {
-  "description": "Asks a session once, at the end of a turn, whether its item in work is finished or what it waits for.",
+  "description": "Lets the herder of this machine answer the hooks of a session: at the end of a turn it asks once whether the item in work is finished.",
   "hooks": {
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/turn-end.sh\"",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\"",
             "timeout": 10
           }
         ]

@@ -57,14 +57,13 @@ pub fn hook(input: &Value, topics: impl FnOnce() -> Vec<(String, Channel)>, now_
 }
 
 /// Works on the files alone, so it needs no running herder and no key.
-pub fn run(input: &str) -> Value {
-    let input = serde_json::from_str(input).unwrap_or_default();
+pub fn run(input: &Value) -> Value {
     let topics = || {
         let Some(store) = ChannelStore::from_env() else { return Vec::new() };
         let names = store.topics().unwrap_or_default().into_iter();
         names.filter_map(|topic| Some((topic.clone(), store.read(&store.topic_path(&topic)?).ok()?))).collect()
     };
-    hook(&input, topics, super::now_ms())
+    hook(input, topics, super::now_ms())
 }
 
 #[cfg(test)]

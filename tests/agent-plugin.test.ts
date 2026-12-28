@@ -16,10 +16,10 @@ describe("the plugin for Codex and Claude Code", () => {
     expect(json(`${plugin}/.claude-plugin/plugin.json`)).toEqual(json(`${plugin}/.codex-plugin/plugin.json`));
   });
 
-  it("holds the hook and nothing that changes often: Codex asks for a new confirmation after any change", () => {
+  it("holds the hooks and nothing that changes often: Codex asks for a new confirmation after any change", () => {
     const files = readdirSync(resolve(root, plugin), { recursive: true, withFileTypes: true });
     expect(files.filter((file) => file.isFile()).map((file) => file.name).sort()).toEqual([
-      "hooks.json", "plugin.json", "plugin.json", "turn-end.sh",
+      "hook.sh", "hooks.json", "plugin.json", "plugin.json",
     ]);
   });
 });

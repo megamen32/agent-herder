@@ -125,10 +125,10 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         return Ok(());
     }
     if let [_, flag] = raw_args.as_slice()
-        && flag == "--turn-end"
+        && flag == "--hook"
     {
         let input = std::io::read_to_string(std::io::stdin().lock())?;
-        println!("{}", herder::application::coordination::turn_end::run(&input));
+        println!("{}", herder::application::harness_hook::run(&input));
         return Ok(());
     }
     let arg_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();

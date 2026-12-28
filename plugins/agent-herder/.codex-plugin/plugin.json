@@ -1,7 +1,7 @@
 {
   "name": "agent-herder",
   "version": "1.0.0",
-  "description": "Asks a session once, at the end of a turn, whether its item in work is finished or what it waits for.",
+  "description": "Lets the herder of this machine answer the hooks of a session: at the end of a turn it asks once whether the item in work is finished.",
   "author": {
     "name": "BezHarness contributors"
   }

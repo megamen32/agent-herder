@@ -7,10 +7,10 @@ use std::{io::Write, os::unix::fs::PermissionsExt, path::Path, process::{Command
 
 const PLUGIN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins/agent-herder");
 
-fn plugin_command() -> String {
+fn plugin_command(event: &str) -> String {
     let hooks = std::fs::read_to_string(Path::new(PLUGIN).join("hooks/hooks.json")).unwrap();
     let hooks: serde_json::Value = serde_json::from_str(&hooks).unwrap();
-    hooks["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap().to_owned()
+    hooks["hooks"][event][0]["hooks"][0]["command"].as_str().unwrap().to_owned()
 }
 
 #[test]
@@ -24,14 +24,14 @@ fn a_session_with_an_item_in_work_is_asked_and_any_other_may_stop() {
     );
     std::fs::write(topics.join("t.jsonl"), lines).unwrap();
     // The running herder: this one waits for its input until the test is over.
-    let mut herder = Command::new(env!("CARGO_BIN_EXE_herder-http")).arg("--turn-end").stdin(Stdio::piped()).spawn().unwrap();
+    let mut herder = Command::new(env!("CARGO_BIN_EXE_herder-http")).arg("--hook").stdin(Stdio::piped()).spawn().unwrap();
     let systemctl = dir.path().join("systemctl");
-    let stop = |input: &str, main_pid: u32| {
+    let hook = |event: &str, input: &str, main_pid: u32| {
         std::fs::write(&systemctl, format!("#!/bin/sh\necho {main_pid}\n")).unwrap();
         std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap());
         let mut hook = Command::new("sh");
-        hook.args(["-c", &plugin_command()]).env("CLAUDE_PLUGIN_ROOT", PLUGIN).env("PATH", path).env("AGENT_HERDER_CHANNEL_DIR", dir.path());
+        hook.args(["-c", &plugin_command(event)]).env("CLAUDE_PLUGIN_ROOT", PLUGIN).env("PATH", path).env("AGENT_HERDER_CHANNEL_DIR", dir.path());
         let mut hook = hook.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         // A hook without a herder may be gone before it reads.
         let _ = hook.stdin.take().unwrap().write_all(input.as_bytes());
@@ -40,12 +40,16 @@ fn a_session_with_an_item_in_work_is_asked_and_any_other_may_stop() {
         String::from_utf8(done.stdout).unwrap()
     };
     let working = r#"{"session_id":"1","hook_event_name":"Stop","stop_hook_active":false}"#;
-    let asked = stop(working, herder.id());
+    let asked = hook("Stop", working, herder.id());
     assert!(asked.contains(r#""decision":"block""#) && asked.contains("fix-1"), "{asked}");
-    for free in [r#"{"session_id":"1","stop_hook_active":true}"#, r#"{"session_id":"2"}"#, "no json"] {
-        assert_eq!(stop(free, herder.id()).trim(), "{}", "{free}");
+    for free in [r#"{"session_id":"1","hook_event_name":"Stop","stop_hook_active":true}"#, r#"{"session_id":"2","hook_event_name":"Stop"}"#, "no json"] {
+        assert_eq!(hook("Stop", free, herder.id()).trim(), "{}", "{free}");
     }
-    assert_eq!(stop(working, 0).trim(), "{}", "no herder on this machine");
+    assert_eq!(hook("Stop", working, 0).trim(), "{}", "no herder on this machine");
+    for event in ["PreToolUse", "PostToolUse"] {
+        let tool = format!(r#"{{"session_id":"1","hook_event_name":"{event}","tool_name":"Bash"}}"#);
+        assert_eq!(hook(event, &tool, herder.id()).trim(), "{}", "nothing to say about a tool yet");
+    }
     herder.kill().unwrap();
     herder.wait().unwrap();
 }

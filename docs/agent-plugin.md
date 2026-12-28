@@ -1,9 +1,15 @@
 # The plugin for Codex and Claude Code
 
-`plugins/agent-herder` adds one hook: at the end of a turn a session that still has an item in work is asked once
-whether it is finished or what it waits for ([coordination](system/coordination.md)). The hook starts the program of
-the herder that runs on the same machine (`agent-herder.service` of the user) as `herder-http --turn-end`. Without
-herder it says nothing and never keeps a session from ending.
+`plugins/agent-herder` hands three events of a session to the herder that runs on the same machine
+(`agent-herder.service` of the user): it starts that herder's program as `herder-http --hook` and passes the
+harness's JSON on. Without herder it says nothing and never stands in the way. A call takes about 13 ms besides
+what herder does with it (server-100, 28.12.2026). `application/harness_hook.rs` decides what to answer:
+
+- `Stop`: a session that still has an item in work is asked once whether it is finished or what it waits for
+  ([coordination](system/coordination.md));
+- `PreToolUse`, `PostToolUse`: nothing yet. They are declared from the first version because a later addition would
+  switch every hook of the plugin off in Codex until it is confirmed again. They are meant for hiding keys in what a
+  tool prints.
 
 ## Install
 
@@ -17,10 +23,10 @@ claude plugin install agent-herder@agent-herder
 
 | | After installing | After an update of the plugin |
 |---|---|---|
-| Codex | confirm the hook once in `/hooks`; it does not run before | confirm it again: any changed file, even the version number, takes the confirmation away |
+| Codex | confirm the hooks once in `/hooks`; they do not run before | confirm them again: any changed file, even the version number, takes the confirmation away |
 | Claude Code | works from the next session | works |
 
-So the plugin holds only what never needs to change. The question itself lives in herder and comes with its rollout,
+So the plugin holds only what never needs to change. The answers live in herder and come with its rollout,
 without a new confirmation. Do not put anything into the plugin that changes often, skills included. An administrator
 of a machine can spare its users the confirmation with managed hooks in Codex's `requirements.toml`.
 
@@ -33,4 +39,4 @@ of a machine can spare its users the confirmation with managed hooks in Codex's 
 - No MCP server inside. The address and the sign-in belong to the machine, and Claude Code
   [prefers a plugin's server](https://code.claude.com/docs/en/mcp.md) to a claude.ai connector with the same address:
   a server without a sign-in would hide the one that works.
-- No skills inside: every edit of a skill would switch the hook off in Codex until somebody confirms it again.
+- No skills inside: every edit of a skill would switch the hooks off in Codex until somebody confirms them again.
