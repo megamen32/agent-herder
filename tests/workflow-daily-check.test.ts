@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { afterEach, expect, test, vi } from 'vitest';
 import main, { iso, on } from '../crates/herder/workflows/daily-check.js';
 
@@ -8,7 +9,13 @@ test('one item per open fault, independent probes and a letter even on recovery'
   const tasks: any[] = [], letters: any[] = [], saved = new Map();
   vi.stubGlobal('now', async () => time);
   vi.stubGlobal('state', { get: (k: string) => saved.get(k), set: (k: string,v: any) => saved.set(k,v) });
-  vi.stubGlobal('exec', async ({argv}: any) => ({exitCode:0, stdout:argv[0] === 'ps' ? '2 1024 3600' : argv.length === 7 ? '0' : '100'}));
+  vi.stubGlobal('exec', async ({argv}: any) => {
+    if (argv.length !== 7) return {exitCode:0, stdout:argv[0] === 'ps' ? '2 1024 3600' : '100'};
+    const wake = {type:'wake', atMs:time, from:'test', upTo:1};
+    const input = [JSON.stringify({...wake, failed:true}), '\0'.repeat(890), JSON.stringify(wake)].join('\n');
+    const script = argv[5].replace("root.glob('*.jsonl')", '[root]').replace('path.open()', 'sys.stdin').replace('assert root.is_dir()', '');
+    return {exitCode:0, stdout:execFileSync('python3', ['-c',script,argv[6]], {input,encoding:'utf8'})};
+  });
   const mesh = vi.fn(async () => ({host_status:{local:{state:'done'}}}));
   vi.stubGlobal('mcp', mesh);
   vi.stubGlobal('herder', async (name: string, args: any) => {

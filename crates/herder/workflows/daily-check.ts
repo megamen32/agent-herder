@@ -28,7 +28,8 @@ assert root.is_dir()
 pending=set()
 for path in root.glob('*.jsonl'):
     for line in path.open():
-        if not line.strip(): continue
+        # A sparse journal can contain a whole line of NUL padding.
+        if not line.strip().strip(chr(0)): continue
         row=json.loads(line)
         if row.get('type')!='wake' or row['atMs']<int(sys.argv[1]): continue
         key=(path,row['from'],row['upTo'])
