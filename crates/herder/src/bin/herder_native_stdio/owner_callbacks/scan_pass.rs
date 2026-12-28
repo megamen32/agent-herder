@@ -296,7 +296,20 @@ fn execute_work(child_owner: &BoundOwner, work: Work) -> WorkResult {
     let wanted = observation.turns.into_iter().filter(|turn| {
         gate.admits(turn, completion.as_ref(), &explicit, &reference)
     });
-    for turn in reportable(wanted, gate.cloud) {
+    let wanted = reportable(wanted, gate.cloud);
+    // A valid outbox identity is durable discovery evidence.  Read the
+    // existing keys once, outside the writer gate, so a rediscovered turn
+    // cannot take a writer slot merely to return `Duplicate` again.  If the
+    // read store is unavailable, preserve the old fail-open behavior and let
+    // the writer path decide.
+    let wanted = match read_store(policy) {
+        Ok(db) => wanted
+            .into_iter()
+            .filter(|turn| !callback_recorded_in(&db, &reference, &turn.turn_id))
+            .collect::<Vec<_>>(),
+        Err(_) => wanted,
+    };
+    for turn in wanted {
         let body = if gate.cloud {
             let name = completion
                 .as_ref()
