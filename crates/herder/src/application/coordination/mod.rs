@@ -24,6 +24,7 @@ pub mod mailbox;
 #[cfg(unix)]
 pub mod mailbox_address;
 pub mod mailbox_cold;
+pub mod mailbox_choice;
 pub mod mailbox_home;
 #[cfg(unix)]
 pub mod mailbox_page;

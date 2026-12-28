@@ -47,11 +47,15 @@ fn project(mut observation: Value, child: &str, receipts: super::ReadResult<Vec<
 
 #[test]
 fn handoff_delivery_authoritative_projection() {
-    let observed = json!({"status":"idle","session_ref":"wrong","callbacks":[{"state":"acked"}]});
+    let observed = json!({"status":"idle","session_ref":"wrong","callbacks":[{"state":"acked"}],
+        "model":"fixture-model","lastActivityAt":100,"status_authoritative":true,
+        "limit":42,"meta":{"contextTokens":12,"cutChars":3,"turnTimes":[10]}});
     let receipts = vec![json!({"child":"c","parent":"p","state":"acked"})];
     assert_eq!(
         project(observed.clone(), "c", Ok(receipts.clone())),
-        json!({"status":"idle","session_ref":"c","callbacks":receipts})
+        json!({"status":"idle","session_ref":"c","callbacks":receipts,
+            "model":"fixture-model","lastActivityAt":100,"status_authoritative":true,
+            "limit":42,"meta":{"contextTokens":12,"cutChars":3,"turnTimes":[10]}})
     );
     let unavailable = project(observed, "c", Err("scope_unavailable"));
     assert_eq!(unavailable["callbacks"], json!([]));
