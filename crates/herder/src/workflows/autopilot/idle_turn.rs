@@ -5,8 +5,8 @@ pub use crate::adapters::chatgpt::autopilot_loop::{CALL_NOW, MAX_IDLE_TURNS};
 
 /// Pure: whether the finished turn is only told to call its tool. `app`: the settings name the app the executor works
 /// through. `tools`: whether the turn called anything, when the read knows. `claimed`: the executor called its goal done or blocked.
-pub(super) fn repeats(_app: bool, tools: Option<bool>, claimed: bool, idle_turns: usize) -> bool {
-    tools == Some(false) && !claimed && idle_turns < MAX_IDLE_TURNS
+pub(super) fn repeats(app: bool, tools: Option<bool>, claimed: bool, idle_turns: usize) -> bool {
+    app && tools == Some(false) && !claimed && idle_turns < MAX_IDLE_TURNS
 }
 
 #[test]
@@ -17,7 +17,7 @@ fn table_only_a_turn_known_to_have_called_nothing_is_repeated() {
         ("repeats spent", true, Some(false), false, MAX_IDLE_TURNS, false),
         ("a tool was called", true, Some(true), false, 0, false),
         ("unknown", true, None, false, 0, false),
-        ("no app in the settings", false, Some(false), false, 0, true),
+        ("no app in the settings", false, Some(false), false, 0, false),
         ("the end of the work needs no call", true, Some(false), true, 0, false),
     ] {
         assert_eq!(repeats(app, tools, claimed, idle_turns), expected, "{name}");
