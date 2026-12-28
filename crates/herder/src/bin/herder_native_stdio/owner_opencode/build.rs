@@ -310,7 +310,7 @@ pub fn build_with_registry(
     )
     .map_err(|_| "invalid create policy")?
     .with_named_cwd(opened.owner.restrict_cwd.then(|| opened.owner.cwd.clone()));
-    let create = Arc::new(match local {
+    let create = Arc::new(match &local {
         p if p.thread_binding => {
             create.with_codex_owner(policy.principal.0.clone(), opened.owner.restrict_cwd)
         }
@@ -430,12 +430,14 @@ pub fn build_with_registry(
         grants.clone(),
         policy.clone(),
         adapter.clone(),
-    ));
+    ).with_local_projects(local.http_binding && herder::adapters::openchamber_project::local(
+        opened.owner.ahap_base_url.as_deref(),
+    )));
     let workflow_jobs = Arc::new(WorkflowApplication::open_jobs(&policy.db)?);
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),
-            registry,
+            registry.clone(),
             automatic_deliver.clone(),
             match delivery_mode {
                 SendMode::Queue => catalog::DeliveryMode::Queue,
@@ -481,7 +483,7 @@ pub fn build_with_registry(
         inventory: Default::default(),
     });
     let app =
-        super::super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
+        super::super::owner_coordination::mount(app, registry, &instance.node.0, authority.caller_session());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
         .with_request_limit(opened.owner.request_limit)
         .with_owner_label(instance.instance_id.clone())

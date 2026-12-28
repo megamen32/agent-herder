@@ -1,0 +1,10 @@
+[Unit]
+Description=Compressed copy of all agent sessions twice a day: servers at night, laptops when they are awake
+
+[Timer]
+OnCalendar=*-*-* 03,14:40:00
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

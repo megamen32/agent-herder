@@ -30,6 +30,7 @@ pub mod pr_patch;
 #[cfg(test)]
 pub(crate) mod test_ports;
 pub mod adapters {
+    pub mod openchamber_project;
     mod legacy_autopilot;
     pub mod omniroute_credits;
     pub mod opencode_auth;
@@ -154,6 +155,8 @@ pub mod application {
     pub mod deferred;
     pub mod deferred_storage;
     pub mod delivery_keys;
+    pub mod found_keys;
+    pub mod found_keys_hook;
     pub mod fleet;
     pub mod harness_hook;
     pub mod human_request;

@@ -237,14 +237,14 @@ pub(super) async fn prepare(
         grants.clone(),
         policy.clone(),
         reader.clone(),
-    ));
+    ).with_local_projects(herder::adapters::openchamber_project::local(opened.owner.ahap_base_url.as_deref())));
     let profile = opened.owner.opencode_recovery;
     let handoff = profile.as_ref().and_then(|p| p.legacy_handoff.clone());
     let workflow_jobs = Arc::new(WorkflowApplication::open_jobs(&policy.db)?);
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),
-            registry,
+            registry.clone(),
             automatic,
             catalog::DeliveryMode::Queue,
             reconciler.clone(),
@@ -300,7 +300,7 @@ pub(super) async fn prepare(
         waits: waits.clone(),
         workflows: workflows.clone(),
     });
-    let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
+    let app = super::owner_coordination::mount(app, registry, &instance.node.0, authority.caller_session());
     // After the mount, so that `herder()` in a workflow reaches mail and goals too.
     let reads = app.clone();
     let activate = move || {
