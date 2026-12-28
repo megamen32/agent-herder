@@ -59,14 +59,24 @@ fn unsettled_cloud_rows_use_no_writer_sections_in_a_delivery_pass() {
     core.accept_payload(&event, json!({"message":"already maybe delivered"})).unwrap();
     let lease = core.acquire_lease(&event, 1_000).unwrap();
     core.release(&event, lease, &ParentSinkError::unknown("delivery_unconfirmed")).unwrap();
-    now.set(100_000);
+    now.set(400_000);
 
     let store = CountingStore { path, writer_sections: Cell::new(0) };
-    let mut send = |_item: &OutboxItem| -> Result<Option<Value>, ParentSinkError> {
-        panic!("an unsettled cloud row must not be sent again")
+    let sent = std::cell::RefCell::new(Vec::new());
+    let mut pass = || {
+        now.set(now.get() + 100_000);
+        store.writer_sections.set(0);
+        deliver_due(&store, || now.get(), |item: &OutboxItem| {
+            sent.borrow_mut().push(item.event_id.clone());
+            Err(ParentSinkError::unknown("delivery_unconfirmed"))
+        }, |_| {});
+        store.writer_sections.get()
     };
-    assert_eq!(deliver_due(&store, || now.get(), &mut send, |_| {}), 0);
-    assert_eq!(store.writer_sections.get(), 0);
+    assert_eq!(pass(), 1, "the overdue row gets its notice");
+    assert_eq!(pass(), 2, "the notice is claimed and settled once");
+    assert_eq!(pass(), 0, "nothing is left that may be sent");
+    assert_eq!(sent.borrow().len(), 1);
+    assert!(sent.borrow()[0].starts_with("delivery-failure:"), "the row itself is never sent again");
 }
 
 #[test]

@@ -140,10 +140,10 @@ pub fn deliver_due_if<S: OutboxStore>(
     }
     // A due row may have just learned that its parent is busy. Judge the
     // stored observation before making a failure notice, not before the probe.
-    let overdue = store.look(|writer| overdue_notice_items(writer.connection(), &now, timeout));
+    let overdue = store.look(|writer| overdue_notice_items(writer.connection(), now(), timeout));
     let overdue = match overdue {
         Ok(Ok(items)) if items.is_empty() => Ok(Ok(())),
-        Ok(Ok(items)) => store.read(|writer| enqueue_overdue_notices(writer, items, &now)),
+        Ok(Ok(items)) => store.read(|writer| enqueue_overdue_notices(writer, items, &now, timeout)),
         Ok(Err(error)) => Ok(Err(error)),
         Err(reason) => Err(reason),
     };
@@ -169,42 +169,54 @@ pub(super) fn overdue_notice_failure(
     }
 }
 
+fn notice_event_id(item: &OutboxItem) -> String {
+    format!("delivery-failure:{}", item.request_key)
+}
+
+/// Overdue rows whose parent was not told yet. A notice is written once, so a
+/// row that has one asks nothing more of the store.
 pub(super) fn overdue_notice_items(
     connection: &rusqlite::Connection,
     now: u64,
     timeout: u64,
 ) -> Result<Vec<OutboxItem>, OutboxError> {
-    let records = {
-        let mut statement = connection
-            .prepare("SELECT setting_key,value_json FROM settings WHERE scope=?1")
-            .map_err(|_| OutboxError::StoreUnavailable)?;
-        let rows = statement
-            .query_map([SCOPE], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))
-            .map_err(|_| OutboxError::StoreUnavailable)?;
-        let mut records = Vec::new();
-        for row in rows {
-            let (key,raw)=row.map_err(|_|OutboxError::StoreUnavailable)?;
-            // An inconsistent item also cannot authorize an overdue notice
-            // to the wrong child or parent.
-            let Ok(record)=decode_record(&key,&raw) else { continue; };
-            if needs_overdue_notice(&record, now, timeout) {
-                records.push(record.item);
-            }
+    let mut statement = connection
+        .prepare("SELECT setting_key,value_json FROM settings WHERE scope=?1")
+        .map_err(|_| OutboxError::StoreUnavailable)?;
+    let rows = statement
+        .query_map([SCOPE], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))
+        .map_err(|_| OutboxError::StoreUnavailable)?;
+    let mut overdue = Vec::new();
+    for row in rows {
+        let (key,raw)=row.map_err(|_|OutboxError::StoreUnavailable)?;
+        // An inconsistent item also cannot authorize an overdue notice
+        // to the wrong child or parent.
+        let Ok(record)=decode_record(&key,&raw) else { continue; };
+        if needs_overdue_notice(&record, now, timeout) {
+            let notice = outbox_key(&record.item.child.0, &notice_event_id(&record.item));
+            overdue.push((notice, record.item));
         }
-        records
-    };
-    Ok(records.into_iter().map(|record| record.item).collect())
+    }
+    let told = recorded_keys(connection, &overdue.iter().map(|(notice, _)| notice.clone()).collect())?;
+    Ok(overdue.into_iter().filter(|(notice, _)| !told.contains(notice)).map(|(_, item)| item).collect())
 }
 
+/// The rows were read outside the write gate, so each is judged again here.
 pub(super) fn enqueue_overdue_notices<F: Fn() -> u64>(
     writer: Writer,
     items: Vec<OutboxItem>,
     now: &F,
+    timeout: u64,
 ) -> Result<(), OutboxError> {
     let mut core = CompletionCore::new(writer, now);
     for item in items {
+        match core.load(&item.request_key) {
+            Ok(Some((_, record))) if needs_overdue_notice(&record, now(), timeout) => {}
+            Ok(_) | Err(OutboxError::InvalidRecord) => continue,
+            Err(error) => return Err(error),
+        }
         let event = ChildCompletion {
-            event_id: format!("delivery-failure:{}", item.request_key),
+            event_id: notice_event_id(&item),
             child: item.child.clone(),
             parent: Some(item.parent.clone()),
             confirmed: true,
