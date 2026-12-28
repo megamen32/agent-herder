@@ -1,0 +1,161 @@
+import { afterEach, expect, test, vi } from "vitest";
+import main, { banned, look, on, over, repairStep, repairText, serious, type Pull, type Thread } from "../crates/herder/workflows/merge-green.js";
+
+afterEach(() => vi.unstubAllGlobals());
+
+const hour = 3600000, time = 1000 * 24 * hour;
+const green = { name: "test", app: "github-actions", state: "SUCCESS", run: 5 };
+const red = { ...green, state: "FAILURE" };
+const pull: Pull = { repo: "megamen32/App", number: 9, title: "Add a page", labels: [], author: "megamen32", fork: false, draft: false,
+  head: "abc", branch: "feature", base: "main", mergeable: "MERGEABLE", merge: "CLEAN", rollup: "SUCCESS",
+  committedMs: time - 3 * hour, updatedMs: time - 2 * hour, checkedMs: time - 2 * hour, checks: [green] };
+const conflict = { ...pull, mergeable: "CONFLICTING" }, broken = { ...pull, checks: [red] };
+
+test.each([
+  ["a finished PR", {}, "ready"],
+  ["a stranger's PR", { author: "someone" }, "not the owner's"],
+  ["a PR from a fork", { fork: true }, "not the owner's"],
+  ["a draft", { draft: true }, "draft"],
+  ["a ban in the title", { title: "[trial, do not merge] x" }, "do not merge"],
+  ["a ban in Russian", { title: "Проба, не сливать" }, "do not merge"],
+  ["a ban as a label", { labels: ["do-not-merge"] }, "do not merge"],
+  ["a word that only looks like a ban", { title: "Hold the store lock for every read" }, "ready"],
+  ["the label hold", { labels: ["owner-hold"] }, "do not merge"],
+  ["a repair of ci-repair", { branch: "ci-repair/5" }, "ci-repair merges it"],
+  ["a repository that is off", { repo: "megamen32/Off" }, "repository is off"],
+  ["an old head", { committedMs: time - 100 * hour }, "old"],
+  ["a conflict", { mergeable: "CONFLICTING" }, "conflict"],
+  ["a fresh conflict", { mergeable: "CONFLICTING", updatedMs: time - 60000 }, "settling"],
+  ["a red check", { checks: [green, red] }, "red"],
+  ["a running check beside a red one", { checks: [red, { ...green, state: "QUEUED" }] }, "checks are running"],
+  ["everything skipped", { checks: [] }, "no checks"],
+  ["only the review bot is content", { checks: [{ ...green, app: "status" }] }, "no checks"],
+  ["GitHub does not know about conflicts yet", { mergeable: "UNKNOWN" }, "GitHub is still counting"],
+  ["a required check is missing", { merge: "BLOCKED" }, "blocked by the branch rules"],
+  ["reviewers get ten minutes", { checkedMs: time - 60000 }, "settling"],
+] as [string, Partial<Pull>, string][])("%s", (_, over, said) => {
+  expect(look({ ...pull, ...over }, [], ["megamen32/Off"], time)).toBe(said);
+});
+
+test("a PR built on another PR waits for it", () => {
+  expect(look({ ...pull, base: "below" }, [{ ...pull, number: 8, branch: "below" }], [], time)).toBe("waits for the PR below it");
+});
+
+const remark: Thread = { resolved: false, outdated: false, author: "chatgpt-codex-connector", last: "chatgpt-codex-connector",
+  url: "https://github.com/x", body: "![P1 Badge](x) Use the actual run" };
+test.each([
+  [{}, 1], [{ resolved: true }, 0], [{ outdated: true }, 0], [{ last: "megamen32" }, 0],
+  [{ body: "![P2 Badge](x) nit" }, 0], [{ author: "coderabbitai", body: "_🟠 Major_ breaks" }, 1],
+] as [Partial<Thread>, number][])("review remark %j holds %d", (over, count) => expect(serious([{ ...remark, ...over }])).toHaveLength(count));
+
+test("only a line that begins with the ban counts", () => {
+  expect(banned("Text\n**Do not merge before the rollout**")).toBe(true);
+  expect(banned("PRs titled do not merge are left alone")).toBe(false);
+});
+
+test.each([
+  ["red: run it again for free first", broken, [], {}, {}, "rerun"],
+  ["still red after the rerun", broken, [], {}, { "megamen32/App#9@abc": 1 }, "repair"],
+  ["a conflict needs no rerun", conflict, [], {}, {}, "repair"],
+  ["somebody is at it", conflict, [{ id: "pr-app-9", state: "active" }], {}, {}, "leave"],
+  ["the first repair was not enough", conflict, [{ id: "pr-app-9", state: "done" }], { "megamen32/App#9": 1 }, {}, "repair"],
+  ["two repairs did not help", conflict, [], { "megamen32/App#9": 2 }, {}, "stuck"],
+  ["already told", conflict, [{ id: "pr-app-9-stuck", state: "cancelled" }], { "megamen32/App#9": 2 }, {}, "leave"],
+] as [string, Pull, any[], any, any, string][])("%s", (_, p, items, tries, reruns, step) => {
+  expect(repairStep(p, items, tries, reruns)).toBe(step);
+});
+
+test("items of PRs that are gone close, those in work and of others stay", () => {
+  const item = (id: string, state = "open", from = "merge-green") => ({ id, state, from });
+  expect(over([item("pr-app-9"), item("pr-app-8"), item("pr-app-7", "active"), item("pr-app-6", "open", "x"), item("pr-app-9-stuck")], [pull])).toEqual(["pr-app-8"]);
+});
+
+test("the worker learns the reason and the limits", () => {
+  expect(repairText(pull, "It conflicts with main.")).toMatch(/pull\/9\nIt conflicts with main\.[\s\S]*never merge/);
+});
+
+function world(pulls: Pull[], { threads = [] as Thread[], body = "", update = "Updating pull request branch.", tasks = [] as any[], refuse = "" } = {}) {
+  const saved = new Map<string, any>(), calls: string[][] = [], sets: any[] = [];
+  vi.stubGlobal("now", async () => time);
+  vi.stubGlobal("state", { get: async (k: string) => saved.get(k) ?? null, set: async (k: string, v: any) => saved.set(k, v) });
+  vi.stubGlobal("ask", () => { throw Error("no model is asked"); });
+  vi.stubGlobal("herder", async (tool: string, args: any) => { if (tool === "goal_list") return { tasks }; sets.push(args); return {}; });
+  vi.stubGlobal("exec", async ({ argv }: any) => {
+    const script: string = argv[2], done = (stdout: string, exitCode = 0) => ({ exitCode, stdout, stderr: "HTTP 405", timedOut: false, truncated: false });
+    expect(script).toMatch(/^export HOME=~\n/);
+    if (script.includes("search(")) return done(pulls.map(one => JSON.stringify(one)).join("\n"));
+    if (script.includes("reviewThreads")) return done(JSON.stringify({ body, threads }));
+    const verb = ["/merge", "update-branch", "gh run rerun", "refs/heads"].find(part => script.includes(part))!;
+    calls.push([verb, ...argv.slice(4)]);
+    if (verb === refuse) return done("", 1);
+    return done(verb === "update-branch" ? update : "");
+  });
+  return { saved, calls, sets };
+}
+
+test("a finished PR is merged at the judged head without a model, PRs above it move to its base", async () => {
+  expect(on.cron).toBe("*/5 * * * *");
+  const { calls, sets } = world([pull, { ...pull, number: 10, base: "feature", branch: "above" }]);
+  expect((await main()).told).toEqual({ "megamen32/App#9": "merged" });
+  expect(calls).toEqual([["/merge", "megamen32/App", "9", "abc"], ["refs/heads", "megamen32/App", "main", "feature", "10"]]);
+  expect(sets).toEqual([]);
+});
+
+test("one merge a repository in one look, the oldest first", async () => {
+  const { calls } = world([pull, { ...pull, number: 8, branch: "b", committedMs: pull.committedMs - 1 }, { ...pull, repo: "megamen32/B" }]);
+  expect((await main()).waiting).toEqual({ "next look": ["megamen32/App#9"] });
+  expect(calls.filter(call => call[0] === "/merge").map(call => call.slice(1, 3))).toEqual([["megamen32/App", "8"], ["megamen32/B", "9"]]);
+});
+
+test("a refused merge leaves the branch alone", async () => {
+  const { calls } = world([pull], { refuse: "/merge" });
+  expect((await main()).told["megamen32/App#9"]).toContain("HTTP 405");
+  expect(calls).toHaveLength(1);
+});
+
+test("day-old checks run again on the present base before the merge", async () => {
+  const aged = { ...pull, committedMs: time - 30 * hour, updatedMs: time - 30 * hour, checkedMs: time - 30 * hour };
+  const first = world([aged]);
+  await main();
+  expect(first.calls.map(call => call[0])).toEqual(["update-branch"]);
+  const second = world([aged], { update: "There are no new commits on the base branch. (HTTP 422)" });
+  await main();
+  expect(second.calls.map(call => call[0])).toEqual(["update-branch", "/merge", "refs/heads"]);
+});
+
+test("an unanswered P1 holds a green PR and goes to a cheap worker, the next PR is merged", async () => {
+  const { calls, sets, saved } = world([pull], { threads: [remark] });
+  await main();
+  expect(calls).toEqual([]);
+  expect(sets).toMatchObject([{ topic: "ci-repair", id: "pr-app-9", size: "S", text: expect.stringContaining(remark.url) }]);
+  expect(saved.get("tries")).toEqual({ "megamen32/App#9": 1 });
+});
+
+test("a ban in the description is obeyed", async () => {
+  const { calls, sets } = world([pull], { body: "Do not merge before Monday" });
+  await main();
+  expect([calls, sets]).toEqual([[], []]);
+});
+
+test("a red PR is run again once, then handed out; two new repairs a look at most", async () => {
+  const { calls, sets, saved } = world([broken]);
+  await main();
+  expect(calls).toEqual([["gh run rerun", "megamen32/App", "5"]]);
+  await main();
+  expect(calls).toHaveLength(1);
+  expect(sets).toMatchObject([{ id: "pr-app-9", text: expect.stringContaining("Failed checks: test.") }]);
+  expect(saved.get("reruns")).toEqual({ "megamen32/App#9@abc": time });
+  const many = world([1, 2, 3].map(number => ({ ...conflict, number })));
+  await main();
+  expect(many.sets).toHaveLength(2);
+});
+
+test("a switched-off repository is left alone, the saved list replaces the default", async () => {
+  const live = { ...pull, repo: "megamen32/ServersAdministartion" };
+  const { calls, saved } = world([live]);
+  await main();
+  expect(calls).toEqual([]);
+  saved.set("off", []);
+  await main();
+  expect(calls[0][0]).toBe("/merge");
+});
