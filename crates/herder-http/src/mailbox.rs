@@ -344,9 +344,11 @@ impl Waker {
                     "text": text,
                 });
                 alert.told = true;
-                match Context::now("wake-alert".into()).and_then(|ctx| mailbox::call(store, "mailbox_post", notice, &ctx).map(drop)) {
-                    Ok(()) => {}
-                    Err(error) => herder::qlog!("mailbox refusal alert not kept: {error}"),
+                let sent = Context::now("wake-alert".into())
+                    .map_err(|error| error.to_string())
+                    .and_then(|ctx| mailbox::call(store, "mailbox_post", notice, &ctx).map(drop).map_err(str::to_owned));
+                if let Err(error) = sent {
+                    herder::qlog!("mailbox refusal alert not kept: {error}");
                 }
             }
         }
