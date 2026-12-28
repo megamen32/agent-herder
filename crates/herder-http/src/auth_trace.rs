@@ -132,7 +132,7 @@ pub async fn request_id(mut request: Request, next: Next) -> Response {
     let id = RequestId::from_headers(&request);
     request.extensions_mut().insert(id.clone());
     let mut response = next.run(request).await;
-    if let Ok(value) = HeaderValue::from_str(&id.0) {
+    if let Ok(value) = HeaderValue::from_str(&id.id) {
         response.headers_mut().insert(REQUEST_ID_HEADER, value);
     }
     response
