@@ -27,11 +27,16 @@ test('one item per open fault, independent probes and a letter even on recovery'
   tasks.length = 0;
   broken = false;
   time += 86400000;
-  await main();
-  expect(tasks).toHaveLength(0);
+  tasks.push({id:'archive-finished-workers', from:'lhc-reborn', state:'blocked', standing:'waits',
+    note:'Waiting for the next OpenCode release', at:new Date(time-86400000).toISOString()});
+  const report = await main();
+  expect(report.faults.stale).toBeUndefined();
+  expect(tasks).toHaveLength(1);
   expect(mesh).toHaveBeenCalledTimes(3);
   expect(letters).toHaveLength(3);
   expect(letters[2]).toMatchObject({tag:'question',to:['coordinator@agent-herder'],text:expect.stringContaining('faults: none')});
+  tasks[0].state = 'open';
+  expect((await main()).faults.stale).toBe('1 unchanged for 24h: archive-finished-workers');
 });
 
 test('iso writes the same time as Date, leap days and year ends included', () => {
