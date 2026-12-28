@@ -24,8 +24,7 @@ fn fixture_harness(body: &str, timeout: Duration, lazy: bool, harness: &str) -> 
         .unwrap()
         .keep();
     let executable = dir.join("adapter");
-    fs::write(&executable, body).unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    crate::local_owner::test_support::write_executable(&executable, body);
     let config = AhapConfig {
         instance_id: "node-a/profile-a".into(),
         harness: harness.into(),
