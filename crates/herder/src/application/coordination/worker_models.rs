@@ -29,6 +29,8 @@ impl Level {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerModels {
+    #[serde(default)]
+    pub accounts: BTreeMap<String, BTreeMap<String, String>>,
     /// Inactive workflow-created chats to archive after this many minutes; zero disables it.
     #[serde(default, skip_serializing_if = "is_zero", rename = "archiveAfterMinutes")]
     pub archive_after_minutes: u64,
@@ -62,6 +64,8 @@ pub struct Place {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Project {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     #[serde(rename = "handOut", skip_serializing_if = "is_enabled")]
     pub hand_out: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -79,7 +83,7 @@ pub struct Project {
 
 impl Default for Project {
     fn default() -> Self {
-        Self { hand_out: true, parallel: None, sizes: Lists::default(), without: vec![], folder: None }
+        Self { account: None, hand_out: true, parallel: None, sizes: Lists::default(), without: vec![], folder: None }
     }
 }
 
@@ -103,7 +107,7 @@ impl Default for WorkerModels {
             (Size::M, list(&["ChatGPT Dot", "ChatGPT Instant", "GPT Astra", "GPT Luna", "GLM 5.4", "Claude Sonnet", "GPT Terra"])),
             (Size::L, list(&["GPT Astra", "MiniMax M4", "Claude Sonnet"])),
         ];
-        Self { archive_after_minutes: 0, off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new() }
+        Self { accounts: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new() }
     }
 }
 
@@ -149,14 +153,14 @@ pub fn tidy(models: WorkerModels) -> WorkerModels {
     let mut sizes = WorkerModels::default().sizes;
     sizes.extend(lists(models.sizes));
     let projects = models.projects.into_iter().filter_map(|(name, project)| {
-        let project = Project { hand_out: project.hand_out, parallel: project.parallel.map(|n| n.max(1)), sizes: lists(project.sizes), without: names(project.without), folder: filled(project.folder) };
+        let project = Project { account: filled(project.account), hand_out: project.hand_out, parallel: project.parallel.map(|n| n.max(1)), sizes: lists(project.sizes), without: names(project.without), folder: filled(project.folder) };
         (project != Project::default()).then_some((topic_for_workspace(&name)?, project))
     });
     let places = models.places.into_iter().filter_map(|(name, place)| {
         let place = Place { instance: filled(Some(place.instance))?, model: filled(place.model) };
         Some((one_line(&name), place)).filter(|(name, _)| !name.is_empty())
     });
-    WorkerModels { archive_after_minutes: models.archive_after_minutes, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes }
+    WorkerModels { accounts: models.accounts, archive_after_minutes: models.archive_after_minutes, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes }
 }
 
 /// Where herder can start an item given to these models, in their order.
@@ -164,27 +168,63 @@ pub fn route<'a>(models: &'a WorkerModels, names: &[String]) -> Vec<&'a Place> {
     names.iter().filter_map(|name| models.places.get(name)).collect()
 }
 
+fn account_model(accounts: &BTreeMap<String, BTreeMap<String, String>>, alias: Option<&str>, model: &str) -> String {
+    if let Some((provider, id)) = model.split_once('/')
+        && let Some(alias) = alias
+        && accounts.get(alias).is_some_and(|map| map.contains_key(provider)) {
+        return format!("{provider}-herder-{alias}/{id}");
+    }
+    model.to_owned()
+}
+
+pub fn variants(models: &WorkerModels) -> impl Iterator<Item=(String, String)> + '_ {
+    models.places.iter().filter_map(|(name,p)| Some((name,p.model.as_deref()?))).flat_map(move |(name, model)| {
+        std::iter::once((name.clone(),model.to_owned())).chain(models.accounts.keys().filter_map(move |alias| {
+            let pinned = account_model(&models.accounts, Some(alias), model);
+            (pinned != model).then(|| (format!("{alias}/{name}"), pinned))
+        }))
+    })
+}
+
+pub fn project_route(models: &WorkerModels, topic: &str, names: &[String]) -> Vec<Place> {
+    let alias = models.projects.get(topic).and_then(|p| p.account.as_deref());
+    route(models, names).into_iter().cloned().map(|mut place| {
+        place.model = place.model.map(|m| account_model(&models.accounts, alias, &m));
+        place
+    }).collect()
+}
+
 /// Sort only a working copy. Saving settings must retain the owner's tie order.
 pub fn ranked(mut models: WorkerModels, limits: &serde_json::Value, now: i64) -> WorkerModels {
-    let rank = |name: &String| {
-        let Some(model) = models.places.get(name).and_then(|p| p.model.as_deref()) else { return -1.0 };
-        let limit = &limits[model];
-        let Some(left) = limit["remainingPercent"].as_f64() else { return -1.0 };
-        if left <= 0.0 { return -2.0; }
-        let (left, reset) = match limit["weekLeft"].as_f64() {
-            Some(week) => (week, &limit["weekReset"]),
-            None => (left, &limit["resetAt"]),
+    let sort = |sizes: &mut Lists, alias: Option<&str>| {
+        let rank = |name: &String| {
+            let Some(model) = models.places.get(name).and_then(|p| p.model.as_deref()) else { return -1.0 };
+            let limit = &limits[account_model(&models.accounts, alias, model)];
+            let Some(left) = limit["remainingPercent"].as_f64() else { return -1.0 };
+            if left <= 0.0 { return -2.0; }
+            let (left, reset) = match limit["weekLeft"].as_f64() {
+                Some(week) => (week, &limit["weekReset"]),
+                None => (left, &limit["resetAt"]),
+            };
+            let Some(reset) = reset.as_i64().filter(|r| *r > now) else { return -1.0 };
+            let share = limit["baseItemPercent"].as_f64().or_else(|| limit["itemPercent"].as_f64()).filter(|v| *v > 0.0).unwrap_or(1.0);
+            left / share * 3600.0 / (reset - now) as f64
         };
-        let Some(reset) = reset.as_i64().filter(|r| *r > now) else { return -1.0 };
-        let share = limit["baseItemPercent"].as_f64().or_else(|| limit["itemPercent"].as_f64()).filter(|v| *v > 0.0).unwrap_or(1.0);
-        left / share * 3600.0 / (reset - now) as f64
-    };
-    let lists = std::iter::once(&mut models.sizes).chain(models.projects.values_mut().map(|p| &mut p.sizes));
-    for level in lists.flat_map(|sizes| sizes.values_mut()).flatten() {
-        if let Level::Together(group) = level {
-            group.sort_by(|a, b| rank(b).total_cmp(&rank(a)));
+        for level in sizes.values_mut().flatten() {
+            if let Level::Together(group) = level {
+                group.sort_by(|a, b| rank(b).total_cmp(&rank(a)));
+            }
         }
+    };
+    for project in models.projects.values_mut() {
+        if project.account.is_some() {
+            for (size, levels) in &models.sizes {
+                project.sizes.entry(*size).or_insert_with(|| levels.clone());
+            }
+        }
+        sort(&mut project.sizes, project.account.as_deref());
     }
+    sort(&mut models.sizes, None);
     models
 }
 
@@ -254,6 +294,19 @@ mod tests {
 
     fn models(value: Value) -> WorkerModels {
         tidy(serde_json::from_value(value).unwrap())
+    }
+
+    #[test]
+    fn inherited_ties_use_the_project_account() {
+        let set = models(json!({"accounts":{"side":{"p":"other"}},"projects":{"app":{"account":"side"}},
+            "places":{"A":{"instance":"oc","model":"p/m"},"B":{"instance":"oc","model":"q/m"}},"sizes":{"S":[["A","B"]]}}));
+        assert_eq!(variants(&set).count(), 3);
+        let limits = json!({"p/m":{"remainingPercent":90,"resetAt":10},"q/m":{"remainingPercent":50,"resetAt":10},
+            "p-herder-side/m":{"remainingPercent":0,"resetAt":10}});
+        let set = ranked(set, &limits, 0);
+        for (topic, expected) in [("app", ["B", "A"]), ("usual", ["A", "B"])] {
+            assert_eq!(for_item(&set, topic, Size::S), expected);
+        }
     }
 
     #[test]

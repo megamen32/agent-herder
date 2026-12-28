@@ -40,6 +40,8 @@ pub mod adapters {
     pub mod plan_pool;
     pub mod quota_providers;
     #[cfg(unix)]
+    pub mod worker_accounts;
+    #[cfg(unix)]
     pub mod worker_usage;
     pub(crate) use legacy_autopilot::legacy_autopilot_harness;
     pub mod ahap;

@@ -116,3 +116,15 @@ test("approximate cost and account plan selection", () => {
   const reported = { ...limit, accounts: { key: { ...limit.accounts.key, name: "pro", reported: true } } };
   expect(find(Editor({ models, change, limits: { D: reported } }), "Тариф D: 1")).toBeUndefined();
 });
+
+test('project account survives edits and can be cleared', () => {
+  const configured = { ...models, accounts: { other: { fixture: 'second' } }, accountPlans: { other: 'prolite' } };
+  const select = find(Editor({ models: configured, limits: {}, change: vi.fn() }), 'Аккаунт GPT: app');
+  expect(JSON.stringify(select.children)).toContain('prolite');
+  const change = vi.fn();
+  const draft = { ...models, accounts: { other: { fixture: 'second' } } };
+  for (const value of ['other', '']) {
+    find(Editor({ models: change.mock.lastCall?.[0] ?? draft, limits: {}, change }), 'Аккаунт GPT: app').onChange({ target: { value } });
+    expect(change.mock.lastCall?.[0].projects.app).toEqual({ ...models.projects.app, account: value || undefined });
+  }
+});
