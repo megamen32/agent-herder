@@ -160,6 +160,8 @@ impl Cache {
         let Some(host) = &app.host else { return };
         let mut groups = BTreeMap::new();
         let mut topics = BTreeMap::new();
+        let mut archived = 0usize;
+        let mut skipped = BTreeMap::<&'static str, usize>::new();
         for (session, child) in &self.children {
             let d = &child.dispatch;
             let (revision, archived) = self.activity.get(session).copied().unwrap_or_default();
@@ -183,7 +185,7 @@ impl Cache {
                 .or_insert_with(std::collections::BTreeSet::new)
                 .insert(session.clone());
         }
-        for ((remote, instance), sessions) in groups {
+        for ((remote, instance), mut sessions) in groups {
             let Some(port) = (if remote { FLEET.get() } else { host.reads.get() }) else {
                 continue;
             };
@@ -200,21 +202,30 @@ impl Cache {
                 if let catalog::Request::Sessions(catalog::Sessions::List { panel_snapshot, .. }) = &mut list {
                     *panel_snapshot = true;
                 }
-                let page = autopilot::answer_of(port.call(&host.identity, list).await.as_ref());
-                if page["native_coverage_complete"] == false {
+                let result = port.call(&host.identity, list).await;
+                let page = autopilot::answer_of(result.as_ref());
+                if result.is_some_and(|r| r.is_error == Some(true)) || page["code"].is_string() {
                     break;
                 }
-                for row in page["sessions"].as_array().into_iter().flatten() {
+                let Some(rows) = page["sessions"].as_array().filter(|rows| !rows.is_empty()) else {
+                    break;
+                };
+                for row in rows {
                     let Some(session) = row["session_ref"].as_str() else {
                         continue;
                     };
-                    let Some(moved) = row["lastActivity"].as_str().and_then(autopilot::last_activity_ms) else {
+                    let Some(moved) = due_activity(row, now, minutes) else {
                         continue;
                     };
-                    if !sessions.contains(session)
-                        || row["human_stop"]["held"] == true
-                        || row["needsPermission"] == true
-                    {
+                    if !sessions.remove(session) {
+                        continue;
+                    }
+                    if row["human_stop"]["held"] == true {
+                        *skipped.entry("human_stop").or_default() += 1;
+                        continue;
+                    }
+                    if row["needsPermission"] == true {
+                        *skipped.entry("needs_permission").or_default() += 1;
                         continue;
                     }
                     let Some(child) = self.children.get_mut(session) else {
@@ -223,6 +234,7 @@ impl Cache {
                     let d = &child.dispatch;
                     let caps = manifest::caps(harness.as_deref().or(d["harness"].as_str()).unwrap_or_default());
                     let Some(request) = ask_target::archive_child(d, caps, &format!("{}:{moved}", child.key)) else {
+                        *skipped.entry("unsupported").or_default() += 1;
                         continue;
                     };
                     // Older dispatches predate the item link. Inspect their original prompt once,
@@ -234,18 +246,21 @@ impl Cache {
                         state_of(store, child, &mut topics)
                     };
                     if !should_archive(state, moved, row["status"] != "idle", false, now, minutes) {
+                        *skipped.entry("active").or_default() += 1;
                         continue;
                     }
-                    let (status, history) =
-                        autopilot::read_session(port.as_ref(), &host.identity, session, &[], 0).await;
-                    if status["lastActivityAt"] != moved
-                        || status["status"] != "idle"
-                        || history["page"]["next_cursor"].is_string()
-                        || history["page"]["complete"] == false
-                    {
+                    let Some((status, history)) =
+                        autopilot::read_archive_session(port.as_ref(), &host.identity, session).await
+                    else {
+                        *skipped.entry("incomplete_history").or_default() += 1;
+                        continue;
+                    };
+                    if status["lastActivityAt"] != moved || status["status"] != "idle" {
+                        *skipped.entry("status_changed").or_default() += 1;
                         continue;
                     }
-                    let Some(messages) = history["page"]["messages"].as_array().filter(|rows| !rows.is_empty()) else {
+                    let Some(messages) = history["messages"].as_array().filter(|rows| !rows.is_empty()) else {
+                        *skipped.entry("empty_history").or_default() += 1;
                         continue;
                     };
                     if legacy {
@@ -255,6 +270,7 @@ impl Cache {
                             .find_map(|m| m["text"].as_str()?.lines().find_map(item))
                             .map(|(t, i)| (t.to_owned(), i.to_owned()));
                         if child.item.is_none() && !child.answered {
+                            *skipped.entry("unanswered").or_default() += 1;
                             continue;
                         }
                     }
@@ -269,16 +285,23 @@ impl Cache {
                         .flatten()
                         .map(|ms| ms as u64)
                         .fold(moved, u64::max);
-                    if owner
-                        || (should_archive(state_of(store, child, &mut topics), last, false, owner, now, minutes)
-                            && port
-                                .call(&host.identity, request)
-                                .await
-                                .is_some_and(|r| r.is_error != Some(true)))
+                    if owner {
+                        *skipped.entry("owner_input").or_default() += 1;
+                    } else if !should_archive(state_of(store, child, &mut topics), last, false, false, now, minutes) {
+                        *skipped.entry("item_or_activity_changed").or_default() += 1;
+                        continue;
+                    } else if port
+                        .call(&host.identity, request)
+                        .await
+                        .is_some_and(|r| r.is_error != Some(true))
                     {
-                        let revision = self.activity.get(session).copied().unwrap_or_default().0;
-                        self.checked.insert(session.to_owned(), (child.key.clone(), revision));
+                        archived += 1;
+                    } else {
+                        *skipped.entry("archive_failed").or_default() += 1;
+                        continue;
                     }
+                    let revision = self.activity.get(session).copied().unwrap_or_default().0;
+                    self.checked.insert(session.to_owned(), (child.key.clone(), revision));
                 }
                 let Some(next) = page["next_cursor"]
                     .as_str()
@@ -289,10 +312,37 @@ impl Cache {
                 cursor = Some(next.to_owned());
             }
         }
+        let due = archived + skipped.values().sum::<usize>();
+        if due > 0 {
+            eprintln!("archive_sweep due={due} archived={archived} skipped={skipped:?}");
+        }
     }
 }
 
 type Topics = BTreeMap<String, Option<crate::application::coordination::channel::Channel>>;
+
+fn due_activity(row: &Value, now: u64, minutes: u64) -> Option<u64> {
+    let moved = autopilot::last_activity_ms(row["lastActivity"].as_str()?)?;
+    (matches!(row["status"].as_str(), Some(status) if status != "unknown")
+        && now.saturating_sub(moved) >= minutes.saturating_mul(60_000))
+    .then_some(moved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn due_requires_native_status_and_old_activity() {
+        let mut row = json!({"status":"idle","lastActivity":"1970-01-01T00:00:01Z"});
+        assert_eq!(due_activity(&row, 61_000, 1), Some(1000));
+        assert_eq!(due_activity(&row, 60_999, 1), None);
+        row["status"] = json!("unknown");
+        assert_eq!(due_activity(&row, 61_000, 1), None);
+        assert_eq!(due_activity(&json!({"status":"idle"}), 61_000, 1), None);
+    }
+}
 
 fn state_of(store: &ChannelStore, child: &Child, topics: &mut Topics) -> ItemState {
     let Some((topic, id)) = &child.item else {
