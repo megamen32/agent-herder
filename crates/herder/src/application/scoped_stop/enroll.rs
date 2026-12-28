@@ -382,6 +382,19 @@ mod tests {
         assert_eq!(writer.holder_site().unwrap().line(), line);
     }
     #[test]
+    fn callback_store_remembers_the_caller_not_the_wrapper() {
+        let f = Fixture::new();
+        let line = line!() + 1;
+        f.authority()
+            .callback_store(|writer| {
+                let site = writer.holder_site().expect("site recorded");
+                assert!(site.file().ends_with("enroll.rs"), "{}", site.file());
+                assert_eq!(site.line(), line);
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn explicit_enrollment_is_atomic_idempotent_and_separate_from_creation() {
         let f = Fixture::new();
         let checks = Cell::new(0);
