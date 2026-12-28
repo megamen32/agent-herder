@@ -25,8 +25,8 @@ for path in root.glob('*.jsonl'):
         else: pending.discard(key)
 print(len(pending))`;
 
-async function local(argv: string[]) {
-  const r = await exec({argv, timeoutMs: 15000});
+async function local(argv: string[], timeoutMs = 15000) {
+  const r = await exec({argv, timeoutMs});
   if (r.exitCode !== 0 || !r.stdout.trim() || r.truncated) throw Error('local probe failed');
   return r.stdout.trim();
 }
@@ -46,7 +46,8 @@ export default async function main() {
     if (n) faults[key] = `${key}: ${n}`;
   };
   await probe('tools', async () => {
-    const n = metrics.tools = Number(await local(['python3.11','-c',tools]));
+    // Native exec misses the user PATH and can queue longer than 15s before launch.
+    const n = metrics.tools = Number(await local(['/home/roomhacker/.local/bin/python3.11','-c',tools], 120000));
     if (!n || n < previous?.tools) faults.tools = `tools: ${n}, yesterday ${previous?.tools ?? 'unknown'}`;
   });
   for (const [name,args] of Object.entries({session_list:{}, mailbox_list:{me}, goal_list:{topic}, search_sessions:{query:me}})) {
