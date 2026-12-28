@@ -34,6 +34,11 @@ try {
         return route.fulfill({json});
       });
       await page.goto(origin+'/?page=workflows');
+      assert.equal(await page.locator('textarea').count(),0);
+      await page.getByRole('button',{name:'Сценарии'}).click();
+      await page.getByRole('button',{name:'lengthy workflow'}).click();
+      await page.locator('.wf-technical > summary').click();
+      await page.locator('.workflow-diagram-scroll').evaluate(el=>el.scrollIntoView({block:'start'}));
       const code=page.getByRole('textbox',{name:'Код workflow на TypeScript'});
       await page.locator('.workflow-flow').first().waitFor({timeout:8000});
       assert.equal(await code.inputValue(),source);
@@ -111,21 +116,24 @@ try {
         return route.fulfill({ json });
       });
       await page.goto(busyOrigin + '/?page=workflows');
+      await page.getByRole('button',{name:'Сценарии'}).click();
+      await page.getByRole('button',{name:'busy workflow'}).click();
+      await page.locator('.wf-technical > summary').click();
       const code = page.getByRole('textbox', { name: 'Код workflow на TypeScript' });
       await code.waitFor({ timeout: 4000 });
       await page.waitForFunction(value => document.querySelector('textarea[aria-label="Код workflow на TypeScript"]')?.value === value, busySource, { timeout: 4000 });
       assert.equal(await code.inputValue(), busySource, 'the arrived definition is shown while the refused list read is still waiting to retry');
 
-      await page.getByRole('button', { name: /Активные запуски/ }).click();
+      await page.getByRole('button', { name: /^Запуски$/ }).click();
       const loading = page.getByText('Список ещё загружается', { exact: true });
       await loading.waitFor({ timeout: 2000 });
       let body = await page.locator('body').innerText();
       assert.ok(!body.includes('node_busy'), 'raw node_busy must never appear on screen');
-      assert.equal(await page.getByText(busyName, { exact: true }).count(), 0, 'missing runs data must not be shown before it arrives');
+      assert.equal(await page.getByText("busy workflow", { exact: true }).count(), 0, 'missing runs data must not be shown before it arrives');
 
       releaseRetry();
       await loading.waitFor({ state: 'hidden', timeout: 4000 });
-      await page.getByText(busyName, { exact: true }).first().waitFor({ timeout: 4000 });
+      await page.getByText("busy workflow", { exact: true }).first().waitFor({ timeout: 4000 });
       body = await page.locator('body').innerText();
       assert.ok(!body.includes('node_busy'));
 
