@@ -46,15 +46,16 @@ pub struct Project {
     pub folder: Option<String>,
 }
 
+/// The owner's lists of 28.12.2026: Luna has more limits than MiniMax and GLM.
 impl Default for WorkerModels {
     /// The owner's lists of 25.12.2026: those without limits first, the
     /// scarce GLM last.
     fn default() -> Self {
         let list = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
         let sizes = [
-            (Size::S, list(&["ChatGPT Dot", "ChatGPT Instant", "MiniMax M3.1 Flash", "Claude Haiku", "GLM 5.3 Flash"])),
-            (Size::M, list(&["ChatGPT Dot", "ChatGPT Instant", "GPT Terra", "GLM 5.4"])),
-            (Size::L, list(&["MiniMax M4", "Claude Sonnet", "GPT Astra"])),
+            (Size::S, list(&["ChatGPT Dot", "ChatGPT Instant", "GPT Luna", "MiniMax M3.1 Flash", "Claude Haiku", "GLM 5.3 Flash"])),
+            (Size::M, list(&["ChatGPT Dot", "ChatGPT Instant", "GPT Astra", "GPT Luna", "GLM 5.4", "Claude Sonnet", "GPT Terra"])),
+            (Size::L, list(&["GPT Astra", "MiniMax M4", "Claude Sonnet"])),
         ];
         Self { sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new() }
     }
@@ -174,6 +175,14 @@ mod tests {
     }
 
     #[test]
+    fn defaults_keep_the_owners_model_order() {
+        let defaults = WorkerModels::default();
+        assert_eq!(defaults.sizes[&Size::S], vec!["ChatGPT Dot", "ChatGPT Instant", "GPT Luna", "MiniMax M3.1 Flash", "Claude Haiku", "GLM 5.3 Flash"]);
+        assert_eq!(defaults.sizes[&Size::M], vec!["ChatGPT Dot", "ChatGPT Instant", "GPT Astra", "GPT Luna", "GLM 5.4", "Claude Sonnet", "GPT Terra"]);
+        assert_eq!(defaults.sizes[&Size::L], vec!["GPT Astra", "MiniMax M4", "Claude Sonnet"]);
+    }
+
+    #[test]
     fn a_project_changes_only_what_it_names() {
         let set = models(json!({
             "sizes": {"S": ["Dot", "GPT Mini"], "L": ["GPT Astra", "Claude Sonnet"]},
@@ -186,7 +195,7 @@ mod tests {
             ("other", Size::S, &["Dot", "GPT Mini"][..]),
             ("no-gpt", Size::S, &["Dot"]),
             ("no-gpt", Size::L, &["Claude Sonnet"]),
-            ("no-gpt", Size::M, &["GLM 5.4"]),
+            ("no-gpt", Size::M, &["GLM 5.4", "Claude Sonnet"]),
             ("own", Size::S, &["GLM"]),
             ("own", Size::L, &["GPT Astra", "Claude Sonnet"]),
         ] {
