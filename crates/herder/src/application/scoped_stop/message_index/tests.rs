@@ -168,6 +168,7 @@ mod write_path_tests;
                         workspace: None,
                         request_key: "register",
                         now: "now",
+                        wait: std::time::Duration::ZERO,
                     },
                 )
                 .unwrap();

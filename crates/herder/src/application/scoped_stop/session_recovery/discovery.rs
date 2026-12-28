@@ -402,6 +402,7 @@ impl SessionRecovery {
                     workspace: None,
                     request_key: &key,
                     now: &now,
+                    wait: std::time::Duration::ZERO,
                 },
             )
             .map(|r| SessionRef(r.session_ref))

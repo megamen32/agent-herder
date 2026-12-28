@@ -74,6 +74,7 @@ impl ScopedAuthority {
                         workspace: None,
                         request_key: &key,
                         now: &now,
+                        wait: std::time::Duration::ZERO,
                     },
                 )
                 .is_ok()
@@ -135,7 +136,8 @@ mod tests {
         let adapter = Many(Probe::new("instance"));
         let grants = instance_grants("owner", adapter.instance());
         let known = BTreeSet::from(["session-7".to_owned()]);
-        f.authority().register_inventory(&identity("owner"), &grants, &adapter, known);
+        f.authority()
+            .register_inventory(&identity("owner"), &grants, &adapter, known);
         assert_eq!(f.count("session_bindings"), 39);
     }
 

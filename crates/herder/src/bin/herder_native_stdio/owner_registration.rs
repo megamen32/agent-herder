@@ -64,6 +64,7 @@ pub fn call<P: BoundedSessionProbe>(
                         workspace: workspace.as_ref(),
                         request_key,
                         now: &now,
+                        wait: registration::REGISTRATION_WAIT,
                     },
                 )?;
                 let session = SessionRef(result.session_ref.clone());

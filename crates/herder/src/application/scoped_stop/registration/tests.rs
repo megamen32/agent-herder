@@ -3,7 +3,7 @@ use crate::{
     application::{
         scoped_stop::{BoundedFreshRootCreate, ScopeGenerationIssuer},
         target::{CreateRequest, CreateResult, RegistryUnavailable, SessionRefIssuer},
-        target_gate::acquire_pinned,
+        target_gate::{PinnedTargetGateGuard, acquire_pinned},
     },
     auth::identity::{PrincipalId, VerifiedPrincipal},
     domain::{
@@ -20,6 +20,7 @@ use std::{
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
+use std::{sync::mpsc, time::Duration};
 
 pub(super) struct Fixture {
     root: PathBuf,
@@ -101,6 +102,7 @@ impl Fixture {
                 workspace,
                 request_key: key,
                 now: "now",
+                wait: Duration::ZERO,
             },
         )
     }
@@ -173,6 +175,8 @@ pub(super) struct Probe {
     pub(super) fail: bool,
     stopped: bool,
     pub(super) harness: &'static str,
+    /// Runs while the harness is being asked.
+    during: Option<Box<dyn Fn()>>,
 }
 impl Probe {
     pub(super) fn new(profile: &str) -> Self {
@@ -183,6 +187,7 @@ impl Probe {
             fail: false,
             stopped: false,
             harness: "chatgpt",
+            during: None,
         }
     }
 }
@@ -195,6 +200,9 @@ impl BoundedSessionProbe for Probe {
     }
     fn probe_session(&self, native_session_id: &str) -> Result<SessionSnapshot, ()> {
         self.calls.set(self.calls.get() + 1);
+        if let Some(during) = &self.during {
+            during();
+        }
         if self.fail {
             return Err(());
         }
@@ -208,6 +216,76 @@ impl BoundedSessionProbe for Probe {
             capabilities: vec![],
         })
     }
+}
+
+/// Registers one session on its own thread while the caller holds the write gate.
+fn register_against_held_gate(
+    f: &Fixture,
+    wait: Duration,
+) -> mpsc::Receiver<Result<RegistrationResult, RegistrationError>> {
+    let (started, has_started) = mpsc::channel();
+    let (done, result) = mpsc::channel();
+    let (db, gate) = (f.db.clone(), f.gate.clone());
+    std::thread::spawn(move || {
+        let authority = ScopedAuthority::new(db, gate, "authority".into()).unwrap();
+        let probe = Probe::new("profile");
+        started.send(()).unwrap();
+        let registered = authority.register_existing(
+            &identity("owner"),
+            &instance_grants("owner", probe.instance()),
+            &probe,
+            RegistrationRequest {
+                native_session_id: "native",
+                workspace: None,
+                request_key: "bounded",
+                now: "now",
+                wait,
+            },
+        );
+        done.send(registered).unwrap();
+    });
+    has_started.recv().unwrap();
+    result
+}
+fn hold_gate(f: &Fixture) -> PinnedTargetGateGuard {
+    let meta = std::fs::metadata(&f.gate).unwrap();
+    acquire_pinned(&f.gate, meta.dev(), meta.ino()).unwrap()
+}
+
+#[test]
+fn registration_waits_for_a_short_gate_writer_and_then_succeeds() {
+    let f = Fixture::new();
+    let held = hold_gate(&f);
+    let result = register_against_held_gate(&f, Duration::from_secs(60));
+    // On a gate it does not wait for, the refusal is here at once.
+    assert!(result.recv_timeout(Duration::from_millis(100)).is_err());
+    drop(held);
+    let registered = result.recv().unwrap();
+    assert!(registered.is_ok(), "{registered:?}");
+}
+
+#[test]
+fn registration_gives_up_on_a_gate_that_stays_held() {
+    let f = Fixture::new();
+    let _held = hold_gate(&f);
+    let result = register_against_held_gate(&f, Duration::from_millis(50));
+    assert_eq!(
+        result.recv().unwrap(),
+        Err(RegistrationError::Gate(GateError::Busy))
+    );
+}
+
+#[test]
+fn registration_asks_the_harness_without_holding_the_gate() {
+    let f = Fixture::new();
+    let mut probe = Probe::new("profile");
+    let gate = f.gate.clone();
+    probe.during = Some(Box::new(move || {
+        let meta = fs::metadata(&gate).unwrap();
+        acquire_pinned(&gate, meta.dev(), meta.ino()).expect("another writer gets the gate");
+    }));
+    assert!(f.register(&probe, "first", None).unwrap().registered);
+    assert_eq!(probe.calls.get(), 1);
 }
 
 #[test]
@@ -343,6 +421,7 @@ fn registration_rejects_ungranted_callers_bad_ids_and_reused_key_changes() {
         workspace: None,
         request_key: "first",
         now: "now",
+        wait: Duration::ZERO,
     };
     assert_eq!(
         f.authority()
@@ -385,7 +464,8 @@ fn registration_rejects_ungranted_callers_bad_ids_and_reused_key_changes() {
                 native_session_id: "different",
                 workspace: Some(&workspace("/one")),
                 request_key: "first",
-                now: "now"
+                now: "now",
+                wait: Duration::ZERO,
             }
         ),
         Err(RegistrationError::RequestKeyConflict)
@@ -400,7 +480,8 @@ fn registration_rejects_ungranted_callers_bad_ids_and_reused_key_changes() {
                 native_session_id: "native",
                 workspace: None,
                 request_key: "other",
-                now: "now"
+                now: "now",
+                wait: Duration::ZERO,
             }
         ),
         Err(RegistrationError::UnverifiedExistingSession)
@@ -485,7 +566,6 @@ fn changing_configured_provider_cannot_adopt_the_registered_route() {
         Some(workspace("/original"))
     );
 }
-
 
 #[cfg(test)]
 mod workspace_and_projects;

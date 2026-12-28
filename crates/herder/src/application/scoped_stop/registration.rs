@@ -26,6 +26,8 @@ const RETAIN_FOREVER: &str = "9999-12-31T23:59:59Z";
 pub mod discovery;
 pub use discovery::BoundedSessionProbe;
 
+pub const REGISTRATION_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub struct RegistrationRequest<'a> {
     pub native_session_id: &'a str,
     /// None preserves an existing announcement. Use update_session_workspace
@@ -33,6 +35,7 @@ pub struct RegistrationRequest<'a> {
     pub workspace: Option<&'a WorkspaceDeclaration>,
     pub request_key: &'a str,
     pub now: &'a str,
+    pub wait: std::time::Duration,
 }
 
 #[derive(Debug, PartialEq, Eq)]

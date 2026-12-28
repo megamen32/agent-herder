@@ -130,6 +130,7 @@ fn seed(root: &Path, harness: &'static str) {
                     workspace: None,
                     request_key: &format!("register-fixture-{i}"),
                     now: "now",
+                    wait: std::time::Duration::ZERO,
                 },
             )
             .unwrap();
