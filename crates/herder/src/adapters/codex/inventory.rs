@@ -126,6 +126,13 @@ pub(super) fn source_metadata(raw: Option<String>) -> (Option<String>, Option<St
     (Some(kind.into()), None)
 }
 
+/// Native index versions may store seconds, milliseconds, or both.
+pub(super) fn timestamp_expression(seconds: &str, millis: &str) -> String {
+    format!(
+        "COALESCE({millis}, CASE WHEN {seconds} BETWEEN -99999999999 AND 99999999999 THEN {seconds}*1000 ELSE {seconds} END)"
+    )
+}
+
 pub fn list_metadata(
     home: &Path,
     cursor: Option<&str>,
@@ -162,9 +169,7 @@ pub fn list_metadata(
     };
     let seconds = optional("updated_at");
     let millis = optional("updated_at_ms");
-    let updated = format!(
-        "COALESCE({millis}, CASE WHEN {seconds} BETWEEN -99999999999 AND 99999999999 THEN {seconds}*1000 ELSE {seconds} END)"
-    );
+    let updated = timestamp_expression(seconds, millis);
     let mut sql = format!(
         "SELECT id, archived, cwd, {updated}, {}, {}, {}, substr(COALESCE({}, {}),1,160) FROM threads",
         optional("model_provider"),

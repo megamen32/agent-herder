@@ -1,5 +1,5 @@
 use super::*;
-use crate::adapters::codex::inventory::{open_state, source_metadata};
+use crate::adapters::codex::inventory::{open_state, source_metadata, timestamp_expression};
 
 // Shape the persisted fields like a notLoaded thread/read response so both
 // sources share name truncation, timestamp units and runtime projection.
@@ -8,7 +8,7 @@ fn persisted_thread(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     Ok(json!({
         "id":row.get::<_,String>(0)?, "cwd":row.get::<_,String>(1)?,
         "name":row.get::<_,Option<String>>(2)?, "model":row.get::<_,Option<String>>(3)?,
-        "updatedAt":row.get::<_,i64>(4)?, "path":row.get::<_,String>(5)?,
+        "updatedAtMs":row.get::<_,i64>(4)?, "path":row.get::<_,String>(5)?,
         "parentThreadId":parent, "status":"notLoaded"
     }))
 }
@@ -24,8 +24,9 @@ fn indexed(home: &std::path::Path, ids: &[&str]) -> Option<HashMap<String, Value
         .collect::<Result<_, _>>()
         .ok()?;
     let optional = |key: &'static str| if columns.contains(key) { key } else { "NULL" };
-    let mut query = db.prepare(&format!("SELECT id,cwd,substr(coalesce({},{},title),1,160),{},updated_at,rollout_path,{} FROM threads WHERE id=?",
-        optional("name"),optional("preview"),optional("model"),optional("source"))).ok()?;
+    let updated = timestamp_expression(optional("updated_at"), optional("updated_at_ms"));
+    let mut query = db.prepare(&format!("SELECT id,cwd,substr(coalesce({},{},{}),1,160),{},{updated},rollout_path,{} FROM threads WHERE id=?",
+        optional("name"),optional("preview"),optional("title"),optional("model"),optional("source"))).ok()?;
     let mut rows = HashMap::new();
     for &id in ids {
         if let Ok(row) = query.query_row([id], persisted_thread) {

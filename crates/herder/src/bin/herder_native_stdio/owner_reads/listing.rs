@@ -12,6 +12,13 @@ fn merge_rollout(row: &mut Value, obs: &Value) {
 #[test]
 fn registered_batch_merges_current_runtime_and_model() {
     let obs = json!({"status":"completed","assistant":"done"});
+    // An indexed thread absent from the controller's loaded snapshot has
+    // no live runtime observation. Its positively observed open rollout
+    // remains running, not silently converted to idle or completed.
+    let mut absent = json!({"runtime_status":null,"status":null,"name":"current title"});
+    merge_rollout(&mut absent, &json!({"event":"running","status":"running"}));
+    assert_eq!(absent["status"], "running");
+    assert_eq!(absent["name"], "current title");
     for state in ["running","idle","failed","needs_input","unknown"] {
         let mut row = json!({"runtime_status":state,"status":state,"model":state});
         merge_rollout(&mut row,&obs);

@@ -64,7 +64,7 @@ impl CodexReader {
             .map(|flags| flags.iter().filter_map(Value::as_str).collect::<Vec<_>>());
         (
             json!({"id":id,"native_session_id":id,"status":status,"runtime_status":status,"active_flags":flags,
-            "cwd":t["cwd"].as_str(),"updated_at_ms":t["updatedAt"].as_i64().and_then(|s|s.checked_mul(1000)),
+            "cwd":t["cwd"].as_str(),"updated_at_ms":t["updatedAtMs"].as_i64().or_else(||t["updatedAt"].as_i64().and_then(|s|s.checked_mul(1000))),
             "name":t["name"].as_str().or_else(||t["preview"].as_str()).map(|v|v.chars().take(160).collect::<String>()),
             "parentThreadId":t["parentThreadId"], "model":t["model"]}),
             t["path"].as_str().map(std::path::PathBuf::from),

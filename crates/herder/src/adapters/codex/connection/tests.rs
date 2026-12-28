@@ -331,6 +331,11 @@ fn registered_batch_reads_only_loaded_threads() {
         let id = rpc(&mut ws, "initialize");
         reply(&mut ws, id, json!({"codexHome":home}));
         rpc(&mut ws, "initialized");
+        // Same fake app-server socket, same 300 IDs, pre-optimization loop.
+        for thread in 0..300 {
+            let id = rpc(&mut ws, "thread/read");
+            reply(&mut ws, id, json!({"thread":{"id":thread.to_string(),"status":"notLoaded"}}));
+        }
         for _ in 0..2 {
             let id = rpc(&mut ws, "thread/loaded/list");
             reply(&mut ws, id, json!({"data":["0","1","2"]}));
@@ -348,10 +353,14 @@ fn registered_batch_reads_only_loaded_threads() {
                 );
             }
         }
-        let id = rpc(&mut ws, "thread/loaded/list");
-        reply(&mut ws, id, json!({"data":null}));
-        let id = rpc(&mut ws, "thread/read");
-        reply(&mut ws, id, json!({"thread":{"id":"3","status":"active"}}));
+        // A missing loaded snapshot, a locked index, and a changed schema
+        // all retain the legacy bounded thread/read path.
+        for data in [json!(null), json!([]), json!([])] {
+            let id = rpc(&mut ws, "thread/loaded/list");
+            reply(&mut ws, id, json!({"data":data}));
+            let id = rpc(&mut ws, "thread/read");
+            reply(&mut ws, id, json!({"thread":{"id":"3","status":"active"}}));
+        }
     });
     let mut reader = CodexReader::open(
         CodexInstance {
@@ -365,7 +374,18 @@ fn registered_batch_reads_only_loaded_threads() {
     )
     .unwrap();
     let ids: Vec<_> = (0..300).map(|i| i.to_string()).collect();
-    for _ in 0..2 {
+    let before = Instant::now();
+    let deadline = before + Duration::from_secs(30);
+    let count = ids.iter().filter(|id| reader.registered_thread_metadata(id, deadline).is_some()).count();
+    eprintln!("synthetic metadata legacy loop: {count} rows, 300 reads, elapsed {:?}", before.elapsed());
+    assert_eq!(count, 300);
+    for pass in 0..2 {
+        if pass == 1 {
+            db.execute_batch("ALTER TABLE threads ADD COLUMN updated_at_ms INTEGER;
+                UPDATE threads SET title='renamed', updated_at_ms=1700000000123, archived=1 WHERE id='6';
+                UPDATE threads SET updated_at=1700000000456 WHERE id='7';").unwrap();
+        }
+        let started = Instant::now();
         let rows = reader.registered_batch(
             ids.iter().map(String::as_str),
             Instant::now() + Duration::from_secs(3),
@@ -374,6 +394,12 @@ fn registered_batch_reads_only_loaded_threads() {
         assert_eq!(rows["0"].0["status"], "needs_input");
         assert_eq!(rows["1"].0["status"], "idle");
         assert_eq!(rows["5"].0["parentThreadId"], "3");
+        assert_eq!(rows["6"].0["name"], if pass == 0 {"title"} else {"renamed"});
+        assert_eq!(rows["6"].0["updated_at_ms"], if pass == 0 {7000_i64} else {1700000000123_i64});
+        assert_eq!(rows["7"].0["updated_at_ms"], if pass == 0 {7000_i64} else {1700000000456_i64});
+        let archived = crate::adapters::codex::inventory::archived_states(root, ["6"].into_iter()).unwrap();
+        assert_eq!(archived["6"], pass == 1);
+        eprintln!("synthetic metadata batch pass {pass}: {} rows, elapsed {:?}", rows.len(), started.elapsed());
         for key in ["3", "4"] {
             let mut expected = rows["299"].clone();
             expected.0["id"] = json!(key);
@@ -384,6 +410,13 @@ fn registered_batch_reads_only_loaded_threads() {
     let fallback =
         reader.registered_batch(["3"].into_iter(), Instant::now() + Duration::from_secs(2));
     assert_eq!(fallback["3"].0["status"], "running");
+    db.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let locked = reader.registered_batch(["3"].into_iter(), Instant::now() + Duration::from_secs(3));
+    db.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(locked["3"].0["runtime_status"], "running");
+    db.execute_batch("DROP TABLE threads; CREATE TABLE threads(id TEXT PRIMARY KEY);").unwrap();
+    let changed = reader.registered_batch(["3"].into_iter(), Instant::now() + Duration::from_secs(2));
+    assert_eq!(changed["3"].0["runtime_status"], "running");
     server.join().unwrap();
 }
 
