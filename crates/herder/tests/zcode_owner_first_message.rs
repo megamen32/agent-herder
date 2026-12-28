@@ -122,7 +122,7 @@ fn running_app_session_overrides_completed_index_and_accepts_one_queue_input() {
     let fixture = private_fixture();
     let cwd = &fixture.cwd;
     let fake = Fake::spawn(&fixture.server_root(), Scenario {
-        running: true, store_inputs_after: Some(Duration::from_millis(100)), ..Scenario::default()
+        running: true, refuse_read_any_at: Some(2), ..Scenario::default()
     });
     register_projects(&fixture.server_root(), &[("p-work", cwd.to_str().unwrap())]);
     index_task(&fixture.home, FREE, cwd);
@@ -141,6 +141,8 @@ fn running_app_session_overrides_completed_index_and_accepts_one_queue_input() {
     assert!(session.is_string(), "{registered}");
     let status = owner.tool(false, "session_status", json!({"session_ref":session}));
     assert_eq!(status["structuredContent"]["status"], "running", "{status}");
+    let unavailable = owner.tool(false, "session_status", json!({"session_ref":session}));
+    assert_eq!(unavailable["structuredContent"]["status"], "unknown", "{unavailable}");
     assert_eq!(fake.subscribes(), 0);
     let input = json!({"session_ref":session,"message":"follow up","mode":"queue","request_key":"app-input"});
     let sent = owner.tool(true, "deliver_message", input.clone());
@@ -152,6 +154,7 @@ fn running_app_session_overrides_completed_index_and_accepts_one_queue_input() {
     assert_eq!(fake.creates(), 0);
     assert_eq!(fake.sends(), 1, "{task}");
     assert_eq!(fake.sent()[0]["payload"]["text"], "follow up");
+    assert_eq!(fake.sent()[0]["payload"]["requestedDelivery"], "queue");
 }
 
 /// The first turn fails (as with a refused provider key), which must not close the session.

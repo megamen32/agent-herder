@@ -298,17 +298,13 @@ pub(super) fn inventory(
     )
 }
 
-pub(super) fn status(
+pub(super) async fn status(
     identity: &ConnectionIdentity,
     policy: &OwnerPolicy,
     store: Option<&Store>,
+    native: Option<&NativeQueue>,
     session_ref: &str,
 ) -> CallToolResult {
-    let Some(store) = store else {
-        return CallToolResult::structured_error(
-            json!({"code":"metadata_inventory_not_enabled","effect":"none"}),
-        );
-    };
     let address = match super::owner_reads::authorize_reference(
         identity,
         policy,
@@ -318,23 +314,28 @@ pub(super) fn status(
         Ok((_, address, _)) => address,
         Err(code) => return CallToolResult::structured_error(json!({"code":code,"effect":"none"})),
     };
-    let session = match store.find(&address.native_session_id) {
-        Ok(session) => session,
-        Err(()) => {
-            return CallToolResult::structured_error(
-                json!({"code":"source_unavailable","effect":"none"}),
-            );
-        }
+    // The index records a previous turn's outcome, even during a new app turn.
+    let session = store.and_then(|s| s.find(&address.native_session_id).ok());
+    let cwd = session.as_ref().map(|s| Path::new(&s.cwd));
+    let observation = match native {
+        Some(native) => herder::adapters::zcode::connection::workspace::observe_instance(
+            native.instance.clone(),
+            &address,
+            cwd.unwrap_or(&native.workspace),
+        )
+        .await,
+        None => Value::Null,
     };
+    let live = observation["liveStatus"].as_str();
     CallToolResult::structured(json!({
         "session_ref": session_ref,
-        "id": session.native_session_id,
+        "id": address.native_session_id,
         "harness": policy.harness,
-        "cwd": session.cwd,
-        "title": session.title,
-        "status": session.status,
-        "lastActivity": session.updated_at_ms,
-        "source": "zcode_tasks_index_sqlite",
+        "cwd": cwd,
+        "title": session.as_ref().and_then(|s| s.title.as_deref()),
+        "status": live.unwrap_or("unknown"),
+        "lastActivity": session.as_ref().map(|s| s.updated_at_ms),
+        "source": live.map_or("zcode_runtime_unknown", |_| "zcode_live_session"),
     }))
 }
 
