@@ -261,13 +261,19 @@ impl Waker {
             self.held.insert(id, now_ms.saturating_add(mailbox_cold::RECHECK_MS));
             return Ok(true);
         };
-        if let Err(reason) = &outcome {
-            let what = if reason == OUTCOME_UNKNOWN { "unconfirmed" } else { "failed" };
-            herder::qlog!("mailbox wake {what} topic={} member={} reason={reason}", id.0, id.1);
-        }
         let now_ms = Context::now("wake".into())?.now_ms;
         let outcome = outcome.as_ref().copied().map_err(|reason| reason.as_str());
-        match after_delivery(pending, outcome, now_ms) {
+        let step = after_delivery(pending, outcome, now_ms);
+        if let Err(reason) = &outcome {
+            let what = if *reason == OUTCOME_UNKNOWN { "unconfirmed" } else { "failed" };
+            herder::qlog!(
+                "mailbox wake {what} topic={} member={} reason={reason} will_retry={}",
+                id.0,
+                id.1,
+                will_retry(&step)
+            );
+        }
+        match step {
             Step::Retry(next) => {
                 self.pending.insert(id, next);
             }
@@ -281,6 +287,10 @@ impl Waker {
         }
         Ok(true)
     }
+}
+
+fn will_retry(step: &Step) -> bool {
+    matches!(step, Step::Retry(_))
 }
 
 fn id(due: &TopicWake) -> (String, String) {
@@ -514,6 +524,13 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wake_diagnostic_marks_retry_decision() {
+        assert!(will_retry(&Step::Retry(Pending { failures: 1, retry_at_ms: 10 })));
+        assert!(!will_retry(&Step::Record(Some("adapter_refused".into()))));
+        assert!(!will_retry(&Step::Record(None)));
+    }
 
     #[test]
     fn body_forms_mean_the_same() {
