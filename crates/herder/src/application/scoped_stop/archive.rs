@@ -106,11 +106,7 @@ impl ScopedAuthority {
             return Err(GateError::Invalid);
         };
         let (address, generation) = self.resolve_session(identity, grants, session, instance)?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| GateError::Unavailable)?
-            .as_millis()
-            .to_string();
+        let now = super::mcp_deliver::utc_now().map_err(|_| GateError::Unavailable)?;
         let digest = |v: Value| {
             Sha256::digest(v.to_string().as_bytes())
                 .iter()

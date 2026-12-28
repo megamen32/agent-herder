@@ -25,7 +25,6 @@ use rmcp::model::CallToolResult;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde_json::json;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Compatibility stop application. Native interruption is opt-in because the
 /// OpenCode compatibility owner has no Rust interrupt port.
@@ -134,8 +133,8 @@ impl<C: BoundedNativeInterrupt + Send + Sync + 'static> ApplicationPort
                     json!({"code":"invalid_request","effect":"none"}),
                 ));
             }
-            let now = match SystemTime::now().duration_since(UNIX_EPOCH) {
-                Ok(v) => v.as_millis().to_string(),
+            let now = match super::mcp_deliver::utc_now() {
+                Ok(v) => v,
                 Err(_) => {
                     return Some(CallToolResult::structured_error(
                         json!({"code":"clock_unavailable","effect":"none"}),
