@@ -10,6 +10,9 @@ impl Sessions {
     pub(in crate::adapters::browser) async fn get(&mut self, config: &Config, id: &str) -> Result<Value, RpcError> {
         match config.provider.parse_id(id)? {
             SessionId::Remote(remote) => {
+                if super::tasks::known(config, remote).is_some() {
+                    return Self::listed_row(config, id).ok_or(RpcError::Missing);
+                }
                 let activity = self.activity(config, remote, None).await?;
                 let mut row = session(config, id, remote, activity, Some(remote));
                 super::tasks::decorate(config, remote, &mut row);

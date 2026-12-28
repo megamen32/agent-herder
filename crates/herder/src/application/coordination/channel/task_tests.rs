@@ -109,6 +109,26 @@ fn a_held_item_is_not_taken_by_accident() {
 }
 
 #[test]
+fn a_late_answer_does_not_touch_an_item_the_hand_out_took_back() {
+    let (file, _) = after("", TaskLine { id: "x".into(), ..filed("lead", "one", None) });
+    let (file, _) = after(&file, line("herder-hands-r", "x", Some(GoalState::Active)));
+    let given = TaskLine { assignee: Some("pro100-dot".into()), ..line("pro100-dot", "x", Some(GoalState::Open)) };
+    let (file, given) = after(&file, given);
+    assert_eq!((given.task.assignee.as_deref(), given.asked.as_deref()), (Some("pro100-dot"), None), "given without a letter of its own");
+    let back = TaskLine { assignee: Some("herder-hands-r".into()), ..line("herder-hands-r", "x", Some(GoalState::Active)) };
+    let (file, back) = after(&file, back);
+    assert_eq!(back.task.assignee.as_deref(), Some("herder-hands-r"), "taken back while the member holds it");
+    let mut said = line("pro100-dot", "x", None);
+    said.goal.note = Some("half".into());
+    for late in [done("pro100-dot", "x"), line("pro100-dot", "x", Some(GoalState::Blocked)), said] {
+        let (_, late) = after(&file, late);
+        assert_eq!((late.held_by.as_deref(), late.line), (Some("herder-hands-r"), None));
+    }
+    let moved = TaskLine { assignee: Some("owner".into()), ..line("lead", "x", Some(GoalState::Active)) };
+    assert_eq!(after(&file, moved).1.task.assignee.as_deref(), Some("owner"), "an explicit assignee still moves it");
+}
+
+#[test]
 fn filing_the_same_words_twice_keeps_the_work_and_reopens_a_closed_item() {
     let (file, new) = after("", filed("chat", "one", None));
     let (file, _) = after(&file, line("a", &new.task.id, Some(GoalState::Active)));

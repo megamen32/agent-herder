@@ -50,12 +50,14 @@ async fn gate(reader: &ChatGptReader) -> Result<Option<std::fs::File>, ChatGptRe
 struct Room {
     tbo: String,
     task: bool,
+    root: Option<String>,
 }
 
 impl Room {
     fn args(&self, mut args: Value) -> Value {
         args["tbo"] = json!(self.tbo);
         args["task"] = json!(self.task);
+        args["root"] = json!(self.root);
         args
     }
 }
@@ -250,7 +252,8 @@ impl ChatGptReader {
             return Err(BeforeSend);
         }
         ends.push(("task", started.elapsed().as_millis()));
-        let outcome = self.submit_opened_dot(&Room { tbo: tbo.clone(), task: topic.is_some() }, text, files, started, &mut ends).await;
+        let root = topic.filter(|id| dot_tasks::reply_id(id).is_some()).map(str::to_owned);
+        let outcome = self.submit_opened_dot(&Room { tbo: tbo.clone(), task: topic.is_some(), root }, text, files, started, &mut ends).await;
         ends.push(("end", started.elapsed().as_millis()));
         super::diag::emit(&super::diag::dot_steps(&ends, &outcome));
         if topic.is_some() && !self.close_dot_task(&tbo).await {

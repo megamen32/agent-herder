@@ -63,6 +63,7 @@ async fn check_native_create_attribution(explicit: bool, initial: Option<catalog
         native_session_id: "session_01abc".into(),
     };
     let request = |sender, on_complete| catalog::Request::Create(catalog::Create::Create {
+        parent: None,
         on_complete,
         sender,
         settings: None,

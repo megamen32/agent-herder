@@ -130,6 +130,16 @@ test('project account survives edits and can be cleared', () => {
   }
 });
 
+test("a place keeps members of the mail instead of an instance", () => {
+  const change = vi.fn();
+  const blank = { ...models, places: { Dot: { instance: "" } } };
+  find(Editor({ models: blank, change, limits: {} }), "Участники почты: Dot").onChange({ target: { value: " pro100-dot, maha-dot ," } });
+  const kept = change.mock.calls[0][0];
+  expect(kept.places.Dot).toEqual({ members: ["pro100-dot", "maha-dot"] });
+  expect(find(Editor({ models: kept, change, limits: {} }), "Участники почты: Dot").defaultValue).toBe("pro100-dot, maha-dot");
+  expect(find(Editor({ models, change, limits: {} }), "Участники почты: D")).toBeUndefined();
+});
+
 test.each([
   [{ rank: 8, of: 81, effort: "medium", ours: "low" }, "Сила: 8-е место из 81 (замер на Medium, у нас Low)"],
   [{ rank: 4, of: 81, effort: "high", ours: "high" }, "Сила: 4-е место из 81"],
