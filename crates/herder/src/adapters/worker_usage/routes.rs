@@ -92,6 +92,7 @@ impl Routes {
             .or_else(|| entry["id"].as_str())
             .unwrap_or(id);
         let (prefix, real) = resolved.rsplit_once('/').unwrap_or(("", resolved));
+        let provider = provider.split("-herder-").next().unwrap_or(provider);
         (prefix.to_owned(), format!("{provider}/{real}"))
     }
 

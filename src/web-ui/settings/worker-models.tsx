@@ -9,9 +9,10 @@ type Lists = Partial<Record<Size, Levels>>;
 function pack(groups: string[][]): Levels {
   return groups.filter(group => group.length).map(group => group.length === 1 ? group[0] : group);
 }
-type Project = { sizes: Lists; folder?: string; handOut?: boolean; parallel?: number; without?: string[] };
+type Project = { account?: string; sizes: Lists; folder?: string; handOut?: boolean; parallel?: number; without?: string[] };
 type Place = { instance: string; model?: string };
 type Models = {
+  accounts?: Record<string, Record<string, string>>;
   accountPlans?: Record<string, string>; planSizes?: Record<string, Record<string, number>>;
   sizes: Lists; off?: string[]; parallel?: number;
   projects: Record<string, Project>; places: Record<string, Place>;
@@ -111,7 +112,7 @@ export function Cards({ models, limits, change, project }: Props & { project?: s
             const target = rows.findIndex(row => event.clientY < row.getBoundingClientRect().bottom);
             reorder(index, target < 0 ? rows.length - 1 : target);
           }}>⠿</button>
-        <span>{index + 1}. {name}<small>{limitText(limits[name])}</small>
+        <span>{index + 1}. {name}<small>{limitText(own?.account && models.accounts?.[own.account]?.[models.places[name]?.model?.split("/")[0] ?? ""] ? limits[`${own.account}/${name}`] : limits[name])}</small>
           {!Object.hasOwn(models.places, name) && <small>herder сам не запускает</small>}
           {index > 0 && <label><input type="checkbox" aria-label={`${name} наравне с предыдущей`}
             checked={positions[index] === positions[index - 1]} onChange={() => join(index)} />наравне с предыдущей</label>}
@@ -157,6 +158,17 @@ export function Editor(props: Props) {
             checked={project.handOut !== false} onChange={event => update({ handOut: event.target.checked })} /> Раздавать дела</label>
           {!ready && <small>Пока папка не указана, дела не раздаются.</small>}
         </div>
+        <label style={{ display: "grid", minWidth: 0 }}>Аккаунт GPT
+          <select style={{ width: "100%", minWidth: 0 }} aria-label={`Аккаунт GPT: ${name}`} value={project.account ?? ""}
+            onChange={event => update({ account: event.target.value || undefined })}>
+            <option value="">как обычно</option>
+            {Object.keys(models.accounts ?? {}).map(alias => {
+              const limit = props.limits[`${alias}/`];
+              const plan = Object.values(limit?.accounts ?? {})[0]?.name;
+              return <option key={alias} value={alias}>{alias} · {plan ?? "тариф неизвестен"} · {limitText(limit)}</option>;
+            })}
+          </select>
+        </label>
         <details><summary>Свои модели</summary>
           <div className="worker-line">
             <label>Папка<input aria-label={`Папка: ${name}`} value={project.folder ?? ""} placeholder={found?.folder ?? ""}

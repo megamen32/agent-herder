@@ -227,7 +227,7 @@ fn tightest(pools: &BTreeMap<String, Pool>) -> Option<Value> {
     let (name, pool) = pools
         .iter()
         .min_by(|(_, a), (_, b)| (a.left / a.size).total_cmp(&(b.left / b.size)))?;
-    Some(json!({"remainingPercent":pool.left,"window":name,"resetAt":pool.resets.iter().min()}))
+    Some(json!({"remainingPercent":pool.left,"windowSize":pool.size,"window":name,"resetAt":pool.resets.iter().min()}))
 }
 
 #[cfg(test)]
@@ -311,12 +311,8 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
             let Some(provider) = plan["provider"].as_str() else {
                 continue;
             };
-            for model in models
-                .places
-                .values()
-                .filter_map(|p| p.model.as_deref())
-                .filter(|m| model_plan(m) == provider)
-            {
+            for (_, key) in super::worker_models::variants(&models).filter(|(_, m)| model_plan(m) == provider) {
+                let model = key.as_str();
                 let route = routes.reachable(plan, model, &reported);
                 let (pools, accounts) = pools(&route, &models, &reported);
                 let Some(mut reading) = tightest(&pools) else {

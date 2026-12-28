@@ -16,6 +16,11 @@ type Store = Option<ChannelStore>;
 type Answer = Result<Json<Value>, (StatusCode, Json<Value>)>;
 
 pub(super) fn routes(store: Store) -> Router {
+    if let Some(store) = &store {
+        if let Err(error) = herder::adapters::worker_accounts::initialize(store) {
+            eprintln!("worker account configuration: {error}");
+        }
+    }
     Router::new()
         .route("/api/settings/worker-models", get(read).put(write))
         .route("/api/settings/worker-models/limits", get(limits))
@@ -44,13 +49,16 @@ async fn limits(State(store): State<Store>) -> Answer {
     let (models, _) = file::read(&store);
     let snapshot = worker_limits::snapshot(store.root(), &models).await;
     let mut limits = json!({});
-    for (name, place) in models.places {
-        if let Some(limit) = place
-            .model
-            .as_deref()
-            .and_then(|m| snapshot["limits"].get(m))
-        {
-            limits[name] = limit.clone();
+    for (name, model) in herder::application::coordination::worker_models::variants(&models) {
+        if let Some(limit) = snapshot["limits"].get(&model) {
+            let mut limit = limit.clone();
+            if let (Some(left), Some(weight)) = (limit["remainingPercent"].as_f64(), limit["windowSize"].as_f64()) {
+                limit["remainingPercent"] = json!(left / weight);
+            }
+            if let Some((alias, _)) = name.split_once('/') {
+                limits[format!("{alias}/")] = limit.clone();
+            }
+            limits[name] = limit;
         }
     }
     Ok(Json(
@@ -68,6 +76,6 @@ async fn write(
             Json(json!({"error": format!("Настройка моделей не разобрана: {error}")})),
         )
     })?;
-    let models = file::write(&store.ok_or_else(unavailable)?, models).map_err(|_| unavailable())?;
+    let models = herder::adapters::worker_accounts::save(&store.ok_or_else(unavailable)?, models).map_err(|_| unavailable())?;
     Ok(Json(json!({"models": models, "problem": null})))
 }

@@ -62,10 +62,18 @@ fn answering_worker(archives: &Archives) -> u16 {
     answering_worker_with(move |request| archive(request, &seen))
 }
 
-fn answering_worker_with(mut other: impl FnMut(&Request) -> Option<fake_opencode::Reply> + Send + 'static) -> u16 {
+fn answering_worker_with(other: impl FnMut(&Request) -> Option<fake_opencode::Reply> + Send + 'static) -> u16 {
+    answering_worker_observed(other, |_| {})
+}
+
+fn answering_worker_observed(mut other: impl FnMut(&Request) -> Option<fake_opencode::Reply> + Send + 'static,
+    mut created: impl FnMut(&Value) + Send + 'static) -> u16 {
     let mut messages = json!([]);
     fake_opencode::start(move |request| match (request.method.as_str(), request.target.as_str()) {
-        ("POST", "/api/session") => Some((200, json!({"data":{"id":"ses_Child"}}))),
+        ("POST", "/api/session") => {
+            created(&request.body);
+            Some((200, json!({"data":{"id":"ses_Child"}})))
+        }
         ("POST", "/api/session/ses_Child/prompt") => {
             let at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
             messages = json!([
@@ -164,4 +172,38 @@ fn an_opencode_session_is_archived_and_restored_by_its_own_api() {
     let restored = call("session_unarchive", "two");
     assert_eq!((&restored["archived"], &restored["effect"]), (&json!(false), &json!("confirmed")), "{restored}");
     assert_eq!(*archives.lock().unwrap(), [r#"ses_Interrupted {"archived":true}"#, r#"ses_Interrupted {"archived":false}"#]);
+}
+
+#[test]
+fn project_provider_survives_a_location_change() {
+    use herder::application::coordination::worker_models::{project_route, WorkerModels};
+    let models: WorkerModels = serde_json::from_value(json!({
+        "accounts":{"pro100":{"fixture":"p4a08eb"}},"projects":{"app":{"account":"pro100"}},
+        "places":{"GPT":{"instance":ENGINE,"model":"fixture/main"}}
+    })).unwrap();
+    for (topic, provider) in [("app", "fixture-herder-pro100"), ("usual", "fixture")] {
+        let f = Fixture::new();
+        let archives = Archives::default();
+        let seen = archives.clone();
+        let session = Arc::new(Mutex::new(Value::Null));
+        let save = session.clone();
+        let port = answering_worker_observed(move |request| {
+            if request.method == "PATCH" && request.body.get("location").is_some() {
+                let mut current = session.lock().unwrap();
+                current["location"] = request.body["location"].clone();
+                return Some((200, json!({"data":*current})));
+            }
+            archive(request, &seen)
+        }, move |body| *save.lock().unwrap() = body.clone());
+        let (mut owner, _) = start_opencode_owner(&f, fake_opencode::SESSION, port);
+        let route = json!(project_route(&models, topic, &["GPT".into()]));
+        let ask = format!("ask('work', {{ route: {route} }})");
+        archived_by_ask(&mut owner.0, &ask, &archives);
+        let moved = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            reqwest::Client::new().patch(format!("http://127.0.0.1:{port}/api/session/ses_Child"))
+                .json(&json!({"location":{"directory":"/worktrees/app"}})).send().await.unwrap().json::<Value>().await.unwrap()
+        });
+        assert_eq!(moved["data"]["location"]["directory"], "/worktrees/app");
+        assert_eq!(moved["data"]["model"], json!({"providerID":provider,"id":"main"}));
+    }
 }

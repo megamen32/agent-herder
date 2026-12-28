@@ -91,3 +91,12 @@ test("approximate cost and account plan selection", () => {
   const reported = { ...limit, accounts: { key: { ...limit.accounts.key, name: "pro", reported: true } } };
   expect(find(Editor({ models, change, limits: { D: reported } }), "Тариф D: 1")).toBeUndefined();
 });
+
+test('project account survives edits and can be cleared', () => {
+  const change = vi.fn();
+  const draft = { ...models, accounts: { other: { fixture: 'second' } } };
+  for (const value of ['other', '']) {
+    find(Editor({ models: change.mock.lastCall?.[0] ?? draft, limits: {}, change }), 'Аккаунт GPT: app').onChange({ target: { value } });
+    expect(change.mock.lastCall?.[0].projects.app).toEqual({ ...models.projects.app, account: value || undefined });
+  }
+});

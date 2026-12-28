@@ -372,7 +372,7 @@ pub async fn read() -> Value {
 }
 /// The Codex plan pool includes OpenCodex's ChatGPT accounts (plan_pool::read).
 pub fn model_plan(model: &str) -> &'static str {
-    let provider = model.split('/').next().unwrap_or_default();
+    let provider = model.split('/').next().unwrap_or_default().split("-herder-").next().unwrap_or_default();
     if matches!(provider, "claude" | "anthropic") { return "claude"; }
     match adapter(provider, None) {
         "ocx" => "codex",
