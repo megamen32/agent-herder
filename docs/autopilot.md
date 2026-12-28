@@ -858,73 +858,7 @@ a confirmed match.
 "exhausted"` with reason `accepted` or `admission_unknown` means an executor
 already exists or may exist and no fallback is allowed.
 
-## One project launch consumer
-
-`POST /api/automation/project-launch` is the only place a project launch runs.
-A Notice consumer must call it instead of choosing a harness on its own.
-
-```json
-POST /api/automation/project-launch
-{ "project": "tg-commentator", "cwd": "/abs/workspace", "message": "…", "operation_id": "…" }
-```
-
-```json
-200 {
-  "operation_id": "…",
-  "project": "/home/roomhacker/PycharmProjects/TelegramAuto",
-  "outcome": "accepted",
-  "selected_harness": "zcode",
-  "model": "account:zai-individual-coding-plan/GLM-5.3-Flash$high",
-  "mode": "create",
-  "session_id": "zcode-1",
-  "routing_reason": "OpenCode не запустилась до подтверждения приёма: quota exhausted. Выбираем следующую среду маршрута. Среда ZCode приняла запуск.",
-  "attempts": [{ "harness": "opencode", "outcome": "pre_admission_rejected", "input_id": "herder-launch:opencode:…" }]
-}
-```
-
-- `attempts` is the durable ordered log at
-  `project-launch-attempts.json` in the Autopilot state directory. It is the
-  authority: a repeated `operation_id` is answered from that log and touches no
-  harness again. It is keyed by the configured route key, so an alias, a path
-  spelling or a case variant of the same project share one authority.
-- Each attempt is **reserved durably before the native call** and completed
-  after it, keeping the complete `NamedSessionResult`, including `turnId`,
-  admission flags, pending state and delivery. First response and replay use
-  one projector; actual launch mode follows native `created`. Legacy attempt
-  records retain their known receipt fields. The reservation is exclusive under one lock and returns
-  `{claimed, record}`: only the claiming caller may call the native writer.
-  OpenCode has no native input-id deduplication, so this durable claim is the
-  only thing preventing a second POST; Codex and ZCode additionally deduplicate
-  natively. A concurrent or restarted caller gets `outcome: "in_flight"` with a
-  visible reason and no native call.
-- A configured project is authoritative: its route decides the harness, the
-  model and the workspace. `harness` and `model` from a caller profile are
-  ignored for that project and reported as overridden in `routing_reason`; the
-  profile applies only to a project without a route.
-- Only a definite pre-admission rejection (`pre_admission_rejected`,
-  `quota_exhausted` or `unavailable`) advances to the next harness of the route.
-- For an explicit project route selecting OpenCode and exact model
-  `minimax-coding-plan/MiniMax-M3.1-Flash`, the production named runner
-  performs one minimal direct MiniMax probe before creating or messaging a
-  session. It reuses the protected `MINIMAX_API_KEY` already loaded by the
-  service and the existing direct Anthropic endpoint. Timeout is five seconds,
-  response is bounded to 16 KiB, concurrent probes coalesce, and the cache lasts
-  at most 30 seconds. Only the verified subscription quota code `4292056`
-  (HTTP 429 with native code `2056`) records `quota_exhausted` /
-  `not_attempted` and advances the configured route. Missing auth, generic rate
-  limits and uncertain probes keep the explicit OpenCode policy. Unconfigured
-  defaults do not probe or change provider. Accepted or unknown business input
-  never falls back based on a later model failure.
-- For new-session route selection, `accepted`, `admission_unknown` and
-  `human_hold` stop that launch chain. This rule belongs to business-input
-  admission. Native technical recovery uses the separate invariant
-  `technical_error -> continue`, and a pending human answer or HumanStop is
-  handled by its own recovery gate.
-- `mode: "handoff_required"` means the project already has a live session on
-  another harness. The caller must use the existing context-preserving handoff;
-  BezHarness does not clone a running session.
-- `409` with `outcome: "no_harness"` means the route cannot launch: no allowed
-  runtime, no route entry left, or an explicit harness outside the route.
+## Composer delivery
 
 The human composer sends OpenCode queue delivery through native
 `/prompt_async`; its successful receipt marks input admitted while the model
