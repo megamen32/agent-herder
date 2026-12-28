@@ -46,6 +46,8 @@ pub mod notes;
 pub mod project_memory;
 pub mod turn_end;
 pub mod worker_models;
+#[cfg(unix)]
+pub mod worker_limits;
 
 pub type Result<T> = std::result::Result<T, Error>;
 

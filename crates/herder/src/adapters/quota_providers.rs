@@ -115,6 +115,7 @@ fn normalize(provider: &str, status: u16, body: &Value, now_ms: i64) -> Value {
     let mut allowed = None;
     match provider {
         "codex" => {
+            result["plan_type"] = body["plan_type"].clone();
             let rl = &body["rate_limit"];
             allowed = rl["allowed"].as_bool();
             for key in ["primary_window", "secondary_window"] {
@@ -369,7 +370,9 @@ pub async fn read() -> Value {
 }
 /// The Codex plan pool includes OpenCodex's ChatGPT accounts (plan_pool::read).
 pub fn model_plan(model: &str) -> &'static str {
-    match adapter(model.split('/').next().unwrap_or_default(), None) {
+    let provider = model.split('/').next().unwrap_or_default();
+    if matches!(provider, "claude" | "anthropic") { return "claude"; }
+    match adapter(provider, None) {
         "ocx" => "codex",
         plan => plan,
     }
