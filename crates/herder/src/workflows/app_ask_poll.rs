@@ -331,8 +331,8 @@ impl WorkflowApplication {
                 }))
                 .await
             };
-            let turn_id = dispatch["turn_id"].as_str().map(str::to_owned).or_else(|| super::sent_prompt::sent_prompt(
-                &messages, call.args["prompt"].as_str().unwrap_or_default(), dispatch["started_at"].as_u64()?));
+            let turn_id = dispatch["turn_id"].as_str().map(str::to_owned)
+                .or_else(|| super::sent_prompt::sent_prompt(&messages, &dispatch["sent_prompt"]));
             // Whether the turn runs, as the child's own status says (None: it says nothing, e.g. a chat with no tab).
             let turn = super::ask_accepted::child_turn(&status, dispatch["dispatched_at"].as_u64().unwrap_or(u64::MAX));
             let mut observed = AskObservation {
