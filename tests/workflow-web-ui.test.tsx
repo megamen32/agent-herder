@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import {
   createWorkflowClient,
+  workflowReadRetryDelay,
   type WorkflowDefinition,
   type WorkflowOverview,
 } from "../src/web-ui/workflow-api.js";
@@ -12,7 +13,7 @@ import { sessionKeyFromHash } from "../src/web-ui/session-list.js";
 import {
   WorkflowInspection,
   WorkflowWorkspace,
-  cancellableWorkflowRun, projectWorkflowCancel, settleWorkflowCancels,
+  cancellableWorkflowRun, mergeWorkflowOverview, projectWorkflowCancel, settleWorkflowCancels, workflowBlockMessage,
 } from "../src/web-ui/workflow-screen.js";
 
 const definition: WorkflowDefinition = {
@@ -85,6 +86,37 @@ const overview: WorkflowOverview = {
     state: [],
   }],
 };
+
+describe("workflow busy read retry", () => {
+  it("decides the retry delay only for node_busy and stops after three tries", () => {
+    const busy = Object.assign(new Error("Сервер занят"), { code: "node_busy" });
+    expect([0, 1, 2, 3, -1].map((attempt) => workflowReadRetryDelay(busy, attempt))).toEqual([500, 1000, 2000, undefined, undefined]);
+    expect(workflowReadRetryDelay(new Error("other"), 0)).toBeUndefined();
+    expect(workflowReadRetryDelay(undefined, 0)).toBeUndefined();
+  });
+  it("never repeats a write refused as node_busy", async () => {
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls++;
+      return new Response(JSON.stringify({ error: "node_busy", admissionUnknown: false }), { status: 409 });
+    };
+    await expect(createWorkflowClient(fetchImpl).run("review", {}, "attempt-key")).rejects.toThrow("Сервер занят");
+    expect(calls).toBe(1);
+  });
+  it("shows loading and final failure only for the missing block", () => {
+    expect(workflowBlockMessage({ definitions: "loading" }, "definitions", false)).toBe("Список ещё загружается");
+    expect(workflowBlockMessage({ definitions: "failed" }, "definitions", false)).toBe("Не удалось загрузить, повторим сами");
+    expect(workflowBlockMessage({ definitions: "failed" }, "definitions", true)).toBe("");
+    expect(workflowBlockMessage({ definitions: "ready" }, "definitions", false)).toBe("");
+    expect(workflowBlockMessage(undefined, "runs", false)).toBe("");
+    const partial = { definitions: [], automations: [], executions: [], activeRuns: [], listStatus: { definitions: "failed" as const } };
+    const previous = { ...overview, listStatus: { definitions: "ready" as const } };
+    expect(mergeWorkflowOverview(previous, partial).definitions).toEqual(overview.definitions);
+    const markup = renderToStaticMarkup(<WorkflowWorkspace overview={{ ...overview, automations: [], listStatus: { definitions: "ready", automations: "failed", runs: "ready" } }} initialSection="automations" />);
+    expect(markup).toContain("Не удалось загрузить, повторим сами");
+    expect(markup).not.toContain("Автоматизаций нет");
+  });
+});
 
 describe("workflow API contract", () => {
   it.each([".", ".."])("keeps overview and graph when the selected workflow %s has no REST state path", async (name) => {
