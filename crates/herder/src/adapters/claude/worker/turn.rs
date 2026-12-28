@@ -193,7 +193,7 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
     thread::spawn(move || {
         let _ = input.write_all(prompt.as_bytes());
     });
-    while !stop.exists() && !exited(child.id())? {
+    while !stop.exists() && !crate::process::child_exited_without_reap(child.id())? {
         thread::sleep(Duration::from_millis(50));
     }
     unsafe {

@@ -29,6 +29,7 @@ pub(super) fn safe_read(method: &str) -> bool {
 
 impl State {
     fn rpc_timeout_state(&mut self, method: &str) -> (AhapError, bool) {
+        // Look before the kill, and without reaping: the unreaped leader keeps its number from reuse until `poison` is done.
         let exited_before_poison =
             crate::process::child_exited_without_reap(self.child.id()).unwrap_or(false);
         #[cfg(test)]
@@ -38,6 +39,8 @@ impl State {
         self.poison();
         let exited = matches!(self.child.try_wait(), Ok(Some(_)));
         self.timeout_reaped = exited && !matches!(method, "initialize" | "init");
+        // A read submits nothing, so a write that waited behind it may go to a new runner. After a write that ran out of
+        // time the outcome is unknown and only a read may start one.
         self.write_restart_safe = exited && may_retry(method);
         let error = if safe_read(method) {
             AhapError::Read(ReadFailure::RpcTimeout)
@@ -66,6 +69,7 @@ fn timeout_line(method: &str, instance: &str, pid: u32, exited: bool, elapsed: D
         elapsed.as_millis()
     )
 }
+
 impl From<ReadError> for ReadFailure {
     fn from(_: ReadError) -> Self {
         Self::Unavailable
