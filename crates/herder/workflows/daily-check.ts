@@ -136,12 +136,14 @@ export default async function main() {
       if (name === 'session_list') {
         const settings = await state.get('jobCostSettings');
         let page = result, cursor = page.next_cursor, complete = !cursor;
+        const pages = [page];
         for (let i = 0; cursor && i < 20; i++) {
           page = parsed(await herder(name,{...args,cursor}));
+          pages.push(page);
           cursor = page.next_cursor;
           complete = !cursor;
         }
-        const jobs = result.jobCosts?.jobs ?? result.job_costs?.jobs;
+        const jobs = pages.flatMap((p:any) => p.jobCosts?.jobs ?? p.job_costs?.jobs ?? []);
         if (!Array.isArray(jobs) || !settings) told.push('Job cost usage not visible; no outliers assessed.');
         else {
           costLines = jobCostLines(jobs,settings);

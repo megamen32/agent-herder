@@ -183,13 +183,27 @@ test('job cost pure choice uses the real report shape and leaves ordinary and ti
   expect(jobCostLines([jobs[1]],settings)).toEqual([]);
 });
 
+test('daily letter includes the standout job-cost line and omits ordinary jobs', async () => {
+  const settings = {manyCalls:30,smallOutputMedian:300,dearShare:.5,outlierMultiplier:5,planWeekShare:1,maxJobs:3};
+  const jobs = [
+    {title:'owner case',apiUsd:12,models:{opus:{calls:40,apiUsd:8},minimax:{calls:60,apiUsd:4}},weekPercent:{plan:2}},
+    {title:'dear normal',apiUsd:2,models:{opus:{calls:35,apiUsd:2}},weekPercent:{plan:.2}},
+    ...Array.from({length:10},(_,i)=>({title:`small ${i}`,apiUsd:.01,models:{minimax:{calls:2,apiUsd:.01}},weekPercent:{plan:.01}})),
+  ];
+  const {letters} = await regressionMorning({costJobs:jobs,costSettings:settings});
+  expect(letters[0]).toContain('owner case');
+  expect(letters[0]).toContain('let the cheap model press the buttons itself');
+  expect(letters[0]).not.toContain('small 0');
+  expect(letters[0]).not.toContain('dear normal');
+});
+
 // Calls the real workflow entry point; all I/O, sleeps and writes are synthetic.
-async function regressionMorning({at=1800000000000,items=[],failed=[],recovery=[],lines,mesh}: {
-  at?:number,items?:any[],failed?:any[],recovery?:any[],lines?:string[],mesh?:(tool:string,args:any)=>any
+async function regressionMorning({at=1800000000000,items=[],failed=[],recovery=[],lines,costJobs,costSettings,mesh}: {
+  at?:number,items?:any[],failed?:any[],recovery?:any[],lines?:string[],costJobs?:any[],costSettings?:any,mesh?:(tool:string,args:any)=>any
 } = {}) {
   const letters:string[] = [], calls:any[] = [];
   vi.stubGlobal('now',async()=>at);
-  vi.stubGlobal('state',{get:()=>null,set:()=>null});
+  vi.stubGlobal('state',{get:(key:string)=>key==='jobCostSettings'?costSettings:null,set:()=>null});
   vi.stubGlobal('sleep',async()=>null);
   vi.stubGlobal('exec',async ({argv}:any)=>{
     if (argv[0]==='ps') return {exitCode:0,stdout:'2 1024 3600'};
@@ -199,6 +213,7 @@ async function regressionMorning({at=1800000000000,items=[],failed=[],recovery=[
     return {exitCode:0,stdout:execFileSync('python3',['-c',script,argv[6]],{input:lines.join('\n'),encoding:'utf8'})};
   });
   vi.stubGlobal('herder',async (name:string,args:any)=>{
+    if (name==='session_list') return {jobCosts:{jobs:costJobs??[]}};
     if (name==='goal_list') return {tasks:items};
     if (name==='workflow_list') return {workflows:[{name:'daily-check'}]};
     if (name==='workflow_runs') {
