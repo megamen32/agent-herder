@@ -133,6 +133,7 @@ async fn timed_out_owner_read_keeps_capacity_and_mutations_keep_their_outcome() 
     let result = server.call_application(&app, read()).await.unwrap();
     let failure = result.structured_content.unwrap();
     assert_eq!(failure["code"], "owner_read_timeout");
+    assert_eq!(failure["operation"], "discover_projects");
     assert_eq!(failure["stage"], "owner");
     assert_eq!(failure["retry_after_ms"], 20);
     assert!(started.elapsed() < Duration::from_millis(150));
