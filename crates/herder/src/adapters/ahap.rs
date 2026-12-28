@@ -94,6 +94,8 @@ struct State {
     timeout_reaped: bool,
     init_pending: bool,
     instance: String,
+    #[cfg(test)]
+    timeout_exited_before_poison: Option<bool>,
 }
 pub struct AhapClient {
     instance_id: String,
@@ -219,7 +221,8 @@ fn rpc(
     if timeout.is_zero() {
         return Err(AhapError::BeforeSend);
     }
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
+    let deadline = started + timeout;
     if !s.usable || farewell::leaving() {
         return Err(AhapError::Unavailable);
     }
@@ -248,7 +251,7 @@ fn rpc(
             s.close_before_send();
             return Err(AhapError::BeforeSend);
         }
-        Err(mpsc::RecvTimeoutError::Timeout) => return Err(s.rpc_timeout(method)),
+        Err(mpsc::RecvTimeoutError::Timeout) => return Err(s.rpc_timeout(method, started.elapsed())),
         _ => {
             s.close_after_send(method);
             return Err(AhapError::OutcomeUnknown);
@@ -257,7 +260,7 @@ fn rpc(
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(s.rpc_timeout(method));
+            return Err(s.rpc_timeout(method, started.elapsed()));
         }
         let frame = match s.rx.recv_timeout(remaining) {
             Ok(Ok(v)) => v,
@@ -266,7 +269,7 @@ fn rpc(
                 s.close_after_send(method);
                 return Err(AhapError::OutcomeUnknown);
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => return Err(s.rpc_timeout(method)),
+            Err(mpsc::RecvTimeoutError::Timeout) => return Err(s.rpc_timeout(method, started.elapsed())),
         };
         if frame.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
             return Err(protocol_failure(s, method));
@@ -437,6 +440,8 @@ impl AhapClient {
             timeout_reaped: false,
             init_pending: false,
             instance: config.instance_id.clone(),
+            #[cfg(test)]
+            timeout_exited_before_poison: None,
         };
         let init = rpc(
             &mut state,

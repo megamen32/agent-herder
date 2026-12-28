@@ -1,6 +1,7 @@
 use super::{AhapError, State};
 use crate::{adapters::ahap_contract::may_retry, domain::adapter::ReadError};
 use serde_json::{Value, json};
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadFailure {
@@ -27,25 +28,44 @@ pub(super) fn safe_read(method: &str) -> bool {
 }
 
 impl State {
-    pub(super) fn rpc_timeout(&mut self, method: &str) -> AhapError {
+    fn rpc_timeout_state(&mut self, method: &str) -> (AhapError, bool) {
+        let exited_before_poison =
+            crate::process::child_exited_without_reap(self.child.id()).unwrap_or(false);
+        #[cfg(test)]
+        {
+            self.timeout_exited_before_poison = Some(exited_before_poison);
+        }
         self.poison();
         let exited = matches!(self.child.try_wait(), Ok(Some(_)));
         self.timeout_reaped = exited && !matches!(method, "initialize" | "init");
-        // A read submits nothing, so a write that waited behind it may go to a new runner. After a write that ran out of
-        // time the outcome is unknown and only a read may start one.
         self.write_restart_safe = exited && may_retry(method);
-        crate::application::log_queue::line(format!(
-            "ahap: rpc_timeout method={method} pid={} exited={exited} outcome=unknown",
-            self.child.id()
-        ));
-        if safe_read(method) {
+        let error = if safe_read(method) {
             AhapError::Read(ReadFailure::RpcTimeout)
         } else {
             AhapError::OutcomeUnknown
-        }
+        };
+        (error, exited_before_poison)
+    }
+
+    pub(super) fn rpc_timeout(&mut self, method: &str, elapsed: Duration) -> AhapError {
+        let (error, exited_before_poison) = self.rpc_timeout_state(method);
+        crate::application::log_queue::line(timeout_line(
+            method,
+            &self.instance,
+            self.child.id(),
+            exited_before_poison,
+            elapsed,
+        ));
+        error
     }
 }
 
+fn timeout_line(method: &str, instance: &str, pid: u32, exited: bool, elapsed: Duration) -> String {
+    format!(
+        "ahap: rpc_timeout method={method} instance={instance} pid={pid} exited={exited} elapsed_ms={} outcome=unknown",
+        elapsed.as_millis()
+    )
+}
 impl From<ReadError> for ReadFailure {
     fn from(_: ReadError) -> Self {
         Self::Unavailable
@@ -215,4 +235,16 @@ fn a_cause_the_runner_named_is_shown_and_any_other_text_is_not() {
 fn the_subject_names_the_instance_and_the_chat_and_nothing_else() {
     assert_eq!(subject("chatgpt-maha-srv", &json!({"sessionId": "6b2d9157-5c74", "text": "private"})), "instance=chatgpt-maha-srv chat=6b2d9157-5c74");
     assert_eq!(subject("x y", &json!({})), "instance=xy chat=-");
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+    #[test]
+    fn timeout_line_reports_pre_poison_exit_and_elapsed_time() {
+        assert_eq!(
+            timeout_line("init", "node/profile", 7, false, Duration::from_millis(20)),
+            "ahap: rpc_timeout method=init instance=node/profile pid=7 exited=false elapsed_ms=20 outcome=unknown"
+        );
+    }
 }
