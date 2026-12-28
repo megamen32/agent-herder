@@ -84,3 +84,78 @@ fn session_list_costs_are_scoped_incremental_and_deduplicated() {
     assert_eq!(next["newRecords"], 2);
     assert_eq!(next["jobs"][0]["calls"], 6);
 }
+
+#[test]
+fn claude_turns_reset_and_share_one_job() {
+    use herder::adapters::worker_usage::jobs::report_with_events;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    use sha2::{Digest, Sha256};
+    let hash = |id: &str| {
+        Sha256::digest(id.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let edges = home.join("cost-parents");
+    fs::create_dir(&edges).unwrap();
+    for (child, parent) in [
+        ("mini", "session_root"),
+        ("item", "mini"),
+        ("repair", "mini"),
+    ] {
+        fs::write(edges.join(hash(child)), json!(hash(parent)).to_string()).unwrap();
+    }
+    let oc = home.join(".local/share/opencode");
+    fs::create_dir_all(&oc).unwrap();
+    let db = Connection::open(oc.join("opencode.db")).unwrap();
+    db.execute_batch("CREATE TABLE session_v2(id TEXT,parent_id TEXT,model TEXT); CREATE TABLE session_message(session_id TEXT,seq INTEGER,type TEXT,time_created INTEGER,data TEXT); INSERT INTO session_v2 VALUES('mini',NULL,NULL);").unwrap();
+    db.execute("INSERT INTO session_message VALUES('mini',1,'assistant',1798416000000,?1)",[json!({"model":{"providerID":"minimax-coding-plan","id":"m"},"tokens":{"input":1000000},"time":{"completed":1}}).to_string()]).unwrap();
+    fs::write(
+        home.join("worker-prices.json"),
+        json!({"models":{"minimax/m":{"models_dev":{"model":{"cost":{"input":1,"output":2}}}}}})
+            .to_string(),
+    )
+    .unwrap();
+    let projects = home.join(".claude/projects/p");
+    fs::create_dir_all(&projects).unwrap();
+    for id in ["item", "repair"] {
+        let worker = home.join(".claude/herder-workers").join(id);
+        fs::create_dir_all(&worker).unwrap();
+        let m = json!({"timestamp":"2026-12-28T00:00:00Z","type":"assistant","message":{"id":id,"model":"opus","usage":{"input_tokens":10}}});
+        let result = json!({"timestamp":"2026-12-28T00:00:00Z","type":"result","modelUsage":{"opus":{"inputTokens":10,"costUSD":2}}});
+        fs::write(projects.join(format!("{id}.jsonl")), format!("{m}\n")).unwrap();
+        fs::write(worker.join("usage.jsonl"), format!("{m}\n{result}\n")).unwrap();
+    }
+    let rows = ["session_root", "mini", "item", "repair", "repair"].map(|id| json!({"id":id}));
+    let mut events = vec![];
+    for (id, parent) in [
+        ("a", None),
+        ("b", Some("x")),
+        ("b", Some("x")),
+        ("c", Some("y")),
+    ] {
+        events.push(json!({"type":"assistant","message":{"id":id,"model":"sonnet","usage":{"output_tokens":1}},"parent_tool_use_id":parent}));
+    }
+    for n in [10, 10, 2] {
+        events.push(json!({"type":"result","modelUsage":{"sonnet":{"outputTokens":n,"costUSD":n}},"subagent_stats":{"spawned":2}}));
+    }
+    for after in [0, 7] {
+        let r = report_with_events(home, home, &rows, 1798416010, 1, |_, seq| {
+            assert_eq!(seq, after);
+            Some((events.iter().enumerate().skip(seq as usize).map(|(i,p)|json!({"sequence_num":(i+1).to_string(),"created_at":"2026-12-28T00:00:00Z","payload":p})).collect(),false))
+        });
+        assert_eq!(r["jobs"].as_array().unwrap().len(), 1);
+        let job = &r["jobs"][0];
+        assert_eq!(job["branches"].as_array().unwrap().len(), 4);
+        assert_eq!(job["models"]["claude/sonnet"]["subagentCalls"], 2);
+        assert_eq!(job["calls"], 6);
+        assert_eq!(job["models"]["claude/sonnet"]["tokens"][1], 12.0);
+        assert_eq!(job["models"]["claude/opus"]["apiUsd"], 4.0);
+        assert_eq!(job["models"]["minimax-coding-plan/m"]["apiUsd"], 1.0);
+        assert_eq!(job["apiUsd"], 17.0);
+        if after > 0 {
+            assert_eq!(r["newRecords"], 0);
+        }
+    }
+}

@@ -1,10 +1,13 @@
-//! Cost projection over the authorized listing. No provider calls or transcript text in the cache.
+//! Cost projection over the authorized listing. Only usage and identifiers persist.
+mod claude;
+mod edges;
 mod sources;
 use super::{Routes, Tokens, load, price, save};
 use crate::application::{
     coordination::{channel_store::ChannelStore, worker_limits::cost},
     model_quotas::model_plan,
 };
+pub(crate) use edges::record_child;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -14,12 +17,17 @@ use std::{
 };
 
 #[derive(Default, Serialize, Deserialize, Clone)]
+#[serde(default)]
 struct Sum {
+    subagent_calls: u64,
+    usd: Option<f64>,
     calls: u64,
     tokens: Tokens,
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Cursor {
+    #[serde(default)]
+    claude: claude::State,
     offset: u64,
     model: String,
     total: Option<u64>,
@@ -78,12 +86,18 @@ fn roots(nodes: &Nodes) -> BTreeMap<String, String> {
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Amount {
+    tokens: Tokens,
+    subagent_calls: u64,
     calls: u64,
     api_usd: f64,
     unpriced: bool,
 }
 fn merge(a: &mut Amount, b: &Amount) {
+    for (x, y) in a.tokens.iter_mut().zip(b.tokens) {
+        *x += y;
+    }
     a.calls += b.calls;
+    a.subagent_calls += b.subagent_calls;
     a.api_usd += b.api_usd;
     a.unpriced |= b.unpriced;
 }
@@ -138,9 +152,13 @@ fn summarize(nodes: &Nodes, prices: &Value, rates: &Value) -> Vec<Job> {
         job.missing.extend(node.missing.iter().cloned());
         let mut branch = BTreeMap::new();
         for (model, sum) in &node.models {
-            let dollars = price(prices, model).map(|p| cost(sum.tokens, p));
+            let dollars = sum
+                .usd
+                .or_else(|| price(prices, model).map(|p| cost(sum.tokens, p)));
             let a = Amount {
                 calls: sum.calls,
+                tokens: sum.tokens,
+                subagent_calls: sum.subagent_calls,
                 api_usd: dollars.unwrap_or_default(),
                 unpriced: dollars.is_none(),
             };
@@ -161,7 +179,7 @@ fn summarize(nodes: &Nodes, prices: &Value, rates: &Value) -> Vec<Job> {
     }
     let mut result: Vec<_> = jobs
         .into_values()
-        .filter(|j| j.calls > 0 || !j.missing.is_empty())
+        .filter(|j| !j.models.is_empty() || !j.missing.is_empty())
         .collect();
     for j in &mut result {
         j.line = line(j);
@@ -172,7 +190,19 @@ fn summarize(nodes: &Nodes, prices: &Value, rates: &Value) -> Vec<Job> {
 use sources::listing;
 
 pub fn report(home: &Path, root: &Path, rows: &[Value], now: i64, days: u8) -> Value {
+    report_with_events(home, root, rows, now, days, |_, _| None)
+}
+
+pub fn report_with_events(
+    home: &Path,
+    root: &Path,
+    rows: &[Value],
+    now: i64,
+    days: u8,
+    mut events: impl FnMut(&str, u64) -> Option<(Vec<Value>, bool)>,
+) -> Value {
     let mut nodes = listing(rows);
+    edges::connect(root, rows, &mut nodes);
     let today = now.div_euclid(86400);
     let first = today - if days == 7 { 6 } else { 0 };
     let Ok(lock) = fs::OpenOptions::new()
@@ -192,7 +222,18 @@ pub fn report(home: &Path, root: &Path, rows: &[Value], now: i64, days: u8) -> V
     for cursor in cache.values_mut() {
         cursor.days.retain(|d, _| *d >= today - 6);
     }
-    let (count, issues) = sources::update(home, &mut nodes, &mut cache, today);
+    let (mut count, mut issues) = sources::update(home, &mut nodes, &mut cache, today);
+    claude::update(
+        home,
+        rows,
+        &mut nodes,
+        &mut cache,
+        first,
+        today,
+        &mut count,
+        &mut issues,
+        &mut events,
+    );
     let routes = Routes::read();
     let visible: BTreeSet<_> = nodes.keys().cloned().collect();
     for (id, c) in &cache {
@@ -208,6 +249,10 @@ pub fn report(home: &Path, root: &Path, rows: &[Value], now: i64, days: u8) -> V
             for (m, s) in models {
                 let sum = n.models.entry(routes.resolve(m).1).or_default();
                 sum.calls += s.calls;
+                sum.subagent_calls += s.subagent_calls;
+                if let Some(usd) = s.usd {
+                    *sum.usd.get_or_insert(0.) += usd;
+                }
                 for (x, y) in sum.tokens.iter_mut().zip(s.tokens) {
                     *x += y;
                 }
@@ -239,12 +284,13 @@ pub fn attach(value: &mut Value, rows: &[Value], days: u8) {
         return;
     };
     if fs::create_dir_all(store.root()).is_ok() {
-        value["jobCosts"] = report(
+        value["jobCosts"] = report_with_events(
             &home,
             store.root(),
             rows,
             chrono::Utc::now().timestamp(),
             days,
+            crate::adapters::claude::cost_pages(),
         );
     }
 }
@@ -277,6 +323,7 @@ mod tests {
                 Sum {
                     calls: 1,
                     tokens: [1e6, 0., 0., 0.],
+                    ..Default::default()
                 },
             );
         }

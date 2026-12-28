@@ -161,7 +161,7 @@ async fn manual_run_attempts_are_distinct_but_retries_are_idempotent() {
     assert_eq!(first.id, retry.id);
     assert_ne!(first.id, next.id);
     assert!(app.start_run_with_request_key("sample".into(), source.into(), json!({"changed":true}), None, Some("attempt-1".into())).is_err());
-    let with_leader = |leader| app.admit_workflow_run_with_leader("sample".into(), source.into(), json!({}), None, Some("leader-attempt".into()), None, Some(json!({"session_ref": leader})));
+    let with_leader = |leader| app.admit_workflow_run_with_leader("sample".into(), source.into(), json!({}), None, Some("leader-attempt".into()), None, Some(json!({"session_ref": leader})), None);
     let run = with_leader("one").unwrap();
     assert_eq!(with_leader("one").unwrap().id, run.id);
     assert!(with_leader("two").is_err());

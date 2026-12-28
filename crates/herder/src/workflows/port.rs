@@ -157,7 +157,7 @@ impl ApplicationPort for WorkflowApplication {
                     };
                     if let Err(error) = self.authorize_native_run() { return Some(CallToolResult::structured_error(json!(error))); }
                     let job = match self.workflows.admit_selected(workflow, None, |selected| {
-                        self.admit_workflow_run_with_leader(selected.name, selected.source, args, limits.and_then(|limits| limits.cpu_ms), request_key, None, leader)
+                        self.admit_workflow_run_with_leader(selected.name, selected.source, args, limits.and_then(|limits| limits.cpu_ms), request_key, None, leader, identity.caller_session().map(|p|p.native_session_id.as_str()).or_else(||identity.declared_session()))
                     }).and_then(|job| job.ok_or("workflow_automation_disabled")) {
                         Ok(job) => job,
                         Err(code) => return Some(Self::error(code)),

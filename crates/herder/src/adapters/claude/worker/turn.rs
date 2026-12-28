@@ -169,6 +169,7 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
         .spawn()?;
     let stdout = child.stdout.take().unwrap();
     let session = id.to_owned();
+    let usage = dir.join("usage.jsonl");
     let reader = thread::spawn(move || {
         let mut outcome = Outcome::Unknown;
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -177,6 +178,21 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
             };
             if v["type"] == "rate_limit_event" {
                 let _ = publish(&line);
+            }
+            if matches!(v["type"].as_str(), Some("assistant" | "result"))
+                && v["session_id"].as_str().is_none_or(|s| s == session)
+                && let Ok(mut file) = File::options().append(true).create(true).open(&usage)
+            {
+                let m = &v["message"];
+                let mut models = v["modelUsage"].clone();
+                for (_, u) in models.as_object_mut().into_iter().flatten() {
+                    if let Some(fields) = u.as_object_mut() {
+                        fields.retain(|k,v| v.is_number() && (k.ends_with("Tokens") || k == "costUSD"));
+                    }
+                }
+                let record = json!({"timestamp":now(),"type":v["type"],"message":{"model":m["model"],"id":m["id"]},
+                    "isSidechain":!v["parent_tool_use_id"].is_null(),"modelUsage":models});
+                let _ = writeln!(file, "{record}");
             }
             outcome = event(outcome, &v, &session);
             if v["type"] == "result" && v["session_id"].as_str().is_none_or(|s| s == session) {

@@ -327,6 +327,10 @@ const PATIENCE: Duration = Duration::from_secs(8);
 pub(super) async fn web(api: &str, dir: &Path) -> Result<Web, Fault> {
     let cli = PathBuf::from(std::env::var_os("CLAUDE_BIN").unwrap_or_else(|| "claude".into()));
     super::login::renew(&cli, dir).await;
+    existing_login(api, dir).await
+}
+
+async fn existing_login(api: &str, dir: &Path) -> Result<Web, Fault> {
     let bytes = tokio::fs::read(dir.join(".credentials.json")).await.map_err(|_| ERROR)?;
     let auth: Value = serde_json::from_slice(&bytes).map_err(|_| ERROR)?;
     let token = auth["claudeAiOauth"]["accessToken"].as_str().filter(|s| !s.is_empty()).ok_or(ERROR)?.to_owned();
@@ -422,4 +426,41 @@ async fn web_interrupt_posts_once_to_the_selected_session() {
     let web = Web::at(api);
     assert_eq!(web.execute(&call, Path::new("/account"), "now").await.unwrap(), json!({"ok":true}));
     server.join().unwrap();
+}
+
+// The owner list is synchronous and can itself run inside a Tokio runtime.
+// Keep this bounded read on its own thread, sharing the page budget across jobs.
+pub(crate) fn cost_pages() -> impl FnMut(&str, u64) -> Option<(Vec<Value>, bool)> {
+    let mut dirs = web_dirs(
+        std::env::var("HERDER_CLAUDE_WEB_CONFIG_DIRS").ok().as_deref(),
+        std::env::var("HERDER_CLAUDE_WEB_CONFIG_DIR").ok().as_deref(),
+    );
+    if dirs.is_empty() && let Some(home) = std::env::home_dir() {
+        dirs = [".claude-web", ".claude-rc2", ".claude-rc", ".claude-web2"].map(|d|home.join(d))
+            .into_iter().filter(|p|p.join(".credentials.json").is_file()).collect();
+    }
+    let mut budget = 4;
+    move |id, after| {
+        if !web_id(id) || budget == 0 || dirs.is_empty() { return None; }
+        let path = format!("../code/sessions/{}/events", id.replacen("session_", "cse_", 1));
+        std::thread::scope(|scope| scope.spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+            runtime.block_on(async {
+                for dir in &dirs {
+                    if budget == 0 { break; }
+                    budget -= 1;
+                    let read = async {
+                        let cursor = after.to_string();
+                        let mut query = vec![("limit", "100"), ("sort_order", "asc")];
+                        if after > 0 { query.push(("cursor", &cursor)); }
+                        let mut page = existing_login(API, dir).await?.fetch(&path, &query, false).await?;
+                        let more = page["next_cursor"].as_str().is_some_and(|s|!s.is_empty()) || page["next_cursor"].is_number();
+                        Ok::<_,Fault>((std::mem::take(page["data"].as_array_mut().ok_or(ERROR)?), more))
+                    };
+                    if let Ok(Ok(page)) = tokio::time::timeout(Duration::from_secs(2), read).await { return Some(page); }
+                }
+                None
+            })
+        }).join().ok().flatten())
+    }
 }
