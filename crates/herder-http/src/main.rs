@@ -475,11 +475,13 @@ async fn serve_http<S: ServerHandler + 'static>(
                 .get(header::HOST)
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|s| s.eq_ignore_ascii_case(&middleware_host));
-            let origin_allowed = request
+            let rejected_origin = request
                 .headers()
                 .get_all(header::ORIGIN)
                 .iter()
-                .all(|s| s == middleware_origin.as_str());
+                .find(|value| *value != middleware_origin.as_str())
+                .map(|value| value.to_str().unwrap_or("none").to_owned());
+            let origin_allowed = rejected_origin.is_none();
             let allowed = host_allowed && origin_allowed;
             let caller_node = caller_node.clone();
             let accepts_opencode_caller = allowed
@@ -530,7 +532,7 @@ async fn serve_http<S: ServerHandler + 'static>(
                     let response = StatusCode::FORBIDDEN.into_response();
                     if request.uri().path() == "/mcp" {
                         auth_trace::RequestId::from_request(&request)
-                            .origin_rejected(!origin_allowed)
+                             .origin_rejected(rejected_origin.as_deref())
                             .respond(
                                 auth_mode,
                                 ("mcp_entry", "/mcp"),
