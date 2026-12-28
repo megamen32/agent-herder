@@ -32,4 +32,11 @@ test('one item per open fault, independent probes and a letter even on recovery'
   expect(mesh).toHaveBeenCalledTimes(3);
   expect(letters).toHaveLength(3);
   expect(letters[2]).toMatchObject({tag:'question',to:['coordinator@agent-herder'],text:expect.stringContaining('faults: none')});
+  const at = '2026-12-26T00:14:19.547Z';
+  tasks.push({id:'archive-finished-workers',from:'lhc-reborn',state:'blocked',standing:'waits',note:'Waiting for OpenCode after 2.6.7',at});
+  const report = await main();
+  expect(report.metrics.stale).toBe(0);
+  expect(report.faults.stale).toBeUndefined();
+  tasks.push({id:'forgotten',state:'open',standing:'free',at});
+  expect((await main()).faults.stale).toBe('1 unchanged for 24h: forgotten');
 });

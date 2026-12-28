@@ -57,7 +57,8 @@ export default async function main() {
       if (ms > 5000) faults[name] = `${name}: ${ms} ms (>5000)`;
       if (name === 'goal_list') {
         tasks = result.tasks.filter((t:any) => !['done','cancelled'].includes(t.state));
-        const stale = tasks!.filter(t => Date.parse(t.at) <= since);
+        const stale = tasks!.filter(t => Date.parse(t.at) <= since &&
+          !(t.state === 'blocked' && t.standing === 'waits' && t.note?.trim()));
         metrics.stale = stale.length;
         const unattended = stale.filter(t => t.from !== me);
         if (unattended.length) faults.stale = `${unattended.length} unchanged for 24h: ${unattended.slice(0,5).map(t=>t.id).join(', ')}`;
