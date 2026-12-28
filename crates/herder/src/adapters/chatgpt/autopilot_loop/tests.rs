@@ -283,3 +283,15 @@ fn a_turn_without_a_call_is_told_to_call_and_a_person_starts_the_count_anew() {
     assert_eq!((s.phase.clone(), s.idle_turns, s.last_progress_at), (Phase::Waiting, 1, 60));
     assert_eq!(advance(s, Event::HumanInput { at: 70 }).0.idle_turns, 0);
 }
+
+#[test]
+fn repeated_finished_no_call_turns_keep_the_run_in_the_same_chat() {
+    let mut state = state();
+    for turn in 0..12 {
+        let id = format!("a{turn}");
+        let (next, action) = advance(state, Event::TurnWithoutCall { id: id.clone(), at: turn });
+        assert_eq!(action, Action::SendCorrection { text: CALL_NOW.into(), delivery_key: delivery_key("run", &id) });
+        state = advance(next, Event::CorrectionConfirmed { result_id: id, at: turn + 1 }).0;
+    }
+    assert!(matches!(state.phase, Phase::Waiting));
+}
