@@ -358,9 +358,7 @@ fn fake_cli_plan_refusal_is_retried_and_parent_receives_once() {
     crate::local_owner::test_support::write_executable(&script, format!(
             "#!/bin/sh\nprintf '%s\\n' \"$CLAUDE_CONFIG_DIR\" >> '{}'\nif [ ! -f '{}' ]; then touch '{}'; printf '%s\\n' \"Claude can't run in this project on the current plan. (HTTP 400)\" >&2; exit 1; fi\nprintf '%s' '{{\"ok\":true,\"session_id\":\"session_plan\"}}'\n",
             log.display(), state.display(), state.display(),
-        ),
-    ).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
     let sender = ClaudeCliCloudSessionSender {
         executable: script.to_string_lossy().into_owned(),
         config_dir: profile.clone(),
