@@ -34,6 +34,8 @@ fn callback_outcome_table() {
 fn release_decision_table() {
     for (cloud, code, retry_at, expected) in [
         (true, "cloud_send_failed", None, (true, "failed")),
+        (true, crate::application::claude_web_parent::CLOUD_MESSAGE_NOT_ACCEPTED, None, (false, "failed")),
+        (true, "Socket is closed", None, (true, "failed")),
         (true, "cloud_sender_unreachable", None, (false, "failed")),
         (true, "cloud_send_failed", Some(42), (false, "retrying")),
         (false, "cloud_send_failed", None, (false, "failed")),
@@ -333,4 +335,50 @@ fn only_explicitly_unsettled_cloud_rows_are_refused_without_store_lookup() {
         record.cloud_dispatch_unsettled = unsettled;
         assert_eq!(must_refuse_unsettled_cloud(&record), expected);
     }
+}
+
+
+#[test]
+fn proven_plan_refusal_retries_but_socket_closed_stays_unknown() {
+    let now = Cell::new(100);
+    let mut core = CompletionCore::new(Writer::temporary().unwrap(), || now.get());
+    let plan = ChildCompletion {
+        event_id: "plan-refusal".into(),
+        child: SessionRef("child-plan".into()),
+        parent: Some(SessionRef("claude-web:session_plan".into())),
+        confirmed: true,
+        parent_stopped: false,
+    };
+    core.accept_payload(&plan, json!({"message":"plan"})).unwrap();
+    let lease = core.acquire_lease(&plan, 600_000).unwrap();
+    assert!(core.release(
+        &plan,
+        lease,
+        &ParentSinkError::unknown(crate::application::claude_web_parent::CLOUD_MESSAGE_NOT_ACCEPTED),
+    ).unwrap());
+    let (_, record) = core.load(&key(&plan)).unwrap().unwrap();
+    assert_eq!(record.cloud_dispatch_unsettled, Some(false));
+    now.set(1_099);
+    assert!(core.acquire_lease(&plan, 600_000).is_err());
+    now.set(1_100);
+    let lease = core.acquire_lease(&plan, 600_000).unwrap();
+    assert!(core.complete(&plan, lease, Some(json!({"ok":true}))).unwrap());
+    assert!(core.acquire_lease(&plan, 600_000).is_err());
+
+    let socket = ChildCompletion {
+        event_id: "socket-closed".into(),
+        child: SessionRef("child-socket".into()),
+        parent: Some(SessionRef("claude-web:session_socket".into())),
+        confirmed: true,
+        parent_stopped: false,
+    };
+    core.accept_payload(&socket, json!({"message":"socket"})).unwrap();
+    let lease = core.acquire_lease(&socket, 600_000).unwrap();
+    assert!(core.release(
+        &socket,
+        lease,
+        &ParentSinkError::unknown("Socket is closed"),
+    ).unwrap());
+    now.set(9_999_999);
+    assert!(core.acquire_lease(&socket, 600_000).is_err());
 }

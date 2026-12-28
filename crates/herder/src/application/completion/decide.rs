@@ -47,7 +47,10 @@ pub(super) fn release_decision(cloud: bool, error: &ParentSinkError) -> (bool, &
         return (false, "retrying");
     }
     (
-        cloud && error.retry_at.is_none() && error.code != "cloud_sender_unreachable",
+        cloud
+            && error.retry_at.is_none()
+            && error.code != "cloud_sender_unreachable"
+            && error.code != crate::application::claude_web_parent::CLOUD_MESSAGE_NOT_ACCEPTED,
         if error.retry_at.is_some() {
             "retrying"
         } else {
