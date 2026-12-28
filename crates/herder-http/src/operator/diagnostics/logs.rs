@@ -1,4 +1,4 @@
-use super::activity::failed;
+use super::failed;
 use axum::{Json, extract::Query, http::StatusCode};
 use regex::Regex;
 use serde::{Deserialize, Serialize};

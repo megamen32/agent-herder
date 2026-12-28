@@ -8,7 +8,7 @@
 //! are the edges of the two kinds of store.
 mod indexed;
 mod pick;
-mod rollout;
+pub(crate) mod rollout;
 mod sqlite;
 mod window;
 

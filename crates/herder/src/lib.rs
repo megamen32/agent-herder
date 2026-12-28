@@ -136,6 +136,7 @@ pub mod adapters {
     }
 }
 pub mod application {
+    pub mod activity_statistics;
     pub mod lock_blip;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod adapter_lease;
