@@ -217,7 +217,8 @@ mod tests {
     fn callback_pause_by_age_table() {
         assert_eq!(pause_by_age(None, 100), 960_000);
         assert_eq!(pause_by_age(Some(0), 300_000), 30_000);
-        assert_eq!(pause_by_age(Some(0), 36_000_000), 3_840_000);
+        assert_eq!(pause_by_age(Some(0), 36_000_000), 3_600_000);
+        assert_eq!(pause_by_age(Some(0), 50_000_000), 3_840_000);
         assert_eq!(pause_by_age(Some(100), 100), 0);
     }
 
