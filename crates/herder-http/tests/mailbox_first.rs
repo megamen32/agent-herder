@@ -150,3 +150,47 @@ async fn the_model_sees_the_chat_the_items_and_the_code() {
         assert!(prompts[0].contains(part), "{part}: {}", prompts[0]);
     }
 }
+
+fn important(text: &str) -> Value {
+    json!({"topic":"t","me":"asker","text":text,"to":["cold"],"tag":"important"})
+}
+
+/// The owner, 28.12: let a free model say whether an important letter is that.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_important_letter_that_can_wait_comes_with_the_next_one() {
+    let mail = Mail::new();
+    mail.call("mailbox_post", important("the series is merged"));
+    assert_eq!(mail.round(&[Some(Ok("LATER: a result, nothing to do"))]).await, [], "the chat sleeps on");
+    let prompt = mail.prompts.lock().unwrap()[0].clone();
+    assert!(prompt.contains("the series is merged") && !prompt.contains("ANSWER"), "{prompt}");
+    assert_eq!(mail.round(&[Some(Ok("NOW: x"))]).await, [], "it is judged once");
+    assert_eq!(mail.prompts.lock().unwrap().len(), 1);
+    mail.call("mailbox_post", important("main is broken"));
+    let sent = mail.round(&[Some(Ok("NOW: broken"))]).await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].1.contains("the series is merged") && sent[0].1.contains("main is broken"), "{sent:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_important_letter_wakes_when_the_model_says_so_or_nothing_clear() {
+    for said in [Some(Ok("NOW: broken")), Some(Ok("I think LATER")), Some(Err("runner_busy")), None] {
+        let mail = Mail::new();
+        mail.call("mailbox_post", important("main is broken"));
+        let sent = mail.round(&[said]).await;
+        assert_eq!(sent.len(), 1, "{said:?}: {sent:?}");
+        assert_eq!(sent[0].0, "session:cold", "{said:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_who_insists_goes_past_the_model() {
+    let mail = Mail::new();
+    let first = mail.call("mailbox_post", important("please look at it"));
+    assert!(first["mayWait"].as_str().is_some_and(|hint| hint.contains("replyTo")), "{first}");
+    mail.round(&[Some(Ok("LATER: a hint"))]).await;
+    let mut again = important("no, main is broken");
+    again["replyTo"] = json!(1);
+    mail.call("mailbox_post", again);
+    let sent = mail.round(&[Some(Ok("LATER: never asked"))]).await;
+    assert_eq!((sent.len(), mail.prompts.lock().unwrap().len()), (1, 1), "{sent:?}");
+}

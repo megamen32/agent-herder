@@ -246,9 +246,11 @@ impl Waker {
             busy.insert(due.wake.session.clone());
             let session = args["session_ref"].as_str().unwrap_or_default().to_owned();
             let finished = due.wake.finished.is_some();
-            // A question has just come up, whenever it was written.
+            // A question has just come up, whenever it was written. A letter to judge
+            // goes at once only into a turn that runs anyway.
             let tries = self.tries.clone().filter(|_| (finished || !due.wake.asks.is_empty()) && refusals == 0);
-            let waits = due.wake.waits.or(tries.as_ref().map(|_| Waits { since_ms: now_ms, news: false }));
+            let news = !due.wake.to_judge().is_empty();
+            let waits = due.wake.waits.or(tries.as_ref().map(|_| Waits { since_ms: now_ms, news }));
             // Of a finished session it does not matter whether it is cold.
             let held = self.holds.as_ref().zip(waits.filter(|_| !finished)).map(|(holds, waits)| holds(session.clone(), waits));
             let taken = self.taken.as_ref().map(|taken| taken(session));

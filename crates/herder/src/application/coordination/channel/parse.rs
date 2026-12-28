@@ -58,6 +58,7 @@ pub fn parse_line(line: &str) -> Parsed {
         }
         Entry::Read { from, .. }
         | Entry::Wake { from, .. }
+        | Entry::Later { from, .. }
         | Entry::Edit(super::model::Edit { from, .. })
         | Entry::Delete(super::model::Target { from, .. })
         | Entry::Claim(super::model::Target { from, .. }) => !from.trim().is_empty(),
@@ -269,6 +270,9 @@ fn apply(channel: &mut Channel, entry: Entry) -> bool {
             channel.given.entry(from.clone()).or_default().extend(sure);
             let woken = channel.woken.entry(from).or_default();
             *woken = (*woken).max((up_to, at_ms));
+        }
+        Entry::Later { from, seq, .. } => {
+            channel.later.entry(from).or_default().insert(seq);
         }
         Entry::Share {
             key_hash, revoked, ..

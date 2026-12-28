@@ -1,3 +1,4 @@
+use super::acquire_decide::{self, Decision, Observation};
 use super::*;
 
 impl Bridge {
@@ -106,7 +107,11 @@ impl Bridge {
             claim::now_seconds().map_err(unavailable)?,
         ))
     }
-    pub(crate) fn acquire_queued(&self, mapping: &ProjectMapping, request: &BridgeRequest) -> Result<Value> {
+    pub(crate) fn acquire_queued(
+        &self,
+        mapping: &ProjectMapping,
+        request: &BridgeRequest,
+    ) -> Result<Value> {
         use super::super::lease_queue::{self, Entry, Operation};
         let owner = request.owner.as_ref().ok_or_else(invalid)?;
         owner.validate()?;
@@ -157,7 +162,11 @@ impl Bridge {
             None => Ok(response),
         }
     }
-    pub(crate) fn acquire(&self, mapping: &ProjectMapping, request: &BridgeRequest) -> Result<Value> {
+    pub(crate) fn acquire(
+        &self,
+        mapping: &ProjectMapping,
+        request: &BridgeRequest,
+    ) -> Result<Value> {
         let owner = request.owner.clone().ok_or_else(invalid)?;
         owner.validate()?;
         self.require_live_owner_process(&owner)?;
@@ -208,31 +217,44 @@ impl Bridge {
         let path = intent_dir.join(&name);
         let intent = match read_private::<AcquireIntent>(&path, false) {
             Ok(intent) => {
-                if intent.version != 1 || intent.claim_id != nonce || intent.payload != payload {
-                    return Err(BridgeError("idempotency_conflict"));
-                }
+                acquire_decide::decide(Observation::Recorded(&intent), &nonce, &payload)?;
                 intent
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let now = claim::now_seconds().map_err(unavailable)?;
                 // A busy owner is authoritative. Do not reserve tokens/fences for
                 // requests that have no chance to acquire the resource.
-                if let Some(current) =
-                    claim::read_current(&self.authority, &mapping.resource_ref, AUTH)
-                        .map_err(unavailable)?
-                {
-                    if claim::ensure_live_at(&current, now).is_ok() || self.occupancy(mapping)? {
-                        return self.busy(mapping, Some(&current), now);
+                let current = claim::read_current(&self.authority, &mapping.resource_ref, AUTH)
+                    .map_err(unavailable)?;
+                let live = current
+                    .as_ref()
+                    .is_some_and(|claim| claim::ensure_live_at(claim, now).is_ok());
+                let occupied = !live && self.occupancy(mapping)?;
+                match acquire_decide::decide(
+                    Observation::Admission {
+                        live,
+                        occupied,
+                        has_claim: current.is_some(),
+                    },
+                    &nonce,
+                    &payload,
+                )? {
+                    Decision::Busy => return self.busy(mapping, current.as_ref(), now),
+                    Decision::Quarantine => {
+                        self.quarantine_stale_binding(mapping)?;
                     }
-                    self.quarantine_stale_binding(mapping)?;
-                } else if self.occupancy(mapping)? {
-                    return self.busy(mapping, None, now);
+                    Decision::ReadFence => {}
+                    _ => unreachable!("admission decision"),
                 }
                 let mut counter = self.counter(mapping, &dir)?;
-                let fence = counter.next_fence;
-                if fence >= MAX_FENCE {
-                    return Err(BridgeError("fence_exhausted"));
-                }
+                let Decision::Issue(fence) = acquire_decide::decide(
+                    Observation::Fence(counter.next_fence),
+                    &nonce,
+                    &payload,
+                )?
+                else {
+                    unreachable!("fence decision");
+                };
                 // Write the exclusions before the issuing intent. After a crash
                 // its own issuer can retry, while siblings still fail closed.
                 for peer in &peers {
@@ -247,25 +269,13 @@ impl Bridge {
                 counter.next_fence += 1;
                 // A crash can consume a fence, but cannot reuse one.
                 atomic_json(&dir.join("compat-fence.json"), &counter).map_err(unavailable)?;
-                let intent = AcquireIntent {
-                    version: 1,
-                    claim_id: nonce.clone(),
-                    payload: payload.clone(),
-                    fence,
-                    acquired_at_seconds: now,
-                    expires_at_seconds: now.checked_add(duration).ok_or_else(invalid)?,
-                };
+                let intent = acquire_decide::new_intent(&nonce, &payload, fence, now, duration)?;
                 atomic_json(&path, &intent).map_err(unavailable)?;
                 intent
             }
             Err(e) => return Err(unavailable(e)),
         };
-        if intent.fence == 0
-            || intent.fence > MAX_FENCE
-            || intent.expires_at_seconds <= intent.acquired_at_seconds
-        {
-            return Err(config_error());
-        }
+        acquire_decide::validate_intent(&intent)?;
         let purpose = CompatPurpose {
             schema: "herder.project-release.v1".into(),
             seal_id: self.config.seal_id.clone(),

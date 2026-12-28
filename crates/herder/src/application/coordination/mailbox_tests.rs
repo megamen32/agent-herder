@@ -310,3 +310,16 @@ fn reading_is_short_and_a_writer_learns_who_sleeps() {
     let next = read(json!({"topic":"t","me":"d","limit":200}));
     assert_eq!(next["posts"][0]["seq"], long["cursor"].as_u64().unwrap() + 1);
 }
+
+/// The answer of the owner is a letter, and a letter needs a session to wake.
+#[test]
+fn whoever_asks_the_owner_can_be_woken_by_the_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let set = json!({"topic":"t","me":"new","id":"x","state":"active","text":"build","session":"session:new",
+        "question":{"text":"Удалить сборку?","options":["Да","Нет"]}});
+    let answer = call(&store, "goal_set", set, &ctx("m1")).unwrap();
+    assert_eq!(answer["task"]["question"]["by"], "new", "{answer}");
+    let channel = store.read(&store.topic_path("t").unwrap()).unwrap();
+    assert_eq!(channel.members["new"].session.as_deref(), Some("session:new"));
+}

@@ -19,6 +19,8 @@ pub mod hand_out;
 pub mod harness_lists;
 #[cfg(unix)]
 pub mod handover;
+#[cfg(unix)]
+pub mod letter_judge;
 pub mod lessons;
 pub mod limit_relay;
 pub mod mailbox;

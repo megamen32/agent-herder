@@ -1,77 +1,36 @@
 // Панель «Линза квоты»: окна Codex, расход по моделям и ключам, история основного окна.
 // Включается на сервере; когда панель выключена, ручки отдают enabled:false.
 import React from "react";
-export type ActivitySource={harness:'codex'|'opencode'|'zcode';state:'ready'|'unavailable'|'partial'|'pending';reason?:string;sessions:number;files?:number;revision?:string};
+export type ActivitySource={harness:'codex'|'opencode'|'zcode';state:'ready'|'unavailable'|'partial'|'pending';reason?:string};
 export type ActivityProgress={processed:number;total:number;harness:'codex'|'opencode'|'zcode'};
 
 export type DistributionSummary = {
   count: number;
   percentilesSec: { p50: number; p75: number; p90: number; p95: number; p99: number };
-  coverage: Array<{ seconds: number; count: number; percent: number }>;
-  histogram: Array<{ label: string; minSec: number; maxSec?: number; count: number; percent: number }>;
+  coverage: Array<{ seconds: number; percent: number }>;
+  histogram: Array<{ label: string; percent: number }>;
 };
-
-
-export type NumericSummary = {
-  count: number; mean: number; median: number; p75: number; p90: number; p95: number; p99: number; min: number; max: number;
+export type NumericSummary = { count: number; mean: number; median: number; p95: number };
+type ActivitySample = {
+  sessionFiles: number; sessionsWithPatches: number; toolCalls: number; patchCalls: number; pathWriteEvents: number; repeatedFileSeries: number;
 };
-export type RankedCount = { name: string; count: number; percent: number };
-export type SessionPortfolioStatistics = {
-  observedSessions: number; tokenCoveragePercent: number; durationCoveragePercent: number; modelCoveragePercent: number;
-  harnesses: RankedCount[]; models: RankedCount[]; tokens: NumericSummary; durationSec: NumericSummary;
-  sessionsByDay: Array<{ day: string; count: number }>; caveat: string;
-};
-export type CodexDeepStatistics = {
+type SessionTotals = {
   sessions: number; tokenCoveragePercent: number; modelCoveragePercent: number; durationCoveragePercent: number;
-  tokens: NumericSummary; durationSec: NumericSummary; models: RankedCount[]; sessionsByDay: Array<{ day: string; count: number }>;
+  tokens: NumericSummary; durationSec: NumericSummary; models: Array<{ name: string; count: number }>; sessionsByDay: Array<{ day: string; count: number }>;
 };
+type ActivityNumbers = { sample: ActivitySample; activityGaps: DistributionSummary; sameFileRevisits: DistributionSummary; deep: SessionTotals };
 
-export type AgentActivityStatistics = {
-  schemaVersion: 2;
+/** The answer of /api/statistics/activity, counted in crates/herder/src/adapters/activity_statistics. */
+export type AgentActivityStatistics = ActivityNumbers & {
+  schemaVersion: 3;
   generatedAt: string;
   windowDays: number;
-  source: {
-    harness: "mixed";
-    sessionRoot: string;
-    writeSignal: "apply_patch";
-    confidence: "high" | "medium";
-    caveat: string;
-    caveatRu: string;
-    harnesses: Array<{ harness: string; state: "ready" | "unavailable" | "partial" | "pending"; reason?: string }>;
-  };
-  sample: {
-    sessionFiles: number;
-    sessionsWithPatches: number;
-    toolCalls: number;
-    toolIntervals: number;
-    patchCalls: number;
-    pathWriteEvents: number;
-    sameFileSeries: number;
-    repeatedFileSeries: number;
-  };
-  activityGaps: DistributionSummary;
-  sameFileRevisits: DistributionSummary;
-  sameDirectoryRevisits: DistributionSummary;
-  recommendation: {
-    inactivityLeaseSec: number;
-    basis: string;
-    sameFileCoverageAtLeasePercent: number;
-  };
-  codexDeep: CodexDeepStatistics;
-  deep: CodexDeepStatistics;
-  byHarness: Array<{
-    harness: "codex" | "opencode" | "zcode";
-    sample: AgentActivityStatistics["sample"];
-    deep: CodexDeepStatistics;
-    activityGaps: DistributionSummary;
-    sameFileRevisits: DistributionSummary;
-    sameDirectoryRevisits: DistributionSummary;
-    source: ActivitySource;
-  }>;
+  source: { caveatRu: string };
+  recommendation: { inactivityLeaseSec: number };
+  byHarness: Array<ActivityNumbers & { harness: ActivitySource["harness"]; source: ActivitySource }>;
   refreshing?: boolean;
   refreshError?: string;
   progress?: ActivityProgress;
-  portfolio?: SessionPortfolioStatistics;
 };
 
 type Summary = { model: string; provider: string; calls: number; tokens: number; keys: number; errors: number };
@@ -440,19 +399,20 @@ export function StatisticsView({ statistics, loading, error, days, onDays, onRef
   const maxHistogram = Math.max(1, ...data.sameFileRevisits.histogram.map((item) => item.percent));
   const p = data.sameFileRevisits.percentilesSec;
   const ap = data.activityGaps.percentilesSec;
-  const deep = selected?.deep || statistics.deep || statistics.codexDeep;
+  const deep = data.deep;
   const totalSessions = sources.reduce((sum, item) => sum + item.deep.sessions, 0);
   const topHarnessMax = Math.max(1, ...sources.map((item) => item.deep.sessions));
   const topModelMax = Math.max(1, ...deep.models.slice(0, 8).map((item) => item.count));
   const dayMax = Math.max(1, ...(deep.sessionsByDay || []).map((item) => item.count));
   const leaseSec = ap.p95 > 0 ? Math.max(60, Math.min(180, Math.ceil(ap.p95 / 15) * 15)) : 60;
+  const counted = new Date(statistics.generatedAt).toLocaleString("ru-RU", { day: "numeric", month: "long", hour: "2-digit", minute: "2-digit" });
   return <div className="statistics-scroll"><div className="statistics-page">
     <div className="statistics-hero">
-      <div><span className="eyebrow">АКТИВНОСТЬ АГЕНТОВ</span><h2>Статистика</h2><p>Общие показатели по сохранённым сессиям Codex, OpenCode и ZCode. Выберите среду, чтобы увидеть её вклад и покрытие данных.</p></div>
+      <div><span className="eyebrow">АКТИВНОСТЬ АГЕНТОВ</span><h2>Статистика</h2><p>Общие показатели по сохранённым сессиям Codex, OpenCode и ZCode. Выберите среду, чтобы увидеть её вклад и покрытие данных.</p><small>Посчитано {counted}</small></div>
       <div className="statistics-controls">{ranges}<button className="quiet-button" disabled={loading} onClick={onRefresh}>{loading ? `Обновляю ${days} дн.…` : "Обновить"}</button></div>
      </div>
      <div className="statistics-controls" style={{ marginBottom: 14 }}><div className="statistics-range" role="group" aria-label="Среда статистики"><button className={harness === "all" ? "active" : ""} aria-pressed={harness === "all"} onClick={() => setHarness("all")}>Все среды</button>{sources.map((item) => <button key={item.harness} className={harness === item.harness ? "active" : ""} aria-pressed={harness === item.harness} onClick={() => setHarness(item.harness)}>{harnessName(item.harness)}</button>)}</div></div>
-     {(error || statistics.refreshError) && <div className="statistics-warning">Последнее обновление не удалось: {error || statistics.refreshError}</div>}
+     {(error || statistics.refreshError) && <div className="statistics-warning">Обновить не удалось: {error || statistics.refreshError}. Показан расчёт от {counted}.</div>}
      {loading && <div className="history-loading-banner" role="status"><span className="inline-loading-dot" /> Обновляю данные за {days} дней. Пока показан последний расчёт за {statistics.windowDays} дней.{statistics.progress && ` ${harnessName(statistics.progress.harness)}: ${formatStatCount(statistics.progress.processed)} из ${formatStatCount(statistics.progress.total)}.`}</div>}
      {sources.filter((item) => item.source.state !== "ready").map((item) => <div className="statistics-warning" key={item.harness}>{harnessName(item.harness)}: {item.source.state === "partial" ? "данные доступны частично" : "источник недоступен"}{item.source.reason ? `. ${item.source.reason}` : ""}</div>)}
     <div className="statistics-cards">
@@ -505,9 +465,9 @@ export function StatisticsView({ statistics, loading, error, days, onDays, onRef
 
     <section className="statistics-panel statistics-method">
       <div><span className="eyebrow">МЕТОДИКА</span><h3>Что именно измеряется</h3></div>
-      <p>{statistics.source.caveatRu || statistics.source.caveat}</p>
+      <p>{statistics.source.caveatRu}</p>
       <p>Сводка рассчитана по доступным сохранённым источникам на этом сервере. Данные других сред и отсутствующие истории не считаются нулевым расходом.</p>
-      <div className="method-facts"><span><b>{formatStatCount(data.sample.toolCalls)}</b> вызовов инструментов</span><span><b>{formatStatCount(data.activityGaps.count)}</b> интервалов активности</span><span><b>{formatStatCount(data.sample.repeatedFileSeries)}</b> многократно правленных файлов</span><span><b>{new Date(statistics.generatedAt).toLocaleTimeString()}</b> сформировано</span></div>
+      <div className="method-facts"><span><b>{formatStatCount(data.sample.toolCalls)}</b> вызовов инструментов</span><span><b>{formatStatCount(data.activityGaps.count)}</b> интервалов активности</span><span><b>{formatStatCount(data.sample.repeatedFileSeries)}</b> многократно правленных файлов</span><span><b>{counted}</b> сформировано</span></div>
     </section>
   </div></div>;
 }

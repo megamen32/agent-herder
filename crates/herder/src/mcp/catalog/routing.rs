@@ -117,40 +117,10 @@ pub(super) fn narrowed<'a>(name: &'a str, input: &serde_json::Value) -> &'a str 
 }
 
 pub fn routed_tool(name: &str) -> &str {
-    match name {
-        "agent_herder_search" => return "search",
-        "session_queue" | "session_queue_processing_get" | "session_queue_processing_resume" => {
-            return "session";
-        }
-        _ => {}
-    }
     flat(name).map_or(name, |row| row.tool)
 }
 
 pub fn routed_action(name: &str, input: &serde_json::Value) -> Option<String> {
-    if name == "agent_herder_search" {
-        return Some("indexed".into());
-    }
-    if matches!(
-        name,
-        "session_queue_processing_get" | "session_queue_processing_resume"
-    ) {
-        return Some(
-            if name.ends_with("_get") {
-                "queue_get"
-            } else {
-                "queue_resume"
-            }
-            .into(),
-        );
-    }
-    if name == "session_queue" {
-        return match input.get("action").and_then(serde_json::Value::as_str) {
-            Some("get") => Some("queue_get".into()),
-            Some("resume") => Some("queue_resume".into()),
-            _ => None,
-        };
-    }
     flat(name)
         .and_then(|row| row.action.map(str::to_owned))
         .or_else(|| {
@@ -161,93 +131,11 @@ pub fn routed_action(name: &str, input: &serde_json::Value) -> Option<String> {
         })
 }
 
-pub(super) fn legacy_flat(name: &str, input: &serde_json::Value) -> Option<Flat> {
-    if name.starts_with("resume_after") {
-        return flat(name);
-    }
-    if name == "agent_herder_search" {
-        return flat("search_transcripts");
-    }
-    if name == "session_queue" {
-        return match input["action"].as_str() {
-            Some("get") => flat("session_queue_get"),
-            Some("resume") => flat("session_queue_resume"),
-            _ => None,
-        };
-    }
-    if matches!(
-        name,
-        "session_queue_processing_get" | "session_queue_processing_resume"
-    ) {
-        return flat(if name.ends_with("_get") {
-            "session_queue_get"
-        } else {
-            "session_queue_resume"
-        });
-    }
-    if name == "search"
-        && (input["scope"] == "indexed" || input["mode"].is_string() || input["mode"].is_object())
-    {
-        return flat("search_transcripts");
-    }
-    if name == "export" && input.get("action").is_none() {
-        return flat("session_export");
-    }
-    if name == "deliver" && input.get("action").is_none() {
-        return flat("deliver_envelope");
-    }
-    if name == "coordination_note" {
-        return input["action"]
-            .as_str()
-            .and_then(|action| flat(&format!("coordination_note_{action}")));
-    }
-    if name == "project_digest" {
-        return input["action"]
-            .as_str()
-            .and_then(|action| flat(&format!("project_digest_{action}")));
-    }
-    if let Some(action) = input["action"].as_str() {
-        if name == "worker" || name == "project_integration" {
-            return flat(&format!("{name}_{action}"));
-        }
-        return FLAT
-            .iter()
-            .copied()
-            .find(|row| row.tool == name && row.action == Some(action));
-    }
-    None
-}
-
-pub fn legacy_deprecation(name: &str, input: &serde_json::Value) -> Option<serde_json::Value> {
-    if let Some(group) = retired(name) {
-        return Some(serde_json::json!({
-            "use": group.replaced_by,
-            "removed_after": group.remove_after,
-        }));
-    }
-    legacy_flat(name, input).map(|row| {
-        let mut hint = serde_json::json!({
-            "use": row.name,
-            "removed_after": LEGACY_TOOL_NAMES_REMOVE_AFTER,
-        });
-        if name == "search" && input["action"] == "search" && input["mode"].is_string() {
-            hint["argument_renames"] = serde_json::json!({"project_ref":"project"});
-        }
-        hint
-    })
-}
-
-/// Translate a flat name for a peer that still exposes the multiplexed catalog.
-pub fn flat_to_legacy(
-    name: &str,
-    mut args: serde_json::Value,
-) -> Option<(&'static str, serde_json::Value)> {
-    let row = flat(name)?;
-    if let Some(action) = row.action {
-        args.as_object_mut()?
-            .insert("action".into(), serde_json::Value::String(action.into()));
-    }
-    Some((row.tool, args))
+pub fn legacy_deprecation(name: &str, _input: &serde_json::Value) -> Option<serde_json::Value> {
+    retired(name).map(|group| serde_json::json!({
+        "use": group.replaced_by,
+        "removed_after": group.remove_after,
+    }))
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -1,11 +1,10 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { LogsPage, LOGS_PAGE_HREF } from "../src/web-ui/logs-console.js";
 import { describe, expect, it } from "vitest";
 import {
   chipFields, filterEvents, formatLogTime, inferLevel, levelClass, lineToRow, logFacets, mergeEvents, messageTemplate,
   normalizeComponent, parseKeyValues, parseMessage, splitOutcome, readLogWindow, responseRows, sessionRefs, summarizePatterns, tailWindow, toEvent,
-  type LogFilter, type LogLevel, type LogRow,
+  LogsConsole, type LogFilter, type LogLevel, type LogRow,
 } from "../src/web-ui/logs-console.js";
 
 const base: LogRow = { time: "2026-12-15T22:35:00+00:00", last_time: "2026-12-15T22:35:00+00:00", level: "info", priority: 6, pid: 7, target: "herder-http", unit: "agent-herder.service", message: "", count: 1 };
@@ -214,11 +213,6 @@ describe("readLogWindow", () => {
   });
 });
 
-it("renders a standalone logs page with a way back to chats", () => {
-  const page = renderToStaticMarkup(createElement(LogsPage));
-  expect(LOGS_PAGE_HREF).toBe("/?page=logs");
-  expect(page).toContain('<main class="logs-page">');
-  expect(page).toContain('href="/"');
-  expect(page).toContain("Сводка повторов");
-  expect(page).not.toContain("herder-chat-list");
+it("renders the logs inside the ordinary screen", () => {
+  expect(renderToStaticMarkup(createElement(LogsConsole))).toContain("Сводка повторов");
 });

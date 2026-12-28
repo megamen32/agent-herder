@@ -51,14 +51,13 @@ use axum::{
 };
 use herder::{
     auth::identity::{ConnectionIdentity, OAuthAuthority, OAuthPolicy, authenticate_oauth_request},
-    mcp::{catalog, transport::ApplicationPort},
+    mcp::{catalog, transport::{ApplicationPort, window}},
 };
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, ListToolsResult,
-        PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig, Tool,
-        ToolAnnotations,
+        PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig,
     },
     service::RequestContext,
     transport::streamable_http_server::{
@@ -170,18 +169,7 @@ impl ServerHandler for HttpServer {
             return Err(ErrorData::invalid_params("unknown cursor", None));
         }
         let result = ListToolsResult {
-            tools: catalog::discovery()
-            .into_iter()
-            .map(|d| {
-                let mut tool = Tool::new(
-                    d.name,
-                    d.description,
-                    d.input_schema.as_object().expect("schema object").clone(),
-                );
-                tool.annotations = Some(ToolAnnotations::new().read_only(d.read_only_hint));
-                tool
-            })
-            .collect(),
+            tools: herder::mcp::transport::tools(),
             ..Default::default()
         };
         Ok(result)
@@ -221,6 +209,9 @@ impl ServerHandler for HttpServer {
                 json!({"code":"self_binding_required","effect":"none"}),
             )
             .into());
+        }
+        if matches!(&parsed.request, catalog::Request::Coordination { name, .. } if *name == window::TOOL) {
+            return Ok(window::opened().into());
         }
         let result = self
             .app

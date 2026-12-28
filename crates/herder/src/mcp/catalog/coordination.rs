@@ -365,9 +365,15 @@ pub(super) struct GoalSet {
     area: Option<String>,
     /// Shared item: hand it to this member. Empty string: to nobody.
     assignee: Option<String>,
-    /// Shared item: it waits for a decision or action of the owner; say in note
-    /// which one.
+    /// Shared item: it waits for the owner. Pass question instead, it says for
+    /// what; without one only the project's coordinator hears of it.
     needs_owner: Option<bool>,
+    /// Shared item: asks the owner and marks it as waiting. Only what your
+    /// rules, the project's coordinator and you cannot settle.
+    question: Option<OwnerQuestion>,
+    /// Shared item: the owner's own answer to its question, never your guess.
+    /// It becomes the note and wakes whoever asked.
+    choice: Option<OwnerChoice>,
     /// Shared item to do later, e.g. `2026-12-25T09:00:00+03:00` or a date. At
     /// that time herder asks you first; without an answer within an hour any
     /// agent of the project may take it. Empty string: no time.
@@ -390,6 +396,25 @@ pub(super) struct GoalSet {
     /// Shared item started from `goal_list {start}`: what the worker answered.
     /// herder closes it, gives it to stronger models or returns it to its author.
     answer: Option<GoalAnswer>,
+}
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct OwnerQuestion {
+    /// One plain question in Russian that a person understands without the
+    /// chat: what is decided and why, no ids or internal names.
+    text: String,
+    /// Up to six short answers in Russian, the one you advise first.
+    options: Option<Vec<String>>,
+}
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+pub(super) struct OwnerChoice {
+    /// Word for word.
+    answer: String,
+    /// The text of the question it answers; when that has changed, nothing is written.
+    question: Option<String>,
 }
 #[derive(JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -451,6 +476,12 @@ pub(super) enum GoalTodoState {
     InProgress,
     Completed,
     Cancelled,
+}
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ProgressShow {
+    /// Show this project (topic) first; omitted: all of them.
+    topic: Option<String>,
 }
 #[derive(JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -527,6 +558,7 @@ pub(super) fn coordination_schema(name: &str) -> Option<serde_json::Value> {
         "mailbox_share" => serde_json::to_value(schemars::schema_for!(MailboxShare)).ok()?,
         "mailbox_invite" => serde_json::to_value(schemars::schema_for!(MailboxInvite)).ok()?,
         "goal_set" => serde_json::to_value(schemars::schema_for!(GoalSet)).ok()?,
+        "progress_show" => serde_json::to_value(schemars::schema_for!(ProgressShow)).ok()?,
         "goal_list" => serde_json::to_value(schemars::schema_for!(GoalList)).ok()?,
         _ => return None,
     })

@@ -44,21 +44,22 @@ macro_rules! hand_out_guide {
         async fn list_resources(
             &self, _: Option<rmcp::model::PaginatedRequestParams>, _: rmcp::service::RequestContext<rmcp::RoleServer>,
         ) -> Result<rmcp::model::ListResourcesResult, rmcp::ErrorData> {
-            use $crate::mcp::transport::guide;
+            use $crate::mcp::transport::{guide, window};
             Ok(rmcp::model::ListResourcesResult::with_all_items(vec![
                 rmcp::model::Resource::new(guide::URI, guide::NAME).with_mime_type("text/markdown"),
+                window::resource(),
             ]))
         }
         async fn read_resource(
             &self, request: rmcp::model::ReadResourceRequestParams, _: rmcp::service::RequestContext<rmcp::RoleServer>,
         ) -> Result<rmcp::model::ReadResourceResponse, rmcp::ErrorData> {
-            use $crate::mcp::transport::guide;
-            if request.uri != guide::URI {
-                return Err(rmcp::ErrorData::resource_not_found("unknown resource", None));
-            }
-            Ok(rmcp::model::ReadResourceResult::new(vec![
-                rmcp::model::ResourceContents::text(guide::TEXT, guide::URI).with_mime_type("text/markdown"),
-            ]).into())
+            use $crate::mcp::transport::{guide, window};
+            let contents = match request.uri.as_str() {
+                guide::URI => rmcp::model::ResourceContents::text(guide::TEXT, guide::URI).with_mime_type("text/markdown"),
+                window::URI => window::contents(),
+                _ => return Err(rmcp::ErrorData::resource_not_found("unknown resource", None)),
+            };
+            Ok(rmcp::model::ReadResourceResult::new(vec![contents]).into())
         }
         async fn list_prompts(
             &self, _: Option<rmcp::model::PaginatedRequestParams>, _: rmcp::service::RequestContext<rmcp::RoleServer>,
