@@ -246,19 +246,17 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn pull_operation_uses_gh_and_reports_errors() {
-        use std::{fs, os::unix::fs::PermissionsExt};
         let dir = tempfile::tempdir().unwrap();
         let gh = dir.path().join("gh");
         let url = "https://github.com/a/b/pull/12";
         assert!(pull(url, &gh).await.unwrap_err().contains("gh"));
-        fs::write(&gh, r#"#!/bin/sh
+        crate::local_owner::test_support::write_executable(&gh, r#"#!/bin/sh
 if [ "$1 $2 $3 $4" = 'pr view https://github.com/a/b/pull/12 --json' ]; then
   echo '{"state":"OPEN","headRefName":"topic"}'
 else
   echo 'not signed in' >&2; exit 1
 fi
-"#).unwrap();
-        fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+"#);
         assert_eq!(pull(url, &gh).await.unwrap()["branch"], "topic");
         assert!(pull("https://github.com/a/b/pull/1", &gh).await.unwrap_err().contains("not signed in"));
         for invalid in ["https://example.com/a/b/pull/1", "https://github.com/a/b/pull/0", "https://github.com/a/b/pull/1/files"] {
