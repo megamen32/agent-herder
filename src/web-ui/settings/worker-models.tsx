@@ -16,10 +16,12 @@ type Models = {
   sizes: Lists; off?: string[]; parallel?: number; archiveAfterMinutes?: number;
   accountPlans?: Record<string, string>; planSizes?: Record<string, Record<string, number>>;
   projects: Record<string, Project>; places: Record<string, Place>;
+  notes?: Record<string, string>;
 };
 type Limit = { remainingPercent: number; window: string; resetAt?: number; itemPercent?: number; estimated?: boolean; weekEstimated?: boolean; accounts?: Record<string, { name?: string; reported: boolean; options: string[] }> };
+type Strength = { rank: number; of: number; effort?: string | null; ours?: string | null };
 type KnownProjects = Record<string, { folder?: string | null; openSized: number }>;
-type Props = { knownProjects?: KnownProjects; models: Models; limits: Record<string, Limit>; change: (next: Models) => void };
+type Props = { knownProjects?: KnownProjects; models: Models; limits: Record<string, Limit>; strength?: Record<string, Strength>; change: (next: Models) => void };
 
 export function move(list: string[], from: number, to: number) {
   if (from === to || from < 0 || from >= list.length || to < 0 || to >= list.length) return list;
@@ -48,7 +50,16 @@ export function limitText(limit?: Limit) {
     (share ? ` · одно дело ≈ ${share} % недели${limit.estimated ? " (по цене)" : ""}` : "");
 }
 
-export function Cards({ models, limits, change, project }: Props & { project?: string }) {
+const efforts: Record<string, string> = { low: "Low", medium: "Medium", high: "High", xhigh: "xHigh", max: "Max" };
+
+export function strengthText({ rank, of, effort, ours }: Strength) {
+  const differs = effort && ours && effort !== ours;
+  return `Сила: ${rank}-е место из ${of}` + (differs ? ` (замер на ${efforts[effort] ?? effort}, у нас ${efforts[ours] ?? ours})` : "");
+}
+
+const placeless = "Дела не получает: не указано, где запускать";
+
+export function Cards({ models, limits, strength = {}, change, project }: Props & { project?: string }) {
   const own: Project | undefined = project === undefined ? undefined : models.projects[project] ?? { sizes: {} };
   const off = models.off ?? [];
   return <div className="worker-models-grid">{(Object.keys(titles) as Size[]).map(size => {
@@ -122,7 +133,9 @@ export function Cards({ models, limits, change, project }: Props & { project?: s
             reorder(index, target < 0 ? rows.length - 1 : target);
           }}>⠿</button>
         <span>{index + 1}. {name}<small>{limitText(own?.account && models.accounts?.[own.account]?.[models.places[name]?.model?.split("/")[0] ?? ""] ? limits[`${own.account}/${name}`] : limits[name])}</small>
-          {!Object.hasOwn(models.places, name) && <small>herder сам не запускает</small>}
+          {Object.hasOwn(models.places, name)
+            ? strength[name] && <small>{strengthText(strength[name])}</small>
+            : <small>{models.notes?.[name] || placeless}</small>}
           {index > 0 && <label><input type="checkbox" aria-label={`${name} наравне с предыдущей`}
             checked={positions[index] === positions[index - 1]} onChange={() => join(index)} />наравне с предыдущей</label>}
         </span>
@@ -229,6 +242,11 @@ export function Editor(props: Props) {
           change({ ...models, places: next });
         }}>×</button>
       </div>)}
+      {available(models, Object.keys(places)).map(name => <div key={name} className="worker-line">
+        <strong>{name}</strong>
+        <label>Заметка<input aria-label={`Заметка: ${name}`} maxLength={200} placeholder={placeless}
+          value={models.notes?.[name] ?? ""} onChange={event => change({ ...models, notes: { ...models.notes, [name]: event.target.value } })} /></label>
+      </div>)}
       <AddName label="Добавить место запуска" taken={places} create={name => change({ ...models, places: { ...places, [name]: { instance: "" } } })} />
     </details>
   </>;
@@ -275,6 +293,7 @@ export function WorkerModelsSection() {
   const [knownProjects, setKnownProjects] = React.useState<KnownProjects>({});
   const [models, setModels] = React.useState<Models>();
   const [limits, setLimits] = React.useState<Props["limits"]>({});
+  const [strength, setStrength] = React.useState<Props["strength"]>({});
   const [problem, setProblem] = React.useState<string>();
   const [state, setState] = React.useState<State>("idle");
   const [save] = React.useState(() => autosave(async draft => {
@@ -292,16 +311,20 @@ export function WorkerModelsSection() {
   React.useEffect(() => {
     if (!loaded) return;
     void fetch(`${endpoint}/limits`).then(async response => {
-      if (response.ok) setLimits((await response.json()).limits ?? {});
+      if (!response.ok) return;
+      const answer = await response.json();
+      setLimits(answer.limits ?? {});
+      setStrength(answer.strength ?? {});
     }).catch(() => {});
   }, [loaded]);
   return <section className="worker-models" aria-label="Кому раздавать дела">
     <h2>Кому раздавать дела</h2>
+    <p><a href="https://huggingface.co/datasets/lmarena-ai/leaderboard-dataset" target="_blank" rel="noreferrer">Место в рейтинге Arena для агентов</a>, меньше значит сильнее.</p>
     <p>Уровни пробуем по порядку. Внутри уровня выбираем по лимитам. Расход указан примерно: работа вне OpenCode завышает оценку. Переключатель включает или выключает модель во всех списках.</p>
     {problem && (state === "idle" || state === "saved") && <p role="alert">{problem}</p>}
     {models && <>
       <SaveStatus state={state} retry={() => save(models)} />
-      <Editor knownProjects={knownProjects} models={models} limits={limits} change={next => { setModels(next); save(next); }} />
+      <Editor knownProjects={knownProjects} models={models} limits={limits} strength={strength} change={next => { setModels(next); save(next); }} />
     </>}
   </section>;
 }
