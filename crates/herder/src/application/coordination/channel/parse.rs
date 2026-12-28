@@ -2,6 +2,7 @@ use super::address::{fold_address, fold_post, fold_read, fold_wake, valid_line};
 use super::goal::{check_goal_line, next_goal};
 use super::memory::{check_memory_line, next_memory};
 use super::task::{check_areas, check_task_line, next_task, task_key};
+use super::session::split;
 use super::model::{Channel, Entry, Kind, MAX_TEXT_BYTES, Member, Post, Question, Refusal};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -15,7 +16,8 @@ pub enum Parsed {
 }
 
 /// Parses one file line. A line without `type` that carries `text` is a post,
-/// so a hand-written `{"from":"x","text":"hi"}` is a valid letter.
+/// so a hand-written `{"from":"x","text":"hi"}` is a valid letter. The code that
+/// a notice puts behind an id is no part of it; older files still have it.
 pub fn parse_line(line: &str) -> Parsed {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -29,6 +31,14 @@ pub fn parse_line(line: &str) -> Parsed {
     };
     if !object.contains_key("type") && object.contains_key("text") {
         object.insert("type".into(), "post".into());
+    }
+    for key in ["from", "assignee"] {
+        if let Some(Value::String(id)) = object.get_mut(key) {
+            let (plain, code) = split(id);
+            if code.is_some() {
+                *id = plain.to_owned();
+            }
+        }
     }
     let Ok(mut entry) = serde_json::from_value::<Entry>(value) else {
         return Parsed::Invalid;
