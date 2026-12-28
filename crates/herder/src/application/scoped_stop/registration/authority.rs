@@ -1,8 +1,5 @@
 use super::*;
 
-const REGISTRATION_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-
-
 use crate::store::authority::Wait;
 
 impl ScopedAuthority {
