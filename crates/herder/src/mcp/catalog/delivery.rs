@@ -87,6 +87,7 @@ pub const COORDINATION_TOOLS: &[&str] = &[
     "mailbox_invite",
     "goal_set",
     "goal_list",
+    "progress_show",
     // Multiplexed names remain internal dispatch aliases until the removal deadline.
     "coordination_note",
 ];
@@ -103,7 +104,7 @@ pub(super) fn object_input_schema(mut schema: serde_json::Value) -> serde_json::
 pub fn coordination_is_read(name: &str, args: &serde_json::Value) -> bool {
     match name {
         "coordination_note_get" | "coordination_note_list" | "human_messages" => true,
-        "mailbox_read" | "mailbox_list" | "goal_list" | "project_memory_read" => true,
+        "mailbox_read" | "mailbox_list" | "goal_list" | "progress_show" | "project_memory_read" => true,
         "coordination_note" => matches!(args["action"].as_str(), Some("list" | "get")),
         "worker" => args["action"] == "list",
         "project_integration" => matches!(args["action"].as_str(), Some("status" | "inventory")),

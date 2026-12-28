@@ -91,7 +91,7 @@ async fn one(
         reconcile::first_of_owner(journal, id, owners);
         return Ok(());
     }
-    let access = login.open(now).await;
+    let access = login.open(provider, now).await;
     if reading {
         read(provider, login, &access, settings, now, journal).await;
     }

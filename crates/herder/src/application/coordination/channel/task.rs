@@ -7,10 +7,12 @@ use super::deferred::{ANSWER_MS, Standing, parse_due, quiet_for, standing};
 use super::decide::{Code, PostDecision, PostInput, decide_post, validate_member};
 use super::follow;
 use super::goal::{Goal, GoalLine, GoalState, check_goal_line, next_goal};
+use super::owner_ask::{self, Choice, OwnerAsk};
 use super::model::{Channel, Entry, Kind};
 use super::parse::{line_id, render_entry};
 use super::plan::{Gain, Size, released, results, starter, waited_for};
 use super::tag::Tag;
+use super::trial::Trial;
 use serde::{Deserialize, Serialize};
 
 /// The member with this area gets whatever nobody else has declared.
@@ -31,9 +33,14 @@ pub struct TaskLine {
     /// Who takes it. Empty: nobody.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignee: Option<String>,
-    /// It waits for the owner; `note` says for what.
+    /// It waits for the owner; `question` says for what.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs_owner: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<OwnerAsk>,
+    /// The owner's answer. It is written as the note, never as itself.
+    #[serde(skip)]
+    pub choice: Option<Choice>,
     /// Not before this time: until then nobody is asked to do it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
@@ -49,6 +56,9 @@ pub struct TaskLine {
     /// `from` wants the news of it, or no more of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow: Option<bool>,
+    /// Written by the hand-out only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial: Option<Trial>,
     #[serde(flatten)]
     pub goal: GoalLine,
 }
@@ -64,6 +74,9 @@ pub struct Task {
     pub assignee: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub needs_owner: bool,
+    /// What the owner is asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub question: Option<OwnerAsk>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -77,6 +90,9 @@ pub struct Task {
     /// Who gets the news of it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub followers: Vec<String>,
+    /// For the comparison of lessons, not for agents.
+    #[serde(skip)]
+    pub trial: Option<Trial>,
     #[serde(flatten)]
     pub goal: Goal,
 }
@@ -117,6 +133,7 @@ pub fn check_task_line(line: &TaskLine) -> Result<(), Code> {
     if after.len() > MAX_AFTER || after.iter().any(|id| validate_member(id).is_err()) {
         return Err("invalid_after");
     }
+    line.question.as_ref().map_or(Ok(()), owner_ask::check_ask)?;
     given(&line.area).map_or(Ok(()), |area| check_areas(&[area.into()]))
 }
 
@@ -168,6 +185,8 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         None => old,
     };
     let waits = current.is_some_and(|task| task.needs_owner);
+    let needs_owner =
+        goal.state.open() && line.needs_owner.unwrap_or(waits && asked != Some(GoalState::Active));
     Some(Task {
         id: current.map_or(line.id, |task| task.id.clone()),
         area: kept(&line.area, current.and_then(|task| task.area.clone())),
@@ -178,10 +197,9 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         size: line.size.or(current.and_then(|task| task.size)),
         gain: line.gain.or(current.and_then(|task| task.gain)),
         followers,
-        needs_owner: goal.state.open()
-            && line
-                .needs_owner
-                .unwrap_or(waits && asked != Some(GoalState::Active)),
+        trial: line.trial.or_else(|| current.and_then(|task| task.trial.clone())),
+        needs_owner,
+        question: owner_ask::question(current, line.question, needs_owner),
         goal,
     })
 }
@@ -294,7 +312,15 @@ pub fn decide_task(
     line.id = line.id.trim().into();
     check_task_line(&line)?;
     let current = channel.tasks.get(&task_key(&line.id));
-    let mut line = follow::as_follower(current, line);
+    let late = owner_ask::too_late(current, &line);
+    // A follower's call changes nothing else, but one that asks or answers does.
+    let mut line = if line.question.is_some() || line.choice.is_some() {
+        owner_ask::settled(current, line)
+    } else {
+        follow::as_follower(current, line)
+    };
+    // An answer became the note, which has the limit of any other text.
+    check_goal_line(&line.goal)?;
     let unchanged = |held_by: Option<&str>| {
         current.map(|task| TaskDecision {
             task: task.clone(),
@@ -307,7 +333,7 @@ pub fn decide_task(
     };
     let refiled = filed && line.follow.is_none() && current.is_some_and(|task| task.goal.state.open());
     let holder = held_by(channel, current, &line, clock.now_ms);
-    if (refiled || holder.is_some() || follow::missed(current, &line))
+    if (refiled || holder.is_some() || late || follow::missed(current, &line))
         && let Some(answer) = unchanged(holder)
     {
         return Ok(answer);
@@ -393,6 +419,8 @@ pub fn decide_task(
         write(vec![to], Tag::Important, &text, &format!("{}-{n}", clock.new_id))
     });
     let starts: Vec<String> = starts.collect();
+    let owner = owner_ask::mail(channel, topic, (current, &next), &from, &told, clock.now_ms);
+    let owner = owner.and_then(|(to, text)| write(to, Tag::Important, &text, &format!("{}-owner", clock.new_id)));
     let news = news.and_then(|(to, text)| write(to, Tag::Important, &text, &format!("{}-news", clock.new_id)));
     // The worker is at it already; this can wait until its chat is awake.
     let first = follow::first_follower(topic, current, &next).filter(|(to, _)| post.is_none() && *to != from);
@@ -408,7 +436,7 @@ pub fn decide_task(
         told: if news.is_some() { told } else { vec![] },
         // The change comes last: if the write breaks off, the call is repeated
         // and a letter comes twice, but none is lost.
-        line: Some(post.into_iter().chain(starts).chain(news).chain(first).chain([written]).collect::<Vec<_>>().join("\n")),
+        line: Some(post.into_iter().chain(starts).chain(news).chain(owner).chain(first).chain([written]).collect::<Vec<_>>().join("\n")),
     })
 }
 

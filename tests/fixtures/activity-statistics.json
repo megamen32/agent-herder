@@ -1,0 +1,727 @@
+{
+  "schemaVersion": 3,
+  "generatedAt": "2026-12-28T12:00:00.000Z",
+  "windowDays": 30,
+  "source": {
+    "caveatRu": "Статистика объединяет успешно завершённые вызовы инструментов Codex, OpenCode и ZCode. Недоступный источник не считается нулевой активностью."
+  },
+  "sample": {
+    "sessionFiles": 4,
+    "sessionsWithPatches": 4,
+    "toolCalls": 6,
+    "patchCalls": 6,
+    "pathWriteEvents": 6,
+    "repeatedFileSeries": 2
+  },
+  "activityGaps": {
+    "count": 2,
+    "percentilesSec": {
+      "p50": 60.0,
+      "p75": 80.0,
+      "p90": 92.0,
+      "p95": 96.0,
+      "p99": 99.2
+    },
+    "coverage": [
+      {
+        "seconds": 30,
+        "percent": 50.0
+      },
+      {
+        "seconds": 60,
+        "percent": 50.0
+      },
+      {
+        "seconds": 120,
+        "percent": 100.0
+      },
+      {
+        "seconds": 180,
+        "percent": 100.0
+      },
+      {
+        "seconds": 300,
+        "percent": 100.0
+      }
+    ],
+    "histogram": [
+      {
+        "label": "≤30 с",
+        "percent": 50.0
+      },
+      {
+        "label": "30–60 с",
+        "percent": 0.0
+      },
+      {
+        "label": "1–2 мин",
+        "percent": 50.0
+      },
+      {
+        "label": "2–3 мин",
+        "percent": 0.0
+      },
+      {
+        "label": "3–5 мин",
+        "percent": 0.0
+      },
+      {
+        "label": "5–15 мин",
+        "percent": 0.0
+      },
+      {
+        "label": "15–60 мин",
+        "percent": 0.0
+      },
+      {
+        "label": ">60 мин",
+        "percent": 0.0
+      }
+    ]
+  },
+  "sameFileRevisits": {
+    "count": 2,
+    "percentilesSec": {
+      "p50": 60.0,
+      "p75": 80.0,
+      "p90": 92.0,
+      "p95": 96.0,
+      "p99": 99.2
+    },
+    "coverage": [
+      {
+        "seconds": 30,
+        "percent": 50.0
+      },
+      {
+        "seconds": 60,
+        "percent": 50.0
+      },
+      {
+        "seconds": 120,
+        "percent": 100.0
+      },
+      {
+        "seconds": 180,
+        "percent": 100.0
+      },
+      {
+        "seconds": 300,
+        "percent": 100.0
+      }
+    ],
+    "histogram": [
+      {
+        "label": "≤30 с",
+        "percent": 50.0
+      },
+      {
+        "label": "30–60 с",
+        "percent": 0.0
+      },
+      {
+        "label": "1–2 мин",
+        "percent": 50.0
+      },
+      {
+        "label": "2–3 мин",
+        "percent": 0.0
+      },
+      {
+        "label": "3–5 мин",
+        "percent": 0.0
+      },
+      {
+        "label": "5–15 мин",
+        "percent": 0.0
+      },
+      {
+        "label": "15–60 мин",
+        "percent": 0.0
+      },
+      {
+        "label": ">60 мин",
+        "percent": 0.0
+      }
+    ]
+  },
+  "recommendation": {
+    "inactivityLeaseSec": 105
+  },
+  "deep": {
+    "sessions": 4,
+    "tokenCoveragePercent": 75.0,
+    "modelCoveragePercent": 100.0,
+    "durationCoveragePercent": 100.0,
+    "tokens": {
+      "count": 3,
+      "mean": 680.6666666666666,
+      "median": 1000.0,
+      "p95": 1000.0
+    },
+    "durationSec": {
+      "count": 4,
+      "mean": 148.75,
+      "median": 27.5,
+      "p95": 466.49999999999983
+    },
+    "models": [
+      {
+        "name": "gpt-6-luna",
+        "count": 2
+      },
+      {
+        "name": "GLM-5.4",
+        "count": 1
+      },
+      {
+        "name": "gpt-6-astra",
+        "count": 1
+      }
+    ],
+    "sessionsByDay": [
+      {
+        "day": "2026-12-08",
+        "count": 1
+      },
+      {
+        "day": "2026-12-28",
+        "count": 3
+      }
+    ]
+  },
+  "byHarness": [
+    {
+      "harness": "codex",
+      "source": {
+        "state": "ready"
+      },
+      "sample": {
+        "sessionFiles": 2,
+        "sessionsWithPatches": 2,
+        "toolCalls": 3,
+        "patchCalls": 3,
+        "pathWriteEvents": 3,
+        "repeatedFileSeries": 1
+      },
+      "activityGaps": {
+        "count": 1,
+        "percentilesSec": {
+          "p50": 20.0,
+          "p75": 20.0,
+          "p90": 20.0,
+          "p95": 20.0,
+          "p99": 20.0
+        },
+        "coverage": [
+          {
+            "seconds": 30,
+            "percent": 100.0
+          },
+          {
+            "seconds": 60,
+            "percent": 100.0
+          },
+          {
+            "seconds": 120,
+            "percent": 100.0
+          },
+          {
+            "seconds": 180,
+            "percent": 100.0
+          },
+          {
+            "seconds": 300,
+            "percent": 100.0
+          }
+        ],
+        "histogram": [
+          {
+            "label": "≤30 с",
+            "percent": 100.0
+          },
+          {
+            "label": "30–60 с",
+            "percent": 0.0
+          },
+          {
+            "label": "1–2 мин",
+            "percent": 0.0
+          },
+          {
+            "label": "2–3 мин",
+            "percent": 0.0
+          },
+          {
+            "label": "3–5 мин",
+            "percent": 0.0
+          },
+          {
+            "label": "5–15 мин",
+            "percent": 0.0
+          },
+          {
+            "label": "15–60 мин",
+            "percent": 0.0
+          },
+          {
+            "label": ">60 мин",
+            "percent": 0.0
+          }
+        ]
+      },
+      "sameFileRevisits": {
+        "count": 1,
+        "percentilesSec": {
+          "p50": 20.0,
+          "p75": 20.0,
+          "p90": 20.0,
+          "p95": 20.0,
+          "p99": 20.0
+        },
+        "coverage": [
+          {
+            "seconds": 30,
+            "percent": 100.0
+          },
+          {
+            "seconds": 60,
+            "percent": 100.0
+          },
+          {
+            "seconds": 120,
+            "percent": 100.0
+          },
+          {
+            "seconds": 180,
+            "percent": 100.0
+          },
+          {
+            "seconds": 300,
+            "percent": 100.0
+          }
+        ],
+        "histogram": [
+          {
+            "label": "≤30 с",
+            "percent": 100.0
+          },
+          {
+            "label": "30–60 с",
+            "percent": 0.0
+          },
+          {
+            "label": "1–2 мин",
+            "percent": 0.0
+          },
+          {
+            "label": "2–3 мин",
+            "percent": 0.0
+          },
+          {
+            "label": "3–5 мин",
+            "percent": 0.0
+          },
+          {
+            "label": "5–15 мин",
+            "percent": 0.0
+          },
+          {
+            "label": "15–60 мин",
+            "percent": 0.0
+          },
+          {
+            "label": ">60 мин",
+            "percent": 0.0
+          }
+        ]
+      },
+      "deep": {
+        "sessions": 2,
+        "tokenCoveragePercent": 50.0,
+        "modelCoveragePercent": 100.0,
+        "durationCoveragePercent": 100.0,
+        "tokens": {
+          "count": 1,
+          "mean": 1000.0,
+          "median": 1000.0,
+          "p95": 1000.0
+        },
+        "durationSec": {
+          "count": 2,
+          "mean": 27.5,
+          "median": 27.5,
+          "p95": 47.75
+        },
+        "models": [
+          {
+            "name": "gpt-6-astra",
+            "count": 1
+          },
+          {
+            "name": "gpt-6-luna",
+            "count": 1
+          }
+        ],
+        "sessionsByDay": [
+          {
+            "day": "2026-12-28",
+            "count": 2
+          }
+        ]
+      }
+    },
+    {
+      "harness": "opencode",
+      "source": {
+        "state": "ready"
+      },
+      "sample": {
+        "sessionFiles": 1,
+        "sessionsWithPatches": 1,
+        "toolCalls": 2,
+        "patchCalls": 2,
+        "pathWriteEvents": 2,
+        "repeatedFileSeries": 1
+      },
+      "activityGaps": {
+        "count": 1,
+        "percentilesSec": {
+          "p50": 100.0,
+          "p75": 100.0,
+          "p90": 100.0,
+          "p95": 100.0,
+          "p99": 100.0
+        },
+        "coverage": [
+          {
+            "seconds": 30,
+            "percent": 0.0
+          },
+          {
+            "seconds": 60,
+            "percent": 0.0
+          },
+          {
+            "seconds": 120,
+            "percent": 100.0
+          },
+          {
+            "seconds": 180,
+            "percent": 100.0
+          },
+          {
+            "seconds": 300,
+            "percent": 100.0
+          }
+        ],
+        "histogram": [
+          {
+            "label": "≤30 с",
+            "percent": 0.0
+          },
+          {
+            "label": "30–60 с",
+            "percent": 0.0
+          },
+          {
+            "label": "1–2 мин",
+            "percent": 100.0
+          },
+          {
+            "label": "2–3 мин",
+            "percent": 0.0
+          },
+          {
+            "label": "3–5 мин",
+            "percent": 0.0
+          },
+          {
+            "label": "5–15 мин",
+            "percent": 0.0
+          },
+          {
+            "label": "15–60 мин",
+            "percent": 0.0
+          },
+          {
+            "label": ">60 мин",
+            "percent": 0.0
+          }
+        ]
+      },
+      "sameFileRevisits": {
+        "count": 1,
+        "percentilesSec": {
+          "p50": 100.0,
+          "p75": 100.0,
+          "p90": 100.0,
+          "p95": 100.0,
+          "p99": 100.0
+        },
+        "coverage": [
+          {
+            "seconds": 30,
+            "percent": 0.0
+          },
+          {
+            "seconds": 60,
+            "percent": 0.0
+          },
+          {
+            "seconds": 120,
+            "percent": 100.0
+          },
+          {
+            "seconds": 180,
+            "percent": 100.0
+          },
+          {
+            "seconds": 300,
+            "percent": 100.0
+          }
+        ],
+        "histogram": [
+          {
+            "label": "≤30 с",
+            "percent": 0.0
+          },
+          {
+            "label": "30–60 с",
+            "percent": 0.0
+          },
+          {
+            "label": "1–2 мин",
+            "percent": 100.0
+          },
+          {
+            "label": "2–3 мин",
+            "percent": 0.0
+          },
+          {
+            "label": "3–5 мин",
+            "percent": 0.0
+          },
+          {
+            "label": "5–15 мин",
+            "percent": 0.0
+          },
+          {
+            "label": "15–60 мин",
+            "percent": 0.0
+          },
+          {
+            "label": ">60 мин",
+            "percent": 0.0
+          }
+        ]
+      },
+      "deep": {
+        "sessions": 1,
+        "tokenCoveragePercent": 100.0,
+        "modelCoveragePercent": 100.0,
+        "durationCoveragePercent": 100.0,
+        "tokens": {
+          "count": 1,
+          "mean": 1000.0,
+          "median": 1000.0,
+          "p95": 1000.0
+        },
+        "durationSec": {
+          "count": 1,
+          "mean": 540.0,
+          "median": 540.0,
+          "p95": 540.0
+        },
+        "models": [
+          {
+            "name": "gpt-6-luna",
+            "count": 1
+          }
+        ],
+        "sessionsByDay": [
+          {
+            "day": "2026-12-28",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "harness": "zcode",
+      "source": {
+        "state": "ready"
+      },
+      "sample": {
+        "sessionFiles": 1,
+        "sessionsWithPatches": 1,
+        "toolCalls": 1,
+        "patchCalls": 1,
+        "pathWriteEvents": 1,
+        "repeatedFileSeries": 0
+      },
+      "activityGaps": {
+        "count": 0,
+        "percentilesSec": {
+          "p50": 0.0,
+          "p75": 0.0,
+          "p90": 0.0,
+          "p95": 0.0,
+          "p99": 0.0
+        },
+        "coverage": [
+          {
+            "seconds": 30,
+            "percent": 0.0
+          },
+          {
+            "seconds": 60,
+            "percent": 0.0
+          },
+          {
+            "seconds": 120,
+            "percent": 0.0
+          },
+          {
+            "seconds": 180,
+            "percent": 0.0
+          },
+          {
+            "seconds": 300,
+            "percent": 0.0
+          }
+        ],
+        "histogram": [
+          {
+            "label": "≤30 с",
+            "percent": 0.0
+          },
+          {
+            "label": "30–60 с",
+            "percent": 0.0
+          },
+          {
+            "label": "1–2 мин",
+            "percent": 0.0
+          },
+          {
+            "label": "2–3 мин",
+            "percent": 0.0
+          },
+          {
+            "label": "3–5 мин",
+            "percent": 0.0
+          },
+          {
+            "label": "5–15 мин",
+            "percent": 0.0
+          },
+          {
+            "label": "15–60 мин",
+            "percent": 0.0
+          },
+          {
+            "label": ">60 мин",
+            "percent": 0.0
+          }
+        ]
+      },
+      "sameFileRevisits": {
+        "count": 0,
+        "percentilesSec": {
+          "p50": 0.0,
+          "p75": 0.0,
+          "p90": 0.0,
+          "p95": 0.0,
+          "p99": 0.0
+        },
+        "coverage": [
+          {
+            "seconds": 30,
+            "percent": 0.0
+          },
+          {
+            "seconds": 60,
+            "percent": 0.0
+          },
+          {
+            "seconds": 120,
+            "percent": 0.0
+          },
+          {
+            "seconds": 180,
+            "percent": 0.0
+          },
+          {
+            "seconds": 300,
+            "percent": 0.0
+          }
+        ],
+        "histogram": [
+          {
+            "label": "≤30 с",
+            "percent": 0.0
+          },
+          {
+            "label": "30–60 с",
+            "percent": 0.0
+          },
+          {
+            "label": "1–2 мин",
+            "percent": 0.0
+          },
+          {
+            "label": "2–3 мин",
+            "percent": 0.0
+          },
+          {
+            "label": "3–5 мин",
+            "percent": 0.0
+          },
+          {
+            "label": "5–15 мин",
+            "percent": 0.0
+          },
+          {
+            "label": "15–60 мин",
+            "percent": 0.0
+          },
+          {
+            "label": ">60 мин",
+            "percent": 0.0
+          }
+        ]
+      },
+      "deep": {
+        "sessions": 1,
+        "tokenCoveragePercent": 100.0,
+        "modelCoveragePercent": 100.0,
+        "durationCoveragePercent": 100.0,
+        "tokens": {
+          "count": 1,
+          "mean": 42.0,
+          "median": 42.0,
+          "p95": 42.0
+        },
+        "durationSec": {
+          "count": 1,
+          "mean": 0.0,
+          "median": 0.0,
+          "p95": 0.0
+        },
+        "models": [
+          {
+            "name": "GLM-5.4",
+            "count": 1
+          }
+        ],
+        "sessionsByDay": [
+          {
+            "day": "2026-12-08",
+            "count": 1
+          }
+        ]
+      }
+    }
+  ]
+}

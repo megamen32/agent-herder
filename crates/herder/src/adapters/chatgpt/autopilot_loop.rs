@@ -14,8 +14,8 @@ pub const MAX_CORRECTIONS: usize = 60;
 pub const MAX_SAME_RESULTS: usize = 3;
 /// Turns in a row that end without a final answer and are only told to go on; at the next one the run pauses and asks.
 pub const MAX_BROKEN_TURNS: usize = 3;
-/// Turns in a row without a tool call that are only told to call; the next one goes to the leader.
-pub const MAX_IDLE_TURNS: usize = 4;
+/// Turns in a row without a tool call, in a chat that has worked before, that are only told to call; the next one goes to the leader.
+pub const MAX_IDLE_TURNS: usize = 1;
 /// What the executor is told after a turn without a tool call.
 pub const CALL_NOW: &str = "В прошлом ходе не было ни одного вызова инструмента. Вызови его сейчас и ответь по его результату.";
 /// What the executor is told when its turn broke off.

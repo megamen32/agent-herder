@@ -33,6 +33,6 @@ Existing sign-ins are used; herder never signs in anew.
 | Claude | `HERDER_CLAUDE_WEB_CONFIG_DIRS`, `HERDER_CLAUDE_WEB_CONFIG_DIR`, `~/.claude`; the CLI renews an expired token |
 | ChatGPT (Codex) | Codex CLI, OpenCodex, OmniRoute connections through its local API |
 | Z.AI | herder's own key or the OpenCode one, OmniRoute `glm` connections |
-| MiniMax | MiniMax Code sign-in (`~/.minimax`); the plan's API key cannot see the cards |
+| MiniMax | MiniMax Code sign-in (`~/.minimax`), renewed by herder the way MiniMax Code does it, because the token lives twelve hours; the plan's API key cannot see the cards |
 
 The journal is `~/.local/state/agent-herder/limit-resets/journal.json` (`AGENT_HERDER_LIMIT_RESETS_FILE`). It holds no tokens. If it cannot be read, nothing is spent.

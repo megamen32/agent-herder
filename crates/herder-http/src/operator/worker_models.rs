@@ -42,6 +42,7 @@ pub(super) fn routes(store: Store) -> Router {
     Router::new()
         .route("/api/settings/worker-models", get(read).put(write))
         .route("/api/settings/worker-models/limits", get(limits))
+        .route("/api/settings/worker-models/lessons", get(lessons))
         .with_state(store)
 }
 
@@ -85,6 +86,14 @@ async fn limits(State(store): State<Store>) -> Answer {
     Ok(Json(
         json!({"limits":limits,"checkedAt":snapshot["checkedAt"]}),
     ))
+}
+
+/// Every lesson with the items that were given it and those that were not.
+async fn lessons(State(store): State<Store>) -> Answer {
+    let store = store.ok_or_else(unavailable)?;
+    let compared = herder::application::coordination::lessons::comparison(&store)
+        .map_err(|_| unavailable())?;
+    Ok(Json(json!({ "lessons": compared })))
 }
 
 async fn write(

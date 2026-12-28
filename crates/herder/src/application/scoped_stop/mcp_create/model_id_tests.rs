@@ -1,4 +1,7 @@
-    use super::{first_message_settings, model_accepted, valid_owner_model};
+    use super::{
+        EffortRefusal, REASONING_EFFORTS, effort_without_owner_error, first_message_settings, model_accepted,
+        reasoning_effort_refusal, unknown_effort_error, valid_owner_model,
+    };
     use crate::domain::turn_settings::TurnSettings;
     #[test]
     fn provider_qualified_model_ids_are_valid() {
@@ -40,4 +43,29 @@
         ] {
             assert_eq!(model_accepted(owner, per_send, model), expected, "{owner} {per_send} {model}");
         }
+    }
+    #[test]
+    fn reasoning_effort_is_decided_from_one_list_of_accepted_values() {
+        for effort in REASONING_EFFORTS {
+            assert_eq!(reasoning_effort_refusal(true, Some(effort)), None, "{effort}");
+        }
+        for (has_owner, effort, expected) in [
+            (true, None, None),
+            (false, None, None),
+            (true, Some("turbo"), Some(EffortRefusal::Unknown)),
+            (true, Some(""), Some(EffortRefusal::Unknown)),
+            (true, Some("LOW"), Some(EffortRefusal::Unknown)),
+            (false, Some("low"), Some(EffortRefusal::InstanceTakesNoEffort)),
+            (false, Some("turbo"), Some(EffortRefusal::InstanceTakesNoEffort)),
+        ] {
+            assert_eq!(reasoning_effort_refusal(has_owner, effort), expected, "{has_owner} {effort:?}");
+        }
+    }
+    #[test]
+    fn an_effort_refusal_names_the_accepted_values_or_says_there_are_none() {
+        let unknown = unknown_effort_error().structured_content.unwrap();
+        assert_eq!(unknown["code"], "invalid_reasoning_effort");
+        assert_eq!(unknown["expected"], serde_json::json!(REASONING_EFFORTS));
+        let without = effort_without_owner_error().structured_content.unwrap();
+        assert_eq!(without["expected"], serde_json::json!(["this instance takes no reasoning effort"]));
     }

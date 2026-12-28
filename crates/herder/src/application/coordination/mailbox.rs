@@ -14,6 +14,7 @@ use super::mailbox_address::{self, JoinExtras};
 use super::mailbox_session::{canonical, rebind, wake_json};
 use super::mailbox_session::asleep;
 use super::channel::address::local_to;
+use super::letter_judge::judged;
 use super::mailbox_view::{Ask, needs_introduction, read_line, read_view};
 #[cfg(unix)]
 use super::channel_store::ChannelStore;
@@ -113,6 +114,9 @@ pub fn topic_link(base: &str, topic: &str, key: &str) -> String {
 /// Told to the writer of a letter that may not wake its reader.
 const MAY_WAIT: &str = "this letter wakes nobody: it comes with the reader's next letter that does, or in a few hours. That is right for almost every \
 letter. Only if something the reader uses is broken, tag it important; only if your work stands still without the answer, tag it question";
+
+const MAY_BE_JUDGED: &str = "a free model first looks whether the reader has to see this now; if not, it comes with the reader's next letter or in a \
+few hours. If that is wrong, send it again as important with replyTo set to this letter: that wakes the reader";
 
 /// How to use the mailbox, for tool results and link pages alike.
 pub fn guide(topic: &str, link: Option<&str>, file: &str) -> String {
@@ -257,7 +261,7 @@ pub fn post_outcome(
             let wakes = woken_by(channel, &post);
             let may_wait = wakes.iter().any(|id| can_wait(channel, id, &post));
             let mut sent = json!({
-                "wakes": wakes,
+                "wakes": &wakes,
                 "post": post_json(&post),
                 "duplicate": false,
             });
@@ -267,6 +271,8 @@ pub fn post_outcome(
             }
             if may_wait {
                 sent["mayWait"] = json!(MAY_WAIT);
+            } else if !wakes.is_empty() && !judged(channel, &[&post], |_| false).is_empty() {
+                sent["mayWait"] = json!(MAY_BE_JUDGED);
             }
             Outcome {
                 line: Some(line),
@@ -393,7 +399,7 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context) ->
                     "topic": topic,
                     "lastSeq": channel.last_seq,
                     "lastAt": channel.posts.last().and_then(|post| post.at.clone()),
-                    "members": channel.members.keys().collect::<Vec<_>>(),
+                    "members": channel.members.len(),
                     "unread": args.me.as_deref().map(|me| unread_for(&channel, me, ctx.now_ms).len()),
                 });
                 let roles = mailbox_address::roles_json(&channel, ctx.now_ms);

@@ -463,7 +463,7 @@ export function UnfinishedPage(): React.ReactElement {
 /** Общее дело темы: его кидают из любого чата, а агенты разбирают. */
 export type SharedTask = {
   topic: string; id: string; text: string; state: string; at?: string; area?: string; assignee?: string;
-  note?: string; check?: string; needsOwner?: boolean; left: number;
+  note?: string; check?: string; needsOwner?: boolean; question?: { text: string; options?: string[] }; left: number;
   due?: string; standing?: string; after?: string[];
 };
 export type SharedTasksAnswer = { tasks: SharedTask[]; failed: string[] };
@@ -475,7 +475,8 @@ export type Group = typeof GROUPS[number];
 export function groupOf(task: SharedTask): Group | null {
   if (task.state === "cancelled") return null;
   if (task.state === "done") return "Готово за неделю";
-  if (task.needsOwner) return "Нужен ты";
+  // Без вопроса владельцу решать нечего: дело разбирает координатор проекта.
+  if (task.needsOwner) return task.question ? "Нужен ты" : "Застряло";
   if (task.state === "blocked") return "Застряло";
   if (task.standing === "later" || task.standing === "after") return "Отложено";
   return task.state === "open" ? "Никто не взял" : "Чинят";
@@ -512,6 +513,7 @@ function TaskRow({ task }: { task: SharedTask }) {
       {task.standing === "after" && <span>После: {task.after?.join(", ")}</span>}
       {task.left > 0 && <span>Осталось пунктов: {task.left}</span>}
     </p>
+    {task.question && <p className="shared-task-note"><strong>{task.question.text}</strong></p>}
     {task.note && <p className="shared-task-note">{task.note}</p>}
   </li>;
 }

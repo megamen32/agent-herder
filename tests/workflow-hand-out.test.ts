@@ -77,7 +77,7 @@ test("repair a conflict and finish after the fake GitHub reports green", async (
 test("stop after two repairs", async () => {
   const { answer, asked } = await follow(Array(3).fill(bad), [done, done, done]);
   expect(asked).toHaveLength(3);
-  expect(answer).toMatchObject({ outcome: "not_done", result: expect.stringContaining(failure) });
+  expect(answer).toMatchObject({ outcome: "not_done", result: expect.stringContaining(failure), again: 2 });
 });
 
 test("three consecutive read failures leave the item done", async () => {
@@ -94,7 +94,7 @@ test("pending checks time out after 90 minutes", async () => {
 
 test("without a PR the original answer passes straight through", async () => {
   const answer = { outcome: "done", result: "checked" };
-  expect((await run(["a"], [answer])).sets[1].answer).toEqual(answer);
+  expect((await run(["a"], [answer])).sets[1].answer).toEqual({ ...answer, again: 0 });
 });
 
 /** Runs the workflow on one topic; `answers` are what the models say, an Error is an ask that failed. */
@@ -130,7 +130,7 @@ test("an item is taken, tried twice in its folder and answered", async () => {
   expect(asked[1].prompt).toContain("tests fail");
   expect(sets).toEqual([
     { topic: "p", me: "herder-hands-1", id: "a", state: "active" },
-    { topic: "p", me: "herder-hands-1", id: "a", answer: { outcome: "done", result: "PR 8" } },
+    { topic: "p", me: "herder-hands-1", id: "a", answer: { outcome: "done", result: "PR 8", again: 1 } },
   ]);
 });
 

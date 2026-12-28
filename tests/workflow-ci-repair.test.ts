@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
-import main, { decide, on, prefix, pullOf, pullStep, recovered, repairText, type Run } from "../crates/herder/workflows/ci-repair.js";
+import main, { decide, on, prefix, pullOf, pullStep, recovered, repairText, withPulls, type Run } from "../crates/herder/workflows/ci-repair.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -28,7 +28,19 @@ test.each([
   ["two repairs did not help", {}, [], { "ci-app-7-": [time - day, time - 2 * day] }, "stuck"],
   ["old repairs are forgotten", {}, [], { "ci-app-7-": [time - 4 * day, time - 5 * day] }, "repair"],
 ] as [string, Partial<Run>, any[], any, string][])("%s", (_, over, items, tries, step) => {
-  expect(decide({ ...run, ...over }, items, tries, time)).toBe(step);
+  expect(decide({ ...run, ...over }, items, tries, {}, time)).toBe(step);
+});
+
+test("a schedule that keeps failing is repaired, not rerun for ever", () => {
+  const next = { ...run, run: 56, attempt: 1, event: "schedule" };
+  expect(decide(next, [], {}, { "ci-app-7-": [time - 7200000] }, time)).toBe("repair");
+  expect(decide(next, [], {}, { "ci-app-7-": [time - 4 * day] }, time)).toBe("rerun");
+});
+
+test("a new red run waits while the repair is not merged", () => {
+  const url = "https://github.com/me/App/pull/9", done = [item("ci-app-7-50.2", "done", { note: url })];
+  expect(decide(run, withPulls(done, []), {}, {}, time)).toBe("leave");
+  expect(decide(run, withPulls(done, [url]), {}, {}, time)).toBe("repair");
 });
 
 test("only waiting items of readable repositories close when green", () => {
