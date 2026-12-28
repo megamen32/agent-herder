@@ -122,7 +122,7 @@ pub fn has_new_words(
         return false;
     }
     if !is_over(status, woken_at_ms) {
-        return true;
+        return last_activity_ms.is_none_or(|previous| activity > previous);
     }
     last_activity_ms.is_none_or(|previous| activity > previous || was_running)
 }
