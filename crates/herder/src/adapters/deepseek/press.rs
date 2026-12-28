@@ -64,7 +64,7 @@ impl DeepSeekReader {
     }
     /// The model may still ask for a call in this tab.
     pub(crate) fn tools_run(&self) -> bool {
-        self.tools.is_some()
+        self.tools.is_some() || self.observing_owner()
     }
 
     /// Presses the call that waits for it, if there is one.
@@ -73,8 +73,8 @@ impl DeepSeekReader {
     }
 
     async fn tool_tick(&mut self) {
-        let Some(watch) = self.tools else { return };
         if !matches!(self.ready_screen().await, Ok(true)) { return; }
+        let Some(watch) = self.tools else { return };
         if self.snapshot().await.is_err() { return; }
         let aimed = self.aim().await;
         self.tools = match watch.after(aimed) {

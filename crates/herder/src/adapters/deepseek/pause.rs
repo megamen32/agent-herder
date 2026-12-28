@@ -43,6 +43,24 @@ fn load(account: &str, name: &str) -> Option<Value> {
     serde_json::from_slice(&fs::read(pace::path(account).ok()?.with_extension(name)).ok()?).ok()
 }
 
+fn notice_due(ended: &Value, reason: &str, notified: bool, now: u64) -> bool {
+    !notified
+        && ended[reason]
+            .as_u64()
+            .is_none_or(|at| now.saturating_sub(at) >= 15_000)
+}
+
+// Serialize the transition across runners. Never hold this lock during CDP or notice delivery.
+fn owner_lock(path: &std::path::Path) -> io::Result<fs::File> {
+    fs::create_dir_all(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    let lock = fs::File::options()
+        .create(true)
+        .append(true)
+        .open(path.with_extension("owner-lock"))?;
+    lock.try_lock().map_err(io::Error::other)?;
+    Ok(lock)
+}
+
 fn task_state(step: &Step) -> Option<&'static str> {
     matches!(step, Step::Failed).then_some("failed")
 }
@@ -79,6 +97,54 @@ pub(crate) fn status(account: &str, chat: &str) -> Option<Value> {
 }
 
 impl DeepSeekReader {
+    pub(super) fn observing_owner(&self) -> bool {
+        self.returning.is_some()
+            || load(&self.account_scope, "owner")
+                .is_some_and(|wait| wait["target"] == self.identity().target_id)
+    }
+
+    fn claim_notice(
+        &self,
+        path: &std::path::Path,
+        reason: &str,
+        now: u64,
+    ) -> io::Result<Option<(String, u64)>> {
+        let _lock = owner_lock(path)?;
+        let active = load(&self.account_scope, "owner");
+        let mut wait = match active {
+            Some(wait) if wait["reason"] != reason || wait["notified"] != false => return Ok(None),
+            Some(wait) => wait,
+            None => {
+                json!({"reason":reason,"since":now,"until":null,"chat":self.route,"target":self.identity().target_id})
+            }
+        };
+        let ended = load(&self.account_scope, "ended").unwrap_or_default();
+        let due = notice_due(&ended, reason, wait["notified"] == true, now);
+        if wait["notified"] != due {
+            wait["notified"] = json!(due);
+            pace::save(path, &wait)?;
+        }
+        Ok(due.then(|| {
+            (
+                wait["chat"].as_str().unwrap_or_default().to_owned(),
+                wait["since"].as_u64().unwrap_or(now),
+            )
+        }))
+    }
+
+    fn end_owner(&self, path: &std::path::Path, owner: &Value, now: u64) -> io::Result<()> {
+        let _lock = owner_lock(path)?;
+        if load(&self.account_scope, "owner").as_ref() != Some(owner) {
+            return Ok(());
+        }
+        if owner["notified"] != false {
+            let mut ended = load(&self.account_scope, "ended").unwrap_or_else(|| json!({}));
+            ended[owner["reason"].as_str().ok_or(io::ErrorKind::InvalidData)?] = json!(now);
+            pace::save(&path.with_extension("ended"), &ended)?;
+        }
+        fs::remove_file(path)
+    }
+
     fn record(&self, reason: &str, since: u64, until: Option<u64>) -> io::Result<()> {
         let name = wait_file(&self.route);
         let path = pace::path(&self.account_scope)?.with_extension(&name);
@@ -177,23 +243,16 @@ impl DeepSeekReader {
             return self.return_after_login(&screen).await;
         }
         if let Step::Owner(reason) = step {
-            if owner.is_none() {
-                let wait = json!({"reason":reason,"since":now,"until":null,"chat":self.route,"target":self.identity().target_id});
-                let dir = path.parent().ok_or(Error::InvalidResponse)?;
-                fs::create_dir_all(dir).map_err(|_| Error::InvalidResponse)?;
-                let mut tmp =
-                    tempfile::NamedTempFile::new_in(dir).map_err(|_| Error::InvalidResponse)?;
-                serde_json::to_writer(&mut tmp, &wait).map_err(|_| Error::InvalidResponse)?;
-                match tmp.persist_noclobber(&path) {
-                    Ok(_) => crate::adapters::browser::notify_deepseek(
-                        &self.identity().node_id,
-                        &self.route,
-                        reason,
-                        now,
-                    ),
-                    Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => (),
-                    Err(_) => return Err(Error::InvalidResponse),
-                }
+            if let Some((chat, since)) = self
+                .claim_notice(&path, reason, now)
+                .map_err(|_| Error::InvalidResponse)?
+            {
+                crate::adapters::browser::notify_deepseek(
+                    &self.identity().node_id,
+                    &chat,
+                    reason,
+                    since,
+                );
             }
             return Ok(false);
         }
@@ -207,8 +266,10 @@ impl DeepSeekReader {
             if self.check_scope().await.is_err() {
                 return Ok(false);
             }
-            if load(&self.account_scope, "owner").as_ref() == Some(&owner) {
-                fs::remove_file(path).map_err(|_| Error::InvalidResponse)?;
+            self.end_owner(&path, &owner, now)
+                .map_err(|_| Error::InvalidResponse)?;
+            if load(&self.account_scope, "owner").is_some() {
+                return Ok(false);
             }
         }
         if let Some((route, left)) = &self.returning {
@@ -268,6 +329,29 @@ impl DeepSeekReader {
         }
         Ok(false)
     }
+}
+
+#[test]
+fn notice_grace_is_per_event_and_does_not_extend_on_a_stale_redraw() {
+    for reason in ["captcha", "sign_in"] {
+        let ended = json!({(reason):100_000});
+        for (now, notified, expected) in [
+            (100_250, false, false),
+            (114_999, false, false),
+            (115_000, false, true),
+            (115_001, true, false),
+            (200_000, false, true),
+        ] {
+            assert_eq!(notice_due(&ended, reason, notified, now), expected);
+        }
+    }
+    assert!(notice_due(
+        &json!({"captcha":100_000}),
+        "sign_in",
+        false,
+        100_250
+    ));
+    assert!(notice_due(&Value::Null, "captcha", false, 0));
 }
 
 #[test]
