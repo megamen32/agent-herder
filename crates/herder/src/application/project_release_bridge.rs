@@ -32,6 +32,7 @@ pub use types::*;
 mod bridge_open;
 mod bridge_resources;
 mod bridge_status;
+mod acquire_decide;
 mod bridge_guard;
 mod helpers;
 pub use helpers::*;
