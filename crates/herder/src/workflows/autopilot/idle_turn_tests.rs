@@ -67,9 +67,10 @@ fn table_every_other_turn_goes_to_the_leader() {
     for (name, tools, mention, idle_turns) in [
         ("the turn called a tool", Some(true), Some("gptadmin"), 0),
         ("the read does not know", None, Some("gptadmin"), 0),
-        ("the word did not help", Some(false), Some("gptadmin"), usize::MAX),
     ] {
         let (sent, phase, asked) = after_turn(tools, mention, idle_turns);
         assert!(sent.is_empty() && asked && matches!(phase, Phase::Reviewing { .. }), "{name}: {sent:?} {phase:?}");
     }
+    let (sent, phase, asked) = after_turn(Some(false), Some("gptadmin"), usize::MAX);
+    assert_eq!((sent.len(), phase, asked), (1, Phase::Waiting, false));
 }
