@@ -58,7 +58,7 @@ pub(in super::super) fn registered_corpus(
     policy: &OwnerPolicy,
     instance: &InstanceRef,
 ) -> ReadResult<Corpus> {
-    registered_corpus_with_limit(identity, policy, instance, CORPUS_LIMIT, None)
+    registered_corpus_with_limit(identity, policy, instance, REGISTRY_LIMIT, None)
 }
 pub(in super::super) fn registered_corpus_with_limit(
     identity: &ConnectionIdentity,
@@ -377,7 +377,7 @@ pub(in super::super) fn codex_registered_list(
         None,
         scope.as_deref(),
         parent.as_deref(),
-        CODEX_CORPUS_LIMIT,
+        REGISTRY_LIMIT,
         |corpus| {
             let mut rows = BTreeMap::new();
             // One thread read costs a few milliseconds. The budget grows with

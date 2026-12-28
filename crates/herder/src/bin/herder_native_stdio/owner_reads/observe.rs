@@ -101,7 +101,7 @@ fn observe_native<E>(
     if corpus.sessions.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let response = native("listSessions", json!({"options":{"limit":CORPUS_LIMIT.max(corpus.sessions.len())}}))
+    let response = native("listSessions", json!({"options":{"limit":NATIVE_PAGE.max(corpus.sessions.len())}}))
         .map_err(ObservationError::Native)?;
     let rows = response.as_array().ok_or(ObservationError::Invalid("invalid_source_response"))?;
     let registered = corpus.sessions.iter().map(|(_, address)| address.native_session_id.as_str()).collect();
