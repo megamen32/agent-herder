@@ -72,7 +72,9 @@ fn wait_file(chat: &str) -> String {
 
 pub(crate) fn status(account: &str, chat: &str) -> Option<Value> {
     let mut wait = load(account, "owner").or_else(|| load(account, &wait_file(chat)))?;
-    wait.as_object_mut()?.remove("target");
+    if wait.as_object_mut()?.remove("target").is_some() {
+        wait["readsPaused"] = json!(true);
+    }
     Some(wait)
 }
 

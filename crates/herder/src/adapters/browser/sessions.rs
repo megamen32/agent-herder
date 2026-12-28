@@ -151,7 +151,7 @@ fn session(
     activity: BrowserActivity,
     remote: Option<&str>,
 ) -> Value {
-    let wait = (config.provider == Provider::DeepSeek).then(|| crate::adapters::deepseek::pause::status(&config.scope, remote.unwrap_or_default())).flatten();
+    let wait = config.session_wait(remote.unwrap_or_default());
     let status = match activity {
         _ if wait.as_ref().is_some_and(|w| w["failed"] == true) => "failed",
         _ if wait.is_some() => "running",

@@ -143,12 +143,6 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             if cursor.is_some() {
                 return Err("unsupported_cursor");
             }
-            if policy.harness == "deepseek" && let Ok(row) = native("getSession", json!({"id":address.native_session_id}))
-                && row["id"] == address.native_session_id && matches!(row["meta"]["wait"]["reason"].as_str(), Some("captcha" | "sign_in")) {
-                return Ok(json!({"session_ref":canonical.0,"native_session_id":address.native_session_id,
-                    "wait":row["meta"]["wait"],"page":{"messages":[],"ended_message_ids":[],"next_cursor":null,
-                    "complete":false,"limitations":["Чтение приостановлено до возвращения владельца в чат DeepSeek."]}}));
-            }
             let revision = observation_revision(identity, policy, &canonical).ok();
             let profile = super::super::owner_enroll::profiles::profile(&policy.harness);
             let include_observation = profile.observe_messages;
@@ -165,6 +159,11 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 Ok(messages) => messages,
                 Err(e) => return Ok(e.into().diagnostic(&instance.instance_id)),
             };
+            if messages["wait"].is_object() && messages["wait"]["readsPaused"] == true {
+                return Ok(json!({"session_ref":canonical.0,"native_session_id":address.native_session_id,
+                    "wait":messages["wait"],"page":{"messages":[],"ended_message_ids":[],"next_cursor":null,
+                    "complete":false,"limitations":["Адаптер приостановил чтение сообщений."]}}));
+            }
             if include_observation && messages["draft_history_unknown"] == true && messages["messages"] == json!([]) && messages["index_observations"] == json!([]) {
                 return Ok(json!({"session_ref":canonical.0,"requested_reference":session_ref,
                     "reference_kind":if native_reference{"native_session_id"}else{"session_ref"},
@@ -174,7 +173,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             }
             let waiting = messages.as_array().or_else(|| messages["messages"].as_array())
                 .and_then(|rows| rows.last()).and_then(|row| row.get("wait"))
-                .filter(|wait| policy.harness == "deepseek" && wait.is_object()).cloned();
+                .or_else(|| messages.get("wait")).filter(|wait| wait.is_object()).cloned();
             let (messages, rows) = native_messages_with_observation(messages, include_observation)?;
             // The private evidence leaves the page: name the replies the index holds final (an ask on a chat with no tab).
             let ended = herder::search::observation::final_message_ids(&rows);
