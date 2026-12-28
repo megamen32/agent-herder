@@ -9,11 +9,33 @@ use serde_json::json;
 const REQUEST_ID_HEADER: &str = "x-herder-request-id";
 
 #[derive(Clone)]
-pub struct RequestId(String);
+pub struct RequestId {
+    id: String,
+    host: String,
+    agent: String,
+    origin_host: String,
+    origin_rejected: bool,
+}
 
 impl RequestId {
     pub(crate) fn new() -> Self {
-        Self(uuid::Uuid::new_v4().simple().to_string())
+        Self {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            host: "none".into(),
+            agent: "none".into(),
+            origin_host: "none".into(),
+            origin_rejected: false,
+        }
+    }
+
+    fn from_headers(request: &Request) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            host: clean(request.headers().get("host").and_then(|value| value.to_str().ok())),
+            agent: clean_agent(request.headers().get("user-agent").and_then(|value| value.to_str().ok())),
+            origin_host: clean_origin_host(request.headers().get("origin").and_then(|value| value.to_str().ok())),
+            origin_rejected: false,
+        }
     }
 
     pub fn from_request(request: &Request) -> Self {
@@ -21,7 +43,12 @@ impl RequestId {
             .extensions()
             .get::<Self>()
             .cloned()
-            .unwrap_or_else(Self::new)
+            .unwrap_or_else(|| Self::from_headers(request))
+    }
+
+    pub(crate) fn origin_rejected(mut self, rejected: bool) -> Self {
+        self.origin_rejected = rejected;
+        self
     }
 
     pub fn respond(
@@ -33,15 +60,49 @@ impl RequestId {
         response: Response,
     ) -> Response {
         let mut event = json!({
-            "request_id": self.0, "mode": mode, "step": step, "route": route,
+            "request_id": self.id, "mode": mode, "step": step, "route": route,
             "status": response.status().as_u16(), "reason": reason,
         });
+        if reason == "host_or_origin_rejected" {
+            event["host"] = json!(self.host);
+            event["agent"] = json!(self.agent);
+            if self.origin_rejected {
+                event["origin_host"] = json!(self.origin_host);
+            }
+        }
         if let Some(id) = client_id.filter(|id| is_public_client_id(id)) {
             event["client_id"] = json!(id);
         }
         herder::application::log_queue::line(format!("herder-http auth_trace {event}"));
         response
     }
+}
+
+pub(crate) fn clean(value: Option<&str>) -> String {
+    let Some(value) = value else {
+        return "none".into();
+    };
+    let cleaned: String = value
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_' | ':' | '/' | '[' | ']'))
+        .take(60)
+        .collect();
+    if cleaned.is_empty() { "none".into() } else { cleaned }
+}
+
+fn clean_agent(value: Option<&str>) -> String {
+    clean(value.and_then(|value| value.split_whitespace().next()))
+}
+
+fn clean_origin_host(value: Option<&str>) -> String {
+    let Some(value) = value else { return "none".into(); };
+    let authority = value
+        .split_once("://")
+        .map_or(value, |(_, rest)| rest)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    clean(Some(authority))
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for RequestId {
@@ -68,10 +129,10 @@ pub async fn request_id(mut request: Request, next: Next) -> Response {
     ) {
         return next.run(request).await;
     }
-    let id = RequestId::new();
+    let id = RequestId::from_headers(&request);
     request.extensions_mut().insert(id.clone());
     let mut response = next.run(request).await;
-    if let Ok(value) = HeaderValue::from_str(&id.0) {
+    if let Ok(value) = HeaderValue::from_str(&id.id) {
         response.headers_mut().insert(REQUEST_ID_HEADER, value);
     }
     response
@@ -103,6 +164,28 @@ pub fn looks_like_placeholder(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_header_value_keeps_only_safe_short_text() {
+        for (value, expected) in [
+            (Some("python-httpx/0.27"), "python-httpx/0.27"),
+            (Some(&"a".repeat(500)), &"a".repeat(60)),
+            (Some("bad\n\"quoted\""), "badquoted"),
+            (None, "none"),
+            (Some(""), "none"),
+        ] {
+            assert_eq!(clean(value), expected);
+        }
+    }
+
+    #[test]
+    fn origin_host_is_reduced_without_path_or_query() {
+        assert_eq!(
+            clean_origin_host(Some("https://foreign.example:443/path?q=secret")),
+            "foreign.example:443"
+        );
+        assert_eq!(clean_origin_host(None), "none");
+    }
 
     #[test]
     fn only_a_public_client_id_can_be_logged() {
