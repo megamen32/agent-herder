@@ -319,15 +319,25 @@ def request_stop_decision(unit, port, error, action):
         raise StopDecision(reason, "cancelled" if answer in ("no", "нет") else "input_required")
 
 
+GROUP_WAIT_S = 90.0  # systemd does not wait for children it has just killed; the kernel removes them later
+
+
+def group_is_empty(path: Path) -> bool:
+    try:
+        events = path.read_text().splitlines()
+    except FileNotFoundError:
+        events = None
+    return pair.group_empty(events, path.parent.exists())
+
+
 def confirm_quiescence(groups: set[str], cgroup_root: Path, ports: tuple[int, ...]) -> None:
+    deadline = SETTLE_CLOCK["now"]() + GROUP_WAIT_S
     for name in groups:
         path = cgroup_root / name.lstrip("/") / "cgroup.events"
-        try:
-            events = path.read_text().splitlines()
-        except FileNotFoundError:
-            events = None
-        if not pair.group_empty(events, path.parent.exists()):
-            raise ValueError("unit_not_stoppable")
+        while not group_is_empty(path):
+            if SETTLE_CLOCK["now"]() >= deadline:
+                raise ValueError("unit_not_stoppable")
+            SETTLE_CLOCK["sleep"](.5)
     for port in set(ports):
         if not pair.port_ready(port, True):
             raise ValueError("unit_port_invalid")
