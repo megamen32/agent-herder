@@ -165,7 +165,7 @@ mod tests {
         };
         let held = ask("a", None, Some("session:1"));
         assert_eq!((&held["until"], &held["expires_at"]), (&json!("session:1"), &json!(100 + TTL)));
-        assert!(letter("herder-restart", &held).unwrap()["text"].as_str().unwrap().contains("или раньше, когда закончится session:1:"));
+        assert!(letter("herder-restart", &held).unwrap()["text"].as_str().unwrap().contains("or sooner, when it ends session:1:"));
         let next = ask("b", Some(60), None);
         assert!(advice("herder-restart", &next).unwrap().contains("or as soon as this ends: session:1."));
         // Asked again, it may name another condition but does not lose the old one.
