@@ -363,6 +363,62 @@ fn cli_sender_retries_exact_plan_refusal_on_the_next_call() {
 
 #[cfg(unix)]
 #[test]
+fn fake_cli_plan_refusal_is_retried_and_parent_receives_once() {
+    use crate::{
+        application::completion::CompletionCore,
+        domain::completion::ChildCompletion,
+    };
+    use std::{cell::Cell, os::unix::fs::PermissionsExt};
+    let home = tempfile::tempdir().unwrap();
+    let script = home.path().join("sender");
+    let state = home.path().join("state");
+    let log = home.path().join("sender.log");
+    let profile = home.path().join("profile");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$CLAUDE_CONFIG_DIR\" >> '{}'\nif [ ! -f '{}' ]; then touch '{}'; printf '%s\\n' \"Claude can't run in this project on the current plan. (HTTP 400)\" >&2; exit 1; fi\nprintf '%s' '{{\"ok\":true,\"session_id\":\"session_plan\"}}'\n",
+            log.display(), state.display(), state.display(),
+        ),
+    ).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sender = ClaudeCliCloudSessionSender {
+        executable: script.to_string_lossy().into_owned(),
+        config_dir: profile.clone(),
+    };
+    let event = ChildCompletion {
+        event_id: "plan-turn".into(),
+        child: SessionRef("child-plan".into()),
+        parent: Some(SessionRef("claude-web:session_plan".into())),
+        confirmed: true,
+        parent_stopped: false,
+    };
+    let now = Cell::new(100);
+    let mut core = CompletionCore::new(Writer::temporary().unwrap(), || now.get());
+    core.accept_payload(&event, json!({"message":"done"})).unwrap();
+    let mut delivered = 0;
+    for at in [100, 1_100] {
+        now.set(at);
+        let lease = core.acquire_lease(&event, 600_000).unwrap();
+        let parent = ClaudeWebParent { session_id: "session_plan", sender: &sender };
+        match parent.send(&lease.item) {
+            Ok(receipt) => {
+                assert!(core.complete(&event, lease, receipt).unwrap());
+                delivered += 1;
+            }
+            Err(error) => {
+                assert_eq!(error.code, CLOUD_MESSAGE_NOT_ACCEPTED);
+                assert!(core.release(&event, lease, &error).unwrap());
+            }
+        }
+    }
+    assert_eq!(delivered, 1);
+    assert!(core.acquire_lease(&event, 600_000).is_err());
+    assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
 fn cli_sender_does_not_fall_back_after_timeout() {
     use std::os::unix::fs::PermissionsExt;
     let suffix = format!("{}-timeout", std::process::id());
