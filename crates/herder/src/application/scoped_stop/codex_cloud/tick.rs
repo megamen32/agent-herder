@@ -12,28 +12,30 @@ use super::util::*;
 use crate::application::codex_cloud::{Status, transition};
 use std::sync::Arc;
 
-pub(in crate::application::scoped_stop) async fn tick(authority: Arc<ScopedAuthority>) {
-    let Ok(Ok(rows)) = authority.callback_store(|writer| writer.list_settings(SCOPE, "")) else {
-        return;
+/// The jobs to look at now, all from one snapshot. It takes no writer slot, so
+/// a busy writer does not hide a job, and it is given back before the slow calls.
+fn due_jobs(authority: &ScopedAuthority, at: u64) -> Vec<(String, u64, Job)> {
+    let Ok(reader) = authority.read_snapshot() else {
+        return Vec::new();
     };
-    for (id, raw) in rows {
-        let Ok(hint) = serde_json::from_str::<Job>(&raw) else {
-            continue;
-        };
-        if hint.delivered || hint.poll_at > now() {
-            continue;
-        }
-        let Ok(Ok(Some((mut revision, raw)))) =
-            authority.callback_store(|writer| writer.get_setting_versioned(SCOPE, &id))
-        else {
-            continue;
-        };
-        let Ok(mut job) = serde_json::from_str::<Job>(&raw) else {
-            continue;
-        };
-        if job.delivered || job.poll_at > now() {
-            continue;
-        }
+    let Ok(rows) = reader.list_settings(SCOPE, "") else {
+        return Vec::new();
+    };
+    rows.into_iter()
+        .filter_map(|(id, raw)| {
+            let hint = serde_json::from_str::<Job>(&raw).ok()?;
+            if hint.delivered || hint.poll_at > at {
+                return None;
+            }
+            let (revision, raw) = reader.get_setting_versioned(SCOPE, &id).ok()??;
+            let job = serde_json::from_str::<Job>(&raw).ok()?;
+            (!job.delivered && job.poll_at <= at).then_some((id, revision, job))
+        })
+        .collect()
+}
+
+pub(in crate::application::scoped_stop) async fn tick(authority: Arc<ScopedAuthority>) {
+    for (id, mut revision, mut job) in due_jobs(&authority, now()) {
         if !job.status.terminal() {
             // The official CLI exits 1 for pending, error and applied alike.
             let Some(home) = job.codex_home.clone().or_else(profiles::default_home) else {
@@ -89,5 +91,51 @@ pub(in crate::application::scoped_stop) async fn tick(authority: Arc<ScopedAutho
             })
             .await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::v4_fixture;
+
+    fn job(status: Status, poll_at: u64, delivered: bool) -> Job {
+        Job {
+            url: "https://codex.test/task".into(),
+            mode: Mode::Repo,
+            account: "fixture".into(),
+            codex_home: None,
+            name: "fixture".into(),
+            sender: crate::mcp::catalog::DeliveryPeer {
+                host_id: "host".into(),
+                harness: "claude".into(),
+                native_session_id: "parent".into(),
+            },
+            status,
+            poll_at,
+            delay: 2_000,
+            message: None,
+            delivered,
+        }
+    }
+
+    #[test]
+    fn a_busy_writer_does_not_hide_a_due_job() {
+        let (_root, path, gate) = v4_fixture();
+        drop(gate);
+        let authority = ScopedAuthority::new(path.clone(), path.with_file_name("gate"), "v5-fixture".into()).unwrap();
+        authority.callback_store(|mut writer| {
+            for (id, job) in [
+                ("due", job(Status::Completed, 0, false)),
+                ("future", job(Status::Completed, 200, false)),
+                ("delivered", job(Status::Completed, 0, true)),
+            ] {
+                writer.put_setting_once(SCOPE, id, &serde_json::to_string(&job).unwrap(), "100").unwrap();
+            }
+        }).unwrap();
+        let found = authority.callback_store(|_writer| {
+            std::thread::scope(|scope| scope.spawn(|| due_jobs(&authority, 100)).join().unwrap())
+        }).unwrap();
+        assert_eq!(found.iter().map(|(id, _, _)| id.as_str()).collect::<Vec<_>>(), ["due"]);
     }
 }
