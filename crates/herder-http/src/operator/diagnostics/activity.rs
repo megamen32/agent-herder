@@ -5,7 +5,7 @@ use axum::{
     extract::{Query, State},
     routing::get,
 };
-use herder::application::activity_statistics::{Places, Progress, Report, empty, refresh, snapshot};
+use herder::adapters::activity_statistics::{Places, Progress, Report, empty, refresh, snapshot};
 use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,

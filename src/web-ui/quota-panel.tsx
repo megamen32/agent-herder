@@ -20,7 +20,7 @@ type SessionTotals = {
 };
 type ActivityNumbers = { sample: ActivitySample; activityGaps: DistributionSummary; sameFileRevisits: DistributionSummary; deep: SessionTotals };
 
-/** The answer of /api/statistics/activity, counted in crates/herder/src/application/activity_statistics. */
+/** The answer of /api/statistics/activity, counted in crates/herder/src/adapters/activity_statistics. */
 export type AgentActivityStatistics = ActivityNumbers & {
   schemaVersion: 3;
   generatedAt: string;
