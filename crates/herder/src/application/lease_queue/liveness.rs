@@ -4,7 +4,7 @@ use super::types::*;
 use crate::domain::lease_holder::is_orphan;
 use std::{fs, io};
 
-pub(super) fn local_host() -> String {
+pub fn local_host() -> String {
     fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|s| s.trim().to_owned())
         .or_else(|_| std::env::var("HOSTNAME"))

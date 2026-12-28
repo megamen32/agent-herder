@@ -6,6 +6,7 @@ mod agent_tests;
 mod apply;
 pub mod hold;
 mod liveness;
+mod mark;
 mod notice;
 mod overview;
 mod queue;
@@ -18,6 +19,8 @@ mod types;
 
 pub use crate::domain::lease_holder::{HolderInfo, is_orphan};
 pub use apply::*;
+pub use liveness::local_host;
+pub use mark::mark;
 pub use notice::{TOPIC, advice, letter};
 pub use overview::overview;
 pub use queue::*;
