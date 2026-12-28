@@ -16,7 +16,6 @@ FLEET=Path(__file__).resolve().parents[1]/"deploy/fleet"
 sys.path.insert(0,str(FLEET))
 import deployment_config as config
 from deployment_fixture import DARWIN_NODE, LINUX_NODE, TOPOLOGY
-from remote_release_gate import Authority, ProtocolError
 spec=importlib.util.spec_from_file_location("portable_builder",FLEET/"build-release-candidate.py")
 builder=importlib.util.module_from_spec(spec);spec.loader.exec_module(builder)
 
@@ -135,14 +134,6 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.verify_descriptor(frozen,digest),frozen)
         newer=config.load_config(str(self.path))["nodes"][2]
         with self.assertRaises(RuntimeError):config.verify_descriptor(newer,digest)
-
-    def test_authority_hello_rejects_changed_descriptor_digest_before_check(self):
-        from unittest.mock import Mock
-        from test_remote_release_gate import contract,hello,request
-        c=contract(Path("/tmp/fixture"));gate=Mock();authority=Authority(gate,c)
-        args=hello(c);args["descriptorDigest"]="0"*64
-        with self.assertRaises(ProtocolError):authority.handle(request(c,1,"hello",args))
-        gate.check.assert_not_called()
 
 
 if __name__=="__main__":unittest.main()

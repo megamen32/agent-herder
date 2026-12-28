@@ -48,8 +48,7 @@ lock is held; takeover stays blocked until that process exits. Status shows
 An intentional backwards rollout needs a separately authorized recovery path;
 do not disable the ancestry check to force an ordinary deployment.
 
-Both rollout-node and rollout-candidate require admission at the existing
-entrypoints. Owner readiness verifies a new actual process generation, exact
+Owner readiness verifies a new actual process generation, exact
 release entrypoint and ownership of the listening port, not just HTTP 200.
 
 This guards this repository's fleet rollout entrypoints. Direct shell writes,
