@@ -124,11 +124,11 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         println!("{}", herder::application::lease_announce::named_lease(request));
         return Ok(());
     }
-    if let [_, flag, harness] = raw_args.as_slice()
+    if let [_, flag] = raw_args.as_slice()
         && flag == "--turn-end"
     {
         let input = std::io::read_to_string(std::io::stdin().lock())?;
-        println!("{}", herder::application::coordination::turn_end::run(&input, harness));
+        println!("{}", herder::application::coordination::turn_end::run(&input));
         return Ok(());
     }
     let arg_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();

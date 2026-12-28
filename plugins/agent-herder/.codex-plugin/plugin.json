@@ -1,0 +1,8 @@
+{
+  "name": "agent-herder",
+  "version": "1.0.0",
+  "description": "Asks a session once, at the end of a turn, whether its item in work is finished or what it waits for.",
+  "author": {
+    "name": "BezHarness contributors"
+  }
+}

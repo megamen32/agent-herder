@@ -1,0 +1,16 @@
+{
+  "description": "Asks a session once, at the end of a turn, whether its item in work is finished or what it waits for.",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/turn-end.sh\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

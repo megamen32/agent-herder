@@ -6,8 +6,7 @@ The durable current-session switch has one owner per harness:
 
 | Harness | Control |
 |---|---|
-| Codex | `/autopilot` skill, Codex Stop hook |
-| Claude Code | `.claude-plugin` `/autopilot`, Claude Code Stop hook |
+| Codex, Claude Code | the panel or `autopilot_set` of BezHarness; no hook of their own |
 | Hermes | extension `register_command`, Hermes completion hook |
 | OpenCode 2 | BezHarness `autopilot_set` MCP tool, native turn event |
 | OpenCode 1 (legacy servers) | `integrations/opencode/agent-herder-autopilot.js`, `session.idle` event |
@@ -26,9 +25,6 @@ judgement is triggered by BezHarness's own subscriber to the native
 lists `opencode`, so a session is on by default unless the store or policy says
 otherwise.
 
-Codex loads the bundled `autopilot` skill and keeps using its native `Stop`
-hook. Claude Code loads the native `.claude-plugin` package, captures the exact
-`CLAUDE_CODE_SESSION_ID`, and invokes the shared judge from its `Stop` hook.
 Hermes loads the extension under `integrations/hermes/agent-herder-autopilot/`,
 registers the real slash command with `register_command`, and invokes the same
 judge at `on_session_end`.
@@ -148,13 +144,6 @@ explicit unsupported error until they implement this optional operation.
 An automatic cleanup caller must independently verify the completed readonly
 controller receipt, resolved incident and absence of active jobs before using
 this endpoint; the endpoint does not infer those facts from a session title.
-
-Install the Claude Code surface through its supported plugin control plane:
-
-```bash
-claude plugin marketplace add /path/to/agent-herder --scope user
-claude plugin install agent-herder@agent-herder-local --scope user
-```
 
 ZCode uses the native plugin under
 `integrations/zcode/agent-herder-autopilot/`. Its `Stop` hook returns ZCode's
@@ -324,46 +313,6 @@ overrides, explicit human-stop fences, cancellations, pending input/permission,
 and human-verification gates still block delivery. With Autopilot disabled the
 same inventory remains a read-only explicit audit.
 
-## Agent Plugin package
-
-BezHarness ships an [Agent Plugins 1.0](https://agent-plugins.org/) package.
-The portable root is `plugin.json`; the existing BezHarness MCP server is
-declared in `mcp.json` and uses the same built `dist/` runtime.
-
-Agent Plugins 1.0 does not standardize lifecycle hooks. Codex loads the thin
-adapter declared under `extensions.com.openai` from
-`com.openai/hooks/hooks.json`; the judge, receipts, NoticePlace choices, and
-continuation logic stay in the shared BezHarness runtime. The
-`.codex-plugin/plugin.json` file is a thin compatibility manifest for Codex
-marketplaces that still discover that location directly.
-
-The launcher contains no credentials. It reuses the existing local OmniRoute
-and NoticePlace environment files when present, defaults to the
-`autopilot-live` state directory shared with the callback service, and enables
-all-session supervision for the installed plugin. Set
-`AGENT_HERDER_AUTOPILOT_ALL_SESSIONS=0` in the hook environment to roll back to
-the armed-session allowlist.
-
-This is an additive Codex `Stop` hook. Codex still owns the session and its
-native continuation mechanism; BezHarness only judges the stop event and
-returns a continuation reason when the judge says `continue`.
-
-The standalone hook command remains opt-in per session unless its environment
-sets `AGENT_HERDER_AUTOPILOT_ALL_SESSIONS=1`. The installed Agent Plugin launcher
-sets that value by default because its intended mode is zero-click supervision
-of every Codex session.
-
-After the hook command is available, arm exactly one session with the explicit
-local command:
-
-```bash
-agent-herder-autopilot-hook --arm-session <codex-session-id>
-```
-
-`--help` prints the same arm/configuration surface. The arm record is written
-to `armed-sessions.json` beside the receipts and is additive; attempting to
-arm a different second session fails closed.
-
 ## Install the package command
 
 Build and make the package command available to the Codex process:
@@ -376,9 +325,8 @@ npm link
 Merge [`codex-hooks.json`](./codex-hooks.json) into the existing Codex hook
 configuration. This is a merge, not a replacement: retain all existing hooks.
 
-If `hooks/list` or `/hooks` does not list the enabled plugin's Codex
-`UserPromptSubmit` callback, install that callback through the supported user
-hook configuration:
+Install the Codex `UserPromptSubmit` callback through the supported user hook
+configuration:
 
 ```bash
 node scripts/install-codex-coordination-hook.mjs
@@ -433,17 +381,14 @@ credential file inside the hook process.
 
 ## All-session mode
 
-The installed Agent Plugin launcher evaluates every Codex session without an
-`armed-sessions.json` entry. For a standalone or legacy global Stop hook, enable
-the same behavior explicitly in the environment inherited by the hook process:
+To evaluate every Codex session without an `armed-sessions.json` entry, set this
+in the environment inherited by the hook process:
 
 ```text
 AGENT_HERDER_AUTOPILOT_ALL_SESSIONS=1
 ```
 
-Only the exact value `1` enables this mode in the hook runtime. The packaged
-launcher supplies `1` when the variable is unset; an explicit value such as `0`
-keeps the armed-session allowlist behavior.
+Only the exact value `1` enables this mode in the hook runtime.
 
 The all-session mode keeps the existing safety limits: the per-session
 continuation budget (three by default), filesystem locking, and

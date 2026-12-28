@@ -118,7 +118,7 @@ pub(super) fn contracts(home: &Path) -> Value {
             }
             "codex" => newest(
                 &home.join(".codex/plugins/cache"),
-                "com.openai/hooks/hooks.json",
+                "hooks/hooks.json",
                 0,
                 &mut files,
             ),

@@ -4,7 +4,7 @@
 //! is closed, stuck, or was just touched. Nothing here can keep a session from
 //! ending its turn a second time.
 
-use super::channel::{Channel, GoalState, quiet_for, session::canonical};
+use super::channel::{Channel, GoalState, quiet_for};
 use super::channel_store::ChannelStore;
 use serde_json::{Value, json};
 
@@ -13,14 +13,21 @@ const FRESH_MS: i64 = 60 * 60 * 1000;
 const NAMED: usize = 5;
 const TEXT_CHARS: usize = 120;
 
-/// What to ask `session`; `None` when it has nothing in work.
+/// Whether the address `known` (`harness:id`) names the session that its own
+/// harness calls `native`. The hook does not know what herder calls its harness.
+fn names(known: &str, native: &str) -> bool {
+    known.split_once(':').is_some_and(|(_, id)| id == native)
+}
+
+/// What to ask the session its harness calls `session`; `None` when it has
+/// nothing in work.
 pub fn question(topics: &[(String, Channel)], session: &str, now_ms: i64) -> Option<String> {
     let mut lines = Vec::new();
     for (topic, channel) in topics {
         for task in channel.tasks.values() {
             let Some(me) = task.assignee.as_deref() else { continue };
             let known = channel.members.get(me).and_then(|member| member.session.as_deref());
-            let mine = known.is_some_and(|known| canonical(known) == canonical(session));
+            let mine = known.is_some_and(|known| names(known, session));
             let quiet = (FRESH_MS..super::channel::HOLD_MS).contains(&quiet_for(task, now_ms));
             if mine && quiet && task.goal.state == GoalState::Active && !task.needs_owner {
                 let text: String = task.goal.text.lines().next().unwrap_or_default().chars().take(TEXT_CHARS).collect();
@@ -42,22 +49,22 @@ Neither: go on with it. This is asked once; write to nobody about it.",
 
 /// The answer of a Stop hook of Claude Code or Codex. `input` is what the
 /// harness gives the hook; anything unclear lets the session stop.
-pub fn hook(input: &Value, harness: &str, topics: impl FnOnce() -> Vec<(String, Channel)>, now_ms: i64) -> Value {
+pub fn hook(input: &Value, topics: impl FnOnce() -> Vec<(String, Channel)>, now_ms: i64) -> Value {
     let asked = input["stop_hook_active"] == true;
     let session = input["session_id"].as_str().filter(|session| !asked && !session.is_empty());
-    let question = session.and_then(|session| question(&topics(), &format!("{harness}:{session}"), now_ms));
+    let question = session.and_then(|session| question(&topics(), session, now_ms));
     question.map_or_else(|| json!({}), |question| json!({"decision": "block", "reason": question}))
 }
 
 /// Works on the files alone, so it needs no running herder and no key.
-pub fn run(input: &str, harness: &str) -> Value {
+pub fn run(input: &str) -> Value {
     let input = serde_json::from_str(input).unwrap_or_default();
     let topics = || {
         let Some(store) = ChannelStore::from_env() else { return Vec::new() };
         let names = store.topics().unwrap_or_default().into_iter();
         names.filter_map(|topic| Some((topic.clone(), store.read(&store.topic_path(&topic)?).ok()?))).collect()
     };
-    hook(&input, harness, topics, super::now_ms())
+    hook(&input, topics, super::now_ms())
 }
 
 #[cfg(test)]
@@ -82,16 +89,25 @@ mod tests {
         for (state, hours_ago, asked) in
             [("active", 2, true), ("active", 0, false), ("active", 30, false), ("blocked", 2, false), ("done", 2, false), ("open", 2, false)]
         {
-            assert_eq!(question(&topics(state, hours_ago), "codex:1", NOW).is_some(), asked, "{state} {hours_ago}");
+            assert_eq!(question(&topics(state, hours_ago), "1", NOW).is_some(), asked, "{state} {hours_ago}");
         }
-        assert_eq!(question(&topics("active", 2), "codex:2", NOW), None, "somebody else's");
-        let text = question(&topics("active", 2), "codex:1", NOW).unwrap();
+        assert_eq!(question(&topics("active", 2), "2", NOW), None, "somebody else's");
+        let text = question(&topics("active", 2), "1", NOW).unwrap();
         assert!(text.contains(r#"goal_set {"topic":"t","me":"b","id":"fix-1", …}: fix it"#) && !text.contains("all\n"), "{text}");
     }
 
     #[test]
+    fn a_session_is_known_by_the_id_its_harness_gives_it() {
+        for (known, native, same) in
+            [("codex:1", "1", true), ("claude:a:b", "a:b", true), ("codex:12", "1", false), ("1", "1", false), ("codex:1", "codex:1", false)]
+        {
+            assert_eq!(names(known, native), same, "{known} {native}");
+        }
+    }
+
+    #[test]
     fn a_session_is_held_once_at_most() {
-        let of = |input: Value| hook(&input, "codex", || topics("active", 2), NOW);
+        let of = |input: Value| hook(&input, || topics("active", 2), NOW);
         assert_eq!(of(json!({"session_id":"1"}))["decision"], "block");
         for free in [json!({"session_id":"1","stop_hook_active":true}), json!({"session_id":"2"}), json!({}), Value::Null] {
             assert_eq!(of(free.clone()), json!({}), "{free}");
