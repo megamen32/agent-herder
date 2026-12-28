@@ -1,4 +1,6 @@
 use super::*;
+#[path = "../support/cp_executable.rs"]
+mod cp_executable;
 use herder::process::{
     CompletionReason, CompletionReceipt, ExecutionRecord, ExecutionState, ProcessIdentity,
     remote::{
