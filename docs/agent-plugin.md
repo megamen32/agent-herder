@@ -18,10 +18,12 @@ The shapes are a copy of BezHands' `found_key_shapes.json`; change them there. T
 `$XDG_RUNTIME_DIR/agent-herder-found-keys.json`: in memory, for this user only, gone after a restart of the machine.
 Then a tool call with an old mark is refused and says to read the place again. In doubt the text stays visible.
 
-OpenCode has no such plugin; its integration (`integrations/opencode/agent-herder-autopilot.js`) runs the same script
-of the plugin from herder's checkout, with the same answers.
+OpenCode 2 has a plugin of its own, one file without anything around it: copy
+`integrations/opencode/agent-herder-keys.js` to `~/.config/opencode/plugins/`. It asks the running herder the same
+questions and hides keys in failed calls and in scripts of code mode too. The path of the
+file under `plugins` in `opencode.json` is not enough: a configured path must be a directory. OpenCode 1 is not covered.
 
-Checked 28.12.2026 on Codex 0.170 and 0.180, Claude Code 2.1.358 and OpenCode 1.19.6 with a made-up model behind them.
+Checked 28.12.2026 on Codex 0.170 and 0.180, Claude Code 2.1.358 and OpenCode 2.6.7 with a made-up model behind them.
 What the harnesses do not allow:
 
 - Claude Code: a hook cannot change the result of a command that **failed**, so a key printed by it is visible.
