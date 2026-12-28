@@ -1,6 +1,7 @@
 use super::*;
 
-use crate::store::authority::Wait;
+use crate::application::target_gate::PinnedTargetGateGuard;
+use crate::store::{Writer, authority::Wait};
 
 impl ScopedAuthority {
     fn registration_lock(&self, wait: std::time::Duration) -> Result<(PinnedTargetGateGuard, Writer), RegistrationError> {
