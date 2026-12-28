@@ -113,7 +113,8 @@ async fn mounted_owner_settings() {
     }
 
     let endpoint = format!("{origin}/api/settings/worker-models");
-    let wanted = json!({"sizes":{"S":["Dot"]},"projects":{"x":{"without":["GPT"]}},
+    let wanted = json!({"sizes":{"S":["Dot"]},"off":["Dot"],"parallel":3,
+        "projects":{"x":{"without":["GPT"]},"plan":{"handOut":true}},
         "places":{"Dot":{"instance":"oc","model":"unknown/dot"}}});
     let put = || client.put(&endpoint).json(&wanted);
     assert_eq!(put().send().await.unwrap().status(), 403);
@@ -121,6 +122,9 @@ async fn mounted_owner_settings() {
     assert_eq!(response.status(), 200);
     let read = client.get(&endpoint).send().await.unwrap().json::<serde_json::Value>().await.unwrap();
     assert_eq!(read["models"]["sizes"]["S"], json!(["Dot"]));
+    assert_eq!(read["models"]["off"], json!(["Dot"]));
+    assert_eq!(read["models"]["parallel"], 3);
+    assert_eq!(read["models"]["projects"]["plan"]["handOut"], true);
     assert_eq!(read["models"]["projects"]["x"]["without"], json!(["GPT"]));
     assert!(root.path().join(".local/state/agent-herder/channels/worker-models.json").is_file());
 

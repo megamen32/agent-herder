@@ -13,6 +13,10 @@ type Lists = BTreeMap<Size, Vec<String>>;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerModels {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub off: Vec<String>,
+    #[serde(default = "default_parallel", skip_serializing_if = "is_default_parallel")]
+    pub parallel: usize,
     #[serde(default)]
     pub sizes: Lists,
     #[serde(default)]
@@ -35,6 +39,8 @@ pub struct Place {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Project {
+    #[serde(default, rename = "handOut", skip_serializing_if = "std::ops::Not::not")]
+    pub hand_out: bool,
     /// Lists that replace the common ones.
     #[serde(default)]
     pub sizes: Lists,
@@ -46,10 +52,16 @@ pub struct Project {
     pub folder: Option<String>,
 }
 
+fn default_parallel() -> usize {
+    5
+}
+
+fn is_default_parallel(value: &usize) -> bool {
+    *value == default_parallel()
+}
+
 /// The owner's lists of 28.12.2026: Luna has more limits than MiniMax and GLM.
 impl Default for WorkerModels {
-    /// The owner's lists of 25.12.2026: those without limits first, the
-    /// scarce GLM last.
     fn default() -> Self {
         let list = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
         let sizes = [
@@ -57,7 +69,7 @@ impl Default for WorkerModels {
             (Size::M, list(&["ChatGPT Dot", "ChatGPT Instant", "GPT Astra", "GPT Luna", "GLM 5.4", "Claude Sonnet", "GPT Terra"])),
             (Size::L, list(&["GPT Astra", "MiniMax M4", "Claude Sonnet"])),
         ];
-        Self { sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new() }
+        Self { off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new() }
     }
 }
 
@@ -91,14 +103,14 @@ pub fn tidy(models: WorkerModels) -> WorkerModels {
     let mut sizes = WorkerModels::default().sizes;
     sizes.extend(lists(models.sizes));
     let projects = models.projects.into_iter().filter_map(|(name, project)| {
-        let project = Project { sizes: lists(project.sizes), without: names(project.without), folder: filled(project.folder) };
+        let project = Project { hand_out: project.hand_out, sizes: lists(project.sizes), without: names(project.without), folder: filled(project.folder) };
         (project != Project::default()).then_some((topic_for_workspace(&name)?, project))
     });
     let places = models.places.into_iter().filter_map(|(name, place)| {
         let place = Place { instance: filled(Some(place.instance))?, model: filled(place.model) };
         Some((one_line(&name), place)).filter(|(name, _)| !name.is_empty())
     });
-    WorkerModels { sizes, projects: projects.collect(), places: places.collect() }
+    WorkerModels { off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect() }
 }
 
 /// Where herder can start an item given to these models, in their order.
@@ -116,7 +128,7 @@ pub fn for_item(models: &WorkerModels, topic: &str, size: Size) -> Vec<String> {
         let name = name.to_lowercase();
         without.iter().any(|part| name.contains(&part.to_lowercase()))
     };
-    list.into_iter().filter(|name| !banned(name)).collect()
+    list.into_iter().filter(|name| !models.off.contains(name) && !banned(name)).collect()
 }
 
 #[cfg(unix)]
@@ -172,6 +184,21 @@ mod tests {
 
     fn models(value: Value) -> WorkerModels {
         tidy(serde_json::from_value(value).unwrap())
+    }
+
+    #[test]
+    fn hand_out_defaults_and_disabled_names_round_trip() {
+        let old = models(json!({"projects":{"p":{"folder":"/p"}}}));
+        assert_eq!(old.parallel, 5);
+        let saved = serde_json::to_value(old).unwrap();
+        assert!(saved.get("parallel").is_none() && saved.get("off").is_none());
+        assert!(saved["projects"]["p"].get("handOut").is_none());
+        let set = models(json!({"parallel":0,"off":[" Dot "],"projects":{"p":{"handOut":true},
+            "q":{"sizes":{"S":["Dot","Dot Plus"]}}}}));
+        assert_eq!(set.parallel, 1);
+        assert!(set.projects["p"].hand_out);
+        assert_eq!(for_item(&set, "q", Size::S), ["Dot Plus"]);
+        assert_eq!(set.projects["q"].sizes[&Size::S], ["Dot", "Dot Plus"]);
     }
 
     #[test]

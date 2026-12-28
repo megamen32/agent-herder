@@ -395,10 +395,13 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
         "goal_list" => {
             let args: ListArgs = decode(args)?;
             let picked = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?;
-            if let (Some(parallel), Some(topic)) = (args.start, &picked) {
-                let channel = store.read(&store.topic_path(topic).ok_or("invalid_topic")?).map_err(io)?;
+            if let Some(requested) = args.start {
                 let (models, _) = worker_models::file::read(store);
-                let start = hand_out::startable(&channel, topic, &models, parallel, ctx.now_ms, &ctx.new_id, args.follows_checks.unwrap_or(false));
+                let mut start = Vec::new();
+                for (topic, parallel) in hand_out::projects(&models, picked.as_deref(), requested) {
+                    let channel = store.read(&store.topic_path(topic).ok_or("invalid_topic")?).map_err(io)?;
+                    start.extend(hand_out::startable(&channel, topic, &models, parallel, ctx.now_ms, &ctx.new_id, args.follows_checks.unwrap_or(false)));
+                }
                 return Ok(json!({"start": start}));
             }
             let harnesses = lists_json(&(ctx.harnesses)(), picked.as_deref());
