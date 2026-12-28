@@ -220,9 +220,8 @@ fn enrolled_completion_reopens_from_disk_and_retries_the_same_callback() {
 #[cfg(unix)]
 #[test]
 fn cli_sender_kills_a_stalled_noninteractive_command() {
-    use std::os::unix::fs::PermissionsExt;
     let script = std::env::temp_dir().join(format!("herder-claude-timeout-{}", std::process::id()));
-    crate::local_owner::test_support::write_executable(&script, "#!/bin/sh\nread ignored && exit 42\nexec sleep 10\n",);
+    crate::local_owner::test_support::write_executable(&script, "#!/bin/sh\nread ignored && exit 42\nexec sleep 10\n");
     let start = Instant::now();
     let result = ClaudeCliCloudSessionSender {
         executable: script.to_string_lossy().into_owned(),
@@ -254,19 +253,19 @@ fn cli_sender_keeps_the_cloud_command_receipt_as_json() {
 #[cfg(unix)]
 #[test]
 fn cli_sender_falls_back_only_for_a_missing_session_and_caches_the_profile() {
-    use std::os::unix::fs::PermissionsExt;
     let home = tempfile::tempdir().unwrap();
     let script = home.path().join("sender");
     let log = home.path().join("sender.log");
     let first = home.path().join("one");
     let second = home.path().join("two");
-    std::fs::write(
+    crate::local_owner::test_support::write_executable(
         &script,
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$CLAUDE_CONFIG_DIR\" >> '{}'\nif [ \"$CLAUDE_CONFIG_DIR\" = '{}' ]; then\n  printf '%s' '{{\"ok\":false,\"session_id\":\"session_fallback\",\"error\":\"Request not allowed\"}}'\n  exit 1\nfi\nprintf '%s' '{{\"ok\":true,\"session_id\":\"session_fallback\"}}'\n",
             log.display(),
             first.display(),
-        ),);
+        ),
+    );
     let sender = ClaudeCliCloudSessionSender {
         executable: script.to_string_lossy().into_owned(),
         config_dir: first.clone(),
@@ -305,7 +304,6 @@ fn cli_sender_falls_back_only_for_a_missing_session_and_caches_the_profile() {
 #[cfg(unix)]
 #[test]
 fn cli_sender_retries_exact_plan_refusal_on_the_next_call() {
-    use std::os::unix::fs::PermissionsExt;
     let home = tempfile::tempdir().unwrap();
     let script = home.path().join("sender");
     let state = home.path().join("state");
@@ -316,7 +314,7 @@ fn cli_sender_retries_exact_plan_refusal_on_the_next_call() {
             log.display(),
             state.display(),
             state.display(),
-        ),);
+        ));
     let sender = ClaudeCliCloudSessionSender {
         executable: script.to_string_lossy().into_owned(),
         config_dir: profile.clone(),
@@ -397,16 +395,16 @@ fn fake_cli_plan_refusal_is_retried_and_parent_receives_once() {
 #[cfg(unix)]
 #[test]
 fn cli_sender_does_not_fall_back_after_timeout() {
-    use std::os::unix::fs::PermissionsExt;
     let suffix = format!("{}-timeout", std::process::id());
     let script = std::env::temp_dir().join(format!("herder-claude-sender-{suffix}"));
     let log = std::env::temp_dir().join(format!("herder-claude-sender-{suffix}.log"));
-    std::fs::write(
+    crate::local_owner::test_support::write_executable(
         &script,
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$CLAUDE_CONFIG_DIR\" >> '{}'\nsleep 10\n",
             log.display(),
-        ),);
+        ),
+    );
     let first = std::env::temp_dir().join(format!("herder-claude-profile-{suffix}-one"));
     let second = std::env::temp_dir().join(format!("herder-claude-profile-{suffix}-two"));
     let sender = ClaudeCliCloudSessionSender {
@@ -442,7 +440,6 @@ fn config_dirs_keep_the_legacy_profile_when_the_new_env_is_unset() {
 #[cfg(unix)]
 #[test]
 fn child_harness_does_not_inherit_herder_credentials() {
-    use std::os::unix::fs::PermissionsExt;
     const MARKER: &str = "HERDER_SYNTHETIC_CHILD_ENV_CASE";
     if std::env::var_os(MARKER).is_none() {
         // Keep the test runner's process environment untouched and never obtain
