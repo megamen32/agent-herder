@@ -112,18 +112,32 @@ export default async function main() {
   await probe('undelivered', async () => count('undelivered',Number(await python(letters,String(since)))));
   await probe('grepmesh', async () => {
     const call = async (tool:string,args:any) => parsed(await mcp('mcp:shell:server-100:grepmesh',tool,args));
-    let r = await call('search',{query:'nightly-live-path.ts',hosts:'*',mode:'literal',max_matches:3,wait_ms:3000});
-    const job_id = r.job_id;
-    for (let attempt = 0; r.state === 'running' && job_id && attempt < 6; attempt++) {
-      await sleep(5000);
-      r = await call('search_status',{job_id});
+    const fleet = await call('list_locations',{hosts:'*'});
+    if (fleet.error || fleet.partial || !fleet.host_status?.length) throw Error('incomplete discovery');
+    // Bound both SQLite candidate selection and live traversal on the Linux servers.
+    const servers = ['server-100','server-44','server-88'];
+    const others = fleet.host_status.map((v:any)=>v.host_id).filter((id:string)=>!servers.includes(id));
+    const bad:string[] = [];
+    metrics.hosts = servers.length + others.length;
+    for (const scope of [
+      {hosts:servers,roots:['/etc'],path_globs:['**/hosts'],query:'localhost'},
+      {hosts:others,query:'nightly-live-path.ts'},
+    ]) {
+      if (!scope.hosts.length) continue;
+      let r = await call('search',{...scope,mode:'literal',max_matches:3,wait_ms:3000});
+      const job_id = r.job_id;
+      for (let attempt = 0; r.state === 'running' && job_id && attempt < 6; attempt++) {
+        await sleep(5000);
+        r = await call('search_status',{job_id});
+      }
+      if (r.state === 'running' || r.error) throw Error('incomplete');
+      for (const id of scope.hosts) {
+        const status = r.host_status.find((v:any)=>v.host_id === id);
+        if (!status?.ok || status.error) bad.push(id);
+      }
     }
-    const hosts = Object.entries(r.host_status);
-    if (!hosts.length || r.state === 'running' || r.error) throw Error('incomplete');
-    metrics.hosts = hosts.length;
-    const bad = hosts.filter(([,v]:any) => v.ok === false || v.error);
     count('meshFailures',bad.length);
-    if (bad.length) faults.meshFailures += ` hosts: ${bad.map(([host,v]:any)=>v.host_id ?? host).join(', ')}`;
+    if (bad.length) faults.meshFailures += ` hosts: ${bad.join(', ')}`;
   });
   const lines = Object.entries(metrics).map(([key,n]) => `${key}: ${n} (yesterday ${previous?.[key] ?? '—'})`);
   // If the list failed, defer writes until open items can be checked again.
