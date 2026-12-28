@@ -1,6 +1,6 @@
 use super::*;
-#[path = "../support/cp_executable.rs"]
-mod cp_executable;
+#[path = "../../src/bin/herder_native_stdio/test_support.rs"]
+mod test_support;
 use herder::process::{
     CompletionReason, CompletionReceipt, ExecutionRecord, ExecutionState, ProcessIdentity,
     remote::{
@@ -31,7 +31,7 @@ impl RemoteWait {
         // Pinned fixture artifacts are never executed. Any transport attempt
         // leaves a marker and fails, without contacting a remote host.
         let transport = fixture.root.join("fixture-transport");
-        cp_executable::write_executable(
+        test_support::write_executable(
             &transport,
             b"#!/bin/sh\nprintf unexpected > \"$0.executed\"\nexit 91\n",
         );
