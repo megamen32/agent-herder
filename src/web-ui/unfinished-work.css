@@ -23,7 +23,7 @@
 .unfinished-state-paused, .unfinished-state-limited { color: var(--status-waiting); }
 .unfinished-items { margin-top: var(--space-2); color: var(--text-2); font-size: var(--text-md); line-height: 1.5; }
 .unfinished-items li { padding-left: 14px; text-indent: -14px; overflow-wrap: anywhere; }
-.unfinished-items li::before { display: inline-block; width: 14px; color: var(--muted); content: "○"; font-size: 9px; text-indent: 0; }
+.unfinished-items li::before { display: inline-block; width: 14px; color: var(--muted); content: "○"; font-size: 13px; text-indent: 0; }
 .unfinished-items .unfinished-more { color: var(--muted); }
 .unfinished-items .unfinished-more::before { content: ""; }
 .unfinished-empty { padding: var(--space-5) 0; color: var(--muted); }
