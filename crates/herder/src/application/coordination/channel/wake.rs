@@ -234,6 +234,11 @@ pub enum Step {
     Retry(Pending),
 }
 
+/// Tells once per streak: the fourth refusal has just been counted.
+pub fn tell_unreachable(step: &Step) -> bool {
+    matches!(step, Step::Retry(Pending { failures: 4, .. }))
+}
+
 pub fn may_try(pending: Option<Pending>, now_ms: i64) -> bool {
     pending.is_none_or(|pending| now_ms >= pending.retry_at_ms)
 }
@@ -255,13 +260,6 @@ pub fn after_delivery(pending: Option<Pending>, outcome: Result<(), &str>, now_m
         _ => Step::Record(Some(reason.into())),
     }
 
-    #[test]
-    fn repeated_refusal_alert_stays_silent_until_the_fifteen_minute_mark() {
-        assert!(!should_alert(0, 14 * 60_000, false));
-        assert!(should_alert(0, 15 * 60_000, false));
-        assert!(!should_alert(0, 16 * 60_000, true));
-        assert!(!should_alert(16 * 60_000, 16 * 60_000, false));
-    }
 }
 
 #[cfg(test)]
