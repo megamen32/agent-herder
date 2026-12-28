@@ -34,16 +34,20 @@ What `apply` does, in order:
    that failed or vanished with the restart, and panics of the new version. Whatever is not as it should be is an `attention:` line and a non-zero code.
 
 8. Moves the adapters that herder reads from its own list (`--owner-profile-list`) and that run a release program:
-    `adapter_refresh.py update`, without another restart. One that does not come up keeps its old program, which goes
-    on working, and is an `attention:` line. `back` leaves them on the newer program.
+   `adapter_refresh.py update`, without another restart. One that does not come up keeps its old program, which goes
+   on working, and is an `attention:` line. `back` leaves them on the newer program.
 
-   After a successful apply, the command calls the local loopback MCP `workflow_list`, `workflow_get` and
-    `workflow_save` tools, with the public origin's Host header. It updates only a saved copy whose exact source matches
-    a Git version of the same workflow file, passing its current revision and any existing triggers; an absent trigger
-    field stays absent so the new source can define it. A hand-edited copy is left alone and named in one `attention:`
-    line. Conflicts and other save failures are attention lines and never roll back the release; a lost save response is
-    reported as unknown, not as unchanged. `back` uses the same route, comparing the saved text against the newer
-    release's file history before saving the restored file.
+9. Saved workflow copies follow the release. The command itself does not touch them: it has no local way to reach
+   `workflow_save` without a secret. Instead the new herder does it when it starts after the restart, from the
+   `crates/herder/workflows/*.ts` texts compiled into its binary. A saved workflow with the same name as a file is
+   replaced only when its saved text is one herder shipped: a Git version of that file
+   (`crates/herder/workflows/history.sha256`) or a release text an earlier start recorded in
+   `<store>.release-sources.json`. The save is the ordinary one with the copy's current revision; triggers, schedule,
+   state and budgets stay. A copy somebody changed by hand stays and is named in one `attention:` line in herder's log;
+   a revision conflict or another failed save is an `attention:` line too, is not retried, and never stops herder or
+   the release. `back` gets the same for free: the older herder starts and finds the newer text in the record, so the
+   copy returns to the older text. A workflow that is not saved is not created. A changed workflow file needs its new
+   hash in `history.sha256` (a test names the line to add).
 
 `apply` and `back` run in a systemd unit of their own, `herder-rollout`, because the restart ends every process that
 herder started, and an agent that asked for the rollout may be one of them. The output is also in

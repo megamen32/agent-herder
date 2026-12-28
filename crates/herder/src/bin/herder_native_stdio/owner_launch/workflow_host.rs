@@ -38,6 +38,10 @@ pub(crate) fn open_workflow_host(
 pub(crate) fn activate_workflows(application: &Arc<WorkflowApplication>) {
     // Registers the minute autopilot cron only when its flag is on; otherwise nothing is written.
     // A broken settings document is reported here and never stops the owner from starting.
+    // Saved copies of the workflow files follow this release; a failure is a line, never a stop.
+    for line in application.sync_release_workflows_at_startup() {
+        herder::qlog!("{line}");
+    }
     for line in application.register_autopilot_discovery_at_startup() {
         herder::qlog!("{line}");
     }
