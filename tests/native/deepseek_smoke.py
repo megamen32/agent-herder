@@ -40,6 +40,9 @@ def run(stack, bins, root):
     home = root / "home"
     home.mkdir(mode=0o700)
     env = base_env(home)
+    limits = home / '.local/state/agent-herder/deepseek-pace.json'
+    limits.parent.mkdir(parents=True, exist_ok=True)
+    limits.write_text(json.dumps(dict(minute=40, hour=100)))
     profile, rpc = start(bins, home, world, bridge_config(root, world), env)
     stack.callback(rpc.close)
     # Live 25.12 after a reboot: herder started while Chrome was still closed and DeepSeek never came back.
@@ -112,6 +115,24 @@ def run(stack, bins, root):
     world.flag("slow", on=False)
     exact(wait_for(lambda: len(world.rows("call")) == 2, 30), True, "the call of the first chat is pressed")
     exact(wait_for(lambda: texts(rpc, first)[-1:] == ["Нашёл: server-100."], 30), True, "its result is answered")
+
+    world.flag('fail-result')
+    retry = mutate(rpc, 'session_create', {'instance_ref': INSTANCE, 'request_key': 'retry',
+        'prompt': '@mcp Повтор'})['create']['session_ref']
+    exact(wait_for(lambda: len(world.rows('failed-result')) == 1, 20), True, 'result refused')
+    world.flag('fail-result', on=False)
+    exact(wait_for(lambda: texts(rpc, retry)[-1:] == ['Нашёл: server-100.'], 95), True, 'row recovered')
+    exact(len(world.rows('call')), 3, 'command ran once')
+    exact(len(texts(rpc, retry)), 4, 'no duplicate result')
+
+    limits.write_text(json.dumps(dict(minute=1, hour=100)))
+    world.flag('rate-four')
+    limits.write_text(json.dumps(dict(minute=4, hour=100)))
+    many = mutate(rpc, 'session_create', {'instance_ref': INSTANCE, 'request_key': 'many',
+        'prompt': '@mcp Пятнадцать'})['create']['session_ref']
+    exact(wait_for(lambda: texts(rpc, many)[-1:] == ['Нашёл: server-100.'], 320), True, 'paced answer')
+    exact(len(world.rows('call')), 18, 'fifteen calls')
+    exact(world.rows('over-rate'), [], 'no rate refusals')
 
     # A runner that knows nothing of the chat reads it from the page again.
     rpc.close()
