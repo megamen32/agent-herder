@@ -185,7 +185,7 @@ for line in sys.stdin:
                 // The existing TS adapter maps OpenCode location.directory to
                 // AgentSession.cwd before returning this AHAP response.
                 "listSessions" => {
-                    assert_eq!(params, json!({"options":{"limit":CORPUS_LIMIT}}));
+                    assert_eq!(params, json!({"options":{"limit":NATIVE_PAGE}}));
                     Ok(json!([
                         {"id":"native-owned","harness":"opencode","cwd":"/allowed"},
                         {"id":"native-bob","cwd":"/secret-principal"},
@@ -276,7 +276,7 @@ for line in sys.stdin:
                 archived: None,
                 parent: None,
                 limit: None,
-                status: None, panel_snapshot: false,
+                status: None, panel_snapshot: false, cost_days: None,
             })
         };
         let native = |method: &str, _: Value| {
@@ -292,4 +292,29 @@ for line in sys.stdin:
             assert_eq!(sessions.len(), 2, "{result}");
             assert_eq!(result["complete"], true);
         }
+    }
+
+    #[test]
+    fn a_project_known_only_from_the_oldest_registration_is_found() {
+        let f = Fixture::new();
+        let count = NATIVE_PAGE + 1;
+        for i in 0..count {
+            f.create("alice", &format!("registered-{i}"), &f.policy.instance, &format!("native-{i}"));
+        }
+        let result = payload(f.invoke(
+            catalog::Request::Discover(catalog::Discover::Projects { instance_ref: None }),
+            |method, params| match method {
+                "listSessions" => {
+                    assert_eq!(params, json!({"options":{"limit":count}}));
+                    Ok((0..count)
+                        .map(|i| json!({"id":format!("native-{i}"),"cwd":if i == 0 { "/old" } else { "/new" }}))
+                        .collect())
+                }
+                "listProjects" => Ok(json!([])),
+                _ => panic!("unexpected native operation: {method}"),
+            },
+        ));
+        let mut refs: Vec<_> = result["projects"].as_array().unwrap().iter().map(|row| row["project_ref"].as_str().unwrap()).collect();
+        refs.sort_unstable();
+        assert_eq!(refs, ["/new", "/old"]);
     }

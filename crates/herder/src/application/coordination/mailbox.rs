@@ -369,7 +369,7 @@ pub fn invite_key(store: &ChannelStore, ctx: &Context) -> Result<String, Code> {
 #[cfg(unix)]
 pub fn call(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context) -> Result<Value, Code> {
     let _ = mailbox_address::settle_topic(store, name, &mut args);
-    let caller = args["me"].as_str().map(|me| super::mailbox_marks::split(me).0.trim().to_owned());
+    let caller = args["me"].as_str().map(|me| super::mailbox_marks::without_code(me).trim().to_owned());
     let topic = args["topic"].as_str().map(str::to_owned);
     let result = dispatch(store, name, args, ctx);
     if let (Ok(_), Some(me)) = (&result, caller) {

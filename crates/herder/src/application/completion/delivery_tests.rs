@@ -679,3 +679,40 @@ fn definite_busy_bundle_can_regroup_but_possible_single_cannot() {
         assert!(open().writer.list_settings("completion-bundle-v1","").unwrap().is_empty());
     }
 }
+
+/// A stored refusal answers its key forever: four reports retried it hundreds of
+/// times on 28.12 and never reached their parent.
+#[test]
+fn a_proven_refusal_is_sent_again_under_a_new_key_and_a_lost_answer_is_not() {
+    for (code, children, fresh) in [
+        ("stored_send_refused", 1, true),
+        ("stored_send_refused", 2, true),
+        ("delivery_unconfirmed", 1, false),
+        ("delivery_unconfirmed", 2, false),
+    ] {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("resend.sqlite");
+        drop(Writer::create_file(&path).unwrap());
+        let now = Cell::new(100);
+        for child in ["first", "second"].iter().take(children) {
+            CompletionCore::new(Writer::open_file(&path).unwrap(), || now.get())
+                .accept_payload(&bundle_event(child), bundle_payload(child))
+                .unwrap();
+        }
+        let store = Store(path);
+        let answered = std::cell::RefCell::new(Vec::<String>::new());
+        let mut send = |item: &OutboxItem| {
+            let mut keys = answered.borrow_mut();
+            keys.push(item.request_key.clone());
+            if keys.len() < 3 { Err(ParentSinkError::unknown(code)) } else { Ok(Some(json!({"outcome":"confirmed"}))) }
+        };
+        for at in [100, 100_000, 200_000, 300_000] {
+            now.set(at);
+            deliver_due(&store, || now.get(), &mut send, |_| {});
+        }
+        let keys = answered.borrow();
+        assert_eq!(keys.len(), 3, "{code} {children}: {keys:?}");
+        let distinct: std::collections::HashSet<_> = keys.iter().collect();
+        assert_eq!(distinct.len(), if fresh { 3 } else { 1 }, "{code} {children}: {keys:?}");
+    }
+}

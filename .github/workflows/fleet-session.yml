@@ -219,7 +219,7 @@ jobs:
           AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
         run: cargo test --locked --manifest-path crates/herder-http/Cargo.toml --target-dir target-rust-core --bin herder-http --test ui_api_routes
       - name: Mailbox, second owner, and exact permission reply over HTTP
-        run: umask 077 && cargo test --locked --manifest-path crates/herder-http/Cargo.toml --target-dir target-rust-core --test mailbox_http --test mailbox_events --test mailbox_reports --test mailbox_first --test mailbox_limit --test lease_hold --test panel_secondary --test permission_respond_blackbox
+        run: umask 077 && cargo test --locked --manifest-path crates/herder-http/Cargo.toml --target-dir target-rust-core --test mailbox_http --test mailbox_events --test mailbox_reports --test mailbox_first --test mailbox_limit --test mailbox_finished --test turn_end --test lease_hold --test panel_secondary --test permission_respond_blackbox
       - name: CD updater core unit and contract tests
         run: cargo test --locked --manifest-path crates/cd-updater-core/Cargo.toml --target-dir target-rust-core
       - name: workflows-core unit tests
@@ -304,6 +304,7 @@ jobs:
               cargo test --locked --manifest-path "$m" --lib --bins --test ahap_opencode_lifecycle --test qoder_ahap --no-fail-fast
               # The watchdog and auto-continue scenarios live in an integration target that no other job runs.
               cargo test --locked --manifest-path "$m" --test canonical_waits
+              cargo test --locked --manifest-path "$m" --test zcode_owner_first_message running_app_session_overrides_completed_index_and_accepts_one_queue_input
               cargo test --locked --manifest-path "$m" --test process_diagnostics --test workflow_native_exec --test project_release_bridge
               cargo build --locked --manifest-path crates/herder-compat/Cargo.toml --bin herder-compat
               HERDER_COMPAT_BINARY="$CARGO_TARGET_DIR/debug/herder-compat" \

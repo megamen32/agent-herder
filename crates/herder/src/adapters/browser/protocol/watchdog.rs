@@ -5,6 +5,25 @@ fn watchdog_id(id: &str) -> Option<&str> {
     (!id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')).then_some(id)
 }
 
+/// Pure: the status of a Dot room or of a Dot's task, `None` for a chat. The page has no state of its own for them that can
+/// be read without opening it, so this is what the Dot's panel last listed: no tab, no claim, no route `/c/<id>`.
+fn dot_status(route: &str, session: &str, seen: Option<&super::super::seen_chats::Seen>) -> Option<Value> {
+    use crate::adapters::chatgpt::{dot_tasks, dots};
+    let task = dot_tasks::is_session(route);
+    if !task && !dots::is_session(route) {
+        return None;
+    }
+    let listed = seen.and_then(|seen| seen.task.as_ref()).and_then(|task| task.status.as_deref());
+    let mut value = match listed {
+        Some(state) if task => json!({"id": session, "status": if state == "in_progress" { "running" } else { "idle" }}),
+        _ => json!({"id": session, "status": "unknown", "cacheMiss": "dot_state_unknown"}),
+    };
+    if let Some(at) = seen.and_then(|seen| seen.at_ms).and_then(chrono::DateTime::from_timestamp_millis) {
+        value["lastActivity"] = json!(at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    }
+    Some(value)
+}
+
 /// One diag line for a status read that ends `Unavailable`: where it ended and the cause's name (never page text).
 fn unavailable_line(site: &str, cause: &dyn std::fmt::Debug) -> String {
     let cause: String = format!("{cause:?}").chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(80).collect();
@@ -113,6 +132,9 @@ async fn observe_inner(
         return Err(RpcError::Unsupported);
     }
     let route = super::Sessions::cached_route(config, session_id(params)?)?;
+    if let Some(known) = dot_status(&route, session_id(params)?, super::super::seen_chats::known(config).get(&route)) {
+        return Ok(known);
+    }
     let id = watchdog_id(&route).ok_or(RpcError::Invalid)?;
     let mcp = config.bezbrowser.clone().ok_or(RpcError::Unsupported)?;
     let browser = config.browser_id.as_deref().ok_or(RpcError::Unavailable)?;
@@ -341,4 +363,36 @@ async fn display_keeps_cached_activity_without_relaxing_watchdog_evidence() {
         assert_eq!(cooling["retry_after_ms"], 90_000);
         assert!(missed.get("retry_after_ms").is_none());
     }
+}
+
+#[tokio::test]
+async fn a_dot_and_its_task_have_a_status_without_a_tab() {
+    use super::super::seen_chats;
+    use crate::application::{browser_chat_parent::BrowserMcp, completion::ParentSinkError};
+    struct NoTab;
+    impl BrowserMcp for NoTab {
+        fn call(&self, tool: &str, _: Value) -> Result<Value, ParentSinkError> {
+            panic!("the status of a Dot touches no tab: {tool}")
+        }
+    }
+    let home = std::env::temp_dir().join(format!("herder-dot-status-{}", std::process::id()));
+    let mut config = super::tests::config(super::Provider::ChatGpt);
+    config.home = home.clone();
+    config.browser_id = Some("fixture".into());
+    config.bezbrowser = Some(std::sync::Arc::new(NoTab));
+    let room = format!("dot_{}_{}", "a".repeat(64), "b".repeat(32));
+    let task = format!("dottask_{}", "c".repeat(32));
+    let ask = |id: String| { let config = &config; async move { observe(config, &json!({"id": id, "statusOnly": true}), None).await } };
+
+    for id in [&room, &task] {
+        let answer = ask(id.clone()).await.expect("a Dot is not an invalid id");
+        assert_eq!((answer["id"].as_str(), answer["status"].as_str(), answer["cacheMiss"].as_str()), (Some(id.as_str()), Some("unknown"), Some("dot_state_unknown")));
+    }
+    for (state, status) in [("in_progress", "running"), ("complete", "idle")] {
+        seen_chats::list_task_for_test(&config, &task, state, 1_766_880_000_000);
+        let answer = ask(task.clone()).await.unwrap();
+        assert_eq!((answer["status"].as_str(), answer["lastActivity"].as_str()), (Some(status), Some("2025-12-28T00:00:00.000Z")));
+    }
+    assert!(matches!(ask("dot_other".into()).await, Err(RpcError::Invalid)));
+    let _ = std::fs::remove_dir_all(home);
 }

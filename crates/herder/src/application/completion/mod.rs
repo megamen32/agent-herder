@@ -40,6 +40,7 @@ pub use routes::{
 };
 pub use types::{
     Admission, CompletionCore, Lease, OutboxError, OutboxItem, ParentSink, ParentSinkError,
+    STORED_SEND_REFUSED,
 };
 
 use decide::*;

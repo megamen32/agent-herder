@@ -199,6 +199,8 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
     let instance = &instances["result"]["structuredContent"]["instances"][0];
     assert_eq!(instance["instance_ref"], "codex-test", "{instances}");
     assert_eq!(instance["harness"], "codex");
+    // The web UI shows its picture button from these flags.
+    assert_eq!(instance["capabilities"]["controlCapabilities"], serde_json::json!({"imageInput":true,"fileInput":false}));
     let mut ordinary = meta.clone();
     ordinary["io.modelcontextprotocol/clientCapabilities"] = serde_json::json!({});
     let sender =

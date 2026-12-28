@@ -1,7 +1,7 @@
 //! Persisted job records and their serde shapes.
 
 use serde::{Deserialize, Serialize};
-use std::io;
+use std::{io, sync::Arc};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,10 +43,11 @@ pub struct JobRecord {
     pub error: Option<String>,
 }
 
+/// A copy shares its jobs; a change copies the one job it touches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Store {
-    pub(super) jobs: Vec<JobRecord>,
+    pub(super) jobs: Vec<Arc<JobRecord>>,
 }
 
 #[derive(Debug)]

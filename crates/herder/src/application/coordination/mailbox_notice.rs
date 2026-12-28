@@ -8,6 +8,9 @@ use super::{
 };
 use serde_json::json;
 
+/// How every notice begins.
+pub const OPENING: &str = "Mail in herder (пастух), topic ";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
     pub text: String,
@@ -67,7 +70,7 @@ pub fn notice(topic: &str, wake: &Wake, link: &str, code: &str) -> Notice {
         wake.letters.iter().partition(|post| given.contains(&post.seq));
     let (news, named): (Vec<&Post>, Vec<&Post>) =
         named.into_iter().partition(|post| post.tag.is_some_and(Tag::folds));
-    let mut parts = vec![format!("Mail in herder (пастух), topic {topic}, for {}:", wake.member)];
+    let mut parts = vec![format!("{OPENING}{topic}, for {}:", wake.member)];
     parts.extend(wake.roles.iter().map(|role| format!("You get this as the {role} of {topic}.")));
     parts.extend(wake.lapsed.iter().map(|role| format!(
         "Your term as {role} of {topic} is over and nobody has taken the place. If you still do this work, \

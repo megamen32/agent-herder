@@ -4,6 +4,7 @@ use super::*;
     fn native_search_reads_only_registered_metadata() {
         let f = Fixture::new();
         f.own();
+        f.create("alice", "missing", &f.policy.instance, "native-missing");
         f.create("bob", "foreign", &f.policy.instance, "native-foreign");
         f.index(&[]);
         let result = payload(
@@ -14,6 +15,9 @@ use super::*;
                 &f.root,
                 |_| Ok((b"unrelated".to_vec(), "text")),
                 |address| {
+                    if address.native_session_id == "native-missing" {
+                        return Err(ReadError("session unavailable".into()));
+                    }
                     assert_eq!(address.native_session_id, "native-owned");
                     Ok(json!({"id":"native-owned", "title":"NeedleTitle"}))
                 },
@@ -21,6 +25,7 @@ use super::*;
             .unwrap(),
         );
         assert_eq!(result["hits"][0]["session_ref"], "owned", "{result}");
+        assert_eq!(result["complete"], false);
     }
     #[test]
     fn search_cursor_rejects_changed_snapshot() {

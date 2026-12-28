@@ -1,7 +1,8 @@
 // Carries the items of a plan to the models of their size and the answers back. herder decides
 // what starts, with which words, and what an answer means (application/coordination/hand_out.rs).
 // Save a copy under your own name to run it every minute.
-// State: config { enabled, topics, parallel? }.
+// Every topic participates unless handOut is false. Project parallel overrides the common limit.
+// Workers use the configured folder, the item cwd or a unique matching OpenChamber project.
 export const on = { cron: "* * * * *" };
 
 const SCHEMA = {
@@ -11,7 +12,6 @@ const SCHEMA = {
     pr: { type: "string", minLength: 1 },
   },
 };
-const parsed = (value: any): any => (typeof value === "string" ? JSON.parse(value) : value);
 
 const interval = 3 * 60000;
 
@@ -88,8 +88,6 @@ async function followChecks(answer: any, prompt: string, run: (text: string) => 
 }
 
 export default async function main() {
-  const config = parsed(await state.get("config"));
-  if (!config?.enabled) return "disabled";
   const call = (tool: string, args: unknown): Promise<any> => retry(5, async (attempt) => {
     if (attempt > 1) await sleep(30000);
     return herder(tool, args as Record<string, unknown>);
@@ -109,7 +107,6 @@ export default async function main() {
     await call("goal_set", { ...item, answer: { outcome: answer.outcome, result: answer.result } });
     return { id: start.id, outcome: answer.outcome };
   };
-  const topics = await Promise.all((config.topics ?? []).map(async (topic: string) =>
-    ((await call("goal_list", { topic, start: config.parallel ?? 4, followsChecks: true })).start ?? []).map((start: any) => ({ topic, start }))));
-  return Promise.all(topics.flat().map(({ topic, start }: any) => work(topic, start)));
+  const list = await call("goal_list", { start: 100, followsChecks: true });
+  return Promise.all(list.start.map((start: any) => work(start.topic, start)));
 }

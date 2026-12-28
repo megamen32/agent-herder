@@ -41,8 +41,7 @@ impl App {
         tokio::task::spawn_blocking(move || {
             // Held to the end: one registration at a time.
             let _one = began;
-            let limit = owner_reads::listing_limit(true);
-            let Ok(corpus) = owner_reads::registered_corpus_with_limit(&identity, &policy, &instance, limit, None)
+            let Ok(corpus) = owner_reads::registered_corpus(&identity, &policy, &instance)
             else {
                 return;
             };

@@ -68,12 +68,16 @@ impl ApplicationPort for App {
                 && let catalog::Request::Session(catalog::Session::Status { session_ref, .. }) =
                     &request
             {
-                return Some(super::super::owner_zcode::status(
-                    identity,
-                    &self.policy,
-                    self.zcode_store.as_ref(),
-                    session_ref,
-                ));
+                return Some(
+                    super::super::owner_zcode::status(
+                        identity,
+                        &self.policy,
+                        self.zcode_store.as_ref(),
+                        self.native_queue.as_ref(),
+                        session_ref,
+                    )
+                    .await,
+                );
             }
             let request = request.into_owner_read();
             let request = match request {

@@ -302,6 +302,7 @@ mod tests {
             },
             created_at,
             attempts,
+            resends: 0,
             ready_at: 0,
             finished,
             cloud_dispatch_unsettled: None,

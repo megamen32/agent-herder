@@ -74,7 +74,7 @@ impl ApplicationPort for ProcessResourceApplication {
             if matches!(request, Resource::Bind { .. }) {
                 return None;
             }
-            use super::lease_queue::{self, Operation};
+            use super::{lease_command, lease_queue::{self, Operation}};
             let observed_now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
             let now = observed_now.as_ref().copied().unwrap_or_default();
             // Declarations preserve clock errors; queue operations keep their
@@ -115,6 +115,15 @@ impl ApplicationPort for ProcessResourceApplication {
                 } => Some((resource_ref, Operation::Heartbeat(holder.clone()))),
                 _ => None,
             };
+            if let Resource::Command { command, host, folder, repo, holder, ttl } = &request {
+                if self.administrator(identity).is_err() {
+                    return Some(CallToolResult::structured_error(json!({"code":"unauthorized"})));
+                }
+                let place = lease_command::Place { host, folder, repo: repo.as_deref(), own: &lease_queue::local_host() };
+                let changed = lease_command::changes(command, place);
+                let marked = lease_queue::mark(&lease_queue::directory(), &changed, holder, (host, folder), *ttl, now);
+                return Some(CallToolResult::structured(marked));
+            }
             if let Some((resource, op)) = queue_op {
                 let dir = lease_queue::directory();
                 return Some(if self.administrator(identity).is_err() {

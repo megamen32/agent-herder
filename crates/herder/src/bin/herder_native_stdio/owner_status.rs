@@ -1,5 +1,6 @@
 use herder::adapters::ahap::ReadFailure;
 use herder::application::scoped_stop::watchlist::excerpt;
+use herder::application::session_children::activity_ms;
 use serde_json::{Value, json};
 
 pub(super) async fn with_quota(mut value: Value) -> Value {
@@ -43,6 +44,11 @@ pub(super) fn snapshot(
             "complete":false,"cacheMiss":"write_in_flight","assistant":null,
             "limitations":["В этот профиль сейчас идёт отправка сообщения: статус временно недоступен, повторите чтение."]});
     }
+    if status == "unknown" && value["cacheMiss"] == "dot_state_unknown" {
+        return json!({"status":"unknown","runtimeStatus":"unknown","provider":provider,
+            "complete":false,"cacheMiss":"dot_state_unknown","assistant":null,"lastActivity":value["lastActivity"],
+            "limitations":["Это чат Дота: занят ли он сейчас, без открытия его страницы не видно. Сообщения читаются как обычно."]});
+    }
     let assistant = value["assistant"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -50,6 +56,9 @@ pub(super) fn snapshot(
     let mut out = json!({"status":status, "runtimeStatus":status, "assistant":assistant,
         "provider":provider, "source":"page_cache", "complete":false,
         "limitations":["Page cache only; provider failure history is unavailable."]});
+    if value["lastActivity"].is_string() {
+        out["lastActivity"] = value["lastActivity"].clone();
+    }
     // The turn as the page's own stream reports it, when the runner holds that tab.
     herder::adapters::chatgpt::network_events::carry_turn(&mut out, &value);
     // The page cache of a tab can lag behind the page (a turn streamed into it never reaches the cache): its `idle` is
@@ -69,15 +78,30 @@ pub(super) fn session_snapshot(provider: &str, owner: &str, id: &str, read: Resu
     let Some(status) = value["status"].as_str() else {
         return ReadFailure::Protocol.diagnostic(owner);
     };
-    json!({"status":status, "runtimeStatus":status, "provider":provider, "model":value["model"],
-        "lastActivityAt":value["lastActivity"], "source":"session", "complete":false,
-        "status_authoritative":status != "unknown",
-        "limitations":["Status only: this adapter exports no transcript. Read session_messages for the answer."]})
+    let known = status != "unknown";
+    let mut out = json!({"status":status, "runtimeStatus":status, "provider":provider, "model":value["model"],
+        "lastActivityAt":activity_ms(&value["lastActivity"]), "currentTask":value["currentTask"],
+        "source":"session", "status_authoritative":known,
+        "limitations":["Status only. Read session_messages for the answer."]});
+    if !known {
+        out["complete"] = json!(false);
+    }
+    if status == "failed" && value["failure"].is_string() {
+        out["failure"] = value["failure"].clone();
+    }
+    if status == "idle" && value["event"] == "completed" {
+        out["event"] = json!("completed");
+    }
+    out
 }
 
 #[test]
 fn a_session_without_a_transcript_still_has_a_status() {
     let of = |read| session_snapshot("web", "a", "x", read);
+    for (status, key, value) in [("idle", "event", "completed"), ("failed", "failure", "quota exhausted")] {
+        let seen = of(Ok(json!({"id":"x","status":status,(key):value})));
+        assert_eq!(seen[key], value);
+    }
     for (status, known) in [("running", true), ("idle", true), ("unknown", false)] {
         let seen = of(Ok(json!({"id":"x","status":status})));
         assert_eq!(seen["status"], status);
@@ -95,6 +119,18 @@ fn a_session_without_a_transcript_still_has_a_status() {
     }
 }
 
+/// Readers of a status (a message kept until the session is idle, a wait for its turn) take the time as milliseconds and
+/// refuse a snapshot marked incomplete.
+#[test]
+fn a_known_status_without_a_transcript_is_whole_and_tells_its_time_in_ms() {
+    for (at, ms) in [(json!("1970-01-01T00:00:00.010Z"), json!(10)), (json!(10), json!(10)), (json!("?"), Value::Null), (Value::Null, Value::Null)] {
+        let seen = session_snapshot("claude", "a", "x", Ok(json!({"id":"x","status":"idle","lastActivity":at})));
+        assert_eq!((&seen["lastActivityAt"], seen.get("complete")), (&ms, None), "{at}");
+    }
+    let unsure = session_snapshot("claude", "a", "x", Ok(json!({"id":"x","status":"unknown"})));
+    assert_eq!(unsure["complete"], false);
+}
+
 #[test]
 fn a_cached_status_is_authoritative_only_with_the_pages_own_turn() {
     let idle = |extra: Value| {
@@ -106,6 +142,15 @@ fn a_cached_status_is_authoritative_only_with_the_pages_own_turn() {
     assert_eq!(idle(json!({"turn": "ended"}))["status_authoritative"], true);
     assert_eq!(idle(json!({"turn": "running"}))["status_authoritative"], true);
     assert_eq!(idle(json!({"turn": "garbage"}))["status_authoritative"], false);
+}
+
+#[test]
+fn a_dot_without_a_known_state_says_why_and_a_listed_task_keeps_its_time() {
+    let at = "2026-12-28T00:00:00.000Z";
+    let room = snapshot("chatgpt", "a", "x", Ok(json!({"id":"x","status":"unknown","cacheMiss":"dot_state_unknown","lastActivity":at})));
+    assert_eq!((&room["status"], &room["cacheMiss"], &room["lastActivity"]), (&json!("unknown"), &json!("dot_state_unknown"), &json!(at)));
+    let task = snapshot("chatgpt", "a", "x", Ok(json!({"id":"x","status":"running","lastActivity":at})));
+    assert_eq!((&task["status"], &task["lastActivity"], &task["status_authoritative"]), (&json!("running"), &json!(at), &json!(false)));
 }
 
 #[test]

@@ -113,7 +113,8 @@ async fn mounted_owner_settings() {
     }
 
     let endpoint = format!("{origin}/api/settings/worker-models");
-    let wanted = json!({"sizes":{"S":["Dot"]},"projects":{"x":{"without":["GPT"]}},
+    let wanted = json!({"sizes":{"S":["Dot"]},"off":["Dot"],"parallel":3,
+        "projects":{"x":{"without":["GPT"]},"plan":{"handOut":true,"parallel":2}},
         "places":{"Dot":{"instance":"oc","model":"unknown/dot"}}});
     let put = || client.put(&endpoint).json(&wanted);
     assert_eq!(put().send().await.unwrap().status(), 403);
@@ -121,9 +122,16 @@ async fn mounted_owner_settings() {
     assert_eq!(response.status(), 200);
     let read = client.get(&endpoint).send().await.unwrap().json::<serde_json::Value>().await.unwrap();
     assert_eq!(read["models"]["sizes"]["S"], json!(["Dot"]));
+    assert_eq!(read["models"]["off"], json!(["Dot"]));
+    assert_eq!(read["models"]["parallel"], 3);
+    assert!(read["models"]["projects"]["plan"].get("handOut").is_none());
+    assert_eq!(read["knownProjects"]["plan"]["openSized"], 0);
     assert_eq!(read["models"]["projects"]["x"]["without"], json!(["GPT"]));
     assert!(root.path().join(".local/state/agent-herder/channels/worker-models.json").is_file());
 
+    let cached = root.path().join(".local/state/agent-herder/channels/worker-limits.json");
+    std::fs::write(&cached, json!({"checkedAt":"fixture","limits":{"opencodex/astra":{
+        "remainingPercent":82,"window":"weekly","itemPercent":0.17}}}).to_string()).unwrap();
     let limits = format!("{endpoint}/limits");
     let response = client.get(&limits).send().await.unwrap();
     assert_eq!(response.status(), 200);
@@ -131,6 +139,14 @@ async fn mounted_owner_settings() {
     assert_eq!(snapshot["limits"], json!({}));
     assert!(snapshot["checkedAt"].is_string());
     assert_eq!(client.get(&limits).send().await.unwrap().json::<serde_json::Value>().await.unwrap(), snapshot);
+
+    let mut grouped = wanted.clone();
+    grouped["sizes"]["S"] = json!([["Dot", "Astra"]]);
+    grouped["places"]["Astra"] = json!({"instance":"oc","model":"opencodex/astra"});
+    let saved = client.put(&endpoint).header("Origin", &origin).json(&grouped).send().await.unwrap();
+    assert_eq!(saved.json::<serde_json::Value>().await.unwrap()["models"]["sizes"]["S"], grouped["sizes"]["S"]);
+    let result = client.get(&limits).send().await.unwrap().json::<serde_json::Value>().await.unwrap();
+    assert_eq!(result["limits"]["Astra"]["itemPercent"], 0.17);
 
     let endpoint = format!("{origin}/api/settings");
     let view = client

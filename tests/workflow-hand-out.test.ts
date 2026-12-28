@@ -84,8 +84,7 @@ async function run(ids: string[], answers: Array<Record<string, string> | Error>
   const sets: any[] = [];
   const asked: any[] = [];
   const lists: any[] = [];
-  const start = ids.map((id) => ({ id, me: "herder-hands-1", prompt: `do ${id}`, route: [{ instance: "oc", model: "glm" }], folder: "/srv/p" }));
-  vi.stubGlobal("state", { get: async () => ({ enabled: true, topics: ["p"] }) });
+  const start = ids.map((id) => ({ id, topic: "p", me: "herder-hands-1", prompt: `do ${id}`, route: [{ instance: "oc", model: "glm" }], folder: "/srv/p" }));
   vi.stubGlobal("retry", (_: number, fn: (attempt: number) => unknown) => fn(1));
   vi.stubGlobal("herder", async (tool: string, args: any) => {
     if (tool === "goal_list") { lists.push(args); return { start }; }
@@ -103,7 +102,7 @@ async function run(ids: string[], answers: Array<Record<string, string> | Error>
 
 test("the saved workflow says that it follows checks itself", async () => {
   const { lists } = await run(["a"], [{ outcome: "not_done", result: "x" }, { outcome: "done", result: "PR 8" }]);
-  expect(lists).toEqual([{ topic: "p", start: 4, followsChecks: true }]);
+  expect(lists).toEqual([{ start: 100, followsChecks: true }]);
 });
 
 test("an item is taken, tried twice in its folder and answered", async () => {

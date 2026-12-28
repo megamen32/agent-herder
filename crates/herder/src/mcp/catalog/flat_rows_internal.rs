@@ -96,6 +96,13 @@ pub(super) const FLAT_ROWS_INTERNAL: &[Flat] = &[
         read_only: false,
     },
     Flat {
+        name: "resource_command",
+        tool: "resource",
+        action: Some("command"),
+        description: "For tools that run commands for agents, before the start: marks what the command changes (a service on its host, a deployment, a release, the folder of a build) as taken by holder for ttl seconds. taken lists the leases to give back with resource_lease_release (with queue_id) at the end, warnings what to show the agent when somebody else has it. Never a reason not to run the command. repo is the address of the git remote.",
+        read_only: false,
+    },
+    Flat {
         name: "resource_claim",
         tool: "resource",
         action: Some("claim"),

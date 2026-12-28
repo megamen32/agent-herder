@@ -30,6 +30,7 @@ pub mod pr_patch;
 #[cfg(test)]
 pub(crate) mod test_ports;
 pub mod adapters {
+    pub mod openchamber_project;
     mod legacy_autopilot;
     pub mod omniroute_credits;
     pub mod opencode_auth;
@@ -38,6 +39,8 @@ pub mod adapters {
     pub mod quota_envelope;
     pub mod plan_pool;
     pub mod quota_providers;
+    #[cfg(unix)]
+    pub mod worker_usage;
     pub(crate) use legacy_autopilot::legacy_autopilot_harness;
     pub mod ahap;
     pub mod ahap_contract;
@@ -150,7 +153,10 @@ pub mod application {
     pub mod deferred;
     pub mod deferred_storage;
     pub mod delivery_keys;
+    pub mod found_keys;
+    pub mod found_keys_hook;
     pub mod fleet;
+    pub mod harness_hook;
     pub mod human_request;
     pub mod interface_quota;
     pub mod launcher_admission;
@@ -170,6 +176,7 @@ pub mod application {
     pub mod launcher_settings;
     pub mod launcher_turn;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub mod lease_command;
     pub mod lease_queue;
     pub mod list;
     pub mod model_quotas;

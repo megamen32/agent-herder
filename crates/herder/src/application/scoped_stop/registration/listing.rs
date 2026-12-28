@@ -142,6 +142,11 @@ impl<'a> ListingProofs<'a> {
         Ok(index)
     }
 
+    /// Named by a receipt of the separate enrollment path.
+    pub(crate) fn is_enrolled(&self, session: &SessionRef) -> bool {
+        self.enrolled.contains(&session.0)
+    }
+
     pub(crate) fn member(&self, session: &SessionRef) -> rusqlite::Result<bool> {
         let Some(proofs) = self.receipts.get(&session.0) else {
             return Ok(false);

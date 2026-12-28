@@ -128,6 +128,12 @@ pub(super) fn list_for_test(config: &Config, id: &str) {
     save(config, &Chats::from([(id.to_owned(), Seen::default())])).unwrap();
 }
 
+#[cfg(test)]
+pub(super) fn list_task_for_test(config: &Config, id: &str, state: &str, at_ms: i64) {
+    let task = Task { status: Some(state.to_owned()), ..Task::default() };
+    save(config, &Chats::from([(id.to_owned(), Seen { title: None, at_ms: Some(at_ms), task: Some(task) })])).unwrap();
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Walk {
     since: u64,

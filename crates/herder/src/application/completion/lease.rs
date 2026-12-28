@@ -140,6 +140,9 @@ impl<F: Fn() -> u64> CompletionCore<F> {
             });
         }
         record.parent_busy = error.code == PARENT_BUSY;
+        if error.code == STORED_SEND_REFUSED {
+            record.resends = record.resends.saturating_add(1);
+        }
         record.ready_at = error.retry_at.unwrap_or_else(|| {
             (self.clock)().saturating_add(if record.parent_busy { PARENT_BUSY_RETRY_MS } else { delay })
         });

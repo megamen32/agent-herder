@@ -248,7 +248,7 @@ impl WorkflowApplication {
         Ok(reopened)
     }
 
-    pub(super) fn tick_finding(&self, job: &JobRecord, jobs: &[JobRecord]) {
+    pub(super) fn tick_finding(&self, job: &JobRecord, jobs: &[Arc<JobRecord>]) {
         let metadata = job.metadata.as_ref().unwrap_or(&Value::Null);
         if job.state == JobState::Cancelling {
             // An authorized publication in flight must settle before releasing its scope.
@@ -266,7 +266,7 @@ impl WorkflowApplication {
                 && !unstarted_finding(peer)
                 && same_repair_scope(peer, metadata)
         };
-        if jobs.iter().any(earlier_stop) {
+        if jobs.iter().any(|peer| earlier_stop(peer)) {
             self.cancel(&job.id);
             return;
         }

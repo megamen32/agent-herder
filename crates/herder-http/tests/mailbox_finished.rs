@@ -153,3 +153,21 @@ async fn the_coordinator_of_the_last_project_leads_when_this_topic_has_none() {
     assert_eq!(sessions(&sent), ["session:boss"], "{sent:?}");
     assert!(sent[0].1.contains("which port?"), "{sent:?}");
 }
+
+/// Woken sessions call themselves `id~code`. A line that kept the code once
+/// made a second member of it, so its item belonged to nobody known.
+#[tokio::test]
+async fn an_item_taken_under_an_id_with_the_code_is_the_same_agents() {
+    let mail = Mail::new();
+    mail.close();
+    let code = "0123456789abcdef";
+    let raw = format!(r#"{{"type":"task","from":"old~{code}","id":"raw","text":"more","state":"active","at":"{}"}}"#, herder::application::coordination::timestamp(mail.now_ms - 2 * HOUR_MS));
+    let path = mail.store.topic_path("items").unwrap();
+    std::fs::write(&path, format!("{}{raw}\n", std::fs::read_to_string(&path).unwrap())).unwrap();
+    mail.call(-1, "goal_set", json!({"topic":"new","me":format!("old~{code}"),"id":"b","text":"b","state":"active"}));
+    let items = mail.store.read(&path).unwrap();
+    assert_eq!(items.tasks["raw"].assignee.as_deref(), Some("old"));
+    let new = mail.store.read(&mail.store.topic_path("new").unwrap()).unwrap();
+    assert_eq!(new.tasks["b"].assignee.as_deref(), Some("old"));
+    assert!(!std::fs::read_to_string(mail.store.topic_path("new").unwrap()).unwrap().contains(code), "a code is for its owner alone");
+}

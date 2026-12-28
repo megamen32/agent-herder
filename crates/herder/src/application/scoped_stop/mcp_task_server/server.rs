@@ -4,7 +4,7 @@ use super::super::mcp_create::model_fallback::carry_warnings;
 use super::types::*;
 use super::working::*;
 use crate::{
-    application::scoped_stop::ScopedAuthority,
+    application::{completion::STORED_SEND_REFUSED, scoped_stop::ScopedAuthority},
     auth::identity::{ConnectionIdentity, Grant},
     domain::address::SessionRef,
     mcp::catalog,
@@ -22,10 +22,21 @@ fn callback_refusal(content: Option<&Value>) -> &'static str {
             v["effect"] == "none" && v["reason"] == "mode_requires_idle"
         }) => "parent_busy",
         Some("delivery_refused") if content.is_some_and(|v| v["effect"] == "none") => "delivery_refused_not_sent",
+        Some("adapter_refused") if content.is_some_and(|v| v["effect"] == "none") => STORED_SEND_REFUSED,
         Some("idempotency_conflict") => "idempotency_conflict",
         Some("delivery_blocked") => "delivery_blocked",
         Some("legacy_migration_quarantined") => "legacy_migration_quarantined",
         _ => "delivery_refused",
+    }
+}
+
+/// The outcome of a stored send. A refusal that proves nothing was written stays
+/// the answer to its key forever, so it must not look like a lost confirmation.
+fn settled_callback(is_error: bool, content: Option<Value>) -> Result<Value, &'static str> {
+    match content {
+        Some(receipt) if !is_error && receipt["outcome"] == "confirmed" => Ok(receipt),
+        Some(refusal) if is_error && refusal["effect"] == "none" => Err(STORED_SEND_REFUSED),
+        _ => Err("delivery_unconfirmed"),
     }
 }
 
@@ -211,10 +222,7 @@ impl ScopedTaskServer {
         };
         let result = serde_json::from_value::<CallToolResult>(Value::Object(result))
             .map_err(|_| "invalid_delivery_result")?;
-        result
-            .structured_content
-            .filter(|receipt| result.is_error != Some(true) && receipt["outcome"] == "confirmed")
-            .ok_or("delivery_unconfirmed")
+        settled_callback(result.is_error == Some(true), result.structured_content)
     }
 
     pub(super) async fn reconcile_task(&self, id: &str) {
@@ -422,11 +430,26 @@ mod callback_refusal_tests {
             (json!({"code":"delivery_refused","reason":"mode_requires_idle"}), "delivery_refused"),
             (json!({"code":"delivery_refused","effect":"none","reason":"other"}), "delivery_refused_not_sent"),
             (json!({"code":"idempotency_conflict","effect":"none","reason":"mode_requires_idle"}), "idempotency_conflict"),
+            (json!({"code":"adapter_refused","effect":"none"}), STORED_SEND_REFUSED),
+            (json!({"code":"adapter_refused","effect":"unknown"}), "delivery_refused"),
             (json!({"code":"delivery_blocked"}), "delivery_blocked"),
             (json!({"code":"legacy_migration_quarantined"}), "legacy_migration_quarantined"),
         ] {
             assert_eq!(callback_refusal(Some(&content)), expected);
         }
         assert_eq!(callback_refusal(None), "delivery_refused");
+    }
+
+    #[test]
+    fn only_a_proven_refusal_frees_the_key_of_a_stored_send() {
+        for (is_error, content, expected) in [
+            (false, json!({"outcome":"confirmed"}), Ok(json!({"outcome":"confirmed"}))),
+            (true, json!({"code":"adapter_refused","effect":"none"}), Err(STORED_SEND_REFUSED)),
+            (true, json!({"code":"outcome_unknown","effect":"unknown"}), Err("delivery_unconfirmed")),
+            (true, json!({"outcome":"confirmed"}), Err("delivery_unconfirmed")),
+        ] {
+            assert_eq!(settled_callback(is_error, Some(content)), expected);
+        }
+        assert_eq!(settled_callback(true, None), Err("delivery_unconfirmed"));
     }
 }

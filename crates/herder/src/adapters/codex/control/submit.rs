@@ -179,6 +179,18 @@ impl NativeSessionControl for CodexControl {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl crate::application::scoped_stop::BoundedNativeHandoff for CodexControl {
+    fn supports_attachments(&self) -> bool {
+        true
+    }
+
+    fn attachment_refusal_reason(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn codex_turn_settings(&self) -> bool {
+        true
+    }
+
     fn submit_bounded(
         &self,
         plan: DispatchPlan,
@@ -187,4 +199,52 @@ impl crate::application::scoped_stop::BoundedNativeHandoff for CodexControl {
     ) -> Result<Admission, SubmitError> {
         CodexControl::submit_bounded(self, plan, message, key)
     }
+
+    fn submit_bounded_payload(
+        &self,
+        plan: DispatchPlan,
+        payload: crate::domain::adapter::SendPayload<'_>,
+        key: &RequestKey,
+    ) -> Result<Admission, SubmitError> {
+        if let Err(error) = self.check_attachment_support(payload) {
+            return Err(SubmitError::DefinitelyNotSent {
+                reason: match error {
+                    crate::application::scoped_stop::GateError::AttachmentsUnsupported(reason) => reason.into(),
+                    crate::application::scoped_stop::GateError::InvalidAttachments(reason) => reason.into(),
+                    crate::application::scoped_stop::GateError::SettingsUnsupported => "turn_settings_unsupported".into(),
+                    _ => "attachment_check_refused".into(),
+                },
+            });
+        }
+
+        let input = turn_input(payload)?;
+        self.submit_with_settings(plan, input, key, payload.decided())
+    }
+}
+
+/// What the model behind Codex can look at.
+const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+/// The `input` of `turn/start` and `turn/steer`: the text, then each picture as a
+/// data URL (`UserInput` of the app-server schema, codex-cli 0.170.0).
+pub fn turn_input(payload: crate::domain::adapter::SendPayload<'_>) -> Result<Value, SubmitError> {
+    let mut input = vec![json!({"type": "text", "text": payload.text})];
+    for file in payload.attachments() {
+        if !IMAGE_TYPES.contains(&file.mime_type.as_str()) {
+            return Err(SubmitError::DefinitelyNotSent {
+                reason: "Codex accepts PNG, JPEG, WebP and GIF pictures only".into(),
+            });
+        }
+        input.push(json!({
+            "type": "image",
+            "url": format!("data:{};base64,{}", file.mime_type, file.data_base64),
+        }));
+    }
+    Ok(Value::Array(input))
+}
+
+/// What this adapter says about itself in `discover_instances`; the web UI shows
+/// its attach buttons from these flags.
+pub fn declared_capabilities() -> Value {
+    json!({"controlCapabilities": {"imageInput": true, "fileInput": false}})
 }
