@@ -38,6 +38,7 @@ mod expired_ask_ends;
 mod native_exec_access;
 mod review_effect_barriers;
 mod stopped_runtime;
+mod workflow_kinds;
 use support::*;
 use support_fakes::*;
 
