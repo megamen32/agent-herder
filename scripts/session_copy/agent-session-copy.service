@@ -1,0 +1,13 @@
+[Unit]
+Description=Compressed copy of all agent sessions (scripts/session_copy)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/.local/lib/agent-session-copy/session_copy.py collect /srv/storage/agent-sessions --host server-100 --ssh server-44 88 mac-mini-2012 macm1 mac-intel
+UMask=0077
+Nice=15
+IOSchedulingClass=idle
+IOWeight=10
+CPUQuota=100%
+MemoryMax=4G
+TimeoutStartSec=12h
