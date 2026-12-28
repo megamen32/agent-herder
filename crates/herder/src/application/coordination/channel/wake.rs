@@ -226,6 +226,12 @@ pub enum Step {
     Retry(Pending),
 }
 
+/// Refused for about 20 minutes. Also true for the refusal after that, in case
+/// the first letter about it could not be written; its nonce keeps it single.
+pub fn tell_unreachable(step: &Step) -> bool {
+    matches!(step, Step::Retry(pending) if pending.failures >= 4)
+}
+
 pub fn may_try(pending: Option<Pending>, now_ms: i64) -> bool {
     pending.is_none_or(|pending| now_ms >= pending.retry_at_ms)
 }

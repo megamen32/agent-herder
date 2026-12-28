@@ -1,4 +1,6 @@
 use super::*;
+#[path = "../../src/bin/herder_native_stdio/test_support.rs"]
+mod test_support;
 use herder::process::{
     CompletionReason, CompletionReceipt, ExecutionRecord, ExecutionState, ProcessIdentity,
     remote::{
@@ -29,12 +31,10 @@ impl RemoteWait {
         // Pinned fixture artifacts are never executed. Any transport attempt
         // leaves a marker and fails, without contacting a remote host.
         let transport = fixture.root.join("fixture-transport");
-        fs::write(
+        test_support::write_executable(
             &transport,
             b"#!/bin/sh\nprintf unexpected > \"$0.executed\"\nexit 91\n",
-        )
-        .unwrap();
-        fs::set_permissions(&transport, fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let digest: String = Sha256::digest(fs::read(&transport).unwrap())
             .iter()
             .map(|v| format!("{v:02x}"))

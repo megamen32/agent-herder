@@ -49,6 +49,14 @@ fn only_the_two_known_refusals_are_read_from_the_cli_text() {
             said("cloud session session_1 is archived and cannot accept new messages"),
             Some(CLOUD_SESSION_ARCHIVED),
         ),
+        (
+            said("Claude can't run in this project on the current plan. (HTTP 400)"),
+            Some(CLOUD_MESSAGE_NOT_ACCEPTED),
+        ),
+        (
+            said("OAuth access token has been revoked. (HTTP 401)"),
+            Some(CLOUD_PROFILE_UNAUTHENTICATED),
+        ),
         (said("forbidden (HTTP 403)"), None),
         (said("socket hang up"), None),
         (String::new(), None),
@@ -212,14 +220,8 @@ fn enrolled_completion_reopens_from_disk_and_retries_the_same_callback() {
 #[cfg(unix)]
 #[test]
 fn cli_sender_kills_a_stalled_noninteractive_command() {
-    use std::os::unix::fs::PermissionsExt;
     let script = std::env::temp_dir().join(format!("herder-claude-timeout-{}", std::process::id()));
-    std::fs::write(
-        &script,
-        "#!/bin/sh\nread ignored && exit 42\nexec sleep 10\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    crate::local_owner::test_support::write_executable(&script, "#!/bin/sh\nread ignored && exit 42\nexec sleep 10\n");
     let start = Instant::now();
     let result = ClaudeCliCloudSessionSender {
         executable: script.to_string_lossy().into_owned(),
@@ -234,16 +236,10 @@ fn cli_sender_kills_a_stalled_noninteractive_command() {
 #[test]
 fn cli_sender_keeps_the_cloud_command_receipt_as_json() {
     let script = std::env::temp_dir().join(format!("herder-claude-sender-{}", std::process::id()));
-    std::fs::write(
+    crate::local_owner::test_support::write_executable(
         &script,
         "#!/bin/sh\nprintf '%s' '{\"ok\":true,\"session_id\":\"session_test\"}'\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    );
     let receipt = ClaudeCliCloudSessionSender {
         executable: script.to_string_lossy().into_owned(),
         config_dir: std::env::temp_dir(),
@@ -257,22 +253,19 @@ fn cli_sender_keeps_the_cloud_command_receipt_as_json() {
 #[cfg(unix)]
 #[test]
 fn cli_sender_falls_back_only_for_a_missing_session_and_caches_the_profile() {
-    use std::os::unix::fs::PermissionsExt;
     let home = tempfile::tempdir().unwrap();
     let script = home.path().join("sender");
     let log = home.path().join("sender.log");
     let first = home.path().join("one");
     let second = home.path().join("two");
-    std::fs::write(
+    crate::local_owner::test_support::write_executable(
         &script,
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$CLAUDE_CONFIG_DIR\" >> '{}'\nif [ \"$CLAUDE_CONFIG_DIR\" = '{}' ]; then\n  printf '%s' '{{\"ok\":false,\"session_id\":\"session_fallback\",\"error\":\"Request not allowed\"}}'\n  exit 1\nfi\nprintf '%s' '{{\"ok\":true,\"session_id\":\"session_fallback\"}}'\n",
             log.display(),
             first.display(),
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let sender = ClaudeCliCloudSessionSender {
         executable: script.to_string_lossy().into_owned(),
         config_dir: first.clone(),
@@ -310,20 +303,108 @@ fn cli_sender_falls_back_only_for_a_missing_session_and_caches_the_profile() {
 
 #[cfg(unix)]
 #[test]
+fn cli_sender_retries_exact_plan_refusal_on_the_next_call() {
+    let home = tempfile::tempdir().unwrap();
+    let script = home.path().join("sender");
+    let state = home.path().join("state");
+    let log = home.path().join("sender.log");
+    let profile = home.path().join("profile");
+    crate::local_owner::test_support::write_executable(&script, format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$CLAUDE_CONFIG_DIR\" >> '{}'\nif [ ! -f '{}' ]; then touch '{}'; printf '%s\\n' \"Claude can't run in this project on the current plan. (HTTP 400)\" >&2; exit 1; fi\nprintf '%s' '{{\"ok\":true,\"session_id\":\"session_plan\"}}'\n",
+            log.display(),
+            state.display(),
+            state.display(),
+        ));
+    let sender = ClaudeCliCloudSessionSender {
+        executable: script.to_string_lossy().into_owned(),
+        config_dir: profile.clone(),
+    };
+    let first = sender
+        .send_message_with_profiles(
+            "session_plan",
+            "first",
+            std::slice::from_ref(&profile),
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+    assert_eq!(first.code, CLOUD_MESSAGE_NOT_ACCEPTED);
+    let second = sender
+        .send_message_with_profiles(
+            "session_plan",
+            "second",
+            std::slice::from_ref(&profile),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+    assert_eq!(second["session_id"], "session_plan");
+    assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn fake_cli_plan_refusal_is_retried_and_parent_receives_once() {
+    use crate::{
+        application::completion::CompletionCore,
+        domain::completion::ChildCompletion,
+    };
+    use std::cell::Cell;
+    let home = tempfile::tempdir().unwrap();
+    let script = home.path().join("sender");
+    let state = home.path().join("state");
+    let log = home.path().join("sender.log");
+    let profile = home.path().join("profile");
+    crate::local_owner::test_support::write_executable(&script, format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$CLAUDE_CONFIG_DIR\" >> '{}'\nif [ ! -f '{}' ]; then touch '{}'; printf '%s\\n' \"Claude can't run in this project on the current plan. (HTTP 400)\" >&2; exit 1; fi\nprintf '%s' '{{\"ok\":true,\"session_id\":\"session_plan\"}}'\n",
+            log.display(), state.display(), state.display(),
+        ));
+    let sender = ClaudeCliCloudSessionSender {
+        executable: script.to_string_lossy().into_owned(),
+        config_dir: profile.clone(),
+    };
+    let event = ChildCompletion {
+        event_id: "plan-turn".into(),
+        child: SessionRef("child-plan".into()),
+        parent: Some(SessionRef("claude-web:session_plan".into())),
+        confirmed: true,
+        parent_stopped: false,
+    };
+    let now = Cell::new(100);
+    let mut core = CompletionCore::new(Writer::temporary().unwrap(), || now.get());
+    core.accept_payload(&event, json!({"message":"done"})).unwrap();
+    let mut delivered = 0;
+    for at in [100, 1_100] {
+        now.set(at);
+        let lease = core.acquire_lease(&event, 600_000).unwrap();
+        let parent = ClaudeWebParent { session_id: "session_plan", sender: &sender };
+        match parent.send(&lease.item) {
+            Ok(receipt) => {
+                assert!(core.complete(&event, lease, receipt).unwrap());
+                delivered += 1;
+            }
+            Err(error) => {
+                assert_eq!(error.code, CLOUD_MESSAGE_NOT_ACCEPTED);
+                assert!(core.release(&event, lease, &error).unwrap());
+            }
+        }
+    }
+    assert_eq!(delivered, 1);
+    assert!(core.acquire_lease(&event, 600_000).is_err());
+    assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
 fn cli_sender_does_not_fall_back_after_timeout() {
-    use std::os::unix::fs::PermissionsExt;
     let suffix = format!("{}-timeout", std::process::id());
     let script = std::env::temp_dir().join(format!("herder-claude-sender-{suffix}"));
     let log = std::env::temp_dir().join(format!("herder-claude-sender-{suffix}.log"));
-    std::fs::write(
+    crate::local_owner::test_support::write_executable(
         &script,
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$CLAUDE_CONFIG_DIR\" >> '{}'\nsleep 10\n",
             log.display(),
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let first = std::env::temp_dir().join(format!("herder-claude-profile-{suffix}-one"));
     let second = std::env::temp_dir().join(format!("herder-claude-profile-{suffix}-two"));
     let sender = ClaudeCliCloudSessionSender {
@@ -359,7 +440,6 @@ fn config_dirs_keep_the_legacy_profile_when_the_new_env_is_unset() {
 #[cfg(unix)]
 #[test]
 fn child_harness_does_not_inherit_herder_credentials() {
-    use std::os::unix::fs::PermissionsExt;
     const MARKER: &str = "HERDER_SYNTHETIC_CHILD_ENV_CASE";
     if std::env::var_os(MARKER).is_none() {
         // Keep the test runner's process environment untouched and never obtain
@@ -382,7 +462,7 @@ fn child_harness_does_not_inherit_herder_credentials() {
     }
     let home = tempfile::tempdir().unwrap();
     let script = home.path().join("harness");
-    std::fs::write(&script, r#"#!/bin/sh
+    crate::local_owner::test_support::write_executable(&script, r#"#!/bin/sh
 test -z "${AGENT_HERDER_DISARM_TOKEN+x}" || exit 21
 test -z "${AGENT_HERDER_EMBEDDING_TOKEN+x}" || exit 22
 test "$HTTPS_PROXY" = "http://fixture.invalid" || exit 23
@@ -391,8 +471,7 @@ test -n "$PATH" || exit 25
 test "$AGENT_HERDER_MCP_TOKEN" = "synthetic-harness" || exit 26
 test "$HERDER_MCP_TOKEN" = "synthetic-harness" || exit 27
 printf '%s' '{"ok":true,"session_id":"session_test"}'
-"#).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+"#);
     let result = ClaudeCliCloudSessionSender {
         executable: script.to_string_lossy().into_owned(),
         config_dir: home.path().into(),

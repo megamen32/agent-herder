@@ -1,6 +1,6 @@
 # Выпуски и переключение runtime
 
-Связанные контракты: [dev-release](../dev-release.md), [process leases runtime](../process-leases-runtime.md), [canonical release cutover](../canonical-release-cutover.md), [owner bootstrap](../../deploy/fleet/owner-bootstrap/README.md), [release implementation record](../implementation/process-leases-20261113.md).
+Связанные контракты: [dev-release](../dev-release.md), [canonical release cutover](../canonical-release-cutover.md), [owner bootstrap](../../deploy/fleet/owner-bootstrap/README.md), [release implementation record](../implementation/process-leases-20261113.md).
 
 ## Что система делает сейчас
 
@@ -62,6 +62,4 @@ Owner bootstrap остаётся отдельной операцией перв�
 3. После restart сверять точный процесс, launcher/config, оба нужных selector и обычный native/TS consumer readback. Не выводить live status из исходников, CI или старых PID.
 4. Принимать выпуск, когда fake gate, guarded transition и consumer receipts связаны одним release identity; при ошибке/UNKNOWN исходный checkpoint читается и остаётся единственным. Установка и выкладка в рамках этой документационной спецификации не выполняются.
 
-Для уже собранного recovery-релиза существует одна команда `herder-recovery-rollout` на контроллере. Она обновляет единственного локального владельца из плана. При явном выборе удалённого узла команда завершается до установки. Повтор команды сверяет ранее начатую операцию с текущим селектором и процессом. Если имеющиеся квитанции уже доказывают переход, он заканчивается без второго рестарта. [Репозиторный entry point](../../deploy/fleet/rollout-recovery) · [Использование команды](../../deploy/fleet/README.md#upgrade-native-recovery-owners)
-
-Сборку и адресную браузерную активацию следует подключить к существующему driver-у там, где ему не хватает конкретного перехода, без параллельного скрипта установки. [dev-release](../dev-release.md) · [Порядок переключения](../process-leases-runtime.md)
+Сборку и адресную браузерную активацию следует подключить к существующему driver-у там, где ему не хватает конкретного перехода, без параллельного скрипта установки. [dev-release](../dev-release.md)

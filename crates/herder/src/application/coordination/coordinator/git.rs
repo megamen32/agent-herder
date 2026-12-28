@@ -1,8 +1,8 @@
 //! Owner-scoped project integration and Git worktree reads.
 
-use super::super::{Error, Result, decode, required};
+use super::super::{decode, required, Error, Result};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 /// Owner-scoped Git reporting; the bridge is the sole release lease authority.
 #[cfg(unix)]
@@ -109,16 +109,22 @@ pub(super) fn worktrees(
         ],
     )?;
     let target_head = target_head.trim();
-    let listing = git_text(cwd, &["worktree", "list", "--porcelain", "-z"])?;
+    let listing = git_text(cwd, &["worktree", "list", "--porcelain"])?;
     let mut rows = Vec::new();
     let mut partial = fleet_audit.is_none();
-    for fields in listing.split("\0\0").filter(|row| !row.is_empty()) {
+    for fields in listing.split("\n\n").filter(|row| !row.is_empty()) {
         let mut row = json!({"path":null,"head":null,"branch":null,"primary":rows.is_empty(),
             "detached":false,"bare":false,"locked":false,"prunable":false,"dirty":null,"unmerged":null});
-        for field in fields.split('\0') {
+        for field in fields.lines() {
             let (name, value) = field.split_once(' ').unwrap_or((field, ""));
             match name {
-                "worktree" => row["path"] = json!(value),
+                "worktree" => {
+                    row["path"] = json!(crate::adapters::worker_accounts::decode_worktree_path(
+                        value
+                    )
+                    .map_err(|_| Error("git_unavailable"))?
+                    .to_string_lossy())
+                }
                 "HEAD" => row["head"] = json!(value),
                 "branch" => row["branch"] = json!(value),
                 "detached" | "bare" | "locked" | "prunable" => row[name] = json!(true),

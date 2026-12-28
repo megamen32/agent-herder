@@ -330,11 +330,12 @@ def oauth_lock():
         def request(method, path, headers=(), body=b""):
             return http_call(base, method, path, headers, body)
 
-        def watch(headers, step, status, reason, client_id=None, route=None):
+        def watch(headers, step, status, reason, client_id=None, route=None, fields=None):
             request_id = next((value for key, value in headers.items() if key.lower() == "x-herder-request-id"), None)
             expected.append({"request_id": request_id, "mode": "oauth", "step": step,
                              "route": route or f"/oauth/{step}", "status": status,
-                             "reason": reason, **({"client_id": client_id} if client_id else {})})
+                             "reason": reason, **({"client_id": client_id} if client_id else {}),
+                             **(fields or {})})
 
         for path in ("/.well-known/oauth-protected-resource", metadata_path):
             status, _, body = request("GET", path, (("Host", "agent.bezrabotnyi.com"),))
@@ -362,7 +363,24 @@ def oauth_lock():
                                ("Content-Type", "application/json"))
         status, headers, _ = request("POST", "/mcp", init_headers + (("Origin", "https://foreign.example"),), initialize)
         assert status == 403, status
-        watch(headers, "mcp_entry", status, "host_or_origin_rejected", route="/mcp")
+        watch(headers, "mcp_entry", status, "host_or_origin_rejected", route="/mcp",
+              fields={"host": "agent.bezrabotnyi.com", "agent": "none", "origin_host": "foreign.example"})
+        sensitive.append("fixture-private-secret")
+        bad_headers = (("Host", "127.0.0.1:18787"), ("User-Agent", "python-httpx/0.27"),
+                       ("Origin", origin), ("Authorization", "Bearer fixture-private-secret"),
+                       ("Accept", "application/json, text/event-stream"), ("Content-Type", "application/json"))
+        status, headers, _ = request("POST", "/mcp", bad_headers, initialize)
+        assert status == 403, status
+        watch(headers, "mcp_entry", status, "host_or_origin_rejected", route="/mcp",
+              fields={"host": "127.0.0.1:18787", "agent": "python-httpx/0.27"})
+        multi_origin = (("Host", "agent.bezrabotnyi.com"), ("Origin", origin),
+                        ("Origin", "https://foreign.example"))
+        status, headers, _ = request("POST", "/mcp", multi_origin, initialize)
+        assert status == 403, status
+        watch(headers, "mcp_entry", status, "host_or_origin_rejected", route="/mcp",
+              fields={"host": "agent.bezrabotnyi.com", "agent": "none",
+                      "origin_host": "foreign.example"})
+
         for value, reason in [("Bearer", "malformed_authorization"), ("Bearer " + placeholder, "placeholder_credential"),
                               ("Bearer " + unknown_bearer, "bearer_rejected")]:
             status, headers, _ = request("POST", "/mcp", init_headers + (("Authorization", value),), initialize)

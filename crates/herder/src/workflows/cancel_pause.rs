@@ -1,12 +1,14 @@
 //! When a stop that a child did not confirm is asked for again. Each try writes
 //! the job store and calls the child's adapter, and a child that is gone never
-//! confirms, so the tries grow rarer, but they never end.
+//! confirms, so the tries grow rarer and end after about a day.
 
 use serde_json::Value;
 
 /// Tries at the pace of the tick; most children confirm within them.
 const AT_ONCE: u64 = 5;
 const LONGEST_MS: u64 = 5 * 60_000;
+/// About a day at the longest pause.
+const LAST_TRY: u64 = 300;
 
 /// The pause after the `tries`-th try.
 fn pause_ms(tries: u64) -> u64 {
@@ -25,6 +27,12 @@ pub(super) fn is_due(metadata: Option<&Value>, child: &str, now_ms: u64) -> bool
         // A clock set back must not hold the cancellation.
         now_ms < tried_at || now_ms - tried_at >= pause_ms(event["tries"].as_u64().unwrap_or(0))
     })
+}
+
+/// Whether nobody will confirm this stop any more. The run may end then: a run that
+/// waits for ever keeps its whole journal in the job store and shows work that is over.
+pub(super) fn given_up(event: &Value) -> bool {
+    event["tries"].as_u64().is_some_and(|tries| tries >= LAST_TRY)
 }
 
 /// Counts one more try in the event of a child.
@@ -64,6 +72,15 @@ mod tests {
             assert_eq!(is_due(Some(&json!({"events": events})), "a", now), due, "{name}");
         }
         assert!(is_due(None, "a", 0));
+    }
+
+    #[test]
+    fn table_when_the_tries_end() {
+        for (event, over) in [(json!({}), false), (json!({"tries":299}), false), (json!({"tries":300}), true), (json!({"tries":660}), true)] {
+            assert_eq!(given_up(&event), over, "{event}");
+        }
+        let day: u64 = (0..LAST_TRY).map(pause_ms).sum();
+        assert!((20..28).contains(&(day / 3_600_000)), "{day} ms");
     }
 
     #[test]

@@ -491,6 +491,7 @@ impl AhapClient {
             capabilities: Arc::new(init["capabilities"].clone()),
             methods,
             side,
+            listed: Arc::default(),
             config: config.clone(),
         };
         Ok(Self {

@@ -470,16 +470,19 @@ async fn serve_http<S: ServerHandler + 'static>(
     }
     let protected =
         protect(routes).layer(middleware::from_fn(move |request: Request, next: Next| {
-            let allowed = request
+            let host_allowed = request
                 .headers()
                 .get(header::HOST)
                 .and_then(|v| v.to_str().ok())
-                .is_some_and(|s| s.eq_ignore_ascii_case(&middleware_host))
-                && request
-                    .headers()
-                    .get_all(header::ORIGIN)
-                    .iter()
-                    .all(|s| s == middleware_origin.as_str());
+                .is_some_and(|s| s.eq_ignore_ascii_case(&middleware_host));
+            let rejected_origin = request
+                .headers()
+                .get_all(header::ORIGIN)
+                .iter()
+                .find(|value| *value != middleware_origin.as_str())
+                .map(|value| value.to_str().unwrap_or("none").to_owned());
+            let origin_allowed = rejected_origin.is_none();
+            let allowed = host_allowed && origin_allowed;
             let caller_node = caller_node.clone();
             let accepts_opencode_caller = allowed
                 && request.headers().contains_key("x-opencode-session")
@@ -528,13 +531,15 @@ async fn serve_http<S: ServerHandler + 'static>(
                 } else {
                     let response = StatusCode::FORBIDDEN.into_response();
                     if request.uri().path() == "/mcp" {
-                        auth_trace::RequestId::from_request(&request).respond(
-                            auth_mode,
-                            ("mcp_entry", "/mcp"),
-                            "host_or_origin_rejected",
-                            None,
-                            response,
-                        )
+                        auth_trace::RequestId::from_request(&request)
+                            .origin_rejected(rejected_origin.as_deref())
+                            .respond(
+                                auth_mode,
+                                ("mcp_entry", "/mcp"),
+                                "host_or_origin_rejected",
+                                None,
+                                response,
+                            )
                     } else {
                         response
                     }

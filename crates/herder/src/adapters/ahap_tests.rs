@@ -1,7 +1,6 @@
 use super::*;
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     sync::mpsc::RecvTimeoutError,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -24,8 +23,7 @@ fn fixture_harness(body: &str, timeout: Duration, lazy: bool, harness: &str) -> 
         .unwrap()
         .keep();
     let executable = dir.join("adapter");
-    fs::write(&executable, body).unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    crate::local_owner::test_support::write_executable(&executable, body);
     let config = AhapConfig {
         instance_id: "node-a/profile-a".into(),
         harness: harness.into(),
@@ -228,12 +226,7 @@ fn initialize_harness_must_match_the_trusted_configuration() {
     fs::create_dir(&dir).unwrap();
     let _f = Fixture(dir.clone());
     let script = dir.join("adapter");
-    fs::write(
-        &script,
-        "#!/usr/bin/python3\nimport json,sys\nr=json.loads(sys.stdin.readline())\nprint(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':{'harness':'opencode','capabilities':{'methods':[]}}}),flush=True)\n",
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    crate::local_owner::test_support::write_executable(&script, "#!/usr/bin/python3\nimport json,sys\nr=json.loads(sys.stdin.readline())\nprint(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':{'harness':'opencode','capabilities':{'methods':[]}}}),flush=True)\n",);
     let result = AhapClient::open(AhapConfig {
         instance_id: "node-a/profile-a".into(),
         harness: "zcode".into(),

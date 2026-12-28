@@ -13,10 +13,10 @@ use crate::primary::Primary;
 use herder::{
     application::{
         coordination::{
-            channel::{OUTCOME_UNKNOWN, Pending, Step, Waits, after_delivery, may_try},
+            channel::{OUTCOME_UNKNOWN, Pending, Step, Waits, after_delivery, may_try, tell_unreachable},
             channel_store::ChannelStore,
             mailbox::Context,
-            mailbox_cold, mailbox_choice,
+            mailbox, mailbox_cold, mailbox_choice,
             mailbox_page::{Page, Params, handle},
             mailbox_session::canonical,
             mailbox_wake::{self, Lookup, TopicWake, Use, next_lookup},
@@ -307,6 +307,9 @@ impl Waker {
         };
         let outcome = outcome.as_ref().copied().map_err(|reason| reason.as_str());
         let step = after_delivery(pending, outcome, now_ms);
+        if tell_unreachable(&step) {
+            tell_coordinator(store, &due, outcome.err().unwrap_or_default(), now_ms);
+        }
         if let Err(reason) = &outcome {
             let what = if *reason == OUTCOME_UNKNOWN { "unconfirmed" } else { "failed" };
             herder::qlog!(
@@ -344,6 +347,29 @@ impl Waker {
 
 fn will_retry(step: &Step) -> bool {
     matches!(step, Step::Retry(_))
+}
+
+/// Several topics wait for one member at once: the nonce keeps it to one letter.
+fn tell_coordinator(store: &ChannelStore, due: &TopicWake, reason: &str, now_ms: i64) {
+    let member = &due.wake.member;
+    let reason: String = reason.chars().take(200).collect();
+    let notice = json!({
+        "topic": "agent-herder",
+        "me": "herder",
+        "to": ["coordinator@agent-herder"],
+        "tag": "important",
+        "nonce": format!("unreachable:{member}:{}", now_ms / 21_600_000),
+        "text": format!(
+            "Letters to {member} have not arrived for about 20 minutes: {reason}. {} wait in topic {}; herder keeps trying for two hours. If the reason names the browser, see whether the browser of that profile runs at all.",
+            due.wake.letters.len(), due.topic,
+        ),
+    });
+    let sent = Context::now("wake-alert".into())
+        .map_err(|error| error.to_string())
+        .and_then(|ctx| mailbox::call(store, "mailbox_post", notice, &ctx).map(drop).map_err(str::to_owned));
+    if let Err(error) = sent {
+        herder::qlog!("mailbox unreachable member={member} not told: {error}");
+    }
 }
 
 fn id(due: &TopicWake) -> (String, String) {
@@ -600,6 +626,34 @@ mod tests {
         assert!(will_retry(&Step::Retry(Pending { failures: 1, retry_at_ms: 10 })));
         assert!(!will_retry(&Step::Record(Some("adapter_refused".into()))));
         assert!(!will_retry(&Step::Record(None)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_member_no_letter_reaches_is_told_to_the_coordinator_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChannelStore::new(dir.path().join("mail"));
+        let call = |name, args| mailbox::call(&store, name, args, &Context::now("mcp:test".into()).unwrap()).unwrap();
+        let mut waker = Waker::default();
+        for topic in ["one", "two"] {
+            call("mailbox_join", json!({"topic": topic, "me": "dot", "session": "session:dot"}));
+            call("mailbox_post", json!({"topic": topic, "me": "lead", "to": ["dot"], "tag": "important", "text": "do it"}));
+        }
+        let told = || {
+            let file = std::fs::read_to_string(store.topic_path("agent-herder").unwrap()).unwrap_or_default();
+            file.matches("have not arrived").count()
+        };
+        for failures in 0..5 {
+            for topic in ["one", "two"] {
+                if failures > 0 {
+                    waker.pending.insert((topic.into(), "dot".into()), Pending { failures, retry_at_ms: 0 });
+                }
+            }
+            for _ in 0..2 {
+                waker.round(&store, true, |_| std::future::ready(Err("browser_before_send".into()))).await.unwrap();
+                while waker.settle(&store).await.unwrap() {}
+            }
+            assert_eq!(told(), usize::from(failures >= 3), "after {} refusals", failures + 1);
+        }
     }
 
     #[test]

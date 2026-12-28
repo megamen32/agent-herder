@@ -183,4 +183,4 @@ Standalone Agent Resume entrypoints no longer start another scheduler or detache
 
 Existing legacy records remain evidence. A stale running flag with no surviving PID is not success. Do not replay old commands or bulk-wake their sessions. Project release leases move to the canonical resource authority only through the reviewed, sealed cutover described in **canonical-release-cutover.md**. Canonical timer and direct-resume activation likewise requires pinned inventories of the original waits/receipts and a verified drain of every former writer. Sealing files does not prove that a process already inside native handoff stopped. Unknown records remain reserved and block new admission until positively reconciled.
 
-See **process-leases-runtime.md** for immutable candidate preparation, guarded rollout, consumer verification and recovery. See **implementation/process-leases-20261113.md** for the implementation and acceptance record.
+See **implementation/process-leases-20261113.md** for the implementation and acceptance record.

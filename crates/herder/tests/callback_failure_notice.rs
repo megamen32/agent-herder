@@ -13,6 +13,9 @@ use std::{
 
 struct Store(PathBuf);
 impl OutboxStore for Store {
+    fn look<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str> {
+        self.read(f)
+    }
     fn read<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str> {
         Ok(f(Writer::open_file(&self.0).map_err(|_| "unavailable")?))
     }
@@ -109,6 +112,8 @@ fn configured_warning_deadline_is_used() {
     deliver_due(&store, || now.get(), &mut send, |_| {});
     assert_eq!(notices.get(), 0);
     now.set(61_000);
+    // One pass writes the notice after its sends, the next one sends it.
+    deliver_due(&store, || now.get(), &mut send, |_| {});
     deliver_due(&store, || now.get(), &mut send, |_| {});
     assert_eq!(notices.get(), 1);
 }

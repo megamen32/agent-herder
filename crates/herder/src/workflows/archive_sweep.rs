@@ -287,7 +287,10 @@ impl Cache {
                         .fold(moved, u64::max);
                     if owner {
                         *skipped.entry("owner_input").or_default() += 1;
-                    } else if !should_archive(state_of(store, child, &mut topics), last, false, false, now, minutes) {
+                    } else if !should_archive(
+                        // The per-sweep cache predates the history reads.
+                        state_of(store, child, &mut Topics::new()), last, false, false, now, minutes,
+                    ) {
                         *skipped.entry("item_or_activity_changed").or_default() += 1;
                         continue;
                     } else if port

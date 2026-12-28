@@ -1,4 +1,6 @@
 use serde_json::{Value, json};
+#[path = "../src/bin/herder_native_stdio/test_support.rs"]
+mod test_support;
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
@@ -141,8 +143,7 @@ fn web_reads_run_together_and_none_is_refused_for_the_others() {
     fs::write(root.join(".credentials.json"), json!({"claudeAiOauth":{"accessToken":"","expiresAt":1}}).to_string()).unwrap();
     let cli = root.join("cli");
     let go = root.join("go");
-    fs::write(&cli, format!("#!/bin/sh\n[ \"$1\" = mcp ] || exit 0\nuntil [ -e '{}' ]; do sleep 0.02; done\n", go.display())).unwrap();
-    fs::set_permissions(&cli, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    test_support::write_executable(&cli, format!("#!/bin/sh\n[ \"$1\" = mcp ] || exit 0\nuntil [ -e '{}' ]; do sleep 0.02; done\n", go.display()));
     let mut child = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
         .args(["--harness", "claude", "--node", "node", "--instance", "claude-web"])
         .env("HOME", root)

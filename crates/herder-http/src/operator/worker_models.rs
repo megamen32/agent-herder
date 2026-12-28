@@ -1,25 +1,43 @@
 //! The owner's lists of models by the size of an item, common and by project.
 use axum::{
-    Json, Router,
-    extract::{State, rejection::JsonRejection},
+    extract::{rejection::JsonRejection, State},
     http::StatusCode,
     routing::get,
+    Json, Router,
 };
 use herder::application::coordination::{
     channel_store::ChannelStore,
     worker_limits,
-    worker_models::{WorkerModels, file},
+    worker_models::{file, WorkerModels},
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 type Store = Option<ChannelStore>;
 type Answer = Result<Json<Value>, (StatusCode, Json<Value>)>;
 
 pub(super) fn routes(store: Store) -> Router {
     if let Some(store) = &store {
-        if let Err(error) = herder::adapters::worker_accounts::initialize(store) {
-            eprintln!("worker account configuration: {error}");
+        let initial_problem = herder::adapters::worker_accounts::initialize(store)
+            .err()
+            .map(|error| error.to_string());
+        if let Some(problem) = &initial_problem {
+            eprintln!("worker account configuration: {problem}");
         }
+        let store = store.clone();
+        std::thread::spawn(move || {
+            let mut previous = initial_problem;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(180));
+                let current = herder::adapters::worker_accounts::refresh(&store);
+                if current.is_some() && current != previous {
+                    eprintln!(
+                        "worker account configuration: {}",
+                        current.as_deref().unwrap_or_default()
+                    );
+                }
+                previous = current;
+            }
+        });
     }
     Router::new()
         .route("/api/settings/worker-models", get(read).put(write))
@@ -52,7 +70,10 @@ async fn limits(State(store): State<Store>) -> Answer {
     for (name, model) in herder::application::coordination::worker_models::variants(&models) {
         if let Some(limit) = snapshot["limits"].get(&model) {
             let mut limit = limit.clone();
-            if let (Some(left), Some(weight)) = (limit["remainingPercent"].as_f64(), limit["windowSize"].as_f64()) {
+            if let (Some(left), Some(weight)) = (
+                limit["remainingPercent"].as_f64(),
+                limit["windowSize"].as_f64(),
+            ) {
                 limit["remainingPercent"] = json!(left / weight);
             }
             if let Some((alias, _)) = name.split_once('/') {
@@ -76,6 +97,8 @@ async fn write(
             Json(json!({"error": format!("Настройка моделей не разобрана: {error}")})),
         )
     })?;
-    let (models, problem) = herder::adapters::worker_accounts::save(&store.ok_or_else(unavailable)?, models).map_err(|_| unavailable())?;
+    let (models, problem) =
+        herder::adapters::worker_accounts::save(&store.ok_or_else(unavailable)?, models)
+            .map_err(|_| unavailable())?;
     Ok(Json(json!({"models": models, "problem": problem})))
 }

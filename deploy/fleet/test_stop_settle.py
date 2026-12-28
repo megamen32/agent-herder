@@ -125,6 +125,29 @@ class ConfirmUnitStopped(unittest.TestCase):
             calls = [call.args[0] for call in systemctl.call_args_list]
             self.assertIn(["systemctl", "--user", "reset-failed", "herder.service"], calls)
 
+    def test_processes_killed_a_moment_ago_are_awaited(self):
+        """28.12: systemd called the unit stopped while the kernel was still removing its killed
+        children; the rollout gave up in the same second and left herder down."""
+        import tempfile
+        for leaves_after, stopped in [(6, True), (10**6, False)]:
+            with self.subTest(stopped=stopped), tempfile.TemporaryDirectory() as directory:
+                events, clock = Path(directory) / "herder.service/cgroup.events", Clock()
+                events.parent.mkdir()
+                events.write_text("populated 1\nfrozen 0\n")
+
+                def sleep(seconds):
+                    clock.sleep(seconds)
+                    if clock.now >= leaves_after:
+                        events.write_text("populated 0\nfrozen 0\n")
+
+                with patch.dict(check.SETTLE_CLOCK, {"sleep": sleep, "now": clock}):
+                    if stopped:
+                        check.confirm_quiescence({"/herder.service"}, Path(directory), ())
+                    else:
+                        with self.assertRaisesRegex(ValueError, "unit_not_stoppable"):
+                            check.confirm_quiescence({"/herder.service"}, Path(directory), ())
+                self.assertEqual(clock.now < check.GROUP_WAIT_S, stopped)
+
 
 if __name__ == "__main__":
     unittest.main()

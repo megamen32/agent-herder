@@ -164,20 +164,25 @@ fn another_instance_also_keeps_the_answer_by_default() {
 
 #[test]
 fn a_closed_quiet_child_can_be_repaired_and_archived_again() {
-    archive_scenario(false, false);
+    archive_scenario(false, false, false);
 }
 
 #[test]
 fn incomplete_registry_archives_only_the_listed_child_after_a_lost_answer() {
-    archive_scenario(true, false);
+    archive_scenario(true, false, false);
 }
 
 #[test]
 fn a_later_owner_message_keeps_the_child_visible() {
-    archive_scenario(false, true);
+    archive_scenario(false, true, false);
 }
 
-fn archive_scenario(lost: bool, mine: bool) {
+#[test]
+fn a_reopened_item_is_rechecked_after_the_last_history_page() {
+    archive_scenario(true, false, true);
+}
+
+fn archive_scenario(lost: bool, mine: bool, reopen: bool) {
     let f = Fixture::new();
     fs::create_dir_all(f.root.join("channels")).unwrap();
     fs::write(
@@ -198,6 +203,9 @@ fn archive_scenario(lost: bool, mine: bool) {
     let observed = lists.clone();
     let reached_end = Arc::new(Mutex::new(false));
     let last_page = reached_end.clone();
+    let plan = f.root.join("channels/topics/plan.jsonl");
+    let (rechecked_tx, rechecked_rx) = std::sync::mpsc::channel();
+    let (archive_tx, archive_rx) = std::sync::mpsc::channel();
     let port = fake_opencode::start(move |request| {
         let mode = *current.lock().unwrap();
         if mode == "active" && request.method == "GET" && request.target.split('?').next() == Some("/api/session") {
@@ -248,9 +256,14 @@ fn archive_scenario(lost: bool, mine: bool) {
             ("GET", "/api/session/active") if mode == "busy" => {
                 Some((200, json!({"data":{"ses_Child":{"type":"busy"}}})))
             }
-            ("GET", "/api/session/ses_Child") if sent => Some((200, json!({"data":child}))),
+            ("GET", "/api/session/ses_Child") if sent => {
+                if reopen && *last_page.lock().unwrap() {
+                    let _ = rechecked_tx.send(());
+                }
+                Some((200, json!({"data":child})))
+            }
             ("GET", "/api/session/ses_Child/message") if sent => {
-                if matches!(mode, "quiet" | "mine") && !lost && !repaired {
+                if matches!(mode, "quiet" | "mine") && (!lost || reopen) && !repaired {
                     // Force native pagination when the stable export is unavailable.
                     if request.target.contains("limit=200") {
                         return Some((500, json!({})));
@@ -267,7 +280,19 @@ fn archive_scenario(lost: bool, mine: bool) {
                         }).collect();
                         return Some((200, json!({"data":rows,"cursor":{"next":format!("p{}",page+1)}})));
                     }
-                    *last_page.lock().unwrap() = true;
+                    let mut reached = last_page.lock().unwrap();
+                    if reopen && !*reached {
+                        // A different coordination writer reopens the item before
+                        // the final history page is returned. No chat activity changes.
+                        use std::io::Write as _;
+                        fs::OpenOptions::new()
+                            .append(true)
+                            .open(&plan)
+                            .unwrap()
+                            .write_all(b"{\"type\":\"task\",\"id\":\"one\",\"from\":\"lead\",\"state\":\"active\"}\n")
+                            .unwrap();
+                    }
+                    *reached = true;
                 }
                 let mut rows = vec![json!({"type":"user","id":"msg_Prompt","text":"work","time":{"created":at}})];
                 if !lost {
@@ -284,6 +309,9 @@ fn archive_scenario(lost: bool, mine: bool) {
             }
             ("PATCH", _) => {
                 archived = request.body["archived"] == true;
+                if reopen && archived {
+                    let _ = archive_tx.send(());
+                }
                 archive(request, &seen)
             }
             _ => None,
@@ -318,6 +346,22 @@ fn archive_scenario(lost: bool, mine: bool) {
         return;
     }
     *phase.lock().unwrap() = "quiet";
+    if reopen {
+        // Wait for the fresh status read after the synchronous last-page edit,
+        // then observe whether the archive edge is incorrectly invoked.
+        rechecked_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(*reached_end.lock().unwrap());
+        use herder::application::coordination::{channel::GoalState, channel_store::ChannelStore};
+        let store = ChannelStore::new(f.root.join("channels"));
+        let channel = store.read(&store.topic_path("plan").unwrap()).unwrap();
+        assert_eq!(channel.tasks["one"].goal.state, GoalState::Active);
+        assert!(
+            archive_rx.recv_timeout(Duration::from_secs(5)).is_err(),
+            "a chat whose hand-out item reopened during history must stay open"
+        );
+        assert!(archives.lock().unwrap().is_empty());
+        return;
+    }
     if lost {
         let listed = call_opencode_fixture(&mut owner.0, "session_list", json!({"instance_ref":ENGINE}));
         assert_eq!(listed["native_coverage_complete"], false, "{listed}");

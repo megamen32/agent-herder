@@ -163,6 +163,9 @@ fn native_opencode_ten_sessions_deliver_callbacks_and_read_full_history() {
 
     struct Store(PathBuf);
     impl OutboxStore for Store {
+        fn look<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str> {
+            self.read(f)
+        }
         fn read<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str> {
             Ok(f(Writer::open_file(&self.0).map_err(|_| "unavailable")?))
         }
