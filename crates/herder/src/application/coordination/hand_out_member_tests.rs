@@ -67,12 +67,14 @@ fn table_what_the_item_says_about_the_member() {
     let reply = |minute: i64| format!("{{\"from\":\"pro100-dot\",\"text\":\"on it\",\"replyTo\":1,\"at\":\"{}\"}}\n", at(minute));
     let letter = "{\"from\":\"herder-hands-r\",\"text\":\"Fix\",\"to\":[\"pro100-dot\"]}\n".to_owned();
     for (case, file, letters, now, wanted) in [
-        ("just asked", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone(), 19, Step::Wait),
-        ("not taken in 20 minutes", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone(), 20, back("pro100-dot did not take it within 20 minutes.")),
-        ("an answer to the letter counts as taken", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone() + &reply(10), 60, Step::Wait),
+        ("just asked", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone(), 9, Step::Wait),
+        ("not taken in 10 minutes", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone(), 10, back("pro100-dot did not take it within 10 minutes.")),
+        ("an answer to the letter counts as taken", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone() + &reply(10), 54, Step::Wait),
         ("then 90 minutes of nothing", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone() + &reply(10), 100, back("pro100-dot took it, then nothing moved for 90 minutes.")),
-        ("an answer to another letter does not count", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone() + &reply(10).replace("\"replyTo\":1", "\"replyTo\":7"), 20, back("pro100-dot did not take it within 20 minutes.")),
-        ("active in time", item("a", "pro100-dot", "active", &format!(r#","at":"{}""#, at(5))), letter.clone(), 94, Step::Wait),
+        ("an answer to another letter does not count", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone() + &reply(10).replace("\"replyTo\":1", "\"replyTo\":7"), 20, back("pro100-dot did not take it within 10 minutes.")),
+        ("active in time", item("a", "pro100-dot", "active", &format!(r#","at":"{}""#, at(5))), letter.clone(), 49, Step::Wait),
+        ("halfway", item("a", "pro100-dot", "active", &format!(r#","at":"{}""#, at(5))), letter.clone(), 50,
+            Step::Remind { text: "Finish a.\nAnswer done or blocked with what stops you.".into() }),
         ("active, then still", item("a", "pro100-dot", "active", &format!(r#","at":"{}","note":"half""#, at(5))), letter.clone(), 95, back("pro100-dot took it, then nothing moved for 90 minutes. It said: half")),
         ("blocked", item("a", "pro100-dot", "blocked", r#","note":"no access""#), letter.clone(), 1, back("pro100-dot could not do it: no access")),
         ("done with a PR", item("a", "pro100-dot", "done", r#","note":"fixed in https://github.com/o/r/pull/12, green""#), letter.clone(), 1,
@@ -82,7 +84,10 @@ fn table_what_the_item_says_about_the_member() {
         ("gone from the list", String::new(), letter.clone(), 1, Step::Gone),
     ] {
         let channel = fold(&file);
-        let given = Given { member: "pro100-dot", given_ms: 0, letter_seq: Some(1), take_ms: TAKE_MS, quiet_ms: QUIET_MS };
+        let given = Given { member: "pro100-dot", given_ms: 0, letter_seq: Some(1), take_ms: TAKE_MS, quiet_ms: QUIET_MS, reminded: false };
+        if matches!(wanted, Step::Remind { .. }) {
+            assert_eq!(step(channel.tasks.get("a"), &fold(&letters), &Given { reminded: true, ..given }, now * MIN), Step::Wait);
+        }
         assert_eq!(step(channel.tasks.get("a"), &fold(&letters), &given, now * MIN), wanted, "{case}");
     }
 }

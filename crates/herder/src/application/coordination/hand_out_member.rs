@@ -9,9 +9,9 @@ use super::take;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-/// The owner's numbers of 28.12: 20 minutes to take an item, then 90 without
+/// Ten minutes to take an item, then 90 without
 /// any movement. A run may pass shorter ones (tests).
-pub const TAKE_MS: i64 = 20 * 60_000;
+pub const TAKE_MS: i64 = 10 * 60_000;
 pub const QUIET_MS: i64 = 90 * 60_000;
 
 /// What herder knows of one member of a place.
@@ -81,6 +81,7 @@ pub fn letter(task: &Task, topic: &str, member: &str, prompt: &str, folder: &str
 #[serde(tag = "step", rename_all = "snake_case")]
 pub enum Step {
     Wait,
+    Remind { text: String },
     /// Take the item back and go on with the next place. `late` is the short
     /// letter that tells the member the item went on.
     Back { note: String, late: String },
@@ -101,6 +102,7 @@ pub struct Given<'a> {
     pub letter_seq: Option<u64>,
     pub take_ms: i64,
     pub quiet_ms: i64,
+    pub reminded: bool,
 }
 
 fn pr(text: &str) -> Option<String> {
@@ -129,7 +131,11 @@ pub fn step(task: Option<&Task>, letters: &Channel, given: &Given<'_>, now_ms: i
         }
         GoalState::Open | GoalState::Active => {
             let last = (now_ms - quiet_for(task, now_ms)).max(answered.unwrap_or(i64::MIN)).max(given.given_ms);
-            if now_ms - last < given.quiet_ms { return Step::Wait; }
+            if now_ms - last < given.quiet_ms {
+                return if !given.reminded && now_ms - last >= given.quiet_ms / 2 {
+                    Step::Remind { text: format!("Finish {}.\nAnswer done or blocked with what stops you.", task.id) }
+                } else { Step::Wait };
+            }
             let reported = if said.is_empty() { String::new() } else { format!(" It said: {said}") };
             back(format!("{member} took it, then nothing moved for {} minutes.{reported}", given.quiet_ms / 60_000))
         }

@@ -118,6 +118,8 @@ struct WatchArgs {
     letter_seq: Option<u64>,
     take_ms: Option<i64>,
     quiet_ms: Option<i64>,
+    #[serde(default)]
+    reminded: bool,
 }
 
 /// The named topic, else the one of the working folder.
@@ -439,6 +441,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                 let read = |topic: &str| store.read(&store.topic_path(topic).ok_or("invalid_topic")?).map_err(io);
                 let (channel, letters) = (read(&watch.topic)?, read(&watch.letter_topic)?);
                 let given = hand_out_member::Given { member: &watch.member, given_ms: watch.given_ms, letter_seq: watch.letter_seq,
+                    reminded: watch.reminded,
                     take_ms: watch.take_ms.unwrap_or(hand_out_member::TAKE_MS), quiet_ms: watch.quiet_ms.unwrap_or(hand_out_member::QUIET_MS) };
                 return Ok(json!({"watch": hand_out_member::step(channel.tasks.get(&key(&watch.id)), &letters, &given, ctx.now_ms)}));
             }

@@ -177,6 +177,15 @@ async function member(looks: any[], answers: any[] = []) {
   return { result, calls, asked };
 }
 
+test("a quiet Dot gets one reminder and the next look remembers it", async () => {
+  const text = "Finish a.\nAnswer done or blocked with what stops you.";
+  const { calls } = await member([{ step: "remind", text }, { step: "wait" }, { step: "done", note: "fixed" }]);
+  const posts = calls.filter(([tool]) => tool === "mailbox_post");
+  expect(posts).toHaveLength(2);
+  expect(posts[1][1]).toMatchObject({ text, tag: "important", to: ["pro100-dot"] });
+  expect(calls.filter(([, args]) => args.watch).map(([, args]) => args.watch.reminded)).toEqual([false, true, true]);
+});
+
 test("a Dot takes the item by one letter and closes it", async () => {
   const { result, calls, asked } = await member([{ step: "wait" }, { step: "done", note: "checked" }]);
   expect(result).toEqual([{ id: "a", outcome: "done" }]);
