@@ -175,7 +175,6 @@ export async function continueManualSession(adapter, options, hooks) {
 async function compactLocalQuiet(id) {
   for (const [path, field, isPending] of [
     ["/home/roomhacker/.local/state/agent-herder/human-stops.json", "sessions", row => row.harness === "codex" && row.id === id && row.active === true],
-    ["/home/roomhacker/.local/state/agent-herder/deferred-messages.json", "messages", row => row.sessionId === id],
   ]) {
     try {
       const value = JSON.parse(await text(path, 1024 * 1024));
@@ -203,7 +202,7 @@ async function runManualContinuation(options) {
         const rss = process.memoryUsage().rss; receipt.maxRssBytes = Math.max(receipt.maxRssBytes, rss);
         if (rss > 128 * 1024 * 1024) return "finite controller RSS guard reached";
         const queue = await adapter.getQueueMetadata(options.sessionId);
-        if (!queue.clear || !await compactLocalQuiet(options.sessionId)) return "pending native/deferred queue or human stop";
+        if (!queue.clear || !await compactLocalQuiet(options.sessionId)) return "pending native queue or human stop";
         const measured = await resources(); receipt.resources = measured;
         if (!["observedAt", "psiSome", "psiFull", "hostAvailable", "uidEffectiveSpare"].every(k => Number.isFinite(measured[k]))
           || Date.now() - measured.observedAt > 5000 || measured.psiSome > 0 || measured.psiFull > 0

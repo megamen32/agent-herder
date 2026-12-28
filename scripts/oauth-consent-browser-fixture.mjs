@@ -9,7 +9,6 @@ import { pathToFileURL } from "node:url";
 
 const root = await mkdtemp(join(tmpdir(), "agent-herder-oauth-browser-"));
 for (const [name, file] of Object.entries({
-  AGENT_HERDER_DEFERRED_MESSAGES: "deferred.json",
   AGENT_HERDER_INDEXING_SETTINGS: "indexing.json",
   AGENT_HERDER_HUMAN_STOP_STORE: "stops.json",
   AGENT_HERDER_COORDINATION_NOTES: "coordination.json",

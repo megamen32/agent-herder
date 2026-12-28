@@ -4,12 +4,11 @@ use herder::application::{
     scoped_stop::ScopedAuthority,
 };
 use herder::domain::address::{InstanceRef, NodeRef};
-use herder::store::{Writer, intents::SettingAdmission};
-use rusqlite::{Connection, OpenFlags, params};
-use serde_json::{Value, json};
+use herder::store::{intents::SettingAdmission, Writer};
+use rusqlite::{params, Connection, OpenFlags};
+use serde_json::{json, Value};
 use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::Path};
 type Result<T> = std::result::Result<T, &'static str>;
-const INBOX: &str = "deferred-messages.json";
 const RECEIPTS: &str = "codex-delivery-receipts.json";
 const AUTOPILOT_RECEIPTS: &str = "autopilot-live/receipts.json";
 const HUMAN_REQUESTS: &str = "legacy-human-requests.json";
@@ -34,7 +33,8 @@ fn publish(path: &Path, v: &Value) -> Result<()> {
         .write(true)
         .open(&tmp)
         .map_err(|_| "stage_failed")?;
-    f.write_all(&serde_json::to_vec(v).map_err(|_| "write_failed")?).map_err(|_| "write_failed")?;
+    f.write_all(&serde_json::to_vec(v).map_err(|_| "write_failed")?)
+        .map_err(|_| "write_failed")?;
     f.flush()
         .and_then(|_| f.sync_all())
         .and_then(|_| fs::rename(tmp, path))
@@ -110,23 +110,8 @@ pub fn transfer(copy: &Path, profile: &Path, reverse: bool) -> Result<Value> {
                 .as_bytes()
         )
     );
-    let inbox_path = copy.join(INBOX);
-    let (mut pending, mut receipts, mut skipped, mut settled) = (0, 0, 0, 0);
+    let (mut receipts, mut skipped) = (0, 0);
     let (mut human_requests, mut autopilot_receipts) = (0, 0);
-    let empty_inbox = json!({"version":1,"messages":[]});
-    let mut inbox = if reverse {
-        read(&inbox_path, empty_inbox.clone())?
-    } else {
-        source(copy, INBOX, empty_inbox.clone(), &mut skipped)
-    };
-    if inbox["version"] != 1 || !inbox["messages"].is_array() {
-        if reverse {
-            return Err("invalid_inbox");
-        }
-        skip(&mut skipped, INBOX, 0, "invalid_inbox");
-        inbox = empty_inbox;
-    }
-    let messages = inbox["messages"].as_array_mut().unwrap();
     if !reverse {
         let legacy = source(
             copy,
@@ -212,33 +197,6 @@ pub fn transfer(copy: &Path, profile: &Path, reverse: bool) -> Result<Value> {
         } else {
             skip(&mut skipped, AUTOPILOT_RECEIPTS, 0, "invalid_map");
         }
-        for (index, row) in messages.iter().enumerate() {
-            let result = (|| {
-                let id = field(row, "id")?;
-                let native = field(row, "sessionId")?;
-                let turn = row.get("activeTurn");
-                if field(turn.unwrap_or(row), "harness")? != kind {
-                    return Err("other_harness");
-                }
-                if let Some(t) = turn {
-                    field(t, "inputId")?;
-                    field(t, "identity")?;
-                    field(t, "state")?;
-                }
-                row["message"].as_str().ok_or("missing_message")?;
-                let (reference, _) = binding(&db, &instance, principal, generation, native)?;
-                put(
-                    &mut writer,
-                    &scope,
-                    &format!("input:{}", super::digest(id.as_bytes())),
-                    &json!({"session_ref":reference,"row":row}),
-                )
-            })();
-            match result {
-                Ok(()) => pending += 1,
-                Err(e) => skip(&mut skipped, INBOX, index, e),
-            }
-        }
         let directory = copy.join(format!("{RECEIPTS}.buckets"));
         let mut paths = vec![copy.join(RECEIPTS)];
         if directory.is_dir() {
@@ -279,62 +237,6 @@ pub fn transfer(copy: &Path, profile: &Path, reverse: bool) -> Result<Value> {
             }
         }
     } else {
-        for (_, raw) in writer
-            .list_settings(&scope, "input:")
-            .map_err(|_| "input_read_failed")?
-        {
-            let record: Value = serde_json::from_str(&raw).map_err(|_| "invalid_stored_input")?;
-            let row = &record["row"];
-            let id = field(row, "id")?;
-            let native = field(row, "sessionId")?;
-            let key = row
-                .pointer("/activeTurn/inputId")
-                .and_then(Value::as_str)
-                .unwrap_or(id);
-            let plan = herder::domain::adapter::DispatchPlan {
-                target: herder::domain::address::SessionAddress {
-                    instance: instance.clone(),
-                    native_session_id: native.into(),
-                },
-                mode: if row.get("activeTurn").is_some() {
-                    herder::domain::adapter::SendMode::Current
-                } else {
-                    herder::domain::adapter::SendMode::Queue
-                },
-                expected_turn: row
-                    .pointer("/activeTurn/identity")
-                    .and_then(Value::as_str)
-                    .map(String::from),
-            };
-            let payload = herder::application::reconcile::dispatch_payload_binding(
-                &plan,
-                row["message"].as_str().unwrap_or(""),
-            );
-            let delivered:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM intents WHERE principal=?1 AND target=?2 AND request_key=?3 AND payload_hash=?4 AND state IN ('confirmed','admitted') AND json_extract(native_receipt,'$.native_id') IS NOT NULL)",params![principal,field(&record,"session_ref")?,key,payload],|r|r.get(0)).map_err(|_|"journal_read_failed")?;
-            let pos = messages.iter().position(|r| r["id"] == id);
-            if pos.is_some_and(|idx| messages[idx] != *row) {
-                skip(&mut skipped, INBOX, pending, "concurrent_change");
-                continue;
-            }
-            let mut restored = row.clone();
-            if delivered {
-                settled += 1;
-                if restored.get("activeTurn").is_some() {
-                    restored["activeTurn"]["state"] = json!("offered");
-                } else {
-                    if let Some(idx) = pos {
-                        messages.remove(idx);
-                    }
-                    continue;
-                }
-            }
-            if let Some(idx) = pos {
-                messages[idx] = restored
-            } else {
-                messages.push(restored)
-            }
-            pending += 1;
-        }
         let directory = copy.join(format!("{RECEIPTS}.buckets"));
         fs::create_dir_all(&directory).map_err(|_| "bucket_create_failed")?;
         let mut buckets = std::collections::BTreeMap::new();
@@ -363,10 +265,7 @@ pub fn transfer(copy: &Path, profile: &Path, reverse: bool) -> Result<Value> {
             }
             publish(&path, &value)?;
         }
-        publish(&inbox_path, &inbox)?;
     }
-    Ok(
-        json!({"inputs":pending,"receipts":receipts,"settled":settled,"skipped":skipped,
-        "human_requests":human_requests,"autopilot_receipts":autopilot_receipts}),
-    )
+    Ok(json!({"receipts":receipts,"skipped":skipped,
+        "human_requests":human_requests,"autopilot_receipts":autopilot_receipts}))
 }
