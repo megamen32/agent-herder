@@ -59,6 +59,14 @@ fn the_hand_out_workflow_compiles_and_asks_to_run_every_minute() {
 }
 
 #[test]
+fn the_ci_repair_workflow_compiles_and_looks_twice_an_hour() {
+    let source = include_str!("../../workflows/ci-repair.ts");
+    compile_workflow(source).unwrap();
+    let triggers = workflow_triggers_from_source(source).unwrap();
+    assert_eq!(triggers[0].cron.as_deref(), Some("*/30 * * * *"));
+}
+
+#[test]
 fn the_nightly_live_path_workflow_compiles() {
     compile_workflow(include_str!("../../workflows/nightly-live-path.ts")).unwrap();
 }
