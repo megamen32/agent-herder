@@ -1,0 +1,54 @@
+// Hides keys in what a tool prints from the model, and puts them back where the
+// model uses their marks. A plugin of OpenCode 2 in one file, without imports
+// from this repository, so it can be copied into ~/.config/opencode/plugins.
+// What is a key, and which mark stands for it, is decided by the herder of this
+// machine, as for Codex and Claude Code (docs/agent-plugin.md). Without herder
+// everything goes on as if there were no plugin.
+import { spawn } from "node:child_process"
+
+/** Tools of OpenCode itself. Any other may be of an MCP server, which can know marks of its own. */
+const OWN_TOOLS = new Set(["bash", "shell", "read", "edit", "multiedit", "write", "patch", "apply_patch", "grep", "glob", "list"])
+
+const RUN_HERDER = `
+export XDG_RUNTIME_DIR="\${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+pid=$(systemctl --user show agent-herder.service -p MainPID --value 2>/dev/null)
+exec timeout 5 "/proc/\${pid:-0}/exe" --hook 2>/dev/null`
+
+/** What the hook of herder answers to one event; {} on any fault. */
+export function askHerder(event, script = RUN_HERDER) {
+  return new Promise((resolve) => {
+    const child = spawn("sh", ["-c", script], { stdio: ["pipe", "pipe", "ignore"] })
+    const parts = []
+    child.on("error", () => resolve({}))
+    child.stdin.on("error", () => {})
+    child.stdout.on("data", (part) => parts.push(part))
+    child.on("close", () => {
+      try { resolve(JSON.parse(Buffer.concat(parts).toString("utf8")).hookSpecificOutput ?? {}) } catch { resolve({}) }
+    })
+    child.stdin.end(JSON.stringify(event))
+  })
+}
+
+/** Before a tool: a new input with the keys in place of their marks. */
+export async function fillKeys(event, ask = askHerder) {
+  if (!JSON.stringify(event.input ?? null).includes("<secret:found-")) return
+  const toolName = OWN_TOOLS.has(event.tool) ? event.tool : `mcp__${event.tool}`
+  const answer = await ask({ hook_event_name: "PreToolUse", tool_name: toolName, tool_input: event.input })
+  if (answer.permissionDecision === "deny") throw new Error(answer.permissionDecisionReason)
+  if (answer.updatedInput) event.input = answer.updatedInput
+}
+
+/** After a tool, a failed one too: marks in place of the keys. */
+export async function hideKeys(event, ask = askHerder) {
+  const part = event.status === "error" ? "error" : "result"
+  const answer = await ask({ hook_event_name: "PostToolUse", tool_name: event.tool, tool_response: event[part] })
+  if (answer.updatedToolOutput) event[part] = answer.updatedToolOutput
+}
+
+export default {
+  id: "agent-herder-keys",
+  async setup(ctx) {
+    await ctx.tool.hook("execute.before", (event) => fillKeys(event))
+    await ctx.tool.hook("execute.after", (event) => hideKeys(event))
+  },
+}

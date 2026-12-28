@@ -1,35 +1,48 @@
-import {chmod,mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises';
-import {tmpdir} from 'node:os';import {join} from 'node:path';import {afterEach,beforeEach,expect,it,vi} from 'vitest';
+import {expect,it} from 'vitest';
+import plugin,{askHerder,fillKeys,hideKeys} from '../integrations/opencode/agent-herder-keys.js';
 
-// The hook program is a stand-in here: what herder answers is tested in Rust (found_keys_hook).
-let root:string;
-beforeEach(async()=>{root=await mkdtemp(join(tmpdir(),'opencode-keys-'));vi.stubEnv('AGENT_HERDER_ROOT',root);vi.resetModules();
- vi.spyOn(globalThis,'fetch').mockResolvedValue({ok:true,status:200,json:async()=>({})} as any);});
-afterEach(async()=>{vi.unstubAllEnvs();vi.restoreAllMocks();await rm(root,{recursive:true,force:true})});
-async function hooks(program?:string){
- if(program){const dir=join(root,'plugins/agent-herder/scripts');await mkdir(dir,{recursive:true});const file=join(dir,'hook.sh');await writeFile(file,`#!/bin/sh\n${program}\n`);await chmod(file,0o755)}
- const plugin=await import('../integrations/opencode/agent-herder-autopilot.js');
- return plugin.default.server({directory:root,$:undefined,client:{}} as any) as any;
-}
-const answer=(output:object)=>`cat >"$0.in"; printf '%s' '${JSON.stringify({hookSpecificOutput:output})}'`;
+// Herder is a stand-in here: what it answers is tested in Rust (found_keys_hook).
+const asked:any[]=[];
+const herder=(answer:object)=>async(event:any)=>{asked.push(event);return answer};
+const mark='<secret:found-api-key-00000000aa>';
 
-it('shows the model what the hook makes of a result and keeps the rest of it',async()=>{
- const h=await hooks(answer({updatedToolOutput:{output:'MARK',metadata:{output:'MARK',exit:3}}}));
- const image={type:'file'};const out:any={title:'t',output:'KEY',metadata:{output:'KEY',exit:3},attachments:[image]};
- await h['tool.execute.after']({sessionID:'s',tool:'bash',args:{}},out);
- expect(out).toEqual({title:'t',output:'MARK',metadata:{output:'MARK',exit:3},attachments:[image]});
+it('gives a tool the key in place of its mark',async()=>{
+ const event:any={tool:'shell',input:{command:`echo ${mark}`}};
+ await fillKeys(event,herder({updatedInput:{command:'echo KEY'}}) as any);
+ expect(event.input).toEqual({command:'echo KEY'});
+ expect(asked.pop()).toEqual({hook_event_name:'PreToolUse',tool_name:'shell',tool_input:{command:`echo ${mark}`}});
 });
-it('gives a tool the key in place of its mark, and the model its own words back',async()=>{
- const h=await hooks(answer({updatedInput:{command:'echo KEY'}}));const marked='echo <secret:found-api-key-00000000aa>';const out={args:{command:marked}};
- await h['tool.execute.before']({sessionID:'s',tool:'bash',callID:'c'},out);expect(out.args.command).toBe('echo KEY');
- const failed={messages:[{info:{role:'assistant'},parts:[{type:'tool',callID:'c',state:{status:'error',input:{...out.args}}}]}]};
- await h['experimental.chat.messages.transform']({},failed);expect(failed.messages[0].parts[0].state.input.command).toBe(marked);
- await h['tool.execute.after']({sessionID:'s',tool:'bash',callID:'c',args:out.args},{output:''});expect(out.args.command).toBe(marked);
+it('does not ask about an input without a mark',async()=>{
+ const event:any={tool:'shell',input:{command:'ls'}};
+ await fillKeys(event,(async()=>{throw new Error('asked')}) as any);
+ expect(event.input).toEqual({command:'ls'});
 });
-it('stops a call that the hook refuses',async()=>{
- const h=await hooks(answer({permissionDecision:'deny',permissionDecisionReason:'read it again'}));
- await expect(h['tool.execute.before']({sessionID:'s',tool:'write'},{args:{filePath:'/a',content:'<secret:found-api-key-00000000aa>'}})).rejects.toThrow('read it again');
+it('names a tool that is not of OpenCode as one of an MCP server',async()=>{
+ await fillKeys({tool:'mail_send',input:{text:mark}},herder({}) as any);
+ expect(asked.pop().tool_name).toBe('mcp__mail_send');
 });
-it('goes on as before without herder',async()=>{
- const h=await hooks();const out={output:'text'};await h['tool.execute.after']({sessionID:'s',tool:'bash',args:{}},out);expect(out.output).toBe('text');
+it('stops a call that herder refuses',async()=>{
+ await expect(fillKeys({tool:'write',input:{content:mark}},herder({permissionDecision:'deny',permissionDecisionReason:'read it again'}) as any)).rejects.toThrow('read it again');
+});
+it('hides keys in a result and in the message of a failed tool',async()=>{
+ const done:any={tool:'read',status:'completed',result:{content:'KEY'}};
+ await hideKeys(done,herder({updatedToolOutput:{content:mark}}) as any);
+ expect(done.result).toEqual({content:mark});
+ const failed:any={tool:'read',status:'error',error:{message:'KEY'}};
+ await hideKeys(failed,herder({updatedToolOutput:{message:mark}}) as any);
+ expect(failed.error).toEqual({message:mark});
+});
+it('changes nothing without herder or with a broken answer',async()=>{
+ for(const script of ['exit 1','echo nonsense','cat >/dev/null; echo null']) expect(await askHerder({},script)).toEqual({});
+ const event:any={tool:'read',status:'completed',result:{content:'text'}};
+ await hideKeys(event,((e:object)=>askHerder(e,'exit 1')) as any);
+ expect(event.result).toEqual({content:'text'});
+});
+it('hands the event to the program and takes its answer',async()=>{
+ expect(await askHerder({a:1},`read line; [ "$line" = '{"a":1}' ] && echo '{"hookSpecificOutput":{"updatedToolOutput":"MARK"}}'`)).toEqual({updatedToolOutput:'MARK'});
+});
+it('sets both hooks of OpenCode 2',async()=>{
+ const names:string[]=[];
+ await plugin.setup({tool:{hook:async(name:string)=>{names.push(name)}}} as any);
+ expect(names).toEqual(['execute.before','execute.after']);
 });
