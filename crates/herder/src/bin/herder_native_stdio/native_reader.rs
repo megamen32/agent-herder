@@ -147,6 +147,20 @@ fn observe(thread: &Value, receipt: &NativeReceipt) -> Observation {
         return unknown();
     }
     match turn.get("status").and_then(Value::as_str) {
+        Some("inProgress")
+            if turn
+                .get("items")
+                .and_then(Value::as_array)
+                .is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|item| item.get("type").and_then(Value::as_str) == Some("userMessage"))
+                }) =>
+        {
+            Observation::Confirmed {
+                receipt: receipt.clone(),
+            }
+        }
         Some("inProgress") => Observation::Pending {
             receipt: receipt.clone(),
         },
@@ -275,6 +289,20 @@ mod tests {
         ));
         assert!(matches!(
             observe(
+                &json!({"turns":[{"id":"t","status":"inProgress","items":[{"type":"userMessage"}]}]}),
+                &r
+            ),
+            Observation::Confirmed { .. }
+        ));
+        assert!(matches!(
+            observe(
+                &json!({"turns":[{"id":"t","status":"inProgress","items":[]}]}),
+                &r
+            ),
+            Observation::Pending { .. }
+        ));
+        assert!(matches!(
+            observe(
                 &json!({"turns":[{"id":"other","status":"completed","items":[{"type":"userMessage"}]}]}),
                 &r
             ),
@@ -335,6 +363,58 @@ mod tests {
             SessionActivity::Unknown
         );
     }
+    fn receipt_server(status: &str, with_user: bool) -> String {
+        let items = if with_user {
+            "[{'type':'userMessage'}]"
+        } else {
+            "[]"
+        };
+        format!(r#"#!/usr/bin/python3
+import json,os,sys
+for line in sys.stdin:
+ r=json.loads(line)
+ if 'id' not in r: continue
+ if r['method']=='initialize': result={{'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}}
+ elif r['method']=='thread/read':
+  assert r['params']['threadId']=='s' and r['params']['includeTurns'] is False
+  result={{'thread':{{'id':'s'}}}}
+ elif r['method']=='thread/turns/list':
+  assert r['params']['itemsView']=='summary'
+  result={{'data':[{{'id':'t','status':'{status}','items':{items}}}], 'nextCursor':None}}
+ else: raise Exception('unexpected method')
+ print(json.dumps({{'id':r['id'],'result':result}}),flush=True)
+"#, status=status, items=items)
+    }
+
+    #[tokio::test]
+    async fn running_turn_with_user_item_confirms_without_waiting_for_completion() {
+        use std::os::unix::fs::PermissionsExt;
+        for (status, with_user, expected) in [("inProgress", true, true), ("inProgress", false, false)] {
+            let dir = std::env::temp_dir().join(format!(
+                "herder-running-reader-{}-{:?}-{}",
+                std::process::id(),
+                std::thread::current().id(),
+                with_user
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            let script = dir.join("codex");
+            std::fs::write(&script, receipt_server(status, with_user)).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let r = receipt();
+            let process = CodexInstance {
+                instance_id: "i".into(),
+                executable: script,
+                code_home: dir.clone(),
+                cwd: dir.clone(),
+                socket_path: None,
+            };
+            let reader = NativeReader::open(process, r.target.instance.clone(), Duration::from_secs(3)).unwrap();
+            assert_eq!(matches!(reader.reconcile(&r).await.unwrap(), Observation::Confirmed { .. }), expected);
+            drop(reader);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn reader_checks_profile_target_and_exact_receipt_over_rpc() {
         use std::os::unix::fs::PermissionsExt;
@@ -345,21 +425,7 @@ mod tests {
         ));
         std::fs::create_dir(&dir).unwrap();
         let script = dir.join("codex");
-        std::fs::write(&script,r#"#!/usr/bin/python3
-import json,os,sys
-for line in sys.stdin:
- r=json.loads(line)
- if 'id' not in r: continue
- if r['method']=='initialize': result={'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}
- elif r['method']=='thread/read':
-  assert r['params']['threadId']=='s' and r['params']['includeTurns'] is False
-  result={'thread':{'id':'s'}}
- elif r['method']=='thread/turns/list':
-  assert r['params']['itemsView']=='summary'
-  result={'data':[{'id':'t','status':'completed','items':[{'type':'userMessage'}]}], 'nextCursor':None}
- else: raise Exception('unexpected method')
- print(json.dumps({'id':r['id'],'result':result}),flush=True)
-"#).unwrap();
+        std::fs::write(&script, receipt_server("completed", true)).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         let r = receipt();
         let process = CodexInstance {
