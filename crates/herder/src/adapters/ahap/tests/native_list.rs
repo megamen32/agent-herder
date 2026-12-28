@@ -21,9 +21,15 @@ for line in sys.stdin:
   reply(i,{'count':count,'pid':os.getpid()})
 "##;
 
+/// The runner is past its first list, which may take longer.
+fn listed_before(client: &AhapClient) {
+    client.live().listed.store(true, std::sync::atomic::Ordering::Release);
+}
+
 #[test]
 fn slow_native_list_releases_checkout_without_restarting_or_resending() {
     let (fixture, client) = fixture(SLOW_NATIVE_LIST, Duration::from_secs(12));
+    listed_before(&client);
     let trace = fixture.0.join("trace");
     let started = fs::read_to_string(&trace).unwrap();
     let pid: u64 = started.lines().next().unwrap().strip_prefix("start ").unwrap().parse().unwrap();
@@ -58,6 +64,7 @@ fn slow_native_list_releases_checkout_without_restarting_or_resending() {
 #[test]
 fn public_native_list_wait_is_capped_below_the_configured_runner_timeout() {
     let (fixture, client) = fixture(SLOW_NATIVE_LIST, Duration::from_secs(12));
+    listed_before(&client);
     let trace = fixture.0.join("trace");
     let started = Instant::now();
     let failure = client.call_bounded_listing(json!({}));
@@ -115,4 +122,22 @@ fn public_list_that_never_replies_expires_at_runner_timeout() {
     let log = fs::read_to_string(&trace).unwrap();
     assert_eq!(log.lines().filter(|line| *line == "list").count(), 2);
     assert_eq!(log.lines().filter(|line| line.starts_with("start ")).count(), 1);
+}
+
+#[test]
+fn each_runner_has_one_long_wait_for_its_first_list() {
+    let script = SLOW_NATIVE_LIST.replace("if count==1: pending=i\n  elif pending is None: reply(i,", "reply(i,");
+    let (_fixture, client) = fixture(&script, Duration::from_secs(12));
+    let listed = || client.live().listed.load(std::sync::atomic::Ordering::Acquire);
+    assert!(!listed(), "a new runner");
+    let first = client.call_bounded_listing(json!({})).unwrap();
+    assert!(listed());
+    let pid = i32::try_from(first["pid"].as_i64().unwrap()).unwrap();
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while client.call("getSessionMessages", json!({"id":"fixture"})).map_or(true, |read| read["pid"] == first["pid"]) {
+        assert!(Instant::now() < deadline, "no new runner");
+        thread::yield_now();
+    }
+    assert!(!listed(), "the runner that came for a read has not listed yet");
 }

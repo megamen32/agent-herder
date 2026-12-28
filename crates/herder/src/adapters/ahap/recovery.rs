@@ -57,7 +57,7 @@ impl AhapClient {
         let replacement = Self::open_bounded_startup(live.config.clone(), false, deadline.saturating_duration_since(Instant::now()))?;
         if *replacement.capabilities() != *live.capabilities { return Err(AhapError::Protocol); }
         *state = replacement.state.into_inner().map_err(|_| AhapError::Unavailable)?.ok_or(AhapError::Unavailable)?;
-        self.publish(Live { side: state.side.clone(), ..(*live).clone() });
+        self.publish(Live { side: state.side.clone(), listed: Arc::default(), ..(*live).clone() });
         Ok(())
     }
     pub(super) fn call_checked_out(&self, state: &mut State, method: &str, params: Value, deadline: Instant, budget: &call_budget::CallBudget, bounded_list: bool) -> Result<Value, AhapError> {

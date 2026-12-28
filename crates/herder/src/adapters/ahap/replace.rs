@@ -172,6 +172,7 @@ impl AhapClient {
                 *slot = state;
                 self.publish(Live {
                     side: slot.side.clone(),
+                    listed: Default::default(),
                     ..old.clone()
                 });
                 ReplaceError::RolledBack(format!("init failed: {kind}; old runner restored"))
