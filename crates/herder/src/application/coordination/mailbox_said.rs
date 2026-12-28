@@ -21,6 +21,9 @@ const MINUTE_MS: i64 = 60_000;
 const LISTEN_MS: i64 = 6 * 60 * MINUTE_MS;
 /// Pauses before each reading of a session; the last one repeats.
 const PAUSES_MS: [i64; 6] = [30_000, MINUTE_MS, 2 * MINUTE_MS, 4 * MINUTE_MS, 8 * MINUTE_MS, 15 * MINUTE_MS];
+/// A claude.ai session at work may finish a message without a new activity time,
+/// so its words are read again after this time in any case.
+const READ_AGAIN_MS: i64 = 60 * MINUTE_MS;
 
 /// A woken session whose words may hold answers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -172,9 +175,15 @@ pub struct Heard {
     tries: usize,
     /// `None` when its turn is over and read.
     next_ms: Option<i64>,
-    /// What the status showed when the words were last read and sent: the last
-    /// activity, and whether the turn was over.
-    read: Option<(i64, bool)>,
+    /// What the status showed when the words were last read and sent.
+    read: Option<Read>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Read {
+    activity_ms: i64,
+    over: bool,
+    at_ms: i64,
 }
 
 impl Heard {
@@ -192,8 +201,12 @@ impl Heard {
     /// than the wake answer nothing. The end of a turn is always read, since
     /// the last message of a running one is left out. Without a time: read.
     pub fn has_new_words(&self, status: &Value) -> bool {
-        activity_ms(status)
-            .is_none_or(|at| at > self.woken_at_ms && self.read != Some((at, is_over(status, self.woken_at_ms))))
+        let Some(activity) = activity_ms(status) else { return true };
+        let same = self.read.is_some_and(|read| {
+            (read.activity_ms, read.over) == (activity, is_over(status, self.woken_at_ms))
+                && self.next_ms.is_some_and(|now| now.saturating_sub(read.at_ms) < READ_AGAIN_MS)
+        });
+        activity > self.woken_at_ms && !same
     }
 
     /// After a try: `status` as it was read, `failed` when the session could not
@@ -201,7 +214,11 @@ impl Heard {
     pub fn after(self, status: &Value, failed: bool, now_ms: i64) -> Self {
         let over = is_over(status, self.woken_at_ms);
         let next_ms = (!over || failed).then(|| next_try(self.tries, now_ms));
-        let read = activity_ms(status).filter(|_| !failed).map(|at| (at, over));
+        let read = match activity_ms(status) {
+            _ if failed => None,
+            Some(activity_ms) if self.has_new_words(status) => Some(Read { activity_ms, over, at_ms: now_ms }),
+            _ => self.read,
+        };
         Self { tries: self.tries + 1, next_ms, read, ..self }
     }
 }
@@ -310,5 +327,23 @@ mod tests {
         ] {
             assert_eq!(heard.has_new_words(&status), expected, "{why}");
         }
+    }
+
+    /// Found by maha-dot in review: a message may be finished while the turn runs
+    /// on and its activity time stands still.
+    #[test]
+    fn a_long_turn_with_an_old_activity_time_is_still_read_every_hour() {
+        let running = json!({"status":"running","lastActivityAt":1500});
+        let mut heard = Heard::of(None, &listens(&fold(TOPIC), "t", 2000).remove(0));
+        let mut read_at = Vec::new();
+        while let Some(now) = heard.next_ms.filter(|now| *now < LISTEN_MS) {
+            if heard.has_new_words(&running) {
+                read_at.push(now);
+            }
+            heard = heard.after(&running, false, now);
+        }
+        assert!(read_at.len() <= 7, "{read_at:?}");
+        assert!(read_at.windows(2).all(|two| two[1] - two[0] <= READ_AGAIN_MS + 15 * MINUTE_MS), "{read_at:?}");
+        assert!(LISTEN_MS - read_at.last().unwrap() <= READ_AGAIN_MS + 15 * MINUTE_MS, "{read_at:?}");
     }
 }
