@@ -70,6 +70,11 @@ impl WorkflowApplication {
         })
     }
 
+    /// Owner start: saved copies of the workflow files follow this release. Lines to print.
+    pub fn sync_release_workflows_at_startup(&self) -> Vec<String> {
+        self.workflows.sync_release_workflows()
+    }
+
     pub fn with_host(mut self, host: WorkflowHost) -> Self {
         self.host = Some(Arc::new(host));
         self
