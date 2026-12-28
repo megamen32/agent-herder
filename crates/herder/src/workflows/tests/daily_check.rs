@@ -85,7 +85,7 @@ fn a_good_morning_runs_in_the_engine_and_is_filed_under_its_moscow_day() {
         let (result, letter, saved) = morning(at, &json!([]), false);
         assert_eq!(result["faults"], json!({}), "{result}");
         assert_eq!((result["date"].as_str(), saved.as_str()), (Some(day), day));
-        assert_eq!(letter["nonce"], format!("daily-check:{day}"));
+        assert_eq!(letter["nonce"], format!("daily-check:{}", iso(at)));
     }
 }
 

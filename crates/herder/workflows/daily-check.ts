@@ -168,7 +168,8 @@ export default async function main() {
     } catch { notes.push(`Could not file ${key}`); }
   }
   const text = [`Herder ${date} MSK`,...lines,`faults: ${Object.values(faults).join('; ') || 'none'}`,...notes].join('\n');
-  await herder('mailbox_post',{topic,me,to:['coordinator@agent-herder'],tag:'question',nonce:`${me}:${date}`,text});
+  // One letter a run: a second run of the same day has other figures.
+  await herder('mailbox_post',{topic,me,to:['coordinator@agent-herder'],tag:'question',nonce:`${me}:${iso(time)}`,text});
   await state.set(date,metrics);
   return {date,metrics,faults,notes};
 }
