@@ -20,6 +20,8 @@ const fleetCatalog:FleetHost[]=[
  {hostId:'mac-mini-2012.lan',label:'Mac Mini',uiUrl:'https://agent-mac-mini.bezrabotnyi.com',state:'stale',fetchedAt:null,expiresAt:null,generation:null,createHarnesses:[]},
  {hostId:'MacBook-Pro-User.local',label:'Mac M1',uiUrl:'https://agent-mac-m1.bezrabotnyi.com',state:'stale',fetchedAt:null,expiresAt:null,generation:null,createHarnesses:[]},
 ];
+/** Which agents did not hand over their chats, by machine; empty when all did. */
+export const silentAgents=(hosts:readonly FleetHost[])=>hosts.filter(h=>h.unavailableInstances?.length).map(h=>`${machineName(h)}: ${h.unavailableInstances!.join(', ')}`).join('; ');
 /** Mount once for one authenticated browser identity. Remote session selection retains its full native address. */
 export function FleetCabinet({creationMode=false,defaultHostId,onSelectedHostChange,onSelectSession,activityRows,client:injected}:{creationMode?:boolean;defaultHostId?:string;onSelectedHostChange?:(hostId:string)=>void;onSelectSession?:(session:FleetSession)=>void;activityRows?:readonly ActiveActivityRow[];client?:FleetClient}){
  const client=useRef(injected??createFleetClient()).current;
@@ -27,6 +29,7 @@ export function FleetCabinet({creationMode=false,defaultHostId,onSelectedHostCha
  // activity says which of them are working right now.
  const activity=useMemo(()=>activeActivityIndex(activityRows??[]),[activityRows]);
  const [hosts,setHosts]=useState<FleetHost[]>(fleetCatalog),[hostId,setHostId]=useState(defaultHostId??'');
+ const [silent,setSilent]=useState('');
  const [sessionSnapshot,setSessionSnapshot]=useState<FleetSessionSnapshot<FleetSession>|null>(null);
  const sessions=sessionSnapshot?.hostId===hostId?sessionSnapshot.sessions:[];
  const partial=sessionSnapshot?.hostId===hostId&&(!sessionSnapshot.complete||sessionSnapshot.stale);
@@ -82,7 +85,7 @@ export function FleetCabinet({creationMode=false,defaultHostId,onSelectedHostCha
   document.addEventListener('visibilitychange',onVisibility);
   return()=>{window.clearInterval(timer);document.removeEventListener('visibilitychange',onVisibility);active?.abort();};
  },[client,creationMode,loaded]);
- useEffect(()=>{if(!loaded)return;const abort=new AbortController();client.sessions(hostId||undefined,abort.signal).then(r=>{if(abort.signal.aborted)return;setSessionSnapshot({hostId,sessions:r.sessions,complete:r.complete&&!r.limited,limited:r.limited,stale:false,hasPrevious:true});}).catch(()=>{if(!abort.signal.aborted){setSessionSnapshot(previous=>failedSessionSnapshot(previous,hostId));setError('Не удалось прочитать сессии этой машины');}});return()=>abort.abort();},[client,hostId,loaded,refresh]);
+ useEffect(()=>{if(!loaded)return;const abort=new AbortController();client.sessions(hostId||undefined,abort.signal).then(r=>{if(abort.signal.aborted)return;setSilent(silentAgents(r.hosts??[]));setSessionSnapshot({hostId,sessions:r.sessions,complete:r.complete&&!r.limited,limited:r.limited,stale:false,hasPrevious:true});}).catch(()=>{if(!abort.signal.aborted){setSessionSnapshot(previous=>failedSessionSnapshot(previous,hostId));setError('Не удалось прочитать сессии этой машины');}});return()=>abort.abort();},[client,hostId,loaded,refresh]);
  const noHostSnapshot=!loaded&&(hostsAuthRequired||Boolean(error));
  const authMissingWithoutSnapshot=hostsAuthRequired&&noHostSnapshot;
  const visibleHosts=noHostSnapshot?[]:hosts;
@@ -126,7 +129,7 @@ export function FleetCabinet({creationMode=false,defaultHostId,onSelectedHostCha
   {creationMode&&selected&&<p className="fleet-creation-target"><strong>{machineName(selected)} · {machineStatus(selected)}</strong><small>{machineReason(selected)}</small></p>}
   <details className="fleet-machine-choice" open={!creationMode||!selected} hidden={noHostSnapshot}><summary>{creationMode?"Изменить машину":"Выбор машины"}</summary><fieldset className="fleet-machine-picker"><legend>Машина</legend><div className="fleet-hosts"><label className={`fleet-machine-option ${!hostId?'selected':''}`}><input type="radio" name="fleet-machine" value="" checked={!hostId} disabled={loading||sending} onChange={()=>pickHost('')}/><span><strong>Все машины</strong><small>Общий список сессий</small></span></label>{visibleHosts.map(h=><label key={h.hostId} className={`fleet-machine-option ${hostId===h.hostId?'selected':''}`}><input type="radio" name="fleet-machine" value={h.hostId} checked={hostId===h.hostId} disabled={loading||sending} onChange={()=>pickHost(h.hostId)}/><span><strong>{machineName(h)}</strong><span className={`machine-status ${h.state}`}>{machineStatus(h)}</span><small>{machineReason(h)}</small></span></label>)}</div></fieldset></details>
   {!creationMode&&selected?.uiUrl&&<a className="fleet-native-link" href={selected.uiUrl}>Открыть отдельный кабинет · {machineName(selected)} ↗</a>}
-  {error&&<p role="alert">{error}</p>}{hostsPollError&&<p role="alert">{hostsPollError} Показано последнее полученное состояние.</p>}{!loading&&hostsComplete===false&&<p role="status">Не все машины ответили. Кабинет проверяет связь каждые 30 секунд.</p>}{!creationMode&&sessionSnapshot?.hostId===hostId&&sessionSnapshot.stale&&sessionSnapshot.hasPrevious&&<p role="status">Показан последний успешно полученный список; обновить его пока не удалось.</p>}{!creationMode&&sessionSnapshot?.limited&&!sessionSnapshot.stale&&<p role="status">Показаны последние 12 сессий.</p>}{!creationMode&&partial&&!sessionSnapshot?.stale&&!sessionSnapshot?.limited&&<p>Список сессий загружен не полностью: часть машин не ответила.</p>}
+  {error&&<p role="alert">{error}</p>}{hostsPollError&&<p role="alert">{hostsPollError} Показано последнее полученное состояние.</p>}{!loading&&hostsComplete===false&&<p role="status">Не все машины ответили. Кабинет проверяет связь каждые 30 секунд.</p>}{!creationMode&&sessionSnapshot?.hostId===hostId&&sessionSnapshot.stale&&sessionSnapshot.hasPrevious&&<p role="status">Показан последний успешно полученный список; обновить его пока не удалось.</p>}{!creationMode&&sessionSnapshot?.limited&&!sessionSnapshot.stale&&<p role="status">Показаны последние 12 сессий.</p>}{!creationMode&&silent&&!sessionSnapshot?.stale&&<p role="status">Не отдали список чатов: {silent}. Остальные чаты показаны.</p>}{!creationMode&&partial&&!silent&&!sessionSnapshot?.stale&&!sessionSnapshot?.limited&&<p>Список сессий загружен не полностью.</p>}
   {loaded&&!creationMode&&<div className="fleet-machine-actions" role="group" aria-label="Действия для машины">
    <strong>{selected?machineName(selected):'Все машины'}</strong>
    <div className="fleet-quick-nav">

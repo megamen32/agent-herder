@@ -3,7 +3,7 @@ import {createElement} from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {fleetSessionStatus} from '../src/web-ui/fleet/session-labels.js';
 import {dotDisplayActivity,dotDisplayLabel} from '../src/web-ui/fleet/RemoteSessionView.js';
-import {FleetCabinet} from '../src/web-ui/fleet/FleetCabinet.js';
+import {FleetCabinet,silentAgents} from '../src/web-ui/fleet/FleetCabinet.js';
 
 describe('Fleet cabinet navigation (fast unit; expected 1s/max 10s; no native sessions)',()=>{
  it('puts connection state before host actions and does not render a half-active form',()=>{
@@ -49,5 +49,10 @@ describe('Fleet cabinet navigation (fast unit; expected 1s/max 10s; no native se
   expect(html).toContain('Сервер 100 · Нужна проверка');
   expect(html).not.toContain('aria-label="Новая сессия"');
   expect(html).not.toContain('Создать на выбранной машине');
+ });
+ it('names the agents that did not hand over their chats',()=>{
+  const host=(hostId:string,unavailableInstances?:string[])=>({hostId,label:hostId,state:'ready',unavailableInstances}) as any;
+  expect(silentAgents([host('server-44'),host('other',[])])).toBe('');
+  expect(silentAgents([host('roomhacker-server-100',['a','b']),host('server-44',['c'])])).toBe('Сервер 100: a, b; Сервер 44: c');
  });
 });

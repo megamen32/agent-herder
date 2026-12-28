@@ -2,6 +2,12 @@
 
 use super::*;
 
+/// An unfinished listing with nothing more to ask for. A further page is no gap, and
+/// neither are chats of the harness that were never registered with herder.
+fn is_gap(page: &Value) -> bool {
+    page["complete"] != true && page["next_cursor"].is_null()
+}
+
 pub(super) async fn directory(
     State(fleet): State<Arc<Fleet>>,
     Query(query): Query<Params>,
@@ -107,7 +113,7 @@ pub(super) async fn directory(
                 host.partial = true;
                 continue;
             };
-            host.partial |= (value["complete"] != true && value["next_cursor"].is_null()) || value["native_coverage_complete"] == false;
+            host.partial |= is_gap(&value);
             for row in rows {
                 if let Some((id, session)) =
                     project_session(&peer.host, &peer.instance, &peer.harness, row)
@@ -163,4 +169,18 @@ pub(super) async fn directory(
     } else {
         json!({"hosts":hosts,"complete":complete,"scopeKey":scope,"defaultHostId":fleet.local_host,"sessionReadSupported":true})
     }))
+}
+
+#[cfg(test)]
+#[test]
+fn only_an_unfinished_listing_without_a_next_page_is_a_gap() {
+    for (page, gap) in [
+        (json!({"complete":true,"next_cursor":null}), false),
+        (json!({"complete":true,"native_coverage_complete":false}), false),
+        (json!({"complete":false,"next_cursor":"more"}), false),
+        (json!({"complete":false,"next_cursor":null}), true),
+        (json!({}), true),
+    ] {
+        assert_eq!(is_gap(&page), gap, "{page}");
+    }
 }
