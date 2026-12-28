@@ -264,7 +264,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "progress_show",
         tool: "progress_show",
         action: None,
-        description: "Open a live window in the chat (MCP Apps) that shows a person how handed-out items and workflows are going: step, queue, stuck, failures. It refreshes itself and costs no tokens. Call it once when a person asks how it is going or after a hand-out, instead of polling and retelling. It returns no data; to read the state yourself use goal_list.",
+        description: "Open a live window in the chat (MCP Apps) that shows a person how handed-out items and workflows are going: step, queue, stuck, failures, and questions of goal_set that the owner answers right there. It refreshes itself and costs no tokens. Call it once when a person asks how it is going or after a hand-out, instead of polling and retelling. It returns no data; to read the state yourself use goal_list.",
         read_only: true,
     },
 ];

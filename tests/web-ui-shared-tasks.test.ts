@@ -10,10 +10,10 @@ describe("shared tasks", () => {
   it("puts what waits for the owner first and hides cancelled items", () => {
     const groups = groupTasks([
       task({ id: "done", state: "done" }), task({ id: "work", state: "active" }), task({ id: "free" }),
-      task({ id: "stuck", state: "blocked" }), task({ id: "pay", state: "blocked", needsOwner: true }), task({ id: "off", state: "cancelled" }),
+      task({ id: "stuck", state: "blocked" }), task({ id: "pay", state: "blocked", needsOwner: true, question: { text: "Оплатить?" } }), task({ id: "unclear", state: "open", needsOwner: true }), task({ id: "off", state: "cancelled" }),
     ]);
     expect(groups.map((entry) => [entry.group, entry.tasks.map((row) => row.id)])).toEqual([
-      ["Нужен ты", ["pay"]], ["Застряло", ["stuck"]], ["Никто не взял", ["free"]], ["Чинят", ["work"]], ["Готово за неделю", ["done"]],
+      ["Нужен ты", ["pay"]], ["Застряло", ["stuck", "unclear"]], ["Никто не взял", ["free"]], ["Чинят", ["work"]], ["Готово за неделю", ["done"]],
     ]);
   });
   it("tells an offered item from a taken one", () => {

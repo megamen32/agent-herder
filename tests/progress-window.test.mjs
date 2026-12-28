@@ -5,7 +5,7 @@ import test from "node:test";
 
 const html = readFileSync(new URL("../crates/herder/src/mcp/transport/progress.html", import.meta.url), "utf8");
 const pure = html.split("/* pure:start")[1].split("/* pure:end */")[0].replace(/^[^\n]*\n/, "");
-const page = new Function(`${pure};return{view,headline,doneToday,plural,ago,hostsOf,dataOf}`)();
+const page = new Function(`${pure};return{view,headline,doneToday,plural,ago,hostsOf,dataOf,once}`)();
 
 const now = Date.parse("2026-12-28T18:00:00Z");
 const at = "2026-12-28T17:30:00Z";
@@ -32,10 +32,12 @@ test("a held item without any run is shown as broken off", () => {
 
 test("queue, stuck items and the project filter", () => {
   const tasks = [task("next", { size: "S" }), task("later", { size: "S", after: ["next"] }),
-    task("owner", { needsOwner: true }), task("back", { size: "M", state: "blocked" }), task("chat"), task("other", { topic: "u", size: "S" })];
+    task("owner", { needsOwner: true, question: { text: "Удалить?", options: ["Да", "Нет"], by: "a" } }), task("unclear", { needsOwner: true }), task("back", { size: "M", state: "blocked" }), task("chat"), task("other", { topic: "u", size: "S" })];
   const seen = page.view(tasks, [], [], [], now, "t");
   assert.deepEqual(seen.queue.map(r => [r.id, r.why]), [["next", "следующее свободное место"], ["later", "после: next"]]);
-  assert.deepEqual(seen.stuck.map(r => r.id), ["owner", "back"]);
+  assert.deepEqual(seen.asks.map(r => [r.id, r.question, r.options]), [["owner", "Удалить?", ["Да", "Нет"]]]);
+  assert.deepEqual(seen.stuck.map(r => [r.id, r.why]), [["unclear", "разбирает координатор проекта"], ["back", "вернулось без результата"]]);
+  assert.equal(page.headline(seen), "1 решение за вами, 0 дел в работе, 2 в очереди, 2 застряли");
   assert.deepEqual(seen.topics, ["t", "u"]);
 });
 
@@ -51,6 +53,10 @@ test("answers are read from the structure or its text, and a refusal names the h
   assert.deepEqual(page.hostsOf(page.dataOf({ structuredContent: { runs: [] } })), []);
   assert.deepEqual(page.dataOf({ content: [{ type: "text", text: "plain" }] }), { message: "plain" });
   assert.equal(page.view(null, null, null, null, now, "").work.length, 0);
+});
+
+test("a run named by two hosts is one run", () => {
+  assert.deepEqual(page.once([run("a", "x"), run("b", "y"), run("a", "x")]).map(r => r.id), ["a", "b"]);
 });
 
 test("numbers agree with their nouns", () => {

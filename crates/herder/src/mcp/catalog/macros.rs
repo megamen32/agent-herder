@@ -56,7 +56,9 @@ macro_rules! catalog {
                 fields.retain(|key, value| !(value.is_null() && matches!(key.as_str(), "session_ref" | "around")));
             }
             name = narrowed(name, &input);
-            if let Some(row) = flat(name) {
+            let flat_row = flat(name);
+            let flat_envelope = flat_row.is_some_and(|row| row.tool == "deliver" && row.action.is_none());
+            if let Some(row) = flat_row {
                 let fields = input.as_object_mut().ok_or(DispatchError::UnclassifiedAction)?;
                 if fields.contains_key("action") {
                     return Err(DispatchError::InvalidArguments(format!("tool {} does not accept action", row.name)));
@@ -65,6 +67,25 @@ macro_rules! catalog {
                     fields.insert("action".into(), serde_json::Value::String(action.into()));
                 }
                 name = row.tool;
+            }
+            if flat_envelope
+                && name == "deliver"
+                && input.is_object()
+                && ["target", "sender", "inputId", "message"].iter().any(|key| input.get(*key).is_some())
+            {
+                let envelope = serde_json::from_value::<DeliveryEnvelope>(input)
+                    .map_err(DispatchError::InvalidInput)?;
+                return Ok(Dispatched {
+                    request: Request::Deliver(Deliver::Envelope {
+                        settings: envelope.settings,
+                        target: envelope.target,
+                        sender: envelope.sender,
+                        input_id: envelope.input_id,
+                        message: envelope.message,
+                        attachments: envelope.attachments,
+                    }),
+                    access: Access::Mutate,
+                });
             }
             if let Some(&name) = COORDINATION_TOOLS.iter().find(|&&tool| tool == name) {
                 if !input.is_object() {
