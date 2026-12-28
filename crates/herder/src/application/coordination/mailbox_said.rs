@@ -197,16 +197,17 @@ impl Heard {
         self.next_ms.is_some_and(|at| at <= now_ms)
     }
 
-    /// Whether the session may hold words that were not read yet. Words older
-    /// than the wake answer nothing. The end of a turn is always read, since
-    /// the last message of a running one is left out. Without a time: read.
+    /// Whether the session may hold words that were not read yet. A provider
+    /// activity time may be stale even at the wake; read once and periodically
+    /// independently of that time. Still require a newer time to mark the turn
+    /// over, since the last message of a running one is left out.
     pub fn has_new_words(&self, status: &Value) -> bool {
         let Some(activity) = activity_ms(status) else { return true };
         let same = self.read.is_some_and(|read| {
             (read.activity_ms, read.over) == (activity, is_over(status, self.woken_at_ms))
                 && self.next_ms.is_some_and(|now| now.saturating_sub(read.at_ms) < READ_AGAIN_MS)
         });
-        activity > self.woken_at_ms && !same
+        !same
     }
 
     /// After a try: `status` as it was read, `failed` when the session could not
@@ -317,7 +318,8 @@ mod tests {
         let new = Heard::of(None, &listens(&fold(TOPIC), "t", 2000).remove(0));
         let read = |state: &str, failed| new.after(&status(state, 1500), failed, 2000);
         for (heard, status, expected, why) in [
-            (new, status("idle", 1000), false, "nothing since the wake"),
+            (new, status("idle", 1000), true, "provider time may be stale on first read"),
+            (new, status("running", 999), true, "provider time may precede the wake"),
             (new, status("running", 1500), true, "never read"),
             (read("running", false), status("running", 1500), false, "the same words"),
             (read("running", false), status("running", 1501), true, "newer words"),

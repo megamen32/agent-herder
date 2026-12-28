@@ -154,3 +154,52 @@ async fn an_unchanged_chat_is_not_read_again_and_its_answer_is_still_taken() {
     assert_eq!(calls.lock().unwrap()[4..], ["session_status", "session_messages"]);
     assert!(std::fs::read_to_string(&path).unwrap().contains(r#""replyTo":1"#));
 }
+
+/// A provider may expose finished messages while lastActivityAt is still at
+/// the wake. Neither the first nor the bounded reread may trust that clock.
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_activity_at_wake_does_not_hide_finished_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let context = Context::now("mcp:test".into()).unwrap();
+    let call = |name: &str, args| mailbox::call(&store, name, args, &context).unwrap();
+    for me in ["asker", "b"] {
+        call("mailbox_join", json!({"topic":"t","me":me,"session":format!("session:{me}")}));
+    }
+    for text in ["first?", "second?"] {
+        call("mailbox_post", json!({"topic":"t","me":"asker","text":text,"to":["b"],"tag":"question"}));
+    }
+    let path = store.topic_path("t").unwrap();
+    let mut file = std::fs::read_to_string(&path).unwrap();
+    file.push_str("{\"type\":\"wake\",\"from\":\"b\",\"upTo\":2,\"atMs\":1000,\"given\":[1,2]}\n");
+    std::fs::write(&path, file).unwrap();
+
+    let calls = Mutex::new(Vec::new());
+    let words = Mutex::new(vec!["Answer t#1: first", "Answer t#2: unfinished"]);
+    let ask = |tool: &'static str, _: Value| {
+        calls.lock().unwrap().push(tool);
+        std::future::ready(Some(match tool {
+            "session_status" => json!({"status":"running","lastActivityAt":1000}),
+            _ => {
+                let rows: Vec<Value> = words.lock().unwrap().iter().map(|text| json!({"role":"assistant","text":text})).collect();
+                json!({"page":{"messages":rows,"next_cursor":null}})
+            }
+        }))
+    };
+    let read = |listen, heard| shown(listen, heard, ask);
+    let answers = || {
+        store.read(&path).unwrap().posts.iter().filter_map(|post| post.reply_to.map(|seq| (seq, post.text.clone()))).collect::<Vec<_>>()
+    };
+    let mut listener = Listener::default();
+    listener.round(&store, 40_000, read).await.unwrap();
+    let first = (1, "first".to_owned());
+    assert_eq!(answers(), [first.clone()], "first read of a finished answer despite stale metadata");
+    assert_eq!(*calls.lock().unwrap(), ["session_status", "session_messages"]);
+
+    *words.lock().unwrap() = vec!["Answer t#1: first", "Answer t#2: second", "Thinking"];
+    for now in [200_000, 500_000, 1_000_000, 2_000_000, 3_000_000, 4_000_000] {
+        listener.round(&store, now, read).await.unwrap();
+    }
+    assert_eq!(answers(), [first, (2, "second".to_owned())], "bounded reread of unchanged stale metadata");
+    assert_eq!(calls.lock().unwrap().iter().filter(|&&tool| tool == "session_messages").count(), 2);
+}
