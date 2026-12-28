@@ -215,6 +215,7 @@ pub(super) fn launch_owners(
         command.arg("--trusted-owner-profile").arg(&owner.profile);
     }
     let mut child = command
+        .env("HOME", &f.root)
         .env("AGENT_HERDER_CHANNEL_DIR", f.root.join("channels"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
