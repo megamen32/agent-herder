@@ -126,8 +126,10 @@ const answer = <T>(run: typeof ask, person: Person, prompt: string, schema: obje
 
 const start = `cd "$1" || exit 1
 git -C ../agent-herder fetch -q origin "$2" && git -C ../agent-herder show FETCH_HEAD:crates/herder/workflows/focus-group-browser.mjs >"$3/browser.mjs" || exit 1
-exec node "$3/browser.mjs" "$4"`;
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+systemd-run --user --quiet --collect --unit="focus-group-\${3##*/}" -p RuntimeMaxSec=3600 -p MemoryMax=4G "$(command -v node)" "$3/browser.mjs" "$4"`;
 const askHands = `for i in $(seq 100); do [ -S "$1/hands.sock" ] && break; sleep 0.4; done
+if [ ! -S "$1/hands.sock" ]; then echo "the browser is not there: $(XDG_RUNTIME_DIR=/run/user/$(id -u) journalctl --user -u "focus-group-\${1##*/}" -n 1 -o cat 2>&1)" >&2; exit 1; fi
 curl -sS --max-time 100 --unix-socket "$1/hands.sock" -d @- "http://hands/$2"`;
 
 export default async function main(args: Args) {
@@ -137,9 +139,9 @@ export default async function main(args: Args) {
   await shell(exec, `umask 077; mkdir -p "$1/runs/$2" && find "$1/runs" -mindepth 1 -maxdepth 1 -mtime +14 -exec rm -rf {} +`, [folder, id]);
   if (args.signIn) await mcp("shell:server-100", "shell_exec", { argv: ["/usr/local/bin/sso-agent-login", dir], secret_env: { SSO_AGENT_PASSWORD: "sso-agent-qa" }, timeout: 25 });
 
-  // One browser for all testers. It lives inside this call, so a cancelled run takes it along.
-  const hands = exec({ argv: ["bash", "-c", `export HOME=~\n${start}`, "focus-group", folder, args.ref ?? "main", dir, JSON.stringify({ dir, url: args.url, allow: args.allow ?? [] })], timeoutMs: 60 * minute })
-    .then(r => r.stderr.trim().split("\n").pop() ?? "", reason);
+  // One browser for all testers, a service of its own: herder is restarted several times a day, and the testers
+  // go on afterwards. It ends itself at the end, after 15 minutes without a request and after an hour at the latest.
+  await shell(exec, start, [folder, args.ref ?? "main", dir, JSON.stringify({ dir, url: args.url, allow: args.allow ?? [] })]);
   // The engine runs four processes a workflow at once, so testers use the browser one after another.
   let last: Promise<unknown> = Promise.resolve();
   const use = <T>(run: typeof exec, what: string, input: unknown): Promise<T> => {
@@ -182,8 +184,7 @@ export default async function main(args: Args) {
 
   const results: Result[] = await Promise.all(group.map(test));
   await use(exec, "end", {}).catch(() => {});
-  const ended = await hands;
-  if (results.every(r => r.failed)) throw Error(`no tester got through: ${results[0].failed}; browser: ${ended}`);
+  if (results.every(r => r.failed)) throw Error(`no tester got through: ${results[0].failed}`);
 
   const said = number(results);
   let joined: Problem[] = [];

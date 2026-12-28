@@ -190,7 +190,9 @@ async function serve(setup) {
     }
   });
   server.listen(socket);
-  setInterval(() => { if (Date.now() - last > 15 * 60000) stop(); }, 30000);
+  setInterval(() => { // nobody asks any more: the run was cancelled
+    if (Date.now() - last > 15 * 60000) stop();
+  }, 30000);
   process.on("SIGTERM", stop);
 }
 
