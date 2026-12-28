@@ -241,8 +241,6 @@ of activity and follows the cursor across polling cycles. Bind the existing
 `human_stops`, `human_requests`, `choices` and `unfinished_sessions` files.
 Start with the private `activation_file` absent. A wait-status decision of
 `rust_recovery_handoff` fences the compatibility writer for that thread.
-Stage the profile through the current release coordinator. The build
-reuses the installed remote bridge pin and compiles the Rust binaries.
 Verify this decision through the installed gate and reconcile outstanding
 admissions from the previous owner, then atomically publish JSON `true` at
 the activation path. Rust rereads existing holds and pending admissions

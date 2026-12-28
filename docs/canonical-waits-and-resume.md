@@ -89,7 +89,7 @@ Source changes and passing fixture tests do not activate this migration. The ret
 
 This section records the cutover requirements for installations with the legacy TypeScript service. It does not establish which services are installed today.
 
-The public native MCP child and the existing TypeScript `agent-herder.service` are separate installed surfaces. Updating only the native selector would leave an older TS scheduler able to continue an agent without consulting canonical process waits. The current release coordinator requires a paired TS readiness proof before changing the selector. Candidate build/check and isolated native canaries do not enter this production coordinator and remain available independently.
+The public native MCP child and the existing TypeScript `agent-herder.service` are separate installed surfaces. Updating only the native selector would leave an older TS scheduler able to continue an agent without consulting canonical process waits. Candidate build/check and isolated native canaries do not enter this production coordinator and remain available independently.
 
 The TS service is installed first through the existing release procedure. It must run the canonical facade and the canonical process-wait gate from the same source commit as the proposed native candidate. Its calls can fail closed while the old native core lacks the new API. Preflight does not require that old core to accept `automation.wait_status`, and it does not resume an agent to test readiness.
 
