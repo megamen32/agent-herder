@@ -1,5 +1,5 @@
 //! Whether a session still has work in hand, over all topics. It gets letters
-//! while it has: it took an item or a goal that is not closed, or it wrote
+//! while it has: it took or filed an item that is not closed, or it wrote
 //! something, less than a day ago. Nobody has to unsubscribe: closing the last
 //! item ends it, and so does a day without a move. Pure.
 
@@ -15,15 +15,21 @@ use std::collections::BTreeMap;
 /// A closed item is followed by a report on it, which is no new work.
 const AFTERWORD_MS: i64 = 60 * 60 * 1000;
 
+/// Whoever filed an item checks its result: for so long after somebody else
+/// closed it, the letters about it are for the author and for nobody else.
+const CHECKS_MS: i64 = 6 * 60 * 60 * 1000;
+
 /// When a session last showed that it works, and when it last finished.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Signs {
-    /// The last move of an open item in its hands.
+    /// The last move of an open item in its hands, or filed by it.
     holds: Option<i64>,
     /// Its last letter; one that is no question counts an hour earlier.
     said: Option<i64>,
     /// The last item it closed, and the topic of that item.
     closed: Option<(i64, String)>,
+    /// When somebody else last closed an item that it filed.
+    results: Option<i64>,
     /// The end of its longest role: a coordinator works as long as it is one.
     role: Option<i64>,
 }
@@ -34,6 +40,7 @@ impl Signs {
             holds: self.holds.max(other.holds),
             said: self.said.max(other.said),
             closed: self.closed.max(other.closed.clone()),
+            results: self.results.max(other.results),
             role: self.role.max(other.role),
         }
     }
@@ -43,7 +50,8 @@ impl Signs {
         let closed = self.closed.as_ref().map(|(at, _)| *at);
         let unknown = *self == Self::default();
         let speaks = fresh(self.said) && self.said > closed;
-        unknown || self.role.is_some_and(|until| now_ms < until) || fresh(self.holds) || speaks
+        let checks = self.results.is_some_and(|at| now_ms.saturating_sub(at) < CHECKS_MS);
+        unknown || checks || self.role.is_some_and(|until| now_ms < until) || fresh(self.holds) || speaks
     }
 }
 
@@ -88,6 +96,15 @@ impl Work {
                 true => Signs { holds: Some(at), ..Signs::default() },
                 false => Signs { closed: Some((at, topic.to_owned())), ..Signs::default() },
             });
+        }
+        for task in channel.tasks.values() {
+            let (author, at) = (&task.goal.from, moved(&task.goal));
+            let others = task.assignee.as_deref().is_some_and(|who| key(channel, who) != key(channel, author));
+            if task.goal.state.open() {
+                sign(author, Signs { holds: Some(at), ..Signs::default() });
+            } else if others {
+                sign(author, Signs { results: Some(at), ..Signs::default() });
+            }
         }
         // News of an item is what its followers asked for.
         for task in channel.tasks.values() {

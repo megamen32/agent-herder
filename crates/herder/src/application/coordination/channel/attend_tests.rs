@@ -70,6 +70,30 @@ fn who_follows_an_item_or_declared_an_area_hears_of_it() {
     assert!(finished(&[joined(10), area], &[]).is_none());
 }
 
+/// Live 28.12: `lhc-reborn` closed an item of its own at 06:07, a worker closed
+/// another one it had filed at 06:08 (letter 301) and one more at 06:29 (letter
+/// 306), and both letters woke the coordinator instead.
+#[test]
+fn whoever_filed_an_item_hears_that_it_was_closed() {
+    let line = |from: &str, id: &str, state: &str, hour: i64| format!(
+        r#"{{"type":"task","from":"{from}","id":"{id}","text":"x","state":"{state}","at":"{}"}}"#, at(hour));
+    let filed = |id: &str, state: &str, hour: i64| [line("b", id, "open", 70), line("w", id, "active", 71), line("w", id, state, hour)].join("\n");
+    let own = || item("own", "done", 99);
+    // (lines, finished)
+    for (lines, done) in [
+        (vec![filed("a", "done", 98)], false),
+        (vec![filed("a", "done", 98), own()], false),
+        (vec![filed("a", "done", 98), own(), filed("k", "active", 98)], false),
+        (vec![filed("a", "done", 90), own()], true),
+        (vec![filed("a", "done", 90), own(), filed("k", "active", 80)], false),
+        (vec![filed("a", "done", 90), own(), filed("k", "active", 72)], true),
+    ] {
+        let lines: Vec<String> = [joined(10)].into_iter().chain(lines).collect();
+        assert_eq!(finished(&lines, &[]).is_some(), done, "{lines:?}");
+        assert_eq!(finished(&[joined(10)], &lines).is_some(), done, "in another topic: {lines:?}");
+    }
+}
+
 #[test]
 fn a_role_is_work_until_its_term_ends() {
     let role = |until: i64| format!(r#"{{"type":"address","from":"b","name":"coordinator","kind":"role","holder":"b","untilMs":{until}}}"#);
