@@ -293,3 +293,33 @@ for line in sys.stdin:
             assert_eq!(result["complete"], true);
         }
     }
+
+#[test]
+fn session_list_keeps_a_recently_active_old_registration() {
+    let f = Fixture::new();
+    for i in 0..257 {
+        let reference = format!("registered-{i}");
+        let native = format!("native-{i}");
+        f.create("alice", &reference, &f.policy.instance, &native);
+    }
+    let listed = payload(f.invoke(
+        sessions(),
+        |method, params| {
+            assert_eq!(method, "listSessions");
+            assert_eq!(params, json!({"options":{"limit": CORPUS_LIMIT}}));
+            Ok(Value::Array(
+                (0..257)
+                    .map(|i| json!({"id":format!("native-{i}"),"cwd":"/repo"}))
+                    .collect(),
+            ))
+        },
+    ));
+    assert!(
+        listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == "native-0"),
+        "the active oldest registration must remain visible"
+    );
+}
