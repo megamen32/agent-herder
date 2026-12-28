@@ -12,6 +12,8 @@ struct Manifest {
     members: Vec<String>,
     transport: OutboxItem,
     checksum: String,
+    #[serde(default)]
+    resends: u64,
 }
 
 pub(super) struct Plan {
@@ -40,7 +42,7 @@ fn eligible(record: &Record) -> bool {
         && (record.item.payload["kind"].is_null()
             || record.item.payload["kind"] == "callback_delivery_failure")
         && (record.attempts == 0 || record.attempt_log.last().is_some_and(|a| {
-            a.error.as_deref() == Some("delivery_refused_not_sent")
+            matches!(a.error.as_deref(), Some("delivery_refused_not_sent" | STORED_SEND_REFUSED))
                 || (record.parent_busy && a.error.as_deref() == Some(PARENT_BUSY))
         }))
 }
@@ -114,7 +116,8 @@ fn manifest(leases: &[Lease]) -> Manifest {
     transport.request_key = bundle_key(&members);
     transport.payload = json!({"message":text,"parent_peer":transport.payload["parent_peer"].clone()});
     let checksum = checksum(&members, &transport);
-    Manifest { members, transport, checksum }
+    let resends = leases.iter().map(|l| l.record.resends).max().unwrap_or(0);
+    Manifest { members, transport, checksum, resends }
 }
 
 fn valid_manifest(m: &Manifest, key: &str, plan: &Plan) -> bool {
@@ -124,6 +127,10 @@ fn valid_manifest(m: &Manifest, key: &str, plan: &Plan) -> bool {
         && m.checksum == checksum(&m.members, &m.transport)
         && m.transport.payload["message"].as_str().is_some_and(|text| text.chars().count() <= MAX_CHARS)
         && plan.items.iter().all(|i| members.contains(i.request_key.as_str()) && same_route(i, &m.transport))
+}
+
+fn sent_as(item: &OutboxItem, resends: u64) -> OutboxItem {
+    OutboxItem { request_key: send_key(&item.request_key, resends), ..item.clone() }
 }
 
 fn event(item: &OutboxItem) -> ChildCompletion {
@@ -176,7 +183,7 @@ impl<F: Fn() -> u64> CompletionCore<F> {
             if !allowed(item,self.writer.connection()) || !self.load(&item.request_key)?
                 .is_some_and(|(_,r)| r.bundle_key.is_none() && same_route(item,&r.item)) { return Ok(Claim::Skip); }
             return Ok(match self.acquire_lease(&event(item),ttl) {
-                Ok(lease) => Claim::Ready(Dispatch {item:lease.item.clone(),leases:vec![lease],manifest:None}),
+                Ok(lease) => Claim::Ready(Dispatch {item:sent_as(&lease.item,lease.record.resends),leases:vec![lease],manifest:None}),
                 Err(_) => Claim::Skip,
             });
         }
@@ -214,7 +221,7 @@ impl<F: Fn() -> u64> CompletionCore<F> {
                     leases.push(lease);
                 }
                 if leases.is_empty() { return Ok(Claim::Skip); }
-                return Ok(Claim::Ready(Dispatch {item:m.transport.clone(),leases,manifest:Some(m)}));
+                return Ok(Claim::Ready(Dispatch {item:sent_as(&m.transport,m.resends),leases,manifest:Some(m)}));
             }
             let mut leases = Vec::new();
             for item in &plan.items {
@@ -225,19 +232,19 @@ impl<F: Fn() -> u64> CompletionCore<F> {
             }
             if leases.is_empty() { return Ok(Claim::Skip); }
             if leases.len() == 1 {
-                return Ok(Claim::Ready(Dispatch {item:leases[0].item.clone(),leases,manifest:None}));
+                return Ok(Claim::Ready(Dispatch {item:sent_as(&leases[0].item,leases[0].record.resends),leases,manifest:None}));
             }
             let m = manifest(&leases);
             core.persist_manifest(&m)?;
             for lease in &mut leases { core.set_stamp(lease,&m.transport.request_key)?; }
-            Ok(Claim::Ready(Dispatch {item:m.transport.clone(),leases,manifest:Some(m)}))
+            Ok(Claim::Ready(Dispatch {item:sent_as(&m.transport,m.resends),leases,manifest:Some(m)}))
         })
     }
 
     pub(super) fn settle_dispatch(&mut self, dispatch: Dispatch, attempted: &Result<Option<Value>,ParentSinkError>) -> Result<bool,OutboxError> {
         let grouped = dispatch.manifest.is_some();
         let settle = |core: &mut Self| {
-            let clear = attempted.is_ok() || attempted.as_ref().is_err_and(|e| matches!(e.code, PARENT_BUSY | "delivery_refused_not_sent") || super::deliver::FINAL_CALLBACK_ERRORS.contains(&e.code));
+            let clear = attempted.is_ok() || attempted.as_ref().is_err_and(|e| matches!(e.code, PARENT_BUSY | "delivery_refused_not_sent" | STORED_SEND_REFUSED) || super::deliver::FINAL_CALLBACK_ERRORS.contains(&e.code));
             for mut lease in dispatch.leases {
                 if clear { lease.record.bundle_key = None; lease.record.bundle_missing = false; }
                 let event = event(&lease.item);

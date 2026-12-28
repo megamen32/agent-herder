@@ -71,6 +71,16 @@ pub(super) fn needs_overdue_notice(record: &Record, now: u64, timeout: u64) -> b
         && created.is_some_and(|created| now.saturating_sub(created) >= timeout)
 }
 
+/// The key one try is sent under. A lost answer keeps the key, so nothing is
+/// written twice; only a proven refusal moves on to a fresh one.
+pub(super) fn send_key(row_key: &str, resends: u64) -> String {
+    if resends == 0 {
+        row_key.to_owned()
+    } else {
+        format!("{row_key}:resend-{resends}")
+    }
+}
+
 pub(super) fn key(event: &ChildCompletion) -> String {
     outbox_key(&event.child.0, &event.event_id)
 }
