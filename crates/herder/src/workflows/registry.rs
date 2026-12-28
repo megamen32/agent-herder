@@ -52,6 +52,34 @@ pub(crate) use workflows_core::store_model::check_state_lifetime;
 pub struct WorkflowRepository {
     pub(crate) path: PathBuf,
     pub(crate) lock: Arc<Mutex<()>>,
+    pub(crate) clock: WorkflowClock,
+}
+
+/// The time the repository decides kinds and schedules with; tests pass their own.
+#[derive(Clone)]
+pub(crate) struct WorkflowClock(pub(crate) Arc<dyn Fn() -> u64 + Send + Sync>);
+
+impl WorkflowClock {
+    pub(crate) fn system() -> Self {
+        Self(Arc::new(unix_ms))
+    }
+}
+
+impl std::fmt::Debug for WorkflowClock {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("WorkflowClock")
+    }
+}
+
+impl WorkflowRepository {
+    pub(crate) fn now(&self) -> u64 {
+        (self.clock.0)()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_clock(self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        Self { clock: WorkflowClock(clock), ..self }
+    }
 }
 
 pub(crate) fn lock_error<T>(_: std::sync::PoisonError<T>) -> io::Error {

@@ -51,6 +51,8 @@ async fn an_old_snapshot_is_replaced_and_refresh_sees_a_new_session() {
     let address = serve(home.path()).await;
 
     for days in [7, 30, 90] {
+        // A week never waits for a quarter, whose old histories lie on a slow disk.
+        assert_eq!(read(&format!("{address}?days={days}")).await["deep"]["sessions"], 0, "{days} days are not counted before they are asked for");
         let answer = settled(&address, &format!("days={days}")).await;
         assert_eq!(answer["refreshError"], Value::Null);
         assert_eq!((answer["windowDays"].as_u64(), answer["deep"]["sessions"].as_u64()), (Some(days), Some(1)), "{answer}");
@@ -59,4 +61,21 @@ async fn an_old_snapshot_is_replaced_and_refresh_sees_a_new_session() {
     assert_eq!(settled(&address, "days=30").await["deep"]["sessions"], 1, "a fresh report is not counted again");
     let asked = settled(&address, "days=30&refresh=1").await;
     assert_eq!((&asked["refreshError"], &asked["deep"]["sessions"]), (&Value::Null, &json!(2)));
+}
+
+#[test]
+fn when_a_period_is_counted_anew() {
+    let now = 100 * FRESH_MS;
+    let run = Run { waiting: [90].into(), progress: None, failed: [(30, (now - 1, "x".into()))].into() };
+    for (days, asked, counted, expected) in [
+        (7, false, None, true),
+        (7, false, Some(now - 1), false),
+        (7, false, Some(now - FRESH_MS), true),
+        (7, true, Some(now - 1), true),
+        (90, true, None, false),
+        (30, false, None, false),
+        (30, true, None, true),
+    ] {
+        assert_eq!(starts(&run, days, asked, counted, now), expected, "{days} {asked} {counted:?}");
+    }
 }

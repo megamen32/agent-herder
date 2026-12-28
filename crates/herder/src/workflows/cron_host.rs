@@ -24,8 +24,10 @@ impl WorkflowRepository {
             let Some(scheduled_at) = automation.next_fire_at_ms else {
                 continue;
             };
+            // An archived workflow's cron does not fire; coming back schedules it anew from then.
             if automation.enabled && scheduled_at <= now
                 && let Some(definition) = file.workflows.iter().find(|item| item.name == automation.workflow)
+                && !definition.is_archived(now)
             {
                 due.push(CronOccurrence {
                     automation_ref: automation.automation_ref.clone(),
@@ -45,7 +47,7 @@ impl WorkflowRepository {
         admit: impl FnOnce(&WorkflowDefinition) -> Option<JobRecord>,
     ) -> io::Result<()> {
         self.admit_cron_with_next_fire(occurrence, jobs, admit, |trigger, scheduled_at| {
-            next_workflow_cron(trigger, unix_ms().max(scheduled_at))
+            next_workflow_cron(trigger, self.now().max(scheduled_at))
         })
     }
 

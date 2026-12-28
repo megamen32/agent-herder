@@ -84,6 +84,8 @@ use git_branches::*;
 mod run_view;
 use run_view::*;
 mod port;
+mod kinds_view;
+use kinds_view::{SaveRequest, save_request};
 
 mod app_artifacts;
 mod app_open;

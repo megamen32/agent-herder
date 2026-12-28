@@ -108,7 +108,7 @@ impl WorkflowRepository {
         self.sync_release_sources_with(
             RELEASE_WORKFLOWS,
             &compiled_history(),
-            &|name, source, revision, triggers| self.save_source_with_triggers(name, source, Some(revision), triggers),
+            &|name, source, revision, triggers| self.save_source_with_triggers(name, source, Some(revision), triggers, None),
         )
     }
 

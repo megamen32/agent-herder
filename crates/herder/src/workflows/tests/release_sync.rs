@@ -10,7 +10,7 @@ fn history(texts: &[&str]) -> BTreeSet<String> {
 }
 
 fn save(repository: &WorkflowRepository) -> impl Fn(&str, &str, u64, Option<Vec<catalog::WorkflowTrigger>>) -> io::Result<WorkflowDefinition> + '_ {
-    move |name, source, revision, triggers| repository.save_source_with_triggers(name, source, Some(revision), triggers)
+    move |name, source, revision, triggers| repository.save_source_with_triggers(name, source, Some(revision), triggers, None)
 }
 
 #[test]
