@@ -546,10 +546,12 @@ export function ProgressScreen(): React.ReactElement {
     });
     repaint.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
     window.addEventListener("message", hear);
+    // Только теперь: доска здоровается сразу, и без слушателя её приветствие пропало бы.
+    if (frame.current) frame.current.srcdoc = page;
     return () => { window.removeEventListener("message", hear); repaint.disconnect(); };
   }, []);
   return <div className="progress-page">
-    <iframe ref={frame} title="Общий список дел" sandbox="allow-scripts" srcDoc={page} style={{ height, colorScheme: theme === "light" ? "light" : "dark" }} />
+    <iframe ref={frame} title="Общий список дел" sandbox="allow-scripts" style={{ height, colorScheme: theme === "light" ? "light" : "dark" }} />
     <UnfinishedWork />
   </div>;
 }
