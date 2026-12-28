@@ -491,7 +491,7 @@ fn child_harness_does_not_inherit_herder_credentials() {
     }
     let home = tempfile::tempdir().unwrap();
     let script = home.path().join("harness");
-    std::fs::write(&script, r#"#!/bin/sh
+    crate::local_owner::test_support::write_executable(&script, r#"#!/bin/sh
 test -z "${AGENT_HERDER_DISARM_TOKEN+x}" || exit 21
 test -z "${AGENT_HERDER_EMBEDDING_TOKEN+x}" || exit 22
 test "$HTTPS_PROXY" = "http://fixture.invalid" || exit 23
@@ -500,8 +500,7 @@ test -n "$PATH" || exit 25
 test "$AGENT_HERDER_MCP_TOKEN" = "synthetic-harness" || exit 26
 test "$HERDER_MCP_TOKEN" = "synthetic-harness" || exit 27
 printf '%s' '{"ok":true,"session_id":"session_test"}'
-"#).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+"#);
     let result = ClaudeCliCloudSessionSender {
         executable: script.to_string_lossy().into_owned(),
         config_dir: home.path().into(),
