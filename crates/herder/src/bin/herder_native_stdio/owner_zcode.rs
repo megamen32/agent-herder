@@ -356,12 +356,7 @@ fn resolve_status(
         return ("running".into(), "zcode_live_session");
     }
     if let Some(live) = live.filter(|status| !status.is_empty()) {
-        return match live {
-            "running" => ("running".into(), "zcode_live_session"),
-            "idle" => ("idle".into(), "zcode_live_session"),
-            "error" => ("error".into(), "zcode_live_session"),
-            _ => ("unknown".into(), "zcode_runtime_unknown"),
-        };
+        return (live.to_owned(), "zcode_live_session");
     }
     if runtime_not_loaded && let Some(indexed) = indexed {
         return (indexed.to_owned(), "zcode_tasks_index_sqlite");
@@ -376,6 +371,8 @@ mod status_tests {
     #[test]
     fn status_source_and_active_turn_precedence() {
         for (live, unloaded, indexed, active, expected) in [
+            (Some("idle"), false, Some("completed"), false, ("idle", "zcode_live_session")),
+            (Some("needs_input"), false, Some("completed"), false, ("needs_input", "zcode_live_session")),
             (Some("running"), true, Some("completed"), false, ("running", "zcode_live_session")),
             (None, true, Some("completed"), false, ("completed", "zcode_tasks_index_sqlite")),
             (None, false, Some("completed"), false, ("unknown", "zcode_runtime_unknown")),

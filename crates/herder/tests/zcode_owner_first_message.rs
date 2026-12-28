@@ -117,6 +117,17 @@ fn private_fixture() -> Fixture {
 /// ZCode 4.1.2 took 1.5 to 4.4 seconds to turn an accepted input into a message.
 const STORED_AFTER: Duration = Duration::from_secs(3);
 
+fn index_completed_task(fixture: &Fixture) {
+    index_task(&fixture.home, FREE, &fixture.cwd);
+    rusqlite::Connection::open(fixture.home.join(".zcode/v2/tasks-index.sqlite")).unwrap()
+        .execute_batch("ALTER TABLE tasks ADD workspace_identity;
+            ALTER TABLE tasks ADD cli_deleted DEFAULT 0;
+            ALTER TABLE tasks ADD cli_title;
+            ALTER TABLE tasks ADD cli_updated_at;
+            ALTER TABLE tasks ADD cli_last_outcome;
+            UPDATE tasks SET task_status='completed';").unwrap();
+}
+
 #[test]
 fn running_app_session_overrides_completed_index_and_accepts_one_queue_input() {
     let fixture = private_fixture();
@@ -125,14 +136,7 @@ fn running_app_session_overrides_completed_index_and_accepts_one_queue_input() {
         running: true, refuse_read_any_at: Some(2), ..Scenario::default()
     });
     register_projects(&fixture.server_root(), &[("p-work", cwd.to_str().unwrap())]);
-    index_task(&fixture.home, FREE, cwd);
-    rusqlite::Connection::open(fixture.home.join(".zcode/v2/tasks-index.sqlite")).unwrap()
-        .execute_batch("ALTER TABLE tasks ADD workspace_identity;
-            ALTER TABLE tasks ADD cli_deleted DEFAULT 0;
-            ALTER TABLE tasks ADD cli_title;
-            ALTER TABLE tasks ADD cli_updated_at;
-            ALTER TABLE tasks ADD cli_last_outcome;
-            UPDATE tasks SET task_status='completed';").unwrap();
+    index_completed_task(&fixture);
     let mut owner = Owner::start(&profile(&fixture, cwd), &fixture.stops);
     let registered = owner.tool(false, "session_register", json!({
         "instance_ref":"zcode-fixture", "native_session_id":FREE, "request_key":"register-app"
@@ -164,9 +168,7 @@ fn unloaded_app_session_uses_its_completed_task_index_status() {
     let cwd = fixture.cwd.clone();
     let fake = Fake::spawn(&fixture.server_root(), Scenario { cold: true, ..Scenario::default() });
     register_projects(&fixture.server_root(), &[("p-work", cwd.to_str().unwrap())]);
-    index_task(&fixture.home, FREE, &cwd);
-    rusqlite::Connection::open(fixture.home.join(".zcode/v2/tasks-index.sqlite")).unwrap()
-        .execute("UPDATE tasks SET task_status='completed' WHERE task_id=?1", [FREE]).unwrap();
+    index_completed_task(&fixture);
     let mut owner = Owner::start(&profile(&fixture, &cwd), &fixture.stops);
     let registered = owner.tool(false, "session_register", json!({
         "instance_ref":"zcode-fixture", "native_session_id":FREE, "request_key":"register-cold"

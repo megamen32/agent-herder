@@ -61,12 +61,6 @@ fn project_runtime(id: &str, cwd: &str, snapshot: Option<&Value>) -> Value {
                 observation["eventSeq"] = seq.into();
                 observation["stateRevision"] = revision.into();
                 observation["pendingRequestCount"] = pending.len().into();
-                if let Some(status) = value.pointer("/session/status").and_then(Value::as_str)
-                    && !status.is_empty()
-                    && !matches!(live, Some("running" | "needs_input"))
-                {
-                    observation["liveStatus"] = status.into();
-                }
                 if let Some(workspace) = value.pointer("/session/workspace") {
                     for key in ["workspacePath", "workspaceIdentity", "workspaceKey"] {
                         if let Some(field) = workspace.get(key) {
@@ -171,7 +165,7 @@ mod tests {
         snapshot["runtime"]["pendingRequestIds"] = json!([]);
         snapshot["runtime"]["activeTurnId"] = Value::Null;
         snapshot["session"]["status"] = json!("completed");
-        assert_eq!(observe(&snapshot)["liveStatus"], "completed");
+        assert_eq!(observe(&snapshot)["liveStatus"], "idle");
         snapshot["runtime"]["activeTurnId"] = json!("turn");
         assert_eq!(observe(&snapshot)["liveStatus"], "running");
         // ZCode repeats the registered root, which may end with a slash.
