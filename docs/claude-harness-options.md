@@ -1,5 +1,17 @@
 # Driving Claude Code from BezHarness
 
+## Local Linux worker (opt in)
+
+Register a separate `claude` owner `claude-code-local` on the worktree host with the shipped native runner, no script or base URL, and `restrict_cwd: false` for routed worktrees. Use the signed-in owner's home as `code_home` (the HTTP process reads the same home's `.cache/agent-herder/claude-limit.json`). Example `ahap_env`:
+
+```json
+{"ENABLE_CLAUDE_SDK":"false","CLAUDE_CONFIG_DIR":"/home/owner/.claude","CLAUDE_BIN":"/home/owner/.local/bin/claude","CLAUDE_WORKER_PERMISSION_MODE":"dontAsk"}
+```
+
+Omit `CLAUDE_WORKER_PERMISSION_MODE` to keep the existing CLI/web adapter. `dontAsk` denies unapproved prompts; the worker allows Read, Glob, Grep, Edit, Write and Bash (including git and gh). Bash can execute arbitrary commands as the owner; use trusted worktrees. `acceptEdits` also accepts filesystem operations. No permission bypass, MCP servers or usage probes are needed. Ensure git and gh are on the runner PATH.
+
+Example `places` entry: `{"Claude Opus": {"instance": "claude-code-local", "model": "opus"}}`. Use `opus`, `sonnet` (default), `haiku` or a full Claude model ID. Each turn runs [headless Claude Code](https://code.claude.com/docs/en/cli-reference) in the original cwd. The first uses `--session-id`, later turns use `--resume`. The runner records prompts and final answers under `CLAUDE_CONFIG_DIR/herder-workers`. Restarting the runner leaves its turn helper running. Missing final evidence means unknown; never resend that turn automatically. Limits reflect the last observed CLI event on this host.
+
 Use the TypeScript Agent SDK with one streaming query per owned session. It is already pinned in package-lock.json (0.3.207). The SDK handles framing, control replies and cancellation and can read the native session store after the process exits. Another agent can call Herder's MCP tools without having a Claude process or Claude credentials of its own.
 
 | Transport | Active input and resume | Permissions and history | Version, authentication and cost to implement |

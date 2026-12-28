@@ -30,7 +30,7 @@ where
 
 /// The answer of a child session on another instance, read from the generic
 /// `session status` and `session messages` results.
-pub(crate) fn remote_answer(
+pub fn remote_answer(
     status: &Value,
     messages: &Value,
     last_message_id: Option<&str>,
