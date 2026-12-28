@@ -111,8 +111,8 @@ struct ObservedOwner {
 fn observe_scan(bindings: &[std::sync::Arc<BoundOwner>], kind: ScanKind<'_>, queued: &HashSet<RegistrationKey>) -> Vec<ObservedOwner> {
     bindings.iter().enumerate().filter(|(_,b)| b.adapter_available)
         .filter_map(|(index,b)| {
-            let children=tracked_children(b).ok()?;
-            let evidence=evidence::Evidence::load(b,&children).unwrap_or_default();
+            let mut children=tracked_children(b).ok()?;
+            let evidence=evidence::Evidence::load(b,&mut children).unwrap_or_default();
             let keyed:Vec<_>=children.into_iter().map(|child| {
                 let key=registration_key(&b.policy.db,&b.policy.generation,&b.policy.principal.0,&child);
                 (key,child)
@@ -254,17 +254,22 @@ fn execute_work(child_owner: &BoundOwner, work: Work) -> WorkResult {
     let policy = &child_owner.policy;
     let Ok(authority) = ScopedAuthority::new(policy.db.clone(),policy.gate.clone(),policy.generation.clone())
         else { return result; };
-    let TrackedChild { reference,parent,target,completion } = child;
+    let TrackedChild { reference,parent,target,completion,input_intent } = child;
     // Only selected pending work reaches this gate, never the whole inventory.
-    let gate = readiness::gate(child_owner,&reference,&parent);
+    let mut gate = readiness::gate(child_owner,&reference,&parent);
     readiness::emit(child_owner,&authority,&reference,&target.native_session_id,&parent,&gate);
+    // An exact OpenCode completion and a later watchdog readiness share one outbox key.
+    if input_intent.is_some() {
+        gate.continuation = false;
+    }
     let controlled = child_owner.callback_control.is_some();
     let Some(((child,address),Ok(observation))) = scan_work(
         native,controlled,
         || authorize_reference(&child_owner.identity,policy,&child_owner.instance,&reference)
             .ok().map(|(child,address,_)|(child,address)),
         |_| !controlled && completion.as_ref().is_some_and(|callback| {
-            skip_recorded_before_native_read(true,callback_recorded(child_owner,&reference,&callback.turn_id))
+            skip_recorded_before_native_read(true,callback_recorded(child_owner,&reference,&callback.turn_id)
+                || input_intent.as_ref().is_some_and(|id| callback_recorded(child_owner,&reference,id)))
         }),
         |(_,address)| child_owner.callback_running(address),
         |(child,address)| {
@@ -321,7 +326,7 @@ fn execute_work(child_owner: &BoundOwner, work: Work) -> WorkResult {
             )
         };
         let event = ChildCompletion {
-            event_id: turn.turn_id.clone(),
+            event_id: input_intent.clone().unwrap_or_else(|| turn.turn_id.clone()),
             child: child.clone(),
             parent: Some(gate.parent_ref.clone()),
             confirmed: true,

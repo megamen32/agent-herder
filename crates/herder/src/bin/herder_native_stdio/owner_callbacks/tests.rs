@@ -225,6 +225,7 @@ fn registration_keys_distinguish_same_child_parent_and_completion() {
         native_session_id: "parent-a".into(),
     };
     let mut row = TrackedChild {
+        input_intent: None,
         reference: "ref".into(),
         target: DeliveryPeer {
             native_session_id: "native".into(),

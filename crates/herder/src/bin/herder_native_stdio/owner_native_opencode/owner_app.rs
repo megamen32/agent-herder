@@ -35,7 +35,7 @@ impl OwnerApp {
             }
         };
         let callbacks = match super::super::owner_reads::read_store(&self.policy).and_then(|db| {
-            herder::application::completion::outbox_for_child(&db, &canonical.0)
+            herder::application::completion::session_callbacks(&db, &canonical.0)
                 .map_err(|_| "scope_unavailable")
         }) {
             Ok(callbacks) => callbacks,

@@ -246,6 +246,41 @@ fn mismatched_receipt_remains_unresolved_at_the_real_discovery_and_delivery_edge
 }
 
 #[test]
+fn confirmed_opencode_input_without_watchdog_readiness_retries_once() {
+    let _guard = stopping::test_guard();
+    let temp = tempfile::tempdir().unwrap();
+    let (owner, authority) = owner(temp.path());
+    register(&owner, &authority, 1);
+    let child = tracked_children(&owner).unwrap().remove(0).reference;
+    let db = rusqlite::Connection::open(&owner.policy.db).unwrap();
+    let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+    db.create_scalar_function("herder_writer_version", 0, FunctionFlags::SQLITE_UTF8, move |_| Ok(version)).unwrap();
+    db.execute("INSERT INTO tasks(task_id,principal,status,created_at,updated_at) VALUES ('t','owner','prepared','n','n')", []).unwrap();
+    db.execute("INSERT INTO intents(intent_id,task_id,principal,target,request_key,payload_hash,state,native_receipt,created_at,updated_at,retain_until)
+                VALUES ('input','t','owner',?1,'key','sha','confirmed',?2,'n','n','9999')",
+                rusqlite::params![child, json!({"native_id":"turn"}).to_string()]).unwrap();
+    let status = || completion::session_callbacks(&db, &child).unwrap();
+    assert_eq!(status()[0]["state"], "waiting");
+    let owners = [Arc::new(owner)];
+    let mut seen = HashMap::new();
+    let mut pending = VecDeque::new();
+    let _ = scan(&owners, &mut seen, &mut pending, ScanKind::Full);
+    let at = now();
+    let retry = at + 1000;
+    assert_eq!(completion::deliver_due(&authority, || at, |item| {
+        assert_eq!(item.event_id, "input");
+        Err(ParentSinkError { retry_at: Some(retry), ..ParentSinkError::unknown("offline") })
+    }, |_| {}), 0);
+    assert_eq!(status()[0]["state"], "retrying");
+    assert_eq!(completion::deliver_due(&authority, || retry, |_| Ok(Some(json!({"outcome":"confirmed"}))), |_| {}), 1);
+    let _ = scan(&owners, &mut seen, &mut pending, ScanKind::Full);
+    let rows = status();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["state"], "delivered");
+    assert_eq!(rows[0]["attempts"], 2);
+}
+
+#[test]
 fn enrolled_cloud_turn_is_not_repeated_by_creator_scan() {
     let _guard = stopping::test_guard();
     let temp = tempfile::tempdir().unwrap();

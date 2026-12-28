@@ -1,46 +1,4 @@
 use super::*;
-
-pub(in super::super) fn status_from_session<E, F>(
-    identity: &ConnectionIdentity,
-    request: &catalog::Request,
-    policy: &OwnerPolicy,
-    instance: &InstanceRef,
-    native: &F,
-) -> Option<CallToolResult>
-where
-    E: Into<ReadFailure>,
-    F: Fn(&str, Value) -> Result<Value, E>,
-{
-    let catalog::Request::Export(catalog::Export::Export {
-        session_ref,
-        format: _,
-        options,
-    }) = request else {
-        return None;
-    };
-    if !options.observation_only {
-        return None;
-    }
-    let (_, address, _) = match authorize_reference(identity, policy, instance, session_ref) {
-        Ok(value) => value,
-        Err(code) => return Some(error(code)),
-    };
-    let read = native("getSession", json!({"id": address.native_session_id}))
-        .map_err(Into::into);
-    let snapshot = owner_status::session_snapshot(
-        &policy.harness,
-        &instance.instance_id,
-        &address.native_session_id,
-        read,
-    );
-    Some(CallToolResult::structured(callback_status::observe(
-        policy,
-        session_ref,
-        snapshot,
-    )))
-}
-
-
 pub(in super::super) fn handle<E: Into<ReadFailure>>(
     identity: &ConnectionIdentity,
     caller_session: Option<&DeliveryPeer>,
@@ -84,11 +42,11 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
     }
     let result: ReadResult<Value> = (|| match request {
         Request::Session(Session::Status { session_ref, include_limit: Some(true) }) => {
-            let (_, address, _) = authorize_reference(identity, policy, instance, session_ref)?;
+            let (canonical, address, _) = authorize_reference(identity, policy, instance, session_ref)?;
             let id = address.native_session_id;
             let row = native("getSession", json!({"id":id,"options":{"includeLimit":true}})).map_err(|_| "source_unavailable")?;
             if row["id"] != id { return Err("owner_profile_mismatch"); }
-            Ok(json!({"session_ref":session_ref,"status":row["status"],"limit":row["meta"]["limit"]}))
+            Ok(callback_status::observe(policy, &canonical.0, json!({"status":row["status"],"limit":row["meta"]["limit"]})))
         }
         Request::Export(Export::Export {
             session_ref,

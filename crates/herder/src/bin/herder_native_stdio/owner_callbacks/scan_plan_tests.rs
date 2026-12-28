@@ -9,6 +9,7 @@ fn peer(id:&str)->DeliveryPeer {
 }
 fn row(id:&str,parent:&str,recorded:bool)->ObservedChild {
     let child=TrackedChild {
+        input_intent:None,
         reference:id.into(),target:peer(id),parent:peer(parent),
         completion:Some(CloudCompletion{sender:peer(parent),turn_id:"turn".into(),name:None}),
     };

@@ -37,13 +37,39 @@ fn readiness_rows(db:&rusqlite::Connection,references:&HashSet<&str>)->rusqlite:
 }
 
 impl Evidence {
-    pub(super) fn load(owner: &BoundOwner, children: &[TrackedChild]) -> Result<Self, &'static str> {
+    pub(super) fn load(owner: &BoundOwner, children: &mut [TrackedChild]) -> Result<Self, &'static str> {
         let db = read_store(&owner.policy)?;
+        // OpenCode observes a message id; the watchdog settles its input intent.
+        if owner.harness == "opencode" {
+            let targets: Vec<_> = children.iter().filter(|c| c.completion.is_some())
+                .map(|c| c.reference.as_str()).collect();
+            let mut statement = db.prepare(
+                "SELECT target,json_extract(native_receipt,'$.native_id'),intent_id FROM intents
+                 WHERE principal=?1 AND target IN (SELECT value FROM json_each(?2))
+                 AND state='confirmed' AND json_valid(native_receipt)
+                 AND json_type(native_receipt,'$.native_id')='text'"
+            ).map_err(|_| "callback_store_unavailable")?;
+            let params = rusqlite::params![owner.policy.principal.0, json!(targets).to_string()];
+            let mut inputs = statement.query_map(params, |row| {
+                Ok(((row.get::<_,String>(0)?, row.get::<_,String>(1)?), row.get::<_,String>(2)?))
+            }).map_err(|_| "callback_store_unavailable")?
+                .collect::<Result<HashMap<_,_>,_>>().map_err(|_| "callback_store_unavailable")?;
+            for child in children.iter_mut() {
+                if let Some(callback) = &child.completion {
+                    child.input_intent = inputs.remove(&(child.reference.clone(), callback.turn_id.clone()));
+                }
+            }
+        }
         let references: HashSet<_> = children.iter().map(|child| child.reference.as_str()).collect();
         let mut keys: HashSet<_> = children.iter().filter_map(|child| {
             child.completion.as_ref().map(|c| completion::outbox_key(&child.reference, &c.turn_id))
         }).collect();
         let unavailable = |_| "callback_store_unavailable";
+        for child in children.iter() {
+            if let Some(intent) = &child.input_intent {
+                keys.insert(completion::outbox_key(&child.reference, intent));
+            }
+        }
         let readiness=readiness_rows(&db,&references).map_err(unavailable)?;
         for (reference,turn) in &readiness { keys.insert(completion::outbox_key(reference,turn)); }
         let recorded = completion::recorded_keys(&db, &keys).map_err(|_| "callback_store_unavailable")?;
@@ -75,6 +101,7 @@ impl Evidence {
 
     pub(super) fn recorded(&self, child: &TrackedChild) -> bool {
         child.completion.as_ref().is_some_and(|c| self.recorded.contains(&completion::outbox_key(&child.reference, &c.turn_id)))
+            || child.input_intent.as_ref().is_some_and(|id| self.recorded.contains(&completion::outbox_key(&child.reference, id)))
     }
     pub(super) fn readiness(&self, reference: &str) -> bool { self.ready.contains(reference) }
     pub(super) fn last_send(&self, reference: &str) -> Option<u64> { self.sent.get(reference).copied() }

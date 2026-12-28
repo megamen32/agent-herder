@@ -16,6 +16,8 @@ mod engine;
 mod lease;
 mod routes;
 mod recorded;
+mod status;
+pub use status::session_callbacks;
 mod stale;
 mod stale_apply;
 mod types;

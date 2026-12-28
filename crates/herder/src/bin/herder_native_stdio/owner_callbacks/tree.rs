@@ -7,6 +7,7 @@ pub(super) struct TrackedChild {
     pub(super) target: herder::mcp::catalog::DeliveryPeer,
     pub(super) parent: herder::mcp::catalog::DeliveryPeer,
     pub(super) completion: Option<CloudCompletion>,
+    pub(super) input_intent: Option<String>,
 }
 pub(super) fn tracked_children(binding: &BoundOwner) -> Result<Vec<TrackedChild>, &'static str> {
     use herder::application::scoped_stop::attribution::AttributionRecord;
@@ -77,6 +78,7 @@ pub(super) fn tracked_children(binding: &BoundOwner) -> Result<Vec<TrackedChild>
         };
         if let Some(parent) = parent {
             result.push(TrackedChild {
+                input_intent: None,
                 reference,
                 parent,
                 completion,
