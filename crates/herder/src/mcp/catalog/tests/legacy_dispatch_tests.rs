@@ -132,8 +132,6 @@ use super::*;
         for path in files {
             if path.ends_with("mcp/catalog.rs")
                 || path.parent().is_some_and(|dir| dir.ends_with("mcp/catalog") || dir.ends_with("mcp/catalog/tests"))
-                // Rollback fixtures intentionally model the pre-flat catalog.
-                || path.ends_with("process-leases-rollout-test.py")
             {
                 continue;
             }

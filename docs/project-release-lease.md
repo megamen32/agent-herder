@@ -33,13 +33,13 @@ authoritative. There is no infinite or silent automatic reservation.
 
 ## Deployment boundary
 
-`deploy/fleet/rollout-node.py --release-proof /protected/proof.json ...`
-now requires the proof, checks the authority ledger, serializes the full rollout
-on per-project and actual-service OS locks, compares the live configuration revision immediately
-before mutations and refuses candidates not descended from the installed commit.
-The proof JSON has `project,owner,token,fence`; project is the canonical git
-directory returned by acquire. Ledger path is the authority's existing
-`AGENT_HERDER_RELEASE_LEASES` (or default state path).
+The current release coordinator requires the proof, checks the authority
+ledger, serializes the full rollout on per-project and actual-service OS locks,
+compares the live configuration revision immediately before mutations and refuses
+candidates not descended from the installed commit. The proof JSON has
+`project,owner,token,fence`; project is the canonical git directory returned by
+acquire. Ledger path is the authority's existing `AGENT_HERDER_RELEASE_LEASES`
+(or default state path).
 A failed rollout's rollback is allowed only while it still owns the lease and
 the current revision is its previous or candidate revision. If a session ends
 or TTL expires during a rollout, its fence is retained for cleanup while the OS
@@ -48,8 +48,7 @@ lock is held; takeover stays blocked until that process exits. Status shows
 An intentional backwards rollout needs a separately authorized recovery path;
 do not disable the ancestry check to force an ordinary deployment.
 
-Both rollout-node and rollout-candidate require admission at the existing
-entrypoints. Owner readiness verifies a new actual process generation, exact
+Owner readiness verifies a new actual process generation, exact
 release entrypoint and ownership of the listening port, not just HTTP 200.
 
 This guards this repository's fleet rollout entrypoints. Direct shell writes,
@@ -232,8 +231,7 @@ separate; no owner runtime is changed by this refactor.
 
 ## Deploy guard: only main reaches live
 
-Rollout (rollout-candidate.py node and controller paths, via
-ReleaseGate.candidate_descends_from) enforces in deploy/fleet/main_guard.py, with no flag bypass:
+Rollout through the current release coordinator enforces in deploy/fleet/main_guard.py, with no flag bypass:
 
 1. After a fresh fetch, the candidate commit must be reachable from origin/main. Otherwise:
    "ОТКАЗ: ветка не влита в main, сделай PR / REFUSED: open a PR", with git log of the commits outside main.

@@ -49,13 +49,13 @@ The following observations were made on server-100 on 2026-11-13. Re-read the se
 
 After the Hub restart, a read-only check observed compat PID 1954122 and native core PID 1954772, with the core directly parented by that compat. Their exact executable paths, profile arguments, selector environment and core digest matched the baseline. Earlier PIDs 2606612 and 2607240 no longer existed. These numbers are historical observations, not rollout inputs.
 
-Use process-leases-rollout.py inspect to verify freshly observed PIDs. It checks UID, Linux boot ID, process start ticks, parent relation, the executable through /proc, exact trusted-profile arguments, selected configuration, and stable identity before and after the read. It does not print arbitrary environment values.
+Use the current release entry point and its read-only receipts to verify freshly observed PIDs. Historical Python rollout commands are retired.
 
 Do not use rollout-mcp-child.py for this release. That helper addresses an older TypeScript child. Preserve the separately retained local main change 98593d9c; an older checkout must not replace newer installed components.
 
 ## Candidate contract
 
-deploy/fleet/process-leases-candidate.py builds and checks a clean committed source tree. Its install and rollback functions require an in-process admission from the continuously held rollout coordinator. Calling those commands directly does not bypass release ownership.
+The current release entry point builds and checks a clean committed source tree under its normal admission. Direct ad-hoc installation remains unsupported.
 
 A candidate contains:
 
@@ -224,255 +224,18 @@ and `--profile FILE SHA256`. It stages a selector-only candidate with the
 installed runtime source. It cannot supersede an attempt that requires a new
 native source commit.
 
-## Build and inspect
+## Retired rollout commands
 
-Commit the reviewed implementation first. The build rejects dirty source before or after Cargo runs. Candidate and state-root parents must already exist; paths must be absolute and canonical.
-
-~~~sh
-HERDER_WORKTREE=/home/roomhacker/agents-projects/.worktrees/herder-process-leases-20261113
-HERDER_SOURCE_SHA="$(git -C "$HERDER_WORKTREE" rev-parse HEAD)"
-HERDER_BUNDLE="/home/roomhacker/herder-artifacts/releases/herder-process-leases-$HERDER_SOURCE_SHA"
-HERDER_SELECTOR=/home/roomhacker/.config/agent-herder/gptadmin-entry.json
-
-python3 "$HERDER_WORKTREE/deploy/fleet/process-leases-test.py"
-python3 "$HERDER_WORKTREE/deploy/fleet/process-leases-adapters-test.py"
-python3 "$HERDER_WORKTREE/deploy/fleet/process-leases-retained-owner-test.py"
-python3 "$HERDER_WORKTREE/deploy/fleet/process-leases-rollout-test.py"
-python3 "$HERDER_WORKTREE/deploy/fleet/process-leases-wait-test.py"
-
-python3 "$HERDER_WORKTREE/deploy/fleet/process-leases-candidate.py" build \
-  --repo "$HERDER_WORKTREE" \
-  --cargo /home/roomhacker/.cargo/bin/cargo \
-  --selector "$HERDER_SELECTOR" \
-  --output "$HERDER_BUNDLE" \
-  --build-dir /home/roomhacker/herder-artifacts/build/process-leases \
-  --node-ref roomhacker-server-100 \
-  --execution-root /home/roomhacker/.local/state/agent-herder/process-executions-v1 \
-  --resource-root /home/roomhacker/.local/state/agent-herder/resource-ownership-v1 \
-  --storage-id herder-resources-server-100-v1
-
-python3 "$HERDER_WORKTREE/deploy/fleet/process-leases-candidate.py" check \
-  --selector "$HERDER_BUNDLE/selector.json" \
-  --launcher "$HERDER_BUNDLE/fixture/launch-v1-core.py" \
-  --staged-profiles
-~~~
-
-The example builds a core-only candidate with existing adapter pins. Existing scriptless browser profiles follow the new core automatically. Staged checking also accepts that baseline path. Build runs Cargo release with --locked and an isolated target directory. It copies and hashes the binaries, records source/profile/selector stability, and calls the launcher's preparation function. It does not start an MCP child, native harness, worker or remote owner.
-
-Inspect the resulting node, store identities, administrator list, component ancestry, exact profile transition and retained pins. Retain the base_selector_sha256 literal from the build receipt. A changed selector or profile requires new review and a new candidate.
-
-### Add a remote Codex instance
-
-Bootstrap a fresh authority on the central host with the installed
-`ahap-owner-bootstrap`. Pin a private operator binding outside the output
-bundle. Its `authority_seed` contains the absolute `path` and `sha256` of the
-bootstrap seed. Its `wrapper` contains `node`, `instance`, `kind=codex`,
-`script`, `script_sha256` and `config_sha256`. The wrapper companion
-`<script>.json` selects the remote native executor and pins its runner.
-
-Run `process-leases-candidate.py register-remote-codex` with the current
-`--selector`, `--launcher`, `--expected-selector-sha256`, a fresh `--output`
-and `--remote-binding FILE SHA256`. The staged selector preserves the current
-profile order and appends one instance. Use the held rollout below, then
-verify the new instance and an exact native-session read through the central
-MCP. Rollback restores the prior selector and retains the new authority files
-for inspection.
-
-A native runtime inspect is read-only:
-
-~~~sh
-python3 "$HERDER_WORKTREE/deploy/fleet/process-leases-rollout.py" inspect \
-  --selector "$HERDER_SELECTOR" \
-  --launcher /home/roomhacker/.local/bin/agent-herder-v1 \
-  --compat-pid "<fresh verified compat PID>" \
-  --core-pid "<fresh verified core PID>"
-~~~
-
-## Paired TypeScript scheduler admission
-
-Production switching requires the actual agent-herder.service to run the same
-source commit as the candidate in canonical mode. Its immutable compiled Herder
-tree, pinned Node, exact systemd MainPID/boot/start identity, argv, persistent
-environment, listener and canonical epoch are checked independently. The
-original wait and direct-resume writers must be drained and their retained
-records sealed through the reviewed migration barrier.
-
-The installed TS process exposes authenticated GET /api/canonical-runtime-status
-through the existing HTTP server and authentication boundary. A preflight
-challenge returns the actual loaded backend's proof without calling the old
-native core. This allows a new canonical TS scheduler to remain fail closed
-while the old core has no wait_status action. A post-restart request also
-provides an exact native probe; that request invokes the same installed wait
-gate used by automatic continuations and must return fresh complete evidence.
-
-Pin AGENT_HERDER_TS_RUNTIME_MANIFEST and its SHA256 in persistent systemd
-Environment alongside the canonical client configuration. The versioned
-herder-canonical-ts-runtime manifest enumerates every compiled Herder file,
-its source commit, immutable root, index.js entry and exact Node binary/hash.
-The inventory covers the project's compiled tree and Node. It does not claim
-to seal unrelated external third-party node_modules. Unexpected Node preload,
-loader or library-injection settings are rejected.
-
-The read-only process-leases-scheduler-readiness.py verifier binds the operator's
-authenticated HTTP receipt to actual OS and systemd observations. A ready
-boolean, copied status file, different process, stale epoch or native-only
-restart cannot satisfy it. See canonical-waits-and-resume.md for the exact
-preflight and consumer receipt shapes. Missing proof blocks production
-admission; isolated candidate builds and canaries remain independent.
-
-## One held release transaction
-
-The coordinator is a bounded native task. It holds ReleaseGate across installation, the explicit child restart and readiness evidence. It never initiates a restart itself. Start it through the existing durable task facility so its PID, output and completion survive the agent turn.
-
-Before starting, obtain the normal project release proof for the exact deployment target. Store the proof privately through the existing release workflow. Do not put tokens in argv, logs or the checkpoint. Choose a new private job directory and backup directory, then run:
-
-~~~sh
-python3 "$HERDER_WORKTREE/deploy/fleet/process-leases-rollout.py" run \
-  --candidate "$HERDER_BUNDLE/selector.json" \
-  --selector "$HERDER_SELECTOR" \
-  --launcher /home/roomhacker/.local/bin/agent-herder-v1 \
-  --backup "/home/roomhacker/herder-artifacts/releases/process-leases-backup-$HERDER_SOURCE_SHA" \
-  --job-dir "<new absolute coordinator directory>" \
-  --proof "<existing private release proof>" \
-  --scheduler-proof "<fresh private TS preflight receipt>" \
-  --release-state "<actual existing release ledger>" \
-  --target "<private JSON with the exact deploymentTarget>" \
-  --expected-selector-sha256 "<literal build receipt base_selector_sha256>" \
-  --compat-pid "<fresh verified compat PID>" \
-  --core-pid "<fresh verified core PID>" \
-  --deadline-seconds 600
-~~~
-
-The source must be merged into freshly fetched origin/main before this production path admits it. Isolated candidate canaries may run before merge. The coordinator does not honor an inherited emergency unmerged-rollout override.
-
-The durable order is paired TS preflight, release admission, install intent, rollback snapshot, state preparation, launcher switch, selector switch, awaiting_restart, native and TS consumer verification, verified and completed. The coordinator rechecks the installed scheduler around each protected mutation. A private occupancy pointer is stored next to the exact selector:
-
-~~~text
-.gptadmin-entry.json.process-leases-rollout.json
-~~~
-
-It contains schema 1, job_id, job_dir, selector and phase active or resolved. The job directory contains state.json. A resolved pointer additionally pins final_state_sha256, and that state must be completed, recovered_baseline or recovered_candidate. An active, malformed or unreadable pointer blocks new installation even after an OS lock disappears or a legacy lease expires. Never remove the pointer to bypass an unresolved operation.
-
-Lease renewal is external to ReleaseGate. While the bounded coordinator is demonstrably live, renew the same owner/token/fence through the existing release API, for example at one third of its TTL. A canonical guard holds the real resource execution lock and binding. Do not bind that resource to a second execution. Expiry, EOF or coordinator death cannot turn UNKNOWN into availability.
-
-Read progress without creating another task:
-
-~~~sh
-python3 "$HERDER_WORKTREE/deploy/fleet/process-leases-rollout.py" status \
-  --job-dir "<same coordinator directory>"
-~~~
-
-When it reaches awaiting_restart, the trusted operator performs one typed ShellMCP mcp_manage request with action restart and ref AgentHerder. Read the exact child configuration/status and actual process tree again. Record that operation's durable provider task/operation ID. Do not use the legacy HerderFleet or TS service.
-
-### Separate restart and consumer receipts
-
-Receipts are private JSON files submitted through the record command. They include the job's challenge from status, an observation timestamp and the exact provider operation ID. A success boolean is insufficient.
-
-A restart receipt has this shape:
-
-~~~json
-{
-  "schema":1,
-  "kind":"restart",
-  "job_id":"<coordinator job id>",
-  "challenge":"<coordinator challenge>",
-  "observed_at_unix_ms":0,
-  "provider_operation_id":"<exact GPTAdmin operation/task id>",
-  "target":"shell:roomhacker-server-100",
-  "ref":"AgentHerder",
-  "method":"mcp_manage",
-  "action":"restart",
-  "compat_pid":0,
-  "core_pid":0
-}
-~~~
-
-Use actual timestamps and PIDs. Submit it with record --job-dir ... --kind restart --receipt .... The coordinator checks the selected files, exact new process identities, pinned executable digests, configuration, profile arguments and parent relation. The prior native pair must no longer be live.
-
-For consumer proof, call typed ShellMCP mcp_tools with ref AgentHerder after the restart, preferably as a durable provider task. Save the actual returned tools array in a separate receipt with kind consumer, method mcp_tools, the same target/ref/job/challenge, the new operation ID and observed_at_unix_ms. Add schema_sha256 as SHA256 of the tools array serialized with sorted keys and compact JSON separators. All strings in this array must be preserved.
-
-Submit with record --kind consumer. The coordinator requires automation, resource, session and deliver schemas, including process_completion, timer, session_completion, wait_status, reconcile_process, cancel_execution, resource.bind, session.resolve and deliver.receipt. Old tools with the same names do not prove the new core is serving. The process pair is independently re-read around this evidence.
-
-Also submit record --kind scheduler with a fresh authenticated TS consumer receipt. Use the same job ID, 64-hex challenge, TS process/source/configuration and exact native probe. The response must contain the installed gate's fresh complete wait_status decision from the newly selected authority. A preflight response with probe:null cannot serve as this consumer proof. Both native schemas and the actual TS gate must be verified before the held canonical channel reports finished.
-
-The public HTTP endpoint was probed read-only and returned 401 without its existing OAuth context. Use the supported typed ShellMCP route for this installation. Do not create or search for a new bearer credential merely for rollout. The typed consumer receipt is evidence from the trusted operator; it is explicitly separate from independent OS/configuration verification.
-
-After status reports completed and occupancy is resolved, release the outer project claim through its normal API. The coordinator never deletes the release proof or changes an existing ownership ledger.
-
-## UNKNOWN, reconciliation and rollback evidence
-
-Lost ACK, an expired lease, deadline, partial switch, changed PID/configuration or a rejected consumer schema leaves UNKNOWN. No restart is repeated and no automatic rollback runs.
-
-Status preserves the original identity and phase. Recover requires proof that the original coordinator is dead and verifies the exact already-settled baseline or candidate configuration, running process pair and a fresh typed consumer receipt:
-
-~~~sh
-python3 "$HERDER_WORKTREE/deploy/fleet/process-leases-rollout.py" recover \
-  --job-dir "<original coordinator directory>" \
-  --proof "<current private proof for the same project and exact target>" \
-  --outcome candidate \
-  --compat-pid "<fresh verified PID>" \
-  --core-pid "<fresh verified PID>" \
-  --consumer-receipt "<fresh private typed tools/list receipt>" \
-  --scheduler-proof "<fresh private paired TS receipt>"
-~~~
-
-The coordinator pins the first verified post-ACK native pair in
-`state.json.restart_runtime_capture` while the release guard is held. It records
-the exact restart ACK digest and the pair before waiting on either consumer.
-A later scheduler failure leaves the capture in the UNKNOWN checkpoint.
-
-For canonical reconciliation, the normal
-`process-leases-reconcile.py prepare --native-restart-binding ...` accepts a
-`herder-native-receipt-source-binding` with `runtime_capture_sha256` set to
-`process-leases-rollout.py`'s `json_hash` of that checkpoint field. The audit
-still pins the original typed restart result and original typed child status.
-Pass the pinned provider parser for a full provider task envelope. A retained
-typed projection with `operation` and `reply` is also supported. The capture supplies the historical OS identity. If the
-pair changed, also supply the positively verified typed status of the successor
-and the pinned parser. Apply still requires fresh native and scheduler consumer
-receipts. Older jobs without a capture use the existing historical audit path.
-
-For the legacy ledger, recover can settle durable occupancy after those observations under a new held release guard. It changes no selector and performs no restart. A mixed or unrelated configuration is refused.
-
-For a canonical UNKNOWN execution binding, recover records the evidence and
-does not fabricate terminal success. If the current claim is expired and the
-target execution lock is demonstrably free, the normal canonical bridge path
-quarantines the binding into its immutable `unresolved-executions` archive and
-admits a new fenced lease; status continues to expose `reconcileRequired: true`.
-A live claim, a busy target lock, or missing identity evidence still requires
-reviewed reconciliation and blocks takeover. `cleanup:true` is valid only on
-the continuously held original guard channel; it is not a recovery entrypoint.
-
-### Start a distinct release after archived UNKNOWN
-
-For the next normal `process-leases-rollout.py run` on server100, add:
-
-~~~sh
---supersede-job "$OLD_JOB_DIR" \
---supersede-restart-provider "$OLD_RESTART_JOB_JSON" \
---supersede-consumer-provider "$OLD_TOOLS_JOB_JSON"
-~~~
-
-Use full GPTAdmin `job` responses (`detail=full`) for the two original
-operation IDs in the old job receipts. Supply the normal new candidate,
-explicit `--release-state`, exact `--target`, new proof and currently verified
-PID pair. The canonical manager must already have archived the old claim
-binding when granting the higher fence. Keep the private original proof
-available so admission can derive and check that archive's exact claim ID.
-
-Under the new guard, the coordinator verifies the old installed candidate,
-both settled provider operations and the new baseline. It uses a digest CAS
-to transfer the selector pointer and saves the previous pointer bytes and
-evidence digests in the new job. The old checkpoint remains UNKNOWN. The new
-release then follows its normal install and acceptance sequence.
-
-The backup retains exact previous selector/launcher bytes, hashes and modes, including evidence for a half-completed two-file switch. Library rollback validates those hashes and rejects a newer unrelated release; it requires a held mutation admission. Configuration restoration and restart after an uncertain result require a reviewed recovery procedure. Restoring a selector alone cannot migrate active process rules back to an older core. Preserve common stores, workers, claims, wake intents and authority databases; never restore an old DB snapshot to simulate rollback.
-
+The former Python process-lease rollout family and its command examples were
+retired because the installed `herder-rollout` no longer reaches them. Keep
+the conceptual admission, evidence and continuation rules below; use the
+current release entry point and its receipts for any future rollout. Historical
+handoff files intentionally retain their dated command examples.
 ## Automatic continuation gates
 
 A registered wait must suppress automatic model work while the process runs. src/process-wait-gate.ts is consulted before the Stop judge, unfinished judges and planners, continuation admission and native resume. Important send fences read again after asynchronous judging or admission. There is no negative-result cache and no new writable wait registry.
 
-When explicitly using legacy local mode, the gate invokes the trusted launcher with --process-wait-status and an identity-only JSON query. The pinned process-leases-wait-status.py reader opens canonical owner databases read-only, verifies trusted principal/node/kind/native session bindings, HumanStop generation and DB/gate inode identity, then reads the canonical process, timer and session-completion rules and the exact intent or execution evidence. It does not start an adapter, worker, harness or reconciliation.
+Legacy local mode invokes the trusted launcher with --process-wait-status and an identity-only JSON query. The read-only authority reader verifies trusted principal/node/kind/native session bindings, HumanStop generation and DB/gate identity, then reads canonical process, timer and session-completion rules and exact intent or execution evidence. It does not start an adapter, worker, harness or reconciliation.
 
 | Canonical observation | Automatic continuation |
 | --- | --- |
