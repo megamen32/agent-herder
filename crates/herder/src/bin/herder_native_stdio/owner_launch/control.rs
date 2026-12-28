@@ -52,14 +52,9 @@ impl BoundedNativeHandoff for Control {
         key: &RequestKey,
     ) -> Result<Admission, SubmitError> {
         if plan.mode == herder::domain::adapter::SendMode::Queue {
-            if !payload.attachments().is_empty() {
-                return Err(SubmitError::DefinitelyNotSent {
-                    reason: "Codex queued delivery accepts text only; send images when the turn is idle".into(),
-                });
-            }
+            let input = herder::adapters::codex::control::turn_input(payload)?;
             let control = self.create.share_native_control();
             let target = plan.target.clone();
-            let message = payload.text.to_owned();
             let request_key = key.clone();
             let settings = payload.decided().cloned();
             let queued_plan = plan.clone();
@@ -77,7 +72,7 @@ impl BoundedNativeHandoff for Control {
                         plan.expected_turn = None;
                         control.submit_with_settings(
                             plan,
-                            serde_json::json!([{"type":"text","text":message}]),
+                            input,
                             &request_key,
                             settings.as_ref(),
                         )
