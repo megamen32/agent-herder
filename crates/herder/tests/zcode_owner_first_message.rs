@@ -146,11 +146,12 @@ fn running_app_session_overrides_completed_index_and_accepts_one_queue_input() {
     assert_eq!(fake.subscribes(), 0);
     let input = json!({"session_ref":session,"message":"follow up","mode":"queue","request_key":"app-input"});
     let sent = owner.tool(true, "deliver_message", input.clone());
-    assert_eq!(sent["status"], "working", "{sent}");
+    assert!(sent["taskId"].is_string(), "{sent}");
     let replay = owner.tool(true, "deliver_message", input);
     assert_eq!(replay["taskId"], sent["taskId"], "{replay}");
     let task = owner.finished(&sent["taskId"]);
     drop(owner);
+    assert_eq!(task["status"], "completed", "{task}");
     assert_eq!(fake.creates(), 0);
     assert_eq!(fake.sends(), 1, "{task}");
     assert_eq!(fake.sent()[0]["payload"]["text"], "follow up");
