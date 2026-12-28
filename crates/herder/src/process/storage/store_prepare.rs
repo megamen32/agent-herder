@@ -1,3 +1,4 @@
+use super::launch_decide::{missing_private_input, prepare_decision, PrepareDecision};
 use super::*;
 
 impl ExecutionStore {
@@ -15,7 +16,10 @@ impl ExecutionStore {
         let request = self.validate_request(request)?;
         self.prepare_locked(request)
     }
-    pub(crate) fn prepare_locked(&self, mut request: ExecutionRequest) -> io::Result<ExecutionRecord> {
+    pub(crate) fn prepare_locked(
+        &self,
+        mut request: ExecutionRequest,
+    ) -> io::Result<ExecutionRecord> {
         let input = match &mut request {
             ExecutionRequest::Start(start) => start
                 .io
@@ -38,24 +42,31 @@ impl ExecutionStore {
         File::open(&self.root)?.sync_all()?;
         let _gate = lock(&dir.join("record.lock"), true)?.expect("blocking lock");
         let path = dir.join("record.json");
-        match read_json::<ExecutionRecord>(&path) {
+        let saved = match read_json::<ExecutionRecord>(&path) {
             Ok(record) => {
                 self.validate_record(&record, &execution_ref)?;
-                if record.payload_hash != payload_hash {
-                    return Err(conflict(
-                        "request_key reused with different execution parameters",
-                    ));
-                }
-                return Ok(record);
+                Some(record)
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
+        };
+        match prepare_decision(
+            saved.as_ref().map(|r| r.payload_hash.as_str()),
+            &payload_hash,
+        ) {
+            PrepareDecision::Reuse => return Ok(saved.expect("matching saved record")),
+            PrepareDecision::Conflict => {
+                return Err(conflict(
+                    "request_key reused with different execution parameters",
+                ));
+            }
+            PrepareDecision::Create => {}
         }
         let io_progress = match &request {
             ExecutionRequest::Start(start) if start.io.is_some() => Some(ProcessIoStats::default()),
             _ => None,
         };
-        if io_progress.is_some() && input.is_none() {
+        if missing_private_input(io_progress.is_some(), input.is_some()) {
             return Err(invalid(
                 "new native execution requires its private input artifact",
             ));
@@ -95,7 +106,11 @@ impl ExecutionStore {
         atomic_json(&path, &record)?;
         Ok(record)
     }
-    pub(crate) fn validate_record(&self, record: &ExecutionRecord, expected: &str) -> io::Result<()> {
+    pub(crate) fn validate_record(
+        &self,
+        record: &ExecutionRecord,
+        expected: &str,
+    ) -> io::Result<()> {
         if record.schema_version != 1
             || record.node_ref != self.node_ref
             || record.execution_ref != expected

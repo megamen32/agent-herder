@@ -32,6 +32,7 @@ mod store_open;
 mod store_prepare;
 mod store_records;
 mod store_launch;
+mod launch_decide;
 mod store_query;
 mod store_finish;
 
