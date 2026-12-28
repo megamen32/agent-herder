@@ -2,7 +2,7 @@
 //! prompt cache has gone cold. So only a breakage and a question start a turn
 //! (`channel::can_wait`). Every other letter goes with the next one of those,
 //! into a turn that runs anyway, or at the latest after `max_wait_minutes`, so
-//! no letter waits forever. A question to a cold chat may be tried by a cheap
+//! no letter waits forever. A question to a cold chat may be tried by a free
 //! model first (`first_answer`).
 //!
 //! How long a cache lives differs by model, so it is a setting: the `mail`
@@ -112,7 +112,7 @@ fn is_running(status: &Value) -> bool {
 }
 
 /// Surely in no turn now; an unknown state is not that.
-pub(crate) fn is_quiet(status: &Value) -> bool {
+pub fn is_quiet(status: &Value) -> bool {
     let quiet = ["idle", "stopped", "completed", "done", "failed", "error", "interrupted", "cancelled"];
     status["status_authoritative"] != false && status["status"].as_str().is_some_and(|state| quiet.contains(&state))
 }

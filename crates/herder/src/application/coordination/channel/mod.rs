@@ -11,6 +11,7 @@
 //! Spec: https://claude.ai/artifact/SoNSsU7Uxwt4DbbdGJvrSi
 
 pub mod address;
+mod attend;
 mod decide;
 mod deferred;
 mod follow;
@@ -24,6 +25,7 @@ mod tag;
 mod task;
 mod wake;
 
+pub use attend::{Finished, Work, coordinator};
 pub use decide::{
     Code, JoinDecision, Outcome, PostDecision, PostInput, decide_answer, decide_claim,
     decide_delete, decide_edit, decide_join, decide_post, decide_read, events_after, key_hash,
@@ -42,7 +44,7 @@ pub use plan::{Gain, Size, chains, gains, plan_hint};
 pub use task::{Clock, Task, TaskLine, decide_task};
 pub use parse::{Parsed, fold, line_id, parse_line, render_entry};
 pub use wake::{
-    FULL_CHARS, OUTCOME_UNKNOWN, Pending, Step, Waits, Wake, after_delivery, calls_for, can_wait, due_wakes, may_try,
+    FULL_CHARS, OUTCOME_UNKNOWN, Pending, Step, Waits, Wake, after_delivery, calls_for, can_wait, due_wakes, may_try, wakes_for,
 };
 
 #[cfg(test)]

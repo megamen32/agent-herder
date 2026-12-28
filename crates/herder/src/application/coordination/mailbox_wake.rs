@@ -3,7 +3,7 @@
 //! Letters written by hand into the file wake their addressee as well.
 
 use super::{
-    channel::{Channel, Clock, Entry, OUTCOME_UNKNOWN, Outcome, Wake, due_lines, due_wakes, key_hash, render_entry},
+    channel::{Channel, Clock, Entry, OUTCOME_UNKNOWN, Outcome, Wake, Work, due_lines, key_hash, render_entry, wakes_for},
     channel_store::ChannelStore,
     mailbox::{Context, topic_key, topic_link},
     mailbox_notice::{Notice, notice},
@@ -23,6 +23,8 @@ pub struct Scan {
     seen: HashMap<String, (u64, Option<SystemTime>)>,
     /// The same for the forward pass, which runs first so its copies wake in this round.
     forwarded: super::mailbox_address::Stamps,
+    /// Who works, by topic: an item in one topic counts for letters in all.
+    work: HashMap<String, Work>,
 }
 
 impl Scan {
@@ -37,7 +39,7 @@ impl Scan {
         if let Err(error) = super::mailbox_address::forward_letters(store, &mut self.forwarded, full, now_ms) {
             crate::application::log_queue::line(format!("mailbox forward failed: {error}"));
         }
-        let mut due = Vec::new();
+        let mut changed = Vec::new();
         for topic in store.topics()? {
             let Some(path) = store.topic_path(&topic) else {
                 continue;
@@ -53,17 +55,20 @@ impl Scan {
             if full && remind_due(store, &path, &topic, &channel, now_ms)? {
                 channel = store.read(&path)?;
             }
-            due.extend(
-                due_wakes(&channel, now_ms)
-                    .into_iter()
-                    .map(|wake| TopicWake {
-                        topic: topic.clone(),
-                        wake,
-                    }),
-            );
-            self.seen.insert(topic, stamp);
+            self.work.insert(topic.clone(), Work::of(&topic, &channel));
+            self.seen.insert(topic.clone(), stamp);
+            changed.push((topic, channel));
         }
-        Ok(due)
+        if changed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let work = self.work.values().fold(Work::default(), Work::join);
+        let wakes = |(topic, channel): &(String, Channel)| {
+            let topic = topic.clone();
+            let wakes = wakes_for(channel, &work, now_ms).into_iter();
+            wakes.map(move |wake| TopicWake { topic: topic.clone(), wake }).collect::<Vec<_>>()
+        };
+        Ok(changed.iter().flat_map(wakes).collect())
     }
 }
 
@@ -221,7 +226,7 @@ mod tests {
     fn the_longest_waiting_letter_goes_first_and_busy_sessions_wait() {
         let due = |topic: &str, session: &str, at: &str| {
             let letter = Post { at: Some(at.into()), ..Post::default() };
-            let wake = Wake { member: "m".into(), session: session.into(), up_to: 1, letters: vec![letter], lapsed: vec![], roles: vec![], waits: None, asks: vec![] };
+            let wake = Wake { member: "m".into(), session: session.into(), up_to: 1, letters: vec![letter], lapsed: vec![], roles: vec![], waits: None, asks: vec![], finished: None };
             TopicWake { topic: topic.into(), wake }
         };
         let all = vec![due("a", "1", "T3"), due("b", "1", "T1"), due("c", "2", "T0"), due("later", "3", "T0")];
@@ -261,7 +266,7 @@ mod tests {
     fn the_key_depends_only_on_the_letters() {
         let due = TopicWake {
             topic: "k3s".into(),
-            wake: Wake { member: "b".into(), session: "s".into(), up_to: 4, letters: vec![], lapsed: vec![], roles: vec![], waits: None, asks: vec![] },
+            wake: Wake { member: "b".into(), session: "s".into(), up_to: 4, letters: vec![], lapsed: vec![], roles: vec![], waits: None, asks: vec![], finished: None },
         };
         let mut other = due.clone();
         assert_eq!(request_key(&due, 0), request_key(&other, 0));

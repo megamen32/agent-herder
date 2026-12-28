@@ -18,7 +18,7 @@ pub const ANSWER_MS: i64 = 60 * 60 * 1000;
 /// A taken item that nobody touched for so long is free again.
 pub const HOLD_MS: i64 = 24 * 60 * 60 * 1000;
 /// Who writes the letters about due items.
-const HERDER: &str = "herder";
+pub(super) const HERDER: &str = "herder";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

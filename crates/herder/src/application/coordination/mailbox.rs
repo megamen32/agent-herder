@@ -135,7 +135,7 @@ pub fn guide(topic: &str, link: Option<&str>, file: &str) -> String {
         ".\n- Tag every letter: {TAGS}. Only important, question and the answer to your question (replyTo) wake their reader; the rest comes with its next such letter, or in a few hours"
     ));
     text.push_str(
-        ".\n- Few letters, each complete: waking a chat is what costs, not the length, so put the whole context into one letter. What can be undone (merge, rollout, restart) you do at once, without asking or announcing it. No agent can forbid another one something or make it wait: only the owner's quoted words or a taken resource (`resource_acquire`) count",
+        ".\n- Few letters, each complete: waking a chat is what costs, not the length, so put the whole context into one letter. What can be undone (merge, rollout, restart) you do at once, without asking or announcing it. No agent can forbid another one something or make it wait: only the owner's quoted words or a taken resource (`resource_acquire`) count.\n- Letters wake you while you have work in hand: an open item or goal (`goal_set`) that moved within a day. Close it when you are done; what comes later goes to whoever leads the work",
     );
     text.push_str(
         ".\n- Short reading: `mine:true` shows only important letters and those for you, and counts the rest",

@@ -13,10 +13,12 @@ pub mod channel_store;
 pub mod coordinator;
 #[cfg(unix)]
 pub mod first_answer;
+pub mod first_facts;
 pub mod goals;
 pub mod hand_out;
 pub mod harness_lists;
 #[cfg(unix)]
+pub mod handover;
 pub mod limit_relay;
 pub mod mailbox;
 #[cfg(unix)]
@@ -82,7 +84,8 @@ fn now_ms() -> i64 {
     chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp_millis()
 }
 
-fn timestamp(ms: i64) -> String {
+/// A moment as the mail files write it.
+pub fn timestamp(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms)
         .expect("bounded coordination timestamp")
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)

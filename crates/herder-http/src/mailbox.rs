@@ -218,17 +218,23 @@ impl Waker {
             };
             busy.insert(due.wake.session.clone());
             let session = args["session_ref"].as_str().unwrap_or_default().to_owned();
+            let finished = due.wake.finished.is_some();
             // A question has just come up, whenever it was written.
-            let tries = self.tries.clone().filter(|_| !due.wake.asks.is_empty() && refusals == 0);
+            let tries = self.tries.clone().filter(|_| (finished || !due.wake.asks.is_empty()) && refusals == 0);
             let waits = due.wake.waits.or(tries.as_ref().map(|_| Waits { since_ms: now_ms, news: false }));
-            let held = self.holds.as_ref().zip(waits).map(|(holds, waits)| holds(session, waits));
+            // Of a finished session it does not matter whether it is cold.
+            let held = self.holds.as_ref().zip(waits.filter(|_| !finished)).map(|(holds, waits)| holds(session, waits));
             let tried = tries.map(|tries| tries(due.clone()));
             let sent = deliver(args);
             let task = self.tasks.spawn(async move {
-                if let Some(held) = held && held.await {
+                let may_stay = match held {
+                    Some(held) => held.await,
+                    None => finished,
+                };
+                if may_stay {
                     let stays = match tried {
                         Some(tried) => tried.await,
-                        None => true,
+                        None => !finished,
                     };
                     if stays {
                         return Ended::Held;
@@ -444,6 +450,14 @@ impl Owners {
         None
     }
 
+    /// What a tool of the instance `id` answers, a refusal included.
+    pub async fn on(&self, id: &str, tool: &str, args: Value) -> Result<Value, String> {
+        let owner = self.all().into_iter().find(|owner| owner.instance.instance_id == id).ok_or("unknown_instance")?;
+        let request = catalog::dispatch(tool, args).map_err(|_| "invalid_arguments")?;
+        let answer = owner.server.panel_call(request).await.ok_or("unsupported")?;
+        Ok(answer.structured_content.unwrap_or(Value::Null))
+    }
+
     /// What a reading tool says about one session.
     pub async fn read(self: Arc<Self>, tool: &str, address: &str, mut args: Value) -> Option<Value> {
         let (server, session) = self.owner(&canonical(address), Use::Read).await.ok()?;
@@ -475,6 +489,7 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
         let status = move |session: String| owners.clone().status(session, json!({"include_limit": true}));
         Box::pin(crate::mailbox_limit::relay(mail.clone(), due, status, crate::mailbox_limit::AGAIN))
     });
+    let edges = crate::mailbox_first::edges(owners.clone());
     let deliver = move |mut args: Value| {
         let owners = owners.clone();
         async move {
@@ -499,7 +514,7 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
         }
     };
     let mail = store.clone();
-    let tries: Tries = Arc::new(move |due| Box::pin(crate::mailbox_first::answered(mail.clone(), due)));
+    let tries: Tries = Arc::new(move |due| Box::pin(crate::mailbox_first::answered(mail.clone(), due, edges.clone())));
     tokio::spawn(async move {
         let mut waker = Waker::holding(holds).trying(tries).following(follows);
         for round in 0u64.. {
