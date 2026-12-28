@@ -20,6 +20,19 @@ pub async fn call(
                 .map_err(|_| "source_unavailable")
         }));
     }
+    if adapter.capabilities()["statusFromSession"] == true
+        && let Some(result) = status_from_session(
+            identity,
+            request,
+            policy,
+            instance,
+            &|method, params| {
+                adapter.owner_read(method, params).map_err(|_| ReadFailure::Unavailable)
+            },
+        )
+    {
+        return Some(result);
+    }
     let mut result = handle(
         identity,
         caller_session,

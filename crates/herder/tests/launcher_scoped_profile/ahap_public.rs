@@ -1,6 +1,11 @@
 use super::*;
 
 #[test]
+fn trusted_owner_claude_status_uses_session_without_raw_transcript() {
+    owner_ahap_public_flow("claude");
+}
+
+#[test]
 fn trusted_owner_opencode_ahap_create_start_task_and_read() {
     owner_ahap_public_flow("opencode");
 }
@@ -41,9 +46,10 @@ for line in sys.stdin:
  if m=='initialize':
   v={'harness':harness,'capabilities':{'methods':['init','createSession','sendMessage','getSession','getSessionMessages','getRawTranscript','listSessions','archiveSession'],'deliveryModes':['start'] if harness=='opencode' else ['queue']}}
   if harness=='chatgpt':v['capabilities']['foreignDraftWarnings']=True
+  if harness=='claude':v['capabilities']['statusFromSession']=True
  elif m=='init':v=None
  elif m=='createSession':v={'id':'sesABC','harness':harness}
- elif m=='getSession':v={'id':'sesABC','harness':harness,'status':'idle','cwd':home}
+ elif m=='getSession':v={'id':'sesABC','harness':harness,'status':'idle','cwd':home,'currentTask':'fixture-task','lastActivity':1798416000000}
  elif m=='listSessions':v=[{'id':'sesABC','harness':harness,'status':'idle','cwd':home}]
  elif m=='sendMessage':
   assert p['id']=='sesABC' and p['options']['queue'] is (harness!='opencode') and p['options']['activeTurnOnly'] is False and p['options']['inputId']
@@ -79,7 +85,10 @@ for line in sys.stdin:
   assert p['id']=='sesABC'
   with open(os.path.join(home,'archived'),'a') as out:out.write('1')
   v={'ok':True,'sessionId':p['id']}
- elif m=='getRawTranscript':v={'bytes_base64':base64.b64encode(json.dumps(messages()).encode()).decode(),'complete':True,'source':{'kind':'native-api','location':'fixture-session','format':'json'},'timestampCoverage':'none'}
+ elif m=='getRawTranscript':
+  if harness=='claude':
+   with open(os.path.join(home,'raw_calls'),'a') as out:out.write('1')
+  v={'bytes_base64':base64.b64encode(json.dumps(messages()).encode()).decode(),'complete':True,'source':{'kind':'native-api','location':'fixture-session','format':'json'},'timestampCoverage':'none'}
  else:raise Exception(m)
  print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':v}),flush=True)
 "##).unwrap();
@@ -143,6 +152,17 @@ for line in sys.stdin:
     let session = result["result"]["result"]["structuredContent"]["create"]["session_ref"]
         .as_str()
         .unwrap();
+    if kind == "claude" {
+        let status = call(
+            &mut input,
+            &mut output,
+            serde_json::json!({"jsonrpc":"2.0","id":300,"method":"tools/call","params":{"_meta":meta,"name":"session_status","arguments":{"session_ref":session}}}),
+        );
+        assert_eq!(status["result"]["structuredContent"]["status"], "idle", "{status}");
+        assert_eq!(status["result"]["structuredContent"]["currentTask"], "fixture-task", "{status}");
+        assert_eq!(status["result"]["structuredContent"]["lastActivityAt"], 1798416000000u64, "{status}");
+        assert!(!f.root.join("raw_calls").exists(), "observation-only status must not call getRawTranscript: {status}");
+    }
     let read = call(
         &mut input,
         &mut output,
@@ -274,6 +294,13 @@ for line in sys.stdin:
         exported["result"]["structuredContent"]["complete"], true,
         "{exported}"
     );
+    if kind == "claude" {
+        assert_eq!(
+            fs::read_to_string(f.root.join("raw_calls")).unwrap(),
+            "1",
+            "ordinary session_export must call getRawTranscript: {exported}"
+        );
+    }
     let searched = call(
         &mut input,
         &mut output,
