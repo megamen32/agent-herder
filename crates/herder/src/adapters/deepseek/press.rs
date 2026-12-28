@@ -67,6 +67,7 @@ impl DeepSeekReader {
     /// Presses the call that waits for it, if there is one.
     pub(crate) async fn press_tool(&mut self) {
         let Some(watch) = self.tools else { return };
+        if !matches!(timeout(PATIENCE, self.ready_screen()).await, Ok(Ok(true))) { return; }
         if !matches!(timeout(PATIENCE, self.snapshot()).await, Ok(Ok(_))) { return; }
         let aimed = self.aim().await;
         self.tools = match watch.after(aimed) {
@@ -91,7 +92,7 @@ impl DeepSeekReader {
 
     /// The focus is set again right before the key: a person may have clicked somewhere else while the tab was made ready.
     async fn press(&mut self, watch: Watch) {
-        if self.cdp.ready_for_keys().await.is_ok() && matches!(watch.after(self.aim().await), Step::Press(_)) && matches!(super::pace::reserve(&self.account_scope), Ok(None)) {
+        if self.cdp.ready_for_keys().await.is_ok() && matches!(watch.after(self.aim().await), Step::Press(_)) && self.reserve().unwrap_or(false) {
             let _ = self.cdp.press_enter().await;
         }
     }

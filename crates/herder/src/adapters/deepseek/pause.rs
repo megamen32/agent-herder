@@ -1,0 +1,215 @@
+//! Read the current document only. A clear sibling tab cannot dismiss another tab's challenge.
+use super::{operation, pace, DeepSeekReadError as Error, DeepSeekReader, ORIGIN};
+use serde_json::{json, Value};
+use std::{fs, io, time::Duration};
+
+pub(super) struct Retry {
+    key: String,
+    attempts: usize,
+    since: u64,
+    last: u64,
+}
+
+#[derive(Debug, PartialEq)]
+enum Step {
+    Owner(&'static str),
+    Wait(u64),
+    Retry,
+    Failed,
+    Clear,
+}
+
+fn decide(screen: &Value, attempts: usize, last: u64, now: u64) -> Step {
+    if screen["captcha"] == true {
+        return Step::Owner("captcha");
+    }
+    if screen["path"]
+        .as_str()
+        .is_some_and(|s| s.starts_with("/sign_in"))
+    {
+        return Step::Owner("sign_in");
+    }
+    if !screen["key"].is_string() {
+        return Step::Clear;
+    }
+    match [60_000, 120_000, 300_000].get(attempts) {
+        None => Step::Failed,
+        Some(delay) if now < last + delay => Step::Wait(last + delay),
+        Some(_) => Step::Retry,
+    }
+}
+
+fn load(account: &str, name: &str) -> Option<Value> {
+    serde_json::from_slice(&fs::read(pace::path(account).ok()?.with_extension(name)).ok()?).ok()
+}
+
+pub(crate) fn status(account: &str, chat: &str) -> Option<Value> {
+    load(account, "owner")
+        .or_else(|| load(account, "wait").filter(|v| v["chat"] == chat || v["chat"] == ""))
+}
+
+impl DeepSeekReader {
+    fn record(&self, reason: &str, since: u64, until: Option<u64>) -> io::Result<()> {
+        let path = pace::path(&self.account_scope)?.with_extension("wait");
+        let wait = json!({"reason":reason,"since":since,"until":until,"chat":self.route});
+        if load(&self.account_scope, "wait").as_ref() != Some(&wait) {
+            pace::save(&path, &wait)?;
+        }
+        Ok(())
+    }
+
+    fn clear_wait(&self) {
+        if let Some(wait) = load(&self.account_scope, "wait")
+            && wait["chat"] == self.route
+            && let Ok(path) = pace::path(&self.account_scope)
+        {
+            let _ = fs::remove_file(path.with_extension("wait"));
+        }
+    }
+
+    pub(super) fn reserve(&self) -> io::Result<bool> {
+        if load(&self.account_scope, "owner").is_some() {
+            return Ok(false);
+        }
+        if let Some(until) = pace::reserve(&self.account_scope)? {
+            let since = load(&self.account_scope, "wait")
+                .filter(|v| v["chat"] == self.route && v["reason"] == "pace")
+                .and_then(|v| v["since"].as_u64())
+                .unwrap_or_else(pace::now);
+            self.record("pace", since, Some(until))?;
+            return Ok(false);
+        }
+        self.clear_wait();
+        Ok(true)
+    }
+
+    pub(super) async fn wait_screen(&mut self) -> Result<(), Error> {
+        while !self.ready_screen().await? {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn ready_screen(&mut self) -> Result<bool, Error> {
+        let screen = self
+            .cdp
+            .evaluate(&operation("screen()"))
+            .await
+            .map_err(Error::Cdp)?;
+        if screen["origin"] != ORIGIN {
+            return Err(Error::WrongOrigin);
+        }
+        if let Some(chat) = screen["path"]
+            .as_str()
+            .and_then(|p| p.strip_prefix("/a/chat/s/"))
+            .filter(|id| super::valid_id(id))
+        {
+            self.route = chat.to_owned();
+        }
+        let now = pace::now();
+        let key = screen["key"].as_str().unwrap_or_default();
+        let retry = self.retry.as_ref().filter(|r| r.key == key);
+        let attempts = retry.map_or(0, |r| r.attempts);
+        let last = retry.map_or(now, |r| r.last);
+        let since = retry.map_or(now, |r| r.since);
+        let step = decide(&screen, attempts, last, now);
+        let path = pace::path(&self.account_scope)
+            .map_err(|_| Error::InvalidResponse)?
+            .with_extension("owner");
+        let owner = load(&self.account_scope, "owner");
+        if let Step::Owner(reason) = step {
+            if owner.is_none() {
+                let wait = json!({"reason":reason,"since":now,"until":null,"chat":self.route,"target":self.identity().target_id});
+                let dir = path.parent().ok_or(Error::InvalidResponse)?;
+                fs::create_dir_all(dir).map_err(|_| Error::InvalidResponse)?;
+                let mut tmp =
+                    tempfile::NamedTempFile::new_in(dir).map_err(|_| Error::InvalidResponse)?;
+                serde_json::to_writer(&mut tmp, &wait).map_err(|_| Error::InvalidResponse)?;
+                match tmp.persist_noclobber(&path) {
+                    Ok(_) => crate::adapters::browser::notify_deepseek(
+                        &self.identity().node_id,
+                        &self.route,
+                        reason,
+                        now,
+                    ),
+                    Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => (),
+                    Err(_) => return Err(Error::InvalidResponse),
+                }
+            }
+            return Ok(false);
+        }
+        if let Some(owner) = owner {
+            if owner["target"] != self.identity().target_id {
+                return Ok(false);
+            }
+            self.check_scope().await?;
+            fs::remove_file(path).map_err(|_| Error::InvalidResponse)?;
+        }
+        let reason = screen["reason"].as_str().unwrap_or("refused");
+        match step {
+            Step::Clear => {
+                if self.retry.take().is_some() {
+                    self.clear_wait();
+                }
+                return Ok(true);
+            }
+            Step::Wait(until) => {
+                self.retry = Some(Retry {
+                    key: key.into(),
+                    attempts,
+                    since,
+                    last,
+                });
+                self.record(reason, since, Some(until))
+                    .map_err(|_| Error::InvalidResponse)?;
+            }
+            Step::Retry => {
+                if self.reserve().map_err(|_| Error::InvalidResponse)? {
+                    self.retry = Some(Retry {
+                        key: key.into(),
+                        attempts: attempts + 1,
+                        since,
+                        last: now,
+                    });
+                    self.cdp
+                        .evaluate(&operation(&format!("retry({})", json!(key))))
+                        .await
+                        .map_err(Error::Cdp)?;
+                }
+            }
+            Step::Failed => {
+                self.record(reason, since, None)
+                    .map_err(|_| Error::InvalidResponse)?;
+                return Err(Error::InvalidResponse);
+            }
+            Step::Owner(_) => unreachable!(),
+        }
+        Ok(false)
+    }
+}
+
+#[test]
+fn precedence_and_retry_deadlines() {
+    let refusal = json!({"key":"-2"});
+    for (screen, attempts, now, expected) in [
+        (
+            json!({"captcha":true,"key":"-2"}),
+            3,
+            0,
+            Step::Owner("captcha"),
+        ),
+        (
+            json!({"path":"/sign_in","key":"-2"}),
+            1,
+            0,
+            Step::Owner("sign_in"),
+        ),
+        (refusal.clone(), 0, 0, Step::Wait(60000)),
+        (refusal.clone(), 1, 120000, Step::Retry),
+        (refusal.clone(), 2, 299999, Step::Wait(300000)),
+        (refusal, 3, 0, Step::Failed),
+        (json!({}), 3, 0, Step::Clear),
+    ] {
+        assert_eq!(decide(&screen, attempts, 0, now), expected);
+    }
+}

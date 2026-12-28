@@ -1,6 +1,10 @@
 //! One rolling budget per account. Reserve before the browser effect, including uncertain presses.
 use serde::{Deserialize, Serialize};
-use std::{fs, io, num::NonZeroU32, path::{Path, PathBuf}};
+use std::{
+    fs, io,
+    num::NonZeroU32,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub struct Limits {
@@ -10,7 +14,10 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { minute: NonZeroU32::new(4).unwrap(), hour: NonZeroU32::new(40).unwrap() }
+        Self {
+            minute: NonZeroU32::new(4).unwrap(),
+            hour: NonZeroU32::new(40).unwrap(),
+        }
     }
 }
 
@@ -36,13 +43,24 @@ pub fn save(path: &Path, value: &impl Serialize) -> io::Result<()> {
 }
 
 fn until(times: &[u64], now: u64, limits: Limits) -> Option<u64> {
-    [(limits.minute, 60_000), (limits.hour, 3_600_000)].into_iter()
-        .filter_map(|(count, window)| times.iter().rev().nth(count.get() as usize - 1)
-            .map(|at| at.saturating_add(window))).filter(|at| *at > now).max()
+    [(limits.minute, 60_000), (limits.hour, 3_600_000)]
+        .into_iter()
+        .filter_map(|(count, window)| {
+            times
+                .iter()
+                .rev()
+                .nth(count.get() as usize - 1)
+                .map(|at| at.saturating_add(window))
+        })
+        .filter(|at| *at > now)
+        .max()
 }
 
 pub(super) fn now() -> u64 {
-    std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as u64
+    std::time::UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 pub(super) fn path(account: &str) -> io::Result<PathBuf> {
@@ -54,7 +72,10 @@ pub(super) fn path(account: &str) -> io::Result<PathBuf> {
 pub(super) fn reserve(account: &str) -> io::Result<Option<u64>> {
     let path = path(account)?;
     fs::create_dir_all(path.parent().unwrap())?;
-    let lock = fs::File::options().create(true).append(true).open(path.with_extension("lock"))?;
+    let lock = fs::File::options()
+        .create(true)
+        .append(true)
+        .open(path.with_extension("lock"))?;
     lock.try_lock().map_err(io::Error::other)?;
     let limits = read(&path.with_file_name("deepseek-pace.json"))?;
     let mut times: Vec<u64> = match fs::read(&path) {
@@ -81,7 +102,10 @@ fn rolling_windows_and_lowered_limits() {
         (vec![40001, 70000, 80000], 2, 40, Some(130000)),
         (vec![1, 2, 90000], 1, 2, Some(3600002)),
     ] {
-        let limits = Limits { minute: NonZeroU32::new(minute).unwrap(), hour: NonZeroU32::new(hour).unwrap() };
+        let limits = Limits {
+            minute: NonZeroU32::new(minute).unwrap(),
+            hour: NonZeroU32::new(hour).unwrap(),
+        };
         assert_eq!(until(&times, 100000, limits), expected);
     }
 }

@@ -6,6 +6,7 @@ use tokio::time::{Duration, sleep};
 
 mod heard;
 pub mod pace;
+pub(crate) mod pause;
 mod press;
 mod tools;
 
@@ -162,6 +163,8 @@ pub struct DeepSeekReader {
     armed: bool,
     /// Set while the model may ask for calls, which herder presses.
     tools: Option<press::Watch>,
+    retry: Option<pause::Retry>,
+    route: String,
 }
 
 impl DeepSeekReader {
@@ -172,6 +175,8 @@ impl DeepSeekReader {
             fresh_blank,
             armed: false,
             tools: None,
+            retry: None,
+            route: String::new(),
         }
     }
     pub(crate) fn connection_mut(&mut self) -> &mut PageConnection {
@@ -237,6 +242,10 @@ impl DeepSeekReader {
         Ok(reader)
     }
     pub async fn verify_account(&mut self) -> Result<(), DeepSeekReadError> {
+        self.wait_screen().await?;
+        self.check_scope().await
+    }
+    async fn check_scope(&mut self) -> Result<(), DeepSeekReadError> {
         let value = self
             .cdp
             .site("account", Value::Null, || ACCOUNT.into())
@@ -281,6 +290,7 @@ impl DeepSeekReader {
         if !valid_id(id) {
             return Err(DeepSeekReadError::InvalidResponse);
         }
+        self.wait_screen().await?;
         if self.on_route(id).await? {
             return Ok(());
         }
@@ -404,7 +414,9 @@ impl DeepSeekReader {
             None if self.fresh_blank => (None, 0),
             None => return Err(BrowserSubmitError::BeforeSend),
         };
-        while pace::reserve(&self.account_scope).map_err(|_| BrowserSubmitError::BeforeSend)?.is_some() {
+        loop {
+            self.wait_screen().await.map_err(|_| BrowserSubmitError::Refused(Refusal::Site))?;
+            if self.reserve().map_err(|_| BrowserSubmitError::BeforeSend)? { break; }
             sleep(Duration::from_millis(500)).await;
         }
         self.fill(text).await?;
@@ -415,6 +427,7 @@ impl DeepSeekReader {
         }
         let sent = Sent { remote, before: before.as_deref(), turn, text };
         for _ in 0..RECEIPT_POLLS {
+            self.wait_screen().await.map_err(|_| BrowserSubmitError::Refused(Refusal::Site))?;
             if let Ok(snapshot) = self.snapshot().await {
                 match sent.outcome(&snapshot) {
                     Outcome::Taken(chat, message) => {

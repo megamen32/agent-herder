@@ -11,6 +11,7 @@ mod anchor_pause;
 pub(super) mod reread;
 mod observed;
 mod foreign_draft;
+pub(crate) use foreign_draft::notify_deepseek;
 pub(super) mod completed;
 mod normalize;
 mod reservation; pub(in crate::adapters::browser) mod handoff;
@@ -150,13 +151,16 @@ fn session(
     activity: BrowserActivity,
     remote: Option<&str>,
 ) -> Value {
+    let wait = (config.provider == Provider::DeepSeek).then(|| crate::adapters::deepseek::pause::status(&config.scope, remote.unwrap_or_default())).flatten();
     let status = match activity {
+        _ if wait.is_some() => "running",
         BrowserActivity::Idle => "idle",
         BrowserActivity::Busy => "running",
         BrowserActivity::Unknown => "unknown",
     };
     let mut meta =
         json!({"pendingRemoteCreation":remote.is_none(),"browserProvider":config.provider.name()});
+    if let Some(wait) = wait { meta["wait"] = wait; }
     if let Some(route) = remote {
         meta["sourceRoute"] = json!(format!("{}{}", config.provider.origin(), config.provider.route_path(route)));
     }

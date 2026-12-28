@@ -44,8 +44,6 @@ struct History {
 #[derive(Debug, Clone, Deserialize)]
 struct Turn {
     n: u64,
-    #[serde(default)]
-    sent_at: u64,
     prompt: Option<String>,
     parent: Option<u64>,
     text: String,
@@ -147,9 +145,6 @@ impl Chat {
 }
 
 impl Heard {
-    pub fn sends(&self) -> Vec<(u64, u64)> {
-        self.turns.iter().filter(|turn| turn.sent_at > 0).map(|turn| (turn.n, turn.sent_at)).collect()
-    }
     pub fn chat(&self) -> Chat {
         let known = self.known.clone().unwrap_or_default();
         let read = self.history.iter().fold(known, Chat::with_history);
