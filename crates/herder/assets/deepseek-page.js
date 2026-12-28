@@ -88,6 +88,8 @@
     if (!tools || tools.chat !== id) return;
     const over = () => { if (state.tools === tools) state.tools = null; };
     const button = () => openChat() === id ? [...document.querySelectorAll(".ds-message")].at(-1)?.querySelector(".ds-markdown .mcp-inline-play") : null;
+    while (blocked() && state.tools === tools) await sleep(250);
+    if (failedRow()) return;
     if (openChat() !== id || chatOf(id).turns.at(-1)?.stopped || tools.left-- <= 0 || !await until(button, 5_000) || state.tools !== tools) return over();
     const turn = state.turn;
     tools.call = button; tools.pressed = false;
@@ -95,6 +97,7 @@
     document.addEventListener("click", pressed, true);
     // The bridge sends with the Enter key, which a site may not take: then the result still stands in the box.
     const written = () => composer()?.box.value.startsWith("[MCP ");
+    while (!tools.pressed && state.turn === turn && state.tools === tools && !written()) await sleep(250);
     const went = await until(() => state.turn > turn || written() || state.tools !== tools, 120_000);
     document.removeEventListener("click", pressed, true); if (tools.call === button) tools.call = null; // else the next round is already at it
     if (!went || state.tools !== tools) return over();

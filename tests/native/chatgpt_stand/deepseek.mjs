@@ -137,7 +137,7 @@ export async function serve(q, s, { flag, log }) {
     const chunks = []; for await (const chunk of q) chunks.push(chunk);
     const { chat_session_id: chat, parent_message_id: parent, prompt } = JSON.parse(Buffer.concat(chunks)), rows = chats.get(chat);
     const text = rows[0]?.fragments[0].content.endsWith('Пятнадцать') && rows.length < 30 ? CALL : reply(prompt);
-    attempts = attempts.filter(at => Date.now() - at < 60000);
+    attempts = flag('rate-four') ? attempts.filter(at => Date.now() - at < 60000) : [];
     attempts.push(Date.now());
     if (flag('rate-four') && attempts.length > 4) { log('over-rate', {chat}); return json({failure:'Слишком частые сообщения. Повторите попытку позже.'}); }
     if (flag('fail-result') && prompt.startsWith('[MCP Result:')) { log('failed-result', {chat}); return json({failure:'Отправка не удалась. Попробуйте позже.'}); }

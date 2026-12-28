@@ -290,10 +290,10 @@ impl DeepSeekReader {
         if !valid_id(id) {
             return Err(DeepSeekReadError::InvalidResponse);
         }
-        self.wait_screen().await?;
         if self.on_route(id).await? {
             return Ok(());
         }
+        self.wait_screen().await?;
         if !self.armed {
             self.armed = self.cdp.before_every_document(PAGE).await.is_ok();
         }
