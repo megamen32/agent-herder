@@ -16,7 +16,7 @@ fn list_at(archived: Option<bool>, cursor: Option<&str>) -> catalog::Request {
         parent: None,
         limit: None,
         status: None,
-        panel_snapshot: false,
+        panel_snapshot: false, cost_days: None,
     })
 }
 

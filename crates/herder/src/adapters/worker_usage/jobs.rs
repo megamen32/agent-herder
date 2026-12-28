@@ -1,0 +1,281 @@
+//! Cost projection over the authorized listing. No provider calls or transcript text in the cache.
+mod sources;
+use super::{Routes, Tokens, load, price, save};
+use crate::application::{
+    coordination::{channel_store::ChannelStore, worker_limits::cost},
+    model_quotas::model_plan,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
+
+#[derive(Default, Serialize, Deserialize, Clone)]
+struct Sum {
+    calls: u64,
+    tokens: Tokens,
+}
+#[derive(Default, Serialize, Deserialize)]
+struct Cursor {
+    offset: u64,
+    model: String,
+    total: Option<u64>,
+    parent: Option<String>,
+    days: BTreeMap<i64, BTreeMap<String, Sum>>,
+}
+impl Cursor {
+    fn add(&mut self, at: i64, model: String, tokens: Tokens) {
+        let sum = self
+            .days
+            .entry(at.div_euclid(86400))
+            .or_default()
+            .entry(model)
+            .or_default();
+        sum.calls += 1;
+        for (a, b) in sum.tokens.iter_mut().zip(tokens) {
+            *a += b;
+        }
+    }
+}
+#[derive(Default)]
+struct Node {
+    parent: Option<String>,
+    title: String,
+    missing: BTreeSet<String>,
+    models: BTreeMap<String, Sum>,
+}
+type Nodes = BTreeMap<String, Node>;
+
+// A cycle has one deterministic representative regardless of the starting vertex.
+fn roots(nodes: &Nodes) -> BTreeMap<String, String> {
+    let mut done = BTreeMap::<String, String>::new();
+    for start in nodes.keys() {
+        let mut path = Vec::<String>::new();
+        let mut seen = BTreeMap::new();
+        let mut id = start;
+        let root = loop {
+            if let Some(root) = done.get(id) {
+                break root.clone();
+            }
+            if let Some(i) = seen.insert(id, path.len()) {
+                break path[i..].iter().min().unwrap().clone();
+            }
+            path.push(id.clone());
+            let Some(parent) = nodes[id].parent.as_ref().filter(|p| nodes.contains_key(*p)) else {
+                break id.clone();
+            };
+            id = parent;
+        };
+        for child in path {
+            done.insert(child, root.clone());
+        }
+    }
+    done
+}
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Amount {
+    calls: u64,
+    api_usd: f64,
+    unpriced: bool,
+}
+fn merge(a: &mut Amount, b: &Amount) {
+    a.calls += b.calls;
+    a.api_usd += b.api_usd;
+    a.unpriced |= b.unpriced;
+}
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Job {
+    root: String,
+    title: String,
+    calls: u64,
+    api_usd: f64,
+    models: BTreeMap<String, Amount>,
+    week_percent: BTreeMap<String, f64>,
+    branches: Vec<Value>,
+    missing: BTreeSet<String>,
+    line: String,
+}
+fn line(job: &Job) -> String {
+    let mut parts = vec![job.title.clone()];
+    for (provider, n) in &job.week_percent {
+        parts.push(format!("≈ {n:.2} % недели {provider}"));
+    }
+    let mut models = job.models.iter().collect::<Vec<_>>();
+    models.sort_by(|a, b| b.1.api_usd.total_cmp(&a.1.api_usd));
+    if job.api_usd > 0. {
+        parts.push(
+            models
+                .iter()
+                .filter(|(_, a)| !a.unpriced)
+                .map(|(m, a)| format!("{m} {:.0} %", 100. * a.api_usd / job.api_usd))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+    }
+    parts.push(format!("{} вызовов", job.calls));
+    parts.extend(job.missing.iter().cloned());
+    parts.join(" · ")
+}
+fn summarize(nodes: &Nodes, prices: &Value, rates: &Value) -> Vec<Job> {
+    let mut jobs = BTreeMap::new();
+    for (id, root) in roots(nodes) {
+        let node = &nodes[&id];
+        let job = jobs.entry(root.clone()).or_insert_with(|| Job {
+            title: nodes[&root].title.clone(),
+            root,
+            ..Default::default()
+        });
+        job.missing.extend(node.missing.iter().cloned());
+        let mut branch = BTreeMap::new();
+        for (model, sum) in &node.models {
+            let dollars = price(prices, model).map(|p| cost(sum.tokens, p));
+            let a = Amount {
+                calls: sum.calls,
+                api_usd: dollars.unwrap_or_default(),
+                unpriced: dollars.is_none(),
+            };
+            if a.unpriced {
+                job.missing.insert(format!("нет цены {model}"));
+            }
+            job.calls += a.calls;
+            job.api_usd += a.api_usd;
+            if let Some(rate) = rates[model].as_f64() {
+                *job.week_percent
+                    .entry(model_plan(model).to_owned())
+                    .or_default() += rate * a.api_usd;
+            }
+            merge(job.models.entry(model.clone()).or_default(), &a);
+            branch.insert(model, a);
+        }
+        job.branches.push(json!({"session":id,"parent":node.parent.as_ref().filter(|p|nodes.contains_key(*p)),"models":branch,"missing":node.missing}));
+    }
+    let mut result: Vec<_> = jobs
+        .into_values()
+        .filter(|j| j.calls > 0 || !j.missing.is_empty())
+        .collect();
+    for j in &mut result {
+        j.line = line(j);
+    }
+    result.sort_by(|a, b| b.api_usd.total_cmp(&a.api_usd));
+    result
+}
+use sources::listing;
+
+pub fn report(home: &Path, root: &Path, rows: &[Value], now: i64, days: u8) -> Value {
+    let mut nodes = listing(rows);
+    let today = now.div_euclid(86400);
+    let first = today - if days == 7 { 6 } else { 0 };
+    let Ok(lock) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.join("job-costs.lock"))
+    else {
+        return json!({"error":"cache unavailable"});
+    };
+    if lock.try_lock().is_err() {
+        return json!({"error":"update in progress"});
+    }
+    let file = root.join("job-costs.json");
+    let old = load(&file);
+    let mut cache: BTreeMap<String, Cursor> =
+        serde_json::from_value(old.clone()).unwrap_or_default();
+    for cursor in cache.values_mut() {
+        cursor.days.retain(|d, _| *d >= today - 6);
+    }
+    let (count, issues) = sources::update(home, &mut nodes, &mut cache, today);
+    let routes = Routes::read();
+    let visible: BTreeSet<_> = nodes.keys().cloned().collect();
+    for (id, c) in &cache {
+        let Some(n) = nodes.get_mut(id) else { continue };
+        if c.parent
+            .as_ref()
+            .is_some_and(|parent| visible.contains(parent))
+            || n.parent.is_none()
+        {
+            n.parent = c.parent.clone();
+        }
+        for (_, models) in c.days.range(first..=today) {
+            for (m, s) in models {
+                let sum = n.models.entry(routes.resolve(m).1).or_default();
+                sum.calls += s.calls;
+                for (x, y) in sum.tokens.iter_mut().zip(s.tokens) {
+                    *x += y;
+                }
+            }
+        }
+    }
+    let next = json!(cache);
+    if old != next {
+        save(&file, &next);
+    }
+    let limits = load(&root.join("worker-limits.json"));
+    let mut rates = json!({});
+    for (model, v) in limits["limits"].as_object().into_iter().flatten() {
+        if v["weekReset"].as_i64().is_some_and(|reset| reset > now) {
+            rates[&routes.resolve(model).1] = v["percentPerUsd"].clone();
+        }
+    }
+    json!({"jobs":summarize(&nodes,&load(&root.join("worker-prices.json")),&rates),"newRecords":count,"issues":issues,"fromUtc":first*86400,"throughUtc":now})
+}
+
+pub fn attach(value: &mut Value, rows: &[Value], days: u8) {
+    let Some(store) = ChannelStore::from_env() else {
+        return;
+    };
+    let Some(home) = std::env::home_dir() else {
+        return;
+    };
+    if fs::create_dir_all(store.root()).is_ok() {
+        value["jobCosts"] = report(
+            &home,
+            store.root(),
+            rows,
+            chrono::Utc::now().timestamp(),
+            days,
+        );
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn table() {
+        for (parents, expected) in [
+            (["b", "a", "a"], ["a", "a", "a"]),
+            (["x", "a", "c"], ["a", "a", "c"]),
+            (["b", "c", "x"], ["c", "c", "c"]),
+        ] {
+            let nodes = listing(
+                &["a", "b", "c"]
+                    .into_iter()
+                    .zip(parents)
+                    .map(|(id, parent)| json!({"id":id,"parent":parent}))
+                    .collect::<Vec<_>>(),
+            );
+            assert_eq!(roots(&nodes).into_values().collect::<Vec<_>>(), expected);
+        }
+    }
+    #[test]
+    fn per_provider() {
+        let mut nodes = listing(&[json!({"id":"a"}), json!({"id":"b","parent":"a"})]);
+        for (id, model) in [("a", "claude/opus"), ("b", "codex/gpt")] {
+            nodes.get_mut(id).unwrap().models.insert(
+                model.into(),
+                Sum {
+                    calls: 1,
+                    tokens: [1e6, 0., 0., 0.],
+                },
+            );
+        }
+        let p = json!({"models":{"anthropic/opus":{"models_dev":{"model":{"cost":{"input":9,"output":1}}}},"openai/gpt":{"models_dev":{"model":{"cost":{"input":1,"output":1}}}}}});
+        let j = &summarize(&nodes, &p, &json!({"claude/opus":1,"codex/gpt":2}))[0];
+        assert_eq!(j.api_usd, 10.);
+        assert_eq!(j.week_percent.len(), 2);
+        assert!(j.line.contains("claude/opus 90 %"));
+    }
+}

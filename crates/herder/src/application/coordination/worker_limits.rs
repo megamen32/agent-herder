@@ -46,9 +46,13 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+fn percent_per_usd(used: f64, total: f64) -> Option<f64> {
+    (total > 0. && used > 0.).then(|| used / total)
+}
+
 fn share(used: f64, total: f64, items: usize, value: f64) -> Option<f64> {
-    (items >= 3 && total > 0. && used > 0. && value > 0.)
-        .then(|| used * value / items as f64 / total)
+    let rate = percent_per_usd(used, total)?;
+    (items >= 3 && value > 0.).then(|| rate * value / items as f64)
 }
 
 #[test]
@@ -63,7 +67,7 @@ fn measured_sessions_include_other_clients() {
     }
 }
 
-fn cost(tokens: Tokens, price: Tokens) -> f64 {
+pub(crate) fn cost(tokens: Tokens, price: Tokens) -> f64 {
     tokens
         .into_iter()
         .zip(price)
@@ -337,6 +341,12 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
                             });
                             rows
                         });
+                    let total = rows.iter().filter(|r| r.tokens.iter().any(|n| *n > 0.))
+                        .map(|r| inputs::price(&prices, &r.model).map(|p| cost(r.tokens, p)))
+                        .sum::<Option<f64>>();
+                    reading["percentPerUsd"] = json!(total.and_then(|t| {
+                        percent_per_usd(100. * w.size - w.left, t).map(|rate| rate / w.size)
+                    }));
                     let measured = measurement(&real, &prices, rows, 100. * w.size - w.left);
                     include_share(&mut reading, w, &old["limits"][model], measured);
                 }
