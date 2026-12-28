@@ -377,7 +377,7 @@ pub(in super::super) fn codex_registered_list(
         None,
         scope.as_deref(),
         parent.as_deref(),
-        CODEX_CORPUS_LIMIT,
+        CORPUS_LIMIT,
         |corpus| {
             let mut rows = BTreeMap::new();
             // One thread read costs a few milliseconds. The budget grows with

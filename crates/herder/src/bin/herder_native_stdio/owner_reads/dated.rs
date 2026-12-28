@@ -45,7 +45,7 @@ pub(super) fn answer<E>(
     }
     let asked = input.harnesses.as_ref().is_none_or(|names| names.is_empty() || names.contains(&policy.harness));
     let corpus = if asked {
-        registered_corpus_with_limit(identity, policy, instance, CODEX_CORPUS_LIMIT, None)?
+        registered_corpus_with_limit(identity, policy, instance, CORPUS_LIMIT, None)?
     } else {
         Corpus { sessions: Vec::new(), truncated: false }
     };
