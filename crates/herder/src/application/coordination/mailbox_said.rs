@@ -224,6 +224,18 @@ impl Heard {
         self.next_ms.is_some_and(|at| at <= now_ms)
     }
 
+    pub fn last_activity_ms(&self) -> Option<i64> {
+        self.last_activity_ms
+    }
+
+    pub fn was_running(&self) -> bool {
+        self.was_running
+    }
+
+    pub fn needs_retry(&self) -> bool {
+        self.needs_retry
+    }
+
     /// Record a successful status read. A failed send preserves the old
     /// activity so the next due round reads the session again.
     pub fn after(self, status: &Value, failed: bool, now_ms: i64) -> Self {
