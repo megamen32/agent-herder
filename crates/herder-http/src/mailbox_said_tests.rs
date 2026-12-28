@@ -21,7 +21,7 @@ async fn plain_words_become_the_answer_once() {
 
     let reads = Mutex::new(0);
     let page = Mutex::new((json!({"status":"running","lastActivityAt":2000}), vec!["Looking"]));
-    let read = |listen: Listen| {
+    let read = |listen: Listen, _heard: Heard| {
         assert_eq!(listen.session, "session:b");
         *reads.lock().unwrap() += 1;
         let (status, words) = page.lock().unwrap().clone();
@@ -68,7 +68,8 @@ async fn a_session_that_is_slow_to_read_is_still_heard() {
             _ => json!({"page":{"messages":[{"role":"assistant","text":"Answer t#1: yes"}],"next_cursor":null}}),
         })
     };
-    let shown = shown(listen, ask).await.expect("read, although slowly");
+    let heard = Heard::of(None, &listen);
+    let shown = shown(listen, heard, ask).await.expect("read, although slowly");
     assert_eq!(shown.page["messages"][0]["text"], "Answer t#1: yes");
 }
 
@@ -90,7 +91,7 @@ async fn a_slow_session_does_not_hold_the_answers_of_the_others() {
     }
     std::fs::write(&path, file).unwrap();
     let (asked, mut slow_is_read) = tokio::sync::mpsc::unbounded_channel();
-    let read = |listen: Listen| {
+    let read = |listen: Listen, _heard: Heard| {
         let asked = asked.clone();
         async move {
             if listen.session == "session:slow" {
@@ -113,4 +114,43 @@ async fn a_slow_session_does_not_hold_the_answers_of_the_others() {
         () = taken => {}
         () = tokio::time::sleep(Duration::from_secs(20)) => panic!("the quick answer waits for the slow chat"),
     }
+}
+
+/// A chat in which nothing happened costs one `session_status` per try.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unchanged_chat_is_not_read_again_and_its_answer_is_still_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let context = Context::now("mcp:test".into()).unwrap();
+    let call = |name: &str, args| mailbox::call(&store, name, args, &context).unwrap();
+    for me in ["asker", "b"] {
+        call("mailbox_join", json!({"topic":"t","me":me,"session":format!("session:{me}")}));
+    }
+    call("mailbox_post", json!({"topic":"t","me":"asker","text":"port?","to":["b"],"tag":"question"}));
+    let path = store.topic_path("t").unwrap();
+    let mut file = std::fs::read_to_string(&path).unwrap();
+    file.push_str("{\"type\":\"wake\",\"from\":\"b\",\"upTo\":1,\"atMs\":1000,\"given\":[1]}\n");
+    std::fs::write(&path, file).unwrap();
+
+    let calls = Mutex::new(Vec::new());
+    let chat = Mutex::new((json!({"status":"running","lastActivityAt":2000}), "Looking"));
+    let ask = |tool: &'static str, _: Value| {
+        calls.lock().unwrap().push(tool);
+        let (status, words) = chat.lock().unwrap().clone();
+        std::future::ready(Some(match tool {
+            "session_status" => status,
+            _ => json!({"page":{"messages":[{"role":"assistant","text":words}],"next_cursor":null}}),
+        }))
+    };
+    let read = |listen, heard| shown(listen, heard, ask);
+    let mut listener = Listener::default();
+    for now in [40_000, 200_000, 500_000] {
+        listener.round(&store, now, read).await.unwrap();
+    }
+    assert_eq!(*calls.lock().unwrap(), ["session_status", "session_messages", "session_status", "session_status"]);
+
+    *chat.lock().unwrap() = (json!({"status":"idle","lastActivityAt":2000}), "Answer t#1: 80");
+    listener.round(&store, 2_000_000, read).await.unwrap();
+    assert_eq!(calls.lock().unwrap()[4..], ["session_status", "session_messages"]);
+    assert!(std::fs::read_to_string(&path).unwrap().contains(r#""replyTo":1"#));
 }
