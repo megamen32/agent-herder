@@ -1,57 +1,52 @@
 [
   {
-    "file": "live-sessions.png",
-    "source": "https://agent.bezrabotnyi.com/",
-    "captured_date": "2026-10-12",
-    "viewport": [
-      1680,
-      1050
+    "file": "screen-progress.png",
+    "captured_date": "2026-12-28",
+    "size": [
+      1800,
+      870
     ],
-    "sha256": "77c74aa7974559112e854dfefac24c837f52f5d7758b8148a8586f25b1dae017",
-    "edited": false
+    "sha256": "72de032c75568589fab5457ed249e7c294bc5dd9b7ecd0348649786ea0161357",
+    "cropped": true
   },
   {
-    "file": "live-controls.png",
-    "source": "https://agent.bezrabotnyi.com/",
-    "captured_date": "2026-10-12",
-    "viewport": [
-      1680,
-      1050
+    "file": "screen-schedule.png",
+    "captured_date": "2026-12-28",
+    "size": [
+      2225,
+      1255
     ],
-    "sha256": "cb0d64d85106c904c392ace10be1d4f580471a4994117d6f967947c9db03a0a9",
-    "edited": false
+    "sha256": "471a16998c07918147751d22c50108800d7a444aadd1021824c4b5ebf20729c0",
+    "cropped": true
   },
   {
-    "file": "live-statistics.png",
-    "source": "https://agent.bezrabotnyi.com/",
-    "captured_date": "2026-10-12",
-    "viewport": [
-      1680,
-      1050
+    "file": "screen-statistics.png",
+    "captured_date": "2026-12-28",
+    "size": [
+      2150,
+      535
     ],
-    "sha256": "a3d98060d5f32562dcef9693fca4d71df7b23620f4b6d9683df3fb7eec1dfab2",
-    "edited": false
+    "sha256": "70ac4b6801b99a0ce656da86e4cb8017ca5e07515f5c29e7271c6eb624a3342a",
+    "cropped": true
   },
   {
-    "file": "live-activity.png",
-    "source": "https://agent.bezrabotnyi.com/",
+    "file": "screen-session.png",
     "captured_date": "2026-10-12",
-    "viewport": [
-      1680,
+    "size": [
+      1323,
       1050
     ],
-    "sha256": "4517c9250594a5a8ab2b515cb2451d2da6c81ea6aba974859bd138a597a9c514",
-    "edited": false
+    "sha256": "3f70f796314f9a9d38b06f0797523273697f2503679dcb6f75166130900f103b",
+    "cropped": true
   },
   {
-    "file": "live-tasks.png",
-    "source": "https://agent.bezrabotnyi.com/",
-    "captured_date": "2026-10-12",
-    "viewport": [
-      1680,
-      1050
+    "file": "screen-workflow.png",
+    "captured_date": "2026-12-28",
+    "size": [
+      2250,
+      1490
     ],
-    "sha256": "18e413b16383d8f20eb35f630231776318b59d2db92b794f551eed87244dfcff",
-    "edited": false
+    "sha256": "25edab25d3a731b39507f004504f7ca370e38a1fb9cd93f5a18058ca258bb592",
+    "cropped": true
   }
 ]
