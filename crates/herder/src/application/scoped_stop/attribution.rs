@@ -358,6 +358,7 @@ const ENROLL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 impl ScopedAuthority {
     /// Fence each short outbox transaction with the configured generation.
     /// No network or harness call may run while this closure holds the gate.
+    #[track_caller]
     pub fn callback_store<T>(
         &self,
         f: impl FnOnce(crate::store::Writer) -> T,
@@ -368,6 +369,7 @@ impl ScopedAuthority {
 
     /// Like `callback_store`, for a write that must not be lost to a busy gate, such as the
     /// enrollment of a callback: it queues behind the holder for a bounded time.
+    #[track_caller]
     pub fn enroll_store<T>(
         &self,
         f: impl FnOnce(crate::store::Writer) -> T,
@@ -380,6 +382,7 @@ impl ScopedAuthority {
     }
 
     /// Persist the transport outcome even if another local writer holds the gate.
+    #[track_caller]
     pub fn settle_callback<T>(
         &self,
         f: impl FnOnce(crate::store::Writer) -> T,

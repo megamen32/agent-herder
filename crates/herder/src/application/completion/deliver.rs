@@ -13,9 +13,11 @@ pub trait OutboxStore {
 }
 
 impl OutboxStore for crate::application::scoped_stop::ScopedAuthority {
+    #[track_caller]
     fn read<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str> {
         self.callback_store(f)
     }
+    #[track_caller]
     fn settle<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str> {
         self.settle_callback(f)
     }
