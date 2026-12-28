@@ -75,6 +75,8 @@ elif method == "tools/call":
         (m / ("saved-" + args["name"] + ".json")).write_text(json.dumps(args))
         if (m / ("conflict-" + args["name"])).exists():
             result = {"isError":True, "structuredContent":{"code":"workflow_revision_conflict"}}
+        elif (m / ("lost-answer-" + args["name"])).exists():
+            print(json.dumps({"jsonrpc":"2.0", "id":req.get("id")})); sys.exit(0)
         else:
             result = {"structuredContent":{"workflow":args}}
     else:
@@ -446,6 +448,7 @@ fn rollout_reconciles_only_historical_workflow_text_and_keeps_going_on_conflict(
     assert_eq!(code, 0, "a workflow conflict must not fail the rollout: {said}");
     assert!(said.contains("saved workflow updated: hand-out"), "{said}");
     assert!(m.calls().contains("-H Host: h"), "local MCP calls use the public Host: {}", m.calls());
+    assert!(m.calls().contains("git log --full-history"), "workflow ancestry uses complete file history: {}", m.calls());
     assert!(said.contains("attention: saved workflow daily-check differs from its file history; left unchanged"), "{said}");
     assert!(said.contains("attention: saved workflow lead-branch-debt update conflicted; left unchanged"), "{said}");
 
@@ -465,6 +468,7 @@ fn rollout_reconciles_only_historical_workflow_text_and_keeps_going_on_conflict(
 #[test]
 fn back_saves_the_restored_workflow_text_with_its_current_revision() {
     let m = Machine::new();
+    fs::create_dir_all(m.at("agents-projects/agent-herder/.worktrees/rollout")).unwrap();
     file(&m.at("agents-projects/.fleet-candidate/node-config.json"), json!({"sourceSha": NEW}).to_string().as_bytes());
     let old = "export default async function main() { return 'old release'; }";
     let new = "export default async function main() { return 'new release'; }";
@@ -487,4 +491,19 @@ fn back_saves_the_restored_workflow_text_with_its_current_revision() {
     assert_eq!(saved["expected_revision"], 11);
     assert_eq!(saved["source"], old);
     assert_eq!(saved["triggers"], triggers);
+}
+
+#[test]
+fn a_saved_workflow_with_a_lost_mcp_answer_is_reported_unknown() {
+    let m = Machine::new();
+    let script = |text: &str| format!("export default async function main() {{ return '{text}'; }}");
+    file(&m.at(&format!("workflow-history/hand-out.{NEW}")), script("release").as_bytes());
+    file(&m.at(&format!("workflow-history/hand-out.{OLD}")), script("before").as_bytes());
+    file(&m.at("workflow-list.json"), json!({"structuredContent":{"workflows":[{"name":"hand-out","builtin":false}]}}).to_string().as_bytes());
+    file(&m.at("workflow-hand-out.json"), json!({"structuredContent":{"workflow":{"name":"hand-out","source":script("before"),"revision":6}}}).to_string().as_bytes());
+    file(&m.at("lost-answer-hand-out"), b"");
+    let (code, said) = m.run(&["apply"]);
+    assert_eq!(code, 0, "workflow save loss must not fail the rollout: {said}");
+    assert!(said.contains("attention: saved workflow hand-out update failed; outcome unknown"), "{said}");
+    assert!(!said.contains("saved workflow updated: hand-out"), "{said}");
 }

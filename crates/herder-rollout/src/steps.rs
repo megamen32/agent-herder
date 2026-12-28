@@ -242,7 +242,7 @@ fn release_workflows(place: &Place, target: &str, history: &str, names: &std::co
         }
         let source = git(place, &["show".into(), format!("{target}:{path}")])?;
         let commits = git(place, &[
-            "log".into(), "--format=%H".into(), history.into(), "--".into(), path.into(),
+            "log".into(), "--full-history".into(), "--format=%H".into(), history.into(), "--".into(), path.into(),
         ])?;
         let mut texts = BTreeSet::from([source.clone()]);
         for commit in commits.lines().filter(|commit| !commit.is_empty()) {

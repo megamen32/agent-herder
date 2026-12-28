@@ -186,7 +186,11 @@ pub fn mcp_call(port: &str, public_origin: &str, name: &str, arguments: Value) -
         if json.trim().is_empty() {
             return Ok(Value::Null);
         }
-        serde_json::from_str(json).map_err(|error| format!("local workflow MCP response: {error}"))
+        let response: Value = serde_json::from_str(json).map_err(|error| format!("local workflow MCP response: {error}"))?;
+        if body.get("id").is_some() && response.get("result").is_none() && response.get("error").is_none() {
+            return Err("local workflow MCP response had no result or error; outcome unknown".into());
+        }
+        Ok(response)
     };
 
     let initialized = post(&request(Some(1), "initialize", serde_json::json!({
