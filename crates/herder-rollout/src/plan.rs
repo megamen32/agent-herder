@@ -106,6 +106,41 @@ pub fn launch(dropin: &str) -> Result<Launch, String> {
     }
 }
 
+/// What was asked on the command line.
+#[derive(Debug, PartialEq)]
+pub struct Asked<'a> {
+    pub action: &'a str,
+    pub sha: Option<&'a str>,
+    /// Instances to leave out of the new start.
+    pub drop: Vec<String>,
+}
+
+pub fn asked<'a>(words: &[&'a str]) -> Option<Asked<'a>> {
+    let (action, rest) = words.split_first()?;
+    let (sha, rest) = match rest.split_first() {
+        Some((sha, rest)) if is_sha(sha) => (Some(*sha), rest),
+        _ => (None, rest),
+    };
+    let named = rest.chunks(2).all(|pair| pair.len() == 2 && pair[0] == "--drop-owner");
+    let may_drop = ["plan", "apply", "apply-here"].contains(action);
+    let drop = rest.iter().skip(1).step_by(2).map(|w| w.to_string()).collect();
+    (named && (rest.is_empty() || may_drop)).then_some(Asked { action, sha, drop })
+}
+
+/// The profiles that stay in the start and those that leave it, by the names of their owners.
+pub fn drop_owners(profiles: &[String], instances: &[Option<String>], drop: &[String]) -> Result<(Vec<String>, Vec<String>), String> {
+    if let Some(name) = drop.iter().find(|name| !instances.iter().flatten().any(|i| i == *name)) {
+        return Err(format!("no owner of the start line is named {name}"));
+    }
+    let leaves = |instance: &Option<String>| instance.as_ref().is_some_and(|i| drop.contains(i));
+    let (gone, stay): (Vec<_>, Vec<_>) = profiles.iter().cloned().zip(instances).partition(|(_, i)| leaves(i));
+    if stay.is_empty() {
+        return Err("the start would have no owner left".to_owned());
+    }
+    let paths = |list: Vec<(String, _)>| list.into_iter().map(|(path, _)| path).collect();
+    Ok((paths(stay), paths(gone)))
+}
+
 /// Programs by file name and their sha256, as `sha256sum` writes them.
 pub fn sums(text: &str) -> BTreeMap<String, String> {
     text.lines()
@@ -175,6 +210,8 @@ pub struct Release<'a> {
     pub launch: &'a Launch,
     /// The profiles of the new start, in the order of the old ones.
     pub selected: &'a [String],
+    /// Profiles of the old start that the new one leaves out.
+    pub dropped: &'a [String],
 }
 
 fn args<const N: usize>(words: [&str; N]) -> Vec<String> {
@@ -197,6 +234,7 @@ pub fn rollout_args(r: &Release) -> Vec<String> {
     for (old, new) in r.launch.profiles.iter().zip(r.selected).filter(|(old, new)| old != new) {
         out.extend(args(["--swap-owner-profile", &format!("{old}={new}")]));
     }
+    out.extend(r.dropped.iter().flat_map(|p| ["--drop-owner-profile".to_owned(), p.clone()]));
     out.extend(profile_args(r.selected));
     out
 }

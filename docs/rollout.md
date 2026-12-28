@@ -8,6 +8,10 @@ leads the work can run it as the ordinary user; nothing has to be prepared by ha
     herder-rollout apply [SHA]   # the same, one restart, the checks, the web UI
     herder-rollout back          # return to the version before, UI included
 
+`plan` and `apply` take `--drop-owner INSTANCE` (more than one is fine): the new start leaves that owner out. Its
+profile and database stay on disk, and `back` returns to the start line that had it. Without the option a rollout
+never loses an owner.
+
 Without SHA it takes the newest main whose whole `fleet-session.yml` run is green. A red or unfinished run
 installs nothing.
 

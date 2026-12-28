@@ -243,6 +243,25 @@ fn an_adapter_of_the_list_moves_after_the_restart_without_another_one() {
     assert!(said.contains(&format!("now running: {NEW}")), "the new version stays: {said}");
 }
 
+/// 28.12: an owner of a November trial could only leave the start by editing the drop-in, and the next rollout
+/// then refuses the edited file.
+#[test]
+fn a_named_owner_leaves_the_start_and_nobody_else() {
+    let m = Machine::new();
+    let (code, said) = m.run(&["apply", NEW, "--drop-owner", "own"]);
+    assert_eq!(code, 0, "{said}\n{}", m.calls());
+    let (calls, own) = (m.calls(), m.at("authority/own.json"));
+    let applied = calls.lines().find(|l| l.contains("rollout-rust-http") && l.ends_with("--apply")).unwrap();
+    assert!(applied.contains(&format!("--drop-owner-profile {} ", own.display())), "{applied}");
+    assert_eq!(applied.matches("--trusted-owner-profile").count(), 2, "{applied}");
+    assert!(own.exists(), "the profile stays for the way back");
+
+    let m = Machine::new();
+    let (code, said) = m.run(&["apply", "--drop-owner", "nobody"]);
+    assert!(code != 0 && said.contains("no owner of the start line is named nobody"), "{said}");
+    assert!(!m.calls().lines().any(|l| l.ends_with("--apply")), "nothing was restarted");
+}
+
 #[test]
 fn a_plan_or_a_red_build_never_restarts_and_a_failed_restart_is_reported() {
     let m = Machine::new();

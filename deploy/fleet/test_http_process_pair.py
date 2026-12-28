@@ -189,6 +189,27 @@ class PairRules(unittest.TestCase):
         self.assertTrue(pair.swapped_profiles_only([old], [new], [swap]))
         self.assertFalse(pair.swapped_profiles_only([old], [new], [swap._replace(same_instance=False)]))
 
+    def test_only_the_named_profile_may_leave_the_start(self):
+        a, b, c, b2 = "/auth/a.json", "/auth/b.json", "/auth/c.json", "/auth/b2.json"
+        launch = {"port": 18787, "profiles": [a, b, c], "auth_config": None, "web_root": "/web",
+                  "public_origin": "https://example.test", "process_config": None}
+        swap = pair.ProfileSwap(b, b2, True, True)
+        for name, selected, dropped, swaps, good in (
+                ("named", [a, b], [c], [], True),
+                ("named, beside a swap", [a, b2], [c], [swap], True),
+                ("not named", [a, b], [], [], False),
+                ("another one is missing", [a, c], [c], [], False),
+                ("named but kept", [a, b, c], [c], [], False),
+                ("never there", [a, b, c], ["/auth/x.json"], [], False),
+                ("named twice", [a, b], [c, c], [], False)):
+            with self.subTest(name):
+                change = dict(launch, profiles=selected)
+                if good:
+                    pair.preserve_launch_settings(launch, change, swaps=swaps, dropped=dropped)
+                else:
+                    with self.assertRaisesRegex(ValueError, "public_configuration_changed"):
+                        pair.preserve_launch_settings(launch, change, swaps=swaps, dropped=dropped)
+
     def test_named_profile_swap_replaces_exactly_the_named_pair(self):
         h = "c" * 64
         other = "/auth/profile-opencode-production.json"

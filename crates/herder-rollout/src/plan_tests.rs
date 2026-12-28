@@ -96,12 +96,50 @@ fn a_program_others_can_replace_is_named() {
 fn the_new_start_keeps_the_settings_and_names_each_changed_profile() {
     let l = launch(DROPIN).unwrap();
     let selected = ["/a.json".to_owned(), "/b2.json".to_owned()];
-    let r = Release { sha: NEW, previous: "b", unit: "h.service", catalog: "/c", launch: &l, selected: &selected };
+    let r = Release { sha: NEW, previous: "b", unit: "h.service", catalog: "/c", launch: &l, selected: &selected, dropped: &[] };
     let line = rollout_args(&r).join(" ");
     assert!(line.contains("--port 18787 --public-origin https://h --web-root /w"));
     assert!(line.ends_with("--swap-owner-profile /b.json=/b2.json --trusted-owner-profile /a.json --trusted-owner-profile /b2.json"));
     let line = build_args(&r, "/bin", "/in.json").join(" ");
     assert!(line.contains("--rust-binary /bin/herder-http --process-worker /bin/herder_process_worker --process-config /in.json"));
+}
+
+#[test]
+fn a_named_owner_leaves_the_start_and_the_script_is_told() {
+    let owners = [("/a.json", "chat"), ("/b.json", "trial")];
+    let asked = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    let mut l = launch(DROPIN).unwrap();
+    assert_eq!(drop_owners(&l.profiles, &owners.map(|(_, n)| Some(n.to_owned())), &asked(&["trial"])).unwrap(),
+        (vec!["/a.json".to_owned()], vec!["/b.json".to_owned()]));
+    for wrong in [asked(&["absent"]), asked(&["chat", "trial"])] {
+        assert!(drop_owners(&l.profiles, &owners.map(|(_, n)| Some(n.to_owned())), &wrong).is_err(), "{wrong:?}");
+    }
+    let dropped = vec![l.profiles.pop().unwrap()];
+    let selected = l.profiles.clone();
+    let r = Release { sha: NEW, previous: "b", unit: "h.service", catalog: "/c", launch: &l, selected: &selected, dropped: &dropped };
+    assert!(rollout_args(&r).join(" ").ends_with("--drop-owner-profile /b.json --trusted-owner-profile /a.json"));
+    assert!(!build_args(&r, "/bin", "/in.json").join(" ").contains("/b.json"));
+}
+
+#[test]
+fn the_command_line_is_an_action_a_version_and_owners_to_drop() {
+    for (line, expected) in [
+        ("status", Some(("status", None, vec![]))),
+        ("apply SHA", Some(("apply", Some(NEW), vec![]))),
+        ("apply SHA --drop-owner x --drop-owner y", Some(("apply", Some(NEW), vec!["x", "y"]))),
+        ("plan --drop-owner x", Some(("plan", None, vec!["x"]))),
+        ("back --drop-owner x", None),
+        ("apply --drop-owner", None),
+        ("apply short", None),
+        ("", None),
+    ] {
+        let line = line.replace("SHA", NEW);
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let expected = expected.map(|(action, sha, drop)| Asked {
+            action, sha, drop: drop.into_iter().map(str::to_owned).collect(),
+        });
+        assert_eq!(asked(&words), expected, "{line}");
+    }
 }
 
 #[test]

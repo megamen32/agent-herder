@@ -21,6 +21,8 @@ def add_arguments(parser) -> None:
     parser.add_argument("--add-owner-profile", dest="add_owner_profiles", action="append", type=Path)
     parser.add_argument("--swap-owner-profile", dest="swap_owner_profiles", action="append", metavar="OLD=NEW",
                         help="replace one owner profile by a content-addressed one of the same instance (named pair only)")
+    parser.add_argument("--drop-owner-profile", dest="drop_owner_profiles", action="append",
+                        help="leave this owner profile out of the start; its files stay (named path only)")
 
 
 def instance_of(data: bytes) -> str | None:
@@ -47,7 +49,7 @@ def swap_facts(old: str, new: str) -> pair.ProfileSwap:
         same_instance=instance_of(old_data) is not None and instance_of(old_data) == instance_of(new_data))
 
 
-def allowances(args) -> tuple[list[str], list[pair.ProfileSwap]]:
-    """What the operator explicitly allowed to differ in the owner-profile list: (appended, swapped)."""
+def allowances(args) -> tuple[list[str], list[pair.ProfileSwap], list[str]]:
+    """What the operator explicitly allowed to differ in the owner-profile list: (appended, swapped, dropped)."""
     swaps = [swap_facts(old, new) for old, new in pair.parse_swaps(getattr(args, "swap_owner_profiles", None))]
-    return pair.named_additions(args), swaps
+    return pair.named_additions(args), swaps, list(getattr(args, "drop_owner_profiles", None) or [])
