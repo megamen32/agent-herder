@@ -174,6 +174,7 @@ pub(super) struct Probe {
     pub(super) fail: bool,
     stopped: bool,
     pub(super) harness: &'static str,
+    asked: Option<std::sync::mpsc::Sender<()>>,
 }
 impl Probe {
     pub(super) fn new(profile: &str) -> Self {
@@ -184,6 +185,7 @@ impl Probe {
             fail: false,
             stopped: false,
             harness: "chatgpt",
+            asked: None,
         }
     }
 }
@@ -195,6 +197,9 @@ impl BoundedSessionProbe for Probe {
         self.harness
     }
     fn probe_session(&self, native_session_id: &str) -> Result<SessionSnapshot, ()> {
+        if let Some(asked) = &self.asked {
+            let _ = asked.send(());
+        }
         self.calls.set(self.calls.get() + 1);
         if self.fail {
             return Err(());
@@ -243,7 +248,7 @@ fn registration_waits_for_a_short_gate_writer_and_then_succeeds() {
                 workspace: None,
                 request_key: "bounded",
                 now: "now",
-                wait: std::time::Duration::from_millis(50),
+                wait: std::time::Duration::from_secs(5),
             },
         );
         result_tx.send(result).unwrap();
@@ -255,6 +260,48 @@ fn registration_waits_for_a_short_gate_writer_and_then_succeeds() {
     register.join().unwrap();
     holder.join().unwrap();
     assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn registration_gate_bound_returns_busy_when_writer_stays_held() {
+    let fixture = Fixture::new();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let gate = fixture.gate.clone();
+    let holder = std::thread::spawn(move || {
+        let file = OpenOptions::new().read(true).write(true).open(&gate).unwrap();
+        let meta = file.metadata().unwrap();
+        let guard = acquire_pinned(&gate, meta.dev(), meta.ino()).unwrap();
+        ready_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        drop(guard);
+    });
+    ready_rx.recv().unwrap();
+    let (asked_tx, asked_rx) = std::sync::mpsc::channel();
+    let db = fixture.db.clone();
+    let gate = fixture.gate.clone();
+    let register = std::thread::spawn(move || {
+        let authority = ScopedAuthority::new(db, gate, "authority".into()).unwrap();
+        let mut probe = Probe::new("profile");
+        probe.asked = Some(asked_tx);
+        authority.register_existing(
+            &identity("owner"),
+            &instance_grants("owner", probe.instance()),
+            &probe,
+            RegistrationRequest {
+                native_session_id: "native",
+                workspace: None,
+                request_key: "bounded",
+                now: "now",
+                wait: std::time::Duration::from_millis(50),
+            },
+        )
+    });
+    asked_rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+    let result = register.join().unwrap();
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(matches!(result, Err(RegistrationError::Gate(GateError::Busy))));
 }
 
 #[test]
@@ -389,7 +436,7 @@ fn registration_rejects_ungranted_callers_bad_ids_and_reused_key_changes() {
         native_session_id: "native",
         workspace: None,
         request_key: "first",
-        now: "now",, wait: std::time::Duration::ZERO };
+        now: "now", wait: std::time::Duration::ZERO };
     assert_eq!(
         f.authority()
             .register_existing(&identity("owner"), &[], &probe, request()),
@@ -405,7 +452,7 @@ fn registration_rejects_ungranted_callers_bad_ids_and_reused_key_changes() {
                 &probe,
                 RegistrationRequest {
                     native_session_id: native,
-                    ..request(), wait: std::time::Duration::ZERO }
+                    ..request() }
             ),
             Err(RegistrationError::InvalidInput)
         );

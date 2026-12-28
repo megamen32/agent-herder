@@ -114,7 +114,7 @@ use super::*;
             resource: PrivateResource::Resource(format!("instance:{}", serde_json::to_string(&f.policy.instance).unwrap())),
         }], &Probe(f.policy.instance.clone(), harness), RegistrationRequest {
             native_session_id: "native-owned", workspace: None,
-            request_key, now: "now",, wait: std::time::Duration::ZERO }).expect("isolated native registration");
+            request_key, now: "now", wait: std::time::Duration::ZERO }).expect("isolated native registration");
         let address = registered.address;
         let session = SessionRef(registered.session_ref);
         assert_eq!(f.policy.membership_source(&read_store(&f.policy).unwrap(), &session).unwrap(),
