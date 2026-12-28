@@ -10,13 +10,10 @@ use crate::application::coordination::first_answer::{askable, is_answered};
 use crate::application::claude_web_parent::session_refused;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// A member that was told of a letter but has not read it is woken again only
-/// for a newer letter and not sooner than this. That holds back only letters
-/// which are too long for the notice, since it can merely name them again.
-pub const REWAKE_MS: i64 = 60 * 60 * 1000;
-
-/// Letter text in one notice, in characters.
-pub const FULL_CHARS: usize = 4096;
+/// Letter text in one notice, in characters: the longest letter that
+/// `mailbox_post` takes fits. A long letter costs its reader far less than one
+/// more call, or a second letter with what the first left out.
+pub const FULL_CHARS: usize = super::model::MAX_TEXT_BYTES;
 
 /// Delays after a failed delivery; then the wake is given up and recorded.
 const RETRY_MS: [i64; 5] = [60_000, 300_000, 900_000, 1_800_000, 3_600_000];
@@ -29,8 +26,8 @@ pub const OUTCOME_UNKNOWN: &str = "outcome_unknown";
 pub struct Waits {
     /// When the oldest of them was written.
     pub since_ms: i64,
-    /// Nobody waits for any of them, so they do not start a turn even in a
-    /// chat that is still warm.
+    /// None of them wakes anyone, not even a chat that is still warm. `false`:
+    /// questions that a cheap model may try while the chat is cold.
     pub news: bool,
 }
 
@@ -79,7 +76,7 @@ pub fn due_wakes(channel: &Channel, now_ms: i64) -> Vec<Wake> {
             let session = member.session.as_deref().filter(|s| !s.is_empty())?;
             let me = member.from.as_str();
             let sharing = sessions.get(&canonical(session)).map_or(&[][..], Vec::as_slice);
-            let (woken, woken_at) = channel.woken.get(me).copied().unwrap_or((0, 0));
+            let woken = channel.woken.get(me).map_or(0, |(up_to, _)| *up_to);
             let given = channel.given.get(me);
             let (told, letters): (Vec<&Post>, Vec<&Post>) = unread_for(channel, me, now_ms)
                 .into_iter()
@@ -92,10 +89,6 @@ pub fn due_wakes(channel: &Channel, now_ms: i64) -> Vec<Wake> {
                 .into_iter()
                 .filter(|post| !given.is_some_and(|given| given.contains_key(&post.seq)))
                 .collect();
-            let shown = letters.iter().any(|post| post.text.chars().count() <= FULL_CHARS);
-            if refused.is_none() && !shown && !ungiven.is_empty() && now_ms < woken_at.saturating_add(REWAKE_MS) {
-                return None;
-            }
             let up_to = letters.last()?.seq;
             // The refused letters go again; those an earlier notice covered do not.
             let again = ungiven.into_iter().filter(|post| refused.is_some_and(|refusal| post.seq > refusal.after));
@@ -127,21 +120,22 @@ pub fn due_wakes(channel: &Channel, now_ms: i64) -> Vec<Wake> {
         .collect()
 }
 
-/// Whether `post` answers a letter of `me` that was more than news. Then `me`
-/// may be waiting for it, whatever its tag: "I start after your report".
+/// Whether `post` answers a question of `me`, who stands still until then.
 fn awaited(channel: &Channel, me: &str, post: &Post) -> bool {
     let mut answered = channel.posts.iter().filter(|known| Some(known.seq) == post.reply_to && known.from == me);
-    answered.any(|known| !known.tag.is_some_and(Tag::folds))
+    answered.any(|known| known.tag == Some(Tag::Question))
 }
 
+/// The owner, 28.12: only a breakage and a question that stops somebody's work
+/// wake a chat, and the answer to such a question. Every other letter waits for
+/// one of these, a letter without a tag as well.
 pub fn can_wait(channel: &Channel, me: &str, post: &Post) -> bool {
-    is_news(channel, me, post) || (post.tag.is_some_and(Tag::can_wait) && !awaited(channel, me, post))
-}
-
-/// A report or a log nobody waits for, or a question that is answered already.
-fn is_news(channel: &Channel, me: &str, post: &Post) -> bool {
-    let settled = post.tag == Some(Tag::Question) && is_answered(channel, post.seq);
-    settled || (post.tag.is_some_and(Tag::folds) && !awaited(channel, me, post))
+    let wakes = match post.tag {
+        Some(Tag::Important) => true,
+        Some(Tag::Question) => !is_answered(channel, post.seq),
+        Some(Tag::Report | Tag::Log) | None => false,
+    };
+    !wakes && !awaited(channel, me, post)
 }
 
 /// `None` when a letter cannot wait or nobody knows how long it already does.
@@ -153,7 +147,7 @@ fn waits(channel: &Channel, me: &str, letters: &[&Post]) -> Option<Waits> {
     let times: Option<Vec<i64>> = letters.iter().map(|post| Some(written(post)?.timestamp_millis())).collect();
     Some(Waits {
         since_ms: times?.into_iter().min()?,
-        news: letters.iter().all(|post| is_news(channel, me, post)),
+        news: true,
     })
 }
 

@@ -67,7 +67,7 @@ fn a_cursor_after_given_letters_and_letters_to_others_marks_what_it_shows() {
     assert!(!marks(&lines(r#","given":[1]"#, "")), "letter 2 is for everyone");
 }
 
-/// 1 log, 2 plain, 3 report to b, 4 log, 5 plan, 6 log.
+/// 1 log, 2 plain, 3 report to b, 4 log, 5 question, 6 plan, which is a log.
 fn tagged() -> Channel {
     let line = |tag: &str, to: &str| format!("{{\"from\":\"a\",\"text\":\"x\"{tag}{to}}}\n");
     let tag = |name: &str| format!(",\"tag\":\"{name}\"");
@@ -77,8 +77,8 @@ fn tagged() -> Channel {
             line("", ""),
             line(&tag("отчёт"), ",\"to\":[\"b\"]"),
             line(&tag("log"), ""),
+            line(&tag("вопрос"), ""),
             line(&tag("план"), ""),
-            line(&tag("log"), ""),
         ]
         .concat(),
     )

@@ -37,21 +37,10 @@ fn only_a_called_member_with_a_session_is_woken() {
 }
 
 #[test]
-fn one_wake_until_read_or_an_hour() {
-    let long = TO_B.replace("\"x\"", &format!("\"{}\"", "я".repeat(FULL_CHARS + 1)));
+fn one_wake_for_one_letter() {
     assert_eq!(wakes(&[JOIN, TO_B, WOKEN], 2000), vec![]);
-    assert_eq!(
-        wakes(&[JOIN, TO_B, WOKEN, &long], 2000),
-        vec![],
-        "not read yet, and this one cannot be shown either"
-    );
     assert_eq!(wakes(&[JOIN, TO_B, WOKEN, READ, TO_B], 2000)[0].1, 2);
-    assert_eq!(wakes(&[JOIN, TO_B, WOKEN, &long], 1000 + REWAKE_MS)[0].1, 2);
-    assert_eq!(
-        wakes(&[JOIN, TO_B, WOKEN], 1000 + REWAKE_MS),
-        vec![],
-        "same letter"
-    );
+    assert_eq!(wakes(&[JOIN, TO_B, WOKEN, TO_B], 2000)[0].1, 2);
     assert_eq!(wakes(&[JOIN, TO_B, READ], 0), vec![], "already read");
 }
 
@@ -142,37 +131,27 @@ fn a_retry_waits_for_its_time() {
 }
 
 #[test]
-fn only_letters_nobody_waits_for_can_wait() {
-    let since = |lines: &[&str]| due_wakes(&fold(&lines.join("\n")), 0)[0].waits.map(|waits| waits.since_ms);
+fn only_a_breakage_a_question_and_its_answer_wake() {
+    let waits = |lines: &[&str]| {
+        let waits = due_wakes(&fold(&lines.join("\n")), 0)[0].waits;
+        assert!(waits.is_none_or(|waits| waits.news));
+        waits.map(|waits| waits.since_ms)
+    };
     let letter = |tag: &str, at: &str| {
         format!(r#"{{"from":"a","text":"x","to":["b"],"tag":"{tag}","at":"1970-01-01T00:00:0{at}Z"}}"#)
     };
-    for (tag, waits) in [("report", true), ("plan", true), ("log", true), ("question", false), ("important", false), ("", false)] {
-        assert_eq!(since(&[JOIN, &letter(tag, "2")]).is_some(), waits, "{tag}");
+    for (tag, wakes) in [("question", true), ("important", true), ("report", false), ("plan", false), ("log", false), ("", false)] {
+        assert_eq!(waits(&[JOIN, &letter(tag, "2")]).is_none(), wakes, "{tag}");
     }
-    assert_eq!(since(&[JOIN, &letter("plan", "3"), &letter("report", "2")]), Some(2000), "the oldest counts");
-    assert_eq!(since(&[JOIN, &letter("report", "2"), &letter("question", "3")]), None, "all go with the question");
-    assert_eq!(since(&[JOIN, &letter("report", "2").replace("at", "when")]), None, "of unknown age");
+    assert_eq!(waits(&[JOIN, &letter("plan", "3"), &letter("report", "2")]), Some(2000), "the oldest counts");
+    assert_eq!(waits(&[JOIN, &letter("report", "2"), &letter("question", "3")]), None, "all go with the question");
+    assert_eq!(waits(&[JOIN, &letter("report", "2").replace("at", "when")]), None, "of unknown age");
     let asked = |tag: &str| format!(r#"{{"from":"b","text":"?","to":["a"],"tag":"{tag}"}}"#);
-    let answer = letter("report", "2").replace("\"text\"", "\"replyTo\":1,\"text\"");
-    for tag in ["question", "important", "plan", ""] {
-        assert_eq!(since(&[JOIN, &asked(tag), &answer]), None, "b may wait for the answer to its {tag}");
+    for tag in ["report", "log", ""] {
+        let answer = letter(tag, "2").replace("\"text\"", "\"replyTo\":1,\"text\"");
+        assert_eq!(waits(&[JOIN, &asked("question"), &answer]), None, "b stands still until this {tag}");
+        for told in ["important", "plan", "report", ""] {
+            assert_eq!(waits(&[JOIN, &asked(told), &answer]), Some(2000), "b did not ask by its {told}");
+        }
     }
-    for tag in ["report", "log"] {
-        assert_eq!(since(&[JOIN, &asked(tag), &answer]), Some(2000), "nobody waits after a {tag}");
-    }
-}
-
-#[test]
-fn only_reports_and_logs_are_news() {
-    let news = |tags: &[&str]| {
-        let letters = tags.iter().map(|tag| {
-            format!(r#"{{"from":"a","text":"x","to":["b"],"tag":"{tag}","at":"1970-01-01T00:00:01Z"}}"#)
-        });
-        let lines: Vec<String> = [JOIN.to_owned()].into_iter().chain(letters).collect();
-        due_wakes(&fold(&lines.join("\n")), 0)[0].waits.map(|waits| waits.news)
-    };
-    assert_eq!(news(&["report", "log"]), Some(true));
-    assert_eq!(news(&["report", "plan"]), Some(false), "a plan may need an objection");
-    assert_eq!(news(&["report", "important"]), None);
 }

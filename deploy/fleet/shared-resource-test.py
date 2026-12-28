@@ -105,7 +105,7 @@ class Rollout(unittest.TestCase):
             lease, topic = root / "leases/herder-restart.lease", root / "mail/topics/agents.jsonl"
             with s.occupied(root, args):
                 self.assertIn(f"rollout-{UNIT}-{os.getpid()}", lease.read_text())
-                self.assertIn("выкат agent-herder.service aaaaaaaa → bbbbbbbb", topic.read_text())
+                self.assertIn("выкат agent-herder.service aaaaaaaa → bbbbbbbb; вернуть: herder-rollout back", topic.read_text())
                 self.assertIn("rollout-", s.planned(args)["occupied"])
             self.assertEqual(lease.read_text(), "")
             self.assertEqual(s.planned(args), {})

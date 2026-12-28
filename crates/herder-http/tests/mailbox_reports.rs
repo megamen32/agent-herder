@@ -1,5 +1,6 @@
-//! The owner's decision of 27.12: a report wakes nobody. It comes with the next
-//! letter that does wake, unless its reader waits for it.
+//! The owner's decision of 28.12: only a breakage (`important`) and a question
+//! wake, and the answer to a question. Every other letter comes with the next
+//! one that does.
 
 use herder::application::{
     coordination::{
@@ -87,19 +88,47 @@ async fn a_report_wakes_nobody_and_comes_with_the_next_letter_that_does() {
     }
 }
 
-/// k3s #153, 27.12: "the next one starts after the report of the one before".
+/// bezhands #491-#510, 28.12: "I start now, do not touch it until I report" woke
+/// three chats, and so did a letter without a tag.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_report_that_answers_what_its_reader_wrote_wakes_the_reader() {
-    for tag in ["question", "important", "plan"] {
-        let mut mail = Mail::new();
-        let asked = mail.letter("warm", "a", tag, "I start after your report", None);
-        mail.letter("a", "warm", "report", "done, go on", Some(asked));
-        assert_eq!(mail.delivered().await.len(), 1, "{tag}");
-    }
+async fn a_plan_or_a_letter_without_a_tag_wakes_nobody() {
     let mut mail = Mail::new();
-    let told = mail.letter("warm", "a", "report", "rolled out", None);
-    mail.letter("a", "warm", "report", "thanks", Some(told));
-    assert_eq!(mail.delivered().await, [], "a report about a report");
+    let letter = |tag: Value| json!({"topic":"t","me":"a","to":["warm"],"tag":tag,"text":"I start now"});
+    for tag in [json!("plan"), Value::Null, json!("urgent")] {
+        let sent = mail.call("mailbox_post", letter(tag.clone()));
+        assert!(sent["mayWait"].is_string(), "the writer hears of it: {tag} {sent}");
+    }
+    assert_eq!(mail.delivered().await, []);
+    assert!(mail.call("mailbox_post", letter(json!("question")))["mayWait"].is_null());
+    assert_eq!(mail.delivered().await.len(), 1);
+}
+
+/// Whoever asked stands still until the answer comes, whatever its tag.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_answer_to_a_question_wakes_like_a_question() {
+    for (asked, answered, woken) in [
+        ("question", "report", 1),
+        ("question", "", 1),
+        ("important", "report", 0),
+        ("plan", "report", 0),
+        ("report", "report", 0),
+    ] {
+        let mut mail = Mail::new();
+        let first = mail.letter("warm", "a", asked, "how?", None);
+        mail.letter("a", "warm", answered, "so", Some(first));
+        assert_eq!(mail.delivered().await.len(), woken, "{asked} {answered}");
+    }
+}
+
+/// The owner, 28.12: a letter should carry its whole context, so it must not
+/// cost its reader one more call.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_longest_letter_comes_in_full() {
+    let mut mail = Mail::new();
+    let text = "ж".repeat(8 * 1024);
+    mail.letter("a", "warm", "question", &text, None);
+    let sent = mail.delivered().await;
+    assert!(sent[0].1.contains(&text));
 }
 
 /// k3s #154, #157 and #161, 27.12: a letter that came in a notice, then a read

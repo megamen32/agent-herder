@@ -36,7 +36,7 @@ pub fn advice(resource: &str, answer: &Value) -> Option<String> {
     let reason = purpose(holder).map(|p| format!(" ({p})")).unwrap_or_default();
     Some(format!(
         "{resource} is taken by {} until {}{}{reason}. This is a warning, not a lock: \
-write to them in the mailbox, or go ahead if your work cannot wait.",
+do other work meanwhile, or go ahead if yours cannot wait; no letter is needed.",
         holder["session_id"].as_str().unwrap_or("?"),
         until(holder),
         sooner(holder, "or as soon as this ends:"),
@@ -54,7 +54,7 @@ pub fn letter(resource: &str, answer: &Value) -> Option<Value> {
     let reason = purpose(answer).unwrap_or("причина не указана");
     Some(json!({
         "topic": TOPIC,
-        "tag": "plan",
+        "tag": "log",
         "me": super::turn::member(holder),
         "nonce": format!("lease:{queue_id}"),
         "text": format!("Занял {resource} до {}{}: {reason}. Это предупреждение, не запрет.",

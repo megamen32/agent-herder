@@ -215,7 +215,7 @@ mod tests {
         let with = |line: &str| wake(&format!("{TOPIC}\n{line}")).asks;
         assert_eq!(with(r#"{"from":"c","text":"x","to":["b"],"tag":"report","at":"1970-01-01T00:00:03Z"}"#), [1]);
         assert_eq!(with(r#"{"from":"c","text":"x","to":["b"],"tag":"important"}"#), [0u64; 0], "it wakes b anyway");
-        assert_eq!(with(r#"{"from":"c","text":"x","to":["b"]}"#), [0u64; 0]);
+        assert_eq!(with(r#"{"from":"c","text":"x","to":["b"]}"#), [1], "it wakes nobody");
     }
 
     #[test]

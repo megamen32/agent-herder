@@ -15,6 +15,11 @@ pub struct Notice {
     pub given: Vec<u64>,
 }
 
+/// Of that, for letters that nobody has to read.
+const NEWS_CHARS: usize = 4096;
+/// What quoting adds to a line.
+const QUOTE: usize = 2;
+
 /// The letters that fit into one notice, the weightiest first.
 fn fitting(letters: &[Post]) -> Vec<u64> {
     let weight = |post: &Post| match post.tag {
@@ -24,13 +29,16 @@ fn fitting(letters: &[Post]) -> Vec<u64> {
     };
     let mut order: Vec<&Post> = letters.iter().collect();
     order.sort_by_key(|post| (weight(post), post.seq));
-    let mut left = FULL_CHARS;
+    let (mut left, mut news) = (FULL_CHARS, NEWS_CHARS);
     let mut given: Vec<u64> = order
         .into_iter()
         .filter(|post| {
-            let size = post.text.chars().count();
-            let fits = size <= left;
+            // As the notice shows it: ChatGPT takes 24,000 characters.
+            let size = quoted(&post.text).chars().count().saturating_sub(QUOTE);
+            let folds = post.tag.is_some_and(Tag::folds);
+            let fits = size <= left && (!folds || size <= news);
             left -= if fits { size } else { 0 };
+            news -= if fits && folds { size } else { 0 };
             fits
         })
         .map(|post| post.seq)
@@ -145,11 +153,13 @@ mod tests {
         assert!(long.given.is_empty() && !long.text.contains("яя"));
         assert!(long.text.contains("#1 from a1. Read: mailbox_read"), "{}", long.text);
         assert!(!long.text.contains("Answer k3s#"), "it must be read first");
-        let big = |seq, tag| letter(seq, tag, "x".repeat(3000));
+        let big = |seq, tag| letter(seq, tag, "x".repeat(9000));
         let few = vec![big(1, Some(Tag::Log)), big(2, None), big(3, Some(Tag::Important)), letter(4, None, "y".into())];
         let Notice { text, given } = shown(few);
         assert_eq!(given, [3, 4], "the weightiest first, then what still fits");
         assert!(text.contains("Too long to show here: #2 from a2. Read"), "{text}");
+        let news = |size| shown(vec![big(1, None), letter(2, Some(Tag::Report), "x".repeat(size))]).given;
+        assert_eq!((news(NEWS_CHARS), news(NEWS_CHARS + 1)), (vec![1, 2], vec![1]), "what nobody must read stays short");
         assert!(text.contains("no need to read them unless your work depends on one: #1 from a1 [log]."), "{text}");
     }
 }
