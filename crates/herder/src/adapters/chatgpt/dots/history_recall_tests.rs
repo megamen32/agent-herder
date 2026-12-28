@@ -33,11 +33,13 @@ fn child_answers_do_not_take_room_slots_even_after_recall() {
     first["items"][2]["reply_root_message_id"] = json!(id(1));
     first["items"][3]["reply_root_message_id"] = json!(id(2));
     let saved = start(&first, 4).remember().unwrap();
+    let mut newest = page(4..=4);
+    newest["items"][0]["reply_root_message_id"] = json!(id(2));
     for (roots, expected) in [
         (vec![], vec![3,4]), (vec![id(1)], vec![2,4]),
         (vec![id(2)], vec![2,3]), (vec![id(1),id(2)], vec![1,2]),
     ] {
-        let mut history = start(&json!({"items":[first["items"][3]]}), 2);
+        let mut history = start(&newest, 2);
         history.exclude_children(&roots);
         history.recall(&saved);
         assert_eq!(ids(history), expected.into_iter().map(id).collect::<Vec<_>>());
