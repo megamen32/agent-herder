@@ -115,7 +115,8 @@ async fn mounted_owner_settings() {
     let endpoint = format!("{origin}/api/settings/worker-models");
     let wanted = json!({"sizes":{"S":["Dot"]},"off":["Dot"],"parallel":3,
         "projects":{"x":{"without":["GPT"]},"plan":{"handOut":true,"parallel":2}},
-        "places":{"Dot":{"instance":"oc","model":"unknown/dot"}}});
+        "places":{"Dot":{"instance":"oc","model":"unknown/dot"},"Luna":{"instance":"oc","model":"opencodex/gpt-6-luna"}},
+        "notes":{"Advice":"  only by hand  ","Blank":" "}});
     let put = || client.put(&endpoint).json(&wanted);
     assert_eq!(put().send().await.unwrap().status(), 403);
     let response = put().header("Origin", &origin).send().await.unwrap();
@@ -127,16 +128,23 @@ async fn mounted_owner_settings() {
     assert!(read["models"]["projects"]["plan"].get("handOut").is_none());
     assert_eq!(read["knownProjects"]["plan"]["openSized"], 0);
     assert_eq!(read["models"]["projects"]["x"]["without"], json!(["GPT"]));
+    assert_eq!(read["models"]["notes"], json!({"Advice":"only by hand"}));
     assert!(root.path().join(".local/state/agent-herder/channels/worker-models.json").is_file());
 
     let cached = root.path().join(".local/state/agent-herder/channels/worker-limits.json");
     std::fs::write(&cached, json!({"checkedAt":"fixture","limits":{"opencodex/astra":{
         "remainingPercent":82,"window":"weekly","itemPercent":0.17}}}).to_string()).unwrap();
+    // Rows of the Arena agent rating as the price file on disk has them.
+    std::fs::write(root.path().join(".local/state/agent-herder/channels/worker-prices.json"), json!({"models":{
+        "openai/gpt-6-luna":{"arena_agent":{"rank":48,"of":81,"score":-0.007,"effort":"Max","variants":[
+            {"effort":"Max","rank":48,"score":-0.007},{"effort":"Medium","rank":61,"score":-0.05},{"effort":"Low","rank":66,"score":-0.06}]}}}})
+        .to_string()).unwrap();
     let limits = format!("{endpoint}/limits");
     let response = client.get(&limits).send().await.unwrap();
     assert_eq!(response.status(), 200);
     let snapshot = response.json::<serde_json::Value>().await.unwrap();
     assert_eq!(snapshot["limits"], json!({}));
+    assert_eq!(snapshot["strength"], json!({"Luna":{"rank":66,"of":81,"effort":"low","ours":null}}));
     assert!(snapshot["checkedAt"].is_string());
     assert_eq!(client.get(&limits).send().await.unwrap().json::<serde_json::Value>().await.unwrap(), snapshot);
 
