@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Прогресс пастуха</title>
+<style>
+:root{color-scheme:light dark;--panel:light-dark(#fff,#24211e);--ink:light-dark(#171513,#f1ede7);--dim:light-dark(#625c54,#aca49a);--line:light-dark(#d3cec6,#3d3833);--hot:light-dark(#c8371e,#ff7358)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:transparent;color:var(--ink);font:16px/1.45 var(--font-sans,system-ui),sans-serif;overflow-x:clip}
+main{max-width:980px;margin:auto;padding:14px 12px 18px}
+header{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:end;justify-content:space-between;margin-bottom:16px}
+h1{font-size:clamp(20px,4vw,24px);line-height:1.1;margin:0;text-wrap:balance}
+h2{font-size:18px;margin:26px 0 8px}
+p{margin:4px 0}.dim{color:var(--dim);font-size:14px}
+select,button{font:inherit;min-height:44px;padding:0 12px;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--ink);max-width:100%}
+button{cursor:pointer}:focus-visible{outline:3px solid var(--hot);outline-offset:2px}
+ul{list-style:none;margin:0;padding:0;background:var(--panel);border:1px solid var(--line);border-radius:8px}
+li{padding:13px 16px;border-top:1px solid var(--line)}li:first-child{border-top:0}
+.top{display:flex;flex-wrap:wrap;gap:2px 12px;justify-content:space-between}
+b{font-weight:700;overflow-wrap:anywhere}.what{font-size:14px;color:var(--dim);overflow-wrap:anywhere}
+.what.two{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+ol{display:grid;grid-template-columns:repeat(4,1fr);list-style:none;margin:12px 0 2px;padding:0;font-size:13px;color:var(--dim)}
+ol li{border:0;padding:12px 4px 0 0;position:relative}
+ol li::before{content:"";position:absolute;top:3px;left:0;right:0;height:4px;background:var(--line)}
+ol li::after{content:"";position:absolute;top:0;left:0;width:10px;height:10px;border-radius:50%;background:var(--line)}
+ol .past::before,ol .past::after{background:var(--ink)}
+ol .now{color:var(--ink);font-weight:600}ol .now::after{background:var(--hot);box-shadow:0 0 0 4px color-mix(in srgb,var(--hot) 25%,transparent)}
+ol li:last-child::before{display:none}
+.warn{color:var(--hot);font-weight:600}a{color:inherit}
+#done{margin-top:26px}details{margin-top:18px}summary{font-size:18px;font-weight:700;min-height:44px;padding:9px 0;cursor:pointer}
+</style></head><body><main>
+<header><div><h1 id="head" aria-live="polite">Спрашиваю пастуха…</h1><p class="dim" id="fresh"></p></div>
+<select id="project" aria-label="Проект"><option value="">Все проекты</option></select></header>
+<p id="problem" class="warn" role="status"></p>
+<div id="board"></div>
+<section id="done"><button id="showDone" type="button">Показать готовое за сегодня</button><p class="dim" id="doneSaid" role="status"></p><div id="doneList"></div></section>
+</main>
+<script>
+/* pure:start — данные на входе, вид на выходе; без сети, часов и DOM */
+const HANDS = "herder-hands-";
+const STEPS = ["Взято", "Пишет код", "Проверки PR", "Готово"];
+const arr = x => Array.isArray(x) ? x : [];
+const firstLine = text => String(text || "").split("\n").find(l => l.trim())?.replace(/^(Goal|Цель):\s*/i, "").trim().slice(0, 220) || "";
+const askOf = p => {
+  const text = p?.kind === "agent.ask" ? String(p.args?.prompt || "") : "";
+  const m = /^(\S+): you do this one item of the shared list "([^"]+)"/.exec(text);
+  if (!m) return null;
+  const repair = /\n(PR conflict|Failed checks):\n/.test(text.slice(-6000));
+  return { key: m[2] + "/" + m[1], model: [p.args.model, p.args.instance].find(Boolean) || "", repair,
+    again: text.includes("\n\nThe previous try did not finish it: "), pr: repair ? prOf(text.slice(-6000)) : "" };
+};
+const prOf = text => (String(text || "").match(/https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/g) || []).pop() || "";
+const workflowOf = run => run.metadata?.workflow_name || run.metadata?.workflow || "без названия";
+const REASONS = [["off for this project", "раздача выключена для проекта"], ["No folder", "не указана папка проекта"],
+  ["Folder not found", "папка проекта не найдена"], ["No model", "нет доступной модели"]];
+const reasonOf = text => text ? (REASONS.find(([en]) => String(text).includes(en)) || [0, String(text)])[1] : "";
+function ago(ms) {
+  const m = Math.max(0, Math.floor(ms / 60000));
+  return m < 1 ? "только что" : m < 60 ? m + " мин" : m < 1440 ? Math.floor(m / 60) + " ч " + m % 60 + " мин" : Math.floor(m / 1440) + " дн";
+}
+function plural(n, one, few, many) {
+  const d = n % 10, h = n % 100;
+  return n + " " + (d === 1 && h !== 11 ? one : d > 1 && d < 5 && (h < 12 || h > 14) ? few : many);
+}
+function view(tasks, waiting, running, failed, now, project) {
+  const live = [...arr(waiting), ...arr(running)];
+  const asks = new Map(), others = new Map();
+  let following = 0;
+  for (const run of live) {
+    const mine = workflowOf(run) === "hand-out";
+    if (!mine) others.set(run.id, { name: workflowOf(run), age: ago(now - run.created_at_ms) });
+    else for (const p of arr(run.metadata?.pending)) {
+      const ask = askOf(p);
+      if (ask) asks.set(ask.key, { ...ask, since: run.created_at_ms });
+      else if (p.kind !== "agent.ask") following++;
+    }
+  }
+  if (arr(running).some(r => workflowOf(r) === "hand-out")) following++;
+  const all = arr(tasks), open = new Set(all.map(t => t.topic + "/" + t.id));
+  const row = t => ({ id: t.id, topic: t.topic, what: firstLine(t.text), note: firstLine(t.note), age: ago(now - Date.parse(t.at)) });
+  const out = { work: [], queue: [], stuck: [], others: [...others.values()], failed: [], topics: [] };
+  for (const t of all) {
+    const held = t.state === "active" && String(t.assignee || "").startsWith(HANDS);
+    const dealt = held || t.size || arr(t.models).length || arr(t.after).length || t.needsOwner;
+    if (!dealt) continue;
+    if (!out.topics.includes(t.topic)) out.topics.push(t.topic);
+    if (project && t.topic !== project) continue;
+    if (held) {
+      const ask = asks.get(t.topic + "/" + t.id);
+      const fresh = now - Date.parse(t.at) < 5 * 60000;
+      const [step, said, warn] = ask ? [1, ask.repair ? "чинит замечания к PR" : ask.again ? "вторая попытка" : "", false]
+        : following ? [2, "", false] : fresh ? [0, "", false] : [2, "запуск не найден, похоже, оборвался", true];
+      out.work.push({ ...row(t), step, said, warn, model: ask?.model || "", pr: ask?.pr || "", age: ago(now - (ask?.since ?? Date.parse(t.at))) });
+    } else if (t.needsOwner) out.stuck.push({ ...row(t), why: "ждёт вашего решения" });
+    else if (t.state === "blocked") out.stuck.push({ ...row(t), why: "вернулось без результата" });
+    else if (t.state === "open") {
+      const before = arr(t.after).filter(id => open.has(t.topic + "/" + id));
+      const why = t.standing === "later" ? "отложено" : before.length ? "после: " + before.join(", ")
+        : reasonOf(t.notStarted) || (t.size ? "следующее свободное место" : "ждёт " + (t.assignee || "исполнителя"));
+      out.queue.push({ ...row(t), why });
+    }
+  }
+  out.failed = arr(failed).filter(r => now - r.updated_at_ms < 864e5)
+    .map(r => ({ name: workflowOf(r), age: ago(now - r.updated_at_ms), error: firstLine(r.error) }));
+  return out;
+}
+function headline(v) {
+  const parts = [plural(v.work.length, "дело", "дела", "дел") + " в работе"];
+  if (v.queue.length) parts.push(v.queue.length + " в очереди");
+  if (v.stuck.length) parts.push(plural(v.stuck.length, "застряло", "застряли", "застряли"));
+  return parts.join(", ");
+}
+function doneToday(tasks, midnight) {
+  return arr(tasks).filter(t => t.state === "done" && Date.parse(t.at) >= midnight)
+    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
+    .map(t => ({ id: t.id, topic: t.topic, what: firstLine(t.text), pr: prOf(t.note), at: Date.parse(t.at) }));
+}
+/* Несколько хозяев сценариев: пастух не выбирает сам, а называет их в отказе. */
+const hostsOf = answer => arr(answer?.candidates).map(c => c.instance_ref).filter(Boolean);
+/* Ответ инструмента приходит структурой или её же текстом. */
+function dataOf(result) {
+  if (result?.structuredContent) return result.structuredContent;
+  const text = arr(result?.content).find(c => c.type === "text")?.text;
+  try { return JSON.parse(text); } catch { return { message: text }; }
+}
+/* pure:end */
+</script>
+<script>
+{
+const EVERY = 60000;
+const $ = id => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const got = {}, bad = {};
+let project = "", topics = [], stamp = 0, hosts = null;
+
+/* Мост MCP Apps (io.modelcontextprotocol/ui, 2026-01-26): JSON-RPC с чатом через postMessage. */
+let nextId = 1;
+const waits = new Map();
+const send = message => window.parent.postMessage({ jsonrpc: "2.0", ...message }, "*");
+const notify = (method, params = {}) => send({ method, params });
+const ask = (method, params) => new Promise((resolve, reject) => {
+  const id = nextId++;
+  const timer = setTimeout(() => { waits.delete(id); reject(new Error("нет ответа 45 секунд")); }, 45000);
+  waits.set(id, { resolve, reject, timer });
+  send({ id, method, params });
+});
+const paint = context => {
+  if (context?.theme) document.documentElement.dataset.theme = context.theme;
+  const font = context?.styles?.variables?.["--font-sans"];
+  if (font) document.documentElement.style.setProperty("--font-sans", font);
+};
+const HEARD = {
+  "ui/notifications/tool-input": p => { if (p.arguments?.topic) { project = String(p.arguments.topic); draw(); } },
+  "ui/notifications/host-context-changed": paint,
+};
+window.addEventListener("message", event => {
+  if (event.source !== window.parent || event.data?.jsonrpc !== "2.0") return;
+  const { id, method, params, result, error } = event.data;
+  if (method) {
+    HEARD[method]?.(params || {});
+    if (id !== undefined) {
+      if (method === "ui/resource-teardown") clearInterval(ticking);
+      if (method === "ui/resource-teardown" || method === "ping") send({ id, result: {} });
+      else send({ id, error: { code: -32601, message: "Method not found" } });
+    }
+    return;
+  }
+  const wait = waits.get(id);
+  if (!wait) return;
+  waits.delete(id); clearTimeout(wait.timer);
+  if (error) wait.reject(new Error(error.message || "ошибка")); else wait.resolve(result);
+});
+/* Отказ инструмента остаётся данными: в нём названы хозяева сценариев. */
+const call = async (name, args) => { const r = await ask("tools/call", { name, arguments: args }); return { failed: r?.isError === true, data: dataOf(r) }; };
+
+const line = (r, right) => {
+  const li = el("li"), top = el("div", "top");
+  top.append(el("b", "", r.id || r.name), el("span", "dim", right));
+  li.append(top);
+  if (r.what) { const w = el("div", "what two", r.what); w.title = r.what; li.append(w); }
+  return li;
+};
+const link = url => { const a = el("a", "", "PR " + url.split("/").pop()); a.href = url; a.target = "_blank"; a.rel = "noopener"; a.addEventListener("click", e => { e.preventDefault(); ask("ui/open-link", { url }).catch(() => {}); }); return a; };
+const track = r => {
+  const ol = el("ol");
+  STEPS.forEach((s, i) => { const li = el("li", i < r.step ? "past" : i === r.step ? "now" : "", s); if (i === r.step) li.setAttribute("aria-current", "step"); ol.append(li); });
+  return ol;
+};
+const section = (box, title, rows, draw) => {
+  if (!rows.length) return;
+  const ul = el("ul"); rows.forEach(r => ul.append(draw(r)));
+  box.append(el("h2", "", title), ul);
+};
+let queueOpen = false;
+const folded = (box, title, rows, draw) => {
+  if (!rows.length) return;
+  const d = el("details"), ul = el("ul"); d.open = queueOpen; d.id = "queue";
+  d.addEventListener("toggle", () => { queueOpen = d.open; });
+  rows.forEach(r => ul.append(draw(r)));
+  d.append(el("summary", "", title + ": " + rows.length), ul); box.append(d);
+};
+function draw() {
+  if (!got.tasks) return;
+  const v = view(got.tasks, got.waiting, got.running, got.failed, Date.now(), project);
+  topics = v.topics;
+  $("head").textContent = headline(v);
+  const pick = $("project"), names = [...new Set([...topics, ...(project ? [project] : [])])].sort();
+  if (pick.dataset.names !== names.join()) {
+    pick.dataset.names = names.join();
+    pick.replaceChildren(new Option("Все проекты", ""), ...names.map(n => new Option(n, n)));
+  }
+  pick.value = project;
+  const box = el("div");
+  const noRuns = !got.waiting;
+  section(box, "Сейчас в работе", v.work, r => {
+    const li = line(r, [r.topic, noRuns ? "" : r.model, r.age].filter(Boolean).join(" · "));
+    if (!noRuns) {
+      li.append(track(r));
+      if (r.said) li.append(el("p", r.warn ? "warn" : "dim", r.said));
+      if (r.pr) li.append(link(r.pr));
+    }
+    return li;
+  });
+  section(box, "Застряло", v.stuck, r => { const li = line(r, r.topic + " · " + r.age); li.append(el("p", "warn", r.why)); if (r.note) li.append(el("p", "what", r.note)); return li; });
+  folded(box, "В очереди", v.queue, r => { const li = line(r, r.topic); li.append(el("p", "dim", r.why)); return li; });
+  section(box, "Другие рабочие процессы", v.others, r => line(r, "идёт " + r.age));
+  section(box, "Сбои за сутки", v.failed, r => { const li = line(r, r.age + " назад"); if (r.error) li.append(el("p", "what", r.error)); return li; });
+  $("board").replaceChildren(box);
+  $("fresh").textContent = "Данные на " + new Date(stamp).toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" }) + ". Обновляется само раз в минуту, модель не тратится.";
+}
+async function read(name, tool, input, take) {
+  try {
+    const { failed, data } = await call(tool, input);
+    if (failed) throw new Error(data?.message || data?.code || "отказ");
+    got[name] = arr(data?.[take]); delete bad[name];
+  } catch (e) { bad[name] = "Пастух не ответил: " + e.message + ". Показаны последние данные, окошко попробует ещё раз."; }
+}
+async function findHosts() {
+  try {
+    const { data } = await call("workflow_runs", { state: "waiting", limit: 1 });
+    hosts = hostsOf(data);
+    if (!hosts.length) hosts = [null];
+  } catch (e) { bad.runs = "Пастух не ответил: " + e.message; }
+}
+/* Запросы идут по одному: окошко не занимает очередь пастуха. */
+async function runs(state, limit) {
+  const rows = [];
+  let answered = false;
+  for (const host of hosts || []) {
+    const name = state + "/" + (host || "");
+    await read(name, "workflow_runs", { ...(host ? { instance_ref: host } : {}), state, limit }, "runs");
+    if (got[name]) { answered = true; rows.push(...got[name]); }
+  }
+  if (answered) got[state] = rows;
+}
+let busy = false;
+async function refresh() {
+  if (busy || document.hidden) return;
+  busy = true;
+  try {
+    await read("tasks", "goal_list", {}, "tasks");
+    if (!bad.tasks) stamp = Date.now();
+    else if (!got.tasks) $("head").textContent = "Прогресс пастуха";
+    delete bad.runs;
+    if (!hosts) await findHosts();
+    await runs("waiting", 60); await runs("running", 20); await runs("failed", 5);
+  } finally { busy = false; }
+  $("problem").textContent = Object.values(bad)[0] || "";
+  draw();
+}
+$("project").addEventListener("change", e => { project = e.target.value; draw(); $("doneList").replaceChildren(); $("doneSaid").textContent = ""; });
+$("showDone").addEventListener("click", async () => {
+  const button = $("showDone"), midnight = new Date().setHours(0, 0, 0, 0), rows = [], missed = [];
+  button.disabled = true;
+  const names = project ? [project] : topics;
+  for (const [i, topic] of names.entries()) {
+    $("doneSaid").textContent = `Читаю ${topic}, ${i + 1} из ${names.length}`;
+    const answer = await call("goal_list", { topic, all: true }).catch(() => ({ failed: true }));
+    if (answer.failed) missed.push(topic); else rows.push(...doneToday(answer.data?.tasks, midnight));
+  }
+  rows.sort((a, b) => b.at - a.at);
+  const box = el("div");
+  section(box, "Готово сегодня: " + rows.length, rows, r => { const li = line(r, r.topic + " · " + new Date(r.at).toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" })); if (r.pr.startsWith("https://")) li.append(link(r.pr)); return li; });
+  $("doneList").replaceChildren(box);
+  $("doneSaid").textContent = missed.length ? "Не удалось прочитать: " + missed.join(", ") : rows.length ? "" : "Сегодня пока ничего не закрыто.";
+  button.disabled = false; button.textContent = "Обновить готовое за сегодня";
+});
+let ticking;
+new ResizeObserver(() => { const { width, height } = document.querySelector("main").getBoundingClientRect(); notify("ui/notifications/size-changed", { width: Math.ceil(width), height: Math.ceil(height) }); }).observe(document.querySelector("main"));
+document.addEventListener("visibilitychange", refresh);
+(async () => {
+  try {
+    const host = await ask("ui/initialize", { protocolVersion: "2026-01-26", appInfo: { name: "herder-progress", version: "1.0.0" }, appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] } });
+    paint(host?.hostContext);
+    notify("ui/notifications/initialized");
+  } catch { $("head").textContent = "Прогресс пастуха"; $("problem").textContent = "Этот чат не отвечает окошку. Откройте его в claude.ai или Claude Desktop."; return; }
+  ticking = setInterval(refresh, EVERY);
+  refresh();
+})();
+}
+</script></body></html>

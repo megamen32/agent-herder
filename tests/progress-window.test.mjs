@@ -1,0 +1,58 @@
+// The page of `progress_show`: its pure part decides what is shown.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+
+const html = readFileSync(new URL("../crates/herder/src/mcp/transport/progress.html", import.meta.url), "utf8");
+const pure = html.split("/* pure:start")[1].split("/* pure:end */")[0].replace(/^[^\n]*\n/, "");
+const page = new Function(`${pure};return{view,headline,doneToday,plural,ago,hostsOf,dataOf}`)();
+
+const now = Date.parse("2026-12-28T18:00:00Z");
+const at = "2026-12-28T17:30:00Z";
+const task = (id, more) => ({ id, topic: "t", text: `Goal: ${id}`, at, state: "open", ...more });
+const held = id => task(id, { state: "active", assignee: "herder-hands-1" });
+const run = (id, workflow_name, pending = []) => ({ id, created_at_ms: now - 6e5, updated_at_ms: now - 6e5, metadata: { workflow_name, pending } });
+const ask = (id, tail = "") => ({ kind: "agent.ask", args: { model: "opus", prompt: `${id}: you do this one item of the shared list "t".\n\nGoal${tail}` } });
+const sleep = { kind: "sleep", args: {} };
+
+test("an item stands at the step its run is at", () => {
+  const repair = "\n\nhttps://github.com/o/r/pull/7\nFailed checks:\nci";
+  const seen = page.view([held("writes"), held("repairs"), held("checked")],
+    [run("a", "hand-out", [ask("writes"), ask("repairs", repair), sleep]), run("b", "nightly")], [], [], now, "");
+  assert.deepEqual(seen.work.map(r => [r.id, r.step, r.pr]),
+    [["writes", 1, ""], ["repairs", 1, "https://github.com/o/r/pull/7"], ["checked", 2, ""]]);
+  assert.deepEqual(seen.others.map(r => r.name), ["nightly"]);
+  assert.equal(page.headline(seen), "3 дела в работе");
+});
+
+test("a held item without any run is shown as broken off", () => {
+  const [row] = page.view([held("lost")], [], [], [], now, "").work;
+  assert.equal(row.warn, true);
+});
+
+test("queue, stuck items and the project filter", () => {
+  const tasks = [task("next", { size: "S" }), task("later", { size: "S", after: ["next"] }),
+    task("owner", { needsOwner: true }), task("back", { size: "M", state: "blocked" }), task("chat"), task("other", { topic: "u", size: "S" })];
+  const seen = page.view(tasks, [], [], [], now, "t");
+  assert.deepEqual(seen.queue.map(r => [r.id, r.why]), [["next", "следующее свободное место"], ["later", "после: next"]]);
+  assert.deepEqual(seen.stuck.map(r => r.id), ["owner", "back"]);
+  assert.deepEqual(seen.topics, ["t", "u"]);
+});
+
+test("only what was finished today is listed, the newest first", () => {
+  const done = (id, time) => task(id, { state: "done", at: time, note: "https://github.com/o/r/pull/9" });
+  const rows = page.doneToday([done("old", "2026-12-27T10:00:00Z"), done("one", "2026-12-28T10:00:00Z"), done("two", at)], Date.parse("2026-12-27T21:00:00Z"));
+  assert.deepEqual(rows.map(r => r.id), ["two", "one"]);
+});
+
+test("answers are read from the structure or its text, and a refusal names the hosts", () => {
+  const refusal = { code: "instance_or_session_required", candidates: [{ instance_ref: "a" }, { instance_ref: "b" }] };
+  assert.deepEqual(page.hostsOf(page.dataOf({ isError: true, content: [{ type: "text", text: JSON.stringify(refusal) }] })), ["a", "b"]);
+  assert.deepEqual(page.hostsOf(page.dataOf({ structuredContent: { runs: [] } })), []);
+  assert.deepEqual(page.dataOf({ content: [{ type: "text", text: "plain" }] }), { message: "plain" });
+  assert.equal(page.view(null, null, null, null, now, "").work.length, 0);
+});
+
+test("numbers agree with their nouns", () => {
+  assert.deepEqual([1, 2, 5, 11, 21].map(n => page.plural(n, "дело", "дела", "дел")), ["1 дело", "2 дела", "5 дел", "11 дел", "21 дело"]);
+});

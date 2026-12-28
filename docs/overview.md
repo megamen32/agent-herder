@@ -44,7 +44,7 @@ Herder (BezHarness, репозиторий `agent-herder`) видит сесси
 | Workflow: сценарии | `workflow_list`, `workflow_get`, `workflow_save`, `workflow_delete`, `workflow_revisions`, `workflow_block_list`, `workflow_block_get`, `workflow_block_save` |
 | Workflow: запуски | `workflow_run`, `workflow_runs`, `workflow_status`, `workflow_cancel`, `workflow_resume`, `workflow_answer`, `workflow_artifact`, `workflow_automations`, `workflow_automation_update`, `workflow_state_list`, `workflow_state_set`, `workflow_state_delete` |
 | Фоновые задания | `job_list`, `job_get`, `job_cancel` |
-| Почта, цели, память | `mailbox_read`, `mailbox_post`, `mailbox_list`, `mailbox_join`, `mailbox_share`, `mailbox_invite`, `goal_set`, `goal_list`, `project_memory_read`, `project_memory_write` |
+| Почта, цели, память | `mailbox_read`, `mailbox_post`, `mailbox_list`, `mailbox_join`, `mailbox_share`, `mailbox_invite`, `goal_set`, `goal_list`, `progress_show` (окошко с прогрессом прямо в чате), `project_memory_read`, `project_memory_write` |
 | Общие ресурсы | `resource_acquire` (занять, продлить, встать в очередь), `resource_status` (посмотреть, что есть и кем занято), `resource_lease_release` (освободить, выйти из очереди) |
 | Человек | `human_request_create`, `human_request_get`, `human_request_resolve`, `human_request_resolve_interactive`, `permission_get`, `permission_respond` |
 | Настройки | `config_get`, `config_set` |

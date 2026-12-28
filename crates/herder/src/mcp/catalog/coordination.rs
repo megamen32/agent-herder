@@ -448,6 +448,12 @@ pub(super) enum GoalTodoState {
     Cancelled,
 }
 #[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ProgressShow {
+    /// Show this project (topic) first; omitted: all of them.
+    topic: Option<String>,
+}
+#[derive(JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[allow(dead_code)]
 pub(super) struct GoalList {
@@ -522,6 +528,7 @@ pub(super) fn coordination_schema(name: &str) -> Option<serde_json::Value> {
         "mailbox_share" => serde_json::to_value(schemars::schema_for!(MailboxShare)).ok()?,
         "mailbox_invite" => serde_json::to_value(schemars::schema_for!(MailboxInvite)).ok()?,
         "goal_set" => serde_json::to_value(schemars::schema_for!(GoalSet)).ok()?,
+        "progress_show" => serde_json::to_value(schemars::schema_for!(ProgressShow)).ok()?,
         "goal_list" => serde_json::to_value(schemars::schema_for!(GoalList)).ok()?,
         _ => return None,
     })
