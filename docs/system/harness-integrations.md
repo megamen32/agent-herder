@@ -2,7 +2,7 @@
 
 ## Что система делает сейчас
 
-Плагины регистрируют MCP и принимают нативные события сессий, команд, инструментов и завершения хода. Отдельные интеграции работают через скрипты OpenCode, ZCode, Hermes и Fast Agent. Хуки могут передавать наблюдения и контекст, а некоторые обладают правом отказа. У Codex есть отдельная сборочная проекция native hook package. Есть также совместимые способы привязать кнопку или callback к точной сессии. [Каталог хуков](../../src/hooks/catalog.ts) · [Интеграции](../../integrations) · [Пакет Codex](../codex-native-projection.md) · [ChatGPT wake](../chatgpt-wake-binding.md) · [UserIO Dots](../userio-dots.md)
+Плагины регистрируют MCP и принимают нативные события сессий, команд, инструментов и завершения хода. Отдельные интеграции работают через скрипты OpenCode, ZCode, Hermes и Fast Agent. Хуки могут передавать наблюдения и контекст, а некоторые обладают правом отказа. Для Codex и Claude Code есть один плагин `plugins/agent-herder` с вопросом в конце хода ([как поставить](../agent-plugin.md)). Есть также совместимые способы привязать кнопку или callback к точной сессии. [Каталог хуков](../../src/hooks/catalog.ts) · [Интеграции](../../integrations) · [Плагин Codex и Claude Code](../agent-plugin.md) · [ChatGPT wake](../chatgpt-wake-binding.md) · [UserIO Dots](../userio-dots.md)
 
 ## Проблема
 
@@ -32,5 +32,5 @@
 
 ## План и приёмка
 
-1. Пройти `native install → hooks/list → нативное событие → запись у owner` на текущем пакете Codex, затем на изменяемой интеграции другого харнесса. Отдельно проверить действия с отключёнными prohibitions и повтор одного события. [Пакетные регрессии](../../tests/codex-native-projection.test.ts) · [Разделение состояния](../../tests/state-separation.test.ts)
+1. Пройти `native install → hooks/list → нативное событие → запись у owner` на текущем пакете Codex, затем на изменяемой интеграции другого харнесса. Отдельно проверить действия с отключёнными prohibitions и повтор одного события. [Пакетные регрессии](../../tests/agent-plugin.test.ts) · [Разделение состояния](../../tests/state-separation.test.ts)
 2. Для изменяемых callback проверить разрешённый исходный чат, один факт результата и отсутствие записи в другой адрес. [Тест ChatGPT wake](../../tests/chatgpt-wake-binding.test.ts)
