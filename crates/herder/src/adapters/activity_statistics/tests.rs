@@ -92,7 +92,9 @@ fn a_pass_counts_what_the_harnesses_keep_today() {
     codex(home.path());
     let db = opencode(home.path());
     zcode(home.path());
-    refresh(&places, 30, NOW, &|_| {}).unwrap();
+    for days in [7, 30] {
+        refresh(&places, days, NOW, &|_| {}).unwrap();
+    }
 
     let month = snapshot(&places.cache, 30).unwrap();
     assert_eq!(counts(&month), [(State::Ready, 2, 3, 3), (State::Ready, 1, 2, 2), (State::Ready, 1, 1, 1)]);
@@ -141,4 +143,36 @@ fn absent_stores_are_named_and_a_broken_copy_is_counted_anew() {
     refresh(&places, 14, NOW, &|_| {}).unwrap();
     let asked = snapshot(&places.cache, 14).unwrap();
     assert_eq!(counts(&asked), [(State::Ready, 2, 3, 3), (State::Unavailable, 0, 0, 0), (State::Unavailable, 0, 0, 0)]);
+}
+
+/// Old rollouts lie on a slow disk behind links made much later (server-100, 28.12.2026):
+/// the time of the link made a week read 4047 files instead of 72.
+#[cfg(unix)]
+#[test]
+fn a_new_link_to_an_old_rollout_is_not_read_for_a_week() {
+    let home = tempfile::tempdir().unwrap();
+    let places = places(home.path());
+    codex(home.path());
+    let old = home.path().join("old.jsonl");
+    fs::write(&old, r#"{"timestamp":"2026-11-01T10:00:00Z","type":"turn_context","payload":{"cwd":"/r","model":"gpt-6"}}"#).unwrap();
+    let written = std::time::UNIX_EPOCH + std::time::Duration::from_millis((NOW - 40 * DAY_MS) as u64);
+    fs::File::options().write(true).open(&old).unwrap().set_modified(written).unwrap();
+    fs::create_dir_all(home.path().join("codex/archived_sessions")).unwrap();
+    std::os::unix::fs::symlink(&old, home.path().join("codex/archived_sessions/rollout-linked.jsonl")).unwrap();
+    std::os::unix::fs::symlink(home.path().join("gone"), home.path().join("codex/archived_sessions/rollout-gone.jsonl")).unwrap();
+
+    for (days, files) in [(7, 2), (90, 3)] {
+        let most = Cell::new(0);
+        refresh(&places, days, NOW, &|progress| {
+            if progress.harness == Source::Codex {
+                most.set(progress.total);
+            }
+        })
+        .unwrap();
+        assert_eq!(most.get(), files, "{days} days");
+        assert_eq!(counts(&snapshot(&places.cache, days).unwrap())[0].1, files);
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(places.cache.join("activity-sessions-v1.sqlite")).unwrap().permissions().mode();
+    assert_eq!(mode & 0o077, 0, "names of files are for the owner only");
 }
