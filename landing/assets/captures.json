@@ -30,16 +30,6 @@
     "cropped": true
   },
   {
-    "file": "screen-session.png",
-    "captured_date": "2026-10-12",
-    "size": [
-      1323,
-      1050
-    ],
-    "sha256": "3f70f796314f9a9d38b06f0797523273697f2503679dcb6f75166130900f103b",
-    "cropped": true
-  },
-  {
     "file": "screen-workflow.png",
     "captured_date": "2026-12-28",
     "size": [
