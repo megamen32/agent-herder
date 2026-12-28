@@ -228,13 +228,18 @@ fn git(place: &Place, args: &[String]) -> Res<String> {
     edge::run("git", &full.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
-fn release_workflows(place: &Place, target: &str, history: &str) -> Res<Vec<ReleaseWorkflow>> {
+fn release_workflows(place: &Place, target: &str, history: &str, names: &std::collections::BTreeSet<String>) -> Res<Vec<ReleaseWorkflow>> {
     let paths = git(place, &[
         "ls-tree".into(), "-r".into(), "--name-only".into(), target.into(), "--".into(),
         "crates/herder/workflows".into(),
     ])?;
     let mut result = Vec::new();
     for path in paths.lines().filter(|path| path.ends_with(".ts")) {
+        let name = Path::new(path).file_stem().and_then(|stem| stem.to_str())
+            .ok_or_else(|| format!("workflow filename is not UTF-8: {path}"))?;
+        if !names.contains(name) {
+            continue;
+        }
         let source = git(place, &["show".into(), format!("{target}:{path}")])?;
         let commits = git(place, &[
             "log".into(), "--format=%H".into(), history.into(), "--".into(), path.into(),
@@ -245,23 +250,17 @@ fn release_workflows(place: &Place, target: &str, history: &str) -> Res<Vec<Rele
                 texts.insert(old);
             }
         }
-        let name = Path::new(path).file_stem().and_then(|stem| stem.to_str())
-            .ok_or_else(|| format!("workflow filename is not UTF-8: {path}"))?;
         result.push(ReleaseWorkflow { name: name.to_owned(), source, history: texts.into_iter().collect() });
     }
     Ok(result)
 }
 
 fn sync_saved_workflows(place: &Place, target: &str, history_sha: &str) -> Vec<String> {
-    let port = match edge::read(&place.dropin()).and_then(|text| plan::launch(&text).map(|launch| launch.port)) {
-        Ok(port) => port,
+    let launch = match edge::read(&place.dropin()).and_then(|text| plan::launch(&text)) {
+        Ok(launch) => launch,
         Err(error) => return vec![format!("attention: saved workflows were not checked: {error}")],
     };
-    let releases = match release_workflows(place, target, history_sha) {
-        Ok(releases) => releases,
-        Err(error) => return vec![format!("attention: saved workflows were not checked: {error}")],
-    };
-    let listed = match edge::mcp_call(&port, "workflow_list", serde_json::json!({})) {
+    let listed = match edge::mcp_call(&launch.port, &launch.public_origin, "workflow_list", serde_json::json!({})) {
         Ok(result) if result["isError"] != true => match result["structuredContent"]["workflows"].as_array() {
             Some(rows) => rows.clone(),
             None => return vec!["attention: saved workflows could not be listed: response had no workflow list".into()],
@@ -269,12 +268,15 @@ fn sync_saved_workflows(place: &Place, target: &str, history_sha: &str) -> Vec<S
         Ok(result) => return vec![format!("attention: saved workflows could not be listed: {result}")],
         Err(error) => return vec![format!("attention: saved workflows could not be listed: {error}")],
     };
+    let names = listed.iter().filter(|item| item["builtin"] != true)
+        .filter_map(|item| item["name"].as_str().map(str::to_owned)).collect::<std::collections::BTreeSet<_>>();
+    let releases = match release_workflows(place, target, history_sha, &names) {
+        Ok(releases) => releases,
+        Err(error) => return vec![format!("attention: saved workflows were not checked: {error}")],
+    };
     let mut notes = Vec::new();
     for release in releases {
-        if !listed.iter().any(|item| item["name"] == release.name && item["builtin"] != true) {
-            continue;
-        }
-        let definition = match edge::mcp_call(&port, "workflow_get", serde_json::json!({"name": release.name})) {
+        let definition = match edge::mcp_call(&launch.port, &launch.public_origin, "workflow_get", serde_json::json!({"name": release.name})) {
             Ok(result) if result["isError"] != true => result["structuredContent"]["workflow"].clone(),
             Ok(result) => {
                 notes.push(format!("attention: saved workflow {} could not be read: {result}", release.name));
@@ -296,23 +298,25 @@ fn sync_saved_workflows(place: &Place, target: &str, history_sha: &str) -> Vec<S
                     notes.push(format!("attention: saved workflow {} has no revision; left unchanged", release.name));
                     continue;
                 };
-                let triggers = definition["triggers"].as_array().cloned().unwrap_or_default();
-                let result = edge::mcp_call(&port, "workflow_save", serde_json::json!({
+                let mut params = serde_json::json!({
                     "name": release.name,
                     "source": release.source,
-                    "triggers": triggers,
                     "expected_revision": revision,
-                }));
+                });
+                if let Some(triggers) = definition.get("triggers").filter(|value| !value.is_null()) {
+                    params["triggers"] = triggers.clone();
+                }
+                let result = edge::mcp_call(&launch.port, &launch.public_origin, "workflow_save", params);
                 match result {
                     Ok(result) if result["isError"] != true => say(&format!("saved workflow updated: {}", release.name)),
                     Ok(result) if result.to_string().contains("workflow_revision_conflict") => notes.push(format!(
                         "attention: saved workflow {} update conflicted; left unchanged", release.name
                     )),
                     Ok(result) => notes.push(format!(
-                        "attention: saved workflow {} update failed; left unchanged: {result}", release.name
+                        "attention: saved workflow {} update failed; outcome unknown: {result}", release.name
                     )),
                     Err(error) => notes.push(format!(
-                        "attention: saved workflow {} update failed; left unchanged: {error}", release.name
+                        "attention: saved workflow {} update failed; outcome unknown: {error}", release.name
                     )),
                 }
             }

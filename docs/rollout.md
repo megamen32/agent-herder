@@ -38,10 +38,12 @@ What `apply` does, in order:
     on working, and is an `attention:` line. `back` leaves them on the newer program.
 
    After a successful apply, the command calls the local loopback MCP `workflow_list`, `workflow_get` and
-   `workflow_save` tools. It updates only a saved copy whose exact source matches a Git version of the same workflow
-   file, passing its current revision and triggers; a hand-edited copy is left alone and named in one `attention:`
-   line. Conflicts and other save failures are also attention lines and never roll back the release. `back` uses the
-   same route, comparing the saved text against the newer release's file history before saving the restored file.
+    `workflow_save` tools, with the public origin's Host header. It updates only a saved copy whose exact source matches
+    a Git version of the same workflow file, passing its current revision and any existing triggers; an absent trigger
+    field stays absent so the new source can define it. A hand-edited copy is left alone and named in one `attention:`
+    line. Conflicts and other save failures are attention lines and never roll back the release; a lost save response is
+    reported as unknown, not as unchanged. `back` uses the same route, comparing the saved text against the newer
+    release's file history before saving the restored file.
 
 `apply` and `back` run in a systemd unit of their own, `herder-rollout`, because the restart ends every process that
 herder started, and an agent that asked for the rollout may be one of them. The output is also in

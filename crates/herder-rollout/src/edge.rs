@@ -139,7 +139,7 @@ pub fn output(command: &mut Command) -> Res<(bool, String, String)> {
 }
 
 /// Calls the local Herder MCP endpoint with its existing loopback-only access path.
-pub fn mcp_call(port: &str, name: &str, arguments: Value) -> Res<Value> {
+pub fn mcp_call(port: &str, public_origin: &str, name: &str, arguments: Value) -> Res<Value> {
     const VERSION: &str = "2025-11-25";
     let request = |id, method: &str, params: Value| {
         let mut value = serde_json::json!({"jsonrpc":"2.0", "method":method});
@@ -153,6 +153,8 @@ pub fn mcp_call(port: &str, name: &str, arguments: Value) -> Res<Value> {
     };
     let post = |body: &Value, initialized: bool| -> Res<Value> {
         let endpoint = format!("http://127.0.0.1:{port}/mcp");
+        let host = public_origin.split_once("://").map_or(public_origin, |(_, rest)| rest)
+            .split('/').next().unwrap_or_default();
         let mut request = command("curl", &[]);
         request.args([
             "--noproxy", "*", "--fail-with-body", "--connect-timeout", "2", "--max-time", "10",
@@ -160,6 +162,7 @@ pub fn mcp_call(port: &str, name: &str, arguments: Value) -> Res<Value> {
             &endpoint,
             "-H", "Content-Type: application/json",
             "-H", "Accept: application/json, text/event-stream",
+            "-H", &format!("Host: {host}"),
         ]);
         if initialized {
             request.args(["-H", &format!("MCP-Protocol-Version: {VERSION}")]);

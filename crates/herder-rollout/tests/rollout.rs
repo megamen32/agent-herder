@@ -38,6 +38,7 @@ case "$name $*" in
       esac
       shift
     done
+    PATH="$M/tools:$PATH"; export PATH
     "$@" >> "$log" 2>&1;;
   "python3 "*dev-release.py*rollback*)
     echo '{"sourceSha":"@OLD@"}' > "$M/agents-projects/.fleet-candidate/node-config.json"; echo '{"state":"green"}';;
@@ -424,11 +425,15 @@ fn rollout_reconciles_only_historical_workflow_text_and_keeps_going_on_conflict(
         file(&m.at(&format!("workflow-history/{name}.{OLD}")), script(old).as_bytes());
         file(&m.at(&format!("workflow-history/{name}.{NEW}")), script(new).as_bytes());
         let triggers = if name == "hand-out" { json!([{"cron":"15 8 * * 1-5"}]) } else { json!([]) };
-        file(&m.at(&format!("workflow-{name}.json")), json!({
+        let mut definition = json!({
             "structuredContent": {"workflow": {
                 "name":name, "source":script(saved), "triggers":triggers, "revision":revision, "builtin":false
             }}
-        }).to_string().as_bytes());
+        });
+        if name != "hand-out" {
+            definition["structuredContent"]["workflow"].as_object_mut().unwrap().remove("triggers");
+        }
+        file(&m.at(&format!("workflow-{name}.json")), definition.to_string().as_bytes());
     }
     file(&m.at("workflow-list.json"), json!({"structuredContent":{"workflows":[
         {"name":"hand-out","builtin":false},
@@ -440,6 +445,7 @@ fn rollout_reconciles_only_historical_workflow_text_and_keeps_going_on_conflict(
     let (code, said) = m.run(&["apply"]);
     assert_eq!(code, 0, "a workflow conflict must not fail the rollout: {said}");
     assert!(said.contains("saved workflow updated: hand-out"), "{said}");
+    assert!(m.calls().contains("-H Host: h"), "local MCP calls use the public Host: {}", m.calls());
     assert!(said.contains("attention: saved workflow daily-check differs from its file history; left unchanged"), "{said}");
     assert!(said.contains("attention: saved workflow lead-branch-debt update conflicted; left unchanged"), "{said}");
 
@@ -450,6 +456,10 @@ fn rollout_reconciles_only_historical_workflow_text_and_keeps_going_on_conflict(
     assert!(!m.at("saved-daily-check.json").exists(), "hand-edited text is never saved");
     let conflicted: Value = serde_json::from_slice(&fs::read(m.at("saved-lead-branch-debt.json")).unwrap()).unwrap();
     assert_eq!(conflicted["expected_revision"], 4);
+    assert!(
+        conflicted.get("triggers").is_none(),
+        "absent triggers stay absent"
+    );
 }
 
 #[test]
