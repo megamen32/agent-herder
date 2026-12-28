@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import main, { banned, look, on, over, repairStep, repairText, requested, serious, taken, useless, type Pull, type Thread } from "../crates/herder/workflows/merge-green.js";
+import main, { apart, banned, look, on, over, repairStep, repairText, requested, serious, taken, useless, type Pull, type Thread } from "../crates/herder/workflows/merge-green.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -80,7 +80,7 @@ test("the worker learns the reason and the limits", () => {
   expect(repairText(pull, "It conflicts with main.")).toMatch(/pull\/9\nIt conflicts with main\.[\s\S]*never merge/);
 });
 
-function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: item app/page", update = "Updating pull request branch.", tasks = [] as any[], refuse = "" } = {}) {
+function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: item app/page", update = "Updating pull request branch.", tasks = [] as any[], refuse = "", files = { ours: [] as string[], theirs: [] as string[] } as any } = {}) {
   let hiccups = 1; // GitHub answers a heavy list with an error page now and then
   const saved = new Map<string, any>(), calls: string[][] = [], sets: any[] = [];
   vi.stubGlobal("now", async () => time);
@@ -100,6 +100,7 @@ function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: ite
       return done([{ next }, ...pulls.slice(from, from + 2)].map(line => JSON.stringify(line)).join("\n"));
     }
     if (script.includes("reviewThreads")) return done(JSON.stringify({ body, threads }));
+    if (script.includes("/compare/")) return files ? done(JSON.stringify(files)) : done("", 1);
     const verb = ["/merge", "update-branch", "gh run rerun", "refs/heads"].find(part => script.includes(part))!;
     calls.push([verb, ...argv.slice(4)]);
     if (verb === refuse) return done("", 1);
@@ -136,6 +137,25 @@ test("day-old checks run again on the present base before the merge", async () =
   const second = world([aged], { update: "There are no new commits on the base branch. (HTTP 422)" });
   await main();
   expect(second.calls.map(call => call[0])).toEqual(["update-branch", "/merge", "refs/heads"]);
+});
+
+test.each([
+  ["the same folder", ["crates/a/x.ts"], ["crates/a/list.txt"], false], ["other folders", ["crates/a/x.ts"], ["crates/b/y.ts"], true],
+  ["only texts", ["docs/a.md", "WISHES.md"], ["docs/b.md", "WISHES.md"], true], ["nothing new", ["a/x.ts"], [], true],
+] as [string, string[], string[], boolean][])("main changed %s: apart", (_, ours, theirs, is) => expect(apart(ours, theirs)).toBe(is));
+
+test("green apart, red together: main changed the same folder, so the checks run once more on top of it", async () => {
+  const { calls } = world([pull], { files: { ours: ["flows/new.ts"], theirs: ["flows/list.txt"] } });
+  expect((await main()).told["megamen32/App#9"]).toContain("checks run again");
+  expect(calls.map(call => call[0])).toEqual(["update-branch"]);
+  await main(); // main went on meanwhile: once is enough, else a busy repository never merges
+  expect(calls.map(call => call[0])).toEqual(["update-branch", "/merge", "refs/heads"]);
+});
+
+test("GitHub does not tell the changed files: the merge goes on", async () => {
+  const { calls } = world([pull], { files: null });
+  await main();
+  expect(calls[0][0]).toBe("/merge");
 });
 
 test("an unanswered P1 holds a green PR and goes to a cheap worker, the next PR is merged", async () => {
