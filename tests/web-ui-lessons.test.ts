@@ -1,7 +1,7 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test } from "vitest";
-import { halfText, Lessons } from "../src/web-ui/settings/lessons.js";
+import { halfText, Lessons } from "../src/web-ui/settings/worker-models.js";
 
 const none = { items: 0, trouble: 0, minutes: 0 };
 
