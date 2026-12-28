@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import main, { banned, look, on, over, repairStep, repairText, serious, type Pull, type Thread } from "../crates/herder/workflows/merge-green.js";
+import main, { banned, look, on, over, repairStep, repairText, serious, taken, type Pull, type Thread } from "../crates/herder/workflows/merge-green.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -65,6 +65,12 @@ test.each([
   expect(repairStep(p, items, tries, reruns)).toBe(step);
 });
 
+test.each([
+  [{ note: "Repair https://github.com/megamen32/App/pull/9" }, true], [{ topic: "App", text: "PR #9 is red" }, true],
+  [{ topic: "App", text: "PR #90 is red" }, false], [{ topic: "Other", text: "PR #9" }, false],
+  [{ topic: "App", text: "PR #9", state: "done" }, false], [{ topic: "App", text: "PR #9", from: "merge-green" }, false],
+] as [any, boolean][])("item %j has the PR: %s", (item, is) => expect(Boolean(taken(pull, [{ id: "x", state: "open", ...item }]))).toBe(is));
+
 test("items of PRs that are gone close, those in work and of others stay", () => {
   const item = (id: string, state = "open", from = "merge-green") => ({ id, state, from });
   expect(over([item("pr-app-9"), item("pr-app-8"), item("pr-app-7", "active"), item("pr-app-6", "open", "x"), item("pr-app-9-stuck")], [pull])).toEqual(["pr-app-8"]);
@@ -129,6 +135,12 @@ test("an unanswered P1 holds a green PR and goes to a cheap worker, the next PR 
   expect(calls).toEqual([]);
   expect(sets).toMatchObject([{ topic: "ci-repair", id: "pr-app-9", size: "S", text: expect.stringContaining(remark.url) }]);
   expect(saved.get("tries")).toEqual({ "megamen32/App#9": 1 });
+});
+
+test("a PR that another item repairs is left to it", async () => {
+  const { sets } = world([conflict], { tasks: [{ id: "x", state: "active", topic: "App", note: "Repair PR #9" }] });
+  expect((await main()).waiting).toEqual({ "another item repairs it": ["megamen32/App#9"] });
+  expect(sets).toEqual([]);
 });
 
 test("a ban in the description is obeyed", async () => {

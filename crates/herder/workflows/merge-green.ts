@@ -22,7 +22,7 @@ export type Pull = {
   committedMs: number; updatedMs: number; checkedMs: number; checks: Check[];
 };
 export type Thread = { resolved: boolean; outdated: boolean; author: string; last: string; url: string; body: string };
-type Item = { id: string; state: string; from?: string };
+type Item = { id: string; state: string; from?: string; topic?: string; text?: string; note?: string };
 type Counts = { [key: string]: number };
 
 export const keyOf = (p: Pull) => `${p.repo}#${p.number}`;
@@ -69,6 +69,11 @@ export function repairStep(p: Pull, items: Item[], tries: Counts, reruns: Counts
   if ((tries[keyOf(p)] ?? 0) < 2) return "repair";
   return items.some(known => known.id === `${id}-stuck`) ? "leave" : "stuck";
 }
+
+// Pure: an unfinished item of another agent that names the PR; its worker repairs it.
+export const taken = (p: Pull, items: Item[]) => items.find(item => item.from !== me && ["open", "active"].includes(item.state) && (
+  new RegExp(`${p.repo}/pull/${p.number}\\b`, "i").test(`${item.text} ${item.note}`)
+  || (item.topic === p.repo.split("/")[1] && new RegExp(`#${p.number}\\b`).test(`${item.text} ${item.note}`))));
 
 // Pure: our items whose PR is gone from the list and that nobody works on.
 export const over = (items: Item[], pulls: Pull[]) => items.filter(item => item.from === me
@@ -118,8 +123,10 @@ export default async function main() {
     try { told[what] = await act(); } catch (error) { told[what] = `failed: ${String((error as Error)?.message ?? error).slice(0, 300)}`; }
   };
   const file = (id: string, fields: Record<string, unknown>) => herder("goal_set", { topic, me, id, state: "open", ...fields });
-  let started = 0;
+  let started = 0, everywhere: Item[] | null = null; // the big list is read only when a repair is due
   const repair = async (p: Pull, why: string) => {
+    const other = taken(p, everywhere ??= (await herder("goal_list", {})).tasks);
+    if (other) { (waiting["another item repairs it"] ??= []).push(keyOf(p)); return; }
     const key = keyOf(p), check = `${urlOf(p)} can be merged: no conflict, checks green, no unanswered P0/P1 remark. Or it is closed with a reason.`;
     let step = repairStep(p, items, tries, reruns);
     if (step === "rerun") {
