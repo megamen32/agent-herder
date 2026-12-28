@@ -383,7 +383,8 @@ mod status_tests {
             (Some("completed"), true, Some("completed"), true, ("running", "zcode_live_session")),
             (None, true, None, false, ("unknown", "zcode_runtime_unknown")),
         ] {
-            assert_eq!(resolve_status(live, unloaded, indexed, active), expected);
+            let actual = resolve_status(live, unloaded, indexed, active);
+            assert_eq!((actual.0.as_str(), actual.1), expected);
         }
     }
 }
