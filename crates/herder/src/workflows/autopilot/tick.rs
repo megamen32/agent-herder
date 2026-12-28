@@ -465,7 +465,7 @@ fn observe_turn(
             text_fingerprint: fingerprint,
         } => {
             let answer = source.iter().find(|m| m.id == id).unwrap();
-            if super::idle_turn::repeats(chat.runtime.app, answer.tools, claims_end(run), run.state.idle_turns) {
+            if super::idle_turn::repeats(answer.tools, claims_end(run), run.state.idle_turns) {
                 return apply(chat, Event::TurnWithoutCall { id, at });
             }
             if answer.tools != Some(false) { run.state.idle_turns = 0; }
