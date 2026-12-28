@@ -53,11 +53,11 @@ pub(super) fn next(run: &Run, start: &Start, app: bool, answer: &NormalizedMessa
     after(run.state.idle_turns, restarts, minutes_since(answer, at))
 }
 
-/// Pure: the text the chat was opened with, when the command opened it. A command written into a chat with a history
-/// stands on that history, and a new chat would not have it.
+/// Pure: the text the chat was opened with, when the command opened it and the text is the whole task. A command written
+/// into a chat with a history stands on that history, a task with a file on the file: a new chat would have neither.
 pub(super) fn opening(start: &Start) -> Option<&str> {
     let [task] = start.preceding.as_slice() else { return None };
-    (task.id == start.command_id).then_some(task.text.as_str())
+    (task.id == start.command_id && task.attachments.is_empty()).then_some(task.text.as_str())
 }
 
 /// Pure: whole minutes since the answer was written; an answer without a time counts as an old one.
@@ -108,5 +108,40 @@ fn an_answer_without_a_time_is_an_old_one() {
     };
     for (created, at, expected) in [(Some(100.9), 219, 1), (Some(100.0), 90, 0), (None, 90, u64::MAX)] {
         assert_eq!(minutes_since(&answer(created), at), expected, "{created:?}");
+    }
+}
+
+#[test]
+fn table_only_the_first_turn_of_a_task_that_opened_its_chat_starts_anew() {
+    use crate::workflows::autopilot::roles::Reservation;
+    let message = |id: &str, role: &str, files: serde_json::Value| -> NormalizedMessage {
+        serde_json::from_value(serde_json::json!({"id": id, "role": role, "text": "цель", "attachments": files, "tools": false})).unwrap()
+    };
+    let task = || message("c", "user", serde_json::json!([]));
+    let start = |preceding| Start {
+        command_id: "c".into(), manual_key: "k".into(), hint: None, goal: None, preceding, previous_answer: None, blocked_reason: None, moves: 0,
+    };
+    let run = |change: fn(&mut Run)| {
+        let mut run = Run {
+            state: crate::adapters::chatgpt::autopilot_loop::State::new("k".into(), 0), cursor: "c".into(), expected_user: None, human: vec![],
+            goal: None, result: String::new(), callback: None,
+            reservation: Reservation { worker: "w".into(), summarizer: "s".into(), leader: "l".into() },
+            progress: None, declared: None, command_ms: None, facts: None,
+        };
+        change(&mut run);
+        run
+    };
+    let file = serde_json::json!([{"id": "f1", "name": "plan.pdf", "mime_type": "application/pdf"}]);
+    for (name, run, start, app, expected) in [
+        ("the first turn", run(|_| ()), start(vec![task()]), true, Next::Restart),
+        ("no app in the settings", run(|_| ()), start(vec![task()]), false, Next::Review),
+        ("a word was sent into the chat", run(|run| run.expected_user = Some("u2".into())), start(vec![task()]), true, Next::CallNow),
+        ("a person wrote", run(|run| run.human.push("иначе".into())), start(vec![task()]), true, Next::CallNow),
+        ("a result came before", run(|run| run.state.results.push(("a0".into(), "f".into()))), start(vec![task()]), true, Next::CallNow),
+        ("the chat has a history", run(|_| ()), start(vec![message("u0", "user", serde_json::json!([])), task()]), true, Next::CallNow),
+        ("the command follows another task", run(|_| ()), start(vec![message("u0", "user", serde_json::json!([]))]), true, Next::CallNow),
+        ("the task has a file", run(|_| ()), start(vec![message("c", "user", file)]), true, Next::CallNow),
+    ] {
+        assert_eq!(next(&run, &start, app, &message("a1", "assistant", serde_json::json!([])), 60), expected, "{name}");
     }
 }

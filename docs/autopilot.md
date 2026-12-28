@@ -90,7 +90,7 @@ The goal is kept: its run begins with the first answer in that session. A turn a
 - ChatGPT may see its app and still call nothing. In a new chat that is chance (28.12.2026: 9 of 13 called it), but a chat that has
   once answered without a call goes on so (0 of 6 called afterwards, whatever they were told). It counts only when the settings name the
   app (`mention`) and the read knows that the finished turn had no tool call (a look at the list of its own tools, `functions.exec`, is
-  not one). If that was the first turn of a chat the command opened, herder gives the chat up and starts the same task, word for word,
+  not one). If that was the first turn of a chat the command opened, and the task has no file, herder gives the chat up and starts the same task, word for word,
   in a new one: four times at once, then after 10 and 20 minutes. The leader is not asked and these chats do not count as moves. A chat that
   has done work before, or one with a history of its own, is told once to call; the next such turn goes to the leader. The same happens
   when the new chats are spent.
