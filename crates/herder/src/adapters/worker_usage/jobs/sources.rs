@@ -111,17 +111,20 @@ fn event(c: &mut Cursor, v: &Value, start: i64) {
         );
     }
 }
-fn append(
+pub(super) fn append(
     path: &Path,
     c: &mut Cursor,
     start: i64,
     count: &mut usize,
     bytes: &mut u64,
+    consume: fn(&mut Cursor, &Value, i64),
 ) -> std::io::Result<()> {
     let mut f = fs::File::open(path)?;
     let size = f.metadata()?.len();
     if size < c.offset {
+        let worker = c.claude.worker;
         *c = Cursor::default();
+        c.claude.worker = worker;
     }
     if size == c.offset {
         return Ok(());
@@ -135,12 +138,14 @@ fn append(
         if n == 0 || !line.ends_with('\n') {
             break;
         }
-        if (line.contains("token_count")
+        if (line.contains("\"assistant\"")
+            || line.contains("modelUsage")
+            || line.contains("token_count")
             || line.contains("turn_context")
             || line.contains("session_meta"))
             && let Ok(v) = serde_json::from_str(&line)
         {
-            event(c, &v, start);
+            consume(c, &v, start);
         }
         c.offset += n as u64;
         *bytes += n as u64;
@@ -148,7 +153,7 @@ fn append(
     }
     Ok(())
 }
-fn files(p: &Path) -> impl Iterator<Item = std::path::PathBuf> + use<> {
+pub(super) fn files(p: &Path) -> impl Iterator<Item = std::path::PathBuf> + use<> {
     fs::read_dir(p)
         .into_iter()
         .flatten()
@@ -171,9 +176,12 @@ pub(super) fn update(
             if count >= MAX_ROWS {
                 break;
             }
+            if id.starts_with("session_") {
+                continue;
+            }
             let mut c = cache.remove(id).unwrap_or_default();
             let read = opencode(&db, id, &mut c, start, &mut count);
-            if c.offset != 0 || c.parent.is_some() {
+            if c.offset != 0 || c.parent.is_some() || !c.days.is_empty() {
                 cache.insert(id.clone(), c);
             }
             if read.is_err() {
@@ -235,6 +243,7 @@ pub(super) fn update(
                 start,
                 &mut count,
                 &mut bytes,
+                event,
             )
             .is_err()
             {
@@ -262,14 +271,6 @@ pub(super) fn listing(rows: &[Value]) -> Nodes {
             .or(row["meta"]["parentSessionId"].as_str())
         {
             node.parent = Some(parent.into());
-        }
-        if id.starts_with("session_")
-            || row["harness"] == "claude"
-            || row["address"]["harness"] == "claude"
-        {
-            node.missing.insert(
-                "часть расхода Claude не видна: расход токенов, модель и связь с подагентом".into(),
-            );
         }
     }
     nodes
