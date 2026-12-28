@@ -276,7 +276,7 @@ for line in sys.stdin:
                 archived: None,
                 parent: None,
                 limit: None,
-                status: None, panel_snapshot: false,
+                status: None, panel_snapshot: false, cost_days: None,
             })
         };
         let native = |method: &str, _: Value| {

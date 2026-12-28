@@ -274,12 +274,9 @@ async fn models(
     if matching.next().is_some() {
         return Err(error(StatusCode::CONFLICT, "ambiguous instance"));
     }
-    Ok(Json(
-        panel
-            .call("discover_models", json!({"instance_ref":instance}))
-            .await?,
-    ))
+    model_pages::for_panel(&panel, instance).await.map(Json)
 }
+mod model_pages;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Detail {

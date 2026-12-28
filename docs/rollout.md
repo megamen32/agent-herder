@@ -29,6 +29,10 @@ What `apply` does, in order:
 7. Publishes the web UI, and prints how the old version stopped (a panic on its way out is only told), workflow runs
    that failed or vanished with the restart, and panics of the new version. Whatever is not as it should be is an `attention:` line and a non-zero code.
 
+8. Moves the adapters that herder reads from its own list (`--owner-profile-list`) and that run a release program:
+   `adapter_refresh.py update`, without another restart. One that does not come up keeps its old program, which goes
+   on working, and is an `attention:` line. `back` leaves them on the newer program.
+
 `apply` and `back` run in a systemd unit of their own, `herder-rollout`, because the restart ends every process that
 herder started, and an agent that asked for the rollout may be one of them. The output is also in
 `~/herder-artifacts/rollouts/<sha>/apply-here.log`. While that unit runs, a second one cannot start.

@@ -78,6 +78,17 @@ test("discovered projects inherit defaults and only edited projects are saved", 
   expect(change).toHaveBeenCalledWith({ ...models, projects: { ...models.projects, fresh: { sizes: {}, handOut: false } } });
 });
 
+test("archive-after choice offers only the four supported delays and saves the selection", () => {
+  const change = vi.fn();
+  const editor = Editor({ models, change, limits: {} });
+  const choice = find(editor, "Убирать законченные чаты в архив");
+  expect(React.Children.toArray(choice.children).map((option: any) => [option.props.value, option.props.children])).toEqual([
+    [0, "никогда"], [60, "через 1 час"], [360, "через 6 часов"], [1440, "через сутки"],
+  ]);
+  choice.onChange({ target: { value: "360" } });
+  expect(change).toHaveBeenCalledWith({ ...models, archiveAfterMinutes: 360 });
+});
+
 test("failed save keeps the complete draft for retry", async () => {
   vi.useFakeTimers();
   try {

@@ -1,0 +1,219 @@
+//! Shadow estimates only. No delivery operation consumes the decision.
+use super::mailbox_cold;
+use crate::{application::session_children::activity_ms, workflows::autopilot::failure_text::sanitize};
+use Action::*;
+use regex::Regex;
+use serde_json::Value;
+use std::sync::LazyLock;
+
+#[derive(Debug, PartialEq)]
+pub enum Action {
+    Wake,
+    HandOver,
+}
+pub struct Estimate {
+    pub action: Action,
+    pub old: Option<f64>,
+    pub new: Option<f64>,
+}
+
+fn prices(section: &Value, model: &str) -> Option<(f64, f64)> {
+    let model = model.to_lowercase();
+    let entry = section["prices"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| !key.is_empty() && model.contains(&key.to_lowercase()))
+        .max_by_key(|(key, _)| key.len());
+    let Some((_, value)) = entry else {
+        return model.contains("opus-5-6").then_some((8., 0.2));
+    };
+    let (write, read) = (value["write"].as_f64()?, value["read"].as_f64()?);
+    (write > 0. && read >= 0.).then_some((write, read))
+}
+
+/// `cooling` is the model's threshold in milliseconds; None disables cooling.
+pub fn choice(
+    context_tokens: Option<u64>,
+    idle_ms: Option<i64>,
+    cooling: Option<i64>,
+    cut_chars: usize,
+    prices: Option<(f64, f64)>,
+) -> Estimate {
+    let cold = idle_ms.zip(cooling).is_some_and(|(idle, threshold)| idle >= threshold);
+    let old = context_tokens
+        .zip(prices)
+        .and_then(|(n, (write, read))| idle_ms.map(|_| n as f64 * if cold { write } else { read } / 1e6));
+    let new = prices.map(|(write, _)| (75000. + cut_chars as f64 / 2.9 + 6000.) * write / 1e6);
+    // Both cold options pay the same write rate. Compare before rounding dollars.
+    let cheaper = prices.is_some_and(|(write, _)| write > 0.)
+        && context_tokens.is_some_and(|n| (81000_u128 * 29 + cut_chars as u128 * 10) * 5 < n as u128 * 29 * 3);
+    Estimate {
+        action: if cold && cheaper { HandOver } else { Wake },
+        old,
+        new,
+    }
+}
+
+fn idle_before(status: &Value, started_ms: i64) -> Option<i64> {
+    let times = status["meta"]["turnTimes"].as_array().filter(|times| !times.is_empty());
+    let candidates = times.map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(&status["lastActivityAt"]));
+    candidates.iter().filter_map(activity_ms)
+        .filter_map(|at| i64::try_from(at).ok())
+        .filter(|&at| at <= started_ms)
+        .max().map(|at| started_ms - at)
+}
+
+pub fn journal(topic: &str, member: &str, status: &Value, started_ms: i64) -> String {
+    let section = mailbox_cold::settings().unwrap_or_default();
+    let model = status["model"].as_str().unwrap_or_default();
+    let context = status["meta"]["contextTokens"].as_u64();
+    let idle = idle_before(status, started_ms);
+    let threshold = mailbox_cold::parse(&section).0.after_ms(model);
+    let chars = status["meta"]["cutChars"].as_u64();
+    let known = if mailbox_cold::is_quiet(status)
+        || (status["status"] == "running" && status["status_authoritative"] != false)
+    {
+        idle
+    } else {
+        None
+    };
+    let estimate = choice(
+        context,
+        known,
+        threshold,
+        chars.unwrap_or_default() as usize,
+        prices(&section, model),
+    );
+    let action = if chars.is_some() { estimate.action } else { Wake };
+    let show = |v: Option<f64>| v.map_or_else(|| "unknown".to_string(), |n| n.to_string());
+    format!(
+        "mailbox wake choice topic={topic} member={member} choice={action:?} old={} new={} context={} idle_minutes={}",
+        show(estimate.old),
+        show(chars.and(estimate.new)),
+        show(context.map(|n| n as f64)),
+        show(idle.map(|n| (n / 60000) as f64))
+    )
+}
+
+// Sanitize individual credentials: sanitize on a whole message caps it and folds whitespace.
+fn mask(text: &str) -> String {
+    static SECRET: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)\b(?:[\w.-]*(?:token|secret|password|passwd|authorization|cookie|bearer|key|credential)[\w.-]*["']?\s*[:=]\s*(?:(?:bearer|basic)\s+)?(?:"[^"]*"|'[^']*'|[^\s,}<>]+)|bearer\s+\S+|(?:token|secret|password|key)\s+[\w.-]{20,}|(?:sk-|ghp_|github_pat_)[\w-]{12,})"#).unwrap()
+    });
+    SECRET
+        .replace_all(text, |c: &regex::Captures<'_>| {
+            let clean = sanitize(&c[0]);
+            if clean.ends_with("<redacted>") {
+                clean
+            } else {
+                "<redacted>".into()
+            }
+        })
+        .into_owned()
+}
+
+fn tool(block: &Value) -> String {
+    let name = block["name"]
+        .as_str()
+        .unwrap_or_default()
+        .rsplit("__")
+        .next()
+        .unwrap_or_default();
+    let long = matches!(
+        name,
+        "post_message"
+            | "message_coordinator"
+            | "message_thread"
+            | "send_message"
+            | "update_progress_checklist"
+            | "memory_append"
+            | "memory_write"
+            | "mailbox_post"
+            | "request_decision"
+            | "project_memory_write"
+            | "project_memory_append"
+    );
+    let input = &block["input"];
+    let text = ["text", "message", "content"]
+        .iter()
+        .find_map(|&key| input[key].as_str())
+        .map_or_else(|| input.to_string(), str::to_owned);
+    let one = mask(&text).split_whitespace().collect::<Vec<_>>().join(" ");
+    format!(
+        "DID {}: {}",
+        name.replace(['\r', '\n'], " "),
+        one.chars().take(if long { 1500 } else { 160 }).collect::<String>()
+    )
+}
+
+/// Events in chronological order. Owner quotes survive even a later summary.
+pub fn cut(events: &[Value]) -> String {
+    static OWNER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?s)<cited\b[^>]*\bauthor="user"[^>]*>(.*?)</cited>|<message\b[^>]*(?:\bfrom="human"[^>]*\btrust="principal"|\btrust="principal"[^>]*\bfrom="human")[^>]*>(.*?)</message>"#).unwrap()
+    });
+    static SYSTEM: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?s)<system-(?:note|reminder)>.*?</system-(?:note|reminder)>").unwrap());
+    let mut owners = Vec::new();
+    let mut lines = Vec::new();
+    for event in events {
+        let p = &event["payload"];
+        let user = p["type"] == "user";
+        if !user && (p["type"] != "assistant" || !p["parent_tool_use_id"].is_null()) {
+            continue;
+        }
+        let content = &p["message"]["content"];
+        let mut words = Vec::new();
+        for b in content
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(std::slice::from_ref(content))
+        {
+            if !user && b["type"] == "tool_use" {
+                lines.push(tool(b));
+                continue;
+            }
+            let Some(s) = b
+                .as_str()
+                .or_else(|| (b["type"] == "text").then(|| b["text"].as_str()).flatten())
+            else {
+                continue;
+            };
+            if user {
+                words.push(s);
+            } else {
+                let clean = mask(&SYSTEM.replace_all(s, ""));
+                if !clean.trim().is_empty() {
+                    lines.push(format!("AGENT: {}", clean.chars().take(2500).collect::<String>()));
+                }
+            }
+        }
+        if !user {
+            continue;
+        }
+        let text = words.join("\n");
+        for quote in OWNER.captures_iter(&text) {
+            if let Some(body) = quote.get(1).or_else(|| quote.get(2)) {
+                let owner = mask(body.as_str());
+                if !owners.contains(&owner) {
+                    owners.push(owner);
+                }
+            }
+        }
+        let text = mask(&SYSTEM.replace_all(&text, ""));
+        let text = text.trim();
+        if text.starts_with("This session is being continued") {
+            lines.clear();
+            lines.push(format!("SUMMARY: {text}"));
+        } else if !text.is_empty() {
+            lines.push(format!("INCOMING: {}", text.chars().take(3000).collect::<String>()));
+        }
+    }
+    if !owners.is_empty() {
+        lines.insert(0, format!("OWNER:\n{}", owners.join("\n")));
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests;

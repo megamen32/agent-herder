@@ -1,5 +1,23 @@
 use super::*;
 use crate::adapters::{claude::channels::address, limit_resets::claude_reset_ms};
+use crate::application::coordination::mailbox_choice::cut;
+
+#[test]
+fn newest_usage_only() {
+    let events = json!([{"payload":{"type":"user"}},
+        {"payload":{"type":"assistant","message":{"usage":{"input_tokens":4,"cache_creation_input_tokens":7,"cache_read_input_tokens":11}}}},
+        {"payload":{"type":"assistant","message":{"usage":{"input_tokens":99}}}}]);
+    let rows = events.as_array().unwrap();
+    assert_eq!(context_tokens(rows), Some(22));
+    assert_eq!(context_tokens(&rows[2..]), None);
+}
+
+fn context_tokens(events: &[Value]) -> Option<u64> {
+    let latest = events.iter().find(|e| e["payload"]["type"] == "assistant")?;
+    let usage = &latest["payload"]["message"]["usage"];
+    usage["input_tokens"].as_u64()?.checked_add(usage["cache_creation_input_tokens"].as_u64()?)?
+        .checked_add(usage["cache_read_input_tokens"].as_u64()?)
+}
 
 pub(crate) fn observation(page: &Value, now: i64) -> Value {
     let event = page["data"].as_array().into_iter().flatten()
@@ -22,7 +40,7 @@ impl Web {
             None => session(&self.get(id).await?, now).ok_or(ERROR)?,
         };
         let current = row["meta"]["sessionId"].as_str().unwrap_or(id);
-        let page = if web_id(current) {
+        let mut page = if web_id(current) {
             let path = format!("../code/sessions/{}/events", current.replacen("session_", "cse_", 1));
             self.fetch(&path, &[("limit", "100"), ("sort_order", "desc")], false).await.unwrap_or_default()
         } else { Value::Null };
@@ -30,6 +48,18 @@ impl Web {
         let mut limit = observation(&page, now);
         if limit["status"] == "unknown" { limit["warning"] = json!("No usable Claude limit observation"); }
         row["meta"]["limit"] = limit;
+        if let Some(events) = page.get_mut("data").and_then(Value::as_array_mut) {
+            row["meta"]["turnTimes"] = json!(events.iter().take(100)
+                .filter(|e| matches!(e["payload"]["type"].as_str(), Some("result" | "assistant")))
+                .map(|e| &e["created_at"]).collect::<Vec<_>>());
+            let Some(tokens) = context_tokens(events) else { return Ok(row) };
+            row["meta"]["contextTokens"] = json!(tokens);
+            if let Some(last) = events.iter().find(|e| e["payload"]["type"] == "assistant") {
+                if !row["model"].is_string() { row["model"] = last["payload"]["message"]["model"].clone(); }
+            }
+            events.reverse();
+            row["meta"]["cutChars"] = json!(cut(events).chars().count());
+        }
         Ok(row)
     }
 }

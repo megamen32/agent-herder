@@ -72,6 +72,27 @@ pub(super) fn recorded_reason(diagnostic: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The answer a repeated create gives for a durable refusal: the structured
+/// unsupported-settings body when one was kept, else the recorded reason.
+pub(super) fn not_sent_outcome(diagnostic: Option<&str>) -> super::create_prompt::CreatePromptOutcome {
+    use super::create_prompt::CreatePromptOutcome;
+    let refusal = diagnostic
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|value| {
+            [value["result"]["structuredContent"].clone(), value]
+                .into_iter()
+                .find(|body| body["code"] == "turn_settings_unsupported" && body["unsupported"].is_array())
+        });
+    match refusal {
+        Some(body) => CreatePromptOutcome::CreateQueueFailed {
+            code: "turn_settings_unsupported",
+            effect: "none",
+            reason: Some(body),
+        },
+        None => CreatePromptOutcome::CreateDefinitelyNotSent { reason: recorded_reason(diagnostic) },
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Receipt {
@@ -213,5 +234,27 @@ mod recorded_reason_tests {
         ] {
             assert_eq!(recorded_reason(diagnostic).as_deref(), expected, "{diagnostic:?}");
         }
+    }
+
+    #[test]
+    fn a_repeated_create_keeps_the_refused_and_allowed_settings() {
+        let refusal = serde_json::json!({"code":"turn_settings_unsupported","effect":"none","unsupported":["model"],"allowed":["reasoningEffort"]});
+        let stored = serde_json::json!({"result":{"structuredContent":refusal,"isError":true}}).to_string();
+        let flat = refusal.to_string();
+        for diagnostic in [stored.as_str(), flat.as_str()] {
+            let outcome = super::not_sent_outcome(Some(diagnostic));
+            assert_eq!(
+                outcome,
+                super::super::create_prompt::CreatePromptOutcome::CreateQueueFailed {
+                    code: "turn_settings_unsupported",
+                    effect: "none",
+                    reason: Some(refusal.clone()),
+                }
+            );
+        }
+        assert_eq!(
+            super::not_sent_outcome(Some(r#"{"reason":"cwd /x"}"#)),
+            super::super::create_prompt::CreatePromptOutcome::CreateDefinitelyNotSent { reason: Some("cwd /x".into()) }
+        );
     }
 }

@@ -72,6 +72,22 @@ impl Mail {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_shadow_handover_still_wakes_the_same_chat() {
+    let mut mail = Mail::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    mail.waker = mail.waker.observing(Arc::new(|_| Box::pin(async {
+        Some(json!({"model":"opus-5-6","status":"idle","lastActivityAt":1,
+            "meta":{"contextTokens":300000,"cutChars":2900},"limit":{"status":"unknown"}}))
+    })), Arc::new(move |line| { let _ = tx.send(line); }));
+    mail.letter("a", "warm", "important", "it broke", None);
+    let sent = mail.delivered().await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, "session:warm");
+    let line = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+    assert!(line.contains("mailbox wake choice topic=t member=warm choice=HandOver old=2.4 new=0.656"), "{line}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_report_wakes_nobody_and_comes_with_the_next_letter_that_does() {
     let mut mail = Mail::new();
     mail.letter("a", "warm", "report", "rolled out", None);

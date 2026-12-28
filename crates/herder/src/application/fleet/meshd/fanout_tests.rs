@@ -177,3 +177,22 @@ fn compact_rows_of_one_instance_are_named_and_addressed_rows_are_left_alone() {
     );
     assert_eq!(named(json!({"nodes":[1]}), "one", "b")["nodes"], json!([1]));
 }
+
+#[test]
+fn paged_model_catalog_survives_fleet_fanout_and_resumes_owner_cursor() {
+    let owner = json!({"models":[{"id":"m0"},{"id":"m1"}],"next_cursor":"2"});
+    let first = bounded("discover_models", vec![("a", Position::default(), Ok(owner))]).unwrap();
+    assert_eq!(first["models"], json!([{"id":"m0"},{"id":"m1"}]));
+    assert_eq!(first["complete"], false);
+    let args = json!({"cursor":first["next_cursor"],"include_all":true,"limit":2});
+    let (_, position) = plan("discover_models", &args, ["a"]).unwrap().remove(0);
+    let request = owner_args("discover_models", position.request(args), "a", "n");
+    assert_eq!(request["cursor"], "2");
+    assert!(crate::mcp::catalog::dispatch("discover_models", request).is_ok());
+    let last = bounded("discover_models", vec![
+        ("a", position, Ok(json!({"models":[{"id":"m2"}]}))),
+    ]).unwrap();
+    assert_eq!(last["models"], json!([{"id":"m2"}]));
+    assert_eq!(last["complete"], true);
+    assert!(last["next_cursor"].is_null());
+}
