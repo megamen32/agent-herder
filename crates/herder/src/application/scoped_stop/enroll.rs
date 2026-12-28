@@ -384,7 +384,7 @@ mod tests {
     #[test]
     fn callback_store_remembers_the_caller_not_the_wrapper() {
         let f = Fixture::new();
-        let line = line!() + 1;
+        let line = line!() + 2;
         f.authority()
             .callback_store(|writer| {
                 let site = writer.holder_site().expect("site recorded");
