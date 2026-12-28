@@ -111,6 +111,21 @@ impl Runner {
         if method == "watchdogObserve" {
             return watchdog::observe(config, params, self.sessions.as_mut()).await;
         }
+        if config.provider == Provider::DeepSeek {
+            if method == "getSession" {
+                let id = session_id(params)?;
+                if let Some(row) = Sessions::listed_row(config, id).or_else(|| Sessions::local_row(config, id).ok())
+                    && row["meta"]["wait"].is_object() { return Ok(row); }
+            }
+            // A foreground request suspends the ordinary tick. Keep observing the challenged tab,
+            // otherwise a sibling anchor could wait forever for a clear it cannot itself report.
+            if let Some(sessions) = &mut self.sessions {
+                while sessions.tools_run() && crate::adapters::deepseek::pause::owner_wait(&config.scope) {
+                    sessions.press_tools().await;
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+            }
+        }
         if keeps_own_anchor(config.provider, config.bezbrowser.is_some()) {
             if let Err(error) = self.hold_anchor().await {
                 match without_anchor(method, &error) {

@@ -43,6 +43,10 @@ fn load(account: &str, name: &str) -> Option<Value> {
     serde_json::from_slice(&fs::read(pace::path(account).ok()?.with_extension(name)).ok()?).ok()
 }
 
+pub(crate) fn owner_wait(account: &str) -> bool {
+    load(account, "owner").is_some()
+}
+
 fn wait_file(chat: &str) -> String {
     if super::valid_id(chat) { format!("{chat}.wait") } else { "wait".into() }
 }
