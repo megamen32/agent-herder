@@ -180,7 +180,7 @@ mod tests {
             parent: Some(CLOUD.into()),
             limit: None,
             status: None,
-            panel_snapshot: false,
+            panel_snapshot: false, cost_days: None,
         });
         let native = |_: &str, _: Value| {
             Ok(json!([{"id":"native-owned"},{"id":"native-new"},{"id":"native-old"}]))

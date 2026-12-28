@@ -62,6 +62,9 @@ actions!(Sessions {
     List {
         project_ref: Option<String>, node_ref: Option<String>, instance_ref: Option<String>, cursor: Option<String>, scope: Option<String>, archived: Option<bool>, parent: Option<String>,
         #[serde(skip)] panel_snapshot: bool,
+        /// Include job costs for today (1) or seven UTC calendar days (7).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_days: Option<u8>,
         limit: Option<u32>,
         /// Keep only rows with this status, e.g. running, idle, completed, failed.
         status: Option<String>,
