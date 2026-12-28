@@ -306,6 +306,10 @@ impl WorkflowApplication {
         {
             return;
         }
+        #[cfg(unix)]
+        if created_child && let Some(metadata) = saved_job.as_ref().and_then(|j| j.metadata.as_ref()) {
+            crate::adapters::worker_usage::jobs::record_child(&native_session_id, metadata, archive_policy::item(original));
+        }
         if let Some(error) = wall_timeout(&call, &json!({"started_at": started_at})) {
             fail(&error);
             return;
