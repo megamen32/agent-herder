@@ -134,11 +134,18 @@ async fn unchanged_activity_skips_messages_but_new_activity_is_taken() {
     std::fs::write(&path, file).unwrap();
 
     let calls = Mutex::new(Vec::<&'static str>::new());
+    let status_reads = Mutex::new(0usize);
     let read = |listen: Listen, heard: Heard| {
         let calls = &calls;
+        let status_reads = &status_reads;
         async move {
             calls.lock().unwrap().push("session_status");
-            let activity = if heard.last_activity_ms().is_some_and(|at| at == 2000) { 2000 } else { 300_000 };
+            let n = {
+                let mut n = status_reads.lock().unwrap();
+                *n += 1;
+                *n
+            };
+            let activity = if n <= 2 { 2000 } else { 300_000 };
             let status = json!({"status":"running","lastActivityAt":activity});
             if !has_new_words(&status, listen.woken_at_ms, heard.last_activity_ms(), heard.was_running(), heard.needs_retry()) {
                 return Some(Shown { status, page: json!({"messages":[]}), last: None });
