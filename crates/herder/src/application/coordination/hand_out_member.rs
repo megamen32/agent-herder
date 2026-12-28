@@ -3,7 +3,7 @@
 //! only the decisions: which member is free, the one letter it gets, and what
 //! the item says about its work. The workflow `hand-out` posts and waits.
 
-use super::channel::{Channel, GoalState, Task, quiet_for};
+use super::channel::{Channel, GoalState, Standing, Task, quiet_for, standing};
 use super::hand_out::{ANSWER_PART, LIST_PART, WORK_PART};
 use super::take;
 use serde::Serialize;
@@ -46,9 +46,10 @@ pub fn seen(members: &[String], channels: &[(String, Channel)], rooms: &Map<Stri
             Some((topic.clone(), session.to_owned()))
         });
         let bound = bound_in(false).or_else(|| bound_in(true));
-        let holds = channels.iter().flat_map(|(_, channel)| channel.tasks.values()).any(|task| {
-            task.assignee.as_deref() == Some(id.as_str()) && matches!(task.goal.state, GoalState::Open | GoalState::Active)
-        });
+        let holds = channels.iter().any(|(_, channel)| channel.tasks.values().any(|task| {
+            task.assignee.as_deref() == Some(id.as_str())
+                && matches!(standing(channel, task, now_ms), Standing::Asked | Standing::Held | Standing::Free)
+        }));
         let taken = rooms.get(id).is_some_and(|page| take::taken(page, now_ms.max(0) as u64));
         let why = match (&bound, holds, taken) {
             (None, _, _) => Some(ASLEEP),

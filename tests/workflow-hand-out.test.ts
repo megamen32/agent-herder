@@ -203,12 +203,12 @@ test("a Dot takes the item by one letter and closes it", async () => {
 });
 
 test("a silent Dot gives the item back and the model hears what it reported", async () => {
-  const { result, calls, asked } = await member([{ step: "back", note: "pro100-dot did not take it within 20 minutes.", late: "went on" }],
+  const { result, calls, asked } = await member([{ step: "back", note: "pro100-dot did not take it within 10 minutes.", late: "went on" }],
     [{ outcome: "done", result: "fixed" }]);
   expect(result).toEqual([{ id: "a", outcome: "done" }]);
   expect(asked).toHaveLength(1);
   expect(asked[0].route).toEqual([{ instance: "oc", model: "glm", cwd: "/srv/p", retries: 2 }]);
-  expect(asked[0].prompt).toContain("pro100-dot did not take it within 20 minutes.");
+  expect(asked[0].prompt).toContain("pro100-dot did not take it within 10 minutes.");
   const late = calls.filter(([tool, args]) => tool === "mailbox_post" && args.tag === "log");
   expect(late).toEqual([["mailbox_post", { topic: "roadmap", me: "herder-hands-1", to: ["pro100-dot"], tag: "log", text: "went on", nonce: "herder-hands-1-a-0-late" }]]);
 });

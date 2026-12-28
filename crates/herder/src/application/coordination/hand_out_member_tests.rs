@@ -24,6 +24,9 @@ fn table_the_first_free_member_of_the_place() {
         ("both bound, the first is free", join("pro100-dot", "chatgpt:a"), join("maha-dot", "chatgpt:b"), json!({}), [None, None]),
         ("joined without a session wakes nobody", "{\"type\":\"join\",\"from\":\"pro100-dot\"}\n".to_owned(), join("maha-dot", "chatgpt:b"), json!({}), [Some(ASLEEP), None]),
         ("an open item anywhere keeps it busy", join("pro100-dot", "chatgpt:a") + &item("x", "pro100-dot", "open", ""), join("maha-dot", "chatgpt:b"), json!({}), [Some(BUSY), None]),
+        ("waiting for another item or a date", join("pro100-dot", "chatgpt:a") + &item("first", "lead", "open", "")
+            + &item("x", "pro100-dot", "open", r#","after":["first"]"#), join("maha-dot", "chatgpt:b")
+            + &item("y", "maha-dot", "open", r#","due":"2030-01-01""#), json!({}), [None, None]),
         ("so does an active one", join("pro100-dot", "chatgpt:a"), join("maha-dot", "chatgpt:b") + &item("y", "pro100-dot", "active", ""), json!({}), [Some(BUSY), None]),
         ("a closed one does not", join("pro100-dot", "chatgpt:a") + &item("z", "pro100-dot", "done", r#","note":"PR""#), join("maha-dot", "chatgpt:b"), json!({}), [None, None]),
         ("the owner took the room", join("pro100-dot", "chatgpt:a"), join("maha-dot", "chatgpt:b"), json!({"pro100-dot": taken_room}), [Some(TAKEN), None]),
