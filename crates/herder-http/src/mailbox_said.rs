@@ -6,7 +6,7 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use herder::application::coordination::{
     channel_store::ChannelStore,
     mailbox::Context,
-    mailbox_said::{Heard, Listen, finished_words, is_over, listens, send},
+    mailbox_said::{Heard, Listen, finished_words, has_new_words, is_over, listens, send},
 };
 use serde_json::{Value, json};
 use std::{
@@ -48,27 +48,30 @@ impl Listener {
     /// One pass at `now_ms` over everyone whose words may hold an answer.
     pub async fn round<F, R>(&mut self, store: &ChannelStore, now_ms: i64, read: F) -> io::Result<()>
     where
-        F: Fn(Listen) -> R,
+        F: Fn(Listen, Heard) -> R,
         R: Future<Output = Option<Shown>>,
     {
         let all = tokio::task::block_in_place(|| open_letters(store, &mut self.files, now_ms))?;
         self.heard.retain(|(topic, member), _| all.iter().any(|l| l.topic == *topic && l.member == *member));
-        let mut due = Vec::new();
+        let mut due: Vec<(Listen, Heard)> = Vec::new();
         for listen in all {
             let id = (listen.topic.clone(), listen.member.clone());
             let heard = Heard::of(self.heard.get(&id).copied(), &listen);
             self.heard.insert(id, heard);
             if heard.is_due(now_ms) {
-                due.push(listen);
+                due.push((listen, heard));
             }
         }
-        let reads = due.into_iter().map(|listen| {
-            let shown = read(listen.clone());
+        let reads = due.into_iter().map(|(listen, heard)| {
+            let shown = read(listen.clone(), heard);
             async move { (listen, shown.await) }
         });
         let mut reads = reads.collect::<FuturesUnordered<_>>();
         while let Some((listen, shown)) = reads.next().await {
-            let shown = shown.unwrap_or_default();
+            let Some(shown) = shown else {
+                // A failed status/messages/send read must not advance Heard.
+                continue;
+            };
             let over = is_over(&shown.status, listen.woken_at_ms);
             let mut words = finished_words(&shown.page, over);
             words.extend(shown.last.as_deref());
@@ -81,7 +84,7 @@ impl Listener {
                 Err(error) => herder::qlog!("mailbox answer failed topic={} member={}: {error}", listen.topic, listen.member),
             }
             if let Some(heard) = self.heard.get_mut(&(listen.topic.clone(), listen.member.clone())) {
-                *heard = heard.after(over, sent.is_err(), now_ms);
+                *heard = heard.after(&shown.status, sent.is_err(), now_ms);
             }
         }
         Ok(())
@@ -110,13 +113,22 @@ fn open_letters(
 /// `session_status`, then `session_messages`, through the session's owner. A
 /// long session starts with its oldest page: while it works only its newest
 /// finished answer is added, and all pages are read once, when its turn is over.
-async fn shown<F, R>(listen: Listen, ask: F) -> Option<Shown>
+async fn shown<F, R>(listen: Listen, heard: Heard, ask: F) -> Option<Shown>
 where
     F: Fn(&'static str, Value) -> R,
     R: Future<Output = Option<Value>>,
 {
     let read = async {
         let status = ask("session_status", json!({})).await?;
+        if !has_new_words(
+            &status,
+            listen.woken_at_ms,
+            heard.last_activity_ms(),
+            heard.was_running(),
+            heard.needs_retry(),
+        ) {
+            return Some(Shown { status, page: json!({"messages": []}), last: None });
+        }
         let mut page = ask("session_messages", json!({})).await?["page"].take();
         let mut last = None;
         if !page["next_cursor"].is_null() {
@@ -146,9 +158,9 @@ pub fn spawn(store: ChannelStore, owners: Arc<Owners>) {
             tokio::time::sleep(TICK).await;
             let round = match Context::now("said".into()) {
                 Ok(now) => {
-                    let read = |listen: Listen| {
+                    let read = |listen: Listen, heard: Heard| {
                         let (owners, session) = (owners.clone(), listen.session.clone());
-                        shown(listen, move |tool, more| {
+                        shown(listen, heard, move |tool, more| {
                             let (owners, session) = (owners.clone(), session.clone());
                             async move { owners.read(tool, &session, more).await }
                         })
