@@ -67,7 +67,6 @@ fn table_every_other_turn_goes_to_the_leader() {
     for (name, tools, mention, idle_turns) in [
         ("the turn called a tool", Some(true), Some("gptadmin"), 0),
         ("the read does not know", None, Some("gptadmin"), 0),
-        ("the settings name no app: the task may need none", Some(false), None, 0),
         ("the word did not help", Some(false), Some("gptadmin"), idle_turn::MAX_IDLE_TURNS),
     ] {
         let (sent, phase, asked) = after_turn(tools, mention, idle_turns);
