@@ -72,6 +72,12 @@ fn the_hand_out_works_on_the_shared_list_itself() {
     assert_eq!(starts[0]["folder"], json!(f.root));
     assert_eq!(starts[0]["topic"], "plan");
     assert_eq!(starts[0]["route"], json!([{"instance":"no-such-instance","model":"none"}]));
+    for n in 0..5 {
+        call("project_memory_write", json!({"me":"lead","topic":"lessons","id":format!("l{n}"),"kind":"lesson",
+            "text":format!("rule {n}"),"source":"fixture"}));
+    }
+    let list = call("goal_list", json!({"start":100}));
+    let read = list["start"][0]["prompt"].as_str().unwrap().matches("- rule ").count();
     // The same source without its schedule, so that only this run takes the item.
     let source = include_str!("../../workflows/hand-out.ts");
     call("workflow_save", json!({"name":"hand-out","source":source,"triggers":[]}));
@@ -87,5 +93,13 @@ fn the_hand_out_works_on_the_shared_list_itself() {
     assert_eq!(run["result"], json!([{"id":"one","outcome":"lost"}]), "{run}");
     let list = call("goal_list", json!({"topic":"plan"}));
     let item = &list["tasks"][0];
+    assert!(item.get("trial").is_none(), "agents do not read it: {item}");
+    let file = fs::read_to_string(f.root.join("channels/topics/plan.jsonl")).unwrap();
+    let trials: Vec<serde_json::Value> = file.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["trial"].clone())
+        .filter(|trial| !trial.is_null()).collect();
+    assert_eq!(trials.len(), 2, "taken and answered: {file}");
+    let count = |half: &str| trials[0][half].as_array().unwrap().len();
+    assert_eq!((count("with"), count("with") + count("without")), (read, 5), "what the prompt said is written down");
+    assert!(trials[1].get("startedMs").is_none() && trials[1].get("finished").is_none(), "{file}");
     assert_eq!((&item["state"], &item["assignee"]), (&json!("blocked"), &json!("lead")), "{list}");
 }

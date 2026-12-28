@@ -4,6 +4,7 @@
 //! them to the models and back.
 
 use super::channel::{Channel, GoalState, Size, Standing, Task, chains, gains, standing};
+use super::lessons::{self, Lesson, Try};
 use super::worker_models::{self, Place, WorkerModels};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -82,13 +83,14 @@ pub fn known_projects(store: &super::channel_store::ChannelStore, models: &Worke
 
 /// Items to start now, at most `parallel` in work: what is good for the owner first, then the longest chain.
 /// An item without a size, a folder or a place to run is left alone.
-pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<String>, channel: &Channel, topic: &str, models: &WorkerModels, parallel: usize, now_ms: i64, run: &str, follows_checks: bool) -> Vec<Start> {
+pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<String>, channel: &Channel, topic: &str, models: &WorkerModels, parallel: usize, now_ms: i64, run: &str, follows_checks: bool, common: &[Lesson]) -> Vec<Start> {
     let of = |wanted| move |task: &&Task| standing(channel, task, now_ms) == wanted;
-    let ours = |task: &&Task| task.assignee.as_deref().is_some_and(|who| who.starts_with(HANDS));
+    let ours = |task: &&Task| task.assignee.as_deref().is_some_and(is_hands);
     let busy = channel.tasks.values().filter(of(Standing::Held)).filter(ours).count();
     let (chains, gains) = (chains(channel), gains(channel));
     let mut free: Vec<(&String, &Task)> = channel.tasks.iter().filter(|(_, task)| of(Standing::Free)(task)).collect();
     free.sort_by_key(|(key, _)| (gains.get(*key).copied(), Reverse(chains.get(*key).copied())));
+    let fitting = lessons::fitting(topic, channel, common);
     let start = |(_, task): (&String, &Task)| {
         let names = worker_models::for_item(models, topic, task.size?);
         let route: Vec<Place> = worker_models::project_route(models, topic, &names);
@@ -98,7 +100,7 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
             topic: topic.to_owned(),
             id: task.id.clone(),
             me: format!("{HANDS}{run}"),
-            prompt: prompt(channel, topic, task, follows_checks),
+            prompt: prompt(channel, topic, task, follows_checks, &lessons::advice(topic, task, &fitting)),
             route,
             folder,
         })
@@ -107,7 +109,7 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
 }
 
 /// What the worker needs and nothing else.
-fn prompt(channel: &Channel, topic: &str, task: &Task, follows_checks: bool) -> String {
+fn prompt(channel: &Channel, topic: &str, task: &Task, follows_checks: bool, advice: &str) -> String {
     let before = task.after.iter().filter_map(|id| channel.tasks.get(&id.trim().to_lowercase()));
     let left: String = before
         .filter_map(|task| Some(format!("\n- {}: {}", task.id, task.goal.note.as_deref()?)))
@@ -118,6 +120,7 @@ fn prompt(channel: &Channel, topic: &str, task: &Task, follows_checks: bool) -> 
         part("Done when: ", task.goal.check.as_deref()),
         part("Results of the items before it:", Some(&left)),
         part("Said about this item earlier: ", task.goal.note.as_deref()),
+        part("Learned from earlier items, where it fits this one:", Some(advice)),
         Some("Work in the current folder and follow its AGENTS.md. Do only this item. Other agents work beside you: use your own git worktree and branch for changes. One check of the result is enough. Do not ask the owner and do not change the shared list; that is done for you.".into()),
         follows_checks.then(|| "If the item ends in a PR, answer as soon as it is open and pushed, with its address (https://github.com/OWNER/REPO/pull/N) in pr. Do not wait for CI. Herder follows the checks and comes back if a check fails.".to_string()),
         Some("Answer outcome done with a result others can build on (what changed, where, the output of the check). If you could not finish, answer outcome not_done and say in result what stopped you.".into()),
@@ -139,6 +142,9 @@ pub enum Ended {
 pub struct Answer {
     pub outcome: Ended,
     pub result: String,
+    /// How many times the worker was asked again in this run.
+    #[serde(default)]
+    pub again: u32,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -164,6 +170,21 @@ pub fn change(task: &Task, answer: &Answer) -> Change {
         (Ended::NotDone, None) => back(format!("Not finished by the strongest models: {result}")),
         (Ended::Lost, _) => back(format!("The worker did not answer and may still be at it, check before starting it again: {result}")),
     }
+}
+
+/// What the answer says about the lessons the item tries.
+pub fn tried(answer: &Answer, change: &Change) -> Try {
+    match (answer.outcome, change.state) {
+        (Ended::Done, _) => Try::Done,
+        (Ended::Lost, _) => Try::Lost,
+        (Ended::NotDone, GoalState::Open) => Try::Raised,
+        (Ended::NotDone, _) => Try::GaveUp,
+    }
+}
+
+/// Whether this member is a worker of the hand-out.
+pub fn is_hands(member: &str) -> bool {
+    member.starts_with(HANDS)
 }
 
 #[cfg(test)]
@@ -228,12 +249,12 @@ mod tests {
     fn no_lookup_without_free_routable_work() {
         for (more, slots) in [("", 1), (r#","size":"M""#, 1), (r#","size":"S""#, 0)] {
             let channel = fold(&item("task", more));
-            assert!(startable(|_, _, _| panic!("unexpected lookup"), &channel, "p", &models(), slots, 0, "r", false).is_empty());
+            assert!(startable(|_, _, _| panic!("unexpected lookup"), &channel, "p", &models(), slots, 0, "r", false, &[]).is_empty());
         }
     }
 
     fn ids(file: &str, topic: &str, parallel: usize) -> Vec<String> {
-        let starts = startable(configured, &fold(file), topic, &models(), parallel, 0, "r1", false);
+        let starts = startable(configured, &fold(file), topic, &models(), parallel, 0, "r1", false, &[]);
         starts.into_iter().map(|start| start.id).collect()
     }
 
@@ -241,7 +262,7 @@ mod tests {
     fn the_pr_instruction_waits_for_a_workflow_that_follows_checks() {
         let file = item("ui", r#","size":"S""#);
         for (follows_checks, wanted) in [(false, false), (true, true)] {
-            let start = &startable(configured, &fold(&file), "p", &models(), 1, 0, "r1", follows_checks)[0];
+            let start = &startable(configured, &fold(&file), "p", &models(), 1, 0, "r1", follows_checks, &[])[0];
             let said = start.prompt.contains("with its address (https://github.com/OWNER/REPO/pull/N) in pr");
             assert_eq!(said, wanted, "{follows_checks}: {}", start.prompt);
         }
@@ -273,7 +294,7 @@ mod tests {
         let file = item("api", r#","state":"done","note":"PR 7""#)
             + &item("other", r#","state":"done","note":"not yours""#)
             + &item("ui", r#","size":"S","after":["API"],"check":"page opens""#);
-        let start = &startable(configured, &fold(&file), "p", &models(), 1, 0, "r1", false)[0];
+        let start = &startable(configured, &fold(&file), "p", &models(), 1, 0, "r1", false, &[])[0];
         assert_eq!((start.me.as_str(), start.folder.as_str()), ("herder-hands-r1", "/srv/p"));
         for part in ["do ui", "Done when: page opens", "- api: PR 7"] {
             assert!(start.prompt.contains(part), "{part}: {}", start.prompt);
@@ -282,9 +303,19 @@ mod tests {
     }
 
     #[test]
+    fn half_of_the_workers_read_the_lesson() {
+        let file: String = (0..20).map(|n| item(&format!("i{n}"), r#","size":"S""#)).collect();
+        let lesson = Lesson { key: "lessons/a".into(), text: "check the network first".into(), source: None };
+        let starts = startable(configured, &fold(&file), "p", &models(), 20, 0, "r1", false, &[lesson]);
+        let read = starts.iter().filter(|start| start.prompt.contains("where it fits this one:\n- check the network first")).count();
+        assert_eq!(starts.len(), 20);
+        assert!((5..=15).contains(&read), "{read}");
+    }
+
+    #[test]
     fn the_first_line_names_the_item_so_the_sessions_tell_themselves_apart() {
         let file = item("relay-off-reason", r#","size":"S""#);
-        let start = &startable(configured, &fold(&file), "p", &models(), 1, 0, "r1", false)[0];
+        let start = &startable(configured, &fold(&file), "p", &models(), 1, 0, "r1", false, &[])[0];
         let first = start.prompt.lines().next().unwrap();
         assert!(first.starts_with("relay-off-reason:"), "{first}");
         let title = child_title("hand-out", None, &start.prompt);
@@ -295,15 +326,17 @@ mod tests {
 
     #[test]
     fn what_an_answer_does_to_the_item() {
-        for (size, outcome, state, next, assignee) in [
-            ("S", Ended::Done, GoalState::Done, None, None),
-            ("S", Ended::NotDone, GoalState::Open, Some(Size::M), None),
-            ("M", Ended::NotDone, GoalState::Open, Some(Size::L), None),
-            ("L", Ended::NotDone, GoalState::Blocked, None, Some("lead")),
-            ("S", Ended::Lost, GoalState::Blocked, None, Some("lead")),
+        for (size, outcome, state, next, assignee, expected) in [
+            ("S", Ended::Done, GoalState::Done, None, None, Try::Done),
+            ("S", Ended::NotDone, GoalState::Open, Some(Size::M), None, Try::Raised),
+            ("M", Ended::NotDone, GoalState::Open, Some(Size::L), None, Try::Raised),
+            ("L", Ended::NotDone, GoalState::Blocked, None, Some("lead"), Try::GaveUp),
+            ("S", Ended::Lost, GoalState::Blocked, None, Some("lead"), Try::Lost),
         ] {
             let channel = fold(&item("a", &format!(r#","size":"{size}""#)));
-            let got = change(&channel.tasks["a"], &Answer { outcome, result: "why".into() });
+            let answer = Answer { outcome, result: "why".into(), again: 0 };
+            let got = change(&channel.tasks["a"], &answer);
+            assert_eq!(tried(&answer, &got), expected);
             assert_eq!((got.state, got.size, got.assignee.as_deref()), (state, next, assignee), "{size} {outcome:?}");
             assert!(got.note.contains("why"));
         }

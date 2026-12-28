@@ -103,14 +103,18 @@ export default async function main() {
     const taken = await call("goal_set", { ...item, state: "active" });
     if (taken.heldBy) return { id: start.id, heldBy: taken.heldBy };
     const route = start.route.map((place: any) => ({ ...place, cwd: start.folder, retries: 2 }));
-    const run = (prompt: string) => ask<any>(prompt, { route, schema: SCHEMA, maxMs: 6 * 3600000, questions: false });
+    let asked = 0;
+    const run = (prompt: string) => {
+      asked += 1;
+      return ask<any>(prompt, { route, schema: SCHEMA, maxMs: 6 * 3600000, questions: false });
+    };
     let answer: any;
     try {
       answer = await run(start.prompt);
       if (answer.outcome !== "done") answer = await run(start.prompt + "\n\nThe previous try did not finish it: " + answer.result);
       if (answer.outcome === "done" && answer.pr) answer = await followChecks(answer, start.prompt, run);
     } catch (error) { answer = { outcome: "lost", result: String(error).slice(0, 600) }; }
-    await call("goal_set", { ...item, answer: { outcome: answer.outcome, result: answer.result } });
+    await call("goal_set", { ...item, answer: { outcome: answer.outcome, result: answer.result, again: Math.max(0, asked - 1) } });
     return { id: start.id, outcome: answer.outcome };
   };
   const list = await call("goal_list", { start: 100, followsChecks: true });
