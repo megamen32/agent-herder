@@ -187,7 +187,7 @@ async fn the_progress_window_is_offered_read_and_opened_over_http() {
     let html = page["text"].as_str().unwrap();
     assert!(html.starts_with("<!DOCTYPE html>"));
     // The page may call only tools that exist, and loads nothing from outside.
-    for name in ["goal_list", "workflow_runs"] {
+    for name in ["goal_list", "workflow_runs", "goal_set"] {
         assert!(html.contains(name) && tools.iter().any(|tool| tool["name"] == name), "{name}");
     }
     assert!(!html.contains("src=\"http") && !html.contains("rel=\"stylesheet\""));

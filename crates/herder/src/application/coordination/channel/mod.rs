@@ -18,6 +18,7 @@ mod follow;
 mod goal;
 mod memory;
 mod model;
+mod owner_ask;
 mod parse;
 mod plan;
 pub mod session;
@@ -44,6 +45,7 @@ pub use tag::{TAGS, Tag};
 pub use plan::{Gain, Size, chains, gains, plan_hint};
 pub use task::{Clock, Task, TaskLine, decide_task};
 pub use trial::Trial;
+pub use owner_ask::{Choice, OwnerAsk, owner_hint};
 pub use parse::{Parsed, fold, line_id, parse_line, render_entry};
 pub use wake::{
     FULL_CHARS, OUTCOME_UNKNOWN, Pending, Step, Waits, Wake, after_delivery, calls_for, can_wait, due_wakes, may_try, tell_unreachable, wakes_for,
