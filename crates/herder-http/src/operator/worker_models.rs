@@ -104,6 +104,10 @@ fn tightest_plan_window_by_model() {
     assert_eq!(model_limit("opencodex/luna", &short).unwrap()["window"], "session");
     assert!(model_limit("unknown/dot", &plans).is_none());
     assert!(model_limit("zai/glm", &short).is_none());
+    let claude = json!([{"provider":"claude","windows":[{"window":"weekly","used_percent":75,"reset_at":42}]}]);
+    for model in ["opus", "haiku", "sonnet", "claude-opus-4-6"] {
+        assert_eq!(model_limit(model, &claude).unwrap(), json!({"remainingPercent":25.0,"window":"weekly","resetAt":42}));
+    }
 }
 
 async fn write(
