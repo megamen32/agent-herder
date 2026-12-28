@@ -35,10 +35,44 @@ async fn a_chat_too_long_to_read_in_time_gives_its_newest_messages() {
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         }
     });
-    let web = Web { patience: Duration::ZERO, ..Web::at(api) };
+    let web = Web { raw_patience: Duration::ZERO, ..Web::at(api) };
     let (messages, whole) = web.recent("session_ABC", 200, 50).await.unwrap();
     assert_eq!((messages.len(), whole), (1, false), "{messages:?}");
     assert_eq!(messages[0]["text"], "said 1000");
+}
+
+
+#[tokio::test]
+async fn recent_keeps_pages_already_read_when_a_later_page_fails() {
+    use std::io::{BufRead, BufReader, Write};
+    let socket = crate::test_ports::loopback_listener();
+    let api = format!("http://{}/v1/sessions/", socket.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for page in 0..2 {
+            let (mut stream, _) = socket.accept().unwrap();
+            BufReader::new(&stream)
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+                .for_each(drop);
+            if page == 0 {
+                let body = json!({
+                    "next_cursor":"next",
+                    "data":[{
+                        "sequence_num":"100",
+                        "payload":{"type":"assistant","uuid":"u100","message":{"role":"assistant","content":"first"}}
+                    }]
+                }).to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        }
+    });
+    let web = Web::at(api);
+    assert_eq!(web.raw_patience, Duration::from_secs(25));
+    let (messages, whole) = web.recent("session_ABC", 200, 20).await.unwrap();
+    assert_eq!(messages.len(), 1);
+    assert!(!whole);
+    assert_eq!(messages[0]["text"], "first");
 }
 
 #[test]

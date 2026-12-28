@@ -46,8 +46,8 @@ pub(super) struct Web {
     pub(super) api: String,
     /// Where the rooms that no list shows are kept.
     pub(super) rooms: Option<PathBuf>,
-    /// How long one chat is read back for.
-    patience: Duration,
+    /// One overall budget for recent/raw transcript page reads.
+    raw_patience: Duration,
 }
 
 /// A long chat holds thousands of events between a few messages. What was found
@@ -60,7 +60,7 @@ impl Web {
     #[cfg(test)]
     pub(super) fn at(api: String) -> Self {
         let client = Client::builder().no_proxy().build().unwrap();
-        Self { client, token: "fixture".into(), api, rooms: None, patience: PATIENCE }
+        Self { client, token: "fixture".into(), api, rooms: None, raw_patience: RAW_PATIENCE }
     }
 
     pub(super) async fn fetch(&self, path: &str, query: &[(&str, &str)], interrupt: bool) -> Result<Value, Fault> {
@@ -148,7 +148,16 @@ impl Web {
             if let Some(cursor) = cursor.as_deref() {
                 query.push(("cursor", cursor));
             }
-            let mut page = self.fetch(&path, &query, false).await?;
+            let remaining = self.raw_patience.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return if found.is_empty() { Err(ERROR) } else { Ok((found, false)) };
+            }
+            let mut page = match tokio::time::timeout(remaining, self.fetch(&path, &query, false)).await {
+                Ok(Ok(page)) => page,
+                Ok(Err(_)) | Err(_) => {
+                    return if found.is_empty() { Err(ERROR) } else { Ok((found, false)) };
+                }
+            };
             for mut event in page["data"].as_array_mut().ok_or(ERROR)?.drain(..) {
                 let at = event["sequence_num"].as_str().and_then(|n| n.parse().ok()).unwrap_or(0);
                 let time = said_at(&event);
@@ -159,7 +168,7 @@ impl Web {
                 Value::Number(next) => Some(next.to_string()),
                 _ => None,
             };
-            if cursor.is_none() || !read_on(found.len(), enough, started.elapsed(), self.patience) {
+            if cursor.is_none() || !read_on(found.len(), enough, started.elapsed(), self.raw_patience) {
                 break;
             }
         }
@@ -319,7 +328,7 @@ pub(super) fn plan(method: &str) -> Plan {
 /// Each account gets its own deadline, so a stalled one cannot hide the rest.
 const ACCOUNT: Duration = Duration::from_secs(15);
 /// Leaves room within that for the login and the last page.
-const PATIENCE: Duration = Duration::from_secs(8);
+const RAW_PATIENCE: Duration = Duration::from_secs(25);
 
 pub(super) async fn web(api: &str, dir: &Path) -> Result<Web, Fault> {
     let cli = PathBuf::from(std::env::var_os("CLAUDE_BIN").unwrap_or_else(|| "claude".into()));
@@ -329,7 +338,7 @@ pub(super) async fn web(api: &str, dir: &Path) -> Result<Web, Fault> {
     let token = auth["claudeAiOauth"]["accessToken"].as_str().filter(|s| !s.is_empty()).ok_or(ERROR)?.to_owned();
     let client =
         Client::builder().redirect(Policy::none()).retry(reqwest::retry::never()).build().map_err(|_| ERROR)?;
-    Ok(Web { client, token, api: api.into(), rooms: super::channels::memory(), patience: PATIENCE })
+    Ok(Web { client, token, api: api.into(), rooms: super::channels::memory(), raw_patience: RAW_PATIENCE })
 }
 
 async fn bounded<T>(task: impl std::future::Future<Output = Result<T, Fault>>) -> Result<T, Fault> {
