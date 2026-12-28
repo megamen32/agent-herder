@@ -32,6 +32,28 @@ pub use storage::{ExecutionStore, execution_ref_for};
 pub use types::*;
 pub use worker::{ExecutionHooks, NoopHooks, run_worker, run_worker_with_hooks};
 
+pub(crate) fn child_exited_without_reap(pid: u32) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        if libc::waitid(
+            libc::P_PID,
+            pid,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        ) == -1
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(info.si_pid() != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        Ok(false)
+    }
+}
+
 pub fn unix_millis() -> std::io::Result<u64> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

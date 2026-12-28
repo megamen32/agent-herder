@@ -98,23 +98,6 @@ fn event(previous: Outcome, v: &Value, id: &str) -> Outcome {
     }
 }
 
-// Keep the leader's PID reserved until its shell tools have been signalled.
-fn exited(pid: u32) -> io::Result<bool> {
-    unsafe {
-        let mut info: libc::siginfo_t = std::mem::zeroed();
-        if libc::waitid(
-            libc::P_PID,
-            pid,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        ) == -1
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(info.si_pid() != 0)
-    }
-}
-
 fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
     let info = &row["info"];
     let id = info["id"].as_str().unwrap();
@@ -210,7 +193,7 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
     thread::spawn(move || {
         let _ = input.write_all(prompt.as_bytes());
     });
-    while !stop.exists() && !exited(child.id())? {
+    while !stop.exists() && !crate::process::child_exited_without_reap(child.id())? {
         thread::sleep(Duration::from_millis(50));
     }
     unsafe {

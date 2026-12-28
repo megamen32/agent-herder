@@ -203,6 +203,8 @@ fn lazy_init_wrong_scope_and_timeout_fail_closed_without_replay() {
             c.call("sendMessage", json!({})),
             Err(AhapError::Initialization { phase: "init", .. })
         ));
+        // The refusal is an answer; only the silent runner runs out of time, and it is alive until we end it.
+        assert_eq!(c.state.lock().unwrap().as_ref().unwrap().timeout_exited_before_poison, (mode == "timeout").then_some(false));
         assert!(matches!(
             c.call("getSessionMessages", json!({})),
             Err(AhapError::Unavailable)
