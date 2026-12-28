@@ -9,7 +9,7 @@ use super::harness_lists::lists_text;
 use crate::domain::unfinished::Listing;
 #[cfg(unix)]
 use super::channel::{
-    Clock, Code, Gain, GoalLine, Outcome, Size, TaskLine, Todo, decide_goal, decide_task, follow_hint, topic_for_workspace,
+    Clock, Code, Gain, GoalLine, Outcome, OwnerAsk, Size, TaskLine, Todo, decide_goal, decide_task, follow_hint, owner_hint, topic_for_workspace,
     validate_topic,
 };
 #[cfg(unix)]
@@ -63,6 +63,8 @@ struct SetArgs {
     area: Option<String>,
     assignee: Option<String>,
     needs_owner: Option<bool>,
+    question: Option<OwnerAsk>,
+    choice: Option<String>,
     due: Option<String>,
     after: Option<Vec<String>>,
     size: Option<Size>,
@@ -337,6 +339,8 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     area: args.area,
                     assignee: args.assignee,
                     needs_owner: args.needs_owner,
+                    question: args.question,
+                    choice: args.choice.filter(|choice| !choice.trim().is_empty()),
                     due: args.due,
                     after: args.after,
                     cwd: args.cwd.filter(|path| std::path::Path::new(path).is_absolute()),
@@ -383,7 +387,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     "task": task,
                     "told": decided.told,
                     "wake": wake,
-                    "hint": hint.or(plan).or_else(|| missing_context(&decided.task).map(Into::into)),
+                    "hint": hint.or(plan).or_else(|| owner_hint(&decided.task)).or_else(|| missing_context(&decided.task).map(Into::into)),
                     "changed": decided.line.is_some(),
                     "heldBy": decided.held_by,
                     "asked": decided.asked,
@@ -391,7 +395,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     "file": path,
                 }));
             }
-            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.due.is_some() || args.after.is_some() || args.size.is_some() || args.gain.is_some() {
+            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.due.is_some() || args.after.is_some() || args.size.is_some() || args.gain.is_some() {
                 return Err("id_required");
             }
             let (goal, changed) = store

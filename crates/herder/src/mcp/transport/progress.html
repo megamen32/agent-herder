@@ -26,6 +26,7 @@ ol .past::before,ol .past::after{background:var(--ink)}
 ol .now{color:var(--ink);font-weight:600}ol .now::after{background:var(--hot);box-shadow:0 0 0 4px color-mix(in srgb,var(--hot) 25%,transparent)}
 ol li:last-child::before{display:none}
 .warn{color:var(--hot);font-weight:600}a{color:inherit}
+.ask{font-weight:600;font-size:17px;overflow-wrap:anywhere}.answers,form{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}form input{flex:1 1 180px;font:inherit;min-height:44px;padding:0 12px;border:1px solid var(--line);border-radius:6px;background:transparent;color:var(--ink)}
 #done{margin-top:26px}details{margin-top:18px}summary{font-size:18px;font-weight:700;min-height:44px;padding:9px 0;cursor:pointer}
 </style></head><body><main>
 <header><div><h1 id="head" aria-live="polite">Спрашиваю пастуха…</h1><p class="dim" id="fresh"></p></div>
@@ -77,20 +78,21 @@ function view(tasks, waiting, running, failed, now, project) {
   if (arr(running).some(r => workflowOf(r) === "hand-out")) following++;
   const all = arr(tasks), open = new Set(all.map(t => t.topic + "/" + t.id));
   const row = t => ({ id: t.id, topic: t.topic, what: firstLine(t.text), note: firstLine(t.note), age: ago(now - Date.parse(t.at)) });
-  const out = { work: [], queue: [], stuck: [], others: [...others.values()], failed: [], topics: [] };
+  const out = { asks: [], work: [], queue: [], stuck: [], others: [...others.values()], failed: [], topics: [] };
   for (const t of all) {
     const held = t.state === "active" && String(t.assignee || "").startsWith(HANDS);
     const dealt = held || t.size || arr(t.models).length || arr(t.after).length || t.needsOwner;
     if (!dealt) continue;
     if (!out.topics.includes(t.topic)) out.topics.push(t.topic);
     if (project && t.topic !== project) continue;
-    if (held) {
+    if (held && !t.needsOwner) {
       const ask = asks.get(t.topic + "/" + t.id);
       const fresh = now - Date.parse(t.at) < 5 * 60000;
       const [step, said, warn] = ask ? [1, ask.repair ? "чинит замечания к PR" : ask.again ? "вторая попытка" : "", false]
         : following ? [2, "", false] : fresh ? [0, "", false] : [2, "запуск не найден, похоже, оборвался", true];
       out.work.push({ ...row(t), step, said, warn, model: ask?.model || "", pr: ask?.pr || "", age: ago(now - (ask?.since ?? Date.parse(t.at))) });
-    } else if (t.needsOwner) out.stuck.push({ ...row(t), why: "ждёт вашего решения" });
+    } else if (t.needsOwner && t.question?.text) out.asks.push({ ...row(t), question: t.question.text, options: arr(t.question.options) });
+    else if (t.needsOwner) out.stuck.push({ ...row(t), why: "разбирает координатор проекта" });
     else if (t.state === "blocked") out.stuck.push({ ...row(t), why: "вернулось без результата" });
     else if (t.state === "open") {
       const before = arr(t.after).filter(id => open.has(t.topic + "/" + id));
@@ -104,7 +106,8 @@ function view(tasks, waiting, running, failed, now, project) {
   return out;
 }
 function headline(v) {
-  const parts = [plural(v.work.length, "дело", "дела", "дел") + " в работе"];
+  const parts = v.asks.length ? [plural(v.asks.length, "решение", "решения", "решений") + " за вами"] : [];
+  parts.push(plural(v.work.length, "дело", "дела", "дел") + " в работе");
   if (v.queue.length) parts.push(v.queue.length + " в очереди");
   if (v.stuck.length) parts.push(plural(v.stuck.length, "застряло", "застряли", "застряли"));
   return parts.join(", ");
@@ -116,6 +119,8 @@ function doneToday(tasks, midnight) {
 }
 /* Несколько хозяев сценариев: пастух не выбирает сам, а называет их в отказе. */
 const hostsOf = answer => arr(answer?.candidates).map(c => c.instance_ref).filter(Boolean);
+/* Один запуск могут назвать оба хозяина. */
+const once = runs => [...new Map(runs.map(run => [run.id, run])).values()];
 /* Ответ инструмента приходит структурой или её же текстом. */
 function dataOf(result) {
   if (result?.structuredContent) return result.structuredContent;
@@ -130,7 +135,7 @@ const EVERY = 60000;
 const $ = id => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 const got = {}, bad = {};
-let project = "", topics = [], stamp = 0, hosts = null;
+let project = "", everywhere = [], stamp = 0, hosts = null;
 
 /* Мост MCP Apps (io.modelcontextprotocol/ui, 2026-01-26): JSON-RPC с чатом через postMessage. */
 let nextId = 1;
@@ -149,7 +154,7 @@ const paint = context => {
   if (font) document.documentElement.style.setProperty("--font-sans", font);
 };
 const HEARD = {
-  "ui/notifications/tool-input": p => { if (p.arguments?.topic) { project = String(p.arguments.topic); draw(); } },
+  "ui/notifications/tool-input": p => { project = String(p.arguments?.topic || ""); draw(); },
   "ui/notifications/host-context-changed": paint,
 };
 window.addEventListener("message", event => {
@@ -190,6 +195,36 @@ const section = (box, title, rows, draw) => {
   const ul = el("ul"); rows.forEach(r => ul.append(draw(r)));
   box.append(el("h2", "", title), ul);
 };
+/* Ответ владельца: кнопки и своё слово. Пока он пишет, строка не перерисовывается. */
+const forms = new Map();
+const decide = r => {
+  const key = r.topic + "/" + r.id + "/" + r.question;
+  if (forms.has(key)) return forms.get(key);
+  const li = el("li"), box = el("div", "answers"), own = el("form"), text = el("input"), said = el("p", "dim");
+  li.append(el("p", "ask", r.question), el("p", "dim", r.topic + ": " + (r.what || r.id) + " · ждёт " + r.age));
+  const answer = async choice => {
+    const parts = li.querySelectorAll("button,input");
+    parts.forEach(p => { p.disabled = true; });
+    said.className = "dim"; said.textContent = "Передаю: " + choice;
+    try {
+      const { failed, data } = await call("goal_set", { topic: r.topic, me: "owner", id: r.id, choice });
+      if (failed) throw new Error(data?.message || data?.code || "отказ");
+      said.textContent = data?.changed === false ? "На этот вопрос уже ответили." : "Ответ передан: " + choice;
+      setTimeout(() => { forms.delete(key); refresh(); }, 2500);
+    } catch (e) {
+      said.className = "warn"; said.textContent = "Ответ не дошёл: " + e.message + ". Нажмите ещё раз.";
+      parts.forEach(p => { p.disabled = false; });
+    }
+  };
+  r.options.forEach(option => { const b = el("button", "", option); b.type = "button"; b.addEventListener("click", () => answer(option)); box.append(b); });
+  text.placeholder = r.options.length ? "Или свой ответ" : "Ваш ответ"; text.setAttribute("aria-label", "Свой ответ"); text.maxLength = 500; text.required = true;
+  own.append(text, el("button", "", "Ответить"));
+  own.addEventListener("submit", e => { e.preventDefault(); if (text.value.trim()) answer(text.value.trim()); });
+  said.setAttribute("role", "status");
+  li.append(box, own, said);
+  forms.set(key, li);
+  return li;
+};
 let queueOpen = false;
 const folded = (box, title, rows, draw) => {
   if (!rows.length) return;
@@ -201,9 +236,8 @@ const folded = (box, title, rows, draw) => {
 function draw() {
   if (!got.tasks) return;
   const v = view(got.tasks, got.waiting, got.running, got.failed, Date.now(), project);
-  topics = v.topics;
   $("head").textContent = headline(v);
-  const pick = $("project"), names = [...new Set([...topics, ...(project ? [project] : [])])].sort();
+  const pick = $("project"), names = [...new Set([...v.topics, ...(project ? [project] : [])])].sort();
   if (pick.dataset.names !== names.join()) {
     pick.dataset.names = names.join();
     pick.replaceChildren(new Option("Все проекты", ""), ...names.map(n => new Option(n, n)));
@@ -211,6 +245,7 @@ function draw() {
   pick.value = project;
   const box = el("div");
   const noRuns = !got.waiting;
+  section(box, "Ждёт вашего решения", v.asks, decide);
   section(box, "Сейчас в работе", v.work, r => {
     const li = line(r, [r.topic, noRuns ? "" : r.model, r.age].filter(Boolean).join(" · "));
     if (!noRuns) {
@@ -224,7 +259,7 @@ function draw() {
   folded(box, "В очереди", v.queue, r => { const li = line(r, r.topic); li.append(el("p", "dim", r.why)); return li; });
   section(box, "Другие рабочие процессы", v.others, r => line(r, "идёт " + r.age));
   section(box, "Сбои за сутки", v.failed, r => { const li = line(r, r.age + " назад"); if (r.error) li.append(el("p", "what", r.error)); return li; });
-  $("board").replaceChildren(box);
+  if (!$("board").contains(document.activeElement) || document.activeElement.tagName !== "INPUT") $("board").replaceChildren(box);
   $("fresh").textContent = "Данные на " + new Date(stamp).toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" }) + ". Обновляется само раз в минуту, модель не тратится.";
 }
 async function read(name, tool, input, take) {
@@ -232,6 +267,7 @@ async function read(name, tool, input, take) {
     const { failed, data } = await call(tool, input);
     if (failed) throw new Error(data?.message || data?.code || "отказ");
     got[name] = arr(data?.[take]); delete bad[name];
+    if (tool === "goal_list") everywhere = arr(data.topics);
   } catch (e) { bad[name] = "Пастух не ответил: " + e.message + ". Показаны последние данные, окошко попробует ещё раз."; }
 }
 async function findHosts() {
@@ -250,7 +286,7 @@ async function runs(state, limit) {
     await read(name, "workflow_runs", { ...(host ? { instance_ref: host } : {}), state, limit }, "runs");
     if (got[name]) { answered = true; rows.push(...got[name]); }
   }
-  if (answered) got[state] = rows;
+  if (answered) got[state] = once(rows);
 }
 let busy = false;
 async function refresh() {
@@ -271,7 +307,7 @@ $("project").addEventListener("change", e => { project = e.target.value; draw();
 $("showDone").addEventListener("click", async () => {
   const button = $("showDone"), midnight = new Date().setHours(0, 0, 0, 0), rows = [], missed = [];
   button.disabled = true;
-  const names = project ? [project] : topics;
+  const names = project ? [project] : everywhere;
   for (const [i, topic] of names.entries()) {
     $("doneSaid").textContent = `Читаю ${topic}, ${i + 1} из ${names.length}`;
     const answer = await call("goal_list", { topic, all: true }).catch(() => ({ failed: true }));
