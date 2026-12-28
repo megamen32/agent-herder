@@ -354,13 +354,15 @@ impl Reservation {
                 state.stats.writer_opens += 1;
             }
             let s = state.stats;
-            let refusal_site_line = if (s.reader_opens + s.writer_opens + s.reuses).is_multiple_of(1024) {
-                refusal_sites(&mut state.writer_try_busy_by_site)
+            let report = (s.reader_opens + s.writer_opens + s.reuses).is_multiple_of(1024);
+            let mut refusal_counts = if report {
+                std::mem::take(&mut state.writer_try_busy_by_site)
             } else {
-                String::new()
+                HashMap::new()
             };
-            if (s.reader_opens + s.writer_opens + s.reuses).is_multiple_of(1024) {
-                drop(state);
+            drop(state);
+            if report {
+                let refusal_site_line = refusal_sites(&mut refusal_counts);
                 let sites = (!refusal_site_line.is_empty())
                     .then(|| format!(" writer_try_busy_sites={refusal_site_line}"))
                     .unwrap_or_default();
