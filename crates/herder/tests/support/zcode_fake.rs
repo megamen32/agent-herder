@@ -42,6 +42,7 @@ const RUNTIME_NOT_READY: &str = "Session runtime is not ready";
 /// What the fake native server does for this test.
 #[derive(Clone, Copy, Default)]
 pub struct Scenario {
+    pub running: bool,
     /// The session is not loaded: `readSession` answers runtime-not-ready until a subscribe
     /// (the lifecycle boundary) restores it.
     pub cold: bool,

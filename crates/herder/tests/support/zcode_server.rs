@@ -99,6 +99,10 @@ fn answer(shared: &Shared, method: &str, args: &Value) -> Answer {
                 return fail(RUNTIME_NOT_READY);
             }
             let mut payload = session_payload(&session, &root, draft);
+            if shared.scenario.running {
+                payload["session"]["status"] = json!("running");
+                payload["runtime"]["activeTurnId"] = json!("app-turn");
+            }
             if let Some(trace) = trace {
                 payload["session"]["traceId"] = if shared.scenario.changed_draft_trace && counters.sends.load(Ordering::SeqCst) != 0 {
                     json!("changed-trace")

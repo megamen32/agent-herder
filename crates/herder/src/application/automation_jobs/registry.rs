@@ -2,6 +2,8 @@ use super::{archive::{self, Archivable}, helpers::{hex_digest, invalid_store, lo
 use std::{collections::HashMap, fs::{self, File, OpenOptions, TryLockError}, io, path::{Path, PathBuf}, sync::Mutex};
 
 pub struct JobRegistry {
+    #[cfg(test)]
+    pub(crate) loads: std::sync::atomic::AtomicUsize,
     pub(super) path: PathBuf,
     pub(super) owned: Mutex<HashMap<String, File>>,
     archivable: Archivable,
@@ -47,6 +49,8 @@ impl JobRegistry {
         archivable: Archivable,
     ) -> io::Result<Self> {
         let registry = Self {
+            #[cfg(test)]
+            loads: Default::default(),
             path: path.into(),
             owned: Mutex::default(),
             archivable,
@@ -105,6 +109,8 @@ impl JobRegistry {
     }
 
     pub(super) fn load(&self) -> io::Result<(File, Store)> {
+        #[cfg(test)]
+        self.loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let guard = OpenOptions::new()
             .read(true)
             .write(true)
