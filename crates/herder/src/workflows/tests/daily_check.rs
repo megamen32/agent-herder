@@ -37,7 +37,11 @@ fn morning(at: i64, tasks: &Value) -> (Value, Value, String) {
                     let stdout = if argv[0] == "ps" { "2.5 1024 3600" } else { python(argv) };
                     json!({"exitCode": 0, "stdout": stdout, "truncated": false})
                 }
-                ("mcp", _) => json!({"state": "done", "host_status": {"local": {"ok": true}}}),
+                ("mcp", _) => json!({"state": "done", "host_status": [
+                    {"host_id": "server-100", "ok": true},
+                    {"host_id": "server-44", "ok": true},
+                    {"host_id": "server-88", "ok": true}
+                ]}),
                 ("herder", Some("goal_list")) => json!({"tasks": tasks}),
                 ("herder", Some("workflow_runs")) if call.args["args"]["name"].is_string() =>
                     json!({"runs": [{"state": "completed", "updated_at_ms": at, "metadata": {}, "result": {"check": {"kind": "ok"}}}]}),
