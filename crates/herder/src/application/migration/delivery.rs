@@ -110,7 +110,7 @@ pub fn transfer(copy: &Path, profile: &Path, reverse: bool) -> Result<Value> {
                 .as_bytes()
         )
     );
-    let (pending, mut receipts, mut skipped, settled) = (0, 0, 0, 0);
+    let (mut receipts, mut skipped) = (0, 0);
     let (mut human_requests, mut autopilot_receipts) = (0, 0);
     if !reverse {
         let legacy = source(
@@ -266,8 +266,6 @@ pub fn transfer(copy: &Path, profile: &Path, reverse: bool) -> Result<Value> {
             publish(&path, &value)?;
         }
     }
-    Ok(
-        json!({"inputs":pending,"receipts":receipts,"settled":settled,"skipped":skipped,
-        "human_requests":human_requests,"autopilot_receipts":autopilot_receipts}),
-    )
+    Ok(json!({"receipts":receipts,"skipped":skipped,
+        "human_requests":human_requests,"autopilot_receipts":autopilot_receipts}))
 }

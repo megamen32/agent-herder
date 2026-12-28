@@ -1,7 +1,6 @@
-use super::{owner_multi::roster::Roster, owner_opencode::BoundOwner};
 use crate::application::scoped_stop::automation_driver::RECONCILE;
 use notify::{EventKind, RecursiveMode, Watcher};
-use std::{path::PathBuf, sync::Weak};
+use std::path::PathBuf;
 use tokio::sync::Notify;
 #[path = "outboxes/config.rs"]
 mod config;
@@ -20,11 +19,11 @@ enum Wake {
     Receipts,
 }
 
-fn reconcile(wake: Wake, now: u64, next: u64) -> (bool, bool, u64) {
+fn reconcile(wake: Wake, now: u64, next: u64) -> (bool, u64) {
     if now >= next {
-        return (true, true, now.saturating_add(BACKSTOP));
+        return (true, now.saturating_add(BACKSTOP));
     }
-    (false, wake == Wake::Receipts, next)
+    (wake == Wake::Receipts, next)
 }
 
 fn now() -> u64 {
@@ -46,7 +45,7 @@ fn watch(receipts: PathBuf) -> notify::Result<notify::RecommendedWatcher> {
     Ok(watcher)
 }
 
-pub(super) fn start(_bindings: Weak<Roster<BoundOwner>>) {
+pub(super) fn start() {
     let Some(config::Config { home, receipts }) = config::Config::parse(config::Snapshot::read())
     else {
         return;
@@ -64,7 +63,7 @@ pub(super) fn start(_bindings: Weak<Roster<BoundOwner>>) {
                 _ = RECONCILE.notified() => Wake::Automation,
                 _ = RECEIPTS_CHANGED.notified() => Wake::Receipts,
             };
-            let (_messages, notices, next) = reconcile(wake, now(), due);
+            let (notices, next) = reconcile(wake, now(), due);
             due = next;
             if notices && receipts.exists() && notices::drain(&receipts, &home).await.is_err() {
                 herder::application::log_queue::line(format!(
@@ -83,10 +82,10 @@ mod tests {
     #[test]
     fn events_do_not_postpone_the_shared_backstop() {
         for (wake, time, due, expected) in [
-            (Wake::Automation, 1, 0, (true, true, 30001)),
-            (Wake::Automation, 2, 30001, (false, false, 30001)),
-            (Wake::Receipts, 4, 30001, (false, true, 30001)),
-            (Wake::Receipts, 30001, 30001, (true, true, 60001)),
+            (Wake::Automation, 1, 0, (true, 30001)),
+            (Wake::Automation, 2, 30001, (false, 30001)),
+            (Wake::Receipts, 4, 30001, (true, 30001)),
+            (Wake::Receipts, 30001, 30001, (true, 60001)),
         ] {
             assert_eq!(reconcile(wake, time, due), expected);
         }
