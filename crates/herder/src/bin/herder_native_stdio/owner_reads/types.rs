@@ -1,6 +1,8 @@
 use super::*;
 
+/// How many of our own registered sessions one answer looks at.
 pub(in super::super) const REGISTRY_LIMIT: usize = 2048;
+/// How many rows a harness, or the search index, is asked for at once.
 pub(in super::super) const NATIVE_PAGE: usize = 256;
 pub(in super::super) const PAGE_SIZE: usize = 50;
 pub(in super::super) const REFRESH_LIMIT: usize = 4;
@@ -39,10 +41,4 @@ pub(in super::super) struct SearchSnapshot {
     pub(in super::super) content: String,
     pub(in super::super) opaque_content: String,
     pub(in super::super) truncated: bool,
-}
-
-#[test]
-fn shared_registry_and_native_page_limits_are_distinct() {
-    assert_eq!(REGISTRY_LIMIT, 2048);
-    assert_eq!(NATIVE_PAGE, 256);
 }

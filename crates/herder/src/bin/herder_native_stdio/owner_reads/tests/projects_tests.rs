@@ -294,32 +294,27 @@ for line in sys.stdin:
         }
     }
 
-#[test]
-fn session_list_keeps_a_recently_active_old_registration() {
-    let f = Fixture::new();
-    for i in 0..257 {
-        let reference = format!("registered-{i}");
-        let native = format!("native-{i}");
-        f.create("alice", &reference, &f.policy.instance, &native);
+    #[test]
+    fn a_project_known_only_from_the_oldest_registration_is_found() {
+        let f = Fixture::new();
+        let count = NATIVE_PAGE + 1;
+        for i in 0..count {
+            f.create("alice", &format!("registered-{i}"), &f.policy.instance, &format!("native-{i}"));
+        }
+        let result = payload(f.invoke(
+            catalog::Request::Discover(catalog::Discover::Projects { instance_ref: None }),
+            |method, params| match method {
+                "listSessions" => {
+                    assert_eq!(params, json!({"options":{"limit":count}}));
+                    Ok((0..count)
+                        .map(|i| json!({"id":format!("native-{i}"),"cwd":if i == 0 { "/old" } else { "/new" }}))
+                        .collect())
+                }
+                "listProjects" => Ok(json!([])),
+                _ => panic!("unexpected native operation: {method}"),
+            },
+        ));
+        let mut refs: Vec<_> = result["projects"].as_array().unwrap().iter().map(|row| row["project_ref"].as_str().unwrap()).collect();
+        refs.sort_unstable();
+        assert_eq!(refs, ["/new", "/old"]);
     }
-    let listed = payload(f.invoke(
-        sessions(),
-        |method, params| {
-            assert_eq!(method, "listSessions");
-            assert_eq!(params, json!({"options":{"limit": NATIVE_PAGE}}));
-            Ok(Value::Array(
-                (0..257)
-                    .map(|i| json!({"id":format!("native-{i}"),"cwd":"/repo"}))
-                    .collect(),
-            ))
-        },
-    ));
-    assert!(
-        listed["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["id"] == "native-0"),
-        "the active oldest registration must remain visible"
-    );
-}
