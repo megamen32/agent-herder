@@ -11,6 +11,7 @@ use super::model::{Channel, Entry, Kind};
 use super::parse::{line_id, render_entry};
 use super::plan::{Gain, Size, released, results, starter, waited_for};
 use super::tag::Tag;
+use super::trial::Trial;
 use serde::{Deserialize, Serialize};
 
 /// The member with this area gets whatever nobody else has declared.
@@ -49,6 +50,9 @@ pub struct TaskLine {
     /// `from` wants the news of it, or no more of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow: Option<bool>,
+    /// Written by the hand-out only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial: Option<Trial>,
     #[serde(flatten)]
     pub goal: GoalLine,
 }
@@ -77,6 +81,9 @@ pub struct Task {
     /// Who gets the news of it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub followers: Vec<String>,
+    /// For the comparison of lessons, not for agents.
+    #[serde(skip)]
+    pub trial: Option<Trial>,
     #[serde(flatten)]
     pub goal: Goal,
 }
@@ -178,6 +185,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         size: line.size.or(current.and_then(|task| task.size)),
         gain: line.gain.or(current.and_then(|task| task.gain)),
         followers,
+        trial: line.trial.or_else(|| current.and_then(|task| task.trial.clone())),
         needs_owner: goal.state.open()
             && line
                 .needs_owner

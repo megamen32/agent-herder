@@ -66,6 +66,8 @@ fn only_the_owner_changes_a_decision() {
         ..line("d", Some(text))
     };
     assert_eq!(next_memory(None, decision("no TS", None)), Err("decision_needs_source"));
+    let lesson = MemoryLine { kind: Some(MemoryKind::Lesson), ..decision("look first", None) };
+    assert_eq!(next_memory(None, lesson), Err("lesson_needs_source"));
     let stored = next_memory(None, decision("no TS", Some("msg-1"))).unwrap().unwrap();
     let cases = [
         (decision("TS is fine", None), false),

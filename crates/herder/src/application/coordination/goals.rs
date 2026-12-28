@@ -23,7 +23,7 @@ use super::offers::missing_context;
 #[cfg(unix)]
 use super::worker_models::{self, WorkerModels};
 #[cfg(unix)]
-use super::hand_out;
+use super::{hand_out, lessons};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -143,14 +143,14 @@ fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerMod
 /// The answer of a started worker, as a change of its item. Only while the
 /// worker holds it: a repeated answer must not raise the size twice.
 #[cfg(unix)]
-fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>) -> TaskLine {
+fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>, now_ms: i64) -> TaskLine {
     let mine = |task: &&Task| task.assignee.as_deref() == Some(line.goal.from.as_str());
     let task = channel.tasks.get(&line.id.trim().to_lowercase()).filter(mine);
-    let Some(change) = task.zip(answer).map(|(task, answer)| hand_out::change(task, answer)) else {
-        return line;
-    };
+    let Some((task, answer)) = task.zip(answer) else { return line };
+    let change = hand_out::change(task, answer);
+    let trial = task.trial.as_ref().map(|trial| lessons::end(trial, hand_out::tried(answer, &change), answer.again, now_ms));
     let goal = GoalLine { state: Some(change.state), note: Some(change.note), ..line.goal };
-    TaskLine { size: change.size, assignee: change.assignee, goal, ..line }
+    TaskLine { size: change.size, assignee: change.assignee, trial, goal, ..line }
 }
 
 /// Shared items: what waits for the owner, then what nobody works on, then the
@@ -343,6 +343,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     size: args.size,
                     gain: args.gain,
                     follow: args.follow,
+                    trial: None,
                     goal: line,
                 };
                 let clock = Clock {
@@ -350,9 +351,11 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     at: &ctx.at,
                     new_id: &ctx.new_id,
                 };
+                let common = if hand_out::is_hands(&me) { lessons::common(store) } else { vec![] };
                 let (task, plan, decided) = store
                     .transact(&path, |channel| {
-                        let line = answered(channel, line.clone(), args.answer.as_ref());
+                        let line = lessons::taken(channel, &topic, line.clone(), &common, ctx.now_ms);
+                        let line = answered(channel, line, args.answer.as_ref(), ctx.now_ms);
                         match decide_task(channel, &topic, line, &clock) {
                             Ok(decision) => Outcome {
                                 line: decision.line.clone(),
@@ -416,6 +419,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
             if let Some(requested) = args.start {
                 let (models, _) = worker_models::file::read(store);
                 let models = super::worker_limits::for_start(store, models, ctx.now_ms / 1000);
+                let common = lessons::common(store);
                 let mut start = Vec::new();
                 for topic in &topics {
                     let parallel = hand_out::limit(&models, topic, picked.is_some(), requested);
@@ -431,7 +435,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                             .filter(|path| std::path::Path::new(path).is_dir()).map(str::to_owned)
                     };
                     start.extend(hand_out::startable(resolve, &channel, topic, &models, parallel,
-                        ctx.now_ms, &ctx.new_id, args.follows_checks.unwrap_or(false)));
+                        ctx.now_ms, &ctx.new_id, args.follows_checks.unwrap_or(false), &common));
                 }
                 return Ok(json!({"start": start}));
             }
@@ -503,11 +507,11 @@ mod tests {
 
     #[test]
     fn an_answer_counts_only_from_the_worker_that_holds_the_item() {
-        let answer = hand_out::Answer { outcome: hand_out::Ended::NotDone, result: "why".into() };
+        let answer = hand_out::Answer { outcome: hand_out::Ended::NotDone, result: "why".into(), again: 1 };
         for (assignee, raised) in [(r#","assignee":"w1""#, true), (r#","assignee":"w2""#, false), ("", false)] {
             let channel = fold(&format!(r#"{{"type":"task","id":"a","from":"lead","text":"do","size":"S"{assignee}}}"#));
             let line: TaskLine = serde_json::from_value(json!({"id":"a","from":"w1"})).unwrap();
-            let got = answered(&channel, line, Some(&answer));
+            let got = answered(&channel, line, Some(&answer), 0);
             assert_eq!((got.size, got.goal.state.is_some()), (raised.then_some(Size::M), raised), "{assignee}");
         }
     }
