@@ -1,4 +1,5 @@
 // coderabbit-fix: verified-comment-v2
+// Save with workflow_save keep_days 0: it is long-lived (permanent), started by the verified webhook.
 // Manual runs inspect the whole PR. Webhook runs inspect one verified finding.
 globalThis.main = async function main(input: any) {
   const a = typeof input === "string" ? JSON.parse(input) : input;

@@ -69,7 +69,8 @@ pub(crate) fn model_id<'a>(prices: &'a Value, model: &'a str) -> Option<&'a str>
         .map(|(_, name)| name)
 }
 
-pub(crate) fn price(prices: &Value, model: &str) -> Option<Tokens> {
+/// The row of the model in the price file.
+pub(crate) fn entry<'a>(prices: &'a Value, model: &str) -> Option<&'a Value> {
     let id = model_id(prices, model)?;
     let vendor = match model_plan(model) {
         "codex" => "openai",
@@ -78,8 +79,11 @@ pub(crate) fn price(prices: &Value, model: &str) -> Option<Tokens> {
         "claude" => "anthropic",
         _ => return None,
     };
-    let key = format!("{vendor}/{id}");
-    let cost = &prices["models"][&key]["models_dev"]["model"]["cost"];
+    prices["models"].get(format!("{vendor}/{id}"))
+}
+
+pub(crate) fn price(prices: &Value, model: &str) -> Option<Tokens> {
+    let cost = &entry(prices, model)?["models_dev"]["model"]["cost"];
     let input = cost["input"].as_f64()?;
     let output = cost["output"].as_f64()?;
     (input + output > 0.).then(|| {

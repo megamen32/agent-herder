@@ -146,7 +146,7 @@ fn state_is_revisioned_idempotent_and_redacted_after_reopen() {
 async fn invalid_cron_is_not_reported_as_revision_conflict() {
     let directory = tempfile::tempdir().unwrap();
     let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
-    let response = app.call(&principal(), catalog::Request::Workflow(catalog::Workflow::Save { instance_ref:None, name:"invalid".into(), source:"export const on = {cron:'invalid'}; async function main() {}".into(), triggers:None, expected_revision:Some(0) })).await.unwrap();
+    let response = app.call(&principal(), catalog::Request::Workflow(catalog::Workflow::Save { instance_ref:None, name:"invalid".into(), source:Some("export const on = {cron:'invalid'}; async function main() {}".into()), triggers:None, expected_revision:Some(0), keep_days:None })).await.unwrap();
     assert_eq!(response.structured_content.unwrap()["code"], "workflow_invalid_definition");
 }
 

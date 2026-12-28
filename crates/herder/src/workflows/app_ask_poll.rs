@@ -279,6 +279,9 @@ impl WorkflowApplication {
         let Some(session_ref) = dispatch["session_ref"].as_str().map(str::to_owned) else {
             return;
         };
+        if dispatch["read_retry_at"].as_u64().is_some_and(|next| next > unix_ms()) {
+            return;
+        }
         let inflight_key = format!("poll:{id}:{}", call.key);
         if !self.claim_ask_task(&inflight_key, id) {
             return;
@@ -310,13 +313,14 @@ impl WorkflowApplication {
                 || WORKFLOW_TURN_CURSOR.into(),
                 |turn| format!("{WORKFLOW_TURN_CURSOR}:{turn}"),
             );
-            let messages = if observed_only {
-                read(catalog::Request::Session(catalog::Session::Messages {
+            let (messages, cursor_unsupported) = if observed_only {
+                (read(catalog::Request::Session(catalog::Session::Messages {
                     session_ref:session_ref.clone(),cursor:None,
                     last: None,
-                })).await
+                })).await, false)
             } else {
-                read_remote_workflow_messages(&read, &session_ref, cursor).await
+                let cursor_supported = dispatch["workflow_cursor_unsupported"] != true;
+                read_remote_workflow_messages(&read, &session_ref, cursor, cursor_supported).await
             };
             let evidence_current = !observed_only || super::ask_accepted::reconcile::reconcile(
                 &dispatch["ask_delivery_baseline"], &messages, unix_ms()
@@ -388,6 +392,28 @@ impl WorkflowApplication {
                 }) {
                     observed.outcome = Ok(None);
                 }
+            }
+            if !observed_only {
+                let activity_changed = observed.activity.as_deref()
+                    != dispatch["remote_activity"].as_str();
+                let pause = remote_poll_pause_ms(
+                    dispatch["remote_poll_pause_ms"].as_u64().unwrap_or_default(),
+                    activity_changed,
+                );
+                let _ = application.jobs.update(&id, |job| {
+                    if !poll_matches(job, &call.key, &dispatch) {
+                        return;
+                    }
+                    if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
+                        let current = &mut result["dispatch"][&call.key];
+                        if cursor_unsupported {
+                            current["workflow_cursor_unsupported"] = json!(true);
+                        }
+                        current["remote_activity"] = json!(observed.activity);
+                        current["remote_poll_pause_ms"] = json!(pause);
+                        current["read_retry_at"] = json!(unix_ms().saturating_add(pause));
+                    }
+                });
             }
             application
                 .apply_ask_observation(&id, &source, &journal, &call, &dispatch, observed, turn, host)

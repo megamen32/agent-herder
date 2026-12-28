@@ -9,11 +9,13 @@ const WORD: &str = "@mcp";
 /// How many calls the model may make for one message.
 const ROUNDS: u32 = 30;
 
-const INSTRUCTIONS: &str = r#"You have tools. To call one, end your answer with exactly one fenced block:
+const INSTRUCTIONS: &str = r#"You have tools. The normal way to work is code mode: write ONE program for the whole step (look, change, test), run it with hub `exec`, and return only what you need to decide the next step. This chat may send only a few messages a minute and every block costs one, so plan ahead instead of looking at one thing at a time. End your answer with exactly one fenced block; its result comes in the next message, which begins with [MCP Result: ...] or [MCP Error: ...]. Never invent one. A single call of another tool stays possible in the same form.
 ```mcp
-{"target":"hub","tool":"discover","args":{"query":"shell"}}
+{"target":"hub","tool":"exec","args":{"code":"const run=c=>mcp.sh('shell:server-100','cd /path/of/project && '+c).then(x=>({cmd:c,exit:x.exit_code,out:(x.stdout+x.stderr).slice(-1500)}),e=>({cmd:c,error:String(e)})); const files=await Promise.all(['AGENTS.md','README.md'].map(f=>run('head -c 1500 '+f))); const test=await run('git diff --check && git status --short'); return {files,test}"}}
 ```
-The result comes in the next message, which begins with [MCP Result: ...] or [MCP Error: ...]. Make one call per answer and wait for its result; never invent one. On the target `hub`: discover {query} finds targets, search {query, target} finds tools, schema {target, tool} gives a tool's arguments; then call that target and tool by their exact names, or several at once with hub's exec {code}, JavaScript that returns await mcp.call(target, tool, args). When the task is done, answer without such a block.
+The host and the folder in it are placeholders: put in those the task's names, or find the host first with discover.
+Independent calls go together in Promise.all; calls that need each other are awaited in order in the same program. Put loops, filters and conditions in the program too (for example: change a file, run its test, return only the test's last lines). Other tools: await mcp.call(target, tool, args). A call that is still running answers with next_call: use that in the next program instead of starting the command again.
+To find things, inside the program or as a single call on hub: discover {query}, search {query, target}, schema {target, tool}. When the task is done, answer without such a block.
 
 The task:"#;
 
@@ -57,5 +59,31 @@ mod tests {
         for (text, expected) in [("[MCP Result: hub/discover]\n{}", true), ("[MCP Error: hub/exec]", true), ("Что такое [MCP Result: x]?", false)] {
             assert_eq!(is_result(text), expected, "{text}");
         }
+    }
+
+    fn example_call() -> serde_json::Value {
+        let start = INSTRUCTIONS.find("```mcp\n").expect("fenced mcp block") + "```mcp\n".len();
+        let rest = &INSTRUCTIONS[start..];
+        let end = rest.find("\n```").expect("closing fence");
+        serde_json::from_str(&rest[..end]).expect("the example is JSON")
+    }
+
+    #[test]
+    fn table_the_example_is_one_code_mode_call_on_hub_exec() {
+        let call = example_call();
+        assert_eq!(call["target"], "hub");
+        assert_eq!(call["tool"], "exec");
+        let code = call["args"]["code"].as_str().expect("code string");
+        assert!(code.contains("Promise.all"), "{code}");
+        assert!(code.contains(".slice("), "{code}");
+        assert!(code.contains("return "), "{code}");
+    }
+
+    #[test]
+    fn table_code_mode_is_told_instead_of_one_call_per_answer() {
+        assert!(!INSTRUCTIONS.contains("one call per answer"));
+        assert!(INSTRUCTIONS.contains("code mode"));
+        assert!(INSTRUCTIONS.contains("next_call"));
+        assert!(INSTRUCTIONS.contains("The host and the folder in it are placeholders: put in those the task's names, or find the host first with discover."));
     }
 }

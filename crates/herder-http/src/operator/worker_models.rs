@@ -8,7 +8,7 @@ use axum::{
 use herder::application::coordination::{
     channel_store::ChannelStore,
     worker_limits,
-    worker_models::{file, WorkerModels},
+    worker_models::{file, strength, WorkerModels},
 };
 use serde_json::{json, Value};
 
@@ -67,6 +67,10 @@ async fn limits(State(store): State<Store>) -> Answer {
     let store = store.ok_or_else(unavailable)?;
     let (models, _) = file::read(&store);
     let snapshot = worker_limits::snapshot(store.root(), &models).await;
+    let (root, draft) = (store.root().to_owned(), models.clone());
+    let strength = tokio::task::spawn_blocking(move || strength::read(&root, &draft))
+        .await
+        .unwrap_or_default();
     let mut limits = json!({});
     for (name, model) in herder::application::coordination::worker_models::variants(&models) {
         if let Some(limit) = snapshot["limits"].get(&model) {
@@ -84,7 +88,7 @@ async fn limits(State(store): State<Store>) -> Answer {
         }
     }
     Ok(Json(
-        json!({"limits":limits,"checkedAt":snapshot["checkedAt"]}),
+        json!({"limits":limits,"strength":strength,"checkedAt":snapshot["checkedAt"]}),
     ))
 }
 
