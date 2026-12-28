@@ -264,6 +264,10 @@ def frames(stream):
         yield header, body, None
 
 
+class Unreachable(Exception):
+    """Not an error: the next run asks again."""
+
+
 def over_ssh(host: str, known: dict):
     code = Path(__file__).read_text(encoding="utf-8")
     command = f"nice -n 15 python3 -I -c {shlex.quote(code)} emit"
@@ -274,6 +278,10 @@ def over_ssh(host: str, known: dict):
         process.stdin.write(json.dumps(known).encode())
         process.stdin.close()
         yield from frames(process.stdout)
+    except (EOFError, BrokenPipeError):
+        if process.wait() == 255:  # ssh itself failed: a laptop is asleep or away
+            raise Unreachable(host) from None
+        raise
     finally:
         process.kill()
         process.wait()
@@ -292,6 +300,8 @@ def collect(root: Path, home: Path, host: str, remotes: list) -> dict:
                 done["copied"] += 1
                 if done["copied"] % 200 == 0:  # each commit waits for a busy disk
                     db.commit()
+        except Unreachable:
+            done["unreachable"] = True
         except (OSError, EOFError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
             done["error"] = f"{type(error).__name__}: {error}"  # another machine still gets its turn
         db.commit()

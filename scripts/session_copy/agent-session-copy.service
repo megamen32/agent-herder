@@ -1,5 +1,5 @@
 [Unit]
-Description=Compressed copy of all agent sessions (scripts/session_copy)
+Description=Compressed copy of all agent sessions (scripts/session_copy, set up by its install.sh)
 
 [Service]
 Type=oneshot

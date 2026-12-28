@@ -105,6 +105,17 @@ def test_remote_stream_round_trip_and_cut(tmp_path):
         list(sc.frames(io.BytesIO(out.getvalue()[:-13])))
 
 
+@pytest.mark.parametrize("code,word", [(255, "unreachable"), (1, "error")])
+def test_a_sleeping_laptop_is_not_an_error_and_a_broken_run_is(tmp_path, monkeypatch, code, word):
+    fake = tmp_path / "bin/ssh"
+    fake.parent.mkdir()
+    fake.write_text(f"#!/bin/sh\ncat >/dev/null\nexit {code}\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake.parent}:{os.environ['PATH']}")
+    report = sc.collect(tmp_path / "corpus", tmp_path / "home", "h", ["laptop"])
+    assert word in report["laptop"] and "error" not in report["h"]
+
+
 @pytest.mark.parametrize("old,new,expected", [(100, 50, True), (100, 95, False), (None, 5, False), (100, None, False)])
 def test_shrank(old, new, expected):
     assert sc.shrank(old, new) is expected
