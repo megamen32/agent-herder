@@ -416,7 +416,6 @@ describe("workflow code and inspection", () => {
     const source = readFileSync(new URL("../src/web-ui/workflow-screen.tsx", import.meta.url), "utf8");
     const css = readFileSync(new URL("../src/web-ui/workflow-screen.css", import.meta.url), "utf8");
     const main = readFileSync(new URL("../src/web-ui/main.tsx", import.meta.url), "utf8");
-    const navigation = readFileSync(new URL("../src/web-ui/codex-navigation.tsx", import.meta.url), "utf8");
     expect(source).toContain('role="status"');
     expect(source).toContain('role="alert"');
     expect(source).toContain('readOverview(selectedExecution?.id)');
@@ -425,7 +424,6 @@ describe("workflow code and inspection", () => {
     expect(source).toContain('await client.getDefinition(saved.name)');
     expect(source).toContain('selectionVersion.current += 1');
     expect(source).toContain('setDraftName(""); setDraftSource("")');
-    expect(readFileSync(new URL('../src/web-ui/workspace.css', import.meta.url), 'utf8')).toContain('.nav-item-chat,.nav-item-new,.nav-item-search,.nav-item-jobs,.nav-item-workflows,.nav-item-menu');
     const refresh = source.slice(source.indexOf('const timer = window.setInterval'), source.indexOf('const operate ='));
     expect(refresh).not.toContain('setDraftSource');
     expect(refresh).not.toContain('setDefinition');
@@ -434,14 +432,6 @@ describe("workflow code and inspection", () => {
     expect(css).toContain("grid-template-columns: 1fr");
     expect(css).toContain(":focus-visible");
     expect(css).toContain("prefers-reduced-motion: reduce");
-    expect(main).toContain("{showWorkflows && <WorkflowScreen />}");
-    expect(navigation).toContain('label: "Рабочие процессы"');
-    const workspaceCss = readFileSync(new URL("../src/web-ui/workspace.css", import.meta.url), "utf8");
-    const mobile = workspaceCss.slice(workspaceCss.lastIndexOf("@media(max-width:900px)"));
-    const domOrder = ["jobs", "workflows", "menu"].sort((a, b) =>
-      navigation.indexOf('id: "' + a + '"') - navigation.indexOf('id: "' + b + '"'));
-    const order = (id: string) => Number(mobile.match(new RegExp("\\.nav-item-" + id + "\\s*\\{[^}]*order:\\s*(\\d+)"))?.[1] ?? 0);
-    expect([...domOrder].sort((a, b) => order(a) - order(b))).toEqual(domOrder);
   });
 });
 

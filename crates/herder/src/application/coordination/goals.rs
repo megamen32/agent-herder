@@ -9,7 +9,7 @@ use super::harness_lists::lists_text;
 use crate::domain::unfinished::Listing;
 #[cfg(unix)]
 use super::channel::{
-    Clock, Code, Gain, GoalLine, Outcome, Size, TaskLine, Todo, decide_goal, decide_task, follow_hint, topic_for_workspace,
+    Choice, Clock, Code, Gain, GoalLine, Outcome, OwnerAsk, Size, TaskLine, Todo, decide_goal, decide_task, follow_hint, owner_hint, topic_for_workspace,
     validate_topic,
 };
 #[cfg(unix)]
@@ -63,6 +63,8 @@ struct SetArgs {
     area: Option<String>,
     assignee: Option<String>,
     needs_owner: Option<bool>,
+    question: Option<OwnerAsk>,
+    choice: Option<Choice>,
     due: Option<String>,
     after: Option<Vec<String>>,
     size: Option<Size>,
@@ -206,38 +208,6 @@ fn shown_tasks(channel: &Channel, all: bool) -> Vec<&Task> {
     tasks
 }
 
-/// Whether an item changed since then. People write lines by hand, so the time
-/// may be in any zone, or not a time at all.
-fn changed_since(at: Option<&str>, since_ms: i64) -> bool {
-    at.and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-        .is_some_and(|at| at.timestamp_millis() >= since_ms)
-}
-
-/// The shared items of every topic for the owner's screen: the open ones, and
-/// those that changed since `closed_after_ms`. A topic that cannot be read is
-/// named and hides nothing else.
-#[cfg(unix)]
-pub fn all_tasks(store: &ChannelStore, now_ms: i64, closed_after_ms: i64) -> std::io::Result<Value> {
-    let mut tasks = Vec::new();
-    let mut failed = Vec::new();
-    for topic in store.topics()? {
-        let path = store.topic_path(&topic).expect("a listed topic is valid");
-        let Ok(channel) = store.read(&path) else {
-            failed.push(topic);
-            continue;
-        };
-        tasks.extend(
-            shown_tasks(&channel, true)
-                .into_iter()
-                .filter(|task| {
-                    task.goal.state.open() || changed_since(task.goal.at.as_deref(), closed_after_ms)
-                })
-                .map(|task| task_json(&channel, &topic, task, now_ms)),
-        );
-    }
-    Ok(json!({"tasks": tasks, "failed": failed}))
-}
-
 /// Who declared which part of the work.
 fn areas_json(topic: &str, channel: &Channel) -> Vec<Value> {
     let declared = |areas: &&Vec<String>| !areas.is_empty();
@@ -362,6 +332,8 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                 let _ = super::newcomers::introduce(store, &path, &named, &ctx.at);
                 let me = args.me.trim().to_owned();
                 let follows = args.follow == Some(true);
+                // The answer of the owner has to find whoever asks.
+                let waits = follows || args.question.is_some();
                 // The caller knows its session better than the connection does.
                 let caller = Context { session: own_session.or(ctx.session.clone()), ..ctx.clone() };
                 let line = TaskLine {
@@ -369,6 +341,8 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     area: args.area,
                     assignee: args.assignee,
                     needs_owner: args.needs_owner,
+                    question: args.question,
+                    choice: args.choice.filter(|choice| !choice.answer.trim().is_empty()),
                     due: args.due,
                     after: args.after,
                     cwd: args.cwd.filter(|path| std::path::Path::new(path).is_absolute()),
@@ -401,7 +375,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     })
                     .map_err(io)??;
                 let unbound = |channel: Channel| channel.members.get(&me).is_none_or(|member| member.session.is_none());
-                if follows && store.read(&path).is_ok_and(unbound) {
+                if waits && store.read(&path).is_ok_and(unbound) {
                     // News is worth nothing to a session that herder cannot
                     // find. An address that is known already stays.
                     let _ = super::mailbox::bind_caller(store, &path, &me, &caller, true);
@@ -415,7 +389,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     "task": task,
                     "told": decided.told,
                     "wake": wake,
-                    "hint": hint.or(plan).or_else(|| missing_context(&decided.task).map(Into::into)),
+                    "hint": hint.or(plan).or_else(|| owner_hint(&decided.task)).or_else(|| missing_context(&decided.task).map(Into::into)),
                     "changed": decided.line.is_some(),
                     "heldBy": decided.held_by,
                     "asked": decided.asked,
@@ -423,7 +397,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     "file": path,
                 }));
             }
-            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.due.is_some() || args.after.is_some() || args.size.is_some() || args.gain.is_some() {
+            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.due.is_some() || args.after.is_some() || args.size.is_some() || args.gain.is_some() {
                 return Err("id_required");
             }
             let (goal, changed) = store
@@ -595,17 +569,6 @@ mod tests {
         let page = goals_text("t", "L", &channel, false, &Listing::default());
         for part in ["pay (nobody, waits for the owner) [open]", "work (a) [active]", "Closed: 1."] {
             assert!(page.contains(part), "{part}: {page}");
-        }
-    }
-
-    #[test]
-    fn times_are_compared_in_any_zone() {
-        let since = 1_797_508_800_000; // 2026-12-17T12:00:00Z
-        for at in ["2026-12-17T12:00:00.000Z", "2026-12-17T11:00:00-02:00"] {
-            assert!(changed_since(Some(at), since), "{at}");
-        }
-        for at in [Some("2026-12-17T13:00:00+03:00"), Some("yesterday"), None] {
-            assert!(!changed_since(at, since), "{at:?}");
         }
     }
 

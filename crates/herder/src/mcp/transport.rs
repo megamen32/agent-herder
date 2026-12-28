@@ -212,6 +212,8 @@ mod admission;
 mod dispatch;
 mod handler;
 pub mod guide;
+pub mod window;
+pub use handler::tools;
 mod native_server;
 #[cfg(test)]
 mod wire_protocol_tests;

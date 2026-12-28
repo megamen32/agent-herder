@@ -383,14 +383,6 @@ async fn herder_reads_only_what_the_catalog_marks_as_read() {
             .len(),
         7
     );
-    let legacy = read(json!({
-        "tool": "search",
-        "args": {"action":"search", "query":"q"}
-    }))
-    .await
-    .unwrap();
-    assert_eq!(legacy["deprecated"]["use"], "search_sessions");
-
     // A script cannot reach a mutation through herder() either.
     let job = application
         .start_run(

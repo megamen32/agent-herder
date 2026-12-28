@@ -43,28 +43,7 @@ Out of scope: the domain enums, adapters, workflow engine behaviour.
    (`invalid_arguments`, message names the tool); insert `action`; call the
    legacy path. Rows without action (job_*, coordination flat tools, deliver
    envelope) pass through.
-5. Legacy multiplexed names are no longer listed and are accepted by
-   `dispatch` only until a HARD DEADLINE (owner 07.12: no forgotten leftovers):
-   `pub const LEGACY_TOOL_NAMES_REMOVE_AFTER: &str = "2027-01-07";` in catalog.rs,
-   next to a single `LEGACY_TOOL_NAMES` list and one comment saying what to delete.
-   - (24.12.2026: the unit test is replaced by `scripts/check_remove_after.py`, which
-     checks the same date on pull requests only, so a release is never blocked.)
-     A unit test `legacy_tool_names_are_removed_by_deadline` fails once the
-     current UTC date is after that date (message: "delete LEGACY_TOOL_NAMES and
-     their dispatch arm, see docs/plans/flat-mcp-tools.md"). It is not ignored,
-     not cfg-gated, and must stay red until the aliases are deleted.
-   - Every successful legacy-name call carries `deprecated: {use: "<flat name>",
-     removed_after: "2027-01-07"}` in its result (structured field) and logs one
-     warn line with the caller, so we see who still uses them.
-   - All internal callers in this repo switch to flat names NOW
-     (`dispatch("workflow", ...)`, `dispatch("wait", ...)`, `dispatch("discover", ...)`,
-     herder-http jobs/panel/hooks/scheduled, workflows.rs `herder()`,
-     scoped_stop, export_mesh, owner_multi, tests, deploy/workflows/*.ts), so the
-     deadline removal touches only the alias list. The workflow sandbox
-     `herder(tool, args)` accepts flat names; a legacy name there gets the same
-     deprecation field.
-   The duplicates `coordination_note`, `agent_herder_search`, `session_queue`,
-   `session_queue_processing_get/resume` fall under the same deadline.
+5. Legacy multiplexed names were removed in PR #1665 after the 2026-12-21 journal audit found zero deprecation calls on server-100 and server-88. The old alias list, dispatch mappings, deprecation path, compatibility retry, and tests are gone; flat names are the only supported catalog path.
 6. Coordination tools get real schemas (`#[derive(JsonSchema)]` on their request
    types or mirror structs) instead of `{"type":"object"}`.
 
