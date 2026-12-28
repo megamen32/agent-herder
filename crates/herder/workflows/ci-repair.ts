@@ -24,12 +24,13 @@ const red = (r: Run) => r.status === "completed" && ["failure", "timed_out", "st
 export const recent = (tries: Tries, key: string, time: number) => (tries[key] ?? []).filter(at => at > time - 3 * day);
 
 // Pure: what to do about the newest run of one workflow. `stuck` means two repairs did not help.
-export function decide(r: Run, items: Item[], tries: Tries, time: number): "leave" | "rerun" | "repair" | "stuck" {
+export function decide(r: Run, items: Item[], tries: Tries, reruns: Tries, time: number): "leave" | "rerun" | "repair" | "stuck" {
   const key = prefix(r), known = items.filter(item => item.id.toLowerCase().startsWith(key));
   if (!red(r) || r.endedMs > time - quiet || r.endedMs < time - 14 * day) return "leave";
   if (known.some(open) || known.some(item => item.id.toLowerCase() === idOf(r))) return "leave";
   // A run somebody started by hand may publish something, so it is not repeated on its own.
-  if (r.attempt === 1 && r.event !== "workflow_dispatch" && r.conclusion !== "startup_failure") return "rerun";
+  // One rerun a check in three days: a schedule brings new first failures faster than reruns are read.
+  if (r.attempt === 1 && !recent(reruns, key, time).length && r.event !== "workflow_dispatch" && r.conclusion !== "startup_failure") return "rerun";
   return recent(tries, key, time).length >= 2 ? "stuck" : "repair";
 }
 
@@ -41,6 +42,12 @@ export function recovered(items: Item[], runs: Run[], repos: string[]): string[]
     && seen.some(repo => item.id.toLowerCase().startsWith(repo) && /^\d+-/.test(item.id.slice(repo.length)))
     && !still.some(key => item.id.toLowerCase().startsWith(key))).map(item => item.id);
 }
+
+// Pure: a repair whose PR is not merged yet still counts as work on that check.
+export const withPulls = (items: Item[], settled: string[]): Item[] => items.map(item => {
+  const url = pullOf(item);
+  return url && !settled.includes(url) ? { ...item, state: "merging" } : item;
+});
 
 // Pure: the PR a finished repair left, if it belongs to the repository of the item.
 export function pullOf(item: Item): string | null {
@@ -135,7 +142,7 @@ export default async function main() {
   const lines = (await shell(scan)).split("\n").filter(Boolean).map(line => JSON.parse(line));
   const runs: Run[] = lines.filter(line => line.run), repos: string[] = lines.filter(line => line.read).map(line => line.read);
   const items: Item[] = (await herder("goal_list", { topic, all: true })).tasks;
-  const tries: Tries = await state.get("tries") ?? {}, settled: string[] = await state.get("settled") ?? [];
+  const tries: Tries = await state.get("tries") ?? {}, reruns: Tries = await state.get("reruns") ?? {}, settled: string[] = await state.get("settled") ?? [];
   const told: { [what: string]: string } = {};
   const attempt = async (what: string, act: () => Promise<string>) => {
     try { told[what] = await act(); } catch (error) { told[what] = `failed: ${String((error as Error)?.message ?? error).slice(0, 300)}`; }
@@ -155,15 +162,17 @@ export default async function main() {
       return said;
     });
   }
+  const known = withPulls(items, settled);
   let started = 0;
   for (const r of runs) {
     const id = idOf(r), check = `The newest run of "${r.name}" on ${r.branch} of ${r.repo} is green.`;
-    let step = decide(r, items, tries, time);
+    let step = decide(r, known, tries, reruns, time);
     if (step === "leave") continue;
     if (step === "rerun") {
       await attempt(id, async () => { await shell(`gh run rerun "$1" -R "$2" --failed`, String(r.run), r.repo); return "rerun"; });
+      reruns[prefix(r)] = [time];
       if (told[id] === "rerun") continue;
-      step = decide({ ...r, attempt: 2 }, items, tries, time); // GitHub refuses to repeat it
+      step = decide(r, known, tries, reruns, time); // GitHub refuses to repeat it
     }
     if (step === "stuck") {
       await attempt(id, async () => { await file(id, { text: `${about(r)}\nTwo cheap repairs within three days did not help. It needs a stronger model or a decision.`, check }); return "stuck"; });
@@ -183,6 +192,7 @@ export default async function main() {
     });
   }
   await state.set("tries", tries);
+  await state.set("reruns", reruns);
   await state.set("settled", settled.slice(-200));
   return { repos: repos.length, paid: lines.filter(line => line.paid).length, red: runs.filter(red).length, told };
 }
