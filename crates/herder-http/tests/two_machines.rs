@@ -238,8 +238,24 @@ async fn hosts_are_ready_and_sessions_from_both_local_instances_are_openable() {
     let (status, sessions) = a.get("/api/fleet/sessions?scope=all").await;
     assert_eq!(status, 200, "{sessions}");
     let (_, inventory) = a.get("/api/fleet/inventory?limit=100").await;
+    let started = Instant::now();
+    let sessions = loop {
+        let (status, page) = a.get("/api/fleet/sessions?scope=all").await;
+        assert_eq!(status, 200, "{page}");
+        let has_both = [&a, &b].iter().all(|machine| {
+            page["sessions"].as_array().unwrap().iter().any(|row| {
+                row["address"]["hostId"] == machine.name
+                    && row["address"]["nativeSessionId"] == format!("spare-{}-session", machine.name)
+            })
+        });
+        if has_both {
+            break page;
+        }
+        assert!(started.elapsed() < Duration::from_secs(12), "{page} {inventory}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
     for machine in [&a, &b] {
-        assert!(sessions["sessions"].as_array().unwrap().iter().any(|row| row["hostId"] == machine.name && row["nativeSessionId"] == format!("spare-{}-session", machine.name)), "{sessions} {inventory}");
+        assert!(sessions["sessions"].as_array().unwrap().iter().any(|row| row["address"]["hostId"] == machine.name && row["address"]["nativeSessionId"] == format!("spare-{}-session", machine.name)), "{sessions} {inventory}");
         let url = format!("/api/fleet/session?hostId={}&harness=chatgpt&sessionId=spare-{}-session", machine.name, machine.name);
         let (status, details) = a.get(&url).await;
         assert_eq!(status, 200, "{details}");
