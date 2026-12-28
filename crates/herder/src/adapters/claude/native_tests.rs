@@ -101,3 +101,18 @@ fn result_marker_does_not_cross_a_user_row() {
     ]);
     assert!(marked[2]["payload"]["endTurn"].is_null());
 }
+
+#[test]
+fn result_marker_tool_result_clears_and_post_message_marks() {
+    let marked = mark_result_events(vec![
+        json!({"payload":{"type":"result","is_error":false}}),
+        json!({"payload":{"type":"tool_result"}}),
+        json!({"payload":{"type":"post_message","message":{"content":"reply"}}}),
+    ]);
+    assert!(marked[2]["payload"]["endTurn"].is_null());
+    let marked = mark_result_events(vec![
+        json!({"payload":{"type":"result","is_error":false}}),
+        json!({"payload":{"type":"post_message","message":{"content":"reply"}}}),
+    ]);
+    assert_eq!(marked[1]["payload"]["completionStatus"], "finished_successfully");
+}

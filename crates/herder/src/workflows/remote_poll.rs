@@ -50,6 +50,15 @@ pub(super) fn remote_observed_answer(
     remote_answer_bound(status, messages, last_message_id, None, Some(prompt_id))
 }
 
+fn has_marked_reply(rows: &[Value], prompt_id: Option<&str>) -> bool {
+    let start = prompt_id
+        .and_then(|id| rows.iter().position(|row| row["id"].as_str() == Some(id)))
+        .or_else(|| rows.iter().rposition(|row| row["role"] == "user"))
+        .unwrap_or(usize::MAX);
+    if start == usize::MAX { return false; }
+    rows.iter().skip(start + 1).any(|row| row["role"] == "assistant" && row["endTurn"] == true && row["completionStatus"].is_string())
+}
+
 fn remote_answer_bound(
     status: &Value,
     messages: &Value,
@@ -70,11 +79,7 @@ fn remote_answer_bound(
     let marked_reply = messages["page"]["messages"]
         .as_array()
         .or_else(|| messages["messages"].as_array())
-        .is_some_and(|rows| rows.iter().any(|row| {
-            row["role"] == "assistant"
-                && row["endTurn"] == true
-                && row["completionStatus"].is_string()
-        }));
+        .is_some_and(|rows| has_marked_reply(rows, observed_prompt));
     if matches!(state, "failed" | "error" | "systemError") {
         if observed_prompt.is_some() { return Ok(None); }
         return Err(format!("child session reported {state}"));
@@ -148,6 +153,9 @@ fn remote_answer_bound(
     // A turn that ended with a provider error answers the ask with that error: a later answer belongs to another turn.
     if !message["terminal_failure"].is_null() {
         return Err(format!("OpenCode turn reported an error: {}", message["terminal_failure"]));
+    }
+    if message["completionStatus"] == "failed" {
+        return Err(format!("Claude turn reported an error: {}", message["text"].as_str().unwrap_or("unknown")));
     }
     // The end of the stream says the turn ended, not that the text read from a page that may lag is the whole answer: a
     // reply of a chat with no tab, or of a status that carries the time of its stream's end, must say itself that it ended.
@@ -594,4 +602,14 @@ mod observed_prompt_tests {
         duplicate["page"]["messages"][4]["id"]=json!("observed");
         assert_eq!(remote_observed_answer(&status,&duplicate,None,"observed"),Ok(None));
     }
+}
+
+#[test]
+fn marked_failed_reply_returns_error() {
+    let messages = serde_json::json!({"page":{"messages":[
+        {"role":"user","id":"prompt","text":"prompt"},
+        {"role":"assistant","id":"answer","text":"bad","endTurn":true,"completionStatus":"failed"}
+    ]}});
+    let result = remote_answer(&serde_json::json!({"status":"running"}), &messages, None, Some(&receipt("prompt")));
+    assert!(result.is_err());
 }

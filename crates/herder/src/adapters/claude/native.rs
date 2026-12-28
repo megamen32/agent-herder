@@ -88,18 +88,18 @@ fn payload_has_text(row: &Value) -> bool {
         })
 }
 
-fn mark_result_events_in_place(events: &mut [Value], pending: &mut Option<bool>) {
+pub(super) fn mark_result_events_in_place(events: &mut [Value], pending: &mut Option<bool>) {
     for event in events {
         let payload = &mut event["payload"];
         if payload["type"] == "result" {
             *pending = Some(payload["is_error"] == true);
             continue;
         }
-        if payload["type"] == "user" || payload["message"]["role"] == "user" {
+        if matches!(payload["type"].as_str(), Some("user" | "tool_result")) || payload["message"]["role"] == "user" {
             *pending = None;
             continue;
         }
-        if payload["type"] == "assistant" && pending.is_some() && payload_has_text(payload) {
+        if (payload["type"] == "assistant" || payload["type"] == "post_message") && pending.is_some() && payload_has_text(payload) {
             let failed = pending.take().unwrap_or(false);
             payload["endTurn"] = json!(true);
             payload["completionStatus"] = json!(if failed { "failed" } else { "finished_successfully" });
