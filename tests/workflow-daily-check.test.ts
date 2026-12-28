@@ -49,8 +49,8 @@ test('an error reaches the worker without addresses and keys', () => {
 });
 
 test('an unfinished answer names the id of its continuation', () => {
-  const code = 'return await mcp.call("t", "search", {"bezhands_continue":{"id":"q_7a"}})';
-  expect(continuation({status:'working',next_call:{name:'exec',arguments:{code}}})).toBe('q_7a');
+  const code = 'return await mcp.call("t", "search", {"bezhands_continue":{"id":"q_7a-2"}})';
+  expect(continuation({status:'working',next_call:{name:'exec',arguments:{code}}})).toBe('q_7a-2');
   for (const r of [{status:'working'}, {state:'done',host_status:{}}, undefined]) expect(continuation(r)).toBeUndefined();
 });
 

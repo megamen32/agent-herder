@@ -53,7 +53,7 @@ export const reason = (e: any) => String(e?.message ?? e)
 
 // The probes run in the background of their server: `working` carries the id under which the answer waits.
 export const continuation = (r: any): string | undefined =>
-  r?.status === 'working' ? /bezhands_continue\W+id\W+(\w+)/.exec(JSON.stringify(r.next_call))?.[1] : undefined;
+  r?.status === 'working' ? /bezhands_continue\W+id\W+([\w-]+)/.exec(JSON.stringify(r.next_call))?.[1] : undefined;
 
 // A newer run took the place of a failed one, or the one-off workflow is gone. Autopilot runs have no saved workflow.
 export const superseded = (run: any, name: string, latest: any, saved: Set<string>) => run.state === 'failed'
