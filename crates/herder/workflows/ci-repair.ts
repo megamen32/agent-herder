@@ -65,7 +65,7 @@ const VERDICT = {
   properties: { ok: { type: "boolean" }, why: { type: "string", minLength: 1 } },
 };
 
-const about = (r: Run) => `The check "${r.name}" of ${r.repo} fails on the branch ${r.branch}, also after a rerun: ${r.url}`;
+const about = (r: Run) => `The check "${r.name}" of ${r.repo} fails on the branch ${r.branch}${r.attempt > 1 ? ", also after a rerun" : ""}: ${r.url}`;
 
 export const repairText = (r: Run, finding: Finding | null) => `${about(r)}
 ${finding ? `\nA model without tools read the end of the log. Check it before you rely on it.\nCause: ${finding.cause}\nPossible fix: ${finding.fix}\n` : ""}
@@ -82,7 +82,8 @@ export -f look
 printf '%s\\n' "$repos" | xargs -P 8 -L 1 bash -c 'look "$0" "$1"'`;
 
 async function shell(script: string, ...args: string[]) {
-  const r = await exec({ argv: ["bash", "-c", script, "ci-repair", ...args] });
+  // exec starts without HOME, and gh keeps its sign-in there.
+  const r = await exec({ argv: ["bash", "-c", `export HOME=~\n${script}`, "ci-repair", ...args] });
   if (r.exitCode !== 0 || r.timedOut) throw Error(`exit ${r.exitCode}: ${r.stderr.trim().split("\n").pop()}`);
   return r.stdout;
 }

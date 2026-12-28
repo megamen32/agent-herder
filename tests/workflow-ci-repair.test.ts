@@ -64,6 +64,7 @@ function world(runs: Run[], { answer, tasks = [] as any[] }: { answer: () => any
   vi.stubGlobal("herder", async (tool: string, args: any) => { if (tool === "goal_list") return { tasks }; sets.push(args); return {}; });
   vi.stubGlobal("exec", async ({ argv }: any) => {
     const script: string = argv[2];
+    expect(script).toMatch(/^export HOME=~\n/); // the engine starts a process without HOME
     if (!script.includes("user/repos")) commands.push(script);
     const stdout = script.includes("user/repos") ? [{ read: "me/App" }, ...runs].map(line => JSON.stringify(line)).join("\n")
       : script.includes("pr diff") ? "abc123\n+fix" : "error: typo";
