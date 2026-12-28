@@ -1,8 +1,9 @@
 //! Every wake makes a model read its context again, at full price once its
-//! prompt cache has gone cold. So a report or a log starts no turn at all, and
-//! a plan none in a cold chat. They go with the next letter that cannot wait,
+//! prompt cache has gone cold. So only a breakage and a question start a turn
+//! (`channel::can_wait`). Every other letter goes with the next one of those,
 //! into a turn that runs anyway, or at the latest after `max_wait_minutes`, so
-//! no letter waits forever.
+//! no letter waits forever. A question to a cold chat may be tried by a cheap
+//! model first (`first_answer`).
 //!
 //! How long a cache lives differs by model, so it is a setting: the `mail`
 //! section of the runtime settings document. Only `load` touches the disk.

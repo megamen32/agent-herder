@@ -250,7 +250,7 @@ pub(super) struct MailboxRead {
     /// Show letters after this seq instead of the unread ones.
     cursor: Option<u64>,
     limit: Option<u64>,
-    /// Only letters with these tags, read or not: important, question, plan,
+    /// Only letters with these tags, read or not: important, question,
     /// report, log. Opens the reports and logs that an answer counts in `folded`.
     tags: Option<Vec<String>>,
     /// Show every letter in full, reports and logs as well.
@@ -275,12 +275,10 @@ pub(super) struct MailboxPost {
     /// now. A named member with a session is woken.
     to: Option<Vec<String>>,
     reply_to: Option<u64>,
-    /// Tag every letter. important: broken, concerns everyone, or somebody waits
-    /// for it. question: you
-    /// wait for an answer. plan: you are about to restart, deploy or do something
-    /// risky, and until when. report: what you did and how to undo it. log:
-    /// progress nobody has to read. Reports and logs are folded for readers and
-    /// wake nobody, except a report that answers its reader's letter (replyTo).
+    /// Tag every letter. important: something its reader uses is broken.
+    /// question: your work stands still without the answer. report or log:
+    /// anything else. Only important, question and the answer to a question
+    /// (replyTo) wake their reader.
     tag: Option<String>,
     /// Any random string; the same nonce from the same id writes once.
     nonce: Option<String>,

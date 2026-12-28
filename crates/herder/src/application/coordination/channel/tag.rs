@@ -6,12 +6,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Tag {
-    /// Something is broken or concerns everyone.
+    /// Something its reader uses is broken.
     Important,
-    /// The writer waits for an answer.
+    /// The writer's work stands still without an answer.
     Question,
-    /// A risky step is about to happen.
-    Plan,
     /// What was done and how to undo it.
     Report,
     /// Progress nobody has to read.
@@ -19,9 +17,8 @@ pub enum Tag {
 }
 
 /// For tool descriptions, guides and answers alike.
-pub const TAGS: &str = "important (broken, concerns everyone, or somebody waits for it), question (you wait for an answer), \
-plan (you are about to restart, deploy or do something risky, and until when), report (what you did and how to undo it; wakes nobody unless it answers a letter of its reader by replyTo), \
-log (progress nobody has to read; wakes nobody)";
+pub const TAGS: &str = "important (something its reader uses is broken), question (your work stands still without the answer), \
+report or log (anything else; wakes nobody)";
 
 impl Tag {
     /// Accepts the English and the Russian name in any case.
@@ -29,9 +26,9 @@ impl Tag {
         Some(match name.trim().to_lowercase().as_str() {
             "important" | "важно" => Self::Important,
             "question" | "вопрос" => Self::Question,
-            "plan" | "план" => Self::Plan,
             "report" | "отчёт" | "отчет" => Self::Report,
-            "log" | "лог" => Self::Log,
+            // Letters that announce a step were a tag of their own until 28.12.
+            "log" | "лог" | "plan" | "план" => Self::Log,
             _ => return None,
         })
     }
@@ -40,16 +37,9 @@ impl Tag {
         match self {
             Self::Important => "important",
             Self::Question => "question",
-            Self::Plan => "plan",
             Self::Report => "report",
             Self::Log => "log",
         }
-    }
-
-    /// These need not wake a chat that has gone cold; a report or a log (`folds`)
-    /// wakes none.
-    pub fn can_wait(self) -> bool {
-        matches!(self, Self::Plan | Self::Report | Self::Log)
     }
 
     /// Reports and logs are counted instead of shown, unless asked for.
@@ -71,12 +61,13 @@ mod tests {
 
     #[test]
     fn names_in_both_languages_and_unknown_ones() {
-        for tag in [Tag::Important, Tag::Question, Tag::Plan, Tag::Report, Tag::Log] {
+        for tag in [Tag::Important, Tag::Question, Tag::Report, Tag::Log] {
             assert_eq!(Tag::parse(tag.name()), Some(tag));
             assert_eq!(serde_json::to_value(tag).unwrap(), tag.name());
             assert!(TAGS.contains(tag.name()));
         }
         assert_eq!(Tag::parse(" Отчет "), Some(Tag::Report));
+        assert_eq!((Tag::parse("plan"), Tag::parse("План")), (Some(Tag::Log), Some(Tag::Log)), "old letters stay readable");
         assert_eq!(Tag::parse("срочно"), None);
     }
 

@@ -111,8 +111,8 @@ pub fn topic_link(base: &str, topic: &str, key: &str) -> String {
 }
 
 /// Told to the writer of a letter that may not wake its reader.
-const MAY_WAIT: &str = "a plan does not wake a chat quiet for long, a report or log wakes none: they come with its next letter, or in a few hours. \
-If you need an answer, tag it question; if somebody waits for this, answer their letter with replyTo or tag it important";
+const MAY_WAIT: &str = "this letter wakes nobody: it comes with the reader's next letter that does, or in a few hours. That is right for almost every \
+letter. Only if something the reader uses is broken, tag it important; only if your work stands still without the answer, tag it question";
 
 /// How to use the mailbox, for tool results and link pages alike.
 pub fn guide(topic: &str, link: Option<&str>, file: &str) -> String {
@@ -132,8 +132,11 @@ pub fn guide(topic: &str, link: Option<&str>, file: &str) -> String {
         ));
     }
     text.push_str(&format!(
-        ".\n- Tag every letter: {TAGS}. Reports and logs are folded into one line for readers they do not name. Reports and logs wake nobody, a plan does not wake a chat that has been quiet for long: they come with its next letter, or in a few hours. A report that answers your question, plan or important letter by replyTo wakes you"
+        ".\n- Tag every letter: {TAGS}. Only important, question and the answer to your question (replyTo) wake their reader; the rest comes with its next such letter, or in a few hours"
     ));
+    text.push_str(
+        ".\n- Few letters, each complete: waking a chat is what costs, not the length, so put the whole context into one letter. What can be undone (merge, rollout, restart) you do at once, without asking or announcing it. No agent can forbid another one something or make it wait: only the owner's quoted words or a taken resource (`resource_acquire`) count",
+    );
     text.push_str(
         ".\n- Short reading: `mine:true` shows only important letters and those for you, and counts the rest",
     );

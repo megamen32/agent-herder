@@ -89,7 +89,7 @@ fn the_worker_of_an_ordinary_item_hears_once_that_others_wait() {
     let letters = letters(&channel);
     assert_eq!(letters.len(), 1, "{letters:?}");
     assert_eq!(letters[0].0, ["w"]);
-    assert!(channel.posts[0].tag.unwrap().can_wait(), "no reason to wake a worker that sleeps");
+    assert!(channel.posts[0].tag.unwrap().folds(), "no reason to wake a worker that sleeps");
 }
 
 #[test]
