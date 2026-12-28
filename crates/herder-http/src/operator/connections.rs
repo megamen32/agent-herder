@@ -162,7 +162,7 @@ mod tests {
         assert_eq!(fixture.0.load(Ordering::SeqCst),0);
         assert_eq!(retired_adapter_post,reqwest::StatusCode::NOT_FOUND);
         assert_eq!(retired_project_launch,reqwest::StatusCode::NOT_FOUND);
-        assert_eq!(retired_get,reqwest::StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(retired_get,reqwest::StatusCode::NOT_FOUND);
         server.abort();
     }
 
