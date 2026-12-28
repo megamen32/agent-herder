@@ -185,6 +185,11 @@ mod tests {
             "foreign.example:443"
         );
         assert_eq!(clean_origin_host(None), "none");
+        assert_eq!(
+            clean_origin_host(Some("https://user:secret@foreign.example/x")),
+            "foreign.example"
+        );
+        assert_eq!(clean_host(Some("user:secret@foreign.example")), "foreign.example");
     }
 
     #[test]
