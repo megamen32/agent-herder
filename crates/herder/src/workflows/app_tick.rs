@@ -95,10 +95,13 @@ impl WorkflowApplication {
             let pending: Vec<PendingCall> =
                 serde::Deserialize::deserialize(&result["pending"]).unwrap_or_default();
             let now = unix_ms();
-            let action = readiness::action(result, &pending, now);
+            if readiness::action(result, &pending, now) == Action::Idle { continue; }
+            // Only a sleeping snapshot can skip validation. An invalid durable
+            // journal must not start or retry an external effect.
+            let Ok(mut journal) = readiness::decode(result) else { continue };
+            let action = readiness::validated_action(result, &pending, now, &journal);
             if action == Action::Idle { continue; }
             if matches!(action, Action::Resume | Action::Timer) {
-                let Ok(mut journal) = readiness::decode(result) else { continue };
                 if action == Action::Timer {
                     readiness::settle_timers(result, &pending, &mut journal, now);
                 }
@@ -114,9 +117,7 @@ impl WorkflowApplication {
             // a crash. Its continuation must resume from that saved settlement,
             // even when it did not involve an external wait or process.
             if action == Action::Settled {
-                if let Ok(journal) = readiness::decode(result) {
-                    self.spawn_advance(job.id.clone(), source.to_owned(), journal);
-                }
+                self.spawn_advance(job.id.clone(), source.to_owned(), journal);
                 continue;
             }
             if let Some(call) = pending.iter().find(|call| {
@@ -169,11 +170,6 @@ impl WorkflowApplication {
             {
                 self.arm_resource(&job.id, source, call);
             }
-            if !pending.iter().any(|call| call.kind == "agent.ask") {
-                if retry_native_admission { self.retry_exec_admission(&job.id); }
-                continue;
-            }
-            let Ok(journal) = readiness::decode(result) else { continue };
             for call in pending.iter().filter(|call| call.kind == "agent.ask") {
                 let recorded = &result["dispatch"][&call.key];
                 if recorded["non_retryable_admission"] == true && recorded["admission_issued_rev"] == call.issued_rev

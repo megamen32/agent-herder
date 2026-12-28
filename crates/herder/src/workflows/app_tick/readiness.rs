@@ -71,19 +71,54 @@ pub(super) enum Action {
     Settled,
 }
 
+// A conservative hint, not a validation decision. Untagged legacy entries
+// can fall back to an outer Err if an inner settlement is not a valid variant.
 fn unconfirmed(mut entry: &Value) -> bool {
-    while let Some(inner) = entry["settlement"].get("result") {
+    loop {
+        if entry["error"] == workflows_core::journal::UNCONFIRMED_EXTERNAL_EFFECT {
+            return true;
+        }
+        let Some(inner) = entry["settlement"].get("result") else { return false };
         entry = inner;
     }
-    entry["error"] == workflows_core::journal::UNCONFIRMED_EXTERNAL_EFFECT
 }
 
 pub(super) fn action(result: &Value, pending: &[PendingCall], now: u64) -> Action {
     let journal = &result["journal"];
+    classify(
+        result,
+        pending,
+        now,
+        journal.as_object().is_some_and(|entries| entries.values().any(unconfirmed)),
+        pending.iter().any(|call| journal.get(&call.key).is_some()),
+    )
+}
+
+// Before effects, use the same typed journal semantics as the previous tick.
+pub(super) fn validated_action(
+    result: &Value,
+    pending: &[PendingCall],
+    now: u64,
+    journal: &Journal,
+) -> Action {
+    classify(
+        result,
+        pending,
+        now,
+        workflows_core::journal::journal_has_unconfirmed_effect(journal),
+        pending.iter().any(|call| journal.contains_key(&call.key)),
+    )
+}
+
+fn classify(
+    result: &Value,
+    pending: &[PendingCall],
+    now: u64,
+    unconfirmed: bool,
+    settled: bool,
+) -> Action {
     if result["resume_intent"] == true
-        || journal
-            .as_object()
-            .is_some_and(|entries| entries.values().any(unconfirmed))
+        || unconfirmed
         || pending.iter().any(|call| {
             matches!(call.kind.as_str(), "state.set" | "state.delete")
                 || (matches!(call.kind.as_str(), "http" | "browser")
@@ -96,7 +131,7 @@ pub(super) fn action(result: &Value, pending: &[PendingCall], now: u64) -> Actio
     if result["due_at"].as_u64().is_some_and(|due| due <= now) {
         return Action::Timer;
     }
-    if pending.is_empty() || pending.iter().any(|call| journal.get(&call.key).is_some()) {
+    if pending.is_empty() || settled {
         return Action::Settled;
     }
     if pending.iter().any(|call| {
@@ -160,4 +195,65 @@ fn waiting_actions() {
         }];
         assert_eq!(action(&extra, &pending, 10), expected, "{kind}: {extra}");
     }
+}
+
+
+#[tokio::test]
+async fn malformed_journal_does_not_arm_resource_poll() {
+    struct NoSubscription;
+    impl WorkflowResourceTransport for NoSubscription {
+        fn subscribe<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+        ) -> ResourceFuture<'a, ResourceSubscription<'a>> {
+            Box::pin(async { panic!("malformed journal must not subscribe") })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let app = WorkflowApplication::open(&dir.path().join("owner.db"))
+        .unwrap()
+        .with_resource_transport(Arc::new(NoSubscription));
+    let job = app.jobs.start("workflow", "invalid poll journal", None).unwrap();
+    let saved = app.jobs.update(&job.id, |job| {
+        job.state = JobState::Waiting;
+        job.result = Some(json!({
+            "source": "async function main() {}",
+            "pending": [{"key":"r","kind":"wait","args":{"kind":"mcpResource","target":"fixture","uri":"fixture://inbox"}}],
+            "journal": {"old":null}
+        }));
+    }).unwrap().unwrap();
+    assert!(app.owns_job(&saved));
+    let result = saved.result.as_ref().unwrap();
+    let pending: Vec<PendingCall> = serde::Deserialize::deserialize(&result["pending"]).unwrap();
+    assert_eq!(action(result, &pending, 0), Action::Poll);
+    assert!(decode(result).is_err());
+    // arm_resource records inflight synchronously, before spawning its task.
+    app.tick();
+    assert!(app.inflight.lock().unwrap().is_empty());
+}
+
+#[test]
+fn readiness_hint_preserves_typed_untagged_fallback() {
+    let pending = [PendingCall {
+        key: "s".into(),
+        kind: "sleep".into(),
+        args: json!({}),
+        issued_rev: 0,
+    }];
+    let effect = workflows_core::journal::UNCONFIRMED_EXTERNAL_EFFECT;
+    let fallback = json!({"journal":{"old":{
+        "settlement":{"result":{"ok":true,"value":null}},
+        "ok":false,"error":effect
+    }}});
+    let journal = decode(&fallback).unwrap();
+    assert_eq!(action(&fallback, &pending, 0), Action::Resume);
+    assert_eq!(validated_action(&fallback, &pending, 0, &journal), Action::Resume);
+
+    let extra_field = json!({"journal":{"old":{
+        "ok":true,"value":null,"error":effect
+    }}});
+    let journal = decode(&extra_field).unwrap();
+    assert_eq!(action(&extra_field, &pending, 0), Action::Resume);
+    assert_eq!(validated_action(&extra_field, &pending, 0, &journal), Action::Idle);
 }
