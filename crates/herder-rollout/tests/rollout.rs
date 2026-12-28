@@ -34,6 +34,9 @@ case "$name $*" in
   "python3 "*dev-release.py*rollback*)
     echo '{"sourceSha":"@OLD@"}' > "$M/agents-projects/.fleet-candidate/node-config.json"; echo '{"state":"green"}';;
   "python3 "*dev-release.py*) echo '{"state":"green"}';;
+  "python3 "*adapter_refresh.py*)
+    if [ -e "$M/stubborn" ]; then echo '{"state":"restored","reason":"no current status"}'; exit 1; fi
+    echo '{"state":"completed"}';;
   "python3 "*rollout-rust-http.py*--apply)
     if [ -e "$M/refuse" ]; then echo '{"state":"failed","error":"post_rollout_check_rolled_back"}'; exit 1; fi
     echo '{"sourceSha":"@NEW@"}' > "$M/agents-projects/.fleet-candidate/node-config.json"
@@ -140,6 +143,16 @@ impl Machine {
         file(&self.at("runs.json"), run.to_string().as_bytes());
     }
 
+    /// An adapter in herder's own list, not in the arguments of the service.
+    fn listed(&self, name: &str) {
+        let runner = self.at(&format!("herder-artifacts/browser-runners/{OLD}/runner"));
+        let list = self.at("authority/owners.json");
+        file(&list, json!({"version": 1, "profiles": [self.profile(name, &runner)]}).to_string().as_bytes());
+        let dropin = self.at(".config/systemd/user/agent-herder.service.d/zzzz-rust-runtime.conf");
+        let text = fs::read_to_string(&dropin).unwrap();
+        file(&dropin, text.replace("--web-root", &format!("--owner-profile-list {} --web-root", list.display())).as_bytes());
+    }
+
     /// What the service's child processes run, before (`proc`) and after (`proc-new`) the restart.
     fn children(&self, proc: &str, sha: &str, programs: &[&str]) {
         let _ = fs::remove_dir_all(self.at(proc));
@@ -206,6 +219,28 @@ fn one_command_installs_the_newest_green_main_and_moves_the_adapters_that_run_it
 
     let (code, said) = m.run(&["apply"]);
     assert_eq!((code, said.trim()), (0, format!("already running: {NEW}").as_str()));
+}
+
+/// 28.12: `claude-code-local` was added through the list and every rollout left it on the runner of its first day.
+#[test]
+fn an_adapter_of_the_list_moves_after_the_restart_without_another_one() {
+    let m = Machine::new();
+    m.listed("later");
+    let (code, said) = m.run(&["apply"]);
+    assert_eq!(code, 0, "{said}\n{}", m.calls());
+    let new = m.at(&format!("herder-artifacts/browser-runners/{NEW}/runner"));
+    let calls = m.calls();
+    let at = |what: &str| calls.lines().position(|l| l.contains(what) && l.contains("--apply")).unwrap_or_else(|| panic!("{what}: {calls}"));
+    assert!(at("rollout-rust-http.py") < at("adapter_refresh.py"), "{calls}");
+    let call = calls.lines().nth(at("adapter_refresh.py")).unwrap();
+    assert!(call.contains(&format!("--runner {} {} --instance later", new.display(), hex(&new))), "{call}");
+
+    let m = Machine::new();
+    m.listed("later");
+    file(&m.at("stubborn"), b"");
+    let (code, said) = m.run(&["apply"]);
+    assert!(code == 1 && said.contains("attention: adapters of the list keep their old program (later)"), "{said}");
+    assert!(said.contains(&format!("now running: {NEW}")), "the new version stays: {said}");
 }
 
 #[test]
