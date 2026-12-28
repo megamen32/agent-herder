@@ -6,12 +6,6 @@ Server 100 runs the central Herder. Remote machines run their native harnesses a
 
 The per-host layouts, commands, budgets and acceptance records below describe the former deployment. Installing an owner on each host would recreate that topology. Direct central upgrades through the release coordinator on server 100.
 
-## Upgrade native recovery owners
-
-On the release controller run `herder-recovery-rollout` (source entry point `deploy/fleet/rollout-recovery`). The default plan is `~/.config/agent-herder/recovery-rollout.json`. Use `--plan PATH` for a prepared release. The command requires exactly one local owner in the plan. A legacy plan may still list remote hosts. An explicit remote target is rejected before the release journal opens.
-
-The command checks the bundle, selector, receipt and running central executable. Repeating a completed release verifies the existing process. Remote harnesses continue to use their central profiles.
-
 ## Shared mesh boundary
 
 Reuse GPTAdmin's authenticated registry and child-MCP relay, which GrepMesh already consumes. Do not route Herder through file-search tools or create a second independent fleet registry. Generic responsibilities are host identity, service capabilities, bounded discovery, direct/relay selection, topology generation and freshness. Search/index/OCR stay in GrepMesh; native session control stays in Herder. Each service retains its own authorization, and mutable session state is scoped to user/profile/host/harness/native ID.
