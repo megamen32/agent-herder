@@ -177,8 +177,6 @@ pub struct Waker {
     kept: HashMap<String, i64>,
     tasks: JoinSet<Ended>,
     sending: HashMap<task::Id, Sending>,
-    /// Refusal streaks that have not yet notified the coordinator.
-    refusal_alerts: BTreeMap<(String, String), RefusalAlert>,
     /// Something ended, so letters held back by it may go.
     rescan: bool,
 }
