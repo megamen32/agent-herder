@@ -25,6 +25,7 @@ pub(super) use lifecycle::CloseProgress;
 mod messages;
 mod send;
 mod tool_pages;
+mod text_runs;
 #[cfg(test)]
 mod branch_tests;
 #[cfg(test)]
@@ -240,6 +241,8 @@ pub(super) struct Sessions {
     retired_releases: Vec<tokio::task::JoinHandle<Result<(), RpcError>>>,
     retired_release_failed: bool,
     accepted: accepted::Accepted,
+    /// Chats whose turn ended with a block: herder answers them (`text_runs`).
+    text_runs: std::collections::HashMap<String, text_runs::TextRun>,
 }
 fn retry_cleanup(attempt: usize, cleared: bool) -> bool {
     attempt == 0 && !cleared

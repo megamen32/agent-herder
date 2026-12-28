@@ -1,0 +1,337 @@
+//! The chats that work through commands they write (`application::text_commands`). A read that finds the turn still
+//! working keeps the chat here; between two requests of the runner, right after the answer, a tick reads it again, runs
+//! its block on the host in the background and sends the output as the next message. What comes next is decided by the
+//! shared pure module from the chat alone, and each block is kept by the id of its answer in a ledger on disk, so a
+//! restarted runner neither runs a block again nor loses a result it had not sent.
+
+use super::*;
+use crate::adapters::chatgpt::text_run::{self, Ledger, Reply, Settings};
+use crate::application::text_commands::{
+    ledger::{self as book, Action, Record, Sent},
+    output::{self, Outcome},
+    pace::{self, Gate, Site},
+    turn::{self, Author, Message, Next},
+    wrap,
+};
+use std::path::{Path, PathBuf};
+
+/// How often a chat whose model still writes is looked at.
+const LOOK: Duration = Duration::from_secs(2);
+/// How long after a send whose outcome is unknown the chat is read before the result may go again.
+const AFTER_UNKNOWN_SEND: Duration = Duration::from_secs(15);
+/// How many failed runs in a row before the model is told the host could not be reached.
+const ATTEMPTS: u32 = 5;
+/// How long a stop by the site lasts before herder tries again, in seconds.
+const STOP_S: u64 = 1_800;
+
+/// One chat whose turn works.
+pub(in crate::adapters::browser) struct TextRun {
+    session: String,
+    next_look: Instant,
+    job: Option<(String, tokio::task::JoinHandle<Result<Reply, String>>)>,
+    failures: u32,
+}
+
+/// Pure: the messages of the rows of a read, as the shared module wants them.
+pub(super) fn messages(rows: &Value) -> Vec<Message<'_>> {
+    rows.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let author = match row["role"].as_str()? {
+                "user" => Author::User,
+                "assistant" => Author::Assistant,
+                _ => return None,
+            };
+            let meta = &row["_herder_index"];
+            let finished = author == Author::User
+                || (row["partial"] != true
+                    && meta["completionStatus"] == "finished_successfully"
+                    && meta["endTurn"] == true
+                    && (meta["phase"].is_null() || meta["phase"] == "final"));
+            Some(Message { id: row["id"].as_str()?, author, text: row["text"].as_str().unwrap_or_default(), finished })
+        })
+        .collect()
+}
+
+/// Pure: the record of a block after a run of its script.
+fn record_after(key: &str, reply: Result<Reply, String>, failures: u32) -> Option<Record> {
+    let reply = match reply {
+        Ok(reply) => reply,
+        // A lost answer of the host may hide a running block: the same script only reads it, so it is asked again.
+        Err(_) if failures + 1 < ATTEMPTS => return None,
+        Err(error) => {
+            let note = format!("The host could not be reached ({error}); the block may or may not have run.");
+            let outcome = Outcome { exit: None, stdout: "", stderr: "", cut: false, full: &wrap::output_path(key), note: Some(&note) };
+            return Some(Record::Ready { message: output::message(&outcome) });
+        }
+    };
+    if reply.running {
+        return Some(Record::Started { task: reply.task });
+    }
+    let full = wrap::output_path(key);
+    let message = match wrap::told(&reply.stdout) {
+        Some(told) if told.exit.is_none() => return Some(Record::Started { task: None }),
+        Some(told) => output::message(&Outcome {
+            exit: told.exit,
+            stdout: told.stdout,
+            stderr: &reply.stderr,
+            cut: told.out_bytes > wrap::TAIL_OUT || told.err_bytes > wrap::TAIL_ERR,
+            full: &full,
+            note: None,
+        }),
+        None => output::message(&Outcome {
+            exit: reply.exit,
+            stdout: &reply.stdout,
+            stderr: &reply.stderr,
+            cut: false,
+            full: &full,
+            note: Some("The host did not finish the script of herder."),
+        }),
+    };
+    Some(Record::Ready { message })
+}
+
+fn now_s() -> u64 {
+    chrono::Utc::now().timestamp().max(0) as u64
+}
+
+fn ledger_path(config: &Config) -> PathBuf {
+    text_run::ledger_path(&config.home, config.provider.name(), &config.scope)
+}
+
+fn site(ledger: &Ledger) -> Site {
+    match &ledger.stopped {
+        Some((reason, at)) if reason == "captcha" && now_s() < at + STOP_S => Site::Captcha,
+        Some((_, at)) => Site::Limit { until_s: Some(at + STOP_S) },
+        None => Site::Fine,
+    }
+}
+
+impl Sessions {
+    /// A read of `remote` found these rows: whether its turn still works, kept so the tick takes it up.
+    pub(super) fn note_text_run(&mut self, config: &Config, remote: &str, session: &str, rows: &Value) -> bool {
+        if config.provider != Provider::ChatGpt {
+            return false;
+        }
+        let next = turn::next(&messages(rows));
+        if next == Next::Incomplete {
+            return self.text_runs.contains_key(remote);
+        }
+        let works = next.works();
+        if works {
+            observed::record(config, remote, BrowserActivity::Busy, observed::Kind::Observed);
+            self.text_runs.entry(remote.to_owned()).or_insert_with(|| TextRun {
+                session: session.to_owned(),
+                next_look: Instant::now(),
+                job: None,
+                failures: 0,
+            });
+        } else if self.text_runs.get(remote).is_some_and(|run| run.job.is_none()) {
+            self.text_runs.remove(remote);
+            if next == Next::End {
+                observed::record(config, remote, BrowserActivity::Idle, observed::Kind::Observed);
+            }
+        }
+        works
+    }
+
+    /// A message that turns the commands on, or herder's own answer in such a chat, was sent: the chat is watched from
+    /// now on, so its status does not read as idle before the first read of the answer.
+    pub(super) fn expect_text_run(&mut self, remote: &str, session: &str, text: &str) {
+        use crate::application::text_commands::{ask::asked, output::{is_output, is_reminder}};
+        if asked(text).is_some() || is_output(text) || is_reminder(text) {
+            let run = TextRun { session: session.to_owned(), next_look: Instant::now() + LOOK, job: None, failures: 0 };
+            self.text_runs.entry(remote.to_owned()).or_insert(run);
+        }
+    }
+
+    pub(in crate::adapters::browser) fn text_running(&self, remote: &str) -> bool {
+        self.text_runs.contains_key(remote)
+    }
+
+    pub(super) fn text_status(&self, remote: &str, status: BrowserActivity) -> BrowserActivity {
+        if self.text_running(remote) { BrowserActivity::Busy } else { status }
+    }
+
+    /// Why herder stopped sending in the chats of this account, when the site stopped it.
+    pub(super) fn text_stopped(config: &Config) -> Option<String> {
+        text_run::load(&ledger_path(config)).stopped.filter(|(_, at)| now_s() < at + STOP_S).map(|(reason, _)| reason)
+    }
+
+    pub(in crate::adapters::browser) fn text_runs_wait(&self) -> bool {
+        !self.text_runs.is_empty()
+    }
+
+    /// One look at every chat whose time has come.
+    pub(in crate::adapters::browser) async fn step_text_runs(&mut self, config: &Config) {
+        let now = Instant::now();
+        let due: Vec<String> = self.text_runs.iter().filter(|(_, run)| run.next_look <= now).map(|(remote, _)| remote.clone()).collect();
+        if due.is_empty() {
+            return;
+        }
+        let settings = text_run::settings();
+        let path = ledger_path(config);
+        for remote in due {
+            Box::pin(self.step_text_run(config, &settings, &path, &remote)).await;
+        }
+    }
+
+    fn look_later(&mut self, remote: &str, after: Duration) {
+        if let Some(run) = self.text_runs.get_mut(remote) {
+            run.next_look = Instant::now() + after;
+        }
+    }
+
+    async fn step_text_run(&mut self, config: &Config, settings: &Settings, path: &Path, remote: &str) {
+        let Some(run) = self.text_runs.get_mut(remote) else { return };
+        if let Some((key, job)) = run.job.take() {
+            if !job.is_finished() {
+                run.job = Some((key, job));
+                run.next_look = Instant::now() + LOOK;
+                return;
+            }
+            let reply = job.await.unwrap_or_else(|error| Err(error.to_string()));
+            let failed = reply.is_err();
+            let record = record_after(&key, reply, run.failures);
+            run.failures = if failed { run.failures + 1 } else { 0 };
+            if let Some(record) = record {
+                let mut ledger = text_run::load(path);
+                ledger.blocks.insert(key, record);
+                if text_run::save(path, &ledger).is_err() {
+                    crate::adapters::chatgpt::diag_emit("text commands: the ledger could not be written");
+                }
+            }
+        }
+        let session = run.session.clone();
+        let rows = match self.read_messages_for_remote(config, (remote, remote), &session, turn::READ_LIMIT).await {
+            Ok(rows) => rows,
+            Err(_) => return self.look_later(remote, LOOK * 3),
+        };
+        let messages = messages(&rows);
+        let next = turn::next(&messages);
+        let mut ledger = text_run::load(path).trimmed(now_s());
+        match next {
+            Next::Run { key, script, target } => match book::action(ledger.blocks.get(key)) {
+                Action::Start | Action::Read { .. } => {
+                    let task = match ledger.blocks.get(key) {
+                        Some(Record::Started { task }) => task.clone(),
+                        _ => {
+                            // Kept before the host is asked: a restart in between reads the block, never starts it anew.
+                            ledger.blocks.insert(key.to_owned(), Record::Started { task: None });
+                            if text_run::save(path, &ledger).is_err() {
+                                return self.look_later(remote, LOOK * 5);
+                            }
+                            None
+                        }
+                    };
+                    let (settings, target) = (settings.clone(), target.clone());
+                    let script = wrap::script(script, &target.folder, &wrap::key(key));
+                    let job = tokio::spawn(async move { text_run::run(&settings, &target, &script, task.as_deref()).await });
+                    if let Some(run) = self.text_runs.get_mut(remote) {
+                        run.job = Some((key.to_owned(), job));
+                        run.next_look = Instant::now() + LOOK;
+                    }
+                }
+                Action::Send { message } => {
+                    let message = message.to_owned();
+                    self.send_text(config, settings, path, ledger, remote, &session, key, &message).await;
+                }
+                Action::Nothing => self.look_later(remote, LOOK),
+            },
+            Next::Remind => {
+                let answer = messages.last().map_or_else(String::new, |m| m.id.to_owned());
+                if ledger.reminded.contains(&answer) {
+                    return self.look_later(remote, LOOK);
+                }
+                let key = format!("remind:{answer}");
+                let message = match book::action(ledger.blocks.get(&key)) {
+                    Action::Start => output::REMINDER.to_owned(),
+                    Action::Send { message } => message.to_owned(),
+                    _ => return self.look_later(remote, LOOK),
+                };
+                self.send_text(config, settings, path, ledger, remote, &session, &key, &message).await;
+            }
+            Next::Wait | Next::Incomplete => self.look_later(remote, LOOK),
+            Next::End | Next::Off => {
+                self.text_runs.remove(remote);
+            }
+        }
+    }
+
+    /// Sends a result or the reminder, at the pace of the settings. `key`: the answer's id, or `remind:<id>`.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_text(&mut self, config: &Config, settings: &Settings, path: &Path, mut ledger: Ledger, remote: &str, session: &str, key: &str, message: &str) {
+        let now = now_s();
+        match pace::gate(settings.pace, now, &ledger.sent_s, site(&ledger)) {
+            Gate::Now => {}
+            Gate::After(seconds) => return self.look_later(remote, Duration::from_secs(seconds)),
+            Gate::Stopped(_) => return self.look_later(remote, Duration::from_secs(60)),
+        }
+        let input = format!("text-run:{}", wrap::key(key));
+        let sent = self.send(config, session, &input, message, &[], None, None).await;
+        let reminder = key.strip_prefix("remind:");
+        let outcome = match sent {
+            Ok(_) => Sent::Delivered,
+            Err(BrowserSubmitError::Refused(super::super::Refusal::Site)) => {
+                ledger.stopped = Some(("site_limit".to_owned(), now));
+                Sent::Refused
+            }
+            Err(BrowserSubmitError::Unknown) => {
+                // It may have gone: the next read tells, and only then may it go again.
+                self.look_later(remote, AFTER_UNKNOWN_SEND);
+                Sent::Unknown
+            }
+            Err(_) => Sent::Refused,
+        };
+        if outcome == Sent::Delivered {
+            ledger.sent_s.push(now);
+            ledger.stopped = None;
+        }
+        if let Some(answer) = reminder && outcome == Sent::Delivered {
+            ledger.reminded.push(answer.to_owned());
+            ledger.blocks.remove(key);
+        } else {
+            ledger.blocks.insert(key.to_owned(), book::after_send(message, outcome));
+        }
+        if text_run::save(path, &ledger).is_err() {
+            crate::adapters::chatgpt::diag_emit("text commands: the ledger could not be written after a send");
+        }
+        if outcome == Sent::Refused {
+            self.look_later(remote, LOOK * 5);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_the_rows_of_a_read_become_messages() {
+        let rows = json!([
+            {"id":"u1","role":"user","text":"@run h:/w\nЗадача"},
+            {"id":"a1","role":"assistant","text":"```run\nls\n```","_herder_index":{"completionStatus":"finished_successfully","endTurn":true,"phase":null}},
+            {"id":"a2","role":"assistant","text":"x","_herder_index":{"completionStatus":"in_progress","endTurn":null}},
+            {"id":"a3","role":"assistant","text":"x","partial":true,"_herder_index":{"completionStatus":"finished_successfully","endTurn":true}},
+            {"id":"s","role":"system","text":"x"}
+        ]);
+        let got: Vec<_> = messages(&rows).iter().map(|m| (m.id, m.author, m.finished)).collect();
+        assert_eq!(got, [("u1", Author::User, true), ("a1", Author::Assistant, true), ("a2", Author::Assistant, false), ("a3", Author::Assistant, false)]);
+    }
+
+    #[test]
+    fn table_the_record_after_a_run() {
+        let done = Reply { stdout: "hi\n\u{1f}herder-run 0 3 0\n".into(), ..Reply::default() };
+        let host_runs = Reply { stdout: "\u{1f}herder-run running 0 0".into(), ..Reply::default() };
+        let task_runs = Reply { task: Some("t1".into()), running: true, ..Reply::default() };
+        let broken = Reply { exit: Some(1), stderr: "sudo: unknown user".into(), ..Reply::default() };
+        let ready = |record: Option<Record>| match record { Some(Record::Ready { message }) => message, other => panic!("{other:?}") };
+        assert!(ready(record_after("k", Ok(done), 0)).starts_with("[Output of your block]\nexit 0\n~~~\nhi\n~~~"));
+        assert_eq!(record_after("k", Ok(host_runs), 0), Some(Record::Started { task: None }));
+        assert_eq!(record_after("k", Ok(task_runs), 0), Some(Record::Started { task: Some("t1".into()) }));
+        assert!(ready(record_after("k", Ok(broken), 0)).contains("exit 1\nThe host did not finish"));
+        assert_eq!(record_after("k", Err("gptadmin_deadline".into()), 0), None, "asked again");
+        assert!(ready(record_after("k", Err("gptadmin_deadline".into()), ATTEMPTS - 1)).contains("exit unknown\nThe host could not be reached (gptadmin_deadline)"));
+    }
+}
