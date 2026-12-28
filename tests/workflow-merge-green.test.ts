@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import main, { banned, look, on, over, repairStep, repairText, serious, taken, type Pull, type Thread } from "../crates/herder/workflows/merge-green.js";
+import main, { banned, look, on, over, repairStep, repairText, requested, serious, taken, useless, type Pull, type Thread } from "../crates/herder/workflows/merge-green.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -80,16 +80,20 @@ test("the worker learns the reason and the limits", () => {
   expect(repairText(pull, "It conflicts with main.")).toMatch(/pull\/9\nIt conflicts with main\.[\s\S]*never merge/);
 });
 
-function world(pulls: Pull[], { threads = [] as Thread[], body = "", update = "Updating pull request branch.", tasks = [] as any[], refuse = "" } = {}) {
+function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: item app/page", update = "Updating pull request branch.", tasks = [] as any[], refuse = "" } = {}) {
   const saved = new Map<string, any>(), calls: string[][] = [], sets: any[] = [];
   vi.stubGlobal("now", async () => time);
   vi.stubGlobal("state", { get: async (k: string) => saved.get(k) ?? null, set: async (k: string, v: any) => saved.set(k, v) });
   vi.stubGlobal("ask", () => { throw Error("no model is asked"); });
   vi.stubGlobal("herder", async (tool: string, args: any) => { if (tool === "goal_list") return { tasks }; sets.push(args); return {}; });
-  vi.stubGlobal("exec", async ({ argv }: any) => {
+  vi.stubGlobal("exec", async ({ argv, maxOutputBytes = 0 }: any) => {
+    if (maxOutputBytes > 65536) throw Error("native execution arguments exceed or violate trusted policy");
     const script: string = argv[2], done = (stdout: string, exitCode = 0) => ({ exitCode, stdout, stderr: "HTTP 405", timedOut: false, truncated: false });
     expect(script).toMatch(/^export HOME=~\n/);
-    if (script.includes("search(")) return done(pulls.map(one => JSON.stringify(one)).join("\n"));
+    if (script.includes("search(")) { // two PRs a page
+      const from = Number(argv[4] || 0), next = from + 2 < pulls.length ? String(from + 2) : null;
+      return done([{ next }, ...pulls.slice(from, from + 2)].map(line => JSON.stringify(line)).join("\n"));
+    }
     if (script.includes("reviewThreads")) return done(JSON.stringify({ body, threads }));
     const verb = ["/merge", "update-branch", "gh run rerun", "refs/heads"].find(part => script.includes(part))!;
     calls.push([verb, ...argv.slice(4)]);
@@ -141,6 +145,27 @@ test("a PR that another item repairs is left to it", async () => {
   const { sets } = world([conflict], { tasks: [{ id: "x", state: "active", topic: "App", note: "Repair PR #9" }] });
   expect((await main()).waiting).toEqual({ "another item repairs it": ["megamen32/App#9"] });
   expect(sets).toEqual([]);
+});
+
+test.each([
+  ["Requested: item app/page, filed by lead", true], ["_Requested by **h** · [project thread](x)_", true],
+  ["## По чьей просьбе\n\nВладелец: «сделай»", true], ["## По чьей просьбе\n\n<!-- Слова владельца -->\n\n## Что", false], ["Fix a bug", false],
+] as [string, boolean][])("description %j tells by whose request: %s", (body, is) => expect(requested(body)).toBe(is));
+
+test("a missing request is told and holds nothing", async () => {
+  const { calls } = world([pull], { body: "Fix" });
+  expect((await main()).told["megamen32/App#9"]).toContain("by whose request");
+  expect(calls[0][0]).toBe("/merge");
+});
+
+test("a cheap worker only proposes to close, the stronger look is asked once", async () => {
+  const item = { id: "pr-app-9", state: "done", from: "merge-green", note: "Looked.\nUSELESS: main has it since abc" };
+  expect([useless(item), useless({ ...item, state: "open" }), useless(undefined)]).toEqual(["USELESS: main has it since abc", null, null]);
+  const { sets, calls } = world([conflict], { tasks: [item] });
+  await main();
+  await main();
+  expect(sets).toMatchObject([{ topic: "pr-second-look", id: "close-pr-app-9", size: "S", text: expect.stringContaining("main has it since abc") }]);
+  expect(calls).toEqual([]);
 });
 
 test("a ban in the description is obeyed", async () => {
