@@ -28,6 +28,15 @@ import "./hooks-section.css";
  */
 
 export type HookKind = "Stop" | "PreToolUse" | "PostToolUse" | "SessionStart" | "UserPromptSubmit";
+export function eventText(kind: HookKind): string {
+  return {
+    PreToolUse: 'Перед действием агент проверяет разрешение.',
+    PostToolUse: 'После действия пастух отмечает изменения файлов.',
+    Stop: 'В конце хода пастух проверяет, можно ли остановиться.',
+    SessionStart: 'При открытии чата агент получает контекст.',
+    UserPromptSubmit: 'При отправке сообщения пастух проверяет выбор модели.',
+  }[kind];
+}
 
 export interface HooksRefusal {
   at?: string;
@@ -500,7 +509,7 @@ export function HooksPanel({
 
   return (
     <section className="herder-settings-block herder-hooks" aria-label="Хуки">
-      <h2>Хуки</h2>
+      <details><summary>Подробности запретов и журнал</summary>
       {/* The state comes first: on a phone the owner sees the state and the
           action before anything else. */}
       <p className="herder-settings-state-line" role="status">{hooksLeverText(view)}</p>
@@ -704,6 +713,7 @@ export function HooksPanel({
           </table>
         </details>
       ) : null}
+      </details>
     </section>
   );
 }

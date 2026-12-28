@@ -52,6 +52,15 @@ export interface HarnessRuntimeView {
 }
 
 /** The harnesses whose sessions live on a site the herder can watch. */
+export function environmentName({id, name}: Pick<HarnessRuntimeHarnessView, 'id' | 'name'>): string {
+  return ({chatgpt: 'ChatGPT', codex: 'Codex', zai: 'Z.ai'} as Record<string, string>)[id] || name || 'Среда без названия';
+}
+
+export function environmentText(enabled: boolean, scannedAt?: number): string {
+  const state = enabled ? 'События включены' : 'События выключены';
+  return scannedAt ? `${state} · Последняя проверка: ${new Date(scannedAt).toLocaleString('ru-RU')}` : state;
+}
+
 const BROWSER_HARNESSES = new Set(["chatgpt", "zai"]);
 
 export async function loadHarnessRuntime(): Promise<HarnessRuntimeView> {
@@ -247,6 +256,18 @@ function HarnessHub(): React.ReactElement {
       {error ? <p className="herder-settings-error" role="alert">{error}</p> : null}
       {notice ? <p className="herder-settings-notice" role="status">{notice}</p> : null}
 
+      <div className="card rows">
+        {view?.harnesses.map(harness => <div className="row-top environment" key={harness.id}>
+          <div><strong>{environmentName(harness)}</strong>
+            <div className="row-sub">{environmentText(harness.hooksEnabled, harness.inventory?.scannedAt)}</div>
+          </div>
+          <div className="herder-settings-actions">
+            <button className="btn" disabled={busy} onClick={() => void changeHarness(harness.id, 'hooksEnabled', !harness.hooksEnabled, 'Настройки событий изменены.')}>{harness.hooksEnabled ? 'Выключить события' : 'Включить события'}</button>
+            <a className="btn" href={harnessPageHref(harness.id)}>Подробности</a>
+          </div>
+        </div>)}
+      </div>
+      <details><summary>Подробности</summary>
       <section className="herder-settings-block" aria-label="Запросы к сайтам">
         <h2>Запросы к сайтам (пуллинг)</h2>
         <p className="herder-settings-state-line" role="status">{pollingStateText(view)}</p>
@@ -379,11 +400,10 @@ function HarnessHub(): React.ReactElement {
           </tbody>
         </table>
         <p className="herder-settings-hint">
-          Общий выключатель хуков всего продукта — первый блок раздела «Настройки»; отдельные
-          хуки и их состояние — раздел «Хуки». Строка таблицы выключает хуки одного харнесса,
-          не трогая остальных.
+          Общий переключатель находится в разделе «События». Здесь можно изменить настройки отдельной среды.
         </p>
       </section>
+      </details>
     </div>
   );
 }
