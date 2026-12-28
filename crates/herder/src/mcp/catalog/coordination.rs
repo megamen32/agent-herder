@@ -465,6 +465,12 @@ pub(super) struct GoalList {
     /// The calling workflow follows the PR checks itself, so the worker is
     /// asked to answer the PR address instead of waiting for CI.
     follows_checks: Option<bool>,
+    /// For the hand-out: which of these members of the mail is free, and the
+    /// one letter for it. {topic, id, members, rooms?, prompt, folder}
+    hand: Option<serde_json::Value>,
+    /// For the hand-out: what an item given to a member says now.
+    /// {topic, id, member, givenMs, letterTopic, letterSeq?, takeMs?, quietMs?}
+    watch: Option<serde_json::Value>,
 }
 
 pub(super) fn coordination_schema(name: &str) -> Option<serde_json::Value> {

@@ -16,6 +16,7 @@ pub mod first_answer;
 pub mod first_facts;
 pub mod goals;
 pub mod hand_out;
+pub mod hand_out_member;
 pub mod harness_lists;
 #[cfg(unix)]
 pub mod handover;

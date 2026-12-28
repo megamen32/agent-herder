@@ -215,9 +215,13 @@ fn held_by<'a>(channel: &Channel, current: Option<&'a Task>, line: &TaskLine, no
     let working = matches!(task.goal.state, GoalState::Active | GoalState::Blocked);
     let moves = matches!(line.goal.state, Some(GoalState::Active | GoalState::Open));
     let taking = moves && line.assignee.is_none();
+    // A worker of the hand-out holds it for its run: a late answer of the one
+    // it was taken back from neither closes nor changes it.
+    let says = line.goal.state.is_some() || line.goal.note.is_some();
+    let hands = |holder: &str| super::super::hand_out::is_hands(holder) && says && line.assignee.is_none();
     task.assignee
         .as_deref()
-        .filter(|holder| working && taking && *holder != line.goal.from)
+        .filter(|holder| working && (taking || hands(holder)) && *holder != line.goal.from)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
