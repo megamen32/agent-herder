@@ -273,6 +273,39 @@ async fn stop<C: BoundedNativeInterrupt + Send + Sync + 'static>(
         .unwrap()
 }
 
+#[tokio::test]
+async fn stop_persists_rfc3339_time_for_store_readers() {
+    let f = Fixture::new("opencode");
+    f.input("latest", "owner", Some("latest-message"), true);
+    let app = f.app("opencode");
+
+    let result = stop(&app, "owner", "arbitrary-stop-key").await;
+    assert_eq!(result["effect"], "confirmed");
+
+    let w = f.writer();
+    let updated: String = w
+        .connection()
+        .query_row(
+            "SELECT updated_at FROM intents WHERE request_key='latest'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(&updated).is_ok(),
+        "store timestamp must be RFC3339, got {updated:?}"
+    );
+    let parseable: bool = w
+        .connection()
+        .query_row(
+            "SELECT strftime('%s', updated_at) IS NOT NULL FROM intents WHERE request_key='latest'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(parseable, "store timestamp must be understood by SQLite date readers");
+}
+
 mod opencode_native;
 mod watchdog;
 

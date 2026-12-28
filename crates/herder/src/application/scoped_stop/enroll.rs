@@ -182,11 +182,7 @@ impl ScopedAuthority {
             )
         );
         let task = format!("task:{intent}");
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| GateError::Unavailable)?
-            .as_millis()
-            .to_string();
+        let now = super::mcp_deliver::utc_now().map_err(|_| GateError::Unavailable)?;
         // No native mutation precedes this transaction. A failed transaction can
         // be retried; an existing tuple is checked above and is never replayed.
         let tx = writer
