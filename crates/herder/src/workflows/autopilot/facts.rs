@@ -97,7 +97,7 @@ fn pull_fact(url: &str, answer: &Value) -> Value {
     for (name, check) in newest {
         match check_result(check) {
             Some("SUCCESS") => passed += 1,
-            Some("NEUTRAL" | "SKIPPED") => pending.push(name),
+            Some("NEUTRAL" | "SKIPPED") => (),
             None | Some("PENDING" | "EXPECTED") => pending.push(name),
             Some(_) => failed.push(json!({"name": name, "detailsUrl": check["detailsUrl"].as_str().or(check["targetUrl"].as_str())})),
         }
@@ -273,7 +273,7 @@ fi
             {"name": "lint", "conclusion": "", "status": "IN_PROGRESS"}, {"context": "legacy", "state": "ERROR"}, {"name": "skip", "conclusion": "SKIPPED"},
         ]});
         let fact = pull_fact("u", &answer);
-        assert_eq!(leader_fact("u", Ok(fact))["checks"], json!({"passed": 1, "failed": ["e2e", "legacy"], "pending": ["lint", "skip"]}));
+        assert_eq!(leader_fact("u", Ok(fact))["checks"], json!({"passed": 1, "failed": ["e2e", "legacy"], "pending": ["lint"]}));
         assert_eq!(leader_fact("u", Err("offline".into())), json!({"url": "u", "state": "unknown"}));
     }
 
@@ -289,6 +289,15 @@ fi
         assert_eq!(pull(json!("MERGEABLE"), json!("CLEAN"))["conflict"], json!(false));
         assert_eq!(pull(Value::Null, json!("UNKNOWN"))["conflict"], Value::Null);
         assert_eq!(pull(json!("MERGEABLE"), json!("DIRTY"))["conflict"], json!(true));
+    }
+    #[test]
+    fn finished_neutral_and_skipped_checks_are_not_pending() {
+        let fact = pull_fact("u", &json!({"state":"OPEN", "statusCheckRollup":[
+            {"name":"build", "conclusion":"SUCCESS"},
+            {"name":"macos", "conclusion":"SKIPPED"},
+            {"name":"review", "conclusion":"NEUTRAL"}
+        ]}));
+        assert_eq!(fact["checks"], json!({"passed":1,"failed":[],"pending":[]}));
     }
     fn message(id: &str, role: Role, text: &str) -> crate::adapters::chatgpt::NormalizedMessage {
         crate::adapters::chatgpt::NormalizedMessage {

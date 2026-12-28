@@ -8,7 +8,7 @@ const done = { outcome: "done", result: "pushed", pr };
 const empty = { state: "OPEN", conflict: false, base: "main", checks: { passed: 0, failed: [], pending: [] } };
 const bad = { ...empty, checks: { ...empty.checks, failed: [{ name: "build", detailsUrl: "https://example.org/build" }] } };
 const good = { ...empty, checks: { ...empty.checks, passed: 1 } };
-const neutral = { state: "OPEN", checks: { ...empty.checks, passed: 0, failed: [], pending: [] } };
+const neutral = { ...empty, checks: { ...empty.checks, passed: 0, failed: [], pending: [] } };
 const failure = "build: https://example.org/build";
 const base = { deadlineMs: 5400000, delayMs: 300000, errors: 0, repairs: 0, base: `pushed\n${pr}\n` };
 test.each([
@@ -26,6 +26,7 @@ test.each([
   [{ repairs: 2 }, { kind: "read", pull: { ...empty, conflict: true, base: "main" } }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nPR conflicts with main` }],
   [{}, { kind: "read", pull: { ...neutral, conflict: true, base: "main" } }, { move: "repair", note: "The PR conflicts with main: merge origin/main into the branch, keep both sides, push", next: base }],
   [{}, { kind: "read", pull: neutral }, { move: "sleep", next: { ...base, delayMs: 180000 } }],
+  [{}, { kind: "read", pull: { ...neutral, checks: { ...neutral.checks, passed: 1 } } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nall checks green` }],
   [{ repairs: 2 }, { kind: "read", pull: bad }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nFailed checks:\n${failure}` }],
   [{}, { kind: "repaired", outcome: "not_done", result: "tests fail" }, { move: "finish", outcome: "not_done", result: "tests fail" }],
   [{}, { kind: "repaired", outcome: "done", result: "again" }, { move: "sleep", next: { ...base, repairs: 1, delayMs: 180000 } }],
