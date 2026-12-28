@@ -1,9 +1,20 @@
 // Save as daily-check on opencode-noticeplace-local. UTC cron: 09:00 Moscow.
-// Requires trusted exec for ps and Python 3.11 (local MCP client and delivery journal).
+// Requires trusted exec for ps and Python 3.11 in ~/.local/bin (local MCP client and delivery journal).
 export const on = { cron: '0 6 * * *' };
 const day = 86400000;
 const topic = 'agent-herder', me = 'daily-check';
 const owner = 'opencode-noticeplace-local';
+// The sandbox has no Date: UTC time of an epoch ms, as the items carry it (civil-from-days).
+export function iso(ms: number) {
+  const days = Math.floor(ms / day), z = days + 719468, era = Math.floor(z / 146097), doe = z - era * 146097;
+  const yoe = Math.floor((doe - Math.floor(doe / 1460) + Math.floor(doe / 36524) - Math.floor(doe / 146096)) / 365);
+  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100)), mp = Math.floor((5 * doy + 2) / 153);
+  const month = mp < 10 ? mp + 3 : mp - 9, year = yoe + era * 400 + (month <= 2 ? 1 : 0), rest = ms - days * day;
+  const pad = (n: number, size = 2) => String(Math.floor(n)).padStart(size, '0');
+  return `${pad(year, 4)}-${pad(month)}-${pad(doy - Math.floor((153 * mp + 2) / 5) + 1)}`
+    + `T${pad(rest / 3600000)}:${pad(rest / 60000 % 60)}:${pad(rest / 1000 % 60)}.${pad(rest % 1000, 3)}Z`;
+}
+const moscowDay = (ms: number) => iso(ms + 10800000).slice(0,10);
 const parsed = (v: any) => typeof v === 'string' ? JSON.parse(v) : v;
 
 // Keep credentials and letter contents outside the workflow journal. Only counts leave the process.
@@ -25,16 +36,20 @@ for path in root.glob('*.jsonl'):
         else: pending.discard(key)
 print(len(pending))`;
 
+// exec sees only the system PATH, without the user's own Python.
+const python = (...args: string[]) => local(['bash','-c','exec ~/.local/bin/python3.11 "$@"','python3.11','-c',...args]);
+
+// The default time limit: it runs from the admission, and a busy engine needs half a minute to start a process.
 async function local(argv: string[]) {
-  const r = await exec({argv, timeoutMs: 15000});
+  const r = await exec({argv});
   if (r.exitCode !== 0 || !r.stdout.trim() || r.truncated) throw Error('local probe failed');
   return r.stdout.trim();
 }
 
 export default async function main() {
   const time = Number(await now()), since = time - day;
-  const date = new Date(time + 10800000).toISOString().slice(0,10);
-  const yesterday = new Date(since + 10800000).toISOString().slice(0,10);
+  const date = moscowDay(time);
+  const yesterday = moscowDay(since);
   const metrics: Record<string, number> = {}, faults: Record<string,string> = {};
   const probe = async (key: string, run: () => Promise<void>) => {
     try { await run(); } catch { faults[key] = `${key}: 1 failed probe`; }
@@ -46,7 +61,7 @@ export default async function main() {
     if (n) faults[key] = `${key}: ${n}`;
   };
   await probe('tools', async () => {
-    const n = metrics.tools = Number(await local(['python3.11','-c',tools]));
+    const n = metrics.tools = Number(await python(tools));
     if (!n || n < previous?.tools) faults.tools = `tools: ${n}, yesterday ${previous?.tools ?? 'unknown'}`;
   });
   for (const [name,args] of Object.entries({session_list:{}, mailbox_list:{me}, goal_list:{topic}, search_sessions:{query:me}})) {
@@ -57,7 +72,7 @@ export default async function main() {
       if (ms > 5000) faults[name] = `${name}: ${ms} ms (>5000)`;
       if (name === 'goal_list') {
         tasks = result.tasks.filter((t:any) => !['done','cancelled'].includes(t.state));
-        const stale = tasks!.filter(t => Date.parse(t.at) <= since);
+        const stale = tasks!.filter(t => t.at <= iso(since));
         metrics.stale = stale.length;
         const unattended = stale.filter(t => t.from !== me);
         if (unattended.length) faults.stale = `${unattended.length} unchanged for 24h: ${unattended.slice(0,5).map(t=>t.id).join(', ')}`;
@@ -94,7 +109,7 @@ export default async function main() {
     metrics.nightlyOK = Number(last?.updated_at_ms >= since && check?.kind === 'ok');
     if (!metrics.nightlyOK) faults.nightly = `nightly-live-path: 0 fresh passes; ${check?.step ?? last?.state ?? 'missing'} ${check?.code ?? ''}`;
   });
-  await probe('undelivered', async () => count('undelivered',Number(await local(['python3.11','-c',letters,String(since)]))));
+  await probe('undelivered', async () => count('undelivered',Number(await python(letters,String(since)))));
   await probe('grepmesh', async () => {
     const call = async (tool:string,args:any) => parsed(await mcp('mcp:shell:server-100:grepmesh',tool,args));
     let r = await call('search',{query:'nightly-live-path.ts',hosts:'*',mode:'literal',max_matches:3,wait_ms:3000});

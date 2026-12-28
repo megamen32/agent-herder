@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from 'vitest';
-import main, { on } from '../crates/herder/workflows/daily-check.js';
+import main, { iso, on } from '../crates/herder/workflows/daily-check.js';
 
 afterEach(() => vi.unstubAllGlobals());
 test('one item per open fault, independent probes and a letter even on recovery', async () => {
@@ -8,7 +8,7 @@ test('one item per open fault, independent probes and a letter even on recovery'
   const tasks: any[] = [], letters: any[] = [], saved = new Map();
   vi.stubGlobal('now', async () => time);
   vi.stubGlobal('state', { get: (k: string) => saved.get(k), set: (k: string,v: any) => saved.set(k,v) });
-  vi.stubGlobal('exec', async ({argv}: any) => ({exitCode:0, stdout:argv[0] === 'ps' ? '2 1024 3600' : argv.length === 4 ? '0' : '100'}));
+  vi.stubGlobal('exec', async ({argv}: any) => ({exitCode:0, stdout:argv[0] === 'ps' ? '2 1024 3600' : argv.length === 7 ? '0' : '100'}));
   const mesh = vi.fn(async () => ({host_status:{local:{state:'done'}}}));
   vi.stubGlobal('mcp', mesh);
   vi.stubGlobal('herder', async (name: string, args: any) => {
@@ -32,4 +32,9 @@ test('one item per open fault, independent probes and a letter even on recovery'
   expect(mesh).toHaveBeenCalledTimes(3);
   expect(letters).toHaveLength(3);
   expect(letters[2]).toMatchObject({tag:'question',to:['coordinator@agent-herder'],text:expect.stringContaining('faults: none')});
+});
+
+test('iso writes the same time as Date, leap days and year ends included', () => {
+  for (const at of ['1970-01-01T00:00:00.000Z','2000-02-29T23:59:59.999Z','2026-12-31T21:00:00.007Z','2027-01-01T00:00:00.000Z','2028-02-29T06:05:04.030Z','2028-03-01T00:00:00.000Z','2100-02-28T12:00:00.000Z','2100-03-01T12:00:00.000Z'])
+    expect(iso(Date.parse(at))).toBe(at);
 });
