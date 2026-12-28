@@ -22,19 +22,23 @@ const tools = `import pathlib,json,tomllib,urllib.request as u
 c=tomllib.loads((pathlib.Path.home()/'.codex/config.toml').read_text())['mcp_servers']['agent-herder']
 r=u.urlopen(u.Request(c['url'],json.dumps(dict(jsonrpc='2.0',id=1,method='tools/list',params={})).encode(),{**c['http_headers'],'Content-Type':'application/json','Accept':'application/json, text/event-stream'}),timeout=8)
 print(len(json.load(r)['result']['tools']))`;
-// A line that a power cut left unreadable is skipped, as herder itself does.
+// Ignore sparse padding; count other malformed records while retaining readable wake evidence.
 const letters = `import pathlib,json,sys
 from collections import Counter
 root=pathlib.Path.home()/'.local/state/agent-herder/channels/topics'
 assert root.is_dir()
 last={}
+malformed=0
 for path in root.glob('*.jsonl'):
     for line in path.open(errors='replace'):
-        try: row=json.loads(line)
-        except ValueError: continue
-        if row.get('type')!='wake' or row['atMs']<int(sys.argv[1]): continue
-        last[(path,row['from'],row['upTo'])]=row
-print(json.dumps(dict(failed=Counter(str(r['failed']) for r in last.values() if r.get('failed')),unconfirmed=sum(1 for r in last.values() if r.get('unconfirmed') and not r.get('failed')))))`;
+        if not line.strip(' \\t\\r\\n'+chr(0)): continue
+        try:
+            row=json.loads(line)
+            if not isinstance(row,dict): raise ValueError('not an object')
+            if row.get('type')!='wake' or row['atMs']<int(sys.argv[1]): continue
+            last[(path,row['from'],row['upTo'])]=row
+        except (ValueError,TypeError,KeyError): malformed+=1
+print(json.dumps(dict(failed=Counter(str(r['failed']) for r in last.values() if r.get('failed')),unconfirmed=sum(1 for r in last.values() if r.get('unconfirmed') and not r.get('failed')),malformed=malformed)))`;
 
 // exec sees only the system PATH, without the user's own Python.
 const python = (...args: string[]) => local(['bash','-c','exec ~/.local/bin/python3.11 "$@"','python3.11','-c',...args]);
@@ -57,7 +61,21 @@ export const continuation = (r: any): string | undefined =>
 
 // A newer run took the place of a failed one, or the one-off workflow is gone. Autopilot runs have no saved workflow.
 export const superseded = (run: any, name: string, others: any[], saved: Set<string>) => run.state === 'failed'
-  && (others.some(r => r.created_at_ms > run.created_at_ms) || (!saved.has(name) && !name.startsWith('autopilot')));
+  && (name === me
+    ? others.some(r => r.state === 'completed' && r.created_at_ms > run.updated_at_ms)
+    : others.some(r => r.created_at_ms > run.created_at_ms) || (!saved.has(name) && !name.startsWith('autopilot')));
+
+// Standing alone is not evidence of a documented dependency: all blocked items are "waits".
+// Owner requests, expired deadlines and diagnostic notes remain actionable.
+export const documentedWait = (task: any, time: number) => {
+  if (task.state !== 'blocked' || task.standing !== 'waits' || task.needsOwner === true
+      || typeof task.note !== 'string' || !/^(?:waits?|waiting) for\s+\S|^(?:жд[её]м|ожидаем)\s+\S/i.test(task.note.trim())) return false;
+  if (task.due === undefined || task.due === null) return true;
+  return typeof task.due === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(task.due)
+    ? task.due > iso(time).slice(0,10)
+    : typeof task.due === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(task.due)
+      && task.due.replace(/Z$/,task.due.length === 20 ? '.000Z' : 'Z') > iso(time);
+};
 
 export default async function main() {
   const time = Number(await now()), since = time - day;
@@ -94,7 +112,7 @@ export default async function main() {
       if (name === 'goal_list') {
         tasks = result.tasks.filter((t:any) => !['done','cancelled'].includes(t.state));
         const old = tasks!.filter(t => t.at <= iso(since));
-        waiting = old.filter(t => t.state === 'blocked' && t.note?.trim());
+        waiting = old.filter(t => documentedWait(t,time));
         const stale = old.filter(t => !waiting.includes(t));
         metrics.stale = stale.length;
         const unattended = stale.filter(t => t.from !== me);
@@ -122,7 +140,9 @@ export default async function main() {
     for (const r of [...failed,...stuck]) {
       const name = r.metadata.workflow_name ?? r.metadata.workflow;
       if (name === 'nightly-live-path') continue;
-      if (superseded(r,name,await runs({name,limit:20}),saved)) continue;
+      const others = name === me && r.state === 'failed'
+        ? await runs({name,state:'completed',limit:1}) : await runs({name,limit:20});
+      if (superseded(r,name,others,saved)) continue;
       const kind = r.state === 'failed' ? 'failed' : 'stuck';
       faults[`${kind}-${name}`] = `${name}: ${kind}, run ${r.id}, inactive ${Math.floor((time-r.updated_at_ms)/60000)} min`;
     }
@@ -136,30 +156,73 @@ export default async function main() {
   });
   // Some sessions can never be woken from here, so only more of them than yesterday is a fault.
   await probe('undelivered', 'the wake lines of the mailbox files', async (faults) => {
-    const {failed,unconfirmed} = JSON.parse(await python(letters,String(since)));
+    const {failed,unconfirmed,malformed=0} = JSON.parse(await python(letters,String(since)));
     const n = metrics.undelivered = Object.values<number>(failed).reduce((a,b) => a + b, 0);
     metrics.unconfirmed = unconfirmed;
+    metrics.journalMalformed = malformed;
+    if (malformed) faults.undeliveredJournal = `${malformed} malformed mailbox journal lines; readable wake counts retained`;
     if (n > previous?.undelivered) faults.undelivered = `undelivered: ${n}, yesterday ${previous.undelivered}: ${reason(JSON.stringify(failed))}`;
   });
-  await probe('grepmesh', 'grepmesh search "nightly-live-path.ts" on all hosts', async (faults,notes) => {
+  await probe('grepmesh', 'grepmesh bounded Linux and discovered peer searches', async (faults,notes) => {
     const call = async (tool:string,args:any) => {
       let r = parsed(await mcp('mcp:shell:server-100:grepmesh',tool,args));
       for (let i = 0, id = continuation(r); id && i < 6; i++, id = continuation(r))
         r = parsed(await mcp('mcp:shell:server-100:grepmesh',tool,{bezhands_continue:{id}}));
+      if (r?.status === 'working') throw Error('unresolved transport continuation');
       return r;
     };
-    let r = await call('search',{query:'nightly-live-path.ts',hosts:'*',mode:'literal',max_matches:3,wait_ms:3000});
-    if (r.state === 'running') r = await call('search_status',{job_id:r.job_id});
-    const hosts: any[] = r.host_status ?? [];
-    if (!hosts.length || r.state === 'running' || r.error) throw Error(`no full answer: ${JSON.stringify(r.error ?? r.message ?? r.state ?? r.status)}`);
-    metrics.hosts = hosts.length;
-    const told = (rows: any[]) => rows.map(h => `${h.host_id} (${reason(h.error ?? h.state)})`).join(', ');
-    // A partial host answered, but ran out of its time for so wide a search: told in the letter, no repair item.
-    const partial = hosts.filter(h => h.state === 'partial'), bad = hosts.filter(h => !h.ok && !partial.includes(h));
-    metrics.meshPartial = partial.length;
-    if (partial.length) notes.push(`GrepMesh out of time on ${told(partial)}`);
-    metrics.meshFailures = bad.length;
-    if (bad.length) faults.meshFailures = `meshFailures: ${told(bad)}`;
+    const servers = ['server-100','server-44','server-88'];
+    const fleet = await call('list_locations',{hosts:'*'});
+    const discovered: any[] = fleet?.host_status;
+    if (fleet?.error || fleet?.partial || fleet?.state === 'running' || !Array.isArray(discovered) || !discovered.length
+        || discovered.some(h => typeof h?.host_id !== 'string' || !h.host_id))
+      throw Error('incomplete discovery');
+    const others = [...new Set<string>(discovered.map(h=>h.host_id))].filter(id=>!servers.includes(id));
+    const bad: Record<string,string> = {}, partial = new Set<string>();
+    const fail = (id:string,why:any) => { bad[id] = reason(why); };
+    for (const id of servers) if (!discovered.some(h=>h.host_id === id)) fail(id,'missing discovery status');
+    for (const h of discovered) {
+      if (h.state === 'partial') { partial.add(h.host_id); fail(h.host_id,h.error ?? 'partial discovery'); }
+      else if (h.ok !== true || h.error) fail(h.host_id,h.error ?? h.state ?? 'unknown discovery status');
+    }
+    metrics.hosts = servers.length + others.length;
+    for (const scope of [
+      {hosts:servers,roots:['/etc'],path_globs:['**/hosts'],query:'localhost'},
+      {hosts:others,query:'nightly-live-path.ts'},
+    ]) {
+      if (!scope.hosts.length) continue;
+      try {
+        let r = await call('search',{...scope,mode:'literal',max_matches:3,wait_ms:3000});
+        const job_id = r?.job_id;
+        for (let attempt = 0; r?.state === 'running' && job_id && attempt < 6; attempt++) {
+          await sleep(5000);
+          r = await call('search_status',{job_id});
+        }
+        if (!r || r.state === 'running' || r.error || !Array.isArray(r.host_status))
+          throw Error(r?.error ?? r?.state ?? 'no complete search answer');
+        const hasPartial = scope.hosts.some(id => r.host_status.some((h:any)=>h.host_id === id && h.state === 'partial'));
+        for (const id of scope.hosts) {
+          const rows = r.host_status.filter((h:any)=>h.host_id === id);
+          if (!rows.length) { fail(id,'missing host status'); continue; }
+          const incomplete = rows.find((h:any)=>h.state === 'partial');
+          if (incomplete) {
+            partial.add(id); fail(id,incomplete.error ?? 'partial search'); continue;
+          }
+          const broken = rows.find((h:any)=>h.ok !== true || h.error || h.state === 'running');
+          if (broken) fail(id,broken.error ?? broken.state ?? 'unknown host status');
+          // A group-level incomplete index without an accountable partial row also isn't proof.
+          else if ((r.partial || r.index_complete === false) && !hasPartial) {
+            partial.add(id); fail(id,'incomplete search result');
+          }
+        }
+      } catch (e) {
+        for (const id of scope.hosts) fail(id,e);
+      }
+    }
+    metrics.meshPartial = partial.size;
+    if (partial.size) notes.push(`GrepMesh out of time on ${[...partial].map(id=>`${id} (${bad[id]})`).join(', ')}`);
+    metrics.meshFailures = Object.keys(bad).length;
+    if (metrics.meshFailures) faults.meshFailures = `meshFailures: ${Object.entries(bad).map(([id,why])=>`${id} (${why})`).join(', ')}`;
   });
   const fresh = metrics.uptimeSec < 900 ? ['cpuPercent','rssKiB'] : [];
   const lines = Object.entries(metrics).map(([key,n]) => `${key}: ${n} (${fresh.includes(key) ? 'just restarted' : `yesterday ${previous?.[key] ?? '—'}`})`);

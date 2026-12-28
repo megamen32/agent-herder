@@ -42,19 +42,48 @@ fn morning(at: i64, tasks: &Value, refused: bool) -> (Value, Value, String) {
                     json!({"exitCode": 0, "stdout": stdout, "truncated": false})
                 }
                 ("sleep", _) => Value::Null,
-                // The search takes longer than one call: its answer is fetched under the id of the first.
-                ("mcp", _) if call.args["args"]["bezhands_continue"]["id"] == "q_1" => json!({"state": "done", "host_status": [{"host_id": "archive", "ok": true, "state": "ok", "error": null},
-                    {"host_id": "server-100", "ok": false, "state": "partial", "error": "index search timed out"},
-                    {"host_id": "server-88", "ok": !refused, "state": if refused { "error" } else { "ok" }, "error": if refused { json!("no route") } else { Value::Null }}]}),
-                ("mcp", _) => json!({"status": "working", "message": "3 hits so far", "next_call": {"name": "exec", "arguments":
-                    {"code": r#"return await mcp.call("mcp:shell:server-100:grepmesh", "search", {"bezhands_continue":{"id":"q_1"}})"#}}}),
+                ("mcp", Some("list_locations")) => json!({"state": "done", "host_status": [
+                    {"host_id": "archive", "ok": true, "state": "ok"},
+                    {"host_id": "server-100", "ok": true, "state": "ok"},
+                    {"host_id": "server-44", "ok": true, "state": "ok"},
+                    {"host_id": "server-88", "ok": true, "state": "ok"}
+                ]}),
+                // The Linux search takes longer than one call: transport continuation
+                // and then search_status must refer to the original search.
+                ("mcp", Some("search")) if call.args["args"]["bezhands_continue"]["id"] == "q_1" =>
+                    json!({"state": "running", "job_id": "mesh-original"}),
+                ("mcp", Some("search_status")) => {
+                    assert_eq!(call.args["args"]["job_id"], "mesh-original");
+                    json!({"state": "done", "partial": refused, "host_status": [
+                        {"host_id": "server-100", "ok": !refused, "state": if refused { "partial" } else { "ok" },
+                         "error": if refused { json!("index search timed out") } else { Value::Null }},
+                        {"host_id": "server-44", "ok": true, "state": "ok"},
+                        {"host_id": "server-88", "ok": !refused, "state": if refused { "error" } else { "ok" },
+                         "error": if refused { json!("no route") } else { Value::Null }}
+                    ]})
+                }
+                ("mcp", Some("search")) if call.args["args"]["query"] == "localhost" => {
+                    assert_eq!(call.args["args"]["hosts"], json!(["server-100", "server-44", "server-88"]));
+                    assert_eq!(call.args["args"]["roots"], json!(["/etc"]));
+                    assert_eq!(call.args["args"]["path_globs"], json!(["**/hosts"]));
+                    json!({"status": "working", "message": "3 hits so far", "next_call": {"name": "exec", "arguments":
+                        {"code": r#"return await mcp.call("mcp:shell:server-100:grepmesh", "search", {"bezhands_continue":{"id":"q_1"}})"#}}})
+                }
+                ("mcp", Some("search")) => {
+                    assert_eq!(call.args["args"]["hosts"], json!(["archive"]));
+                    assert_eq!(call.args["args"]["query"], "nightly-live-path.ts");
+                    json!({"state": "done", "host_status": [{"host_id": "archive", "ok": true, "state": "ok"}]})
+                }
                 ("herder", Some("workflow_list")) => json!({"workflows": [{"name": "daily-check"}, {"name": "hand-out"}]}),
                 ("herder", Some("search_sessions")) if refused => {
                     journal.insert(call.key.clone(), JournalValue::Err { ok: false, error: "refused: source_unavailable".into(), rev: 0, issued_rev: 0 });
                     continue;
                 }
                 ("herder", Some("goal_list")) => json!({"tasks": tasks}),
-                ("herder", Some("workflow_runs")) if call.args["args"]["name"] == "daily-check" => json!({"runs": [{"id": "job-now", "state": "running", "created_at_ms": at - 1000}]}),
+                ("herder", Some("workflow_runs")) if call.args["args"]["name"] == "daily-check" => {
+                    assert_eq!(call.args["args"]["state"], "completed");
+                    json!({"runs": []})
+                }
                 ("herder", Some("workflow_runs")) if call.args["args"]["name"] == "hand-out" => json!({"runs": [failed("job-3", "hand-out", at)]}),
                 ("herder", Some("workflow_runs")) if call.args["args"]["state"] == "failed" && refused => json!({"runs":
                     [failed("job-1", "daily-check", at), failed("job-2", "gone-one-off", at), failed("job-3", "hand-out", at)]}),
@@ -107,11 +136,11 @@ fn an_item_is_stale_after_a_day_without_a_change() {
 fn only_what_is_broken_now_becomes_an_item_and_says_what_failed() {
     let at = 1_798_437_600_000;
     let (result, letter, _) = morning(at, &json!([
-        {"id": "archive-finished-workers", "from": "a", "state": "blocked", "note": "Waits for OpenCode after 2.6.7", "at": iso(at - 2 * DAY)},
+        {"id": "archive-finished-workers", "from": "a", "state": "blocked", "standing": "waits", "note": "Waits for OpenCode after 2.6.7", "at": iso(at - 2 * DAY)},
     ]), true);
     let faults = result["faults"].as_object().unwrap();
-    assert_eq!(faults.keys().collect::<Vec<_>>(), ["failed-hand-out", "meshFailures", "search_sessions"], "{result}");
-    assert_eq!(faults["meshFailures"], "meshFailures: server-88 (no route)");
+    assert_eq!(faults.keys().collect::<Vec<_>>(), ["failed-daily-check", "failed-hand-out", "meshFailures", "search_sessions"], "{result}");
+    assert_eq!(faults["meshFailures"], "meshFailures: server-100 (index search timed out), server-88 (no route)");
     let search = faults["search_sessions"].as_str().unwrap();
     assert!(search.contains(r#"herder search_sessions {"query":"daily-check"} failed twice"#) && search.contains("source_unavailable"), "{search}");
     let text = letter["text"].as_str().unwrap();
