@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 /// What the adapter's answer proves: the stored state and the caller's result.
-/// `refused` carries the harness's own words and means that nothing changed.
+/// A failure keeps the harness's own words, also where its effect stays unknown.
 fn archive_outcome(
     receipt: Result<Value, ()>,
     session: &str,
@@ -27,16 +27,17 @@ fn archive_outcome(
         }
         return ("confirmed", value);
     }
-    match receipt["refused"].as_str().filter(|_| receipt["ok"] == false) {
-        Some(reason) => (
-            "rejected",
-            json!({"session_ref":session,"code":"archive_refused","effect":"none","reason":reason}),
-        ),
-        None => (
-            "unknown",
-            json!({"session_ref":session,"code":"archive_outcome_unknown","effect":"unknown"}),
-        ),
+    let failed = receipt["ok"] == false;
+    let (state, code, effect) = if failed && receipt["effect"] == "none" {
+        ("rejected", "archive_refused", "none")
+    } else {
+        ("unknown", "archive_outcome_unknown", "unknown")
+    };
+    let mut value = json!({"session_ref":session,"code":code,"effect":effect});
+    if let Some(reason) = receipt["reason"].as_str().filter(|_| failed) {
+        value["reason"] = reason.into();
     }
+    (state, value)
 }
 
 impl ScopedAuthority {

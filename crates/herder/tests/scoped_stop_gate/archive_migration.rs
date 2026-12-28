@@ -157,26 +157,31 @@ fn archive_is_scoped_durable_and_does_not_repeat_after_restart() {
 }
 
 #[test]
-fn a_refused_archive_says_why_and_a_new_key_tries_again() {
+fn a_failed_archive_says_why_and_a_new_key_tries_again() {
     use serde_json::json;
     let f = Fixture::new();
     create(&f);
     let (s, i) = (SessionRef("issued".into()), address().instance);
-    let refused = f
-        .authority()
-        .archive_session(&identity(), &grants(), &s, &i, "first", |id| {
-            Ok(json!({"ok":false,"sessionId":id,"refused":"Cross-device link"}))
-        })
-        .unwrap();
-    assert_eq!(
-        refused,
-        json!({"session_ref":"issued","code":"archive_refused","effect":"none","reason":"Cross-device link"})
-    );
-    let replayed = f
-        .authority()
-        .archive_session(&identity(), &grants(), &s, &i, "first", |_| panic!("replay"))
-        .unwrap();
-    assert_eq!(replayed, refused);
+    for (key, effect, code) in [
+        ("first", "none", "archive_refused"),
+        ("internal", "unknown", "archive_outcome_unknown"),
+    ] {
+        let failed = f
+            .authority()
+            .archive_session(&identity(), &grants(), &s, &i, key, |id| {
+                Ok(json!({"ok":false,"sessionId":id,"effect":effect,"reason":"Cross-device link"}))
+            })
+            .unwrap();
+        assert_eq!(
+            failed,
+            json!({"session_ref":"issued","code":code,"effect":effect,"reason":"Cross-device link"})
+        );
+        let replayed = f
+            .authority()
+            .archive_session(&identity(), &grants(), &s, &i, key, |_| panic!("replay"))
+            .unwrap();
+        assert_eq!(replayed, failed);
+    }
     let second = f
         .authority()
         .archive_session(&identity(), &grants(), &s, &i, "second", |id| {

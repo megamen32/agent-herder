@@ -119,9 +119,10 @@ impl CodexControl {
         );
         match answer {
             Ok(_) => Ok(json!({"ok":true,"sessionId":native_id})),
-            // An answered error is proof; only a lost answer leaves it unknown.
-            Err(RpcError::Remote { message, .. }) => {
-                Ok(json!({"ok":false,"sessionId":native_id,"refused":message}))
+            // Only an invalid request proves that nothing was touched, as for a send.
+            Err(RpcError::Remote { code, message, .. }) => {
+                let effect = if code == Some(-32600) { "none" } else { "unknown" };
+                Ok(json!({"ok":false,"sessionId":native_id,"effect":effect,"reason":message}))
             }
             Err(_) => Err(()),
         }
