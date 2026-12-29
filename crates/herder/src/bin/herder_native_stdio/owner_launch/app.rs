@@ -607,7 +607,7 @@ impl OwnerApp {
             _=>return Err("unsupported"),
         };
         if principal.id!=self.policy.principal || instance_ref!=&self.instance.instance_id ||
-            host_id!=&self.instance.node.0 || harness!=&self.policy.harness || harness!="codex" {return Err("unauthorized");}
+            host_id!=&self.instance.node.0 || harness!=&self.policy.harness || harness!=profiles::THREAD_OWNER {return Err("unauthorized");}
         let control=self.interrupt.create.native_control();
         match op {
             CodexListForPanel{host_id,harness,..}=>{
