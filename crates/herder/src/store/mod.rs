@@ -4,6 +4,7 @@ use authority::AuthorityStore;
 
 pub mod intents;
 pub(crate) mod authority;
+pub(crate) mod authority_identity;
 pub mod lineage;
 mod session_bindings;
 

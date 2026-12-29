@@ -107,9 +107,13 @@ impl Writer {
         {
             return Ok(false);
         }
-        let (dev, ino) = gate.identity().map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let dev = i64::try_from(dev).map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let ino = i64::try_from(ino).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let binding = super::authority_identity::AuthorityBinding::from_unix(
+            generation,
+            gate.identity().map_err(|_| rusqlite::Error::InvalidQuery)?,
+            (meta.dev(), meta.ino()),
+        ).ok_or(rusqlite::Error::InvalidQuery)?;
+        let (dev, ino) = binding.gate.legacy_unix_columns().ok_or(rusqlite::Error::InvalidQuery)?;
+        let (db_dev, db_ino) = binding.database.legacy_unix_columns().ok_or(rusqlite::Error::InvalidQuery)?;
         let tx = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -117,7 +121,7 @@ impl Writer {
         if !valid {
             return Ok(false);
         }
-        tx.execute("INSERT INTO humanstop_authority(singleton,generation,gate_device,gate_inode,database_device,database_inode,created_at) VALUES (1,?1,?2,?3,?4,?5,?6)", params![generation,dev,ino,i64::try_from(meta.dev()).map_err(|_| rusqlite::Error::InvalidQuery)?,i64::try_from(meta.ino()).map_err(|_| rusqlite::Error::InvalidQuery)?,now])?;
+        tx.execute("INSERT INTO humanstop_authority(singleton,generation,gate_device,gate_inode,database_device,database_inode,created_at) VALUES (1,?1,?2,?3,?4,?5,?6)", params![binding.generation,dev,ino,db_dev,db_ino,now])?;
         tx.commit()?;
         Ok(true)
     }

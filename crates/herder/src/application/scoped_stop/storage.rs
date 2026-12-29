@@ -1,5 +1,6 @@
 use super::*;
 use crate::store::authority::{self, AuthorityStore, Wait};
+use crate::store::authority_identity::AuthorityBinding;
 
 impl ScopedAuthority {
     #[track_caller]
@@ -51,14 +52,10 @@ impl ScopedAuthority {
             return Err(GateError::Unavailable);
         }
         let writer = Writer::open_read_only(&self.db).map_err(|_| GateError::Unavailable)?;
-        let row: Option<(String,i64,i64,i64,i64)> = writer.connection().query_row("SELECT generation,gate_device,gate_inode,database_device,database_inode FROM humanstop_authority WHERE singleton=1", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(|_| GateError::Unavailable)?;
-        let expected = (
-            self.generation.clone(),
-            i64::try_from(gm.dev()).map_err(|_| GateError::Unavailable)?,
-            i64::try_from(gm.ino()).map_err(|_| GateError::Unavailable)?,
-            i64::try_from(dm.dev()).map_err(|_| GateError::Unavailable)?,
-            i64::try_from(dm.ino()).map_err(|_| GateError::Unavailable)?,
-        );
+        let row = AuthorityBinding::read_legacy(writer.connection()).map_err(|_| GateError::Unavailable)?;
+        let expected = AuthorityBinding::from_unix(
+            &self.generation, (gm.dev(), gm.ino()), (dm.dev(), dm.ino()),
+        ).ok_or(GateError::Unavailable)?;
         if row != Some(expected) {
             return Err(GateError::Unavailable);
         }
@@ -107,14 +104,10 @@ impl ScopedAuthority {
             return Err(GateError::Unavailable.into());
         }
         let writer = slot.open(&self.db).map_err(store_error)?;
-        let row: Option<(String,i64,i64,i64,i64)> = writer.connection().query_row("SELECT generation,gate_device,gate_inode,database_device,database_inode FROM humanstop_authority WHERE singleton=1", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(store_error)?;
-        let expected = (
-            self.generation.clone(),
-            i64::try_from(gm.dev()).map_err(|_| GateError::Unavailable)?,
-            i64::try_from(gm.ino()).map_err(|_| GateError::Unavailable)?,
-            i64::try_from(dm.dev()).map_err(|_| GateError::Unavailable)?,
-            i64::try_from(dm.ino()).map_err(|_| GateError::Unavailable)?,
-        );
+        let row = AuthorityBinding::read_legacy(writer.connection()).map_err(store_error)?;
+        let expected = AuthorityBinding::from_unix(
+            &self.generation, (gm.dev(), gm.ino()), (dm.dev(), dm.ino()),
+        ).ok_or(GateError::Unavailable)?;
         if row != Some(expected) {
             return Err(GateError::Unavailable.into());
         }
