@@ -166,23 +166,15 @@ impl Bridge {
             return self.guard_request(request);
         }
         if self.disabled_guard {
-            if request.project.is_some()
-                || request.owner.is_some()
-                || request.token.is_some()
-                || request.fence.is_some()
-                || request.deployment_target.is_some()
-                || request.ttl_seconds.is_some()
-                || request.cleanup
-            {
-                return Err(invalid());
-            }
-            return match request.action {
-                BridgeAction::Check => Ok(json!({"bypassed":true,"releaseOccupancyEnabled":false})),
-                BridgeAction::Finished => {
+            return match release_decide::disabled_guard(&request) {
+                release_decide::DisabledGuardDecision::Reject => Err(invalid()),
+                release_decide::DisabledGuardDecision::Check => {
+                    Ok(json!({"bypassed":true,"releaseOccupancyEnabled":false}))
+                }
+                release_decide::DisabledGuardDecision::Finish => {
                     self.disabled_guard = false;
                     Ok(json!({"finished":true,"bypassed":true,"releaseOccupancyEnabled":false}))
                 }
-                _ => Err(invalid()),
             };
         }
         if request.cleanup || request.action == BridgeAction::Finished {
@@ -197,8 +189,8 @@ impl Bridge {
             });
         let enabled = self.release_occupancy_enabled();
         if !enabled && request.action != BridgeAction::Status {
-            return match request.action {
-                BridgeAction::Acquire => Ok(json!({
+            return match release_decide::disabled_occupancy(request.action, explicit_only) {
+                release_decide::DisabledOccupancyDecision::Acquire => Ok(json!({
                     "acquired": false,
                     "disabled": true,
                     "reason": "release_occupancy_disabled",
@@ -206,15 +198,17 @@ impl Bridge {
                     "remainingSeconds": 0,
                 })),
                 // Only an explicit secondary route opts into real guards.
-                _ if explicit_only => Err(BridgeError("release_occupancy_disabled")),
-                BridgeAction::Guard => {
+                release_decide::DisabledOccupancyDecision::Refuse => {
+                    Err(BridgeError("release_occupancy_disabled"))
+                }
+                release_decide::DisabledOccupancyDecision::Guard => {
                     self.disabled_guard = true;
                     Ok(json!({"guarded":true,"bypassed":true,"releaseOccupancyEnabled":false}))
                 }
-                BridgeAction::Check | BridgeAction::Renew | BridgeAction::Release => {
+                release_decide::DisabledOccupancyDecision::Bypass => {
                     Ok(json!({"bypassed":true,"releaseOccupancyEnabled":false}))
                 }
-                BridgeAction::Status | BridgeAction::Finished => Err(invalid()),
+                release_decide::DisabledOccupancyDecision::Invalid => Err(invalid()),
             };
         }
         match request.action {
