@@ -38,7 +38,7 @@ body {
 .composer textarea::placeholder { color: var(--muted); }
 
 .herder-settings-page { padding-inline: clamp(16px, 4vw, 56px); }
-.herder-settings-header, .herder-settings-panel { max-width: 940px; }
+.herder-settings-header { max-width: 940px; }
 .herder-settings-tabs { gap: 4px; overflow-x: auto; padding-block: 4px; }
 .herder-settings-tab { flex: 0 0 auto; min-height: 38px; padding: 6px 12px; }
 .herder-settings-tab-active { color: var(--accent); border-color: transparent; }

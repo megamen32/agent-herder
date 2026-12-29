@@ -545,7 +545,6 @@ details.activity-group .message-activity-rows { padding: 4px 10px; }
 .composer-outbox-retry:hover, .composer-outbox-dismiss:hover, .composer-outbox-delete:hover { background: var(--surface-hover); }
 @media (max-width: 900px) { .composer-outbox-text { max-height: 110px; } }
 
-
 /* ---------- 22. Мобильные тач-таргеты и длинные блоки (аудит 2026-10-09) ---------- */
 @media (max-width: 900px) {
   /* .chat-menu .quiet-button имеет специфичность 0-2-0 и побеждает мобильный .quiet-button */
@@ -642,98 +641,6 @@ details.activity-group .message-activity-rows { padding: 4px 10px; }
 .rag-examples{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2);color:var(--muted)}
 .rag-search-footer{font-size:var(--text-xs)}
 @media(max-width:600px){.rag-search-page{padding:var(--space-3)}.rag-query-row{display:grid;grid-template-columns:minmax(0,1fr) auto}.rag-query-row input{grid-column:1/-1}.rag-filter-row{display:grid}.rag-filter-row fieldset{flex-wrap:wrap}}
-
-/* ---------- Проекты: маршруты запуска по папкам проектов ---------- */
-.projects-page {
-  min-width: 0;
-  flex: 1;
-  overflow: auto;
-  padding: clamp(20px, 4vw, 44px) var(--space-4) 60px;
-  background: var(--bg);
-}
-.projects-heading {
-  max-width: 1100px;
-  margin: 0 auto 20px;
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 20px;
-}
-.projects-heading h2 {
-  margin: 6px 0 8px;
-  font-size: var(--text-xl);
-  font-weight: 550;
-}
-.projects-heading p {
-  max-width: 720px;
-  margin: 0;
-  color: var(--text-2);
-  font-size: var(--text-md);
-  line-height: 1.6;
-}
-.projects-heading-action {
-  flex: none;
-  white-space: nowrap;
-}
-.projects-globals {
-  max-width: 1100px;
-  margin: 0 auto 20px;
-  gap: 16px;
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-}
-.projects-globals > div {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-m);
-  background: var(--surface-1);
-  padding: 14px 16px;
-}
-.projects-globals-value {
-  margin: 6px 0 4px;
-  color: var(--text);
-  font-size: var(--text-lg);
-  font-weight: 500;
-}
-.projects-list {
-  max-width: 1100px;
-  margin: 0 auto 20px;
-  gap: 16px;
-  display: grid;
-}
-.projects-empty {
-  border: 1px dashed var(--border-2);
-  border-radius: var(--radius-m);
-  color: var(--text-2);
-  padding: 18px;
-  font-size: var(--text-md);
-}
-.projects-card {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-m);
-  background: var(--surface-1);
-  gap: 18px;
-  padding: 18px;
-  display: grid;
-}
-.projects-card-head {
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  display: flex;
-}
-.projects-card-title {
-  margin: 0;
-  overflow-wrap: anywhere;
-  font-size: var(--text-lg);
-  font-weight: 550;
-}
-.projects-card-hint {
-  display: block;
-  margin-top: 4px;
-  color: var(--muted);
-  font-size: var(--text-sm);
-  line-height: 1.5;
-}
 .projects-fieldset {
   border: 0;
   min-width: 0;
@@ -780,64 +687,6 @@ details.activity-group .message-activity-rows { padding: 4px 10px; }
   font: inherit;
   font-size: var(--text-md);
 }
-.projects-order {
-  min-width: 0;
-  gap: 8px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  display: grid;
-}
-.projects-order-item {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-s);
-  background: var(--surface-2);
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  min-height: 48px;
-  padding: 8px 12px;
-  display: flex;
-  flex-wrap: wrap;
-}
-.projects-order-name {
-  min-width: 0;
-  gap: 4px;
-  display: grid;
-}
-.projects-order-name strong {
-  font-size: var(--text-md);
-  font-weight: 500;
-}
-.projects-order-name small {
-  color: var(--muted);
-  overflow-wrap: anywhere;
-  font-size: var(--text-sm);
-}
-.projects-order-actions {
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 8px;
-  display: flex;
-}
-.projects-order-actions button {
-  min-width: 44px;
-  min-height: 44px;
-  border: 1px solid var(--border-2);
-  border-radius: 9px;
-  background: var(--surface-3);
-  color: var(--text-2);
-  padding: 0 12px;
-  font-size: var(--text-sm);
-}
-.projects-order-actions button:hover:not(:disabled) {
-  color: var(--text);
-  background: var(--surface-hover);
-}
-.projects-order-actions button:disabled {
-  opacity: .5;
-  cursor: default;
-}
 .projects-model-list {
   min-width: 0;
   gap: 6px;
@@ -860,9 +709,6 @@ details.activity-group .message-activity-rows { padding: 4px 10px; }
 }
 .projects-model-item code {
   overflow-wrap: anywhere;
-}
-.projects-model-item-warn {
-  border-color: var(--danger-border, var(--border-2));
 }
 .projects-model-warn {
   color: var(--danger, var(--text-2));
@@ -898,50 +744,6 @@ details.activity-group .message-activity-rows { padding: 4px 10px; }
 .projects-model-add button:disabled {
   opacity: .5;
   cursor: default;
-}
-.projects-card-new {
-  max-width: 1100px;
-  margin: 0 auto 20px;
-}
-.projects-save-row {
-  max-width: 1100px;
-  margin: 0 auto;
-  align-items: center;
-  gap: 18px;
-  display: flex;
-}
-.projects-save-row > span {
-  flex: 1;
-  min-width: 0;
-}
-@media (width<=760px) {
-  .projects-page {
-    padding: 18px 14px 48px;
-  }
-  .projects-heading {
-    flex-direction: column;
-    gap: 12px;
-  }
-  .projects-heading-action {
-    width: 100%;
-  }
-  .projects-order-item {
-    align-items: flex-start;
-    flex-direction: column;
-  }
-  .projects-order-actions {
-    justify-content: flex-start;
-  }
-  .projects-save-row {
-    flex-wrap: wrap;
-    gap: 12px;
-  }
-  .projects-save-row > span {
-    flex-basis: 100%;
-  }
-  .projects-save-row .primary-button {
-    width: 100%;
-  }
 }
 
 /* Широкий чат: шапки нет. Все поля — на левой дорожке в свободном поле рядом
