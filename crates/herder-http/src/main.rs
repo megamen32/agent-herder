@@ -2,7 +2,7 @@
 use axum::{
     Extension, Router,
     extract::Request,
-    http::{StatusCode, header},
+    http::StatusCode,
     middleware::{self, Next},
     response::IntoResponse,
 };
@@ -29,7 +29,7 @@ mod owner_list;
 mod preflight;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod production;
-use herder_http::fleet_api;
+use herder_http::{entry_guard,fleet_api,startup};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use herder::mcp::catalog_watch::Closing;
 #[cfg(unix)]
@@ -121,7 +121,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::error::Error>> {
-    let mut addr: SocketAddr = "127.0.0.1:8787".parse()?;
     let raw_args: Vec<String> = std::env::args().collect();
     if let [_, flag, path] = raw_args.as_slice()
         && matches!(
@@ -153,45 +152,11 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         return Ok(());
     }
     let arg_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
-    let mut args = raw_args.iter().skip(1);
-    let (mut config, mut web, mut insecure) = (None, None, false);
-    let mut profile_list = None;
-    let mut public_origin = None;
-    let mut issue_token = None;
-    while let Some(flag) = args.next() {
-        if flag == "--insecure-no-auth" {
-            insecure = true;
-            continue;
-        }
-        let value = args.next().ok_or("missing argument")?.clone();
-        match flag.as_str() {
-            "--listen" => addr = value.parse()?,
-            "--trusted-owner-profile" => {}
-            "--owner-profile-list" => {
-                if profile_list.replace(PathBuf::from(value)).is_some() {
-                    return Err("--owner-profile-list given twice".into());
-                }
-            }
-            "--auth-config" => config = Some(value),
-            "--web-root" => web = Some(PathBuf::from(value)),
-            "--public-origin" => public_origin = Some(value),
-            "--issue-oauth-token" => issue_token = Some(PathBuf::from(value)),
-            _ => return Err("unknown option".into()),
-        }
-    }
-    let auth_config_supplied = config.is_some();
-    if issue_token.is_some() {
-        if auth_config_supplied {
-            return Err("--issue-oauth-token cannot be combined with --auth-config".into());
-        }
-        if public_origin
-            .as_deref()
-            .is_none_or(|value| !value.starts_with("https://"))
-        {
-            return Err("--issue-oauth-token requires an HTTPS --public-origin".into());
-        }
-        addr = "127.0.0.1:0".parse()?;
-    }
+    let startup::Options {
+        addr,auth_config:config,web,insecure,profiles:profile_paths,
+        profile_list,public_origin,issue_token,
+    }=startup::Options::parse(&arg_refs)?;
+    let auth_config_supplied=config.is_some();
     let mut cfg = match config {
         Some(path) => serde_json::from_slice(&std::fs::read(path)?)
             .map_err(|_| "invalid auth configuration")?,
@@ -199,18 +164,10 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
     };
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let address = listener.local_addr()?;
-    if matches!(&cfg, access::Config::None) && !address.ip().is_loopback() && !insecure {
+    if matches!(&cfg, access::Config::None) && !startup::permits_mode_none(address,insecure) {
         return Err("non-loopback mode none requires --insecure-no-auth".into());
     }
-    let profile_paths = herder_http::profile_paths(&arg_refs)?;
-    let origin = match public_origin {
-        Some(value) => oidc::endpoint(&value).map_err(|_| "invalid public origin")?,
-        None => format!("http://{address}").parse()?,
-    };
-    if origin.path() != "/" {
-        return Err("public origin must have an empty path".into());
-    }
-    let origin = origin.origin().ascii_serialization();
+    let origin=startup::origin_for(public_origin.as_deref(),address)?;
     let mut oauth = oauth::OAuthService::new(
         std::env::var_os("AGENT_HERDER_OAUTH_STATE")
             .map(PathBuf::from)
@@ -232,8 +189,7 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
     }
     let oauth = Arc::new(oauth);
     if matches!(cfg, access::Config::None)
-        && !auth_config_supplied
-        && origin.starts_with("https://")
+        && startup::default_oauth(auth_config_supplied,&origin)
     {
         cfg = access::Config::OAuth {
             issuer: origin.clone(),
@@ -330,28 +286,6 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         oauth,
     )
     .await
-}
-
-/// Pure: whether the session pages ask for the owner's sign-in. A single fixed profile has no
-/// readers. A process that reads its owners anew may get a second one at any time, so it asks
-/// from the start, even with one owner.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn guards_sessions(auth_mode: &str, readers: usize) -> bool {
-    auth_mode == "oauth" || (auth_mode == "none" && readers > 0)
-}
-
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-#[test]
-fn session_pages_are_guarded_wherever_owners_may_join() {
-    for (mode, readers, want) in [
-        ("oauth", 0, true),
-        ("none", 0, false),
-        ("none", 1, true),
-        ("none", 2, true),
-        ("oidc", 2, false),
-    ] {
-        assert_eq!(guards_sessions(mode, readers), want, "{mode} {readers}");
-    }
 }
 
 #[cfg(unix)]
@@ -461,7 +395,7 @@ async fn serve_http<S: ServerHandler + 'static>(
     let (report, production) = tokio::sync::watch::channel(initial);
     let refresh_live = live.clone();
     let refresh_readers = readers.clone();
-    let guard_sessions = guards_sessions(auth_mode, readers().len());
+    let guard_sessions = entry_guard::guards_sessions(auth_mode, readers().len());
     let panel = panel::Panel {
         sources,
         server: server.clone(),
@@ -493,19 +427,9 @@ async fn serve_http<S: ServerHandler + 'static>(
     }
     let protected =
         protect(routes).layer(middleware::from_fn(move |request: Request, next: Next| {
-            let host_allowed = request
-                .headers()
-                .get(header::HOST)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|s| s.eq_ignore_ascii_case(&middleware_host));
-            let rejected_origin = request
-                .headers()
-                .get_all(header::ORIGIN)
-                .iter()
-                .find(|value| *value != middleware_origin.as_str())
-                .map(|value| value.to_str().unwrap_or("none").to_owned());
-            let origin_allowed = rejected_origin.is_none();
-            let allowed = host_allowed && origin_allowed;
+            let check=entry_guard::check_origin(request.headers(),&middleware_host,&middleware_origin);
+            let allowed=check.allowed();
+            let rejected_origin=check.rejected_origin;
             let caller_node = caller_node.clone();
             let accepts_opencode_caller = allowed
                 && request.headers().contains_key("x-opencode-session")
@@ -519,14 +443,7 @@ async fn serve_http<S: ServerHandler + 'static>(
                 if allowed {
                     let mut request = request;
                     if accepts_opencode_caller
-                        && let Some(session) = request
-                            .headers()
-                            .get("x-opencode-session")
-                            .and_then(|value| value.to_str().ok())
-                            .map(str::to_owned)
-                        && !session.is_empty()
-                        && session.len() <= 128
-                        && !session.chars().any(char::is_control)
+                        && let Some(session)=entry_guard::opencode_session(request.headers()).map(str::to_owned)
                     {
                         request.extensions_mut().insert(
                             herder::mcp::transport::OpenCodeCallerSession(

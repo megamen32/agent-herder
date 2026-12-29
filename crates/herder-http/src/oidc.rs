@@ -25,22 +25,7 @@ fn default_ttl() -> u64 {
 }
 
 pub fn endpoint(raw: &str) -> Result<Url, ()> {
-    let url = Url::parse(raw).map_err(|_| ())?;
-    let loopback = url.host_str().is_some_and(|s| {
-        s.trim_matches(['[', ']'])
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-    });
-    if !(url.scheme() == "https" || url.scheme() == "http" && loopback)
-        || url.host().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-        || url.query().is_some()
-    {
-        return Err(());
-    }
-    Ok(url)
+    herder_http::startup::endpoint(raw).ok_or(())
 }
 
 struct Cache {

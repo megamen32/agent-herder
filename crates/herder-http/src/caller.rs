@@ -7,7 +7,7 @@ pub(crate) fn has_local_opencode_caller(
     principal: &str,
 ) -> bool {
     // The header carries a session ID only, so it cannot select a remote node or owner.
-    kind == "opencode" && node == owner.node && principal == owner.principal
+    herder_http::entry_guard::same_local_opencode_owner(&owner.node,&owner.principal,kind,node,principal)
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

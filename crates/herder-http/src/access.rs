@@ -65,7 +65,7 @@ pub fn prepare(
 ) -> Result<impl FnOnce(Router) -> Router, &'static str> {
     let mut public = None;
     let gate = match cfg {
-        Config::None if addr.ip().is_loopback() || insecure => None,
+        Config::None if herder_http::startup::permits_mode_none(addr,insecure) => None,
         Config::None => return Err("non-loopback mode none requires --insecure-no-auth"),
         _ if insecure => return Err("--insecure-no-auth requires mode none"),
         Config::ForwardAuth {

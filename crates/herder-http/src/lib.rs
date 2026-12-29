@@ -24,33 +24,12 @@ pub mod mailbox_said;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod primary;
 
-/// Collect the trusted owner profiles passed to the HTTP runtime.
-pub fn profile_paths(args: &[&str]) -> Result<Vec<std::path::PathBuf>, &'static str> {
-    let mut profiles = Vec::new();
-    let mut index = 1;
-    while index < args.len() {
-        match args[index] {
-            "--trusted-owner-profile" => {
-                let path = args.get(index + 1).ok_or("missing profile path")?;
-                profiles.push((*path).into());
-                index += 2;
-            }
-            "--listen"
-            | "--auth-config"
-            | "--web-root"
-            | "--public-origin"
-            | "--owner-profile-list"
-            | "--issue-oauth-token" => {
-                index += 2;
-            }
-            "--insecure-no-auth" => index += 1,
-            _ => return Err("unknown option"),
-        }
-    }
-    if profiles.is_empty() {
-        return Err("--trusted-owner-profile required");
-    }
-    Ok(profiles)
+pub mod startup;
+pub mod entry_guard;
+
+/// Collect profiles using the same grammar as the actual HTTP service.
+pub fn profile_paths(args:&[&str])->Result<Vec<std::path::PathBuf>,&'static str>{
+    Ok(startup::Options::parse(args)?.profiles)
 }
 use axum::{
     Router,
