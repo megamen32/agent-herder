@@ -304,6 +304,23 @@ pub(crate) fn last_readings_at(path: &Path) -> rusqlite::Result<Vec<Reading>> {
     Ok(last_readings(&read_only(path)?)?.into_iter().map(|(_, r)| r).collect())
 }
 
+fn names(db: &Connection) -> rusqlite::Result<Vec<Name>> {
+    db.prepare("SELECT name, label, reset_at FROM account_name")?
+        .query_map([], |r| Ok(Name { name: r.get(0)?, label: r.get(1)?, reset_at: r.get(2)? }))?
+        .collect()
+}
+
+/// The owner's names of the accounts, each with an end of its week. None
+/// without a history.
+pub fn account_names(state_dir: &Path) -> Vec<(String, i64)> {
+    names_in(&path(state_dir))
+}
+
+pub(crate) fn names_in(history: &Path) -> Vec<(String, i64)> {
+    let read = || names(&read_only(history)?);
+    read().unwrap_or_default().into_iter().map(|n| (n.name, n.reset_at)).collect()
+}
+
 /// Read: the single requests since `from_ms`, what proxies say about them,
 /// the known sessions (without titles) and account names.
 pub(crate) fn account_facts(path: &Path, from_ms: i64) -> rusqlite::Result<Facts> {
@@ -332,9 +349,6 @@ pub(crate) fn account_facts(path: &Path, from_ms: i64) -> rusqlite::Result<Facts
         .prepare("SELECT id, parent, directory FROM session")?
         .query_map([], |r| Ok((r.get(0)?, Session { parent: r.get(1)?, directory: r.get(2)?, title: String::new() })))?
         .collect::<rusqlite::Result<_>>()?;
-    let names = db
-        .prepare("SELECT name, label, reset_at FROM account_name")?
-        .query_map([], |r| Ok(Name { name: r.get(0)?, label: r.get(1)?, reset_at: r.get(2)? }))?
-        .collect::<rusqlite::Result<_>>()?;
+    let names = names(&db)?;
     Ok(Facts { requests, proxied, names, sessions })
 }
