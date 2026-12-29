@@ -191,27 +191,43 @@ def digest(events, room=13000):
     return a, b, '\n'.join(out)
 
 
+def facts(rows):
+    """The model, its effort and the folder, wherever a harness writes them."""
+    found = {}
+    for r in rows:
+        p = r.get('payload') if isinstance(r.get('payload'), dict) else {}
+        data = (r.get('row') or {}).get('data'); data = json.loads(data) if isinstance(data, str) and data[:1] == '{' else data
+        data = data if isinstance(data, dict) else {}
+        inner = data.get('model') if isinstance(data.get('model'), dict) else {}
+        message = r.get('message') if isinstance(r.get('message'), dict) else {}
+        for name, value in (('model', message.get('model') or p.get('model') or data.get('modelID') or inner.get('modelID') or inner.get('id')),
+                            ('effort', p.get('effort') or inner.get('variant') or r.get('effort')), ('cwd', r.get('cwd') or p.get('cwd'))):
+            if isinstance(value, str) and value != '<synthetic>': found.setdefault(name, collections.Counter())[value] += 1
+    return {name: values.most_common(1)[0][0] for name, values in found.items()}
+
+
 def load(harness, path):
     raw = subprocess.run(['zstd', '-dcq', ROOT + path], capture_output=True).stdout
     rows = []
     for line in raw.decode('utf-8', 'replace').splitlines():
         try: rows.append(json.loads(line))
         except ValueError: pass
-    return [e for e in READERS[harness](rows) if e[3]]
+    return [e for e in READERS[harness](rows) if e[3]], facts(rows)
 
 
 def look(job):
     """One session: how much trouble its worst stretch has, and the stretch itself."""
     harness, host, key, path, meta = job
-    try: events = load(harness, path)
+    try: events, seen = load(harness, path)
     except Exception as error: return {'key': key, 'error': repr(error)[:200]}
     if len(events) < 12 or not any(e[1] == 9 for e in events): return {'key': key, 'score': 0}
     a, b, text = digest(events); score = trouble(events[a:b])
     meta = json.loads(meta or '{}'); model = meta.get('model') or ''
     model = (re.search(r'"id":"([^"]+)', model) or [None, model])[1] if model else ''
-    project = os.path.basename((meta.get('cwd') or meta.get('directory') or '').rstrip('/'))
-    head = f'Harness {harness}; project folder {project}; model {model or "?"}; steps {a}-{b} of {len(events)}\n'
-    return {'key': key, 'score': score, 'harness': harness, 'project': project, 'model': model, 'text': mask(head + text)}
+    model = seen.get('model') or model; effort = seen.get('effort') or ''
+    project = os.path.basename((meta.get('cwd') or meta.get('directory') or seen.get('cwd') or '').rstrip('/'))
+    head = f'Harness {harness}; project folder {project}; model {model or "?"}; effort {effort or "?"}; steps {a}-{b} of {len(events)}\n'
+    return {'key': key, 'score': score, 'harness': harness, 'project': project, 'model': model, 'effort': effort, 'text': mask(head + text)}
 
 
 def main():
@@ -236,7 +252,7 @@ def main():
     taken = sorted(taken, key=lambda s: s['turn'])[:count]; dice.shuffle(taken)
     index = []
     for n, s in enumerate(taken):
-        open(f'{out}/s{n:03}.txt', 'w').write(s['text']); index.append({k: s[k] for k in ('key', 'score', 'harness', 'project', 'model')} | {'id': f's{n:03}'})
+        open(f'{out}/s{n:03}.txt', 'w').write(s['text']); index.append({k: s[k] for k in ('key', 'score', 'harness', 'project', 'model', 'effort')} | {'id': f's{n:03}'})
     json.dump(index, open(out + '/index.json', 'w'), ensure_ascii=False, indent=0)
     print('taken', len(taken), collections.Counter(s['harness'] for s in taken), collections.Counter(s['project'] for s in taken).most_common(15), 'chars', sum(len(s['text']) for s in taken))
 
