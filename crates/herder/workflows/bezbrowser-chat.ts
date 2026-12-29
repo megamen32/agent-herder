@@ -12,6 +12,7 @@ type Control = { ref: string; line: string };
 type Page = { url: string; title: string; text: string; controls: Control[]; more: boolean; cut?: boolean };
 type Seat = { session: string; account: string; had?: string } | null;
 type Active = Found & { startedAt: number };
+type StateRow<T> = { key: string; value: T; revision: number };
 
 const herderTarget = "mcp:shell:server-100:agent-herder";
 // The Mac M1 (through server-100: herder has no right to call the Mac itself) and server-100.
@@ -119,6 +120,24 @@ async function tool(target: string, name: string, args: unknown) {
   if (got?.name === "exec-result" && got.expand) throw Error(`the answer of ${name} was too big (${got.bytes} bytes)`);
   return got;
 }
+
+async function row<T>(key: string): Promise<StateRow<T> | undefined> {
+  return (await state.list()).find((one: StateRow<unknown>) => one.key === key) as StateRow<T> | undefined;
+}
+
+// ACTIVE is shared by concurrent workflow runs. Every read-modify-write uses
+// the revision it read, so a concurrent claim is retried instead of overwritten.
+async function updateActive(change: (active: Active[]) => Active[]): Promise<void> {
+  for (let left = 4; left > 0; left--) {
+    const saved = await row<Active[]>(ACTIVE);
+    try {
+      await state.set(ACTIVE, change(saved?.value ?? []), { expectedRevision: saved?.revision ?? 0 });
+      return;
+    } catch (error) {
+      if (left === 1) throw error;
+    }
+  }
+}
 // Opening a chat can outlast the 30 seconds one call has. The same request key asks for the outcome and never sends twice.
 async function keyed(name: string, args: { request_key: string; [more: string]: unknown }): Promise<any> {
   for (let left = 4; ; left--) try { return await tool(herderTarget, name, args); }
@@ -176,14 +195,12 @@ async function serve(f: Found, args: Args): Promise<unknown> {
   // Two runs may see the same message: the first to write its name here has it.
   try { await state.set(`taken:${f.messageId}`, f.createdAt, { expectedRevision: 0 }); } catch { return "taken by another run"; }
   const active: Active = { ...f, startedAt: await now() };
-  const pending: Active[] = await state.get(ACTIVE) ?? [];
-  await state.set(ACTIVE, [...pending.filter(row => row.messageId !== f.messageId), active]);
+  await updateActive(pending => [...pending.filter(row => row.messageId !== f.messageId), active]);
   const chat = (action: string, more = {}) => tool(f.target, "browser_chat", { browserId: f.browserId, messageId: f.messageId, action, ...more });
   const tab = { browserId: f.browserId, tabId: f.tabId };
   const answer = async (text: string) => {
     await chat("reply", { text, replyId: `herder:${f.messageId}` });
-    const left: Active[] = await state.get(ACTIVE) ?? [];
-    await state.set(ACTIVE, left.filter(row => row.messageId !== f.messageId));
+    await updateActive(left => left.filter(row => row.messageId !== f.messageId));
     return text;
   };
   await chat("claim", { includeContent: false });
@@ -259,7 +276,8 @@ async function recover(): Promise<void> {
       });
     } catch { left.push(f); }
   }
-  await state.set(ACTIVE, left);
+  const failed = new Set(left.map(f => f.messageId));
+  await updateActive(current => current.filter(f => failed.has(f.messageId)));
 }
 
 // Pure: the message as the panel kept it; of a cut one what stands before the attachments.
@@ -288,17 +306,21 @@ export const listenUntil = (at: number) => (Math.floor(at / (10 * minute)) + 1) 
 // One loop for all machines, because a run does its calls one after another: a long wait would hold up the answers.
 export default async function main(args: Args = {}) {
   const from = await now(), until = args.listenMs === undefined ? listenUntil(from) : from + args.listenMs;
-  const lease = await state.get(LISTENER);
-  if (lease && lease.until > from) return ["listener already running"];
+  let lease = (await row<{ until: number }>(LISTENER)) ?? undefined;
+  if (lease?.value.until > from) return ["listener already running"];
   try {
-    await state.set(LISTENER, { until: from + minute }, lease ? undefined : { expectedRevision: 0 });
+    lease = await state.set(LISTENER, { until: from + minute }, { expectedRevision: lease?.revision ?? 0 });
   }
   catch { return ["listener already running"]; }
   await recover();
   const seen = new Set<string>(), served: Promise<unknown>[] = [], restUntil: Record<string, number> = {};
   let busy = 0;
   for (let at = from; at < until; at = await now()) {
-    await state.set(LISTENER, { until: at + minute });
+    try {
+      lease = await state.set(LISTENER, { until: at + minute }, { expectedRevision: lease.revision });
+    } catch {
+      break;
+    }
     const awake = (args.browsers ?? HOME).filter(target => (restUntil[target] ?? 0) <= at);
     for (const target of awake) {
       let found: Found[] = [];
@@ -314,6 +336,6 @@ export default async function main(args: Args = {}) {
     if (busy || !awake.length) await sleep(15000);
   }
   const result = await Promise.all(served);
-  await state.set(LISTENER, null);
+  try { await state.set(LISTENER, null, { expectedRevision: lease.revision }); } catch { /* another run owns it now */ }
   return result;
 }

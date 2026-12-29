@@ -70,7 +70,7 @@ test("a run listens until its ten minutes end", () => {
 function world(answers: string[], loading = 0) {
   let at = 1000, sent = 0, failures = 1;
   const row = { messageId: "m1", conversationId: "c1", tabId: 7, createdAt: 900, status: "pending", browserId: "b1" };
-  const calls: any[] = [], kept = new Map<string, any>();
+  const calls: any[] = [], kept = new Map<string, any>(), revisions = new Map<string, number>();
   const tools: Record<string, (args: any) => any> = {
     browser_chat: args => {
       if (args.action === "wait") { if (!calls.some(c => c.args.action === "claim")) return { requests: [row] }; at += args.waitMs; return { requests: [] }; }
@@ -87,9 +87,16 @@ function world(answers: string[], loading = 0) {
   vi.stubGlobal("now", async () => at);
   vi.stubGlobal("sleep", async (ms: number) => { at += ms; });
   vi.stubGlobal("log", async () => {});
-  vi.stubGlobal("state", { get: async (key: string) => kept.get(key) ?? null, set: async (key: string, value: any, options?: any) => {
-    if (options?.expectedRevision === 0 && kept.has(key)) throw Error("conflict");
-    if (value === null) kept.delete(key); else kept.set(key, value); } });
+  vi.stubGlobal("state", { get: async (key: string) => kept.get(key) ?? null,
+    list: async () => [...kept].map(([key, value]) => ({ key, value, revision: revisions.get(key) ?? 0 })),
+    set: async (key: string, value: any, options?: any) => {
+      const current = revisions.get(key) ?? 0;
+      if (options?.expectedRevision !== undefined && options.expectedRevision !== current) throw Error("conflict");
+      const revision = current + 1;
+      if (value === null) { kept.delete(key); revisions.delete(key); }
+      else { kept.set(key, value); revisions.set(key, revision); }
+      return { key, value, revision };
+    } });
   vi.stubGlobal("mcp", async (target: string, name: string, args: any) => { calls.push({ target, name, args }); return tools[name](args); });
   tools.session_messages = () => ({ page: { ended_message_ids: [`a${sent}`], messages: [{ id: `a${sent}`, role: "assistant", text: answers[sent - 1] }] } });
   return { calls, kept };
