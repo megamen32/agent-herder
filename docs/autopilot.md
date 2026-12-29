@@ -2,6 +2,9 @@
 
 ## Turning Autopilot on
 
+In a new ChatGPT chat, put `/autopilot` on the first line, `@run <host>:<absolute folder>` on the second, and the task below.
+Herder runs the written blocks and returns their output. The leader reviews the finished answer; corrections and moves keep the same target.
+
 The durable current-session switch has one owner per harness:
 
 | Harness | Control |
@@ -63,7 +66,7 @@ The goal is kept: its run begins with the first answer in that session. A turn a
   opened in, the state and checks of the pull requests the answer links (`gh` of herder's user), and whether the files it names
   exist. What could not be read is `unknown` and stops nothing.
 - `mention` of an account in the `autopilot` runtime settings is the name of the app the executor works through, with or
-  without `@`: every new correction then starts with «Продолжай через @name.» (a pause notice does not, and a
+  without `@`: every correction outside `@run` then starts with «Продолжай через @name.» (a pause notice does not, and a
   repeated delivery keeps the text it was created with). Users name their app differently, so there is no default, and
   without the setting nothing is added. The file is read on every sweep.
 - `model` of an account with a ChatGPT browser profile is a label of the model picker, model and level, for example
@@ -87,13 +90,6 @@ The goal is kept: its run begins with the first answer in that session. A turn a
   the run pauses and asks. A chat that came up without its first message gets it in place. If the
   new chat or its first message is never confirmed, the thread gets a report that says so. A session of another
   harness starts the task anew in place.
-- ChatGPT may see its app and still call nothing. In a new chat that is chance (28.12.2026: 9 of 13 called it), but a chat that has
-  once answered without a call goes on so (0 of 6 called afterwards, whatever they were told). It counts only when the settings name the
-  app (`mention`) and the read knows that the finished turn had no tool call (a look at the list of its own tools, `functions.exec`, is
-  not one). If that was the first turn of a chat the command opened, and the task has no file, herder gives the chat up and starts the same task, word for word,
-  in a new one: four times at once, then after 10 and 20 minutes. The leader is not asked and these chats do not count as moves. A chat that
-  has done work before, or one with a history of its own, is told once to call; the next such turn goes to the leader. The same happens
-  when the new chats are spent.
 - A tool or service the executor works through may be down for a while (429, 502, 503, 504, `owner_unavailable`), or a CI check may still
   be running with nothing else to do. The leader answers `wait`, and the run goes on by itself after 2, 5, 10, 20, 30 and 60 minutes in a row; nobody is asked before that. A message in
   the session goes on at once. After the last wait the run pauses and asks.

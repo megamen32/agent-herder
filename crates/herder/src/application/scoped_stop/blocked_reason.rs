@@ -24,6 +24,14 @@ pub(super) fn log_blocked(session: &str, dispatch: &DurableDispatch) -> &'static
     "blocked"
 }
 
+/// A dispatch that never entered the native handoff is safe to repeat.
+pub(super) fn refusal(dispatch: &DurableDispatch) -> Option<&'static str> {
+    match dispatch {
+        DurableDispatch::NotClaimed => Some("refused:not_claimed"),
+        _ => None,
+    }
+}
+
 #[test]
 fn every_dispatch_that_blocks_a_delivery_has_a_name() {
     for (dispatch, expected) in [
@@ -35,4 +43,13 @@ fn every_dispatch_that_blocks_a_delivery_has_a_name() {
     ] {
         assert_eq!(describe(&dispatch), expected);
     }
+}
+
+#[test]
+fn not_claimed_is_a_repeatable_refusal_not_an_unknown_delivery() {
+    assert_eq!(
+        refusal(&DurableDispatch::NotClaimed),
+        Some("refused:not_claimed")
+    );
+    assert_eq!(refusal(&DurableDispatch::Unknown), None);
 }

@@ -1,5 +1,12 @@
-use crate::fleet_api::{Fleet, Peer};
+use crate::{
+    fleet_api::{Fleet, Peer},
+    panel::{busy, listing},
+};
 use axum::{Json, Router, routing::get};
+use herder::{
+    application::scoped_stop::mcp_task_server::ScopedTaskServer, mcp::catalog::Dispatched,
+};
+use herder_http::primary::Primary;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, fs, io, path::Path, sync::Arc, time::Duration};
 
@@ -9,7 +16,7 @@ pub type Reader = (
     String,
     String,
     String,
-    herder::application::scoped_stop::mcp_task_server::ScopedTaskServer,
+    ScopedTaskServer,
 );
 pub use herder_http::mailbox::Readers;
 
@@ -193,27 +200,64 @@ async fn inspect(peer: &Peer) -> (bool, Vec<Listing>) {
     (complete, lists.into_iter().flatten().collect())
 }
 
+type Prepare = fn(Dispatched) -> Dispatched;
+
 /// The peers of this process's own owners, built from one reading of them.
 pub(crate) fn local_peers(readers: Vec<Reader>) -> Vec<Peer> {
     readers
         .into_iter()
-        .map(|(host, instance, harness, server)| Peer {
-            host,
-            instance,
-            harness,
-            call: Box::new(move |name, args| {
-                let server = server.clone();
-                Box::pin(async move {
-                    let req = herder::mcp::catalog::dispatch(name, args).map_err(|_| "invalid")?;
-                    let result = server.panel_call(req).await.ok_or("unavailable")?;
-                    if result.is_error == Some(true) {
-                        return Err("unavailable");
-                    }
-                    result.structured_content.ok_or("unknown")
-                })
-            }),
-        })
+        .map(|(host, id, harness, server)| local_peer((host, id, harness), Arc::new(server).into(), |r| r))
         .collect()
+}
+
+/// The same owners for the machines page.
+pub(crate) fn cabinet_peers(readers: Vec<Reader>) -> Vec<Peer> {
+    readers
+        .into_iter()
+        .map(|(host, id, harness, server)| cabinet_peer((host, id, harness), Arc::new(server).into()))
+        .collect()
+}
+
+/// One owner for the machines page: a listing is one whole snapshot, which waits for a
+/// listing slot, so more owners than node slots do not push each other out.
+pub(crate) fn cabinet_peer(name: (String, String, String), server: Primary) -> Peer {
+    local_peer(name, server, listing::whole)
+}
+
+fn local_peer((host, instance, harness): (String, String, String), server: Primary, prepare: Prepare) -> Peer {
+    Peer {
+        host,
+        instance,
+        harness,
+        call: Box::new(move |name, args| {
+            let server = server.clone();
+            Box::pin(async move { read_local(&server, name, args, prepare).await })
+        }),
+    }
+}
+
+/// One call to an owner of this process; a read that met a full owner is tried again.
+async fn read_local(
+    server: &Primary,
+    name: &'static str,
+    args: Value,
+    prepare: Prepare,
+) -> Result<Value, &'static str> {
+    for attempt in 0.. {
+        let request = herder::mcp::catalog::dispatch(name, args.clone()).map_err(|_| "invalid_request")?;
+        let result = server.panel_call(prepare(request)).await.ok_or("unsupported")?;
+        let value = result.structured_content;
+        // A refused create keeps its own answer: the page shows the reason.
+        if result.is_error != Some(true) || name == "session_create" {
+            return value.ok_or("fleet_invalid_response");
+        }
+        let code = value.as_ref().and_then(|v| v["code"].as_str()).unwrap_or_default();
+        if !busy::retry_read(name, code, attempt) {
+            return Err("fleet_owner_refused");
+        }
+        tokio::time::sleep(Duration::from_millis(busy::READ_RETRY_DELAYS_MS[attempt])).await;
+    }
+    unreachable!()
 }
 
 /// The owners of a multi-owner process, read again on each request or pass.
@@ -228,7 +272,7 @@ pub fn live_sources(readers: Readers, own: crate::panel::Source) -> crate::panel
     type Known = (
         String,
         String,
-        herder::application::scoped_stop::mcp_task_server::ScopedTaskServer,
+        ScopedTaskServer,
         crate::panel::Source,
     );
     let known = std::sync::Mutex::new(Vec::<Known>::new());
@@ -270,6 +314,9 @@ pub fn routes(fleet: Arc<Fleet>, readers: Readers, production: tokio::sync::watc
         }),
     )
 }
+
+#[cfg(test)]
+mod busy_tests;
 
 #[cfg(test)]
 mod tests {

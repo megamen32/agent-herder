@@ -382,25 +382,10 @@ async fn serve_http<S: ServerHandler + 'static>(
     let instance = owner.instance.clone();
     let peer_profiles = owner.fleet_peers.clone();
     let home = std::env::home_dir().ok_or("owner home directory unavailable")?;
-    let native = server.clone();
-    let mut peers = vec![Arc::new(fleet_api::Peer {
-        host: node.clone(),
-        instance: instance.clone(),
-        harness: harness.clone(),
-
-        call: Box::new(move |name, args| {
-            let native = native.clone();
-            Box::pin(async move {
-                let request =
-                    herder::mcp::catalog::dispatch(name, args).map_err(|_| "invalid_request")?;
-                let result = native.panel_call(request).await.ok_or("unsupported")?;
-                if result.is_error == Some(true) && name != "session_create" {
-                    return Err("fleet_owner_refused");
-                }
-                result.structured_content.ok_or("fleet_invalid_response")
-            })
-        }),
-    })];
+    let mut peers = vec![Arc::new(preflight::cabinet_peer(
+        (node.clone(), instance.clone(), harness.clone()),
+        server.clone(),
+    ))];
     for peer in peer_profiles {
         peers.push(Arc::new(fleet_api::Peer::configured(peer)));
     }
@@ -414,7 +399,7 @@ async fn serve_http<S: ServerHandler + 'static>(
         principal,
         sender,
         peers,
-        local_peers: Some({ let readers = readers.clone(); Arc::new(move || preflight::local_peers(readers())) }),
+        local_peers: Some({ let readers = readers.clone(); Arc::new(move || preflight::cabinet_peers(readers())) }),
     });
     #[cfg(unix)]
     let wake_owners = herder_http::mailbox::Owners::new((&node, &fleet.profile, &harness, server.clone()), readers.clone());
