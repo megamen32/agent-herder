@@ -157,6 +157,21 @@ class MacReleaseInstaller(unittest.TestCase):
             self.assertIn("cannot download",install(ok=False))
             self.assertEqual((home/"current/SOURCE_SHA").read_text().strip(),sha)
             m.pack(binaries,web,"dev-b",newer,out,target=target)
+            # A misbound checksum can verify another downloaded file rather
+            # than the archive. Do not advance current on that partial proof.
+            checksum=out/(m.bundle_name(target,newer)+".sha256")
+            valid_checksum=checksum.read_bytes()
+            marker_digest=hashlib.sha256((out/"SOURCE_SHA").read_bytes()).hexdigest()
+            for invalid_checksum in (
+                f"{marker_digest}  SOURCE_SHA\n".encode(),
+                valid_checksum + f"{marker_digest}  SOURCE_SHA\n".encode(),
+                f"{'0'*64}  {m.bundle_name(target,newer)}\n".encode(),
+            ):
+                checksum.write_bytes(invalid_checksum)
+                self.assertIn("checksum",install(ok=False))
+                self.assertEqual((home/"current/SOURCE_SHA").read_text().strip(),sha)
+                self.assertEqual([p.name for p in home.glob(".*")],[])
+            checksum.write_bytes(valid_checksum)
             install()
             self.assertEqual((home/"current/SOURCE_SHA").read_text().strip(),newer)
             install("--rollback")

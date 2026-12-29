@@ -96,6 +96,19 @@ main() {
         curl -fsSL --retry 3 -o "$tmp/$file" "$url/$file" ||
             fail "cannot download $url/$file; the installed version is unchanged"
     done
+    if [ -n "$mac_target" ]; then
+        # The checksum must bind this source-qualified archive, not another
+        # downloaded file (for example the channel's SOURCE_SHA marker).
+        python3 -c '
+import os, re, sys
+with open(sys.argv[1], "rb") as stream:
+    payload = stream.read(513)
+parts = payload.split()
+sys.exit(0 if len(payload) <= 512 and len(parts) == 2
+    and re.fullmatch(rb"[0-9a-f]{64}", parts[0])
+    and parts[1] == os.fsencode(sys.argv[2]) else 1)
+' "$tmp/$bundle.sha256" "$bundle" || fail "checksum does not name the expected macOS archive; installed version is unchanged"
+    fi
     if command -v sha256sum >/dev/null; then
         (cd "$tmp" && sha256sum -c --quiet "$bundle.sha256") || fail "checksum mismatch; the installed version is unchanged"
     else
