@@ -29,8 +29,13 @@ fn cyrillic(line: &str) -> bool {
     line.chars().any(|c| ('\u{400}'..='\u{4ff}').contains(&c))
 }
 
-/// A short Russian line of the text if it has one, else its first line.
-pub fn title(text: &str) -> String {
+/// The title written for the owner; without one a short Russian line of the
+/// text if it has one, else its first line.
+pub fn title(task: &Task) -> String {
+    if let Some(title) = task.title.as_deref().filter(|title| !title.trim().is_empty()) {
+        return short(title.trim());
+    }
+    let text = &task.goal.text;
     let russian = text.lines().map(str::trim).find(|line| cyrillic(line) && line.chars().count() <= TITLE_CHARS);
     short(russian.unwrap_or_else(|| text.lines().next().unwrap_or_default()))
 }
@@ -47,7 +52,7 @@ pub fn node(channel: &Channel, task: &Task, now_ms: i64) -> Value {
     if let Some(level) = task.level.as_deref().filter(|level| !level.trim().is_empty()) {
         value.insert("level".into(), json!(level));
     }
-    value.insert("title".into(), json!(title(&task.goal.text)));
+    value.insert("title".into(), json!(title(task)));
     if tree::branch(channel, task) {
         let need = tree::need(channel, task, now_ms);
         value.insert("need".into(), json!(need.word()));
@@ -99,9 +104,8 @@ fn branches<'a>(topics: &'a [(String, Option<Channel>)], now_ms: i64) -> BTreeMa
     let mut all = BTreeMap::new();
     for (topic, channel) in topics {
         let Some(channel) = channel else { continue };
-        let under = tree::index(channel);
         let open = |task: &&Task| task.goal.state.open() && !tree::cancelled(channel, task);
-        let branch = |task: &&Task| task.level.as_deref().is_some_and(|l| !l.trim().is_empty()) || under.contains_key(&task_key(&task.id));
+        let branch = |task: &&Task| tree::branch(channel, task);
         for task in channel.tasks.values().filter(open).filter(branch) {
             let up = tree::parent_of(channel, task).map(|parent| (topic.clone(), task_key(&parent.id)));
             let key = (topic.clone(), task_key(&task.id));
@@ -247,7 +251,7 @@ pub fn item(name: &str, channel: &Channel, id: &str, now_ms: i64) -> Option<Valu
     let mut full = serde_json::to_value(task).expect("task serializes");
     full["topic"] = json!(name);
     super::goal_tree::annotate(channel, task, now_ms, &mut full);
-    let path: Vec<Value> = tree::path(channel, task).iter().map(|above| json!({"id": above.id, "title": title(&above.goal.text)})).collect();
+    let path: Vec<Value> = tree::path(channel, task).iter().map(|above| json!({"id": above.id, "title": title(above)})).collect();
     let children: Vec<Value> = tree::children(channel, task).iter().map(|child| node(channel, child, now_ms)).collect();
     Some(json!({"item": full, "path": path, "children": children, "note": NOT_A_TASK}))
 }

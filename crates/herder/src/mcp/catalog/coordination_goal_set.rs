@@ -41,6 +41,10 @@ pub(super) struct GoalSet {
     /// Shared item: the owner's own answer to its question, never your guess.
     /// It becomes the note and wakes whoever asked.
     choice: Option<OwnerChoice>,
+    /// Branch of the plan: the owner's own word to it from the progress board,
+    /// with `me: "owner"` only. The branch then needs a decision at once and its
+    /// lead is told. Agents never pass it: an owner's answer to a question is choice.
+    say: Option<String>,
     /// Shared item to do later, e.g. `2026-12-25T09:00:00+03:00` or a date. At
     /// that time herder asks you first; without an answer within an hour any
     /// agent of the project may take it. Empty string: no time.
@@ -49,6 +53,11 @@ pub(super) struct GoalSet {
     /// then its assignee gets a letter with their results. Name only items
     /// whose result it needs or that touch the same files.
     after: Option<Vec<String>>,
+    /// Shared item put off until a condition in words that no clock can see,
+    /// e.g. `when there are more limits`; give the reason in note. The planner
+    /// of its branch looks at it again on due, or a week after its last
+    /// change. Empty string: no condition.
+    until: Option<String>,
     /// Shared item: S routine, M clear but real work, L hard or unclear.
     /// Join jobs of a few minutes into one item: every worker pays for its start.
     size: Option<GoalSize>,

@@ -13,7 +13,7 @@ fn lead(c: &Channel, topic: &str, task: &Task, now: i64) -> Option<String> {
 }
 
 fn nonce(c: &Channel, task: &Task) -> String {
-    let last = tree::below(&tree::index(c), task)
+    let last = tree::below(c, task)
         .into_iter()
         .filter_map(|t| t.goal.at.as_deref().and_then(parse_due))
         .max();
@@ -79,6 +79,13 @@ pub fn prompt(c: &Channel, topic: &str, task: &Task, now: i64) -> String {
         "Previous decision: {}",
         task.goal.note.as_deref().unwrap_or("none")
     );
+    if let Some(until) = task.until.as_deref() {
+        let _ = writeln!(
+            text,
+            "{id} was put off until: {until}. Reason given: {}. Check whether this holds now. It holds: start it with goal_set until \"\", state open and assignee \"\". It does not: put it off again with a fresh reason in note (and due if you know when). Only the owner can know: ask the owner with question.",
+            task.goal.note.as_deref().unwrap_or("none")
+        );
+    }
     if c.unchanged.get(&task_key(id)).copied().unwrap_or(0) >= 3 {
         text.push_str("Three decisions left the measure unchanged. Take a different approach, drop this direction or ask the owner within the limits below.\n");
     }
@@ -90,9 +97,9 @@ Do not write code or open PRs. You may call goal_set on this branch and its desc
 2. Close the branch with proof only if its own check holds. Closed children alone prove nothing.
 3. Otherwise file one to five items with parent, size, check and gain. Drop obsolete work. If items closed without progress, change approach.
 4. Decide reversible matters yourself. Ask the owner only before deleting data, spending money, changing keys or messaging real customers. Use question in plain Russian on the item that needs it.
-5. Or defer with due and explain why. As lead, record your decision in the branch note. As planner answer outcome done with the decision in result, or not_done with the reason."#
+5. Or defer with due, or until a condition in words (until), and explain why. As lead, record your decision in the branch note. As planner answer outcome done with the decision in result, or not_done with the reason."#
     );
-    let mut rows = tree::below(&tree::index(c), task);
+    let mut rows = tree::below(c, task);
     if task.level.as_deref() == Some("goal") {
         rows.extend(
             c.tasks
@@ -113,12 +120,15 @@ Do not write code or open PRs. You may call goal_set on this branch and its desc
                 continue
             }
             Standing::Closed => "Closed",
+            _ if t.until.is_some() => "Put off",
+            Standing::Later => "Put off",
             Standing::Waits | Standing::After => "Stuck",
             _ => "Open",
         };
+        let until = t.until.as_deref().map_or(String::new(), |until| format!(" until: {until}"));
         let _ = writeln!(
             text,
-            "{status} {}: {} — {} {} after {:?} due {}",
+            "{status} {}: {} — {} {} after {:?} due {}{until}",
             t.id,
             t.goal.text,
             t.goal.note.as_deref().unwrap_or_default(),

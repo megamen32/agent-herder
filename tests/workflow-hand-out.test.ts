@@ -97,13 +97,13 @@ test("without a PR the original answer passes straight through", async () => {
   expect((await run(["a"], [answer])).sets[1].answer).toEqual({ ...answer, again: 0 });
 });
 
-/** Runs the workflow on one topic; `answers` are what the models say, an Error is an ask that failed. */
 test("a planner's refusal is recorded without an immediate retry", async () => {
-  const { asked, sets } = await run(["direction"], [{ outcome: "not_done", result: "missing reading" }], undefined, true);
+  const { asked, sets } = await run(["direction"], [{ outcome: "not_done", result: "missing reading" }], undefined, [], {}, true);
   expect(asked).toHaveLength(1);
   expect(sets[1].answer.outcome).toBe("not_done");
 });
-async function run(ids: string[], answers: Array<Record<string, string> | Error>, heldBy?: string, planner = false, holders: any[] = [], statuses: Record<string, any> = {}) {
+/** Runs the workflow on one topic; `answers` are what the models say, an Error is an ask that failed. */
+async function run(ids: string[], answers: Array<Record<string, string> | Error>, heldBy?: string, holders: any[] = [], statuses: Record<string, any> = {}, planner = false) {
   const sets: any[] = [];
   const asked: any[] = [];
   const lists: any[] = [];
@@ -138,7 +138,7 @@ test("next pass reopens only a failed hand-out run and records its error and PR"
     { topic: "p", id: "live", me: "herder-hands-live-run", run_id: "live-run" },
     { topic: "p", id: "person", me: "owner", run_id: "someone" },
   ];
-  const { sets } = await run([], [], undefined, false, held, {
+  const { sets } = await run([], [], undefined, held, {
     "dead-run": { state: "failed", error: "workflow read broke", result: "https://github.com/team/project/pull/8" },
     "live-run": { state: "running" },
   });

@@ -133,3 +133,10 @@ fn titles_and_decisions_are_short() {
     assert_eq!(node["title"].as_str().unwrap().chars().count(), TITLE_CHARS + 1);
     assert_eq!(node["decision"], "Решили так");
 }
+
+#[test]
+fn the_title_for_the_owner_wins_over_the_text() {
+    let channel = fold(&line("g", json!({"level":"goal","title":"Вырасти впятеро","text":"Расти\nподробности"})));
+    let node = node(&channel, channel.tasks.values().next().unwrap(), NOW);
+    assert_eq!(node["title"], "Вырасти впятеро");
+}

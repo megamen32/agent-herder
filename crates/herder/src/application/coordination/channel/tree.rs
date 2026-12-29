@@ -4,12 +4,12 @@
 //! unknown parent or a circle holds nothing: a mistake in the plan must not
 //! stop the work.
 
-use super::deferred::parse_due;
+use super::deferred::{look_at, parse_due, waits_for_time};
 use super::goal::GoalState;
 use super::model::Channel;
 use super::plan::Gain;
 use super::task::{Task, task_key};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// Nothing below a branch changed for so long: somebody has to look at it.
 pub const QUIET_MS: i64 = 24 * 60 * 60 * 1000;
@@ -22,6 +22,8 @@ pub const NOTHING_UNDER: &str = "nothing under it yet";
 pub const ALL_CLOSED: &str = "all under it closed";
 pub const ALL_STUCK: &str = "everything under it stuck";
 pub const QUIET: &str = "nothing below changed for a day";
+pub const OWNER_SAID: &str = "the owner said their word";
+pub const CONDITION: &str = "its condition is due for a look";
 
 /// What an open branch needs now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,36 +139,15 @@ pub fn children<'a>(channel: &'a Channel, task: &Task) -> Vec<&'a Task> {
         .filter(|child| parent_of(channel, child).is_some()).collect()
 }
 
-/// The items right under each item, read once: a topic can hold thousands.
-pub fn index(channel: &Channel) -> BTreeMap<String, Vec<&Task>> {
-    let mut under: BTreeMap<String, Vec<&Task>> = BTreeMap::new();
-    for task in channel.tasks.values() {
-        if let Some(parent) = parent_of(channel, task) {
-            under.entry(task_key(&parent.id)).or_default().push(task);
-        }
-    }
-    under
-}
-
 /// Everything under it, at any depth.
-pub(super) fn below<'a>(under: &Under<'a>, task: &Task) -> Vec<&'a Task> {
+pub(super) fn below<'a>(channel: &'a Channel, task: &Task) -> Vec<&'a Task> {
     let mut all = Vec::new();
-    let mut next = kids(under, task);
+    let mut next = children(channel, task);
     while let Some(child) = next.pop() {
-        next.extend(kids(under, child));
+        next.extend(children(channel, child));
         all.push(child);
     }
     all
-}
-
-pub(super) type Under<'a> = BTreeMap<String, Vec<&'a Task>>;
-
-fn kids<'a>(under: &Under<'a>, task: &Task) -> Vec<&'a Task> {
-    under.get(&task_key(&task.id)).cloned().unwrap_or_default()
-}
-
-fn branch_in(under: &Under, task: &Task) -> bool {
-    given(&task.level).is_some() || under.contains_key(&task_key(&task.id))
 }
 
 /// A branch is planned, never handed out as work.
@@ -202,22 +183,20 @@ fn ms(at: &Option<String>) -> Option<i64> {
 
 /// Whether an open item right under a branch is stuck, and whether it is a
 /// branch that needs a decision of its own.
-fn stuck_or_deciding(channel: &Channel, under: &Under, child: &Task, now_ms: i64) -> (bool, bool) {
-    if branch_in(under, child) {
-        let need = need_in(channel, under, child, now_ms);
+fn stuck_or_deciding(channel: &Channel, child: &Task, now_ms: i64) -> (bool, bool) {
+    if branch(channel, child) {
+        let need = need(channel, child, now_ms);
         return (need == Need::Owner, matches!(need, Need::Decide { .. }));
     }
-    // The same as `leaf(..) == Standing::Waits` without reading the others.
-    (child.needs_owner || child.goal.state == GoalState::Blocked, false)
+    // The same as `leaf(..)` without reading the others.
+    let waits = child.needs_owner || child.goal.state == GoalState::Blocked;
+    let look = child.goal.state == GoalState::Open && look_at(child).is_some_and(|at| at <= now_ms);
+    (waits, look && !waits)
 }
 
 /// What a branch needs: see docs/goal-tree.md, "What runs by itself". A
 /// decision is any change of the branch's own line after the last change below.
 pub fn need(channel: &Channel, task: &Task, now_ms: i64) -> Need {
-    need_in(channel, &index(channel), task, now_ms)
-}
-
-fn need_in(channel: &Channel, index: &Under, task: &Task, now_ms: i64) -> Need {
     if !task.goal.state.open() || cancelled(channel, task) {
         return Need::Closed;
     }
@@ -227,21 +206,27 @@ fn need_in(channel: &Channel, index: &Under, task: &Task, now_ms: i64) -> Need {
     if task.needs_owner {
         return Need::Owner;
     }
+    if task.owner_said.is_some() {
+        return Need::Decide { reason: OWNER_SAID };
+    }
+    if let Some(at) = look_at(task) {
+        return if at > now_ms { Need::Later } else { Need::Decide { reason: CONDITION } };
+    }
     if ms(&task.due).is_some_and(|due| due > now_ms) {
         return Need::Later;
     }
-    let under = kids(index, task);
+    let under = children(channel, task);
     let open: Vec<&Task> = under.iter().copied().filter(|child| child.goal.state.open()).collect();
-    if !open.is_empty() && open.iter().all(|child| ms(&child.due).is_some_and(|due| due > now_ms)) {
+    if !open.is_empty() && open.iter().all(|child| waits_for_time(child, now_ms)) {
         return Need::Moving;
     }
-    let last_below = below(index, task).iter().filter_map(|child| ms(&child.goal.at)).max();
+    let last_below = below(channel, task).iter().filter_map(|child| ms(&child.goal.at)).max();
     let own = ms(&task.goal.at);
     let decided = match last_below {
         Some(below) => own.is_some_and(|own| own > below),
         None => own.zip(ms(&task.goal.since)).is_some_and(|(own, since)| own > since),
     };
-    let states: Vec<(bool, bool)> = open.iter().map(|child| stuck_or_deciding(channel, index, child, now_ms)).collect();
+    let states: Vec<(bool, bool)> = open.iter().map(|child| stuck_or_deciding(channel, child, now_ms)).collect();
     // A branch below that needs a decision gets it first.
     let deciding = states.iter().any(|(_, deciding)| *deciding);
     let reason = if under.is_empty() {
@@ -316,7 +301,7 @@ pub fn hint(channel: &Channel, task: &Task) -> Option<String> {
         }
     }
     if !task.goal.state.open() {
-        let open: Vec<String> = below(&index(channel), task).iter().filter(|child| child.goal.state.open()).map(|child| child.id.clone()).collect();
+        let open: Vec<String> = below(channel, task).iter().filter(|child| child.goal.state.open()).map(|child| child.id.clone()).collect();
         if !open.is_empty() {
             parts.push(format!("Closed with open items under it: {}. Close or move them.", open.join(", ")));
         }
@@ -344,6 +329,36 @@ fn unplaced(channel: &Channel, task: &Task) -> Option<String> {
         .collect();
     let named = if directions.is_empty() { "none open yet".to_owned() } else { directions.join("; ") };
     Some(format!("This topic has a goal; set parent to the direction this item serves. Open directions: {named}."))
+}
+
+fn live(channel: &Channel, task: &Task) -> bool {
+    task.goal.state.open() && !cancelled(channel, task)
+}
+
+/// What an agent new to a topic with a goal is told, in two lines: the goal,
+/// and the direction its own items serve, or the open directions when none.
+pub fn orientation(channel: &Channel, me: &str) -> Option<String> {
+    let level = |task: &Task, word: &str| given(&task.level) == Some(word);
+    let mine: Vec<&Task> = channel.tasks.values().filter(|task| live(channel, task) && task.assignee.as_deref() == Some(me)).collect();
+    let served = |word: &str| {
+        mine.iter().find_map(|task| path(channel, task).into_iter().chain([*task]).rev().find(|above| level(*above, word)))
+    };
+    let goal = served("goal").or_else(|| channel.tasks.values().find(|task| live(channel, task) && level(*task, "goal")))?;
+    let first = format!("Goal of this topic: {}: {}", goal.id, first_line(&goal.goal.text));
+    let second = match served("direction") {
+        Some(direction) => format!("Your items serve {}: {}", direction.id, first_line(&direction.goal.text)),
+        None => {
+            let open: Vec<&str> = channel.tasks.values()
+                .filter(|task| live(channel, task) && level(*task, "direction"))
+                .take(MAX_NAMED).map(|task| task.id.as_str()).collect();
+            if open.is_empty() {
+                "No open directions yet; file items under the goal.".to_owned()
+            } else {
+                format!("Open directions: {}. File your items with parent set to the one they serve.", open.join(", "))
+            }
+        }
+    };
+    Some(format!("{first}\n{second}"))
 }
 
 #[cfg(test)]

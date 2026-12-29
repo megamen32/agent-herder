@@ -66,8 +66,10 @@ struct SetArgs {
     needs_owner: Option<bool>,
     question: Option<OwnerAsk>,
     choice: Option<Choice>,
+    say: Option<String>,
     due: Option<String>,
     after: Option<Vec<String>>,
+    until: Option<String>,
     size: Option<Size>,
     gain: Option<Gain>,
     parent: Option<String>,
@@ -84,6 +86,9 @@ struct SetArgs {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ListArgs {
     topic: Option<String>,
+    /// Who reads: the first time in a topic with a goal it is told the goal
+    /// and its direction.
+    me: Option<String>,
     cwd: Option<String>,
     #[serde(default)]
     all: bool,
@@ -91,12 +96,12 @@ struct ListArgs {
     /// The calling workflow follows the PR checks itself, so workers may answer
     /// the PR address instead of waiting for CI.
     follows_checks: Option<bool>,
-    /// Workflow identity used to make an active hand-out item recoverable.
-    run_id: Option<String>,
     /// Branches only, in brief (goal_brief.rs).
     brief: Option<bool>,
     /// One item of the topic with its path and children.
     id: Option<String>,
+    /// Workflow identity used to make an active hand-out item recoverable.
+    run_id: Option<String>,
     /// The hand-out asks which member of a place of the mail is free.
     hand: Option<HandArgs>,
     /// The hand-out asks what an item given to a member says now.
@@ -197,7 +202,9 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
     let mine = |task: &&Task| task.assignee.as_deref() == Some(line.goal.from.as_str());
     let task = channel.tasks.get(&line.id.trim().to_lowercase()).filter(mine);
     let Some((task, answer)) = task.zip(answer) else { return line };
-    if super::channel::tree::branch(channel, task) {
+    // An item put off `until` a condition is planned like a branch: the
+    // planner's answer is a decision about it, not its proof.
+    if super::channel::tree::branch(channel, task) || task.until.is_some() {
         let mut goal = line.goal;
         if task.goal.state == super::channel::GoalState::Active {
             goal.state = Some(super::channel::GoalState::Open);
@@ -377,8 +384,10 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     needs_owner: args.needs_owner,
                     question: args.question,
                     choice: args.choice.filter(|choice| !choice.answer.trim().is_empty()),
+                    owner_said: args.say,
                     due: args.due,
                     after: args.after,
+                    until: args.until,
                     cwd: args.cwd.filter(|path| std::path::Path::new(path).is_absolute()),
                     size: args.size,
                     gain: args.gain,
@@ -432,7 +441,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     "file": path,
                 }));
             }
-            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.due.is_some() || args.after.is_some() || args.size.is_some() || args.gain.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() {
+            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.after.is_some() || args.until.is_some() || args.size.is_some() || args.gain.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() {
                 return Err("id_required");
             }
             let (goal, changed) = store
@@ -517,9 +526,13 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             let mut tasks = Vec::new();
             let mut areas = Vec::new();
             let mut closed = 0;
+            let mut told = Vec::new();
             for topic in &topics {
                 let path = store.topic_path(topic).ok_or("invalid_topic")?;
                 let channel = store.read(&path).map_err(io)?;
+                if let Some(me) = args.me.as_deref().filter(|_| picked.is_some()) {
+                    told.extend(super::goal_tree::tell_once(store, topic, me, &channel));
+                }
                 let shown = shown(&channel, args.all);
                 let items = shown_tasks(&channel, args.all);
                 closed += channel.goals.len() - shown.len() + channel.tasks.len() - items.len();
@@ -529,9 +542,11 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 areas.extend(areas_json(topic, &channel));
                 goals.extend(shown.into_iter().map(|goal| goal_json(topic, goal)));
             }
-            Ok(
-                json!({"topics": topics, "tasks": tasks, "areas": areas, "goals": goals, "closedHidden": closed, "harnesses": harnesses, "note": NOT_A_TASK}),
-            )
+            let mut list = json!({"topics": topics, "tasks": tasks, "areas": areas, "goals": goals, "closedHidden": closed, "harnesses": harnesses, "note": NOT_A_TASK});
+            if let Some(lines) = told.pop() {
+                list["tree"] = json!(lines);
+            }
+            Ok(list)
         }
         _ => Err("unsupported"),
     }
