@@ -63,8 +63,8 @@ fn claude_stdio_connector_contract() {
     profile["owner"]["codex_metadata_inventory"] = json!(true);
     fs::write(&a.profile, profile.to_string()).unwrap();
     Connection::open(a.root.join("state_5.sqlite")).unwrap().execute_batch(
-        "CREATE TABLE threads(id TEXT PRIMARY KEY, archived INTEGER, cwd TEXT, updated_at INTEGER);
-         INSERT INTO threads VALUES ('inventory-only',0,'/fixture',10);").unwrap();
+        "CREATE TABLE threads(id TEXT PRIMARY KEY, archived INTEGER, cwd TEXT, updated_at INTEGER, source TEXT);
+         INSERT INTO threads VALUES ('inventory-only',0,'/fixture',10,'cli'),('exec-only',0,'/fixture',11,'exec'),('subagent-only',0,'/fixture',12,'subAgentThreadSpawn');").unwrap();
     let log = std::env::var_os("HERDER_CONNECTOR_TRANSCRIPT").map(|p| File::create(p).unwrap());
     let mut client = Client::open(&a, log);
     let listing = client.request("tools/list", json!({}));
@@ -93,6 +93,12 @@ fn claude_stdio_connector_contract() {
         "inventory-only"
     );
     assert!(inventory["sessions"][0].get("session_ref").is_none());
+    let list = client.call("session_list", json!({"instance_ref":"codex-test"}), false);
+    let sessions = list["sessions"].as_array().unwrap();
+    let owner = sessions.iter().find(|session| session["id"] == "inventory-only").expect("metadata chat should self-register");
+    assert!(owner["session_ref"].as_str().is_some());
+    assert!(!sessions.iter().any(|session| session["id"] == "exec-only"));
+    assert!(!sessions.iter().any(|session| session["id"] == "subagent-only"));
     let db = Connection::open(&a.db).unwrap();
     let counts = || {
         db.query_row("SELECT (SELECT count(*) FROM tasks),(SELECT count(*) FROM intents),(SELECT count(*) FROM session_bindings)", [], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))).unwrap()
