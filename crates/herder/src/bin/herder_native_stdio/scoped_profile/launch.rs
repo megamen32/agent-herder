@@ -1,7 +1,28 @@
-use super::{adapter, browser_backend, bindings::{allowed_adapter_env, validate_browser_binding, validate_codex_native_binding, validate_native_browser}, trust::{invalid, trusted_executable}, types::OwnerProfile, OpenedOwner, Reader, THREAD_OWNER};
-use herder::{application::{scoped_stop::{ScopedAuthority, session_recovery::RecoveryRunner}, target_gate::acquire_pinned}, store::Writer};
+use super::{
+    adapter,
+    bindings::{
+        allowed_adapter_env, validate_browser_binding, validate_codex_native_binding,
+        validate_native_browser,
+    },
+    browser_backend, launch_decide,
+    trust::{invalid, trusted_executable},
+    types::OwnerProfile,
+    OpenedOwner, Reader, THREAD_OWNER,
+};
+use herder::{
+    application::{
+        scoped_stop::{session_recovery::RecoveryRunner, ScopedAuthority},
+        target_gate::acquire_pinned,
+    },
+    store::Writer,
+};
 use serde::Deserialize;
-use std::{fs::OpenOptions, io, os::unix::fs::{MetadataExt, OpenOptionsExt}, path::{Path, PathBuf}};
+use std::{
+    fs::OpenOptions,
+    io,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,28 +52,35 @@ pub fn open_http_owner(path: &Path) -> Result<OpenedOwner, Box<dyn std::error::E
 pub fn open_read_owner(path: &Path) -> Result<OpenedOwner, Box<dyn std::error::Error>> {
     open_bound_owner(path, false, false)
 }
-fn open_bound_owner(path: &Path, stdio: bool, restore_workspace: bool) -> Result<OpenedOwner, Box<dyn std::error::Error>> {
+fn open_bound_owner(
+    path: &Path,
+    stdio: bool,
+    restore_workspace: bool,
+) -> Result<OpenedOwner, Box<dyn std::error::Error>> {
     let (authority, profile, raw) = open_profile(path)?;
-    let mut owner = profile.owner.ok_or_else(invalid)?; owner.request_limit = herder::mcp::limits::resolve_limit(std::env::var("HERDER_OWNER_REQUEST_LIMIT").ok().as_deref(), owner.request_limit, 1, herder::mcp::transport::MAX_OWNER_REQUEST_LIMIT);
+    let mut owner = profile.owner.ok_or_else(invalid)?;
+    let raw_limit = std::env::var("HERDER_OWNER_REQUEST_LIMIT").ok();
+    owner.request_limit = launch_decide::request_limit(
+        raw_limit.as_deref(),
+        owner.request_limit,
+        herder::mcp::transport::MAX_OWNER_REQUEST_LIMIT,
+    );
     // Local Codex supplies this process-scoped identity to its stdio children.
     // A shared server uses an explicit trusted profile instead.
-    if stdio
-        && owner.caller_session.is_none()
-        && let Some(id) = std::env::var("CODEX_THREAD_ID").ok().filter(|s| {
-            s.len() == 36
-                && s.bytes().enumerate().all(|(i, b)| {
-                    if matches!(i, 8 | 13 | 18 | 23) {
-                        b == b'-'
-                    } else {
-                        b.is_ascii_hexdigit()
-                    }
-                })
-        })
-    {
+    let codex_thread_id = if stdio && owner.caller_session.is_none() {
+        std::env::var("CODEX_THREAD_ID").ok()
+    } else {
+        None
+    };
+    if let Some(id) = launch_decide::codex_thread_id(
+        stdio,
+        owner.caller_session.is_some(),
+        codex_thread_id.as_deref(),
+    ) {
         owner.caller_session = Some(herder::mcp::catalog::DeliveryPeer {
             host_id: owner.node.clone(),
             harness: THREAD_OWNER.into(),
-            native_session_id: id,
+            native_session_id: id.to_owned(),
         });
     }
     if owner
@@ -66,9 +94,10 @@ fn open_bound_owner(path: &Path, stdio: bool, restore_workspace: bool) -> Result
         )
         .into());
     }
-    if !browser_backend::matches_binding(&owner) || [&owner.principal, &owner.node, &owner.instance]
-        .iter()
-        .any(|s| s.is_empty() || s.len() > 4096 || s.chars().any(char::is_control))
+    if !browser_backend::matches_binding(&owner)
+        || [&owner.principal, &owner.node, &owner.instance]
+            .iter()
+            .any(|s| s.is_empty() || s.len() > 4096 || s.chars().any(char::is_control))
         || !owner.executable.is_absolute()
         || !owner.code_home.is_absolute()
         || !owner.cwd.is_absolute()
@@ -99,12 +128,11 @@ fn open_bound_owner(path: &Path, stdio: bool, restore_workspace: bool) -> Result
                 trusted_executable(script)?;
             }
         }
-        _ if caps.thread_binding && owner.ahap_script.is_none()
-                && owner.ahap_base_url.is_none()
-                && owner.ahap_env.is_empty() => {}
-        _ if caps.browser && owner.ahap_script.is_none() => {
-            validate_native_browser(&owner)?
-        }
+        _ if caps.thread_binding
+            && owner.ahap_script.is_none()
+            && owner.ahap_base_url.is_none()
+            && owner.ahap_env.is_empty() => {}
+        _ if caps.browser && owner.ahap_script.is_none() => validate_native_browser(&owner)?,
         _ if caps.http_binding && owner.ahap_script.is_none() && owner.ahap_base_url.is_some() => {
             trusted_executable(&owner.executable)?;
             let url = reqwest::Url::parse(owner.ahap_base_url.as_deref().ok_or_else(invalid)?)?;
@@ -128,7 +156,10 @@ fn open_bound_owner(path: &Path, stdio: bool, restore_workspace: bool) -> Result
             }
         }
         // A Rust runner executable with no script: the owner claims the writer lease for it.
-        _ if caps.lease_writer.is_some() && owner.ahap_script.is_none() && owner.ahap_base_url.is_none() => {
+        _ if caps.lease_writer.is_some()
+            && owner.ahap_script.is_none()
+            && owner.ahap_base_url.is_none() =>
+        {
             trusted_executable(&owner.executable)?;
             validate_adapter_env(&owner)?;
         }
@@ -136,7 +167,12 @@ fn open_bound_owner(path: &Path, stdio: bool, restore_workspace: bool) -> Result
             trusted_executable(&owner.executable)?;
             validate_adapter_env(&owner)?;
         }
-        _ if caps.http_binding || caps.thread_binding || caps.native_queue || caps.web_inventory || caps.browser => {
+        _ if caps.http_binding
+            || caps.thread_binding
+            || caps.native_queue
+            || caps.web_inventory
+            || caps.browser =>
+        {
             trusted_executable(&owner.executable)?;
             if !owner.ahap_script.as_ref().is_some_and(|p| p.is_absolute()) {
                 return Err(invalid().into());
@@ -205,9 +241,7 @@ fn open_bound_owner(path: &Path, stdio: bool, restore_workspace: bool) -> Result
         return Err(invalid().into());
     }
     if owner.browser_recovery.as_ref().is_some_and(|recovery| {
-        !caps.browser
-            || owner.ahap_script.is_some()
-            || !recovery.valid_for_browser()
+        !caps.browser || owner.ahap_script.is_some() || !recovery.valid_for_browser()
     }) {
         return Err(invalid().into());
     }
@@ -215,8 +249,15 @@ fn open_bound_owner(path: &Path, stdio: bool, restore_workspace: bool) -> Result
         super::workspace::restore(&owner.instance, &owner.cwd);
     }
     let fingerprint = super::fingerprint::fingerprint(&raw).ok();
-    let mut opened=OpenedOwner::new(authority, owner, profile.database, profile.gate, profile.generation).with_fingerprint(fingerprint);
-    opened.profile_path=Some(path.to_path_buf());
+    let mut opened = OpenedOwner::new(
+        authority,
+        owner,
+        profile.database,
+        profile.gate,
+        profile.generation,
+    )
+    .with_fingerprint(fingerprint);
+    opened.profile_path = Some(path.to_path_buf());
     Ok(opened)
 }
 /// A protected profile grants only exact existing native identities in its
@@ -246,7 +287,9 @@ pub(super) fn validate_existing_sessions(owner: &OwnerProfile) -> io::Result<()>
     }
     Ok(())
 }
-fn open_profile(path: &Path) -> Result<(ScopedAuthority, Profile, String), Box<dyn std::error::Error>> {
+fn open_profile(
+    path: &Path,
+) -> Result<(ScopedAuthority, Profile, String), Box<dyn std::error::Error>> {
     unsafe extern "C" {
         fn geteuid() -> u32;
     }
@@ -255,12 +298,7 @@ fn open_profile(path: &Path) -> Result<(ScopedAuthority, Profile, String), Box<d
     let canonical_parent = super::protected_read::protected_parent(path)?;
     let json = super::protected_read::read_protected(path, 16384)?;
     let p: Profile = serde_json::from_str(&json)?;
-    if p.database.parent() != Some(parent)
-        || p.gate.parent() != Some(parent)
-        || p.generation.is_empty()
-        || p.generation.len() > 4096
-        || p.generation.chars().any(char::is_control)
-    {
+    if !launch_decide::profile_shape_valid(parent, &p.database, &p.gate, &p.generation) {
         return Err(invalid().into());
     }
     let gm = std::fs::symlink_metadata(&p.gate)?;
@@ -272,12 +310,15 @@ fn open_profile(path: &Path) -> Result<(ScopedAuthority, Profile, String), Box<d
         .open(&p.database)?;
     let dm = database.metadata()?;
     let database_parent = p.database.parent().ok_or_else(invalid)?.canonicalize()?;
-    if database_parent != canonical_parent
-        || !dm.is_file()
-        || dm.uid() != uid
-        || dm.nlink() != 1
-        || dm.mode() & 0o077 != 0
-    {
+    if !launch_decide::database_metadata_valid(
+        &canonical_parent,
+        &database_parent,
+        dm.is_file(),
+        dm.uid(),
+        uid,
+        dm.nlink(),
+        dm.mode(),
+    ) {
         return Err(invalid().into());
     }
     // Protected ancestors prevent other UIDs from swapping the pathname while
@@ -290,15 +331,20 @@ fn open_profile(path: &Path) -> Result<(ScopedAuthority, Profile, String), Box<d
     let same = || -> io::Result<bool> {
         let pinned = database.metadata()?;
         let named = std::fs::symlink_metadata(&p.database)?;
-        Ok(pinned.is_file()
-            && named.is_file()
-            && pinned.dev() == dm.dev()
-            && pinned.ino() == dm.ino()
-            && named.dev() == dm.dev()
-            && named.ino() == dm.ino()
-            && named.nlink() == 1
-            && named.uid() == uid
-            && named.mode() & 0o077 == 0)
+        Ok(launch_decide::database_identity_valid(
+            pinned.is_file(),
+            named.is_file(),
+            pinned.dev(),
+            pinned.ino(),
+            named.dev(),
+            named.ino(),
+            dm.dev(),
+            dm.ino(),
+            named.nlink(),
+            named.uid(),
+            uid,
+            named.mode(),
+        ))
     };
     if !same()? {
         return Err(invalid().into());
@@ -310,20 +356,24 @@ fn open_profile(path: &Path) -> Result<(ScopedAuthority, Profile, String), Box<d
         |r| r.get(0),
     )?;
     let opened_metadata = std::fs::symlink_metadata(&opened_path)?;
-    if opened_metadata.dev() != dm.dev() || opened_metadata.ino() != dm.ino() {
+    if !launch_decide::opened_database_identity_matches(
+        opened_metadata.dev(),
+        opened_metadata.ino(),
+        dm.dev(),
+        dm.ino(),
+    ) {
         return Err(invalid().into());
     }
     Writer::validate_scoped_schema(&db)?;
     let row: (String, i64, i64, i64, i64) = db.query_row("SELECT generation,gate_device,gate_inode,database_device,database_inode FROM humanstop_authority WHERE singleton=1", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
-    if row
-        != (
-            p.generation.clone(),
-            gm.dev().try_into()?,
-            gm.ino().try_into()?,
-            dm.dev().try_into()?,
-            dm.ino().try_into()?,
-        )
-        || !same()?
+    if !launch_decide::authority_row_matches(
+        &row,
+        &p.generation,
+        gm.dev().try_into()?,
+        gm.ino().try_into()?,
+        dm.dev().try_into()?,
+        dm.ino().try_into()?,
+    ) || !same()?
     {
         return Err(invalid().into());
     }
@@ -335,19 +385,22 @@ fn open_profile(path: &Path) -> Result<(ScopedAuthority, Profile, String), Box<d
         authority = authority.with_caller_session(owner.caller_session.clone());
     }
     if let Some(owner) = &p.owner
-        && ((adapter(&owner.kind).browser && owner.ahap_script.is_none())
-            || (adapter(&owner.kind).thread_binding
-                && owner.fresh_remote_codex_authority
-                && owner.ahap_script.is_some()))
+        && launch_decide::migration_exemption_applies(
+            adapter(&owner.kind).browser,
+            adapter(&owner.kind).thread_binding,
+            owner.fresh_remote_codex_authority,
+            owner.ahap_script.is_some(),
+        )
     {
         match std::env::var("AGENT_HERDER_MIGRATION_NEW_AUTHORITIES") {
             Ok(raw) => {
                 let scopes: Vec<[String; 3]> = serde_json::from_str(&raw)?;
-                if scopes.iter().any(|[node, instance, generation]| {
-                    node == &owner.node
-                        && instance == &owner.instance
-                        && generation == &p.generation
-                }) {
+                if launch_decide::migration_scope_matches(
+                    &scopes,
+                    &owner.node,
+                    &owner.instance,
+                    &p.generation,
+                ) {
                     authority = authority.without_required_migration_epoch();
                 }
             }
