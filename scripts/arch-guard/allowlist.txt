@@ -51,3 +51,15 @@ generated/*
 # data bin/herder_opencode_read.rs: json!({"adapter":"rust-opencode-read","harness":"opencode","readOnly":true,"protocol":"v2","routes":{"sessionList":api.has_session_list,"sessionCreate":false,"eventStream":false}}),
 # RAG default selection
 # data rag/mod.rs: "harnesses":state["options"].get("harnesses").cloned().unwrap_or(json!({"codex":true,"zcode":true,"opencode":true})),
+# Shown product names of the plan providers, no branching on a harness.
+# data application/coordination/limit_board.rs: "codex" => "ChatGPT",
+# data application/coordination/limit_board.rs: "claude" => "Claude",
+# data application/coordination/limit_board.rs: "minimax" => "MiniMax",
+# A provider label written with a Codex reading, and the name of a cursor row.
+# data application/limit_history/parse.rs: provider: "codex".into(),
+# data application/limit_history/pass.rs: let key = "opencode".to_owned();
+# data application/account_use/read.rs: let own = if r.provider == "codex" { format!("codex@{}", r.reset_at) } else { r.account.clone() };
+# data application/account_use/read.rs: let size = worker_usage::tier("codex", plan).and_then(|tier| worker_usage::defaults("codex")[tier].as_f64());
+# data application/account_use/read.rs: ["codex", "claude", "glm", "minimax"].iter().find_map(|p| worker_usage::price(&prices, &format!("{p}/{model}")))
+# data application/limit_history/pass.rs: batch.requests.extend(used.as_ref().map(|s| request("codex", &state.session, s)));
+# data application/limit_history/pass.rs: batch.requests.extend(found.spent.iter().map(|(session, s)| request("opencode", session, s)));

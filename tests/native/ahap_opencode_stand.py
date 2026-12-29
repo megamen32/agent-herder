@@ -66,7 +66,7 @@ class RpcProcess:
             text=True, bufsize=1, env=env,
         )
         self.next_id = 0
-        self.buffer = ""
+        self.buffer = b""
 
     def request(self, method, params, timeout=RPC_TIMEOUT):
         if self.process.poll() is not None:
@@ -79,11 +79,11 @@ class RpcProcess:
         self.process.stdin.flush()
         deadline = time.monotonic() + timeout
         while True:
-            if "\n" in self.buffer:
-                line, self.buffer = self.buffer.split("\n", 1)
+            if b"\n" in self.buffer:
+                line, self.buffer = self.buffer.split(b"\n", 1)
                 if not line.strip():
                     continue
-                response = json.loads(line)
+                response = json.loads(line)  # whole lines only: a read may split a letter
                 if response.get("id") is None:  # progress/task notifications
                     continue
                 if response.get("id") != request_id:
@@ -98,7 +98,7 @@ class RpcProcess:
             if not chunk:
                 diagnostic = self.process.stderr.read(4096)
                 raise RuntimeError(f"native core closed stdout during {method}: {diagnostic[-2000:]}")
-            self.buffer += chunk.decode("utf-8")
+            self.buffer += chunk
 
     def preflight(self):
         return probe_native_tools(self)

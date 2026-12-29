@@ -466,3 +466,28 @@ async fn the_progress_board_reads_for_the_owner_and_passes_only_an_answer() {
     let unsigned = reqwest::Client::new().get(format!("{}/api/progress?tool=goal_list", machine.url)).send().await.unwrap();
     assert_eq!(unsigned.status(), 401);
 }
+
+/// «Сказать своё»: the owner's word reaches a branch of the plan and it needs a decision at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_owners_word_reaches_a_branch_and_makes_it_decide() {
+    let mut machine = Machine::new("machine-a");
+    machine.start(&sso().await, &"b".repeat(64), &[]);
+    machine.tool("goal_set", json!({"topic":"t","me":"a","id":"g","text":"Goal: grow","level":"goal","lead":"a"})).await;
+    machine.tool("goal_set", json!({"topic":"t","me":"a","id":"x","text":"Goal: try","parent":"g","size":"S"})).await;
+
+    let (status, said) = machine.post("/api/progress", json!({"topic":"t","id":"g","say":"Скорость важнее всего"})).await;
+    assert_eq!((status, &said["isError"]), (200, &json!(false)), "{said}");
+    let (_, list) = machine.get("/api/progress?tool=goal_list&arguments=%7B%22topic%22:%22t%22%7D").await;
+    let tasks = list["structuredContent"]["tasks"].as_array().cloned().unwrap_or_default();
+    let branch = tasks.iter().find(|task| task["id"] == "g").cloned().unwrap_or_default();
+    assert_eq!((&branch["need"], &branch["reason"]), (&json!("decide"), &json!("the owner said their word")), "{list}");
+    assert_eq!(branch["ownerSaid"], "Скорость важнее всего", "{branch}");
+    assert_eq!(branch["note"], "The owner's own words: Скорость важнее всего", "{branch}");
+
+    // An agent cannot pass its words off as the owner's, nor say them to an ordinary item.
+    let (_, forged) = machine.call_tool("goal_set", json!({"topic":"t","me":"a","id":"g","say":"мои слова"})).await;
+    assert_eq!(forged["structuredContent"]["code"], "say_owner_only", "{forged}");
+    let (_, leaf) = machine.post("/api/progress", json!({"topic":"t","id":"x","say":"слова"})).await;
+    assert_eq!(leaf["structuredContent"]["code"], "say_branch_only", "{leaf}");
+    assert_eq!(machine.post("/api/progress", json!({"topic":"t","id":"g"})).await.0, 400);
+}
