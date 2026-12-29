@@ -88,11 +88,19 @@ def launcher(config, extra=(), sso=False, stderr=None):
         environment["AGENT_HERDER_SSO_CHECK_URL"] = f"http://127.0.0.1:{sso_server.server_port}/check"
     with tempfile.TemporaryFile(mode="w+t") as child_stdout, tempfile.TemporaryFile(mode="w+t") as child_stderr, subprocess.Popen(args, stdout=child_stdout, stderr=subprocess.PIPE, text=True, env=environment) as child:
         line = ""
+        preamble = []
         drain = None
         try:
-            assert select.select([child.stderr], [], [], 20)[0], "startup timeout"
-            line = child.stderr.readline().strip()
-            assert "listening on " in line, line
+            # Admission logs can precede the listener: skip them inside the same 20 s window.
+            deadline = time.monotonic() + 20
+            while "listening on " not in line:
+                left = deadline - time.monotonic()
+                assert left > 0 and select.select([child.stderr], [], [], left)[0], \
+                    "startup timeout, stderr so far:\n" + "\n".join(preamble)
+                line = child.stderr.readline().strip()
+                if "listening on " not in line:
+                    preamble.append(line)
+                    assert line, "startup failed before listening, stderr so far:\n" + "\n".join(preamble)
             def drain_stderr():
                 for chunk in child.stderr:
                     child_stderr.write(chunk)
@@ -111,7 +119,7 @@ def launcher(config, extra=(), sso=False, stderr=None):
             out, err = child_stdout.read(), child_stderr.read()
             if (root/"windows.json").exists():
                 subprocess.run([root/"peer", "--timings"], input=err, text=True, check=True)
-            record(line + "\n" + out + err)
+            record("\n".join([*preamble, line]) + "\n" + out + err)
     if sso_server is not None:
         sso_server.shutdown()
         sso_server.server_close()

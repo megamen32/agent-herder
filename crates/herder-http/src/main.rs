@@ -249,11 +249,8 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         }
     }
     ownership.claim(&mut profiles)?;
-    let _rag_worker = if ownership.enabled() {
-        herder::rag::background::start(profile_paths.clone())
-    } else {
-        None
-    };
+    // The index worker has its own cross-process lock, not the adapter claim.
+    let _rag_worker = herder::rag::background::start(profile_paths.clone());
     let owner = profiles[0].owner.clone();
     if profiles.len() == 1 && watch.is_none() {
         if ownership.embedded_opencode() {
@@ -457,6 +454,9 @@ async fn serve_http<S: ServerHandler + 'static>(
             guard_sessions,
             auth_mode == "oauth",
         ));
+    if auth_mode == "oauth" && let Some(judge) = herder_http::next_steps::Judge::configured(Arc::new(wake_owners.clone())) {
+        routes = routes.merge(judge.routes().route_layer(middleware::from_fn_with_state(oauth.clone(), panel::human_question_owner)));
+    }
     if let Some(root) = web {
         if !root.join("index.html").is_file() {
             return Err("web root must contain built index.html".into());
@@ -587,6 +587,9 @@ async fn serve_http<S: ServerHandler + 'static>(
     };
     #[cfg(unix)]
     if let Some(store) = mailbox {
+        if let Some(dir) = store.root().parent() {
+            herder::application::limit_history::spawn(dir.to_path_buf());
+        }
         herder::application::limit_resets::spawn(store.clone());
         herder::application::lease_turn::spawn(store.clone());
         herder_http::telegram_mirror::spawn(wake_owners.clone());
