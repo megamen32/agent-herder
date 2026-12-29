@@ -118,6 +118,21 @@ fn native_cancel_or_process_close_retires_question_without_emitting_answer() {
 }
 
 #[test]
+fn a_report_of_lost_jobs_keeps_questions_open_and_the_real_result_closes_them() {
+    let sink=Stream::default();
+    let mut dispatcher=QuestionDispatcher::new(scope(),sink.clone()).unwrap();
+    // Claude Code 2.1.333 resumed after a former turn left a background command.
+    let lost=json!({"type":"result","subtype":"success","is_error":false,"num_turns":0,"result":"",
+        "session_id":"native-session","modelUsage":{},"origin":{"kind":"task-notification"}});
+    assert_eq!(observe(&mut dispatcher,&lost).unwrap(),ControlEvent::Other);
+    let pending=question(&mut dispatcher);
+    let real=json!({"type":"result","subtype":"success","result":"done","session_id":"native-session"});
+    assert_eq!(observe(&mut dispatcher,&real).unwrap(),ControlEvent::Closed);
+    assert_eq!(observe(&mut dispatcher,&request()),Err(QuestionError::Closed));
+    assert_eq!(dispatcher.decline(&scope(),&pending.id),Err(QuestionError::Closed));
+}
+
+#[test]
 fn malformed_ambiguous_and_replayed_shape_is_never_an_actionable_answer() {
     for mutate in [
         ("duplicate",json!("Choose a format?")),
@@ -224,4 +239,16 @@ fn native_cancel_after_write_never_accepts_late_tool_result_as_resolution() {
     assert_eq!(observe(&mut dispatcher,&cancelled).unwrap(),ControlEvent::NativeCancelled(pending.id));
     assert_eq!(observe(&mut dispatcher,&exact_readback()).unwrap(),ControlEvent::Other);
     assert_eq!(sink.frames().len(),1);
+}
+
+#[test]
+fn only_a_result_of_task_notification_reports_lost_jobs() {
+    for (frame, expected) in [
+        (json!({"type":"result","result":"","origin":{"kind":"task-notification"}}), true),
+        (json!({"type":"result","result":"done"}), false),
+        (json!({"type":"result","origin":{"kind":"user"}}), false),
+        (json!({"type":"system","origin":{"kind":"task-notification"}}), false),
+    ] {
+        assert_eq!(lost_jobs_report(&frame), expected, "{frame}");
+    }
 }

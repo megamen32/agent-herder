@@ -10,6 +10,23 @@ pub(in crate::application::coordination) struct Slots {
     refused: Vec<Refused>,
     /// Topic and key of the items whose worker has answered: only the checks of the PR are awaited.
     answered: BTreeSet<(String, String)>,
+    /// Unix seconds of the decision.
+    now: i64,
+}
+
+/// Over this share of its short (5 h) window an account takes no new item, so that the work
+/// already running there and the owner's own chats get to the end of the window.
+const SHORT_WINDOW_FULL: f64 = 90.;
+/// A reading of the short window older than this says nothing any more.
+const SHORT_WINDOW_FRESH_S: i64 = 900;
+
+/// Whether an account has nearly used its short window. The week does not count: it may be used
+/// up. An unknown, stale or already reset window counts as free.
+fn nearly_used(account: &Value, now: i64) -> bool {
+    let session = &account["session"];
+    let fresh = session["seenAt"].as_i64().is_some_and(|seen| (0..=SHORT_WINDOW_FRESH_S).contains(&(now - seen)));
+    let before_reset = session["resetAt"].as_i64().is_none_or(|reset| reset > now);
+    fresh && before_reset && session["used"].as_f64().is_some_and(|used| used > SHORT_WINDOW_FULL)
 }
 
 /// How long a place whose provider refused the sign-in is passed over.
@@ -122,7 +139,7 @@ impl Slots {
             .iter()
             .map(|(id, n)| (id.clone(), n.get()))
             .collect();
-        Self { limits, left, refused: Vec::new(), answered: BTreeSet::new() }
+        Self { limits, left, refused: Vec::new(), answered: BTreeSet::new(), now: 0 }
     }
 
     /// Reads which places refused the sign-in lately; `fitting` passes them over.
@@ -158,7 +175,7 @@ impl Slots {
         jobs: Option<&crate::application::automation_jobs::JobRegistry>,
         now: i64,
     ) -> std::io::Result<Self> {
-        let mut slots = Self::new(models, limits);
+        let mut slots = Self { now: now / 1000, ..Self::new(models, limits) };
         let Some(jobs) = jobs else {
             return Ok(slots);
         };
@@ -202,15 +219,20 @@ impl Slots {
     }
 
     /// The places whose account has room and whose sign-in was not refused lately, in their order.
-    /// Members of the mail have no account, but may all be busy, so models alone hold the item back.
+    /// An account at its parallel limit or with a nearly used short window has no room. Members of
+    /// the mail have no account, but may all be busy, so models alone hold the item back.
     pub(in crate::application::coordination) fn fitting(&self, route: Vec<Place>) -> Option<Vec<Place>> {
         let modelled = |route: &[Place]| route.iter().any(|place| place.members.is_empty());
         let had = modelled(&route);
         let left: Vec<Place> = route
             .into_iter()
             .filter(|place| {
-                keys(&self.limits, place.model.as_deref()).all(|id| self.left.get(id) != Some(&0))
-                    && !self.refused.iter().any(|refusal| refusal.holds(place))
+                let model = place.model.as_deref();
+                let room = |id: &String| {
+                    let account = &self.limits[model.unwrap_or_default()]["accounts"][id];
+                    self.left.get(id) != Some(&0) && !nearly_used(account, self.now)
+                };
+                keys(&self.limits, model).all(room) && !self.refused.iter().any(|refusal| refusal.holds(place))
             })
             .collect();
         (!left.is_empty() && (modelled(&left) || !had)).then_some(left)
@@ -322,6 +344,32 @@ mod tests {
             let asks = current(std::iter::once(&run));
             assert_eq!(asks[&("a", "One")].answered, wanted, "{name}");
             assert_eq!(answered(&asks).contains(&("a".into(), "one".into())), wanted, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_nearly_used_short_window_gives_the_item_to_the_next_place() {
+        let now = 1_000_000;
+        let session = |used: f64, reset: Option<i64>, seen: Option<i64>| json!({"session": {"used": used, "resetAt": reset, "seenAt": seen}});
+        let free = json!({});
+        let at = |used| session(used, Some(now + 3600), Some(now - 60));
+        let week_full = json!({"weekLeft": 0.0, "session": {"used": 10.0, "resetAt": now + 3600, "seenAt": now - 60}});
+        let route = ["p/a", "q/b"];
+        for (name, first, second, wanted) in [
+            ("under", at(89.), free.clone(), Some(vec!["p/a", "q/b"])),
+            ("over", at(91.), free.clone(), Some(vec!["q/b"])),
+            ("reset already past", session(99., Some(now - 1), Some(now - 60)), free.clone(), Some(vec!["p/a", "q/b"])),
+            ("reset unknown", session(91., None, Some(now - 60)), free.clone(), Some(vec!["q/b"])),
+            ("unknown", free.clone(), free.clone(), Some(vec!["p/a", "q/b"])),
+            ("never seen", session(99., Some(now + 3600), None), free.clone(), Some(vec!["p/a", "q/b"])),
+            ("stale", session(99., Some(now + 3600), Some(now - SHORT_WINDOW_FRESH_S - 1)), free.clone(), Some(vec!["p/a", "q/b"])),
+            ("only the week full", week_full, free.clone(), Some(vec!["p/a", "q/b"])),
+            ("two accounts over", at(91.), at(95.), None),
+            ("two accounts, the second over", at(50.), at(95.), Some(vec!["p/a"])),
+        ] {
+            let limits = json!({"p/a": {"accounts": {"one": first}}, "q/b": {"accounts": {"two": second}}});
+            let slots = Slots { limits, now, ..Slots::default() };
+            assert_eq!(slots.fitting(places(&route)), wanted.map(|w| places(&w)), "{name}");
         }
     }
 

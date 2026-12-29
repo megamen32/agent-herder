@@ -35,7 +35,7 @@ fn begins(whole: &str, part: &str) -> bool {
 }
 
 /// The account of an instance and model; the most exact place wins.
-fn account<'a>(models: &'a WorkerModels, instance: &str, model: Option<&str>) -> Option<&'a str> {
+pub(super) fn account<'a>(models: &'a WorkerModels, instance: &str, model: Option<&str>) -> Option<&'a str> {
     let place = model.map_or(instance.to_owned(), |model| format!("{instance}/{model}"));
     models.account_places.iter()
         .flat_map(|(account, places)| places.iter().map(move |known| (known, account)))
@@ -44,7 +44,7 @@ fn account<'a>(models: &'a WorkerModels, instance: &str, model: Option<&str>) ->
         .map(|(_, account)| account.as_str())
 }
 
-fn service(account: &str) -> &str {
+pub(super) fn service(account: &str) -> &str {
     account.split_once('/').map_or(account, |(service, _)| service)
 }
 

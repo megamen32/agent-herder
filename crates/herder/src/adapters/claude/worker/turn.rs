@@ -124,7 +124,7 @@ fn a_killed_cli_is_cut_and_a_crashed_one_unknown() {
 /// A CLI that lost background jobs with its former process first reports them,
 /// as an empty turn of its own. The answer to our prompt comes after it.
 fn only_lost_jobs(outcome: &Outcome, v: &Value) -> bool {
-    *outcome == Outcome::Unknown && v["origin"]["kind"] == "task-notification"
+    *outcome == Outcome::Unknown && crate::adapters::claude::native_questions::lost_jobs_report(v)
 }
 
 #[test]
