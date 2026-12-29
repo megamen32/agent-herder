@@ -17,6 +17,7 @@ pub mod owner_binding;
 mod span;
 mod times;
 mod web;
+pub use web::questions::web_questions;
 pub(super) mod worker;
 #[cfg(test)]
 pub(crate) use web::limit::observation as limit_observation;

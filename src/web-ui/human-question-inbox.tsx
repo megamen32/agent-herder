@@ -1,6 +1,6 @@
 import * as React from "react";
 import { HumanQuestionPush } from "./human-question-push.js";
-import { commonFields, pendingQuestions, questionText, type HumanQuestion } from "./human-question-inbox-model.mjs";
+import { claudeWebLink, commonFields, pendingQuestions, questionText, type HumanQuestion } from "./human-question-inbox-model.mjs";
 import { sessionAddress } from "./session-sidebar.js";
 import "./human-question-inbox.css";
 
@@ -100,13 +100,16 @@ export function HumanQuestionInbox({request}: {request: Request}) {
     {!loading && selected && !rows.some(q=>q.id===selected) && <p role="status">Вопрос из уведомления сейчас не найден. Возможно, на него уже ответили или источник недоступен.</p>}
     {rows.map(q=>{
       const session=q.session;
-      const link=session?.hostId && session.harness && session.nativeSessionId
-        ? window.location.pathname+sessionAddress(session.harness+":"+session.nativeSessionId,session.hostId) : undefined;
+      const web=claudeWebLink(q);
+      const link=web ?? (session?.hostId && session.harness && session.nativeSessionId
+        ? window.location.pathname+sessionAddress(session.harness+":"+session.nativeSessionId,session.hostId) : undefined);
       return <article className={`question-card${selected===q.id?" question-selected":""}`} id={"question-"+q.id} key={q.id}>
         <div className="question-source">{names[q.source]}{session ? ` · ${session.hostId}` : ""}</div>
         {q.title && <h3>{q.title}</h3>}
         {link && <a className="quiet-button" href={link}>Открыть исходную сессию</a>}
-        <QuestionForm q={q} request={request} refresh={refresh} disabled={!!error}/>
+        {web ? commonFields({...q,read_only:false}).map(f=><div key={f.id}><p>{f.question}</p>
+          <ul>{f.options.map((o,i)=><li key={i}>{o.label}{o.description && ` — ${o.description}`}</li>)}</ul></div>)
+          : <QuestionForm q={q} request={request} refresh={refresh} disabled={!!error}/>}
       </article>;
     })}
   </div>;
