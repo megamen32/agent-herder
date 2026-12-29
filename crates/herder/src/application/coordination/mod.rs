@@ -51,6 +51,11 @@ pub mod mailbox_wake;
 pub(crate) mod newcomers;
 pub mod offers;
 pub mod memory_check;
+pub mod model_results;
+#[cfg(unix)]
+pub mod model_results_read;
+#[cfg(test)]
+mod model_results_tests;
 pub mod notes;
 #[cfg(unix)]
 pub mod project_memory;

@@ -361,6 +361,15 @@ pub fn attach(value: &mut Value, rows: &[Value], days: u8) {
         );
     }
 }
+/// The report of the last 7 days for these chats alone, as the page reads it:
+/// the results per model price their tries with it.
+pub fn for_sessions(store: &ChannelStore, sessions: &[String]) -> Value {
+    let Some(home) = std::env::home_dir() else {
+        return json!({"error":"home unavailable"});
+    };
+    let rows: Vec<Value> = sessions.iter().map(|id| json!({"id": id})).collect();
+    priced_report(&home, store.root(), &rows, chrono::Utc::now().timestamp(), 7, super::prices(store.root()))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
