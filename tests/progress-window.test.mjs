@@ -144,7 +144,7 @@ test("statuses, measures and counts in plain Russian", () => {
   assert.equal(tree.statusOf(task("s", { state: "blocked" })), "застряло");
   assert.equal(tree.measureText({ what: "время ответа", now: "3 мин" }), "время ответа: ? → 3 мин → ?");
   assert.equal(tree.measureText(undefined), "");
-  assert.equal(tree.countsText({ open: 0, active: 1, stuck: 2, done: 0 }), "в работе 1, в очереди 0, готово 0, застряло 2");
+  assert.equal(tree.countsText({ open: 0, active: 1, stuck: 2, done: 0 }), "в работе 1, застряло 2", "no zeros");
   assert.equal(tree.countsText(undefined), "");
   assert.equal(tree.titleOf(task("t", { text: "Goal: сделать\nподробно" })), "сделать");
 });

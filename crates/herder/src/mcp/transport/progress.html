@@ -48,8 +48,9 @@ ol li:last-child::before{display:none}
 .gauge{margin-top:8px;font-size:13px;color:var(--dim)}.gauge .what{font-size:13px}
 .bar{position:relative;height:6px;margin:9px 6px 5px 0;border-radius:3px;background:var(--line)}.bar i{position:absolute;inset:0 auto 0 0;border-radius:3px;background:var(--ok)}
 .bar::after{content:"";position:absolute;top:-3px;left:var(--at);width:12px;height:12px;margin-left:-4px;border-radius:50%;background:var(--ok);border:2px solid var(--panel)}
-.ends{display:flex;justify-content:space-between;gap:12px}.ends b{color:var(--ink)}.ends span:first-child{white-space:nowrap}.ends span:last-child{text-align:right}
+.ends{display:flex;justify-content:space-between;gap:12px}.ends span:first-child{white-space:nowrap}.ends span:last-child{text-align:right}
 .dots,.legend{display:flex;flex-wrap:wrap;gap:5px;margin-top:9px}.dots .mark{margin:0}.legend{gap:6px 16px;font-size:14px;color:var(--dim);margin:0 0 12px}.legend span{display:inline-flex;gap:6px;align-items:center}.legend .mark{margin:0}
+.open>.gauge .two{display:block}.gauge b{color:var(--ink)}
 .more{margin-top:10px;padding-top:8px;border-top:1px solid var(--line)}
 .leaf{display:flex;gap:8px;align-items:flex-start;width:100%;min-height:28px;padding:3px 4px;border:0;background:none;text-align:left;font-size:14px;line-height:1.35}.leaf .warn{flex:none}
 .all{min-height:32px;font-size:14px;padding:0 10px;color:var(--dim)}.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
@@ -188,7 +189,7 @@ function numberOf(text) {
   const whole = m[4] ? 100 : Number(m[3]) || 0;
   return { value: whole ? value / whole : value, share: whole > 0 };
 }
-const brief = text => { const s = String(text || "").trim().replace(/^(.*?\d.*?),\s.*$/, "$1").split(/[(;]/)[0].trim(); return s.length > 34 ? s.slice(0, 33).trimEnd() + "…" : s; };
+const brief = text => { const s = String(text || "").trim().replace(/^(.*?\d.*?),\s.*$/, "$1").split(/[(;]/)[0].trim(); return s.length > 90 ? s.slice(0, 89).trimEnd() + "…" : s; };
 /* Где замер стоит на пути от начала к цели, 0..1; null, если этого не сосчитать. */
 function gauge(m) {
   if (!m || !["start", "now", "target"].some(k => m[k])) return null;
@@ -214,8 +215,7 @@ function legendOf(n) {
 }
 function countsText(c) {
   if (!c) return "";
-  const n = k => Number(c[k]) || 0;
-  return `в работе ${n("active")}, в очереди ${n("open")}, готово ${n("done")}` + (n("stuck") ? `, застряло ${n("stuck")}` : "");
+  return [["active", "в работе"], ["open", "в очереди"], ["done", "готово"], ["stuck", "застряло"]].filter(([k]) => Number(c[k]) > 0).map(([k, word]) => word + " " + c[k]).join(", ");
 }
 /* Как у пастуха: неизвестный родитель или круг ничего не держат. */
 function plan(tasks, project) {
@@ -405,7 +405,9 @@ const gaugeOf = g => {
   if (g.what) { const w = el("div", "what two", g.what); w.title = g.what; box.append(w); }
   if (g.at !== null) { const bar = el("div", "bar"), done = el("i"); bar.style.setProperty("--at", g.at * 100 + "%"); done.style.width = g.at * 100 + "%"; bar.append(done); box.append(bar); }
   now.append("сейчас ", el("b", "", g.now || g.start || "не считали"));
-  ends.append(now, el("span", "", "цель " + (g.target || "не названа"))); box.append(ends);
+  /* Полоска идёт от начала к цели, поэтому начало подписано. */
+  if (g.at !== null) { box.lastChild.before(now); ends.append(el("span", "", "было " + g.start)); } else ends.append(now);
+  ends.append(el("span", "", "цель: " + (g.target || "не названа"))); box.append(ends);
   return box;
 };
 const toggles = (button, key, apply) => {
@@ -428,7 +430,7 @@ const knot = (n, cls, onOpen = () => {}) => {
   }
   [n.status[0].toUpperCase() + n.status.slice(1) + (n.counts ? ": " + n.counts : ""), n.measure, n.note && "Решение: " + n.note].filter(Boolean).forEach(text => more.append(el("p", "what", text)));
   more.append(sayTo(n)); box.append(more);
-  toggles(face, n.key, open => { more.hidden = !open; onOpen(open); });
+  toggles(face, n.key, open => { more.hidden = !open; box.classList.toggle("open", open); onOpen(open); });
   return box;
 };
 const SHOWN = 6;
