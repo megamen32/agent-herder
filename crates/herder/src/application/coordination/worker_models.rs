@@ -7,6 +7,7 @@ use super::channel::{Size, topic_for_workspace};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub mod allowed;
 #[cfg(unix)]
 mod newer;
 #[cfg(unix)]
@@ -38,6 +39,10 @@ pub struct WorkerModels {
     pub planner: Option<bool>,
     #[serde(default)]
     pub accounts: BTreeMap<String, BTreeMap<String, String>>,
+    /// The places of each account, written `service/name`: an instance, or an
+    /// instance and the start of a model id, or a member of the mail.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", rename = "accountPlaces")]
+    pub account_places: BTreeMap<String, Vec<String>>,
     /// Inactive workflow-created chats to archive after this many minutes; zero disables it.
     #[serde(default, skip_serializing_if = "is_zero", rename = "archiveAfterMinutes")]
     pub archive_after_minutes: u64,
@@ -95,6 +100,14 @@ pub struct Project {
     /// Parts of model names this project does not use, e.g. `GPT`.
     #[serde(default)]
     pub without: Vec<String>,
+    /// The only accounts of their services this project may use, in every
+    /// harness (`allowed`). Empty: any.
+    #[serde(rename = "onlyAccounts", skip_serializing_if = "Vec::is_empty")]
+    pub only_accounts: Vec<String>,
+    /// Other folders and repositories that belong to it, by name: `onlyAccounts`
+    /// holds there as well.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<String>,
     /// The folder its workers start in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
@@ -102,7 +115,7 @@ pub struct Project {
 
 impl Default for Project {
     fn default() -> Self {
-        Self { planner: None, account: None, hand_out: true, parallel: None, sizes: Lists::default(), without: vec![], folder: None }
+        Self { planner: None, account: None, hand_out: true, parallel: None, sizes: Lists::default(), without: vec![], only_accounts: vec![], parts: vec![], folder: None }
     }
 }
 
@@ -126,7 +139,7 @@ impl Default for WorkerModels {
             (Size::M, list(&["ChatGPT Dot", "ChatGPT Instant", "GPT Astra", "GPT Luna", "GLM 5.4", "Claude Sonnet", "GPT Terra"])),
             (Size::L, list(&["GPT Astra", "MiniMax M4", "Claude Sonnet"])),
         ];
-        Self { planner: None, accounts: BTreeMap::new(), account_parallel: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new(), notes: BTreeMap::new() }
+        Self { planner: None, accounts: BTreeMap::new(), account_places: BTreeMap::new(), account_parallel: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new(), notes: BTreeMap::new() }
     }
 }
 
@@ -181,7 +194,7 @@ pub fn tidy(models: WorkerModels) -> WorkerModels {
     let mut sizes = WorkerModels::default().sizes;
     sizes.extend(lists(models.sizes));
     let projects = models.projects.into_iter().filter_map(|(name, project)| {
-        let project = Project { planner: project.planner, account: filled(project.account), hand_out: project.hand_out, parallel: project.parallel.map(|n| n.max(1)), sizes: lists(project.sizes), without: names(project.without), folder: filled(project.folder) };
+        let project = Project { planner: project.planner, account: filled(project.account), hand_out: project.hand_out, parallel: project.parallel.map(|n| n.max(1)), sizes: lists(project.sizes), without: names(project.without), only_accounts: names(project.only_accounts), parts: names(project.parts.iter().filter_map(|part| topic_for_workspace(part)).collect()), folder: filled(project.folder) };
         (project != Project::default()).then_some((topic_for_workspace(&name)?, project))
     });
     let places = models.places.into_iter().filter_map(|(name, place)| {
@@ -192,7 +205,7 @@ pub fn tidy(models: WorkerModels) -> WorkerModels {
         };
         Some((one_line(&name), place)).filter(|(name, _)| !name.is_empty())
     });
-    WorkerModels { planner: models.planner, accounts: models.accounts, account_parallel: models.account_parallel, archive_after_minutes: models.archive_after_minutes, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes) }
+    WorkerModels { planner: models.planner, accounts: models.accounts, account_places: models.account_places.into_iter().map(|(account, places)| (one_line(&account), names(places))).collect(), account_parallel: models.account_parallel, archive_after_minutes: models.archive_after_minutes, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes) }
 }
 
 /// Where herder can start an item given to these models, in their order.
@@ -222,7 +235,11 @@ pub fn project_route(models: &WorkerModels, topic: &str, names: &[String]) -> Ve
     let alias = models.projects.get(topic).and_then(|p| p.account.as_deref());
     route(models, names).into_iter().cloned().map(|mut place| {
         place.model = place.model.map(|m| account_model(&models.accounts, alias, &m));
+        place.members.retain(|member| allowed::takes(models, topic, member, None));
         place
+    }).filter(|place| match place.instance.as_str() {
+        "" => !place.members.is_empty(),
+        instance => allowed::takes(models, topic, instance, place.model.as_deref()),
     }).collect()
 }
 

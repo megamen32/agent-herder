@@ -10,11 +10,12 @@ type Lists = Partial<Record<Size, Levels>>;
 function pack(groups: string[][]): Levels {
   return groups.filter(group => group.length).map(group => group.length === 1 ? group[0] : group);
 }
-type Project = { account?: string; sizes: Lists; folder?: string; handOut?: boolean; planner?: boolean; parallel?: number; without?: string[] };
+type Project = { account?: string; sizes: Lists; folder?: string; handOut?: boolean; planner?: boolean; parallel?: number; without?: string[]; onlyAccounts?: string[]; parts?: string[] };
 // A place names an instance or members of the mail (Dots that take work by letter), never both.
 type Place = { instance?: string; model?: string; members?: string[] };
 type Models = {
   accounts?: Record<string, Record<string, string>>;
+  accountPlaces?: Record<string, string[]>;
   accountParallel?: Record<string, number>;
   sizes: Lists; off?: string[]; parallel?: number; archiveAfterMinutes?: number; planner?: boolean;
   accountPlans?: Record<string, string>; planSizes?: Record<string, Record<string, number>>;
@@ -208,6 +209,29 @@ export function accountRows(limits: Record<string, Limit>, limited: string[]): {
     .sort((a, b) => a.title.localeCompare(b.title));
 }
 
+/** `gpt/pro100` as the owner says it. */
+export const accountTitle = (account: string) => {
+  const [service, ...name] = account.split("/");
+  const known: Record<string, string> = { gpt: "GPT", claude: "Claude", glm: "GLM" };
+  return [known[service] ?? service, ...name].join(" ");
+};
+
+function onlyAccounts({ name, project, accounts, update }: { name: string; project: Project; accounts: string[]; update: (patch: Partial<Project>) => void }) {
+  const only = project.onlyAccounts ?? [];
+  const shown = [...new Set([...accounts, ...only])];
+  if (!shown.length) return null;
+  return <details open={only.length > 0}><summary>{only.length ? `Только аккаунты: ${only.map(accountTitle).join(", ")}` : "Аккаунты: любые"}</summary>
+    <div className="worker-line">{shown.map(account => <label key={account}><input type="checkbox"
+      aria-label={`Только ${accountTitle(account)}: ${name}`} checked={only.includes(account)}
+      onChange={() => update({ onlyAccounts: toggle(only, account) })} />{accountTitle(account)}</label>)}
+      <label>Входит в проект<input aria-label={`Входит в проект: ${name}`} placeholder="Папки и репозитории через запятую"
+        defaultValue={project.parts?.join(", ") ?? ""}
+        onChange={event => update({ parts: event.target.value.split(",").map(item => item.trim()).filter(Boolean) })} /></label>
+    </div>
+    <small>Отмеченный аккаунт запрещает проекту остальные аккаунты того же сервиса во всех программах: чат не создастся, новое сообщение не уйдёт.</small>
+  </details>;
+}
+
 export function Editor(props: Props) {
   const { models, change, knownProjects = {} } = props;
   const { projects, places } = models;
@@ -273,6 +297,7 @@ export function Editor(props: Props) {
             })}
           </select>
         </label>
+        {onlyAccounts({ name, project, accounts: Object.keys(models.accountPlaces ?? {}), update })}
         <details><summary>Свои модели</summary>
           <div className="worker-line">
             <label>Папка<input aria-label={`Папка: ${name}`} value={project.folder ?? ""} placeholder={found?.folder ?? ""}

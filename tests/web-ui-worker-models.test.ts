@@ -203,3 +203,15 @@ test("a note is edited under the places only for listed names without a place", 
   expect(change).toHaveBeenLastCalledWith({ ...models, notes: { A: "Только вручную" } });
   expect(find(editor, "Заметка: A").maxLength).toBe(200);
 });
+
+test("a project names the only accounts it takes", () => {
+  const change = vi.fn();
+  const draft = { ...models, accountPlaces: { "gpt/one": ["codex"], "gpt/two": ["oc"] }, projects: { app: { sizes: {}, onlyAccounts: ["gpt/one"] } } };
+  const page = Editor({ models: draft, change, limits: {} });
+  find(page, "Только GPT two: app").onChange();
+  expect(change.mock.calls[0][0].projects.app.onlyAccounts).toEqual(["gpt/one", "gpt/two"]);
+  find(page, "Входит в проект: app").onChange({ target: { value: "a, ,b" } });
+  expect(change.mock.calls[1][0].projects.app.parts).toEqual(["a", "b"]);
+  expect(renderToStaticMarkup(page)).toContain("Только аккаунты: GPT one");
+  expect(renderToStaticMarkup(Editor({ models, change, limits: {} }))).not.toContain("Аккаунты: любые");
+});
