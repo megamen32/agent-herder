@@ -46,7 +46,7 @@ use herder::{
 use herder::{application::scoped_stop::attribution::{AttributionRecord, Scope, scope_address, selected}, mcp::catalog::DeliveryPeer};
 #[path = "owner_reads/callback_status.rs"]
 mod callback_status;
-pub(super) use callback_status::status_from_session;
+pub(super) use callback_status::{observe as with_callbacks, status_from_session};
 #[path = "owner_children.rs"]
 mod owner_children;
 #[path = "owner_started_by.rs"]

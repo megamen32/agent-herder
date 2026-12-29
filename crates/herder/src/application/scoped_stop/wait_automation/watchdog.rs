@@ -201,13 +201,20 @@ impl WaitAutomationApplication {
             }
             auto_continue::save(writer, &scope, &session.0, s, now)
         };
+        let rules = crate::domain::continue_rules::rules(
+            crate::adapters::ahap_dispatch::manifest::caps(self.source.harness()).one_continue_in_a_row,
+            w.auto.max,
+            true,
+        );
         let turn = Turn {
             scope: scope.clone(),
             session: session.0.clone(),
             revision,
             now,
             interval,
-            max: w.auto.max,
+            max: rules.max,
+            unmarked: rules.continue_unmarked,
+            stalls: rules.max_stalled,
         };
         let enabled;
         let mut again = None;
