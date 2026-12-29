@@ -108,11 +108,19 @@ export function fresh(read: any, had: string | undefined): { id: string; text: s
 }
 
 const why = (error: unknown) => String((error as Error)?.message ?? error).slice(0, 300);
+// Pure: what the model hears of a step that did not end well.
+export const failed = (error: string) => error.includes("workflow_call_cut")
+  ? "cut off, it may have happened or not: compare with the page below before you do it again" : `did not work, ${error}`;
 const value = (got: any) => typeof got === "string" ? JSON.parse(got) : got;
 const list = (got: any) => Array.isArray(got) ? got : got?.tabs ?? got?.value ?? [];
 
-async function tool(target: string, name: string, args: unknown) {
-  const got = value(await mcp(target, name, args));
+// A restart of herder can cut a call. Reading the page or the panel again does no harm; a step on the page is
+// never repeated: the model gets a new look at the page and sees itself whether it happened.
+type Cut = { onCut: "repeat" | "throw" };
+const again: Cut = { onCut: "repeat" };
+
+async function tool(target: string, name: string, args: unknown, cut?: Cut) {
+  const got = value(await mcp(target, name, args, cut));
   // GPT Admin keeps an answer over 64 KB for itself and hands out a note about it instead.
   if (got?.name === "exec-result" && got.expand) throw Error(`the answer of ${name} was too big (${got.bytes} bytes)`);
   return got;
@@ -125,16 +133,16 @@ async function keyed(name: string, args: { request_key: string; [more: string]: 
 
 // Answers when somebody has written in any browser of the machine, or with nothing after waitMs; no polling there.
 async function written(target: string, waitMs: number): Promise<Found[]> {
-  return (await tool(target, "browser_chat", { action: "wait", waitMs })).requests.map((r: Row) => ({ ...r, target }));
+  return (await tool(target, "browser_chat", { action: "wait", waitMs }, again)).requests.map((r: Row) => ({ ...r, target }));
 }
 
 async function look(f: Found, skip: number): Promise<Page | null> {
   const tab = { browserId: f.browserId, tabId: f.tabId };
   // While a page is loading it cannot be read for a moment.
   for (let left = 3; left > 0; left--) try {
-    const snap = await tool(f.target, "browser_dom_snapshot", { ...tab, interactiveOnly: true, limit: CONTROLS, maxText: 90 });
+    const snap = await tool(f.target, "browser_dom_snapshot", { ...tab, interactiveOnly: true, limit: CONTROLS, maxText: 90 }, again);
     // 28000 letters of two bytes just fit into the 64 KB that GPT Admin passes on.
-    const content = await tool(f.target, "browser_content", { ...tab, kind: "page", format: "text", maxChars: 28000 }).catch(() => ({}));
+    const content = await tool(f.target, "browser_content", { ...tab, kind: "page", format: "text", maxChars: 28000 }, again).catch(() => ({}));
     const text = dense(String(content.text ?? content.content ?? ""));
     return { url: snap.url, title: snap.title, controls: controls(snap.nodes ?? []), text: text.slice(skip, skip + TEXT), more: text.length > skip + TEXT, cut: content.truncated === true };
   } catch (error) {
@@ -173,7 +181,7 @@ async function talk(seat: Seat, accounts: string[], prompt: string, key: string)
 async function serve(f: Found, args: Args): Promise<unknown> {
   // Two runs may see the same message: the first to write its name here has it.
   try { await state.set(`taken:${f.messageId}`, f.createdAt, { expectedRevision: 0 }); } catch { return "taken by another run"; }
-  const chat = (action: string, more = {}) => tool(f.target, "browser_chat", { browserId: f.browserId, messageId: f.messageId, action, ...more });
+  const chat = (action: string, more = {}) => tool(f.target, "browser_chat", { browserId: f.browserId, messageId: f.messageId, action, ...more }, again);
   const tab = { browserId: f.browserId, tabId: f.tabId };
   const answer = async (text: string) => { await chat("reply", { text, replyId: `herder:${f.messageId}` }); return text; };
   await chat("claim", { includeContent: false });
@@ -214,12 +222,12 @@ async function serve(f: Found, args: Args): Promise<unknown> {
         if (action.do === "read") { next = skip + TEXT; did.push("read: the next part is below"); continue; }
         const plan = call(action, page?.controls ?? []);
         if ("no" in plan) { did.push(`${name}: ${plan.no}`); break; }
-        try { await tool(f.target, plan.tool, { ...tab, ...plan.args }); did.push(`${name}: done`); }
-        catch (error) { did.push(`${name}: did not work, ${why(error)}`); break; }
+        try { await tool(f.target, plan.tool, { ...tab, ...plan.args }, { onCut: "throw" }); did.push(`${name}: done`); }
+        catch (error) { did.push(`${name}: ${failed(why(error))}`); break; }
       }
       history.push(...did);
       if (later) did.push(`${later} more not done: the page may have changed, choose again from the new list`);
-      if (did.some(line => line.endsWith(": done"))) await sleep(1500);
+      if (did.some(line => line.endsWith(": done") || line.includes(": cut off"))) await sleep(1500);
       skip = next;
       page = await look(f, skip);
       prompt = after(did, page, left - 1);
