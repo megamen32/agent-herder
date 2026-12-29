@@ -60,7 +60,9 @@ pub fn settings_view() -> Value {
     let state = settings();
     let active = migration_active(&state);
     #[cfg(unix)]
-    let background = background::Budget::configured().is_some();
+    let switch = indexing::background_enabled();
+    #[cfg(unix)]
+    let background = switch && background::Budget::from_state(&state).is_some();
     #[cfg(not(unix))]
     let background = false;
     let mut run = state
@@ -68,7 +70,9 @@ pub fn settings_view() -> Value {
         .cloned()
         .unwrap_or(json!({"processed":0,"indexed":0}));
     #[cfg(unix)]
-    let status = if background { background::status() } else { "paused" };
+    let status = if background { background::status() }
+        else if switch && active && state["options"]["enabled"]==true { "invalid_rate" }
+        else { "paused" };
     #[cfg(not(unix))]
     let status = "paused";
     run["status"] = json!(status);
