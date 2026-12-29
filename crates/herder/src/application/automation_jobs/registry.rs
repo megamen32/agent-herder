@@ -6,7 +6,6 @@ use super::runs;
 pub(super) struct Publication {
     pub archived: bool,
     records: Vec<File>,
-    retired: Option<(runs::Index, runs::Index)>,
 }
 
 pub struct JobRegistry {
@@ -76,6 +75,9 @@ impl JobRegistry {
         };
         fs::create_dir_all(registry.path.parent().unwrap_or(Path::new(".")))?;
         let (guard, mut store) = registry.load()?;
+        if runs::workflow(&registry.path) {
+            registry.disk_index()?.sweep(&registry.path)?;
+        }
         let mut changed = runs::workflow(&registry.path) && !store.jobs.is_empty()
             && registry.shared.store.lock().map_err(lock_error)?.index.is_none();
         for job in store.jobs.iter_mut().filter(|job| !job.state.terminal()) {
@@ -118,6 +120,17 @@ impl JobRegistry {
             .create(true)
             .truncate(false)
             .open(self.path.with_extension(format!("owner-{suffix}")))
+    }
+
+    fn disk_index(&self) -> io::Result<runs::Index> {
+        let bytes = match fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
+            Err(e) => return Err(e),
+        };
+        serde_json::from_slice(&bytes).or_else(|_| {
+            serde_json::from_slice::<Store>(&bytes).map(|_| runs::Index::default())
+        }).map_err(invalid_store)
     }
 
     pub(super) fn load(&self) -> io::Result<(File, Store)> {
@@ -284,11 +297,12 @@ impl JobRegistry {
         }.map_err(invalid_store)?;
         file.write_all(&bytes)?;
         fs::rename(temporary, &self.path)?;
-        let retired = cache.index.as_ref().zip(index.as_ref())
-            .map(|(old, next)| (runs::Index::clone(old), runs::Index::clone(next)));
+        if let (Some(old), Some(next)) = (cache.index.take(), index.as_ref()) {
+            next.supersede(&self.path, &old, &mut cache.pending);
+        }
         cache.index = index;
         cache.keep(file, visible);
-        Ok(Publication { archived: live.is_some(), records, retired })
+        Ok(Publication { archived: live.is_some(), records })
     }
 
     #[cfg(unix)]
@@ -304,6 +318,7 @@ impl JobRegistry {
     /// file out before it commits the rename over another one (`auto_da_alloc`,
     /// `data=ordered`). Never under the store lock.
     pub(super) fn reach_disk(&self, publication: Publication) -> io::Result<()> {
+        let pending = self.shared.store.lock().map_err(lock_error)?.pending.clone();
         let sync = || {
             #[cfg(test)]
             if let Some(sync) = self.on_sync.lock().unwrap().as_ref() { sync() }
@@ -321,8 +336,18 @@ impl JobRegistry {
         };
         crate::store::durability::aside(sync)
             .map_err(|error| io::Error::other(UnconfirmedPublication(error)))?;
-        if let Some((old, next)) = publication.retired {
-            old.retire(&self.path, &next);
+        if !pending.is_empty() {
+            // A later publisher may have restored a digest while sync waited.
+            let cleanup = || -> io::Result<()> {
+                let guard = File::options().read(true).write(true).open(self.path.with_extension("lock"))?;
+                guard.lock()?;
+                let current = self.disk_index()?;
+                current.retire(&self.path, &pending, &mut self.shared.store.lock().map_err(lock_error)?.pending);
+                Ok(())
+            };
+            if let Err(error) = cleanup() {
+                crate::application::log_queue::line(format!("workflow cleanup deferred: {error}"));
+            }
         }
         Ok(())
     }

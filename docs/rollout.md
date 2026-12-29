@@ -8,39 +8,10 @@ names a sibling `state.workflow-jobs.run-<digest>` containing one full job.
 Keep these together when copying state. History and lock paths stay unchanged.
 Rollout reads the same id, request key and state from the index.
 
-Before `back` to a binary predating this format, stop all owners and run this
-once in each state directory (adjust the filename for a custom database). It
-checks every record before replacing the index with the **current** full jobs.
-Keep the owners stopped until the older binary starts.
-
-```sh
-python3 - <<'PY'
-import hashlib, json, os, pathlib
-p = pathlib.Path('state.workflow-jobs.json')
-rows = json.loads(p.read_bytes())['jobs']
-jobs, files = [], []
-for row in rows:
-    if 'digest' not in row:
-        jobs.append(row)
-        continue
-    f = p.with_suffix('.run-' + row['digest'])
-    data = f.read_bytes()
-    if hashlib.sha256(data).hexdigest() != row['digest']:
-        raise ValueError(f)
-    jobs.append(json.loads(data))
-    files.append(f)
-if files:
-    tmp = p.with_suffix('.tmp')
-    with open(tmp, 'w') as out:
-        json.dump({'jobs': jobs}, out)
-        out.flush()
-        os.fsync(out.fileno())
-    tmp.replace(p)
-    os.fsync(os.open('.', os.O_RDONLY))
-    for f in set(files):
-        f.unlink()
-PY
-```
+First deploy the compatibility release that reads both formats and still writes
+full jobs. Check that it is the automatic rollback target on every host before
+deploying the index writer. `back` then reads the index directly and writes
+full jobs on the next change. Do not skip the compatibility release.
 
 `herder-rollout` (`crates/herder-rollout`) installs a finished main on the server it is started on. Anybody who
 leads the work can run it as the ordinary user; nothing has to be prepared by hand.
@@ -55,7 +26,9 @@ profile and database stay on disk, and `back` returns to the start line that had
 never loses an owner.
 
 Without SHA it takes the newest main whose whole `fleet-session.yml` run is green. A red or unfinished run
-installs nothing.
+installs nothing. Do not start that workflow by hand on `main`: it skips every job, because the push already has its
+own run. A commit whose waiting run a newer push replaced: take the newer one, or build it on a branch
+`build-<sha>` (docs/dev-release.md).
 
 What `apply` does, in order:
 

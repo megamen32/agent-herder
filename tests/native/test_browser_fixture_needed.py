@@ -19,6 +19,16 @@ class Needed(unittest.TestCase):
         self.assertFalse(m.needed(["docs/dev-release.md", "ROADMAP.md", "deploy/fleet/owner_list.py", "src/web-ui/a.tsx"], []))
         self.assertFalse(m.needed([], []))
 
+    def test_static_ui_stands_do_not_build_the_native_owner(self):
+        # Seen 29.12: #1708, #1711 and #1712 spent 94 machine minutes on it without touching a crate.
+        ui = ["src/web-ui/a.tsx", "tests/native/web_ui_jobs_statistics.mjs"]
+        self.assertFalse(m.needed(ui, []))
+        self.assertTrue(m.permission_needed(ui, []), "their own light lane still runs")
+        self.assertTrue(m.needed(ui + ["tests/native/browser_adapter_fixture.mjs"], []))
+
+    def test_the_heavy_lanes_use_no_static_ui_stand(self):
+        self.assertNotIn(m.STATIC_UI, (ROOT / "tests/native/browser_fixture_lanes.sh").read_text())
+
     def test_the_full_ci_label_forces_the_fixture(self):
         self.assertTrue(m.needed(["docs/x.md"], ["full-ci"]))
 

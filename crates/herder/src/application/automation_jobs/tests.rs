@@ -2,6 +2,65 @@ use super::*;
 use std::fs;
 
 #[test]
+fn workflow_open_sweeps_only_unreferenced_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.workflow-jobs.json");
+    let registry = JobRegistry::open(&path).unwrap();
+    let job = registry.start("workflow", "live", None).unwrap();
+    let orphan = path.with_extension(format!("run-{}", "0".repeat(64)));
+    fs::write(&orphan, []).unwrap();
+    let other = JobRegistry::open(&path).unwrap();
+    assert!(!orphan.exists());
+    assert_eq!(JobRegistry::read_store(&other.path).unwrap().jobs[0].id, job.id);
+}
+
+#[test]
+fn workflow_sync_keeps_a_digest_republished_during_the_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.workflow-jobs.json");
+    let registry = JobRegistry::open(&path).unwrap();
+    let job = registry.start("workflow", "restored", None).unwrap();
+    let original = JobRegistry::read_store(&path).unwrap();
+    let other = JobRegistry::open(&path).unwrap();
+    *registry.on_sync.lock().unwrap() = Some(Box::new(move || {
+        let (guard, _) = other.load().unwrap();
+        other.persist(guard, &original, false).unwrap();
+    }));
+    registry.cancel(&job.id).unwrap();
+    assert_eq!(*JobRegistry::read_store(&path).unwrap().jobs[0], job);
+}
+
+#[test]
+fn wf1729_truncated() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.workflow-jobs.json");
+    let registry = JobRegistry::open(&path).unwrap();
+    let bad = registry.start("workflow", "bad", None).unwrap();
+    let good = registry.start("workflow", "good", None).unwrap();
+    drop(registry);
+    let digest = super::helpers::hex_digest(&serde_json::to_vec(&bad).unwrap());
+    fs::write(path.with_extension(format!("run-{digest}")), []).unwrap();
+    let registry = JobRegistry::open(path).unwrap();
+    assert!(registry.get(&good.id).unwrap().is_some());
+    assert!(registry.get(&bad.id).unwrap().is_none());
+}
+
+#[test]
+fn wf1729_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.workflow-jobs.json");
+    let registry = JobRegistry::open(path).unwrap();
+    let job = registry.start("workflow", "progress", None).unwrap();
+    for progress in 1..=50 {
+        registry.update(&job.id, |job| job.progress = progress).unwrap();
+    }
+    let count = || fs::read_dir(dir.path()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("state.workflow-jobs.run-")).count();
+    let before = count();
+    registry.cancel(&job.id).unwrap();
+    assert!(before <= 2 && count() == 1, "before {before}, after {}", count());
+}
+
+#[test]
 fn unchanged_observation_shares_the_record() {
     let directory = tempfile::tempdir().unwrap();
     let jobs = JobRegistry::open(directory.path().join("jobs.json")).unwrap();

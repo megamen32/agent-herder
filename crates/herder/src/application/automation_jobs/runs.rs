@@ -2,7 +2,7 @@
 //! previous index still names complete, immutable records, including on migration.
 use super::{
     helpers::{hex_digest, invalid_store},
-    types::{JobState, Store},
+    types::{JobRecord, JobState, Store},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -13,7 +13,10 @@ use std::{
     sync::Arc,
 };
 
-#[derive(Clone, Serialize, Deserialize)]
+mod retirement;
+pub(super) use retirement::Pending;
+
+#[derive(Default, Serialize, Deserialize)]
 pub(super) struct Index {
     pub jobs: Vec<Entry>,
 }
@@ -31,8 +34,26 @@ pub(super) fn workflow(path: &Path) -> bool {
         .is_some_and(|name| name.as_encoded_bytes().ends_with(b".workflow-jobs.json"))
 }
 
+impl Entry {
+    fn read(&self, path: &Path) -> io::Result<JobRecord> {
+        let digest = &self.digest;
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(invalid_store("invalid workflow record name"));
+        }
+        let bytes = fs::read(path.with_extension(format!("run-{digest}")))?;
+        if hex_digest(&bytes) != *digest {
+            return Err(invalid_store("workflow record checksum mismatch"));
+        }
+        let job: JobRecord = serde_json::from_slice(&bytes).map_err(invalid_store)?;
+        if job.id != self.id || job.request_key != self.request_key || job.state != self.state {
+            return Err(invalid_store("workflow record does not match index"));
+        }
+        Ok(job)
+    }
+}
+
 impl Index {
-    pub fn load(&self, path: &Path, old: Option<(&Index, &Store)>) -> io::Result<Store> {
+    pub fn load(&mut self, path: &Path, old: Option<(&Index, &Store)>) -> io::Result<Store> {
         let cached: HashMap<_, _> = old
             .into_iter()
             .flat_map(|(index, store)| {
@@ -44,23 +65,31 @@ impl Index {
             })
             .collect();
         let mut jobs = Vec::with_capacity(self.jobs.len());
-        for entry in &self.jobs {
+        let mut valid = Vec::with_capacity(self.jobs.len());
+        for entry in self.jobs.drain(..) {
             if let Some(job) = cached.get(&entry.digest) {
                 jobs.push(Arc::clone(job));
-                continue;
+            } else {
+                match entry.read(path) {
+                    Ok(job) => jobs.push(Arc::new(job)),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::InvalidData | io::ErrorKind::NotFound
+                        ) =>
+                    {
+                        crate::application::log_queue::line(format!(
+                            "skipping workflow {}: {error}",
+                            entry.id
+                        ));
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
-            let digest = &entry.digest;
-            if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(invalid_store("invalid workflow record name"));
-            }
-            let bytes = fs::read(path.with_extension(format!("run-{digest}")))?;
-            if hex_digest(&bytes) != *digest {
-                return Err(invalid_store("workflow record checksum mismatch"));
-            }
-            jobs.push(Arc::new(
-                serde_json::from_slice(&bytes).map_err(invalid_store)?,
-            ));
+            valid.push(entry);
         }
+        self.jobs = valid;
         Ok(Store { jobs })
     }
 
@@ -85,7 +114,16 @@ impl Index {
             let tmp = path.with_extension("run-tmp");
             let mut file = File::create(&tmp)?;
             file.write_all(&bytes)?;
-            fs::rename(tmp, path.with_extension(format!("run-{digest}")))?;
+            // ext4 auto_da_alloc orders data before a replacement rename only.
+            let target = path.with_extension(format!("run-{digest}"));
+            drop(
+                File::options()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&target)?,
+            );
+            fs::rename(tmp, target)?;
             files.push(file);
             jobs.push(Entry {
                 id: job.id.clone(),
@@ -95,15 +133,5 @@ impl Index {
             });
         }
         Ok(Self { jobs })
-    }
-
-    pub fn retire(&self, path: &Path, next: &Index) {
-        let current: std::collections::HashSet<_> =
-            next.jobs.iter().map(|entry| &entry.digest).collect();
-        for entry in &self.jobs {
-            if !current.contains(&entry.digest) {
-                let _ = fs::remove_file(path.with_extension(format!("run-{}", entry.digest)));
-            }
-        }
     }
 }

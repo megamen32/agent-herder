@@ -84,6 +84,7 @@ struct Kept {
 
 #[derive(Default)]
 pub(super) struct StoreCache {
+    pub(super) pending: runs::Pending,
     pub(super) index: Option<runs::Index>,
     kept: Option<Kept>,
     #[cfg(test)]
@@ -117,8 +118,8 @@ impl StoreCache {
         {
             self.parses += 1;
         }
-        let index = runs::workflow(path).then(|| serde_json::from_slice::<runs::Index>(&bytes).ok()).flatten();
-        let store = match &index {
+        let mut index = runs::workflow(path).then(|| serde_json::from_slice::<runs::Index>(&bytes).ok()).flatten();
+        let store = match &mut index {
             Some(index) => index.load(path, self.previous())?,
             None => serde_json::from_slice(&bytes).map_err(invalid_store)?,
         };
