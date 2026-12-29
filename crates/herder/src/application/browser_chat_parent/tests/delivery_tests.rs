@@ -1,5 +1,6 @@
 use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn cached_binding_does_not_survive_a_route_destination_change() {
         let dir = std::env::temp_dir().join(format!("herder-route-change-{}", std::process::id()));
@@ -268,6 +269,7 @@ use super::*;
         assert_eq!(*polls.borrow(), SENT_POLLS);
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_sender_remembers_its_tab_between_deliveries() {
         let dir = std::env::temp_dir().join(format!("herder-tabs-{}", std::process::id()));
@@ -294,6 +296,7 @@ use super::*;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn concurrent_deliveries_merge_tab_memory_instead_of_losing_a_route() {
         let dir = std::env::temp_dir().join(format!(
@@ -395,3 +398,24 @@ use super::*;
         assert!(stdio_response(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#).is_none());
         assert!(stdio_response(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#).is_some());
     }
+
+#[cfg(not(unix))]
+#[test]
+fn explicit_remote_browser_delivery_does_not_require_local_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tabs.json");
+    // A forged cached record is never adopted as an owner-bound route.
+    let sidecar = route_memory_path(&path);
+    let supplied = r#"{"foreign":{"route":"project","browser_id":"browser","url_prefix":"https://claude.ai/code/project/chan_1"}}"#;
+    std::fs::write(&sidecar, supplied).unwrap();
+    assert!(remembered_route(&path,"foreign").is_none());
+    assert!(remember_route(&path,"session_a","project",&route()).is_err());
+    let sender = BrowserChatSender {
+        mcp: Fake::fresh(vec![""]),
+        routes: BTreeMap::from([("session_a".to_owned(),route())]),
+        tab_file: Some(path.clone()),
+    };
+    sender.send_message("session_a","m","k").unwrap();
+    assert!(!path.exists());
+    assert_eq!(std::fs::read_to_string(sidecar).unwrap(),supplied);
+}

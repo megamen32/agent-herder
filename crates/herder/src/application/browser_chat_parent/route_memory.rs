@@ -34,10 +34,12 @@ pub(super) fn has_discoverable_project_route(routes: &BTreeMap<String, ChatRoute
         .any(|(key, route)| key.as_str() != WILDCARD && route.project)
 }
 
+#[cfg(unix)]
 pub(super) fn remembered_route(path: &Path, session: &str) -> Option<RouteBinding> {
     read_route_memory_from(&route_memory_path(path)).remove(session)
 }
 
+#[cfg(unix)]
 pub(super) fn remember_route(
     path: &Path,
     session: &str,
@@ -81,6 +83,7 @@ pub(super) fn remember_route(
     Ok(())
 }
 
+#[cfg(unix)]
 pub(super) fn read_route_memory_from(path: &Path) -> BTreeMap<String, RouteBinding> {
     std::fs::read_to_string(path)
         .ok()
@@ -92,4 +95,19 @@ pub(super) fn route_memory_path(path: &Path) -> PathBuf {
     let mut routes = path.as_os_str().to_owned();
     routes.push(".routes.json");
     routes.into()
+}
+
+// A remembered project binding identifies a specific remote session and
+// cannot be trusted from an unverified local cache. Exact configured routes
+// and live browser discovery still work; only persistent binding is absent.
+#[cfg(not(unix))]
+pub(super) fn remembered_route(_path: &Path, _session: &str) -> Option<RouteBinding> {
+    None
+}
+
+#[cfg(not(unix))]
+pub(super) fn remember_route(
+    _path: &Path, _session: &str, _key: &str, _route: &ChatRoute,
+) -> Result<(), ParentSinkError> {
+    Err(ParentSinkError::unknown("browser_chat_route_memory_lock_failed"))
 }

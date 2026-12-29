@@ -394,6 +394,7 @@ use super::*;
         assert_eq!(existing_lease_id(&tabs, 4, "ours"), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn project_bindings_use_a_rollback_safe_sidecar() {
         let dir = std::env::temp_dir().join(format!("herder-route-cache-{}", std::process::id()));

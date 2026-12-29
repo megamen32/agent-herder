@@ -25,7 +25,7 @@ use std::{
 };
 
 const MAX_BYTES: usize = 64 * 1024;
-pub(super) const DEFAULT_ROOT: &str = ".local/state/agent-herder/browser-chat-drafts";
+use super::draft_route::DEFAULT_ROOT;
 pub(super) use files::*;
 pub(super) use record::*;
 pub(super) use store::*;

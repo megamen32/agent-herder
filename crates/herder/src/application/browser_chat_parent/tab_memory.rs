@@ -34,6 +34,7 @@ pub fn parse_tab_memory(raw: &str) -> Result<BTreeMap<String, TabMemory>, serde_
         .collect())
 }
 
+#[cfg(unix)]
 pub(super) fn read_tab_memory(path: &Path) -> BTreeMap<String, TabMemory> {
     let result = std::fs::read_to_string(path)
         .map_err(|error| error.to_string())
@@ -59,12 +60,14 @@ pub(super) fn read_tab_memory(path: &Path) -> BTreeMap<String, TabMemory> {
     }
 }
 
+#[cfg(unix)]
 pub(super) fn tab_memory_lock_path(path: &Path) -> PathBuf {
     let mut lock = path.as_os_str().to_owned();
     lock.push(".lock");
     lock.into()
 }
 
+#[cfg(unix)]
 pub(super) fn with_tab_memory_lock<T>(
     path: &Path,
     update: impl FnOnce(&mut BTreeMap<String, TabMemory>) -> T,
@@ -85,8 +88,10 @@ pub(super) fn with_tab_memory_lock<T>(
     Some(update(&mut memory))
 }
 
+#[cfg(unix)]
 pub(super) static TAB_WRITE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(unix)]
 pub(super) fn write_tab_memory(path: &Path, memory: &BTreeMap<String, TabMemory>) {
     if path.exists()
         && std::fs::read_to_string(path)
@@ -124,6 +129,7 @@ pub(super) fn write_tab_memory(path: &Path, memory: &BTreeMap<String, TabMemory>
     }
 }
 
+#[cfg(unix)]
 pub(super) fn remembered_tab(path: &Path, key: &str, route: &ChatRoute) -> Option<u64> {
     with_tab_memory_lock(path, |memory| {
         memory
@@ -139,6 +145,7 @@ pub(super) fn memory_matches_route(entry: &TabMemory, route: &ChatRoute) -> bool
         && (entry.owner.is_empty() || entry.owner == tab_owner(route))
 }
 
+#[cfg(unix)]
 pub(super) fn remember_tab(path: &Path, key: String, route: &ChatRoute, tab: Option<u64>) {
     let _ = with_tab_memory_lock(path, |memory| {
         match tab {
@@ -154,4 +161,20 @@ pub(super) fn remember_tab(path: &Path, key: String, route: &ChatRoute, tab: Opt
         };
         write_tab_memory(path, memory);
     });
+}
+
+// The cached tab is only a hint for choosing an owned remote tab. Until the
+// native private-file lock/publish contract is connected, do not read or
+// mutate a local Windows cache. Remote discovery/delivery remains available.
+#[cfg(not(unix))]
+pub(super) fn remembered_tab(_path: &Path, _key: &str, _route: &ChatRoute) -> Option<u64> {
+    None
+}
+
+#[cfg(not(unix))]
+pub(super) fn remember_tab(_path: &Path, _key: String, _route: &ChatRoute, _tab: Option<u64>) {
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    if !REPORTED.swap(true, Ordering::Relaxed) {
+        crate::qlog!("herder: protected local browser tab memory unavailable");
+    }
 }
