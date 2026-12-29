@@ -13,6 +13,7 @@ use std::{
 pub(super) enum Turn {
     /// Switch off or activation invalid: no lock file, no request.
     Wait,
+    Release,
     /// Switch on, right not yet held: try the lock before any request.
     Claim,
     /// Right held: a sweep may send requests.
@@ -21,7 +22,8 @@ pub(super) enum Turn {
 
 pub(super) fn turn(configured: bool, held: bool) -> Turn {
     match (configured, held) {
-        (false, _) => Turn::Wait,
+        (false, false) => Turn::Wait,
+        (false, true) => Turn::Release,
         (true, false) => Turn::Claim,
         (true, true) => Turn::Sweep,
     }
@@ -83,7 +85,7 @@ mod tests {
     fn turn_table() {
         for (configured, held, want) in [
             (false, false, Turn::Wait),
-            (false, true, Turn::Wait),
+            (false, true, Turn::Release),
             (true, false, Turn::Claim),
             (true, true, Turn::Sweep),
         ] {
