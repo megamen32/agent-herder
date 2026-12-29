@@ -87,6 +87,31 @@ class AuthorityIdentity(unittest.TestCase):
         self.assertIsNone(db.execute(lineage,(2,3)).fetchone())
         version[0] = 5
         self.assertEqual(db.execute("PRAGMA user_version").fetchone(),(5,))
+    def test_v6_canonical_reference_and_exact_readback(self):
+        # Same shipped migration creates both reference and fixture; compare
+        # complete object definitions, and execute the exact candidate SELECT.
+        db, version = fixture()
+        reference, _ = fixture(False)
+        migrate(db)
+        migrate(reference)
+        def schema(connection):
+            return connection.execute("SELECT type,name,sql FROM sqlite_schema WHERE type IN ('table','index','trigger','view') AND name NOT LIKE 'sqlite_%' ORDER BY type,name").fetchall()
+        self.assertEqual(schema(db), schema(reference))
+        candidate = (STORE / "authority_identity_candidate.rs").read_text()
+        read = "SELECT generation,identity_kind,gate_device,gate_inode,gate_volume,gate_file_id,database_device,database_inode,database_volume,database_file_id FROM humanstop_authority WHERE singleton=1"
+        self.assertIn(read, candidate)
+        self.assertEqual(db.execute(read).fetchone(), ("old","unix",2,3,None,None,4,5,None,None))
+        windows, v = fixture(False)
+        migrate(windows)
+        v[0] = 6
+        volume = bytes.fromhex("ffffffffffffffff")
+        gate = bytes.fromhex("80000000000000000000000000000001")
+        database = bytes.fromhex("81000000000000000000000000000001")
+        windows.execute("INSERT INTO humanstop_authority(singleton,generation,identity_kind,gate_volume,gate_file_id,database_volume,database_file_id,created_at) VALUES(1,'win','windows',?,?,?,?,'now')",(volume,gate,volume,database))
+        self.assertEqual(schema(windows), schema(reference))
+        self.assertEqual(windows.execute(read).fetchone(), ("win","windows",None,None,volume,gate,None,None,volume,database))
+        windows.execute("DROP TRIGGER v3_authority_update_immutable")
+        self.assertNotEqual(schema(windows), schema(reference))
     def test_requires_exact_writer_and_no_mixed_identity(self):
         db, version = fixture(False)
         version[0] = 4

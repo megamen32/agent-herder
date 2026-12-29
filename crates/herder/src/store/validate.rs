@@ -28,6 +28,10 @@ impl Writer {
     }
 
     pub(super) fn build_reference(version: i32) -> Result<Reference> {
+        Self::reference_from_connection(&Self::reference_connection(version)?)
+    }
+
+    pub(super) fn reference_connection(version: i32) -> Result<Connection> {
         let reference = Self::configure(Connection::open_in_memory()?, WRITER_VERSION)?;
         reference.execute_batch(&format!("BEGIN EXCLUSIVE;\n{SCHEMA}\nCOMMIT;"))?;
         reference.execute_batch(include_str!("migration_v1_v2.sql"))?;
@@ -40,6 +44,10 @@ impl Writer {
         if version >= 5 {
             reference.execute_batch(include_str!("migration_v4_v5.sql"))?;
         }
+        Ok(reference)
+    }
+
+    pub(super) fn reference_from_connection(reference: &Connection) -> Result<Reference> {
         let mut stmt=reference.prepare("SELECT type,name,sql FROM sqlite_schema WHERE type IN ('table','index','trigger') AND name NOT LIKE 'sqlite_%' ORDER BY type,name")?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -55,8 +63,11 @@ impl Writer {
     }
 
     pub(super) fn validate_schema(connection: &Connection, version: i32) -> Result<()> {
+        Self::validate_reference(connection, Self::reference_schema(version)?)
+    }
+
+    pub(super) fn validate_reference(connection: &Connection, reference: &Reference) -> Result<()> {
         use rusqlite::OptionalExtension;
-        let reference = Self::reference_schema(version)?;
         for (kind, name, sql) in &reference.rows {
             let actual: Option<Option<String>> = connection
                 .query_row(

@@ -5,6 +5,8 @@ use authority::AuthorityStore;
 pub mod intents;
 pub(crate) mod authority;
 pub(crate) mod authority_identity;
+#[cfg(test)]
+mod authority_identity_candidate;
 pub mod lineage;
 mod session_bindings;
 
