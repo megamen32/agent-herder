@@ -42,7 +42,7 @@ impl App {
                     if resolved!=address||generation!=self.policy.generation{continue;}
                     let Ok(form)=serde_json::from_value::<PendingQuestion>(row["question"].clone()) else{continue;};
                     if !valid_form(&form){continue;}
-                    questions.push(json!({"id":form.id,"kind":"user","source":"claude","status":"pending","read_only":false,
+                    questions.push(json!({"id":form.id,"kind":"user","source":herder::adapters::claude::HARNESS,"status":"pending","read_only":false,
                         "session":{"hostId":host_id,"harness":harness,"nativeSessionId":native},
                         "fields":form.fields.into_iter().map(|field|json!({
                             "id":field.id,"question":field.question,"options":field.options,
