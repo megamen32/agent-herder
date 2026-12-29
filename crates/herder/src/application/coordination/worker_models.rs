@@ -34,6 +34,8 @@ impl Level {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerModels {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planner: Option<bool>,
     #[serde(default)]
     pub accounts: BTreeMap<String, BTreeMap<String, String>>,
     /// Inactive workflow-created chats to archive after this many minutes; zero disables it.
@@ -80,6 +82,8 @@ pub struct Place {
 #[serde(default, deny_unknown_fields)]
 pub struct Project {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub planner: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
     #[serde(rename = "handOut", skip_serializing_if = "is_enabled")]
     pub hand_out: bool,
@@ -98,7 +102,7 @@ pub struct Project {
 
 impl Default for Project {
     fn default() -> Self {
-        Self { account: None, hand_out: true, parallel: None, sizes: Lists::default(), without: vec![], folder: None }
+        Self { planner: None, account: None, hand_out: true, parallel: None, sizes: Lists::default(), without: vec![], folder: None }
     }
 }
 
@@ -122,7 +126,7 @@ impl Default for WorkerModels {
             (Size::M, list(&["ChatGPT Dot", "ChatGPT Instant", "GPT Astra", "GPT Luna", "GLM 5.4", "Claude Sonnet", "GPT Terra"])),
             (Size::L, list(&["GPT Astra", "MiniMax M4", "Claude Sonnet"])),
         ];
-        Self { accounts: BTreeMap::new(), account_parallel: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new(), notes: BTreeMap::new() }
+        Self { planner: None, accounts: BTreeMap::new(), account_parallel: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new(), notes: BTreeMap::new() }
     }
 }
 
@@ -177,7 +181,7 @@ pub fn tidy(models: WorkerModels) -> WorkerModels {
     let mut sizes = WorkerModels::default().sizes;
     sizes.extend(lists(models.sizes));
     let projects = models.projects.into_iter().filter_map(|(name, project)| {
-        let project = Project { account: filled(project.account), hand_out: project.hand_out, parallel: project.parallel.map(|n| n.max(1)), sizes: lists(project.sizes), without: names(project.without), folder: filled(project.folder) };
+        let project = Project { planner: project.planner, account: filled(project.account), hand_out: project.hand_out, parallel: project.parallel.map(|n| n.max(1)), sizes: lists(project.sizes), without: names(project.without), folder: filled(project.folder) };
         (project != Project::default()).then_some((topic_for_workspace(&name)?, project))
     });
     let places = models.places.into_iter().filter_map(|(name, place)| {
@@ -188,7 +192,7 @@ pub fn tidy(models: WorkerModels) -> WorkerModels {
         };
         Some((one_line(&name), place)).filter(|(name, _)| !name.is_empty())
     });
-    WorkerModels { accounts: models.accounts, account_parallel: models.account_parallel, archive_after_minutes: models.archive_after_minutes, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes) }
+    WorkerModels { planner: models.planner, accounts: models.accounts, account_parallel: models.account_parallel, archive_after_minutes: models.archive_after_minutes, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes) }
 }
 
 /// Where herder can start an item given to these models, in their order.

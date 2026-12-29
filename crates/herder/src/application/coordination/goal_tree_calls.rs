@@ -1,6 +1,53 @@
 use super::*;
 
 #[test]
+fn planner_workflow_with_fake_model() {
+    use crate::application::coordination::{timestamp, channel::tree::QUIET_MS};
+    for outcome in ["done", "not_done", "lost"] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChannelStore::new(dir.path());
+        let settings = json!({"sizes":{"L":["large"],"S":["small"]},"places":{"large":{"instance":"oc"},"small":{"instance":"oc"}},"projects":{"t":{"folder":dir.path()}}});
+        std::fs::write(dir.path().join("worker-models.json"), settings.to_string()).unwrap();
+        let invoke = |ms: i64, name: &str, mut args: serde_json::Value| {
+            args["topic"] = json!("t");
+            let mut context = ctx(&format!("run-{ms}"));
+            context.at = timestamp(ms);
+            context.now_ms = ms;
+            call(&store, name, args, &context).unwrap()
+        };
+        let starts = |ms| invoke(ms, "goal_list", json!({"start": 4}))["start"].clone();
+        invoke(1,"goal_set",json!({"id":"d","me":"lead","level":"direction","size":"S","text":"Reach"}));
+        invoke(2,"goal_set",json!({"id":"last","me":"lead","parent":"d","text":"Previous"}));
+        invoke(3,"goal_set",json!({"id":"last","me":"lead","state":"done","note":"verified"}));
+        let batch = starts(4);
+        assert_eq!(batch.as_array().unwrap().len(), 1);
+        assert_eq!(batch[0]["planner"], true);
+        let me = &batch[0]["me"];
+        invoke(5,"goal_set",json!({"id":"d","me":me,"state":"active"}));
+        assert_eq!(starts(6), json!([]));
+        if outcome == "done" {
+            invoke(7,"goal_set",json!({"id":"next","me":me,"text":"Next","size":"S","parent":"d","check":"observed","gain":"owner"}));
+        }
+        invoke(8,"goal_set",json!({"id":"d","me":me,"answer":{"outcome":outcome,"result":"decision"}}));
+        let state = store.read(&store.topic_path("t").unwrap()).unwrap();
+        let branch = &state.tasks["d"];
+        assert_eq!(branch.goal.note.as_deref(), Some("decision"));
+        assert!(branch.assignee.is_none());
+        assert_eq!(serde_json::json!(branch.size), "S");
+        if outcome == "done" {
+            let next = starts(9);
+            assert_eq!(next.as_array().unwrap().len(), 1);
+            assert_eq!(next[0]["id"], "next");
+            invoke(10,"goal_set",json!({"id":"next","me":next[0]["me"],"state":"active"}));
+            assert_eq!(starts(11), json!([]));
+        } else {
+            assert_eq!(starts(7 + QUIET_MS), json!([]));
+            assert_eq!(starts(8 + QUIET_MS)[0]["id"], "d");
+        }
+    }
+}
+
+#[test]
 fn file_tree_and_update_one_reading() {
     let dir = tempfile::tempdir().unwrap();
     let store = ChannelStore::new(dir.path());

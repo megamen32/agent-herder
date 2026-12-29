@@ -157,6 +157,10 @@ fn due_letter(topic: &str, task: &Task, to: &str, free: bool) -> String {
 pub fn due_lines(channel: &Channel, topic: &str, clock: &Clock<'_>) -> Vec<String> {
     let mut letters = follow::silent(channel, topic, clock);
     for (key, task) in &channel.tasks {
+        if let Some(letter) = super::planner::letter(channel, topic, task, clock.now_ms) {
+            letters.push(letter);
+            continue;
+        }
         let Some(due) = task.due.as_deref() else { continue };
         let free = match standing(channel, task, clock.now_ms) {
             _ if task.goal.state != GoalState::Open => continue,

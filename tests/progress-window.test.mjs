@@ -15,6 +15,13 @@ const run = (id, workflow_name, pending = []) => ({ id, created_at_ms: now - 6e5
 const ask = (id, tail = "") => ({ kind: "agent.ask", args: { model: "opus", prompt: `${id}: you do this one item of the shared list "t".\n\nGoal${tail}` } });
 const sleep = { kind: "sleep", args: {} };
 
+test("a running planner is attached to its branch", () => {
+  const planner = ask("plan");
+  planner.args.prompt = 'plan: you decide the next step of this one branch of the shared list "t"';
+  const seen = page.view([{ ...held("plan"), standing: "branch" }], [run("a", "hand-out", [planner])], [], [], now, "");
+  assert.equal(seen.work[0].model, "opus");
+});
+
 test("an item stands at the step its run is at", () => {
   const repair = "\n\nhttps://github.com/o/r/pull/7\nFailed checks:\nci";
   const seen = page.view([held("writes"), held("repairs"), held("checked")],

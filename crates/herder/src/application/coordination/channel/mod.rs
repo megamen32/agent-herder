@@ -21,6 +21,7 @@ mod model;
 mod owner_ask;
 mod parse;
 mod plan;
+pub mod planner;
 pub mod session;
 mod tag;
 mod task;
