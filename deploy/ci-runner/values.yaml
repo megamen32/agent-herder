@@ -22,6 +22,7 @@ template:
     containers:
       - name: runner
         image: SET_BY_THE_INSTALL
+        imagePullPolicy: IfNotPresent
         command: [/home/runner/run.sh]
         securityContext:
           allowPrivilegeEscalation: false
