@@ -326,6 +326,37 @@ mod tests {
     }
 
     #[test]
+    fn only_the_latest_dispatch_of_a_place_counts() {
+        let auth = r#"OpenCode turn reported an error: {"cause":"auth","httpStatus":401}"#;
+        let refusal = |at: u64, item: &str| json!({"model":"p/a","instance":"oc","last_error":auth,"failed_at":at,"hand_out_item":["t",item]});
+        let answered = |at: u64| json!({"model":"p/a","instance":"oc","dispatched_at":at - 10,"last_activity_at":at,"hand_out_item":["t","ok"]});
+        let other_error = |at: u64| json!({"model":"p/a","instance":"oc","last_error":"invalid_request 400","failed_at":at});
+        let elsewhere = |at: u64| json!({"model":"p/a","instance":"other","dispatched_at":at,"last_activity_at":at});
+        let first = |at: u64, item: &str| Some((at, item.to_owned()));
+        // (dispatches of the place, now, the refusal still standing: its first time and item)
+        for (rows, now, wanted) in [
+            (vec![refusal(1_000, "a")], 2_000, first(1_000, "a")),
+            (vec![refusal(1_000, "a"), answered(1_500)], 2_000, None),
+            (vec![answered(500), refusal(1_000, "a")], 2_000, first(1_000, "a")),
+            (vec![refusal(1_000, "a"), answered(1_500), refusal(1_800, "b")], 2_000, first(1_800, "b")),
+            (vec![refusal(1_000, "a"), refusal(1_800, "b")], 2_000, first(1_000, "a")),
+            (vec![refusal(1_000, "a"), other_error(1_500)], 2_000, None),
+            (vec![refusal(1_000, "a"), elsewhere(1_500)], 2_000, first(1_000, "a")),
+            (vec![refusal(1_000, "a"), refusal(1_800, "b")], 1_000 + REFUSED_MS + 1, first(1_000, "a")),
+            (vec![refusal(1_000, "a"), refusal(1_800, "b")], 1_800 + REFUSED_MS, None),
+        ] {
+            let dispatch: serde_json::Map<String, Value> = rows.iter().enumerate().map(|(n, row)| (n.to_string(), row.clone())).collect();
+            let run = json!({ "dispatch": dispatch });
+            let found: Vec<_> = refused(std::iter::once(&run), now)
+                .into_iter()
+                .filter(|refusal| refusal.instance.as_deref() == Some("oc"))
+                .map(|refusal| (refusal.since_ms, refusal.item.unwrap_or_default()))
+                .collect();
+            assert_eq!(found, wanted.into_iter().collect::<Vec<_>>(), "{rows:?} at {now}");
+        }
+    }
+
+    #[test]
     fn an_answered_ask_is_told_from_one_still_at_work() {
         let ok = json!({"ok": true, "value": {"outcome": "done"}});
         let failed = json!({"ok": false, "error": "quota"});
