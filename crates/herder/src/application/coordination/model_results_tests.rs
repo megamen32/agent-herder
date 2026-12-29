@@ -27,14 +27,14 @@ fn outcomes(rows: &[Row]) -> Vec<(String, Size, Outcome)> {
 
 #[test]
 fn events_and_runs_become_one_row_per_model_try() {
-    use Outcome::*;
-    use Said::*;
+    use Outcome::{First, GivenOn, Repaired};
+    use Said::{Done, Failed, Waiting};
     let s = |item| sized(item, 0, Size::S);
     for (name, asks, sizes, expected) in [
         ("first answer", vec![ask("r1", "a", "glm", 1, Done)], vec![s("a")], vec![("glm", Size::S, First)]),
         (
             "a retry on the same model is one try, finished after repair",
-            vec![ask("r1", "a", "glm", 1, NotDone), ask("r1", "a", "glm", 20, Done)],
+            vec![ask("r1", "a", "glm", 1, Said::NotDone), ask("r1", "a", "glm", 20, Done)],
             vec![s("a")],
             vec![("glm", Size::S, Repaired)],
         ),
@@ -46,35 +46,35 @@ fn events_and_runs_become_one_row_per_model_try() {
         ),
         (
             "not done, raised to M and given to another model",
-            vec![ask("r1", "a", "glm", 1, NotDone), ask("r1", "a", "glm", 20, NotDone), ask("r2", "a", "gpt", 40, Done)],
+            vec![ask("r1", "a", "glm", 1, Said::NotDone), ask("r1", "a", "glm", 20, Said::NotDone), ask("r2", "a", "gpt", 40, Done)],
             vec![s("a"), sized("a", 30, Size::M)],
             vec![("glm", Size::S, GivenOn), ("gpt", Size::M, First)],
         ),
         (
             "the same model on a bigger size is a new try",
-            vec![ask("r1", "a", "gpt", 1, NotDone), ask("r2", "a", "gpt", 40, NotDone)],
+            vec![ask("r1", "a", "gpt", 1, Said::NotDone), ask("r2", "a", "gpt", 40, Said::NotDone)],
             vec![sized("a", 0, Size::M), sized("a", 30, Size::L)],
-            vec![("gpt", Size::M, GivenOn), ("gpt", Size::L, NotDone)],
+            vec![("gpt", Size::M, GivenOn), ("gpt", Size::L, Outcome::NotDone)],
         ),
         (
             "a cut is its own try and the retry after it starts afresh",
-            vec![ask("r1", "a", "glm", 1, Cut), ask("r2", "a", "glm", 20, Done)],
+            vec![ask("r1", "a", "glm", 1, Said::Cut), ask("r2", "a", "glm", 20, Done)],
             vec![s("a")],
-            vec![("glm", Size::S, Cut), ("glm", Size::S, First)],
+            vec![("glm", Size::S, Outcome::Cut), ("glm", Size::S, First)],
         ),
         (
             "a failure that is not a cut counts as not done",
             vec![ask("r1", "a", "glm", 1, Failed)],
             vec![s("a")],
-            vec![("glm", Size::S, NotDone)],
+            vec![("glm", Size::S, Outcome::NotDone)],
         ),
         ("a try still waiting for its answer is left out", vec![ask("r1", "a", "glm", 1, Waiting)], vec![s("a")], vec![]),
         ("an item without a size is left out", vec![ask("r1", "a", "glm", 1, Done)], vec![], vec![]),
         (
             "items are kept apart",
-            vec![ask("r1", "b", "gpt", 2, Done), ask("r1", "a", "glm", 1, NotDone)],
+            vec![ask("r1", "b", "gpt", 2, Done), ask("r1", "a", "glm", 1, Said::NotDone)],
             vec![s("a"), sized("b", 0, Size::L)],
-            vec![("glm", Size::S, NotDone), ("gpt", Size::L, First)],
+            vec![("glm", Size::S, Outcome::NotDone), ("gpt", Size::L, First)],
         ),
     ] {
         let rows = attempts(&asks, &sizes);

@@ -1,7 +1,7 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { ModelResultsCard, minutesRu, resultLines, resultsOf, type ResultCell } from "../src/web-ui/model-results.js";
+import { ModelResultsCard, minutesRu, resultLines, resultsOf, type ResultCell } from "../src/web-ui/quota-panel.js";
 
 const cell = (over: Partial<ResultCell>): ResultCell => ({
   model: "opencodex/gpt-6-terra", size: "M", given: 24, first: 15, repaired: 3, givenOn: 2, notDone: 2, cut: 2,
