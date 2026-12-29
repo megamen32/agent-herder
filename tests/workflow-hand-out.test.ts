@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import main, { advance, deadRunNote, parts } from "../crates/herder/workflows/hand-out.js";
+import main, { advance, deadRunNote, isoTime, parts, quotaHold } from "../crates/herder/workflows/hand-out.js";
 
 afterEach(() => vi.unstubAllGlobals());
 beforeEach(() => vi.stubGlobal("log", async () => {}));
@@ -324,6 +324,29 @@ test("a start the node kept refusing as busy goes back to the list, a merely uns
   const unreachable = Object.assign(new Error("workflow child instance is unreachable"), { unsent: true });
   expect((await run(["a"], [unreachable])).sets[1].answer.outcome).toBe("lost");
 });
+
+test.each([
+  "1970-01-01T00:00:00.000Z", "2000-02-29T23:59:59.999Z", "2026-12-31T23:59:59.999Z", "2027-01-01T00:00:00.000Z",
+  "2027-02-28T12:00:00.000Z", "2027-03-01T00:00:00.000Z", "2028-02-29T00:00:00.001Z", "2028-03-01T00:00:00.000Z", "2100-02-28T23:59:59.000Z", "2100-03-01T00:00:00.000Z",
+])("a reset is written as the date it is: %s", at => expect(isoTime(Date.parse(at))).toBe(at));
+
+test("every day of a leap cycle is written as Date writes it", () => {
+  const from = Date.parse("2026-01-01T07:08:09.010Z");
+  const times = Array.from({ length: 4 * 366 }, (_, index) => from + index * day);
+  expect(times.map(isoTime)).toEqual(times.map(at => new Date(at).toISOString()));
+});
+
+const until = Date.parse("2027-01-05T02:06:22.000Z");
+test.each([
+  [{ resetsAt: until }, [{ model: "opus" }, { members: ["dot"] }, { model: "glm" }], { until, note: "Quota hold for opus, glm until 2027-01-05T02:06:22.000Z" }],
+  [{ resetsAt: until }, [{ members: ["dot"] }], { until, note: "Quota hold for the configured route until 2027-01-05T02:06:22.000Z" }],
+  [{ resetsAt: "2027-01-05" }, [], undefined],
+  [{ resetsAt: 1.5 }, [], undefined],
+  [{ resetsAt: Number.NaN }, [], undefined],
+  [{ resetsAt: 2 ** 60 }, [], undefined],
+  [new Error("usage limit"), [], undefined],
+  [undefined, [], undefined],
+])("the hold for %j on %j", (error, route, expected) => expect(quotaHold(error, route)).toEqual(expected));
 
 test("a long quota wait reopens the item until the engine's reset", async () => {
   const reset = Date.parse("2027-01-05T02:06:22.000Z");

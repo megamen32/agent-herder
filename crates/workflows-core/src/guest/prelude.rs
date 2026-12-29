@@ -110,9 +110,9 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
         lastError = String(error);
         if (!lastError.startsWith("workflow_ask:")) everyUnsent = lastBusy = false;
         if (lastError.startsWith("workflow_ask:")) {
-           const failure = JSON.parse(lastError.slice("workflow_ask:".length));
-           lastError = failure.error;
-           resetsAt = failure.resetsAt;
+          const failure = JSON.parse(lastError.slice("workflow_ask:".length));
+          lastError = failure.error;
+          resetsAt = failure.resetsAt;
           everyUnsent = everyUnsent && failure.unsent === true;
           lastBusy = failure.busy === true;
           if (mutating) throw new Error(lastError);

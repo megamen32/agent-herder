@@ -43,7 +43,8 @@ type Move =
 const finish = (base: string, note: string, outcome = "done"): Move => ({ move: "finish", outcome, result: `${base}${note}` });
 const neverFinished = "the checks never finished: still pending after 24 hours";
 
-function isoTime(until: number): string {
+// Pure: the guest has no Date. Same text as new Date(until).toISOString().
+export function isoTime(until: number): string {
   const days = Math.floor(until / 86_400_000);
   let remainder = until - days * 86_400_000;
   let z = days + 719_468;
@@ -67,7 +68,8 @@ function isoTime(until: number): string {
   return `${String(year).padStart(4, "0")}-${two(month)}-${two(day)}T${two(hour)}:${two(minute)}:${two(second)}.${three(millisecond)}Z`;
 }
 
-function quotaHold(error: unknown, route: any[]): { until: number; note: string } | undefined {
+// Pure: when an item whose last model is out of quota may start again.
+export function quotaHold(error: unknown, route: any[]): { until: number; note: string } | undefined {
   const until = (error as { resetsAt?: unknown })?.resetsAt;
   if (typeof until !== "number" || !Number.isSafeInteger(until)) return undefined;
   const models = route.filter(place => place.model).map(place => String(place.model));
@@ -302,7 +304,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       }
       if (!answer) answer = { outcome: "not_done", result: prompt.slice(start.prompt.length).trim() };
     } catch (error) {
-      const hold = quotaHold(error, start.route);
+      const hold = quotaHold(error, route);
       if (hold) {
         await call("goal_set", { ...item, state: "open", assignee: "", due: isoTime(hold.until), note: hold.note });
         return { id: start.id, outcome: "quota_wait", until: hold.until };
