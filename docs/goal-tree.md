@@ -1,5 +1,7 @@
 # The goal tree
 
+**Status: design, not built yet.** `goal_set` refuses the fields below until the items `agent-herder/goal-tree-core`, `goal-tree-planner` and `goal-tree-board` are merged. The last of them removes this line.
+
 Requested by the owner, 29.12.2026: a top-level plan with tasks under it, subtasks under those, to any depth, each with somebody responsible, and nobody has to remind the agents to work on it. Shared items (`goal_set`) were tactical; this adds strategy and the goal above them. There is no second system: a node of the tree is a shared item.
 
 ## Nodes
