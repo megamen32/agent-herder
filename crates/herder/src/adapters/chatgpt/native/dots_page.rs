@@ -54,11 +54,25 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
       }
       return {file};
     }) : null;
+    // A Dot's own question picker and a pressed option: bounded strings and one index only (dots/picker.rs decides).
+    const short = (value, limit) => typeof value === 'string' && value.length <= limit ? value : undefined;
+    const pickerParts = content => {
+      const parts = {};
+      const ask = content?.ask_question;
+      if (object(ask) && Array.isArray(ask.options) && ask.options.length <= 6) parts.ask_question = {
+        question: short(ask.question ?? ask.text, 4096),
+        options: ask.options.map(o => short(typeof o === 'string' ? o : o?.label, 256) ?? null),
+        ...(Number.isInteger(ask.selected_index) ? {selected_index: ask.selected_index} : {})};
+      const answer = content?.ask_question_response;
+      if (object(answer)) parts.ask_question_response = {message_id: short(answer.message_id, 4096) ?? null,
+        ...(Number.isInteger(answer.selected_index) ? {selected_index: answer.selected_index} : {})};
+      return parts;
+    };
     if (!request.history) {
       const page = request.replyRoot ? await replies(doc.messaging_room_id, request.replyRoot) : await get(path);
       if (!await sameAccount()) fail('account');
       const items = Array.isArray(page?.items) ? page.items.map(item => ({
-        id: item?.id, reply_root_message_id: item?.reply_root_message_id, account_user_id: item?.account_user_id, content: {text: item?.content?.text,
+        id: item?.id, reply_root_message_id: item?.reply_root_message_id, account_user_id: item?.account_user_id, content: {text: item?.content?.text, ...(item?.deleted_at == null ? pickerParts(item?.content) : {}),
           ...(item?.deleted_at == null && object(item?.content) && Object.hasOwn(item.content, 'attachments') ?
             {attachments: attachmentMetadata(item.content.attachments)} : {})},
         created_at: item?.created_at, deleted_at: item?.deleted_at ?? null,
@@ -92,6 +106,7 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
         if (Object.hasOwn(item.content, 'attachments')) {
           row.content.attachments = attachmentMetadata(item.content.attachments);
         }
+        Object.assign(row.content, pickerParts(item.content));
       }
       return row;
     }) : null;

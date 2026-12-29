@@ -49,7 +49,7 @@ fn a_session_has_its_latest_goal() {
 #[test]
 fn a_goal_of_an_earlier_task_is_not_shown() {
     let command = |seconds: Option<f64>| {
-        vec![NormalizedMessage {
+        vec![NormalizedMessage { question: None,
             id: "cmd".into(),
             role: Role::User,
             text: "/goal ship".into(),

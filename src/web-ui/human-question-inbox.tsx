@@ -7,7 +7,7 @@ import "./human-question-inbox.css";
 type Request = <T>(path: string, init?: RequestInit) => Promise<T>;
 type Inbox = {questions: unknown; partial?: boolean; failed_sources?: string[]};
 const currentQuestion = () => new URLSearchParams(window.location.search).get("question");
-const names = {goal:"Общее дело",workflow:"Процесс",human_request:"Запрос агента",opencode:"OpenCode",codex:"Codex",claude:"Claude"};
+const names = {goal:"Общее дело",workflow:"Процесс",human_request:"Запрос агента",opencode:"OpenCode",codex:"Codex",claude:"Claude",chatgpt_dot:"ChatGPT Dot"};
 
 function QuestionForm({q,request,refresh,disabled}:{q:HumanQuestion;request:Request;refresh:()=>Promise<void>;disabled:boolean}) {
   const all=commonFields(q);
@@ -106,6 +106,7 @@ export function HumanQuestionInbox({request}: {request: Request}) {
         <div className="question-source">{names[q.source]}{session ? ` · ${session.hostId}` : ""}</div>
         {q.title && <h3>{q.title}</h3>}
         {link && <a className="quiet-button" href={link}>Открыть исходную сессию</a>}
+        {q.url && <a className="quiet-button" href={q.url} target="_blank" rel="noreferrer">Ответить в Dot</a>}
         <QuestionForm q={q} request={request} refresh={refresh} disabled={!!error}/>
       </article>;
     })}

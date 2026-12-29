@@ -260,6 +260,21 @@ def run(bins, output, locale="en"):
             check(unknown.get("admissionUnknown") is True, f"uncleared chip means unknown, not confirmed: {unknown}")
             snapshot = fixture.call("snapshot")
             exact(snapshot["dots"]["sends"].count("Dot fixture unknown"), 1, "no retry after unclear click")
+            record["phase"] = "a Dot's own question picker"
+            first = fixture.call("dotAsk", {"question": "Fixture picker: which colour?", "options": ["Blue", "Green"]})
+            second = fixture.call("dotAsk", {"question": "Fixture picker: ship today?", "options": [{"label": "Yes"}, {"label": "Later"}]})
+            def pickers():
+                rows = {row["id"]: row for row in rpc.call("getSessionMessages", {"id": session, "limit": 20})}
+                return rows, rows.get(first, {}).get("question"), rows.get(second, {}).get("question")
+            _, one, two = pickers()
+            exact(one, {"question": "Fixture picker: which colour?", "options": ["Blue", "Green"], "open": True}, "the first picker with its options")
+            exact(two, {"question": "Fixture picker: ship today?", "options": ["Yes", "Later"], "open": True}, "the second picker with its options")
+            pressed = fixture.call("dotPress", {"messageId": first, "index": 1})
+            rows, one, two = pickers()
+            exact(one, {"question": "Fixture picker: which colour?", "options": ["Blue", "Green"], "open": False, "chosen": 1}, "the pressed picker is closed")
+            exact(two and two["open"], True, "the other picker stays open")
+            check(pressed not in rows, "the pressed option is no message of its own")
+            snapshot = fixture.call("snapshot")
             exact(snapshot["unexpected"], [], "unexpected browser requests")
             record.update(status="PASS", phase="complete")
         except Exception as error:

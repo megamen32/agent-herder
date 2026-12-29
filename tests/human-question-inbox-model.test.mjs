@@ -85,3 +85,13 @@ test('Claude foreign/stale/malformed/secret cards are not actionable',async()=>{
  assert.equal(claudeResolution({ok:false,status:'submitted_unconfirmed'}),'unconfirmed');
  assert.equal(claudeResolution({ok:true,status:'submitted_unconfirmed'}),'unconfirmed');
 });
+
+test('a Dot picker is listed read-only with its Dot link only', () => {
+  const dot = {id:'dot:'+'a'.repeat(64),source:'chatgpt_dot',kind:'user',status:'pending',read_only:true,title:'Dot',
+    question:'Which colour?',url:'https://chatgpt.com/dots/'+'0'.repeat(64)+'~'+'f'.repeat(32),
+    fields:[{id:'answer',question:'Which colour?',options:[{label:'Blue'},{label:'Green'}],multi:false,allow_free_text:true}]};
+  assert.deepEqual(pendingQuestions([dot]),[dot]);
+  assert.deepEqual(pendingQuestions([{...dot,url:'https://evil.example/dots/x'}]),[]);
+  assert.deepEqual(pendingQuestions([{...dot,read_only:false}]),[]);
+  assert.equal(questionText(dot),'Which colour?');
+});

@@ -25,7 +25,7 @@ const DONE: &str = r#"{"verdict":"done","next_prompt":null,"reason":null}"#;
 const BLOCKED: &str = r#"{"verdict":"blocked","next_prompt":null,"reason":"нужна помощь"}"#;
 
 fn user(id: &str, text: &str) -> NormalizedMessage {
-    NormalizedMessage {
+    NormalizedMessage { question: None,
         id: id.into(),
         role: Role::User,
         text: text.into(),

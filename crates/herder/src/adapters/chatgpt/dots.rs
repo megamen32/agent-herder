@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 const SESSION: &str = "dot_";
 #[path = "dots/history.rs"]
 pub mod history;
+#[path = "dots/picker.rs"]
+pub mod picker;
 
 fn lower_hex(s: &str, n: usize) -> bool {
     s.len() == n && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -103,7 +105,10 @@ pub fn messages(page: &Value, own: &str) -> Vec<NormalizedMessage> {
 pub(crate) fn room_messages(page: &Value, own: &str, roots: &[String]) -> Vec<NormalizedMessage> {
     let Some(items) = page["items"].as_array() else { return Vec::new() };
     let mut seen = std::collections::HashSet::new();
-    items.iter().filter(|item| !roots.iter().any(|root| item["reply_root_message_id"] == *root)).filter_map(|item| message_row(item, own))
+    let items: Vec<&Value> = items.iter().filter(|item| !roots.iter().any(|root| item["reply_root_message_id"] == *root)).collect();
+    let pickers = picker::pickers(&items.iter().map(|item| (*item).clone()).collect::<Vec<_>>(), own);
+    items.into_iter().filter_map(|item| message_row(item, own))
+        .map(|mut row| { row.question = pickers.get(&row.id).cloned(); row })
         .filter(|row| seen.insert(row.id.clone())).collect()
 }
 
@@ -131,13 +136,14 @@ fn message_row(item: &Value, own: &str) -> Option<NormalizedMessage> {
     if !item["deleted_at"].is_null() { return None; }
     let id = item["id"].as_str().filter(|id| !id.is_empty())?;
     let attachments = attachment_metadata(&item["content"]);
-    let text = match item["content"]["text"].as_str() {
+    let asked = picker::picker_of(item).map(|p| p.question);
+    let text = match item["content"]["text"].as_str().or(asked.as_deref()) {
         Some(text) => text,
         None if !attachments.is_empty() => "",
         None => return None,
     };
     let role = if item["account_user_id"].as_str() == Some(own) { Role::User } else { Role::Assistant };
-    Some(NormalizedMessage {
+    Some(NormalizedMessage { question: None,
         id: id.to_owned(),
         role,
         text: text.to_owned(),
@@ -349,7 +355,7 @@ pub fn rendered(rows: &Value) -> Vec<NormalizedMessage> {
         .flatten()
         .filter_map(|row| {
             let (id, text) = (row["id"].as_str().filter(|s| !s.is_empty())?, row["text"].as_str().filter(|s| !s.trim().is_empty())?);
-            Some(NormalizedMessage {
+            Some(NormalizedMessage { question: None,
                 id: id.to_owned(),
                 role: if row["own"] == true { Role::User } else { Role::Assistant },
                 text: text.to_owned(),

@@ -135,6 +135,7 @@ async fn snapshot(panel: &Panel) -> Result<Value, Error> {
         if !partial {failed.remove(&name);}
     }
     for (id,item) in claude_items {if !ambiguous.contains(&id) {insert(item);}}
+    for item in herder_http::dot_questions::open() {insert(item);}
     for item in items.values_mut().filter(|q|!q["title"].is_string() && q["kind"]!="secret") {
         let session=&item["session"];
         if let Some(title)=sources.iter().find(|s|session["hostId"]==s.host.as_str() && session["harness"]==s.harness.as_str())

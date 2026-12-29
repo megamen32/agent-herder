@@ -110,3 +110,21 @@ fn newest_twenty_of_ten_pages_requires_only_the_first_page() {
     assert_eq!(short.pages_read,1);
     assert_eq!(short.messages,full.messages[180..]);
 }
+
+#[test]
+fn a_picker_answered_on_a_newer_page_reads_closed_and_its_answer_row_stays_hidden() {
+    let mut older = page([1, 2]);
+    older["items"][1]["account_user_id"] = json!("dot");
+    older["items"][1]["content"] = json!({"ask_question": {"question": "Which?", "options": ["A", "B"]}});
+    older["items"][0]["content"] = json!({"text": "row 1"});
+    let mut newer = page([2, 3, 4]);
+    newer["items"][0] = older["items"][1].clone();
+    newer["items"][1]["content"] = json!({"ask_question_response": {"message_id": id(2), "selected_index": 1}});
+    let mut history = RoomHistory::start_before(room(), &newer, 10).unwrap();
+    history.accept_older(&id(2), &room(), &older).unwrap();
+    let messages = history.finish().unwrap().messages;
+    assert_eq!(messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>(), vec![id(1), id(2), id(4)]);
+    let picker = messages[1].question.clone().expect("the picker");
+    assert_eq!((picker.question.as_str(), picker.open, picker.chosen), ("Which?", false, Some(1)));
+    assert_eq!(messages[1].text, "Which?");
+}
