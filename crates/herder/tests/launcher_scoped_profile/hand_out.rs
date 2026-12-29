@@ -27,6 +27,33 @@ fn two_projects_share_one_subscription_across_models() {
     assert_eq!(starts[1]["route"][0]["model"], "q/c", "{list}");
 }
 
+/// 29.12: Claude is 39 points behind its week and GPT 2, but Claude's 5-hour
+/// window is at 75 %: that is kept for the owner's chats, so Astra gets it.
+/// The ordering is not saved: the owner's file stays byte for byte.
+#[test]
+fn of_equals_the_hand_out_takes_the_week_furthest_behind_and_saves_nothing() {
+    let f = Fixture::new_in(&std::env::temp_dir());
+    let dir = f.root.join("channels");
+    fs::create_dir(&dir).unwrap();
+    let settings = json!({"sizes":{"M":[["Opus","Astra"]]},
+        "places":{"Opus":{"instance":"fake","model":"c/opus"},"Astra":{"instance":"fake","model":"p/astra"}}}).to_string();
+    fs::write(dir.join("worker-models.json"), &settings).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let week = 604_800_f64;
+    let limit = |gone: f64, used: f64| json!({"remainingPercent":100. - used,"windowSize":1,"weekLeft":100. - used,"weekSize":1,
+        "weekReset":now + ((1. - gone) * week) as i64,"weekPeriodSeconds":604_800});
+    let mut opus = limit(0.9, 51.);
+    opus["sessionUsed"] = json!(75.);
+    opus["sessionReset"] = json!(now + 3600);
+    fs::write(dir.join("worker-limits.json"), json!({"limits":{"c/opus":opus,"p/astra":limit(0.04, 2.)}}).to_string()).unwrap();
+    let (_server, mut owner, _) = start_opencode_fixture(&f);
+    let mut call = |name: &str, args| call_opencode_fixture(&mut owner.0, name, args);
+    call("goal_set", json!({"me":"lead","topic":"alpha","cwd":f.root,"id":"one","text":"do it","size":"M","state":"open"}));
+    let list = call("goal_list", json!({"start":1}));
+    assert_eq!(list["start"][0]["route"][0]["model"], "p/astra", "{list}");
+    assert_eq!(fs::read_to_string(dir.join("worker-models.json")).unwrap(), settings);
+}
+
 #[test]
 fn starting_a_local_item_lists_its_project_once_and_survives_settings_errors() {
     let f = Fixture::new();

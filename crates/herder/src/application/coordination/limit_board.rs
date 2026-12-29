@@ -181,11 +181,16 @@ pub fn board(plans: &Value, limits: &Value, account_plans: &BTreeMap<String, Str
     json!({"headline":headline(&subs),"subscriptions":subs})
 }
 
+/// The length of a cached limit's week; a file from before it was kept means 7 days.
+pub fn week_period(limit: &Value) -> Option<u64> {
+    limit["weekPeriodSeconds"]
+        .as_u64()
+        .or(Some(crate::domain::limit_period::WEEK_SECONDS))
+}
+
 /// The weekly mark of every account in a cached limit, for «Кому раздавать дела».
 pub fn with_account_marks(limit: &mut Value, now: i64) {
-    let period = limit["weekPeriodSeconds"]
-        .as_u64()
-        .or(Some(crate::domain::limit_period::WEEK_SECONDS));
+    let period = week_period(limit);
     for account in limit["accounts"].as_object_mut().into_iter().flat_map(|a| a.values_mut()) {
         if let Some(left) = account["weekLeft"].as_f64() {
             account["weekMark"] = mark(100. - left, account["weekReset"].as_i64(), period, now);

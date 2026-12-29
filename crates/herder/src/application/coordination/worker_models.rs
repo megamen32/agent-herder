@@ -263,34 +263,38 @@ pub fn project_route(models: &WorkerModels, topic: &str, names: &[String]) -> Ve
     }).collect()
 }
 
+/// From this share of its 5-hour window used an account is kept for the owner's own chats.
+const OWNERS_RESERVE: f64 = 70.;
+
+/// Where a model stands among equals, the smaller first: used up, a 5-hour
+/// window kept for the owner, unknown figures, and how far use lags behind
+/// the time of the period (`behind`, the larger first).
+fn standing(limit: &serde_json::Value, now: i64) -> (bool, bool, bool, f64) {
+    use crate::domain::limit_period::behind;
+    let Some(left) = limit["remainingPercent"].as_f64() else { return (false, false, true, 0.) };
+    if left <= 0. { return (true, false, false, 0.); }
+    let kept = limit["sessionUsed"].as_f64().is_some_and(|used| used >= OWNERS_RESERVE)
+        && limit["sessionReset"].as_i64().is_none_or(|reset| reset > now);
+    let used = |left: f64, size: &serde_json::Value| 100. - left / size.as_f64().unwrap_or(1.).max(f64::MIN_POSITIVE);
+    let lag = match limit["weekLeft"].as_f64() {
+        Some(week) => behind(used(week, &limit["weekSize"]), limit["weekReset"].as_i64(), super::limit_board::week_period(limit), now),
+        None => behind(used(left, &limit["windowSize"]), limit["resetAt"].as_i64(), limit["periodSeconds"].as_u64(), now),
+    };
+    (false, kept, lag.is_none(), lag.unwrap_or(0.))
+}
+
 /// Sort only a working copy. Saving settings must retain the owner's tie order.
 pub fn ranked(mut models: WorkerModels, limits: &serde_json::Value, now: i64) -> WorkerModels {
     let sort = |sizes: &mut Lists, alias: Option<&str>| {
-        let limit_for = |name: &String| {
-            let Some(model) = models.places.get(name).and_then(|p| p.model.as_deref()) else { return (-1.0, None) };
-            let limit = &limits[account_model(&models.accounts, alias, model)];
-            let Some(left) = limit["remainingPercent"].as_f64() else { return (-1.0, None) };
-            if left <= 0.0 { return (-2.0, None); }
-            let (left, size, reset) = match limit["weekLeft"].as_f64() {
-                Some(week) => (week, limit["weekSize"].as_f64().unwrap_or(1.0), &limit["weekReset"]),
-                None => (left, limit["windowSize"].as_f64().unwrap_or(1.0), &limit["resetAt"]),
-            };
-            let Some(reset) = reset.as_i64().filter(|r| *r > now) else { return (-1.0, None) };
-            let share = limit["baseItemPercent"].as_f64().or_else(|| limit["itemPercent"].as_f64());
-            (left / size.max(f64::MIN_POSITIVE) * 3600.0 / (reset - now) as f64, share)
+        let standing_of = |name: &String| {
+            let model = models.places.get(name).and_then(|p| p.model.as_deref());
+            standing(model.map_or(&serde_json::Value::Null, |model| &limits[account_model(&models.accounts, alias, model)]), now)
         };
         for level in sizes.values_mut().flatten() {
             if let Level::Together(group) = level {
-                let measured: Vec<_> = group.iter().filter_map(|name| {
-                    let (rank, share) = limit_for(name);
-                    (rank >= 0.0).then_some((name, share))
-                }).collect();
-                let use_shares = !measured.is_empty() && measured.iter().all(|(_, share)| share.is_some_and(|v| v > 0.0));
                 group.sort_by(|a, b| {
-                    let (rank_a, share_a) = limit_for(a);
-                    let (rank_b, share_b) = limit_for(b);
-                    let score = |rank: f64, share: Option<f64>| if use_shares { rank / share.unwrap_or(1.0) } else { rank };
-                    score(rank_b, share_b).total_cmp(&score(rank_a, share_a))
+                    let (a, b) = (standing_of(a), standing_of(b));
+                    (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)).then(b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal))
                 });
             }
         }
@@ -418,37 +422,41 @@ mod tests {
         }
     }
 
-    #[test]
-    fn levels_keep_boundaries_and_break_ties_stably() {
-        let set = models(json!({"sizes":{"L":["first",["a","b","c","d"],"last"]},
-            "places":{"a":{"instance":"i","model":"a"},"b":{"instance":"i","model":"b"},
-                "c":{"instance":"i","model":"c"},"d":{"instance":"i","model":"d"}}}));
-        for (limits, order) in [
-            (json!({}), ["a","b","c","d"]),
-            (json!({"a":{"remainingPercent":50,"resetAt":1,"weekLeft":60,"weekReset":100},"b":{"remainingPercent":70,"resetAt":100}}), ["b","a","c","d"]),
-            (json!({"a":{"remainingPercent":0,"resetAt":1,"weekLeft":90,"weekReset":100},"b":{"remainingPercent":1,"resetAt":100}}), ["b","c","d","a"]),
-            (json!({"a":{"window":"session","remainingPercent":10,"resetAt":2},"b":{"remainingPercent":8,"resetAt":1}}), ["b","a","c","d"]),
-            (json!({"a":{"remainingPercent":1,"resetAt":10},"b":{"remainingPercent":2,"resetAt":10}}), ["b","a","c","d"]),
-            (json!({"a":{"remainingPercent":1,"resetAt":10},"b":{"remainingPercent":1,"resetAt":5}}), ["b","a","c","d"]),
-            (json!({"a":{"remainingPercent":2,"resetAt":10},"b":{"remainingPercent":1,"resetAt":10,"itemPercent":0.1}}), ["a","b","c","d"]),
-            (json!({"a":{"remainingPercent":0},"d":{"remainingPercent":1,"resetAt":5}}), ["d","b","c","a"]),
-        ] {
-            let ordered = ranked(set.clone(), &limits, 0);
-            assert_eq!(for_item(&ordered, "p", Size::L), ["first",order[0],order[1],order[2],order[3],"last"]);
-        }
+    /// A week's reading as worker_limits builds it: `gone` of the week passed,
+    /// `used` of it spent, over a pool of `accounts` equal accounts.
+    fn week(gone: f64, used: f64, accounts: f64) -> Value {
+        const NOW: i64 = 1_800_000_000;
+        let length = crate::domain::limit_period::WEEK_SECONDS;
+        let left = (100. - used) * accounts;
+        json!({"remainingPercent":left,"windowSize":accounts,"weekLeft":left,"weekSize":accounts,
+            "weekReset":NOW + ((1. - gone) * length as f64) as i64,"weekPeriodSeconds":length})
     }
 
     #[test]
-    fn mixed_share_levels_use_plain_week_fraction_and_per_window_rate() {
-        let set = models(json!({"sizes":{"M":[["GPT","Claude"]]},"places":{
-            "GPT":{"instance":"i","model":"gpt"},"Claude":{"instance":"i","model":"claude"}}}));
-        for (claude_left, order) in [(69.0, ["Claude", "GPT"]), (5.0, ["GPT", "Claude"])] {
-            let limits = json!({
-                "gpt":{"remainingPercent":81,"weekLeft":81 * 20,"weekSize":20,"weekReset":90 * 3600,"baseItemPercent":0.0016},
-                "claude":{"remainingPercent":claude_left,"weekLeft":claude_left,"weekSize":1,"weekReset":41 * 3600}
-            });
-            let ranked = ranked(set.clone(), &limits, 0);
-            assert_eq!(for_item(&ranked, "p", Size::M), order);
+    fn of_equals_the_subscription_furthest_behind_the_time_goes_first() {
+        const NOW: i64 = 1_800_000_000;
+        let set = models(json!({"sizes":{"L":["first",["Astra","Opus","Other"],"last"]},
+            "places":{"Astra":{"instance":"i","model":"gpt"},"Opus":{"instance":"i","model":"claude"},
+                "Other":{"instance":"i","model":"other"}}}));
+        let with = |mut limit: Value, field: &str, value: Value| { limit[field] = value; limit };
+        for (case, limits, order) in [
+            // 29.12: Claude 90 % of the week gone, 51 % used; GPT, a pool of two, 4 % gone, 2 % used.
+            ("29.12", json!({"claude":week(0.9, 51., 1.),"gpt":week(0.04, 2., 2.)}), ["Opus","Astra","Other"]),
+            ("right after Claude's reset", json!({"claude":week(0., 0., 1.),"gpt":week(0.14, 8., 1.)}), ["Astra","Opus","Other"]),
+            ("Claude's 5 hours at 75 %", json!({"claude":with(week(0.9, 51., 1.), "sessionUsed", json!(75.)),
+                "gpt":week(0.04, 2., 1.)}), ["Astra","Other","Opus"]),
+            ("a 5-hour window already reset", json!({"claude":with(with(week(0.9, 51., 1.), "sessionUsed", json!(75.)), "sessionReset", json!(NOW)),
+                "gpt":week(0.04, 2., 1.)}), ["Opus","Astra","Other"]),
+            ("5 hours at 69 %", json!({"claude":with(week(0.9, 51., 1.), "sessionUsed", json!(69.)),
+                "gpt":week(0.04, 2., 1.)}), ["Opus","Astra","Other"]),
+            ("unknown", json!({"other":week(0.9, 0., 1.),"gpt":{"remainingPercent":90}}), ["Other","Astra","Opus"]),
+            ("stale", json!({"claude":with(week(0.5, 10., 1.), "weekReset", json!(NOW - 1)),"other":week(0.1, 50., 1.)}), ["Other","Astra","Opus"]),
+            ("used up", json!({"gpt":with(week(0.9, 0., 1.), "remainingPercent", json!(0.)),"claude":week(0.1, 50., 1.)}), ["Opus","Other","Astra"]),
+            // Both 10 points behind, with different speeds: the owner's order.
+            ("tie", json!({"claude":week(0.5, 40., 1.),"gpt":week(0.25, 15., 1.)}), ["Astra","Opus","Other"]),
+        ] {
+            let ordered = ranked(set.clone(), &limits, NOW);
+            assert_eq!(for_item(&ordered, "p", Size::L), ["first",order[0],order[1],order[2],"last"], "{case}");
         }
     }
 
