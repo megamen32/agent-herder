@@ -1,19 +1,20 @@
 //! Scoped task server MCP handler (ServerHandler).
 
-use super::resolver::*;
 use super::super::mcp_create::model_fallback::carry_warnings;
+use super::resolver::*;
+use super::transcript_search_answer::compact_transcript_search_answer;
 use super::types::*;
 use crate::mcp::catalog_watch;
 use rmcp::{
-    ErrorData, RoleServer, ServerHandler,
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, CreateTaskResult, GetTaskParams,
         GetTaskResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
         ServerCapabilities, ServerConfig, SubscriptionFilter, Tool,
     },
     service::{RequestContext, SubscriptionContext},
+    ErrorData, RoleServer, ServerHandler,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::borrow::Cow;
 
 impl ServerHandler for ScopedTaskServer {
@@ -21,8 +22,13 @@ impl ServerHandler for ScopedTaskServer {
     fn get_info(&self) -> ServerConfig {
         let mut info = self.inner.get_info();
         info.capabilities = catalog_watch::announce(
-            ServerCapabilities::builder().enable_tools().enable_tasks()
-                .enable_resources().enable_skills().enable_prompts().build(),
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_tasks()
+                .enable_resources()
+                .enable_skills()
+                .enable_prompts()
+                .build(),
         );
         info
     }
@@ -54,6 +60,7 @@ impl ServerHandler for ScopedTaskServer {
         // A one-shot continuation uses the same durable admission and HumanStop
         // gate as a human message. Replaying the key cannot enqueue it twice.
         let mut request = request;
+        let is_transcript_search = request.name == "search_transcripts";
         let route_name = crate::mcp::catalog::routed_tool(request.name.as_ref());
         if route_name == "accounts" {
             let mut args = Value::Object(request.arguments.clone().unwrap_or_default());
@@ -120,7 +127,14 @@ impl ServerHandler for ScopedTaskServer {
             .client_capabilities()
             .is_some_and(|capabilities| capabilities.supports_tasks());
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(40);
-        let response = self.inner.call_tool(request, ctx).await?;
+        let mut response = self.inner.call_tool(request, ctx).await?;
+        if is_transcript_search
+            && let CallToolResponse::Complete(result) = &mut response
+            && result.is_error != Some(true)
+            && result.structured_content.is_some()
+        {
+            compact_transcript_search_answer(result);
+        }
         let CallToolResponse::Complete(result) = &response else {
             return Ok(response);
         };
@@ -147,8 +161,11 @@ impl ServerHandler for ScopedTaskServer {
             let mut handle = CreateTaskResult::new(task.task.task);
             handle.meta = task.meta;
             if !is_create && let Some(warnings) = content.get("warnings") {
-                handle.meta.get_or_insert_with(rmcp::model::MetaObject::new)
-                    .0.insert("warnings".into(), warnings.clone());
+                handle
+                    .meta
+                    .get_or_insert_with(rmcp::model::MetaObject::new)
+                    .0
+                    .insert("warnings".into(), warnings.clone());
             }
             return Ok(handle.into());
         }
