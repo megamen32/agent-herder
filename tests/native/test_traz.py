@@ -1,6 +1,6 @@
 import os, sys, unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../scripts/traz'))
-import ask, reading, stretch, theory
+import ask, evolve, reading, stretch, theory
 
 
 class Traz(unittest.TestCase):
@@ -115,6 +115,24 @@ class Traz(unittest.TestCase):
         lines = ['event: x', 'data: {"type": "response.output_text.delta", "delta": "{\\"a\\""}', 'data: {"type": "response.output_text.delta", "delta": ": 1}"}', 'data: {"type": "response.completed", "response": {"model": "gpt-6-luna", "usage": {"n": 1}}}']
         self.assertEqual(ask.gateway_answer(lines), {'is_error': False, 'result': '{"a": 1}', 'modelUsage': {'gpt-6-luna': {'n': 1}}})
         self.assertTrue(ask.gateway_answer(lines[:3])['is_error'])
+
+    def test_no_case_is_used_for_an_edit_and_for_its_check(self):
+        got = evolve.batches([self.row(f's{n}-0') for n in range(50)], 3, 5, 10)
+        used = [r['case'] for seen, check in got for r in seen + check]
+        self.assertEqual((len(got), len(used), len(set(used))), (3, 45, 45))
+
+    def test_a_new_version_must_win_by_more_than_chance(self):
+        self.assertEqual(evolve.winner([[0, 1, 0, 1], [1, 1, 1, 1]]), 1)
+        self.assertEqual(evolve.winner([[0, 1, 2, 0, 1], [1, 0, 2, 1, 1]]), 0); self.assertEqual(evolve.winner([[1, 1], [1, 1]]), 0)
+
+    def test_scores_go_back_to_their_version(self):
+        order = theory.shuffled(range(3), 's1-0t')
+        got = evolve.scored({'judge.s1-0.t': {'value': {'scores': [n * 1 for n in order]}}}, [self.row(), self.row('s2-0')], 't', 3)
+        self.assertEqual(got, [{'s1-0': 0}, {'s1-0': 1}, {'s1-0': 2}])
+
+    def test_examples_show_only_the_wanted_scores(self):
+        text = evolve.examples([self.row(), self.row('s2-0', situation='other')], {'s1-0': 'm1', 's2-0': 'm2'}, {'s1-0': 0, 's2-0': 2}, (0,), 9)
+        self.assertIn('m1', text); self.assertNotIn('other', text)
 
 
 if __name__ == '__main__': unittest.main()
