@@ -65,7 +65,7 @@ async fn call(runner: &mut Runner, method: &str, params: &Value) -> Result<Value
 
 /// A runner that just started: nothing of the one before it is in memory.
 async fn started(cfg: Config) -> Runner {
-    let mut runner = Runner { config: cfg, initialized: false, ready: false, sessions: None, closing: Default::default() };
+    let mut runner = Runner { config: cfg, initialized: false, ready: false, sessions: None, reopen: None, closing: Default::default() };
     call(&mut runner, "initialize", &json!({"harness":"chatgpt","ahapVersion":"0.1"})).await.unwrap();
     call(&mut runner, "init", &json!({})).await.unwrap();
     runner
