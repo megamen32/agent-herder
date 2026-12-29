@@ -177,6 +177,12 @@ mod tests {
         );
     }
     #[test]
+    fn stale_answer_must_not_edit_telegram_message() {
+        assert!(!should_edit_after_answer(false));
+        assert!(should_edit_after_answer(true));
+    }
+
+    #[test]
     fn closed_or_malformed_callback_never_answers() {
         let mut notice = question(r#"{"question":"?","options":["Да"]}"#);
         notice.state = NoticeState::Answered;
