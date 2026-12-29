@@ -75,10 +75,11 @@ async fn all_can_wait(store: &ChannelStore, due: &TopicWake, first: &FirstAnswer
     let member = due.wake.member.as_str();
     let Some(Ok(channel)) = store.topic_path(&due.topic).map(|path| store.read(&path)) else { return false };
     let started = std::time::Instant::now();
+    let (judges, limit) = (letter_judge::judges(&first.models), Duration::from_secs(first.timeout_seconds));
     for letter in letters {
         let text = letter_judge::prompt(&channel, member, letter);
         let left = letter_judge::PATIENCE.saturating_sub(started.elapsed());
-        let (by, said) = tokio::time::timeout(left, ask_any(first, &text, edges)).await.unwrap_or(("nobody", Err("no answer in time".into())));
+        let (by, said) = tokio::time::timeout(left, ask_any(&judges, limit, &text, edges)).await.unwrap_or(("nobody", Err("no answer in time".into())));
         let why = said.as_deref().ok().and_then(letter_judge::later);
         let result = said.unwrap_or_else(|error| error);
         let result: String = result.lines().next().unwrap_or_default().chars().take(200).collect();
@@ -96,10 +97,11 @@ async fn all_can_wait(store: &ChannelStore, due: &TopicWake, first: &FirstAnswer
 async fn try_all(store: &ChannelStore, due: &TopicWake, first: &FirstAnswer, edges: &Edges) -> bool {
     let member = due.wake.member.as_str();
     let Some(Ok(channel)) = store.topic_path(&due.topic).map(|path| store.read(&path)) else { return false };
+    let (models, limit) = (first.models.iter().collect::<Vec<_>>(), Duration::from_secs(first.timeout_seconds));
     for question in open_questions(&channel, &due.wake) {
         let facts = facts(store, due, first, question, edges).await;
         let text = prompt(&channel, &due.topic, member, question, &facts);
-        let (by, said) = ask_any(first, &text, edges).await;
+        let (by, said) = ask_any(&models, limit, &text, edges).await;
         let sent = match next(said.as_deref().map_err(String::as_str)) {
             Next::Send(text) => Context::now("first".into())
                 .and_then(|ctx| send(store, &due.topic, first, (member, question), text, &ctx))
@@ -118,10 +120,9 @@ async fn try_all(store: &ChannelStore, due: &TopicWake, first: &FirstAnswer, edg
 /// The first model that says anything decides; one that is away or busy leaves
 /// the question to the next. The time of each runs from the start of the wait
 /// for a turn, so that a burst of questions wakes nobody late.
-async fn ask_any<'a>(first: &'a FirstAnswer, prompt: &str, edges: &Edges) -> (&'a str, Result<String, String>) {
-    let limit = Duration::from_secs(first.timeout_seconds);
+async fn ask_any<'a>(models: &[&'a Model], limit: Duration, prompt: &str, edges: &Edges) -> (&'a str, Result<String, String>) {
     let mut last = ("nobody", Err("no model".to_owned()));
-    for model in &first.models {
+    for &model in models {
         let turn = async {
             let _turn = RUNS.acquire().await.map_err(|error| error.to_string())?;
             (edges.ask)(model.clone(), prompt.to_owned()).await
