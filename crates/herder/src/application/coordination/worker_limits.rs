@@ -174,6 +174,27 @@ fn expired_windows_do_not_enter_ranking_pools() {
     assert!(pools.contains_key("session"));
 }
 
+#[test]
+fn ranking_boundary_handles_zero_unknown_and_empty_pools() {
+    for (label, windows, expected_window) in [
+        (
+            "zero reset is expired",
+            json!([{"window":"weekly","used_percent":99,"reset_at":0}]),
+            None,
+        ),
+        (
+            "unknown reset stays rankable",
+            json!([{"window":"weekly","used_percent":10,"reset_at":null}]),
+            Some("weekly"),
+        ),
+        ("empty windows stay unknown", json!([]), None),
+    ] {
+        let plans = json!([{"provider":"codex","windows":windows}]);
+        let ranked = model_limit("opencodex/luna", &plans);
+        assert_eq!(ranked.as_ref().and_then(|limit| limit["window"].as_str()), expected_window, "{label}");
+    }
+}
+
 fn pools(
     plan: &Value,
     settings: &WorkerModels,
