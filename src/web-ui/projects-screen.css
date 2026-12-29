@@ -651,3 +651,61 @@
   /* Кнопки одного клика остаются в потоке и не обрезаются. */
   .projects-model-actions { width: 100%; }
 }
+
+/* ---------- Plain project summary ---------- */
+.projects-own-rules {
+  display: inline-flex;
+  align-items: center;
+  min-height: 26px;
+  padding: 2px 10px;
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  color: var(--accent);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+.projects-card-details {
+  display: grid;
+  gap: 8px;
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  background: var(--surface-2);
+}
+.projects-card-details > summary {
+  cursor: pointer;
+  color: var(--text-2);
+  font-weight: 500;
+}
+.projects-card-details code {
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+.projects-reset-button {
+  min-height: 44px;
+  margin: 0 0 12px;
+}
+@media (max-width: 640px) {
+  .projects-card-counts {
+    flex-basis: 100%;
+    margin-left: 0;
+  }
+  .projects-card-time {
+    margin-left: 0;
+  }
+  .projects-own-rules {
+    min-height: 30px;
+  }
+}
+
+.projects-rule-switch {
+  width: 20px;
+  height: 20px;
+  flex: 0 0 auto;
+  accent-color: var(--accent);
+}
+.projects-order-item {
+  align-items: center;
+}

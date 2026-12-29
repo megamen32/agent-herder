@@ -2,6 +2,7 @@
 //! Mutations are never replayed after any possible write. One replacement
 //! is allowed only when local transport proves zero request bytes were sent.
 mod call;
+mod account;
 mod call_budget;
 mod env;
 mod farewell;
@@ -170,6 +171,7 @@ impl Drop for State {
 }
 fn frames(
     out: impl Read,
+    mut notices: account::Observer,
     tx: mpsc::SyncSender<Result<Value, FrameError>>,
     side: std::sync::Arc<Side>,
     eof: Arc<AtomicBool>,
@@ -193,6 +195,7 @@ fn frames(
             return;
         }
         let parsed = serde_json::from_slice::<Value>(&line).map_err(|_| FrameError::Protocol);
+        if let Ok(frame) = &parsed { notices.observe(&frame["result"]); }
         if parsed.as_ref().is_ok_and(|frame| side.routes(frame)) {
             continue;
         }
@@ -420,8 +423,9 @@ impl AhapClient {
         let eof = Arc::new(AtomicBool::new(false));
         let pump_eof = eof.clone();
         farewell::remember(&config.instance_id, &side, &eof);
+        let notices = account::Observer::new(&config);
         thread::spawn(move || {
-            frames(out, tx, pump_side.clone(), pump_eof);
+            frames(out, notices, tx, pump_side.clone(), pump_eof);
             pump_side.output_ended();
         });
         thread::spawn(move || writer::writes(input, write_rx));
@@ -470,6 +474,9 @@ impl AhapClient {
             if !methods.insert(name.to_owned()) {
                 return Err(AhapError::Protocol);
             }
+        }
+        if init["capabilities"]["accountSync"] == true {
+            account::start(&side, &config.harness, &state.eof, deadline)?;
         }
         if methods.contains("init") && !lazy_init {
             rpc(

@@ -217,28 +217,58 @@ pub(crate) struct Fleet<H> {
     owners: Vec<Owner>,
     /// The session that launched this herder, if one did, is its caller.
     launched: bool,
+    questions:Option<crate::panel::human_question_mcp::Questions>,
 }
 
 impl<H> Fleet<H> {
-    pub(crate) fn new(own: Arc<H>, primary: (&str, &str), launched: bool, readers: &[crate::preflight::Reader]) -> Self {
+    pub(crate) fn new(own: Arc<H>, primary: (&str, &str), launched: bool, readers: &[crate::preflight::Reader],questions:Option<crate::panel::human_question_mcp::Questions>) -> Self {
         let mut owners: Vec<Owner> = readers.iter().map(|(node, id, ..)| (node.clone(), id.clone())).collect();
         owners.push((primary.0.into(), primary.1.into()));
-        Self { own, owners, launched }
+        Self { own, owners, launched, questions }
     }
 }
 
 impl<H: ServerHandler> ServerHandler for Fleet<H> {
-    herder::hand_out_guide!();
+    async fn list_skills(&self,p:Option<PaginatedRequestParams>,ctx:RequestContext<RoleServer>)->Result<rmcp::model::ListSkillsResult,ErrorData>{self.own.list_skills(p,ctx).await}
+    async fn get_skill(&self,p:rmcp::model::GetSkillRequestParams,ctx:RequestContext<RoleServer>)->Result<rmcp::model::GetSkillResult,ErrorData>{self.own.get_skill(p,ctx).await}
+    async fn list_prompts(&self,p:Option<PaginatedRequestParams>,ctx:RequestContext<RoleServer>)->Result<rmcp::model::ListPromptsResult,ErrorData>{self.own.list_prompts(p,ctx).await}
+    async fn get_prompt(&self,p:rmcp::model::GetPromptRequestParams,ctx:RequestContext<RoleServer>)->Result<rmcp::model::GetPromptResponse,ErrorData>{self.own.get_prompt(p,ctx).await}
+    async fn list_resources(&self,p:Option<PaginatedRequestParams>,ctx:RequestContext<RoleServer>)->Result<rmcp::model::ListResourcesResult,ErrorData>{
+        let allowed=match &self.questions {Some(q)=>q.authorized(&ctx).await,None=>false};
+        let mut result=self.own.list_resources(p,ctx).await?;
+        if allowed {result.resources.push(crate::panel::human_question_mcp::Questions::resource());}
+        Ok(result)
+    }
+    async fn read_resource(&self,p:rmcp::model::ReadResourceRequestParams,ctx:RequestContext<RoleServer>)->Result<rmcp::model::ReadResourceResponse,ErrorData>{
+        if p.uri==crate::panel::human_question_mcp::URI {
+            return match &self.questions {
+                Some(q)=>q.read(&ctx).await,
+                None=>Err(ErrorData::resource_not_found("unknown resource",None)),
+            };
+        }
+        self.own.read_resource(p,ctx).await
+    }
     fn get_tool(&self, name: &str) -> Option<Tool> {
         self.own.get_tool(name)
     }
     fn get_info(&self) -> ServerConfig {
-        self.own.get_info()
+        let mut info=self.own.get_info();
+        if self.questions.is_some() {
+            if let Some(resources)=info.capabilities.resources.as_mut(){resources.subscribe=Some(true);}
+        }
+        info
     }
     fn accepted_subscription_filter(&self, filter: &SubscriptionFilter) -> Option<SubscriptionFilter> {
-        self.own.accepted_subscription_filter(filter)
+        if self.questions.is_some() && crate::panel::human_question_mcp::Questions::accepts(filter) {
+            let mut accepted=SubscriptionFilter::builder().resource_subscription(crate::panel::human_question_mcp::URI);
+            if filter.tools_list_changed==Some(true) {accepted=accepted.tools_list_changed();}
+            Some(accepted.build())
+        } else {self.own.accepted_subscription_filter(filter)}
     }
     async fn listen(&self, subscription: SubscriptionContext) -> Result<(), ErrorData> {
+        if crate::panel::human_question_mcp::Questions::accepts(subscription.accepted()) {
+            if let Some(questions)=&self.questions {return questions.listen(subscription).await;}
+        }
         self.own.listen(subscription).await
     }
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {

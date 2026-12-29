@@ -121,6 +121,7 @@ impl WorkflowApplication {
         {
             return Err("workflow_answer_delivery_failed");
         }
+        crate::mcp::catalog_watch::question_changed();
         self.push_event(
             run_id,
             json!({"kind": "answer", "value": {"id": question_id, "source": "human"}}),
@@ -160,6 +161,7 @@ impl WorkflowApplication {
     /// One message to the run's callback parent about a question waiting for
     /// the human; recorded, never retried.
     pub(super) fn notify_human(&self, id: &str) {
+        crate::mcp::catalog_watch::question_changed();
         let Some(host) = self.host.as_ref() else {
             return;
         };

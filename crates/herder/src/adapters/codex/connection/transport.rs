@@ -77,10 +77,12 @@ pub(super) async fn run_proxy(
                 Ok(_) => Err(IncomingError::Malformed("expected WebSocket text".into())),
                 Err(error) => Err(IncomingError::Read(io::Error::other(error))),
             };
+            let changed=result.as_ref().is_ok_and(super::user_input::may_change_questions);
             let invalid = result.is_err();
             if incoming.send(result).is_err() || invalid {
                 break;
             }
+            if changed {crate::mcp::catalog_watch::question_changed();}
         }
     };
     let write = async {
@@ -113,6 +115,8 @@ pub(super) async fn run_proxy(
         () = read => (),
         () = write => (),
     }
+    drop(incoming);
+    crate::mcp::catalog_watch::question_changed();
 }
 
 pub(super) fn wait_for_proxy(receiver: Receiver<io::Result<()>>, deadline: Instant) -> io::Result<()> {

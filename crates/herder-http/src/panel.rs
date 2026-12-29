@@ -3,13 +3,13 @@ mod capacity_integration;
 mod active;
 mod autopilot;
 mod autostart;
-mod busy;
+pub(crate) mod busy;
 mod actions;
 mod attachments;
 #[cfg(test)]
 mod attachment_delivery_tests;
 mod chats;
-mod listing;
+pub(crate) mod listing;
 mod job_costs;
 mod session_filter;
 mod session_stop_read;
@@ -28,6 +28,10 @@ mod rag;
 mod readiness;
 mod transcript;
 mod workflows;
+mod human_questions;
+mod human_question_push;
+pub use human_question_push::routes as question_push_routes;
+pub(crate) mod human_question_mcp;
 
 use axum::{
     Json, Router,
@@ -445,6 +449,18 @@ async fn workflow_owner(
     next.run(request).await
 }
 
+/// Private prompt/answer routes never inherit the panel's delegated reader.
+pub(super) async fn human_question_owner(
+    State(oauth): State<Arc<crate::oauth::OAuthService>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Some(response)=workflow_owner_response(oauth.check_panel(request.headers(),None).await) {
+        return response;
+    }
+    next.run(request).await
+}
+
 pub fn routes(
     panel: Panel,
     workflow_sso: Option<Arc<crate::oauth::OAuthService>>,
@@ -500,6 +516,10 @@ fn routes_with_store(panel:Panel,workflow_sso:Option<Arc<crate::oauth::OAuthServ
     } else {
         readiness
     };
+    let questions = human_questions::routes();
+    let questions = if let Some(oauth)=workflow_sso.clone() {
+        questions.route_layer(middleware::from_fn_with_state(oauth,human_question_owner))
+    } else { questions };
     let workflows = workflows::routes();
     let workflows = if let Some(oauth) = workflow_sso {
         workflows.route_layer(middleware::from_fn_with_state(oauth, workflow_owner))
@@ -517,6 +537,7 @@ fn routes_with_store(panel:Panel,workflow_sso:Option<Arc<crate::oauth::OAuthServ
         .merge(sessions)
         .route("/api/models", get(models))
         .merge(workflows)
+        .merge(questions)
         .layer(axum::Extension(events::Journal::new()))
         .layer(axum::Extension(dir))
         .with_state(panel)

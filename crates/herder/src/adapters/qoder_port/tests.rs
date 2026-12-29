@@ -3,6 +3,13 @@ use crate::adapters::ahap_contract::by_name;
 use crate::adapters::ahap_dispatch::Profile;
 
 #[test]
+fn cloud_creation_only_with_web_profiles() {
+    for (claude, web) in [(true,true),(true,false),(false,true),(false,false)] {
+        assert_eq!(method_names(claude, web).contains(&"createSession"), claude && web);
+    }
+}
+
+#[test]
 fn literal_qoder_args() {
     for raw in [None, Some(""), Some(" [] ")] {
         assert!(qoder_args(raw).unwrap().is_empty());

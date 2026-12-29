@@ -1,0 +1,13 @@
+{
+  "id": "/",
+  "name": "Agent Herder",
+  "short_name": "Herder",
+  "start_url": "/?page=questions",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#111827",
+  "theme_color": "#111827",
+  "icons": [
+    {"src": "/assets/herder-icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"}
+  ]
+}

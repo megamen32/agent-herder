@@ -1,4 +1,5 @@
 use super::native::{message, transcript};
+mod create;
 pub(super) mod limit;
 use super::times::{ended, said_at, time_coverage, timed};
 use crate::{
@@ -368,6 +369,9 @@ pub(in crate::adapters) async fn request(
 }
 
 async fn across(api: &str, dirs: &[PathBuf], call: &Call) -> Result<Value, Fault> {
+    if call.method() == "createSession" {
+        return create::request(api, dirs, call.params.options.as_ref().ok_or(ERROR)?).await;
+    }
     if call.method() == "listHistory" {
         let webs = futures_util::future::join_all(dirs.iter().map(|dir| bounded(web(api, dir)))).await;
         let webs: Vec<_> = webs.into_iter().flatten().collect();
