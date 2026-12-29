@@ -14,6 +14,9 @@ use std::time::Duration;
 #[path = "publication.rs"]
 mod publication;
 
+#[path = "start_retry.rs"]
+mod start_retry;
+
 /// Why a runner swap did not happen.
 #[derive(Debug)]
 pub enum SwapError {
@@ -105,13 +108,17 @@ impl NodeLimits {
     }
 }
 
+/// One built owner, and its profile when the owner is a native OpenCode server that could not
+/// be reached: that one is tried again in the background.
+type Built = (BoundOwner, Option<OpenedOwner>);
+
 /// Builds one owner from its profile. A profile whose adapter fails to start
 /// comes up as an unavailable owner, so the other owners keep serving.
 fn build_one(
     profile: OpenedOwner,
     registry: Arc<DependencyRegistry>,
     runtime: &tokio::runtime::Handle,
-) -> Result<BoundOwner, String> {
+) -> Result<Built, String> {
     let fingerprint = profile.fingerprint.clone();
     let ahap_runner = crate::local_owner::owner_refresh::run::runs_ahap(&profile.owner);
     let seat = move |mut binding: BoundOwner| {
@@ -122,26 +129,30 @@ fn build_one(
     let fallback = profile.clone();
     let harness = profile.owner.kind.clone();
     let instance = profile.owner.instance.clone();
+    let native_opencode = owner_launch::has_native_opencode_binding(&profile.owner);
     let result = if profile.owner.is_extra_harness() {
         super::super::owner_unavailable::build(profile, registry.clone())
     } else if profile.owner.has_native_codex_binding() {
         owner_launch::build_with_registry(profile, registry.clone())
-    } else if owner_launch::has_native_opencode_binding(&profile.owner) {
-        runtime.block_on(owner_native_opencode::build(profile, registry.clone()))
+    } else if native_opencode {
+        runtime.block_on(owner_native_opencode::build_with_startup_retry(profile, registry.clone()))
     } else {
         owner_opencode::build_with_registry(profile, registry.clone())
-    }
-    .map_err(|error| error.to_string());
+    };
     match result {
-        Ok(binding) => Ok(seat(binding)),
+        Ok(binding) => Ok((seat(binding), None)),
         Err(error) => {
+            let unreachable = native_opencode
+                && owner_native_opencode::start_failure(error.as_ref())
+                    == Some(herder::adapters::opencode::start_retry::StartFailure::Unreachable);
             let reason = error.to_string();
             herder::qlog!(
                 "owner adapter startup unavailable harness={} instance={} cause={reason}",
                 harness, instance
             );
+            let retry = unreachable.then(|| fallback.clone());
             super::super::owner_unavailable::build_with_reason(fallback, registry, reason)
-                .map(seat)
+                .map(|binding| (seat(binding), retry))
                 .map_err(|error| error.to_string())
         }
     }
@@ -158,6 +169,8 @@ struct Assembled {
     registry: Arc<DependencyRegistry>,
     driver: GrowableDriver,
     limits: NodeLimits,
+    /// Native OpenCode owners that could not reach their server at start.
+    retrying: Vec<OpenedOwner>,
 }
 
 async fn assemble(
@@ -215,10 +228,12 @@ async fn assemble(
     let results = futures_util::future::join_all(pending).await;
     let mut limits = NodeLimits::default();
     let mut bindings = Vec::with_capacity(results.len());
+    let mut retrying = Vec::new();
     for result in results {
-        let mut binding = result??;
+        let (mut binding, retry) = result??;
         limits.apply(&mut binding, &list_config);
         bindings.push(binding);
+        retrying.extend(retry);
     }
     registry.configure(bindings.iter().map(|b| b.source.clone()).collect())?;
     crate::local_owner::configure_callback_delivery(bindings.iter(), message_prefix);
@@ -233,6 +248,7 @@ async fn assemble(
         registry,
         driver,
         limits,
+        retrying,
     })
 }
 
@@ -241,6 +257,8 @@ async fn assemble(
 #[derive(Clone)]
 pub struct LiveOwners {
     retries: Arc<std::sync::RwLock<HashMap<String, String>>>,
+    /// Native OpenCode owners tried again in the background: instance and profile fingerprint.
+    native_retries: Arc<std::sync::RwLock<HashMap<String, String>>>,
     desired_profiles: Arc<std::sync::RwLock<Option<std::collections::HashMap<String, String>>>>,
     roster: Arc<Roster<BoundOwner>>,
     caller_instances: Arc<std::sync::RwLock<Option<std::collections::HashSet<String>>>>,
@@ -317,7 +335,7 @@ impl LiveOwners {
         let source = launched_source(&profile);
         let registry = self.registry.clone();
         let runtime = self.runtime.clone();
-        let mut binding = tokio::task::spawn_blocking(move || build_one(profile, registry, &runtime))
+        let (mut binding, _) = tokio::task::spawn_blocking(move || build_one(profile, registry, &runtime))
             .await
             .map_err(|error| error.to_string())??;
         if !binding.adapter_available {
@@ -395,28 +413,33 @@ impl LiveOwners {
     /// Rebuilds one owner from its profile. Nothing changes unless the new owner is available;
     /// otherwise the old seat stays and the reason comes back.
     pub async fn reconnect(&self, profile: OpenedOwner) -> Result<(), String> {
+        self.rebuild(profile).await.map_err(|(reason, _)| reason)
+    }
+
+    /// `reconnect`, and whether a failure was a native server that could not be reached.
+    async fn rebuild(&self, profile: OpenedOwner) -> Result<(), (String, bool)> {
         let instance = profile.owner.instance.clone();
         let snapshot = self.roster.owners();
         let index = snapshot
             .iter()
             .position(|binding| binding.instance.instance_id == instance)
-            .ok_or_else(|| "no such owner".to_owned())?;
+            .ok_or_else(|| ("no such owner".to_owned(), false))?;
         let list_config = list_configs(std::slice::from_ref(&profile));
         let source = launched_source(&profile);
         let registry = self.registry.clone();
         let runtime = self.runtime.clone();
         let built = tokio::task::spawn_blocking(move || build_one(profile, registry, &runtime))
             .await
-            .map_err(|error| error.to_string())?;
-        let binding = built?;
+            .map_err(|error| (error.to_string(), false))?;
+        let (binding, retry) = built.map_err(|reason| (reason, false))?;
         if !binding.adapter_available {
-            return Err(unavailable_reason(&binding));
+            return Err((unavailable_reason(&binding), retry.is_some()));
         }
         let _admission = self.admission.lock().await;
         if !Arc::ptr_eq(&snapshot[index], &self.roster.owners()[index]) {
-            return Err("owner changed during reconnect".into());
+            return Err(("owner changed during reconnect".into(), false));
         }
-        self.replace(index, binding, list_config, source)
+        self.replace(index, binding, list_config, source).map_err(|reason| (reason, false))
     }
 
     fn replace(&self, index: usize, mut binding: BoundOwner, list_config: HashMap<String, serde_json::Value>, source: InstanceSource) -> Result<(), String> {
@@ -464,13 +487,15 @@ pub async fn build_http(
         registry,
         driver,
         limits,
+        retrying,
     } = assemble(profiles).await?;
     let roster = Arc::new(Roster::new(bindings));
     super::super::outboxes::start();
     let waker = super::super::owner_callbacks::start(Arc::downgrade(&roster));
     super::port::FleetPort::attach(&roster);
-    Ok(LiveOwners {
+    let live = LiveOwners {
         retries: Default::default(),
+        native_retries: Default::default(),
         desired_profiles: Default::default(),
         roster,
         caller_instances: Arc::new(std::sync::RwLock::new(None)),
@@ -480,7 +505,11 @@ pub async fn build_http(
         limits: Arc::new(std::sync::Mutex::new(limits)),
         admission: Arc::new(tokio::sync::Mutex::new(())),
         runtime: tokio::runtime::Handle::current(),
-    })
+    };
+    for profile in retrying {
+        live.retry_native_start(profile);
+    }
+    Ok(live)
 }
 
 pub async fn serve(profiles: Vec<OpenedOwner>) -> Result<(), Box<dyn std::error::Error>> {

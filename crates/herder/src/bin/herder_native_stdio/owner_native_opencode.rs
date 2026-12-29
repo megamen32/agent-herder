@@ -105,6 +105,40 @@ pub async fn build(
     Ok(binding)
 }
 
+/// The kind of a failed native start, when the failure came from the OpenCode connection.
+pub(super) fn start_failure(
+    error: &(dyn std::error::Error + 'static),
+) -> Option<herder::adapters::opencode::start_retry::StartFailure> {
+    error
+        .downcast_ref::<herder::adapters::opencode::connection::OpenCodeConnectionError>()
+        .map(herder::adapters::opencode::start_retry::classify)
+}
+
+/// `build`, tried again for a short bounded time while the server cannot be reached. Herder's
+/// start waits at most `STARTUP_BUDGET` for this owner; after that it comes up unavailable and
+/// the background retry takes over.
+pub async fn build_with_startup_retry(
+    opened: OpenedOwner,
+    registry: Arc<DependencyRegistry>,
+) -> Result<BoundOwner, Box<dyn std::error::Error>> {
+    use herder::adapters::opencode::start_retry::startup_pause;
+    let started = std::time::Instant::now();
+    let mut failures = 0u32;
+    loop {
+        let error = match build(opened.clone(), registry.clone()).await {
+            Ok(binding) => return Ok(binding),
+            Err(error) => error,
+        };
+        failures = failures.saturating_add(1);
+        let pause = start_failure(error.as_ref())
+            .and_then(|failure| startup_pause(failure, failures, started.elapsed()));
+        match pause {
+            Some(pause) => tokio::time::sleep(pause).await,
+            None => return Err(error),
+        }
+    }
+}
+
 pub(super) async fn prepare(
     opened: OpenedOwner,
     registry: Arc<DependencyRegistry>,

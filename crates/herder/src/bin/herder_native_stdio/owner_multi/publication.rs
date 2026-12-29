@@ -20,7 +20,7 @@ fn startup_action(desired: bool, exact: bool, available: bool, journal: bool) ->
     })
 }
 
-fn wanted(desired: Option<&HashMap<String, String>>, id: &str, fingerprint: Option<&str>) -> bool {
+pub(super) fn wanted(desired: Option<&HashMap<String, String>>, id: &str, fingerprint: Option<&str>) -> bool {
     desired.is_none_or(|profiles| {
         profiles
             .get(id)
@@ -57,11 +57,16 @@ async fn discover_and_publish<T>(
 }
 
 impl LiveOwners {
+    /// Owners that are tried again without a restart: the production startup retry, and the
+    /// background retry of a native server that could not be reached.
     pub(crate) fn active_retries(&self) -> HashMap<String, String> {
-        self.retries
+        let mut retries = self
+            .native_retries
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .clone();
+        retries.extend(self.retries.read().unwrap_or_else(|e| e.into_inner()).clone());
+        retries
     }
 
     /// Discover the exact server we will bind. A retry stays private until both
