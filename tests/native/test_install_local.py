@@ -52,7 +52,13 @@ server.serve_forever()
                  'AGENT_HERDER_LOCAL_PORT':str(port),'AGENT_HERDER_CODEX_EXECUTABLE':str(fixture)}
             cmd=['sh',str(ROOT/'scripts/install.sh'),'--channel','dev','--start-local']
             snapshots=[]
-            for _ in range(2):
+            for iteration in range(2):
+                if iteration:
+                    # Install a new exact release after stopping the first,
+                    # without moving the persistent owner profile.
+                    newer=root/'out-new';newer.mkdir()
+                    release.pack(binary,web,'dev-fixture-2','b'*40,newer)
+                    target.unlink();target.symlink_to(newer)
                 proc=subprocess.Popen(cmd,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
                 lines=[];deadline=time.monotonic()+15
                 try:
@@ -73,3 +79,14 @@ server.serve_forever()
                     try:proc.communicate(timeout=5)
                     except subprocess.TimeoutExpired:proc.kill();proc.communicate()
             self.assertEqual(snapshots[0],snapshots[1])
+            self.assertEqual((home/'current/VERSION').read_text().strip(),'dev-fixture-2')
+            self.assertEqual(os.readlink(home/'previous'),'releases/dev-fixture')
+            # An unrelated listener must never be treated as our healthy
+            # cabinet, restarted, or killed.
+            with socket.socket() as other:
+                other.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+                other.bind(('127.0.0.1',port));other.listen()
+                blocked=subprocess.run(cmd,env=env,capture_output=True,text=True,timeout=10)
+                self.assertNotEqual(blocked.returncode,0)
+                self.assertNotIn('Healthy local cabinet:',blocked.stdout)
+                self.assertEqual(other.getsockname()[1],port)
