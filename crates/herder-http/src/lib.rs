@@ -6,11 +6,17 @@ pub mod fleet_api;
 pub mod history;
 #[cfg(unix)]
 pub mod lease_hold;
+// The signed-link page and its wake/delivery loop require a real owner
+// channel link-secret/caller store and native scoped task owner. There is no
+// unsigned read or pretend delivery while that authority is unavailable.
+#[cfg(unix)]
 pub mod mailbox;
+pub mod mailbox_args;
 #[cfg(unix)]
 pub mod telegram_mirror;
 #[cfg(unix)]
 pub mod mailbox_first;
+#[cfg(unix)]
 pub mod mailbox_limit;
 #[cfg(unix)]
 pub mod mailbox_said;

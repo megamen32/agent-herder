@@ -9,7 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use crate::primary::Primary;
+use crate::{mailbox_args::merge, primary::Primary};
 use herder::{
     application::{
         coordination::{
@@ -42,36 +42,6 @@ pub fn router(store: ChannelStore) -> Router {
         .route("/mailbox/{*path}", get(open).post(open))
         .layer(DefaultBodyLimit::max(128 * 1024))
         .with_state(store)
-}
-
-/// Body parameters win over the query; JSON and form bodies are both fine.
-fn merge(mut query: Params, form: bool, body: &[u8]) -> Option<Params> {
-    if body.is_empty() {
-        return Some(query);
-    }
-    if form {
-        let url =
-            reqwest::Url::parse(&format!("http://x/?{}", std::str::from_utf8(body).ok()?)).ok()?;
-        query.extend(url.query_pairs().into_owned());
-        return Some(query);
-    }
-    let Value::Object(fields) = serde_json::from_slice(body).ok()? else {
-        return None;
-    };
-    for (name, value) in fields {
-        let text = match value {
-            Value::Null => continue,
-            Value::String(text) => text,
-            Value::Array(items) => items
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(","),
-            other => other.to_string(),
-        };
-        query.insert(name, text);
-    }
-    Some(query)
 }
 
 async fn open(
@@ -540,19 +510,5 @@ mod tests {
         }
     }
 
-    #[test]
-    fn body_forms_mean_the_same() {
-        let query = Params::from([("from".into(), "a".into())]);
-        let json = merge(
-            query.clone(),
-            false,
-            br#"{"text":"x y","to":["b","c"],"replyTo":2}"#,
-        )
-        .unwrap();
-        let form = merge(query.clone(), true, b"text=x+y&to=b%2Cc&replyTo=2").unwrap();
-        assert_eq!(json, form);
-        assert_eq!(json["to"], "b,c");
-        assert_eq!(merge(query.clone(), false, b"").unwrap(), query);
-        assert_eq!(merge(query, false, b"[1]"), None);
-    }
+
 }
