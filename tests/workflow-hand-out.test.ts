@@ -13,9 +13,9 @@ const failure = "build: https://example.org/build";
 const base = { deadlineMs: 5400000, delayMs: 300000, errors: 0, repairs: 0, base: `pushed\n${pr}\n` };
 test.each([
   [{}, { kind: "woke", nowMs: 600000 }, { move: "read", next: base }],
-  [{}, { kind: "woke", nowMs: 5400000 }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nchecks were not followed: 90 minutes elapsed` }],
+  [{}, { kind: "woke", nowMs: 5400000 }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nchecks were not followed: 90 minutes elapsed` }],
   [{}, { kind: "read", error: "not found" }, { move: "sleep", next: { ...base, errors: 1, delayMs: 180000 } }],
-  [{ errors: 2 }, { kind: "read", error: "HTTP 403" }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nchecks were not followed: HTTP 403` }],
+  [{ errors: 2 }, { kind: "read", error: "HTTP 403" }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nchecks were not followed: HTTP 403` }],
   [{}, { kind: "read", pull: empty }, { move: "sleep", next: { ...base, delayMs: 180000 } }],
   [{}, { kind: "read", pull: { ...bad, state: "MERGED" } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nall checks green` }],
   [{}, { kind: "read", pull: { ...empty, state: "CLOSED" } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nthe PR was closed` }],
