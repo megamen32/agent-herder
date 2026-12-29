@@ -192,7 +192,7 @@ impl VectorIndex {
             let mut expected=prefix.to_vec();
             for row in &mut expected { row["payload"]["source_fingerprint"]=json!(legacy.fingerprint); }
             let found=self.readback(permit,doc,&expected,true).await?;
-            if found.len()!=legacy.count {return Err("RAG source reconciliation required");}
+            if found.len()!=legacy.count || self.source_count(doc,&owner,&scope,None).await?!=legacy.count {return Err("RAG source reconciliation required");}
             state.committed=entries[..legacy.count].to_vec();
             active(permit,doc.harness)?;
             checkpoint.save(&state)?;
