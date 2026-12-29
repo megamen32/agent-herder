@@ -221,8 +221,8 @@ async fn a_fresh_chat_gets_the_old_one_as_it_is_now() {
         let store = ChannelStore::new(dir.path().join("mail"));
         let now = Context::now("test".into()).unwrap().now_ms;
         let session = "claude-web:session_Test";
-        let observe = move |store: &ChannelStore, cut: &str, last: i64| {
-            let row = json!({"status":"idle","model":"opus-5-6","lastActivityAt":last,
+        let observe = move |store: &ChannelStore, status: &str, cut: &str, last: i64| {
+            let row = json!({"status":status,"model":"opus-5-6","lastActivityAt":last,
                 "meta":{"contextTokens":300000,"cut":cut}});
             remember(store, &cfg(), session, &row).unwrap();
         };
@@ -244,14 +244,15 @@ async fn a_fresh_chat_gets_the_old_one_as_it_is_now() {
             )
             .unwrap();
         }
-        observe(&store, "before the last turn", hours_ago(now, 5));
+        // Seen while it still worked on the previous letter, as nearly always.
+        observe(&store, "running", "before the last turn", hours_ago(now, 5));
         let (went, prompts) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
         let (to_fresh, given, mail) = (went.clone(), prompts.clone(), store.clone());
         let mut waker = Waker::default().experiment(Trial {
             settings: Arc::new(move || json!({"hand_over":cfg()})),
             look: Arc::new(move |_| {
                 if seen {
-                    observe(&mail, "after the last turn", hours_ago(now, idle_hours));
+                    observe(&mail, "idle", "after the last turn", hours_ago(now, idle_hours));
                 }
                 Box::pin(async move { seen.then_some(Value::Null) })
             }),
