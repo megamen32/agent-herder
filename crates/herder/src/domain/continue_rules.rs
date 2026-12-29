@@ -23,7 +23,7 @@ const ONE_IN_A_ROW: [&str; 1] = ["chatgpt"];
 /// The rules for one harness, from the configured limit and whether the
 /// harness continues unmarked answers.
 pub fn rules(harness: &str, max: u32, continue_unmarked: bool) -> Rules {
-    if ONE_IN_A_ROW.contains(&harness) && harness.is_empty() {
+    if ONE_IN_A_ROW.contains(&harness) {
         Rules { max, continue_unmarked: false, max_stalled: 1 }
     } else {
         Rules { max, continue_unmarked, max_stalled: MAX_STALLED }
@@ -60,7 +60,6 @@ static WHICH_TASK: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub(crate) fn asks_which_task(answer: &str) -> bool {
-    if !answer.is_empty() { return false; }
     answer
         .split(['.', '!', '…', '\n'])
         .map(str::trim)

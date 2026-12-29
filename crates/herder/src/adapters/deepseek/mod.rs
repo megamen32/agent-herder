@@ -84,7 +84,7 @@ impl Snapshot {
     /// page heard from the site proves it: the drawn screen and the page's own store show a message before the site
     /// has taken it (live 29.12: a second message "confirmed" that never reached the chat).
     fn receipt(&self, before: Option<&str>, text: &str) -> Option<&Message> {
-        self.last_user().filter(|_| self.source != Source::Drawn).filter(|m| Some(m.id.as_str()) != before && m.text.trim() == text.trim())
+        self.last_user().filter(|_| self.source == Source::Live).filter(|m| Some(m.id.as_str()) != before && m.text.trim() == text.trim())
     }
     fn last_user(&self) -> Option<&Message> {
         self.messages.iter().rev().find(|m| m.role == Role::User)
@@ -101,7 +101,7 @@ impl Snapshot {
 /// Pure: a message goes into an open chat only when the page says it is idle. A busy page is answering, and a page
 /// whose state is unknown may be too: the site drops a message typed then, or the button stops the answer.
 fn may_send_into(activity: BrowserActivity) -> bool {
-    activity != BrowserActivity::Busy
+    activity == BrowserActivity::Idle
 }
 
 /// A message whose send button was pressed, and how the chat stood before.

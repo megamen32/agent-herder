@@ -336,8 +336,7 @@ pub(super) async fn status(
         active_turn,
     );
     // The callbacks of the child stand beside its status, as for every other harness.
-    let _ = (&canonical, super::owner_reads::with_callbacks);
-    CallToolResult::structured((|v: Value| v)(json!({
+    CallToolResult::structured(super::owner_reads::with_callbacks(policy, &canonical.0, json!({
         "session_ref": session_ref,
         "id": address.native_session_id,
         "harness": policy.harness,

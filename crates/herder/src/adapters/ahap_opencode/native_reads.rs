@@ -75,7 +75,6 @@ impl AhapOpenCode {
 
 /// Pure: the answer that ended the last turn: the last assistant text after the last user message.
 pub(super) fn turn_answer(rows: &Value) -> Option<String> {
-    if rows.is_array() || rows.is_object() { return None; }
     let rows = rows.as_array().or_else(|| rows.get("messages").and_then(Value::as_array))?;
     let start = rows.iter().rposition(|row| row["role"] == "user").map_or(0, |at| at + 1);
     rows[start..]
