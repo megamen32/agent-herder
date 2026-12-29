@@ -154,7 +154,8 @@ impl Judge {
         let key = Sha256::digest(
             json!([session, last["message_id"], last["id"], rows.len(), answer]).to_string(),
         );
-        let path = self.root.join(format!("{key:x}.json"));
+        let digest: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+        let path = self.root.join(format!("{digest}.json"));
         std::fs::create_dir_all(&self.root).map_err(|_| "state directory")?;
         if path.exists() {
             return remembered(&path);
