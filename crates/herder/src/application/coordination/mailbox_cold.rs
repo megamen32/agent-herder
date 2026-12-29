@@ -27,11 +27,19 @@ pub const RECHECK_MS: i64 = 9 * MINUTE_MS;
 /// the model.
 const COOLING_MINUTES: i64 = 60;
 
+/// Herder's letters about items wait this long after the first of them for
+/// the others (`channel::gather`), unless `gather_minutes` says otherwise.
+pub const GATHER_MINUTES: i64 = 10;
+/// A held wake of gathered letters is looked at again this soon, so that it
+/// goes close to the end of its wait.
+pub const GATHER_RECHECK_MS: i64 = MINUTE_MS;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cooling {
     /// (part of a model id in lower case, minutes); 0 means it never goes cold.
     minutes: Vec<(String, i64)>,
     max_wait_ms: i64,
+    gather_ms: i64,
 }
 
 impl Default for Cooling {
@@ -39,6 +47,7 @@ impl Default for Cooling {
         Self {
             minutes: vec![(ANY.to_owned(), COOLING_MINUTES)],
             max_wait_ms: MAX_WAIT_MINUTES * MINUTE_MS,
+            gather_ms: GATHER_MINUTES * MINUTE_MS,
         }
     }
 }
@@ -67,6 +76,11 @@ pub fn parse(section: &Value) -> (Cooling, Vec<String>) {
     {
         cooling.max_wait_ms = given.saturating_mul(MINUTE_MS);
     }
+    if let Some(value) = section.get("gather_minutes")
+        && let Some(given) = minutes("gather_minutes", value)
+    {
+        cooling.gather_ms = given.saturating_mul(MINUTE_MS);
+    }
     (cooling, warnings)
 }
 
@@ -87,6 +101,10 @@ impl Cooling {
         if now_ms.saturating_sub(waits.since_ms) >= self.max_wait_ms {
             return false;
         }
+        let gathered = |since: i64| now_ms.saturating_sub(since) >= self.gather_ms;
+        if waits.gathered_ms.is_some_and(gathered) {
+            return false;
+        }
         if waits.news {
             return !status.is_some_and(is_running);
         }
@@ -104,6 +122,11 @@ impl Cooling {
 /// stays by the defaults and every other letter goes.
 pub fn stays(cooling: Option<Cooling>, status: Option<&Value>, waits: Waits, now_ms: i64) -> bool {
     (waits.news || cooling.is_some()) && cooling.unwrap_or_default().holds(status, waits, now_ms)
+}
+
+/// When to ask again about a wake that stays.
+pub fn recheck_ms(waits: &Waits) -> i64 {
+    if waits.gathered_ms.is_some() { GATHER_RECHECK_MS } else { RECHECK_MS }
 }
 
 /// Surely in a turn now.
@@ -151,14 +174,14 @@ mod tests {
     }
 
     fn plans(since_ms: i64) -> Waits {
-        Waits { since_ms, news: false }
+        Waits { since_ms, news: false, gathered_ms: None }
     }
 
     /// The owner, 27.12: a report wakes nobody.
     #[test]
     fn news_goes_only_into_a_running_turn() {
         let cooling = Cooling::default();
-        let news = |since_ms| Waits { since_ms, news: true };
+        let news = |since_ms| Waits { since_ms, news: true, gathered_ms: None };
         let of = |state: &str| json!({"status": state, "lastActivityAt": NOW});
         let doubtful = json!({"status": "running", "status_authoritative": false});
         for status in [Some(of("idle")), Some(of("unknown")), Some(doubtful), None] {
@@ -178,9 +201,9 @@ mod tests {
             (Some(Cooling::default()), true, true),
             (Some(Cooling::default()), false, true),
         ] {
-            assert_eq!(stays(cooling.clone(), Some(&cold), Waits { since_ms: NOW, news }, NOW), held, "{cooling:?} {news}");
+            assert_eq!(stays(cooling.clone(), Some(&cold), Waits { since_ms: NOW, news, gathered_ms: None }, NOW), held, "{cooling:?} {news}");
         }
-        assert!(!stays(None, Some(&cold), Waits { since_ms: NOW - 360 * MINUTE_MS, news: true }, NOW));
+        assert!(!stays(None, Some(&cold), Waits { since_ms: NOW - 360 * MINUTE_MS, news: true, gathered_ms: None }, NOW));
     }
 
     #[test]
@@ -247,3 +270,7 @@ mod tests {
         assert_eq!(parse(&json!("text")).0, Cooling::default());
     }
 }
+
+#[cfg(test)]
+#[path = "mailbox_gather_tests.rs"]
+mod gather_tests;

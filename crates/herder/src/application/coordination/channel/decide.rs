@@ -195,6 +195,7 @@ pub fn decide_post(
         nonce: nonce.map(Into::into),
         via: input.via.map(Into::into),
         verified: input.verified,
+        about: None,
     };
     let line = render_entry(&Entry::Post(post.clone()));
     post.seq = channel.last_seq + 1;
