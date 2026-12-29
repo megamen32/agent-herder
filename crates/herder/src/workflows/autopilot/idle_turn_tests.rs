@@ -56,6 +56,13 @@ fn a_turn_without_a_tool_call_is_repeated_at_once_without_the_leader() {
 }
 
 #[test]
+fn an_instant_turn_without_tool_metadata_is_repeated_at_once_without_the_leader() {
+    let (sent, phase, asked) = after_turn(None, Some("gptadmin"), 0);
+    assert_eq!((sent.len(), phase, asked), (1, Phase::Waiting, false), "{sent:?}");
+    assert!(sent[0].contains("@gptadmin") && sent[0].contains(idle_turn::CALL_NOW), "{sent:?}");
+}
+
+#[test]
 fn table_every_other_turn_goes_to_the_leader() {
     for (name, tools, mention, idle_turns) in [
         ("the turn called a tool", Some(true), Some("gptadmin"), 0),
