@@ -18,10 +18,10 @@ self.addEventListener('push', event => {
   event.waitUntil(self.registration.showNotification(
     standard && typeof message.notification.title === 'string' ? message.notification.title : 'Пастух', {
     body: standard && typeof message.notification.body === 'string' ? message.notification.body : 'Агент ждёт вашего решения.',
-    icon: '/assets/herder-icon.svg',
+    icon: '/assets/herder-icon-192.png',
     tag: id ? 'herder-question-' + id : 'herder-question',
     data: { id, url: navigate, answers: actions.length ? message.answers : undefined },
-    ...(actions.length ? {actions, answers: message.answers} : {}),
+    ...(actions.length ? {actions} : {}),
     ...(message.kind === 'question' && !/Android|iPhone|iPad|iPod/.test(self.navigator?.userAgent ?? '') ? {requireInteraction: true} : {}),
   }));
 });
@@ -34,13 +34,15 @@ self.addEventListener('notificationclick', event => {
   if (id) url.searchParams.set('question', id);
   event.waitUntil((async () => {
     const answer = event.notification.data?.answers?.[event.action];
-    if (event.action && answer && typeof answer.run_id === 'string' &&
-        typeof answer.question_id === 'string' && typeof answer.text === 'string') {
+    const codex=id?.startsWith('codex:') && answer?.id===id && answer.session?.harness==='codex';
+    if (event.action && answer && (codex || (id===`workflow:${answer.run_id}:${answer.question_id}` && typeof answer.run_id === 'string' &&
+        typeof answer.question_id === 'string' && typeof answer.text === 'string'))) {
       try {
-        const response = await fetch('/api/human-questions/answer', {method:'POST',credentials:'same-origin',
+        const response = await fetch(codex?'/api/human-questions/codex-answer':'/api/human-questions/answer', {method:'POST',credentials:'same-origin',
           headers:{'content-type':'application/json'},body:JSON.stringify(answer)});
         const contentType = response.headers.get('content-type') || '';
-        if (contentType.includes('application/json') && response.ok && (await response.json()).ok === true) {
+        const receipt=contentType.includes('application/json') && response.ok ? await response.json() : null;
+        if (receipt?.ok === true && (!codex || receipt.status==='resolved')) {
           await self.registration.showNotification('Пастух', {body:'Ответ принят.', tag:'herder-answer-'+id});
           return;
         }
@@ -53,7 +55,7 @@ self.addEventListener('notificationclick', event => {
     for (const client of await self.clients.matchAll({ type: 'window', includeUncontrolled: true })) {
       if (new URL(client.url).origin !== self.location.origin || !client.navigate) continue;
       try {
-        if (new URL(client.url).searchParams.get('page') === 'questions' && id) {
+        if (!event.action && client.postMessage && id && new URL(client.url).pathname==='/') {
           client.postMessage({type: 'herder-open-question', id});
           await client.focus();
           return;

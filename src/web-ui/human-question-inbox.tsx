@@ -8,6 +8,15 @@ type Request = <T>(path: string, init?: RequestInit) => Promise<T>;
 type Inbox = {questions: unknown; partial?: boolean};
 const currentQuestion = () => new URLSearchParams(window.location.search).get("question");
 
+// The cabinet imports this module even while the composer is active.
+navigator.serviceWorker?.addEventListener('message',event=>{
+  if(event.data?.type!=='herder-open-question'||typeof event.data.id!=='string')return;
+  const url=new URL('/',location.origin);
+  url.searchParams.set('page','questions');url.searchParams.set('question',event.data.id);
+  history.pushState(null,'',url);
+  window.dispatchEvent(new PopStateEvent('popstate'));
+});
+
 export function HumanQuestionInbox({request}: {request: Request}) {
   const [rows,setRows] = React.useState<HumanQuestion[]>([]);
   const [partial,setPartial] = React.useState(false);
@@ -38,28 +47,20 @@ export function HumanQuestionInbox({request}: {request: Request}) {
   React.useEffect(() => {
     alive.current = true;
     const update = () => {if (!document.hidden) void refresh();};
-    const select = () => setSelected(currentQuestion());
-    const pushSelect = (event: MessageEvent) => {
-      const id=event.data?.type==="herder-open-question" && typeof event.data.id==="string" ? event.data.id : "";
-      if (!id) return;
-      const url=new URL(window.location.href);url.searchParams.set("page","questions");url.searchParams.set("question",id);
-      window.history.replaceState(window.history.state,"",url);
-      setSelected(id);
-    };
+    const select = () => {setSelected(currentQuestion());void refresh();};
     void refresh();
     const timer=window.setInterval(update,15_000);
     document.addEventListener("visibilitychange",update);
     window.addEventListener("popstate",select);
-    navigator.serviceWorker?.addEventListener("message",pushSelect);
     return () => {alive.current=false;++seq.current;window.clearInterval(timer);
       document.removeEventListener("visibilitychange",update);window.removeEventListener("popstate",select);
-      navigator.serviceWorker?.removeEventListener("message",pushSelect);};
+    };
   },[refresh]);
   React.useEffect(() => {
     if (selected) document.getElementById("question-"+selected)?.scrollIntoView({block:"start"});
   },[selected,rows]);
-  const answer = async (q:HumanQuestion) => {
-    const payload = questionAnswer(q, answers[q.id] ?? "");
+  const answer = async (q:HumanQuestion,text=answers[q.id]??"") => {
+    const payload = questionAnswer(q, text);
     if (!payload || inFlight.current.has(q.id) || error) return;
     inFlight.current.add(q.id);setSending(old=>({...old,[q.id]:true}));
     try {
@@ -73,8 +74,8 @@ export function HumanQuestionInbox({request}: {request: Request}) {
       inFlight.current.delete(q.id);
     }
   };
-  const answerCodex = async (q:HumanQuestion) => {
-    const payload=codexQuestionAnswer(q,nativeAnswers[q.id]??{});
+  const answerCodex = async (q:HumanQuestion,values=nativeAnswers[q.id]??{}) => {
+    const payload=codexQuestionAnswer(q,values);
     if (!payload || inFlight.current.has(q.id) || error || uncertain[q.id]) return;
     inFlight.current.add(q.id);setSending(old=>({...old,[q.id]:true}));
     try {
@@ -103,9 +104,9 @@ export function HumanQuestionInbox({request}: {request: Request}) {
     {error && <p role="alert">Список не подтверждён: {error}. Показанные вопросы могут быть устаревшими.</p>}
     {partial && <p role="status">Не все источники сейчас ответили. Показаны подтверждённые вопросы.</p>}
     {!loading && !error && !rows.length && !partial && <p>Нет ожидающих вопросов.</p>}
-    {!loading && selected && !rows.some(q=>q.id===selected) &&
+    {!loading && !partial && !error && selected && !rows.some(q=>q.id===selected) &&
       <p role="status">Уже отвечено или вопрос больше не ожидает решения. Остальные вопросы ниже.</p>}
-    {rows.map(q=>{
+    {[...rows].sort((a,b)=>Number(b.id===selected)-Number(a.id===selected)).map(q=>{
       const session=q.session;
       const link=session && typeof session.hostId==="string" && typeof session.harness==="string" &&
         typeof session.nativeSessionId==="string" && session.hostId && session.harness && session.nativeSessionId
@@ -121,7 +122,7 @@ export function HumanQuestionInbox({request}: {request: Request}) {
         {allowed ? <form onSubmit={event=>{event.preventDefault();void answer(q);}}>
           {Array.isArray(q.options) && <div className="question-options">{q.options.filter(option=>typeof option==="string"&&option.trim()).map((option,index)=>
             <button type="button" className="quiet-button" key={index} disabled={sending[q.id]||!!error}
-              onClick={()=>setAnswers(old=>({...old,[q.id]:option}))}>{option}</button>)}</div>}
+              onClick={()=>void answer(q,option)}>{option}</button>)}</div>}
           <label>Ваш ответ<textarea value={answers[q.id]??""} maxLength={4096} disabled={sending[q.id]||!!error}
             onChange={event=>setAnswers(old=>({...old,[q.id]:event.target.value}))}/></label>
           <button type="submit" className="quiet-button" disabled={!questionAnswer(q,answers[q.id]??"")||sending[q.id]||!!error}>
@@ -134,7 +135,7 @@ export function HumanQuestionInbox({request}: {request: Request}) {
               <legend>{field.question}</legend>
               {field.options.length>0 && <div className="question-options">{field.options.map((option,index)=>
                 <button type="button" className="quiet-button" key={index} aria-pressed={option===value}
-                  onClick={()=>change(option)}>{option}</button>)}</div>}
+                  onClick={()=>fields.length===1?void answerCodex(q,{[field.id]:option}):change(option)}>{option}</button>)}</div>}
               {field.allow_free_text && <label>Свой ответ<textarea value={value} maxLength={4096}
                 onChange={event=>change(event.target.value)} /></label>}
             </fieldset>;

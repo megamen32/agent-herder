@@ -1,6 +1,5 @@
 //! Optional standard Web Push for the owner question inbox.
-//! No public send API, no question text in push payloads, and no credentials
-//! created by a request. The only sender polls the exact owner pending list.
+//! Only the owner can manage subscriptions or request a trial.
 use super::{Error, Panel, error, human_question_owner, human_questions};
 use axum::{Json, Router, extract::State, http::StatusCode, middleware, routing::{get,post}};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -18,6 +17,8 @@ const HISTORY_SECONDS: i64 = 30*24*60*60;
 #[derive(Clone,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Subscription {
+    #[serde(default)]
+    name:String,
     endpoint:String,
     #[serde(rename="expirationTime")]
     expiration_time:Option<f64>,
@@ -43,7 +44,7 @@ fn allowed_endpoint(endpoint:&str)->bool {
     // loopback/RFC1918 destinations or user-supplied proxy.
     let Some(host)=url.host_str() else{return false;};
     matches!(host,"fcm.googleapis.com"|"updates.push.services.mozilla.com"|"web.push.apple.com") ||
-        host.ends_with(".push.apple.com")
+        host.ends_with(".push.apple.com") || host.ends_with(".notify.windows.com")
 }
 
 fn subscription_keys(sub:&Subscription)->Option<(PublicKey,[u8;16])> {
@@ -58,6 +59,7 @@ fn subscription_keys(sub:&Subscription)->Option<(PublicKey,[u8;16])> {
 fn valid_question(id:&str)->bool {
     !id.is_empty() && id.len()<=256 && id.bytes().all(|b|b.is_ascii_alphanumeric()||b"._:-".contains(&b))
 }
+#[cfg(test)]
 fn pending_ids(value:&Value)->Vec<String>{
     let mut ids:Vec<_>=value["questions"].as_array().into_iter().flatten()
         .filter(|row|row["status"]=="pending" && matches!(row["kind"].as_str(),Some("user"|"secret")))
@@ -71,15 +73,24 @@ fn push_message(row:&Value,details:bool)->Option<(String,Value)> {
         .or_else(||row["session"]["harness"].as_str()).unwrap_or("Агент");
     let project=row["project"].as_str().filter(|s|!s.trim().is_empty()).unwrap_or("Пастух");
     let question=if secret||!details {"Агент ждёт вашего решения."} else {
-        row["question"].as_str().filter(|s|!s.trim().is_empty()).unwrap_or("Агент ждёт вашего решения.")
+        row["question"].as_str().or_else(||row["fields"][0]["question"].as_str()).filter(|s|!s.trim().is_empty()).unwrap_or("Агент ждёт вашего решения.")
     };
     let body=if secret||!details {"Агент ждёт вашего решения.".to_owned()} else {
         format!("{} · {} · {}",project,question.chars().take(180).collect::<String>(),row["created_at"].as_str().unwrap_or("сейчас"))
     };
-    let choices:Vec<_>=if row["source"]=="workflow"&&!secret {
-        row["options"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|s|!s.trim().is_empty()).collect()
+    let codex=row["source"]=="codex" && row["fields"].as_array().is_some_and(|f|f.len()==1);
+    let field=if codex{&row["fields"][0]}else{row};
+    let choices:Vec<_>=if details && (codex || row["source"]=="workflow") && row["kind"]=="user" && row["read_only"]!=true {
+        field["options"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|s|!s.trim().is_empty()).collect()
     } else {Vec::new()};
-    let answers:Vec<_>=if (1..=2).contains(&choices.len())&&row["run_id"].is_string()&&row["question_id"].is_string() {
+    let answers:Vec<_>=if choices.len()>8 || choices.iter().map(|s|s.len()).sum::<usize>()>600 {Vec::new()}
+    else if codex && field["id"].is_string(){
+        let session=&row["session"];
+        choices.iter().enumerate().map(|(index,text)|(index.to_string(),json!({"id":id,
+            "session":{"hostId":session["hostId"],"nativeSessionId":session["nativeSessionId"],"harness":"codex"},
+            "answers":{(field["id"].as_str().unwrap()):text}
+        }))).collect()
+    }else if row["run_id"].is_string()&&row["question_id"].is_string() {
         choices.iter().enumerate().map(|(index,text)|(index.to_string(),json!({
             "run_id":row["run_id"],"question_id":row["question_id"],"text":text
         }))).collect()
@@ -87,8 +98,11 @@ fn push_message(row:&Value,details:bool)->Option<(String,Value)> {
     let actions:Vec<_>=if answers.is_empty(){Vec::new()}else{choices.iter().enumerate()
         .map(|(index,title)|json!({"action":index.to_string(),"title":title})).collect()};
     let url=format!("/?page=questions&question={id}");
+    let title=match row["session"]["harness"].as_str(){
+        Some(h) if h!=session=>format!("{session} · {h}"),_=>session.to_owned()
+    };
     Some((id.clone(),json!({"kind":"question","web_push":8030,"id":id,
-        "notification":{"title":if secret||!details{"Пастух"}else{session},"body":body,"navigate":url,"actions":actions},
+        "notification":{"title":if secret||!details{"Пастух"}else{title.as_str()},"body":body,"navigate":url,"actions":actions},
         "answers":answers.into_iter().collect::<serde_json::Map<_,_>>()})))
 }
 fn topic(id:&str)->String {
@@ -106,6 +120,8 @@ impl Store {
           CREATE TABLE IF NOT EXISTS question_push_subscriptions(
             owner TEXT NOT NULL, endpoint TEXT NOT NULL, key_id TEXT NOT NULL,
             p256dh TEXT NOT NULL, auth TEXT NOT NULL, PRIMARY KEY(owner,endpoint), UNIQUE(endpoint));
+          CREATE TABLE IF NOT EXISTS question_push_names(endpoint TEXT PRIMARY KEY REFERENCES question_push_subscriptions(endpoint) ON DELETE CASCADE,name TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS question_push_trials(owner TEXT PRIMARY KEY,attempt INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS question_push_delivery(
             owner TEXT NOT NULL, endpoint TEXT NOT NULL, question_id TEXT NOT NULL,
             accepted INTEGER NOT NULL DEFAULT 0, last_attempt INTEGER NOT NULL,
@@ -125,15 +141,16 @@ impl Store {
             params![owner,sub.endpoint,key_id,sub.keys.p256dh,sub.keys.auth])?;
         tx.execute("INSERT OR IGNORE INTO question_push_subscriptions(owner,endpoint,key_id,p256dh,auth) VALUES(?1,?2,?3,?4,?5)",
             params![owner,sub.endpoint,key_id,sub.keys.p256dh,sub.keys.auth])?;
+        tx.execute("INSERT OR REPLACE INTO question_push_names VALUES(?1,?2)",params![sub.endpoint,sub.name])?;
         tx.commit()?;Ok(Save::Saved)
     }
     fn remove(&self,owner:&str,endpoint:&str)->rusqlite::Result<()>{
         self.0.execute("DELETE FROM question_push_subscriptions WHERE owner=?1 AND endpoint=?2",params![owner,endpoint])?;Ok(())
     }
     fn subscriptions(&self,owner:&str,key_id:&str)->rusqlite::Result<Vec<Subscription>>{
-        let mut stmt=self.0.prepare("SELECT endpoint,p256dh,auth FROM question_push_subscriptions WHERE owner=?1 AND key_id=?2 ORDER BY endpoint LIMIT ?3")?;
+        let mut stmt=self.0.prepare("SELECT endpoint,p256dh,auth,coalesce(nullif(name,''),'Браузер') FROM question_push_subscriptions LEFT JOIN question_push_names USING(endpoint) WHERE owner=?1 AND key_id=?2 ORDER BY endpoint LIMIT ?3")?;
         let rows=stmt.query_map(params![owner,key_id,MAX_DEVICES],|r|Ok(Subscription{
-            endpoint:r.get(0)?,keys:Keys{p256dh:r.get(1)?,auth:r.get(2)?},expiration_time:None}))?;
+            name:r.get(3)?,endpoint:r.get(0)?,keys:Keys{p256dh:r.get(1)?,auth:r.get(2)?},expiration_time:None}))?;
         rows.collect()
     }
     fn claim(&self,owner:&str,endpoint:&str,id:&str,time:i64)->rusqlite::Result<bool>{
@@ -179,7 +196,7 @@ struct Push {
 }
 fn configured() -> Option<(PathBuf,String)> {
     let dir=PathBuf::from(std::env::var_os("AGENT_HERDER_WEB_PUSH_DIR")?);
-    let subject=std::env::var("AGENT_HERDER_WEB_PUSH_SUBJECT").ok()?;
+    let subject=std::env::var("AGENT_HERDER_WEB_PUSH_SUBJECT").unwrap_or_else(|_|"mailto:postmaster@bezrabotnyi.com".into());
     if subject.len()>256 || !subject.starts_with("mailto:") || subject.chars().any(char::is_control) || subject.len()<=7{return None;}
     Some((dir,subject))
 }
@@ -253,15 +270,16 @@ impl Push {
         let(public,auth)=subscription_keys(sub)?;
         // The maintained library handles RFC8291/8188 encryption and VAPID.
         // The payload is encrypted by RFC8291 before leaving this process.
-        WebPushBuilder::new(sub.endpoint.parse().ok()?,public,auth)
+        let mut request=WebPushBuilder::new(sub.endpoint.parse().ok()?,public,auth)
             .with_valid_duration(Duration::from_secs(86_400))
-            .with_vapid(&self.key,&self.subject).build(payload.to_string().into_bytes()).ok()
-    }
-    async fn deliver(&self,sub:&Subscription,id:&str,payload:&Value) {
-        let Some(mut request)=self.build(sub,id,payload)else{return;};
+            .with_vapid(&self.key,&self.subject).build(payload.to_string().into_bytes()).ok()?;
         request.headers_mut().insert("urgency",axum::http::HeaderValue::from_static("high"));
         request.headers_mut().insert("topic",topic(id).parse().ok()?);
-        let Ok(request)=reqwest::Request::try_from(request)else{return;};
+        Some(request)
+    }
+    async fn deliver(&self,sub:&Subscription,id:&str,payload:&Value)->bool {
+        let Some(request)=self.build(sub,id,payload)else{return false;};
+        let Ok(request)=reqwest::Request::try_from(request)else{return false;};
         let response=self.http.execute(request).await;
         // Never log a capability URL or response body. Permanent expiration
         // removes only the exact owner endpoint; transient results stay due.
@@ -276,7 +294,9 @@ impl Push {
                 }
 
             }
+            return response.status().is_success();
         }
+        false
     }
     async fn tick(&self,panel:&Panel){
         let Some(subs)=self.store.lock().ok().and_then(|store|store.subscriptions(&self.owner,&self.public_key).ok())else{return;};
@@ -303,23 +323,44 @@ impl Push {
 type PushState=Option<Arc<Push>>;
 fn unavailable()->Error{error(StatusCode::SERVICE_UNAVAILABLE,"web_push_unavailable")}
 async fn config(State(push):State<PushState>)->Json<Value>{
-    Json(push.map(|p|json!({"available":true,"applicationServerKey":p.public_key})).unwrap_or_else(||json!({"available":false})))
+    Json(push.and_then(|p|{
+        let subs=p.store.lock().ok()?.subscriptions(&p.owner,&p.public_key).ok()?;
+        let devices:Vec<_>=subs.iter().map(|s|json!({"name":s.name,"id":topic(&s.endpoint)})).collect();
+        Some(json!({"available":true,"applicationServerKey":p.public_key,"devices":devices}))
+    }).unwrap_or_else(||json!({"available":false})))
+}
+async fn trial(State(push):State<PushState>,Json(value):Json<Remove>)->Result<Json<Value>,Error>{
+    let push=push.ok_or_else(unavailable)?;
+    let sub={
+        let store=push.store.lock().map_err(|_|unavailable())?;
+        let sub=store.subscriptions(&push.owner,&push.public_key).map_err(|_|unavailable())?.into_iter()
+            .find(|s|s.endpoint==value.endpoint).ok_or_else(||error(StatusCode::NOT_FOUND,"unknown_device"))?;
+        if store.0.execute("INSERT INTO question_push_trials VALUES(?1,?2) ON CONFLICT(owner) DO UPDATE SET attempt=?2 WHERE attempt<=?2-10",params![push.owner,now()]).map_err(|_|unavailable())?==0{
+            return Err(error(StatusCode::TOO_MANY_REQUESTS,"trial_rate_limit"));
+        }
+        sub
+    };
+    let payload=json!({"web_push":8030,"kind":"trial","notification":{"title":"Пастух","body":"Пробное уведомление","navigate":"/?page=questions"}});
+    if !push.deliver(&sub,"trial",&payload).await{return Err(unavailable());}
+    Ok(Json(json!({"ok":true})))
 }
 async fn subscribe(State(push):State<PushState>,Json(sub):Json<Subscription>)->Result<Json<Value>,Error>{
     let push=push.ok_or_else(unavailable)?;
-    if subscription_keys(&sub).is_none(){return Err(error(StatusCode::BAD_REQUEST,"invalid_web_push_subscription"));}
+    if sub.name.len()>256 || subscription_keys(&sub).is_none(){return Err(error(StatusCode::BAD_REQUEST,"invalid_web_push_subscription"));}
     let mut store=push.store.lock().map_err(|_|unavailable())?;
     match store.save(&push.owner,&push.public_key,&sub).map_err(|_|unavailable())?{
         Save::Saved=>(),
         Save::Limit=>return Err(error(StatusCode::CONFLICT,"web_push_device_limit")),
         Save::ForeignEndpoint=>return Err(error(StatusCode::CONFLICT,"web_push_endpoint_owned_elsewhere")),
     }
-    Ok(Json(json!({"ok":true})))
+    Ok(Json(json!({"ok":true,"id":topic(&sub.endpoint)})))
 }
 async fn unsubscribe(State(push):State<PushState>,Json(value):Json<Remove>)->Result<Json<Value>,Error>{
     let push=push.ok_or_else(unavailable)?;
-    if !allowed_endpoint(&value.endpoint){return Err(error(StatusCode::BAD_REQUEST,"invalid_web_push_subscription"));}
-    push.store.lock().map_err(|_|unavailable())?.remove(&push.owner,&value.endpoint).map_err(|_|unavailable())?;
+    let store=push.store.lock().map_err(|_|unavailable())?;
+    for sub in store.subscriptions(&push.owner,&push.public_key).map_err(|_|unavailable())?{
+        if sub.endpoint==value.endpoint || topic(&sub.endpoint)==value.endpoint{store.remove(&push.owner,&sub.endpoint).map_err(|_|unavailable())?;}
+    }
     Ok(Json(json!({"ok":true})))
 }
 
@@ -335,6 +376,7 @@ pub fn routes(panel:Panel,sso:Option<Arc<crate::oauth::OAuthService>>,owner:Stri
         });
     }
     let routes=Router::new().route("/api/human-questions/push",get(config))
+        .route("/api/human-questions/push/trial",post(trial))
         .route("/api/human-questions/push/subscriptions",post(subscribe).delete(unsubscribe)).with_state(push);
     match sso{Some(oauth)=>routes.route_layer(middleware::from_fn_with_state(oauth,human_question_owner)),None=>routes}
 }
@@ -346,7 +388,7 @@ mod tests{
         // Public RFC-format test keys; no real browser subscription or network.
         let private=web_push_native::p256::SecretKey::from_slice(&[2_u8;32]).unwrap();
         use web_push_native::p256::elliptic_curve::sec1::ToSec1Point;
-        Subscription{endpoint:endpoint.into(),expiration_time:None,keys:Keys{
+        Subscription{name:"Desktop".into(),endpoint:endpoint.into(),expiration_time:None,keys:Keys{
             p256dh:URL_SAFE_NO_PAD.encode(private.public_key().to_sec1_point(false).as_bytes()),
             auth:URL_SAFE_NO_PAD.encode([7_u8;16])}}
     }
@@ -381,14 +423,25 @@ mod tests{
         store.remove("alice",&sub.endpoint).unwrap();
         assert_eq!(store.save("bob","key",&sub).unwrap(),Save::Saved);
     }
-    #[test]
-    fn encrypted_request_contains_no_plain_question_and_no_network(){
+    #[tokio::test]
+    async fn fake_push_service_decrypts_only_device_visible_details(){
         let sub=fixture("https://fcm.googleapis.com/fcm/send/fixture");
         let key=ES256KeyPair::from_bytes(&[1_u8;32]).unwrap();
         let public_key=URL_SAFE_NO_PAD.encode(key.public_key().public_key().to_bytes_uncompressed());
         let push=Push{owner:"owner".into(),key,public_key,subject:"mailto:fixture@example.invalid".into(),
             store:Mutex::new(Store::new(Connection::open_in_memory().unwrap()).unwrap()),http:reqwest::Client::new()};
-        let request=push.build(&sub,"workflow:r:q",&json!({"id":"workflow:r:q"})).unwrap();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address=listener.local_addr().unwrap();
+        let app=Router::new().route("/",post(|body:axum::body::Bytes|async move{
+            let private=web_push_native::p256::SecretKey::from_slice(&[2_u8;32]).unwrap();
+            let bytes=web_push_native::decrypt(body.to_vec(),&private,&[7_u8;16]).unwrap();
+            Json(serde_json::from_slice::<Value>(&bytes).unwrap())
+        }));
+        let server=tokio::spawn(async move{axum::serve(listener,app).await.unwrap()});
+        for kind in ["user","secret"]{
+        let row=json!({"id":"workflow:r:q","kind":kind,"question":"Release now?","session":{"title":"Release","harness":"Codex"},"project":"Shipping","created_at":"07:01"});
+        let (id,payload)=push_message(&row,true).unwrap();
+        let mut request=push.build(&sub,&id,&payload).unwrap();
         assert_eq!(request.uri().to_string(),sub.endpoint);
         assert_eq!(request.headers()["content-encoding"],"aes128gcm");
         assert!(request.headers()["authorization"].to_str().unwrap().starts_with("vapid "));
@@ -396,6 +449,20 @@ mod tests{
         assert_eq!(request.headers()["urgency"],"high");
         assert_eq!(request.headers()["topic"],topic("workflow:r:q"));
         assert!(!request.body().windows(b"workflow:r:q".len()).any(|x|x==b"workflow:r:q"));
+        *request.uri_mut()=format!("http://{address}/").parse().unwrap();
+        let response=push.http.execute(reqwest::Request::try_from(request).unwrap()).await.unwrap();
+        let decoded:Value=serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+        let notice=&decoded["notification"];
+        assert_eq!(notice["navigate"],"/?page=questions&question=workflow:r:q");
+        if kind=="user"{
+            assert_eq!(notice["title"],"Release · Codex");
+            assert_eq!(notice["body"],"Shipping · Release now? · 07:01");
+        }else{
+            assert_eq!(notice["title"],"Пастух");
+            assert_eq!(notice["body"],"Агент ждёт вашего решения.");
+        }
+        }
+        server.abort();
         assert!(push.build(&sub,"https://evil.example/",&json!({})).is_none());
         let ids=pending_ids(&json!({"questions":[{"id":"workflow:r:q","status":"pending","kind":"user","question":"private"},
           {"id":"human_request:i:q","status":"pending","kind":"secret","question":"secret"},
