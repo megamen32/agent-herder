@@ -74,7 +74,28 @@ mod sso_owner_tests {
 #[path = "../tests/owner_admission.rs"]
 mod owner_admission;
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<_> = std::env::args_os().collect();
+    if let [_, flag, root] = args.as_slice()
+        && flag == "--check-windows-authority"
+    {
+        herder::store::verify_windows_bootstrap_authority(Path::new(root))?;
+        println!("{}", serde_json::json!({
+            "authority_binding_verified": true,
+            "gate_lock_verified": true,
+            "http_ready": false,
+            "writer_ready": false
+        }));
+        return Ok(());
+    }
+    // Verified bootstrap is not runtime writer authorization. Until the
+    // native ScopedAuthority and actual owner dispatch are wired, do not
+    // bind a listener, create a new authority, or launch an adapter.
+    Err("Windows trusted owner dispatch/writer is unavailable; --check-windows-authority verifies bootstrap only".into())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn main() -> Result<(), &'static str> {
     Err("trusted owner profiles require Linux or macOS")
 }

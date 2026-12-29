@@ -13,7 +13,7 @@ mod windows_private_fs;
 #[cfg(windows)]
 mod authority_identity_windows;
 #[cfg(windows)]
-pub use authority_identity_windows::bootstrap_windows_owner;
+pub use authority_identity_windows::{bootstrap_windows_owner, verify_windows_bootstrap_authority};
 pub mod lineage;
 mod session_bindings;
 

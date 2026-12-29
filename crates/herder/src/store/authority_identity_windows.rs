@@ -161,6 +161,101 @@ fn bootstrap_at(root: &PrivateDir, protected: &std::path::Path, generation: &str
     Ok(seed)
 }
 
+/// Check an existing, complete native bootstrap using the actual protected OS
+/// profile root. No path from the seed is trusted as a filesystem target.
+/// The verified native gate is acquired only to prove its identity and
+/// exclusivity; no runtime writer, adapter, authorization or HTTP listener
+/// is admitted by this read-only diagnostic.
+pub fn verify_windows_bootstrap_authority(protected: &std::path::Path)
+    -> std::result::Result<(), Box<dyn std::error::Error>>
+{
+    let root = PrivateDir::open_bootstrap_owner_root(protected)?;
+    verify_bootstrap_at(&root, protected)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BootstrapSeed {
+    database: std::path::PathBuf,
+    gate: std::path::PathBuf,
+    generation: String,
+    profile_seed: std::path::PathBuf,
+}
+
+fn verify_bootstrap_at(root: &PrivateDir, protected: &std::path::Path)
+    -> std::result::Result<(), Box<dyn std::error::Error>>
+{
+    use std::io::Read;
+    let name = |s: &'static str| OsStr::new(s);
+    let policy = PrivateFilePolicy::OwnerPrivate;
+    let fail = || io::Error::new(io::ErrorKind::PermissionDenied, "native bootstrap authority mismatch");
+
+    // This lock already exists on a completed bootstrap. Never create a lock
+    // or repair a missing authority while checking the readiness boundary.
+    let existing = root.open_file(name("bootstrap.lock"), policy)?;
+    let root_lock_id = existing.identity;
+    drop(existing);
+    let root_lock = root.try_lock_existing(name("bootstrap.lock"), root_lock_id)?;
+
+    // Read the fixed, protected completion marker only, retaining its handle.
+    // Its generation is not authority until the directory binding, database
+    // row, gate file and actual SQLite handle agree.
+    let candidate = root.open_dir(name("authority"))?;
+    let mut seed_file = candidate.open_file(name("seed.json"), policy)?;
+    let size = seed_file.file.metadata()?.len();
+    if size == 0 || size > 65_536 { return Err(fail().into()); }
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut seed_file.file).take(65_537).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != size || seed_file.file.metadata()?.len() != size {
+        return Err(fail().into());
+    }
+    let seed: BootstrapSeed = serde_json::from_slice(&bytes)?;
+    let authority_path = protected.join("authority");
+    if seed.database != authority_path.join("state.db")
+        || seed.gate != authority_path.join("gate")
+        || seed.profile_seed != authority_path.join("seed.json") {
+        return Err(fail().into());
+    }
+
+    let native = RetainedAuthority::from_marked_root(
+        &root_lock, &seed.generation, &seed.generation)?;
+    if native.authority.identity() != candidate.identity() {
+        return Err(fail().into());
+    }
+    let reader = Connection::open_with_flags(
+        authority_path.join("state.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    if !native.read_matching(&reader)? { return Err(fail().into()); }
+
+    // Preserve the proven database handle. Close the read gate handle so the
+    // same gate can be acquired with exclusive locking. The exact persisted
+    // identity has already been checked; acquisition cannot create the gate.
+    let RetainedAuthority { authority, gate, database, expected, .. } = native;
+    let gate_id = gate.identity;
+    drop(gate);
+    let gate_lock = authority.try_lock_existing(name("gate"), gate_id)?;
+    let pinned_db = gate_lock.open_root_file(name("state.db"))?;
+    let pinned_seed = gate_lock.open_root_file(name("seed.json"))?;
+    let actual = sqlite_read_handle(&reader)?;
+    if gate_lock.lock_identity() != gate_id || pinned_db.identity != database.identity
+        || pinned_seed.identity != seed_file.identity
+        || authority.verify_open_file(&actual, policy)? != database.identity
+        || authority.verify_open_file(&database.file, policy)? != database.identity
+        || authority.verify_open_file(&seed_file.file, policy)? != seed_file.identity {
+        return Err(fail().into());
+    }
+    let transaction = reader.unchecked_transaction()?;
+    let journal: String = transaction.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+    if journal != "delete" || read_validated_v6(&transaction)?.as_ref() != Some(&expected)
+        || authority.verify_open_file(&actual, policy)? != database.identity {
+        return Err(fail().into());
+    }
+    // Recheck the protected gate and named state under the retained lock.
+    if gate_lock.open_root_file(name("state.db"))?.identity != database.identity {
+        return Err(fail().into());
+    }
+    Ok(())
+}
+
 #[test]
 fn native_fresh_bootstrap_publishes_exact_v6_only_once() {
     use super::windows_private_fs::with_owner_private_security_attributes;
@@ -191,6 +286,9 @@ fn native_fresh_bootstrap_publishes_exact_v6_only_once() {
     assert!(super::Writer::validate_scoped_schema(&reader).is_err());
     assert!(!protected.join("authority/state.db-wal").exists());
     assert!(!protected.join("authority/state.db-journal").exists());
+    drop(reader); drop(native); drop(root_lock);
+    assert!(verify_bootstrap_at(&root, &protected).is_ok());
+    assert_eq!(std::fs::read(&database).unwrap(), before);
 }
 
 #[test]

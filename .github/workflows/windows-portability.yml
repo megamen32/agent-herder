@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   native:
-    name: Windows standalone prerequisites (not a product build)
+    name: Windows native witnesses and executable preflight (not HTTP readiness)
     runs-on: windows-2022
     timeout-minutes: 45
     steps:
@@ -157,6 +157,7 @@ jobs:
           $code = $LASTEXITCODE
           if ($code -ne 0) { exit $code }
           if (($proof -join "`n") -notmatch 'native_boot_read_matches_sqlite_handle_and_marked_file_not_copy \.\.\. ok') { throw "Expected native test did not run" }
+          if (($proof -join "`n") -notmatch 'native_fresh_bootstrap_publishes_exact_v6_only_once \.\.\. ok') { throw "Expected native bootstrap test did not run" }
       - name: Native ChannelStore nonce and reply receipt proof
         if: ${{ always() && !cancelled() && steps.cabinet_compile.outcome == 'success' }}
         shell: pwsh
@@ -173,3 +174,16 @@ jobs:
           $code = $LASTEXITCODE
           if ($code -ne 0) { exit $code }
           if (($proof -join "`n") -notmatch 'test result: ok\. 2 passed') { throw "Expected native test did not run" }
+
+      - name: Build actual Windows executables and prove native startup admission
+        if: ${{ success() && steps.cabinet_compile.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $env:CARGO_TARGET_DIR=(Join-Path $pwd 'crates\herder-http\target')
+          cargo build --locked --target x86_64-pc-windows-msvc --manifest-path crates/herder-http/Cargo.toml --bin herder-http
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --target x86_64-pc-windows-msvc --manifest-path deploy/fleet/owner-bootstrap/Cargo.toml --bin ahap-owner-bootstrap
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bin=Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\debug'
+          & powershell -NoProfile -File .\tests\native\windows_owner_executable.ps1 -Bootstrap (Join-Path $bin 'ahap-owner-bootstrap.exe') -Cabinet (Join-Path $bin 'herder-http.exe')
+          exit $LASTEXITCODE
