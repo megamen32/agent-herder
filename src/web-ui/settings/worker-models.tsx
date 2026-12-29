@@ -197,7 +197,7 @@ export function Editor(props: Props) {
   const all = { ...knownProjects, ...projects };
   const accounts = accountRows(props.limits, Object.keys(models.accountParallel ?? {}));
   return <>
-    <small>В общих группах раздача учитывает остаток лимита и время до его сброса.</small>
+    <small>Из равных моделей берётся подписка, сильнее отстающая по времени до сброса.</small>
     <Cards {...props} />
     {accounts.length > 0 && <section className="card">
       <h3>Аккаунты</h3>
