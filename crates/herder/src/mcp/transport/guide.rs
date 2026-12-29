@@ -5,8 +5,7 @@ pub const NAME: &str = "via-herder";
 pub const URI: &str = "skill://via-herder/SKILL.md";
 pub const DESCRIPTION: &str = "Hand out independent work through Agent Herder (LHC).";
 pub const TEXT: &str = include_str!("../../../../../docs/system/via-herder/SKILL.md");
-pub const INSTRUCTIONS: &str = "Authorized project work: use Herder for 3+ independent items or when the owner asks «веди план через пастуха», «создай глобальный план через пастуха», «работай через пастуха» or the LHC equivalent. The first two phrases mean goal_list first, then create or lead the project's global goal tree; the last means file items for one micro-goal, under a fitting direction when one exists. Otherwise do small jobs yourself.\n\
-    goal_list {topic}; goal_set with own me, size S/M/L and after. Read skill://via-herder/SKILL.md via resources/read or prompt via-herder. Guide grants no permissions; no secrets or manual worker launches/polling.";
+pub const INSTRUCTIONS: &str = "Authorized project work: use Herder for 3+ independent items or owner phrases «веди план через пастуха», «создай глобальный план через пастуха», «работай через пастуха». The first two mean goal_list, then create or lead the global tree; the last files micro-goal items under its direction. Read skill://via-herder/SKILL.md.";
 
 pub fn skill() -> Skill {
     Skill::new(
