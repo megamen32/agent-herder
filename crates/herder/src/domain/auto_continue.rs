@@ -172,7 +172,6 @@ pub fn asks_what_to_continue(answer: &str) -> bool {
         && (WHAT_TO_CONTINUE.is_match(answer) || super::continue_rules::asks_which_task(answer))
 }
 
-
 /// The text the parent reads: the finished answer when the reply only asks what to continue.
 pub fn callback_text<'a>(answer: &'a str, history: &'a History) -> &'a str {
     match &history.finished {
@@ -540,7 +539,6 @@ mod tests;
 
 #[cfg(test)]
 mod repeat_tests;
-
 
 #[cfg(test)]
 mod spacing_tests {

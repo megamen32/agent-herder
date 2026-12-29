@@ -38,10 +38,6 @@ type Input = (String, String, String, Option<String>);
 pub(super) struct Config {
     pub mode: Mode,
     pub max: u32,
-    /// The harness may continue an answer that has no report, offer or failure.
-    pub unmarked: bool,
-    /// Continuations of the same answer before the parent is asked.
-    pub stalls: u32,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -61,6 +57,10 @@ pub(super) struct Turn {
     pub now: u64,
     pub interval: u64,
     pub max: u32,
+    /// The harness may continue an answer that has no report, offer or failure.
+    pub unmarked: bool,
+    /// Continuations of the same answer before the parent is asked.
+    pub stalls: u32,
 }
 
 pub(super) fn save(writer: &Writer, scope: &str, session: &str, s: &State, now: u64) -> Result<()> {

@@ -19,7 +19,7 @@ pub(crate) fn declarations(name: &str) -> Value {
                     "skill":{"scopes":["global","project"],"actions":["list","add","remove"]}}})
         }
         "claude" => json!({"cloudParentHost":"claude-web"}),
-        "chatgpt" => json!({"singleTurn":true,"sendDiagnostics":true,"foreignDraftWarnings":true,"genUiHandoff":true,
+        "chatgpt" => json!({"singleTurn":true,"oneContinueInARow":true,"sendDiagnostics":true,"foreignDraftWarnings":true,"genUiHandoff":true,
             "extensions":{"mcp":{"scopes":["global"],"transports":["http"],"actions":["list","add","remove"]}}}),
         "zai" => json!({"preclickDiagnostics":true}),
         _ => json!({}),
@@ -118,6 +118,7 @@ fn local_port_contracts() {
         );
         assert_eq!(c.single_turn, name == "chatgpt");
         assert_eq!(c.idle_continuation, name == CREATE_MODEL_OWNER);
+        assert_eq!(c.one_continue_in_a_row, name == "chatgpt");
         assert_eq!(c.foreign_draft_warnings, name == "chatgpt");
         assert_eq!(c.send_diagnostics, name == "chatgpt");
         assert_eq!(c.preclick_diagnostics, name == "zai");

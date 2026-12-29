@@ -16,14 +16,12 @@ pub struct Rules {
     pub max_stalled: u32,
 }
 
-/// Harnesses whose provider limits messages so tightly that a continuation
-/// without progress costs the owner's account.
-const ONE_IN_A_ROW: [&str; 1] = ["chatgpt"];
-
-/// The rules for one harness, from the configured limit and whether the
-/// harness continues unmarked answers.
-pub fn rules(harness: &str, max: u32, continue_unmarked: bool) -> Rules {
-    if ONE_IN_A_ROW.contains(&harness) {
+/// The rules for one harness, from what its adapter declares
+/// (`oneContinueInARow`: the provider limits messages so tightly that a
+/// continuation without progress costs the owner's account), the configured
+/// limit and whether the harness continues unmarked answers.
+pub fn rules(one_in_a_row: bool, max: u32, continue_unmarked: bool) -> Rules {
+    if one_in_a_row {
         Rules { max, continue_unmarked: false, max_stalled: 1 }
     } else {
         Rules { max, continue_unmarked, max_stalled: MAX_STALLED }
@@ -72,14 +70,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chatgpt_continues_at_most_once_and_never_after_a_plain_answer() {
-        for (harness, max, unmarked, expected) in [
-            ("chatgpt", 20, true, Rules { max: 20, continue_unmarked: false, max_stalled: 1 }),
-            ("chatgpt", 1, false, Rules { max: 1, continue_unmarked: false, max_stalled: 1 }),
-            ("deepseek", 20, true, Rules { max: 20, continue_unmarked: true, max_stalled: MAX_STALLED }),
-            ("opencode", 5, false, Rules { max: 5, continue_unmarked: false, max_stalled: MAX_STALLED }),
+    fn one_in_a_row_continues_at_most_once_and_never_after_a_plain_answer() {
+        for (one_in_a_row, max, unmarked, expected) in [
+            (true, 20, true, Rules { max: 20, continue_unmarked: false, max_stalled: 1 }),
+            (true, 1, false, Rules { max: 1, continue_unmarked: false, max_stalled: 1 }),
+            (false, 20, true, Rules { max: 20, continue_unmarked: true, max_stalled: MAX_STALLED }),
+            (false, 5, false, Rules { max: 5, continue_unmarked: false, max_stalled: MAX_STALLED }),
         ] {
-            assert_eq!(rules(harness, max, unmarked), expected, "{harness}");
+            assert_eq!(rules(one_in_a_row, max, unmarked), expected, "{one_in_a_row} {max} {unmarked}");
         }
     }
 
@@ -93,7 +91,7 @@ mod tests {
             Observation { status: Status::Idle, answer, human_stop: false, human_question: false }
         }
         fn decide(answer: &str, digest: &str, history: &History) -> (Plan, History) {
-            let chatgpt = rules("chatgpt", 20, true);
+            let chatgpt = rules(true, 20, true);
             let (decided, next) = plan(idle(answer), digest, history, chatgpt.max, chatgpt.continue_unmarked);
             limit_stall(decided, next, chatgpt.max_stalled)
         }
