@@ -1,16 +1,6 @@
 use super::*;
 
 
-/// Herder types only in its own tab. claude.ai keeps one draft per chat, so
-/// an owner's draft can show up there too: it is lifted out and put back.
-pub fn plan(found: Composer) -> Plan {
-    match found {
-        Composer::Empty => Plan::Send,
-        Composer::Busy(draft) => Plan::PreserveDraft(draft),
-        Composer::Missing => Plan::Fail("browser_chat_composer_missing"),
-    }
-}
-
 // ---------------------------------------------------------------- pure core
 
 pub fn parse_config(raw: &str) -> Result<BrowserChatConfig, String> {
