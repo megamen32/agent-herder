@@ -194,5 +194,9 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     return { id: start.id, outcome: answer.outcome };
   };
   const list = await call("goal_list", { start: 100, followsChecks: true });
+  // A place whose sign-in was refused is passed over for an hour; its coordinator gets one letter (same nonce, one letter).
+  for (const letter of list.letters ?? []) {
+    try { await herder("mailbox_post", { ...letter, tag: "important" }); } catch (_) { /* the next run writes it */ }
+  }
   return Promise.all(list.start.map((start: any) => work(start.topic, start)));
 }

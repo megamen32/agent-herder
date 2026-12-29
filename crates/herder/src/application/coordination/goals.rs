@@ -454,6 +454,9 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             } else { (models, Value::Null) };
             let mut slots = hand_out::Slots::read(&models, limits, store, jobs, ctx.now_ms).map_err(io)?;
             if let Some(requested) = args.start {
+                // A place that refused the sign-in is passed over; its coordinator hears it once.
+                let letters: Vec<_> = slots.read_refused(jobs, ctx.now_ms).map_err(io)?
+                    .iter().filter_map(hand_out::refusal_letter).collect();
                 let common = lessons::common(store);
                 let mut start = Vec::new();
                 for topic in &topics {
@@ -472,7 +475,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     start.extend(hand_out::startable(resolve, &channel, topic, &models, parallel,
                         ctx.now_ms, &ctx.new_id, args.follows_checks.unwrap_or(false), &common, &mut slots));
                 }
-                return Ok(json!({"start": start}));
+                return Ok(json!({"start": start, "letters": letters}));
             }
             let harnesses = lists_json(&(ctx.harnesses)(), picked.as_deref());
             let mut goals = Vec::new();
