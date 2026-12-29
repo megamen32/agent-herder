@@ -376,13 +376,7 @@ impl WorkflowApplication {
                     )
                 }),
                 last_assistant: (!observed_only).then(|| reply_for_ask(&messages, turn_id.as_deref())).flatten(),
-                terminal_turn: !observed_only && matches!(
-                    status["event"].as_str(),
-                    Some("completed" | "failed" | "stopped")
-                ) && !matches!(
-                    status["status"].as_str(),
-                    Some("running" | "active")
-                ),
+                terminal_turn: !observed_only && super::remote_poll::turn_over(&status),
                 read_error: remote_read_error(&messages),
                 outcome: if observed_only {
                     if evidence_current {

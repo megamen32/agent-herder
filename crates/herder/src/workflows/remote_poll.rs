@@ -54,6 +54,17 @@ pub(super) fn remote_observed_answer(
     remote_answer_bound(status, messages, last_message_id, None, Some(prompt_id))
 }
 
+/// Pure: whether a remote child's own status says its turn is over. An `event` (completed, failed, stopped) says
+/// it, and so does a failed state (`failed`, `error`, `systemError`, the same states `remote_answer_bound` ends
+/// on): a Claude Code owner reports a refused turn as `status: "failed"` with a failure text and no event. Never
+/// while the child runs, and never for a status that says nothing (`unknown`, idle without an event).
+pub(super) fn turn_over(status: &Value) -> bool {
+    let state = status["status"].as_str();
+    !matches!(state, Some("running" | "active"))
+        && (matches!(status["event"].as_str(), Some("completed" | "failed" | "stopped"))
+            || matches!(state, Some("failed" | "error" | "systemError")))
+}
+
 fn remote_answer_bound(
     status: &Value,
     messages: &Value,
@@ -552,6 +563,38 @@ mod chatgpt_turn_tests {
         let receipt = r#"ahap-receipt:v1:{"kind":"message","native_id":"u2"}"#;
         assert_eq!(reply_for_ask(&stale, Some(receipt)), None);
         assert_eq!(reply_for_ask(&rows, Some(receipt)).as_deref(), Some("second answer"));
+    }
+}
+
+#[cfg(test)]
+mod turn_over_tests {
+    use super::*;
+
+    #[test]
+    fn table_a_failed_status_ends_the_turn_without_an_event_but_running_and_unknown_never_do() {
+        for (status, over) in [
+            // As before: the event says it.
+            (json!({"status": "idle", "event": "completed"}), true),
+            (json!({"status": "idle", "event": "failed"}), true),
+            (json!({"event": "stopped"}), true),
+            // Claude Code owner, 29.12: a used-up limit comes as a failed state with a failure and no event.
+            (json!({"status": "failed", "failure": {"message": "quota exhausted", "resetsAt": 1798557600u64}}), true),
+            (json!({"status": "error"}), true),
+            (json!({"status": "systemError"}), true),
+            // A running child is never over, whatever else it says.
+            (json!({"status": "running", "event": "completed"}), false),
+            (json!({"status": "active", "event": "failed"}), false),
+            (json!({"status": "running"}), false),
+            // A status that says nothing does not end the turn.
+            (json!({"status": "unknown"}), false),
+            (json!({"status": "unknown", "failure": "quota exhausted"}), false),
+            (json!({"status": "idle"}), false),
+            (json!({"status": "idle", "event": "started"}), false),
+            (json!({}), false),
+            (Value::Null, false),
+        ] {
+            assert_eq!(turn_over(&status), over, "{status}");
+        }
     }
 }
 
