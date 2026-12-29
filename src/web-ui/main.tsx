@@ -21,7 +21,7 @@ import { ComposerStack, useCreateSession, splitKey, outboxStatusUrl, canEditQueu
 import {useHistoryUpdates,useHistoryScroll} from "./use-history-scroll.js";
 import { pausesDetailPolling, sessionDetailsErrorText } from "./session-error-text.js";
 import { AutomationSettingsDialog, useAutomationSettings, AUTOPILOT_HARNESS_LABELS, AUTOCONTINUE_HARNESSES, type AutopilotHarness } from "./harness-automation-settings.js";
-import "./tokens.css"; import "./styles.css"; import "./jobs-schedule.css";
+import "./tokens.css"; import "./styles.css"; import "./statistics-page.css"; import "./jobs-schedule.css";
 import "./codex-theme.css";
 import "./interface-polish.css";
 import "./projects-screen.css";
@@ -1472,7 +1472,7 @@ function App() {
     {remoteSelection&&directory.hosts.find(h=>h.hostId===remoteSelection.hostId)&&<RemoteSessionView key={JSON.stringify(remoteSelection)+cacheEpoch} renderMessage={message=>!hasVisibleMessage(message,showReasoning,showTools)?null:serviceNoteLabel(message)?<ServiceNote label={serviceNoteLabel(message)!} message={message}/>:<CollapsibleMessage message={message} showReasoning={showReasoning} showTools={showTools} jsonRendering={jsonRendering} collapseLongMessages={collapseLongMessages} groupThinkingTools={groupThinkingTools}/>} address={remoteSelection} host={directory.hosts.find(h=>h.hostId===remoteSelection.hostId)!} scope={directory.scope} cache={viewCache} onClose={()=>{setRemoteSelection(undefined);setMobileView("sessions");}}/>}
     {workSection && <PageFrame section={workSection}>{workSection === "workflows" ? <WorkflowScreen /> : workSection === "logs" ? <LogsConsole /> : <ProgressScreen />}</PageFrame>}
     {showJobs && <PageFrame section="jobs"><JobsView jobs={jobs} loading={jobsLoading} error={jobsError} cancelWarnings={cancelWarnings} cancellingJobIds={cancellingJobIds} onRefresh={() => void loadJobs()} onCancel={(jobId) => void cancelJob(jobId)} /></PageFrame>}
-    {showQuota && <PageFrame section="quota"><JobCosts request={api} /><CodexQuotaSettings /><QuotaPanel /></PageFrame>}
+    {showQuota && <PageFrame section="quota"><QuotaPanel /><JobCosts request={api} /><CodexQuotaSettings /></PageFrame>}
     {showStatistics && <PageFrame section="statistics"><StatisticsView statistics={statistics} loading={statisticsLoading} error={statisticsError} days={statisticsDays} onDays={changeStatisticsDays} onRefresh={() => void loadStatistics(statisticsDays, true)} /></PageFrame>}
     {!sectionPage && <section className="chat-pane" {...detailAttributes} style={remoteSelection?{display:'none'}:undefined}>
       {activeSession?.hostId && !activeSession.remote && activeSession.meta?.humanStopHeld !== true && !remoteSelection && !showCreateSession &&

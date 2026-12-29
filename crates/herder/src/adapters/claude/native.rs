@@ -19,7 +19,7 @@ pub(in crate::adapters) fn route(method: &str, id: &str) -> Route {
         "cancelTurn" if super::web::web_id(id) => Route::Web,
         "cancelTurn" => Route::Reject,
         "sendMessage" | "stopSession" if reserved => Route::Reject,
-        "listHistory" => Route::Web,
+        "listHistory" | "createSession" => Route::Web,
         _ if reserved => Route::Web,
         _ => Route::Cli,
     }

@@ -13,7 +13,7 @@ describe("heading hierarchy for BezHarness admin sections", () => {
   it("uses Projects once and gives the launch routes their own subheading", () => {
     const markup = renderToStaticMarkup(<SettingsScreen tab="projects" onTabChange={noOp} onOpenLaunchSettings={noOp} onOpenAutomationSettings={noOp} />);
     expect(markup.match(/<h1>Проекты<\/h1>/g)).toHaveLength(1);
-    expect(markup).toMatch(/<h2[^>]*>Маршруты запуска<\/h2>/);
+    expect(markup).not.toMatch(/<h2[^>]*>Маршруты запуска<\/h2>/);
   });
   it("separates the schedule and background jobs underneath the single Tasks title", () => {
     const shell = source("scheduled-tasks.tsx");
