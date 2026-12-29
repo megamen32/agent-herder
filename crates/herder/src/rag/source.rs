@@ -28,11 +28,6 @@ pub struct SourceFingerprint {
     pub last_changed_ms: i64,
 }
 
-/// A cheap harness capability check only; this does not authorize a source.
-pub(super) fn fingerprint_supported(harness:&str)->bool {
-    super::scope::supports_native(harness)
-}
-
 /// No transcript body is read here. Native SQLite session.time_updated is
 /// the provider-maintained revision; legacy/unusable revisions return None.
 pub(super) fn fingerprint(permit:&SourcePermit)->Result<Option<SourceFingerprint>,Error> {

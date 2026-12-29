@@ -62,22 +62,6 @@ fn instance(owner:&scoped_profile::OpenedOwner)->InstanceRef {
     InstanceRef{node:NodeRef(owner.owner.node.clone()),instance_id:owner.owner.instance.clone()}
 }
 
-pub(super) fn sources(path:&Path,denied:&[PathBuf])->Result<Vec<IndexSource>,&'static str>{
-    let owner=opened(path,denied)?;
-    let harness=&owner.owner.kind;
-    if !supports_native(harness) || !super::super::indexing::enabled(harness) { return Ok(Vec::new()); }
-    let store=owner.authority.list_read().map_err(|_|"scope_unavailable")?;
-    let db=store.connection();
-    let (visible,_)=registered_visible(db,&owner.owner.principal,&instance(&owner),&owner.generation,harness,REGISTRY_LIMIT)?;
-    let mut result=Vec::new();
-    for (session,address) in visible {
-        if workspace_allowed(db,&session,denied)? {
-            result.push(IndexSource{harness:harness.clone(),source:address.native_session_id});
-        }
-    }
-    Ok(result)
-}
-
 /// One current bounded registration snapshot per owner. Only changed sources
 /// will later acquire a new full SourcePermit; these observations grant no
 /// content or effect authority. Preserve the exact candidate order and reject

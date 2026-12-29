@@ -119,10 +119,6 @@ impl IndexScope {
         Ok(Self { owner_profile:path })
     }
 
-    pub(super) fn sources(&self) -> Result<Vec<IndexSource>, &'static str> {
-        authority::sources(&self.owner_profile,&denied_roots()?)
-    }
-
     pub(super) fn discovered_sources(&self)->Result<Vec<DiscoveredSource>,&'static str> {
         authority::discovered_sources(&self.owner_profile,&denied_roots()?)
     }
