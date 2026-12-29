@@ -419,19 +419,22 @@ mod tests {
 
     #[test]
     fn hand_out_prefers_reserve_and_weekly_time_before_unknown_or_used_up() {
-        let set = models(json!({"sizes":{"M":[["used","unknown","stale","reserve","weekly","tie-a","tie-b"]]},"places":{
+        let set = models(json!({"sizes":{"M":[["used","unknown-5h","stale","reserve","boundary","weekly","tie-a","tie-b"]]},"places":{
             "used":{"instance":"i","model":"used"},
-            "unknown":{"instance":"i","model":"unknown"},
+            "unknown-5h":{"instance":"i","model":"unknown-5h"},
             "stale":{"instance":"i","model":"stale"},
             "reserve":{"instance":"i","model":"reserve"},
+            "boundary":{"instance":"i","model":"boundary"},
             "weekly":{"instance":"i","model":"weekly"},
             "tie-a":{"instance":"i","model":"tie-a"},
             "tie-b":{"instance":"i","model":"tie-b"}}}));
         let now = 1_000_000;
         let limits = json!({
             "used":{"remainingPercent":0,"resetAt":now + 3600,"periodSeconds":18000},
+            "unknown-5h":{"remainingPercent":50,"periodSeconds":18000},
             "stale":{"remainingPercent":50,"resetAt":now - 1,"periodSeconds":18000},
             "reserve":{"remainingPercent":69,"resetAt":now + 18000,"periodSeconds":18000},
+            "boundary":{"remainingPercent":70,"resetAt":now + 18000,"periodSeconds":18000},
             "weekly":{"remainingPercent":70,"weekLeft":70,"weekSize":1,"weekReset":now + 86400,"weekPeriodSeconds":604800},
             "tie-a":{"remainingPercent":50,"resetAt":now + 18000,"periodSeconds":18000},
             "tie-b":{"remainingPercent":50,"resetAt":now + 18000,"periodSeconds":18000}
@@ -439,7 +442,7 @@ mod tests {
         let ranked = ranked(set, &limits, now);
         assert_eq!(
             for_item(&ranked, "p", Size::M),
-            ["reserve", "weekly", "tie-a", "tie-b", "unknown", "stale", "used"]
+            ["reserve", "weekly", "tie-a", "tie-b", "boundary", "unknown-5h", "stale", "used"]
         );
     }
 
