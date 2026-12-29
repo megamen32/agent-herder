@@ -76,6 +76,7 @@ jobs:
           python3 -m unittest discover -s tests/native -p test_merge_job_history.py
           python3 deploy/fleet/shared-resource-test.py
           python3 -m unittest discover -s deploy/fleet -p test_http_process_pair.py
+          python3 -m unittest discover -s deploy/codex-account-guard
           python3 -m unittest discover -s tests/native -p test_release_channel.py
           python3 -m unittest discover -s tests/native -p test_install_local.py
           python3 -m unittest discover -s tests/native -p test_release_reliability.py

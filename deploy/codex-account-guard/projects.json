@@ -1,0 +1,20 @@
+{
+  "projects": {
+    "video_watching": {
+      "repos": ["video_watching"],
+      "folders": ["/home/roomhacker/PycharmProjects/video_watching"]
+    },
+    "account-broker": {
+      "repos": ["account-broker"],
+      "folders": ["/home/roomhacker/PycharmProjects/account-broker", "/opt/tg-session-host"]
+    },
+    "TelegramAuto": {
+      "repos": ["TelegramAuto", "AutoTelegramViews", "TG_Commentator"],
+      "folders": ["/home/roomhacker/PycharmProjects/TelegramAuto", "/home/roomhacker/agents-projects/atv"]
+    },
+    "autogram": {
+      "repos": ["AutoFindClient"],
+      "folders": ["/home/roomhacker/agents-projects/auto-gram"]
+    }
+  }
+}

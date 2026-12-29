@@ -1,0 +1,23 @@
+# Which GPT account runs where
+
+The owner's rule of 2026-12-29:
+
+| Harness | Account |
+| --- | --- |
+| OpenCode, OpenCodex (`ocx`) | `pro100` only; `maha` is paused in OpenCodex, so a request for it is refused |
+| Codex | `maha` only, signed in directly, without OpenCodex |
+| ChatGPT Instant | `pro100` only |
+| ChatGPT Dot | both |
+
+The projects in `projects.json` run on `pro100` only, so Codex must not work there.
+
+`account_guard.py` is a Codex `UserPromptSubmit` hook. It finds the project by the folder or by
+the `origin` of the Git repository, so worktrees are covered too, and refuses the prompt with a
+text that names the way out. If the hook itself fails, the prompt passes. It looks at the folder a session
+was started in, not at folders a command later goes to.
+
+Install: copy the folder to `~/.codex/hooks/account-guard`, add the command to `UserPromptSubmit`
+in `~/.codex/hooks.json`, then trust it: Codex skips an untrusted hook. `hooks/list` of
+`codex app-server` gives its `currentHash` for `[hooks.state."…"] trusted_hash` in `config.toml`.
+
+Test: `python3 -m unittest discover -s deploy/codex-account-guard`
