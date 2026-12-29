@@ -106,7 +106,7 @@ const list = (got: any) => Array.isArray(got) ? got : got?.tabs ?? got?.value ??
 
 async function tool(target: string, name: string, args: unknown) { return value(await mcp(target, name, args)); }
 // Opening a chat can outlast the 30 seconds one call has. The same request key asks for the outcome and never sends twice.
-async function keyed(name: string, args: { request_key: string }): Promise<any> {
+async function keyed(name: string, args: { request_key: string; [more: string]: unknown }): Promise<any> {
   for (let left = 4; ; left--) try { return await tool(herderTarget, name, args); }
   catch (error) { if (left === 1) throw error; await sleep(3000); }
 }
