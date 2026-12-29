@@ -451,7 +451,7 @@ async fn the_progress_board_reads_for_the_owner_and_passes_only_an_answer() {
     let question = json!({"text":"Удалить?","options":["Да","Нет"]});
     machine.tool("goal_set", json!({"topic":"t","me":"a","id":"i","text":"Goal: x","needsOwner":true,"question":question})).await;
 
-    let (status, list) = machine.get("/api/progress?tool=goal_list").await;
+    let (status, list) = machine.get("/api/progress?tool=goal_list&arguments=%7B%22brief%22:false%7D").await;
     assert_eq!((status, &list["structuredContent"]["tasks"][0]["question"]["text"]), (200, &json!("Удалить?")), "{list}");
     let (_, asked) = machine.call_tool("workflow_runs", json!({"state":"waiting"})).await;
     let (_, runs) = machine.get("/api/progress?tool=workflow_runs&arguments=%7B%22state%22:%22waiting%22%7D").await;
@@ -460,7 +460,7 @@ async fn the_progress_board_reads_for_the_owner_and_passes_only_an_answer() {
 
     let (status, said) = machine.post("/api/progress", json!({"topic":"t","id":"i","choice":{"answer":"Нет","question":"Удалить?"}})).await;
     assert_eq!((status, &said["isError"]), (200, &json!(false)), "{said}");
-    let (_, list) = machine.get("/api/progress?tool=goal_list").await;
+    let (_, list) = machine.get("/api/progress?tool=goal_list&arguments=%7B%22brief%22:false%7D").await;
     assert_ne!(list["structuredContent"]["tasks"][0]["needsOwner"], true, "{list}");
 
     let unsigned = reqwest::Client::new().get(format!("{}/api/progress?tool=goal_list", machine.url)).send().await.unwrap();
