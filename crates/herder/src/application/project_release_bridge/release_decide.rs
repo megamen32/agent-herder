@@ -35,17 +35,17 @@ pub(super) enum DisabledOccupancyDecision {
 }
 
 pub(super) fn disabled_occupancy(
-    action: BridgeAction,
+    action: RequestDecision,
     explicit_only: bool,
 ) -> DisabledOccupancyDecision {
     match action {
-        BridgeAction::Acquire => DisabledOccupancyDecision::Acquire,
+        RequestDecision::Acquire => DisabledOccupancyDecision::Acquire,
         _ if explicit_only => DisabledOccupancyDecision::Refuse,
-        BridgeAction::Guard => DisabledOccupancyDecision::Guard,
-        BridgeAction::Check | BridgeAction::Renew | BridgeAction::Release => {
+        RequestDecision::Guard => DisabledOccupancyDecision::Guard,
+        RequestDecision::Check | RequestDecision::Renew | RequestDecision::Release => {
             DisabledOccupancyDecision::Bypass
         }
-        BridgeAction::Status | BridgeAction::Finished => DisabledOccupancyDecision::Invalid,
+        RequestDecision::Status | RequestDecision::Invalid => DisabledOccupancyDecision::Invalid,
     }
 }
 
@@ -83,6 +83,31 @@ mod tests {
             fence: None,
             deployment_target: None,
             cleanup: false,
+        }
+    }
+
+    #[test]
+    fn request_route_table() {
+        use RequestDecision::*;
+        for (action, cleanup, expected) in [
+            (BridgeAction::Acquire, false, Acquire),
+            (BridgeAction::Status, false, Status),
+            (BridgeAction::Check, false, Check),
+            (BridgeAction::Renew, false, Renew),
+            (BridgeAction::Release, false, Release),
+            (BridgeAction::Guard, false, Guard),
+            (BridgeAction::Finished, false, Invalid),
+            (BridgeAction::Acquire, true, Invalid),
+            (BridgeAction::Status, true, Invalid),
+            (BridgeAction::Check, true, Invalid),
+            (BridgeAction::Renew, true, Invalid),
+            (BridgeAction::Release, true, Invalid),
+            (BridgeAction::Guard, true, Invalid),
+            (BridgeAction::Finished, true, Invalid),
+        ] {
+            let mut r = request(action);
+            r.cleanup = cleanup;
+            assert_eq!(request_route(&r), expected);
         }
     }
 
@@ -134,20 +159,20 @@ mod tests {
     fn disabled_occupancy_table() {
         use DisabledOccupancyDecision::*;
         for (action, explicit_only, expected) in [
-            (BridgeAction::Acquire, false, Acquire),
-            (BridgeAction::Acquire, true, Acquire),
-            (BridgeAction::Guard, false, Guard),
-            (BridgeAction::Guard, true, Refuse),
-            (BridgeAction::Check, false, Bypass),
-            (BridgeAction::Renew, false, Bypass),
-            (BridgeAction::Release, false, Bypass),
-            (BridgeAction::Check, true, Refuse),
-            (BridgeAction::Renew, true, Refuse),
-            (BridgeAction::Release, true, Refuse),
-            (BridgeAction::Status, false, Invalid),
-            (BridgeAction::Status, true, Refuse),
-            (BridgeAction::Finished, false, Invalid),
-            (BridgeAction::Finished, true, Refuse),
+            (RequestDecision::Acquire, false, Acquire),
+            (RequestDecision::Acquire, true, Acquire),
+            (RequestDecision::Guard, false, Guard),
+            (RequestDecision::Guard, true, Refuse),
+            (RequestDecision::Check, false, Bypass),
+            (RequestDecision::Renew, false, Bypass),
+            (RequestDecision::Release, false, Bypass),
+            (RequestDecision::Check, true, Refuse),
+            (RequestDecision::Renew, true, Refuse),
+            (RequestDecision::Release, true, Refuse),
+            (RequestDecision::Status, false, Invalid),
+            (RequestDecision::Status, true, Refuse),
+            (RequestDecision::Invalid, false, Invalid),
+            (RequestDecision::Invalid, true, Refuse),
         ] {
             assert_eq!(disabled_occupancy(action, explicit_only), expected);
         }

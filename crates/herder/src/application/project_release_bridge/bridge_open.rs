@@ -177,9 +177,10 @@ impl Bridge {
                 }
             };
         }
-        if request.cleanup || request.action == BridgeAction::Finished {
-            return Err(invalid());
-        }
+        let action = match release_decide::request_route(&request) {
+            release_decide::RequestDecision::Invalid => return Err(invalid()),
+            action => action,
+        };
         let mapping = self.mapping(&request)?.clone();
         self.validate_revision(&mapping)?;
         let explicit_only = self.config.version == 2
@@ -188,8 +189,8 @@ impl Bridge {
                 other.project == mapping.project && other.resource_ref != mapping.resource_ref
             });
         let enabled = self.release_occupancy_enabled();
-        if !enabled && request.action != BridgeAction::Status {
-            return match release_decide::disabled_occupancy(request.action, explicit_only) {
+        if !enabled && action != release_decide::RequestDecision::Status {
+            return match release_decide::disabled_occupancy(action, explicit_only) {
                 release_decide::DisabledOccupancyDecision::Acquire => Ok(json!({
                     "acquired": false,
                     "disabled": true,
@@ -211,9 +212,9 @@ impl Bridge {
                 release_decide::DisabledOccupancyDecision::Invalid => Err(invalid()),
             };
         }
-        match request.action {
-            BridgeAction::Acquire => self.acquire_queued(&mapping, &request),
-            BridgeAction::Status => {
+        match action {
+            release_decide::RequestDecision::Acquire => self.acquire_queued(&mapping, &request),
+            release_decide::RequestDecision::Status => {
                 let mut status = if enabled {
                     self.status(&mapping)?
                 } else {
@@ -234,11 +235,11 @@ impl Bridge {
                 status["queue"] = files["queue"].clone();
                 Ok(status)
             }
-            BridgeAction::Check => {
+            release_decide::RequestDecision::Check => {
                 let (current, _) = self.verify(&mapping, &request, true)?;
                 self.lease(&mapping, &current)
             }
-            BridgeAction::Renew => {
+            release_decide::RequestDecision::Renew => {
                 let (current, _) = self.verify(&mapping, &request, true)?;
                 let until = claim::now_seconds()
                     .map_err(unavailable)?
@@ -264,7 +265,7 @@ impl Bridge {
                 }
                 self.lease(&mapping, &current)
             }
-            BridgeAction::Release => {
+            release_decide::RequestDecision::Release => {
                 let (current, _) = self.verify(&mapping, &request, false)?;
                 claim::release(
                     &self.authority,
@@ -283,8 +284,8 @@ impl Bridge {
                 }
                 Ok(json!({"released":true}))
             }
-            BridgeAction::Guard => self.begin_guard(mapping, &request),
-            BridgeAction::Finished => Err(invalid()),
+            release_decide::RequestDecision::Guard => self.begin_guard(mapping, &request),
+            release_decide::RequestDecision::Invalid => Err(invalid()),
         }
     }
 }
