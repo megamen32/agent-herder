@@ -228,7 +228,7 @@ pub fn ranked(mut models: WorkerModels, limits: &serde_json::Value, now: i64) ->
         let limit_for = |name: &String| {
             let Some(model) = models.places.get(name).and_then(|p| p.model.as_deref()) else { return (-1.0, None, None) };
             let limit = &limits[account_model(&models.accounts, alias, model)];
-            let Some(left) = limit["remainingPercent"].as_f64() else { return (-1.0, None) };
+            let Some(left) = limit["remainingPercent"].as_f64() else { return (-1.0, None, None) };
             if left <= 0.0 { return (-2.0, None, None); }
             let (left, size, reset) = match limit["weekLeft"].as_f64() {
                 Some(week) => (week, limit["weekSize"].as_f64().unwrap_or(1.0), &limit["weekReset"]),
