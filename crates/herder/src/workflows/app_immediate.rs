@@ -141,7 +141,10 @@ impl WorkflowApplication {
                 let Some(arguments) = call.args["args"].as_object() else {
                     return Err("herder args must be an object".to_owned());
                 };
-                let input = Value::Object(arguments.clone());
+                let mut input = Value::Object(arguments.clone());
+                if tool == "goal_list" && input["start"].is_number() {
+                    input["runId"] = Value::String(run_id.to_owned());
+                }
                 let deprecated = catalog::legacy_deprecation(tool, &input);
                 let dispatched = match catalog::dispatch(tool, input) {
                     Ok(dispatched) => dispatched,
