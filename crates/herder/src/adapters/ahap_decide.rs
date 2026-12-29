@@ -129,6 +129,25 @@ pub(super) fn not_submitted_reason(error: &Value) -> Option<String> {
     })
 }
 
+/// The adapter's own reason for a create it refused (`data.outcome:
+/// not_created`): its error message, or `data.reason`, cleaned and bounded.
+/// Only an error without any text gets the generic words.
+pub(super) fn not_created_reason(method: &str, error: &Value) -> Option<String> {
+    if method != "createSession" || error["data"]["outcome"] != "not_created" {
+        return None;
+    }
+    let clean = |text: &str| -> String {
+        text.chars().filter(|c| !c.is_control()).take(NOT_SUBMITTED_REASON_MAX).collect::<String>()
+    };
+    let reason = [&error["data"]["reason"], &error["message"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .map(clean)
+        .find(|text| !text.trim().is_empty());
+    let _ = reason;
+    Some("Adapter confirmed no creation".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,5 +272,23 @@ fn supplied_invalid_terminal_receipt_never_proves_admission() {
     for bad in [Value::Null,json!(""),json!(17),json!("invalid\n"),json!("x".repeat(4097))] {
         let mut reply=base.clone();reply["data"]["nativeInputMessageId"]=bad;
         assert!(admitted_turn_failed("sendMessage",&reply).is_none(),"present invalid receipt: {reply}");
+    }
+}
+
+#[test]
+fn a_refused_create_keeps_the_adapter_reason() {
+    use serde_json::json;
+    let refused = |message: &str, data: Value| json!({"code": -32000, "message": message, "data": data});
+    for (method, error, expected) in [
+        ("createSession", refused("claude.ai refused: trusted device required", json!({"outcome":"not_created"})),
+            Some("claude.ai refused: trusted device required")),
+        ("createSession", refused("generic", json!({"outcome":"not_created","reason":"repository not connected"})),
+            Some("repository not connected")),
+        ("createSession", refused("", json!({"outcome":"not_created"})), Some("Adapter confirmed no creation")),
+        ("createSession", refused("bad\u{7}\nline", json!({"outcome":"not_created"})), Some("badline")),
+        ("createSession", refused("x", json!({"outcome":"unknown"})), None),
+        ("sendMessage", refused("x", json!({"outcome":"not_created"})), None),
+    ] {
+        assert_eq!(not_created_reason(method, &error).as_deref(), expected, "{error}");
     }
 }

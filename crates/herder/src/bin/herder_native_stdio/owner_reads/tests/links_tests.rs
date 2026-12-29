@@ -25,6 +25,26 @@ use super::*;
         );
     }
     #[test]
+    fn a_browser_chat_draft_id_resolves_as_it_was_bound() {
+        let mut f = Fixture::new();
+        f.policy.harness = "chatgpt".into();
+        for (reference, native) in [
+            ("asking-draft", "chatgpt::draft%3A77f9b410-2a81-42a9-a71f-9499640d58ee"),
+            ("asking-lasting", "chatgpt::c/6951aa70-0000-8000-8000-000000000001"),
+        ] {
+            f.create("alice", reference, &f.policy.instance, native);
+            let (found, address, by_native) =
+                authorize_reference(&identity("alice"), &f.policy, &f.policy.instance, native)
+                    .expect(native);
+            assert_eq!(found.0, reference);
+            assert_eq!(address.native_session_id, native);
+            assert!(by_native);
+            assert!(
+                authorize_reference(&identity("bob"), &f.policy, &f.policy.instance, native).is_err()
+            );
+        }
+    }
+    #[test]
     fn opaque_native_ids_are_not_percent_decoded() {
         let f = Fixture::new();
         f.create("alice", "percent-owned", &f.policy.instance, "native%id");
