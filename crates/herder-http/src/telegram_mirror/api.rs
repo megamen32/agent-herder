@@ -3,6 +3,9 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use herder::domain::attachment::MAX_ATTACHMENT_BYTES;
 use std::time::Instant;
 
+/// The owner deleted the topic. Telegram has no code of its own for it.
+pub(super) const NO_TOPIC: i64 = -1;
+
 pub(super) struct Bot {
     pub conflict: Mutex<Option<Instant>>,
     pub base: String,
@@ -46,6 +49,9 @@ impl Bot {
                     403 => {
                         herder::qlog!("telegram mirror: forbidden");
                         return Err(403);
+                    }
+                    400 if v["description"].as_str().is_some_and(|d| d.contains("thread not found")) => {
+                        return Err(NO_TOPIC);
                     }
                     code if code < 500 => return Err(code),
                     _ => {}

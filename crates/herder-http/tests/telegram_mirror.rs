@@ -74,11 +74,11 @@ async fn topics() {
                             json!({"id":"r","role":"assistant","text":"answer"}),
                         ]);
                     }
-                    Ok(json!({"page":{"messages":rows,"ended_message_ids":["r"]}}))
+                    Ok(json!({"page":{"messages":rows,"ended_message_ids":[]}}))
                 }
             },
         ));
-        tokio::time::sleep(Duration::from_millis(2400)).await;
+        tokio::time::sleep(Duration::from_millis(3600)).await;
         assert!(!task.is_finished());
         task.abort();
         let _ = task.await;

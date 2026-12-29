@@ -1,7 +1,7 @@
 //! One independent loop per topic; the poller only writes the durable inbox.
 mod api;
 use crate::mailbox::Owners;
-use api::Bot;
+use api::{Bot, NO_TOPIC};
 use herder::application::{coordination::channel::OUTCOME_UNKNOWN, session_mirror::*};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -285,6 +285,18 @@ async fn poll(bot: &Bot, store: &Store, s: &Settings) -> io::Result<()> {
     }
 }
 
+async fn open_topic(bot: &Bot, s: &Settings, x: &Session) -> Place {
+    loop {
+        let args = json!({"chat_id":s.owner,"name":x.title});
+        if let Ok(v) = bot.call("createForumTopic", args).await
+            && let Some(id) = v["message_thread_id"].as_i64()
+        {
+            return Place { chat: s.owner, topic: Some(id), private: true };
+        }
+        sleep(Duration::from_secs(10)).await;
+    }
+}
+
 async fn worker<F, R>(
     bot: &Bot,
     store: &Store,
@@ -297,32 +309,16 @@ where
     R: Future<Output = Result<Value, String>>,
 {
     let key = &x.session_ref;
-    let mut t = loop {
-        if let Some(t) = store.topic(key) {
-            break t;
-        }
-        if let Ok(v) = bot
-            .call(
-                "createForumTopic",
-                json!({"chat_id":s.owner,"name":x.title}),
-            )
-            .await
-            && let Some(id) = v["message_thread_id"].as_i64()
-        {
-            let t = Topic {
-                session_ref: key.clone(),
-                place: Place {
-                    chat: s.owner,
-                    topic: Some(id),
-                    private: true,
-                },
-                ..Default::default()
-            };
+    let mut t = match store.topic(key) {
+        Some(t) => t,
+        None => {
+            let place = open_topic(bot, s, x).await;
+            let t = Topic { session_ref: key.clone(), place, ..Default::default() };
             store.update(&t)?;
-            break t;
+            t
         }
-        sleep(Duration::from_secs(10)).await;
     };
+    let mut before: Option<Newest> = None;
     let mut due = Instant::now();
     loop {
         let wake = store.wake.notified();
@@ -350,9 +346,17 @@ where
                                 item.started = true;
                             }
                         })?;
-                        timeout(Duration::from_secs(90), call("deliver_message", args))
-                            .await
-                            .unwrap_or_else(|_| Err(OUTCOME_UNKNOWN.into()))
+                        let mut tries = 0;
+                        loop {
+                            let sent = timeout(Duration::from_secs(180), call("deliver_message", args.clone()))
+                                .await
+                                .unwrap_or_else(|_| Err(OUTCOME_UNKNOWN.into()));
+                            tries += 1;
+                            match sent {
+                                Err(reason) if try_again(&reason, tries) => sleep(Duration::from_secs(5)).await,
+                                sent => break sent,
+                            }
+                        }
                     }
                 }
             };
@@ -402,24 +406,30 @@ where
                     break;
                 };
                 let page = &v["page"];
-                let Some(rows) = changes(&t, page, s.letters, last == 100) else {
+                let Some(rows) = changes(&t, page, s.letters, last == 100, before.as_ref()) else {
                     continue;
                 };
+                before = newest(page);
                 for (id, text) in rows {
                     if text.is_empty() {
-                        if let Some(row) = page["messages"]
-                            .as_array()
-                            .and_then(|a| a.iter().find(|r| r["id"] == id))
-                            && let Some(p) = t.pairs.iter_mut().find(|p| {
-                                p.text.is_some() && p.text.as_deref() == row["text"].as_str()
-                            })
-                        {
-                            p.native = Some(id.clone());
-                            p.text = None;
+                        let row = page["messages"].as_array().and_then(|a| a.iter().find(|r| r["id"] == id));
+                        if let Some(text) = row.and_then(|row| row["text"].as_str()) {
+                            recognise(&mut t, &id, text);
                         }
                     } else {
-                        let Ok(ids) = bot.send(t.place, &text).await else {
-                            break;
+                        let ids = match bot.send(t.place, &text).await {
+                            Ok(ids) => ids,
+                            Err(NO_TOPIC) => {
+                                t.place = open_topic(bot, s, x).await;
+                                store.update(&t)?;
+                                break;
+                            }
+                            // The owner stopped the bot: the message waits for them.
+                            Err(403) => break,
+                            Err(code) => {
+                                herder::qlog!("telegram mirror: a message was refused with {code}, going on");
+                                vec![]
+                            }
                         };
                         for telegram in ids {
                             t.record(Pair {
