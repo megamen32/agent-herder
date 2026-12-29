@@ -1,11 +1,12 @@
 import * as React from "react";
 
 /** Разделы сайта: название, пояснение и место в меню. Чистые данные, общие для меню и заголовков. */
-export type SectionId = "chat" | "unfinished" | "workflows" | "jobs" | "search" | "machines" | "statistics" | "quota" | "logs" | "projects" | "settings";
+export type SectionId = "chat" | "unfinished" | "questions" | "workflows" | "jobs" | "search" | "machines" | "statistics" | "quota" | "logs" | "projects" | "settings";
 
 export const SECTIONS: Record<SectionId, { label: string; lead: string }> = {
   chat: { label: "Чаты", lead: "Разговоры с агентами на всех машинах." },
   unfinished: { label: "Дела", lead: "Что делают агенты, что застряло и что ждёт вашего решения." },
+  questions: { label: "Вопросы", lead: "Что агенты ждут от вас. Ответьте здесь или откройте исходную сессию." },
   workflows: { label: "Процессы", lead: "Сценарии, которые пастух запускает и доводит до конца сам." },
   jobs: { label: "Расписание", lead: "Что запустится само и что уже выполнено в фоне." },
   search: { label: "Поиск", lead: "По словам и смыслу во всех разговорах с агентами." },
@@ -20,12 +21,12 @@ export const SECTIONS: Record<SectionId, { label: string; lead: string }> = {
 export type NavigationId = SectionId | "new" | "menu";
 /** Порядок меню. Между группами отступ. */
 export const NAVIGATION_GROUPS: readonly (readonly NavigationId[])[] = [
-  ["new", "chat", "unfinished", "workflows", "jobs"],
+  ["new", "chat", "questions", "unfinished", "workflows", "jobs"],
   ["search", "machines", "statistics", "quota", "logs"],
   ["projects", "settings", "menu"],
 ];
 /** На телефоне внизу помещаются пять кнопок, остальное открывает «Ещё». */
-export const PHONE_NAVIGATION: readonly NavigationId[] = ["chat", "unfinished", "new", "workflows", "menu"];
+export const PHONE_NAVIGATION: readonly NavigationId[] = ["chat", "questions", "new", "unfinished", "menu"];
 export const phoneMenuSections = (): SectionId[] =>
   NAVIGATION_GROUPS.flat().filter((id): id is SectionId => id in SECTIONS && !PHONE_NAVIGATION.includes(id));
 
@@ -40,9 +41,14 @@ export const SETTINGS_TABS = ["projects", "settings", "harnesses", "hooks"] as c
 export const AUTOMATION_PAGES = ["autocontinue", "autopilot", "launch-policy"] as const;
 export type HerderPage = SectionId | (typeof SETTINGS_TABS)[number] | (typeof AUTOMATION_PAGES)[number];
 
+export const pageFromSearch = (search: string): HerderPage => {
+  const page = new URLSearchParams(search).get("page");
+  return ["statistics","search","machines","projects","settings","harnesses","hooks","jobs","workflows","unfinished","questions","autopilot","autocontinue","launch-policy","logs","quota"].includes(page || "") ? page as HerderPage : "chat";
+};
+
 /** Что открыто на адресе страницы. Всегда открыт ровно один экран. */
 export const screensOf = (page: HerderPage) => ({
-  work: (["workflows", "unfinished", "logs"] as const).find(item => item === page),
+  work: (["workflows", "unfinished", "logs", "questions"] as const).find(item => item === page),
   settingsTab: SETTINGS_TABS.find(item => item === page),
   automation: AUTOMATION_PAGES.find(item => item === page),
   search: page === "search", fleet: page === "machines", jobs: page === "jobs", statistics: page === "statistics", quota: page === "quota",
@@ -76,6 +82,7 @@ type NavigationProps = {
 
 const paths: Record<NavigationId, string> = {
   chat: "M4 5h16v11H11l-5 4v-4H4Z",
+  questions: "M4 4h16v13H11l-5 4v-4H4ZM9 8a3 3 0 1 1 3 3v1M12 14h.01",
   new: "M12 5v14M5 12h14",
   jobs: "M4 6h16v14H4ZM4 10h16M8 3v5M16 3v5M12 13v3l2 1",
   workflows: "M5 5h5v5H5ZM14 5h5v5h-5ZM9 15h6v5H9ZM10 7.5h4M16.5 10v3.5H12M7.5 10v3.5H12",

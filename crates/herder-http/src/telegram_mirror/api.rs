@@ -47,7 +47,6 @@ impl Bot {
                         }
                     }
                     403 => {
-                        herder::qlog!("telegram mirror: forbidden");
                         return Err(403);
                     }
                     400 if v["description"].as_str().is_some_and(|d| d.contains("thread not found")) => {
@@ -62,9 +61,13 @@ impl Bot {
         }
     }
     pub async fn send(&self, p: Place, text: &str) -> Result<Vec<i64>, i64> {
+        self.reply(p,text,None).await
+    }
+    pub async fn reply(&self, p: Place, text: &str, target:Option<i64>) -> Result<Vec<i64>, i64> {
         let mut ids = vec![];
         for (plain, html) in chunks(text) {
             let mut args = json!({"chat_id":p.chat,"message_thread_id":p.topic,"text":html,"parse_mode":"HTML"});
+            if let Some(id)=target {args["reply_parameters"]=json!({"message_id":id,"allow_sending_without_reply":true});}
             let reply = match self.call("sendMessage", args.clone()).await {
                 Err(400) => {
                     args.as_object_mut().unwrap().remove("parse_mode");

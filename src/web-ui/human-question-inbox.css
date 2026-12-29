@@ -1,0 +1,14 @@
+.question-inbox { display:grid; gap:1rem; }
+.question-inbox-head { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:.75rem; }
+.question-card { background:var(--surface-1); border:1px solid var(--border); border-radius:12px; padding:1rem; min-width:0; overflow-wrap:anywhere; scroll-margin-top:1rem; }
+.question-selected { outline:2px solid var(--accent); }
+.question-source { color:var(--text-2); font-size:.9rem; }
+.question-text { white-space:pre-wrap; margin:1rem 0; }
+.question-card form { display:grid; gap:.75rem; margin-top:1rem; }
+.question-card textarea { display:block; width:100%; min-height:6rem; resize:vertical; box-sizing:border-box; margin-top:.5rem; color:var(--text); background:var(--surface-2); border:1px solid var(--border); border-radius:8px; padding:.75rem; font:inherit; }
+.question-card button { justify-self:start; }
+.question-push { padding:.75rem 0; }
+.question-options { display:flex; flex-wrap:wrap; gap:.5rem; }
+.question-field { border:1px solid var(--border); border-radius:8px; padding:.75rem; min-width:0; }
+.question-field legend { white-space:pre-wrap; overflow-wrap:anywhere; }
+.question-options button[aria-pressed=true] { outline:2px solid var(--accent); }

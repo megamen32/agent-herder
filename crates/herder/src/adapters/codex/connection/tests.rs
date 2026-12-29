@@ -26,6 +26,11 @@ fn rpc_completion_decision_table() {
             json!({"result": 1}),
         ),
         (
+            "server user question with overlapping id is not an RPC result",
+            reply(json!({"id":7,"method":"item/tool/requestUserInput","params":{"threadId":"t"}})),
+            json!({"notification":{"id":7,"method":"item/tool/requestUserInput","params":{"threadId":"t"}}}),
+        ),
+        (
             "missing result",
             reply(json!({"id": 7})),
             json!({"error": "malformed response for Codex request 7; outcome may be unknown: missing result", "transport_lost": false}),

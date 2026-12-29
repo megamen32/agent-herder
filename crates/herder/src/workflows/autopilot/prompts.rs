@@ -13,6 +13,7 @@ pub fn correction_text(first: bool, text: &str) -> String {
 
 /// Pure: the correction that starts with the app the executor works through, when the settings name one.
 pub fn with_mention(mention: Option<&str>, text: &str) -> String {
+    if crate::application::text_commands::ask::asked(text).is_some() { return text.to_owned(); }
     mention.map_or_else(|| text.to_owned(), |name| format!("Продолжай через @{name}.\n\n{text}"))
 }
 
@@ -33,7 +34,10 @@ pub fn goal_prompt(
         });
         format!("Извлеки из данных цель всей задачи целиком, со всеми шагами и условиями, а не только следующий шаг. Если она неясна, ответь одним словом {UNCLEAR}. {EXECUTOR_NOTE}\n{data}")
     };
-    let shown: Vec<_> = history.iter().map(|message| NormalizedMessage { text: elide(&message.text, FIELD_UNITS), ..message.clone() }).collect();
+    let shown: Vec<_> = history.iter().map(|message| {
+        let text = if message.role == Role::User { super::text_runs::task(&message.text) } else { &message.text };
+        NormalizedMessage { text: elide(text, FIELD_UNITS), ..message.clone() }
+    }).collect();
     let left = QUESTION_UNITS.saturating_sub(units(&question(&[])));
     question(&fitting(&shown, left))
 }

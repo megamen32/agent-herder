@@ -86,6 +86,27 @@ fn from_events(events: &str) -> Option<String> {
     let base = events.trim_end_matches('/').strip_suffix("/v1/events")?;
     Some(format!("{base}/v1/human-requests"))
 }
+
+pub(crate) fn provider_reader(file: &str, inherit: bool) -> impl Fn(&str) -> Option<String> + '_ {
+    let values: std::collections::HashMap<_, _> = file
+        .lines()
+        .filter_map(|line| {
+            let (k, v) = line.trim().trim_start_matches("export ").split_once('=')?;
+            Some((k.trim(), v.trim().trim_matches(['"', '\''])))
+        })
+        .collect();
+    move |key| {
+        let environment = if inherit { std::env::var(key).ok() } else { None };
+        provider_config(&values, key, environment.as_deref())
+    }
+}
+
+pub(crate) fn provider_endpoint(get: &impl Fn(&str) -> Option<String>) -> Option<String> {
+    get("ASK_HUMAN_URL")
+        .or_else(|| get("NOTIFY_CENTER_HUMAN_REQUEST_URL"))
+        .or_else(|| from_events(&get("NOTIFY_CENTER_EVENT_URL")?))
+}
+
 /// Fetch only a resolved non-secret answer from the owner-configured Notice producer.
 /// Provider outages leave request metadata and the native receipt readable.
 pub async fn notice_answer(
@@ -110,19 +131,9 @@ pub async fn notice_answer(
             .ok()
         })
         .unwrap_or_default();
-    let values: std::collections::HashMap<_, _> = file
-        .lines()
-        .filter_map(|line| {
-            let (k, v) = line.trim().trim_start_matches("export ").split_once('=')?;
-            Some((k.trim(), v.trim().trim_matches(['"', '\''])))
-        })
-        .collect();
-    let config = |key: &str| provider_config(&values, key, std::env::var(key).ok().as_deref());
+    let config = provider_reader(&file, true);
     let token = config("NOTIFY_CENTER_TOKEN").ok_or("answer_provider_unavailable")?;
-    let endpoint = config("ASK_HUMAN_URL")
-        .or_else(|| config("NOTIFY_CENTER_HUMAN_REQUEST_URL"))
-        .or_else(|| from_events(&config("NOTIFY_CENTER_EVENT_URL")?))
-        .ok_or("answer_provider_unavailable")?;
+    let endpoint = provider_endpoint(&config).ok_or("answer_provider_unavailable")?;
     let mut url = reqwest::Url::parse(&endpoint).map_err(|_| "answer_provider_unavailable")?;
     if !url
         .path()
@@ -182,6 +193,9 @@ mod tests {
     use std::collections::BTreeMap;
     #[test]
     fn event_endpoint_matches_notice_producer() {
+        let bound = provider_reader("export NOTIFY_CENTER_EVENT_URL='https://example.org/v1/events'", false);
+        assert_eq!(provider_endpoint(&bound).as_deref(), Some("https://example.org/v1/human-requests"));
+        assert_eq!(bound("PATH"), None);
         for (event, expected) in [
             (
                 "https://example.org/api/v1/events/",

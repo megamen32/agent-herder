@@ -69,6 +69,15 @@ pub(super) fn path(account: &str) -> io::Result<PathBuf> {
     Ok(settings(Path::new(&home)).with_file_name(format!("deepseek-{account}.json")))
 }
 
+// One account per browser process. Keep the owner's settings out of the runner's private state.
+static LIVE: std::sync::RwLock<Option<Limits>> = std::sync::RwLock::new(None);
+
+pub(crate) fn configure(value: &serde_json::Value) -> io::Result<()> {
+    let limits = serde_json::from_value(value.clone())?;
+    *LIVE.write().map_err(|_| io::ErrorKind::Other)? = Some(limits);
+    Ok(())
+}
+
 pub(super) fn reserve(account: &str) -> io::Result<Option<u64>> {
     let path = path(account)?;
     fs::create_dir_all(path.parent().unwrap())?;
@@ -77,7 +86,7 @@ pub(super) fn reserve(account: &str) -> io::Result<Option<u64>> {
         .append(true)
         .open(path.with_extension("lock"))?;
     lock.try_lock().map_err(io::Error::other)?;
-    let limits = read(&path.with_file_name("deepseek-pace.json"))?;
+    let limits = LIVE.read().map_err(|_| io::ErrorKind::Other)?.unwrap_or_default();
     let mut times: Vec<u64> = match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),

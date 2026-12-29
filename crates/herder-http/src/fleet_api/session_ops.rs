@@ -44,16 +44,14 @@ pub(super) async fn sessions(
     if !(1..=12).contains(&limit) {
         return Err(invalid("fleet_limit_invalid"));
     }
-    let directory = directory(state, Query(q), true).await?.0;
+    let directory = directory(state, Query(q), Chats::Newest(limit)).await?.0;
     let mut groups = Vec::new();
     let mut complete = true;
     let mut total = 0;
     for page in directory["pages"].as_array().into_iter().flatten() {
         complete &= page["partial"] == false;
         total += page["total"].as_u64().unwrap_or_default() as usize;
-        let mut group = page["sessions"].as_array().cloned().unwrap_or_default();
-        group.sort_by(|a, b| b["lastActivity"].as_str().cmp(&a["lastActivity"].as_str()));
-        groups.push(group);
+        groups.push(page["sessions"].as_array().cloned().unwrap_or_default());
     }
     let mut sessions = Vec::new();
     for i in 0..limit {
