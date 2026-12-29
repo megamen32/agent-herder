@@ -28,15 +28,15 @@ try {
     });
     const first=statsPage.waitForRequest(req=>new URL(req.url()).pathname==='/api/statistics/activity',{timeout:10000});
     await statsPage.goto(origin+'/?page=statistics');await first;
-    await statsPage.getByRole('button',{name:'7 дн.',exact:true}).click();
+    await statsPage.getByRole('button',{name:'7 дней',exact:true}).click();
     await statsPage.getByText('poll fixture refusal',{exact:true}).waitFor({timeout:10000});
     releaseOldStats();
     await statsPage.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
     assert.equal(await statsPage.getByText('old period',{exact:true}).count(),0);
-    await statsPage.getByRole('button',{name:'Повторить',exact:true}).click();
+    await statsPage.getByRole('button',{name:'Обновить',exact:true}).click();
     await statsPage.getByText('forced fixture refusal',{exact:true}).waitFor();
     assert.deepEqual(statsReads,[['30',null],['7',null],['7',null],['7','1']]);
-    assert.equal(await statsPage.getByRole('button',{name:'7 дн.',exact:true}).getAttribute('aria-pressed'),'true');
+    assert.equal(await statsPage.getByRole('button',{name:'7 дней',exact:true}).getAttribute('aria-pressed'),'true');
     console.log('statistics fixture: old period aborted, current polling, explicit forced refresh only');
   } finally {releaseOldStats?.();await statsPage.close();}
   // The page draws the very answer the Rust count gives (activity_statistics/tests.rs writes this file).
@@ -57,14 +57,14 @@ try {
       return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
     });
     await drawnPage.goto(origin+'/?page=statistics');
-    const card=name=>drawnPage.locator('.statistics-cards article').filter({hasText:name}).locator('strong').innerText();
+    const card=name=>drawnPage.locator('.statistics-tiles article').filter({hasText:name}).locator('strong').innerText();
     await drawnPage.getByRole('heading',{name:'Статистика',exact:true}).waitFor({timeout:10000});
-    assert.equal(await card('Выборка сессий'),String(counted.deep.sessions));
-    assert.equal(await card('События записи'),String(counted.sample.pathWriteEvents));
+    assert.equal(await card('Чаты'),String(counted.deep.sessions));
+    assert.equal(await card('Изменения файлов'),String(counted.sample.pathWriteEvents));
     assert.deepEqual(await drawnPage.locator('.model-bars .ranked-row b').allInnerTexts(),counted.deep.models.map(model=>model.name));
     assert.equal(await drawnPage.locator('.statistics-warning').count(),0,'whole sources give no warning');
     await drawnPage.getByRole('button',{name:'ZCode',exact:true}).click();
-    assert.equal(await card('Выборка сессий'),'1');
+    assert.equal(await card('Чаты'),'1');
     await drawnPage.getByRole('button',{name:'Обновить',exact:true}).click();
     await drawnPage.getByText('Обновить не удалось: диск полон. Показан расчёт от',{exact:false}).waitFor();
     assert.deepEqual(broken,[]);

@@ -43,7 +43,7 @@ pub(crate) fn method_names(claude: bool, web: bool) -> Vec<&'static str> {
     if claude {
         methods.extend(["getTranscript", "getRawTranscript"]);
         if web {
-            methods.extend(["getParent", "listChildren", "cancelTurn", "listHistory"]);
+            methods.extend(["getParent", "listChildren", "cancelTurn", "listHistory", "createSession"]);
         }
     } else {
         methods.extend([
