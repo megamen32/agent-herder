@@ -20,9 +20,10 @@ unsafe extern "system" {
         text: *const u16, revision: u32, descriptor: *mut Ptr, size: *mut u32
     ) -> i32;
 }
-#[link(name = "kernel32")]
+#[link(name = "ntdll")]
 unsafe extern "system" {
-    fn SetFileInformationByHandle(file: Ptr, class: u32, value: Ptr, size: u32) -> i32;
+    fn NtSetInformationFile(file: Ptr, status: *mut IoStatusBlock, value: Ptr,
+        size: u32, class: u32) -> i32;
 }
 
 // A descriptor passed to the OS only while creating a new file, rather than
@@ -259,7 +260,7 @@ impl PrivateStoreLock<'_> {
         file.file.sync_all()?;
         let source=verify_object(&file.file,&self.dir.owner,false,PrivateFilePolicy::OwnerPrivate)?;
         if !same_object(source,file.identity) { return Err(rejected()); }
-        rename_no_replace(&file.file,&self.dir.file,target)?;
+        rename_no_replace(&file.file,target)?;
         drop(file);
         // Re-open with the same pinned parent and compare authoritative native
         // identity, not display path or content length. Never conceal an
@@ -280,25 +281,36 @@ struct RenameInfo {
     name:[u16;1],
 }
 
-fn rename_no_replace(file:&File,parent:&File,target:&OsStr)->io::Result<()>{
+// This source file is exclusively created via the retained checked root
+// above and its handle is kept with no DELETE sharing. Native same-directory
+// rename uses that exact file object's parent (no absolute/relative path
+// reopen), and accepts only a validated single-component target.
+fn rename_no_replace(file:&File,target:&OsStr)->io::Result<()>{
     let checked=checked_name(target)?;
     let name:Vec<u16>=OsStr::new(checked).encode_wide().collect();
     let bytes=name.len().checked_mul(2).ok_or_else(rejected)?;
     let offset=std::mem::offset_of!(RenameInfo,name);
-    let size=(offset+bytes).max(std::mem::size_of::<RenameInfo>());
+    // Native FILE_RENAME_INFORMATION contract requires at least sizeof
+    // structure plus the UTF-16 filename bytes, not just offset+bytes.
+    let size=std::mem::size_of::<RenameInfo>().checked_add(bytes).ok_or_else(rejected)?;
     let size_u32=u32::try_from(size).map_err(|_|rejected())?;
-    // Naturally aligned, zeroed variable-length FILE_RENAME_INFO, no copy
-    // or replacement flags and target is relative to the retained parent.
+    // Naturally aligned zeroed FILE_RENAME_INFORMATION with room beyond
+    // the counted filename. RootDirectory=NULL is the documented native
+    // same-directory form; flags remain zero (never replace or copy).
     let mut storage=vec![0usize;size.div_ceil(std::mem::size_of::<usize>())];
     let info=storage.as_mut_ptr().cast::<RenameInfo>();
     unsafe{
-        (*info).root=parent.as_raw_handle();
+        (*info).root=null_mut();
         (*info).name_len=u32::try_from(bytes).map_err(|_|rejected())?;
         std::ptr::copy_nonoverlapping(name.as_ptr(),storage.as_mut_ptr().cast::<u8>().add(offset).cast::<u16>(),name.len());
     }
-    // FileRenameInfo=3; source handle was opened with DELETE access.
-    if unsafe{SetFileInformationByHandle(file.as_raw_handle(),3,storage.as_mut_ptr().cast(),size_u32)}==0 {
-        return Err(io::Error::last_os_error());
+    // FileRenameInformation=10; source opens with DELETE and synchronous
+    // I/O. Report actual native failure; no Win32 or path rename fallback.
+    let mut status=IoStatusBlock{status_or_pointer:0,information:0};
+    let result=unsafe{NtSetInformationFile(file.as_raw_handle(),&mut status,
+        storage.as_mut_ptr().cast(),size_u32,10)};
+    if result!=0 {
+        return Err(io::Error::from_raw_os_error(unsafe{RtlNtStatusToDosError(result)} as i32));
     }
     Ok(())
 }
