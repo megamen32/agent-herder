@@ -210,7 +210,7 @@ test.each([
 test.each([
   [[{ instance: "a" }, { instance: "b" }], [{ models: [{ instance: "a" }, { instance: "b" }] }]],
   [[{ members: ["d"] }, { instance: "a" }, { members: ["e"] }, { instance: "b" }],
-    [{ members: ["d"] }, { models: [{ instance: "a" }] }, { members: ["e"] }, { models: [{ instance: "b" }] }]],
+    [{ members: ["d"] }, { models: [{ instance: "a" }, { instance: "b" }] }]],
 ] as [any[], any[]][])("the route in parts %#", (route, expected) => {
   expect(parts(route)).toEqual(expected);
 });

@@ -354,14 +354,19 @@ export function dayTicks(count: number, fit: number): number[] {
 }
 const MODEL_BRANDS: Record<string, string> = { gpt: "GPT", glm: "GLM", minimax: "MiniMax", deepseek: "DeepSeek", grok: "Grok", claude: "Claude", mimo: "MiMo", gemini: "Gemini", qwen: "Qwen", kimi: "Kimi" };
 const capital = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
-/** One human name per model, as the settings page writes it: «GPT Terra», «GLM 5.4», «MiniMax M4». */
+/**
+ * The one human name of a model, everywhere on the site, always with the recorded version: «GPT-6.2 Sol», «GLM 5.4»,
+ * «MiniMax M4». A record without a version gets none. The way it runs (provider, effort, fast, free) is no part of the name.
+ */
 export function humanModelName(raw: string): string {
-  const base = (raw.split("/").pop() || raw).toLowerCase().replace(/^(free|opencode)-/, "").replace(/-(free|worker|native-api)$/, "");
-  const words = base.split("-").filter(Boolean);
-  if (["haiku", "sonnet", "opus"].includes(base)) return `Claude ${capital(base)}`;
-  if (words[0] === "gpt" && words.length > 2) return ["GPT", ...words.slice(2).map(capital)].join(" ");
-  if (words[0] === "deepseek") return ["DeepSeek", ...words.slice(1).filter((word) => !/^v\d/.test(word)).map(capital)].join(" ");
-  return words.map((word) => MODEL_BRANDS[word] ?? (/^[a-z]\d/.test(word) ? word.toUpperCase() : capital(word))).join(" ") || raw;
+  const base = (raw.trim().split("/").pop() || raw).toLowerCase().replace(/\$\w+$|\[\w+\]$/, "").replace(/--fast$/, "")
+    .replace(/^(free|opencode)-/, "").replace(/-(free|worker|native-api)$/, "").replace(/-20\d{6}$/, "")
+    .replace(/^(gpt-.+)-(minimal|low|medium|high|xhigh|max)$/, "$1");
+  if (["haiku", "sonnet", "opus", "fable"].includes(base)) return `Claude ${capital(base)}`;
+  const words = base.replace(/(?<=-\d+)-(?=\d+(-|$))/g, ".").split(/[-_\s]+/).filter(Boolean)
+    .map((word) => MODEL_BRANDS[word] ?? (/^[a-z]\d/.test(word) ? word.toUpperCase() : capital(word)));
+  if (words[0] === "GPT" && /^\d/.test(words[1] ?? "")) words.splice(0, 2, `GPT-${words[1]}`);
+  return words.join(" ") || raw;
 }
 export function modelTotals(models: Array<{ name: string; count: number }>): Array<{ name: string; count: number }> {
   const totals = models.reduce((sum, item) => sum.set(humanModelName(item.name), (sum.get(humanModelName(item.name)) || 0) + item.count), new Map<string, number>());
@@ -497,7 +502,7 @@ export function CostSection({ days, setDays, reload, report }: {
       <summary style={target}>${job.apiUsd.toFixed(4)} · {job.line}</summary>
       {job.branches.map(b => <div key={b.session} style={{ padding: "6px 12px" }}>
         <strong>{b.parent ? `${b.parent} → ` : ""}{b.session}</strong>
-        {Object.entries(b.models).map(([model, a]) => <div key={model}>{model} · {a.unpriced ? "нет цены" : `$${a.apiUsd.toFixed(4)}`} · вызовов: {a.calls - a.subagentCalls}, у подагентов: {a.subagentCalls}</div>)}
+        {Object.entries(b.models).map(([model, a]) => <div key={model} title={model}>{humanModelName(model)} · {a.unpriced ? "нет цены" : `$${a.apiUsd.toFixed(4)}`} · вызовов: {a.calls - a.subagentCalls}, у подагентов: {a.subagentCalls}</div>)}
       </div>)}
     </details>)}
   </section>;

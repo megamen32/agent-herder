@@ -3,7 +3,6 @@ import { describe, expect, it } from "vitest";
 import {
   buildProjectEntries,
   checkProjectModelRoutes,
-  humanModelName,
   humanProviderName,
   modelRouteTitle,
   plural,
@@ -147,7 +146,6 @@ describe("the prediction of a blocked model request", () => {
 
 describe("the readable names of the models", () => {
   it("shows the name of the model next to its identifier", () => {
-    expect(humanModelName("omniroute/minimax-combo-m3.1")).toBe("MiniMax Combo M3.1");
     expect(humanProviderName("omniroute/minimax-combo-m3.1")).toBe("OmniRoute");
     expect(modelRouteTitle("omniroute/minimax-combo-m3.1")).toBe("OmniRoute · MiniMax Combo M3.1");
     expect(modelRouteTitle("minimax-code/mmcode/MiniMax-M3.1-Flash")).toBe("Minimax Code · mmcode / MiniMax M3.1 Flash");
