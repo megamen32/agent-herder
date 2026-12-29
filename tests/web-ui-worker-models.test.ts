@@ -1,7 +1,7 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test, vi } from "vitest";
-import { add, available, Cards, Editor, limitText, strengthText, move, remove, toggle, autosave, SaveStatus } from "../src/web-ui/settings/worker-models.js";
+import { accountRows, add, available, Cards, Editor, limitText, strengthText, move, remove, toggle, autosave, SaveStatus } from "../src/web-ui/settings/worker-models.js";
 
 const models = { sizes: { S: ["A", "B"], M: ["B", "C"] }, places: { D: { instance: "local" } }, projects: { app: { sizes: { L: ["E"] }, future: true } }, extra: 42 };
 test.each([
@@ -106,6 +106,27 @@ test("failed save keeps the complete draft for retry", async () => {
     expect(put.mock.calls).toEqual([[models], [models]]);
     expect(status).toHaveBeenLastCalledWith("saved");
   } finally { vi.useRealTimers(); }
+});
+
+test("one shared account limit can be set and cleared", () => {
+  const change = vi.fn();
+  const limit = { remainingPercent: 40, window: "session", accounts: { shared: { name: "pro", reported: true, options: [], weekLeft: 72 } } };
+  const editor = Editor({ models, change, limits: { "GPT A": limit, "GPT B": limit, "maha/GPT A": limit, "maha/": limit } });
+  const html = renderToStaticMarkup(editor);
+  expect(html.match(/Одновременно дел: GPT maha/g)).toHaveLength(1);
+  expect(html).toContain("72 % на неделю");
+  const input = find(editor, "Одновременно дел: GPT maha");
+  input.onChange({ target: { validity: { valid: true }, value: "2", valueAsNumber: 2 } });
+  expect(change.mock.lastCall?.[0].accountParallel).toEqual({ shared: 2 });
+  find(Editor({ models: change.mock.lastCall?.[0], change, limits: { "maha/GPT A": limit } }), "Одновременно дел: GPT maha")
+    .onChange({ target: { validity: { valid: true }, value: "" } });
+  expect(change.mock.lastCall?.[0].accountParallel).toEqual({});
+});
+
+test("an account is called by its models and its own name, never by its key", () => {
+  const of = (id: string) => ({ remainingPercent: 40, window: "weekly", accounts: { [id]: { reported: true, options: [] } } });
+  const rows = accountRows({ "GPT Astra": of("key-1"), "maha/GPT Astra": of("key-1"), "pro100/GPT Astra": of("key-2"), "pro100/": of("key-2"), "Claude Opus": of("claude"), "Claude Haiku": of("claude") }, ["gone"]);
+  expect(rows.map(row => [row.id, row.title])).toEqual([["claude", "Claude"], ["gone", "gone"], ["key-1", "GPT maha"], ["key-2", "GPT pro100"]]);
 });
 
 test("approximate cost and account plan selection", () => {

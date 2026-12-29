@@ -43,6 +43,8 @@ pub struct WorkerModels {
     pub off: Vec<String>,
     #[serde(default = "default_parallel", skip_serializing_if = "is_default_parallel")]
     pub parallel: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", rename = "accountParallel")]
+    pub account_parallel: BTreeMap<String, std::num::NonZeroUsize>,
     #[serde(default)]
     pub sizes: Lists,
     #[serde(default)]
@@ -120,7 +122,7 @@ impl Default for WorkerModels {
             (Size::M, list(&["ChatGPT Dot", "ChatGPT Instant", "GPT Astra", "GPT Luna", "GLM 5.4", "Claude Sonnet", "GPT Terra"])),
             (Size::L, list(&["GPT Astra", "MiniMax M4", "Claude Sonnet"])),
         ];
-        Self { accounts: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new(), notes: BTreeMap::new() }
+        Self { accounts: BTreeMap::new(), account_parallel: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new(), notes: BTreeMap::new() }
     }
 }
 
@@ -186,7 +188,7 @@ pub fn tidy(models: WorkerModels) -> WorkerModels {
         };
         Some((one_line(&name), place)).filter(|(name, _)| !name.is_empty())
     });
-    WorkerModels { accounts: models.accounts, archive_after_minutes: models.archive_after_minutes, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes) }
+    WorkerModels { accounts: models.accounts, account_parallel: models.account_parallel, archive_after_minutes: models.archive_after_minutes, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes) }
 }
 
 /// Where herder can start an item given to these models, in their order.
