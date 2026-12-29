@@ -1,27 +1,34 @@
 //! Principal-wide compatibility keys inside Herder's canonical resource store.
 //! This index only fences target/payload selection. The existing scoped intent
 //! and native receipt remain the sole delivery authority; this index never sends.
-use crate::{
-    domain::address::SessionAddress,
-    ownership::manifest::{AuthorityRoute, StorageAuthority, StorageMarker},
-};
+use crate::domain::address::SessionAddress;
+#[cfg(unix)]
+use crate::ownership::manifest::{AuthorityRoute, StorageAuthority, StorageMarker};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::io;
+#[cfg(unix)]
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
-    io::{self, Read, Write},
-    os::{
-        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    },
+    io::{Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
 pub(crate) const CANONICAL_RESUME_PREFIX: &str = "compat-resume:v1:";
+pub(crate) fn compatibility_key_applies(key:&str)->bool { key.starts_with(CANONICAL_RESUME_PREFIX) }
+#[cfg(unix)]
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 #[path = "delivery_keys/file_lock.rs"]
+#[cfg(any(test,unix))]
 mod file_lock;
+#[cfg(unix)]
 use file_lock::{INIT_LOCK_TIMEOUT,lock_initialization,try_exclusive};
+#[cfg(all(test,windows))]
+#[path = "delivery_keys/windows_registry.rs"]
+mod windows_registry;
+
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -41,6 +48,7 @@ fn payload_digest(value: &str) -> bool {
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
     })
 }
+#[cfg(unix)]
 fn identity(path: &Path) -> io::Result<(u64, u64)> {
     let m = fs::symlink_metadata(path)?;
     if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
@@ -48,6 +56,7 @@ fn identity(path: &Path) -> io::Result<(u64, u64)> {
     }
     Ok((m.dev(), m.ino()))
 }
+#[cfg(unix)]
 fn private_file(path: &Path, write: bool, create: bool) -> io::Result<File> {
     let f = OpenOptions::new()
         .read(true)
@@ -66,6 +75,7 @@ fn private_file(path: &Path, write: bool, create: bool) -> io::Result<File> {
     }
     Ok(f)
 }
+#[cfg(unix)]
 fn read<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
     let mut f = private_file(path, false, false)?;
     if f.metadata()?.len() > 32768 {
@@ -78,6 +88,7 @@ fn read<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
     }
     serde_json::from_slice(&bytes).map_err(|_| invalid("delivery key JSON is invalid"))
 }
+#[cfg(unix)]
 fn publish(path: &Path, value: &impl Serialize) -> io::Result<()> {
     let parent = path
         .parent()
@@ -108,6 +119,7 @@ fn publish(path: &Path, value: &impl Serialize) -> io::Result<()> {
     result
 }
 
+#[cfg(unix)]
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DirectoryMarker {
@@ -129,6 +141,37 @@ pub struct DeliveryKeyBinding {
     pub payload_hash: String,
 }
 
+/// The canonical key filename is platform-independent; never take a caller
+/// supplied filename or derive one without storage and principal binding.
+fn binding_leaf(storage_id: &str, principal: &str, key: &str) -> io::Result<String> {
+    let suffix = key.strip_prefix(CANONICAL_RESUME_PREFIX)
+        .ok_or_else(|| invalid("not a compatibility delivery key"))?;
+    if !exact(principal) || suffix.len()!=64 ||
+        !suffix.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    {
+        return Err(invalid("invalid compatibility delivery key"));
+    }
+    let bytes = serde_json::to_vec(&("herder-compatibility-delivery-v1",storage_id,principal,key))
+        .map_err(io::Error::other)?;
+    Ok(format!("{}.json",digest(&bytes)))
+}
+
+fn validate_binding(
+    value: DeliveryKeyBinding, storage_id: &str, principal: &str, session: &str,
+    target: &SessionAddress, key: &str,
+) -> io::Result<DeliveryKeyBinding> {
+    if value.version != 1 || value.storage_id != storage_id || value.principal != principal
+        || value.request_key != key || !payload_digest(&value.payload_hash)
+    {
+        return Err(invalid("canonical delivery binding is invalid"));
+    }
+    if value.session_ref != session || value.target != *target {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists,"idempotency_conflict"));
+    }
+    Ok(value)
+}
+
+#[cfg(unix)]
 pub struct DeliveryKeyRegistry {
     authority: StorageAuthority,
     root_identity: (u64, u64),
@@ -136,9 +179,10 @@ pub struct DeliveryKeyRegistry {
     directory_identity: (u64, u64),
     marker: DirectoryMarker,
 }
+#[cfg(unix)]
 impl DeliveryKeyRegistry {
     pub fn applies(key: &str) -> bool {
-        key.starts_with(CANONICAL_RESUME_PREFIX)
+        compatibility_key_applies(key)
     }
     pub fn new(authority: StorageAuthority) -> io::Result<Self> {
         Self::new_with_lock(authority, |file| {
@@ -232,25 +276,7 @@ impl DeliveryKeyRegistry {
         Ok(())
     }
     fn path(&self, principal: &str, key: &str) -> io::Result<PathBuf> {
-        let suffix = key
-            .strip_prefix(CANONICAL_RESUME_PREFIX)
-            .ok_or_else(|| invalid("not a compatibility delivery key"))?;
-        if !exact(principal)
-            || suffix.len() != 64
-            || !suffix
-                .bytes()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-        {
-            return Err(invalid("invalid compatibility delivery key"));
-        }
-        let bytes = serde_json::to_vec(&(
-            "herder-compatibility-delivery-v1",
-            &self.authority.storage_id.0,
-            principal,
-            key,
-        ))
-        .map_err(io::Error::other)?;
-        Ok(self.directory.join(format!("{}.json", digest(&bytes))))
+        Ok(self.directory.join(binding_leaf(&self.authority.storage_id.0,principal,key)?))
     }
     /// A read never allocates a reservation. A different target conflicts even
     /// if its own scoped intent does not yet exist.
@@ -271,20 +297,7 @@ impl DeliveryKeyRegistry {
             }
             Err(e) => return Err(e),
         };
-        if value.version != 1
-            || value.storage_id != self.authority.storage_id.0
-            || value.principal != principal
-            || value.request_key != key
-            || !payload_digest(&value.payload_hash)
-        {
-            return Err(invalid("canonical delivery binding is invalid"));
-        }
-        if value.session_ref != session || value.target != *target {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "idempotency_conflict",
-            ));
-        }
+        let value = validate_binding(value,&self.authority.storage_id.0,principal,session,target,key)?;
         self.verify()?;
         Ok(Some(value))
     }
@@ -338,6 +351,29 @@ impl DeliveryKeyRegistry {
         self.lookup(principal, session, target, key)?
             .ok_or_else(|| invalid("delivery key reservation disappeared"))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod portable_key_tests {
+    use super::*;
+    use crate::domain::address::{InstanceRef,NodeRef};
+
+    #[test]
+    fn exact_existing_filename_and_binding_conflicts_are_portable() {
+        let key=format!("{CANONICAL_RESUME_PREFIX}{}","a".repeat(64));
+        assert!(compatibility_key_applies(&key));
+        assert_eq!(binding_leaf("fixture-storage","principal",&key).unwrap(),
+            "134efa4a9b1ef7c46f6ca725db18994840c52688344034d6a590101889051e09.json");
+        assert_ne!(binding_leaf("fixture-storage","principal",&key).unwrap(),binding_leaf("fixture-storage","other",&key).unwrap());
+        assert!(binding_leaf("fixture-storage","principal",&key.to_uppercase()).is_err());
+        let target=SessionAddress{instance:InstanceRef{node:NodeRef("node".into()),instance_id:"instance".into()},native_session_id:"native".into()};
+        let record=DeliveryKeyBinding{version:1,storage_id:"fixture-storage".into(),principal:"principal".into(),request_key:key.clone(),session_ref:"session".into(),target:target.clone(),payload_hash:format!("sha256-dispatch-v1:{}","b".repeat(64))};
+        assert_eq!(validate_binding(record.clone(),"fixture-storage","principal","session",&target,&key).unwrap(),record);
+        assert_eq!(validate_binding(record.clone(),"fixture-storage","principal","foreign",&target,&key).unwrap_err().kind(),io::ErrorKind::AlreadyExists);
+        assert_eq!(validate_binding(record.clone(),"foreign","principal","session",&target,&key).unwrap_err().kind(),io::ErrorKind::InvalidData);
+        let mut bad=record.clone();bad.payload_hash="unverified".into();
+        assert_eq!(validate_binding(bad,"fixture-storage","principal","session",&target,&key).unwrap_err().kind(),io::ErrorKind::InvalidData);
     }
 }
 

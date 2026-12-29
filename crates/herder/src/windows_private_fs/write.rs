@@ -209,6 +209,16 @@ impl PrivateStoreLock<'_> {
         Ok(())
     }
 
+    /// Read a protected root leaf under this exact retained store lock. This
+    /// allows verification of the canonical storage.json without accepting
+    /// an independently supplied root path or an unrelated directory handle.
+    pub(crate) fn open_root_file(&self, leaf:&OsStr) -> io::Result<PrivateFile> {
+        self.check(leaf)?;
+        let file = self.dir.open_file(leaf,PrivateFilePolicy::OwnerPrivate)?;
+        self.check(leaf)?;
+        Ok(file)
+    }
+
     /// The caller must choose one stable lock name per store and supply
     /// record framing/idempotence. A failed write may have appended a prefix;
     /// do not blindly retry it. No alternate path or write fallback.
