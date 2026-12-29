@@ -19,8 +19,8 @@ An item is a **branch** when it has a `level` or an item under it. A branch is n
 
 `tree.rs` (pure) says for every open branch what it needs, from the items and the clock; nothing about it is stored.
 
-1. **Moving**: something under it is being done, can start, or waits for its time. Leave it alone.
-2. **Needs a decision**: it has no item under it that moves, or nothing below has changed for a day, and nobody has decided on the branch since. A branch put off with `due` waits for that time.
+1. **Moving**: something under it is being done or can start, or the branch was itself decided after its last change below and only put-off items wait under it. Leave it alone.
+2. **Needs a decision**: it has no item under it that moves, or nothing below has changed for a day, and nobody has decided on the branch since. Put-off work moves nothing: items waiting for their time (`due`, `until`) do not move a direction, so a direction with only put-off items under it needs a decision, unless its own line was decided after its last change below. A branch put off itself with `due` waits for that time.
 3. **Waits for the owner**: it has a `question`.
 
 A branch that needs a decision is offered to its `lead` by one letter. After an hour without an answer (no lead: at once) the hand-out starts a planner, the way it starts a worker for a free item, on the models of size L. So the plan goes on although every chat sleeps.
