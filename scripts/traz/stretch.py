@@ -8,7 +8,8 @@ from concurrent.futures import ProcessPoolExecutor
 
 ROOT = '/srv/storage/archives/agent-sessions/'
 HERE = os.path.dirname(os.path.abspath(__file__))
-SHAPES = [re.compile(s['re']) for s in json.load(open(HERE + '/found_key_shapes.json'))]
+SHAPE_FILES = [HERE + '/found_key_shapes.json', HERE + '/../../crates/herder/src/application/found_key_shapes.json']
+SHAPES = [re.compile(s['re']) for s in json.load(open(next(p for p in SHAPE_FILES if os.path.exists(p))))]
 PAIR = re.compile(r'''(?i)((?:[\w-]*(?:passw(?:or)?d|passwd|secret|token|api[_-]?key|authorization|cookie|passphrase|пароль|credential)[\w-]*)\\*["']?\s*(?:[:=]|\s-p\s)\s*\\*["']?)([^\s"',;)}\]\\]{6,})''')
 BASIC = re.compile(r'(?i)\b(basic|bearer)\s+[A-Za-z0-9+/._~=-]{8,}')
 CLI = re.compile(r'''(?i)(sshpass\s+-p\s*|\s(?:-u|--user)\s+["']?[^\s:"']+:|echo\s+(?=[^|\n]*\|\s*sudo\s+-S)|(?:password|пароль)\s+(?:is|это|—|-)\s+)["']?[^\s"'|]{4,}["']?''')
