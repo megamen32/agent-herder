@@ -186,7 +186,9 @@ async fn friends_only_reach_the_connected_child() {
 /// room, whether or not the same request key still knows its receipt.
 #[tokio::test]
 async fn an_interrupted_delivery_is_found_again() {
-    for receipt in [Ok(json!({"message_id":"u"})), Err("outcome_unknown".to_string())] {
+    let lost = || Err("outcome_unknown".to_string());
+    // A message with nothing but an attachment reaches the room as 📎.
+    for (receipt, text, words) in [(Ok(json!({"message_id":"u"})), "hello", "hello"), (lost(), "hello", "hello"), (lost(), "", "📎")] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let token = root.join("token");
@@ -194,7 +196,7 @@ async fn an_interrupted_delivery_is_found_again() {
         fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(root.join("telegram-mirror.json"),json!({"enabled":true,"owner":1,"token_file":token,"poll_seconds":1,"letters":false,"sessions":[{"session_ref":"session:a","title":"A"}]}).to_string()).unwrap();
         fs::write(root.join("telegram-mirror-state.json"),json!({"bot":"22","owner":1,"offset":3,"received":3,
-            "pending":[{"id":3,"session":"session:a","started":true,"message":{"message_id":3,"chat":{"id":1,"type":"private"},"from":{"id":1},"text":"hello"}}],
+            "pending":[{"id":3,"session":"session:a","started":true,"message":{"message_id":3,"chat":{"id":1,"type":"private"},"from":{"id":1},"text":text}}],
             "topics":[{"place":{"chat":1,"topic":10,"private":true},"session_ref":"session:a","last":"old","pairs":[]}]}).to_string()).unwrap();
         let sent = Arc::new(Mutex::new(Vec::<Value>::new()));
         let output = sent.clone();
@@ -223,7 +225,7 @@ async fn an_interrupted_delivery_is_found_again() {
             } else {
                 Ok(json!({"page":{"messages":[
                     {"id":"old","role":"user","text":"old"},
-                    {"id":"u","role":"user","text":"hello"},
+                    {"id":"u","role":"user","text":words},
                     {"id":"r","role":"assistant","text":"answer"},
                 ],"ended_message_ids":[]}}))
             };

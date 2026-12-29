@@ -328,7 +328,7 @@ where
     };
     let args = json!({
         "session_ref":t.session_ref,"mode":"queue",
-        "message":if body.is_empty(){"📎"}else{body},
+        "message":body,
         "attachments":files,
         "request_key":format!("telegram-{}-{}-{id}",store.get().bot,t.place.chat)
     });
@@ -402,16 +402,13 @@ where
             let m = &p.message;
             let id = m["message_id"].as_i64().unwrap();
             let body = if t.place.private {message(&t,m)} else {groups::body(&t,m)};
+            let body = if body.is_empty() {"📎".to_owned()} else {body};
             let outcome = hand_over(bot, store, &t, &p, &body, call).await;
             let notice = match outcome {
                 Ok(native) => {
                     t.record(Pair {
                         telegram: id,
-                        text: native.is_none().then_some(if body.is_empty() {
-                            "📎".into()
-                        } else {
-                            body
-                        }),
+                        text: native.is_none().then_some(body),
                         native,
                     });
                     None
