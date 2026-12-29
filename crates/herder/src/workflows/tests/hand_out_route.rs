@@ -45,3 +45,49 @@ fn a_model_out_of_quota_is_followed_by_the_models_after_a_dot() {
         assert_eq!(asked(&route), expected, "{route}");
     }
 }
+
+/// What the free judge writes goes through the engine's own reader of structured answers,
+/// so an answer the engine cannot take shows here as a worker on the usual route.
+#[test]
+fn the_free_judge_answer_is_read_by_the_engine_and_moves_the_item() {
+    let source = compile_workflow(include_str!("../../../workflows/hand-out.ts")).unwrap();
+    let (gpt, glm) = (json!({"instance": "i", "model": "gpt"}), json!({"instance": "i", "model": "glm"}));
+    let start = json!({"id": "one", "topic": "plan", "me": "herder-hands-job", "folder": "/", "prompt": "do it", "route": [gpt, glm],
+        "router": {"models": [{"instance": "i", "model": "judge"}], "prompt": "which kind?", "by": "Free"}});
+    for (written, expected) in [
+        (r#"{"kind": "security", "reason": "handles sign in"}"#, "glm"),
+        ("no idea", "gpt"),
+    ] {
+        let (mut journal, mut worker, mut told) = (Journal::new(), None, None);
+        for _ in 0..40 {
+            let calls = match run_step(&source, &journal, &json!({})) {
+                StepResult::Completed(_) => break,
+                StepResult::Suspended(calls) => calls,
+                other => panic!("{other:?}"),
+            };
+            for call in calls {
+                let args = &call.args["args"];
+                let answer = match (call.kind.as_str(), call.args["tool"].as_str()) {
+                    ("agent.ask", _) if call.args["model"] == "judge" => crate::workflows::parse_structured(written, &call.args["schema"])
+                        .map_err(|errors| format!("workflow_ask:{}", json!({"action": "fail", "error": errors.join("; "), "unsent": false, "busy": false}))),
+                    ("agent.ask", _) => {
+                        worker.get_or_insert(call.args["model"].as_str().unwrap().to_owned());
+                        Ok(json!({"outcome": "done", "result": "ok"}))
+                    }
+                    (_, Some("goal_list")) => Ok(json!({"start": [start], "held": []})),
+                    (_, Some("goal_set")) if args["kindAnswer"].is_string() => {
+                        told = args["kindAnswer"].as_str().map(str::to_owned);
+                        Ok(json!({"task": {"kind": "security", "route": [glm]}}))
+                    }
+                    _ => Ok(json!({})),
+                };
+                journal.insert(call.key, match answer {
+                    Ok(value) => JournalValue::Ok { ok: true, value, issued_rev: 0, rev: 0 },
+                    Err(error) => JournalValue::Err { ok: false, error, issued_rev: 0, rev: 0 },
+                });
+            }
+        }
+        assert_eq!(worker.as_deref(), Some(expected), "{written}");
+        assert_eq!(told.as_deref(), (expected == "glm").then_some("security: handles sign in"), "{written}");
+    }
+}

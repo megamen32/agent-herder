@@ -14,6 +14,12 @@ const SCHEMA = {
   },
 };
 
+const ROUTER_SCHEMA = {
+  type: "object",
+  required: ["kind", "reason"],
+  properties: { kind: { type: "string", minLength: 1 }, reason: { type: "string", minLength: 1 } },
+};
+
 const interval = 3 * 60000;
 // Queued checks are waited for up to a day, read twice as seldom each time, at least once an hour.
 const longestWait = 24 * 3600000;
@@ -145,6 +151,37 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     const item = { topic, me: start.me, id: start.id };
     const taken = await call("goal_set", { ...item, state: "active" });
     if (taken.heldBy) return { id: start.id, heldBy: taken.heldBy };
+    let route = start.route;
+    if (start.router) {
+      try {
+        const judged = await ask<any>(start.router.prompt, {
+          route: start.router.models.map((place: any) => ({ ...place, cwd: start.folder, retries: 0 })),
+          schema: ROUTER_SCHEMA,
+          maxMs: 90000,
+          questions: false,
+        });
+        const saved = await call("goal_set", {
+          ...item,
+          state: "active",
+          assignee: start.me,
+          kindAnswer: `${judged.kind}: ${judged.reason}`,
+          kindBy: start.router.by,
+        });
+        const judgedRoute = saved.task?.route;
+        if (typeof saved.task?.kind !== "string" || !Array.isArray(judgedRoute)) {
+          await log(`router: ${start.id}: unknown kind; using usual route`);
+        } else {
+          const same = (a: any, b: any) => a.instance === b.instance && a.model === b.model && JSON.stringify(a.members) === JSON.stringify(b.members);
+          route = judgedRoute.filter((place: any) => start.route.some((original: any) => same(original, place)));
+          if (!route.length) {
+            await call("goal_set", { ...item, state: "open", assignee: "", note: "Router kind has no free place; the next pass tries again." });
+            return { id: start.id, outcome: "open" };
+          }
+        }
+      } catch (error) {
+        await log(`router: ${start.id}: ${String(error).slice(0, 180)}; using usual route`);
+      }
+    }
     let asked = 0;
     const run = (prompt: string, places: any[]) => {
       asked += 1;
@@ -220,7 +257,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     };
     try {
       try {
-        if (await walk(start.route) === "gone") return { id: start.id, outcome: "gone" };
+        if (await walk(route) === "gone") return { id: start.id, outcome: "gone" };
       } catch (error) {
         if (refused || !/cyber_policy/i.test(String(error))) throw error;
         refused = true;

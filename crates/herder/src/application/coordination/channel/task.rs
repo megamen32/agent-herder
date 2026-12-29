@@ -81,6 +81,14 @@ pub struct TaskLine {
     /// A GPT model refused it as `cyber_policy`: it never goes to a GPT place again.
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "withoutGPT")]
     pub without_gpt: Option<bool>,
+    /// The router's last classification; `none` means no configured kind fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// The model that classified the item. Missing means the filer set `kind`.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "kindBy")]
+    pub kind_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "kindReason")]
+    pub kind_reason: Option<String>,
     #[serde(flatten)]
     pub goal: GoalLine,
 }
@@ -134,6 +142,12 @@ pub struct Task {
     /// GPT refused it as `cyber_policy`; the hand-out leaves out every GPT place.
     #[serde(skip_serializing_if = "std::ops::Not::not", rename = "withoutGPT")]
     pub without_gpt: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "kindBy")]
+    pub kind_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "kindReason")]
+    pub kind_reason: Option<String>,
     #[serde(flatten)]
     pub goal: Goal,
 }
@@ -204,6 +218,12 @@ fn given(value: &Option<String>) -> Option<&str> {
 pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     let from = line.goal.from.clone();
     let asked = line.goal.state;
+    let text_changed = current.is_some_and(|task| {
+        line.goal
+            .text
+            .as_ref()
+            .is_some_and(|text| text != &task.goal.text)
+    });
     let followers = follow::followers(current, &line);
     let owner_said = super::owner_say::next(current, &line);
     if let Some(task) = current.filter(|_| follow::only_follows(&line)) {
@@ -247,6 +267,16 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     let waits = current.is_some_and(|task| task.needs_owner);
     let needs_owner =
         goal.state.open() && line.needs_owner.unwrap_or(waits && asked != Some(GoalState::Active));
+    let kind_set = line.kind.is_some();
+    let new_kind = line.kind.clone().or_else(|| current.and_then(|task| {
+        (!text_changed || task.kind_by.is_none()).then(|| task.kind.clone()).flatten()
+    }));
+    let new_kind_by = if kind_set { line.kind_by.clone() } else { line.kind_by.clone().or_else(|| current.and_then(|task| {
+        (!text_changed || task.kind_by.is_none()).then(|| task.kind_by.clone()).flatten()
+    })) };
+    let new_kind_reason = if kind_set { line.kind_reason.clone() } else { line.kind_reason.clone().or_else(|| current.and_then(|task| {
+        (!text_changed || task.kind_by.is_none()).then(|| task.kind_reason.clone()).flatten()
+    })) };
     Some(Task {
         id: current.map_or(line.id, |task| task.id.clone()),
         title: kept(&line.title, current.and_then(|task| task.title.clone())),
@@ -265,6 +295,9 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         followers,
         trial: line.trial.or_else(|| current.and_then(|task| task.trial.clone())),
         without_gpt: line.without_gpt.unwrap_or_else(|| current.is_some_and(|task| task.without_gpt)),
+        kind: new_kind,
+        kind_by: new_kind_by,
+        kind_reason: new_kind_reason,
         needs_owner,
         question: owner_ask::question(current, line.question, needs_owner),
         owner_said,
