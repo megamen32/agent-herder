@@ -4,6 +4,7 @@
 //! SQLite connection. Windows SQLite's actual OS handle is verified, rather
 //! than inferring the identity of its DB from a path.
 use super::{
+    authority::{self as store_authority, AuthorityStore, Reservation, Wait},
     authority_identity::{AuthorityBinding, FileIdentity},
     authority_identity_candidate::read_validated_v6,
     windows_private_fs::{FileIdentity as NativeId, PrivateDir, PrivateFile, PrivateFilePolicy, PrivateStoreLock},
@@ -294,16 +295,59 @@ fn verify_bootstrap_at(root: &PrivateDir, protected: &std::path::Path)
     Ok(())
 }
 
+/// Private reservation identity. Only the exact native readback can mint
+/// this token; it is never an owner grant and is rechecked after queue wait.
+pub(super) struct NativeStoreBinding {
+    path: std::path::PathBuf,
+    root: NativeId,
+    expected: AuthorityBinding,
+}
+impl NativeStoreBinding {
+    pub(super) fn path(&self) -> &std::path::Path { &self.path }
+    pub(super) fn authority_binding(&self) -> &AuthorityBinding { &self.expected }
+}
+
+fn register_native_store_at(root: &PrivateDir, protected: &std::path::Path)
+    -> std::result::Result<NativeStoreBinding, Box<dyn std::error::Error>>
+{
+    let binding = {
+        let root_lock = existing_bootstrap_lock(root)?;
+        let (native, _seed, _reader) = read_verified_bootstrap(root, protected, &root_lock)?;
+        NativeStoreBinding {
+            path: protected.join("authority").join("state.db"),
+            root: root.identity(),
+            expected: native.expected.clone(),
+        }
+    }; // Close the SQLite connection and all native pins before registration.
+    store_authority::register_native_windows(&binding)?;
+    Ok(binding)
+}
+
+/// The exact validated RW connection enters the existing Reservation once.
+/// Only this native module can construct it after the handle and schema checks.
+pub(super) struct NativeVerifiedConnection {
+    connection: Connection,
+    expected: AuthorityBinding,
+}
+impl NativeVerifiedConnection {
+    pub(super) fn into_parts(self) -> (Connection, AuthorityBinding) {
+        (self.connection, self.expected)
+    }
+}
+
 /// One candidate writer using the ordinary store Writer and intent decision.
 /// Drop the connection first, then its duplicate and named pin, and only
 /// then the gate. No pooled/generic v6 open nor runtime owner grant is added.
-struct RetainedV6Writer<'root> {
+struct RetainedV6Writer<'root, 'ticket> {
     writer: super::Writer,
     actual: File,
     database: PrivateFile,
     gate: PrivateStoreLock<'root>,
     authority: &'root PrivateDir,
     expected: AuthorityBinding,
+    // Borrow the single existing writer ticket. It cannot be dropped until
+    // this candidate's real Writer, file pins and gate have gone away.
+    _reservation: &'ticket mut Reservation,
 }
 
 fn verify_write_handle(
@@ -339,12 +383,13 @@ fn verify_write_schema(connection: &Connection, expected: &AuthorityBinding) -> 
     Ok(())
 }
 
-impl<'root> RetainedV6Writer<'root> {
+impl<'root, 'ticket> RetainedV6Writer<'root, 'ticket> {
     /// No SQLite query or writer-version function is installed before its
     /// actual writable VFS handle is compared against the pinned native
     /// identity. The path is constructed from the protected root by the
     /// caller. Neither a v5 nor malformed v6 store is opened as a Writer.
-    fn open(authority: &'root PrivateDir, gate: PrivateStoreLock<'root>,
+    fn open(reservation: &'ticket mut Reservation,
+        authority: &'root PrivateDir, gate: PrivateStoreLock<'root>,
         database_id: NativeId, expected: AuthorityBinding, path: &std::path::Path,
     ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
         if typed(gate.lock_identity()) != expected.gate || typed(database_id) != expected.database {
@@ -361,9 +406,10 @@ impl<'root> RetainedV6Writer<'root> {
             let transaction = connection.unchecked_transaction()?;
             verify_write_schema(&transaction, &expected)?;
         }
-        let connection = super::Writer::configure(connection, 6)?;
-        let writer = super::Writer { connection: connection.into() };
-        Ok(Self { writer, actual, database, gate, authority, expected })
+        let writer = reservation.admit_native_v6(NativeVerifiedConnection {
+            connection, expected: expected.clone(),
+        })?;
+        Ok(Self { writer, actual, database, gate, authority, expected, _reservation: reservation })
     }
 
     /// Same transactional preparation used by Writer::prepare_intent.
@@ -372,7 +418,7 @@ impl<'root> RetainedV6Writer<'root> {
     fn prepare_intent(&mut self, intent: &super::intents::NewIntent<'_>)
         -> Result<super::intents::PrepareResult>
     {
-        let Self { writer, actual, database, gate, authority, expected } = self;
+        let Self { writer, actual, database, gate, authority, expected, .. } = self;
         let transaction = writer.connection_mut()
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let verify = |connection: &Connection| -> Result<()> {
@@ -399,10 +445,22 @@ impl<'root> RetainedV6Writer<'root> {
 /// A passed generation string, a copied DB, and a newly-created gate are not
 /// authority. The root lock outlives the native writer and never escapes.
 fn with_native_writer_at<T>(root: &PrivateDir, protected: &std::path::Path,
-    use_writer: impl FnOnce(&mut RetainedV6Writer<'_>) -> Result<T>,
+    binding: &NativeStoreBinding, wait: Wait,
+    use_writer: impl FnOnce(&mut RetainedV6Writer<'_, '_>) -> Result<T>,
 ) -> std::result::Result<T, Box<dyn std::error::Error>> {
+    if binding.root != root.identity()
+        || binding.path != protected.join("authority").join("state.db") {
+        return Err(rusqlite::Error::InvalidQuery.into());
+    }
+    // Ordinary pool admission precedes the native root lock, gate and
+    // database readback. A queued request retains only the protected root
+    // anchor, not the bootstrap lock, gate or any database file pin.
+    let mut reservation = store_authority::store(binding.path()).writer(wait)?;
     let root_lock = existing_bootstrap_lock(root)?;
     let (native, seed_file, reader) = read_verified_bootstrap(root, protected, &root_lock)?;
+    if native.expected != binding.expected {
+        return Err(rusqlite::Error::InvalidQuery.into());
+    }
     let RetainedAuthority { authority, gate, database, expected, .. } = native;
     let (gate_id, database_id) = (gate.identity, database.identity);
     drop(gate);
@@ -412,8 +470,8 @@ fn with_native_writer_at<T>(root: &PrivateDir, protected: &std::path::Path,
     // same exact gate. Compare against the already proven Windows identity.
     drop(reader);
     drop(database);
-    let mut writer = RetainedV6Writer::open(&authority, gate_lock, database_id,
-        expected, &protected.join("authority/state.db"))?;
+    let mut writer = RetainedV6Writer::open(&mut reservation, &authority, gate_lock, database_id,
+        expected, binding.path())?;
     if writer.gate.open_root_file(OsStr::new("seed.json"))?.identity != seed_file.identity {
         return Err(rusqlite::Error::InvalidQuery.into());
     }

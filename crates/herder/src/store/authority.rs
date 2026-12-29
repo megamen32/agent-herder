@@ -103,8 +103,26 @@ fn identity(_: &Path) -> Option<Identity> {
     None
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum PoolFile {
+    Unix(Identity),
+    #[cfg(windows)]
+    Windows(super::authority_identity::AuthorityBinding),
+}
+impl PoolFile {
+    /// Generic path-based open remains the deployed Unix admission. Native
+    /// Windows reservations require the real checked VFS connection below.
+    fn matches_legacy_path(&self, path: &Path) -> bool {
+        match self {
+            Self::Unix(file) => identity(path) == Some(*file),
+            #[cfg(windows)]
+            Self::Windows(_) => false,
+        }
+    }
+}
+
 struct Pool {
-    file: Identity,
+    file: PoolFile,
     state: Mutex<State>,
     ready: Condvar,
 }
@@ -114,6 +132,7 @@ pub(crate) fn register(path: &Path, file: Identity) -> Result<()> {
     if identity(path) != Some(file) {
         return Err(Error::InvalidPath(path.into()));
     }
+    let file = PoolFile::Unix(file);
     let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
     if pools.get(path).is_none_or(|p| p.file != file) {
         pools.insert(
@@ -125,6 +144,41 @@ pub(crate) fn register(path: &Path, file: Identity) -> Result<()> {
             }),
         );
     }
+    Ok(())
+}
+
+/// Registration into the ordinary authority pool, using a token constructed
+/// by a real native readback. This is only a reservation key, not a write or
+/// owner grant. Multiple names for the same verified database must use the
+/// *same* writer lane. A changed gate/generation is never silently adopted.
+#[cfg(windows)]
+pub(super) fn register_native_windows(
+    binding: &super::authority_identity_windows::NativeStoreBinding,
+) -> Result<()> {
+    let path = binding.path();
+    let expected = binding.authority_binding();
+    let matching = PoolFile::Windows(expected.clone());
+    if !matches!(expected.database, super::authority_identity::FileIdentity::Windows { .. })
+        || !matches!(expected.gate, super::authority_identity::FileIdentity::Windows { .. }) {
+        return Err(Error::InvalidPath(path.into()));
+    }
+    let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
+    if pools.get(path).is_some_and(|pool| pool.file != matching) {
+        return Err(Error::InvalidPath(path.into()));
+    }
+    let mut existing = None;
+    for pool in pools.values() {
+        if let PoolFile::Windows(old) = &pool.file
+            && old.database == expected.database {
+            if old != expected { return Err(Error::InvalidPath(path.into())); }
+            existing = Some(pool.clone());
+        }
+    }
+    pools.entry(path.to_path_buf()).or_insert_with(|| existing.unwrap_or_else(|| Arc::new(Pool {
+        file: matching,
+        state: Default::default(),
+        ready: Condvar::new(),
+    })));
     Ok(())
 }
 
@@ -244,6 +298,8 @@ impl Sqlite {
                 role,
                 start,
                 site,
+                #[cfg(windows)]
+                native_admitted: false,
             });
         };
         let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -312,6 +368,8 @@ impl Sqlite {
             role,
             start: Instant::now(),
             site,
+            #[cfg(windows)]
+            native_admitted: false,
         })
     }
 }
@@ -351,6 +409,8 @@ pub(crate) struct Reservation {
     start: Instant,
     /// Who took the slot: the line that logs a slow hold names the holder.
     site: &'static std::panic::Location<'static>,
+    #[cfg(windows)]
+    native_admitted: bool,
 }
 impl Reservation {
     pub(crate) fn site(&self) -> Option<&'static std::panic::Location<'static>> {
@@ -361,7 +421,7 @@ impl Reservation {
         remaining()?;
         let read = self.role == Role::Reader;
         let cached = if let Some(pool) = &self.pool {
-            if identity(path) != Some(pool.file) {
+            if !pool.file.matches_legacy_path(path) {
                 return Err(Error::InvalidPath(path.into()));
             }
             let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -420,7 +480,7 @@ impl Reservation {
         if self
             .pool
             .as_ref()
-            .is_some_and(|p| identity(path) != Some(p.file))
+            .is_some_and(|p| !p.file.matches_legacy_path(path))
         {
             return Err(Error::InvalidPath(path.into()));
         }
@@ -430,6 +490,36 @@ impl Reservation {
                 permit: Some(self),
             },
         })
+    }
+
+    /// One verified native writer consumes this ticket's admission once.
+    /// The caller borrows the ticket until after the Writer, native handles
+    /// and gate have been dropped, so no later queued writer can enter early.
+    /// Windows connections are deliberately never returned to an idle cache.
+    #[cfg(windows)]
+    pub(super) fn admit_native_v6(
+        &mut self,
+        verified: super::authority_identity_windows::NativeVerifiedConnection,
+    ) -> Result<Writer> {
+        let remaining = budget(self.wait, Instant::now()).ok_or_else(busy)?;
+        let (connection, expected) = verified.into_parts();
+        let pool = self.pool.as_ref().ok_or(Error::InvalidQuery)?;
+        if self.native_admitted || self.role != Role::Writer
+            || pool.file != PoolFile::Windows(expected) {
+            return Err(Error::InvalidQuery);
+        }
+        connection.busy_timeout(remaining)?;
+        let connection = Writer::configure(connection, 6)?;
+        connection.busy_timeout(budget(self.wait, Instant::now()).ok_or_else(busy)?)?;
+        self.native_admitted = true;
+        {
+            let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            let State { stats, openings_by_site, .. } = &mut *state;
+            note_opening(stats, openings_by_site, self.site, false);
+        }
+        // This real Writer has no independent reservation or cache permit.
+        // The native scope retains the single ordinary ticket explicitly.
+        Ok(Writer { connection: connection.into() })
     }
 }
 
@@ -604,7 +694,7 @@ fn opening_site_counts_only_real_opens() {
 #[test]
 fn one_writer_queues_in_order_and_timeout_removes_its_ticket() {
     let pool = Arc::new(Pool {
-        file: (0, 0),
+        file: PoolFile::Unix((0, 0)),
         state: Default::default(),
         ready: Condvar::new(),
     });
