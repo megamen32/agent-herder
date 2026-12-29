@@ -1,7 +1,7 @@
 //! Persisted, channel-agnostic notices for the owner.
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
 };
@@ -33,6 +33,8 @@ pub struct Notice {
 struct Persisted {
     notices: Vec<Notice>,
     deliveries: BTreeSet<String>,
+    #[serde(default)]
+    answers: BTreeMap<String, String>,
 }
 
 pub fn delivery_key(notice_id: &str, channel: &str, device: &str) -> String {
@@ -82,6 +84,21 @@ impl NoticeStore {
         notice.state = NoticeState::Answered;
         self.save()?;
         Ok(true)
+    }
+    pub fn answer_with_value(&mut self, id: &str, value: &str) -> io::Result<bool> {
+        let Some(notice) = self.data.notices.iter_mut().find(|notice| notice.id == id) else {
+            return Ok(false);
+        };
+        if notice.kind != NoticeKind::Question || notice.state != NoticeState::Open {
+            return Ok(false);
+        }
+        notice.state = NoticeState::Answered;
+        self.data.answers.insert(id.to_owned(), value.to_owned());
+        self.save()?;
+        Ok(true)
+    }
+    pub fn answer_value(&self, id: &str) -> Option<&str> {
+        self.data.answers.get(id).map(String::as_str)
     }
     pub fn close(&mut self, id: &str) -> io::Result<bool> {
         let Some(notice) = self.data.notices.iter_mut().find(|notice| notice.id == id) else {
@@ -210,7 +227,7 @@ mod tests {
         drop(store);
         let restarted = NoticeStore::open(&file).unwrap();
         let notice = restarted.notices().next().unwrap();
-        assert_eq!(notice.answer.as_deref(), Some("Синий"));
+        assert_eq!(restarted.answer_value("q1"), Some("Синий"));
         let _ = fs::remove_file(file);
     }
 
