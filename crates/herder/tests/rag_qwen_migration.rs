@@ -396,6 +396,13 @@ fn run(harness: &str, case: ReplyCase) {
         assert_eq!(body["exact"], true);
         respond(&mut stream, "200 OK", json!({"status":"ok","result":{"count":0}}));
         drop(stream);
+        let mut stream = qdrant.accept().unwrap().0;
+        let (line, body) = request(&mut stream);
+        assert_eq!(line,format!("POST /collections/{COLLECTION}/points?consistency=all HTTP/1.1"));
+        assert_eq!(body["ids"].as_array().unwrap().len(),1);
+        assert_eq!(body["with_payload"],true);
+        respond(&mut stream,"200 OK",json!({"status":"ok","result":[]}));
+        drop(stream);
         if invalid {
             return qdrant;
         }
@@ -458,7 +465,7 @@ fn run(harness: &str, case: ReplyCase) {
             assert_eq!(body["exact"], true);
             assert_eq!(
                 filter_keys(&body),
-                ["harness", "session_id", "source_scope", "source_fingerprint"]
+                ["harness", "session_id", "source_scope", "source_fingerprint", "owner_scope", "embedding_model", "embedding_dimensions"]
             );
             respond(
                 &mut stream,
@@ -473,6 +480,20 @@ fn run(harness: &str, case: ReplyCase) {
                     json!({"status":"ok","result":{"count":if matches!(case,ReplyCase::WrongCount){0}else{1}}})
                 },
             );
+            drop(stream);
+            if matches!(case,ReplyCase::Completed) {
+                let mut stream=qdrant.accept().unwrap().0;
+                let (line,request_body)=request(&mut stream);
+                assert_eq!(line,format!("POST /collections/{COLLECTION}/points?consistency=all HTTP/1.1"));
+                assert_eq!(request_body["ids"][0],points[0]["id"]);
+                respond(&mut stream,"200 OK",json!({"status":"ok","result":[{"id":points[0]["id"],"payload":points[0]["payload"]}]}));
+                drop(stream);
+                let mut stream=qdrant.accept().unwrap().0;
+                let (line,request_body)=request(&mut stream);
+                assert_eq!(line,format!("POST /collections/{COLLECTION}/points/count HTTP/1.1"));
+                assert_eq!(request_body["exact"],true);
+                respond(&mut stream,"200 OK",json!({"status":"ok","result":{"count":1}}));
+            }
         }
         qdrant
     });
@@ -539,18 +560,15 @@ fn run(harness: &str, case: ReplyCase) {
     assert!(matches!(qdrant.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
     assert_eq!(fs::read(&f.state).unwrap(), legacy);
     assert_eq!(fs::read(&versioned).unwrap(), versioned_before);
-    if matches!(
-        case,
-        ReplyCase::Completed
-            | ReplyCase::Unknown
-            | ReplyCase::WrongCount
-            | ReplyCase::MissingAckStatus
-            | ReplyCase::Accepted202
-            | ReplyCase::Partial206
-            | ReplyCase::MissingCountStatus
-            | ReplyCase::PartialCount
-    ) {
-        assert_failure(f.cli().output().unwrap(), "reconciliation required");
+    if matches!(case,ReplyCase::Completed) {
+        // Re-run with the fake listeners no longer serving: unchanged
+        // checkpoint must succeed without reaching either network endpoint.
+        let output=f.cli().env("AGENT_HERDER_QDRANT_URL",&qurl)
+            .env("AGENT_HERDER_EMBEDDING_URL",&eurl).output().unwrap();
+        assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));
+        assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            json!({"harness":harness,"session_id":NATIVE,"indexed":0}));
+        assert!(matches!(qdrant.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
     }
 }
 #[test]
@@ -590,4 +608,117 @@ fn ambiguous_http_acknowledgment_and_count_never_replay() {
     ] {
         run("codex", case);
     }
+}
+
+#[test]
+fn growing_rollout_indexes_new_message_and_recovers_lost_ack_without_duplicate_write() {
+    use std::{collections::BTreeMap, sync::{Arc, Mutex, atomic::{AtomicBool,AtomicUsize,Ordering}},thread::JoinHandle};
+    let f=Fixture::new("codex");
+    f.write_scope(&f.manifest());
+    let qdrant=TcpListener::bind("127.0.0.1:0").unwrap();
+    let embeddings=TcpListener::bind("127.0.0.1:0").unwrap();
+    qdrant.set_nonblocking(true).unwrap();
+    embeddings.set_nonblocking(true).unwrap();
+    let qurl=format!("http://{}",qdrant.local_addr().unwrap());
+    let eurl=format!("http://{}/v1/embeddings",embeddings.local_addr().unwrap());
+    let done=Arc::new(AtomicBool::new(false));
+    struct Stop(Arc<AtomicBool>);
+    impl Drop for Stop {fn drop(&mut self){self.0.store(true,Ordering::SeqCst);}}
+    let _stop=Stop(done.clone());
+    let store=Arc::new(Mutex::new(BTreeMap::<String,Value>::new()));
+    let writes=Arc::new(AtomicUsize::new(0));
+    let embedded=Arc::new(AtomicUsize::new(0));
+    let lose=Arc::new(AtomicBool::new(false));
+    let qthread:JoinHandle<()> = {
+        let (done,store,writes,lose)=(done.clone(),store.clone(),writes.clone(),lose.clone());
+        thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) {
+                let mut stream=match qdrant.accept(){
+                    Ok((s,_))=>s,
+                    Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>{thread::sleep(Duration::from_millis(5));continue;}
+                    Err(e)=>panic!("{e}"),
+                };
+                let (line,body)=request(&mut stream);
+                if line==format!("GET /collections/{COLLECTION} HTTP/1.1") {
+                    respond(&mut stream,"200 OK",json!({"status":"ok","result":{"config":{"params":{"vectors":{"size":DIMENSIONS,"distance":"Cosine"}}}}}));
+                } else if line==format!("POST /collections/{COLLECTION}/points/count HTTP/1.1") {
+                    let must=body["filter"]["must"].as_array().unwrap();
+                    assert!(must.iter().any(|v|v["key"]=="owner_scope"));
+                    let count=store.lock().unwrap().values().filter(|r|must.iter().all(|m|r["payload"][m["key"].as_str().unwrap()]==m["match"]["value"])).count();
+                    respond(&mut stream,"200 OK",json!({"status":"ok","result":{"count":count}}));
+                } else if line==format!("POST /collections/{COLLECTION}/points?consistency=all HTTP/1.1") {
+                    let data=store.lock().unwrap();
+                    let found:Vec<_>=body["ids"].as_array().unwrap().iter().filter_map(|id|data.get(id.as_str().unwrap()).map(|r|json!({"id":r["id"],"payload":r["payload"]}))).collect();
+                    respond(&mut stream,"200 OK",json!({"status":"ok","result":found}));
+                } else if line==format!("PUT /collections/{COLLECTION}/points?wait=true HTTP/1.1") {
+                    let mut data=store.lock().unwrap();
+                    for row in body["points"].as_array().unwrap() {
+                        assert!(data.insert(row["id"].as_str().unwrap().into(),row.clone()).is_none(),"duplicate write");
+                        writes.fetch_add(1,Ordering::SeqCst);
+                    }
+                    if !lose.swap(false,Ordering::SeqCst) {
+                        respond(&mut stream,"200 OK",json!({"status":"ok","result":{"status":"completed"}}));
+                    }
+                    // Dropping response after accept simulates provider-side
+                    // effect with a lost ACK, not an injected fake success.
+                } else {panic!("unexpected {line}");}
+            }
+        })
+    };
+    let ethread= {
+        let (done,embedded)=(done.clone(),embedded.clone());
+        thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) {
+                let mut stream=match embeddings.accept(){
+                    Ok((s,_))=>s,
+                    Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>{thread::sleep(Duration::from_millis(5));continue;}
+                    Err(e)=>panic!("{e}"),
+                };
+                let (line,body)=request(&mut stream);
+                assert_eq!(line,"POST /v1/embeddings HTTP/1.1");
+                assert_eq!(body["model"],MODEL);
+                assert_eq!(body["dimensions"],DIMENSIONS);
+                let inputs=body["input"].as_array().unwrap();
+                embedded.fetch_add(inputs.len(),Ordering::SeqCst);
+                let data:Vec<_>=inputs.iter().enumerate().map(|(i,_)|json!({"index":i,"embedding":vec![0.25f32;DIMENSIONS]})).collect();
+                respond(&mut stream,"200 OK",json!({"model":MODEL,"data":data}));
+            }
+        })
+    };
+    let run=||f.cli().env("AGENT_HERDER_QDRANT_URL",&qurl).env("AGENT_HERDER_EMBEDDING_URL",&eurl).output().unwrap();
+    let indexed=|out:Output| {
+        assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["indexed"].as_u64().unwrap()
+    };
+    assert_eq!(indexed(run()),1);
+    let initial=store.lock().unwrap().clone();
+    assert_eq!(indexed(run()),0);
+    assert_eq!(writes.load(Ordering::SeqCst),1);
+    assert_eq!(embedded.load(Ordering::SeqCst),1);
+    let append=|text:&str,ts:&str| {
+        let mut file=OpenOptions::new().append(true).open(&f.source).unwrap();
+        writeln!(file,"{}",json!({"type":"response_item","timestamp":ts,"payload":{"type":"message","role":"assistant","content":[{"text":text}]}})).unwrap();
+    };
+    const GROWTH:&str="A newly appended synthetic message uniquely searchable.";
+    append(GROWTH,"2026-01-01T00:01:00Z");
+    assert_eq!(indexed(run()),1);
+    {
+        let data=store.lock().unwrap();
+        assert_eq!(data.len(),2);
+        for (id,row) in &initial {assert_eq!(data.get(id),Some(row));}
+        assert!(data.values().any(|r|r["payload"]["text"]==GROWTH));
+    }
+    const LOST:&str="A third synthetic message written before a lost response.";
+    append(LOST,"2026-01-01T00:02:00Z");
+    lose.store(true,Ordering::SeqCst);
+    assert_failure(run(),"upsert outcome unknown");
+    assert_eq!(writes.load(Ordering::SeqCst),3);
+    assert_eq!(indexed(run()),0); // recipient readback resolves pending
+    assert_eq!(indexed(run()),0);
+    assert_eq!(writes.load(Ordering::SeqCst),3);
+    assert_eq!(embedded.load(Ordering::SeqCst),3);
+    assert!(store.lock().unwrap().values().any(|r|r["payload"]["text"]==LOST));
+    done.store(true,Ordering::SeqCst);
+    qthread.join().unwrap();
+    ethread.join().unwrap();
 }
