@@ -1,5 +1,78 @@
+import type { SessionMessagePart, SessionMessageView } from "../types/index.js";
 import * as React from "react";
-import type { SessionMessagePart } from "../types/index.js";
+import { splitSystemBlocks } from './json-rendering.js';
+
+export function chatParts(source: string) {
+  const context = /^\s*<session-context(?:\s+[^>]*)?>[\s\S]*?<\/session-context>/i.exec(source);
+  const {text, blocks} = splitSystemBlocks(source.slice(context?.[0].length ?? 0));
+  if (context) blocks.unshift({label:'Контекст чата', body:context[0].trim()});
+  const schema = /^Answer with ONLY one JSON object matching this schema: (\{.*\})$/m.exec(text);
+  if (schema && schema.index + schema[0].length === text.length && text.slice(0,schema.index).split('```').length % 2) {
+    try {
+      JSON.parse(schema[1]!);
+      return {text:text.slice(0,schema.index).trimEnd(), blocks:[...blocks,{label:'Формат ответа',body:schema[0]}]};
+    } catch { /* Leave incomplete streamed text visible. */ }
+  }
+  return {text,blocks};
+}
+
+export function waitingQuestion(message?: SessionMessageView) {
+  const text = message?.role === 'assistant' ? message.parts.filter(p=>p.type==='text').map(p=>p.text).join('\n') || message.text : '';
+  const question = text && chatParts(text).text.split('\n').at(-1)?.trim();
+  return question?.endsWith('?') && question.length <= 140 ? question : 'Ждёт вашего ответа';
+}
+
+export function activitySummary(parts: SessionMessagePart[], elapsedMs = 0) {
+  const calls = parts.filter(p=>p.type==='tool_call').length;
+  const count = calls || parts.filter(p=>p.type==='tool_result').length;
+  if (!count) return 'Размышления';
+  const last = count % 100 >= 11 && count % 100 <= 14 ? 0 : count % 10;
+  const noun = last === 1 ? 'действие' : last >= 2 && last <= 4 ? 'действия' : 'действий';
+  return `Сделал ${count} ${noun}` + (elapsedMs >= 60000 ? ` · ${Math.floor(elapsedMs/60000)} мин` : '');
+}
+
+export function ChatRead({failure, retry}: {failure?:string; retry:()=>void}) {
+  const [slow,setSlow] = React.useState(false);
+  const [attempt,restart] = React.useReducer(n=>n+1,0);
+  React.useEffect(()=>{
+    const timer = window.setTimeout(()=>setSlow(true),10000);
+    return ()=>window.clearTimeout(timer);
+  },[attempt]);
+  return failure || slow ? <div className="chat-notice" role="status">
+    {failure || 'Чат загружается дольше обычного.'} <button className="quiet-button" type="button" onClick={()=>{setSlow(false);restart();retry();}}>Повторить</button>
+  </div> : <div className="chat-placeholder" role="status" aria-label="Загружаем переписку"><i/><i/><i/><i/><i/></div>;
+}
+
+
+// Keep text and its attribution in place. Collect work at the first activity of its turn.
+export function turnRows<T extends {message: SessionMessageView}>(rows: T[], grouped = true) {
+  if (!grouped) return rows as (T & {elapsedMs?:number})[];
+  const work = new Map<string, {parts:SessionMessagePart[]; index:number; end?:string}>();
+  const prepared = rows.map(({message},index)=>{
+    const {turnId,role,parts,timestamp} = message;
+    if (!turnId || (role !== 'assistant' && role !== 'tool')) return;
+    const segments = groupMessagePartSegments(parts);
+    const activity = segments.flatMap(s=>s.kind==='activity' ? s.parts : []);
+    const turn = work.get(turnId) ?? {parts:[] as SessionMessagePart[], index, end:timestamp};
+    if (timestamp) turn.end = timestamp;
+    if (!activity.length) return;
+    turn.parts.push(...activity);
+    work.set(turnId,turn);
+    return {segments,turn};
+  });
+  const result: (T & {elapsedMs?:number})[] = [];
+  rows.forEach((row,index)=>{
+    const entry = prepared[index];
+    if (!entry) { result.push(row); return; }
+    const {turn,segments} = entry;
+    const first = segments.find(s=>s.kind==='activity');
+    const parts = segments.flatMap(s=>s.kind==='content' ? s.parts : s===first && turn.index===index ? turn.parts : []);
+    if (!parts.length) return;
+    const elapsedMs = Date.parse(turn.end ?? '') - Date.parse(row.message.timestamp ?? '');
+    result.push({...row,message:{...row.message,parts},elapsedMs});
+  });
+  return result;
+}
 
 export type MessagePartSegment = { kind: "activity" | "content"; parts: SessionMessagePart[] };
 

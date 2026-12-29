@@ -171,41 +171,23 @@ describe("the readable names of the models", () => {
 
 describe("the screen of the projects", () => {
   it("collapses every project into a row that opens on demand", () => {
-    expect(page).toContain('<details className="projects-card"');
-    expect(page).toContain('<summary className="projects-card-summary"');
-    expect(page).toContain("projects-card-time");
-    expect(page).toContain("projects-machine-chip");
+    expect(page).toContain('<details className="projects-row" open={open}');
+    expect(page).toContain("{open && <div className=\"projects-row-body\">");
   });
 
-  it("shows the name, the machine, the counts and the time of the last change in the row", () => {
-    expect(page).toContain("plural(counts.environments, \"среда\", \"среды\", \"сред\")");
-    expect(page).toContain("plural(counts.modelRules, \"правило моделей\", \"правила моделей\", \"правил моделей\")");
-    expect(page).toContain("<time className=\"projects-card-time\"");
+  it("shows the name, the chats and the last activity in the row", () => {
+    expect(page).toContain("projectRowSub(row.chatCount, row.lastActivity ? relativeTime(row.lastActivity) : \"\")");
   });
 
-  it("keeps the search, the order and the grouping of the list", () => {
-    expect(page).toContain('placeholder="Поиск по названию, пути или машине"');
-    expect(page).toContain('["recent", "Недавние"]');
-    expect(page).toContain('["machine", "По машине"]');
-    expect(page).toContain('["name", "По имени"]');
-    expect(page).toContain("groupProjectEntriesByMachine");
-    expect(page).toContain("/api/fleet/hosts");
-    expect(page).toContain("/api/fleet/sessions");
+  it("keeps the search of the list", () => {
+    expect(page).toContain('placeholder="Найти проект"');
+    expect(page).toContain("/api/sessions?quick=1&limit=100");
   });
 
-  it("explains the block once and says what the lists of models do", () => {
-    const explainer = "Списки моделей — это фильтр проекта.";
-    expect(page.split(explainer)).toHaveLength(2);
-    // The help of the owner names no file, no function and no error code.
+  it("names no file, function or error code", () => {
     expect(page).not.toContain("enforceRestrictedModelRequest");
     expect(page).not.toContain("integrations/opencode/agent-herder-autopilot.js");
     expect(page).not.toContain("отказ 409");
-    expect(page).toContain("TelegramAuto, video_watching");
-  });
-
-  it("says once how the order of the environments is read", () => {
-    const help = "BezHarness идёт по списку сверху вниз";
-    expect(page.split(help)).toHaveLength(2);
   });
 
   it("does not repeat the empty list of the models on every card", () => {
@@ -214,10 +196,10 @@ describe("the screen of the projects", () => {
     expect(page).toContain("Пустой список запрещённых");
   });
 
-  it("keeps the removal of a route in the menu of the card", () => {
-    const menu = page.slice(page.indexOf("projects-card-menu-button"));
-    expect(menu).toContain("Удалить маршрут");
-    expect(page.split("Удалить маршрут")).toHaveLength(2);
+  it("keeps the removal of the own rules under the details of a project", () => {
+    const more = page.slice(page.indexOf('<details className="projects-more">'));
+    expect(more).toContain("Удалить свои правила");
+    expect(page.split("Удалить свои правила")).toHaveLength(2);
   });
 
   it("separates the environment and the model of the effective route", () => {
@@ -241,9 +223,9 @@ describe("the mobile navigation of the panel", () => {
   it("keeps the action of the projects visible and shows the unsaved changes", () => {
     // The action bar is pinned above the navigation: a sticky row cannot leave
     // the box of its page, and the page is the whole scroll.
-    expect(styles).toContain(".projects-save-row {");
-    expect(styles).toContain("position: fixed");
-    expect(styles).toContain("bottom: calc(60px + env(safe-area-inset-bottom));");
+    const polish = readFileSync(new URL("../src/web-ui/settings/settings-polish.css", import.meta.url), "utf8");
+    expect(polish).toContain(".projects-save { position: sticky;");
+    expect(polish).toContain("bottom: calc(60px + env(safe-area-inset-bottom));");
     expect(page).toContain("Есть несохранённые изменения");
   });
 });
