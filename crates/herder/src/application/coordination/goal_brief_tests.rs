@@ -155,3 +155,16 @@ fn without_a_topic_the_brief_view_is_the_default() {
         assert_eq!(wants_brief(topic, id, brief, asks), expected, "{topic} {id} {brief:?} {asks}");
     }
 }
+
+#[test]
+fn a_plan_comes_with_the_link_the_owner_opens() {
+    use crate::application::coordination::goal_tree::{link_of, with_link};
+    let planned = fold(&format!("{}{}{}", line("g", json!({"level":"goal"})), line("x", json!({"parent":"g"})), line("alone", json!({}))));
+    let link = |id: &str| link_of("https://h/", "t", &planned.tasks[id]);
+    assert_eq!(link("g").as_deref(), Some("https://h/?page=unfinished&plan=t"));
+    assert_eq!((link("x"), link("alone")), (link("g"), None));
+    assert_eq!(with_link(topic("t", &planned, 0), "https://h", Some("t"))["plan"], "https://h/?page=unfinished&plan=t");
+    assert_eq!(with_link(topic("t", &planned, 0), "https://h", None)["plan"], "https://h/?page=unfinished&plan=<topic>");
+    let flat = fold(&line("alone", json!({})));
+    assert!(with_link(topic("t", &flat, 0), "https://h", Some("t")).get("plan").is_none());
+}

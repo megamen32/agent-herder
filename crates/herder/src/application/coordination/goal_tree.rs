@@ -22,6 +22,26 @@ pub fn annotate(channel: &Channel, task: &Task, now_ms: i64, value: &mut Value) 
     }
 }
 
+/// Where the owner sees the plan of a topic drawn as a tree.
+pub fn plan_link(base: &str, topic: &str) -> String {
+    format!("{}/?page=unfinished&plan={topic}", base.trim_end_matches('/'))
+}
+
+/// The link in the answer of `goal_set`: only for a place in a tree.
+pub fn link_of(base: &str, topic: &str, task: &Task) -> Option<String> {
+    (task.level.is_some() || task.parent.is_some()).then(|| plan_link(base, topic))
+}
+
+/// The link in the brief view, when it holds any plan; `<topic>` stands for
+/// the name when the view is of all topics, so that it stays short.
+pub fn with_link(mut brief: Value, base: &str, topic: Option<&str>) -> Value {
+    let planned = |entry: &Value| entry["tree"].as_array().is_some_and(|tree| !tree.is_empty());
+    if brief["topics"].as_array().is_some_and(|topics| topics.iter().any(planned)) {
+        brief["plan"] = json!(plan_link(base, topic.unwrap_or("<topic>")));
+    }
+    brief
+}
+
 /// The items of a topic once `task` is changed: the tree reads nothing else,
 /// and an answer must describe the item as it is now.
 pub fn after(channel: &Channel, task: &Task) -> Channel {

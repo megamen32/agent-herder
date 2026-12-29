@@ -886,7 +886,7 @@ function App() {
     pageRef.current = page;
     const url = new URL(window.location.href);
     if (page === "chat") url.searchParams.delete("page"); else url.searchParams.set("page", page);
-    if (page !== "questions") url.searchParams.delete("question");
+    if (page !== "questions") url.searchParams.delete("question"); if (page !== "unfinished") url.searchParams.delete("plan");
     if (page !== "search") for (const key of ["q","harness","from","to","project"]) url.searchParams.delete(key);
     history.pushState(null, "", url);
   }, [page]);

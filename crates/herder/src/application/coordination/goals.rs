@@ -439,6 +439,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     "heldBy": decided.held_by,
                     "asked": decided.asked,
                     "released": decided.released,
+                    "plan": super::goal_tree::link_of(&ctx.public_base, &topic, &decided.task),
                     "file": path,
                 }));
             }
@@ -464,7 +465,8 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             let picked = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?;
             let asks = args.start.is_some() || args.hand.is_some() || args.watch.is_some();
             if super::goal_brief::wants_brief(picked.is_some(), args.id.is_some(), args.brief, asks) {
-                return super::goal_brief::read(store, picked.as_deref(), args.id.as_deref(), ctx.now_ms);
+                return super::goal_brief::read(store, picked.as_deref(), args.id.as_deref(), ctx.now_ms)
+                    .map(|brief| super::goal_tree::with_link(brief, &ctx.public_base, picked.as_deref()));
             }
             let folders = hand_out::Folders::default();
             let topics = match &picked {

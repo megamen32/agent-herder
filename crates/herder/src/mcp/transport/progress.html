@@ -2,11 +2,11 @@
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Прогресс пастуха</title>
 <style>
-:root{color-scheme:light dark;--panel:light-dark(#fff,#24211e);--ink:light-dark(#171513,#f1ede7);--dim:light-dark(#625c54,#aca49a);--line:light-dark(#d3cec6,#3d3833);--hot:light-dark(#c8371e,#ff7358);--bad:var(--hot)}
+:root{color-scheme:light dark;--limb:light-dark(#a9a196,#5e564e);--panel:light-dark(#fff,#24211e);--ink:light-dark(#171513,#f1ede7);--dim:light-dark(#625c54,#aca49a);--line:light-dark(#d3cec6,#3d3833);--hot:light-dark(#c8371e,#ff7358);--bad:var(--hot);--ok:light-dark(#1d7a49,#7fcf9f);--wait:light-dark(#8a5a00,#efbf6a)}
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box;min-width:0}
 body{margin:0;background:transparent;color:var(--ink);font:16px/1.45 var(--font-sans,system-ui),sans-serif;overflow-x:clip}
-main{max-width:980px;margin:auto;padding:14px 12px 18px}
+main{max-width:1180px;margin:auto;padding:14px 12px 18px}
 header{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:end;justify-content:space-between;margin-bottom:16px}
 h1{font-size:clamp(20px,4vw,24px);line-height:1.1;margin:0;text-wrap:balance}
 h2{font-size:18px;margin:26px 0 8px}
@@ -30,8 +30,45 @@ ol li:last-child::before{display:none}
 .said{margin:-4px 0 8px}
 .chip{font-size:14px;padding:1px 8px;border:1px solid var(--line);border-radius:999px;color:var(--dim);overflow-wrap:anywhere}.chip.s0{color:var(--hot);border-color:var(--hot);font-weight:600}.chip.s1{color:var(--ink);font-weight:600}
 .facts{display:block;font-size:14px;color:var(--dim);overflow-wrap:anywhere}.facts>span{display:block}
-.kids{margin-top:8px;border:0;border-left:3px solid var(--line);border-radius:0;background:transparent}.kids>li{padding:6px 0 6px 12px;border-top:0}
-.plan details{margin:0}.plan summary{font-size:16px;font-weight:400;padding:4px 0}.plan summary .top{display:inline-flex;width:calc(100% - 24px);vertical-align:top}
+.plan{margin:0 0 22px}.plan .dim{margin:2px 0 10px}
+.tree ul{background:none;border:0;border-radius:0}.tree li{border:0;position:relative}
+.knot{position:relative;background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--k,var(--line));border-radius:8px;padding:10px 12px}
+.goal{padding:14px 16px;border-width:2px 2px 2px 6px}.goal .face b{font-size:18px;line-height:1.25}
+.face{display:flex;gap:8px;align-items:flex-start;width:100%;min-height:0;padding:0;border:0;background:none;text-align:left;line-height:1.3}
+.face::after{content:"";flex:none;margin:6px 2px 0 auto;width:7px;height:7px;border:solid var(--dim);border-width:0 2px 2px 0;transform:rotate(45deg)}.face[aria-expanded=true]::after{transform:rotate(225deg);margin-top:9px}
+.k-ask{--k:var(--hot)}.k-stuck{--k:var(--bad)}.k-think{--k:var(--wait)}.k-active,.k-done{--k:var(--ok)}
+.mark{flex:none;display:inline-grid;place-items:center;width:16px;height:16px;margin-top:2px;border-radius:50%;border:2px solid var(--dim);font:700 11px/1 system-ui,sans-serif;color:var(--panel)}
+.mark.k-active{border-color:var(--ok);background:radial-gradient(circle,var(--ok) 42%,transparent 48%);animation:beat 2.4s ease-in-out infinite}
+.mark.k-done{background:var(--ok);border-color:var(--ok)}.mark.k-done::after{content:"✓"}
+.mark.k-think{border-color:var(--wait);background:var(--wait)}.mark.k-think::after{content:"…"}
+.mark.k-stuck{background:var(--bad);border-color:var(--bad);border-radius:3px}.mark.k-stuck::after{content:"!"}
+.mark.k-ask{background:var(--hot);border-color:var(--hot)}.mark.k-ask::after{content:"?"}
+.mark.k-later{border-style:dashed}
+@keyframes beat{50%{box-shadow:0 0 0 4px color-mix(in srgb,var(--ok) 25%,transparent)}}
+.gauge{margin-top:8px;font-size:13px;color:var(--dim)}.gauge .what{font-size:13px}
+.bar{position:relative;height:6px;margin:9px 6px 5px 0;border-radius:3px;background:var(--line)}.bar i{position:absolute;inset:0 auto 0 0;border-radius:3px;background:var(--ok)}
+.bar::after{content:"";position:absolute;top:-3px;left:var(--at);width:12px;height:12px;margin-left:-4px;border-radius:50%;background:var(--ok);border:2px solid var(--panel)}
+.ends{display:flex;justify-content:space-between;gap:12px}.ends b{color:var(--ink)}.ends span:first-child{white-space:nowrap}.ends span:last-child{text-align:right}
+.dots,.legend{display:flex;flex-wrap:wrap;gap:5px;margin-top:9px}.dots .mark{margin:0}.legend{gap:6px 16px;font-size:14px;color:var(--dim);margin:0 0 12px}.legend span{display:inline-flex;gap:6px;align-items:center}.legend .mark{margin:0}
+.more{margin-top:10px;padding-top:8px;border-top:1px solid var(--line)}
+.leaf{display:flex;gap:8px;align-items:flex-start;width:100%;min-height:28px;padding:3px 4px;border:0;background:none;text-align:left;font-size:14px;line-height:1.35}.leaf .warn{flex:none}
+.all{min-height:32px;font-size:14px;padding:0 10px;color:var(--dim)}.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+/* Ветви: ствол слева от детей и сучок к каждому. */
+.limbs>li::before,.twigs>li::before{content:"";position:absolute;left:var(--x);top:0;bottom:0;border-left:2px solid var(--limb)}
+.limbs>li::after,.twigs>li::after{content:"";position:absolute;left:var(--x);top:var(--y);width:var(--w);border-top:2px solid var(--limb)}
+.twigs{--x:0px;--y:15px;--w:14px;position:relative}.twigs>li{padding:0 0 0 16px}
+.twigs>li:first-child::before{top:var(--y)}.twigs .twigs>li:first-child::before{top:-6px}.twigs .twigs{margin-left:11px}
+.limbs>li:last-child::before,.twigs>li:last-child::before{bottom:auto;height:var(--y)}.twigs .twigs>li:only-child::before{height:calc(var(--y) + 6px)}
+@media (max-width:759px){
+.limbs{--x:0px;--y:32px;--w:16px;margin-left:14px}.limbs>li{padding:12px 0 0 18px}.limbs>li>.twigs{display:none;margin:0 0 0 14px;padding-top:8px}.limbs>li.open>.twigs{display:block}.limbs>li.open>.twigs>li:first-child::before{top:-8px}
+.leaf{min-height:44px;padding-top:11px}.twigs{--y:21px}.all{min-height:44px}}
+@media (min-width:760px){
+.tree{display:grid;grid-template-columns:minmax(210px,260px) 1fr;align-items:start}.tree.bare{display:block}
+.limbs{--x:16px;--y:50%;--w:18px}.limbs>li{display:grid;grid-template-columns:minmax(230px,330px) 1fr;align-items:center;padding:7px 0 7px 34px}
+.goal{--stub:60px;margin-top:7px}.limbs>li:first-child::before{top:min(50%,67px)}.limbs>li:only-child::before{display:none}.tree:has(.limbs>li:only-child){align-items:center}.tree:has(.limbs>li:only-child)>.goal{--stub:50%}
+.tree:not(.bare)>.goal::after,.limbs>li>.knot:not(:last-child)::after{content:"";position:absolute;left:100%;top:var(--stub,50%);width:18px;border-top:2px solid var(--limb)}
+.limbs>li>.twigs{margin-left:16px}.dots .rest{display:none}.dots:not(:has(.did)){display:none}}
+@media (prefers-reduced-motion:reduce){.mark{animation:none!important}}
 [hidden]{display:none!important}.say{margin-top:8px}.say>button{font-size:15px}
 #done{margin-top:26px}details{margin-top:18px}summary{font-size:18px;font-weight:700;min-height:44px;padding:9px 0;cursor:pointer}
 </style></head><body><main>
@@ -142,6 +179,39 @@ function measureText(m) {
   const part = k => String(m[k] || "").trim() || "?";
   return (m.what ? String(m.what).trim() + ": " : "") + [part("start"), part("now"), part("target")].join(" → ");
 }
+/* «6 из 10», «8–9 из 10», «90 %», «до 2 часов»: доля или число; без цифр мерить нечем. */
+function numberOf(text) {
+  const plain = String(text || "").replace(/(\d)[\s\u00a0](?=\d{3}(?!\d))/g, "$1");
+  const m = /(\d+(?:[.,]\d+)?)(?:\s*[–-]\s*(\d+(?:[.,]\d+)?))?\s*(?:(?:из|\/)\s*(\d+)|(%))?/.exec(plain);
+  if (!m) return null;
+  const n = x => Number(x.replace(",", ".")), value = m[2] ? (n(m[1]) + n(m[2])) / 2 : n(m[1]);
+  const whole = m[4] ? 100 : Number(m[3]) || 0;
+  return { value: whole ? value / whole : value, share: whole > 0 };
+}
+const brief = text => { const s = String(text || "").trim().replace(/^(.*?\d.*?),\s.*$/, "$1").split(/[(;]/)[0].trim(); return s.length > 34 ? s.slice(0, 33).trimEnd() + "…" : s; };
+/* Где замер стоит на пути от начала к цели, 0..1; null, если этого не сосчитать. */
+function gauge(m) {
+  if (!m || !["start", "now", "target"].some(k => m[k])) return null;
+  const [a, b, c] = [m.start, m.now, m.target].map(numberOf);
+  const same = a && b && c && a.share === c.share && b.share === c.share && a.value !== c.value;
+  const at = same ? Math.min(1, Math.max(0, (b.value - a.value) / (c.value - a.value))) : null;
+  return { what: String(m.what || "").trim(), start: brief(m.start), now: brief(m.now), target: brief(m.target), at };
+}
+const KIND = { "ждёт вас": "ask", "застряло": "stuck", "решается следующий шаг": "think", "движется": "active", "в работе": "active", "готово": "done", "цель достигнута": "done" };
+const kindOf = status => KIND[status] || (status.startsWith("отложено") || status === "остановлено" ? "later" : "open");
+const WORDS = { ask: "ждёт вас", stuck: "застряло", active: "в работе", open: "в очереди", later: "отложено", done: "готово" };
+/* Дела под веткой на любой глубине; сами направления не дела. */
+const itemsOf = n => n.kids.flatMap(k => [...(k.limb ? [] : [k]), ...itemsOf(k)]);
+const doneOf = n => n.done + n.kids.reduce((sum, k) => sum + doneOf(k), 0);
+/* Точка на каждое дело: сперва готовые, потом живые в порядке важности. */
+function dotsOf(n) {
+  const kinds = itemsOf(n).map(k => k.kind), did = doneOf(n) + kinds.filter(k => k === "done").length;
+  return { did, rest: Object.keys(WORDS).filter(k => k !== "done").flatMap(k => kinds.filter(x => x === k)) };
+}
+function legendOf(n) {
+  const { did, rest } = dotsOf(n);
+  return Object.entries(WORDS).map(([kind, word]) => ({ kind, word, count: kind === "done" ? did : rest.filter(k => k === kind).length })).filter(x => x.count);
+}
 function countsText(c) {
   if (!c) return "";
   const n = k => Number(c[k]) || 0;
@@ -169,7 +239,7 @@ function plan(tasks, project) {
     const key = keyOf(t.topic, t.id), status = statusOf(t);
     const kids = (under.get(key) || []).map(node).sort((a, b) => a.rank - b.rank);
     return { key, id: t.id, topic: t.topic, title: titleOf(t), status, rank: rankOf(status), branch: !!(t.level || t.need || kids.length),
-      measure: measureText(t.measure), counts: countsText(t.children), note: firstLine(t.note), kids };
+      limb: !!(t.level || t.need), kind: kindOf(status), gauge: gauge(t.measure), done: Number(t.children?.done) || 0, measure: measureText(t.measure), counts: countsText(t.children), note: firstLine(t.note), kids };
   };
   const roots = shown.filter(t => (t.level || t.need || under.has(keyOf(t.topic, t.id))) && !parentOf(t)).map(node).sort((a, b) => a.rank - b.rank);
   return roots.length ? roots : null;
@@ -204,7 +274,7 @@ const EVERY = 60000;
 const $ = id => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 const got = {}, bad = {};
-let project = "", everywhere = [], stamp = 0, hosts = null;
+let home = false, project = "", everywhere = [], stamp = 0, hosts = null;
 
 /* Мост MCP Apps (io.modelcontextprotocol/ui, 2026-01-26): JSON-RPC с чатом через postMessage. */
 let nextId = 1;
@@ -220,7 +290,7 @@ const ask = (method, params) => new Promise((resolve, reject) => {
 const paint = context => {
   if (context?.theme) document.documentElement.dataset.theme = context.theme;
   /* Шрифт даёт любой чат, цвета доски только веб-форма пастуха. */
-  for (const name of ["--font-sans", "--panel", "--ink", "--dim", "--line", "--hot", "--bad"]) {
+  for (const name of ["--font-sans", "--panel", "--ink", "--dim", "--line", "--hot", "--bad", "--ok", "--wait"]) {
     const value = context?.styles?.variables?.[name];
     if (value) document.documentElement.style.setProperty(name, value);
   }
@@ -329,32 +399,67 @@ const sayTo = n => {
   sayForms.set(n.key, box);
   return box;
 };
-const head = n => { const top = el("span", "top"); top.append(el("b", "", n.title), el("span", "chip s" + n.rank, n.status)); return top; };
-const facts = n => {
-  const box = el("span", "facts");
-  [n.measure, n.counts, n.note && "Решение: " + n.note].filter(Boolean).forEach(text => box.append(el("span", "", text)));
+const mark = (kind, more = "") => { const m = el("span", "mark k-" + kind + more); m.setAttribute("aria-hidden", "true"); return m; };
+const gaugeOf = g => {
+  const box = el("div", "gauge"), ends = el("div", "ends"), now = el("span");
+  if (g.what) { const w = el("div", "what two", g.what); w.title = g.what; box.append(w); }
+  if (g.at !== null) { const bar = el("div", "bar"), done = el("i"); bar.style.setProperty("--at", g.at * 100 + "%"); done.style.width = g.at * 100 + "%"; bar.append(done); box.append(bar); }
+  now.append("сейчас ", el("b", "", g.now || g.start || "не считали"));
+  ends.append(now, el("span", "", "цель " + (g.target || "не названа"))); box.append(ends);
   return box;
 };
-const kidsOf = n => { const ul = el("ul", "kids"); n.kids.forEach(k => ul.append(branchLi(k, false))); return ul; };
-/* Корень открыт сразу, направления и дела под ним свёрнуты. */
-const branchLi = (n, root) => {
-  const li = el("li");
-  if (!n.branch) { const top = el("div", "top"); top.append(el("span", "what", n.title), el("span", "chip s" + n.rank, n.status)); li.append(top); return li; }
-  if (root) { li.append(head(n), facts(n), sayTo(n)); if (n.kids.length) li.append(kidsOf(n)); return li; }
-  const d = el("details"), s = el("summary");
-  d.open = opened.has(n.key);
-  d.addEventListener("toggle", () => { if (d.open) opened.add(n.key); else opened.delete(n.key); });
-  s.append(head(n), facts(n));
-  d.append(s, sayTo(n));
-  if (n.kids.length) d.append(kidsOf(n));
-  li.append(d);
-  return li;
+const toggles = (button, key, apply) => {
+  const show = () => { button.setAttribute("aria-expanded", String(opened.has(key))); apply(opened.has(key)); };
+  button.type = "button";
+  button.addEventListener("click", () => { if (!opened.delete(key)) opened.add(key); show(); });
+  show();
 };
-const planned = (box, nodes) => {
-  if (!nodes) return;
-  const ul = el("ul", "plan"); nodes.forEach(n => ul.append(branchLi(n, true)));
-  box.append(el("h2", "", "План"), ul);
+/* Узел цели или направления: картинка сразу, слова по нажатию. */
+const knot = (n, cls, onOpen = () => {}) => {
+  const box = el("div", "knot k-" + n.kind + cls), face = el("button", "face"), more = el("div", "more"), { did, rest } = dotsOf(n);
+  face.append(mark(n.kind), el("b", "", n.title), el("span", "sr", n.status));
+  box.append(face);
+  if (n.gauge) box.append(gaugeOf(n.gauge));
+  if (cls !== " goal" && did + rest.length) {
+    const dots = el("div", "dots"); dots.setAttribute("aria-hidden", "true");
+    for (let i = 0; i < Math.min(did, 24); i++) dots.append(mark("done", " did"));
+    if (did > 24) dots.append(el("span", "dim did", "+" + (did - 24)));
+    rest.forEach(kind => dots.append(mark(kind, " rest"))); box.append(dots);
+  }
+  [n.status[0].toUpperCase() + n.status.slice(1) + (n.counts ? ": " + n.counts : ""), n.measure, n.note && "Решение: " + n.note].filter(Boolean).forEach(text => more.append(el("p", "what", text)));
+  more.append(sayTo(n)); box.append(more);
+  toggles(face, n.key, open => { more.hidden = !open; onOpen(open); });
+  return box;
 };
+const SHOWN = 6;
+const twigs = (key, kids) => {
+  const ul = el("ul", "twigs"), rest = [];
+  kids.forEach((k, i) => {
+    const li = el("li"), face = el("button", "leaf"), note = el("p", "what", k.status + (k.note ? ". " + k.note : ""));
+    face.append(mark(k.kind), el("span", "", k.title), el("span", ["ask", "stuck"].includes(k.kind) ? "warn" : "sr", k.status));
+    toggles(face, k.key, open => { note.hidden = !open; });
+    li.append(face, note); if (k.kids.length) li.append(twigs(k.key, k.kids));
+    if (i >= SHOWN && kids.length > SHOWN + 1) rest.push(li);
+    ul.append(li);
+  });
+  if (rest.length) {
+    const li = el("li"), all = el("button", "all");
+    toggles(all, key + "/all", open => { rest.forEach(x => { x.hidden = !open; }); all.textContent = open ? "Свернуть" : "Ещё " + rest.length; });
+    li.append(all); ul.append(li);
+  }
+  return ul;
+};
+const treeOf = root => {
+  const tree = el("div", "tree" + (root.kids.length ? "" : " bare")), limbs = el("ul", "limbs");
+  root.kids.forEach(k => { const li = el("li"); li.append(knot(k, "", open => li.classList.toggle("open", open))); if (k.kids.length) li.append(twigs(k.key, k.kids)); limbs.append(li); });
+  tree.append(knot(root, " goal")); if (root.kids.length) tree.append(limbs);
+  return tree;
+};
+const planned = (box, nodes) => arr(nodes).forEach(n => {
+  const part = el("section", "plan"), legend = el("div", "legend");
+  legendOf(n).forEach(x => { const s = el("span"); s.append(mark(x.kind), x.word + " " + x.count); legend.append(s); });
+  part.append(el("h2", "", project ? "План" : "План: " + n.topic), legend, treeOf(n)); box.append(part);
+});
 const opened = new Set();
 const folded = (box, title, rows, draw) => {
   if (!rows.length) return;
@@ -437,7 +542,7 @@ async function refresh() {
   $("problem").textContent = Object.values(bad)[0] || "";
   draw();
 }
-$("project").addEventListener("change", e => { project = e.target.value; draw(); $("doneList").replaceChildren(); $("doneSaid").textContent = ""; });
+$("project").addEventListener("change", e => { project = e.target.value; if (home) notify("herder/plan", { topic: project }); draw(); $("doneList").replaceChildren(); $("doneSaid").textContent = ""; });
 $("showDone").addEventListener("click", async () => {
   const button = $("showDone"), midnight = new Date().setHours(0, 0, 0, 0), rows = [], missed = [];
   button.disabled = true;
@@ -461,6 +566,7 @@ document.addEventListener("visibilitychange", refresh);
   try {
     const host = await ask("ui/initialize", { protocolVersion: "2026-01-26", appInfo: { name: "herder-progress", version: "1.0.0" }, appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] } });
     paint(host?.hostContext);
+    home = host?.hostInfo?.name === "agent-herder"; /* сайт пастуха держит выбранный проект в адресе */
     notify("ui/notifications/initialized");
   } catch { $("head").textContent = "Прогресс пастуха"; $("problem").textContent = "Этот чат не отвечает окошку. Откройте его в claude.ai или Claude Desktop."; return; }
   ticking = setInterval(refresh, EVERY);

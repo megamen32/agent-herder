@@ -492,9 +492,17 @@ export type BoardStep =
   | { kind: "call"; id: number; url: string; init: RequestInit }
   | { kind: "open"; id: number; url: string }
   | { kind: "height"; height: number }
+  | { kind: "plan"; topic: string }
   | { kind: "none" };
 
-const PALETTE = { "--panel": "--surface-1", "--ink": "--text", "--dim": "--muted", "--line": "--border", "--hot": "--accent", "--bad": "--status-error" };
+const PALETTE = { "--panel": "--surface-1", "--ink": "--text", "--dim": "--muted", "--line": "--border", "--hot": "--accent", "--bad": "--status-error", "--ok": "--status-done", "--wait": "--status-waiting" };
+
+/** Адрес плана проекта: `?page=unfinished&plan=<проект>`. */
+export function planAddress(href: string, topic: string): string {
+  const url = new URL(href);
+  if (topic) url.searchParams.set("plan", topic); else url.searchParams.delete("plan");
+  return url.href;
+}
 
 /** Тема и цвета пастуха под именами доски. */
 export function boardContext(theme: string | undefined, colour: (name: string) => string) {
@@ -516,6 +524,7 @@ export function boardStep(message: BoardMessage, context: ReturnType<typeof boar
     const height = Number(params.height);
     return Number.isFinite(height) && height > 0 ? { kind: "height", height: Math.ceil(height) } : { kind: "none" };
   }
+  if (method === "herder/plan") return { kind: "plan", topic: String(params.topic ?? "") };
   if (id === undefined || typeof method !== "string") return { kind: "none" };
   if (method === "ui/initialize") return { kind: "reply", id, result: {
     protocolVersion: params.protocolVersion, hostInfo: { name: "agent-herder", version: "1.0.0" },
@@ -545,7 +554,12 @@ export function ProgressScreen(): React.ReactElement {
       if (!frame.current || event.source !== frame.current.contentWindow) return;
       const step = boardStep(event.data as BoardMessage, readContext());
       if (step.kind === "height") setHeight(step.height);
-      if (step.kind === "reply") send({ id: step.id, result: step.result });
+      if (step.kind === "plan") history.replaceState(history.state, "", planAddress(window.location.href, step.topic));
+      if (step.kind === "reply") {
+        send({ id: step.id, result: step.result });
+        const topic = new URLSearchParams(window.location.search).get("plan");
+        if (topic) send({ method: "ui/notifications/tool-input", params: { arguments: { topic } } });
+      }
       if (step.kind === "refuse") refuse(step.id, step.message);
       if (step.kind === "open") { window.open(step.url, "_blank", "noopener"); send({ id: step.id, result: {} }); }
       if (step.kind !== "call") return;

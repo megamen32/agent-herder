@@ -158,3 +158,30 @@ test("Russian titles replace the worker text on the board, old items keep their 
   const done = page.doneToday([{ ...titled, state: "done" }, { ...legacy, state: "done" }], now - 864e5);
   assert.deepEqual(done.map(r => [r.title, r.what]), [["Починить доску", ""], [undefined, "Old goal"]]);
 });
+
+const drawn = new Function(`${pure};return{plan,numberOf,gauge,kindOf,dotsOf,legendOf,brief}`)();
+
+test("a measure becomes a place on the way to its target, or no bar at all", () => {
+  const at = (start, now, target) => drawn.gauge({ start, now, target })?.at;
+  assert.equal(at("620 (29.12)", "385", "до 150"), 0.5);
+  assert.equal(at("6 из 10", "6 из 10 (135 из 223, 23–29.12)", "9 из 10"), 0);
+  assert.equal(at("1 из 10", "3 из 40", "до 1 из 20").toFixed(2), "0.50", "a share that must fall");
+  assert.equal(at("10 %", "1 из 2", "90%"), 0.5);
+  assert.equal(at("1 200 мс", "2 000 мс", "100 мс"), 0, "worse than at the start");
+  assert.equal(at("5", "12", "10"), 1, "better than the target");
+  for (const [start, now, target] of [["32", "32", "только удаление"], ["6 из 10", "6 из 10", "10"], ["3", "3", "3"], [undefined, "3", "5"]]) assert.equal(at(start, now, target), null);
+  assert.equal(drawn.numberOf("примерно 8–9 из 10").value, 0.85);
+  assert.equal(drawn.gauge(undefined), null);
+  assert.deepEqual(["3,0 ч, из них 1,3 ч", "19 из 27, обычно 5 минут", "только удаление, траты и ключи", "620 (29.12)"].map(drawn.brief),
+    ["3,0 ч", "19 из 27", "только удаление, траты и ключи", "620"]);
+});
+
+test("every item under a branch is one dot, finished ones first, and the legend counts them", () => {
+  const tasks = [node("goal", { level: "goal" }), node("a", { level: "direction", parent: "goal", children: { done: 2 } }),
+    task("w", { parent: "a", state: "active", assignee: "herder-hands-1" }), task("s", { parent: "w", state: "blocked" }),
+    task("q", { parent: "a" }), task("l", { parent: "a", standing: "later" }), node("b", { level: "direction", parent: "goal", children: { done: 1 } })];
+  const [goal] = drawn.plan(tasks, "t");
+  assert.deepEqual(drawn.dotsOf(goal.kids.find(k => k.id === "a")), { did: 2, rest: ["stuck", "active", "open", "later"] });
+  assert.deepEqual(drawn.legendOf(goal).map(x => [x.word, x.count]), [["застряло", 1], ["в работе", 1], ["в очереди", 1], ["отложено", 1], ["готово", 3]]);
+  assert.deepEqual(["ждёт вас", "решается следующий шаг", "отложено до 05.01.2027", "в очереди"].map(drawn.kindOf), ["ask", "think", "later", "open"]);
+});
