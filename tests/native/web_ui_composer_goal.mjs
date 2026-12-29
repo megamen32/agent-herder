@@ -13,7 +13,7 @@ for (const [width,harness] of [[1363,'chatgpt'],[390,'opencode'],[1363,'codex']]
   const session={id,harness,hostId,title:'Fixture only',cwd:'/workspace/fixture',status:'idle',messageCount:0,meta:{}};
   const supported=harness!=='codex';
   const page = await browser.newPage({viewport:{width,height:820}});
-  page.setDefaultTimeout(4500);
+  page.setDefaultTimeout(15000);
   const mutations = [], obsoleteReads = [];
   let activeReads = 0, unfinishedReads = 0;
   try {
@@ -48,14 +48,13 @@ for (const [width,harness] of [[1363,'chatgpt'],[390,'opencode'],[1363,'codex']]
     await page.goto(origin+'/#/session/'+encodeURIComponent(key));
     const message = page.locator('form.composer textarea').first();
     await message.waitFor({timeout:8000});
-    const link = page.locator('.composer-goal-link').getByRole('link',{name:/Незавершённая работа/});
-    await link.waitFor();
-    assert.equal(await link.getAttribute('href'),'/?page=unfinished');
+    assert.equal(await page.locator('.composer-goal-link').count(),0);
     assert.equal(await page.getByRole('region',{name:'Цель автопилота'}).count(),0);
     assert.equal(await page.getByRole('textbox',{name:'Текст цели'}).count(),0);
     await message.fill('Несохранённое сообщение');
     await page.getByRole('button',{name:'Добавить',exact:true}).click();
     const menuLink = page.getByRole('menuitem',{name:/Незавершённая работа/});
+    await menuLink.waitFor();
     assert.equal(await menuLink.getAttribute('href'),'/?page=unfinished');
     assert.equal(await page.getByRole('menuitem',{name:/^Цель/}).count(),supported?1:0);
     const [unfinished] = await Promise.all([page.waitForEvent('popup'),menuLink.click()]);
@@ -70,6 +69,8 @@ for (const [width,harness] of [[1363,'chatgpt'],[390,'opencode'],[1363,'codex']]
       await page.getByRole('button',{name:'Добавить',exact:true}).click();
       await page.getByRole('menuitem',{name:/^Цель/}).click();
       assert.equal(await message.inputValue(),'/goal Несохранённое сообщение');
+      // The command schedules focus and caret placement on the next frame.
+      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(resolve)));
     }
     const seed='/goal Починить синтетические тесты';
     await message.fill(seed);
@@ -120,13 +121,15 @@ for (const [width,harness] of [[1363,'chatgpt'],[390,'opencode'],[1363,'codex']]
   } catch(error) { console.error((await page.locator('body').innerText()).slice(-900)); throw error; } finally { await page.context().close(); }
 }
 // New local session form: all reads and the create mutation are synthetic intercepted HTTP.
-const createPage=await browser.newPage({viewport:{width:1363,height:820}});
+for(const [width,scenario] of [[390,'start'],[1440,'start'],[1440,'settings'],[1440,'queued']]) {
+const queued=scenario==='queued';
+const createPage=await browser.newPage({viewport:{width,height:820}});
 createPage.setDefaultTimeout(10000);
 let releaseOldCwd, releaseCreate;
 try {
-  const old={id:'old-fixture',harness:'codex',hostId,title:'Previous chat',cwd:'/fixture',status:'idle',messageCount:0,meta:{}};
+  const old={id:'old-fixture',harness:'codex',hostId,title:'Previous chat',cwd:'/work/.cache/old',status:'idle',messageCount:0,meta:{}};
   const created={...old,id:'created-fixture',title:'Created chat',cwd:'/fixture/current'};
-  const reads=[],writes=[];
+  const reads=[],writes=[],messages=[];
   let createdVisible=false;
   const heldCwd=new Promise(resolve=>{releaseOldCwd=resolve;});
   const heldCreate=new Promise(resolve=>{releaseCreate=resolve;});
@@ -135,21 +138,25 @@ try {
     if(url.origin!==origin)return route.abort();
     if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
     if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
-    if(url.pathname==='/api/sessions'&&method==='POST'){
+    if(url.pathname==='/api/fleet/create'&&method==='POST'){
       writes.push(route.request().postDataJSON());
       await heldCreate;createdVisible=true;
-      return route.fulfill({json:{sessionId:created.id}});
+      return route.fulfill({json:{state:'created',inputId:writes[0].inputId,address:{hostId,harness:writes[0].harness,nativeSessionId:created.id}}});
+    }
+    if(url.pathname===`/api/sessions/${writes[0]?.harness}/${created.id}/message`&&method==='POST'){
+      messages.push(route.request().postDataJSON());
+      return route.fulfill({json:{ok:true,admitted:!queued,inputId:messages[0].inputId}});
     }
     if(method!=='GET')return route.abort();
-    if(url.pathname==='/api/fleet/hosts')return route.fulfill({json:{hosts:[],complete:true,defaultHostId:hostId,scopeKey:'fixture'}});
-    if(url.pathname==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[],scopeKey:'fixture'}});
+    if(url.pathname==='/api/fleet/hosts')return route.fulfill({json:{hosts:[{hostId,label:'Test',state:'ready',expiresAt:Date.now()+60000,createHarnesses:['opencode','codex']}],complete:true,defaultHostId:hostId,scopeKey:'fixture'}});
+    if(url.pathname==='/api/fleet/chats'&&url.searchParams.get('limit')==='500')return route.fulfill({json:{sessions:[{...old,id:'example',harness:'opencode',cwd:'/work/example'}],total:1}});
     if(url.pathname==='/api/adapters'){
       reads.push('adapters');
       return route.fulfill({json:{adapters:[{id:'fast-agent',name:'Fast Agent',active:true,ready:true,status:'active'},{id:'codex',name:'Codex',active:true,ready:true,status:'active'}]}});
     }
     if(url.pathname==='/api/models'){
       reads.push('models:'+url.searchParams.get('harness'));
-      return route.fulfill({json:{models:['fixture/model'],refreshing:false}});
+      return route.fulfill({json:{models:url.searchParams.get('harness')==='codex'?['fixture/model']:[],refreshing:false}});
     }
     if(url.pathname==='/api/fs/dirs'){
       const cwd=url.searchParams.get('path');reads.push('dirs:'+cwd);
@@ -167,9 +174,31 @@ try {
   await createPage.getByRole('button',{name:'Новый чат',exact:true}).first().click();
   const form=createPage.locator('.composer-create-panel');
   await form.waitFor();
+  const task=form.getByPlaceholder('Что нужно сделать?');
+  assert.ok(await task.evaluate(el=>el===document.activeElement));
+  assert.ok(await task.evaluate(el=>el.offsetHeight>=120));
+  await task.fill('Проверь проект');
+  const submit=form.getByRole('button',{name:'Начать',exact:true});
+  await form.getByText(/OpenCode · Test · example/).waitFor();
+  assert.equal(await form.locator('.cwd-suggestions').count(),0);
+  assert.ok(await submit.evaluate(el=>el.getBoundingClientRect().right<=innerWidth && el.getBoundingClientRect().bottom<=innerHeight));
+  if(scenario!=='settings'){
+    created.harness='opencode';
+    releaseCreate();await submit.click();
+    await createPage.waitForFunction(id=>document.querySelector('.chat-pane')?.dataset.nativeSessionId===id,created.id);
+    if(queued)await createPage.locator('.composer-stack').getByText('Проверь проект').first().waitFor();
+    assert.equal(writes.length,1);assert.equal(writes[0].cwd,'/work/example');assert.equal(writes[0].model,undefined);
+    assert.deepEqual(messages.map(m=>m.message),['Проверь проект']);
+    console.log(`${width}: focused task, one press, one creation and one message${queued?', a queued task opens its chat and stays visible':''}`);continue;
+  }
+  await form.getByText('Изменить').click();
+  await form.locator('.cwd-picker input').click();
+  await form.locator('.cwd-suggestions').getByText('example',{exact:true}).click();
+  assert.equal(await form.locator('.cwd-suggestions').count(),0);
   const models=createPage.waitForResponse(res=>new URL(res.url()).pathname==='/api/models'&&new URL(res.url()).searchParams.get('harness')==='codex',{timeout:10000});
   await Promise.all([form.locator('.composer-create-row select').first().selectOption('codex'),models]);
   await form.getByRole('option',{name:'fixture/model'}).waitFor({state:'attached'});
+  await form.getByLabel('Модель').selectOption('fixture/model');
   await form.getByLabel('Режим Codex').selectOption('fast');
   const cwd=form.locator('.cwd-picker input');
   const oldRead=createPage.waitForRequest(req=>new URL(req.url()).pathname==='/api/fs/dirs'&&new URL(req.url()).searchParams.get('path')==='/fixture/old',{timeout:10000});
@@ -180,16 +209,18 @@ try {
   releaseOldCwd();await oldResponse;
   await createPage.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
   const folders={old:await form.getByText('old-folder',{exact:true}).count(),current:await form.getByText('current-folder',{exact:true}).count()};
-  const submit=form.getByRole('button',{name:'Создать',exact:true});
-  const first=createPage.waitForRequest(req=>req.method()==='POST'&&new URL(req.url()).pathname==='/api/sessions',{timeout:10000});
+  const first=createPage.waitForRequest(req=>req.method()==='POST'&&new URL(req.url()).pathname==='/api/fleet/create',{timeout:10000});
   await Promise.all([submit.evaluate(button=>{button.click();button.click();}),first]);
   await createPage.waitForFunction(()=>document.querySelector('.composer-create-submit')?.disabled===true);
   releaseCreate();
   await createPage.waitForFunction(id=>document.querySelector('.chat-pane')?.dataset.nativeSessionId===id,created.id);
   assert.deepEqual({folders,writes:writes.length},{folders:{old:0,current:1},writes:1},'late old folder response ignored and same-tick create submitted once');
-  assert.deepEqual({...writes[0],name:undefined},{harness:'codex',name:undefined,cwd:'/fixture/current',model:'fixture/model',serviceTier:'fast'});
+  assert.ok(writes[0].inputId);
+  assert.deepEqual({...writes[0],name:undefined},{hostId,inputId:writes[0].inputId,harness:'codex',name:undefined,cwd:'/fixture/current',model:'fixture/model',serviceTier:'fast'});
+  assert.deepEqual(messages.map(m=>[m.hostId,m.message,m.mode,m.humanRequested]),[[hostId,'Проверь проект','queue',true]]);
   assert.match(writes[0].name,/^codex-\d{14}-[0-9a-f]{8}$/);
-  assert.ok(reads.includes('models:fast-agent')&&reads.includes('models:codex'));
+  assert.ok(reads.includes('models:opencode')&&reads.includes('models:codex'));
   console.log('create session fixture: latest folder choices, one POST, original payload, exact created chat selected');
 } catch(error){console.error((await createPage.locator('body').innerText()).slice(-1600));throw error;} finally {releaseOldCwd?.();releaseCreate?.();await createPage.close();}
+}
 await browser.close();

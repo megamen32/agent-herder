@@ -7,6 +7,15 @@ on:
       os:
         required: true
         type: string
+      macos_target:
+        type: string
+        default: ''
+      native_herder:
+        type: boolean
+        default: false
+      native_watch:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -15,7 +24,10 @@ jobs:
   routing:
     name: ${{ inputs.os }}
     runs-on: ${{ inputs.os }}
-    timeout-minutes: 15
+    # Intel runner 162174081818 finished all four release builds in ~55m
+    # then hit the 60m job cap compiling the required native tests. Keep the
+    # release/test gate intact and give that slower architecture a real budget.
+    timeout-minutes: ${{ inputs.macos_target == 'x86_64-apple-darwin' && 120 || inputs.macos_target != '' && 60 || 15 }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -25,7 +37,7 @@ jobs:
       - name: Detect TS/Node changes
         id: ts
         run: |
-          if [ "${{ github.event_name }}" != "pull_request" ] || [ "${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}" = "true" ]; then
+          if [ "${{ inputs.macos_target }}" != "" ] || [ "${{ github.event_name }}" != "pull_request" ] || [ "${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}" = "true" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
           if git diff --name-only "origin/${{ github.base_ref }}...HEAD" | grep -Eq '\.(ts|tsx|mts|cts|mjs|cjs)$|/progress\.html$|(^|/)package(-lock)?\.json$|(^|/)tsconfig[^/]*\.json$|^vite\.config\.ts$|^vitest\.config\.ts$|^\.github/workflows/(fleet-session|routing)\.yml$'; then
@@ -71,12 +83,14 @@ jobs:
       - name: Verify portable native configuration and V1 release report gate
         run: |
           python3 -m unittest discover -s tests/native -p test_runner_config.py
+          python3 -m unittest discover -s tests/native -p test_platform_ci_needed.py
           python3 -m unittest discover -s tests/native -p test_build_v1_core.py
           python3 -m unittest discover -s tests/native -p test_candidate_release_gate.py
           python3 -m unittest discover -s tests/native -p test_merge_job_history.py
           python3 deploy/fleet/shared-resource-test.py
           python3 -m unittest discover -s deploy/fleet -p test_http_process_pair.py
           python3 -m unittest discover -s tests/native -p test_release_channel.py
+          python3 -m unittest discover -s tests/native -p test_macos_release_receipt.py
           python3 -m unittest discover -s tests/native -p test_install_local.py
           python3 -m unittest discover -s tests/native -p test_release_reliability.py
           python3 -m unittest discover -s tests/native -p test_harness_bench.py
@@ -91,3 +105,56 @@ jobs:
           npx vitest run --root . --config vitest.config.ts tests/session-sidebar.test.tsx tests/session-detail-identity.test.ts
           node --test crates/herder/assets/chatgpt-network.test.mjs crates/herder/src/adapters/chatgpt/foreign-draft-policy.test.mjs crates/herder/src/adapters/chatgpt/handoff.test.mjs
           node --test tests/human-question-inbox-model.test.mjs tests/human-question-service-worker.test.mjs tests/human-question-push-client.test.mjs
+
+      - name: Build exact-source macOS archive
+        if: inputs.macos_target != ''
+        shell: bash
+        env:
+          TARGET: ${{ inputs.macos_target }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-core
+        run: |
+          set -euo pipefail
+          SOURCE_SHA="$(git rev-parse HEAD)"
+          test "$SOURCE_SHA" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
+          export HERDER_RELEASE_VERSION="dev-$SOURCE_SHA"
+          args=(--source-sha "$SOURCE_SHA" --target "$TARGET" --web-dir dist/web-static
+            --output "$RUNNER_TEMP/macos-release-$TARGET")
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            export HERDER_RELEASE_VERSION="$GITHUB_REF_NAME"
+            args+=(--version "$GITHUB_REF_NAME")
+          fi
+          # Reuse the installed Node dependencies; build the static UI only once.
+          npx --no-install vite build --config vite.config.ts
+          time python3 scripts/package_macos.py "${args[@]}"
+      - name: Verify native macOS release tests
+        if: inputs.macos_target != ''
+        shell: bash
+        env:
+          TARGET: ${{ inputs.macos_target }}
+          NATIVE_HERDER: ${{ inputs.native_herder }}
+          NATIVE_WATCH: ${{ inputs.native_watch }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-core
+        run: |
+          set -euo pipefail
+          SOURCE_SHA="$(git rev-parse HEAD)"
+          test "$SOURCE_SHA" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
+          export HERDER_RELEASE_VERSION="dev-$SOURCE_SHA"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            export HERDER_RELEASE_VERSION="$GITHUB_REF_NAME"
+          fi
+          # Same release profile, target and version as the package build.
+          # An actual failing platform test prevents the artifact handoff.
+          if [ "$NATIVE_HERDER" = "true" ]; then
+            time cargo test --release --locked --target "$TARGET" --manifest-path crates/herder/Cargo.toml --test process_supervision
+          fi
+          if [ "$NATIVE_WATCH" = "true" ]; then
+            time cargo test --release --locked --target "$TARGET" --manifest-path crates/load-watch/Cargo.toml
+          fi
+      - name: Retain verified exact-source macOS archive
+        if: inputs.macos_target != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-release-${{ inputs.macos_target }}
+          path: ${{ runner.temp }}/macos-release-${{ inputs.macos_target }}/
+          if-no-files-found: error
+          retention-days: 7

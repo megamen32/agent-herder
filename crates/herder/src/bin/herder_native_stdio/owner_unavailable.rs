@@ -272,6 +272,7 @@ pub(super) fn build_with_reason(
         action: Action::Write,
     }];
     let policy = Arc::new(OwnerPolicy {
+        semantic_profile: opened.profile_path.clone(),
         existing_sessions: opened.owner.existing_sessions,
         principal: principal.clone(),
         instance: instance.clone(),

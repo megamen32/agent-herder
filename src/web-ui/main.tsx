@@ -19,22 +19,22 @@ import { parseComposerGoal, supportsComposerGoal, composerGoalDecision, prefillC
 import { NativePermissionStrip, decodeReadonlyPermissionMode } from "./native-permission.js";
 import { ComposerStack, useCreateSession, splitKey, outboxStatusUrl, canEditQueuedEntry, continuationEntries, deliveryHost, draftKey, hostOutbox, useHostDraft, pinnedHost, attachmentControls, attachmentsBlocked, attachmentUnavailable, sameAttachmentOwner, uploadComposerAttachments, useAttachmentEpoch, type AttachmentControls, type DetailPin } from "./composer-queue.js";
 import {useHistoryUpdates,useHistoryScroll} from "./use-history-scroll.js";
-import { pausesDetailPolling, sessionDetailsErrorText } from "./session-error-text.js";
+import { pausesDetailPolling } from "./session-error-text.js";
 import { AutomationSettingsDialog, useAutomationSettings, AUTOPILOT_HARNESS_LABELS, AUTOCONTINUE_HARNESSES, type AutopilotHarness } from "./harness-automation-settings.js";
 import "./tokens.css"; import "./styles.css"; import "./statistics-page.css"; import "./jobs-schedule.css";
 import "./codex-theme.css";
 import "./interface-polish.css";
 import "./projects-screen.css";
 import { HumanQuestionInbox } from "./human-question-inbox.js";
-import { CodexNavigation, PageFrame, SECTIONS, phoneMenuSections, pageFromSearch, screensOf, sectionOfPage, type HerderPage } from "./codex-navigation.js";
+import { CodexNavigation, createApi, PageFrame, SECTIONS, phoneMenuSections, pageFromSearch, readProblem, screensOf, sectionOfPage, type HerderPage } from "./codex-navigation.js";
 import { LogsConsole } from "./logs-console.js";
 import "./chat-empty.css";
 import {useFleetDirectory} from './fleet/use-directory.js';
 import {isFleetSessionLink,localSessionReadKey} from './session-list.js';
 import {mergeActiveActivity} from './active-activity.js';
 import {useActiveActivity} from './use-active-activity.js';
-import {SessionInspector, statusLabel, statusClass, formatLoadTiming, useSessionAutomation, type HerderSession} from './session-activity-panel.js';
-import {type SessionStatusFilter} from './session-list-quick-filters.js';
+import {SessionInspector, statusLabel, statusClass, useSessionAutomation, type HerderSession} from './session-activity-panel.js';
+import {type SessionStatusFilter, shouldClearSelection} from './session-list-quick-filters.js';
 import {useSessionFacts} from './use-session-facts.js';
 import {initialPanelLayout, isEmbeddedLhc, writePanelLayout, type PanelLayout} from './ui-layout.js';
 import {HistoryRoleWarning,RemoteSessionView,TranscriptRequestOwner,fetchIntegratorTranscriptPage,firstEventIndexForTurn,integratorEventDisplay,localTranscriptAddressFor,mergeTranscriptPageIfCurrent,transcriptForAddress,transcriptValueIfCurrent,type TranscriptUpdate,type TranscriptView} from './fleet/RemoteSessionView.js';
@@ -45,14 +45,14 @@ import { RagSearchView } from "./rag-search-view.js";
 import { WorkflowScreen } from "./workflow-screen.js";
 import { shouldRestoreSessionLink } from "./workflow-policy.js";
 import { isLongVisibleMessage, readCollapseLongMessages, writeCollapseLongMessages } from "./message-collapse.js";
-import { MessageActivityRows, MessageAttachment, visibleMessageAttachment, groupMessagePartSegments } from "./message-activity.js";
+import { ChatRead, waitingQuestion, turnRows, chatParts, activitySummary, MessageActivityRows, MessageAttachment, visibleMessageAttachment, groupMessagePartSegments } from "./message-activity.js";
 import { groupSessionMessages, joinAssistantTurnMessages } from "./message-groups.js";
 import { normalizeSessionMessages } from "./session-message-normalize.js";
 import { projectDeliveredChat, resolveDeliveredImages } from "./delivered-chat.js";
 import { sessionPinKey} from './session-pins.js';
-import {SessionList, EmptyChatActions, ChatHeader, SESSION_LIST_WINDOW, readSessionListWindow, useSessionPins, sessionAddress, restoreAddress, resolveAddressLink, selectedTurn} from './session-sidebar.js';
+import {SessionList, ChatWelcome, ChatOpenProblem, ChatHeader, SESSION_LIST_WINDOW, readSessionListWindow, useSessionPins, sessionAddress, restoreAddress, resolveAddressLink, selectedTurn} from './session-sidebar.js';
 import { MessageAdmissionDispatcher, appendOutboxEntry, beginOutboxAttempt, canDeleteOutboxEntry, canSteerOutboxEntry, cancelOutcomeOfJob, classifyMessageDelivery, deliveryConnectionFailure, deliveryModeLabel, isOutboxUnfinished, isTerminalJobState, newInputId, outboxStatusLabel, planContinuation, readDefaultDeliveryMode, readDeliveryModePinned, readOutboxJobId, readStoredOutbox, reconcileMessageStatus, removeOutboxEntry, updateOutboxEntry, withOutboxJobId, writeDefaultDeliveryMode, writeDeliveryModePinned, writeStoredOutbox, type CancelOutcome, type DeliveryMode, type OutboxEntry } from "./composer-delivery.js";
-import { formatJsonPayload, readJsonRenderingOptOut, splitSystemBlocks, writeJsonRenderingOptOut } from "./json-rendering.js";
+import { formatJsonPayload, readJsonRenderingOptOut, writeJsonRenderingOptOut } from "./json-rendering.js";
 import { applyTheme, readTheme, writeTheme, type HerderTheme } from "./theme.js";
 import { readSessionSearchPreferences, writeSessionSearchPreferences } from "./search-preferences.js";
 import { readDisplayPreference, writeDisplayPreference, REASONING_DISPLAY_STORAGE_KEY, TOOLS_DISPLAY_STORAGE_KEY } from "./display-preferences.js";
@@ -70,14 +70,7 @@ type SessionMessage = SessionMessageView;
 type CabinetAdapter = { id: string; active?: boolean; capabilities?: Partial<HarnessCapabilities> | null };
 type PermissionModeRead = ReturnType<typeof decodeReadonlyPermissionMode>;
 
-const api = async <T,>(path: string, init?: RequestInit): Promise<T> => {
-  const response = await fetch(path, { ...init, headers: { "content-type": "application/json", ...(init?.headers || {}) } });
-  if (!response.ok) {
-    const failure = await response.json().catch(() => undefined) as { error?: string } | undefined;
-    throw new Error(failure?.error || `${response.status} ${response.statusText}`);
-  }
-  return response.json() as Promise<T>;
-};
+const api = createApi();
 const keyOf = sessionKey;
 // deep link: #/session/<harness>:<id> — восстанавливает выбор сессии из URL
 const readSessionFromHash = () => sessionTurnLinkFromHash(window.location.hash)?.sessionKey;
@@ -117,14 +110,14 @@ const SERVICE_NOTE_PATTERNS: Array<[RegExp, string]> = [
 ];
 const serviceNoteLabel = (message: SessionMessage): string | undefined => {
   const text = (message.parts.find((part) => part.type === "text")?.text || message.text || "").trimStart();
+  if (message.role === 'system' && message.parts.every(p=>p.type==='text')) return 'Инструкции';
+  if (message.parts.length > 1 || !text.startsWith("<") || chatParts(text).blocks.length) return;
   return SERVICE_NOTE_PATTERNS.find(([pattern]) => pattern.test(text))?.[1];
 };
 
 function Markdown({ children }: { children: string }) {
   return <ReactMarkdown remarkPlugins={[remarkGfm]}>{children}</ReactMarkdown>;
 }
-
-const SERVICE_BLOCK_BODY_LIMIT = 4000;
 
 const TOOL_ACTION_LABELS: Array<[RegExp, string]> = [
   [/read|view|cat|open|glob|grep|search|find|list|ls/i, "Прочитал файлы"],
@@ -180,16 +173,14 @@ function MessageParts({ message, showReasoning, showTools, jsonRendering }: { me
       if (part.type === "thinking") return showReasoning ? <details className="oc-disclosure" key={partKey}><summary>Размышления</summary><pre>{part.text}</pre></details> : null;
       if (visibleMessageAttachment(part)) return <MessageAttachment part={part} key={partKey} />;
       if (part.type === "text") {
-        const { text, blocks } = splitSystemBlocks(part.text || "");
+        const { text, blocks } = chatParts(part.text || "");
         const jsonText = jsonRendering ? formatJsonPayload(text) : undefined;
         return <div className="markdown-content" key={partKey}>
           {jsonText ? <JsonMessageBlock json={jsonText} /> : text && <Markdown>{text}</Markdown>}
-          {blocks.map((block, blockIndex) => (
-            <details className="service-note part-service-note" key={`${partKey}:sys:${blockIndex}`}>
-              <summary className="service-note-head"><span className="service-note-label">{block.label}</span></summary>
-              <pre className="service-note-body">{block.body.length > SERVICE_BLOCK_BODY_LIMIT ? `${block.body.slice(0, SERVICE_BLOCK_BODY_LIMIT)}\n… ещё ${block.body.length - SERVICE_BLOCK_BODY_LIMIT} символов` : block.body}</pre>
-            </details>
-          ))}
+          {!!blocks.length && <details className="service-note part-service-note">
+            <summary className="service-note-head">Служебная часть</summary>
+            {blocks.map((block,i)=><pre key={i} className="service-note-body">{block.label}{"\n"}{block.body}</pre>)}
+          </details>}
         </div>;
       }
       return null;
@@ -203,8 +194,7 @@ function hasVisibleMessage(message: SessionMessage, showReasoning: boolean, show
     || part.type === "thinking" && showReasoning
     || (part.type === "tool_call" || part.type === "tool_result") && showTools);
 }
-
-function CollapsibleMessage({ message, showReasoning, showTools, jsonRendering, collapseLongMessages, groupThinkingTools, forceExpanded }: { message: SessionMessage; showReasoning: boolean; showTools: boolean; jsonRendering: boolean; collapseLongMessages: boolean; groupThinkingTools?: boolean; forceExpanded?: boolean }) {
+function CollapsibleMessage({ message, showReasoning, showTools, jsonRendering, collapseLongMessages, groupThinkingTools, forceExpanded, elapsedMs }: { elapsedMs?: number; message: SessionMessage; showReasoning: boolean; showTools: boolean; jsonRendering: boolean; collapseLongMessages: boolean; groupThinkingTools?: boolean; forceExpanded?: boolean }) {
   const [expanded, setExpanded] = React.useState(!collapseLongMessages);
   React.useEffect(() => { setExpanded(!collapseLongMessages); }, [collapseLongMessages]);
   const parts = message.parts.length > 0 ? message.parts : message.text ? [{ type: "text" as const, text: message.text }] : [];
@@ -212,11 +202,12 @@ function CollapsibleMessage({ message, showReasoning, showTools, jsonRendering, 
   return <>
     {segments.map((segment, index) => {
       if (segment.kind === "activity") {
-      const activityCount = segment.parts.filter((part) => part.type === "thinking" || part.type === "tool_call" || part.type === "tool_result").length;
+      const work = segment.parts.filter(p=>p.type==="thinking" ? showReasoning : showTools);
+      if (!work.length) return null;
       const body = <MessageActivityRows key={`${message.id}:activity:${index}`} parts={segment.parts} showReasoning={showReasoning} showTools={showTools} />;
-      if (!groupThinkingTools || activityCount === 0) return body;
+      if (!groupThinkingTools) return body;
       return <details className="oc-disclosure activity-group" key={`${message.id}:activity:${index}`}>
-        <summary>Размышления и инструменты · {activityCount}</summary>
+        <summary>{activitySummary(work,elapsedMs)}</summary>
         {body}
       </details>;
     }
@@ -234,11 +225,11 @@ function CollapsibleMessage({ message, showReasoning, showTools, jsonRendering, 
 
 function ServiceNote({ label, message }: { label: string; message: SessionMessage }) {
   const [open, setOpen] = React.useState(false);
-  const text = (message.parts.find((part) => part.type === "text")?.text || message.text || "").replace(/\s+/g, " ").trim();
-  const preview = text.length > 140 ? `${text.slice(0, 140)}…` : text;
+  const text = message.parts.map(part=>part.text).join("\n") || message.text;
+
   return <div className={`service-note ${open ? "service-note-open" : ""}`}>
-    <button type="button" className="service-note-head" aria-expanded={open} onClick={() => setOpen((value) => !value)}><span className="service-note-label">{label}</span><small>{preview}</small></button>
-    {open && <div className="service-note-body"><pre>{text}</pre></div>}
+    <button type="button" className="service-note-head" aria-expanded={open} onClick={() => setOpen((value) => !value)}><span className="service-note-label">Служебная часть</span></button>
+    {open && <div className="service-note-body"><strong>{label}</strong><pre>{text}</pre></div>}
   </div>;
 }
 
@@ -269,7 +260,7 @@ function App() {
   const [sessions, setSessions] = React.useState<HerderSession[]>([]);
   const sessionCatalogRef = React.useRef(sessions);
   sessionCatalogRef.current = sessions;
-  const [initialAddress] = React.useState(()=>restoreAddress(window.location.hash,window.localStorage.getItem('agent-herder.active-session')));
+  const [initialAddress] = React.useState(()=>restoreAddress(window.location.hash));
   const [activeKey, setActiveKey] = React.useState(initialAddress.key);
   const [linkedTurnId, setLinkedTurnId] = React.useState<string | undefined>(() => readTurnFromHash());
   const activeKeyRef = React.useRef(activeKey);
@@ -359,7 +350,6 @@ function App() {
   const consumeAdvancedSearchInitialQuery = React.useCallback(() => setAdvancedSearchQuery(undefined), []);
   const [showFleet, setShowFleet] = React.useState(() => readPage() === "machines");
   const [selectedCreationHostId,setSelectedCreationHostId] = React.useState<string>();
-  const [fleetCreationMode,setFleetCreationMode] = React.useState(false);
   const [showSessionSettings, setShowSessionSettings] = React.useState(false);
   const [showSessionSearch, setShowSessionSearch] = React.useState(false);
   const [sessionSearch, setSessionSearch] = React.useState(() => readSessionSearchPreferences(window.localStorage).query);
@@ -465,8 +455,7 @@ function App() {
   const [stopSending, setStopSending] = React.useState(false);
   const [stopError, setStopError] = React.useState<string>();
   const creation = useCreateSession(api);
-  const {showCreateSession, setShowCreateSession, createHarness, setCreateCwd, setCreateSessionError, setCreateServiceTier,
-    loadCreateAdapters, loadCreateModels, loadCwdSuggestions} = creation;
+  const {showCreateSession, setShowCreateSession} = creation;
   // чип модели в композере: список моделей харнесса и результат смены
   const [harnessAdapters, setHarnessAdapters] = React.useState<CabinetAdapter[]>([]);
   const [modelMenuOpen, setModelMenuOpen] = React.useState(false);
@@ -511,7 +500,7 @@ function App() {
   const shouldFollowRef = React.useRef(true);
   const [chatPage,setChatPage]=React.useState<ChatPage>();
   const [chatError,setChatError]=React.useState("");
-  const params=new URLSearchParams({scope,status:listStatusFilter,host:listSettings.hostId||"",folder:listSettings.cwd,project:listSettings.project,harness:listSettings.harness,sort:listSettings.sort,includeFinished:listSettings.showAll?"1":"0",search:sessionSearch});
+  const params=new URLSearchParams({scope,status:listStatusFilter,host:listSettings.hostId||"",folder:listSettings.cwd,project:listSettings.project,harness:listSettings.harness,sort:listSettings.sort,includeFinished:listSettings.showAll?"1":"0",search:sessionSearch,startedBy:sessionSearch.trim()?"":listSettings.startedBy??"mine"});
   for(const pin of sessionPins.pins)params.append("pin",pin);
   const query=params.toString();
   const question=React.useRef(query);
@@ -543,8 +532,8 @@ function App() {
       setLoading(answer.warming && !rows.length);
       setSessionsTimingMs(performance.now()-initialSessionsStartedRef.current);
       return !answer.warming;
-    } catch {
-      if(question.current===key && requestNumber.current===id)setChatError("Не удалось обновить список чатов.");
+    } catch(error) {
+      if(question.current===key && requestNumber.current===id){setChatError(`Не удалось обновить список чатов. ${readProblem(error)}`.trim());setLoading(false);}
       return false;
     } finally {if(requestNumber.current===id){pendingKey.current=undefined;setSessionsRefreshing(false);}}
   },[]);
@@ -843,21 +832,17 @@ function App() {
   },[currentPage,collapsedChildren,sessionPins.pins]);
   const quickFilterCounts=currentPage?.counts;
   React.useEffect(() => {
-    if (!currentPage || activeKey && (activeKey === deepLinkKey || visibleSessionEntries.some(({ session }) => keyOf(session) === activeKey))) return;
-    const first=visibleSessionEntries.find(e=>!e.session.remote);selectSession(first ? keyOf(first.session) : undefined, first?.session.hostId);
+    // Nobody chose a chat yet: the start page shows the welcome, not a chat picked for the person.
+    if (currentPage && shouldClearSelection(activeKey, deepLinkKey, visibleSessionEntries.map(({session}) => keyOf(session)))) selectSession(undefined);
   }, [activeKey, visibleSessionEntries, deepLinkKey, selectSession]);
   const saveAutopilotPolicy = () => automation.saveAutopilotPolicy(activeSession ? refreshAutopilotSession : undefined);
   const toggleContinuationHarness = (harness: AutocontinueHarness) => automation.toggleContinuationHarness(harness, activeSession?.harness === harness ? refreshSessionAutostart : undefined);
   React.useEffect(() => { if (automationSettings) void loadRuntimeModels(); }, [automationSettings, loadRuntimeModels]);
   const toggleGlobalContinuation = () => automation.toggleGlobalContinuation(activeSession && AUTOCONTINUE_HARNESSES.has(activeSession.harness) ? refreshSessionAutostart : undefined);
   const openCreateSession = () => {
-    if(selectedCreationHostId && selectedCreationHostId !== directory.localHostId){setFleetCreationMode(true);setShowFleet(true);setAutomationSettings(undefined);return;}
-    const cwd = listSettings.cwd || activeSession?.cwd || "/home/roomhacker";
-    setCreateCwd(cwd);
-    setCreateSessionError(undefined);
+    void creation.prepare(sessions, selectedCreationHostId, listSettings.cwd);
     setShowJobs(false);
     setWorkSection(undefined);
-    setCreateServiceTier("normal");
     setShowStatistics(false);
     setShowQuota(false);
     setAutomationSettings(undefined);
@@ -865,15 +850,16 @@ function App() {
     setShowFleet(false);
     setRemoteSelection(undefined);
     setShowCreateSession(true);
-    void loadCreateAdapters();
-    void loadCreateModels(createHarness);
-    void loadCwdSuggestions(cwd.endsWith("/") ? cwd : `${cwd}/`);
   };
-  const createNewSession = () => creation.createNewSession((harness, sessionId) => {
+  const createNewSession = () => creation.createNewSession((harness, sessionId, hostId, task) => {
     setListSettings((current) => ({ ...current, harness, cwd: "", sort: current.sort, showAll: true }));
     const key = `${harness}:${sessionId}`;
-    selectSession(key);
+    selectSession(key, hostId);
     setMobileView("chat");
+    setSelectedCreationHostId(undefined);
+    // The first message takes the road of every other one: a queued or lost answer stays visible in the chat.
+    const inputId = newInputId();
+    void submitOutboxEntry(key, task, "queue", inputId, [], { inputId, sessionKey: key, hostId, text: task, mode: "queue", createdAt: Date.now(), status: "ready" });
     // The active-key effect loads this exact chat while the list refreshes.
     // A slow unrelated adapter must not leave the user in the old chat.
     void loadSessions();
@@ -915,7 +901,7 @@ function App() {
   /** Единственный переход между разделами: меню, шторка «Ещё» и кнопка «Назад» браузера. */
   const goTo = (next: HerderPage) => {
     const open = screensOf(next);
-    setShowSearch(open.search); setShowFleet(open.fleet); setFleetCreationMode(false);
+    setShowSearch(open.search); setShowFleet(open.fleet);
     setShowJobs(open.jobs); setWorkSection(open.work); setShowStatistics(open.statistics); setShowQuota(open.quota);
     setShowProjects(open.settingsTab !== undefined); if (open.settingsTab) setSettingsTab(open.settingsTab);
     setAutomationSettings(open.automation);
@@ -1089,11 +1075,9 @@ function App() {
     ? { kind: "thinking", label: "Отправляю сообщения…" }
     : activeSession?.status === "running"
       ? { kind: latestToolAction ? "tool" : "thinking", label: latestToolAction || "" }
-      : activeSession?.status === "needs_input"
-        ? { kind: "waiting", label: "Ждёт вашего ответа" }
-        : detailsLoading && activeSession
-          ? { kind: "loading", label: "Обновляю состояние сессии…" }
-          : undefined;
+      : !activeSession?.needsPermission && activeSession?.status === "needs_input"
+        ? { kind: "waiting", label: waitingQuestion(latestMessage) }
+        : undefined;
   const submitOutboxEntry = async (sessionKey: string, text: string, mode: DeliveryMode, inputId: string, images?: UploadedImage[], original?: OutboxEntry) => {
     const { harness, id } = splitKey(sessionKey);
     const prior = original ?? outboxRef.current.find(entry => entry.inputId === inputId);
@@ -1409,7 +1393,7 @@ function App() {
 
   const clearSessionFilters = () => {
     setSessionSearch("");
-    setListSettings({hostId:"",cwd:"",project:"",harness:"",sort:"activity",showAll:true});
+    setListSettings({hostId:"",cwd:"",project:"",harness:"",sort:"activity",showAll:true,startedBy:""});
     setScope("all");
     setListStatusFilter("all");
   };
@@ -1456,19 +1440,19 @@ function App() {
     setAutomationSettings(undefined);
     setShowProjects(false);
   };
-  const hasSessionFilters = scope !== "all" || listStatusFilter !== "all" || !listSettings.showAll || Boolean(sessionSearch || listSettings.hostId || listSettings.cwd || listSettings.project || listSettings.harness);
+  const openListed = (key: string, selected: SessionListSession) => { setWorkSection(undefined); setShowProjects(false); setAutomationSettings(undefined); setShowSearch(false); setShowFleet(false); if(selected.remote&&selected.hostId){setRemoteSelection({hostId:selected.hostId,harness:selected.harness,nativeSessionId:selected.id});setMobileView("chat");return;}setRemoteSelection(undefined);shouldFollowRef.current = true; setShowScrollToLatest(false); setShowStatistics(false); setShowJobs(false); selectSession(key, selected.hostId); setMobileView("chat"); }; const hasSessionFilters = scope !== "all" || listStatusFilter !== "all" || !listSettings.showAll || Boolean(sessionSearch || listSettings.hostId || listSettings.cwd || listSettings.project || listSettings.harness);
   return <main className={`oc-app ${dedicatedSection || mobileView === "chat" ? "mobile-chat-active" : "mobile-sessions-active"} ${(!showInspector || !activeKey || workSection || showStatistics || showJobs || showQuota || showSearch || showProjects || automationSettings || remoteSelection || showFleet || showCreateSession) ? "no-inspector" : ""} ${layout.chatListOpen && !dedicatedSection ? "" : "no-sessions"} ${dedicatedSection ? "section-only" : ""}`}>
     <CodexNavigation active={sectionOfPage(page)} chatsOpen={layout.chatListOpen} menuOpen={chatMenuOpen}
       onSection={(id) => id === "chat" ? showSessionList(true) : goTo(id)}
       onNew={() => { goTo("chat"); void openCreateSession(); }}
       onMenu={() => setChatMenuOpen((value) => !value)} />
     {chatMenuOpen && <div className="chat-menu nav-flyout" aria-label="Меню разделов"><button type="button" className="chat-menu-close" aria-label="Закрыть меню" title="Закрыть меню" onClick={() => setChatMenuOpen(false)}>×</button>{chatMenuContent}</div>}
-    {!dedicatedSection && <SessionList activityRows={activity.error ? [] : activity.snapshot.confirmed} scope={scope} onScope={setScope} onClearFilters={clearSessionFilters} onCreate={openCreateSession} error={chatError} pending={!currentPage || currentPage.warming && !currentPage.total} pins={sessionPins.pins} pinScope={directory.scope} onPin={sessionPins.toggle} pinError={sessionPins.error} onAdvancedSearch={(query) => { setAdvancedSearchQuery(query || undefined); setShowSessionSearch(false); setShowSearch(true); setMobileView("chat"); }} cacheSettings={viewCacheSettings} onCacheSettings={changeCacheSettings} onCacheClear={()=>{void viewCache.clear();if(cachedDetails)setDetails(null);setCacheEpoch(n=>n+1);}} directoryStatus={directory.error || (currentPage?.partial?"Показаны сессии доступных машин.":"") ||(directory.pending?"Обновляются названия сессий…":directory.stale?"Показаны сохранённые сессии — обновляю список в фоне.":directory.partial?"Часть машин ещё не передала полный список.":"")} onLoadMore={directory.more&&!directory.pending?()=>void directory.load(true):undefined} entries={visibleSessionEntries} activeKey={remoteSelection?`mesh:${JSON.stringify([remoteSelection.hostId,remoteSelection.harness,remoteSelection.nativeSessionId])}`:activeKey} loading={loading} refreshing={sessionsRefreshing && !loading} settings={effectiveListSettings} settingsOpen={showSessionSettings} searchOpen={showSessionSearch} searchQuery={sessionSearch} options={listOptions} collapsedChildren={collapsedChildren} onSearchChange={setSessionSearch} onSettingsToggle={() => setShowSessionSettings((value) => !value)} onSettingsChange={(patch) => setListSettings((current) => ({ ...current, ...patch }))} onToggleChildren={(key) => setCollapsedChildren((current) => { const next = new Set(current); if (next.has(key)) next.delete(key); else next.add(key); return next; })} loadedCount={currentPage?.sessions.length??0} total={currentPage?.total} onLoadMoreSessions={currentPage?.nextCursor?()=>{void loadMoreSessions();}:undefined} quickCounts={quickFilterCounts} quickStatus={listStatusFilter} onQuickStatusChange={setListStatusFilter}
-      activeHost={remoteSelection?.hostId ?? draftHost} isSessionOnAutopilot={isSessionOnAutopilot} onSelect={(key, selected) => { setWorkSection(undefined); setShowProjects(false); setAutomationSettings(undefined); setShowSearch(false); setShowFleet(false); if(selected.remote&&selected.hostId){setRemoteSelection({hostId:selected.hostId,harness:selected.harness,nativeSessionId:selected.id});setMobileView("chat");return;}setRemoteSelection(undefined);shouldFollowRef.current = true; setShowScrollToLatest(false); setShowStatistics(false); setShowJobs(false); selectSession(key, selected.hostId); setMobileView("chat"); }} />}
+    {!dedicatedSection && <SessionList activityRows={activity.error ? [] : activity.snapshot.confirmed} scope={scope} onScope={setScope} onClearFilters={clearSessionFilters} onCreate={openCreateSession} error={chatError} pending={!currentPage || currentPage.warming && !currentPage.total} pins={sessionPins.pins} pinScope={directory.scope} onPin={sessionPins.toggle} pinError={sessionPins.error} onAdvancedSearch={(query) => { setAdvancedSearchQuery(query || undefined); setShowSessionSearch(false); setShowSearch(true); setMobileView("chat"); }} cacheSettings={viewCacheSettings} onCacheSettings={changeCacheSettings} onCacheClear={()=>{void viewCache.clear();if(cachedDetails)setDetails(null);setCacheEpoch(n=>n+1);}} directoryStatus={directory.error || (currentPage?.partial?"Показаны чаты машин, которые на связи.":"") ||(directory.pending?"Обновляю названия чатов…":directory.stale?"Показан сохранённый список, свежий подтягивается.":directory.partial?"Часть машин ещё не передала полный список.":"")} onLoadMore={directory.more&&!directory.pending?()=>void directory.load(true):undefined} entries={visibleSessionEntries} activeKey={remoteSelection?`mesh:${JSON.stringify([remoteSelection.hostId,remoteSelection.harness,remoteSelection.nativeSessionId])}`:activeKey} loading={loading} refreshing={sessionsRefreshing && !loading} settings={effectiveListSettings} settingsOpen={showSessionSettings} searchOpen={showSessionSearch} searchQuery={sessionSearch} options={listOptions} collapsedChildren={collapsedChildren} onSearchChange={setSessionSearch} onSettingsToggle={() => setShowSessionSettings((value) => !value)} onSettingsChange={(patch) => setListSettings((current) => ({ ...current, ...patch }))} onToggleChildren={(key) => setCollapsedChildren((current) => { const next = new Set(current); if (next.has(key)) next.delete(key); else next.add(key); return next; })} loadedCount={currentPage?.sessions.length??0} total={currentPage?.total} onLoadMoreSessions={currentPage?.nextCursor?()=>{void loadMoreSessions();}:undefined} quickCounts={quickFilterCounts} quickStatus={listStatusFilter} onQuickStatusChange={setListStatusFilter}
+      activeHost={remoteSelection?.hostId ?? draftHost} isSessionOnAutopilot={isSessionOnAutopilot} onSelect={openListed} />}
     {showProjects && <SettingsScreen onOpenAutomationSettings={(section) => { setShowProjects(false); setAutomationSettings(section); }} tab={settingsTab} onTabChange={setSettingsTab} onOpenLaunchSettings={() => { setShowProjects(false); setAutomationSettings("launch-policy"); }} />}
 {showSearch && <PageFrame section="search"><RagSearchView initialQuery={advancedSearchQuery} onInitialQueryApplied={consumeAdvancedSearchInitialQuery} onOpenSession={(harness, id) => { setShowSearch(false); setShowFleet(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); selectSession(`${harness}:${id}`); setMobileView("chat"); }} /></PageFrame>}
-    {showFleet && <PageFrame section={fleetCreationMode ? undefined : "machines"} label="Машины флота"><FleetCabinet creationMode={fleetCreationMode} defaultHostId={selectedCreationHostId} onSelectedHostChange={setSelectedCreationHostId} activityRows={activity.snapshot.confirmed} /></PageFrame>}
-    {remoteSelection&&directory.hosts.find(h=>h.hostId===remoteSelection.hostId)&&<RemoteSessionView key={JSON.stringify(remoteSelection)+cacheEpoch} renderMessage={message=>!hasVisibleMessage(message,showReasoning,showTools)?null:serviceNoteLabel(message)?<ServiceNote label={serviceNoteLabel(message)!} message={message}/>:<CollapsibleMessage message={message} showReasoning={showReasoning} showTools={showTools} jsonRendering={jsonRendering} collapseLongMessages={collapseLongMessages} groupThinkingTools={groupThinkingTools}/>} address={remoteSelection} host={directory.hosts.find(h=>h.hostId===remoteSelection.hostId)!} scope={directory.scope} cache={viewCache} onClose={()=>{setRemoteSelection(undefined);setMobileView("sessions");}}/>}
+    {showFleet && <PageFrame section="machines"><FleetCabinet defaultHostId={selectedCreationHostId} onSelectedHostChange={setSelectedCreationHostId} onNewChat={openCreateSession} onOpenChat={(chat) => { goTo("chat"); selectSession(`${chat.harness}:${chat.nativeSessionId}`, chat.hostId); }} activityRows={activity.snapshot.confirmed} /></PageFrame>}
+    {remoteSelection&&directory.hosts.find(h=>h.hostId===remoteSelection.hostId)&&<RemoteSessionView key={JSON.stringify(remoteSelection)+cacheEpoch} groupWork={groupThinkingTools} renderMessage={(message,elapsedMs)=>!hasVisibleMessage(message,showReasoning,showTools)?null:serviceNoteLabel(message)?<ServiceNote label={serviceNoteLabel(message)!} message={message}/>:<CollapsibleMessage elapsedMs={elapsedMs} message={message} showReasoning={showReasoning} showTools={showTools} jsonRendering={jsonRendering} collapseLongMessages={collapseLongMessages} groupThinkingTools={groupThinkingTools}/>} address={remoteSelection} host={directory.hosts.find(h=>h.hostId===remoteSelection.hostId)!} scope={directory.scope} cache={viewCache} onClose={()=>{setRemoteSelection(undefined);setMobileView("sessions");}}/>}
     {workSection && <PageFrame section={workSection}>{workSection === "workflows" ? <WorkflowScreen /> : workSection === "logs" ? <LogsConsole /> : workSection === "questions" ? <HumanQuestionInbox request={api} /> : <ProgressScreen />}</PageFrame>}
     {showJobs && <PageFrame section="jobs"><JobsView jobs={jobs} loading={jobsLoading} error={jobsError} cancelWarnings={cancelWarnings} cancellingJobIds={cancellingJobIds} onRefresh={() => void loadJobs()} onCancel={(jobId) => void cancelJob(jobId)} /></PageFrame>}
     {showQuota && <PageFrame section="quota"><QuotaPanel /><JobCosts request={api} /><CodexQuotaSettings /></PageFrame>}
@@ -1477,63 +1461,52 @@ function App() {
       {activeSession?.hostId && !activeSession.remote && activeSession.meta?.humanStopHeld !== true && !remoteSelection && !showCreateSession &&
         detailAttributes["data-details-verified"]==="true" && detailAttributes["data-host-id"]===activeSession.hostId && detailAttributes["data-harness"]===activeSession.harness && detailAttributes["data-native-session-id"]===activeSession.id &&
         <AutopilotChoiceStatus key={JSON.stringify([activeSession.hostId,activeSession.harness,activeSession.id])} target={{hostId:activeSession.hostId,harness:activeSession.harness,sessionId:activeSession.id}}/>}
-      {cachedDetails&&<p className="cached-view-notice" role="status">Сохранённая переписка. Обновляем сообщения с сайта; отправка станет доступна после проверки соединения.</p>}
-      {!cachedDetails && ["chatgpt", "zai"].includes(activeSession?.harness || "") && (
-        detailsLoading || detailsHydrating || details?.history?.source === "live-cache"
-      ) && <p className="cached-view-notice" role="status">{details?.messages?.length
-        ? "Показываем сохранённую переписку; новые сообщения синхронизируются в фоне."
-        : "Подождите, загружаем историю этого чата и сохраняем её локально. Остальные чаты доступны."}</p>}
       {!detailsLoading && !cachedDetails && ["chatgpt", "zai"].includes(activeSession?.harness || "")
         && ["unavailable","unknown-draft"].includes(details?.history?.source||"")
-        && <p className="cached-view-notice" role="status">{details?.history?.source==="unknown-draft"?"Сообщения этого чата неизвестны. Неизвестно, было ли отправлено первое сообщение.":<>История этого чата ещё не сохранена или сайт недоступен. <button type="button" onClick={()=>activeKey&&void loadDetails(activeKey)}>Обновить</button></>}</p>}
+        && <ChatRead failure={details?.history?.source==='unknown-draft'?'Отправка первого сообщения не подтверждена.':'История чата недоступна.'} retry={()=>activeKey && void loadDetails(activeKey)}/>}
       <ChatHeader data={{showCreateSession, activeSession, showSessionList, loading, detailsLoading, detailsHydrating, setListSettings, setMobileView, setLayoutField, SHOW_DEBUG_TIMINGS, sessionsTimingMs, activeKey, latestTimingMs, hydrateTimingMs, remoteSelection, workTargetHosts, directory, layout, chatMenuContent, loadSessions, loadDetails, dedicatedSection, showInspector, setSessionSettingsReturn, setShowInspector}} />
-      {activeSession?.needsPermission && !remoteSelection && !showCreateSession && <NativePermissionStrip key={JSON.stringify([activeSession.hostId,activeSession.harness,activeSession.id,activeSession.permissionDetails?.id])} session={activeSession} onRefresh={()=>{void loadSessions();if(activeKey)void loadDetails(activeKey,false);}}/>}
-
       {automationSettings && <AutomationSettingsDialog data={{automationSettings, automationDialogRef, setAutomationSettings, setShowProjects, sessionAutostart, autopilotSession, activeSession, activeHarnessSupportsAutocontinue, activeHarnessSupportsAutopilot, openSessionInspector, settings: {...automation, saveAutopilotPolicy, toggleGlobalContinuation, toggleContinuationHarness}}} />}
       {!!details?.children?.length && <details className="subagents-panel"><summary>Субагенты <span>{details.children.length}</span></summary><div className="subagents-list">{details.children.map((child) => <button className="subagent-row" key={keyOf(child)} onClick={() => { selectSession(keyOf(child)); setMobileView("chat"); }}><span className={`status-dot status-${statusClass(child.status)}`} /><span><strong>{child.title || child.id}</strong><small>{typeof child.meta?.agentRole === "string" ? child.meta.agentRole : statusLabel(child.status)} · {child.id}</small></span></button>)}</div></details>}
       {!showCreateSession && <div className="chat-scroll" ref={chatScrollRef} onScroll={handleChatScroll}
         onWheel={event=>{if(event.deltaY<0&&event.currentTarget.scrollTop===0)readOlderLocalPage();}}>
-        <div className="message-column" role="log" aria-live="polite" aria-relevant="additions text" aria-label="Переписка">
-          {detailsLoading && !details && <div className="session-loading-chat" aria-live="polite"><div className="session-loading-orbit"><span /><span /><span /></div><strong>Загружаю свежие сообщения</strong><small>Начинаем с последних ходов; остальным BezHarness можно пользоваться дальше.</small></div>}
-          {!detailsLoading && !details && (loading && !activeSession
-            ? <div className="session-loading-chat" role="status" aria-live="polite"><div className="session-loading-orbit"><span /><span /><span /></div><strong>Загружаю сессии</strong><small>Собираю список сессий и машин: сохранённые данные открываются сразу, свежие подтягиваются в фоне.</small></div>
-            : <div className="empty-chat">{detailsError
-            ? <><strong>{sessionDetailsErrorText(detailsError)?.reason}</strong><br />{sessionDetailsErrorText(detailsError)?.hint}</>
-            : activeKey ? "Выберите сессию, чтобы открыть переписку." : <><strong>{currentPage?.total === 0 ? (hasSessionFilters ? "Не нашли чаты по этим фильтрам" : "Пока нет чатов") : "Выберите чат или начните новый"}</strong><EmptyChatActions filtered={hasSessionFilters} onCreate={openCreateSession} onShowAll={clearSessionFilters}/></>}</div>)}
-          {detailsHydrating && details && <div className="history-loading-banner"><span className="inline-loading-dot" /> Последние {formatLoadTiming(latestTimingMs)} · подгружаю историю и метрики…</div>}
-          {!detailsLoading&&!detailsHydrating&&!cachedDetails&&!detailsFullVerified&&detailsVerified&&activeKey&&detailTarget&&sameLocalDetail(details,pinnedHost(detailPin.current,activeKey,directory.scope),detailTarget.harness,detailTarget.id)&&!currentLocalTranscript&&<p role="status" className="cached-view-notice">История загружена не полностью. Выберите сессию ещё раз для повторной загрузки.</p>}
+        <div className="message-column" role="log" aria-busy={detailsHydrating} aria-live="polite" aria-relevant="additions text" aria-label="Переписка">
+          {!details && detailsError && <ChatOpenProblem error={detailsError} onRetry={()=>linkedLocalKey ? void loadDetails(linkedLocalKey) : void loadSessions()}/>}
+          {!details && !detailsError && activeKey && <ChatRead key={activeKey} retry={()=>linkedLocalKey ? void loadDetails(linkedLocalKey) : void loadSessions()}/>}
+          {!details && !detailsError && !activeKey && <ChatWelcome entries={visibleSessionEntries} total={currentPage?.total} filtered={hasSessionFilters} onCreate={openCreateSession} onShowAll={clearSessionFilters} onOpen={openListed}/>}
+          {detailsHydrating && details && !details.messages.length && activeKey && <ChatRead retry={()=>void loadDetails(activeKey)}/>}
+          {!detailsLoading&&!detailsHydrating&&!cachedDetails&&!detailsFullVerified&&detailsVerified&&activeKey&&detailTarget&&sameLocalDetail(details,pinnedHost(detailPin.current,activeKey,directory.scope),detailTarget.harness,detailTarget.id)&&!currentLocalTranscript&&<p role="status" className="cached-view-notice">История загружена не полностью. <button type="button" onClick={()=>void loadDetails(activeKey)}>Повторить</button></p>}
           {currentLocalTranscript?.order==="latest"&&currentLocalTranscript.nextCursor&&<button type="button" className="quiet-button" disabled={localTranscriptLoading} onClick={()=>readOlderLocalPage()}>Загрузить более ранние события</button>}
-          {localTranscriptAddress&&!sessionHistoryKnownEmpty&&<div className="local-transcript-controls"><button type="button" className="quiet-button" disabled={localTranscriptLoading} onClick={()=>void readLocalTranscript()}>Обновить историю</button>{localTranscriptLoading&&<span role="status">Загружаю историю сессии…</span>}</div>}
+          {localTranscriptAddress&&!sessionHistoryKnownEmpty&&!detailsError&&<div className="local-transcript-controls"><button type="button" className="quiet-button" disabled={localTranscriptLoading} onClick={()=>void readLocalTranscript()}>Обновить историю</button>{localTranscriptLoading&&<span role="status">Загружаю историю сессии…</span>}</div>}
           {!detailsLoading&&sessionHistoryKnownEmpty&&<p className="empty-chat" role="status">Сессия пока пустая. Сообщений ещё нет.</p>}
           <HistoryRoleWarning count={currentLocalTranscript?.unknownRoleCount}/>
-          {localTranscriptError&&!sessionHistoryKnownEmpty&&<p role="alert" className="remote-chat-error">{localTranscriptError}</p>}
+          {localTranscriptError&&!sessionHistoryKnownEmpty&&!detailsError&&<p role="alert" className="remote-chat-error">{localTranscriptError}</p>}
           {linkedTurnId&&turnFocusKey&&currentLocalTranscript&&firstEventIndexForTurn(currentLocalTranscript.events,linkedTurnId)===undefined&&<p role="status">{currentLocalTranscript.nextCursor?(turnFocusExhausted?"Связанное сообщение пока не найдено. Загрузите следующую страницу истории.":"Ищу точное сообщение по ссылке…"):currentLocalTranscript.complete?"Связанное сообщение не найдено в истории этой сессии.":"История продолжается; точное сообщение пока не найдено. Загрузите следующую страницу истории."}</p>}
-          {currentLocalTranscript ? currentLocalTranscript.events.map((event,index)=>{
-            const {message,attribution,visualRole}=integratorEventDisplay(event);
+          {currentLocalTranscript ? turnRows(currentLocalTranscript.events.map(event=>({...integratorEventDisplay(event),event})),groupThinkingTools).map(({message,attribution,visualRole,event,elapsedMs},index)=>{
             if(!hasVisibleMessage(message,showReasoning,showTools))return null;
             const noteLabel=serviceNoteLabel(message);
             const transcriptCaption = modelCaption(message);
-            return <article className={`message ${visualRole}`} key={message.id??index} data-turn-id={event.turnId} data-event-id={event.eventId}><div className="message-meta"><span>{attribution}</span><time>{formatTime(message.timestamp||"")}</time>{transcriptCaption && <span className="message-model" title={transcriptCaption.full}>{transcriptCaption.short}</span>}</div>{noteLabel?<ServiceNote label={noteLabel} message={message}/>:<CollapsibleMessage message={message} showReasoning={showReasoning} showTools={showTools} jsonRendering={jsonRendering} collapseLongMessages={collapseLongMessages} groupThinkingTools={groupThinkingTools}/>}</article>;
-          }) : groupSessionMessages(chatDelivery.messages).map((group, groupIndex, groups) => {
+            return <article className={`message ${visualRole}`} key={message.id??index} data-turn-id={event.turnId} data-event-id={event.eventId}><div className="message-meta" tabIndex={0}><span>{attribution}</span><time>{formatTime(message.timestamp||"")}</time>{transcriptCaption && <span className="message-model" title={transcriptCaption.full}>{transcriptCaption.short}</span>}</div>{noteLabel?<ServiceNote label={noteLabel} message={message}/>:<CollapsibleMessage elapsedMs={elapsedMs} message={message} showReasoning={showReasoning} showTools={showTools} jsonRendering={jsonRendering} collapseLongMessages={collapseLongMessages} groupThinkingTools={groupThinkingTools}/>}</article>;
+          }) : groupSessionMessages(turnRows(chatDelivery.messages.map(message=>({message})),groupThinkingTools).map(r=>({...r.message,elapsedMs:r.elapsedMs}))).map((group, groupIndex, groups) => {
             const visible = joinAssistantTurnMessages(group.messages.filter((message) => hasVisibleMessage(message, showReasoning, showTools)), (message) => Boolean(serviceNoteLabel(message)));
             if (visible.length === 0) return null;
             const isLastAssistant = group.role === "assistant" && groupIndex === groups.length - 1;
             const groupCaption = modelCaption(visible[0], group.timestamp);
-            return <article className={`message ${group.role}`} key={group.id}><div className="message-meta"><span>{group.role === "user" ? "Вы" : group.role === "tool" ? "Инструмент" : "Агент"}</span><time>{formatTime(group.timestamp || "")}</time>{groupCaption && <span className="message-model" title={groupCaption.full}>{groupCaption.short}</span>}</div>{visible.map((message, index) => {
+            return <article className={`message ${group.role}`} key={group.id}><div className="message-meta" tabIndex={0}><span>{group.role === "user" ? "Вы" : group.role === "tool" ? "Инструмент" : "Агент"}</span><time>{formatTime(group.timestamp || "")}</time>{groupCaption && <span className="message-model" title={groupCaption.full}>{groupCaption.short}</span>}</div>{visible.map((message, index) => {
               const noteLabel = serviceNoteLabel(message);
-              return noteLabel ? <ServiceNote key={message.id} label={noteLabel} message={message} /> : <CollapsibleMessage key={message.id} message={message} showReasoning={showReasoning} showTools={showTools} jsonRendering={jsonRendering} collapseLongMessages={collapseLongMessages} groupThinkingTools={groupThinkingTools} forceExpanded={isLastAssistant && index === visible.length - 1} />;
+              return noteLabel ? <ServiceNote key={message.id} label={noteLabel} message={message} /> : <CollapsibleMessage key={message.id} message={message} showReasoning={showReasoning} showTools={showTools} jsonRendering={jsonRendering} collapseLongMessages={collapseLongMessages} groupThinkingTools={groupThinkingTools} elapsedMs={(message as SessionMessage & {elapsedMs?:number}).elapsedMs} forceExpanded={isLastAssistant && index === visible.length - 1} />;
             })}</article>;
           })}
           {currentLocalTranscript?.nextCursor&&currentLocalTranscript.order!=="latest"&&<button type="button" className="quiet-button" disabled={localTranscriptLoading} onClick={()=>void readLocalTranscript(currentLocalTranscript.nextCursor??undefined)}>Загрузить следующую страницу истории</button>}
         </div>
       </div>}
       {!showCreateSession && showScrollToLatest && <button className="scroll-latest" aria-label="Прокрутить к последним" onClick={scrollToBottom}>↓</button>}
+      {activeSession?.needsPermission && !remoteSelection && !showCreateSession && <NativePermissionStrip key={JSON.stringify([activeSession.hostId,activeSession.harness,activeSession.id,activeSession.permissionDetails?.id])} session={activeSession} onRefresh={()=>{void loadSessions();if(activeKey)void loadDetails(activeKey,false);}}/>}
       {!dedicatedSection && <ComposerStack data={{
         goalAllowed, goalCommandUnavailable, outbox, dismissOutboxEntry, checkOutboxEntry, currentLocalTranscript, detailsVerified,
         cachedDetails, details, activeKey, activeSession, sending, activeOutbox, scopedOutbox,
         creation, sessionActivity, runningSince, cancellingOutbox, messageDispatcherRef, harnessAdapters, steerOutboxEntry,
         deleteOutboxEntry, editOutboxEntry, retryOutboxEntry, queueEdit, cancelQueueEdit, queueEditError, createNewSession,
-        submitComposerGoal, isResumeMode, runAction, sendMessage, directory, setFleetCreationMode, setShowFleet,
+        submitComposerGoal, isResumeMode, runAction, sendMessage, directory, setShowFleet,
         supportsImages, readOnlySession, imageInputRef, setAttachmentMenuOpen, uploadImages, supportsFiles, fileInputRef,
         attachmentMenuOpen, imageUploading, nativeGoalAllowed, openNativeGoal, attachmentControlRef, openCreateSession, effectiveDeliveryMode,
         deliveryMenuOpen, setDeliveryMenuOpen, deliveryModeChoice, composerImages, imageError, setComposerImages, archivedSession,

@@ -108,23 +108,9 @@ pub(in super::super) fn registered_corpus_with_limit(
     let grants = policy.list_grants(db, identity, instance)?;
     // Over the bound, keep the newest registrations: a session started outside
     // herder is registered last and must not fall off the page.
-    let mut stmt = db.prepare("SELECT b.session_ref,b.native_session_id FROM session_bindings b JOIN lineage l ON l.session_ref=b.session_ref JOIN humanstop_sessions h ON h.session_ref=b.session_ref WHERE l.creator_ref=?1 AND b.node_ref=?2 AND b.instance_id=?3 AND h.authority_generation=?4 ORDER BY b.rowid DESC LIMIT ?5")
-        .map_err(|_| "scope_unavailable")?;
-    let candidates = stmt
-        .query_map(
-            params![
-                policy.principal.0,
-                instance.node.0,
-                instance.instance_id,
-                policy.generation,
-                (limit + 1) as i64
-            ],
-            |r| Ok((SessionRef(r.get(0)?), r.get::<_, String>(1)?)),
-        )
-        .map_err(|_| "scope_unavailable")?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|_| "scope_unavailable")?;
-    let truncated = candidates.len() > limit;
+    let (candidates,truncated) = herder::rag::scope::registered_candidates(
+        db,&policy.principal.0,instance,&policy.generation,limit
+    ).map_err(|_|"scope_unavailable")?;
     let mut mine = mine
         .map(|caller| {
             db.prepare(
@@ -135,7 +121,7 @@ pub(in super::super) fn registered_corpus_with_limit(
         .transpose()
         .map_err(|_| "scope_unavailable")?;
     let mut sessions = Vec::new();
-    for (session, native) in candidates.into_iter().take(limit) {
+    for (session, native) in candidates {
         if let Some((caller, stmt)) = mine.as_mut() {
             let raw: Option<String> = stmt
                 .query_row(

@@ -5,6 +5,16 @@ mod channels;
 pub mod inventory;
 pub(crate) mod login;
 pub(super) mod native;
+mod own_limit;
+pub mod native_questions;
+pub(crate) mod private_questions;
+#[path = "worker/native_stream.rs"]
+pub mod native_stream;
+#[cfg(unix)]
+#[path = "worker/owner_ipc.rs"]
+pub mod owner_ipc;
+#[path = "worker/owner_binding.rs"]
+pub mod owner_binding;
 mod span;
 mod times;
 mod web;

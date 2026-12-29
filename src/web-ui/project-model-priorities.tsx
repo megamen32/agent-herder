@@ -34,13 +34,14 @@ export function updateProjectParallel(settings: WorkerModelsSettings, project: s
 
 export function useProjectParallelSettings() {
   const [settings, setSettings] = React.useState<WorkerModelsSettings>();
+  const [known, setKnown] = React.useState<Record<string, { folder?: string | null }>>({});
   const [saving, setSaving] = React.useState(false);
   React.useEffect(() => {
     let active = true;
     void fetch("/api/settings/worker-models").then(async response => {
       if (!response.ok) throw new Error("worker models unavailable");
       const answer = await response.json();
-      if (active) setSettings(answer.models);
+      if (active) { setSettings(answer.models); setKnown(answer.knownProjects ?? {}); }
     }).catch(() => {});
     return () => { active = false; };
   }, []);
@@ -57,7 +58,11 @@ export function useProjectParallelSettings() {
       return next;
     });
   }, []);
+  const lists: KnownProjectList[] = Object.entries({ ...known, ...(settings?.projects ?? {}) })
+    .map(([name, item]) => ({ name, folder: typeof item?.folder === "string" && item.folder.trim() ? item.folder : known[name]?.folder ?? null }));
   return {
+    lists,
+    common: settings?.parallel ?? 5,
     parallel: (project: string) => projectParallelValue(settings, project),
     hasOwn: (project: string) => settings?.projects?.[project]?.parallel !== undefined,
     update,
@@ -100,6 +105,68 @@ function pluralCount(count: number, one: string, few: string, many: string): str
 
 export function chatCountLabel(count: number): string {
   return count + " " + pluralCount(count, "чат", "чата", "чатов");
+}
+
+/** A shared list of items and the folder it works in. */
+export type KnownProjectList = { name: string; folder?: string | null };
+/** One chat, reduced to its folder and its last activity. */
+export type ChatFolderFact = { cwd: string; lastActivity: string };
+/** One row of the list of the projects. */
+export type ProjectRow = { project: string; name: string; lists: string[]; chatCount: number; lastActivity: string; hasRule: boolean };
+
+const trimFolder = (path: string) => path.trim().replace(/\/+$/, "");
+const holds = (folder: string, cwd: string) => cwd === folder || cwd.startsWith(`${folder}/`);
+const time = (iso: string) => { const value = Date.parse(iso); return Number.isFinite(value) ? value : 0; };
+
+/**
+ * The projects the herder knows: the folders of the own rules, of the shared
+ * lists and of the chats, once each. A chat belongs to the deepest folder that
+ * holds it; a chat outside every known folder makes its folder a project.
+ */
+export function projectRows({ ruleFolders, lists, chats, aliases = {} }: {
+  ruleFolders: string[];
+  lists: KnownProjectList[];
+  chats: ChatFolderFact[];
+  aliases?: Record<string, string[]>;
+}): ProjectRow[] {
+  const rules = new Set(ruleFolders.map(trimFolder).filter(Boolean));
+  const folders = new Set([...rules, ...lists.map((list) => trimFolder(list.folder ?? "")).filter(Boolean)]);
+  const cwds = chats.map((chat) => ({ ...chat, cwd: trimFolder(chat.cwd) })).filter((chat) => chat.cwd);
+  for (const chat of cwds) if (![...folders].some((folder) => holds(folder, chat.cwd))) folders.add(chat.cwd);
+  const owner = (cwd: string) => [...folders].filter((folder) => holds(folder, cwd)).sort((a, b) => b.length - a.length)[0];
+  return [...folders].map((project) => {
+    const own = cwds.filter((chat) => owner(chat.cwd) === project);
+    const names = lists.filter((list) => trimFolder(list.folder ?? "") === project).map((list) => list.name);
+    const alias = (aliases[project] ?? []).map((item) => item.trim()).find(Boolean);
+    const lastActivity = own.reduce((last, chat) => time(chat.lastActivity) > time(last) ? chat.lastActivity : last, "");
+    return {
+      project,
+      name: names.join(", ") || alias || project.split("/").filter(Boolean).pop() || project,
+      lists: names,
+      chatCount: own.length,
+      lastActivity,
+      hasRule: rules.has(project),
+    };
+  }).sort((a, b) => time(b.lastActivity) - time(a.lastActivity) || b.chatCount - a.chatCount || a.name.localeCompare(b.name, "ru"));
+}
+
+/** The muted line of a project row: «3 чата · 5 минут назад»; nothing while the chats are not known. */
+export function projectRowSub(chatCount: number, when: string, known = true): string {
+  if (!known) return "";
+  return chatCount > 0 ? [chatCountLabel(chatCount), when].filter(Boolean).join(" · ") : "Нет недавних чатов";
+}
+
+/** The muted line of the row of the common rules. */
+export function commonRulesText(environments: string[], parallel: number): string {
+  const list = environments.length > 0 ? environments.join(", ") : "Ни одна среда не разрешена";
+  return `${list} · до ${parallel} ${pluralCount(parallel, "дела", "дел", "дел")} одновременно`;
+}
+
+/** The one sentence of a failed load: the reason once, one full stop. */
+export function projectsLoadNotice(error: string): string {
+  const reason = error.trim().replace(/[.\s]+$/, "");
+  const tail = /обновите страницу/i.test(reason) ? "" : " Обновите страницу.";
+  return `Правила проектов не загрузились, поэтому их пока нельзя менять: ${reason}.${tail}`;
 }
 
 /** Priority references only: the model catalog and project permissions stay authoritative. */

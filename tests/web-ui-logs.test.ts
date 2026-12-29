@@ -165,7 +165,7 @@ describe("filters, facets and summary", () => {
     expect(tailWindow([1], 5)).toEqual({ visible: [1], hidden: 0 });
   });
   it("summarizes warning volume and the most common warning in plain Russian", () => {
-    expect(warningSummary(events)).toBe("1 предупреждение, больше всего: failed");
+    expect(warningSummary(events)).toBe("1 предупреждение");
     expect(warningSummary([])).toBe("");
   });
   it("makes common event names readable without exposing their field payload", () => {

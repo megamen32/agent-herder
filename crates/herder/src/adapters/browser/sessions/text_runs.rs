@@ -10,7 +10,7 @@ use crate::application::text_commands::{
     ledger::{self as book, Action, Record, Sent},
     output::{self, Outcome},
     pace::{self, Gate, Site},
-    turn::{self, Author, Message, Next},
+    turn::{self, Author, Message, Next, RememberedAsk},
     wrap,
 };
 use std::path::{Path, PathBuf};
@@ -24,9 +24,21 @@ const ATTEMPTS: u32 = 5;
 /// How long a stop by the site lasts before herder tries again, in seconds.
 const STOP_S: u64 = 1_800;
 
+#[derive(Debug, PartialEq, Eq)]
+enum ReadFailure { Forget, Reopen, LookLater }
+
+fn read_failure(error: RpcError, healthy: bool) -> ReadFailure {
+    match (error, healthy) {
+        (RpcError::Missing | RpcError::Unavailable, false) => ReadFailure::Reopen,
+        (RpcError::Missing, true) => ReadFailure::Forget,
+        _ => ReadFailure::LookLater,
+    }
+}
+
 /// One chat whose turn works.
 pub(in crate::adapters::browser) struct TextRun {
     session: String,
+    read_s: u64,
     next_look: Instant,
     job: Option<(String, tokio::task::JoinHandle<Result<Reply, String>>)>,
     failures: u32,
@@ -100,6 +112,29 @@ fn ledger_path(config: &Config) -> PathBuf {
     text_run::ledger_path(&config.home, config.provider.name(), &config.scope)
 }
 
+fn save_working(path: &Path, ledger: &Ledger) {
+    if text_run::save(path, ledger).is_err() {
+        crate::adapters::chatgpt::diag_emit("text commands: could not save working chats");
+    }
+}
+
+fn kept(config: &Config) -> std::collections::BTreeMap<String, (String, u64)> {
+    if config.provider != Provider::ChatGpt { return Default::default(); }
+    let path = ledger_path(config);
+    let mut ledger = text_run::load(&path);
+    let before = ledger.working.len();
+    ledger.expire(now_s());
+    if before != ledger.working.len() { save_working(&path, &ledger); }
+    ledger.working
+}
+
+pub(super) fn restore(config: &Config) -> std::collections::HashMap<String, TextRun> {
+    let next_look = Instant::now();
+    kept(config).into_iter().map(|(remote, (session, read_s))| {
+        (remote, TextRun { session, read_s, next_look, job: None, failures: 0 })
+    }).collect()
+}
+
 fn site(ledger: &Ledger) -> Site {
     match &ledger.stopped {
         Some((reason, at)) if reason == "captcha" && now_s() < at + STOP_S => Site::Captcha,
@@ -109,26 +144,55 @@ fn site(ledger: &Ledger) -> Site {
 }
 
 impl Sessions {
+    pub(in crate::adapters::browser) fn kept_text_runs(config: &Config) -> bool {
+        !kept(config).is_empty()
+    }
+
+    fn keep_text_run(&mut self, config: &Config, remote: &str, session: &str, delay: Duration) {
+        let read_s = now_s();
+        let run = self.text_runs.entry(remote.to_owned()).or_insert_with(|| TextRun {
+            session: session.to_owned(), read_s, next_look: Instant::now() + delay, job: None, failures: 0,
+        });
+        run.read_s = read_s;
+        let path = ledger_path(config);
+        let mut ledger = text_run::load(&path);
+        ledger.working.insert(remote.to_owned(), (run.session.clone(), read_s));
+        save_working(&path, &ledger);
+    }
+
+    fn forget_text_run(&mut self, config: &Config, remote: &str) {
+        if self.text_runs.remove(remote).is_none() { return; }
+        let path = ledger_path(config);
+        let mut ledger = text_run::load(&path);
+        ledger.working.remove(remote);
+        ledger.asks.remove(remote);
+        save_working(&path, &ledger);
+    }
+
     /// A read of `remote` found these rows: whether its turn still works, kept so the tick takes it up.
     pub(super) fn note_text_run(&mut self, config: &Config, remote: &str, session: &str, rows: &Value) -> bool {
         if config.provider != Provider::ChatGpt {
             return false;
         }
-        let next = turn::next(&messages(rows));
+        let parsed = messages(rows);
+        let path = ledger_path(config);
+        let mut ledger = text_run::load(&path);
+        if let Some((ask_id, asked)) = parsed.iter().rev().find_map(|m| (m.author == Author::User).then(|| crate::application::text_commands::ask::asked(m.text).map(|asked| (m.id, asked))).flatten()) {
+            if ledger.asks.get(remote).is_none_or(|old| old.id != ask_id) && self.text_runs.contains_key(remote) {
+                ledger.asks.insert(remote.to_owned(), RememberedAsk { id: ask_id.to_owned(), target: asked.target, rounds: 0 });
+                save_working(&path, &ledger);
+            }
+        }
+        let next = turn::next(&parsed, ledger.asks.get(remote));
         if next == Next::Incomplete {
             return self.text_runs.contains_key(remote);
         }
         let works = next.works();
         if works {
             observed::record(config, remote, BrowserActivity::Busy, observed::Kind::Observed);
-            self.text_runs.entry(remote.to_owned()).or_insert_with(|| TextRun {
-                session: session.to_owned(),
-                next_look: Instant::now(),
-                job: None,
-                failures: 0,
-            });
+            self.keep_text_run(config, remote, session, Duration::ZERO);
         } else if self.text_runs.get(remote).is_some_and(|run| run.job.is_none()) {
-            self.text_runs.remove(remote);
+            self.forget_text_run(config, remote);
             if next == Next::End {
                 observed::record(config, remote, BrowserActivity::Idle, observed::Kind::Observed);
             }
@@ -138,11 +202,11 @@ impl Sessions {
 
     /// A message that turns the commands on, or herder's own answer in such a chat, was sent: the chat is watched from
     /// now on, so its status does not read as idle before the first read of the answer.
-    pub(super) fn expect_text_run(&mut self, remote: &str, session: &str, text: &str) {
+    pub(super) fn expect_text_run(&mut self, config: &Config, remote: &str, session: &str, text: &str) {
         use crate::application::text_commands::{ask::asked, output::{is_output, is_reminder}};
-        if asked(text).is_some() || is_output(text) || is_reminder(text) {
-            let run = TextRun { session: session.to_owned(), next_look: Instant::now() + LOOK, job: None, failures: 0 };
-            self.text_runs.entry(remote.to_owned()).or_insert(run);
+        if config.provider == Provider::ChatGpt && !self.text_running(remote)
+            && (asked(text).is_some() || is_output(text) || is_reminder(text)) {
+            self.keep_text_run(config, remote, session, LOOK);
         }
     }
 
@@ -163,18 +227,32 @@ impl Sessions {
         !self.text_runs.is_empty()
     }
 
-    /// One look at every chat whose time has come.
-    pub(in crate::adapters::browser) async fn step_text_runs(&mut self, config: &Config) {
+    /// Stop this pass if the runner needs to replace the anchor.
+    pub(in crate::adapters::browser) async fn step_text_runs(&mut self, config: &Config) -> Result<(), RpcError> {
         let now = Instant::now();
         let due: Vec<String> = self.text_runs.iter().filter(|(_, run)| run.next_look <= now).map(|(remote, _)| remote.clone()).collect();
         if due.is_empty() {
-            return;
+            return Ok(());
         }
         let settings = text_run::settings();
         let path = ledger_path(config);
         for remote in due {
-            Box::pin(self.step_text_run(config, &settings, &path, &remote)).await;
+            let Err(error) = Box::pin(self.step_text_run(config, &settings, &path, &remote)).await else { continue };
+            self.look_later(&remote, LOOK * 3);
+            if !matches!(error, RpcError::Missing | RpcError::Unavailable) { continue; }
+            let anchor = Box::pin(self.verify_anchor(config)).await;
+            match read_failure(error, anchor.is_ok()) {
+                ReadFailure::Reopen => return anchor,
+                ReadFailure::LookLater => (),
+                ReadFailure::Forget => {
+                    // The first miss may have been a lost tab identity. Confirm it on the verified anchor.
+                    if let Err(RpcError::Missing) = Box::pin(self.step_text_run(config, &settings, &path, &remote)).await {
+                        self.forget_text_run(config, &remote);
+                    }
+                }
+            }
         }
+        Ok(())
     }
 
     fn look_later(&mut self, remote: &str, after: Duration) {
@@ -183,13 +261,17 @@ impl Sessions {
         }
     }
 
-    async fn step_text_run(&mut self, config: &Config, settings: &Settings, path: &Path, remote: &str) {
-        let Some(run) = self.text_runs.get_mut(remote) else { return };
+    async fn step_text_run(&mut self, config: &Config, settings: &Settings, path: &Path, remote: &str) -> Result<(), RpcError> {
+        let Some(run) = self.text_runs.get_mut(remote) else { return Ok(()) };
+        if Ledger::expired(run.read_s, now_s()) {
+            self.forget_text_run(config, remote);
+            return Ok(());
+        }
         if let Some((key, job)) = run.job.take() {
             if !job.is_finished() {
                 run.job = Some((key, job));
                 run.next_look = Instant::now() + LOOK;
-                return;
+                return Ok(());
             }
             let reply = job.await.unwrap_or_else(|error| Err(error.to_string()));
             let failed = reply.is_err();
@@ -204,18 +286,20 @@ impl Sessions {
             }
         }
         let session = run.session.clone();
-        let rows = match self.read_messages_for_remote(config, (remote, remote), &session, turn::READ_LIMIT).await {
-            Ok(rows) => rows,
-            Err(_) => return self.look_later(remote, LOOK * 3),
-        };
-        let messages = messages(&rows);
-        let next = turn::next(&messages);
+        let rows = self.read_messages_for_remote(config, (remote, remote), &session, turn::READ_LIMIT).await?;
+        self.advance_text_run(config, settings, path, remote, &session, &rows).await;
+        Ok(())
+    }
+
+    async fn advance_text_run(&mut self, config: &Config, settings: &Settings, path: &Path, remote: &str, session: &str, rows: &Value) {
+        let messages = messages(rows);
         let mut ledger = text_run::load(path).trimmed(now_s());
+        let next = turn::next(&messages, ledger.asks.get(remote));
         match next {
             Next::Run { key, script, target } => match book::action(ledger.blocks.get(key)) {
-                Action::Start | Action::Read { .. } => {
-                    let task = match ledger.blocks.get(key) {
-                        Some(Record::Started { task }) => task.clone(),
+                action @ (Action::Start | Action::Read { .. }) => {
+                    let task = match action {
+                        Action::Read { task } => task.map(str::to_owned),
                         _ => {
                             // Kept before the host is asked: a restart in between reads the block, never starts it anew.
                             ledger.blocks.insert(key.to_owned(), Record::Started { task: None });
@@ -235,7 +319,7 @@ impl Sessions {
                 }
                 Action::Send { message } => {
                     let message = message.to_owned();
-                    self.send_text(config, settings, path, ledger, remote, &session, key, &message).await;
+                    self.send_text(config, settings, path, ledger, remote, session, key, &message).await;
                 }
                 Action::Nothing => self.look_later(remote, LOOK),
             },
@@ -250,12 +334,10 @@ impl Sessions {
                     Action::Send { message } => message.to_owned(),
                     _ => return self.look_later(remote, LOOK),
                 };
-                self.send_text(config, settings, path, ledger, remote, &session, &key, &message).await;
+                self.send_text(config, settings, path, ledger, remote, session, &key, &message).await;
             }
             Next::Wait | Next::Incomplete => self.look_later(remote, LOOK),
-            Next::End | Next::Off => {
-                self.text_runs.remove(remote);
-            }
+            Next::End | Next::Off => self.forget_text_run(config, remote),
         }
     }
 
@@ -287,6 +369,11 @@ impl Sessions {
         if outcome == Sent::Delivered {
             ledger.sent_s.push(now);
             ledger.stopped = None;
+            if reminder.is_none() {
+                if let Some(ask) = ledger.asks.get_mut(remote) {
+                    ask.rounds += 1;
+                }
+            }
         }
         if let Some(answer) = reminder && outcome == Sent::Delivered {
             ledger.reminded.push(answer.to_owned());
@@ -306,6 +393,21 @@ impl Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_only_a_missing_chat_on_a_healthy_anchor_is_forgotten() {
+        use ReadFailure::*;
+        for (error, healthy, expected) in [
+            (RpcError::Missing, false, Reopen),
+            (RpcError::Unavailable, false, Reopen),
+            (RpcError::Missing, true, Forget),
+            (RpcError::Unavailable, true, LookLater),
+            (RpcError::Busy, false, LookLater),
+            (RpcError::Identity, true, LookLater),
+        ] {
+            assert_eq!(read_failure(error, healthy), expected, "{error:?}, healthy={healthy}");
+        }
+    }
 
     #[test]
     fn table_the_rows_of_a_read_become_messages() {

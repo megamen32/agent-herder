@@ -119,5 +119,50 @@ class Installer(unittest.TestCase):
             self.assertEqual(recorded, hashlib.sha256(stable).hexdigest())
 
 
+class MacReleaseInstaller(unittest.TestCase):
+    def test_exact_source_mac_bundle_and_stale_release_preservation(self):
+        target="aarch64-apple-darwin"
+        sha="a"*40
+        newer="b"*40
+        with tempfile.TemporaryDirectory() as directory:
+            tmp=Path(directory)
+            home=tmp/"home"
+            out=tmp/"releases/download/dev"
+            out.mkdir(parents=True)
+            fake=tmp/"tools"
+            fake.mkdir()
+            uname=fake/"uname"
+            uname.write_text("#!/bin/sh\ncase \"$1\" in -s) echo Darwin;; -m) echo arm64;; *) exit 1;; esac\n")
+            uname.chmod(0o755)
+            binaries=tmp/"bin"; binaries.mkdir()
+            (binaries/"herder-http").write_text("#!/bin/sh\necho fixture\n")
+            web=tmp/"web";web.mkdir()
+            (web/"index.html").write_text("fixture")
+            m.pack(binaries,web,"dev-a",sha,out)  # Linux release publishes canonical source marker.
+            m.pack(binaries,web,"dev-a",sha,out,target=target)
+            self.assertTrue((out/m.bundle_name(target,sha)).is_file())
+            self.assertEqual((out/"SOURCE_SHA").read_text().strip(),sha)
+
+            def install(*args,ok=True):
+                result=subprocess.run(["sh",str(ROOT/"scripts/install.sh"),*args],
+                    capture_output=True,text=True,env={"PATH":str(fake)+":"+os.environ["PATH"],
+                    "HOME":str(tmp),"AGENT_HERDER_HOME":str(home),
+                    "AGENT_HERDER_RELEASES_URL":f"file://{tmp}/releases"})
+                self.assertEqual(result.returncode==0,ok,result.stdout+result.stderr)
+                return result.stdout+result.stderr
+            install("--channel","dev")
+            self.assertEqual((home/"current/SOURCE_SHA").read_text().strip(),sha)
+            # New Linux release, only the old Mac asset exists: no stale install.
+            m.pack(binaries,web,"dev-b",newer,out)
+            self.assertIn("cannot download",install(ok=False))
+            self.assertEqual((home/"current/SOURCE_SHA").read_text().strip(),sha)
+            m.pack(binaries,web,"dev-b",newer,out,target=target)
+            install()
+            self.assertEqual((home/"current/SOURCE_SHA").read_text().strip(),newer)
+            install("--rollback")
+            self.assertEqual((home/"current/SOURCE_SHA").read_text().strip(),sha)
+            self.assertEqual([p.name for p in home.glob(".*")],[])
+
+
 if __name__ == "__main__":
     unittest.main()
