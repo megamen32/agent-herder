@@ -4,7 +4,7 @@
 //! an answer. Detached workers cannot mint a VerifiedPrincipal from this data.
 use crate::{auth::identity::VerifiedPrincipal,domain::address::InstanceRef};
 use serde::{Deserialize,Serialize};
-use std::process::Command;
+use std::{path::Path,process::Command};
 
 pub const OWNER_BINDING_ENV:&str="HERDER_CLAUDE_QUESTION_OWNER_BINDING";
 const MAX_BINDING:usize=2048;
@@ -64,6 +64,19 @@ impl OwnerLaunchBinding{
     }
 }
 
+/// The programs that hold the detached Claude worker, so the only ones that may get the owner metadata.
+pub fn native_worker(executable:&Path)->bool{
+    matches!(executable.file_name().and_then(|name|name.to_str()),Some("herder_claude_ahap"|"herder_native_stdio"))
+}
+
+/// Pure: a new runner takes over the owner metadata of a verified one only as the same native worker for exactly the
+/// same instance: what a herder restart with that program would give it.
+pub fn survives_swap(verified:bool,env:&[(String,String)],executable:&Path,args:&[String])->bool{
+    let metadata=env.iter().filter(|(key,_)|key==OWNER_BINDING_ENV).collect::<Vec<_>>();
+    verified && metadata.len()==1 && native_worker(executable)
+        && OwnerLaunchBinding::from_launch(Some(&metadata[0].1),args).is_ok()
+}
+
 /// Called by the protected owner composition after it has verified the
 /// profile. Ordinary AHAP router launches pass None. Profile-supplied values
 /// of the reserved key are always removed, including duplicate entries.
@@ -86,6 +99,22 @@ mod tests{
     fn instance()->InstanceRef{InstanceRef{node:NodeRef("host".into()),instance_id:"instance".into()}}
     fn args()->Vec<String>{["--harness","claude","--node","host","--instance","instance"].map(str::to_owned).to_vec()}
     fn spoof()->Vec<(String,String)>{vec![("PATH".into(),"/usr/bin".into()),(OWNER_BINDING_ENV.into(),"untrusted".into()),(OWNER_BINDING_ENV.into(),"also-untrusted".into())]}
+    #[test]
+    fn metadata_survives_a_swap_only_for_the_same_verified_native_instance(){
+        let mut env=vec![("PATH".into(),"/usr/bin".into())];
+        let principal=VerifiedPrincipal{id:PrincipalId("verified".into())};
+        assert!(!survives_swap(true,&env,Path::new("/b/herder_native_stdio"),&args()));
+        install_verified_owner_metadata(&mut env,Some(&principal),&instance(),true).unwrap();
+        let mut other=args();other[5]="other".into();
+        for (verified,program,args,kept) in [
+            (true,"/b/herder_native_stdio",args(),true),
+            (true,"/b/herder_claude_ahap",args(),true),
+            (false,"/b/herder_native_stdio",args(),false),
+            (true,"/b/claude",args(),false),
+            (true,"/b/herder_native_stdio",other,false),
+        ]{assert_eq!(survives_swap(verified,&env,Path::new(program),&args),kept,"{verified} {program}");}
+        assert!(!survives_swap(true,&spoof(),Path::new("/b/herder_native_stdio"),&args()));
+    }
     #[test]
     fn only_verified_native_owner_can_install_reserved_launch_metadata(){
         let principal=VerifiedPrincipal{id:PrincipalId("verified".into())};

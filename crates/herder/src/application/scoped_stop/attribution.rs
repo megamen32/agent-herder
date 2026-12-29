@@ -14,6 +14,11 @@ use std::collections::{HashSet, VecDeque};
 const CREATE_KEY: &str = "created_by";
 const DELIVER_KEY: &str = "first_delivered_by";
 pub const MAX_SESSIONS: usize = 512;
+/// What a create through herder records as `created_by_label`: who asked for
+/// the session when no session of its own asked. `started_by` reads them.
+pub const LABEL_WORKFLOW: &str = "workflow";
+pub const LABEL_WEB_PANEL: &str = "web-panel";
+pub const LABEL_CREATE_API: &str = "create-api";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -98,6 +103,12 @@ pub fn create_record(
     }
 }
 
+/// Named creates come only from herder's own machinery: a workflow names its
+/// children `wf_…`, every other one is the web panel's, opened by the signed-in owner.
+pub fn named_create_label(name: &str) -> &'static str {
+    if name.starts_with("wf_") { LABEL_WORKFLOW } else { LABEL_WEB_PANEL }
+}
+
 /// A session made before its claude.ai parent was recorded still names that
 /// parent in its callback enrollment.
 pub fn with_enrolled_parent(mut record: AttributionRecord, sender: Option<DeliveryPeer>) -> AttributionRecord {
@@ -130,6 +141,15 @@ pub fn child_of(record: &AttributionRecord, parent_native_id: &str) -> bool {
         .into_iter()
         .flatten()
         .any(|peer| peer.native_session_id == parent_native_id)
+}
+
+/// Only who asked by a named create is known: no session created or parents it
+/// yet. Before that label a named create stored nothing at all.
+pub fn label_only(record: &AttributionRecord) -> bool {
+    matches!(record.created_by_label.as_deref(), Some(LABEL_WORKFLOW | LABEL_WEB_PANEL))
+        && record.created_by_session.is_none()
+        && record.parent_session.is_none()
+        && !record.callback_disabled
 }
 
 pub(super) fn valid_parent(peer: &DeliveryPeer) -> bool {
@@ -240,17 +260,23 @@ impl ScopedAuthority {
             )
             .optional()
             .map_err(|_| ())?;
-        if existing.is_none() {
+        // A record holding only who asked (a workflow, the web panel) still lets
+        // the first delivering session become the creator, as before that label existed.
+        let labelled = existing
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<AttributionRecord>(raw).ok())
+            .filter(|record| caller.is_some() && label_only(record));
+        if existing.is_none() || labelled.is_some() {
             let record = AttributionRecord {
                 created_by_session: caller.cloned(),
                 parent_session: caller.cloned(),
                 first_delivered_by_session: None,
-                created_by_label: None,
+                created_by_label: labelled.and_then(|record| record.created_by_label),
                 callback_disabled: false,
             };
             connection
                 .execute(
-                    "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at)
+                    "INSERT OR REPLACE INTO settings(scope,setting_key,value_json,revision,updated_at)
                  VALUES(?1,?2,?3,1,?4)",
                     params![
                         scope,
@@ -468,6 +494,19 @@ mod tests {
             let target = callback_target(opted_out, recovered, sender.map(peer), record.clone());
             assert_eq!(target.map(|p| p.native_session_id), expected.map(str::to_owned));
         }
+    }
+
+    #[test]
+    fn a_named_create_label_leaves_room_for_the_first_delivering_session() {
+        assert_eq!(named_create_label("wf_job_step_g1"), LABEL_WORKFLOW);
+        assert_eq!(named_create_label("my chat"), LABEL_WEB_PANEL);
+        let label = |text: &str| AttributionRecord { created_by_label: Some(text.into()), ..Default::default() };
+        assert!(label_only(&label(LABEL_WORKFLOW)));
+        assert!(label_only(&label(LABEL_WEB_PANEL)));
+        // A create through the API stored a record before this label, too: it stays first.
+        assert!(!label_only(&label(LABEL_CREATE_API)));
+        let created = AttributionRecord { created_by_session: Some(peer("a")), ..label(LABEL_WORKFLOW) };
+        assert!(!label_only(&created));
     }
 
     #[test]

@@ -43,6 +43,9 @@ describe("статус индекса поиска", () => {
   it("не выдумывает статус, которого нет", () => {
     expect(ragIndexNoticeRu(undefined)).toBeUndefined();
     expect(ragIndexNoticeRu({ status: "paused" })).toBeUndefined();
+    expect(ragIndexNoticeRu({ status: "invalid_rate" })).toEqual({
+      tone: "warning", text: "Индексация приостановлена: некорректный лимит запросов.",
+    });
   });
 });
 
@@ -53,7 +56,7 @@ describe("панель списка сессий", () => {
   });
 
   it("ждёт серверной выборки перед пустым состоянием", () => {
-    expect(sidebar).toContain('pending || total!==0 ? "Загрузка…" : "Чатов пока нет"');
+    expect(sidebar).toContain('pending || total!==0 ? <>Загружаю чаты…');
   });
 
   it("подписывает переключатель прямо и объясняет значение по умолчанию", () => {

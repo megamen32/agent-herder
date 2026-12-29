@@ -10,19 +10,68 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 
 mod accounts;
-pub(super) use accounts::Slots;
+pub(super) use accounts::{Refused, Slots};
 
 /// Every start has its own id, so a second run cannot take over an item.
 const HANDS: &str = "herder-hands-";
+/// The one writer of the letters about refused sign-ins, so that a letter repeated by the next run is written once.
+const REFUSALS: &str = "herder-hands-sign-in";
+
+/// A letter the workflow posts as it is.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Letter {
+    pub topic: String,
+    pub me: String,
+    pub to: Vec<String>,
+    pub text: String,
+    pub nonce: String,
+}
+
+/// Pure: the one letter about a place that refused the sign-in, to the coordinator of the topic that met it first.
+pub(super) fn refusal_letter(refusal: &Refused) -> Option<Letter> {
+    let topic = refusal.topic.clone()?;
+    let place = refusal.place();
+    let item = refusal.item.as_deref().map_or_else(String::new, |id| format!(" (first at the item {id})"));
+    Some(Letter {
+        topic,
+        me: REFUSALS.into(),
+        to: vec![super::channel::address::COORDINATOR.into()],
+        text: format!(
+            "{place}: sign-in refused{item}. Its provider refused the sign-in, so the hand-out gives the items to the next model of the same size and passes {place} over for an hour. Renew the sign-in of {place} to have it back."
+        ),
+        nonce: format!("sign-in-refused-{place}-{}", refusal.since_ms),
+    })
+}
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Start {
+    pub planner: bool,
     pub topic: String,
     pub id: String,
     pub me: String,
     pub prompt: String,
     pub route: Vec<Place>,
     pub folder: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Held {
+    pub topic: String,
+    pub id: String,
+    pub me: String,
+    pub run_id: String,
+}
+
+/// The workflow checks these holders before choosing new work. Human and other
+/// agent claims are intentionally absent from this recovery list.
+pub fn held(channel: &Channel, topic: &str) -> Vec<Held> {
+    channel.tasks.values().filter_map(|task| {
+        let me = task.assignee.as_deref()?;
+        let run_id = me.strip_prefix(HANDS)?;
+        (task.goal.state == GoalState::Active && !run_id.is_empty()).then(|| Held {
+            topic: topic.into(), id: task.id.clone(), me: me.into(), run_id: run_id.into(),
+        })
+    }).collect()
 }
 
 /// A manual request selects one project even if automatic hand-out is off.
@@ -87,28 +136,42 @@ pub fn known_projects(store: &super::channel_store::ChannelStore, models: &Worke
 /// Items to start now, at most `parallel` in work: what is good for the owner first, then the longest chain.
 /// An item without a size, a folder or a place to run is left alone.
 pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<String>, channel: &Channel, topic: &str, models: &WorkerModels, parallel: usize, now_ms: i64, run: &str, follows_checks: bool, common: &[Lesson], slots: &mut Slots) -> Vec<Start> {
-    let of = |wanted| move |task: &&Task| standing(channel, task, now_ms) == wanted;
+    use super::channel::planner;
+    let enabled = models.projects.get(topic).and_then(|p| p.planner).or(models.planner).unwrap_or(true);
     // An item given to a member of the mail counts as well, asked or taken.
     let members: Vec<&String> = models.places.values().flat_map(|place| &place.members).collect();
     let ours = |task: &&Task| task.assignee.as_deref().is_some_and(|who| is_hands(who) || members.iter().any(|m| *m == who));
-    let working = |task: &&Task| matches!(standing(channel, task, now_ms), Standing::Held | Standing::Asked);
-    let busy = channel.tasks.values().filter(working).filter(ours).count();
+    let mut planning = false;
+    let mut busy = 0;
+    let mut free = Vec::new();
+    for (key, task) in &channel.tasks {
+        match standing(channel, task, now_ms) {
+            Standing::Branch if task.goal.state == GoalState::Active && ours(&task) => { planning = true; busy += 1; }
+            Standing::Held | Standing::Asked if ours(&task) && !slots.only_waits(topic, task) => busy += 1,
+            Standing::Free => free.push((key, task, false)),
+            Standing::Decide if enabled && planner::ready(channel, topic, task, now_ms) => free.push((key, task, true)),
+            _ => (),
+        }
+    }
     let (chains, gains) = (chains(channel), gains(channel));
-    let mut free: Vec<(&String, &Task)> = channel.tasks.iter().filter(|(_, task)| of(Standing::Free)(task)).collect();
-    free.sort_by_key(|(key, _)| (gains.get(*key).copied(), Reverse(chains.get(*key).copied())));
+    free.sort_by_cached_key(|(key, _, _)| (gains.get(*key).copied(), Reverse(chains.get(*key).copied())));
     let fitting = lessons::fitting(topic, channel, common);
-    let start = |(_, task): (&String, &Task)| {
-        let names = worker_models::for_item(models, topic, task.size?);
-        let route = worker_models::project_route(models, topic, &names);
+    let start = |(_, task, planner): (&String, &Task, bool)| {
+        if planner && planning { return None; }
+        let names = worker_models::for_item(models, topic, if planner { Size::L } else { task.size? });
+        let mut route = worker_models::project_route(models, topic, &names);
+        if planner { route.retain(|place| place.members.is_empty()); }
         if route.is_empty() { return None; }
         let folder = resolve(models, topic, task)?;
         let route = slots.fitting(route)?;
         slots.take(&route);
+        planning |= planner;
         Some(Start {
+            planner,
             topic: topic.to_owned(),
             id: task.id.clone(),
             me: format!("{HANDS}{run}"),
-            prompt: prompt(channel, topic, task, follows_checks, &lessons::advice(topic, task, &fitting)),
+            prompt: if planner { planner::prompt(channel, topic, task, now_ms) } else { prompt(channel, topic, task, follows_checks, &lessons::advice(topic, task, &fitting)) },
             route,
             folder,
         })
@@ -131,10 +194,11 @@ fn prompt(channel: &Channel, topic: &str, task: &Task, follows_checks: bool, adv
     let parts = [
         Some(format!("{}: you do this one item of the shared list \"{topic}\".\n\n{}", task.id, task.goal.text)),
         part("Done when: ", task.goal.check.as_deref()),
+        super::channel::tree::purpose(channel, task),
         part("Results of the items before it:", Some(&left)),
         part("Said about this item earlier: ", task.goal.note.as_deref()),
         part("Learned from earlier items, where it fits this one:", Some(advice)),
-        Some(format!("{WORK_PART} Do only this item. Other agents work beside you: use your own git worktree and branch for changes. One check of the result is enough. Do not ask the owner{LIST_PART}.")),
+        Some(format!("{WORK_PART} Do only this item. Other agents work beside you: use your own git worktree and a branch whose name contains `{}` for changes. One check of the result is enough. Do not ask the owner{LIST_PART}.", task.id)),
         Some(format!("A PR begins its description with whose request it is: `Requested: item {topic}/{}, filed by {}`, then the owner's own words if the item quotes them, and one line on what the user gets.", task.id, task.goal.from)),
         follows_checks.then(|| "If the item ends in a PR, answer as soon as it is open and pushed, with its address (https://github.com/OWNER/REPO/pull/N) in pr. Do not wait for CI. Herder follows the checks and comes back if a check fails.".to_string()),
         Some(ANSWER_PART.into()),
@@ -149,6 +213,8 @@ pub enum Ended {
     NotDone,
     /// No answer came. The worker may still be at it, so nobody else is sent.
     Lost,
+    /// Herder proved that nothing was sent (the node stayed busy): no worker started.
+    Unsent,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -183,6 +249,7 @@ pub fn change(task: &Task, answer: &Answer) -> Change {
         (Ended::NotDone, Some(size)) => Change { state: GoalState::Open, size: Some(size), assignee: None, note: format!("Not finished: {result}") },
         (Ended::NotDone, None) => back(format!("Not finished by the strongest models: {result}")),
         (Ended::Lost, _) => back(format!("The worker did not answer and may still be at it, check before starting it again: {result}")),
+        (Ended::Unsent, _) => Change { state: GoalState::Open, size: None, assignee: None, note: format!("Not started, the place stayed busy; the next run tries again: {result}") },
     }
 }
 
@@ -190,7 +257,7 @@ pub fn change(task: &Task, answer: &Answer) -> Change {
 pub fn tried(answer: &Answer, change: &Change) -> Try {
     match (answer.outcome, change.state) {
         (Ended::Done, _) => Try::Done,
-        (Ended::Lost, _) => Try::Lost,
+        (Ended::Lost | Ended::Unsent, _) => Try::Lost,
         (Ended::NotDone, GoalState::Open) => Try::Raised,
         (Ended::NotDone, _) => Try::GaveUp,
     }
@@ -203,6 +270,7 @@ pub fn is_hands(member: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod tree_tests { include!("hand_out_tree_tests.rs"); }
     use super::super::channel::fold;
     use super::*;
     use crate::workflows::child_title;
@@ -304,6 +372,28 @@ mod tests {
     }
 
     #[test]
+    fn an_item_that_only_waits_for_its_checks_leaves_its_place_to_the_next() {
+        let file = item("next", r#","size":"S""#) + &item("run", r#","size":"S","state":"active","assignee":"herder-hands-r0""#);
+        let answer = json!({"ok": true, "value": {"outcome": "done"}});
+        for (journal, wanted) in [(json!({"ask": answer}), 1), (json!({}), 0)] {
+            let run = json!({"journal": journal, "dispatch": {"ask": {"hand_out_item": ["p", "run"], "dispatched_at": 1}}});
+            let mut slots = Slots::with_runs(std::iter::once(&run));
+            let starts = startable(configured, &fold(&file), "p", &models(), 1, 0, "r1", false, &[], &mut slots);
+            assert_eq!(starts.len(), wanted, "{run}");
+        }
+    }
+
+    #[test]
+    fn recovery_candidates_are_only_active_hand_out_holders() {
+        let file = item("dead", r#","size":"S","state":"active","assignee":"herder-hands-run-1""#)
+            + &item("person", r#","size":"S","state":"active","assignee":"lead""#)
+            + &item("open", r#","size":"S","assignee":"herder-hands-run-2""#);
+        assert_eq!(held(&fold(&file), "p"), [Held {
+            topic: "p".into(), id: "dead".into(), me: "herder-hands-run-1".into(), run_id: "run-1".into(),
+        }]);
+    }
+
+    #[test]
     fn an_item_given_to_a_member_of_the_mail_counts_in_parallel() {
         let set: WorkerModels = serde_json::from_value(json!({"sizes":{"S":["Dot","GLM"]},"projects":{"p":{"folder":"/srv/p"}},
             "places":{"Dot":{"members":["pro100-dot","maha-dot"]},"GLM":{"instance":"oc","model":"glm"}}})).unwrap();
@@ -321,7 +411,7 @@ mod tests {
             + &item("ui", r#","size":"S","after":["API"],"check":"page opens""#);
         let start = &startable(configured, &fold(&file), "p", &models(), 1, 0, "r1", false, &[], &mut Slots::default())[0];
         assert_eq!((start.me.as_str(), start.folder.as_str()), ("herder-hands-r1", "/srv/p"));
-        for part in ["do ui", "Done when: page opens", "- api: PR 7", "`Requested: item p/ui, filed by lead`"] {
+        for part in ["do ui", "Done when: page opens", "- api: PR 7", "`Requested: item p/ui, filed by lead`", "a branch whose name contains `ui`"] {
             assert!(start.prompt.contains(part), "{part}: {}", start.prompt);
         }
         assert!(!start.prompt.contains("not yours"));
@@ -350,6 +440,26 @@ mod tests {
     }
 
     #[test]
+    fn one_letter_per_refused_place_to_the_coordinator() {
+        let refusal = |topic: Option<&str>, item: Option<&str>| Refused {
+            instance: Some("oc".into()), model: "p/flash".into(), topic: topic.map(str::to_owned),
+            item: item.map(str::to_owned), since_ms: 7,
+        };
+        for (given, wanted) in [
+            (refusal(Some("t"), Some("a")), Some(("t", "oc/p/flash: sign-in refused (first at the item a).", "sign-in-refused-oc/p/flash-7"))),
+            (refusal(Some("t"), None), Some(("t", "oc/p/flash: sign-in refused.", "sign-in-refused-oc/p/flash-7"))),
+            (refusal(None, Some("a")), None),
+        ] {
+            let letter = refusal_letter(&given);
+            assert_eq!(letter.as_ref().map(|l| l.topic.as_str()), wanted.map(|w| w.0));
+            if let (Some(letter), Some((_, start, nonce))) = (letter, wanted) {
+                assert!(letter.text.starts_with(start), "{}", letter.text);
+                assert_eq!((letter.me.as_str(), letter.to, letter.nonce.as_str()), (REFUSALS, vec!["coordinator".to_owned()], nonce));
+            }
+        }
+    }
+
+    #[test]
     fn what_an_answer_does_to_the_item() {
         for (size, outcome, state, next, assignee, expected) in [
             ("S", Ended::Done, GoalState::Done, None, None, Try::Done),
@@ -357,6 +467,7 @@ mod tests {
             ("M", Ended::NotDone, GoalState::Open, Some(Size::L), None, Try::Raised),
             ("L", Ended::NotDone, GoalState::Blocked, None, Some("lead"), Try::GaveUp),
             ("S", Ended::Lost, GoalState::Blocked, None, Some("lead"), Try::Lost),
+            ("S", Ended::Unsent, GoalState::Open, None, None, Try::Lost),
         ] {
             let channel = fold(&item("a", &format!(r#","size":"{size}""#)));
             let answer = Answer { outcome, result: "why".into(), again: 0 };

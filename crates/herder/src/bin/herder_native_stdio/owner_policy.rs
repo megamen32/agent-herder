@@ -35,6 +35,8 @@ pub struct OwnerPolicy {
     pub generation: String,
     pub db: std::path::PathBuf,
     pub gate: std::path::PathBuf,
+    /// Existing protected launcher profile; never taken from a request or guessed from the DB path.
+    pub(crate) semantic_profile: Option<std::path::PathBuf>,
     pub existing_sessions: Vec<herder::application::scoped_stop::enroll::ExistingSessionApproval>,
 }
 impl OwnerPolicy {
@@ -304,6 +306,7 @@ mod tests {
             generation: "generation".into(),
             db: Default::default(),
             gate: Default::default(),
+            semantic_profile: None,
             existing_sessions: vec![],
         };
         for (session, action) in [("first", Action::Read), ("second", Action::Write)] {
@@ -368,6 +371,7 @@ mod tests {
             generation: "g".into(),
             db: Default::default(),
             gate: Default::default(),
+            semantic_profile: None,
             existing_sessions: Vec::new(),
         }
     }
@@ -491,6 +495,7 @@ mod tests {
                 generation: "g".into(),
                 db: std::path::PathBuf::new(),
                 gate: std::path::PathBuf::new(),
+                semantic_profile: None,
                 existing_sessions: Vec::new(),
             };
             assert_eq!(policy.is_member(&c, &session).unwrap(), expected);
@@ -539,6 +544,7 @@ mod tests {
             generation: "g".into(),
             db: "/unused".into(),
             gate: "/unused".into(),
+            semantic_profile: None,
             existing_sessions: vec![approval.clone()],
         };
         assert!(!is_member(&c, "owner", &i, "g", &s).unwrap());
