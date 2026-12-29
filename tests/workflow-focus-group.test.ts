@@ -1,6 +1,6 @@
 import { afterEach, expect, test, vi } from "vitest";
 import main, { complete, number, report, turnPrompt, type Args, type Complaint, type Person, type Problem, type Result } from "../crates/herder/workflows/focus-group.js";
-import { atHome, mayPass, readable } from "../crates/herder/workflows/focus-group-browser.mjs";
+import { atHome, mayPass, readable, wholePage } from "../crates/herder/workflows/focus-group-browser.mjs";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -20,6 +20,15 @@ test.each([
   ["https://evil.co.uk", "https://example.co.uk", false],
   ["about:blank", "https://example.com", true],
 ] as const)("%s is at home under %s", (url, home, expected) => expect(atHome(url, home)).toBe(expected));
+
+const early = () => { throw Error("Frame for this navigation request is not available"); };
+test.each([
+  ["a page in its window", true, () => ({ parentFrame: () => null }), true],
+  ["a frame inside a page", true, () => ({ parentFrame: () => ({}) }), false],
+  ["a link that opens a new window", true, early, true],
+  ["a picture", false, early, false],
+] as const)("%s", (_name, navigation, frame, expected) =>
+  expect(wholePage({ isNavigationRequest: () => navigation, frame })).toBe(expected));
 
 test("readable removes cursor noise, trims repeated controls and long text", () => {
   expect(readable('button "Save" [cursor=pointer]\ngeneric', 100)).toBe('button "Save"');

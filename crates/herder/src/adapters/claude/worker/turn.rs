@@ -120,6 +120,28 @@ fn a_killed_cli_is_cut_and_a_crashed_one_unknown() {
     }
 }
 
+/// A CLI that lost background jobs with its former process first reports them,
+/// as an empty turn of its own. The answer to our prompt comes after it.
+fn only_lost_jobs(outcome: &Outcome, v: &Value) -> bool {
+    *outcome == Outcome::Unknown && v["origin"]["kind"] == "task-notification"
+}
+
+#[test]
+fn a_report_of_lost_jobs_is_not_the_end_of_our_turn() {
+    // Frame of Claude Code 2.1.333, resumed after a kill with a background command.
+    let lost = json!({"type":"result","subtype":"success","is_error":false,"num_turns":0,"result":"",
+        "modelUsage":{},"origin":{"kind":"task-notification"}});
+    let ours = json!({"type":"result","subtype":"success","result":"","modelUsage":{"opus":{}}});
+    for (outcome, frame, expected) in [
+        (Outcome::Unknown, &lost, true),
+        (Outcome::Answer("ok".into()), &lost, false),
+        (Outcome::Quota(None), &lost, false),
+        (Outcome::Unknown, &ours, false),
+    ] {
+        assert_eq!(only_lost_jobs(&outcome, frame), expected);
+    }
+}
+
 fn event(previous: Outcome, v: &Value, id: &str) -> Outcome {
     if v["session_id"].as_str().is_some_and(|s| s != id) || matches!(previous, Outcome::Quota(_)) {
         return previous;
@@ -247,7 +269,10 @@ fn execute(dir: &Path, row: &Value, mode: &str, owner: Option<super::super::owne
             };
             observe_frame(&line, &v, &session, &usage);
             outcome = event(outcome, &v, &session);
-            if v["type"] == "result" && v["session_id"].as_str().is_none_or(|s| s == session) {
+            if v["type"] == "result"
+                && v["session_id"].as_str().is_none_or(|s| s == session)
+                && !only_lost_jobs(&outcome, &v)
+            {
                 break;
             }
         }
