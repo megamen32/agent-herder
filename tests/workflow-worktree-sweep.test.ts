@@ -117,7 +117,9 @@ test("what is only in the folder goes into git, then the folder goes, and unfini
     const gone = w.add("gone"); rmSync(gone, { recursive: true });
     mkdirSync(join(nested, "clone")); w.git(join(nested, "clone"), "init", "-q");
     symlinkSync(linked, join(w.home, "service")); w.git(w.repo, "worktree", "lock", locked);
+    const edited = w.add("edited"), hidden = join(edited, "conf", ".env"); mkdirSync(join(edited, "conf")); writeFileSync(hidden, "KEY=1\n");
     w.age(join(w.home, "w"));
+    writeFileSync(hidden, "KEY=2\n"); // somebody works there, though git sees no change
     const fresh = w.add("fresh");
 
     const plan = (await main({ preview: true }) as any).plan;
@@ -126,7 +128,7 @@ test("what is only in the folder goes into git, then the folder goes, and unfini
     expect([...w.saved, ...w.items]).toEqual([]);
 
     const said = await main() as any;
-    expect(said.stays).toEqual({ [linked]: "in use", [locked]: "locked", [nested]: "another repository inside" });
+    expect(said.stays).toEqual({ [linked]: "in use", [locked]: "locked", [nested]: "another repository inside", [edited]: "still in work" });
     expect(said.removed.sort()).toEqual([clean, dirty, gone, local].sort());
     expect([dirty, clean, local].map(existsSync)).toEqual([false, false, false]);
     expect([fresh, linked, locked, nested].map(existsSync)).toEqual([true, true, true, true]);

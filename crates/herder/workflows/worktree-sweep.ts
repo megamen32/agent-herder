@@ -198,18 +198,19 @@ def names(text):
     return [one for one in text.split("\0") if one]
 
 def weigh(top):
-    """Bytes below a path and a repository inside it, without what can be rebuilt."""
+    """Bytes below a path, a repository inside it and the last change, without what can be rebuilt."""
     if not os.path.isdir(top) or os.path.islink(top):
-        return os.lstat(top).st_size, ""
-    total = 0
+        return os.lstat(top).st_size, "", os.lstat(top).st_mtime
+    total = last = 0
     for folder, dirs, files in os.walk(top):
         if ".git" in dirs + files:
-            return total, folder
+            return total, folder, last
         dirs[:] = [d for d in dirs if d not in REBUILT - {".tmp"}]
-        total += sum(os.lstat(os.path.join(folder, f)).st_size for f in files)
+        found = [os.lstat(os.path.join(folder, f)) for f in files]
+        total, last = total + sum(one.st_size for one in found), max([last] + [one.st_mtime for one in found])
         if total > 1 << 30:
             break
-    return total, ""
+    return total, "", last
 
 def look(row, all_paths, said):
     path, facts = row["path"], dict(error="", used="", inner="", submodules="", changed=0, hollow=False, extras=[], extraBytes=0, unpushed=False)
@@ -232,13 +233,15 @@ def look(row, all_paths, said):
                 name = one.rstrip("/").split("/")[-1]
                 if name in REBUILT - {".tmp"} or name.endswith((".pyc", ".tsbuildinfo")):
                     continue
-                size, inner = weigh(os.path.join(path, one.rstrip("/")))
+                size, inner, touched = weigh(os.path.join(path, one.rstrip("/")))
+                last = max(last, touched)
                 row["inner"] = row["inner"] or inner
                 if name != ".tmp":
                     row["extras"].append(one)
                     row["extraBytes"] += size
             for line in [l for l in status if l[:2] == "??"]:
-                size, inner = weigh(os.path.join(path, line[3:].rstrip("/")))
+                size, inner, touched = weigh(os.path.join(path, line[3:].rstrip("/")))
+                last = max(last, touched)
                 row["inner"], row["extraBytes"] = row["inner"] or inner, row["extraBytes"] + size
             if os.path.isdir(row["entry"] + "/modules"):
                 row["submodules"] = git(path, "submodule", "foreach", "--quiet", "--recursive",
@@ -370,7 +373,7 @@ async function python(command: "scan" | "drop" | "push", want: unknown) {
   return JSON.parse(r.stdout);
 }
 
-// {preview: true} only tells what would happen; {repos: ["/path/.git"]} looks at these alone.
+// {preview: true} only tells what would happen (it fetches from origin, no folder, branch or state changes); {repos: ["/path/.git"]} looks at these alone.
 export default async function main(args: { preview?: boolean; repos?: string[]; limit?: number } = {}) {
   const start = await now(), quietH = quietDays * 24;
   const kept = args?.preview ? {} : waiting(await state.get("kept") ?? {}, start);
