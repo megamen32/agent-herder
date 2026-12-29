@@ -44,7 +44,7 @@ async fn a_followed_pr_read_interrupted_by_restart_is_retried_and_finishes() {
         JournalValue::Err { ok: false, error: UNCONFIRMED_EXTERNAL_EFFECT.into(), rev: 1, issued_rev: 0 },
     )]);
     app.jobs.update(&run.id, |job| {
-        job.result = Some(json!({"journal":journal,"pending":pending,"dispatch":{}}));
+        job.result = Some(json!({"source":compiled,"journal":journal,"pending":pending,"dispatch":{}}));
     }).unwrap();
     drop(app);
 
