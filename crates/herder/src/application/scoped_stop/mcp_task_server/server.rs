@@ -324,6 +324,21 @@ impl ScopedTaskServer {
         }).await
     }
 
+    pub async fn panel_claude_questions(&self,instance_ref:String,host_id:String,harness:String)->Option<CallToolResult>{
+        self.inner.call_application_entry(catalog::Dispatched{
+            request:catalog::Request::HumanRequest(catalog::HumanRequest::ClaudeListForPanel{instance_ref,host_id,harness}),
+            access:catalog::Access::Read,
+        }).await
+    }
+    pub async fn panel_claude_answer(&self,instance_ref:String,host_id:String,harness:String,session_ref:String,
+        native_session_id:String,id:String,answers:std::collections::BTreeMap<String,Vec<String>>)->Option<CallToolResult>{
+        self.inner.call_application_entry(catalog::Dispatched{
+            request:catalog::Request::HumanRequest(catalog::HumanRequest::ClaudeAnswerForPanel{
+                instance_ref,host_id,harness,session_ref,native_session_id,id,answers}),
+            access:catalog::Access::Mutate,
+        }).await
+    }
+
     /// Internal panel-only read: the typed variant cannot be decoded from MCP input.
     pub async fn panel_permission_state(
         &self, session_ref: String, instance_ref: String, host_id: String,

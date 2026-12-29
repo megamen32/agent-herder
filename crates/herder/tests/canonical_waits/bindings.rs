@@ -74,3 +74,26 @@ async fn claude_web_wait_admission_is_durable_without_a_local_claude_session() {
     assert_eq!(retry["due_unix_ms"], first["due_unix_ms"]);
     assert_eq!(retry["rule_ref"], first["rule_ref"]);
 }
+
+#[tokio::test]
+async fn explicitly_bound_completed_turn_remains_an_immediate_join() {
+    let parent = Owner::new("parent");
+    let child = Owner::new("child");
+    child.native.set("turn-child", NativeTurnStatus::Completed);
+    let app = parent.app(registry(&[&parent, &child]));
+    let mut request = parent.depends("explicit-completed", vec![child.session.clone()]);
+    let catalog::Automation::Create {
+        rule: catalog::AutomationRule::SessionCompletion { binding, .. }, ..
+    } = &mut request else { unreachable!() };
+    *binding = Some(catalog::WaitBinding {
+        expires_at: None,
+        human_request_id: None,
+        turns: [(child.session.clone(), "turn-child".into())].into(),
+    });
+    let first = call(&app, request).await;
+    assert_eq!(first["dependencies"][0]["wait_for_next"], false);
+    app.reconcile_registered(&identity()).await;
+    app.reconcile_registered(&identity()).await;
+    assert_eq!(get(&app, &reference(&first)).await["status"], "confirmed");
+    assert_eq!(parent.native.submits.load(Ordering::SeqCst), 1);
+}

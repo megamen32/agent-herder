@@ -1,22 +1,11 @@
 /* Calm chat navigation and a bounded, independently scrolling settings dialog. */
-.sessions-heading { padding: 24px 20px 18px; border-bottom: 0; }
-.sessions-heading h1 { font-size: 22px; font-weight: 550; }
-.sessions-machines-button { display: none; }
 .session-list { padding: 8px 10px 20px; }
 .session-fold-placeholder { display: none; }
 .session-fold { align-self: center; width: 20px; flex-basis: 20px; }
 .session-card { padding-bottom: 2px; }
 .session-row { min-height: 43px; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 10px; }
 .session-row.selected { box-shadow: none; background: var(--surface-hover); }
-.session-copy strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; overflow-wrap: normal; font-size: 15px; font-weight: 400; line-height: 23px; }
-.session-copy small { display: none; }
-.session-row .status-dot { width: 6px; height: 6px; flex-basis: 6px; margin: 0; box-shadow: none; }
 .session-row time { display: none; }
-.directory-status { padding: 10px 22px; font-size: var(--text-xs); color: var(--muted); }
-.directory-status summary { cursor: pointer; }
-.directory-status[open] { line-height: 1.5; }
-.directory-status small { display: block; margin-top: 10px; }
-.directory-status button { margin-top: 10px; }
 .session-automation-links { display: grid; grid-template-columns: 1fr; gap: 2px; padding: 4px 16px 12px; border-bottom: 1px solid var(--border); }
 .session-automation-links button { text-align: left; padding: 9px 12px; font-size: 13px; border-radius: 9px; color: var(--text-2); }
 .session-automation-links button:hover { color: var(--text); background: var(--surface-hover); }
@@ -29,9 +18,6 @@
 .header-actions .icon-button { width: 36px; height: 36px; display: grid; place-items: center; }
 .header-actions svg { width: 20px; height: 20px; }
 .composer-create-machine { display: flex; justify-content: space-between; gap: 12px; align-items: center; color: var(--muted); font-size: var(--text-xs); }
-.fleet-overlay { position: fixed; inset: 0 0 0 calc(var(--navigation-rail-width, 132px) + 296px); z-index: 70; padding: 24px; background: rgb(12 13 18 / 58%); backdrop-filter: blur(6px); display: grid; place-items: center; }
-.fleet-overlay-panel { position: relative; width: min(980px,100%); max-height: calc(100dvh - 48px); min-width: 0; overflow: auto; border-radius: 20px; border: 1px solid var(--border); background: var(--surface-1); }
-.fleet-overlay-close { position: sticky; top: 12px; float: right; z-index: 2; margin: 12px 18px 0; padding: 8px 12px; background: var(--surface-2); }
 
 .autopilot-settings-overlay { position: fixed; inset: 0; z-index: 80; display: grid; place-items: center; overflow: hidden; padding: 24px; background: rgb(12 13 18 / 58%); backdrop-filter: blur(6px); }
 .autopilot-settings-shell { --panel: var(--surface-1); display: flex; flex-direction: column; width: min(760px, 100%); max-height: calc(100dvh - 48px); min-height: 0; margin: 0; overflow: hidden; border: 1px solid var(--border); border-radius: 20px; background: var(--panel); box-shadow: 0 30px 100px rgb(0 0 0 / 35%); }
@@ -71,10 +57,7 @@
 
 
 @media (max-width: 900px) {
-  .sessions-heading { flex-wrap: wrap; }
-  .sessions-heading .sessions-machines-button { display: inline-flex; align-items: center; min-height: 44px; padding: 8px 12px; flex-shrink: 0; }
   .header-actions .desktop-chat-menu { display: grid; }
-  .fleet-overlay { inset: 0; }
 }
 
 @media (max-width: 600px) {
@@ -82,8 +65,6 @@
   .chat-header .chat-heading h2 { font-size: 16px; }
   .chat-header .chat-session-state { display: block; }
   .header-actions .desktop-chat-menu, .header-actions .session-inspector-button { display: grid; }
-  .fleet-overlay { padding: 10px; }
-  .fleet-overlay-panel { max-height: calc(100dvh - 20px); border-radius: 16px; }
   .composer-create-machine { flex-wrap: wrap; }
   .autopilot-settings-overlay { inset: 0; padding: 10px; }
   .autopilot-settings-shell { max-height: calc(100dvh - 20px); border-radius: 16px; }
@@ -120,10 +101,6 @@
 .composer[data-creating=true] .composer-create-panel { position: static; width: 100%; border: 0; padding: 0; box-shadow: none; background: transparent; }
 .composer-stack:has(.composer[data-creating=true]) .activity-slot { display: none; }
 .composer-create-machine { margin-bottom: 20px; }
-.fleet-machine-choice > summary { padding-block: 12px; cursor: pointer; }
-.fleet-creation-target { display: grid; gap: 8px; padding: 14px; background: var(--surface-2); border-radius: 12px; }
-.fleet-creation-target small { color: var(--muted); line-height: 1.5; }
-.fleet-sessions[hidden] { display: none; }
 
 /* Work target of the selected session: the machine and the directory it works in. */
 .work-target { flex: 0 0 auto; display: grid; gap: 10px; padding: 12px 22px; border-bottom: 1px solid var(--border); background: var(--surface-1); }
@@ -205,12 +182,6 @@
 .inspector-timeline .timeline-kind-error { border-left-color: var(--status-error); }
 
 /* Быстрые фильтры списка сессий: работают, ждут задачи, среда. */
-.session-quick-filters { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 4px; }
-.session-quick-chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px; border: 1px solid var(--border); border-radius: 999px; background: transparent; color: var(--muted); font-size: var(--text-xs); cursor: pointer; }
-.session-quick-chip:hover { background: var(--surface-hover); color: var(--text); }
-.session-quick-chip b { color: var(--text); font-weight: 600; }
-.session-quick-chip.pressed { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--text); }
-.session-quick-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 /* Запрос поиска должен быть виден: иначе после перезагрузки список выглядит сломанным. */
 .session-search-chip { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); margin: 8px 0 4px; padding: 6px 10px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface-2); color: var(--muted); font-size: var(--text-xs); }
@@ -239,14 +210,9 @@
 }
 
 /* Счётчики в шапке списка не ломаются на четыре строки. */
-.sessions-heading { flex-wrap: wrap; row-gap: 2px; }
-.sessions-heading > div { min-width: 0; }
-.sessions-heading .directory-status { display: inline-block; max-width: 100%; padding: 2px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.sessions-heading > div > .directory-status { margin-right: 10px; }
 
 /* Настройки списка сессий скроллятся отдельно от самого списка. */
 .session-settings { max-height: min(46dvh, 420px); overflow-y: auto; overscroll-behavior: contain; }
-.session-cache-settings, .directory-status { max-height: 40dvh; overflow-y: auto; }
 
 /* Факты сессии (файлы, таймлайн, MCP) идут выше длинных текстов про квоту
    и автопродолжение: порядок в разметке менять нельзя, поэтому работает order. */
@@ -257,13 +223,10 @@
 
 /* Keep chat controls on one compact line, including on narrow screens. */
 .chat-header-chat { min-height: 30px; height: 30px; padding: 0 8px; gap: 6px; }
-.chat-header-chat .chat-heading { align-items: center; overflow: hidden; }
-.chat-header-chat .chat-heading h2 { font-size: 13px; line-height: 20px; white-space: nowrap; }
-.chat-header-chat .chat-heading .chat-session-state { margin-top: 0; white-space: nowrap; }
 .chat-header-chat .header-actions .icon-button { width: 28px; height: 28px; }
 .chat-header-chat .mobile-back { padding: 0 4px; height: 28px; }
 @container chat-pane (min-width: 1200px) {
-  .chat-header-chat:not(.chat-header-noactive) .chat-heading { top: 1px; flex-direction: row; align-items: center; gap: 6px; height: 28px; }
+  .chat-header-chat:not(.chat-header-noactive) .chat-heading { top: 4px; }
   .chat-header-chat:not(.chat-header-noactive) .header-actions { top: 1px; }
 }
 .remote-chat-pane .chat-header.chat-header { display: flex; min-height: 30px; height: 30px; padding: 0 6px; gap: 4px; }
