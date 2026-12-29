@@ -178,7 +178,7 @@ fn waits(channel: &Channel, me: &str, letters: &[&Post], gathering: bool) -> Opt
         return None;
     }
     let times: Option<Vec<i64>> = letters.iter().map(|post| Some(written(post)?.timestamp_millis())).collect();
-    let gathered = letters.iter().filter(|post| gathering && !can_wait(channel, me, post)).copied().collect::<Vec<_>>();
+    let gathered = letters.iter().filter(|post| gathering && gathers(post)).copied().collect::<Vec<_>>();
     Some(Waits {
         since_ms: times?.into_iter().min()?,
         news: true,
