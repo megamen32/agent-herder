@@ -75,13 +75,14 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
   const route = mutating ? steps.slice(0, 1) : steps;
   let previous = null;
   let lastError;
+  let resetsAt;
   const guarded = options.onlyUnsent === true;
   // Every failure so far proven not sent (the engine says so): the caller may start it again.
   // `busy`: and the last place was given up because its node stayed busy.
   let everyUnsent = true;
   let lastBusy = false;
   const failed = () => Object.assign(new Error(lastError), guarded || everyUnsent ? {unsent:true} : {},
-    everyUnsent && lastBusy ? {busy:true} : {});
+    everyUnsent && lastBusy ? {busy:true} : {}, resetsAt === undefined ? {} : {resetsAt});
   const legacyErrors = [];
   for (const [index, step] of route.entries()) {
     for (let attempt = 1; ; attempt++) {
@@ -95,11 +96,11 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
           max_ms: mutating ? null : step.maxMs ?? options.maxMs ?? null, effort: step.effort ?? options.effort ?? null,
           options_effort: options.effort ?? null, schema: options.schema ?? null, schema_constraint: schemaConstraint,
           questions: options.questions ?? null,
-           schema_retries: step.schemaRetries ?? options.schemaRetries ?? 2,
-           retries: step.retries ?? options.retries ?? null, backoff_ms: step.backoffMs ?? options.backoffMs ?? null,
-           attempt, has_fallback: index + 1 < route.length, continue_key: previous,
-           release_long_quota: options.releaseLongQuota === true,
-           ...(mutating ? { mutating: true } : {}),
+          schema_retries: step.schemaRetries ?? options.schemaRetries ?? 2,
+          retries: step.retries ?? options.retries ?? null, backoff_ms: step.backoffMs ?? options.backoffMs ?? null,
+          attempt, has_fallback: index + 1 < route.length, continue_key: previous,
+          release_long_quota: options.releaseLongQuota === true,
+          ...(mutating ? { mutating: true } : {}),
           ...(options.session ? { session: options.session } : {})
         }, key);
         if (legacyErrors.length) await call("log", { value: { ask: "recovered", instance: step.instance ?? null, model: step.model ?? null, attempt, after: legacyErrors } });
@@ -109,8 +110,9 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
         lastError = String(error);
         if (!lastError.startsWith("workflow_ask:")) everyUnsent = lastBusy = false;
         if (lastError.startsWith("workflow_ask:")) {
-          const failure = JSON.parse(lastError.slice("workflow_ask:".length));
-          lastError = failure.error;
+           const failure = JSON.parse(lastError.slice("workflow_ask:".length));
+           lastError = failure.error;
+           resetsAt = failure.resetsAt;
           everyUnsent = everyUnsent && failure.unsent === true;
           lastBusy = failure.busy === true;
           if (mutating) throw new Error(lastError);

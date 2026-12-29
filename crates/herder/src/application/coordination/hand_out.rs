@@ -372,6 +372,18 @@ mod tests {
     }
 
     #[test]
+    fn an_item_due_later_is_not_started_or_counted_against_parallel() {
+        let file = item("wait", r#","size":"S","due":"2099-01-05T02:06:22.000Z""#)
+            + &item("ready", r#","size":"S""#);
+        let channel = fold(&file);
+        assert_eq!(
+            standing(&channel, channel.tasks.get("wait").unwrap(), 0),
+            Standing::Later
+        );
+        assert_eq!(ids(&file, "p", 1), ["ready"]);
+    }
+
+    #[test]
     fn an_item_that_only_waits_for_its_checks_leaves_its_place_to_the_next() {
         let file = item("next", r#","size":"S""#) + &item("run", r#","size":"S","state":"active","assignee":"herder-hands-r0""#);
         let answer = json!({"ok": true, "value": {"outcome": "done"}});

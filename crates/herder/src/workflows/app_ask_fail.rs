@@ -65,10 +65,17 @@ impl WorkflowApplication {
             super::busy_retry::busy_step(error, proven_unsent, call.args["attempt"].as_u64().unwrap_or(1),
                 call.args["backoff_ms"].as_u64(), started.map_or(0, |started| now.saturating_sub(started)))
         }).flatten();
-        let next_at = match busy {
-            Some(super::busy_retry::Busy::Wait(pause)) => Some(now.saturating_add(pause)),
+        let decision = match busy {
+            Some(super::busy_retry::Busy::Wait(pause)) => {
+                Some(RetryDecision::RetryAt(now.saturating_add(pause)))
+            }
             Some(super::busy_retry::Busy::GiveUp) => None,
-            None => allow_retry.then(|| retry_at(call, class, error, now, id)).flatten(),
+            None => allow_retry.then(|| retry_decision(call, class, error, now, id)),
+        };
+        let (next_at, resets_at) = match decision {
+            Some(RetryDecision::RetryAt(at)) => (Some(at), None),
+            Some(RetryDecision::ReleaseLongQuota(at)) => (None, Some(at)),
+            Some(RetryDecision::None) | None => (None, None),
         };
         let action = if !allow_retry {
             "fail"
@@ -137,13 +144,22 @@ impl WorkflowApplication {
         if saved.is_err() || !active {
             return;
         }
+        let mut failure = json!({
+            "action": action,
+            "error": error,
+            "unsent": unsent,
+            "busy": unsent && busy.is_some(),
+        });
+        if let Some(resets_at) = resets_at {
+            failure["resetsAt"] = json!(resets_at);
+        }
         let mut failed = journal.clone();
         stamp_journal(
             &mut failed,
             call,
             JournalValue::Err {
                 ok: false,
-                error: format!("workflow_ask:{}", json!({"action":action,"error":error,"unsent":unsent,"busy":unsent && busy.is_some()})),
+                error: format!("workflow_ask:{failure}"),
                 rev: 0,
                 issued_rev: 0,
             },

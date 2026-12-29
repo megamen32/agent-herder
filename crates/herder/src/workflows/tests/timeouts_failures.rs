@@ -21,6 +21,31 @@ async fn workflow_quota_fallback_interrupts_before_changing_models() {
 }
 
 #[tokio::test]
+async fn workflow_long_quota_release_passes_the_reset_to_the_guest() {
+    let directory = tempfile::tempdir().unwrap();
+    let child = Arc::new(RetryingChild::default());
+    let application = retry_host(
+        directory.path(),
+        &child,
+        Arc::new(RetryObservation {
+            events: child.clone(),
+            error: r#"usage limit reached {"reset_at_ms":4102444800000}"#,
+            terminal: true,
+        }),
+    );
+    let run = application
+        .start_run(
+            "long-quota".into(),
+            "async function main() { try { return await ask('work', { route: [{ model: 'sol' }], releaseLongQuota: true }); } catch (error) { return { resetsAt: error.resetsAt }; } }".into(),
+            Value::Null,
+        )
+        .unwrap();
+    let done = terminal_with_ticks(&application, &run.id).await;
+    assert_eq!(done.state, JobState::Completed, "{done:?}");
+    assert_eq!(done.result, Some(json!({"resetsAt": 4102444800000u64})));
+}
+
+#[tokio::test]
 async fn workflow_route_cwd_change_replaces_the_child() {
     let (done, events) = workflow_retry_case(
         "usage limit reached",

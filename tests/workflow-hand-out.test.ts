@@ -193,6 +193,23 @@ test("a start the node kept refusing as busy goes back to the list, a merely uns
   expect((await run(["a"], [unreachable])).sets[1].answer.outcome).toBe("lost");
 });
 
+test("a long quota wait reopens the item until the engine's reset", async () => {
+  const reset = Date.parse("2027-01-05T02:06:22.000Z");
+  const error = Object.assign(new Error("quota"), { resetsAt: reset });
+  const { result, sets } = await run(["a"], [error]);
+  expect(result).toEqual([{ id: "a", outcome: "quota_wait", until: reset }]);
+  expect(sets).toContainEqual({
+    topic: "p", me: "herder-hands-1", id: "a", state: "open", assignee: "",
+    due: "2027-01-05T02:06:22.000Z", note: "Quota hold for glm until 2027-01-05T02:06:22.000Z",
+  });
+});
+
+test("without the engine reset field a quota-looking error follows the normal lost path", async () => {
+  const { result, sets } = await run(["a"], [new Error("weekly usage limit")]);
+  expect(result).toEqual([{ id: "a", outcome: "lost" }]);
+  expect(sets[1].answer.outcome).toBe("lost");
+});
+
 test("an item somebody took meanwhile is left alone", async () => {
   const { result, asked } = await run(["a"], [], "dot");
   expect([result, asked]).toEqual([[{ id: "a", heldBy: "dot" }], []]);

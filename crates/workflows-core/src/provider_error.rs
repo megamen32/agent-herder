@@ -165,14 +165,25 @@ pub fn quota_reset_ms(error: &str) -> Option<u64> {
         .and_then(reset)
         .or_else(|| {
             let (_, after) = error.split_once("reset")?;
-            after.split_whitespace().find_map(|part| {
+            let parts: Vec<_> = after.split_whitespace().collect();
+            parts.iter().enumerate().find_map(|(index, part)| {
                 let timestamp =
                     part.trim_matches(|c: char| matches!(c, ',' | ';' | ')' | '"' | '\''));
                 chrono::DateTime::parse_from_rfc3339(timestamp)
-                    .ok()?
-                    .timestamp_millis()
-                    .try_into()
                     .ok()
+                    .and_then(|at| at.timestamp_millis().try_into().ok())
+                    .or_else(|| {
+                        let time = parts.get(index + 1)?.trim_matches(|c: char| {
+                            matches!(c, ',' | ';' | ')' | '"' | '\'')
+                        });
+                        chrono::NaiveDateTime::parse_from_str(
+                            &format!("{timestamp} {time}"),
+                            "%Y-%m-%d %H:%M:%S",
+                        )
+                        .ok()
+                        // Provider errors omit the zone; their reset clock is UTC.
+                        .and_then(|at| at.and_utc().timestamp_millis().try_into().ok())
+                    })
             })
         })
 }
@@ -189,6 +200,13 @@ mod tests {
         for (error, expected) in [("reset_at: absent", None), (r#"{\"resetAt\":1700000000}"#, None)] {
             assert_eq!(quota_reset_ms(error), expected);
         }
+        assert_eq!(
+            quota_reset_ms("Weekly Limit Exhausted. Your limit will reset at 2026-10-24 02:06:22"),
+            Some(chrono::NaiveDateTime::parse_from_str("2026-10-24 02:06:22", "%Y-%m-%d %H:%M:%S")
+                .unwrap()
+                .and_utc()
+                .timestamp_millis() as u64)
+        );
     }
 
     #[test]
