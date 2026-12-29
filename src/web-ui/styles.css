@@ -506,14 +506,6 @@ details.activity-group .message-activity-rows { padding: 4px 10px; }
 .qp-table td { border: 1px solid var(--border); padding: 3px var(--space-2); }
 .qp-status-error { color: var(--status-error); }
 .qp-empty { padding: var(--space-2); color: var(--muted); }
-.qp-subscriptions { margin-block: var(--space-3); }
-.qp-subscription { display: grid; gap: var(--space-2); padding-block: var(--space-2); border-top: 1px solid var(--border); }
-.qp-details { margin-block: var(--space-2); }
-.qp-details > summary, .cost-section > button, .cost-section summary { min-height: 44px; cursor: pointer; }
-.cost-section { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
-.cost-section > button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
-.qp-meter small { color: var(--muted); }
-
 /* ---------- 16. Адаптив ---------- */
 @media (max-width: 900px) { .oc-app { grid-template-columns: 260px minmax(0, 1fr); } .inspector-pane { display: none; } }
 @media (max-width: 900px) { .oc-app.no-inspector { grid-template-columns: 260px minmax(0, 1fr); }.statistics-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }.statistics-grid { grid-template-columns: 1fr; } }

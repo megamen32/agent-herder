@@ -23,6 +23,7 @@ import { pausesDetailPolling, sessionDetailsErrorText } from "./session-error-te
 import { AutomationSettingsDialog, useAutomationSettings, AUTOPILOT_HARNESS_LABELS, AUTOCONTINUE_HARNESSES, type AutopilotHarness } from "./harness-automation-settings.js";
 import "./tokens.css"; import "./styles.css";
 import "./codex-theme.css";
+import "./quota-page.css";
 import "./interface-polish.css";
 import "./projects-screen.css";
 import { CodexNavigation, PageFrame, SECTIONS, phoneMenuSections, screensOf, sectionOfPage, type HerderPage } from "./codex-navigation.js";
