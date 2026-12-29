@@ -276,6 +276,7 @@ fn send_with(
     row["info"]["nativeLastTurn"] = json!({"turnId":mid,"status":"running"});
     row["turn"] = mid.clone();
     row["resumed"] = json!(false);
+    row["deadSince"] = Value::Null;
     row["process"] = Value::Null;
     // Only compare this inert binding with a fresh, protected launch after
     // a restart. It is not a credential or an answer authorization.
