@@ -6,7 +6,7 @@ use rusqlite::{Connection, Result, OptionalExtension, TransactionBehavior, funct
 const MIGRATION: &str = include_str!("migration_v5_v6_authority_identity.sql");
 const READ_V6: &str = "SELECT generation,identity_kind,gate_device,gate_inode,gate_volume,gate_file_id,database_device,database_inode,database_volume,database_file_id FROM humanstop_authority WHERE singleton=1";
 
-fn writer_version(connection: &Connection, version: i32) -> Result<()> {
+pub(super) fn writer_version(connection: &Connection, version: i32) -> Result<()> {
     connection.create_scalar_function("herder_writer_version", 0,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, move |_| Ok(version))
 }
@@ -64,21 +64,32 @@ fn read_fixture(connection: &Connection) -> Result<Option<AuthorityBinding>> {
             Writer::validate_schema(connection, 5)?;
             AuthorityBinding::read_legacy(connection)
         }
-        6 => {
-            let mut reference = Writer::reference_connection(5)?;
-            migrate_fixture(&mut reference)?;
-            Writer::validate_reference(connection, &Writer::reference_from_connection(&reference)?)?;
-            connection.query_row(READ_V6, [], |row| {
-                let kind: String = row.get(1)?;
-                Ok(AuthorityBinding {
-                    generation: row.get(0)?,
-                    gate: decode_file(row,2,&kind)?,
-                    database: decode_file(row,6,&kind)?,
-                })
-            }).optional()
-        }
+        6 => read_validated_v6(connection),
         _ => Err(rusqlite::Error::InvalidQuery),
     }
+}
+
+pub(super) fn v6_reference_fixture() -> Result<Connection> {
+    let mut reference = Writer::reference_connection(5)?;
+    migrate_fixture(&mut reference)?;
+    Ok(reference)
+}
+
+/// Read-only schema/row evidence only. A successful decode cannot admit an
+/// effect; native callers must prove retained file handles independently.
+pub(super) fn read_validated_v6(connection: &Connection) -> Result<Option<AuthorityBinding>> {
+    let version: i32 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version != 6 { return Err(rusqlite::Error::InvalidQuery); }
+    let reference = v6_reference_fixture()?;
+    Writer::validate_reference(connection, &Writer::reference_from_connection(&reference)?)?;
+    connection.query_row(READ_V6, [], |row| {
+        let kind: String = row.get(1)?;
+        Ok(AuthorityBinding {
+            generation: row.get(0)?,
+            gate: decode_file(row,2,&kind)?,
+            database: decode_file(row,6,&kind)?,
+        })
+    }).optional()
 }
 
 #[test]

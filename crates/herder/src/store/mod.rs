@@ -7,6 +7,11 @@ pub(crate) mod authority;
 pub(crate) mod authority_identity;
 #[cfg(test)]
 mod authority_identity_candidate;
+#[cfg(all(test, windows))]
+#[path = "../windows_private_fs.rs"]
+mod windows_private_fs;
+#[cfg(all(test, windows))]
+mod authority_identity_windows;
 pub mod lineage;
 mod session_bindings;
 

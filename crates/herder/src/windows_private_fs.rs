@@ -370,6 +370,20 @@ impl PrivateDir {
         Ok(Self { file, identity, owner: self.owner.clone() })
     }
 
+    /// Reverify a retained native file handle against the pinned directory's
+    /// current owner and volume. This does not prove a name; compare the
+    /// result with the independently opened root-relative named file.
+    pub(crate) fn verify_open_file(&self, file: &File, policy: PrivateFilePolicy)
+        -> io::Result<FileIdentity>
+    {
+        if verify_object(&self.file, &self.owner, true, PrivateFilePolicy::OwnerPrivate)? != self.identity {
+            return Err(rejected());
+        }
+        let identity = verify_object(file, &self.owner, false, policy)?;
+        if identity.volume_serial != self.identity.volume_serial { return Err(rejected()); }
+        Ok(identity)
+    }
+
     pub(crate) fn open_file(&self, leaf: &OsStr, policy: PrivateFilePolicy)
         -> io::Result<PrivateFile>
     {
