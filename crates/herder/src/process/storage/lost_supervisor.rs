@@ -45,6 +45,29 @@ pub(crate) enum LostSupervisorDecision {
     FinishObservationLost(LostSupervisorEvidence),
 }
 
+/// True when a local start that lost its supervisor has no recorded process
+/// left: the supervisor, the root process and every member it ever observed are
+/// gone. Only a stop request may rely on this; it is not an exit status, and
+/// the execution is never replayed.
+pub(crate) fn lost_tree_gone(
+    record: &ExecutionRecord,
+    worker_lock_held: bool,
+    observe: impl Fn(&ProcessIdentity) -> ProcessObservation,
+) -> bool {
+    matches!(record.request, ExecutionRequest::Start(_))
+        && record.state == ExecutionState::Unknown
+        && record.receipt.is_none()
+        && !worker_lock_held
+        && record.worker.is_some()
+        && record.process.is_some()
+        && record
+            .worker
+            .iter()
+            .chain(record.process.iter())
+            .chain(record.observed_members.iter())
+            .all(|identity| observe(identity) == ProcessObservation::Gone)
+}
+
 pub(crate) fn lost_supervisor_decision(facts: LostSupervisorFacts) -> LostSupervisorDecision {
     if facts.request == LostSupervisorRequest::RemoteStart
         || !matches!(

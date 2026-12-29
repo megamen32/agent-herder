@@ -541,3 +541,106 @@ async fn native_exec_cancel_retires_prepared_step_while_ai_dispatch_is_inflight(
 async fn review_native_accepted_mixed_stop_survives_policy_generation_change() {
     cancel_native_with_ai_inflight(true).await;
 }
+
+/// What happened to the process of a cancelled run before herder restarted.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum BeforeRestart {
+    /// The exec was only prepared and never launched.
+    Prepared,
+    /// Its supervisor was lost; `alive` says whether its recorded process still runs.
+    SupervisorLost { alive: bool },
+}
+
+/// Live 29.12 (server-100): cancelled runs whose exec lost its supervisor in a
+/// herder restart stayed `cancelling` for hours. Cancel, restart, tick.
+#[cfg(target_os = "linux")]
+async fn cancelled_run_after_restart(before: BeforeRestart) -> JobRecord {
+    use crate::application::process_bindings::ProcessRuntimeConfig;
+    use crate::process::{ExecutionState, ExecutionStore, ProcessIdentity, capture_process};
+    use native_policy::{NativeExecConfig, NativeExecPolicy};
+
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = directory.path().join("work");
+    std::fs::create_dir(&workspace).unwrap();
+    let runtime: ProcessRuntimeConfig = serde_json::from_value(json!({
+        "version":1,"node_ref":"test-node","worker":std::env::current_exe().unwrap(),
+        "execution_root":directory.path().join("processes"),"administrators":["owner"],
+        "resources":{"storage_id":"test","authority_node":"test-node","root":directory.path().join("resources"),"schema":"v1","route":{"type":"local"}}
+    })).unwrap();
+    let config: NativeExecConfig = serde_json::from_value(json!({
+        "enabled":true,"uid":unsafe{libc::geteuid()},"gid":unsafe{libc::getegid()},
+        "allowed_cwds":[workspace],"default_cwd":workspace,
+        "isolation":{"kind":"trusted_user"}
+    })).unwrap();
+    let make_executor = |store| {
+        let policy = NativeExecPolicy::new(config.clone(), "owner", "test-node", "test-instance", "test-generation", &runtime,
+            vec![directory.path().join("owner.db")]).unwrap();
+        Arc::new(NativeExec::new(store, runtime.worker.clone(), policy, principal(), "test-instance".into()))
+    };
+    let executor = make_executor(ExecutionStore::open(&runtime.execution_root, &runtime.node_ref).unwrap());
+    let port: Arc<dyn ApplicationPort> = Arc::new(CountingDeliver(Arc::new(AtomicUsize::new(0)), None));
+    let app = hosted(directory.path(), port.clone());
+    let Ok(app) = Arc::try_unwrap(app) else { panic!("fixture has a unique application"); };
+    let app = Arc::new(app.with_native_exec(executor.clone()));
+    let job = app.jobs.start("workflow", "prepared-restart", None).unwrap();
+    let prepared = executor.prepare("owner", &job.id, "0:exec", &json!({"argv":["/bin/sleep","30"]})).unwrap();
+    if let BeforeRestart::SupervisorLost { alive } = before {
+        // The same record a restart leaves behind: launched, no receipt, no
+        // kernel scope, and a supervisor that is no longer there.
+        let store = ExecutionStore::from_existing_root(&runtime.execution_root).unwrap();
+        let mut record = store.load_record(&prepared.execution_id).unwrap();
+        let own = capture_process(std::process::id(), "test-node").unwrap();
+        let identity = if alive { own } else { ProcessIdentity { start_ticks: own.start_ticks + 1, ..own } };
+        record.state = ExecutionState::Running;
+        record.started_at_unix_ms = Some(record.created_at_unix_ms);
+        record.worker = Some(identity.clone());
+        record.process = Some(identity.clone());
+        record.observed_members = vec![identity];
+        store.save_record(&record).unwrap();
+    }
+    app.jobs.update(&job.id, |job| {
+        job.state = JobState::Cancelling;
+        job.metadata = Some(json!({"owner_principal":"owner","owner_instance_id":"test-instance",
+            "native_exec_policy":executor.policy_generation(),"native_exec_protocol":1}));
+        job.result = Some(json!({"journal":{},"pending":[
+            {"key":"0:exec","kind":"exec","args":{"optionsHash":prepared.options_hash}},
+            {"key":"1:state.set","kind":"state.set","args":{"key":"cursor","value":1}}
+        ],"dispatch":{"0:exec":{"nativeExec":prepared,"state":"prepared"},"1:state.set":{"state":"prepared"}}}));
+    }).unwrap();
+    drop(app);
+
+    let app = hosted(directory.path(), port);
+    let Ok(app) = Arc::try_unwrap(app) else { panic!("fixture has a unique application"); };
+    let app = Arc::new(app.with_native_exec(make_executor(ExecutionStore::from_existing_root(&runtime.execution_root).unwrap())));
+    if matches!(before, BeforeRestart::SupervisorLost { alive: true }) {
+        for _ in 0..20 {
+            app.tick();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        return app.jobs.get(&job.id).unwrap().unwrap();
+    }
+    terminal_with_ticks(&app, &job.id).await
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancelling_prepared_exec_survives_owner_restart() {
+    assert_eq!(cancelled_run_after_restart(BeforeRestart::Prepared).await.state, JobState::Cancelled);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancelled_run_ends_after_restart_when_its_lost_process_is_gone() {
+    let job = cancelled_run_after_restart(BeforeRestart::SupervisorLost { alive: false }).await;
+    assert_eq!(job.state, JobState::Cancelled);
+    let answer = &job.result.as_ref().unwrap()["journal"]["0:exec"];
+    assert!(answer.to_string().contains("exec_reconcile_required"), "the lost outcome stays an error: {answer}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancelled_run_waits_while_its_lost_process_still_runs() {
+    let job = cancelled_run_after_restart(BeforeRestart::SupervisorLost { alive: true }).await;
+    assert_eq!(job.state, JobState::Cancelling);
+}
