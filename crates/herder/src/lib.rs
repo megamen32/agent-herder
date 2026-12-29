@@ -205,6 +205,7 @@ pub mod application {
     pub mod reconcile;
     pub mod resource;
     pub mod router_quota;
+    pub mod gate_error;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod scoped_stop;
     pub mod session_children;
@@ -241,6 +242,7 @@ pub mod domain {
 }
 
 pub mod process_identity;
+pub mod process_request;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod process;
 /// Windows currently exposes only native read-only identity. There is no

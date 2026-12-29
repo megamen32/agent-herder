@@ -394,3 +394,32 @@ async fn shared_node_wakes_waiting_owner_without_permit_livelock() {
         .unwrap();
     release.notify_waiters();
 }
+
+#[test]
+fn portable_create_admission_preserves_conflict_and_durable_record_rules() {
+    use crate::application::gate_error::GateError;
+    let server = NativeServer::with_application(
+        Caller::Unknown,
+        Arc::new(SlowApplication { calls: AtomicUsize::new(0) }),
+    ).with_owner_isolation();
+    let admission = CreateAdmission {
+        isolation: server.isolation.unwrap(),
+        node_slots: None,
+        label: AdmissionLabel { owner: None, caller: None, method: "create".into() },
+    };
+    for (error, expected) in [
+        (GateError::IdempotencyConflict, "idempotency_conflict"),
+        (GateError::Store, "create_queue_unavailable"),
+    ] {
+        assert_eq!(admission.reserve("intent".into(), "body".into(), false, || Err(error)).err(), Some(expected));
+        assert!(admission.isolation.queued_creates.lock().unwrap().is_empty());
+    }
+    let (task, held) = admission.reserve("intent".into(), "body".into(), false, || Ok("task".into())).unwrap();
+    assert_eq!(task, "task");
+    let (replayed, duplicate) = admission.reserve("intent".into(), "body".into(), false, || panic!("no second durable record")).unwrap();
+    assert_eq!(replayed, "task");
+    assert!(duplicate.is_none());
+    assert_eq!(admission.reserve("intent".into(), "different".into(), false, || panic!("changed payload cannot record")).err(), Some("idempotency_conflict"));
+    drop(held);
+    assert!(admission.isolation.queued_creates.lock().unwrap().is_empty());
+}

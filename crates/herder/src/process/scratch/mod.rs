@@ -15,7 +15,6 @@ use super::{
     storage::{FileLock, atomic_json, lock, open_private, read_json},
     unix_millis,
 };
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{

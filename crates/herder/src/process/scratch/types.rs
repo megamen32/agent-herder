@@ -1,25 +1,6 @@
 use super::*;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ScratchRequest {
-    /// A policy installed by the runtime owner, never a caller-selected path.
-    pub policy_ref: String,
-    /// Conservative peak; retained in full until the original tree is stopped.
-    pub peak_bytes: u64,
-}
-impl ScratchRequest {
-    pub fn validate(&self) -> io::Result<()> {
-        if self.policy_ref.is_empty()
-            || self.policy_ref.len() > 128
-            || self.policy_ref.contains('\0')
-            || self.peak_bytes == 0
-        {
-            return Err(invalid("invalid scratch request"));
-        }
-        Ok(())
-    }
-}
+pub use crate::process_request::ScratchRequest;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

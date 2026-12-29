@@ -229,17 +229,7 @@ pub trait ScopeGenerationIssuer {
     fn issue(&self) -> Result<String, ()>;
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum GateError {
-    Unavailable,
-    Busy,
-    Invalid,
-    InvalidAttachments(&'static str),
-    AttachmentsUnsupported(&'static str),
-    SettingsUnsupported(serde_json::Value),
-    IdempotencyConflict,
-    Store,
-}
+pub use crate::application::gate_error::GateError;
 #[derive(Debug, PartialEq, Eq)]
 pub enum StopDisposition {
     HeldBeforeHandoff,

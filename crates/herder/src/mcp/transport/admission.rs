@@ -21,7 +21,7 @@ impl CreateAdmission {
         intent: String,
         payload: String,
         waiting: bool,
-        record: impl FnOnce() -> Result<String, crate::application::scoped_stop::GateError>,
+        record: impl FnOnce() -> Result<String, crate::application::gate_error::GateError>,
     ) -> Result<(String, Option<CreateReservation>), &'static str> {
         let mut queued = self.isolation.queued_creates.lock().unwrap();
         if let Some((expected, task)) = queued.get(&intent) {
@@ -36,7 +36,7 @@ impl CreateAdmission {
             .transpose()
             .map_err(|_| "owner_queue_full")?;
         let task = record().map_err(|error| match error {
-            crate::application::scoped_stop::GateError::IdempotencyConflict => {
+            crate::application::gate_error::GateError::IdempotencyConflict => {
                 "idempotency_conflict"
             }
             _ => "create_queue_unavailable",

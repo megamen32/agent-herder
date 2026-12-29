@@ -1,12 +1,16 @@
 //! One-shot handoff of a drained launcher profile. No discovery or timers.
 use crate::application::launcher_registry::Registry;
 use serde_json::{Value, json};
-use std::fs::{self, File};
-use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpStream};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::{
+    fs::File,
+    io::{Read, Write},
+    net::{Ipv4Addr, TcpStream},
+    os::unix::fs::OpenOptionsExt,
+    time::{Duration, SystemTime},
+};
 use std::path::Path;
-use std::time::{Duration, SystemTime};
 
 fn decision(owner: Option<&str>, r: &Value) -> &'static str {
     if r["deliveryPending"] == true {
@@ -78,6 +82,7 @@ fn registry_name(dir: &Path) -> Result<&'static str, std::io::Error> {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn persist(dir: &Path, name: &str, file: &Value) -> std::io::Result<()> {
     let tmp = dir.join(".launcher-new");
     let mut out = File::options()
@@ -91,6 +96,7 @@ fn persist(dir: &Path, name: &str, file: &Value) -> std::io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn now() -> String {
     chrono::DateTime::<chrono::Utc>::from(SystemTime::now())
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -171,6 +177,10 @@ fn run(
     port: Option<u16>,
     owner: Option<&str>,
 ) -> Result<Value, Box<dyn std::error::Error>> {
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    if action != "shadow" || port.is_some() {
+        return Err("launcher ownership and delivery require a verified native owner fence".into());
+    }
     let registry = registry_name(dir)?;
     let mut file: Value = serde_json::from_slice(&fs::read(dir.join(registry))?)?;
     let imported = Registry::import(file.clone())?.into_file();
@@ -181,8 +191,10 @@ fn run(
         return Err("normalize registry with TS before cutover".into());
     }
     let sessions = file["sessions"].as_array_mut().ok_or("missing sessions")?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let original_len = sessions.len();
     *sessions = normalize_sessions(std::mem::take(sessions))?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let changed = sessions.len() != original_len;
     let mut log = vec![];
     for r in sessions.iter() {
@@ -205,39 +217,42 @@ fn run(
     if action == "run" && owner != Some("rust") {
         return Err("Rust launcher disabled".into());
     }
-    // Panel workers reopen the registry by path after the exclusive claim.
-    if changed && action == "run" {
-        persist(dir, registry, &file)?;
-    }
-    if let Some(port) = port {
-        for (i, event) in log.iter_mut().enumerate() {
-            if event["decision"] != "send" {
-                continue;
-            }
-            let r = &mut file["sessions"][i];
-            let request = json!({"harness":r["harness"],"sessionId":r["sessionId"],"cwd":r["cwd"],"model":r["model"],"cause":r["recoveryCause"]});
-            let timeout = Duration::from_secs(3);
-            let mut socket =
-                TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), timeout)?;
-            socket.set_read_timeout(Some(timeout))?;
-            socket.set_write_timeout(Some(timeout))?;
-            r["deliveryPending"] = json!(true);
-            r["attempts"] = json!(1);
-            r["state"] = json!("recovering");
-            r["updatedAt"] = json!(now());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        // Panel workers reopen the registry by path after the exclusive claim.
+        if changed && action == "run" {
             persist(dir, registry, &file)?;
-            writeln!(socket, "{request}")?;
-            let mut reply = [0; 9];
-            socket
-                .read_exact(&mut reply)
-                .map_err(|_| "UNKNOWN: missing receipt")?;
-            if &reply != b"accepted\n" {
-                return Err("UNKNOWN: invalid receipt".into());
+        }
+        if let Some(port) = port {
+            for (i, event) in log.iter_mut().enumerate() {
+                if event["decision"] != "send" {
+                    continue;
+                }
+                let r = &mut file["sessions"][i];
+                let request = json!({"harness":r["harness"],"sessionId":r["sessionId"],"cwd":r["cwd"],"model":r["model"],"cause":r["recoveryCause"]});
+                let timeout = Duration::from_secs(3);
+                let mut socket =
+                    TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), timeout)?;
+                socket.set_read_timeout(Some(timeout))?;
+                socket.set_write_timeout(Some(timeout))?;
+                r["deliveryPending"] = json!(true);
+                r["attempts"] = json!(1);
+                r["state"] = json!("recovering");
+                r["updatedAt"] = json!(now());
+                persist(dir, registry, &file)?;
+                writeln!(socket, "{request}")?;
+                let mut reply = [0; 9];
+                socket
+                    .read_exact(&mut reply)
+                    .map_err(|_| "UNKNOWN: missing receipt")?;
+                if &reply != b"accepted\n" {
+                    return Err("UNKNOWN: invalid receipt".into());
+                }
+                let r = &mut file["sessions"][i];
+                *r = accepted(r.take(), &now());
+                persist(dir, registry, &file)?;
+                event["receipt"] = json!("accepted");
             }
-            let r = &mut file["sessions"][i];
-            *r = accepted(r.take(), &now());
-            persist(dir, registry, &file)?;
-            event["receipt"] = json!("accepted");
         }
     }
     Ok(json!({"action":action,"sessions":log}))
@@ -276,6 +291,7 @@ fn next_generation(previous: Option<&Value>, owner: &str) -> Result<u64, &'stati
 
 /// Held across the whole HTTP runtime. The CLI and the panel share the
 /// generation, the cross-process lock and the persistent TS exclusion fence.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub struct PanelLauncher {
     _guard: File,
     acquisition: Option<String>,
@@ -283,6 +299,7 @@ pub struct PanelLauncher {
     pub registry: std::path::PathBuf,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl PanelLauncher {
     pub(crate) fn acquisition_for(&self, dir: &Path) -> std::io::Result<&str> {
         use std::os::unix::fs::MetadataExt;
@@ -295,6 +312,7 @@ impl PanelLauncher {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn claim_panel(
     dir: &Path,
     configured: Option<&str>,
@@ -317,6 +335,7 @@ pub fn claim_panel(
     Ok(panel)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn claim(
     dir: &Path,
     action: &str,
@@ -377,6 +396,7 @@ fn claim(
     })
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn production(
     dir: &Path,
     action: &str,
@@ -402,12 +422,24 @@ fn production(
     Ok(result)
 }
 
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub enum PanelLauncher {}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn claim_panel(_: &Path, _: Option<&str>) -> Result<PanelLauncher, Box<dyn std::error::Error>> {
+    Err("launcher ownership requires a verified native owner fence".into())
+}
+
 pub fn execute(args: &[String]) -> Result<Value, String> {
     let (action, path, port) = match args {
         [a, path] if matches!(a.as_str(), "shadow" | "rollback") => (a, path, None),
         [a, path, p] if a == "run" => (a, path, Some(p.parse().map_err(|_| "invalid test port")?)),
         _ => return Err("herder launcher shadow|rollback DIR / run DIR TEST_PROVIDER_PORT".into()),
     };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    if action != "shadow" {
+        return Err("launcher ownership and delivery require a verified native owner fence".into());
+    }
     let owner = std::env::var_os("AGENT_HERDER_LAUNCHER_OWNER");
     let owner = owner
         .as_ref()
@@ -420,6 +452,7 @@ pub fn execute(args: &[String]) -> Result<Value, String> {
     if !dir.join(".isolated-launcher").is_file() {
         let flag = std::env::var("AGENT_HERDER_PRODUCTION_OWNER").ok();
         let selected = production_owner(flag.as_deref(), owner, action)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if action != "shadow" {
             return production(dir, action, port, selected).map_err(|e| e.to_string());
         }
@@ -428,19 +461,25 @@ pub fn execute(args: &[String]) -> Result<Value, String> {
     if action == "shadow" {
         return run(dir, action, port, owner).map_err(|e| e.to_string());
     }
-    let guard = File::open(dir).map_err(|e| e.to_string())?;
-    guard.try_lock().map_err(|e| e.to_string())?;
-    let lock = dir.join("unfinished.json.lock.lock");
-    fs::create_dir(&lock).map_err(|e| format!("launcher lock: {e}"))?;
-    let result = run(dir, action, port, owner).map_err(|e| e.to_string());
-    fs::remove_dir(lock).map_err(|e| e.to_string())?;
-    result
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let guard = File::open(dir).map_err(|e| e.to_string())?;
+        guard.try_lock().map_err(|e| e.to_string())?;
+        let lock = dir.join("unfinished.json.lock.lock");
+        fs::create_dir(&lock).map_err(|e| format!("launcher lock: {e}"))?;
+        let result = run(dir, action, port, owner).map_err(|e| e.to_string());
+        fs::remove_dir(lock).map_err(|e| e.to_string())?;
+        result
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    Err("launcher ownership and delivery require a verified native owner fence".into())
 }
 
 #[cfg(test)]
 mod dedup_tests {
     use super::*;
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn rollback_preserves_registry_when_ts_cannot_read_inventory() {
         let dir = tempfile::tempdir().unwrap();
@@ -581,5 +620,33 @@ mod tests {
             }
             assert_eq!(decision(owner, &r), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod portable_shadow_tests {
+    use super::*;
+
+    #[test]
+    fn shadow_reports_real_registry_without_claiming_or_writing() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("unfinished.json");
+        let raw = br#"{"version":1,"sessions":[]}"#;
+        fs::write(&path, raw).unwrap();
+        let result = run(temp.path(), "shadow", None, Some("rust")).unwrap();
+        assert_eq!(result, json!({"action":"shadow","sessions":[]}));
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn unsupported_owner_fence_denies_before_registry_or_provider_io() {
+        let temp = tempfile::tempdir().unwrap();
+        for action in ["run", "rollback"] {
+            assert!(run(temp.path(), action, Some(1), Some("rust")).is_err());
+        }
+        assert!(claim_panel(temp.path(), None).is_err());
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
     }
 }
