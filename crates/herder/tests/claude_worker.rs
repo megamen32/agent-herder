@@ -14,13 +14,31 @@ use workflows_core::{
 };
 
 fn runner(root: &Path) -> impl FnMut(&str, Value) -> Value + use<> {
+    runner_with(root, &[])
+}
+
+/// Started as herder starts the instance of a verified owner: questions travel
+/// on a private channel between this runner and the helper of the turn.
+fn owned_runner(root: &Path) -> impl FnMut(&str, Value) -> Value + use<> {
+    let owner = json!({"principal":"owner","instance":{"node":"here","instance_id":"claude"}});
+    let env = [("HERDER_CLAUDE_QUESTION_OWNER_BINDING", owner.to_string())];
+    let mut rpc = runner_with(root, &env);
+    // As herder does: turns get the channel only after the first list of questions.
+    rpc("subscribeEvents", json!({}));
+    rpc("herder.private.claude.questions.list", json!({}));
+    rpc
+}
+
+fn runner_with(root: &Path, env: &[(&str, String)]) -> impl FnMut(&str, Value) -> Value + use<> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_herder_claude_ahap"))
+        .args(["--harness", "claude", "--node", "here", "--instance", "claude"])
         .env_clear()
         .env("HOME", root)
         .env("ENABLE_CLAUDE_SDK", "false")
         .env("CLAUDE_CONFIG_DIR", root)
         .env("CLAUDE_BIN", root.join("claude"))
         .env("CLAUDE_WORKER_PERMISSION_MODE", "dontAsk")
+        .envs(env.iter().map(|(key, value)| (key, value)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -33,9 +51,14 @@ fn runner(root: &Path) -> impl FnMut(&str, Value) -> Value + use<> {
             json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})
         )
         .unwrap();
-        let mut line = String::new();
-        output.read_line(&mut line).unwrap();
-        let v: Value = serde_json::from_str(&line).unwrap();
+        let v = loop {
+            let mut line = String::new();
+            assert_ne!(output.read_line(&mut line).unwrap(), 0, "runner is gone");
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("id").is_some() {
+                break v;
+            }
+        };
         assert!(v.get("result").is_some(), "{v}");
         v["result"].clone()
     };
@@ -57,6 +80,8 @@ read -r prompt || :
 case "$prompt" in
  restart*|twice*) while [ ! -e cut ]; do /bin/sleep .02; done; kill -9 "$PPID"; exit 1;;
  'Your turn was cut off'*) if [ -e twice ]; then kill -9 "$PPID"; exit 1; fi;;
+ signal*) echo '{"type":"assistant"}'; kill -TERM $$;;
+ exit143*) echo '{"type":"assistant"}'; exit 143;;
  wait) while [ ! -e release ]; do /bin/sleep .02; done;;
  limit) echo '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":1900000000}}'; exit 1;;
  crash) echo '{"type":"assistant"}'; exit 2;;
@@ -191,7 +216,8 @@ fn workflow_ask_replays_answer_or_dispatches_the_opencode_place() {
     let root = tmp.path();
     fixture(root);
     let mut rpc = runner(root);
-    for prompt in ["answer", "limit", "restart", "twice"] {
+    // signal, exit143: a herder restart kills the CLI first and our helper sees it end without a result.
+    for prompt in ["answer", "limit", "signal", "exit143", "restart", "twice"] {
         let source=r#"async function main(){return await ask('PROMPT',{schema:{type:'object',properties:{ok:{type:'boolean'}},required:['ok'],additionalProperties:false},route:[{instance:'claude-code-local',model:'opus',cwd:DIR},{instance:'opencode-local',model:'opencodex/astra',cwd:DIR}]});}"#
             .replace("PROMPT",prompt).replace("DIR",&json!(root).to_string());
         let mut journal = Journal::new();
@@ -223,7 +249,7 @@ fn workflow_ask_replays_answer_or_dispatches_the_opencode_place() {
             json!({"kind":"message","native_id":sent["nativeInputMessageId"]})
         );
         let mut status = Value::Null;
-        for _ in 0..250 {
+        for _ in 0..750 {
             status = rpc("getSession", key.clone());
             if status["status"] != "running" {
                 break;
@@ -263,9 +289,9 @@ fn workflow_ask_replays_answer_or_dispatches_the_opencode_place() {
         };
         journal.insert(call.key.clone(), entry);
         let result = run_step(&source, &journal, &Value::Null);
-        if matches!(prompt, "answer" | "restart") {
+        if matches!(prompt, "answer" | "restart" | "signal" | "exit143") {
             assert_eq!(result, StepResult::Completed(json!({"ok":true})));
-            if prompt == "restart" {
+            if prompt != "answer" {
                 let calls = fs::read_to_string(root.join("calls")).unwrap();
                 let id = session["id"].as_str().unwrap();
                 assert_eq!(calls.matches(&format!("--session-id {id}")).count(), 1);
@@ -285,5 +311,75 @@ fn workflow_ask_replays_answer_or_dispatches_the_opencode_place() {
             .unwrap();
             assert_eq!(plan["windows"][0]["used_percent"], 100.0);
         }
+    }
+}
+
+/// Speaks the question protocol of the real CLI. `ask*` asks its question again when resumed.
+const OWNED_CLI: &str = r#"#!/usr/bin/python3
+import json,os,signal,sys,time
+signal.alarm(60)
+open("calls","a").write(" ".join(sys.argv[1:])+"\n")
+def send(frame): print(json.dumps(frame),flush=True)
+i=json.loads(sys.stdin.readline())
+send({"type":"control_response","response":{"subtype":"success","request_id":i["request_id"],"response":{}}})
+u=json.loads(sys.stdin.readline())
+text=u["message"]["content"][0]["text"]
+def wait(name):
+    while not os.path.exists(name): time.sleep(.02)
+def ask():
+    q=[{"question":"Which?","header":"Pick","options":[{"label":"A","description":"a"},{"label":"B","description":"b"}],"multiSelect":False}]
+    send({"type":"control_request","request_id":"q","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","tool_use_id":"toolu_q","input":{"questions":q}}})
+    open("asked","w").close()
+    time.sleep(60)
+if text=="works": open("begun","w").close(); wait("release")
+if text=="asks": ask()
+if text=="asks later": open("begun","w").close(); wait("release"); ask()
+if text=="signal": open("begun","w").close(); wait("release"); os.kill(os.getpid(),signal.SIGTERM)
+if text=="breaks": print("no frame",flush=True); time.sleep(60)
+send({"type":"result","subtype":"success","is_error":False,"result":"done"})
+"#;
+
+#[test]
+fn an_owned_turn_outlives_its_runner() {
+    // (prompt, file that shows the turn is under way, final status, times the CLI was resumed)
+    for (prompt, begun, expected, resumed) in [
+        ("works", Some("begun"), "idle", 0),
+        ("asks", Some("asked"), "idle", 1),
+        ("asks later", Some("begun"), "idle", 1),
+        ("signal", Some("begun"), "idle", 1),
+        ("breaks", None, "unknown", 0),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("claude"), OWNED_CLI).unwrap();
+        fs::set_permissions(root.join("claude"), fs::Permissions::from_mode(0o700)).unwrap();
+        let mut rpc = owned_runner(root);
+        let create = json!({"options":{"name":"test","cwd":root,"model":"opus"}});
+        let key = json!({"id":rpc("createSession", create)["id"]});
+        let send = json!({"id":key["id"],"options":{"message":prompt,"inputId":"once"}});
+        assert_eq!(rpc("sendMessage", send)["ok"], true);
+        if let Some(begun) = begun {
+            for _ in 0..500 {
+                if root.join(begun).exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            drop(rpc);
+            rpc = owned_runner(root);
+            std::thread::sleep(Duration::from_millis(300));
+            fs::write(root.join("release"), "").unwrap();
+        }
+        let mut status = Value::Null;
+        for _ in 0..750 {
+            status = rpc("getSession", key.clone())["status"].take();
+            if status != "running" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(status, expected, "{prompt}");
+        let calls = fs::read_to_string(root.join("calls")).unwrap();
+        assert_eq!(calls.matches("--resume").count(), resumed, "{prompt}: {calls}");
     }
 }

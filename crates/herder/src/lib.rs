@@ -31,6 +31,7 @@ pub mod pr_patch;
 pub(crate) mod test_ports;
 pub mod adapters {
     pub mod activity_statistics;
+    pub mod limit_files;
     pub mod openchamber_project;
     mod legacy_autopilot;
     pub mod omniroute_credits;
