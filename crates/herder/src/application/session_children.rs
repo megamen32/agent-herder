@@ -57,7 +57,7 @@ pub fn activity(row: &Value, now_ms: u64, stalled_after_ms: u64) -> Value {
     let doing = row["lastAssistant"]
         .as_str()
         .or_else(|| row["title"].as_str())
-        .map(|text| crate::application::scoped_stop::watchlist::excerpt(text.trim(), DOING_BUDGET));
+        .map(|text| crate::application::excerpt::excerpt(text.trim(), DOING_BUDGET));
     json!({
         "state": state,
         "attention": matches!(state, "needs_permission" | "failed" | "stalled"),

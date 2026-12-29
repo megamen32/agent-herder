@@ -1,5 +1,5 @@
 //! Plain text shared by native and remote parent sinks.
-use super::scoped_stop::watchlist::excerpt;
+use super::excerpt::excerpt;
 
 /// One message per finished child turn. The parent addresses the child by
 /// session_ref through Herder and by native id in its own tools.

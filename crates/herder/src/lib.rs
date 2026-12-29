@@ -154,6 +154,7 @@ pub mod application {
     pub mod codex_cloud;
     pub mod completion;
     pub mod completion_message;
+    pub mod excerpt;
     pub mod coordination;
     pub mod delivery_keys;
     pub mod found_keys;
@@ -199,7 +200,6 @@ pub mod application {
     pub mod process_resources;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod project_release_bridge;
-    #[cfg(unix)]
     pub mod provider_failure;
     pub mod recent;
     pub mod reconcile;

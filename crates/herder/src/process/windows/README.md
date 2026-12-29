@@ -114,3 +114,42 @@ the tested Windows native process, authority, real local bootstrap and
 HTTP health plus UI smoke all pass. Preserve existing installs on every
 failure and downgrade/rollback tests. No stable/dev Windows asset or
 installer advertisement until this is true.
+
+## Observed first full Windows check
+
+Run 52426618821 (job 162175616126, source
+261502b1b612c2e05f654cc0a8559ade19c56b92) passed the independent native
+process identity tests, then failed the locked
+`herder-http` cargo check in the `herder` library. Rust emitted 217
+located diagnostics: 126 adapter, 44 application, 23 workflow, 11 RAG,
+5 ownership, 4 CLI, 3 MCP and 1 common-error diagnostic.
+Not 217 independent defects: 97 E0433, 67 E0425, 41 E0432,
+6 E0599, 4 E0277, 2 E0531.
+
+Primary dependency clusters:
+- Scoped stop authority unavailable by platform gate: 32 direct missing
+  imports/references of scoped_stop and related cascades. It contains the
+  actual Unix identity/locking boundary; this remains blocked on a proven
+  native equivalent. Extracting display-only excerpt removes unnecessary
+  coupling without activating the authority.
+- Process module is gated out in lib.rs, hiding its underlying portability
+  errors: 10 direct missing imports/references. Identity and retained-job
+  witnesses support future backend work but do not by themselves port
+  native_spawn, worker, storage, crash evidence or deadline control.
+- Windows lacks the Unix storage/locking API used across delivery_keys
+  (15 diagnostics), RAG paths, ownership and coordination/channel_store.
+  Direct compiler clusters include 25 missing std::os::unix,
+  14 geteuid, 4 getegid, 8 O_NOFOLLOW, 4 O_NONBLOCK, 3 O_CLOEXEC,
+  2 O_DIRECTORY, 2 flock and dependent lock/metadata APIs.
+- Adapter lifecycle and browser/coordination modules hidden by Unix gates:
+  ring_turn (8), sessions (6), channel_store (8), cause (5), and others.
+  Preserve these gates when implementation depends on authority, secure
+  storage, IPC or process ownership; the platform-neutral ring/cause and
+  provider-failure projection can be exposed independently.
+- Actual Unix process/IPC callers: kill (6), SIGKILL (4 including pattern),
+  UnixStream (2), process_group, fd/fcntl, and platform-specific time/user
+  APIs. Replace with exact native contracts, not success stubs.
+
+A single later full check is useful after these grouped seams land;
+independent native witnesses can be compiled without repeating the
+unchanged 217-diagnostic gate. No release or installer is enabled here.

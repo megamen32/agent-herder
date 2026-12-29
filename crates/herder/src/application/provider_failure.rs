@@ -133,7 +133,7 @@ pub fn describe(error: &Value) -> Value {
     let safe = PRIVATE.replace_all(line, "[redacted]");
     let safe: String = safe.chars().filter(|c| !c.is_control()).collect();
     let class = class.filter(|c| CLASS.is_match(c) && !PRIVATE.is_match(c));
-    json!({"class":class,"cause":cause,"httpStatus":status,"message":super::scoped_stop::watchlist::excerpt(&safe,256)})
+    json!({"class":class,"cause":cause,"httpStatus":status,"message":super::excerpt::excerpt(&safe,256)})
 }
 
 #[cfg(test)]

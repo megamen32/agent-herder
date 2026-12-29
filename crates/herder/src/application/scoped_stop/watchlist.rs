@@ -167,25 +167,7 @@ impl ScopedAuthority {
         Ok(pins)
     }
 }
-/// Limit JSON-escaped bytes as quotes, control characters and Unicode differ in cost.
-pub fn excerpt(text: &str, budget: usize) -> String {
-    let mut size = 0;
-    let mut end = 0;
-    for (i, c) in text.char_indices() {
-        size += match c {
-            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
-            c if c < ' ' => 6,
-            c => c.len_utf8(),
-        };
-        if size <= budget.saturating_sub(3) {
-            end = i + c.len_utf8()
-        }
-        if size > budget {
-            return format!("{}…", &text[..end]);
-        }
-    }
-    text.into()
-}
+pub use crate::application::excerpt::excerpt;
 pub fn classify(runtime: &str, event: Option<&str>) -> &'static str {
     match runtime {
         "owner_unreachable" => "owner_unreachable",
