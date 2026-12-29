@@ -1,5 +1,6 @@
 use super::*;
 use crate::adapters::claude::own_limit;
+use std::os::unix::process::ExitStatusExt;
 pub(super) mod owned;
 use std::{
     io::{BufRead, BufReader},
@@ -81,6 +82,42 @@ enum Outcome {
     Answer(String),
     Quota(Option<i64>),
     Stopped,
+    /// Killed from outside before a result: the runner resumes the turn once.
+    Cut,
+}
+
+fn ended(result: Outcome, status: std::process::ExitStatus) -> Outcome {
+    outcome(result, status.code(), status.signal())
+}
+
+/// Only a kill cuts a turn. A crash stays unknown: resuming could repeat it.
+fn outcome(result: Outcome, code: Option<i32>, signal: Option<i32>) -> Outcome {
+    let killed = [libc::SIGHUP, libc::SIGINT, libc::SIGKILL, libc::SIGTERM].map(Some);
+    let killed = killed.contains(&signal.or(code.map(|code| code - 128)));
+    match result {
+        Outcome::Unknown if killed => Outcome::Cut,
+        Outcome::Answer(_) if code != Some(0) && !killed => Outcome::Unknown,
+        result => result,
+    }
+}
+
+#[test]
+fn a_killed_cli_is_cut_and_a_crashed_one_unknown() {
+    let answer = || Outcome::Answer("ok".into());
+    for (result, code, signal, expected) in [
+        (answer(), Some(0), None, answer()),
+        (answer(), Some(1), None, Outcome::Unknown),
+        (answer(), None, Some(15), answer()),
+        (Outcome::Unknown, Some(0), None, Outcome::Unknown),
+        (Outcome::Unknown, Some(2), None, Outcome::Unknown),
+        (Outcome::Unknown, Some(143), None, Outcome::Cut),
+        (Outcome::Unknown, None, Some(9), Outcome::Cut),
+        (Outcome::Unknown, None, Some(libc::SIGSEGV), Outcome::Unknown),
+        (Outcome::Unknown, Some(139), None, Outcome::Unknown),
+        (Outcome::Quota(None), Some(143), None, Outcome::Quota(None)),
+    ] {
+        assert_eq!(outcome(result, code, signal), expected);
+    }
 }
 
 fn event(previous: Outcome, v: &Value, id: &str) -> Outcome {
@@ -239,11 +276,7 @@ fn execute(dir: &Path, row: &Value, mode: &str, owner: Option<super::super::owne
         return Ok(Outcome::Stopped);
     }
     let result = reader.join().unwrap_or_default();
-    Ok(if status.success() || matches!(result, Outcome::Quota(_)) {
-        result
-    } else {
-        Outcome::Unknown
-    })
+    Ok(ended(result, status))
 }
 
 pub(super) fn run(dir: &Path, mode: &str, owner: Option<super::super::owner_ipc::ChildChannel>) -> io::Result<()> {
@@ -260,6 +293,10 @@ pub(super) fn run(dir: &Path, mode: &str, owner: Option<super::super::owner_ipc:
         Some((_, _, reset)) => Outcome::Quota(Some(reset / 1000)),
         None => execute(dir, &row, mode, owner).unwrap_or_default(),
     };
+    if outcome == Outcome::Cut {
+        // The session stays running with a dead process: recovery takes it from here.
+        return Ok(());
+    }
     let at = now();
     let status = match outcome {
         Outcome::Answer(text) => {
@@ -278,7 +315,7 @@ pub(super) fn run(dir: &Path, mode: &str, owner: Option<super::super::owner_ipc:
             mark_unknown(&mut row);
             "unknown"
         }
-        Outcome::Stopped => "stopped",
+        Outcome::Stopped | Outcome::Cut => "stopped",
     };
     row["info"]["lastActivity"] = json!(at);
     row["info"]["nativeLastTurn"]["status"] = json!(match status {

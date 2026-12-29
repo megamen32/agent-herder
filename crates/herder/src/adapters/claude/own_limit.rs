@@ -9,6 +9,7 @@ use serde_json::Value;
 pub(super) struct OwnLimit {
     session: f64,
     weekly: f64,
+    until: i64,
 }
 
 /// One window of the account: its provider name, used percent and reset.
@@ -19,13 +20,15 @@ fn parse(section: &Value, now: i64) -> Option<OwnLimit> {
     let row = &section["claude"];
     let until = chrono::DateTime::parse_from_rfc3339(row["until"].as_str()?).ok()?.timestamp_millis();
     let percent = |name: &str| row[name].as_f64().filter(|p| *p > 0.0).unwrap_or(100.0);
-    (until > now).then(|| OwnLimit { session: percent("session"), weekly: percent("weekly") })
+    (until > now).then(|| OwnLimit { session: percent("session"), weekly: percent("weekly"), until })
 }
 
 /// The window that holds work back longest, when one is used up to the own limit.
+/// Its reset is the moment Claude is free again: the setting's end, if that is sooner.
 pub(super) fn reached(limit: OwnLimit, windows: &[Window], now: i64) -> Option<Window> {
     let full = |w: &&Window| w.2 > now && w.1 >= if w.0 == "seven_day" { limit.weekly } else { limit.session };
-    windows.iter().filter(full).max_by_key(|w| w.2).copied()
+    windows.iter().filter(full).max_by_key(|w| w.2)
+        .map(|w| (w.0, w.1, w.2.min(limit.until)))
 }
 
 /// The windows named in a `rate_limit_event`.
@@ -58,7 +61,7 @@ pub(super) fn read(now: i64) -> Option<OwnLimit> {
 
 #[cfg(test)]
 pub(super) fn of(session: f64, weekly: f64) -> OwnLimit {
-    OwnLimit { session, weekly }
+    OwnLimit { session, weekly, until: i64::MAX }
 }
 
 #[cfg(test)]
@@ -69,8 +72,8 @@ mod tests {
     #[test]
     fn a_setting_counts_only_with_an_end_ahead() {
         let row = |until: Value| json!({"claude":{"session":90,"until":until}});
-        assert_eq!(parse(&row(json!("1970-01-01T00:00:02Z")), 1999), Some(of(90.0, 100.0)));
-        assert_eq!(parse(&row(json!("1970-01-01T03:00:02+03:00")), 1999), Some(of(90.0, 100.0)));
+        assert_eq!(parse(&row(json!("1970-01-01T00:00:02Z")), 1999), Some(OwnLimit { until: 2000, ..of(90.0, 100.0) }));
+        assert_eq!(parse(&row(json!("1970-01-01T03:00:02+03:00")), 1999), Some(OwnLimit { until: 2000, ..of(90.0, 100.0) }));
         for (section, now) in [(row(json!("1970-01-01T00:00:02Z")), 2000), (row(Value::Null), 0), (row(json!("soon")), 0), (Value::Null, 0)] {
             assert_eq!(parse(&section, now), None, "{section}");
         }
@@ -85,6 +88,8 @@ mod tests {
         ] {
             assert_eq!(reached(limit, &[session, week], now), expected);
         }
+        let ends = OwnLimit { until: 7, ..of(90.0, 70.0) };
+        assert_eq!(reached(ends, &[session, week], 1), Some(("seven_day", 71.0, 7)));
     }
 
     #[test]

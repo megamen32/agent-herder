@@ -72,7 +72,8 @@ read again on every use, no restart):
 ```
 
 `session` is the five-hour window; a window left out keeps 100. `until` is
-required: after it, or without it, nothing is held back. When the last reading
+required: after it, or without it, nothing is held back, and it is the reported
+reset when it comes before the window's own. When the last reading
 of a window is at the limit, `session_status` reports `limited` (with
 `"own": true`) for claude.ai sessions, so this recipe and the relay of letters
 act as at a real refusal, and a new turn on a Claude Code worker ends with the
