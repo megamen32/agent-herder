@@ -443,7 +443,7 @@ async function letter(start: number) {
   }
   try {
     await retry(3, () => herder("goal_set", { me: "worktree-sweep", topic, cwd: folder, id: `leftover-${Math.floor(start / 1000)}`, state: "open", gain: "owner", needsOwner: true,
-      text: itemText(text), check: "Every work above has an item, a date to come back to it, or a reason why it is not needed." }));
+      text: itemText(text), check: "Every work above has an item, a date to come back to it, or a reason why it is not needed. A branch leftover/* is deleted once its work is merged or not needed." }));
   } catch (error) { return `failed: ${message(error)}`; }
   await state.set("ready", ready.filter(one => !told.includes(one)));
   await state.set("last", { ...last, [folder]: start });
