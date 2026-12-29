@@ -236,4 +236,22 @@ mod tests {
         );
         let _ = fs::remove_file(file);
     }
+    #[test]
+    fn failed_delivery_retry_and_concurrent_update_preserve_both() {
+        let file = path();
+        let mut worker = NoticeStore::open(&file).unwrap();
+        worker.publish(question("q1")).unwrap();
+        let mut callback = NoticeStore::open(&file).unwrap();
+        assert!(callback.answer("q1").unwrap());
+        assert!(worker.claim_delivery("q1", "telegram", "phone").unwrap());
+        assert!(worker.release_delivery("q1", "telegram", "phone").unwrap());
+        assert!(worker.claim_delivery("q1", "telegram", "phone").unwrap());
+        let restarted = NoticeStore::open(&file).unwrap();
+        assert_eq!(restarted.notices().next().unwrap().state, NoticeState::Answered);
+        assert!(restarted
+            .claim_delivery("q1", "telegram", "phone")
+            .unwrap() == false);
+        let _ = fs::remove_file(file);
+    }
+
 }
