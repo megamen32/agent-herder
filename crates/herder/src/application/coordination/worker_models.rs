@@ -447,6 +447,27 @@ mod tests {
     }
 
     #[test]
+    fn stale_weekly_and_unknown_period_follow_known_behind_before_exhausted() {
+        let set = models(json!({"sizes":{"M":[["stale","unknown","known","exhausted"]]},"places":{
+            "stale":{"instance":"i","model":"stale"},
+            "unknown":{"instance":"i","model":"unknown"},
+            "known":{"instance":"i","model":"known"},
+            "exhausted":{"instance":"i","model":"exhausted"}}}));
+        let now = 1_000_000;
+        let limits = json!({
+            "stale":{"remainingPercent":50,"weekLeft":50,"weekSize":1,"weekReset":now - 1,"weekPeriodSeconds":604800},
+            "unknown":{"remainingPercent":50,"weekLeft":50,"weekSize":1,"weekReset":now + 86400,"window":"provider_window"},
+            "known":{"remainingPercent":50,"weekLeft":50,"weekSize":1,"weekReset":now + 86400,"weekPeriodSeconds":604800},
+            "exhausted":{"remainingPercent":0,"weekLeft":0,"weekSize":1,"weekReset":now + 86400,"weekPeriodSeconds":604800}
+        });
+        let ranked = ranked(set, &limits, now);
+        assert_eq!(
+            for_item(&ranked, "p", Size::M),
+            ["known", "stale", "unknown", "exhausted"]
+        );
+    }
+
+    #[test]
     fn mixed_share_levels_use_weekly_time_mark() {
         let set = models(json!({"sizes":{"M":[["GPT","Claude"]]},"places":{
             "GPT":{"instance":"i","model":"gpt"},"Claude":{"instance":"i","model":"claude"}}}));
