@@ -109,8 +109,8 @@ where
                         now: &now,
                         retain_until: &retain,
                     };
-                    if !recover_only {
-                        authority.create_bound_root(
+                    if !recover_only
+                        && let crate::application::target::CreateResult::Created(session) = authority.create_bound_root(
                             &identity,
                             &grants,
                             creator.as_ref(),
@@ -118,7 +118,16 @@ where
                             generations.as_ref(),
                             &request.into_payload_request(),
                             &options,
-                        )?;
+                        )?
+                    {
+                        // Who asked: a workflow or the owner in the web panel. Attribution only.
+                        let _ = authority.record_attribution(
+                            &session.0,
+                            authority.caller_session(),
+                            None,
+                            Some(super::super::attribution::named_create_label(&name)),
+                            false,
+                        );
                     }
                     authority.recover_create_with_options(
                         &identity,

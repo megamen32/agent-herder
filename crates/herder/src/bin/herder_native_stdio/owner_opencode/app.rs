@@ -405,7 +405,7 @@ impl ApplicationPort for App {
                         catalog::Request::Session(catalog::Session::Archive { .. })
                     );
                     // The adapter's declared capabilities choose the effect: a
-                    // registry write never touches the remote chat.
+                    // registry write waits for nobody, the adapter follows by itself.
                     let reference = session_ref.clone();
                     let method = if archived {
                         "archiveSession"
@@ -417,6 +417,7 @@ impl ApplicationPort for App {
                             + 'a,
                     > = match registry_archive::route(&self.adapter.capabilities(), !archived) {
                         Route::Registry => Box::new(move |writer, id| {
+                            registry_archive::follow(self.adapter.clone(), method, id);
                             registry_archive::store(
                                 writer,
                                 &principal.id.0,

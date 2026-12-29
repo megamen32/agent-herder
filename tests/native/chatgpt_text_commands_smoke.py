@@ -2,7 +2,10 @@
 """A chat that works through commands it writes. A message `@run <host>:<folder>` gets an answer that ends with one
 ```run block; herder runs it once, sends its output as the next message, and the answer without a block ends the turn.
 The same with the runner stopped while the block runs: the new runner reads the outcome and sends it, the block still ran
-once. The host is a local shell of the stand (AGENT_HERDER_TEXT_RUN_LOCAL_SHELL); GPT Admin is not called.
+once. A new `@run` message after the end is judged only by a page that shows it, however long the page stays old. A block
+that hangs is stopped by the wrapper at its limit (short here: AGENT_HERDER_TEXT_RUN_BLOCK_LIMIT_S) and its output so far
+comes back with exit 124.
+The host is a local shell of the stand (AGENT_HERDER_TEXT_RUN_LOCAL_SHELL); GPT Admin is not called.
 """
 import sys
 
@@ -47,7 +50,9 @@ def run(stack, bins, root):
     home = root / "home"
     home.mkdir(mode=0o700)
     env = {**base_env(home), "AGENT_HERDER_TEXT_RUN_LOCAL_SHELL": str(HERE / "chatgpt_stand" / "text_shell.py"),
-           "AGENT_HERDER_TEXT_RUN_GAP_S": "1"}
+           "AGENT_HERDER_TEXT_RUN_GAP_S": "1", "AGENT_HERDER_TEXT_RUN_STALL_S": "5",
+           # One short limit for the whole stand, above the 8 s of the slow blocks.
+           "AGENT_HERDER_TEXT_RUN_BLOCK_LIMIT_S": "12"}
     profile = owner_profiles(bins, home, world, bridge_config(root, world), env)["chatgpt"]
     rpc = RpcProcess(bins["herder_native_stdio"], profile, env)
     stack.callback(rpc.close)
@@ -92,7 +97,72 @@ def run(stack, bins, root):
     exact(wait_for(lambda: status(again, session) == "idle", 30), True, "the turn ends after the restart")
     exact(len(world.rows("send")), 6, "two more sends: the slow ask and its output")
     exact(world.rows("unexpected"), [], "herder makes no request of its own")
-    return {"turns": 3}
+
+    # A reloaded page shows only its last ten messages. Seven blocks push the ask out, and the runner stops in between.
+    seven = root / "seven"
+    seven.mkdir()
+    world.flag("short-window")
+    world.flag("seven-rounds")
+    session = ask(again, "seven", seven, "Сделай семь раундов.")
+    check(wait_for(lambda: len(lines(seven / "runs.txt")) >= 6, 120), f"six blocks ran: {lines(seven / 'runs.txt')}")
+    again.close()
+    third = RpcProcess(bins["herder_native_stdio"], profile, env)
+    stack.callback(third.close)
+    third.preflight()
+    check(wait_for(lambda: world.rows("send")[-1]["reply"].startswith("DONE: семь"), 120),
+          f"the turn goes on to its end without the ask on the page: {world.rows('send')[-1]}")
+    exact(wait_for(lambda: status(third, session) == "idle", 30), True, "the end of the short page ends the turn")
+    exact(lines(seven / "runs.txt"), ["ran"] * 7, "every block ran once")
+    exact(len(world.rows("send")), 14, "the ask and seven outputs")
+    world.flag("short-window", on=False)
+    world.flag("seven-rounds", on=False)
+    old_page(world, third, root / "again")
+    hanging_block(world, third, root / "hang")
+    return {"turns": 7}
+
+
+def old_page(world, rpc, folder):
+    """After DONE the chat gets a new `@run` message, and for a few reads its page still gives the messages from before it
+    (live 29.12: the runner looked once, saw DONE last and forgot the chat; the block of the new answer never ran). Only the
+    status is asked meanwhile, as the autopilot does: no read of the messages may take the chat up again."""
+    folder.mkdir()
+    session = ask(rpc, "again", folder, "Сделай.")
+    exact(wait_for(lambda: status(rpc, session) == "idle", 60), True, "the first turn ends")
+    exact(lines(folder / "runs.txt"), ["ran"], "the first block ran")
+    before = len(world.rows("send"))
+    world.flag("drop-events")  # the end of the new turn is not told by the page script: only the page's data tell it
+    world.flag("old-reads", "2")
+    mutate(rpc, "deliver_message", {"session_ref": session, "mode": "queue", "request_key": "again-second",
+                                    "message": f"@run stand:{folder}\nСделай ещё раз."})
+    check(wait_for(lambda: len(lines(folder / "runs.txt")) >= 2, 60),
+          f"the block of the new answer ran although the page was old at first: {world.rows('send')[before:]}")
+    world.flag("drop-events", on=False)
+    check(wait_for(lambda: len(world.rows("send")) == before + 2
+                   and world.rows("send")[-1]["reply"].endswith("DONE: блок выполнен"), 60),
+          f"its output went: {world.rows('send')[before:]}")
+    exact(wait_for(lambda: status(rpc, session) == "idle", 90), True, "the second turn ends")
+    exact(lines(folder / "runs.txt"), ["ran", "ran"], "each block ran once")
+    exact(len(world.rows("send")), before + 2, "the new ask and its output")
+
+
+def hanging_block(world, rpc, hang):
+    """The wrapper stops the process group of the block at the limit; the model gets exit 124 and what came so far."""
+    before = len(world.rows("send"))
+    hang.mkdir()
+    session = ask(rpc, "hang", hang, "Зависни.")
+    check(wait_for(lambda: any(row["reply"].endswith("DONE: блок остановлен") for row in world.rows("send")[before:]), 60),
+          f"the hanging block is stopped and its output sent: {world.rows('send')[before:]}")
+    check(wait_for(lambda: len(texts(rpc, session)) >= 4, 30), "the chat shows the output and the last answer")
+    rows = texts(rpc, session)
+    check("\nA block is stopped after 20 minutes: narrow a command, put a long wait in shorter pieces.\n" in rows[0]
+          and f"\nThe AGENTS.md of the project is in {hang} or at the root of its git repository: do not search outside that repository.\n" in rows[0],
+          f"the instruction tells the limit and where AGENTS.md is: {rows[0][:900]}")
+    check(rows[2].startswith("[Output of your block]\nexit 124\n") and "partial-output" in rows[2]
+          and "herder stopped the block after 12 seconds: narrow the command, or put a long wait in shorter pieces." in rows[2],
+          f"exit 124, the output so far and the plain line: {rows[2]}")
+    exact((lines(hang / "began.txt"), lines(hang / "runs.txt")), (["begun"], []), "the block ran once and did not go on")
+    exact(wait_for(lambda: status(rpc, session) == "idle", 30), True, "the turn ends after the stopped block")
+    exact(len(world.rows("send")), before + 2, "the ask and the output of the stopped block")
 
 
 if __name__ == "__main__":
