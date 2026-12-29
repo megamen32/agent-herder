@@ -4,6 +4,9 @@ import fs from "node:fs";
 const [dir, url, ...msgs] = process.argv.slice(2), root = "/var/lib/bezbrowser/roomhacker";
 const ext = `${dir}/ext`; fs.rmSync(ext, { recursive: true, force: true });
 fs.cpSync(fs.realpathSync(`${root}/current/extension`), ext, { recursive: true });
+// Without its key the copy has an id of its own, so rules of this machine for the installed extension don't touch it.
+const { key, update_url, ...manifest } = JSON.parse(fs.readFileSync(`${ext}/manifest.json`));
+fs.writeFileSync(`${ext}/manifest.json`, JSON.stringify(manifest));
 const cfg = JSON.parse(fs.readFileSync(`${root}/config/server.json`));
 fs.writeFileSync(`${ext}/bootstrap.json`, JSON.stringify({ serverUrl: "ws://127.0.0.1:17865/bridge", deviceKey: cfg.deviceKey, browserLabel: "stand bezbrowser-chat", bootstrapRevision: "1" }), { mode: 0o600 });
 const c = await chromium.launchPersistentContext(`${dir}/profile`, { executablePath: `/home/roomhacker/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome`, headless: false,
