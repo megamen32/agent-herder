@@ -10,6 +10,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     path::PathBuf,
     sync::{LazyLock, Mutex},
+    os::unix::fs::PermissionsExt,
     time::{Duration, Instant},
 };
 
@@ -21,6 +22,7 @@ const RING_PAGES: usize = 20;
 /// restarted counts its events anew.
 const PAUSE: Duration = Duration::from_secs(10);
 const AFRESH: Duration = Duration::from_secs(600);
+const SEEN_FILE_MODE: u32 = 0o600;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Seen {
@@ -93,6 +95,8 @@ fn save(config: &Config, chats: &Chats) -> std::io::Result<()> {
     }
     let part = path.with_extension(format!("{}.part", std::process::id()));
     std::fs::write(&part, serde_json::to_vec(chats)?)?;
+    // Account-scoped listing; protect titles and routes from permissive umasks.
+    std::fs::set_permissions(&part, std::fs::Permissions::from_mode(SEEN_FILE_MODE))?;
     std::fs::rename(part, path)
 }
 
@@ -227,6 +231,11 @@ mod tests {
 
     fn seen(title: Option<&str>, at_ms: Option<i64>) -> Seen {
         Seen { title: title.map(str::to_owned), at_ms, task: None }
+    }
+
+    #[test]
+    fn seen_file_mode_does_not_depend_on_process_umask() {
+        assert_eq!(SEEN_FILE_MODE, 0o600);
     }
 
     #[test]
