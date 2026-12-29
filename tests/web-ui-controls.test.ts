@@ -8,6 +8,7 @@ import {
   acquireCurrentVoiceStream,
   QueueProcessingActionOwner,
   attemptQueueProcessingResume,
+  queueProcessingVisible,
   queueProcessingCanResume,
   queueProcessingIntentCanClearOnReadback,
   queueProcessingIntentStorageKey,
@@ -380,6 +381,13 @@ describe("mobile chat and session controls", () => {
 });
 
 describe("shared queue-processing control state machine",()=>{
+ it("stays out of the way while there is nothing to tell or to press",()=>{
+  expect(queueProcessingVisible({unresolved:false})).toBe(false);
+  expect(queueProcessingVisible({pendingCount:0,unresolved:false})).toBe(false);
+  expect(queueProcessingVisible({pendingCount:2,unresolved:false})).toBe(true);
+  expect(queueProcessingVisible({message:"Готово",unresolved:false})).toBe(true);
+  expect(queueProcessingVisible({unresolved:true})).toBe(true);
+ });
  it("has a shared compact control style for both composer surfaces",()=>{
   expect(composerControls).toContain("export function QueueProcessingControl");
   expect(styles).toContain(".queue-processing-control");

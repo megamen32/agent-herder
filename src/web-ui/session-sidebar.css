@@ -110,3 +110,8 @@
 .chat-open-problem summary { cursor:pointer; }
 .chat-open-problem code { overflow-wrap:anywhere; }
 .oc-app .chat-header-chat .chat-session-state > span[aria-hidden="true"] { padding:0 5px; }
+.chat-open-problem > button { justify-self:start; }
+/* The start page has no chat, so its head draws no line. */
+.oc-app .chat-header-chat.chat-header-noactive:not(:has(.session-inspector-button)) { border-color:transparent; background:transparent; }
+.composer[data-creating=true] .composer-create-task { border-radius:var(--radius-m); }
+.composer[data-creating=true] .composer-create-task:focus { outline:none; }
