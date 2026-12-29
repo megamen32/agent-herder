@@ -171,9 +171,39 @@ impl OpenCodeSessionReader {
         &self,
         request_id: impl Into<String>,
     ) -> Result<OpenCodeSessionPage, ReadError> {
+        self.session_page(request_id, "/api/session").await
+    }
+
+    pub async fn list_recent_sessions(
+        &self,
+        request_id: impl Into<String>,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<OpenCodeSessionPage, ReadError> {
+        let mut url = self.connection.endpoint().clone();
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("limit", &limit.to_string());
+            if let Some(cursor) = cursor {
+                query.append_pair("cursor", cursor);
+            } else {
+                query
+                    .append_pair("order", "desc")
+                    .append_pair("archived", "false");
+            }
+        }
+        let path = format!("/api/session?{}", url.query().unwrap_or_default());
+        self.session_page(request_id, &path).await
+    }
+
+    async fn session_page(
+        &self,
+        request_id: impl Into<String>,
+        path: &str,
+    ) -> Result<OpenCodeSessionPage, ReadError> {
         let request = self
             .connection
-            .request(request_id, Method::GET, "/api/session")
+            .request(request_id, Method::GET, path)
             .map_err(map_connection_error)?;
         let response = request
             .send()

@@ -1,17 +1,5 @@
 # Обнаруженные дефекты
 
-## 2026-11-20 — запущенный планировщик расходится с манифестом релиза
-
-- **Симптом.** У действующего `agent-herder.service` путь к `dist/index.js` в аргументах процесса отличается от пути в `AGENT_HERDER_TS_RUNTIME_MANIFEST`. Проверка парного релиза требует точного совпадения.
-- **Воспроизведение.** Сравнить путь запуска из `/proc/<MainPID>/cmdline` с полями `root` и `entry` манифеста, указанного в окружении того же процесса.
-- **Контекст.** Обнаружено при подготовке передачи восстановления нативному владельцу. Подключённый каталог GPTAdmin также вернул 502 при чтении схемы дочернего AgentHerder.
-
-## 2026-11-20 — служебная ссылка Codex мешает обновить Git-репозиторий
-
-- **Симптом.** `git fetch origin main` в основном checkout Agent Herder завершается с `fatal: bad object refs/codex/turn-diffs/captures/…/base`.
-- **Воспроизведение.** Сравнить `git ls-remote --heads origin main` с `git fetch --no-tags origin main` в `/home/roomhacker/agents-projects/agent-herder`. Удалённый Git возвращает вершину ветки, а локальный fetch останавливается на ссылке снимка сессии.
-- **Контекст.** Обнаружено при сверке исходников для автовосстановления Codex. Служебные ссылки относятся к общему checkout.
-
 ## 2026-11-20 — тестовый набор Agent Herder красный вне изменений лимита Codex
 
 - **Симптом.** `npx vitest run --root . --config vitest.config.ts` в рабочем дереве `codex/native-autorecovery` падает во многих файлах, не связанных с лимитом Codex: `tests/planner-route-notice.test.ts` (5), `tests/codex-resume-receipt.test.ts` (9), `tests/autopilot-core.test.ts` (17), `tests/unfinished-session-launcher-title-idempotence.test.ts` (10), `tests/recovery-admission.test.ts` (9) и другие.
