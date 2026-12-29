@@ -294,6 +294,16 @@ impl ScopedTaskServer {
         Some(result)
     }
 
+    /// Internal owner panel read, never exposed as a public MCP action.
+    pub async fn panel_human_requests(&self, instance_ref: String, host_id: String, harness: String) -> Option<CallToolResult> {
+        self.inner.call_application_entry(catalog::Dispatched {
+            request: catalog::Request::HumanRequest(catalog::HumanRequest::ListForPanel {
+                instance_ref, host_id, harness,
+            }),
+            access: catalog::Access::Read,
+        }).await
+    }
+
     /// Internal panel-only read: the typed variant cannot be decoded from MCP input.
     pub async fn panel_permission_state(
         &self, session_ref: String, instance_ref: String, host_id: String,

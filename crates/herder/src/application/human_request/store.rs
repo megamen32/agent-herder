@@ -18,6 +18,43 @@ impl Store {
             [namespace],|r|r.get(0)).optional().map_err(|_|"store_unavailable")?.ok_or("request_not_found")?;
         self.get(scope,&id)
     }
+    /// Background/panel listing must not create a request DB or migrate it.
+    pub fn open_for_panel(path: &Path) -> Result<Option<Self>> {
+        match std::fs::metadata(path) {
+            Ok(_) => Connection::open_with_flags(path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map(|db|Some(Self(db))).map_err(|_|"human_request_store_unavailable"),
+            Err(error) if error.kind()==std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err("human_request_store_unavailable"),
+        }
+    }
+
+    /// The owner adapter must reauthorize every returned scope against its
+    /// current registry generation before displaying it. Never return answers.
+    pub fn pending_for_panel(&self, principal: &str, instance: &str, limit: usize) -> Result<(Vec<(Scope, Record)>, bool)> {
+        let limit = limit.clamp(1, 500);
+        let mut statement = self.0.prepare(
+            "SELECT scope,id FROM requests WHERE json_extract(scope,'$.principal')=?1
+             AND json_extract(scope,'$.instance')=?2 AND resolution IS NULL AND receipt IS NULL
+             AND NOT EXISTS(SELECT 1 FROM request_waits w WHERE w.request_id=requests.id AND w.timed_out=1)
+             ORDER BY rowid LIMIT ?3"
+        ).map_err(|_| "store_unavailable")?;
+        let rows = statement.query_map(params![principal, instance, (limit+1) as i64], |r| {
+            Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?))
+        }).map_err(|_| "store_unavailable")?;
+        let mut pending = Vec::new();
+        let mut partial = false;
+        for (index,row) in rows.enumerate() {
+            if index >= limit { partial=true;break; }
+            let (scope,id) = row.map_err(|_| "store_unavailable")?;
+            let scope: Scope = serde_json::from_str(&scope).map_err(|_| "store_unavailable")?;
+            let record = self.get(&scope,&id)?;
+            if record.status == "pending" {
+                pending.push((scope,record));
+            }
+        }
+        Ok((pending,partial))
+    }
+
     pub fn has_outstanding(&self, scope: &Scope) -> Result<bool> {
         self.0.query_row(
             "SELECT EXISTS(SELECT 1 FROM requests r WHERE json_extract(r.scope,'$.generation')=?1 AND json_extract(r.scope,'$.instance')=?2 AND json_extract(r.scope,'$.session_ref')=?3 AND json_extract(r.scope,'$.native_session_id')=?4 AND r.receipt IS NULL AND NOT EXISTS(SELECT 1 FROM request_waits w WHERE w.request_id=r.id AND w.timed_out=1))",
@@ -383,5 +420,44 @@ mod tests {
         assert_eq!(final_record.receipt, Some(receipt));
         assert_eq!(final_record.question, question);
         std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod panel_tests {
+    use super::*;
+    use crate::application::human_request::Kind;
+    #[test]
+    fn panel_lists_only_unanswered_owner_instance_requests_without_creating_a_database() {
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("requests.sqlite3");
+        assert!(Store::open_for_panel(&path).unwrap().is_none());
+        assert!(!path.exists());
+        let store=Store::open(&path).unwrap();
+        let scope=Scope{principal:"owner".into(),generation:"g".into(),instance:"local".into(),
+            session_ref:"session".into(),native_session_id:"native".into()};
+        let q=Question{kind:Kind::User,question:"Which?".into(),incident_ref:None};
+        let first=store.create(&scope,"one",&q).unwrap();
+        let answer=store.create(&scope,"answered",&q).unwrap();
+        let expired=store.create(&scope,"expired",&q).unwrap();
+        store.admit(&scope,&answer.request_id,"opaque").unwrap();
+        store.bind_wait(&scope,&expired.request_id,"wait").unwrap();
+        store.timeout_wait(&scope,&expired.request_id,"wait").unwrap();
+        let other=Scope{principal:"other".into(),..scope.clone()};
+        store.create(&other,"foreign",&q).unwrap();
+        let remote=Scope{instance:"remote".into(),..scope.clone()};
+        store.create(&remote,"remote",&q).unwrap();
+        let second=store.create(&scope,"two",&q).unwrap();
+        drop(store);
+        let read=Store::open_for_panel(&path).unwrap().unwrap();
+        let (rows,partial)=read.pending_for_panel("owner","local",1).unwrap();
+        assert!(partial);
+        assert_eq!(rows[0].0,scope);
+        assert_eq!(rows[0].1.request_id,first.request_id);
+        let (rows,partial)=read.pending_for_panel("owner","local",500).unwrap();
+        assert!(!partial);
+        assert_eq!(rows.iter().map(|(_,r)|r.request_id.as_str()).collect::<Vec<_>>(),
+            vec![first.request_id.as_str(),second.request_id.as_str()]);
+        assert!(rows.iter().all(|(_,r)|r.resolution_ref.is_none()&&r.receipt.is_none()));
     }
 }

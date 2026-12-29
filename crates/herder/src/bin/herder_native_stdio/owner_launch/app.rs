@@ -31,7 +31,7 @@ impl ApplicationPort for OwnerApp {
         request: catalog::Request,
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
-            if let catalog::Request::HumanRequest(op @ catalog::HumanRequest::Get { .. }) = request
+            if let catalog::Request::HumanRequest(op @ (catalog::HumanRequest::Get { .. } | catalog::HumanRequest::ListForPanel { .. })) = request
             {
                 return Some(
                     super::super::owner_opencode::human_request::call(

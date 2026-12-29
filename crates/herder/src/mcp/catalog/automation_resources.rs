@@ -137,6 +137,10 @@ actions!(Permission {
     Respond { permission_ref: String, decision: PermissionDecision, request_key: String },
 });
 actions!(HumanRequest {
+    // Internal authenticated panel listing only, not a public MCP operation.
+    #[serde(skip)]
+    #[schemars(skip)]
+    ListForPanel { instance_ref: String, host_id: String, harness: String },
     Create { session_ref: String, question: String, request_key: String, kind: Option<crate::application::human_request::Kind>, incident_ref: Option<String> },
     Get { session_ref: String, request_id: String, include_answer: Option<bool> },
     Resolve { session_ref: String, request_id: String, resolution_ref: String },
