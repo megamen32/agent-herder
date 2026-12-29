@@ -122,6 +122,9 @@ pub struct Post {
     /// The author was a herder session bound to this connection.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub verified: bool,
+    /// Herder wrote it about a shared item; such letters are gathered (`gather`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<super::gather::About>,
 }
 
 fn is_message(kind: &Kind) -> bool {
