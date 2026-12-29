@@ -1,4 +1,5 @@
 use super::*;
+use crate::adapters::claude::own_limit;
 use std::os::unix::process::ExitStatusExt;
 pub(super) mod owned;
 use std::{
@@ -199,6 +200,14 @@ pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<sup
     let stop = dir.join(format!("stop-{}", row["turn"].as_str().unwrap()));
     if stop.exists() {
         return Ok(Outcome::Stopped);
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    // Work that has begun goes on; a new turn is refused as the provider would do it.
+    let held = own_limit::read(now_ms).filter(|_| row["resumed"] != true).and_then(|own| {
+        own_limit::reached(own, &own_limit::of_plan(&cached_plan(None)?), now_ms)
+    });
+    if let Some((_, _, reset)) = held {
+        return Ok(Outcome::Quota(Some(reset / 1000)));
     }
     let mut command = Command::new(env::var_os("CLAUDE_BIN").unwrap_or_else(|| "claude".into()));
     crate::child_env::strip_owner_credentials(&mut command);
