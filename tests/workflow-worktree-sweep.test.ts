@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
@@ -68,7 +68,7 @@ test("the item says where the work is, and that a secret kept it from GitHub", (
 
 // One real path: git and the tool in a folder of its own, herder and the model are stand-ins.
 function world() {
-  const home = mkdtempSync(join(tmpdir(), "worktree-sweep-")), repo = join(home, "code", "app"), at = (name: string) => join(home, "w", name);
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "worktree-sweep-"))), repo = join(home, "code", "app"), at = (name: string) => join(home, "w", name);
   const env = { ...process.env, HOME: home, GIT_CONFIG_GLOBAL: join(home, ".gitconfig"), GIT_CONFIG_NOSYSTEM: "1" };
   const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   writeFileSync(join(home, ".gitconfig"), "[user]\nname=t\nemail=t@t\n[init]\ndefaultBranch=main\n");

@@ -30,6 +30,12 @@ export function atHome(url, home) {
   return hostname === base || hostname === own || hostname.endsWith(`.${own}`);
 }
 
+// The first request of a new window comes before its frame exists, and request.frame() throws: it loads a whole page.
+export function wholePage(request) {
+  if (!request.isNavigationRequest()) return false;
+  try { return !request.frame().parentFrame(); } catch { return true; }
+}
+
 // Pure: the page as text, short enough to read whole: a control is told once by its name, a long list by its
 // first rows, and marks a tester has no use for are gone.
 export function readable(snapshot, longest = LONGEST, rows = 12) {
@@ -63,7 +69,7 @@ const short = (text, size = 200) => String(text).replace(/\s+/g, " ").trim().sli
 // One action of a tester. A refusal is told, not thrown: the tester shall see it and try something else.
 async function act(page, action, home) {
   const target = () => page.locator(`aria-ref=${action.ref}`);
-  const limit = { timeout: 5000 };
+  const limit = { timeout: 15000 }; // the machine is shared and often busy
   switch (action.do) {
     case "click": await target().click(limit); break;
     case "type": await target().fill(action.text ?? "", limit); break;
@@ -83,10 +89,10 @@ class Tester {
 
   async open(browser, { phone }) {
     const { setup } = this, size = phone ? { width: 390, height: 844 } : { width: 1440, height: 900 };
-    this.context = await browser.newContext({ viewport: size, isMobile: !!phone, hasTouch: !!phone, locale: "ru-RU",
+    this.context = await browser.newContext({ viewport: size, isMobile: !!phone, hasTouch: !!phone, locale: "ru-RU", reducedMotion: "reduce",
       timezoneId: "Europe/Moscow", serviceWorkers: "block", acceptDownloads: false, storageState: setup.signIn });
     await this.context.route("**/*", route => {
-      const request = route.request(), inMain = request.isNavigationRequest() && !request.frame().parentFrame();
+      const request = route.request(), inMain = wholePage(request);
       if (inMain && !atHome(request.url(), setup.url)) {
         this.news.push(`test rule: the link to ${new URL(request.url()).hostname} leads outside and was not followed`);
         return route.fulfill({ status: 204 }); // the page stays where it is
@@ -128,9 +134,13 @@ class Tester {
         did.push(`${name}: done`);
       } catch (error) {
         did.push(`${name}: did not work, ${short(String(error?.message ?? error).split("\n")[0])}`);
+        console.log(`${this.id} ${did.at(-1)}`); // kept in the journal of the service
         break; // the rest was planned for a page that looks different now
       }
     }
+    // A new window for a page outside stays empty: back to the page it was opened from.
+    const empty = async () => !await this.page.evaluate(() => document.body?.childNodes.length).catch(() => 0);
+    if (this.page.url() === "about:blank" && this.context.pages().length > 1 && await empty()) await this.page.close();
     return { did, ...await this.view() };
   }
 
