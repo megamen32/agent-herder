@@ -1,6 +1,7 @@
 export type HumanQuestion = {
   id: string;
-  source: "workflow" | "human_request" | "codex" | "claude";
+  source: "workflow" | "human_request" | "codex" | "claude" | "opencode" | "goal";
+  title?: string;
   kind: "user" | "secret";
   status: "pending";
   question?: string;
@@ -8,9 +9,11 @@ export type HumanQuestion = {
   run_id?: string;
   question_id?: string;
   options?: string[];
-  fields?: (CodexField | ClaudeField)[];
+  fields?: (CodexField | ClaudeField | CommonField)[];
   session?: {hostId: string; harness: string; nativeSessionId: string};
 };
+export type CommonField={id:string;question:string;description?:string;options:{label:string;description?:string}[];multi:boolean;allow_free_text:boolean;required?:boolean;when?:{key:string;op:"eq"|"neq";value:string}[]};
+export function commonFields(q:HumanQuestion):CommonField[];
 export function pendingQuestions(rows: unknown): HumanQuestion[];
 export function questionText(q: HumanQuestion): string;
 export function questionAnswer(q: HumanQuestion, text: string): {run_id:string;question_id:string;text:string} | null;

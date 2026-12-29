@@ -28,7 +28,7 @@ mod rag;
 mod readiness;
 mod transcript;
 mod workflows;
-mod human_questions;
+pub(crate) mod human_questions;
 mod human_question_push;
 pub use human_question_push::routes as question_push_routes;
 pub(crate) mod human_question_mcp;

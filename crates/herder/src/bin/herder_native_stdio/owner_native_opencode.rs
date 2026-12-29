@@ -308,6 +308,7 @@ pub(super) async fn prepare(
         super::owner_launch::activate_workflows(&workflows);
     };
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
+        .with_forms(OpenCodeSessionReader::new(control.control.connection().clone()))
         .with_request_limit(opened.owner.request_limit)
         .with_owner_label(instance.instance_id.clone())
         .with_saturated_stop_hold()
