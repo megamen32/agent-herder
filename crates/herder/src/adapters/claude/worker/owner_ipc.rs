@@ -18,7 +18,8 @@ use std::{
     time::Duration,
 };
 
-const FD_ENV:&str="HERDER_CLAUDE_QUESTION_IPC_FD";
+pub(super) const GENERATION_ENV:&str="HERDER_CLAUDE_QUESTION_GENERATION";
+pub(super) const FD_ENV:&str="HERDER_CLAUDE_QUESTION_IPC_FD";
 const MAX_FRAME:usize=64*1024;
 const MAX_PENDING:usize=8;
 const MAX_QUESTIONS:usize=128;
@@ -73,6 +74,7 @@ impl Binding{
 #[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
 enum ParentFrame{
     Bind{scope:Binding},
+    Start{binding:String},
     Answer{binding:String,id:String,selections:Selections},
     Decline{binding:String,id:String},
 }
@@ -108,6 +110,13 @@ impl Pipe{
         if bytes.len()>MAX_FRAME||bytes.last()!=Some(&b'\n'){return Err(invalid());}
         serde_json::from_slice(&bytes).map(Some).map_err(|_|invalid())
     }
+    fn ready(&self) -> Result<bool> {
+        if !self.0.buffer().is_empty() { return Ok(true); }
+        let mut fd = libc::pollfd { fd:self.0.get_ref().as_raw_fd(), events:libc::POLLIN, revents:0 };
+        let rc = unsafe { libc::poll(&mut fd, 1, 0) };
+        if rc < 0 { return Err(io::Error::last_os_error()); }
+        Ok(rc > 0)
+    }
     fn close(&self){let _=self.0.get_ref().shutdown(std::net::Shutdown::Both);}
 }
 fn cloexec(fd:RawFd)->Result<()>{
@@ -136,6 +145,21 @@ pub enum OwnerDispatch{
     IpcWriteUnconfirmed,
 }
 
+/// Distinguish a definite pre-exec failure from an ambiguous post-spawn
+/// handshake. The latter must not roll back durable input admission.
+pub(super) enum SpawnFailure {
+    BeforeSpawn(io::Error),
+    AfterSpawn(io::Error),
+}
+impl From<io::Error> for SpawnFailure {
+    fn from(error:io::Error)->Self{Self::BeforeSpawn(error)}
+}
+impl SpawnFailure {
+    fn into_error(self)->io::Error{
+        match self {Self::BeforeSpawn(e)|Self::AfterSpawn(e)=>e}
+    }
+}
+
 /// Only the owner API retains this endpoint and projection. An IPC write is
 /// not a native acceptance; a verified worker receipt is a separate event.
 pub struct OwnerChannel{
@@ -154,9 +178,27 @@ impl OwnerChannel{
     /// session/turn/generation and trusted executable/arguments. On failure
     /// only this actual child is stopped.
     pub fn spawn(
-        mut command:Command, principal:&VerifiedPrincipal,address:&SessionAddress,turn:&str,generation:&str,
+        command:Command, principal:&VerifiedPrincipal,address:&SessionAddress,turn:&str,generation:&str,
     )->Result<(Self,Child)>{
-        let scope=Binding::new(principal,address,turn,generation)?;
+        Self::spawn_scope(command, Binding::new(principal,address,turn,generation)?).map_err(SpawnFailure::into_error)
+    }
+
+    // The already-owned runner may bind its own child without minting a
+    // VerifiedPrincipal. This metadata never authorizes a list or answer.
+    pub(super) fn spawn_for_launch(
+        command: Command, launch: &super::owner_binding::OwnerLaunchBinding,
+        native: &str, turn: &str, generation: &str,
+    ) -> std::result::Result<(Self, Child),SpawnFailure> {
+        let scope = Binding {
+            principal: launch.principal_id().into(),
+            address: launch.address(native.into()),
+            turn: turn.into(), generation: generation.into(),
+        };
+        scope.validate()?;
+        Self::spawn_scope(command, scope)
+    }
+
+    fn spawn_scope(mut command: Command, scope: Binding) -> std::result::Result<(Self, Child),SpawnFailure> {
         let binding=scope.id()?;
         let (parent,child)=UnixStream::pair()?;
         ensure_cloexec(parent.as_raw_fd())?;
@@ -165,7 +207,7 @@ impl OwnerChannel{
         // Preserve the usual worker spawn boundary. The FD number is only
         // metadata; no owner token or new authentication material is added.
         crate::child_env::strip_owner_credentials(&mut command);
-        command.env(FD_ENV,fd.to_string());
+        command.env(FD_ENV,fd.to_string()).env(GENERATION_ENV,&scope.generation);
         // SAFETY: after fork and before exec, only fcntl on the single owned
         // child descriptor. The parent socket stays CLOEXEC; no other FD's
         // flags are changed. Consuming Command closes the child end in parent.
@@ -187,18 +229,33 @@ impl OwnerChannel{
                 Some(ChildFrame::Bound{binding:response}) if response==binding=>{},
                 _=>return Err(denied()),
             }
-            pipe.timeouts(None)
+            pipe.timeouts(Some(Duration::from_secs(2)))?;
+            // The child must not start native CLI until the parent saw its
+            // exact binding witness and sent this final complete frame.
+            pipe.send(&ParentFrame::Start{binding:binding.clone()})
         })();
         if let Err(error)=handshake{
             pipe.close();
             let _=child.kill();
             let _=child.wait();
-            return Err(error);
+            return Err(SpawnFailure::AfterSpawn(error));
         }
         Ok((Self{pipe,scope,binding,pending:BTreeMap::new(),inflight:BTreeSet::new(),
             submitted:BTreeSet::new(),seen:BTreeSet::new(),closed:false},child))
     }
     pub fn pending(&self)->impl Iterator<Item=&PendingQuestion>{self.pending.values()}
+    pub(super) fn ready(&self) -> Result<bool> { self.pipe.ready() }
+    pub(super) fn scope_matches(&self, principal:&VerifiedPrincipal, address:&SessionAddress, turn:&str,generation:&str)->bool {
+        self.exact_owner(principal,address,turn,generation).is_ok()
+    }
+    pub(super) fn generation_for(&self,principal:&VerifiedPrincipal,address:&SessionAddress,turn:&str)->Option<String>{
+        (!self.closed && self.scope.principal==principal.id.0 && &self.scope.address==address && self.scope.turn==turn)
+            .then(||self.scope.generation.clone())
+    }
+    pub(super) fn receipt_scope_matches(&self,principal:&VerifiedPrincipal,address:&SessionAddress,turn:&str,generation:&str)->bool {
+        Binding::new(principal,address,turn,generation).is_ok_and(|scope|scope==self.scope)
+    }
+    pub(super) fn is_closed(&self)->bool { self.closed }
 
     pub fn receive(&mut self)->Result<Option<OwnerEvent>>{
         let result=self.receive_inner();
@@ -321,12 +378,18 @@ impl ChildChannel{
         if &scope.address!=address||scope.turn!=turn||scope.generation!=generation{return Err(denied());}
         let binding=scope.id()?;
         pipe.send(&ChildFrame::Bound{binding:binding.clone()})?;
+        match pipe.receive::<ParentFrame>()? {
+            Some(ParentFrame::Start{binding:check}) if check==binding=>{},
+            _=>return Err(denied()),
+        }
         pipe.timeouts(None)?;
         Ok(Self{pipe,scope,binding,pending:BTreeMap::new(),inflight:BTreeSet::new(),
             submitted:BTreeSet::new(),seen:BTreeSet::new()})
     }
 
     pub fn dispatcher_scope(&self)->QuestionScope{self.scope.dispatcher_scope()}
+    pub(super) fn ready(&self) -> Result<bool> { self.pipe.ready() }
+
 
     /// Only project typed events from the exact child's native dispatcher.
     pub fn publish(&mut self,event:ControlEvent)->Result<()>{

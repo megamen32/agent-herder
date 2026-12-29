@@ -1,4 +1,5 @@
 use super::*;
+pub(super) mod owned;
 use std::{
     io::{BufRead, BufReader},
     time::Duration,
@@ -98,7 +99,28 @@ fn event(previous: Outcome, v: &Value, id: &str) -> Outcome {
     }
 }
 
-fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
+fn observe_frame(line: &str, v: &Value, session: &str, usage: &Path) {
+    if v["type"] == "rate_limit_event" {
+        let _ = publish(line);
+    }
+    if matches!(v["type"].as_str(), Some("assistant" | "result"))
+        && v["session_id"].as_str().is_none_or(|s| s == session)
+        && let Ok(mut file) = File::options().append(true).create(true).open(usage)
+    {
+        let m = &v["message"];
+        let mut models = v["modelUsage"].clone();
+        for (_, u) in models.as_object_mut().into_iter().flatten() {
+            if let Some(fields) = u.as_object_mut() {
+                fields.retain(|k,v| v.is_number() && (k.ends_with("Tokens") || k == "costUSD"));
+            }
+        }
+        let record = json!({"timestamp":now(),"type":v["type"],"message":{"model":m["model"],"id":m["id"]},
+            "isSidechain":!v["parent_tool_use_id"].is_null(),"modelUsage":models});
+        let _ = writeln!(file, "{record}");
+    }
+}
+
+fn execute(dir: &Path, row: &Value, mode: &str, owner: Option<super::super::owner_ipc::ChildChannel>) -> io::Result<Outcome> {
     let info = &row["info"];
     let id = info["id"].as_str().unwrap();
     let messages = row["messages"].as_array().unwrap();
@@ -112,6 +134,7 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
         TASK,
         super::super::owner_binding::OWNER_BINDING_ENV,
         "HERDER_CLAUDE_QUESTION_IPC_FD",
+        super::super::owner_ipc::GENERATION_ENV,
         "ANTHROPIC_BASE_URL",
         "ANTHROPIC_AUTH_TOKEN",
         "ANTHROPIC_API_KEY",
@@ -121,6 +144,9 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
         "CLAUDE_CODE_USE_FOUNDRY",
     ] {
         command.env_remove(key);
+    }
+    if owner.is_some() {
+        command.args(["--input-format","stream-json","--permission-prompt-tool","stdio"]);
     }
     let mut child = command
         .current_dir(info["cwd"].as_str().unwrap())
@@ -156,30 +182,17 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
     let stdout = child.stdout.take().unwrap();
     let session = id.to_owned();
     let usage = dir.join("usage.jsonl");
+    if let Some(owner) = owner {
+        let prompt=messages.last().unwrap()["text"].as_str().unwrap().to_owned();
+        return owned::drive(child, stdout, owner, prompt, &session, &usage, &stop);
+    }
     let reader = thread::spawn(move || {
         let mut outcome = Outcome::Unknown;
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             let Ok(v) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            if v["type"] == "rate_limit_event" {
-                let _ = publish(&line);
-            }
-            if matches!(v["type"].as_str(), Some("assistant" | "result"))
-                && v["session_id"].as_str().is_none_or(|s| s == session)
-                && let Ok(mut file) = File::options().append(true).create(true).open(&usage)
-            {
-                let m = &v["message"];
-                let mut models = v["modelUsage"].clone();
-                for (_, u) in models.as_object_mut().into_iter().flatten() {
-                    if let Some(fields) = u.as_object_mut() {
-                        fields.retain(|k,v| v.is_number() && (k.ends_with("Tokens") || k == "costUSD"));
-                    }
-                }
-                let record = json!({"timestamp":now(),"type":v["type"],"message":{"model":m["model"],"id":m["id"]},
-                    "isSidechain":!v["parent_tool_use_id"].is_null(),"modelUsage":models});
-                let _ = writeln!(file, "{record}");
-            }
+            observe_frame(&line, &v, &session, &usage);
             outcome = event(outcome, &v, &session);
             if v["type"] == "result" && v["session_id"].as_str().is_none_or(|s| s == session) {
                 break;
@@ -221,12 +234,12 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
     })
 }
 
-pub(super) fn run(dir: &Path, mode: &str) -> io::Result<()> {
+pub(super) fn run(dir: &Path, mode: &str, owner: Option<super::super::owner_ipc::ChildChannel>) -> io::Result<()> {
     let mut row = read(dir)?;
     if row["info"]["status"] != "running" {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let outcome = execute(dir, &row, mode).unwrap_or_default();
+    let outcome = execute(dir, &row, mode, owner).unwrap_or_default();
     let at = now();
     let status = match outcome {
         Outcome::Answer(text) => {
@@ -305,4 +318,17 @@ fn streamed_results() {
         plan(&line.to_string()).unwrap()["windows"][0],
         json!({"window":"weekly","used_percent":25.0,"reset_at":42})
     );
+}
+
+
+#[cfg(test)]
+pub(in crate::adapters::claude) fn verify_native_actor_fixture(channel:super::super::owner_ipc::ChildChannel) {
+    let dir=tempfile::tempdir().unwrap();
+    let script=super::super::native_stream::tests::SCRIPT.replace("fixture-connection","fixture-generation");
+    let mut child=Command::new("python3").args(["-u","-c",&script]).process_group(0)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
+    let stdout=child.stdout.take().unwrap();
+    assert_eq!(owned::drive(child,stdout,channel,"fixture prompt".into(),"fixture-session",
+        &dir.path().join("usage"),&dir.path().join("stop")).unwrap(),
+        Outcome::Answer("fixture answer".into()));
 }

@@ -7,12 +7,7 @@ fn scope()->QuestionScope{
         session:"fixture-session".into(),turn:"fixture-turn".into(),connection:"fixture-connection".into()}
 }
 
-#[cfg(unix)]
-#[test]
-fn existing_owned_cli_pipe_delivers_question_and_exact_native_readback() {
-    // A real subprocess executes only this synthetic protocol fixture. No
-    // Claude binary, API/model, user session, credentials or network involved.
-    let script=r#"
+pub(in crate::adapters::claude) const SCRIPT:&str=r#"
 import json,sys,signal
 signal.alarm(10)
 def read():
@@ -40,8 +35,15 @@ send(result)
 result["tool_use_result"]["answers"]["Choose a format?"]="Detailed"
 send(result)
 send(result)
-send({"type":"result","session_id":"fixture-session"})
+send({"type":"result","session_id":"fixture-session","subtype":"success","result":"fixture answer"})
 "#;
+
+#[cfg(unix)]
+#[test]
+fn existing_owned_cli_pipe_delivers_question_and_exact_native_readback() {
+    // A real subprocess executes only this synthetic protocol fixture. No
+    // Claude binary, API/model, user session, credentials or network involved.
+    let script=SCRIPT;
     let mut child=Command::new("python3").args(["-u","-c",script]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
     let mut reader=BufReader::new(child.stdout.take().unwrap());
     let mut stream=NativeStream::begin(scope(),"fixture prompt".into(),child.stdin.take().unwrap()).unwrap();

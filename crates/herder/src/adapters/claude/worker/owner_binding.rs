@@ -45,6 +45,12 @@ impl OwnerLaunchBinding{
         }
         Ok(Some(value))
     }
+    pub(super) fn address(&self, native_session_id: String) -> crate::domain::address::SessionAddress {
+        crate::domain::address::SessionAddress { instance: self.instance.clone(), native_session_id }
+    }
+
+    pub(super) fn principal_id(&self) -> &str { &self.principal }
+
     /// Recheck against the actual protected owner context; metadata alone
     /// does not grant event admission or access to the owner resource.
     pub fn matches_verified(&self,principal:&VerifiedPrincipal,instance:&InstanceRef)->bool{

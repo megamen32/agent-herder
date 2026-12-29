@@ -142,4 +142,4 @@ impl<W:Write> NativeStream<W> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -45,6 +45,10 @@ fn fake_child(){
         assert_eq!(child.receive().unwrap(),None);
         return;
     }
+    if mode=="native-actor" {
+        super::super::worker::turn::verify_native_actor_fixture(child);
+        return;
+    }
     let scope=child.dispatcher_scope();
     assert_eq!(scope.principal,"fixture-principal");
     assert_eq!(scope.session,"fixture-session");
@@ -101,4 +105,36 @@ fn parent_close_is_visible_as_child_eof_and_no_answer_is_invented(){
 #[test]
 fn child_rejects_foreign_expected_turn_and_parent_closes_failed_handshake(){
     assert!(OwnerChannel::spawn(fixture("close"),&owner(),&address(),"foreign-turn","fixture-generation").is_err());
+}
+
+#[test]
+fn registered_owned_native_turn_projects_and_answers_real_child_stream() {
+    use crate::adapters::claude::worker::registry::Registry;
+    use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
+    let changes=Arc::new(AtomicUsize::new(0));
+    let observed=Arc::clone(&changes);
+    let registry=Registry::new(Arc::new(move||{observed.fetch_add(1,Ordering::Relaxed);}));
+    let (channel,mut child)=OwnerChannel::spawn(fixture("native-actor"),&owner(),&address(),
+        "fixture-turn","fixture-generation").unwrap();
+    registry.register("fixture-session".into(),"fixture-turn".into(),channel).unwrap();
+    let deadline=std::time::Instant::now()+Duration::from_secs(8);
+    let form=loop {
+        if let Some(form)=registry.pending(&owner(),&address(),"fixture-turn","fixture-generation").unwrap().into_iter().next(){break form;}
+        assert!(std::time::Instant::now()<deadline,"native question not projected");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(changes.load(Ordering::Relaxed)>0);
+    let wrong=VerifiedPrincipal{id:PrincipalId("wrong".into())};
+    assert!(registry.pending(&wrong,&address(),"fixture-turn","fixture-generation").is_err());
+    assert!(registry.answer(&wrong,&address(),"fixture-turn","fixture-generation",&form.id,selections()).is_err());
+    assert!(registry.answer(&owner(),&address(),"fixture-turn","wrong",&form.id,selections()).is_err());
+    assert_eq!(registry.answer(&owner(),&address(),"fixture-turn","fixture-generation",&form.id,selections()).unwrap(),
+        OwnerDispatch::QueuedAwaitingChild);
+    assert!(registry.answer(&owner(),&address(),"fixture-turn","fixture-generation",&form.id,selections()).is_err());
+    while !registry.resolved(&owner(),&address(),"fixture-turn","fixture-generation",&form.id).unwrap(){
+        assert!(std::time::Instant::now()<deadline,"native typed receipt missing");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(child.wait().unwrap().success());
+    assert!(changes.load(Ordering::Relaxed)>=3);
 }

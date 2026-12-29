@@ -10,7 +10,8 @@ use std::{
     process::{Command, Stdio},
     thread,
 };
-mod turn;
+pub(super) mod turn;
+pub(super) mod registry;
 pub(in crate::adapters) use turn::cached_plan;
 
 const MODE: &str = "CLAUDE_WORKER_PERMISSION_MODE";
@@ -115,7 +116,7 @@ pub(super) fn serve() -> io::Result<()> {
         if !valid_id(&id) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        return turn::run(&root.join(id), &mode);
+        return run_detached(&root.join(&id), &id, &mode, question_owner.as_ref());
     }
     fs::DirBuilder::new()
         .mode(0o700)
@@ -145,6 +146,24 @@ pub(super) fn serve() -> io::Result<()> {
             data: None,
         })
     })
+}
+
+fn run_detached(dir:&Path,id:&str,mode:&str,question_owner:Option<&super::owner_binding::OwnerLaunchBinding>)->io::Result<()> {
+    let owner=if env::var_os(super::owner_ipc::FD_ENV).is_some(){
+        let launch=question_owner.ok_or(io::ErrorKind::PermissionDenied)?;
+        let row=read(dir)?;
+        let turn=row["turn"].as_str().ok_or(io::ErrorKind::InvalidData)?;
+        if row["info"]["id"]!=id { return Err(io::ErrorKind::PermissionDenied.into()); }
+        let generation=env::var(super::owner_ipc::GENERATION_ENV).map_err(|_|io::ErrorKind::PermissionDenied)?;
+        // Only detached invocation of our own authenticated launch may
+        // adopt the anonymous inherited descriptor.
+        let channel=unsafe{super::owner_ipc::ChildChannel::from_inherited(&launch.address(id.into()),turn,&generation)}?;
+        if channel.dispatcher_scope().principal!=launch.principal_id(){
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Some(channel)
+    }else{None};
+    turn::run(dir, mode, owner)
 }
 
 fn invoke(root: &Path, call: &Call,question_owner:Option<&super::owner_binding::OwnerLaunchBinding>) -> io::Result<Value> {
@@ -215,7 +234,7 @@ fn invoke(root: &Path, call: &Call,question_owner:Option<&super::owner_binding::
             )?;
             Ok(json!({"ok":true}))
         }
-        "sendMessage" => send_with(&dir, id, opts, env::current_exe,question_owner),
+        "sendMessage" => send_with(&dir, id, opts, env::current_exe,question_owner,None),
         _ => Ok(json!({"ok":false,"error":"No running turn"})),
     }
 }
@@ -226,6 +245,7 @@ fn send_with(
     opts: &Value,
     executable: impl FnOnce() -> io::Result<PathBuf>,
     question_owner:Option<&super::owner_binding::OwnerLaunchBinding>,
+    registry: Option<&registry::Registry>,
 ) -> io::Result<Value> {
     let guard = lock(dir)?;
     let acquired = guard.try_lock().is_ok();
@@ -282,6 +302,7 @@ fn send_with(
     let mut cmd = Command::new(executable()?);
     crate::child_env::strip_owner_credentials(&mut cmd);
     cmd.env_remove(super::owner_binding::OWNER_BINDING_ENV);
+    cmd.env_remove(super::owner_ipc::FD_ENV).env_remove(super::owner_ipc::GENERATION_ENV);
     if let Some(binding)=question_owner{
         binding.forward_to_detached(&mut cmd).map_err(io::Error::other)?;
     }
@@ -292,12 +313,42 @@ fn send_with(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let path = dir.join("session");
+    let generation=if question_owner.is_some() && registry.is_some(){Some(uuid()?)}else{None};
     atomic(&path, &row)?;
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            atomic(&path, &original)?;
-            return Err(error);
+    let mut child = match (question_owner,registry) {
+        (Some(launch),Some(registry))=>{
+            let generation=generation.as_deref().expect("owned generation");
+            let turn=mid.as_str().expect("UUID turn");
+            match super::owner_ipc::OwnerChannel::spawn_for_launch(cmd,launch,id,turn,generation) {
+                Ok((channel,mut child))=>{
+                    if let Err(error)=registry.register(id.into(),turn.into(),channel){
+                        // Registry rejection dropped the channel. The actual
+                        // detached worker observes EOF and reaps its own native
+                        // process; do not kill a supervisor and orphan its CLI.
+                        thread::spawn(move||{let _=child.wait();});
+                        // Native execution may already have crossed stdin.
+                        // Preserve the durable admission; snapshot observes
+                        // unknown after the owned lock is released.
+                        return Err(error);
+                    }
+                    child
+                }
+                Err(super::owner_ipc::SpawnFailure::BeforeSpawn(error))=>{
+                    atomic(&path,&original)?;
+                    return Err(error);
+                }
+                Err(super::owner_ipc::SpawnFailure::AfterSpawn(error))=>{
+                    // A failed post-spawn handshake is not proof of no effect.
+                    return Err(error);
+                }
+            }
+        }
+        _=>match cmd.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                atomic(&path, &original)?;
+                return Err(error);
+            }
         }
     };
     thread::spawn(move || {
@@ -321,6 +372,7 @@ fn failed_writes_and_launches_leave_no_admission() {
                 "test",
                 &json!({"message":"test","inputId":"once"}),
                 || Ok(dir.join("missing")),
+                None,
                 None,
             )
             .is_err()
@@ -366,7 +418,7 @@ pathlib.Path(__file__).with_name("observed").write_text(os.environ.get("{}", "mi
     let launch_args=["--harness","claude","--node","fixture-host","--instance","fixture-instance"].map(str::to_owned);
     let binding=OwnerLaunchBinding::from_launch(Some(&metadata[0].1),&launch_args).unwrap().unwrap();
     send_with(&dir,"fixture",&json!({"message":"fixture","inputId":"fixture"}),
-        ||Ok(exe.clone()),Some(&binding)).unwrap();
+        ||Ok(exe.clone()),Some(&binding),None).unwrap();
     // The existing inherited ownership lock is our completion witness, not a
     // time sleep or a guess based on an output file appearing.
     let finished=lock(&dir).unwrap();
@@ -374,4 +426,92 @@ pathlib.Path(__file__).with_name("observed").write_text(os.environ.get("{}", "mi
     let observed=fs::read_to_string(root.path().join("observed")).unwrap();
     assert_eq!(observed,metadata[0].1);
     assert!(!observed.contains("profile-spoof"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn owned_spawn_fixture_child() {
+    // The test runner is explicitly exec'ed by the synthetic wrapper below.
+    let Ok(dir)=env::var("HERDER_CLAUDE_OWNED_SPAWN_FIXTURE") else{return;};
+    let id=env::var(TASK).unwrap();
+    let raw=env::var(super::owner_binding::OWNER_BINDING_ENV).unwrap();
+    let args=["--harness","claude","--node","fixture-host","--instance","fixture-instance"].map(str::to_owned);
+    let binding=super::owner_binding::OwnerLaunchBinding::from_launch(Some(&raw),&args).unwrap().unwrap();
+    run_detached(Path::new(&dir),&id,"dontAsk",Some(&binding)).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn actual_send_admission_attaches_owned_registry_and_native_answer() {
+    use crate::{adapters::claude::owner_binding::{install_verified_owner_metadata,OwnerLaunchBinding},
+        auth::identity::{PrincipalId,VerifiedPrincipal},domain::address::{InstanceRef,NodeRef,SessionAddress}};
+    use std::{collections::BTreeMap,os::unix::fs::PermissionsExt,sync::{Arc,atomic::{AtomicUsize,Ordering}},time::{Duration,Instant}};
+    let root=tempfile::tempdir().unwrap();
+    let id=uuid().unwrap();
+    let dir=root.path().join(&id);
+    let original=json!({"info":{"status":"idle","id":id,"cwd":root.path(),"model":"fixture"},"messages":[]});
+    create_dir_with(&dir,|path|atomic(path,&original)).unwrap();
+    let template=root.path().join("cli-template");
+    fs::write(&template,super::native_stream::tests::SCRIPT.replace("fixture-session",&id)).unwrap();
+    let wrapper=root.path().join("fixture-worker");
+    let test_exe=env::current_exe().unwrap();
+    let literal=|path:&Path|serde_json::to_string(path.to_str().unwrap()).unwrap();
+    // Real send_with spawn, inherited ownership lock + anonymous FD. The
+    // fixture wrapper supplies only synthetic CLI code and execs our actual
+    // detached entry boundary inside a separate test process.
+    fs::write(&wrapper,format!(r#"#!/usr/bin/python3
+import os,pathlib,signal
+signal.alarm(12)
+dir=pathlib.Path({})
+cli=dir.parent/"fake-cli"
+source=pathlib.Path({}).read_text().replace("fixture-connection",os.environ["HERDER_CLAUDE_QUESTION_GENERATION"])
+cli.write_text("#!/usr/bin/python3\n"+source)
+cli.chmod(0o700)
+os.environ["CLAUDE_BIN"]=str(cli)
+os.environ["HERDER_CLAUDE_OWNED_SPAWN_FIXTURE"]=str(dir)
+os.execv({},[{},"--exact","adapters::claude::worker::owned_spawn_fixture_child","--nocapture"])
+"#,literal(&dir),literal(&template),literal(&test_exe),literal(&test_exe))).unwrap();
+    fs::set_permissions(&wrapper,fs::Permissions::from_mode(0o700)).unwrap();
+    let instance=InstanceRef{node:NodeRef("fixture-host".into()),instance_id:"fixture-instance".into()};
+    let owner=VerifiedPrincipal{id:PrincipalId("fixture-principal".into())};
+    let mut metadata=vec![];
+    install_verified_owner_metadata(&mut metadata,Some(&owner),&instance,true).unwrap();
+    let args=["--harness","claude","--node","fixture-host","--instance","fixture-instance"].map(str::to_owned);
+    let binding=OwnerLaunchBinding::from_launch(Some(&metadata[0].1),&args).unwrap().unwrap();
+    let address=SessionAddress{instance,native_session_id:id.clone()};
+    let changes=Arc::new(AtomicUsize::new(0));
+    let observed=Arc::clone(&changes);
+    let registry=registry::Registry::new(Arc::new(move||{observed.fetch_add(1,Ordering::Relaxed);}));
+    let ack=send_with(&dir,&id,&json!({"message":"fixture prompt","inputId":"fixture-input"}),
+        ||Ok(wrapper.clone()),Some(&binding),Some(&registry)).unwrap();
+    assert_eq!(ack["admitted"],true);
+    let turn=ack["nativeInputMessageId"].as_str().unwrap();
+    let generation=registry.generation_for(&owner,&address,turn).unwrap();
+    let deadline=Instant::now()+Duration::from_secs(8);
+    let question=loop{
+        if let Some(question)=registry.pending(&owner,&address,turn,&generation).unwrap().into_iter().next(){break question;}
+        assert!(Instant::now()<deadline,"no native question from actual worker");
+        thread::sleep(Duration::from_millis(10));
+    };
+    let foreign=VerifiedPrincipal{id:PrincipalId("foreign".into())};
+    let selections=BTreeMap::from([("q1".to_owned(),vec!["Detailed".to_owned()])]);
+    assert!(registry.generation_for(&foreign,&address,turn).is_err());
+    assert!(registry.answer(&foreign,&address,turn,&generation,&question.id,selections.clone()).is_err());
+    assert!(registry.answer(&owner,&address,turn,"wrong-generation",&question.id,selections.clone()).is_err());
+    assert_eq!(registry.answer(&owner,&address,turn,&generation,&question.id,selections.clone()).unwrap(),
+        super::owner_ipc::OwnerDispatch::QueuedAwaitingChild);
+    assert!(registry.answer(&owner,&address,turn,&generation,&question.id,selections).is_err());
+    while !registry.resolved(&owner,&address,turn,&generation,&question.id).unwrap(){
+        assert!(Instant::now()<deadline,"no exact typed receipt");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let guard=lock(&dir).unwrap();
+    while guard.try_lock().is_err(){
+        assert!(Instant::now()<deadline,"detached worker did not finish");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let row=read(&dir).unwrap();
+    assert_eq!(row["info"]["status"],"idle");
+    assert_eq!(row["messages"].as_array().unwrap().last().unwrap()["text"],"fixture answer");
+    assert!(changes.load(Ordering::Relaxed)>=3);
 }
