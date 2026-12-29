@@ -99,7 +99,7 @@ pub(crate) fn delivery_refusal_reason(reason: &str, message: &str) -> Option<Str
         .collect();
     // First the one that knows a labelled value may take several words: the other cuts the label off its value.
     let shown = crate::workflows::autopilot::failure_text::sanitize(&shown);
-    let shown = crate::application::scoped_stop::session_autopilot::judge::redact(&shown);
+    let shown = crate::application::launcher_judge::transport::redact(&shown);
     (!shown.is_empty()).then_some(shown)
 }
 
