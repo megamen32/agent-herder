@@ -7,21 +7,26 @@ pub(super) fn read_responses(stdout: impl io::Read, sender: mpsc::Sender<Result<
         match reader.read_line(&mut line) {
             Ok(0) => {
                 let _ = sender.send(Err(IncomingError::Disconnected));
+                crate::mcp::catalog_watch::question_changed();
                 return;
             }
             Ok(_) => match serde_json::from_str(&line) {
                 Ok(response) => {
+                    let changed=super::user_input::may_change_questions(&response);
                     if sender.send(Ok(response)).is_err() {
                         return;
                     }
+                    if changed {crate::mcp::catalog_watch::question_changed();}
                 }
                 Err(error) => {
                     let _ = sender.send(Err(IncomingError::Malformed(error.to_string())));
+                crate::mcp::catalog_watch::question_changed();
                     return;
                 }
             },
             Err(error) => {
                 let _ = sender.send(Err(IncomingError::Read(error)));
+                crate::mcp::catalog_watch::question_changed();
                 return;
             }
         }

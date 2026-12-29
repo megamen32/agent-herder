@@ -7,7 +7,7 @@ describe("statistics plain-language summaries", () => {
     expect(statisticsDurationSummary("2 мин", "14 мин")).toBe("Обычно 2 мин, самые долгие — 14 мин.");
   });
 });
-import { NAVIGATION_GROUPS, PHONE_NAVIGATION, SECTIONS, phoneMenuSections, screensOf, sectionHref, sectionOfPage, type HerderPage, type SectionId } from "../src/web-ui/codex-navigation.js";
+import { NAVIGATION_GROUPS, PHONE_NAVIGATION, SECTIONS, phoneMenuSections, pageFromSearch, screensOf, sectionHref, sectionOfPage, type HerderPage, type SectionId } from "../src/web-ui/codex-navigation.js";
 
 const root = new URL("../src/web-ui/", import.meta.url);
 const sheets = readdirSync(root, { recursive: true }).map(String).filter(file => file.endsWith(".css"))
@@ -27,6 +27,13 @@ describe("меню сайта", () => {
     for (const [page, section] of cases) expect(sectionOfPage(page)).toBe(section);
     expect(sectionHref("chat")).toBe("/");
     expect(sectionHref("machines", "/ui/")).toBe("/ui/?page=machines");
+  });
+  it("разбирает адреса всех экранов, включая ссылку на вопрос", () => {
+    for (const page of [...Object.keys(SECTIONS), "harnesses", "hooks", "autopilot", "autocontinue", "launch-policy"] as HerderPage[])
+      expect(pageFromSearch(`?page=${page}`)).toBe(page);
+    expect(pageFromSearch("?page=questions&question=codex%3Afixture")).toBe("questions");
+    expect(pageFromSearch("?page=unknown")).toBe("chat");
+    expect(pageFromSearch("")).toBe("chat");
   });
   it("открывает ровно один экран на каждом адресе, а в чатах ни одного", () => {
     const opened = (page: HerderPage) => Object.values(screensOf(page)).filter(Boolean).length;

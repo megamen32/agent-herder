@@ -320,6 +320,11 @@ where
                 ) {
                     return Ok(("task", warning));
                 }
+                if let Ok(dispatch) = &result
+                    && let Some(reason) = super::super::blocked_reason::refusal(dispatch)
+                {
+                    return without_warning(reason);
+                }
                 // Otherwise the durable intent is the reconciliation surface. The
                 // hash of a send into a running turn covers that turn, which the
                 // caller did not name: a sure refusal of this very send is not a

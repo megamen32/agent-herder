@@ -25,7 +25,8 @@ import "./tokens.css"; import "./styles.css"; import "./statistics-page.css"; im
 import "./codex-theme.css";
 import "./interface-polish.css";
 import "./projects-screen.css";
-import { CodexNavigation, PageFrame, SECTIONS, phoneMenuSections, screensOf, sectionOfPage, type HerderPage } from "./codex-navigation.js";
+import { HumanQuestionInbox } from "./human-question-inbox.js";
+import { CodexNavigation, PageFrame, SECTIONS, phoneMenuSections, pageFromSearch, screensOf, sectionOfPage, type HerderPage } from "./codex-navigation.js";
 import { LogsConsole } from "./logs-console.js";
 import "./chat-empty.css";
 import {useFleetDirectory} from './fleet/use-directory.js';
@@ -81,10 +82,7 @@ const keyOf = sessionKey;
 // deep link: #/session/<harness>:<id> — восстанавливает выбор сессии из URL
 const readSessionFromHash = () => sessionTurnLinkFromHash(window.location.hash)?.sessionKey;
 const GROUP_THINKING_TOOLS_STORAGE_KEY = "agent-herder.group-thinking-tools";
-const readPage = (): HerderPage => {
-  const page = new URLSearchParams(window.location.search).get("page");
-  return ["statistics","search","machines","projects","settings","harnesses","hooks","jobs","workflows","unfinished","autopilot","autocontinue","launch-policy","logs","quota"].includes(page || "") ? page as HerderPage : "chat";
-};
+const readPage = (): HerderPage => pageFromSearch(window.location.search);
 /** Разделы про общую работу: одновременно открыт один. */
 type WorkSection = ReturnType<typeof screensOf>["work"];
 const readTurnFromHash = (): string | undefined => sessionTurnLinkFromHash(window.location.hash)?.turnId;
@@ -902,6 +900,7 @@ function App() {
     pageRef.current = page;
     const url = new URL(window.location.href);
     if (page === "chat") url.searchParams.delete("page"); else url.searchParams.set("page", page);
+    if (page !== "questions") url.searchParams.delete("question");
     if (page !== "search") for (const key of ["q","harness","from","to","project"]) url.searchParams.delete(key);
     history.pushState(null, "", url);
   }, [page]);
@@ -1470,7 +1469,7 @@ function App() {
 {showSearch && <RagSearchView initialQuery={advancedSearchQuery} onInitialQueryApplied={consumeAdvancedSearchInitialQuery} onOpenSession={(harness, id) => { setShowSearch(false); setShowFleet(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); selectSession(`${harness}:${id}`); setMobileView("chat"); }} />}
     {showFleet && <PageFrame section={fleetCreationMode ? undefined : "machines"} label="Машины флота"><FleetCabinet creationMode={fleetCreationMode} defaultHostId={selectedCreationHostId} onSelectedHostChange={setSelectedCreationHostId} activityRows={activity.snapshot.confirmed} /></PageFrame>}
     {remoteSelection&&directory.hosts.find(h=>h.hostId===remoteSelection.hostId)&&<RemoteSessionView key={JSON.stringify(remoteSelection)+cacheEpoch} renderMessage={message=>!hasVisibleMessage(message,showReasoning,showTools)?null:serviceNoteLabel(message)?<ServiceNote label={serviceNoteLabel(message)!} message={message}/>:<CollapsibleMessage message={message} showReasoning={showReasoning} showTools={showTools} jsonRendering={jsonRendering} collapseLongMessages={collapseLongMessages} groupThinkingTools={groupThinkingTools}/>} address={remoteSelection} host={directory.hosts.find(h=>h.hostId===remoteSelection.hostId)!} scope={directory.scope} cache={viewCache} onClose={()=>{setRemoteSelection(undefined);setMobileView("sessions");}}/>}
-    {workSection && <PageFrame section={workSection}>{workSection === "workflows" ? <WorkflowScreen /> : workSection === "logs" ? <LogsConsole /> : <ProgressScreen />}</PageFrame>}
+    {workSection && <PageFrame section={workSection}>{workSection === "workflows" ? <WorkflowScreen /> : workSection === "logs" ? <LogsConsole /> : workSection === "questions" ? <HumanQuestionInbox request={api} /> : <ProgressScreen />}</PageFrame>}
     {showJobs && <PageFrame section="jobs"><JobsView jobs={jobs} loading={jobsLoading} error={jobsError} cancelWarnings={cancelWarnings} cancellingJobIds={cancellingJobIds} onRefresh={() => void loadJobs()} onCancel={(jobId) => void cancelJob(jobId)} /></PageFrame>}
     {showQuota && <PageFrame section="quota"><QuotaPanel /><JobCosts request={api} /><CodexQuotaSettings /></PageFrame>}
     {showStatistics && <PageFrame section="statistics"><StatisticsView statistics={statistics} loading={statisticsLoading} error={statisticsError} days={statisticsDays} onDays={changeStatisticsDays} onRefresh={() => void loadStatistics(statisticsDays, true)} /></PageFrame>}
