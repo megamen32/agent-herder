@@ -4,7 +4,7 @@ use herder::auth::identity::{OAuthAuthority, OAuthPolicy, VerifiedOAuthGrant};
 use serde_json::{Value, json};
 use std::{future::Future, pin::Pin, time::Duration};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::UnixStream,
     sync::Mutex,
     time::timeout,
@@ -18,7 +18,13 @@ const MAX_BEARER: usize = 4096;
 /// On timeout, cancellation, EOF or malformed data the channel is permanently
 /// quarantined. A trusted owner must establish a new channel to recover.
 pub struct AuthorityChannel {
-    stream: Mutex<Option<UnixStream>>,
+    exchange: AuthenticatedExchange<UnixStream>,
+}
+
+// The framed protocol is transport-independent. Only a platform owner that
+// has already authenticated its peer may create this private exchange.
+struct AuthenticatedExchange<S> {
+    stream: Mutex<Option<S>>,
     timeout: Duration,
 }
 
@@ -27,6 +33,14 @@ impl AuthorityChannel {
         stream: UnixStream,
         timeout: Duration,
     ) -> Result<Self, &'static str> {
+        Ok(Self {
+            exchange: AuthenticatedExchange::new(stream, timeout)?,
+        })
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> AuthenticatedExchange<S> {
+    fn new(stream: S, timeout: Duration) -> Result<Self, &'static str> {
         if timeout.is_zero() || timeout > Duration::from_secs(3) {
             return Err("invalid authority timeout");
         }
@@ -114,6 +128,43 @@ impl OAuthAuthority for AuthorityChannel {
         bearer: &'a str,
         policy: &'a OAuthPolicy,
     ) -> Pin<Box<dyn Future<Output = Result<Option<VerifiedOAuthGrant>, ()>> + Send + 'a>> {
-        Box::pin(self.exchange(bearer, policy))
+        Box::pin(self.exchange.exchange(bearer, policy))
+    }
+}
+
+#[cfg(test)]
+mod portable_exchange_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancellation_quarantines_an_in_memory_authenticated_exchange() {
+        let (client, mut peer) = tokio::io::duplex(MAX_FRAME);
+        let exchange = std::sync::Arc::new(
+            AuthenticatedExchange::new(client, Duration::from_secs(2)).unwrap(),
+        );
+        let policy = OAuthPolicy {
+            issuer: "test-issuer".into(),
+            audience: "test-audience".into(),
+            required_scope: "owner".into(),
+        };
+        let request = exchange.clone();
+        let caller_policy = OAuthPolicy {
+            issuer: policy.issuer.clone(),
+            audience: policy.audience.clone(),
+            required_scope: policy.required_scope.clone(),
+        };
+        let caller = tokio::spawn(async move {
+            request.exchange("test-token", &caller_policy).await
+        });
+        let length = peer.read_u32().await.unwrap() as usize;
+        let mut bytes = vec![0; length];
+        peer.read_exact(&mut bytes).await.unwrap();
+        let frame: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(frame["required_scope"], "owner");
+        caller.abort();
+        assert!(matches!(caller.await, Err(error) if error.is_cancelled()));
+        let mut byte = [0];
+        assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
+        assert!(exchange.exchange("test-token", &policy).await.is_err());
     }
 }

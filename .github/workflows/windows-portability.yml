@@ -1,0 +1,36 @@
+name: Windows native portability evidence
+
+# Deliberate portability branch only. Ordinary Linux CI and releases are unchanged.
+on:
+  push:
+    branches: ['dot/herder-windows-http-plan-20261229']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-portability-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Native Win32 identity witness tests
+        shell: pwsh
+        run: |
+          rustc --version
+          rustc --edition 2024 --test crates/herder/src/process/windows/identity.rs -o "$env:RUNNER_TEMP\herder-win32-identity-tests.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP\herder-win32-identity-tests.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Actual locked HTTP cabinet compile (portability gate)
+        shell: pwsh
+        run: |
+          cargo check --locked --target x86_64-pc-windows-msvc --manifest-path crates/herder-http/Cargo.toml --bin herder-http
+          exit $LASTEXITCODE
