@@ -31,7 +31,7 @@ fn tightest_plan_window_by_model() {
     assert!(model_limit("zai/glm", &short).is_none());
     let claude = json!([{"provider":"claude","windows":[{"window":"weekly","used_percent":75,"reset_at":42}]}]);
     for model in ["opus", "haiku", "sonnet", "claude-opus-4-6"] {
-        assert_eq!(model_limit(model, &claude).unwrap(), json!({"remainingPercent":25.0,"windowSize":1.0,"window":"weekly","resetAt":42}));
+        assert_eq!(model_limit(model, &claude).unwrap(), json!({"remainingPercent":25.0,"windowSize":1.0,"window":"weekly","resetAt":42,"periodSeconds":604800}));
     }
 }
 
@@ -42,6 +42,7 @@ use super::{
 use crate::{
     adapters::worker_usage::{self as inputs, Tokens, Usage},
     application::model_quotas::{model_plan, read_plans},
+    domain::limit_period::window_length,
 };
 use serde_json::{Value, json};
 use std::{
@@ -153,16 +154,34 @@ struct Pool {
     left: f64,
     size: f64,
     resets: Vec<i64>,
+    /// Length of the window in seconds, when the provider or its name tells it.
+    period: Option<u64>,
 }
 
 fn measured(plan: &Value) -> usize {
     plan["windows"].as_array().map_or(0, Vec::len)
 }
 
+fn reset_is_active(reset_at: Option<i64>, now_seconds: i64) -> bool {
+    reset_at.is_none_or(|at| at > now_seconds)
+}
+
+#[test]
+fn expired_windows_do_not_enter_ranking_pools() {
+    let plan = json!({"provider":"codex","windows":[
+        {"window":"weekly","used_percent":99,"reset_at":99},
+        {"window":"session","used_percent":10,"reset_at":200}
+    ]});
+    let (pools, _) = pools(&plan, &WorkerModels::default(), &BTreeMap::new(), 100);
+    assert!(!pools.contains_key("weekly"));
+    assert!(pools.contains_key("session"));
+}
+
 fn pools(
     plan: &Value,
     settings: &WorkerModels,
     reported: &BTreeMap<String, String>,
+    now_seconds: i64,
 ) -> (BTreeMap<String, Pool>, Value) {
     let provider = plan["provider"].as_str().unwrap_or_default();
     let defaults = inputs::defaults(provider);
@@ -200,6 +219,9 @@ fn pools(
             .filter(|w| !w.is_empty())
             .or_else(|| row["pool"]["windows"].as_array());
         for w in list.into_iter().flatten() {
+            if !reset_is_active(w["reset_at"].as_i64(), now_seconds) {
+                continue;
+            }
             let Some(name) = kind(w) else { continue };
             let Some(used) = w["used_percent"].as_f64() else {
                 continue;
@@ -217,6 +239,7 @@ fn pools(
         for (name, (used, w)) in windows {
             if name == "weekly" {
                 accounts[id]["weekLeft"] = json!((100. - used).max(0.));
+                accounts[id]["weekReset"] = w["reset_at"].clone();
             }
             let weight = settings
                 .plan_sizes
@@ -230,6 +253,7 @@ fn pools(
             pool.left += (100. - used).max(0.) * weight;
             pool.size += weight;
             pool.estimated |= w["estimated"] == true;
+            pool.period = pool.period.or(window_length(w));
             if let Some(reset) = w["reset_at"].as_i64() {
                 pool.resets.push(reset);
             }
@@ -255,7 +279,7 @@ fn a_fresh_limit_file_gives_the_pinned_account_its_week() {
     settings.account_plans = serde_json::from_value(json!({"pro100": "prolite"})).unwrap();
     let week_left = |plan: &Value| {
         let route = routes.reachable(plan, "opencodex/astra", &BTreeMap::new(), &settings);
-        pools(&route, &settings, &BTreeMap::new()).1["pro100"]["weekLeft"].as_f64()
+        pools(&route, &settings, &BTreeMap::new(), now / 1000).1["pro100"]["weekLeft"].as_f64()
     };
     let (_, rows) = file_accounts(&file(now - 60_000), now).unwrap();
     let joined = join(plan.clone(), &rows);
@@ -276,7 +300,7 @@ fn an_account_stays_known_when_its_limits_cannot_be_read() {
         (json!({"provider":"codex","accounts":[refused, {"backend_id":"main","windows":window}]}), vec!["main", "side"], true),
         (json!({"provider":"glm","accounts":[refused],"windows":window}), vec!["glm"], true),
     ] {
-        let (pools, accounts) = pools(&plan, &WorkerModels::default(), &BTreeMap::new());
+        let (pools, accounts) = pools(&plan, &WorkerModels::default(), &BTreeMap::new(), 0);
         assert_eq!(accounts.as_object().unwrap().keys().collect::<Vec<_>>(), ids, "{plan}");
         let limit = reading(&pools, accounts);
         assert_eq!(limit["remainingPercent"].is_number(), readable, "{limit}");
@@ -294,7 +318,7 @@ fn tightest(pools: &BTreeMap<String, Pool>) -> Option<Value> {
     let (name, pool) = pools
         .iter()
         .min_by(|(_, a), (_, b)| (a.left / a.size).total_cmp(&(b.left / b.size)))?;
-    Some(json!({"remainingPercent":pool.left,"windowSize":pool.size,"window":name,"resetAt":pool.resets.iter().min()}))
+    Some(json!({"remainingPercent":pool.left,"windowSize":pool.size,"window":name,"resetAt":pool.resets.iter().min(),"periodSeconds":pool.period}))
 }
 
 #[cfg(test)]
@@ -303,7 +327,7 @@ fn model_limit(model: &str, plans: &Value) -> Option<Value> {
         .as_array()?
         .iter()
         .find(|p| p["provider"] == model_plan(model))?;
-    tightest(&pools(plan, &WorkerModels::default(), &BTreeMap::new()).0)
+    tightest(&pools(plan, &WorkerModels::default(), &BTreeMap::new(), 0).0)
 }
 
 fn include_share(limit: &mut Value, week: &Pool, old: &Value, measured: Option<(f64, bool)>) {
@@ -312,6 +336,7 @@ fn include_share(limit: &mut Value, week: &Pool, old: &Value, measured: Option<(
     limit["weekLeft"] = json!(week.left);
     limit["weekEstimated"] = json!(week.estimated);
     limit["weekSize"] = json!(week.size);
+    limit["weekPeriodSeconds"] = json!(week.period);
     let previous = old["baseItemPercent"].as_f64().filter(|_| {
         reset.is_some()
             && old["weekReset"] == limit["weekReset"]
@@ -331,7 +356,7 @@ fn weighted_stock_and_plan_conversion() {
     let plan = json!({"provider":"codex","accounts":[
         {"backend_id":"a","plan_type":"prolite","windows":[{"window":"weekly","used_percent":20,"reset_at":20}]},
         {"backend_id":"b","windows":[{"window":"weekly","used_percent":50,"reset_at":20}]}]});
-    let (pools, accounts) = pools(&plan, &WorkerModels::default(), &BTreeMap::new());
+    let (pools, accounts) = pools(&plan, &WorkerModels::default(), &BTreeMap::new(), 0);
     assert!(accounts["b"]["name"].is_null());
     let mut limit = tightest(&pools).unwrap();
     assert_eq!(limit["remainingPercent"], 450.);
@@ -349,8 +374,12 @@ const TTL: u64 = 180;
 
 pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
     let file = root.join(CACHE);
-    if inputs::fresh(&file, TTL) {
-        return inputs::load(&file);
+    // A file from before the plans were kept serves the ranking, not the page.
+    let cached = |file: &Path| Some(inputs::load(file)).filter(|v| v.get("plans").is_some());
+    if inputs::fresh(&file, TTL)
+        && let Some(snapshot) = cached(&file)
+    {
+        return snapshot;
     }
     static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = REFRESH.lock().await;
@@ -368,8 +397,12 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
     );
     let root = root.to_owned();
     let models = models.clone();
+    let kept = plans.clone();
     let result = tokio::task::spawn_blocking(move || {
         let routes = inputs::Routes::read();
+        let now_seconds = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs() as i64);
         let mut history = BTreeMap::new();
         let mut limits = json!({});
         for plan in plans.as_array().into_iter().flatten() {
@@ -379,7 +412,7 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
             for (_, key) in super::worker_models::variants(&models).filter(|(_, m)| model_plan(m) == provider) {
                 let model = key.as_str();
                 let route = routes.reachable(plan, model, &reported, &models);
-                let (pools, accounts) = pools(&route, &models, &reported);
+                let (pools, accounts) = pools(&route, &models, &reported, now_seconds);
                 let mut reading = reading(&pools, accounts);
                 let week = pools.get("weekly").filter(|w| !w.resets.is_empty());
                 if let Some(w) = week {
@@ -408,7 +441,7 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
             }
         }
         let now: chrono::DateTime<chrono::Utc> = SystemTime::now().into();
-        json!({"checkedAt":now.to_rfc3339(),"limits":limits})
+        json!({"checkedAt":now.to_rfc3339(),"limits":limits,"plans":kept})
     })
     .await
     .unwrap_or_default();

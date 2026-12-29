@@ -50,6 +50,7 @@ impl NativeReader {
 fn exact_wait_turn(
     thread: &Value,
     captured: Option<&str>,
+    successor: bool,
 ) -> Result<Option<NativeTurn>, ReadError> {
     let turns = thread
         .get("turns")
@@ -78,7 +79,9 @@ fn exact_wait_turn(
         parsed.push(native_turn(id, status).ok_or_else(|| ReadError("invalid turn proof".into()))?);
     }
     if let Some(captured) = captured {
-        return Ok(parsed.into_iter().find(|t| t.turn_id == captured));
+        let mut turns = parsed.into_iter();
+        let found = turns.find(|t| t.turn_id == captured);
+        return Ok(if successor { found.and_then(|_| turns.next()) } else { found });
     }
     let mut running = parsed
         .iter()
@@ -93,14 +96,17 @@ fn exact_wait_turn(
 }
 impl NativeTurnReader for NativeReader {
     fn current_turn(&self, target: &SessionAddress) -> Result<Option<NativeTurn>, ReadError> {
-        exact_wait_turn(&self.read(target)?, None)
+        exact_wait_turn(&self.read(target)?, None, false)
+    }
+    fn next_turn(&self, target: &SessionAddress, baseline: &str) -> Result<Option<NativeTurn>, ReadError> {
+        exact_wait_turn(&self.read(target)?, Some(baseline), true)
     }
     fn observed_turn(
         &self,
         target: &SessionAddress,
         turn_id: &str,
     ) -> Result<Option<NativeTurn>, ReadError> {
-        exact_wait_turn(&self.read(target)?, Some(turn_id))
+        exact_wait_turn(&self.read(target)?, Some(turn_id), false)
     }
 }
 fn activity(thread: &Value) -> SessionActivity {
@@ -239,14 +245,14 @@ mod tests {
     fn waits_require_exact_native_turn_and_keep_prior_turn_proof_after_a_new_run() {
         let thread = json!({"status":{"type":"idle"},"turns":[{"id":"old","status":"failed"},{"id":"current","status":"inProgress"}]});
         assert_eq!(
-            exact_wait_turn(&thread, None).unwrap().unwrap().turn_id,
+            exact_wait_turn(&thread, None, false).unwrap().unwrap().turn_id,
             "current"
         );
-        let old = exact_wait_turn(&thread, Some("old")).unwrap().unwrap();
+        let old = exact_wait_turn(&thread, Some("old"), false).unwrap().unwrap();
         assert_eq!(old.status, NativeTurnStatus::Failed);
-        assert_eq!(exact_wait_turn(&thread, Some("missing")).unwrap(), None);
+        assert_eq!(exact_wait_turn(&thread, Some("missing"), false).unwrap(), None);
         assert_eq!(
-            exact_wait_turn(&json!({"status":{"type":"idle"},"turns":[]}), None).unwrap(),
+            exact_wait_turn(&json!({"status":{"type":"idle"},"turns":[]}), None, false).unwrap(),
             None
         );
         for malformed in [
@@ -255,7 +261,17 @@ mod tests {
             json!({"turns":[{"id":"a","status":"idle"}]}),
             json!({"turns":[{"status":"completed"}]}),
         ] {
-            assert!(exact_wait_turn(&malformed, None).is_err());
+            assert!(exact_wait_turn(&malformed, None, false).is_err());
+        }
+    }
+    #[test]
+    fn successor_is_first_turn_after_baseline() {
+        let thread = json!({"turns":[{"id":"old","status":"completed"},
+            {"id":"next","status":"completed"},{"id":"later","status":"inProgress"}]});
+        for (baseline, expected) in [("old", Some("next")), ("next", Some("later")),
+            ("later", None), ("missing", None)] {
+            assert_eq!(exact_wait_turn(&thread, Some(baseline), true).unwrap()
+                .as_ref().map(|t| t.turn_id.as_str()), expected);
         }
     }
     fn receipt() -> NativeReceipt {

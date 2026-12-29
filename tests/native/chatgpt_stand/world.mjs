@@ -35,11 +35,15 @@ const account = "acct-fixture", user = "user-fixture";
 const scope = createHash("sha256").update(other?.ACCOUNT ?? account).digest("hex");
 const chats = new Map(); // id -> rows
 let sends = 0;
+let longRounds = 0;
 
 // ---- the model
 function reply(text) {
   // A chat that works through commands it writes (`@run`): one block, and the end once its output has come.
-  if (text.startsWith("[Output of your block]")) return text.includes("text-commands-ok") ? "Вывод пришёл.\n\nDONE: блок выполнен" : "Вывода нет.";
+  if (text.startsWith("[Output of your block]")) {
+    if (flag("seven-rounds")) { longRounds++; return longRounds >= 7 ? "DONE: семь раундов" : "Ещё один шаг.\n\n```run\necho text-commands-ok\necho ran >> runs.txt\n```"; }
+    return text.includes("text-commands-ok") ? "Вывод пришёл.\n\nDONE: блок выполнен" : "Вывода нет.";
+  }
   if (text.startsWith("@run ")) {
     const slow = text.includes("медленно") ? "echo begun >> began.txt\nsleep 8\n" : "";
     return "Посмотрю, где я.\n\n```run\n" + slow + "echo text-commands-ok\npwd\necho ran >> runs.txt\n```";
@@ -58,7 +62,8 @@ function reply(text) {
 }
 function conversation(id) {
   const mapping = {}; let parent = null;
-  for (const r of chats.get(id)) {
+  const rows = flag("short-window") ? chats.get(id).slice(-10) : chats.get(id);
+  for (const r of rows) {
     if (parent) mapping[parent].children.push(r.id);
     mapping[r.id] = { id: r.id, parent, children: [], message: { id: r.id, author: { role: r.role }, create_time: r.time, channel: r.role === "assistant" ? "final" : null,
       content: { content_type: "text", parts: [r.text] }, metadata: { model_slug: "gpt-6-2" }, status: "finished_successfully", end_turn: r.role === "assistant" ? true : null, recipient: "all" } };
@@ -198,6 +203,11 @@ async function serve(q, s) {
   const own = () => { log("own-request", { p, after_send: sends > 0 }); return flag("limit-after-send") && sends > 0; };
   if (p === "/backend-api/conversations") { if (own()) return json({ detail: "rate limited" }, 429); return json(inventory()); }
   const read = p.match(/^\/backend-api\/conversations?\/([^/]+)$/);
+  if (read && q.method === "PATCH") {
+    const chunks = []; for await (const c of q) chunks.push(c);
+    const { is_archived: archived } = JSON.parse(Buffer.concat(chunks)); log("archive", { chat: read[1], archived });
+    return json({ success: true });
+  }
   if (read) { if (own()) return json({ detail: "rate limited" }, 429); return chats.has(read[1]) ? json(conversation(read[1])) : json({}, 404); }
   if (q.method === "POST" && p === "/backend-api/f/conversation") {
     const chunks = []; for await (const c of q) chunks.push(c);
@@ -223,6 +233,7 @@ async function serve(q, s) {
     line({ p: "/message/content/parts/0", o: "append", v: answer.text.slice(0, half) }); if (!cut) line({ v: answer.text.slice(half) });
     if (!cut) line({ p: "", o: "patch", v: [{ p: "/message/status", o: "replace", v: "finished_successfully" }, { p: "/message/end_turn", o: "replace", v: true }] });
     chats.get(id).push({ id: answer.id, role: "assistant", text: answer.text, time: Date.now() / 1000 });
+    if (text.startsWith("[Output of your block]")) appendFileSync(join(dir, "block-answers"), answer.id + "\n");
     if (cut || flag("cut")) { fixture(); return setTimeout(() => s.destroy(), 200); }
     line({ type: "message_stream_complete", conversation_id: id }); fixture(); line("[DONE]"); return s.end();
   }
@@ -359,7 +370,7 @@ const bridge = net(socket => {
   const out = m => socket.write(JSON.stringify(m) + "\n");
   let queue = Promise.resolve();
   socket.on("error", () => {});
-  createInterface({ input: socket }).on("line", line => { queue = queue.then(async () => {
+  createInterface({ input: socket }).on("error", () => {}).on("line", line => { queue = queue.then(async () => {
     const m = JSON.parse(line); if (m.hello) { client = m.hello + "#" + conn; return; }
     if (m.id === undefined) return;
     if (m.method === "initialize") return out({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: m.params?.protocolVersion ?? "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "bezbrowser", version: MODE } } });
@@ -372,20 +383,25 @@ const bridge = net(socket => {
   }); });
 });
 createInterface({ input: process.stdin }).on("line", async l => { const m = JSON.parse(l);
+  try {
   if (other && m.sign_in_elsewhere) {
     const page = await context.newPage();
-    await page.goto(`https://${HOST}/`);
+    await page.goto(`https://${HOST}/`, { waitUntil: "commit" });
+    await page.waitForFunction(() => localStorage.getItem("__appKit_userInfo"));
     await page.close();
-    return console.log('true');
+    return console.log(JSON.stringify(true));
   }
   if (m.socket_end) return console.log(JSON.stringify(socketEnd(m.socket_end.chat, m.socket_end.answer, m.socket_end.previous === true)));
   if (m.open) { const t = await addTab(await context.newPage()); await t.page.goto(m.open); return console.log(JSON.stringify(t.id)); } // a tab somebody else opened
   if (m.lease_over) { const own = scripts.get(`herder-chatgpt-network-${m.lease_over}`); own.scope.leaseId = "over"; tabs.get(m.lease_over).lease = null; return console.log("true"); }
   if (m.close_chat) { const own = [...tabs.values()].filter(t => t.page.url().endsWith("/c/" + m.close_chat)); for (const t of own) await t.page.close(); return console.log(own.length); }
-  if (m.only) { for (const t of [...tabs.values()]) if (!m.only.some(id => t.page.url().endsWith("/c/" + id))) await t.page.close(); return console.log("true"); }
+  if (m.only) { for (const t of [...tabs.values()]) if (!m.only.some(id => t.page.url().endsWith("/c/" + id))) await t.page.close().catch(() => {}); return console.log("true"); }
   if (m.fill) { while (tabs.size < m.fill) { const t = await addTab(await context.newPage()); await t.page.goto("https://${HOST}/c/" + randomUUID()); } return console.log(tabs.size); }
   if (m.close) { await tabs.get(m.close).page.close(); return console.log("true"); }
-  const t = tabs.get(m.tab); console.log(JSON.stringify((await t.page.evaluate(m.js).catch(e => String(e))) ?? null)); });
+  const t = tabs.get(m.tab); console.log(JSON.stringify((await t.page.evaluate(m.js).catch(e => String(e))) ?? null)); }
+  // A command naming a tab that is gone must not kill the world: it died once and the next
+  // ask read its closed stdout as `Expecting value` (run 52434229236).
+  catch (e) { log("ask-failed", { m, e: String(e?.stack ?? e) }); console.log(JSON.stringify({ error: String(e?.message ?? e) })); } });
 const sock = join(dir, "bridge.sock"); rmSync(sock, { force: true });
 await new Promise(r => bridge.listen(sock, r));
 const home = await addTab(await context.newPage()); await home.page.goto(`https://${HOST}/`);

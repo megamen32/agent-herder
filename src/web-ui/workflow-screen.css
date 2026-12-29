@@ -62,3 +62,6 @@
 .workflow-step-list summary { margin-bottom: 8px; color: var(--muted); font-size: var(--text-xs); cursor: pointer; }
 @keyframes workflow-flow-pulse { 50% { stroke-opacity: .35; } }
 @media (prefers-reduced-motion: reduce) { .workflow-flow-current rect:first-of-type { animation: none; } }
+.wf-group > .rows { margin-top: 6px; padding-left: 16px; border-left: 2px solid var(--border); }
+.wf-group > .rows > * { padding: 8px 0; }
+.workflow-page .wf-group > .workflow-run-row { width: 100%; }

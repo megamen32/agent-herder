@@ -35,10 +35,12 @@ const origin = 'http://bezharness-fixture.test';
     assert.equal(metrics.navOverflow,false);
     assert.ok(metrics.links.every(l=>l.visible&&l.fits));
     if(width>900){
-     assert.equal(metrics.links.length,13);
+     assert.equal(metrics.links.length,14);
+     assert.ok(metrics.links.some(link=>link.label==='Вопросы'));
     } else {
-     assert.deepEqual(metrics.links.sort((a,b)=>a.left-b.left).map(l=>l.label),['Чаты','Дела','Новый чат','Процессы','Ещё']);
+     assert.deepEqual(metrics.links.sort((a,b)=>a.left-b.left).map(l=>l.label),['Чаты','Вопросы','Новый чат','Дела','Ещё']);
      await page.getByRole('button',{name:'Ещё',exact:true}).click();
+     await page.locator('.chat-menu').getByRole('link',{name:'Процессы'}).waitFor();
      await page.locator('.chat-menu').getByRole('link',{name:'Журнал'}).click();
      await page.getByRole('heading',{name:'Журнал',level:1}).waitFor();
     }

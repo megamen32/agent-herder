@@ -17,7 +17,7 @@ export const SESSION_LIST_SETTINGS_STORAGE_KEY = "agent-herder.list-settings";
  */
 export const SESSION_LIST_SHOW_COMPLETED_LABEL = "Показывать завершённые";
 export const SESSION_LIST_SHOW_COMPLETED_ARIA = "Показывать завершённые сессии";
-export const SESSION_LIST_SHOW_COMPLETED_HINT = "Снимите отметку, чтобы скрыть завершённые сессии и ошибки.";
+export const SESSION_LIST_SHOW_COMPLETED_HINT = "Снимите отметку, чтобы скрыть завершённые чаты и чаты с ошибкой.";
 
 export const DEFAULT_SESSION_LIST_SETTINGS: SessionListSettings = {
   cwd: "",
@@ -54,7 +54,7 @@ export function readSessionListSettings(
       ? (value.sort as SessionListSort)
       : fallback.sort;
     const showAll = typeof value.showAll === "boolean" ? value.showAll : fallback.showAll;
-    return { cwd: text("cwd"), project: text("project"), harness: text("harness"), hostId, sort, showAll };
+    return { cwd: text("cwd"), project: text("project"), harness: text("harness"), hostId, sort, showAll, ...(typeof value.startedBy === "string" ? { startedBy: value.startedBy.slice(0, 16) } : {}) };
   } catch {
     return fallback;
   }
@@ -68,7 +68,7 @@ export function writeSessionListSettings(storage: Storage, settings: SessionList
       project: settings.project ?? "",
       harness: settings.harness ?? "",
       sort: settings.sort,
-      showAll: settings.showAll,
+      showAll: settings.showAll, startedBy: settings.startedBy,
     }));
   } catch { /* Persistence is optional; the session list must keep working. */ }
 }

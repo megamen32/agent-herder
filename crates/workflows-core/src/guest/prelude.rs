@@ -76,7 +76,12 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
   let previous = null;
   let lastError;
   const guarded = options.onlyUnsent === true;
-  const failed = () => Object.assign(new Error(lastError), guarded ? {unsent:true} : {});
+  // Every failure so far proven not sent (the engine says so): the caller may start it again.
+  // `busy`: and the last place was given up because its node stayed busy.
+  let everyUnsent = true;
+  let lastBusy = false;
+  const failed = () => Object.assign(new Error(lastError), guarded || everyUnsent ? {unsent:true} : {},
+    everyUnsent && lastBusy ? {busy:true} : {});
   const legacyErrors = [];
   for (const [index, step] of route.entries()) {
     for (let attempt = 1; ; attempt++) {
@@ -101,9 +106,12 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
       } catch (error) {
         previous = key;
         lastError = String(error);
+        if (!lastError.startsWith("workflow_ask:")) everyUnsent = lastBusy = false;
         if (lastError.startsWith("workflow_ask:")) {
           const failure = JSON.parse(lastError.slice("workflow_ask:".length));
           lastError = failure.error;
+          everyUnsent = everyUnsent && failure.unsent === true;
+          lastBusy = failure.busy === true;
           if (mutating) throw new Error(lastError);
           if (guarded && failure.unsent !== true) throw new Error(lastError);
           if (failure.action === "retry") continue;
@@ -128,7 +136,7 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
     }
   }
   if (guarded && lastError !== undefined) throw failed();
-  throw new Error(legacyErrors.length ? `ask failed on every route step: ${legacyErrors.join("; ")}` : lastError);
+  throw legacyErrors.length ? new Error(`ask failed on every route step: ${legacyErrors.join("; ")}`) : failed();
 };
 const makeFacade = call => {
   const facade = {};

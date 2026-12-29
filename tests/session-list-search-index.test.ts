@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { ragIndexNoticeRu, recordRagSearchEvent, ragSearchWarning } from "../src/web-ui/rag-search-view.js";
+import { ragCoverageRu, ragIndexNoticeRu, recordRagSearchEvent, ragSearchWarning } from "../src/web-ui/rag-search-view.js";
 
 /**
  * Поиск по сессиям и список сессий говорят прямо: пустой индекс назван
@@ -43,16 +43,23 @@ describe("статус индекса поиска", () => {
   it("не выдумывает статус, которого нет", () => {
     expect(ragIndexNoticeRu(undefined)).toBeUndefined();
     expect(ragIndexNoticeRu({ status: "paused" })).toBeUndefined();
+    expect(ragIndexNoticeRu({ status: "invalid_rate" })).toEqual({
+      tone: "warning", text: "Индексация приостановлена: некорректный лимит запросов.",
+    });
+    expect(ragIndexNoticeRu({ status: "elsewhere" })).toEqual({
+      tone: "status", text: "Индексирует другой процесс herder.",
+    });
   });
 });
 
 describe("панель списка сессий", () => {
   it("показывает число строк и полный размер серверной выборки", () => {
-    expect(sidebar).toContain("показано ${Math.min(entries.length,windowSize)} из ${total}");
+    expect(sidebar).toContain("aria-label={`, всего ${total}`}>{total}</span>");
+    expect(sidebar).toContain("moreChatsLabel(shown,");
   });
 
   it("ждёт серверной выборки перед пустым состоянием", () => {
-    expect(sidebar).toContain('pending || total!==0 ? "Загрузка…" : "Нет сессий"');
+    expect(sidebar).toContain('pending || total!==0 ? <>Загружаю чаты…');
   });
 
   it("подписывает переключатель прямо и объясняет значение по умолчанию", () => {
@@ -63,7 +70,7 @@ describe("панель списка сессий", () => {
   });
 
   it("говорит владельцу, по чему идёт поиск", () => {
-    expect(sidebar).toContain("Поиск по всем сессиям выбранной области");
+    expect(sidebar).toContain("Ищет по названию, среде, папке и тексту чатов");
   });
 });
 
@@ -91,5 +98,17 @@ describe("доказательство завершения потока пои�
     expect(ragSearchWarning(failed)).toBe("Результаты поиска неполные: fixture error");
     expect(ragSearchWarning(both,"broken read")).toBe("Результаты поиска неполные: broken read");
     expect(initial).toEqual({exact:false,semantic:false,complete:false});
+  });
+});
+
+describe("покрытие поиска по смыслу", () => {
+  it("называет сколько сессий видно, в индексе, ждут и не взято, с причинами", () => {
+    expect(ragCoverageRu(null)).toEqual([]);
+    expect(ragCoverageRu({ seen: 5, indexed: 2, waiting: 1, refused: 2, complete: false,
+      waiting_reasons: { "embeddings unavailable": 1 }, refused_reasons: { "no text in the word index yet": 2 } })).toEqual([
+      "Сессий видно: 5, в индексе: 2, ждут: 1, не взято: 2 (обход идёт).",
+      "Ждут — embeddings unavailable: 1.",
+      "Не взято — no text in the word index yet: 2.",
+    ]);
   });
 });

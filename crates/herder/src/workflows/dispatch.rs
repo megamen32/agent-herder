@@ -24,6 +24,15 @@ impl WorkflowApplication {
             .and_then(|value| value.as_array())
             .cloned()
             .unwrap_or_default();
+        // A saved pending read did not mutate anything, so a crash between its
+        // intent and reply can safely run that same call again. Keep effects strict.
+        if let Some(pending) = stored.as_ref().and_then(|job| job.result.as_ref())
+            .and_then(|result| serde_json::from_value::<Vec<PendingCall>>(result["pending"].clone()).ok())
+        {
+            for key in dispatch_decide::replayable_interrupted_reads(&journal, &pending) {
+                journal.remove(&key);
+            }
+        }
         let args = stored
             .as_ref()
             .and_then(|job| job.metadata.as_ref())

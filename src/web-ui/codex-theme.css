@@ -13,18 +13,10 @@ body { font-size: 15px; -webkit-font-smoothing: antialiased; }
 
 /* ---------- 2. Список сессий: простой текст, без рамок ---------- */
 .sessions-pane { background: var(--surface-1); border-right-color: var(--border); }
-.sessions-heading { padding: 18px 18px 12px; }
-.sessions-heading .eyebrow { display: none; }
-.sessions-heading h1 { font-size: 17px; font-weight: 550; letter-spacing: -.01em; }
-.session-search { background: var(--surface-1); border-bottom-color: var(--border); padding: 4px var(--space-3) 10px; }
-.session-search input { background: var(--surface-2); border-color: transparent; border-radius: var(--radius-m); font-size: 14px; }
-.session-search input:focus { border-color: var(--border-2); }
 .session-settings { background: var(--surface-1); border-bottom-color: var(--border); }
 .session-list { padding: 6px 10px; }
 .session-row { padding: 9px 10px; border-radius: var(--radius-m); gap: 9px; }
 .session-row.selected { background: var(--surface-hover); box-shadow: none; }
-.session-copy strong { font-size: 14px; font-weight: 450; line-height: 1.4; color: var(--text); }
-.session-copy small { color: var(--muted); font-size: var(--text-xs); }
 /* точки мелкие и приглушённые, без светящихся колец */
 .status-dot { width: 6px; height: 6px; margin-top: 6px; flex-basis: 6px; }
 .status-dot.status-running, .status-dot.status-waiting, .status-dot.status-needs_input { box-shadow: none; }
@@ -264,7 +256,7 @@ body { font-size: 15px; -webkit-font-smoothing: antialiased; }
 .settings-footer { background: linear-gradient(to bottom, color-mix(in srgb, var(--panel) 92%, transparent), var(--panel) 28%); }
 
 /* статистика и задачи — тот же плоский холст */
-.statistics-scroll, .jobs-scroll { background: var(--bg); }
+.jobs-scroll { background: var(--bg); }
 .statistics-cards article { border-color: var(--border); border-radius: var(--radius-m); background: var(--surface-1); box-shadow: none; }
 .statistics-cards article.recommendation { border-color: var(--border-2); background: var(--surface-2); }
 .statistics-cards .recommendation strong { color: var(--text); }

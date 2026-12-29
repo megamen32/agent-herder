@@ -78,7 +78,7 @@ export type SessionListSettings = {
   project: string;
   harness: string;
   sort: SessionListSort;
-  showAll: boolean;
+  showAll: boolean; startedBy?: string;
 };
 
 export type SessionListEntry = {

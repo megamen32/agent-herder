@@ -1,5 +1,41 @@
 import { describe, it, expect } from "vitest";
 import { creationModels } from "../src/web-ui/creation-models.js";
+import { creationPreset, projectName, availableHosts, creationHost, creationSummary, recentProjects, whyNotStart } from '../src/web-ui/composer-queue.js';
+it('offers only live machines with creation and shows a human-readable preset',()=>{
+  const host={hostId:'roomhacker-server-100',label:'local',state:'ready' as const,expiresAt:12,createHarnesses:['opencode' as const],fetchedAt:1,generation:null};
+  expect(availableHosts([{...host,state:'offline'},{...host,expiresAt:10},{...host,createHarnesses:[]},host],10)).toEqual([host]);
+  expect(creationSummary(host,'opencode','/projects/example')).toBe('OpenCode · Сервер 100 · example');
+});
+it('uses only available agents and remembers an explicit project',()=>{
+  expect(creationPreset(['opencode','codex'],['/work/a','/work/b'],{harness:'codex',cwd:'/work/b'})).toEqual({harness:'codex',cwd:'/work/b'});
+  expect(creationPreset(['opencode'],['/work/a'],{harness:'codex',cwd:'/gone'})).toEqual({harness:'opencode',cwd:'/work/a'});
+  expect(creationPreset([],[]).harness).toBeUndefined();
+  expect(projectName('/work/a/')).toBe('a');
+});
+it('starts on the machine the person just picked, then the remembered one, then the default one',()=>{
+  const at=(hostId:string)=>({hostId,label:hostId,state:'ready' as const,expiresAt:12,createHarnesses:['opencode' as const],fetchedAt:1,generation:null});
+  const hosts=[at('first'),at('default'),at('saved'),at('picked')];
+  expect(creationHost(hosts,{picked:'picked',saved:'saved',fallback:'default'})?.hostId).toBe('picked');
+  expect(creationHost(hosts,{picked:'gone',saved:'saved',fallback:'default'})?.hostId).toBe('saved');
+  expect(creationHost(hosts,{saved:'gone',fallback:'default'})?.hostId).toBe('default');
+  expect(creationHost(hosts,{})?.hostId).toBe('first');
+  expect(creationHost([],{picked:'picked'})).toBeUndefined();
+});
+it('offers the real folders of one machine, the last used first, without scratch copies',()=>{
+  const chats=[{cwd:'/home/me/site/',hostId:'a'},{cwd:null,hostId:'a'},{cwd:'/home/me/.cache/run',hostId:'a'},{cwd:'/home/me/trial-worktrees/x',hostId:'a'},{cwd:'/home/me/herder-artifacts/run/home',hostId:'a'},{cwd:'/home/me/shop',hostId:'b'},{cwd:'/home/me/app'},{cwd:'/home/me/site',hostId:'a'}];
+  expect(recentProjects(chats,'a','a')).toEqual(['/home/me/site','/home/me/app']);
+  expect(recentProjects(chats,'b','a')).toEqual(['/home/me/shop']);
+  expect(recentProjects([{cwd:'/home/me/site'}],'b','a')).toEqual([]);
+});
+it('says beside a grey button what is still missing, one thing at a time',()=>{
+  const ready={loading:false,host:true,cwd:'/work/a',task:'x',busy:false,locked:false};
+  expect(whyNotStart(ready)).toBeUndefined();
+  expect(whyNotStart({...ready,cwd:'',task:''})).toContain('Выберите проект');
+  expect(whyNotStart({...ready,task:'  '})).toBe('Напишите, что нужно сделать.');
+  expect(whyNotStart({...ready,host:false,loading:true})).toBe('Ищу свободного агента…');
+  expect(whyNotStart({...ready,host:false})).toBeUndefined();
+  expect(whyNotStart({...ready,cwd:'',busy:true})).toBeUndefined();
+});
 describe("native new-session model choices", () => {
   it("offers the required ZCode reasoning selection instead of its rejected alias", () => {
     const base = "account:zai-individual-coding-plan/GLM-5.3";
