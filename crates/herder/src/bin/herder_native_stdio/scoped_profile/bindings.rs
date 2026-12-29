@@ -1,5 +1,10 @@
 use super::{adapter, trust::trusted_executable, types::OwnerProfile};
-use std::{collections::BTreeMap, io, os::unix::fs::MetadataExt, path::{Component, Path, PathBuf}};
+use std::{
+    collections::BTreeMap,
+    io,
+    os::unix::fs::MetadataExt,
+    path::{Component, Path, PathBuf},
+};
 
 /// Only adapter configuration crosses the process boundary. Process loader,
 /// identity and HOME variables are set by the composition, never this map.
@@ -39,37 +44,40 @@ pub(super) fn allowed_adapter_env(kind: &str, name: &str) -> bool {
                 | "CLAUDE_WORKER_PERMISSION_MODE"
                 | "CLAUDE_CWD"
         ),
-        p if p.browser => herder::adapters::browser::is_owner_env(name) || matches!(
-            name,
-            "AHAP_BROWSER_TRANSPORT"
-                | "AHAP_BEZBROWSER_CONFIG"
-                | "AHAP_BROWSER_PAGE_ID"
-                | "AHAP_BROWSER_ACCOUNT_SCOPE"
-                | "AHAP_BROWSER_CDP_WS_URL"
-                | "AHAP_BROWSER_CDP_CONTEXT_ID"
-                | "AHAP_BROWSER_CDP_TARGET_ID"
-                | "AHAP_BROWSER_VIBE_TARGET"
-                | "AHAP_BROWSER_VIBE_SESSION_ID"
-                | "AHAP_BROWSER_VIBE_RELAY_PORT"
-                | "AHAP_BROWSER_VIBE_STATE_DIR"
-                | "AHAP_BROWSER_MCP_URL"
-                | "AHAP_BROWSER_MCP_PROFILE_FILE"
-                | "AGENT_HERDER_MAC_MINI_SSH_TARGET"
-                | "AGENT_HERDER_MAC_MINI_CHROME_GATEWAY_SCRIPT"
-                | "AGENT_HERDER_MAC_MINI_CHROME_GATEWAY_URL"
-                | "AGENT_HERDER_VIBE_MAC_SSH_TARGET"
-                | "AGENT_HERDER_VIBE_MAC_NODE_PATH"
-                | "AGENT_HERDER_VIBE_MAC_CLI_PATH"
-                | "AGENT_HERDER_VIBE_SERVER_CLI_PATH"
-                | "AHAP_USERIO_ENDPOINT"
-                | "AHAP_USERIO_AGENT_ID"
-                | "AHAP_USERIO_INSTANCE_ID"
-                | "AHAP_USERIO_ACCOUNT_SCOPE"
-                | "AHAP_USERIO_ACCESS_TOKEN_FILE"
-                | "AHAP_USERIO_TOKEN_FILE"
-                | "AHAP_USERIO_CONNECTION_ID"
-                | "AHAP_USERIO_PRINCIPAL_ID"
-        ),
+        p if p.browser => {
+            herder::adapters::browser::is_owner_env(name)
+                || matches!(
+                    name,
+                    "AHAP_BROWSER_TRANSPORT"
+                        | "AHAP_BEZBROWSER_CONFIG"
+                        | "AHAP_BROWSER_PAGE_ID"
+                        | "AHAP_BROWSER_ACCOUNT_SCOPE"
+                        | "AHAP_BROWSER_CDP_WS_URL"
+                        | "AHAP_BROWSER_CDP_CONTEXT_ID"
+                        | "AHAP_BROWSER_CDP_TARGET_ID"
+                        | "AHAP_BROWSER_VIBE_TARGET"
+                        | "AHAP_BROWSER_VIBE_SESSION_ID"
+                        | "AHAP_BROWSER_VIBE_RELAY_PORT"
+                        | "AHAP_BROWSER_VIBE_STATE_DIR"
+                        | "AHAP_BROWSER_MCP_URL"
+                        | "AHAP_BROWSER_MCP_PROFILE_FILE"
+                        | "AGENT_HERDER_MAC_MINI_SSH_TARGET"
+                        | "AGENT_HERDER_MAC_MINI_CHROME_GATEWAY_SCRIPT"
+                        | "AGENT_HERDER_MAC_MINI_CHROME_GATEWAY_URL"
+                        | "AGENT_HERDER_VIBE_MAC_SSH_TARGET"
+                        | "AGENT_HERDER_VIBE_MAC_NODE_PATH"
+                        | "AGENT_HERDER_VIBE_MAC_CLI_PATH"
+                        | "AGENT_HERDER_VIBE_SERVER_CLI_PATH"
+                        | "AHAP_USERIO_ENDPOINT"
+                        | "AHAP_USERIO_AGENT_ID"
+                        | "AHAP_USERIO_INSTANCE_ID"
+                        | "AHAP_USERIO_ACCOUNT_SCOPE"
+                        | "AHAP_USERIO_ACCESS_TOKEN_FILE"
+                        | "AHAP_USERIO_TOKEN_FILE"
+                        | "AHAP_USERIO_CONNECTION_ID"
+                        | "AHAP_USERIO_PRINCIPAL_ID"
+                )
+        }
         _ => false,
     }
 }
@@ -82,13 +90,14 @@ pub(super) fn invalid_browser_binding() -> io::Error {
 }
 
 pub(super) fn validate_codex_native_binding(owner: &OwnerProfile) -> io::Result<()> {
-    if !adapter(&owner.kind).thread_binding || owner.ahap_script.is_none() {
-        return Ok(());
-    }
     let has_binding = ["AHAP_CODEX_BIN", "CODEX_HOME", "AHAP_CODEX_CWD"]
         .iter()
         .any(|name| owner.ahap_env.contains_key(*name));
-    if !has_binding {
+    if !super::launch_decide::codex_native_binding_configured(
+        adapter(&owner.kind).thread_binding,
+        owner.ahap_script.is_some(),
+        has_binding,
+    ) {
         return Ok(());
     }
     let executable = owner
