@@ -99,6 +99,11 @@ pub(crate) struct Routes {
 }
 
 impl Routes {
+    /// Routes from a given OpenCode settings value, without direct keys.
+    pub(crate) fn from_config(config: Value) -> Self {
+        Self { config, direct: BTreeMap::new() }
+    }
+
     #[cfg(test)]
     pub(crate) fn with_config(config: Value) -> Self {
         Self { config, ..Default::default() }

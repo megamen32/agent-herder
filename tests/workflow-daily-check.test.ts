@@ -21,6 +21,7 @@ test('one item per open fault, independent probes and a letter even on recovery'
     if (name === 'goal_set') tasks.push({...args,from:args.me,at:new Date(time).toISOString()});
     if (name === 'mailbox_post') letters.push(args);
     if (name === 'workflow_list') return {workflows:[]};
+    if (name === 'discover_instances') return {instances:[{instance_ref:'opencode-noticeplace-local'}]};
     if (name === 'workflow_runs') return {runs:[{state:'completed',created_at_ms:time,updated_at_ms:time,metadata:{workflow:'nightly-live-path'},result:{check:{kind:'ok'}}}]};
     return {};
   });
@@ -91,6 +92,7 @@ test('only what the second look sees too is reported, with nothing left of the f
     if (name === 'goal_set') items.push(args);
     if (name === 'mailbox_post') letters.push(args.text);
     if (name === 'workflow_list') return {workflows:[]};
+    if (name === 'discover_instances') return {instances:[{instance_ref:'opencode-noticeplace-local'}]};
     if (name === 'workflow_runs') return {runs:args.name ? [{state:'completed',updated_at_ms:time,result:{check:{kind:'ok'}}}] : []};
     return {};
   });
@@ -130,6 +132,26 @@ test('only a completed self-check STARTED after failure clears its active alert'
   }
   const {report} = await regressionMorning({at,failed:[fail],recovery:[]});
   expect(report.faults['failed-daily-check']).toContain('run fail');
+});
+
+test('the nightly pass counts wherever its instance ran it, home trials of 27.12 do not hide it', async () => {
+  const at = Date.parse('2026-12-29T06:00:00Z');
+  // Real listings of 29.12: the cron pass ran on codex-local at 04:20 MSK; home has only the manual trials of 27.12.
+  const asked: string[] = [];
+  const {report} = await regressionMorning({
+    at,
+    instances:[{instance_ref:'opencode-noticeplace-local'},{instance_ref:'codex-local'}],
+    nightlyRuns:(args:any)=>{
+      asked.push(args.instance_ref);
+      return args.instance_ref === 'codex-local'
+        ? [{id:'job-045af414532885ab5a2953c6edc73142caa1c432fcb8298f1db88d5721039849',state:'completed',updated_at_ms:1798507253028,result:{check:{kind:'ok'}}}]
+        : [{id:'job-41694cec677be5',state:'completed',updated_at_ms:1798392787748,result:{check:{kind:'ok'}}},
+           {id:'job-bcfff566beee75',state:'failed',updated_at_ms:1798387171989,result:{check:{step:'chat',code:'too long'}}}];
+    },
+  });
+  expect(asked).toEqual(expect.arrayContaining(['opencode-noticeplace-local','codex-local']));
+  expect(report.metrics.nightlyOK).toBe(1);
+  expect(report.faults.nightly).toBeUndefined();
 });
 
 test('NUL padding is not a failure; malformed content is visible without losing valid wakes', async () => {
@@ -227,9 +249,10 @@ test.each([2,20])('read partial cost pages before judging (%i)',async pending=>{
 });
 
 // Calls the real workflow entry point; all I/O, sleeps and writes are synthetic.
-async function regressionMorning({at=1800000000000,items=[],failed=[],recovery=[],lines,costJobs,costSettings,mesh,page}: {
+async function regressionMorning({at=1800000000000,items=[],failed=[],recovery=[],lines,costJobs,costSettings,mesh,page,instances,nightlyRuns}: {
   page?:()=>any,
-  at?:number,items?:any[],failed?:any[],recovery?:any[],lines?:string[],costJobs?:any[],costSettings?:any,mesh?:(tool:string,args:any)=>any
+  at?:number,items?:any[],failed?:any[],recovery?:any[],lines?:string[],costJobs?:any[],costSettings?:any,mesh?:(tool:string,args:any)=>any,
+  instances?:any[],nightlyRuns?:(args:any)=>any[]
 } = {}) {
   const letters:string[] = [], calls:any[] = [];
   vi.stubGlobal('now',async()=>at);
@@ -247,8 +270,9 @@ async function regressionMorning({at=1800000000000,items=[],failed=[],recovery=[
     if (name==='session_list') return {jobCosts:{jobs:[],yesterday:costJobs??[],weekCosts:(costJobs??[]).map(j=>j.apiUsd)}};
     if (name==='goal_list') return {tasks:items};
     if (name==='workflow_list') return {workflows:[{name:'daily-check'}]};
+    if (name==='discover_instances') return {instances:instances ?? [{instance_ref:'opencode-noticeplace-local'}]};
     if (name==='workflow_runs') {
-      if (args.name==='nightly-live-path') return {runs:[{state:'completed',updated_at_ms:at,result:{check:{kind:'ok'}}}]};
+      if (args.name==='nightly-live-path') return {runs:nightlyRuns ? nightlyRuns(args) : [{state:'completed',updated_at_ms:at,result:{check:{kind:'ok'}}}]};
       if (args.name==='daily-check') return {runs:args.state==='completed'?recovery.filter(r=>r.state==='completed'):recovery};
       return {runs:args.state==='failed'?failed:[]};
     }

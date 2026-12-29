@@ -1,74 +1,56 @@
 use super::*;
 use serde_json::json;
 
-fn record() -> serde_json::Value {
-    json!({"harness":"codex","source":"/synthetic/owner/file.jsonl","project":"/synthetic/allowed",
-        "owner_profile":"/synthetic/protected/profile.json","principal":"owner","address":{"instance":{"node":"node","instance_id":"instance"},"native_session_id":"native"},
-        "session_ref":"registered-ref","file":"/synthetic/owner/file.jsonl","device":1,"inode":2})
-}
-fn manifest(record: serde_json::Value) -> String {
-    json!({"version":2,"denied_roots":["/synthetic/blocked"],"allowed":[record]}).to_string()
-}
 #[test]
-fn legacy_manifest_and_incomplete_identity_fail_closed() {
-    assert!(
-        parse("deny\t/synthetic/blocked\nallow\tcodex\t/synthetic/file\t/synthetic/allowed\n")
-            .is_err()
-    );
-    assert!(parse(&manifest(record())).is_ok());
-    for key in [
-        "principal",
-        "owner_profile",
-        "address",
-        "session_ref",
-        "file",
-        "inode",
-    ] {
-        let mut bad = record();
-        bad.as_object_mut().unwrap().remove(key);
-        assert!(parse(&manifest(bad)).is_err(), "accepted missing {key}");
+fn optional_exclusions_are_component_aware_and_malformed_is_not_open_scope() {
+    assert!(excluded_roots(&json!({})).unwrap().is_empty());
+    let denied=excluded_roots(&json!({"excludedFolders":["/synthetic/blocked"]})).unwrap();
+    assert!(excluded(&denied,Path::new("/synthetic/blocked/file"),Path::new("/synthetic/allowed")));
+    assert!(excluded(&denied,Path::new("/synthetic/file"),Path::new("/synthetic/blocked/project")));
+    assert!(!excluded(&denied,Path::new("/synthetic/blocked-other"),Path::new("/synthetic/allowed")));
+    for bad in [json!({"excludedFolders":"relative"}),json!({"excludedFolders":["/synthetic/../other"]}),json!({"excludedFolders":["relative"]}),json!({"excludedFolders":[null]})] {
+        assert!(excluded_roots(&bad).is_err());
     }
 }
+
 #[test]
-fn capabilities_not_harness_literal_select_exact_source_identity() {
-    let mut sqlite = record();
-    sqlite["harness"] = json!("opencode");
-    sqlite["source"] = json!("native");
-    assert!(parse(&manifest(sqlite.clone())).is_ok());
-    sqlite["source"] = json!("other");
-    assert!(parse(&manifest(sqlite)).is_err());
-    let mut unsupported = record();
-    unsupported["harness"] = json!("unsupported");
-    assert!(parse(&manifest(unsupported)).is_err());
+fn every_word_indexed_harness_without_enrollment_and_scopes_stay_distinct() {
+    for harness in ["codex","opencode","zcode","claude"] { assert!(supports_semantic(harness)); }
+    for harness in ["chatgpt","zai","qoder","fast-agent","unknown"] { assert!(!supports_semantic(harness)); }
+    let instance=InstanceRef{node:crate::domain::address::NodeRef("node".into()),instance_id:"instance".into()};
+    assert_ne!(owner_scope("owner-a",&instance,"generation","codex"),owner_scope("owner-b",&instance,"generation","codex"));
+    assert_ne!(owner_scope("owner-a",&instance,"generation","codex"),owner_scope("owner-a",&instance,"new-generation","codex"));
+    assert_ne!(owner_scope("owner-a",&instance,"generation","codex"),owner_scope("owner-a",&instance,"generation","opencode"));
 }
+
 #[test]
-fn deny_roots_exclude_source_and_project_and_owner_scope_is_distinct() {
-    let denied = [PathBuf::from("/synthetic/blocked")];
-    assert!(excluded(
-        &denied,
-        Path::new("/synthetic/blocked/file"),
-        Path::new("/synthetic/allowed")
-    ));
-    assert!(excluded(
-        &denied,
-        Path::new("/synthetic/file"),
-        Path::new("/synthetic/blocked/project")
-    ));
-    assert!(!excluded(
-        &denied,
-        Path::new("/synthetic/file"),
-        Path::new("/synthetic/allowed")
-    ));
-    let instance = InstanceRef {
-        node: crate::domain::address::NodeRef("node".into()),
-        instance_id: "instance".into(),
-    };
-    assert_ne!(
-        owner_scope("owner-a", &instance, "generation", "fixture"),
-        owner_scope("owner-b", &instance, "generation", "fixture")
-    );
-    assert_ne!(
-        owner_scope("owner-a", &instance, "generation", "fixture"),
-        owner_scope("owner-a", &instance, "new-generation", "fixture")
-    );
+fn with_exclusions_a_hit_keeps_only_the_session_s_current_workspace() {
+    let registry=crate::store::unfenced_schema();
+    let session=SessionRef("registered".into()); // no workspace declaration
+    let denied=excluded_roots(&json!({"excludedFolders":["/synthetic/excluded"]})).unwrap();
+    let none=Path::new("");
+    assert!(project_allowed_with_current(&registry,&session,none,none,&denied));
+    assert!(!project_allowed_with_current(&registry,&session,Path::new("/synthetic/allowed"),none,&denied));
+    assert!(project_allowed_with_current(&registry,&session,Path::new("/synthetic/allowed"),Path::new("/synthetic/allowed"),&denied));
+    assert!(!project_allowed_with_current(&registry,&session,Path::new("/synthetic/excluded/p"),Path::new("/synthetic/excluded/p"),&denied));
+    assert!(!project_allowed_with_current(&registry,&session,Path::new("/malformed/../path"),Path::new("/malformed/../path"),&denied));
+    // Optional exclusions do not alter owner authorization when unset.
+    let owner=SemanticOwner{profile:None,principal:"owner",generation:"generation",harness:"opencode",db:none,gate:none};
+    let address=SessionAddress{instance:InstanceRef{node:crate::domain::address::NodeRef("node".into()),instance_id:"instance".into()},native_session_id:"native".into()};
+    assert!(semantic_project_allowed(&registry,&session,&address,&owner,"/synthetic/allowed",&json!({})));
+    assert!(!semantic_project_allowed(&registry,&session,&address,&owner,"",&json!({"excludedFolders":["/synthetic/excluded"]})));
+}
+
+#[test]
+fn the_word_index_revision_alone_moves_the_witness() {
+    let record=|project:&str|Record{harness:"codex".into(),source:"native".into(),project:PathBuf::from(project),
+        owner_profile:PathBuf::from("/synthetic/owner.json"),principal:"fixture".into(),
+        address:SessionAddress{instance:InstanceRef{node:crate::domain::address::NodeRef("node".into()),instance_id:"instance".into()},native_session_id:"native".into()},
+        session_ref:SessionRef("registered".into())};
+    let first=corpus_witness(&record(""),"generation","messages:v2:complete:1").unwrap();
+    assert_eq!(first,corpus_witness(&record(""),"generation","messages:v2:complete:1").unwrap());
+    assert_eq!(first.last_changed_ms,0);
+    assert_ne!(first,corpus_witness(&record(""),"generation","messages:v2:complete:2").unwrap());
+    assert_ne!(first,corpus_witness(&record("/synthetic/p"),"generation","messages:v2:complete:1").unwrap());
+    assert_ne!(first,corpus_witness(&record(""),"new-generation","messages:v2:complete:1").unwrap());
 }

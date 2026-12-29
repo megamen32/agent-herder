@@ -74,27 +74,19 @@ fn json_file(path: &Path) -> Option<Value> {
     serde_json::from_slice(&credential_file(path)?).ok()
 }
 
-/// Pure: the organization a Claude sign-in belongs to.
-fn claude_org(credentials: &Value) -> Option<&str> {
-    [&credentials["organizationUuid"], &credentials["claudeAiOauth"]["organizationUuid"]]
-        .into_iter()
-        .find_map(Value::as_str)
-        .filter(|org| !org.is_empty() && org.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
-}
-
 /// Pure. Whether the sign-in is lost is decided by the same `standing` as the
 /// sign-in card: only the end of the refresh token is. An access token that ran
 /// out while the refresh token is good is `access_renewing`: signed in, limits
 /// not known right now; Claude Code renews it by itself at its next start, and
 /// herder never renews it, since two holders of one refresh token end the sign-in.
 fn claude_access(credentials: &Value, dir: &Path, now: i64) -> Result<Access, Failure> {
-    use crate::adapters::claude::signin::{Standing, decide::{access_ran_out, standing}};
+    use crate::adapters::claude::signin::{Standing, decide::{access_ran_out, organization, standing}};
     match standing(Some(credentials), now) {
         Standing::NeedsSignIn { ended_by_time: true } => return Err(Failure::new("login_expired")),
         Standing::NeedsSignIn { ended_by_time: false } => return Err(Failure::new("login_required")),
         Standing::SignedIn { .. } => {}
     }
-    let Some(org) = claude_org(credentials) else { return Err(Failure::new("login_required")) };
+    let Some(org) = organization(credentials) else { return Err(Failure::new("login_required")) };
     if access_ran_out(Some(credentials), now) {
         return Err(Failure::new("access_renewing"));
     }
@@ -129,7 +121,7 @@ fn minimax_reason(renewal: Result<(), Failure>, dead: Failure) -> Failure {
 fn claude_logins(found: Vec<(PathBuf, Value)>) -> Vec<Login> {
     let mut best: Vec<(String, i64, PathBuf)> = Vec::new();
     for (dir, credentials) in found {
-        let Some(org) = claude_org(&credentials) else { continue };
+        let Some(org) = organization(&credentials) else { continue };
         let expires = credentials["claudeAiOauth"]["expiresAt"].as_i64().unwrap_or(0);
         match best.iter_mut().find(|(known, ..)| known == org) {
             Some(row) if row.1 < expires => *row = (org.into(), expires, dir),
