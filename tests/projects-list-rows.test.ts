@@ -56,7 +56,8 @@ describe("the list of the projects the herder knows", () => {
 describe("the words of the rows", () => {
   it("says how many chats and when, without empty parts", () => {
     expect(projectRowSub(3, "5 минут назад")).toBe("3 чата · 5 минут назад");
-    expect(projectRowSub(0, "")).toBe("Чатов пока не было");
+    expect(projectRowSub(0, "")).toBe("Нет недавних чатов");
+    expect(projectRowSub(0, "", false)).toBe("");
   });
 
   it("says the common rules in one line without internal words", () => {
