@@ -84,6 +84,8 @@ enum Outcome {
     Stopped,
     /// Killed from outside before a result: the runner resumes the turn once.
     Cut,
+    /// The API refused the sign-in (401): the words of the CLI.
+    Auth(String),
 }
 
 fn ended(result: Outcome, status: std::process::ExitStatus) -> Outcome {
@@ -143,8 +145,13 @@ fn a_report_of_lost_jobs_is_not_the_end_of_our_turn() {
 }
 
 fn event(previous: Outcome, v: &Value, id: &str) -> Outcome {
-    if v["session_id"].as_str().is_some_and(|s| s != id) || matches!(previous, Outcome::Quota(_)) {
+    if v["session_id"].as_str().is_some_and(|s| s != id)
+        || matches!(previous, Outcome::Quota(_) | Outcome::Auth(_))
+    {
         return previous;
+    }
+    if let Some(words) = refused_sign_in(v) {
+        return Outcome::Auth(words);
     }
     match v["type"].as_str() {
         Some("rate_limit_event") if v["rate_limit_info"]["status"] == "rejected" => {
@@ -157,6 +164,69 @@ fn event(previous: Outcome, v: &Value, id: &str) -> Outcome {
         Some("result") => Outcome::Unknown,
         _ => previous,
     }
+}
+
+/// The words of the CLI when the API refused its sign-in, from the assistant
+/// frame it makes up (`error: authentication_failed`) or the result frame.
+fn refused_sign_in(v: &Value) -> Option<String> {
+    let refused = v["api_error_status"] == 401 || v["error"] == "authentication_failed";
+    let words = match v["type"].as_str() {
+        Some("result") => v["result"].as_str().map(str::to_owned),
+        Some("assistant") => v["message"]["content"].as_array().map(|parts| {
+            parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join(" ")
+        }),
+        _ => None,
+    };
+    refused.then(|| words.filter(|w| !w.trim().is_empty()).unwrap_or_else(|| "401".into()))
+}
+
+#[test]
+fn a_refused_key_is_a_failed_sign_in_with_the_words_of_the_cli() {
+    let said = "Invalid API key · Fix external API key";
+    let assistant = json!({"type":"assistant","error":"authentication_failed","api_error_status":401,
+        "message":{"content":[{"type":"text","text":said}]}});
+    let result = json!({"type":"result","subtype":"success","is_error":true,"api_error_status":401,"result":said});
+    let bare = json!({"type":"result","subtype":"success","is_error":true,"api_error_status":401});
+    let ok = json!({"type":"result","subtype":"success","is_error":false,"result":"ok"});
+    for (frame, expected) in [
+        (&assistant, Some(said)),
+        (&result, Some(said)),
+        (&bare, Some("401")),
+        (&ok, None),
+    ] {
+        assert_eq!(refused_sign_in(frame).as_deref(), expected);
+    }
+    let after = event(Outcome::Unknown, &assistant, "s");
+    assert_eq!(event(after, &ok, "s"), Outcome::Auth(said.into()));
+    let failure: Value = serde_json::from_str(&sign_in_failure(said)).unwrap();
+    assert_eq!(failure["kind"], "auth");
+    assert_eq!(failure["message"], format!("auth: Claude Code sign-in refused: {said}"));
+}
+
+/// The failure a session keeps for a refused sign-in.
+fn sign_in_failure(words: &str) -> String {
+    json!({"kind":"auth","message":format!("auth: Claude Code sign-in refused: {words}")}).to_string()
+}
+
+/// Started in the home folder, Claude Code reads `<home>/.claude` as project
+/// settings. Unless that is the worker's own config, it is the profile of
+/// another setup (its env can point at another gateway): leave it out.
+fn skip_project_settings(cwd: &Path, home: Option<&Path>, config: Option<&Path>) -> bool {
+    home == Some(cwd) && config != Some(cwd.join(".claude").as_path())
+}
+
+#[test]
+fn only_a_foreign_home_profile_is_left_out() {
+    let (home, rc2, own) = (Path::new("/h"), Path::new("/h/.claude-rc2"), Path::new("/h/.claude"));
+    for (cwd, config, skip) in [
+        ("/h", Some(rc2), true),     // the home profile belongs to another setup
+        ("/h", None, true),          // no own config named: still not ours
+        ("/h", Some(own), false),    // the worker's own config: read it
+        ("/h/repo", Some(rc2), false), // a repository keeps its project settings
+    ] {
+        assert_eq!(skip_project_settings(Path::new(cwd), Some(home), config), skip, "{cwd}");
+    }
+    assert!(!skip_project_settings(Path::new("/h"), None, Some(rc2)));
 }
 
 /// Claude Code resumes only a conversation it has written down: without a
@@ -257,6 +327,14 @@ fn execute(dir: &Path, row: &Value, mode: &str, owner: Option<super::super::owne
     }
     if owner.is_some() {
         command.args(["--input-format","stream-json","--permission-prompt-tool","stdio"]);
+    }
+    let real = |path: PathBuf| fs::canonicalize(&path).unwrap_or(path);
+    if skip_project_settings(
+        &real(PathBuf::from(info["cwd"].as_str().unwrap())),
+        env::var_os("HOME").map(|home| real(home.into())).as_deref(),
+        env::var_os("CLAUDE_CONFIG_DIR").map(|config| real(config.into())).as_deref(),
+    ) {
+        command.args(["--setting-sources", "user,local"]);
     }
     let mut child = command
         .current_dir(info["cwd"].as_str().unwrap())
@@ -379,6 +457,10 @@ pub(super) fn run(dir: &Path, mode: &str, owner: Option<super::super::owner_ipc:
             row["messages"].as_array_mut().unwrap().push(message);
             row["info"]["event"] = json!("completed");
             "idle"
+        }
+        Outcome::Auth(words) => {
+            row["info"]["failure"] = json!(sign_in_failure(&words));
+            "failed"
         }
         Outcome::Unknown | Outcome::Quota(_) if row["resumed"] == true => "failed",
         Outcome::Quota(reset) => {

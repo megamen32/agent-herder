@@ -105,6 +105,9 @@ case "$prompt" in
  wait) while [ ! -e release ]; do /bin/sleep .02; done;;
  limit) echo '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":1900000000}}'; exit 1;;
  crash) echo '{"type":"assistant"}'; exit 2;;
+ # Frames of Claude Code 2.1.x signed in with a key the API refuses.
+ auth) echo "{\"type\":\"assistant\",\"session_id\":\"$sid\",\"error\":\"authentication_failed\",\"api_error_status\":401,\"message\":{\"model\":\"<synthetic>\",\"content\":[{\"type\":\"text\",\"text\":\"Invalid API key · Fix external API key\"}]}}"
+  echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"api_error_status\":401,\"terminal_reason\":\"api_error\",\"session_id\":\"$sid\",\"result\":\"Invalid API key · Fix external API key\"}"; exit 1;;
  hold) exec /bin/sleep 20;;
  inherited) /bin/sleep 20 & ;;
 esac
@@ -591,4 +594,38 @@ fn a_second_message_after_a_failed_first_turn_answers() {
     );
     let messages = rpc("getSessionMessages", key);
     assert_eq!(messages.as_array().unwrap().last().unwrap()["text"], r#"{"ok":true}"#);
+}
+
+/// Started in the home folder, Claude Code would read the home profile of
+/// another setup as project settings; a repository keeps its own. A refused
+/// key ends the turn as a failed sign-in with the words of the CLI.
+#[test]
+fn the_home_folder_skips_project_settings_and_a_401_fails_the_sign_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let repo = root.join("repo");
+    fs::create_dir(&repo).unwrap();
+    let mut rpc = runner(root);
+    let mut turn = |cwd: &Path, msg: &str| {
+        let id = rpc("createSession", json!({"options":{"name":msg,"cwd":cwd,"model":"haiku"}}))["id"].clone();
+        assert_eq!(rpc("sendMessage", json!({"id":id,"options":{"message":msg,"inputId":msg}}))["ok"], true);
+        let mut row = Value::Null;
+        for _ in 0..500 {
+            row = rpc("getSession", json!({"id":id}));
+            if row["status"] != "running" { break; }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        row
+    };
+    assert_eq!(turn(&repo, "plain")["status"], "idle");
+    let row = turn(root, "auth");
+    assert_eq!(row["status"], "failed", "{row}");
+    let failure = row["failure"].as_str().unwrap_or_default();
+    assert!(failure.contains("sign-in") && failure.contains("Invalid API key"), "{row}");
+    // The fake CLI writes down its calls in the folder it was started in.
+    let call = |dir: &Path| fs::read_to_string(dir.join("calls")).unwrap();
+    let (in_repo, at_home) = (call(&repo), call(root));
+    assert!(!in_repo.contains("--setting-sources"), "repository: {in_repo}");
+    assert_eq!(at_home.matches("--setting-sources user,local").count(), 1, "home: {at_home}");
 }
