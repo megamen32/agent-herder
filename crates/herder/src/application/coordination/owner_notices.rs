@@ -209,6 +209,15 @@ mod tests {
         let _ = fs::remove_file(file);
     }
     #[test]
+    fn answered_notice_cannot_be_claimed_for_delivery() {
+        let file = path();
+        let mut store = NoticeStore::open(&file).unwrap();
+        store.publish(question("q1")).unwrap();
+        assert!(store.answer("q1").unwrap());
+        assert!(!store.claim_delivery("q1", "telegram", "phone").unwrap());
+        let _ = fs::remove_file(file);
+    }
+    #[test]
     fn finished_session_requires_final_result_and_no_open_question() {
         assert!(finished_session_eligible(true, true, false, false));
         for input in [
