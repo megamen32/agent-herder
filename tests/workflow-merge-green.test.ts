@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import main, { apart, banned, keyOf, look, on, over, repairStep, repairText, requested, serious, taken, useless, type Pull, type Thread } from "../crates/herder/workflows/merge-green.js";
+import main, { apart, banned, keyOf, look, on, over, readyNow, repairStep, repairText, requested, serious, taken, useless, type Pull, type Thread } from "../crates/herder/workflows/merge-green.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -251,3 +251,14 @@ test("a failed check that is missing for one look does not make the PR ready", a
   expect(calls).toEqual([]);
   expect(saved.get("seen")).toEqual({});
 });
+
+test.each([
+  ["a ready one with its head", [pull], [], time, { "megamen32/App#9": "abc" }],
+  ["a pushed commit gives a new head", [{ ...pull, head: "def" }], [], time, { "megamen32/App#9": "def" }],
+  ["the same number in two repositories", [pull, { ...pull, repo: "megamen32/Other" }], [], time, { "megamen32/App#9": "abc", "megamen32/Other#9": "abc" }],
+  ["a repository that is off", [pull], ["megamen32/App"], time, {}],
+  ["checks still running", [{ ...pull, checks: [{ ...green, state: "QUEUED" }] }], [], time, {}],
+  ["red", [broken], [], time, {}],
+  ["changed a second ago", [{ ...pull, updatedMs: time }], [], time + 1000, {}],
+  ["none", [], [], time, {}],
+])("readyNow: %s", (_, pulls, off, now, found) => expect(readyNow(pulls, off, now)).toEqual(found));
