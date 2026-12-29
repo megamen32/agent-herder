@@ -38,12 +38,32 @@ fn page_quotes_what_agents_wrote() {
 
 #[test]
 fn an_answer_counts_only_from_the_worker_that_holds_the_item() {
-    let answer = hand_out::Answer { outcome: hand_out::Ended::NotDone, result: "why".into(), again: 1, gpt_refused: false };
+    let answer = hand_out::Answer { outcome: hand_out::Ended::NotDone, result: "why".into(), again: 1, gpt_refused: false, until: None };
     for (assignee, raised) in [(r#","assignee":"w1""#, true), (r#","assignee":"w2""#, false), ("", false)] {
         let channel = fold(&format!(r#"{{"type":"task","id":"a","from":"lead","text":"do","size":"S"{assignee}}}"#));
         let line: TaskLine = serde_json::from_value(json!({"id":"a","from":"w1"})).unwrap();
         let got = answered(&channel, line, Some(&answer), 0);
         assert_eq!((got.size, got.goal.state.is_some()), (raised.then_some(Size::M), raised), "{assignee}");
+    }
+}
+
+/// Through a reread of the file: nobody holds the item, it starts after the reset, and a GPT refusal is kept.
+#[test]
+fn a_quota_answer_frees_the_item_until_the_reset_unless_somebody_else_has_it() {
+    let until = 1_798_941_982_000;
+    let answer = hand_out::Answer { outcome: hand_out::Ended::Quota, result: "glm".into(), again: 0, gpt_refused: true, until: Some(until) };
+    for (holder, freed) in [("herder-hands-r0", true), ("dot", false)] {
+        let file = format!(r#"{{"type":"task","id":"a","from":"lead","text":"do","size":"S","state":"active","assignee":"{holder}","at":"1970-01-01T00:00:00Z"}}"#) + "\n";
+        let line: TaskLine = serde_json::from_value(json!({"id": "a", "from": "herder-hands-r0"})).unwrap();
+        let line = answered(&fold(&file), line, Some(&answer), 0);
+        assert_eq!((line.goal.state.is_some(), line.due.is_some(), line.assignee.is_some()), (freed, freed, freed));
+        if !freed { continue }
+        let channel = fold(&(file + &super::super::channel::render_entry(&super::super::channel::Entry::Task(line)) + "\n"));
+        let task = &channel.tasks["a"];
+        assert_eq!((task.assignee.as_deref(), task.without_gpt), (None, true));
+        let standing = |now| super::super::channel::standing(&channel, task, now);
+        assert_eq!(standing(until - 1), super::super::channel::Standing::Later);
+        assert_ne!(standing(until + 1), super::super::channel::Standing::Later);
     }
 }
 
@@ -63,7 +83,7 @@ fn a_cyber_policy_refusal_keeps_the_item_away_from_every_gpt_account_after_a_rer
     let free = file.replace(r#","state":"active","assignee":"herder-hands-r0""#, "");
     let before = &starts(&free)[0];
     assert_eq!(json!(before.away), json!([{"instance": "oc", "model": "zai/glm"}]), "the places to move to at once");
-    let answer = hand_out::Answer { outcome: hand_out::Ended::Refused, result: "cyber_policy".into(), again: 0, gpt_refused: true };
+    let answer = hand_out::Answer { outcome: hand_out::Ended::Refused, result: "cyber_policy".into(), again: 0, gpt_refused: true, until: None };
     let line: TaskLine = serde_json::from_value(json!({"id": "a", "from": "herder-hands-r0"})).unwrap();
     let line = answered(&fold(&file), line, Some(&answer), 0);
     let reread = file + &super::super::channel::render_entry(&super::super::channel::Entry::Task(line)) + "\n";

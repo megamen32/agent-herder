@@ -231,7 +231,8 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
     let trial = task.trial.as_ref().map(|trial| lessons::end(trial, hand_out::tried(answer, &change), answer.again, now_ms));
     let goal = GoalLine { state: Some(change.state), note: Some(change.note), ..line.goal };
     let without_gpt = answer.gpt_refused.then_some(true).or(line.without_gpt);
-    TaskLine { size: change.size, assignee: change.assignee, trial, without_gpt, goal, ..line }
+    let due = change.due.or(line.due);
+    TaskLine { size: change.size, assignee: change.assignee, due, trial, without_gpt, goal, ..line }
 }
 
 /// Shared items: what waits for the owner, then what nobody works on, then the

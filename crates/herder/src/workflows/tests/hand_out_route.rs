@@ -145,15 +145,11 @@ fn the_last_quota_model_holds_a_long_reset_but_waits_for_a_short_one() {
         }
 
         if expected_due {
-            let due = "2100-01-01T00:00:00.000Z";
-            assert!(sets.iter().any(|args| {
-                args["state"] == "open"
-                    && args["assignee"] == ""
-                    && args["due"] == due
-                    && args["note"].as_str().is_some_and(|note| note.contains("opus"))
-            }), "{sets:?}");
+            let answer = &sets.last().unwrap()["answer"];
+            assert_eq!(answer["until"], 4_102_444_800_000u64, "{sets:?}");
+            assert_eq!((&answer["outcome"], &answer["result"]), (&json!("quota"), &json!("opus")));
         } else {
-            assert!(sets.iter().all(|args| args["state"] != "open"));
+            assert!(sets.iter().all(|args| args["answer"].is_null()));
             assert!(asks >= 2);
         }
     }

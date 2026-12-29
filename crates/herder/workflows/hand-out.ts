@@ -43,38 +43,15 @@ type Move =
 const finish = (base: string, note: string, outcome = "done"): Move => ({ move: "finish", outcome, result: `${base}${note}` });
 const neverFinished = "the checks never finished: still pending after 24 hours";
 
-// Pure: the guest has no Date. Same text as new Date(until).toISOString().
-export function isoTime(until: number): string {
-  const days = Math.floor(until / 86_400_000);
-  let remainder = until - days * 86_400_000;
-  let z = days + 719_468;
-  const era = Math.floor(z / 146_097);
-  const doe = z - era * 146_097;
-  const yoe = Math.floor((doe - Math.floor(doe / 1_460) + Math.floor(doe / 36_524) - Math.floor(doe / 146_096)) / 365);
-  let year = yoe + era * 400;
-  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
-  const monthIndex = Math.floor((5 * doy + 2) / 153);
-  const day = doy - Math.floor((153 * monthIndex + 2) / 5) + 1;
-  const month = monthIndex + (monthIndex < 10 ? 3 : -9);
-  year += month <= 2 ? 1 : 0;
-  const hour = Math.floor(remainder / 3_600_000);
-  remainder -= hour * 3_600_000;
-  const minute = Math.floor(remainder / 60_000);
-  remainder -= minute * 60_000;
-  const second = Math.floor(remainder / 1_000);
-  const millisecond = remainder - second * 1_000;
-  const two = (value: number) => String(value).padStart(2, "0");
-  const three = (value: number) => String(value).padStart(3, "0");
-  return `${String(year).padStart(4, "0")}-${two(month)}-${two(day)}T${two(hour)}:${two(minute)}:${two(second)}.${three(millisecond)}Z`;
-}
-
-// Pure: when an item whose last model is out of quota may start again.
-export function quotaHold(error: unknown, route: any[]): { until: number; note: string } | undefined {
+// Pure: the last model of the route is out of quota for long: herder puts the item off until the reset.
+// `before` is what this run already has, so that the next worker goes on with its PR and opens no second one.
+export function quotaAnswer(error: unknown, route: any[], before?: { result?: string; pr?: string }): { outcome: "quota"; result: string; until: number } | undefined {
   const until = (error as { resetsAt?: unknown })?.resetsAt;
   if (typeof until !== "number" || !Number.isSafeInteger(until)) return undefined;
-  const models = route.filter(place => place.model).map(place => String(place.model));
-  const names = models.length ? models.join(", ") : "the configured route";
-  return { until, note: `Quota hold for ${names} until ${isoTime(until)}` };
+  const names = route.filter(place => place.model).map(place => String(place.model)).join(", ") || "the configured route";
+  const pr = before?.pr ? ` Its PR is open, go on with it: ${before.pr}` : "";
+  const earlier = before ? `. Work was begun: ${String(before.result ?? "").slice(0, 600)}${pr}` : "";
+  return { outcome: "quota", result: names + earlier, until };
 }
 
 // Pure: what a follower does next after the clock moved, a check read or the
@@ -304,16 +281,11 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       }
       if (!answer) answer = { outcome: "not_done", result: prompt.slice(start.prompt.length).trim() };
     } catch (error) {
-      const hold = quotaHold(error, route);
-      if (hold) {
-        await call("goal_set", { ...item, state: "open", assignee: "", due: isoTime(hold.until), note: hold.note });
-        return { id: start.id, outcome: "quota_wait", until: hold.until };
-      }
       // Herder proved that nothing was sent (the node stayed busy): the item is open for the next run.
       const busy = (error as any)?.unsent === true && (error as any)?.busy === true;
-      answer = { outcome: busy ? "unsent" : "lost", result: String(error).slice(0, 600) };
+      answer = quotaAnswer(error, refused ? start.away ?? [] : route, answer) ?? { outcome: busy ? "unsent" : "lost", result: String(error).slice(0, 600) };
     }
-    const told = { outcome: answer.outcome, result: answer.result, again: Math.max(0, asked - 1), ...(refused ? { gptRefused: true } : {}) };
+    const told = { outcome: answer.outcome, result: answer.result, again: Math.max(0, asked - 1), ...(refused ? { gptRefused: true } : {}), ...(answer.until ? { until: answer.until } : {}) };
     await call("goal_set", { ...item, answer: told });
     return { id: start.id, outcome: answer.outcome };
   };
