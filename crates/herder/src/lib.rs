@@ -174,6 +174,7 @@ pub mod application {
     pub mod launcher_observation;
     pub mod launcher_plan;
     pub mod launcher_quota;
+    pub mod limit_history;
     pub mod limit_resets;
     pub mod launcher_read;
     pub mod launcher_registry;
@@ -230,6 +231,7 @@ pub mod domain {
     pub mod extensions;
     pub mod harness_caps;
     pub mod lease_holder;
+    pub mod limit_fit;
     pub mod recovery;
     pub mod resource;
     pub mod stall_watchdog;

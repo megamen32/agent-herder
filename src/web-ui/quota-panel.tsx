@@ -38,6 +38,44 @@ type KeySummary = { key: string; calls: number; tokens: number };
 type Row = { timestamp: string; provider: string; model: string; api_key_name: string | null; status: number; tokens: number; request_type: string; path: string };
 type CodexCard = { primary_used?: number; secondary_used?: number; primary_window_seconds?: number; secondary_window_seconds?: number; limit_reached?: boolean; plan?: string; email?: string; primary_reset_s?: number; secondary_reset_s?: number; error?: string };
 export type QuotaSubscription = { name: string; plan?: string; windows: Array<{ name: string; remaining: number; resetAt?: number }> };
+export type ModelLimitRate = {
+  account?: string;
+  model: string;
+  dollarsPerPercent: number;
+  tokensPerPercent?: number;
+  level?: "good" | "rough" | "none";
+  accuracy?: "точно" | "примерно" | "по цене" | "данных пока мало" | string;
+  steps?: number;
+  period?: string;
+  outsideUse?: number;
+};
+export type ModelLimitAccount = { name: string; rates: ModelLimitRate[] };
+
+export function modelLimitRows(rates: ModelLimitRate[]): ModelLimitRate[] {
+  return [...rates].sort((a, b) => a.dollarsPerPercent - b.dollarsPerPercent || a.model.localeCompare(b.model));
+}
+
+const millionRu = (value: number): string => {
+  if (!Number.isFinite(value)) return "—";
+  const millions = value / 1_000_000;
+  return `${millions.toLocaleString("ru-RU", { maximumFractionDigits: 1 })} млн`;
+};
+
+export function ModelLimitSection({ accounts }: { accounts: ModelLimitAccount[] }) {
+  if (!accounts.length) return null;
+  return <section className="card qp-model-limits">
+    <h2 className="section-title">Сколько лимита берёт модель</h2>
+    {accounts.map(account => <div className="qp-model-limit-account" key={account.name}>
+      <h3 className="qp-title">{account.name}</h3>
+      {modelLimitRows(account.rates).map(rate => <div className="qp-model-limit-row" key={`${account.name}/${rate.model}`}>
+        <div className="row-top"><strong>{rate.model}</strong><span className="qp-muted">{rate.accuracy || "данных пока мало"}</span></div>
+        <p>1 % недели = {millionRu(rate.tokensPerPercent || 0)} токенов · ${rate.dollarsPerPercent.toLocaleString("ru-RU", { maximumFractionDigits: 2 })}</p>
+        {rate.outsideUse && rate.outsideUse > 0 ? <small className="qp-muted">Часть лимита тратится мимо пастуха (около {Math.round(rate.outsideUse)} %), поэтому цифра примерная.</small> : null}
+        {(rate.steps != null || rate.period) && <small className="qp-muted">{rate.period || "Период неизвестен"}{rate.steps != null ? ` · ${rate.steps} шагов` : ""}</small>}
+      </div>)}
+    </div>)}
+  </section>;
+}
 export function subscriptionWindows(rows: QuotaSubscription[]): QuotaSubscription[] {
   return rows.filter(row => row.windows.length > 0);
 }
@@ -118,6 +156,7 @@ export function QuotaPanel() {
   const [rows, setRows] = React.useState<Row[]>([]);
   const [timeline, setTimeline] = React.useState<TimelinePoint[]>([]);
   const [forecastData, setForecastData] = React.useState<Forecast | null>(null);
+  const [modelLimitAccounts, setModelLimitAccounts] = React.useState<ModelLimitAccount[]>([]);
   const [model, setModel] = React.useState<string | null>(null);
   const [keyFilter, setKeyFilter] = React.useState<string | null>(null);
   const [days, setDays] = React.useState(7);
@@ -135,13 +174,14 @@ export function QuotaPanel() {
       const status = await getJson<{ enabled?: boolean }>("/api/quota-lens/status");
       if (status.enabled === false) { setEnabled(false); setError(""); return; }
       setEnabled(true);
-      const [summaryData, keyData, rowData, codexData, timelineData, forecastRaw] = await Promise.all([
+      const [summaryData, keyData, rowData, codexData, timelineData, forecastRaw, modelRatesRaw] = await Promise.all([
         getJson<Summary[]>(`/api/quota-lens/summary?${params}`),
         getJson<KeySummary[]>(`/api/quota-lens/keys?days=${days}`),
         getJson<Row[]>(`/api/quota-lens/rows?${params}`),
         getJson<CodexCard>("/api/quota-lens/codex"),
         getJson<TimelinePoint[]>("/api/quota-lens/timeline?limit=120"),
         getJson<Forecast>("/api/quota-lens/forecast").catch(() => null),
+        getJson<ModelLimitAccount[]>("/api/quota-lens/model-rates").catch(() => []),
       ]);
       if (!Array.isArray(summaryData)) { setError(String((summaryData as any)?.error ?? "")); return; }
       setError("");
@@ -151,6 +191,7 @@ export function QuotaPanel() {
       setCodex(codexData);
       setTimeline(Array.isArray(timelineData) ? timelineData : []);
       setForecastData(forecastRaw);
+      setModelLimitAccounts(Array.isArray(modelRatesRaw) ? modelRatesRaw : []);
       setHasLoaded(true);
     } catch (loadError) {
       setError(String((loadError as Error).message ?? ""));
@@ -208,6 +249,8 @@ export function QuotaPanel() {
         <small className="qp-muted">{codex.email || ""}</small>
       ) : <p className="qp-muted">Codex · остаток пока неизвестен</p>}
       </section>
+
+      <ModelLimitSection accounts={modelLimitAccounts} />
 
       <details className="qp-details"><summary>История лимита и прогноз</summary><h3 className="qp-title">История основного окна (шаг 5 минут)</h3>
       {forecastData?.available && <p className="qp-forecast">{forecastData.exhausted ? "Окно исчерпано" : forecastData.eta_primary_min != null ? <>Основное окно закончится примерно через {fmtEta(forecastData.eta_primary_min)}</> : "Расход не обнаружен"}</p>}

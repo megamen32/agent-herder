@@ -582,6 +582,9 @@ async fn serve_http<S: ServerHandler + 'static>(
     };
     #[cfg(unix)]
     if let Some(store) = mailbox {
+        if let Some(dir) = store.root().parent() {
+            herder::application::limit_history::spawn(dir.to_path_buf());
+        }
         herder::application::limit_resets::spawn(store.clone());
         herder::application::lease_turn::spawn(store.clone());
         herder_http::telegram_mirror::spawn(wake_owners.clone());
