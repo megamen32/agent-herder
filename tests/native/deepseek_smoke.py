@@ -34,11 +34,6 @@ def status(rpc, session):
     return tool(rpc, "session_status", session_ref=session).get("status")
 
 
-def start(bins, home, world, config, env, runner):
-    profile = owner_profiles(bins, runner, world, config, env, harness="deepseek", instance=INSTANCE)["deepseek"]
-    return profile, RpcProcess(bins["herder_native_stdio"], profile, env)
-
-
 def notice_sink(stack, home):
     received = []
 
@@ -91,7 +86,8 @@ def run(stack, bins, root):
         exact(len((home / state / mailbox).read_text().splitlines()), count, 'one core letter per pause')
         check(not (runner / state / mailbox).exists(), 'runner never posts mail')
     save(40)
-    profile, rpc = start(bins, home, world, config, env, runner)
+    profile = owner_profiles(bins, runner, world, config, env, harness='deepseek', instance=INSTANCE)['deepseek']
+    rpc = RpcProcess(bins['herder_native_stdio'], profile, env)
     stack.callback(rpc.close)
     # Live 25.12 after a reboot: herder started while Chrome was still closed and DeepSeek never came back.
     world.flag("offline")
@@ -219,6 +215,8 @@ def run(stack, bins, root):
         'prompt': '@mcp Пауза перед перезапуском'})
     world.flag('captcha')
     exact(wait_for(lambda: len(notices) == 3, 20), True, 'captcha before restart')
+    exact(len({notice['request_id'] for notice in notices}), 3, 'each distinct wait has its own request')
+    letters(3)
     rpc.close()
     world.ask({'only': [0]})
     again = RpcProcess(bins["herder_native_stdio"], profile, env)

@@ -190,21 +190,18 @@ impl Producer {
             actors,
         })
     }
-}
 
-impl Producer {
     pub(crate) async fn send_wait(self, home: &Path, harness: &str, key: &str, id: &str, message: &str) -> bool {
-    let producer = self;
-    let mut body = json!({"schema":"ask_human.request.v1","request_id":id,"project":producer.project,
-        "recipient":producer.recipient,"mode":"choice","kind":"user","message":message,
-        "choices":[{"label":"Готово","value":"done"},{"label":"Позже","value":"later"}],
-        "native_target":{"harness":harness,"session_id":key,"cwd":home},
-        "expires_at":(chrono::Utc::now()+chrono::Duration::hours(24)).to_rfc3339()});
-    if !producer.actors.is_empty() { body["allowed_actors"] = json!(producer.actors); }
+        let mut body = json!({"schema":"ask_human.request.v1","request_id":id,"project":self.project,
+            "recipient":self.recipient,"mode":"choice","kind":"user","message":message,
+            "choices":[{"label":"Готово","value":"done"},{"label":"Позже","value":"later"}],
+            "native_target":{"harness":harness,"session_id":key,"cwd":home},
+            "expires_at":(chrono::Utc::now()+chrono::Duration::hours(24)).to_rfc3339()});
+        if !self.actors.is_empty() { body["allowed_actors"] = json!(self.actors); }
         let builder = Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(8));
-        let builder = if producer.endpoint.scheme() == "http" { builder.no_proxy() } else { builder };
+        let builder = if self.endpoint.scheme() == "http" { builder.no_proxy() } else { builder };
         let Ok(client) = builder.build() else { return false };
-        client.post(producer.endpoint).bearer_auth(producer.token)
+        client.post(self.endpoint).bearer_auth(self.token)
             .header("idempotency-key", id).json(&body).send().await.is_ok_and(|response| response.status().is_success())
     }
 }
