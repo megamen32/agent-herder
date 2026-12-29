@@ -3,6 +3,7 @@
 use super::*;
 use herder::{
     adapters::{ahap::AhapError,claude::native_questions::PendingQuestion},
+    application::scoped_stop::create_prompt::FreshSessionGrantPolicy,
     auth::identity::{Caller,ConnectionIdentity},
     domain::address::SessionRef,
     mcp::catalog::HumanRequest,
