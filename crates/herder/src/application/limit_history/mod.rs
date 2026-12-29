@@ -29,10 +29,8 @@ pub mod weeks;
 
 pub use pass::{Pass, pass, run_once, spawn};
 pub use sources::Sources;
-pub use store::{path, steps_for};
-pub(crate) use store::{StoredFit, account_facts, last_readings_at, latest_fit, latest_fits, readings_for, save_fit};
-pub use store::account_names;
-pub(crate) use store::names_in;
+pub use store::{account_names, path, steps_for};
+pub(crate) use store::{StoredFit, account_facts, last_readings_at, latest_fits, names_in, readings_for, save_fit};
 
 /// How far back the first pass looks.
 pub const BACKFILL_MS: i64 = 14 * 86_400_000;

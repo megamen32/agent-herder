@@ -41,7 +41,7 @@ use super::{
 };
 use crate::{
     adapters::worker_usage::{self as inputs, Tokens, Usage},
-    application::{limit_rates::{RateFact, Snapshot}, model_quotas::{model_plan, read_plans}},
+    application::{limit_rates::{self, RateFact}, model_quotas::{model_plan, read_plans}},
     domain::limit_fit::Level,
     domain::limit_period::window_length,
 };
@@ -104,26 +104,48 @@ fn measurement(model: &str, prices: &Value, rows: &[Usage], used: f64, rate: Opt
     let exact = items.get_key_value(wanted);
     let (_, (count, tokens)) = exact.or_else(|| items.iter().max_by_key(|(_, v)| v.0))?;
     // Reprice a measured workload with the target model's input/output mix.
-    let rate = rate.or_else(|| percent_per_usd(used, total))?;
+    let value = cost(*tokens, target);
     Some((
-        rate * cost(*tokens, target) / *count as f64,
+        rate.map_or_else(|| share(used, total, *count, value), |rate| share(rate, 1., *count, value))?,
         exact.is_none(),
     ))
 }
 
-fn model_rate(common: Option<f64>, rate: Option<&RateFact>, pool_size: f64) -> Option<f64> {
-    rate.filter(|r| matches!(r.level, Level::Good | Level::Rough))
-        .and_then(|r| (pool_size > 0.0).then_some(r.percent_per_dollar / pool_size))
-        .or(common)
+/// Percent of the account per dollar: measured for this very model, else what
+/// everything on the account took on average.
+fn model_rate(common: Option<f64>, own: Option<&RateFact>) -> Option<f64> {
+    own.filter(|r| r.level != Level::None && r.percent_per_dollar > 0.).map(|r| r.percent_per_dollar).or(common)
+}
+
+/// The account a route leads to, when it is only one: a rate belongs to one account.
+fn only_account(route: &Value) -> Option<&str> {
+    match route["accounts"].as_array().map(Vec::as_slice) {
+        Some([row]) => row["backend_id"].as_str(),
+        None | Some([]) => route["provider"].as_str(),
+        _ => None,
+    }
 }
 
 #[test]
-fn model_rate_uses_good_or_rough_and_falls_back_for_none() {
-    let fact = |level| RateFact { percent_per_dollar: 2.0, dollars_per_percent: Some(0.5), tokens_per_percent: None, level, estimated: false, steps: 20 };
-    assert_eq!(model_rate(Some(1.0), Some(&fact(Level::Good)), 2.0), Some(1.0));
-    assert_eq!(model_rate(Some(1.0), Some(&fact(Level::Rough)), 2.0), Some(1.0));
-    assert_eq!(model_rate(Some(1.0), Some(&fact(Level::None)), 2.0), Some(1.0));
-    assert_eq!(model_rate(Some(1.0), None, 2.0), Some(1.0));
+fn a_model_uses_its_own_measured_rate_else_the_common_one() {
+    let own = |level| RateFact { percent_per_dollar: 2., level };
+    for (common, own, expected) in [
+        (Some(1.), Some(own(Level::Good)), Some(2.)),
+        (Some(1.), Some(own(Level::Rough)), Some(2.)),
+        (Some(1.), Some(own(Level::None)), Some(1.)),
+        (Some(1.), None, Some(1.)),
+        (None, Some(own(Level::Good)), Some(2.)),
+        (None, None, None),
+    ] {
+        assert_eq!(model_rate(common, own.as_ref()), expected);
+    }
+    for (route, expected) in [
+        (json!({"provider":"codex","accounts":[{"backend_id":"pro100"}]}), Some("pro100")),
+        (json!({"provider":"claude"}), Some("claude")),
+        (json!({"provider":"glm","accounts":[{"backend_id":"a"},{"backend_id":"b"}]}), None),
+    ] {
+        assert_eq!(only_account(&route), expected);
+    }
 }
 
 #[test]
@@ -150,6 +172,8 @@ fn measured_and_estimated_from_the_same_workload() {
         measurement("opencodex/b", &prices, &rows, 19., None),
         Some((value * 2., true))
     );
+    // The model's own rate, 1 % per dollar, on the same 1.83 dollars an item.
+    assert_eq!(measurement("opencodex/a", &prices, &rows, 19., Some(1.)), Some((1.83, false)));
     assert_eq!(measurement("opencodex/missing", &prices, &rows, 19., None), None);
     assert_eq!(measurement("opencodex/a", &prices, &rows[..2], 19., None), None);
 }
@@ -389,12 +413,6 @@ fn weighted_stock_and_plan_conversion() {
 const CACHE: &str = "worker-limits.json";
 const TTL: u64 = 180;
 
-fn rate_for(snapshot: &Snapshot, provider: &str, plan: &Value, model: &str) -> Option<&RateFact> {
-    let id = plan["accounts"].as_array().and_then(|rows| rows.first()).and_then(|row| row["backend_id"].as_str()).or_else(|| plan["backend_id"].as_str())?;
-    let model = model.split_once('/').map_or(model, |(_, id)| id);
-    snapshot.by_account_model.get(&(format!("{provider}:{id}"), model.to_owned())).or_else(|| snapshot.by_account_model.get(&(format!("{provider}:file-{id}"), model.to_owned())))
-}
-
 pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
     let file = root.join(CACHE);
     // A file from before the plans were kept serves the ranking, not the page.
@@ -423,12 +441,10 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
     let kept = plans.clone();
     let result = tokio::task::spawn_blocking(move || {
         let routes = inputs::Routes::read();
-        let now_ms = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |duration| duration.as_millis() as i64);
-        let history_root = root.parent().unwrap_or(&root);
-        let rates = crate::application::limit_rates::build(history_root, &plans, &models, &prices, now_ms);
         let now_seconds = SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |duration| duration.as_secs() as i64);
+        let rates = limit_rates::build(root.parent().unwrap_or(&root), &plans, &prices, now_seconds * 1000);
         let mut history = BTreeMap::new();
         let mut limits = json!({});
         for plan in plans.as_array().into_iter().flatten() {
@@ -457,10 +473,11 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
                     let total = rows.iter().filter(|r| r.tokens.iter().any(|n| *n > 0.))
                         .map(|r| inputs::price(&prices, &r.model).map(|p| cost(r.tokens, p)))
                         .sum::<Option<f64>>();
-                    let common = total.and_then(|t| percent_per_usd(100. * w.size - w.left, t));
-                    let selected = model_rate(common, rate_for(&rates, provider, &route, &real), w.size);
-                    reading["percentPerUsd"] = json!(selected);
-                    let measured = measurement(&real, &prices, rows, 100. * w.size - w.left, selected.map(|rate| rate * w.size));
+                    let common = total.and_then(|t| percent_per_usd(100. * w.size - w.left, t)).map(|rate| rate / w.size);
+                    let own = only_account(&route).zip(inputs::model_id(&prices, &real)).and_then(|(id, model)| rates.rate(provider, id, model));
+                    let rate = model_rate(common, own);
+                    reading["percentPerUsd"] = json!(rate);
+                    let measured = measurement(&real, &prices, rows, 100. * w.size - w.left, rate.map(|rate| rate * w.size));
                     include_share(&mut reading, w, &old["limits"][model], measured);
                 }
                 limits[model] = reading;

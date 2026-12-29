@@ -121,7 +121,7 @@ fn codex_weeks_151_seconds_apart_stay_in_separate_accounts() {
     let own = [row(4., 1_799_105_050, 0, 1)];
     let candidates = vec!["codex@1799105050".to_owned(), "codex@1799105201".to_owned()];
     assert_eq!(
-        members("codex:maha", &own, &candidates, &BTreeMap::new()),
-        BTreeSet::from(["codex@1799105050".to_owned(), "codex:maha".to_owned()]),
+        members("codex:a", &own, &candidates, &BTreeMap::new()),
+        BTreeSet::from(["codex@1799105050".to_owned(), "codex:a".to_owned()]),
     );
 }

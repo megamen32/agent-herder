@@ -282,10 +282,10 @@ fn prepare(steps: &[Step], prices: &BTreeMap<String, Tokens>) -> Prepared {
     let has_dollars = |row: &BTreeMap<String, f64>| row.values().sum::<f64>() > 0.0;
     let tokenless_percent = priced
         .iter()
-        .filter(|(_, _, r, unpriced)| !*unpriced && !has_dollars(r))
+        .filter(|(_, _, r, _)| !has_dollars(r))
         .map(|(p, _, _, _)| p)
         .sum();
-    let excluded_steps = priced.iter().filter(|(_, _, _, unpriced)| *unpriced).count();
+    let excluded_steps = priced.iter().filter(|(_, _, r, unpriced)| *unpriced && has_dollars(r)).count();
     let used: Vec<_> = priced
         .into_iter()
         .filter(|(_, _, r, unpriced)| !unpriced && has_dollars(r))

@@ -6,7 +6,7 @@
 //! Pure core: `ask` (names and periods), `link` (which session sent which
 //! request of the proxy), `report` (sums). Thin edge: `read` (the request rows
 //! of `limit-history.sqlite` and the titles kept by the harnesses).
-use crate::application::limit_history::Tokens;
+use crate::application::limit_history::{Spent, Tokens, minute};
 use std::collections::BTreeMap;
 
 mod ask;
@@ -15,6 +15,20 @@ mod read;
 mod report;
 
 pub use read::{Places, answer, answer_at, week, week_at};
+
+/// Whose every Codex week was, by the log of the proxy, and the tokens every
+/// named account spent.
+pub(crate) fn weeks_and_spent(facts: &Facts) -> (BTreeMap<String, String>, BTreeMap<String, Vec<Spent>>) {
+    let links = link::link(&facts.proxied, &facts.requests);
+    let spent = |account: &str| {
+        report::uses(facts, &links, account)
+            .into_iter()
+            .map(|u| Spent { account: account.to_owned(), model: u.model.to_owned(), effort: String::new(), minute_ms: minute(u.at_ms), tokens: u.tokens })
+            .collect()
+    };
+    let spent = facts.names.iter().map(|n| (n.name.clone(), spent(&n.name))).collect();
+    (link::weeks(&facts.proxied, &facts.requests, &links), spent)
+}
 
 /// One request a harness on this machine recorded.
 #[derive(Clone, Debug, Default, PartialEq)]

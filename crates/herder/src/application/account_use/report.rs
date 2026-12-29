@@ -1,5 +1,5 @@
 //! Pure: the answer for one account and one period.
-use super::{Facts, Limit, Session, ask, link};
+use super::{Facts, Limit, Request, Session, ask, link};
 use crate::application::limit_history::Tokens;
 use serde_json::{Value, json};
 use std::{
@@ -107,41 +107,61 @@ pub struct Ask<'a> {
     pub plan_size: Option<f64>,
 }
 
-pub fn report(facts: &Facts, ask: &Ask, limit: Option<&Limit>, price: impl Fn(&str) -> Option<[f64; 4]>) -> Value {
-    let inside = |at: i64| (ask.from_ms..=ask.now_ms).contains(&at);
-    let links = link::link(&facts.proxied, &facts.requests);
-    let met: BTreeSet<usize> = links.iter().flatten().copied().collect();
-    let covered = facts.proxied.iter().map(|p| p.at_ms).min().zip(facts.proxied.iter().map(|p| p.at_ms).max());
-    let session_of = |id: &'_ str| -> Option<String> { (!id.is_empty()).then(|| root(id, &facts.sessions).to_owned()) };
+/// One answered request that counts for an account.
+pub struct Use<'a> {
+    pub request: Option<&'a Request>,
+    pub client: &'a str,
+    pub model: &'a str,
+    pub at_ms: i64,
+    pub tokens: Tokens,
+}
 
-    let mut items: Vec<(Option<String>, Item)> = Vec::new();
-    let mut refused: BTreeMap<(String, Option<String>), (u64, i64, i64)> = BTreeMap::new();
-    for (p, found) in facts.proxied.iter().zip(&links) {
-        if p.account != ask.account || !inside(p.at_ms) {
-            continue;
-        }
-        let request = found.map(|i| &facts.requests[i]);
-        let session = request.and_then(|r| session_of(&r.session));
-        if !p.refused.is_empty() {
-            let row = refused.entry((p.refused.clone(), session)).or_insert((0, p.at_ms, p.at_ms));
-            *row = (row.0 + 1, row.1.min(p.at_ms), row.2.max(p.at_ms));
-            continue;
-        }
-        let started = request.map_or_else(|| client(&p.client), |r| r.source.clone());
-        items.push((session, Item { session: None, started, model: &p.model, at_ms: p.at_ms, tokens: p.tokens }));
-    }
-    for (index, r) in facts.requests.iter().enumerate() {
-        if !inside(r.at_ms) || met.contains(&index) || ask::name_of(&r.account, &facts.names) != ask.account {
-            continue;
+/// Every answered request of `account`, each once: what the proxy saw, and
+/// what went past it.
+pub fn uses<'a>(facts: &'a Facts, links: &[link::Link], account: &str) -> Vec<Use<'a>> {
+    let met: BTreeSet<usize> = links.iter().flat_map(|l| [l.same, l.session]).flatten().collect();
+    let times = || facts.proxied.iter().map(|p| p.at_ms);
+    let covered = times().min().zip(times().max());
+    let proxied = facts.proxied.iter().zip(links).filter(|(p, _)| p.account == account && p.refused.is_empty()).map(|(p, link)| Use {
+        request: link.session.map(|i| &facts.requests[i]),
+        client: &p.client,
+        model: &p.model,
+        at_ms: p.at_ms,
+        tokens: p.tokens,
+    });
+    let direct = facts.requests.iter().enumerate().filter(|(index, r)| {
+        if met.contains(index) || ask::name_of(&r.account, &facts.names) != account {
+            return false;
         }
         // The proxy's log is complete for its own time: what it does not show
         // under this account was another account, or stands there unlinked.
         let proxied_route = r.account.starts_with("opencode:") && facts.names.iter().any(|n| r.account.ends_with(&format!(":{}", n.label)));
-        if proxied_route && covered.is_some_and(|(from, to)| (from..=to).contains(&r.at_ms)) {
-            continue;
-        }
-        items.push((session_of(&r.session), Item { session: None, started: r.source.clone(), model: &r.model, at_ms: r.at_ms, tokens: r.tokens }));
+        !(proxied_route && covered.is_some_and(|(from, to)| (from..=to).contains(&r.at_ms)))
+    });
+    proxied.chain(direct.map(|(_, r)| Use { request: Some(r), client: "", model: &r.model, at_ms: r.at_ms, tokens: r.tokens })).collect()
+}
+
+pub fn report(facts: &Facts, ask: &Ask, limit: Option<&Limit>, price: impl Fn(&str) -> Option<[f64; 4]>) -> Value {
+    let inside = |at: i64| (ask.from_ms..=ask.now_ms).contains(&at);
+    let links = link::link(&facts.proxied, &facts.requests);
+    let session_of = |id: &'_ str| -> Option<String> { (!id.is_empty()).then(|| root(id, &facts.sessions).to_owned()) };
+
+    let mut refused: BTreeMap<(String, Option<String>), (u64, i64, i64)> = BTreeMap::new();
+    let refusals = facts.proxied.iter().zip(&links).filter(|(p, _)| !p.refused.is_empty() && p.account == ask.account && inside(p.at_ms));
+    for (p, link) in refusals {
+        let session = link.session.and_then(|i| session_of(&facts.requests[i].session));
+        let row = refused.entry((p.refused.clone(), session)).or_insert((0, p.at_ms, p.at_ms));
+        *row = (row.0 + 1, row.1.min(p.at_ms), row.2.max(p.at_ms));
     }
+    let items: Vec<(Option<String>, Item)> = uses(facts, &links, ask.account)
+        .into_iter()
+        .filter(|u| inside(u.at_ms))
+        .map(|u| {
+            let session = u.request.and_then(|r| session_of(&r.session));
+            let started = u.request.map_or_else(|| client(u.client), |r| r.source.clone());
+            (session, Item { session: None, started, model: u.model, at_ms: u.at_ms, tokens: u.tokens })
+        })
+        .collect();
 
     let mut total = Sum::default();
     let (mut projects, mut sessions, mut unlinked) = (BTreeMap::<String, Sum>::new(), BTreeMap::<String, Sum>::new(), BTreeMap::<String, Sum>::new());

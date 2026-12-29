@@ -5,7 +5,8 @@ use crate::domain::limit_period::{AHEAD_POINTS, mark, period_genitive, same_week
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-fn title(provider: &str) -> Option<&'static str> {
+/// The name of a provider's plan a person knows.
+pub fn title(provider: &str) -> Option<&'static str> {
     Some(match provider {
         "codex" => "ChatGPT",
         "claude" => "Claude",

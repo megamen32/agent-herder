@@ -1,0 +1,87 @@
+use super::*;
+
+const NOW: i64 = 1_798_500_000_000;
+const WEEK_END: i64 = 1_799_105_050;
+
+fn plans() -> Value {
+    json!([
+        {"provider":"codex","accounts":[
+            {"backend_id":"key-1","windows":[{"window":"primary_window","used_percent":3,"reset_at":WEEK_END}]},
+            {"backend_id":"file-p","windows":[{"window":"weekly","used_percent":3,"reset_at":WEEK_END + 151}]},
+            {"backend_id":"key-closed","error_class":"auth","windows":[]}]},
+        {"provider":"claude","windows":[{"window":"weekly","used_percent":3,"reset_at":WEEK_END}]},
+        {"provider":"glm","error_class":"auth","windows":[]}])
+}
+
+fn reading(percent: f64, reset_at: i64, day: i64) -> Reading {
+    Reading { account: "codex:key-1".into(), provider: "codex".into(), plan: "pro".into(), window: "weekly".into(), period_s: 604_800,
+        reset_at, percent, first_ms: NOW - day * DAY_MS, last_ms: NOW - day * DAY_MS + 60_000, prev_last_ms: None }
+}
+
+#[test]
+fn only_gpt_accounts_are_named_by_the_end_of_their_week() {
+    let names = [("maha".to_owned(), WEEK_END - 604_800), ("pro100".to_owned(), WEEK_END + 151)];
+    let got: Vec<_> = rows(&plans(), &names).into_iter().map(|r| (r.account(), r.name)).collect();
+    assert_eq!(got, [
+        ("codex:key-1".to_owned(), Some("maha".to_owned())),
+        ("codex:file-p".to_owned(), Some("pro100".to_owned())),
+        ("claude:claude".to_owned(), None),
+    ]);
+}
+
+#[test]
+fn a_new_calculation_waits_for_time_and_news() {
+    let old = |minutes: i64| StoredFit { account: String::new(), calculated_ms: NOW - minutes * 60_000, from_ms: 0, days: 7, steps: 20, result: Value::Null };
+    for (old, change, expected) in [
+        (None, 0, true),
+        (Some(old(14)), NOW, false),
+        (Some(old(16)), NOW - 60_000, true),
+        (Some(old(16)), NOW - 17 * 60_000, false),
+    ] {
+        assert_eq!(due(old.as_ref(), change, NOW), expected);
+    }
+}
+
+#[test]
+fn a_longer_period_is_read_only_when_steps_are_few() {
+    let step = Step { percent: 1., hours: 1., tokens: BTreeMap::new() };
+    for (per_day, expected) in [(3, (7, 21)), (2, (14, 28)), (0, (28, 0))] {
+        let (days, steps) = choose(|days| vec![step.clone(); (per_day * days) as usize]);
+        assert_eq!((days, steps.len()), expected);
+    }
+}
+
+#[test]
+fn readings_of_a_former_plan_are_left_out() {
+    let before = Reading { plan: "plus".into(), ..reading(50., WEEK_END, 3) };
+    let unknown = Reading { plan: String::new(), ..reading(1., WEEK_END, 2) };
+    let now = reading(2., WEEK_END, 1);
+    assert_eq!(one_plan(vec![before, unknown.clone(), now.clone()]), [unknown, now]);
+}
+
+#[test]
+fn the_line_is_cut_at_a_reset_and_begins_14_days_ago() {
+    let readings = [reading(9., WEEK_END, 30), reading(10., WEEK_END, 5), reading(12., WEEK_END, 4), reading(0., WEEK_END, 3), reading(1., WEEK_END, 2)];
+    let pieces: Vec<Vec<f64>> = timeline(&readings, NOW).iter().map(|p| p.as_array().unwrap().iter().map(|x| x[1].as_f64().unwrap()).collect()).collect();
+    assert_eq!(pieces, [vec![10., 10., 12., 12.], vec![0., 0., 1., 1.]]);
+}
+
+#[test]
+fn the_model_that_takes_least_comes_first_and_measures_the_others() {
+    // a: 0.1 % a dollar at $1; b: 0.05 % at $4 a million, so twice as much per token.
+    let step = |i: i64| {
+        let (a, b) = ((i % 5 + 1) as f64, (i * 7 % 4) as f64);
+        limit_fit::Step { percent: a * 0.1 * 10. + b * 0.05 * 40., hours: 0.5,
+            tokens: BTreeMap::from([("a".to_owned(), [a * 1e7, 0., 0., 0.]), ("b".to_owned(), [b * 1e7, 0., 0., 0.]), ("free".to_owned(), [1e3, 0., 0., 0.])]) }
+    };
+    let prices = BTreeMap::from([("a".to_owned(), [1.; 4]), ("b".to_owned(), [4.; 4]), ("free".to_owned(), [1.; 4])]);
+    let fit = limit_fit::fit(&(0..40).map(step).collect::<Vec<_>>(), &prices, 1);
+    let view = view(&fit);
+    let row = |model: &str| view.iter().find(|r| r["model"] == model).unwrap();
+    assert_eq!(view[0]["ratioTo"], Value::Null);
+    assert_eq!(row("a")["accuracy"], "точно, ±0 %");
+    assert_eq!(row("b")["ratioTo"], "a");
+    assert!((row("b")["ratio"].as_f64().unwrap() - 2.).abs() < 0.05, "{view:?}");
+    // Too little of it to measure: the common rate, and never a yardstick.
+    assert_eq!((&row("free")["estimated"], &row("free")["ratioTo"]), (&json!(true), &Value::Null));
+}

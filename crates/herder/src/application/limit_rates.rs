@@ -1,339 +1,325 @@
-//! Measured per-model subscription rates and the small wire view shared by
-//! the Limits page and `discover_model_quotas`.
+//! What 1 % of a subscription's week holds per model, for the page «Лимиты»,
+//! `discover_model_quotas` and the hand-out.
+//!
+//! Pure core: `rows` (which plan rows are whose), `due`, `view` (a fit in
+//! words and numbers) and `timeline`. Thin edge: `build` reads the history and
+//! keeps each new calculation there; `stored` only reads.
 use crate::{
     adapters::worker_usage as inputs,
     application::{
-        coordination::worker_models::WorkerModels,
-        limit_history::{self, Sources, Step},
+        account_use,
+        coordination::limit_board::title,
+        limit_history::{self, Reading, Spent, Step, StoredFit, steps},
     },
-    domain::limit_fit::{self, Level, ModelRate, Tokens},
+    domain::{
+        limit_fit::{self, Fit, Level, ModelRate, Tokens},
+        limit_period::same_week,
+    },
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
 
+const DAY_MS: i64 = 86_400_000;
 const SEED: u64 = 42;
 const REFIT_MS: i64 = 15 * 60_000;
-const MIN_STEPS: usize = 15;
-const WINDOWS_MS: i64 = 14 * 86_400_000;
+/// With fewer steps the calculation looks further back.
+const ENOUGH_STEPS: usize = 15;
+/// 28 days reach further than single requests are kept: only plans whose
+/// tokens come without them have that much.
+const PERIODS: [i64; 3] = [7, 14, 28];
+const TIMELINE_MS: i64 = 14 * DAY_MS;
 
-#[derive(Clone, Debug)]
+/// The measured rate of one model on one account.
+#[derive(Clone, Debug, PartialEq)]
 pub struct RateFact {
     pub percent_per_dollar: f64,
-    pub dollars_per_percent: Option<f64>,
-    pub tokens_per_percent: Option<f64>,
     pub level: Level,
-    pub estimated: bool,
-    pub steps: usize,
 }
 
 #[derive(Default)]
 pub struct Snapshot {
+    /// For the page, one entry per subscription.
     pub accounts: Vec<Value>,
-    pub by_account_model: BTreeMap<(String, String), RateFact>,
+    /// By provider, account (its reader's id or the owner's name) and model.
+    pub rates: BTreeMap<(String, String, String), RateFact>,
 }
 
-fn title(provider: &str) -> &'static str {
-    match provider {
-        "codex" => "ChatGPT",
-        "claude" => "Claude",
-        "glm" => "GLM",
-        "minimax" => "MiniMax",
-        _ => provider,
+impl Snapshot {
+    pub fn rate(&self, provider: &str, account: &str, model: &str) -> Option<&RateFact> {
+        self.rates.get(&(provider.to_owned(), account.to_owned(), model.to_owned()))
     }
 }
 
-fn plan_accounts(plans: &Value) -> Vec<(String, String, String)> {
-    plans
-        .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|plan| {
-            let provider = plan["provider"].as_str().unwrap_or_default();
-            let rows = plan["accounts"]
-                .as_array()
-                .filter(|rows| !rows.is_empty())
-                .map(Vec::as_slice)
-                .unwrap_or(std::slice::from_ref(plan));
-            rows.iter().filter_map(move |row| {
-                let id = row["backend_id"].as_str().unwrap_or(provider);
-                Some((
-                    format!("{provider}:{id}"),
-                    provider.to_owned(),
-                    id.to_owned(),
-                ))
-            })
-        })
-        .collect()
+/// A subscription as the plan readers see it.
+#[derive(Clone, Debug, PartialEq)]
+struct Row {
+    provider: String,
+    id: String,
+    /// The owner's name, known for GPT accounts by the end of their week.
+    name: Option<String>,
 }
 
-fn account_for_alias(
-    provider: &str,
-    alias: &str,
-    accounts: &[(String, String, String)],
-) -> Option<String> {
-    let candidates: Vec<&(String, String, String)> =
-        accounts.iter().filter(|(_, p, _)| p == provider).collect();
-    candidates
-        .iter()
-        .find(|(_, _, id)| id.as_str() == alias || id.as_str() == format!("file-{alias}"))
-        .map(|row| row.0.clone())
-        .or_else(|| (candidates.len() == 1).then(|| candidates[0].0.clone()))
-}
-
-fn links(plans: &Value, models: &WorkerModels, home: &Path) -> BTreeMap<String, String> {
-    let accounts = plan_accounts(plans);
-    let mut out = BTreeMap::new();
-    for (alias, services) in &models.accounts {
-        for (service, prefix) in services {
-            let provider = if service == "opencodex" {
-                "codex"
-            } else {
-                service.as_str()
-            };
-            let Some(account) = account_for_alias(provider, alias, &accounts) else {
-                continue;
-            };
-            out.insert(format!("opencode:{service}:{prefix}"), account);
-        }
+impl Row {
+    /// As in the history.
+    fn account(&self) -> String {
+        format!("{}:{}", self.provider, self.id)
     }
-    let claude: Vec<String> = accounts
-        .iter()
-        .filter(|(_, p, _)| p == "claude")
-        .map(|r| r.0.clone())
-        .collect();
-    if claude.len() == 1 {
-        for (folder, _) in Sources::under(home).claude {
-            out.insert(folder, claude[0].clone());
-        }
+}
+
+/// The subscriptions that report a limit.
+fn rows(plans: &Value, names: &[(String, i64)]) -> Vec<Row> {
+    let measured = |row: &&Value| row["windows"].as_array().is_some_and(|w| !w.is_empty());
+    let mut out = Vec::new();
+    for plan in plans.as_array().into_iter().flatten() {
+        let Some(provider) = plan["provider"].as_str() else { continue };
+        let own: Vec<&Value> = plan["accounts"].as_array().into_iter().flatten().filter(measured).collect();
+        let own = if own.is_empty() { Some(plan).filter(measured).into_iter().collect() } else { own };
+        out.extend(own.into_iter().map(|row| {
+            let reset = row["windows"].as_array().into_iter().flatten().filter_map(|w| w["reset_at"].as_i64()).max();
+            let name = reset.filter(|_| title(provider) == Some("ChatGPT")).and_then(|r| same_week(r, names.iter().map(|(n, end)| (n.as_str(), *end))));
+            Row { provider: provider.to_owned(), id: row["backend_id"].as_str().unwrap_or(provider).to_owned(), name: name.map(str::to_owned) }
+        }));
     }
     out
 }
 
-fn canonical(prices: &Value, model: &str) -> String {
-    inputs::model_id(prices, model).unwrap_or(model).to_owned()
+/// A new calculation: nothing yet, or a quarter of an hour old and the
+/// history has moved since.
+fn due(old: Option<&StoredFit>, last_change_ms: i64, now_ms: i64) -> bool {
+    old.is_none_or(|old| now_ms - old.calculated_ms >= REFIT_MS && last_change_ms > old.calculated_ms)
 }
 
-fn price_map(steps: &[Step], prices: &Value) -> BTreeMap<String, Tokens> {
-    steps
-        .iter()
-        .flat_map(|s| s.tokens.keys())
-        .filter_map(|model| Some((model.clone(), inputs::price(prices, model)?)))
-        .collect()
+fn for_fit(steps: Vec<Step>) -> Vec<limit_fit::Step> {
+    let tokens = |of: BTreeMap<String, limit_history::Tokens>| of.into_iter().map(|(model, t)| (model, t.map(|n| n as f64))).collect();
+    steps.into_iter().map(|s| limit_fit::Step { percent: s.percent, hours: s.hours, tokens: tokens(s.tokens) }).collect()
 }
 
-fn error_percent(rate: &ModelRate) -> Option<f64> {
-    let value = rate.percent_per_dollar;
-    (value > 0.0).then(|| {
-        100.0
-            * (rate.percent_per_dollar_interval.low / value - 1.0)
-                .abs()
-                .max((rate.percent_per_dollar_interval.high / value - 1.0).abs())
-    })
-}
-
-fn level_text(rate: &ModelRate, steps: usize) -> String {
-    if rate.estimated {
-        return "по цене".to_owned();
+/// Only the plan of now: a bigger or smaller one gives another rate.
+fn one_plan(mut readings: Vec<Reading>) -> Vec<Reading> {
+    let plan = |r: &Reading| r.plan.to_lowercase();
+    if let Some(now) = readings.iter().filter(|r| !r.plan.is_empty()).max_by_key(|r| r.last_ms).map(plan) {
+        readings.retain(|r| r.plan.is_empty() || plan(r) == now);
     }
-    match rate.level {
-        Level::Good => format!("точно (±{:.0} %)", error_percent(rate).unwrap_or(0.0)),
-        Level::Rough => format!("примерно (±{:.0} %)", error_percent(rate).unwrap_or(0.0)),
-        Level::None => format!(
-            "данных пока мало: нужно ещё {} шагов",
-            MIN_STEPS.saturating_sub(steps)
-        ),
-    }
+    readings
 }
 
-fn rate_value(rate: &ModelRate, prices: &Value, account: &limit_fit::Account) -> Value {
-    json!({
-        "model": rate.model,
-        "modelVersion": canonical(prices, &rate.model),
-        "tokensPerPercent": rate.tokens_per_percent,
-        "tokensPerPercentInterval": rate.tokens_per_percent_interval,
-        "dollarsPerPercent": rate.dollars_per_percent,
-        "dollarsPerPercentInterval": rate.dollars_per_percent_interval,
-        "percentPerDollar": rate.percent_per_dollar,
-        "level": format!("{:?}", rate.level).to_lowercase(),
-        "accuracy": level_text(rate, account.steps),
-        "estimated": rate.estimated,
-        "steps": account.steps,
-        "modelSteps": rate.steps,
-        "days": 0,
-        "outsideUse": account.outside_use,
-    })
-}
-
-fn timeline(readings: &[limit_history::Reading], now_ms: i64) -> Vec<Value> {
-    let from = now_ms - WINDOWS_MS;
-    let mut rows: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    for reading in readings.iter().filter(|r| r.last_ms >= from) {
-        let points = rows.entry(reading.window.clone()).or_default();
-        points.push(json!({"at": reading.first_ms.max(from), "percent": reading.percent}));
-        if reading.last_ms > reading.first_ms {
-            points.push(json!({"at": reading.last_ms.min(now_ms), "percent": reading.percent}));
-        }
-    }
-    rows.into_iter()
-        .map(|(window, mut points)| {
-            points.sort_by_key(|p| p["at"].as_i64().unwrap_or_default());
-            points.dedup_by(|a, b| a["at"] == b["at"] && a["percent"] == b["percent"]);
-            json!({"window":window,"points":points})
-        })
-        .collect()
-}
-
-fn fit_account(
-    path: &Path,
-    account: &str,
-    links: &BTreeMap<String, String>,
-    prices: &Value,
-    now_ms: i64,
-) -> Option<(Value, BTreeMap<(String, String), RateFact>)> {
-    let mut chosen = Vec::new();
-    let mut days = 7;
-    for candidate in [7, 14, 28] {
-        let from = now_ms - candidate * 86_400_000;
-        chosen = limit_history::steps_for(path, account, from, links).ok()?;
-        days = candidate;
-        if chosen.len() >= MIN_STEPS || candidate == 28 {
+/// The first period with enough steps, else the longest.
+fn choose(read: impl Fn(i64) -> Vec<Step>) -> (i64, Vec<Step>) {
+    let mut last = (PERIODS[0], Vec::new());
+    for days in PERIODS {
+        last = (days, read(days));
+        if last.1.len() >= ENOUGH_STEPS {
             break;
         }
     }
-    let previous = limit_history::latest_fit(path, account).ok().flatten();
-    if chosen.is_empty() && previous.is_none() {
-        return None;
-    }
-    let result = if previous
-        .as_ref()
-        .is_some_and(|old| now_ms - old.calculated_ms < REFIT_MS || chosen.len() <= old.steps)
-    {
-        previous?
-    } else {
-        let fit = limit_fit::fit(&chosen, &price_map(&chosen, prices), SEED);
-        let mut display_models: Vec<Value> = fit
-            .models
-            .iter()
-            .map(|rate| rate_value(rate, prices, &fit.account))
-            .collect();
-        display_models.sort_by(|a, b| {
-            a["dollarsPerPercent"]
-                .as_f64()
-                .unwrap_or(f64::MAX)
-                .total_cmp(&b["dollarsPerPercent"].as_f64().unwrap_or(f64::MAX))
-        });
-        if let Some(base) = fit.models.iter().min_by(|a, b| {
-            a.dollars_per_percent
-                .unwrap_or(f64::MAX)
-                .total_cmp(&b.dollars_per_percent.unwrap_or(f64::MAX))
-        }) {
-            for row in &mut display_models {
-                if row["model"] == base.model {
-                    continue;
-                }
-                if let Some(ratio) =
-                    limit_fit::ratio(&fit, row["model"].as_str().unwrap_or_default(), &base.model)
-                {
-                    row["ratioTo"] = json!(canonical(prices, &base.model));
-                    row["ratio"] = json!(ratio.value);
-                    row["ratioInterval"] = json!(ratio.interval);
-                }
-            }
-        }
-        for row in &mut display_models {
-            row["days"] = json!(days);
-        }
-        let result = json!({"fit":fit,"displayModels":display_models,"days":days,"fromMs":now_ms - days * 86_400_000,"calculatedAt":now_ms});
-        let stored = limit_history::StoredFit {
-            account: account.to_owned(),
-            calculated_ms: now_ms,
-            from_ms: now_ms - days * 86_400_000,
-            days,
-            steps: chosen.len(),
-            result: result.clone(),
-        };
-        limit_history::save_fit(path, &stored).ok()?;
-        stored
-    };
-    let fit = &result.result["fit"];
-    let account_fit = serde_json::from_value::<limit_fit::Account>(fit["account"].clone()).ok()?;
-    let rates = fit["models"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|row| {
-            let model = row["model"].as_str()?.to_owned();
-            let fact = RateFact {
-                percent_per_dollar: row["percent_per_dollar"].as_f64()?,
-                dollars_per_percent: row["dollars_per_percent"].as_f64(),
-                tokens_per_percent: row["tokens_per_percent"].as_f64(),
-                level: serde_json::from_value(row["level"].clone()).ok()?,
-                estimated: row["estimated"].as_bool().unwrap_or(false),
-                steps: row["steps"].as_u64().unwrap_or_default() as usize,
-            };
-            Some(((account.to_owned(), model), fact))
-        })
-        .collect();
-    Some((
-        json!({"account":account,"steps":account_fit.steps,"percentCovered":account_fit.percent_covered,
-        "outsideUse":account_fit.outside_use,"excludedSteps":account_fit.excluded_steps,
-        "days":result.days,"calculatedAt":result.calculated_ms,"models":result.result["displayModels"]}),
-        rates,
-    ))
+    last
 }
 
-pub fn build(
-    state_dir: &Path,
-    plans: &Value,
-    models: &WorkerModels,
-    prices: &Value,
-    now_ms: i64,
-) -> Snapshot {
-    let path = limit_history::path(state_dir);
-    if !path.is_file() {
-        return Snapshot::default();
+fn accuracy(rate: &ModelRate, steps: usize) -> String {
+    let value = rate.percent_per_dollar;
+    let band = rate.percent_per_dollar_interval;
+    let apart = 100. * ((band.high - value).max(value - band.low) / value);
+    let missing = ENOUGH_STEPS.saturating_sub(steps);
+    match rate.level {
+        _ if rate.estimated && rate.level != Level::None => "по цене".to_owned(),
+        Level::Good => format!("точно, ±{apart:.0} %"),
+        Level::Rough => format!("примерно, ±{apart:.0} %"),
+        Level::None if missing > 0 => format!("данных пока мало, нужно ещё {missing} изменений процента"),
+        Level::None => "данных пока мало".to_owned(),
     }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    let links = links(plans, models, &home);
-    let mut snapshot = Snapshot::default();
-    let accounts = plan_accounts(plans);
-    for (account, provider, id) in accounts {
-        let Some((fit, rates)) = fit_account(&path, &account, &links, prices, now_ms) else {
-            continue;
-        };
-        let readings = limit_history::readings_for(&path, &account, &links).unwrap_or_default();
-        let mut fit = fit;
-        fit["provider"] = json!(provider);
-        fit["backendId"] = json!(id);
-        let visible = models.accounts.keys().find(|alias| account_for_alias(&provider, alias, &plan_accounts(plans)).as_deref() == Some(account.as_str())).cloned().unwrap_or(id);
-        fit["name"] = json!(format!("{} · {}", title(&provider), visible));
-        fit["windows"] = json!(timeline(&readings, now_ms));
-        snapshot.accounts.push(fit);
-        snapshot.by_account_model.extend(rates);
-    }
-    snapshot
 }
 
-/// The short, already measured part used by the MCP discovery answer. It is
-/// deliberately read from history, so discovery never starts provider calls.
-pub fn stored(state_dir: &Path) -> Vec<Value> {
-    limit_history::latest_fits(&limit_history::path(state_dir))
-        .unwrap_or_default()
+/// A fit for people: the model that takes least per token first, the others
+/// against it.
+fn view(fit: &Fit) -> Vec<Value> {
+    let known = |r: &&ModelRate| r.level != Level::None;
+    let measured: Vec<&ModelRate> = fit.models.iter().filter(known).filter(|r| !r.estimated).collect();
+    // Any one of them serves to put them in order; ratios are for equal tokens.
+    let order = |model: &str| measured.first().and_then(|first| limit_fit::ratio(fit, model, &first.model)).map_or(f64::INFINITY, |r| r.value);
+    let cheapest = measured.iter().min_by(|a, b| order(&a.model).total_cmp(&order(&b.model)));
+    let mut rates: Vec<&ModelRate> = fit.models.iter().collect();
+    rates.sort_by(|a, b| (a.level == Level::None, order(&a.model)).partial_cmp(&(b.level == Level::None, order(&b.model))).unwrap_or(std::cmp::Ordering::Equal));
+    rates
         .into_iter()
-        .map(|fit| {
+        .map(|rate| {
+            let against = cheapest.filter(|c| c.model != rate.model && known(&rate) && !rate.estimated);
+            let ratio = against.and_then(|c| Some((&c.model, limit_fit::ratio(fit, &rate.model, &c.model)?)));
             json!({
-                "account": fit.account,
-                "steps": fit.steps,
-                "days": fit.days,
-                "calculatedAt": fit.calculated_ms,
-                "outsideUse": fit.result["fit"]["account"]["outside_use"],
-                "models": fit.result["displayModels"],
+                "model": rate.model,
+                "level": rate.level,
+                "estimated": rate.estimated,
+                "accuracy": accuracy(rate, fit.account.steps),
+                "steps": rate.steps,
+                "tokensPerPercent": rate.tokens_per_percent,
+                "dollarsPerPercent": rate.dollars_per_percent,
+                "dollarsPerPercentInterval": rate.dollars_per_percent_interval,
+                "ratioTo": ratio.as_ref().map(|(model, _)| model),
+                "ratio": ratio.as_ref().map(|(_, r)| r.value),
+                "ratioInterval": ratio.as_ref().and_then(|(_, r)| r.interval),
             })
         })
         .collect()
 }
+
+/// The used percent of each window, as pieces that end at a reset.
+fn timeline(readings: &[Reading], now_ms: i64) -> Vec<Value> {
+    let from = now_ms - TIMELINE_MS;
+    let longest = readings.iter().map(|r| r.period_s).max().unwrap_or_default();
+    let mut rows: Vec<&Reading> = readings.iter().filter(|r| r.period_s == longest && r.last_ms >= from).collect();
+    rows.sort_by_key(|r| (r.first_ms, r.last_ms));
+    let mut pieces: Vec<Vec<Value>> = Vec::new();
+    let mut before: Option<&Reading> = None;
+    for row in rows {
+        if before.is_none_or(|b| !limit_history::weeks::continues(b.reset_at, b.percent, row.reset_at, row.percent)) {
+            pieces.push(Vec::new());
+        }
+        let piece = pieces.last_mut().expect("a piece was begun");
+        piece.push(json!([row.first_ms.max(from), row.percent]));
+        if row.last_ms > row.first_ms {
+            piece.push(json!([row.last_ms, row.percent]));
+        }
+        before = Some(row);
+    }
+    pieces.into_iter().map(Value::Array).collect()
+}
+
+/// Which records belong to which subscription, and what GPT accounts spent.
+#[derive(Default)]
+struct Used {
+    links: BTreeMap<String, String>,
+    spent: BTreeMap<String, Vec<Spent>>,
+}
+
+fn used(path: &Path, rows: &[Row], home: &Path, now_ms: i64) -> Used {
+    let facts = limit_history::account_facts(path, now_ms - limit_history::REQUESTS_KEPT_MS).unwrap_or_default();
+    let (weeks, spent) = account_use::weeks_and_spent(&facts);
+    let account = |name: &str| rows.iter().find(|r| r.name.as_deref() == Some(name)).map(Row::account);
+    let mut links: BTreeMap<String, String> = weeks.into_iter().filter_map(|(week, name)| Some((week, account(&name)?))).collect();
+    // One subscription of a provider: everything of that provider is its own.
+    for folder in limit_history::Sources::under(home).claude.into_iter().map(|(folder, _)| folder) {
+        let provider = folder.split(':').next().unwrap_or_default();
+        let mut own = rows.iter().filter(|r| r.provider == provider);
+        if let (Some(row), None) = (own.next(), own.next()) {
+            links.insert(folder, row.account());
+        }
+    }
+    for row in rows.iter().filter(|r| r.name.is_none()) {
+        let route = format!("opencode:{}", if row.provider == "glm" { "zai-coding-plan".to_owned() } else { format!("{}-coding-plan", row.provider) });
+        if rows.iter().filter(|r| r.provider == row.provider).count() == 1 {
+            links.insert(route, row.account());
+        }
+    }
+    Used { links, spent }
+}
+
+fn calculate(path: &Path, row: &Row, readings: &[Reading], used: &Used, prices: &Value, now_ms: i64) -> Option<StoredFit> {
+    let own = row.name.as_ref().and_then(|name| used.spent.get(name));
+    let (days, steps) = choose(|days| {
+        let from = now_ms - days * DAY_MS;
+        match own {
+            Some(spent) => steps::steps(readings, spent, from),
+            None => limit_history::steps_for(path, &row.account(), from, &used.links).unwrap_or_default(),
+        }
+    });
+    if steps.is_empty() {
+        return None;
+    }
+    let steps = for_fit(steps);
+    let prices: BTreeMap<String, Tokens> = steps
+        .iter()
+        .flat_map(|s| s.tokens.keys())
+        .filter_map(|model| Some((model.clone(), inputs::price(prices, &format!("{}/{model}", row.provider))?)))
+        .collect();
+    let fit = limit_fit::fit(&steps, &prices, SEED);
+    let rates: BTreeMap<&str, f64> = fit.models.iter().map(|r| (r.model.as_str(), r.percent_per_dollar)).collect();
+    Some(StoredFit {
+        account: row.account(),
+        calculated_ms: now_ms,
+        from_ms: now_ms - days * DAY_MS,
+        days,
+        steps: steps.len(),
+        result: json!({"name": row.name, "outsideUse": fit.account.outside_use, "percentCovered": fit.account.percent_covered,
+            "excludedSteps": fit.account.excluded_steps, "unpriced": fit.account.unpriced, "models": view(&fit), "percentPerDollar": rates}),
+    })
+}
+
+/// The short view shared by the page and `discover_model_quotas`.
+fn short(fit: &StoredFit) -> Value {
+    let at = chrono::DateTime::from_timestamp_millis(fit.calculated_ms).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    json!({"account": fit.result["name"].as_str().unwrap_or(&fit.account), "steps": fit.steps, "days": fit.days, "calculatedAt": at,
+        "outsideUse": fit.result["outsideUse"], "unpriced": fit.result["unpriced"], "models": fit.result["models"]})
+}
+
+fn facts(fit: &StoredFit, row: &Row) -> Vec<((String, String, String), RateFact)> {
+    let level = |model: &str| {
+        let shown = fit.result["models"].as_array()?.iter().find(|m| m["model"] == model)?;
+        serde_json::from_value(shown["level"].clone()).ok()
+    };
+    fit.result["percentPerDollar"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(model, rate)| Some((model, RateFact { percent_per_dollar: rate.as_f64()?, level: level(model)? })))
+        .flat_map(|(model, fact)| {
+            [Some(&row.id), row.name.as_ref()].into_iter().flatten().map(move |id| ((row.provider.clone(), id.clone(), model.clone()), fact.clone()))
+        })
+        .collect()
+}
+
+/// Calculates what is due, keeps it, and shows every subscription.
+pub fn build(state_dir: &Path, plans: &Value, prices: &Value, now_ms: i64) -> Snapshot {
+    let path = limit_history::path(state_dir);
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    build_at(&path, &home, plans, prices, now_ms)
+}
+
+pub fn build_at(path: &Path, home: &Path, plans: &Value, prices: &Value, now_ms: i64) -> Snapshot {
+    let mut out = Snapshot::default();
+    if !path.is_file() {
+        return out;
+    }
+    let rows = rows(plans, &limit_history::names_in(path));
+    let old = limit_history::latest_fits(path).unwrap_or_default();
+    let recent = |old: Option<&StoredFit>| old.is_some_and(|o| now_ms - o.calculated_ms < REFIT_MS);
+    let kept = |row: &Row| old.iter().find(|o| o.account == row.account());
+    // Which week was whose is needed for the lines too, but it costs seconds.
+    let used = if rows.iter().all(|r| recent(kept(r))) { Used::default() } else { used(path, &rows, home, now_ms) };
+    for row in rows {
+        let readings = one_plan(limit_history::readings_for(path, &row.account(), &used.links).unwrap_or_default());
+        let changed = readings.iter().map(|r| r.first_ms).max().unwrap_or_default();
+        let old = kept(&row).cloned();
+        let fit = if due(old.as_ref(), changed, now_ms) {
+            let new = calculate(path, &row, &readings, &used, prices, now_ms).map(|mut fit| {
+                fit.result["timeline"] = json!(timeline(&readings, now_ms));
+                let _ = limit_history::save_fit(path, &fit);
+                fit
+            });
+            new.or(old)
+        } else {
+            old
+        };
+        let Some(fit) = fit else { continue };
+        let mut shown = short(&fit);
+        shown["title"] = json!(match (title(&row.provider), &row.name) {
+            (Some(title), Some(name)) => format!("{title} · {name}"),
+            (Some(title), None) => title.to_owned(),
+            (None, _) => row.provider.clone(),
+        });
+        shown["timeline"] = fit.result["timeline"].clone();
+        out.rates.extend(facts(&fit, &row));
+        out.accounts.push(shown);
+    }
+    out
+}
+
+/// The newest calculations, without a new one: this answer never waits.
+pub fn stored(state_dir: &Path) -> Vec<Value> {
+    limit_history::latest_fits(&limit_history::path(state_dir)).unwrap_or_default().iter().map(short).collect()
+}
+
+#[cfg(test)]
+#[path = "limit_rates_tests.rs"]
+mod tests;
