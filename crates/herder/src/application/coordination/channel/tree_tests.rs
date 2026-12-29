@@ -71,3 +71,86 @@ fn nested_decision_and_invalid_links() {
     assert!(hint(&c, &c.tasks["a"]).unwrap().contains("circle"));
     assert!(hint(&c, &c.tasks["z"]).unwrap().contains("missing"));
 }
+
+const DAY: i64 = 24 * 60 * 60 * 1000;
+
+fn put_off_until(extra: &str) -> String {
+    format!(
+        "{ROOT}{{\"type\":\"task\",\"id\":\"x\",\"parent\":\"g\",\"text\":\"Run more workers\",\"from\":\"a\",\"until\":\"when there are more limits\",\"note\":\"limits are short now\",\"at\":\"2026-01-01\"{extra}}}\n"
+    )
+}
+
+#[test]
+fn a_condition_in_words_is_not_started_and_comes_up_after_a_week_once() {
+    use super::super::deferred::standing;
+    let start = parse_due("2026-01-01").unwrap();
+    let c = fold(&put_off_until(""));
+    let x = &c.tasks["x"];
+    assert_eq!(x.until.as_deref(), Some("when there are more limits"));
+    let soon = start + 7 * DAY - 1;
+    assert_eq!(standing(&c, x, soon), Standing::Later);
+    assert!(offers(&c, "a", soon).is_empty(), "nobody is offered it");
+    assert_eq!(need(&c, &c.tasks["g"], soon), Need::Moving, "the branch waits with it");
+    assert_eq!(standing(&c, x, start + 7 * DAY), Standing::Decide, "its planner looks at it");
+    assert!(offers(&c, "a", start + 8 * DAY).is_empty(), "still not handed out as work");
+    // The planner puts it off again with a fresh reason: the next look is a week later.
+    let again = fold(&(put_off_until("") + r#"{"type":"task","id":"x","from":"herder-hands-1","note":"still short","at":"2026-01-08"}"#));
+    let x = &again.tasks["x"];
+    assert_eq!(standing(&again, x, start + 8 * DAY), Standing::Later);
+    assert_eq!(standing(&again, x, start + 14 * DAY), Standing::Decide);
+    // Started: the condition is cleared and anyone may take it.
+    let started = fold(&(put_off_until("") + r#"{"type":"task","id":"x","from":"herder-hands-1","until":"","at":"2026-01-08"}"#));
+    assert_eq!(started.tasks["x"].until, None);
+    assert_eq!(standing(&started, &started.tasks["x"], start + 8 * DAY), Standing::Free);
+}
+
+#[test]
+fn a_condition_with_a_date_comes_up_on_that_date() {
+    use super::super::deferred::standing;
+    let c = fold(&put_off_until(",\"due\":\"2026-01-03\""));
+    let x = &c.tasks["x"];
+    assert_eq!(standing(&c, x, parse_due("2026-01-03").unwrap() - 1), Standing::Later);
+    assert_eq!(standing(&c, x, parse_due("2026-01-03").unwrap()), Standing::Decide);
+    // A date older than the last change does not bring it back at once.
+    let redone = fold(&(put_off_until(",\"due\":\"2026-01-03\"") + r#"{"type":"task","id":"x","from":"p","note":"not yet","at":"2026-01-04"}"#));
+    assert_eq!(standing(&redone, &redone.tasks["x"], parse_due("2026-01-05").unwrap()), Standing::Later);
+}
+
+#[test]
+fn a_branch_put_off_with_a_condition_is_later_until_its_look() {
+    let file = r#"{"type":"task","id":"g","level":"goal","from":"a","text":"Grow","until":"after the move","at":"2026-01-01"}
+"#;
+    let c = fold(file);
+    let start = parse_due("2026-01-01").unwrap();
+    assert_eq!(need(&c, &c.tasks["g"], start + 6 * DAY), Need::Later);
+    assert_eq!(need(&c, &c.tasks["g"], start + 7 * DAY), Need::Decide { reason: CONDITION });
+}
+
+#[test]
+fn the_planner_prompt_names_the_condition() {
+    use super::super::planner::prompt;
+    let c = fold(&put_off_until(""));
+    let now = parse_due("2026-01-09").unwrap();
+    let own = prompt(&c, "p", &c.tasks["x"], now);
+    assert!(own.contains("when there are more limits") && own.contains("limits are short now"), "{own}");
+    assert!(own.contains("ask the owner"), "{own}");
+    let branch = prompt(&c, "p", &c.tasks["g"], now);
+    assert!(branch.contains("Put off x") && branch.contains("until: when there are more limits"), "{branch}");
+}
+
+#[test]
+fn a_newcomer_learns_the_goal_and_its_direction_in_two_lines() {
+    let dirs = r#"{"type":"task","id":"d1","parent":"g","level":"direction","text":"Faster","from":"a"}
+{"type":"task","id":"d2","parent":"g","level":"direction","text":"Cheaper","from":"a"}
+{"type":"task","id":"w","parent":"d2","text":"cut","from":"a","assignee":"b","state":"active"}
+"#;
+    let c = fold(&format!("{ROOT}{dirs}"));
+    let mine = orientation(&c, "b").unwrap();
+    assert_eq!(mine.lines().count(), 2, "{mine}");
+    assert!(mine.contains("g: Grow") && mine.contains("d2: Cheaper") && !mine.contains("d1"), "{mine}");
+    let other = orientation(&c, "z").unwrap();
+    assert_eq!(other.lines().count(), 2, "{other}");
+    assert!(other.contains("d1") && other.contains("d2"), "{other}");
+    let plain = fold("{\"type\":\"task\",\"id\":\"t\",\"text\":\"x\",\"from\":\"a\"}\n");
+    assert_eq!(orientation(&plain, "b"), None, "no tree, nothing to say");
+}

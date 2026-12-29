@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 pub const ANY_AREA: &str = "*";
 pub const MAX_AREAS: usize = 32;
 pub const MAX_AFTER: usize = 32;
+/// A condition in words is short: one sentence.
+pub const MAX_UNTIL_BYTES: usize = 200;
 const MAX_AREA_BYTES: usize = 64;
 /// How much of an item's text and check a letter repeats.
 const MAX_QUOTED_BYTES: usize = 4096;
@@ -55,6 +57,10 @@ pub struct TaskLine {
     /// The items to close first; an empty list clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<Vec<String>>,
+    /// Put off until a condition in words that no clock can see; an empty
+    /// string clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<Size>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -97,6 +103,9 @@ pub struct Task {
     pub due: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
+    /// A condition in words; its branch's planner looks at it again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<Size>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -157,6 +166,9 @@ pub fn check_task_line(line: &TaskLine) -> Result<(), Code> {
     let after = line.after.as_deref().unwrap_or_default();
     if after.len() > MAX_AFTER || after.iter().any(|id| validate_member(id).is_err()) {
         return Err("invalid_after");
+    }
+    if line.until.as_deref().is_some_and(|until| until.len() > MAX_UNTIL_BYTES || until.chars().any(char::is_control)) {
+        return Err("invalid_until");
     }
     line.question.as_ref().map_or(Ok(()), owner_ask::check_ask)?;
     given(&line.area).map_or(Ok(()), |area| check_areas(&[area.into()]))
@@ -222,6 +234,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         assignee,
         due: kept(&line.due, current.and_then(|task| task.due.clone())),
         after: line.after.unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone())),
+        until: kept(&line.until, current.and_then(|task| task.until.clone())),
         cwd: line.cwd.or_else(|| current.and_then(|task| task.cwd.clone())),
         size: line.size.or(current.and_then(|task| task.size)),
         gain: line.gain.or(current.and_then(|task| task.gain)),

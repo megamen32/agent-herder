@@ -71,3 +71,26 @@ fn file_tree_and_update_one_reading() {
     assert!(set("other",json!({"text":"other"}))["hint"].as_str().unwrap().contains("Reach"));
     assert!(set("g", json!({"state":"cancelled"}))["hint"].as_str().unwrap().contains("open"));
 }
+
+#[test]
+fn a_newcomer_gets_the_goal_and_its_direction_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let run = |name: &str, mut args: serde_json::Value| {
+        args["topic"] = json!("t");
+        call(&store, name, args, &ctx(name)).unwrap()
+    };
+    let join = |me: &str| run("mailbox_join", json!({"me": me, "session": format!("codex:{me}")}));
+    assert!(join("early")["tree"].is_null(), "no tree yet");
+    run("goal_set", json!({"id":"g","me":"o","text":"Grow","level":"goal"}));
+    run("goal_set", json!({"id":"d","me":"o","text":"Faster","level":"direction","parent":"g"}));
+    let first = join("b");
+    let lines = first["tree"].as_str().expect("two lines");
+    assert_eq!(lines.lines().count(), 2, "{lines}");
+    assert!(lines.contains("g: Grow") && lines.contains("d"), "{lines}");
+    assert!(join("b")["tree"].is_null(), "only once");
+    assert!(run("goal_list", json!({"me":"b"}))["tree"].is_null(), "told at the join already");
+    assert!(run("goal_list", json!({"me":"c"}))["tree"].is_string(), "first goal_list of another agent");
+    assert!(run("goal_list", json!({"me":"c"}))["tree"].is_null());
+    assert!(run("goal_list", json!({}))["tree"].is_null(), "nobody named, nobody told");
+}

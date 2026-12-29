@@ -17,6 +17,9 @@ use serde::Serialize;
 pub const ANSWER_MS: i64 = 60 * 60 * 1000;
 /// A taken item that nobody touched for so long is free again.
 pub const HOLD_MS: i64 = 24 * 60 * 60 * 1000;
+/// A condition in words without a date is looked at again so long after the
+/// last change of its item.
+pub const LOOK_AGAIN_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// Who writes the letters about due items.
 pub(super) const HERDER: &str = "herder";
 
@@ -57,6 +60,20 @@ fn changed_ms(task: &Task) -> Option<i64> {
     task.goal.at.as_deref().and_then(parse_due)
 }
 
+/// When the planner looks again at an item put off `until` a condition: on
+/// its date when that was set after its last change, else a week after that
+/// change. `None`: it has no condition.
+pub fn look_at(task: &Task) -> Option<i64> {
+    task.until.as_deref().map(str::trim).filter(|until| !until.is_empty())?;
+    let changed = changed_ms(task).unwrap_or_default();
+    Some(due_ms(task).filter(|due| *due > changed).unwrap_or(changed + LOOK_AGAIN_MS))
+}
+
+/// Put off, by a date or a condition, and its time has not come.
+pub fn waits_for_time(task: &Task, now_ms: i64) -> bool {
+    look_at(task).map_or_else(|| due_ms(task).is_some_and(|due| due > now_ms), |at| at > now_ms)
+}
+
 /// How long nobody changed it; a time that cannot be read takes the item from
 /// nobody.
 pub fn quiet_for(task: &Task, now_ms: i64) -> i64 {
@@ -83,6 +100,10 @@ pub(super) fn leaf(channel: &Channel, task: &Task, now_ms: i64) -> Standing {
         GoalState::Blocked => Standing::Waits,
         GoalState::Active if quiet_for(task, now_ms) >= HOLD_MS => Standing::Free,
         GoalState::Active => Standing::Held,
+        // A condition no clock can see: its planner looks again, nobody starts it.
+        GoalState::Open if look_at(task).is_some() => {
+            if look_at(task).is_some_and(|at| at > now_ms) { Standing::Later } else { Standing::Decide }
+        }
         GoalState::Open => match due_ms(task) {
             Some(due) if due > now_ms => Standing::Later,
             _ if !unmet(channel, task).is_empty() => Standing::After,

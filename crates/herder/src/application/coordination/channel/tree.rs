@@ -4,7 +4,7 @@
 //! unknown parent or a circle holds nothing: a mistake in the plan must not
 //! stop the work.
 
-use super::deferred::{Standing, leaf, parse_due};
+use super::deferred::{Standing, leaf, look_at, parse_due, waits_for_time};
 use super::goal::GoalState;
 use super::model::Channel;
 use super::plan::Gain;
@@ -22,6 +22,7 @@ pub const NOTHING_UNDER: &str = "nothing under it yet";
 pub const ALL_CLOSED: &str = "all under it closed";
 pub const ALL_STUCK: &str = "everything under it stuck";
 pub const QUIET: &str = "nothing below changed for a day";
+pub const CONDITION: &str = "its condition is due for a look";
 
 /// What an open branch needs now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,7 +176,8 @@ fn stuck_or_deciding(channel: &Channel, child: &Task, now_ms: i64) -> (bool, boo
         let need = need(channel, child, now_ms);
         return (need == Need::Owner, matches!(need, Need::Decide { .. }));
     }
-    (leaf(channel, child, now_ms) == Standing::Waits, false)
+    let standing = leaf(channel, child, now_ms);
+    (standing == Standing::Waits, standing == Standing::Decide)
 }
 
 /// What a branch needs: see docs/goal-tree.md, "What runs by itself". A
@@ -190,12 +192,15 @@ pub fn need(channel: &Channel, task: &Task, now_ms: i64) -> Need {
     if task.needs_owner {
         return Need::Owner;
     }
+    if let Some(at) = look_at(task) {
+        return if at > now_ms { Need::Later } else { Need::Decide { reason: CONDITION } };
+    }
     if ms(&task.due).is_some_and(|due| due > now_ms) {
         return Need::Later;
     }
     let under = children(channel, task);
     let open: Vec<&Task> = under.iter().copied().filter(|child| child.goal.state.open()).collect();
-    if !open.is_empty() && open.iter().all(|child| ms(&child.due).is_some_and(|due| due > now_ms)) {
+    if !open.is_empty() && open.iter().all(|child| waits_for_time(child, now_ms)) {
         return Need::Moving;
     }
     let mut last_below = under.iter().filter_map(|child| ms(&child.goal.at)).max();
@@ -311,6 +316,36 @@ fn unplaced(channel: &Channel, task: &Task) -> Option<String> {
         .collect();
     let named = if directions.is_empty() { "none open yet".to_owned() } else { directions.join("; ") };
     Some(format!("This topic has a goal; set parent to the direction this item serves. Open directions: {named}."))
+}
+
+fn live(channel: &Channel, task: &Task) -> bool {
+    task.goal.state.open() && !cancelled(channel, task)
+}
+
+/// What an agent new to a topic with a goal is told, in two lines: the goal,
+/// and the direction its own items serve, or the open directions when none.
+pub fn orientation(channel: &Channel, me: &str) -> Option<String> {
+    let level = |task: &Task, word: &str| given(&task.level) == Some(word);
+    let mine: Vec<&Task> = channel.tasks.values().filter(|task| live(channel, task) && task.assignee.as_deref() == Some(me)).collect();
+    let served = |word: &str| {
+        mine.iter().find_map(|task| path(channel, task).into_iter().chain([*task]).rev().find(|above| level(*above, word)))
+    };
+    let goal = served("goal").or_else(|| channel.tasks.values().find(|task| live(channel, task) && level(*task, "goal")))?;
+    let first = format!("Goal of this topic: {}: {}", goal.id, first_line(&goal.goal.text));
+    let second = match served("direction") {
+        Some(direction) => format!("Your items serve {}: {}", direction.id, first_line(&direction.goal.text)),
+        None => {
+            let open: Vec<&str> = channel.tasks.values()
+                .filter(|task| live(channel, task) && level(*task, "direction"))
+                .take(MAX_NAMED).map(|task| task.id.as_str()).collect();
+            if open.is_empty() {
+                "No open directions yet; file items under the goal.".to_owned()
+            } else {
+                format!("Open directions: {}. File your items with parent set to the one they serve.", open.join(", "))
+            }
+        }
+    };
+    Some(format!("{first}\n{second}"))
 }
 
 #[cfg(test)]

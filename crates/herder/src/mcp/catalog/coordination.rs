@@ -382,6 +382,11 @@ pub(super) struct GoalSet {
     /// then its assignee gets a letter with their results. Name only items
     /// whose result it needs or that touch the same files.
     after: Option<Vec<String>>,
+    /// Shared item put off until a condition in words that no clock can see,
+    /// e.g. `when there are more limits`; give the reason in note. The planner
+    /// of its branch looks at it again on due, or a week after its last
+    /// change. Empty string: no condition.
+    until: Option<String>,
     /// Shared item: S routine, M clear but real work, L hard or unclear.
     /// Join jobs of a few minutes into one item: every worker pays for its start.
     size: Option<GoalSize>,
@@ -496,6 +501,9 @@ struct ProgressShow {
 #[allow(dead_code)]
 pub(super) struct GoalList {
     topic: Option<String>,
+    /// Your member name: the first time in a topic with a goal, `tree` says
+    /// the goal and the direction your items serve.
+    me: Option<String>,
     cwd: Option<String>,
     /// Also done and cancelled goals.
     all: Option<bool>,
