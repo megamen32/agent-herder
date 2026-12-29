@@ -31,15 +31,15 @@ export function activitySummary(parts: SessionMessagePart[], elapsedMs = 0) {
   return `Сделал ${count} ${noun}` + (elapsedMs >= 60000 ? ` · ${Math.floor(elapsedMs/60000)} мин` : '');
 }
 
-export function ChatRead({retry}: {retry:()=>void}) {
+export function ChatRead({failure, retry}: {failure?:string; retry:()=>void}) {
   const [slow,setSlow] = React.useState(false);
   const [attempt,restart] = React.useReducer(n=>n+1,0);
   React.useEffect(()=>{
     const timer = window.setTimeout(()=>setSlow(true),10000);
     return ()=>window.clearTimeout(timer);
   },[attempt]);
-  return slow ? <div className="chat-notice" role="status">
-    Чат загружается дольше обычного. <button className="quiet-button" type="button" onClick={()=>{setSlow(false);restart();retry();}}>Повторить</button>
+  return failure || slow ? <div className="chat-notice" role="status">
+    {failure || 'Чат загружается дольше обычного.'} <button className="quiet-button" type="button" onClick={()=>{setSlow(false);restart();retry();}}>Повторить</button>
   </div> : <div className="chat-placeholder" role="status" aria-label="Загружаем переписку"><i/><i/><i/><i/><i/></div>;
 }
 
