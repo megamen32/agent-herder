@@ -104,10 +104,15 @@ async fn fake_claude_gets_one_copy() {
                 .unwrap();
             while waker.settle(&store).await.unwrap() {}
         }
-        assert_eq!(sent.lock().unwrap().len(), old, "{outcome}");
+        // A wake whose outcome is unknown is also told to the writer of the letter.
+        let (writer, reader): (Vec<Value>, Vec<Value>) =
+            sent.lock().unwrap().drain(..).partition(|wake| wake["session_ref"] == "session:a");
+        assert_eq!(reader.len(), old, "{outcome}");
         if old == 1 {
-            assert_eq!(sent.lock().unwrap()[0], baseline);
+            assert_eq!(reader[0], baseline);
         }
+        assert_eq!(writer.len(), usize::from(outcome == "unknown"), "{outcome}: {writer:?}");
+        assert!(writer.iter().all(|wake| wake["message"].as_str().unwrap().contains("unconfirmed")), "{writer:?}");
         if outcome == "unknown" {
             let alerts = store
                 .read(&store.topic_path("agent-herder").unwrap())
@@ -129,7 +134,7 @@ async fn fake_claude_gets_one_copy() {
         }
         let file = std::fs::read_to_string(store.topic_path("t").unwrap()).unwrap();
         assert_eq!(
-            file.lines().filter(|l| l.contains("handover")).count(),
+            file.lines().filter(|l| l.contains("handover") && l.contains(r#""from":"b""#)).count(),
             fresh
         );
         assert!(!file.contains("private summary"));
