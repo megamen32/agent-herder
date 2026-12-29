@@ -4,10 +4,10 @@ use herder::application::coordination::{
     mailbox_wake,
 };
 use herder_http::mailbox::{
+    experiment::{remember, Trial},
     LimitRead, Waker,
-    experiment::{Trial, remember},
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
 /// The chat is as the last observation says.
@@ -299,8 +299,16 @@ fn handover_batches_old_letters_once_and_keeps_today_separate() {
     for seq in 0..25 {
         raw.push(json!({"from":format!("writer-{seq}"),"to":["old"],"tag":"important","text":format!("old-{seq}"),"at":old}));
     }
-    raw.push(json!({"from":"writer-today","to":["old"],"tag":"important","text":"today","at":today}));
-    fs::write(&path, raw.into_iter().map(|line| format!("{line}\n")).collect::<String>()).unwrap();
+    raw.push(
+        json!({"from":"writer-today","to":["old"],"tag":"important","text":"today","at":today}),
+    );
+    fs::write(
+        &path,
+        raw.into_iter()
+            .map(|line| format!("{line}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
 
     let channel = store.read(&path).unwrap();
     let letters = channel
@@ -318,7 +326,10 @@ fn handover_batches_old_letters_once_and_keeps_today_separate() {
         roles: vec![],
         waits: None,
         asks: vec![],
-        finished: Some(Finished { lead: Some("lead".into()), lead_is: Some("session:lead".into()) }),
+        finished: Some(Finished {
+            lead: Some("lead".into()),
+            lead_is: Some("session:lead".into()),
+        }),
     };
     let ctx = Context {
         now_ms: NOW,
@@ -335,10 +346,21 @@ fn handover_batches_old_letters_once_and_keeps_today_separate() {
     assert!(handover::send(&store, "t", &wake, &ctx).unwrap());
     let first = fs::read_to_string(&path).unwrap();
     let first_channel = store.read(&path).unwrap();
-    let handed = first_channel.posts.iter().filter(|post| post.via.as_deref() == Some(handover::VIA)).collect::<Vec<_>>();
+    let handed = first_channel
+        .posts
+        .iter()
+        .filter(|post| post.via.as_deref() == Some(handover::VIA))
+        .collect::<Vec<_>>();
     assert_eq!(handed.len(), 2, "{first}");
-    assert_eq!(handed[0].tag.as_ref().map(|tag| tag.as_str()), Some("report"));
-    assert!(handed[0].text.contains("#3") && handed[0].text.contains("#27") && handed[0].text.contains("mailbox_read"));
+    assert_eq!(
+        handed[0].tag.as_ref().map(|tag| tag.as_str()),
+        Some("report")
+    );
+    assert!(
+        handed[0].text.contains("#3")
+            && handed[0].text.contains("#27")
+            && handed[0].text.contains("mailbox_read")
+    );
     assert_eq!(handed[1].text, "old has finished its work and sleeps, so this letter comes to you, who lead it now. Answer writer-today yourself, or do what it asks. Only if nobody but old can know it, ask old: a question to it with replyTo set to this letter wakes it. Letter #28:\ntoday");
 
     assert!(handover::send(&store, "t", &wake, &ctx).unwrap());
