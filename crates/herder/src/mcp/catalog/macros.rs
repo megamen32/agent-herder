@@ -55,6 +55,10 @@ macro_rules! catalog {
             {
                 fields.retain(|key, value| !(value.is_null() && matches!(key.as_str(), "session_ref" | "around")));
             }
+            if let Some((joined_name, joined_input)) = joined(name, &input) {
+                name = joined_name;
+                input = joined_input;
+            }
             name = narrowed(name, &input);
             let flat_row = flat(name);
             let flat_envelope = flat_row.is_some_and(|row| row.tool == "deliver" && row.action.is_none());

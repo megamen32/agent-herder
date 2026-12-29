@@ -90,7 +90,7 @@ async fn panel_list_does_not_exhaust_node_for_unrelated_reads() {
         .route(
             "/ordinary",
             get(|State(panel): State<Panel>| async move {
-                match panel.call("discover_projects", json!({})).await {
+                match panel.call("discover_instances", json!({"kind":"projects"})).await {
                     Ok(v) => (StatusCode::OK, Json(v)),
                     Err(e) => e,
                 }

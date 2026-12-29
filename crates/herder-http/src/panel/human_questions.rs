@@ -45,7 +45,7 @@ async fn snapshot(panel: &Panel) -> Result<Value, Error> {
         (source,source.server.panel_claude_questions(source.instance.clone(),source.host.clone(),source.harness.clone()).await)
     }));
     let workflows = panel.call("workflow_runs",json!({"state":"waiting","limit":500}));
-    let goals=panel.call("goal_list",json!({}));
+    let goals=panel.call("goal_list",json!({"brief":false}));
     let (ordinary,workflows,codex,claude,goals,forms) = tokio::join!(ordinary,workflows,codex,claude,goals,forms::list(&sources));
     let mut failed=BTreeSet::<String>::new();
     let mut covered=BTreeMap::new();
@@ -268,7 +268,7 @@ fn answer_arguments(answer: Answer) -> Result<Value, Error> {
     if answer.run_id.trim().is_empty() || answer.run_id.len()>256 || answer.question_id.trim().is_empty()
         || answer.question_id.len()>256 || answer.text.trim().is_empty() || answer.text.len()>4096
     { return Err(error(StatusCode::BAD_REQUEST,"invalid_human_question_answer")); }
-    Ok(json!({"run_id":answer.run_id,"question_id":answer.question_id,"text":answer.text}))
+    Ok(json!({"run_id":answer.run_id,"question_id":answer.question_id,"answer":answer.text}))
 }
 
 async fn read(State(panel):State<Panel>) -> Result<Json<Value>,Error> { pending(&panel).await.map(Json) }
@@ -276,7 +276,7 @@ async fn workflow_answer(State(panel):State<Panel>,Json(answer):Json<Answer>) ->
     let arguments=answer_arguments(answer)?;
     // The existing application verifies the caller, run affinity, pending
     // question id and exact child delivery/native form; no second route.
-    panel.call("workflow_answer",arguments).await?;
+    panel.call("workflow_resume",arguments).await?;
     Ok(Json(json!({"ok":true})))
 }
 pub(super) fn routes()->Router<Panel> {
@@ -307,7 +307,7 @@ mod tests {
         assert_eq!(rows[0]["id"],"workflow:r:q1");
         assert_eq!(rows[0]["native_form"],true);
         assert_eq!(answer_arguments(Answer{run_id:"r".into(),question_id:"q1".into(),text:"A".into()}).unwrap(),
-            json!({"run_id":"r","question_id":"q1","text":"A"}));
+            json!({"run_id":"r","question_id":"q1","answer":"A"}));
         assert!(serde_json::from_value::<Answer>(json!({"run_id":"r","question_id":"q1","text":"A","kind":"secret"})).is_err());
     }
 }

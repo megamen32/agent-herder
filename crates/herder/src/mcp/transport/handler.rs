@@ -92,12 +92,9 @@ fn deprecated_result(
     deprecated: Option<serde_json::Value>,
 ) -> CallToolResult {
     if let Some(deprecated) = deprecated
-        && let Some(value) = result
-            .structured_content
-            .as_mut()
-            .and_then(|value| value.as_object_mut())
+        && let Some(value) = result.structured_content.as_mut()
     {
-        value.insert("deprecated".into(), deprecated);
+        catalog::with_deprecation(value, &deprecated);
     }
     result
 }
@@ -216,10 +213,10 @@ impl ServerHandler for NativeServer {
                     catalog::DispatchError::InvalidArguments(message) => message,
                     _ => "unclassified action".to_owned(),
                 };
-                return Ok(CallToolResult::structured_error(json!({
+                let result = CallToolResult::structured_error(json!({
                     "code":"invalid_arguments","effect":"none","message":detail
-                }))
-                .into());
+                }));
+                return Ok(deprecated_result(result, deprecated).into());
             }
         };
         if let catalog::Request::Sessions(catalog::Sessions::List { panel_snapshot, .. }) = &mut parsed.request {
@@ -261,7 +258,8 @@ impl ServerHandler for NativeServer {
             if parsed.access == catalog::Access::Mutate
                 && !matches!(server.identity.caller(), Caller::Principal(_))
             {
-                return Ok(CallToolResult::structured_error(json!({"code":"unsupported", "effect":"none", "message":"operation is not connected"})).into());
+                let result = CallToolResult::structured_error(json!({"code":"unsupported", "effect":"none", "message":"operation is not connected"}));
+                return Ok(deprecated_result(result, deprecated).into());
             }
             let read = parsed.access == catalog::Access::Read;
             let result = tokio::select! {
@@ -280,9 +278,9 @@ impl ServerHandler for NativeServer {
                 return Ok(deprecated_result(result, deprecated).into());
             }
         }
-        Ok(CallToolResult::structured_error(
+        let result = CallToolResult::structured_error(
             json!({"code":"unsupported", "effect":"none", "message":"operation is not connected"}),
-        )
-        .into())
+        );
+        Ok(deprecated_result(result, deprecated).into())
     }
 }

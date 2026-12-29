@@ -6,6 +6,7 @@
 
 mod archive;
 mod helpers;
+pub mod listing;
 mod mcp;
 mod ops;
 mod registry;
@@ -23,7 +24,7 @@ mod store_cache_tests;
 mod tests;
 
 pub(crate) use archive::Newest;
-pub use mcp::listed;
+pub use listing::listed;
 pub use registry::JobRegistry;
 pub use types::{JobRecord, JobState};
 pub(crate) use types::publication_unconfirmed;

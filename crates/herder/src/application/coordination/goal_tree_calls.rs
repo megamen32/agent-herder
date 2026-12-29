@@ -124,3 +124,23 @@ fn a_newcomer_gets_the_goal_and_its_direction_once() {
     assert!(run("goal_list", json!({"me":"c"}))["tree"].is_null());
     assert!(run("goal_list", json!({}))["tree"].is_null(), "nobody named, nobody told");
 }
+
+#[test]
+fn goal_list_without_a_topic_answers_under_20_kb_and_everything_on_demand() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let long = "x".repeat(400);
+    for t in 0..12 {
+        let topic = format!("topic-{t}");
+        for i in 0..150 {
+            let args = json!({"topic":topic,"me":"a","id":format!("i{i}"),"text":format!("{long} {i}"),"state":"open"});
+            call(&store, "goal_set", args, &ctx(&format!("{t}-{i}"))).unwrap();
+        }
+    }
+    let brief = call(&store, "goal_list", json!({}), &ctx("read")).unwrap().to_string();
+    assert!(brief.len() < 20 * 1024, "{} bytes", brief.len());
+    let all = call(&store, "goal_list", json!({"brief": false}), &ctx("read")).unwrap();
+    assert_eq!(all["tasks"].as_array().unwrap().len(), 12 * 150);
+    let one = call(&store, "goal_list", json!({"topic":"topic-3"}), &ctx("read")).unwrap();
+    assert_eq!(one["tasks"].as_array().unwrap().len(), 150);
+}

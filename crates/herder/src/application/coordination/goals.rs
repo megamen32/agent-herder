@@ -96,7 +96,8 @@ struct ListArgs {
     /// The calling workflow follows the PR checks itself, so workers may answer
     /// the PR address instead of waiting for CI.
     follows_checks: Option<bool>,
-    /// Branches only, in brief (goal_brief.rs).
+    /// Branches only, in brief (goal_brief.rs). Without a topic this is the
+    /// default; `false` asks for every item of every topic.
     brief: Option<bool>,
     /// One item of the topic with its path and children.
     id: Option<String>,
@@ -461,7 +462,8 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
         "goal_list" => {
             let args: ListArgs = decode(args)?;
             let picked = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?;
-            if args.id.is_some() || args.brief == Some(true) {
+            let asks = args.start.is_some() || args.hand.is_some() || args.watch.is_some();
+            if super::goal_brief::wants_brief(picked.is_some(), args.id.is_some(), args.brief, asks) {
                 return super::goal_brief::read(store, picked.as_deref(), args.id.as_deref(), ctx.now_ms);
             }
             let folders = hand_out::Folders::default();

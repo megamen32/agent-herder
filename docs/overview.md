@@ -34,22 +34,22 @@ Herder (BezHarness, репозиторий `agent-herder`) видит сесси
 
 | Группа | Инструменты |
 | --- | --- |
-| Что есть вокруг | `discover_nodes`, `discover_instances`, `discover_models`, `discover_projects`, `discover_model_quotas`, `extension_list` (подключённые MCP и скиллы), `extension_set` (подключить или отключить их; OpenCode, ChatGPT, Codex и ZCode — у Codex и ZCode правятся их собственные файлы пользователя и проекта), `account_list` |
-| Найти и прочитать сессию | `session_list`, `session_inventory`, `session_status`, `session_messages`, `session_last_assistant`, `session_attachment`, `session_context`, `session_resolve`, `session_export`, `search_sessions` (по названию), `search_transcripts` (по тексту; с `session_ref` внутри одной сессии; с `from`/`to` — кто и что делал в эти часы) |
-| Создать и вести сессию | `session_create`, `session_create_cloud`, `session_register`, `session_set_settings`, `session_set_workspace`, `session_stop`, `session_resume`, `session_archive`, `session_unarchive` |
+| Что есть вокруг | `discover_instances` (с kind: nodes — узлы, projects — проекты), `discover_models`, `discover_model_quotas`, `extension_list` (подключённые MCP и скиллы), `extension_set` (подключить или отключить их; OpenCode, ChatGPT, Codex и ZCode — у Codex и ZCode правятся их собственные файлы пользователя и проекта), `account_list` |
+| Найти и прочитать сессию | `session_list`, `session_inventory`, `session_status`, `session_messages` (с last_assistant: true — только последний ответ), `session_attachment`, `session_context`, `session_resolve`, `session_export`, `search_sessions` (по названию), `search_transcripts` (по тексту; с `session_ref` внутри одной сессии; с `from`/`to` — кто и что делал в эти часы) |
+| Создать и вести сессию | `session_create`, `session_create_cloud`, `session_register`, `session_set_settings`, `session_set_workspace`, `session_stop`, `session_resume`, `session_archive` (с archived: false — вернуть из архива) |
 | Написать | `deliver_message`, `deliver_receipt` |
 | Дождаться | `wait_register` (разбудить потом), `wait_await` (ждать сейчас) |
-| Правила пробуждений | `automation_list`, `automation_get`, `automation_create`, `automation_update`, `automation_pause`, `automation_delete`, `automation_cancel_execution` |
-| Следить | `watch_list`, `watch_status`, `watch_pin`, `watch_unpin`, `watch_mark_reported` |
-| Workflow: сценарии | `workflow_list`, `workflow_get`, `workflow_save`, `workflow_delete`, `workflow_revisions`, `workflow_block_list`, `workflow_block_get`, `workflow_block_save` |
-| Workflow: запуски | `workflow_run`, `workflow_runs`, `workflow_status`, `workflow_cancel`, `workflow_resume`, `workflow_answer`, `workflow_artifact`, `workflow_automations`, `workflow_automation_update`, `workflow_state_list`, `workflow_state_set`, `workflow_state_delete` |
-| Фоновые задания | `job_list`, `job_get`, `job_cancel` |
-| Почта, цели, память | `mailbox_read`, `mailbox_post`, `mailbox_list`, `mailbox_join`, `mailbox_share`, `mailbox_invite`, `goal_set`, `goal_list`, `progress_show` (окошко с прогрессом прямо в чате), `project_memory_read`, `project_memory_write` |
+| Следить | `watch_status` (что требует внимания: зависшие, квоты) |
+| Workflow: сценарии | `workflow_list`, `workflow_get` (с show: revisions или automations — версии или правила), `workflow_save`, `workflow_delete`; блоки — те же инструменты с kind: block |
+| Workflow: запуски | `workflow_run`, `workflow_runs` (с jobs: true — фоновые задания, коротко), `workflow_status`, `workflow_cancel` (оба с job_id — для задания), `workflow_resume` (с answer — ответить на вопрос запуска), `workflow_artifact`, `workflow_automation_update`, `workflow_state_list`, `workflow_state_set` (с delete: true — удалить) |
+| Почта, цели, память | `mailbox_read`, `mailbox_post`, `mailbox_list`, `mailbox_join`, `mailbox_share` (без topic — ссылка, чтобы создать тему), `goal_set`, `goal_list` (без темы — краткий вид), `progress_show` (окошко с прогрессом прямо в чате), `project_memory_read`, `project_memory_write` |
 | Общие ресурсы | `resource_acquire` (занять, продлить, встать в очередь), `resource_status` (посмотреть, что есть и кем занято), `resource_lease_release` (освободить, выйти из очереди) |
 | Человек | `human_request_create`, `human_request_get`, `human_request_resolve`, `human_request_resolve_interactive`, `permission_get`, `permission_respond` |
 | Настройки | `config_get`, `config_set` |
 
 Тест каталога сверяет эту таблицу с кодом: новый инструмент без строки здесь не пройдёт CI.
+
+Старые имена (объединённые с соседями, правила `automation_*`, наблюдение за сессиями) убраны из списка в январе 2027: до 5 апреля 2027 они ещё отвечают и называют замену в поле `deprecated`. Таблица замен — в коде, `crates/herder/src/mcp/catalog/flat_rows_retired.rs`.
 
 ### План из общих дел
 
