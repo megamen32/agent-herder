@@ -12,6 +12,8 @@ import sys
 PATHS = ("crates/", "tests/native/", "integrations/chrome/", "deploy/fleet/owner-bootstrap/",
          "acceptance/native/")
 FILES = (".github/workflows/fleet-session-browser.yml",)
+# Stands of the static UI: only the light permission-ui lane runs them, no native owner is built for them.
+STATIC_UI = "tests/native/web_ui_"
 FORCE_LABEL = "full-ci"
 
 # This static UI fixture needs only Node and Chromium, not the native recovery
@@ -49,7 +51,7 @@ def permission_needed(changed_files, labels) -> bool:
 def needed(changed_files, labels) -> bool:
     if FORCE_LABEL in labels:
         return True
-    return any(f.startswith(PATHS) or f in FILES for f in changed_files)
+    return any((f.startswith(PATHS) and not f.startswith(STATIC_UI)) or f in FILES for f in changed_files)
 
 
 def main(argv) -> int:
