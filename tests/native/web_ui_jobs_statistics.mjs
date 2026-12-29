@@ -176,7 +176,7 @@ try {
     const beforeTerminal=reads,beforeWrites=cancels.length;
     await refresh.click();
     const completed=jobsPage.locator('.scheduled-history');
-    await completed.getByText('Выполнено · последние 1',{exact:true}).waitFor();
+    await completed.getByText('Выполнено · 1',{exact:true}).waitFor();
     await completed.locator('summary').click();
     await completed.getByText('new refresh',{exact:true}).waitFor();
     const terminalWarnings=await warnings();
@@ -212,14 +212,17 @@ try {
       });
       await page.goto(origin+'/?page=jobs');const card=page.locator('.scheduled-task-card').filter({hasText:task.id});
       await card.getByText('запланировано',{exact:true}).waitFor();await card.getByRole('button',{name:'Отменить',exact:true}).click();
-      if(mode==='healthy')await card.getByText('отменено',{exact:true}).waitFor();else await page.locator('.scheduled-tasks-error,.scheduled-tasks-warning').first().waitFor();
+      if(mode!=='healthy')await page.locator('.scheduled-tasks-error,.scheduled-tasks-warning').first().waitFor();
+      if(mode!=='refused'){await page.locator('.scheduled-history > summary').click();await card.getByText('отменено',{exact:true}).waitFor();}
       await page.waitForFunction(()=>![...document.querySelectorAll('.scheduled-task-card button')].some(button=>button.textContent==='Сохраняю…'));
-      scheduled.push({mode,state:await card.locator('.job-state').textContent(),cancel:await card.getByRole('button',{name:'Отменить',exact:true}).count(),receiptError:(await page.locator('.scheduled-tasks-error').allTextContents()).join(''),unknown:(await page.locator('.scheduled-tasks-warning').allTextContents()).join(' ').includes('Исход неизвестен'),refused:(await page.locator('.scheduled-tasks-warning').allTextContents()).join(' ').includes('schedule_changed'),reads,posts,otherWrites});
+      const warning=(await page.locator('.scheduled-tasks-warning').allTextContents()).join(' ');
+      assert.doesNotMatch(warning,/schedule_changed|wait-rule:/);
+      scheduled.push({mode,state:await card.locator('.state').textContent(),cancel:await card.getByRole('button',{name:'Отменить',exact:true}).count(),receiptError:(await page.locator('.scheduled-tasks-error').allTextContents()).join(''),unknown:warning.includes('Не удалось подтвердить остановку'),refused:warning.includes('Задача уже изменилась'),reads,posts,otherWrites});
     }finally{await page.close();}
   }
   console.log('scheduled cancellation receipt fixture',JSON.stringify(scheduled));
   const expectedScheduled=[
-    {mode:'receipt-read-failed',state:'отменено',cancel:0,receiptError:'Synthetic schedule list unavailable',unknown:false,refused:false,reads:2,posts:[{action:'cancel'}],otherWrites:[]},
+    {mode:'receipt-read-failed',state:'отменено',cancel:0,receiptError:'Расписание сейчас недоступно. Попробуйте обновить список.',unknown:false,refused:false,reads:2,posts:[{action:'cancel'}],otherWrites:[]},
     {mode:'healthy',state:'отменено',cancel:0,receiptError:'',unknown:false,refused:false,reads:2,posts:[{action:'cancel'}],otherWrites:[]},
     {mode:'refused',state:'запланировано',cancel:1,receiptError:'',unknown:false,refused:true,reads:1,posts:[{action:'cancel'}],otherWrites:[]},
   ];
@@ -257,9 +260,9 @@ try {
       const warning=()=>page.locator('.scheduled-tasks-warning').allTextContents().then(rows=>rows.join(' '));
       const settle=()=>page.waitForFunction(()=>![...document.querySelectorAll('.scheduled-task-card button')].some(button=>button.textContent==='Сохраняю…'));
       if(mode==='stale-read'){
-        await page.getByRole('button',{name:'Обновить расписание'}).click();await started;await button.click();await card.getByText('отменено',{exact:true}).waitFor();
+        await page.getByRole('button',{name:'Обновить расписание'}).click();await started;await button.click();await page.locator('.scheduled-history > summary').click();await card.getByText('отменено',{exact:true}).waitFor();
         const late=page.waitForResponse(res=>new URL(res.url()).pathname==='/api/scheduled-tasks');releaseOld();await late;await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
-        more.push({mode,state:await card.locator('.job-state').textContent(),cancel:await button.count(),posts,reads});
+        more.push({mode,state:await card.locator('.state').textContent(),cancel:await button.count(),posts,reads});
       }else if(mode==='same-tick'){
         await page.locator('.scheduled-tasks-list').evaluate(list=>{const buttons=list.querySelectorAll('button.danger-button');buttons[0].click();buttons[0].click();buttons[1].click();});
         await page.waitForTimeout(100);const admitted=posts.slice();releaseB();await page.waitForTimeout(150);
@@ -268,9 +271,9 @@ try {
         await button.click();await settle();
         if(mode==='poll-failure'){
           const polled=page.waitForResponse(res=>new URL(res.url()).pathname==='/api/scheduled-tasks');await page.clock.fastForward(15000);await polled;await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
-          const afterPoll=(await warning()).includes(a.id)&&(await warning()).includes('Исход неизвестен');ended=true;await page.getByRole('button',{name:'Обновить расписание'}).click();await card.getByText('отменено',{exact:true}).waitFor();
-          more.push({mode,afterPoll,terminalWarning:(await warning()).includes(a.id),posts,reads});
-        }else more.push({mode,state:await card.locator('.job-state').textContent(),unknown:(await warning()).includes(a.id)&&(await warning()).includes('Исход неизвестен'),posts,reads});
+          const afterPoll=(await warning()).includes(a.message)&&(await warning()).includes('Не удалось подтвердить остановку');ended=true;await page.getByRole('button',{name:'Обновить расписание'}).click();await page.locator('.scheduled-history > summary').click();await card.getByText('отменено',{exact:true}).waitFor();
+          more.push({mode,afterPoll,terminalWarning:Boolean(await warning()),posts,reads});
+        }else more.push({mode,state:await card.locator('.state').textContent(),unknown:(await warning()).includes(a.message)&&(await warning()).includes('Не удалось подтвердить остановку'),posts,reads});
       }
     }finally{releaseOld();releaseA();releaseB();await page.close();}
   }
@@ -308,7 +311,7 @@ try {
       });
       await page.goto(origin+'/?page=jobs');const refresh=page.getByRole('button',{name:'Обновить расписание'});await refresh.waitFor();
       const settled=()=>page.waitForFunction(()=>{const button=document.querySelector('button[aria-label="Обновить расписание"]');return button&&!button.disabled;});
-      const snapshot=async()=>({empty:await page.getByText('Запланированных задач нет.',{exact:true}).count(),row:await page.locator('.scheduled-task-card').filter({hasText:task.id}).count(),error:(await page.locator('.scheduled-tasks-error').allTextContents()).join(''),partial:await page.getByText(/Источник fixture недоступен/).count()});
+      const snapshot=async()=>({empty:await page.getByText('Нет задач, которые запустятся сами.',{exact:true}).count(),row:await page.locator('.scheduled-task-card').filter({hasText:task.id}).count(),error:(await page.locator('.scheduled-tasks-error').allTextContents()).join(''),partial:await page.getByText(/Не удалось получить часть расписания/).count()});
       await settled();const snapshots=[await snapshot()];
       if(mode==='malformed-after-row')for(let n=0;n<2;n++){const response=page.waitForResponse(res=>new URL(res.url()).pathname==='/api/scheduled-tasks');await refresh.click();await response;await settled();snapshots.push(await snapshot());}
       coverage.push({mode,snapshots,reads,writes});
@@ -316,9 +319,9 @@ try {
   }
   console.log('scheduled list coverage fixture',JSON.stringify(coverage));
   assert.deepEqual(coverage,[
-    {mode:'initial-failed',snapshots:[{empty:0,row:0,error:'Synthetic schedule unavailable',partial:0}],reads:1,writes:[]},
+    {mode:'initial-failed',snapshots:[{empty:0,row:0,error:'Расписание сейчас недоступно. Попробуйте обновить список.',partial:0}],reads:1,writes:[]},
     {mode:'healthy-empty',snapshots:[{empty:1,row:0,error:'',partial:0}],reads:1,writes:[]},
     {mode:'partial-empty',snapshots:[{empty:0,row:0,error:'',partial:1}],reads:1,writes:[]},
-    {mode:'malformed-after-row',snapshots:[{empty:0,row:1,error:'',partial:0},...Array(2).fill({empty:0,row:1,error:'Не удалось прочитать расписания: некорректный ответ.',partial:0})],reads:3,writes:[]},
+    {mode:'malformed-after-row',snapshots:[{empty:0,row:1,error:'',partial:0},...Array(2).fill({empty:0,row:1,error:'Расписание сейчас недоступно. Попробуйте обновить список.',partial:0})],reads:3,writes:[]},
   ]);
 } finally { await browser.close(); }

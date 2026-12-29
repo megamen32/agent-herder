@@ -39,6 +39,9 @@ const stateLabels: Record<string, string> = {
   complete: "выключено",
   resumed: "выполнено",
   cancelled: "отменено",
+  confirmed: "подтверждено",
+  rejected: "отклонено",
+  failed: "не удалось выполнить",
   delivery_failed: "ошибка доставки",
   delivery_blocked: "доставка заблокирована",
 };
@@ -71,13 +74,20 @@ export function jobTaskName(task: Pick<HerderJob, "kind" | "statusMessage">): st
   if (description && !/^workflow\s+(completed|suspended|failed|waiting|running)$/iu.test(description)) return description;
   return kind === "workflow" ? "Фоновая задача" : kind.replace(/^./, (letter) => letter.toLocaleUpperCase("ru-RU"));
 }
-export function visibleCompletedJobs<T extends {state: string; updatedAt: string}>(jobs: readonly T[]): T[] {
+export function visibleCompletedJobs<T extends {state: string; updatedAt: string}>(jobs: readonly T[], all = false): T[] {
   return jobs.filter((job) => ["completed", "failed", "cancelled", "interrupted"].includes(job.state))
-    .slice().sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)).slice(0, 10);
+    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)).slice(0, all ? undefined : 10);
 }
-export function visibleScheduledHistory<T extends {state: string; createdAt: string | null; lastWakeAt: string | null}>(tasks: readonly T[]): T[] {
+export function visibleScheduledHistory<T extends {state: string; createdAt: string | null; lastWakeAt: string | null}>(tasks: readonly T[], all = false): T[] {
   return tasks.filter((task) => scheduledTerminalStates.includes(task.state))
-    .slice().sort((a, b) => Date.parse(b.lastWakeAt || b.createdAt || "") - Date.parse(a.lastWakeAt || a.createdAt || "")).slice(0, 10);
+    .sort((a, b) => Date.parse(b.lastWakeAt || b.createdAt || "") - Date.parse(a.lastWakeAt || a.createdAt || "")).slice(0, all ? undefined : 10);
+}
+function History<T>({items, render}: {items: T[]; render: (item: T) => React.ReactNode}) {
+  const [all, showAll] = React.useState(false);
+  return items.length ? <details className="scheduled-history"><summary>Выполнено · {items.length}</summary>
+    <div className="rows">{items.slice(0, all ? undefined : 10).map(render)}</div>
+    {items.length > 10 && <button className="btn" onClick={() => showAll(!all)}>{all ? "Только последние 10" : "Показать все"}</button>}
+  </details> : null;
 }
 const knownScheduleRefusal = (status: number | undefined, detail: string) => status === 409 && ["schedule_changed", "schedule_not_cancellable"].includes(detail);
 export function scheduledCancellationMessage(task: ScheduledIdentity, status: number | undefined, detail: string): string {
@@ -127,7 +137,7 @@ export function ScheduledTasksPanel() {
     const rememberFailure = (status: number | undefined, detail: string) => setCancelErrors(current => {
       // A documented refusal now cannot resolve uncertainty from an earlier attempt.
       if (knownScheduleRefusal(status,detail) && current.has(key)) return current;
-      return new Map(current).set(key, scheduledCancellationMessage(task,status,detail));
+      return new Map(current).set(key, `${scheduledTaskName(task)}: ${scheduledCancellationMessage(task,status,detail)}`);
     });
     try {
       const response = await fetch("/api/scheduled-tasks/" + task.kind + "/" + encodeURIComponent(task.id), {
@@ -152,17 +162,17 @@ export function ScheduledTasksPanel() {
   };
 
   const pending = tasks.filter((task) => !scheduledTerminalStates.includes(task.state));
-  const history = visibleScheduledHistory(tasks);
+  const history = visibleScheduledHistory(tasks, true);
   return <section className="scheduled-tasks-panel card" aria-labelledby="scheduled-tasks-title">
     <div className="scheduled-tasks-heading">
       <div><h3 id="scheduled-tasks-title">Запустится само</h3></div>
       <button className="quiet-button" disabled={loading} onClick={() => void load()} aria-label="Обновить расписание">{loading ? "Читаю…" : "Обновить"}</button>
     </div>
-    {error && <div className="scheduled-tasks-error" role="alert">{error}</div>}
+    {error && <div className="scheduled-tasks-error notice wait" role="alert">{error}</div>}
     {visibleScheduledCancelWarnings(tasks,cancelErrors).map(warning => <div className="scheduled-tasks-warning" role="alert" key={warning}>{warning}</div>)}
-    {errors.length > 0 && <div className="notice wait">Не удалось получить часть расписания. Попробуйте обновить список.</div>}
+    {!error && errors.length > 0 && <div className="notice wait">Не удалось получить часть расписания. Попробуйте обновить список.</div>}
     {loading && tasks.length === 0 && <div className="scheduled-tasks-empty">Загружаю расписание…</div>}
-    {!loading && !error && pending.length === 0 && <div className="empty">Нет задач, которые запустятся сами.</div>}
+    {!loading && !error && !errors.length && pending.length === 0 && <div className="empty">Нет задач, которые запустятся сами.</div>}
     <div className="rows scheduled-tasks-list">
       {pending.map((task) => {
         const key = scheduleKey(task);
@@ -177,7 +187,11 @@ export function ScheduledTasksPanel() {
         </article>;
       })}
     </div>
-    {!!history.length && <details className="scheduled-history"><summary>Выполнено · последние {history.length}</summary><div className="rows">{history.map((task) => <div className="row" key={scheduleKey(task)}><strong>{scheduledTaskName(task)}</strong><span className="row-sub">{formatTime(task.lastWakeAt || task.createdAt)}</span></div>)}</div></details>}
+    <History items={history} render={task => <article className="scheduled-task-card row" key={scheduleKey(task)}>
+      <div className="row-top"><strong>{scheduledTaskName(task)}</strong><span className="state">{stateLabels[task.state]}</span></div>
+      <details className="settings-advanced"><summary>Подробности</summary>{task.reason && <p>{task.reason}</p>}<code>{task.id}</code></details>
+      <span className="row-sub">{formatTime(task.lastWakeAt || task.createdAt)}</span>
+    </article>} />
   </section>;
 }
 
@@ -274,7 +288,7 @@ export function JobsView({ jobs, loading, error, cancelWarnings = [], cancelling
   jobs: HerderJob[]; loading: boolean; error?: string; cancelWarnings?: readonly string[]; cancellingJobIds: ReadonlySet<string>; onRefresh: () => void; onCancel: (jobId: string) => void;
 }) {
   const activeJobs = jobs.filter((job) => ["queued", "running", "waiting"].includes(job.state));
-  const completedJobs = visibleCompletedJobs<HerderJob>(jobs);
+  const completedJobs = visibleCompletedJobs<HerderJob>(jobs, true);
   const renderJob = (job: HerderJob) => {
       const cancellable = job.state === "queued" || job.state === "running" || job.state === "waiting";
       const progress = Math.max(0, Math.min(1, job.progress ?? (job.state === "completed" ? 1 : 0)));
@@ -298,7 +312,7 @@ export function JobsView({ jobs, loading, error, cancelWarnings = [], cancelling
     {loading && jobs.length === 0 && <div className="statistics-loading"><div className="session-loading-orbit"><span /><span /><span /></div><strong>Загружаю задачи…</strong></div>}
     {!loading && !activeJobs.length && <div className="empty">Сейчас нет выполняющихся задач.</div>}
     <div className="jobs-list rows">{activeJobs.map(renderJob)}</div>
-    {!!completedJobs.length && <details className="scheduled-history"><summary>Выполнено · последние {completedJobs.length}</summary><div className="jobs-list rows">{completedJobs.map(renderJob)}</div>{jobs.filter((job) => ["completed", "failed", "cancelled", "interrupted"].includes(job.state)).length > completedJobs.length && <p>Показаны последние 10 задач.</p>}</details>}
+    <History items={completedJobs} render={renderJob} />
     </section>
   </div></div>;
 }
