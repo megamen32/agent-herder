@@ -1,6 +1,6 @@
 //! One serial indexing worker with default or explicitly approved limits.
 //! A configuration switch never grants source authority.
-use super::{indexing, migration_active, settings};
+use super::{indexing, migration_active, settings, worker_lock};
 use serde_json::Value;
 use std::{path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
 use tokio::time::{Instant, sleep};
@@ -99,19 +99,16 @@ impl Limiter {
     }
 }
 
-// Only the HTTP owner lifecycle starts this guard. A second start is ignored;
-// no task is detached silently from its owner.
+// Every herder-http process starts this worker; a second start in the same
+// process is ignored. Across processes only the holder of the worker lock
+// (worker_lock.rs) sends requests.
 static STARTED: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
+static ELSEWHERE: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn status() -> &'static str {
-    if RUNNING.load(Ordering::Acquire) {
-        "running"
-    } else if STARTED.load(Ordering::Acquire) {
-        "idle"
-    } else {
-        "paused"
-    }
+    worker_lock::status(RUNNING.load(Ordering::Acquire), STARTED.load(Ordering::Acquire),
+        ELSEWHERE.load(Ordering::Acquire))
 }
 
 pub struct Worker {
@@ -130,6 +127,7 @@ struct Reset;
 impl Drop for Reset {
     fn drop(&mut self) {
         RUNNING.store(false, Ordering::Release);
+        ELSEWHERE.store(false, Ordering::Release);
         STARTED.store(false, Ordering::Release);
     }
 }
@@ -153,8 +151,18 @@ pub fn start(profiles: Vec<PathBuf>) -> Option<Worker> {
 
 async fn run(profiles: Vec<PathBuf>, stop: Arc<AtomicBool>, wake: Arc<tokio::sync::Notify>) {
     let mut limiter: Option<Limiter> = None;
+    // Held for the worker's life; the kernel frees it on exit or crash.
+    let mut right: Option<std::fs::File> = None;
     while !stop.load(Ordering::Acquire) {
-        if let Some(budget) = Budget::configured() {
+        let budget = Budget::configured();
+        if worker_lock::turn(budget.is_some(), right.is_some()) == worker_lock::Turn::Claim {
+            let path = worker_lock::path();
+            let claim = tokio::task::spawn_blocking(move || worker_lock::try_claim(&path))
+                .await.unwrap_or(Err("RAG worker lock stopped"));
+            ELSEWHERE.store(matches!(claim, Ok(None)), Ordering::Release);
+            right = claim.ok().flatten();
+        }
+        if let Some(budget) = budget.filter(|_| right.is_some()) {
             let limit = limiter.get_or_insert_with(|| Limiter::new(budget));
             limit.stop = Some(Arc::clone(&stop));
             // Configuration edits may lower the allowed rate. Preserve the
@@ -181,21 +189,43 @@ async fn run(profiles: Vec<PathBuf>, stop: Arc<AtomicBool>, wake: Arc<tokio::syn
     }
 }
 
+static COVERAGE: std::sync::Mutex<Option<super::coverage::Coverage>> = std::sync::Mutex::new(None);
+
+/// The last published counts of the current or last sweep, if any ran.
+pub(super) fn coverage() -> Option<super::coverage::Coverage> {
+    COVERAGE.lock().ok().and_then(|saved| saved.clone())
+}
+fn publish(coverage: &super::coverage::Coverage) {
+    if let Ok(mut saved) = COVERAGE.lock() { *saved = Some(coverage.clone()); }
+}
+
 async fn sweep(profiles: &[PathBuf], limit: &mut Limiter, stop: &Arc<AtomicBool>) {
-    use super::{VectorIndex, scope::IndexScope};
+    use super::{VectorIndex, coverage::{Coverage, outcome}, scope::IndexScope};
     let allowed = |budget| !stop.load(Ordering::Acquire) && Budget::configured() == Some(budget);
     let Some(index) = VectorIndex::configured() else { return; };
+    let mut coverage = Coverage::default();
     for profile in profiles {
         if !allowed(limit.budget) { return; }
         let profile_path = profile.clone();
-        let Ok(Ok(sources)) = tokio::task::spawn_blocking(move || {
-            let discovered=IndexScope::for_owner_profile(profile_path)?.discovered_sources()?;
+        // Only word index revisions and checkpoints are read here, never text.
+        let discovered = tokio::task::spawn_blocking(move || {
+            let found=IndexScope::for_owner_profile(profile_path)?.discovered_sources()?;
             let now=chrono::Utc::now().timestamp_millis();
-            Ok::<_,&'static str>(discovered.into_iter().filter_map(|row| {
-                (indexing::enabled(&row.source.harness) && indexing::should_prepare(&row,now).unwrap_or(false))
-                    .then_some(row.source)
-            }).collect::<Vec<_>>())
-        }).await else { continue; };
+            let sources=found.sources.into_iter().map(|row| {
+                let due=indexing::enabled(&row.source.harness) && indexing::should_prepare(&row,now).unwrap_or(true);
+                (row.source,due)
+            }).collect::<Vec<_>>();
+            Ok::<_,&'static str>((sources,found.refused))
+        }).await.unwrap_or(Err("discovery stopped"));
+        let sources = match discovered {
+            Ok((sources, refused)) => {
+                refused.into_iter().for_each(|reason| coverage.refuse(reason));
+                sources.iter().for_each(|(_, due)| if *due { coverage.due() } else { coverage.current() });
+                sources.into_iter().filter_map(|(source, due)| due.then_some(source)).collect::<Vec<_>>()
+            }
+            Err(reason) => { coverage.refuse_profile(reason); Vec::new() }
+        };
+        publish(&coverage);
         for source in sources {
             if !allowed(limit.budget) { return; }
             if !indexing::enabled(&source.harness) { continue; }
@@ -206,24 +236,34 @@ async fn sweep(profiles: &[PathBuf], limit: &mut Limiter, stop: &Arc<AtomicBool>
             let read_source = source_id.clone();
             let expected_budget=limit.budget;
             let read_stop=Arc::clone(stop);
-            let Ok(Ok(Some(prepared))) = tokio::task::spawn_blocking(move || {
+            let prepared = tokio::task::spawn_blocking(move || {
                 if read_stop.load(Ordering::Acquire) || Budget::configured()!=Some(expected_budget) || !indexing::enabled(&read_harness) {
                     return Err("indexing paused");
                 }
                 // Fresh authority at the exact source boundary, then skip
-                // unchanged and hot sources before any transcript body read.
+                // unchanged sources before any text is read.
                 let permit = IndexScope::for_owner_profile(path)?.authorize(&read_harness, &read_source)?;
                 if read_stop.load(Ordering::Acquire) || Budget::configured()!=Some(expected_budget) {
                     return Err("indexing paused");
                 }
                 indexing::prepare_source(permit, chrono::Utc::now().timestamp_millis(), ||{})
-            }).await else { continue; };
-            if !allowed(limit.budget) { return; }
-            // Source-specific failure (including revoked authority) never starts
-            // another concurrent task; other approved sources remain eligible.
-            let _ = index.index_prepared_with_budget(prepared, limit, ||{}).await;
+            }).await.unwrap_or(Err("indexing stopped"));
+            let result = match prepared {
+                Ok(Some(prepared)) => {
+                    if !allowed(limit.budget) { return; }
+                    // Source-specific failure (including revoked authority) never
+                    // starts another concurrent task; other sources stay eligible.
+                    index.index_prepared_with_budget(prepared, limit, ||{}).await.map(|_| ())
+                }
+                Ok(None) => Ok(()),
+                Err(reason) => Err(reason),
+            };
+            coverage.settle(outcome(result));
+            publish(&coverage);
         }
     }
+    coverage.complete = true;
+    publish(&coverage);
 }
 
 #[cfg(test)]

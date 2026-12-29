@@ -1,13 +1,18 @@
 //! Canonical word-search candidates and exact current registration proof.
-use super::{Record,IndexSource,DiscoveredSource,REGISTRY_LIMIT,supports_native,excluded,paths,valid_id,discovered,rollout_witness,sqlite_witness};
+use super::{Record,DiscoveredSource,REGISTRY_LIMIT,supports_semantic,excluded,paths,valid_id,discovered,corpus_witness,corpus};
 use crate::{
-    adapters::profiles::profile,
     application::{scoped_stop::registration,target::SessionRegistry},
     domain::address::{InstanceRef,NodeRef,SessionAddress,SessionRef},
     local_owner::scoped_profile,
+    search::index::canonical_session_ref,
 };
-use rusqlite::{Connection,OpenFlags,params};
-use std::{collections::{BTreeMap,BTreeSet},fs::File,path::{Path,PathBuf}};
+use rusqlite::{Connection,params};
+use std::{collections::BTreeSet,path::{Path,PathBuf}};
+
+pub(in super::super) const EXCLUDED:&str="project is in an excluded folder";
+pub(in super::super) const AMBIGUOUS:&str="native session ID registered more than once";
+pub(in super::super) const INVALID_ID:&str="native session ID unusable";
+pub(in super::super) const UNSUPPORTED:&str="harness not supported by the semantic index";
 
 /// Shared with the lexical corpus: exact same newest candidate bound, before
 /// the existing membership proof and request-specific filters.
@@ -22,13 +27,13 @@ pub fn registered_candidates(db:&Connection,principal:&str,instance:&InstanceRef
     Ok((rows,truncated))
 }
 
-/// These three native harnesses do not support explicit-owner enrollment.
-/// The lexical ListingProofs member verdict is therefore their exact grant
-/// predicate, including contradictory/hidden/enrolled registrations.
+/// Harnesses without explicit-owner enrollment: the lexical ListingProofs
+/// member verdict is their exact grant predicate, including
+/// contradictory/hidden/enrolled registrations.
 pub fn registered_visible(db:&Connection,principal:&str,instance:&InstanceRef,generation:&str,harness:&str,limit:usize)
     ->Result<(Vec<(SessionRef,SessionAddress)>,bool),&'static str>
 {
-    if !supports_native(harness) || profile(harness).enroll { return Err("RAG scope denied"); }
+    if !supports_semantic(harness) { return Err("RAG scope denied"); }
     let (candidates,truncated)=registered_candidates(db,principal,instance,generation,limit).map_err(|_|"scope_unavailable")?;
     let proofs=registration::ListingProofs::load(db,principal,instance,generation,harness).map_err(|_|"scope_unavailable")?;
     let mut visible=Vec::new();
@@ -41,7 +46,7 @@ pub fn registered_visible(db:&Connection,principal:&str,instance:&InstanceRef,ge
 }
 
 /// This reads only registration workspace metadata for a previously proved
-/// member. An undeclared workspace does not prevent native metadata lookup.
+/// member. An undeclared workspace is not excluded.
 pub(super) fn workspace_allowed(db:&Connection,session:&SessionRef,denied:&[PathBuf])->Result<bool,&'static str>{
     if denied.is_empty() { return Ok(true); }
     let state=registration::read_workspace(db,session).map_err(|_|"scope_unavailable")?;
@@ -53,6 +58,14 @@ pub(super) fn workspace_allowed(db:&Connection,session:&SessionRef,denied:&[Path
     }))
 }
 
+/// The project a session is filed under: its declared registration workspace,
+/// or empty when none was declared.
+pub(super) fn workspace_project(db:&Connection,session:&SessionRef)->Result<PathBuf,&'static str>{
+    let state=registration::read_workspace(db,session).map_err(|_|"scope_unavailable")?;
+    Ok(state.workspace.and_then(|workspace|registration::canonical_nested_workspace_path(&workspace.path))
+        .map(PathBuf::from).unwrap_or_default())
+}
+
 fn opened(path:&Path,denied:&[PathBuf])->Result<scoped_profile::OpenedOwner,&'static str>{
     if excluded(denied,path,path) { return Err("RAG scope denied"); }
     let _profile=paths::private_file(path)?;
@@ -62,158 +75,56 @@ fn instance(owner:&scoped_profile::OpenedOwner)->InstanceRef {
     InstanceRef{node:NodeRef(owner.owner.node.clone()),instance_id:owner.owner.instance.clone()}
 }
 
-/// One current bounded registration snapshot per owner. Only changed sources
-/// will later acquire a new full SourcePermit; these observations grant no
-/// content or effect authority. Preserve the exact candidate order and reject
-/// contradictory or duplicate native identities as resolve() does.
-pub(super) fn discovered_sources(path:&Path,denied:&[PathBuf])->Result<Vec<DiscoveredSource>,&'static str>{
+/// What one sweep learned about one owner's registered sessions. Refusals
+/// carry their reason; nothing is dropped silently.
+#[derive(Default)]
+pub(in super::super) struct Discovery {
+    pub(in super::super) sources:Vec<DiscoveredSource>,
+    pub(in super::super) refused:Vec<&'static str>,
+}
+
+/// One current bounded registration snapshot per owner, read in one
+/// transaction together with the word index revisions. Only changed sources
+/// later acquire a full SourcePermit; these observations grant no content or
+/// effect authority. No message text is read here.
+pub(super) fn discovered_sources(path:&Path,denied:&[PathBuf])->Result<Discovery,&'static str>{
     let owner=opened(path,denied)?;
     let harness=&owner.owner.kind;
-    if !supports_native(harness) || !super::super::indexing::enabled(harness) { return Ok(Vec::new()); }
+    if !supports_semantic(harness) { return Err(UNSUPPORTED); }
+    if !super::super::indexing::enabled(harness) { return Ok(Discovery::default()); }
     let store=owner.authority.read_snapshot().map_err(|_|"scope_unavailable")?;
     let db=store.connection();
     db.execute_batch("BEGIN").map_err(|_|"scope_unavailable")?;
     let (visible,_)=registered_visible(db,&owner.owner.principal,&instance(&owner),&owner.generation,harness,REGISTRY_LIMIT)?;
+    corpus::schema_ready(db)?;
+    let mut found=Discovery::default();
     let mut seen=BTreeSet::new();
     let mut rejected=BTreeSet::new();
     let mut selected=Vec::new();
-    let caps=profile(harness);
     for (session,address) in visible {
         let native=&address.native_session_id;
-        if !valid_id(native) || (caps.rollout && Path::new(native).is_absolute()) || !workspace_allowed(db,&session,denied)? {continue;}
+        if !valid_id(native) { found.refused.push(INVALID_ID); continue; }
+        if !workspace_allowed(db,&session,denied)? { found.refused.push(EXCLUDED); continue; }
         if !seen.insert(native.clone()) || store.resolve(&session).map_err(|_|"scope_unavailable")?.as_ref()!=Some(&address) {
-            rejected.insert(native.clone());continue;
+            rejected.insert(native.clone());found.refused.push(AMBIGUOUS);continue;
         }
         selected.push((session,address));
     }
-    selected.retain(|(_,address)|!rejected.contains(&address.native_session_id));
-    drop(store);
-    let record=|session_ref:SessionRef,address:SessionAddress,file:PathBuf,project:PathBuf|Record{
-        harness:harness.clone(),source:address.native_session_id.clone(),project,owner_profile:path.into(),
-        principal:owner.owner.principal.clone(),address,session_ref,file,
-    };
-    let mut result=Vec::new();
-    if caps.rollout {
-        for (session,address) in selected {
-            let Ok((file,project,pin))=source_metadata(&owner,&address,denied) else {continue;};
-            let record=record(session,address,file,project);
-            let Ok(stamp)=paths::stamp(&pin) else {continue;};
-            let Ok(fingerprint)=rollout_witness(&record,&owner.generation,stamp) else {continue;};
-            result.push(discovered(record,&owner.generation,Some(fingerprint))?);
-        }
-    }else if let Some((_,relative))=caps.sqlite {
-        if selected.is_empty() {return Ok(result);}
-        let home=&owner.owner.code_home;
-        if excluded(denied,home,home) {return Err("RAG scope denied");}
-        paths::canonical_dir(home)?;
-        let file=home.join(relative);
-        if excluded(denied,&file,&file) {return Err("RAG scope denied");}
-        let pin=paths::open_source(&file)?;
-        let native=sqlite_connection(&file)?;
-        let allowed=selected.iter().map(|(_,address)|address.native_session_id.clone()).collect();
-        // Deliberately scan only session metadata once per authorized DB, not
-        // message/part/content or other session columns. Unselected row data
-        // is never decoded into a discovery record.
-        let mut metadata=sqlite_metadata_rows(&native,&allowed,None)?;
-        paths::verify_source(&file,&pin)?;
-        for (session,address) in selected {
-            let Some(Some((directory,revision)))=metadata.remove(&address.native_session_id) else {continue;};
-            let project=PathBuf::from(directory);
-            if excluded(denied,&file,&project) || paths::canonical_dir(&project).is_err() {continue;}
-            let record=record(session,address,file.clone(),project);
-            let fingerprint=sqlite_witness(&record,&owner.generation,&pin,revision)?;
-            result.push(discovered(record,&owner.generation,fingerprint)?);
-        }
+    for (session,address) in selected {
+        if rejected.contains(&address.native_session_id) { found.refused.push(AMBIGUOUS); continue; }
+        let key=canonical_session_ref(&address).map_err(|_|"scope_unavailable")?;
+        let Some(revision)=corpus::revision(db,&key)? else { found.refused.push(corpus::NO_TEXT); continue; };
+        let project=workspace_project(db,&session)?;
+        let record=Record{harness:harness.clone(),source:address.native_session_id.clone(),project,owner_profile:path.into(),
+            principal:owner.owner.principal.clone(),address,session_ref:session};
+        let fingerprint=corpus_witness(&record,&owner.generation,&revision)?;
+        found.sources.push(discovered(record,&owner.generation,Some(fingerprint))?);
     }
-    Ok(result)
+    Ok(found)
 }
 
-fn sqlite_connection(file:&Path)->Result<Connection,&'static str>{
-    Connection::open_with_flags(file,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(|_|"RAG source metadata unavailable")
-}
-
-type SqliteMetadata=BTreeMap<String,Option<(String,Option<i64>)>>;
-/// The fallback projection supports old schemas without time_updated. NULL,
-/// noninteger or unusable revisions are returned as None for daily handling.
-/// Exact lookup is reserved for an actual fresh source permit; discovery uses
-/// one query for all authorized native IDs in the pinned SQLite database.
-pub(super) fn sqlite_metadata_rows(db:&Connection,allowed:&BTreeSet<String>,exact:Option<&str>)->Result<SqliteMetadata,&'static str>{
-    let suffix=if exact.is_some(){" WHERE id=?1"}else{""};
-    let revision=format!("SELECT id,time_updated,directory FROM session{suffix}");
-    let legacy=format!("SELECT id,NULL,directory FROM session{suffix}");
-    let mut stmt=db.prepare(&revision).or_else(|_|db.prepare(&legacy)).map_err(|_|"RAG source metadata unavailable")?;
-    let mut rows=match exact {Some(id)=>stmt.query([id]),None=>stmt.query([])}.map_err(|_|"RAG source metadata unavailable")?;
-    let mut result=BTreeMap::new();
-    while let Some(row)=rows.next().map_err(|_|"RAG source metadata unavailable")? {
-        let id:String=row.get(0).map_err(|_|"RAG source identity mismatch")?;
-        if !allowed.contains(&id) {continue;}
-        let directory:String=row.get(2).map_err(|_|"RAG source identity mismatch")?;
-        let timestamp=match row.get_ref(1).map_err(|_|"RAG source metadata unavailable")? {
-            rusqlite::types::ValueRef::Integer(value) if value>0 && chrono::DateTime::from_timestamp_millis(value).is_some()=>Some(value),
-            _=>None,
-        };
-        if result.insert(id.clone(),Some((directory,timestamp))).is_some(){result.insert(id,None);}
-    }
-    Ok(result)
-}
-
-pub(super) fn sqlite_revision(record:&Record,pin:&File)->Result<Option<i64>,&'static str>{
-    let native=&record.address.native_session_id;
-    paths::verify_source(&record.file,pin)?;
-    let db=sqlite_connection(&record.file)?;
-    let allowed=BTreeSet::from([native.clone()]);
-    let mut rows=sqlite_metadata_rows(&db,&allowed,Some(native))?;
-    paths::verify_source(&record.file,pin)?;
-    let Some(Some((directory,revision)))=rows.remove(native) else {return Err("RAG source identity mismatch");};
-    if Path::new(&directory)!=record.project {return Err("RAG source identity mismatch");}
-    Ok(revision)
-}
-
-fn source_metadata(owner:&scoped_profile::OpenedOwner,address:&SessionAddress,denied:&[PathBuf])
-    ->Result<(PathBuf,PathBuf,File),&'static str>
-{
-    let home=if profile(&owner.owner.kind).rollout {
-        owner.owner.ahap_env.get("CODEX_HOME").map(Path::new).unwrap_or(&owner.owner.code_home)
-    }else{&owner.owner.code_home};
-    source_metadata_at(home,&owner.owner.kind,address,denied)
-}
-
-/// The same native project evidence for indexing and semantic readback. The
-/// trusted home comes only from the protected owner profile, never a vector
-/// payload, guessed DB parent or ambient environment.
-pub(super) fn source_metadata_at(home:&Path,harness:&str,address:&SessionAddress,denied:&[PathBuf])
-    ->Result<(PathBuf,PathBuf,File),&'static str>
-{
-    let caps=profile(harness);
-    if excluded(denied,home,home) { return Err("RAG scope denied"); }
-    paths::canonical_dir(home)?;
-    let native=&address.native_session_id;
-    let (file,project,pin)=if caps.rollout {
-        // Existing exact Codex metadata store; no rollout body is read.
-        let (file,cwd)=crate::adapters::codex::inventory::exact_rollout_metadata(home,native)?;
-        let project=PathBuf::from(cwd);
-        if excluded(denied,&file,&project) { return Err("RAG scope denied"); }
-        paths::canonical_dir(&project)?;
-        let pin=paths::open_source(&file)?;
-        (file,project,pin)
-    }else if let Some((_,relative))=caps.sqlite {
-        let file=home.join(relative);
-        if excluded(denied,&file,&file) { return Err("RAG scope denied"); }
-        let pin=paths::open_source(&file)?;
-        let connection=sqlite_connection(&file)?;
-        let cwd:String=connection.query_row("SELECT directory FROM session WHERE id=?1",[native],|r|r.get(0)).map_err(|_|"RAG source identity mismatch")?;
-        paths::verify_source(&file,&pin)?;
-        let project=PathBuf::from(cwd);
-        if excluded(denied,&file,&project) { return Err("RAG scope denied"); }
-        paths::canonical_dir(&project)?;
-        (file,project,pin)
-    }else{return Err("RAG source unsupported")};
-    Ok((file,project,pin))
-}
-
-pub(super) fn current_project(
-    expected:&super::SemanticOwner<'_>,address:&SessionAddress,denied:&[PathBuf],
-)->Result<PathBuf,&'static str>{
+/// The protected launcher identity still names the same owner.
+pub(super) fn owner_matches(expected:&super::SemanticOwner<'_>,address:&SessionAddress,denied:&[PathBuf])->Result<(),&'static str>{
     let path=expected.profile.ok_or("RAG current project unavailable")?;
     let owner=opened(path,denied)?;
     if owner.owner.principal!=expected.principal || owner.owner.kind!=expected.harness
@@ -222,15 +133,15 @@ pub(super) fn current_project(
     {
         return Err("RAG owner authority changed");
     }
-    source_metadata(&owner,address,denied).map(|(_,project,_)|project)
+    Ok(())
 }
 
-pub(super) fn resolve(path:&Path,harness:&str,source:&str,denied:&[PathBuf])->Result<(Record,String,File),&'static str>{
+/// One exact current registration, its word index revision and whatever
+/// `with` reads, all from the same read transaction.
+pub(super) fn resolve_with<T>(path:&Path,harness:&str,source:&str,denied:&[PathBuf],
+    with:impl FnOnce(&Connection,&str)->Result<T,&'static str>)->Result<(Record,String,String,T),&'static str>{
     let owner=opened(path,denied)?;
-    // The retired manual index CLI accepted an absolute Codex rollout path.
-    // Only the exact registered native ID is a source selector now.
-    if !supports_native(harness) || owner.owner.kind!=harness || !super::super::indexing::enabled(harness)
-        || !valid_id(source) || (profile(harness).rollout && Path::new(source).is_absolute()) {
+    if !supports_semantic(harness) || owner.owner.kind!=harness || !super::super::indexing::enabled(harness) || !valid_id(source) {
         return Err("RAG scope denied");
     }
     let instance=instance(&owner);
@@ -252,8 +163,12 @@ pub(super) fn resolve(path:&Path,harness:&str,source:&str,denied:&[PathBuf])->Re
     }
     let (session_ref,address)=matched.ok_or("RAG scope denied")?;
     drop(proofs);
+    corpus::schema_ready(db)?;
+    let key=canonical_session_ref(&address).map_err(|_|"scope_unavailable")?;
+    let revision=corpus::revision(db,&key)?.ok_or(corpus::NO_TEXT)?;
+    let project=workspace_project(db,&session_ref)?;
+    let value=with(db,&key)?;
     drop(store);
-    let (file,project,pin)=source_metadata(&owner,&address,denied)?;
     Ok((Record{harness:harness.into(),source:source.into(),project,owner_profile:path.to_path_buf(),
-        principal:owner.owner.principal,address,session_ref,file},owner.generation,pin))
+        principal:owner.owner.principal,address,session_ref},owner.generation,revision,value))
 }
