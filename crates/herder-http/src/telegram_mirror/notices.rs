@@ -267,7 +267,7 @@ pub(super) async fn handle_update(
     };
     match resolve_callback(&notice, settings.owner, from, data) {
         Callback::Answer { value } => {
-            let _ = store.answer(&notice.id)?;
+            let _ = store.answer_with_value(&notice.id, &value)?;
             let _ = bot
                 .call(
                     "answerCallbackQuery",
