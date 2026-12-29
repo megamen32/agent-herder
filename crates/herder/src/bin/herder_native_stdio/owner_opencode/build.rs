@@ -78,6 +78,17 @@ pub(crate) fn open_adapter_shared(
     instance: &InstanceRef,
     lease_dir: Option<&Path>,
 ) -> Result<(Arc<AhapOpenCode>, SendMode, Arc<AhapClient>), Box<dyn std::error::Error>> {
+    open_adapter_shared_for_owner(owner,instance,lease_dir,None)
+}
+
+/// Only the verified OpenedOwner composition passes a principal here. The
+/// reserved metadata is not accepted from ordinary AHAP profiles.
+fn open_adapter_shared_for_owner(
+    owner: &OwnerProfile,
+    instance: &InstanceRef,
+    lease_dir: Option<&Path>,
+    question_owner: Option<&VerifiedPrincipal>,
+) -> Result<(Arc<AhapOpenCode>, SendMode, Arc<AhapClient>), Box<dyn std::error::Error>> {
     let harness = owner.kind.clone();
     let args = runner_args(&RunnerSpec {
         harness: harness.clone(),
@@ -101,6 +112,15 @@ pub(crate) fn open_adapter_shared(
         env.push(("AHAP_OPENCODE_BASE_URL".into(), endpoint));
     }
     env.extend(owner.ahap_env.clone());
+    // Only the known built-in Claude CLI worker has the owned detached
+    // process path. Do not send this metadata to an arbitrary AHAP script.
+    let native_question_worker = harness==herder::adapters::claude::HARNESS && owner.ahap_script.is_none()
+        && matches!(owner.ahap_env.get("ENABLE_CLAUDE_SDK").map(String::as_str),Some("0"|"false"|"no"))
+        && matches!(owner.ahap_env.get("CLAUDE_WORKER_PERMISSION_MODE").map(String::as_str),Some("dontAsk"|"acceptEdits"))
+        && matches!(owner.executable.file_name().and_then(|name|name.to_str()),
+            Some("herder_claude_ahap"|"herder_native_stdio"));
+    herder::adapters::claude::owner_binding::install_verified_owner_metadata(
+        &mut env,question_owner,instance,native_question_worker)?;
     let (lease_env, claim) = writer_lease(owner, instance, lease_dir);
     env.extend(lease_env);
     let writer_lock = match &claim {
@@ -142,12 +162,11 @@ pub(crate) fn open_adapter_shared(
     };
     // The MCP controller gives Close -> Start ten seconds in total. Reserve
     // three seconds for core/compat startup after bounded owner handshakes.
-    let client = AhapClient::open_bounded_startup_holding(
-        config,
-        local.browser,
-        Duration::from_secs(7),
-        writer_lock,
-    )
+    let client = if let Some(principal)=question_owner.filter(|_|native_question_worker){
+        AhapClient::open_owned_claude_question_runner(config,Duration::from_secs(7),writer_lock,principal,instance)
+    }else{
+        AhapClient::open_bounded_startup_holding(config,local.browser,Duration::from_secs(7),writer_lock)
+    }
         .map_err(|error| -> Box<dyn std::error::Error> {
             Box::new(super::super::owner_unavailable::AdapterStartupUnavailable(
                 format!("AHAP {harness} startup failed: {error:?}"),
@@ -236,7 +255,9 @@ pub fn build_with_registry(
         .map(|parent| parent.join(WRITER_LEASE_DIR));
     let leased = opened.owner.lease_writer().is_some();
     let ahap_runner = opened.owner.has_ahap_runner();
-    let (adapter, delivery_mode, ahap) = match open_adapter_shared(&opened.owner, &instance, lease_dir.as_deref()) {
+    let question_owner = VerifiedPrincipal{id:PrincipalId(opened.owner.principal.clone())};
+    let (adapter, delivery_mode, ahap) = match open_adapter_shared_for_owner(
+        &opened.owner,&instance,lease_dir.as_deref(),Some(&question_owner)) {
         Ok(opened_adapter) => opened_adapter,
         Err(error) => {
             let reason = error.to_string();
@@ -283,6 +304,7 @@ pub fn build_with_registry(
         action: Action::Write,
     }];
     let policy = Arc::new(OwnerPolicy {
+        semantic_profile: opened.profile_path.clone(),
         existing_sessions: opened.owner.existing_sessions,
         principal,
         instance: instance.clone(),

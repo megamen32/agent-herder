@@ -20,6 +20,14 @@ export const SECTIONS: Record<SectionId, { label: string; lead: string }> = {
 
 export type NavigationId = SectionId | "new" | "menu";
 /** Порядок меню. Между группами отступ. */
+/** Why a list did not load, in the words of the owner; empty when the server gave no reason a person can use. */
+export const readProblem = (error: unknown): string => {
+  const code = error instanceof Error ? error.message : String(error ?? "");
+  if (code === "owner_sso_unavailable") return "Проверка входа не отвечает, попробуем ещё раз сами.";
+  if (code === "owner_sso_required") return "Вход закончился: обновите страницу и войдите снова.";
+  return /failed to fetch|networkerror|load failed/i.test(code) ? "Нет связи с пастухом, попробуем ещё раз сами." : "";
+};
+
 export const NAVIGATION_GROUPS: readonly (readonly NavigationId[])[] = [
   ["new", "chat", "questions", "unfinished", "workflows", "jobs"],
   ["search", "machines", "statistics", "quota", "logs"],

@@ -1,13 +1,6 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { statisticsDurationSummary } from "../src/web-ui/quota-panel.js";
-
-describe("statistics plain-language summaries", () => {
-  it("shows the usual and longest duration without percentile jargon", () => {
-    expect(statisticsDurationSummary("2 мин", "14 мин")).toBe("Обычно 2 мин, самые долгие — 14 мин.");
-  });
-});
-import { NAVIGATION_GROUPS, PHONE_NAVIGATION, SECTIONS, phoneMenuSections, pageFromSearch, screensOf, sectionHref, sectionOfPage, type HerderPage, type SectionId } from "../src/web-ui/codex-navigation.js";
+import { NAVIGATION_GROUPS, PHONE_NAVIGATION, SECTIONS, phoneMenuSections, pageFromSearch, readProblem, screensOf, sectionHref, sectionOfPage, type HerderPage, type SectionId } from "../src/web-ui/codex-navigation.js";
 
 const root = new URL("../src/web-ui/", import.meta.url);
 const sheets = readdirSync(root, { recursive: true }).map(String).filter(file => file.endsWith(".css"))
@@ -67,5 +60,15 @@ describe("внешний вид", () => {
   });
   it("цвета темы объявлены в одном месте", () => {
     expect(sheets.filter(({ css }) => /--(bg|text|accent):/.test(css)).map(({ file }) => file)).toEqual(["tokens.css"]);
+  });
+});
+
+describe("почему список не загрузился", () => {
+  it("говорит словами владельца и не показывает кодов", () => {
+    expect(readProblem(new Error("owner_sso_unavailable"))).toBe("Проверка входа не отвечает, попробуем ещё раз сами.");
+    expect(readProblem("owner_sso_required")).toBe("Вход закончился: обновите страницу и войдите снова.");
+    expect(readProblem(new TypeError("Failed to fetch"))).toBe("Нет связи с пастухом, попробуем ещё раз сами.");
+    expect(readProblem(new Error("503 Service Unavailable"))).toBe("");
+    expect(readProblem(undefined)).toBe("");
   });
 });

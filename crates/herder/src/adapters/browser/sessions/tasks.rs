@@ -199,6 +199,8 @@ impl Sessions {
         // Not read here: the site shows a chain a moment after its root, and the root itself is the receipt.
         let mut row = Self::listed_row(config,&id).ok_or(RpcError::Unavailable)?;
         row["nativeInputMessageId"] = json!(root);
+        // The caller knows the room by the id it asked with, which may lack the provider's prefix.
+        row["parentThreadId"] = json!(parent);
         Ok(row)
     }
 
