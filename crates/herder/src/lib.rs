@@ -156,6 +156,7 @@ pub mod application {
     pub mod completion_message;
     pub mod excerpt;
     pub mod coordination;
+    pub mod cron_schedule;
     pub mod delivery_keys;
     pub mod found_keys;
     pub mod found_keys_hook;

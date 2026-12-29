@@ -1,4 +1,7 @@
-use super::*;
+//! Pure shared cron parser and calendar calculation; no authority or storage.
+use chrono::{DateTime, Datelike, Timelike, Utc};
+
+type Result<T> = std::result::Result<T, &'static str>;
 
 pub fn parse_cron(expression: &str) -> std::result::Result<CronSchedule, &'static str> {
     CronSchedule::parse(expression)
@@ -133,6 +136,21 @@ impl CronField {
     }
 }
 
-pub(super) fn next_cron_fire(now: u64, expression: &str, timezone: &str) -> Result<u64> {
+pub(crate) fn next_cron_fire(now: u64, expression: &str, timezone: &str) -> Result<u64> {
     parse_cron(expression)?.next_fire(now, timezone)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calendar_schedule_is_portable_and_strictly_after_observation() {
+        let schedule = parse_cron("*/15 * * * *").unwrap();
+        assert_eq!(schedule.next_fire(0, "UTC"), Ok(900_000));
+        assert_eq!(next_cron_fire(900_000, "*/15 * * * *", "UTC"), Ok(1_800_000));
+        assert_eq!(schedule.next_fire(0, "not-UTC"), Err("invalid_timezone"));
+        assert!(parse_cron("*/0 * * * *").is_err());
+        assert!(parse_cron("61 * * * *").is_err());
+    }
 }

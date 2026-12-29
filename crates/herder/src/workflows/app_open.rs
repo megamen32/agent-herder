@@ -148,9 +148,15 @@ impl WorkflowApplication {
     pub fn start_tick(self: &Arc<Self>) {
         let application = Arc::clone(self);
         tokio::spawn(async move {
+            #[cfg(unix)]
             let mut sweep = archive_sweep::Sweep::default();
+            #[cfg(not(unix))]
+            if let Some(reason) = channel_backend::unavailable_reason() {
+                eprintln!("archive sweep unavailable: {reason}");
+            }
             loop {
                 application.tick();
+                #[cfg(unix)]
                 sweep.tick(&application);
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }

@@ -7,7 +7,7 @@ use super::{
     edge, prompts, session_tick, settings, tick_edge, tick_loop::Account,
 };
 use crate::adapters::chatgpt::autopilot_review::EXECUTOR_NOTE;
-use crate::application::{automation_jobs::JobState, coordination::channel_store::ChannelStore};
+use crate::application::automation_jobs::JobState;
 use crate::auth::identity::{Caller, ConnectionIdentity, PrincipalId, VerifiedPrincipal};
 use crate::mcp::{catalog, transport::{ApplicationFuture, ApplicationPort}};
 use crate::workflows::{RelayLink, RelayOffReason, WorkflowApplication, WorkflowHost, callbacks::{WorkflowCallback, WorkflowCompletionReader}};
@@ -278,7 +278,7 @@ fn tick(application: &WorkflowApplication, herder: &Arc<Herder>, now: u64) -> (u
     tick_with(application, herder, None, now)
 }
 
-fn tick_with(application: &WorkflowApplication, herder: &Arc<Herder>, channels: Option<&ChannelStore>, now: u64) -> (usize, Vec<String>) {
+fn tick_with(application: &WorkflowApplication, herder: &Arc<Herder>, channels: Option<&dyn super::declared::DeclaredStore>, now: u64) -> (usize, Vec<String>) {
     herder.set_clock(now);
     let definition = tick_edge::selected(&application.workflows).unwrap();
     let port: Arc<dyn ApplicationPort> = herder.clone();

@@ -72,7 +72,7 @@ pub(super) fn next_workflow_cron(
         .cron
         .as_deref()
         .map(|expression| {
-            let schedule = crate::application::scoped_stop::wait_automation::parse_cron(expression)
+            let schedule = crate::application::cron_schedule::parse_cron(expression)
                 .map_err(|code| io::Error::new(io::ErrorKind::InvalidInput, code))?;
             // Workflow schedules must have an annual occurrence. 2001 and 2002 are
             // ordinary years, so the existing 366-day search cannot accept a

@@ -20,7 +20,9 @@ use super::{
     visibility,
 };
 use crate::adapters::chatgpt::passive::{ConversationSnapshot, PassiveError};
-use crate::application::{coordination::channel_store::ChannelStore, autopilot_hold};
+use crate::application::autopilot_hold;
+#[cfg(unix)]
+use crate::application::coordination::channel_store::ChannelStore;
 use crate::workflows::{WorkflowApplication, WorkflowDefinition, WorkflowRepository};
 use serde_json::{Value, json};
 use std::io;
@@ -179,9 +181,18 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
     let (bound, skipped) = bezbrowser::plan(&browser, &sources, crate::application::browser_mcp::load);
     let mut warnings = settings.warnings;
     warnings.extend(skipped);
+    let channel_warning = super::super::channel_backend::unavailable_reason();
+    if let Some(reason) = channel_warning {
+        for account in accounts.iter().filter(|account| account.instance.is_some()) {
+            warnings.push(format!("autopilot account {}: session goals unavailable: {reason}", account.profile));
+        }
+    }
     // Stale starts are cleared before the sweep: a run whose job ended outside the tick releases
     // its roles here, also when nothing of its chat can be read. A failed check only warns (fail open).
     for account in &accounts {
+        if account.instance.is_some() && channel_warning.is_some() {
+            continue;
+        }
         match clear_stale_active(app, &account.profile, now_ms) {
             Ok(chats) => warnings.extend(chats.iter().map(|chat| {
                 format!("autopilot account {}: chat {chat} had a stale run; its active start and roles were released", account.profile)
@@ -195,13 +206,19 @@ pub async fn run_native(app: &WorkflowApplication, now_ms: u64) -> Result<Value,
     // Session accounts: their chats are herder sessions, read through the session port. A failure of one
     // account is a warning; the next minute reads it again. They go first: a browser account that fails below
     // ends the whole tick, and that must not stop the sessions.
-    let session_accounts: Vec<&Account> = accounts.iter().filter(|account| account.instance.is_some()).collect();
+    let session_accounts: Vec<&Account> = accounts.iter()
+        .filter(|account| account.instance.is_some() && channel_warning.is_none()).collect();
     if !session_accounts.is_empty() {
         let definition = selected(&app.workflows)?;
         let port = session_tick::port_of(host);
-        let channels = ChannelStore::from_env();
+        #[cfg(unix)]
+        let native_channels = ChannelStore::from_env();
+        #[cfg(unix)]
+        let channels = native_channels.as_ref().map(|store| store as &dyn super::declared::DeclaredStore);
+        #[cfg(not(unix))]
+        let channels: Option<&dyn super::declared::DeclaredStore> = None;
         for account in session_accounts {
-            match session_tick::run_account(app, port.clone(), &host.identity, &definition, account, channels.as_ref(), now_ms).await {
+            match session_tick::run_account(app, port.clone(), &host.identity, &definition, account, channels, now_ms).await {
                 Ok((count, chat_warnings)) => {
                     settled += count;
                     swept = true;

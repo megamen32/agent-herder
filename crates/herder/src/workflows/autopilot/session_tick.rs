@@ -19,7 +19,6 @@ use super::{
     visibility,
 };
 use crate::auth::identity::ConnectionIdentity;
-use crate::application::coordination::channel_store::ChannelStore;
 use crate::mcp::transport::ApplicationPort;
 use crate::workflows::{WorkflowApplication, WorkflowDefinition, WorkflowRepository};
 use std::{collections::BTreeMap, sync::Arc};
@@ -70,7 +69,7 @@ pub async fn run_account(
     identity: &ConnectionIdentity,
     definition: &WorkflowDefinition,
     account: &Account,
-    channels: Option<&ChannelStore>,
+    channels: Option<&dyn declared::DeclaredStore>,
     now_ms: u64,
 ) -> Result<(usize, Vec<String>), String> {
     let Some(instance) = account.instance.as_deref() else {
@@ -96,7 +95,7 @@ pub async fn run_account(
     // A chat that owes a callback or an unconfirmed delivery but was not read is settled from its record alone.
     let owed: Vec<String> = session_source::owed_chats(&account.profile, &records).into_iter().filter(|chat| !plan.contains(chat)).collect();
     let runs = production_ask::run_views(app)?;
-    let (goals, goal_warnings) = channels.filter(|_| !plan.is_empty()).map(declared::load).unwrap_or_default();
+    let (goals, goal_warnings) = channels.filter(|_| !plan.is_empty()).map(|store| store.load_goals()).unwrap_or_default();
     warnings.extend(goal_warnings);
     let mut settled = 0usize;
     for chat in session_source::stopped_chats(&active, &listed) {
@@ -212,12 +211,12 @@ async fn settle(
 
 /// Effect: writes the leader's decision about the executor's declared goal to its topic. A lost line only
 /// leaves the agent's own state there, so a failure is a warning.
-fn goal_verdict(app: &WorkflowApplication, channels: &ChannelStore, account: &Account, chat: &str, declared: &Declared, before: Option<&ChatRecord>, now_ms: u64) -> Option<String> {
+fn goal_verdict(app: &WorkflowApplication, channels: &dyn declared::DeclaredStore, account: &Account, chat: &str, declared: &Declared, before: Option<&ChatRecord>, now_ms: u64) -> Option<String> {
     let edge = WorkflowEdge { application: app, selected: tick_edge::selected(&app.workflows).ok()?, profile: &account.profile, chat };
     let (after, _) = edge.load(&account.profile, chat).ok()?;
     let line = declared::verdict_line(before?, &after, &declared.goal)?;
     let at = chrono::DateTime::from_timestamp_millis(now_ms as i64)?.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    declared::record(channels, declared, line, &at).err().map(|error| format!("autopilot chat {chat}: goal state not recorded: {error}"))
+    channels.record_goal(declared, line, &at).err().map(|error| format!("autopilot chat {chat}: goal state not recorded: {error}"))
 }
 
 /// Effect: asks the run of a session a human stopped to end; the settle of this tick ends it. A save that

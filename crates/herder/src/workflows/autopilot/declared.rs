@@ -3,10 +3,9 @@
 //! except `load` and `record`, which read and append the topic files.
 use super::{ChatRecord, tick::Run};
 use crate::adapters::chatgpt::{NormalizedMessage, autopilot_loop::OWNER_STOP};
-use crate::application::coordination::{
-    channel::{Goal, GoalLine, GoalState, Outcome, decide_goal},
-    channel_store::ChannelStore,
-};
+use crate::application::coordination::channel::{Goal, GoalLine, GoalState};
+#[cfg(unix)]
+use crate::application::coordination::{channel::{Outcome, decide_goal}, channel_store::ChannelStore};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -26,8 +25,24 @@ pub struct Brief<'a> {
     pub facts: Option<&'a Value>,
 }
 
+/// A supplied channel authority can load and append declared-goal decisions.
+/// No implementation is supplied for an unavailable native store.
+pub trait DeclaredStore: Send + Sync {
+    fn load_goals(&self) -> (BTreeMap<String, Declared>, Vec<String>);
+    fn record_goal(&self, declared: &Declared, line: GoalLine, at: &str) -> std::io::Result<()>;
+}
+
+#[cfg(unix)]
+impl DeclaredStore for ChannelStore {
+    fn load_goals(&self) -> (BTreeMap<String, Declared>, Vec<String>) { load(self) }
+    fn record_goal(&self, declared: &Declared, line: GoalLine, at: &str) -> std::io::Result<()> {
+        record(self, declared, line, at)
+    }
+}
+
 /// Effect: the declared goal of every session, the latest one when a session has several. A topic that
 /// cannot be read is skipped with a warning: the run goes on without the claim.
+#[cfg(unix)]
 pub fn load(store: &ChannelStore) -> (BTreeMap<String, Declared>, Vec<String>) {
     let mut found = Vec::new();
     let mut warnings = Vec::new();
@@ -120,6 +135,7 @@ pub fn verdict_line(before: &ChatRecord, after: &ChatRecord, goal: &Goal) -> Opt
 }
 
 /// Effect: appends the line, unless the agent changed its goal in the meantime.
+#[cfg(unix)]
 pub fn record(store: &ChannelStore, declared: &Declared, line: GoalLine, at: &str) -> std::io::Result<()> {
     let Some(path) = store.topic_path(&declared.topic) else { return Ok(()) };
     let line = GoalLine { via: Some("autopilot".into()), at: Some(at.into()), ..line };

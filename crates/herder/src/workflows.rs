@@ -102,7 +102,9 @@ mod resume_dispatch_guard;
 
 mod app_tick;
 mod archive_policy;
+#[cfg(unix)]
 mod archive_sweep;
+mod channel_backend;
 mod app_resource;
 mod app_cancel;
 mod cancel_pause;
