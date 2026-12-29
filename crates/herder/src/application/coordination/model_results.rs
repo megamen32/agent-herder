@@ -21,6 +21,44 @@ pub enum Said {
     Waiting,
 }
 
+/// How the item ended in the run of an ask: hand-out goes on after a worker
+/// says done (it follows the checks of the PR and asks for repairs), so the
+/// worker's word is not the end. A finished hand-out run returns
+/// `[{id, outcome}]`, one entry per item it worked on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum End {
+    Done,
+    NotDone,
+    /// `lost`, `unsent` or `gone`: not the model's failure.
+    Cut,
+    /// The run still goes on.
+    Pending,
+    /// The run is over and saved no outcome for the item (older runs):
+    /// the try is read by its last ask.
+    #[default]
+    Unknown,
+}
+
+/// The end of `item` from the returned value of its run.
+pub fn end_of(finals: Option<&Value>, ended: bool, item: &str) -> End {
+    if !ended {
+        return End::Pending;
+    }
+    let item = item.trim().to_lowercase();
+    let entry = finals
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|entry| entry["id"].as_str().is_some_and(|id| id.trim().to_lowercase() == item));
+    match entry.and_then(|entry| entry["outcome"].as_str()) {
+        Some("done") => End::Done,
+        Some("not_done") => End::NotDone,
+        Some("lost" | "unsent" | "gone") => End::Cut,
+        _ => End::Unknown,
+    }
+}
+
 /// One ask of the hand-out, as its workflow run saved it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Dispatch {
@@ -32,6 +70,8 @@ pub struct Dispatch {
     pub answered_ms: Option<u64>,
     pub session: Option<String>,
     pub said: Said,
+    #[serde(default)]
+    pub end: End,
 }
 
 /// A size an item got at a moment, from the item events of its topic.
@@ -89,8 +129,9 @@ pub fn said(journal: Option<&Value>, ended: bool) -> Said {
     }
 }
 
-/// The asks of the hand-out in one saved run (`dispatch` and `journal`).
-pub fn dispatches(run: &str, saved: &Value, ended: bool) -> Vec<Dispatch> {
+/// The asks of the hand-out in one saved run (`dispatch` and `journal`);
+/// `finals` is the value the run returned, when it returned one.
+pub fn dispatches(run: &str, saved: &Value, finals: Option<&Value>, ended: bool) -> Vec<Dispatch> {
     let mut out = Vec::new();
     for (key, d) in saved["dispatch"].as_object().into_iter().flatten() {
         let item = &d["hand_out_item"];
@@ -111,9 +152,15 @@ pub fn dispatches(run: &str, saved: &Value, ended: bool) -> Vec<Dispatch> {
             // The cost reader knows chats by the id of their harness.
             session: d["native_session_id"].as_str().or(d["session_ref"].as_str()).map(str::to_owned),
             said,
+            end: end_of(finals, ended, id),
         });
     }
     out
+}
+
+/// A cut ask ends its try; so does the end of a run that saved how the item ended there.
+fn ends_try(last: &Dispatch, next: &Dispatch) -> bool {
+    last.said == Said::Cut || (last.run != next.run && last.end != End::Unknown)
 }
 
 fn size_at(sizes: &[&Sized], at: u64) -> Option<Size> {
@@ -121,7 +168,9 @@ fn size_at(sizes: &[&Sized], at: u64) -> Option<Size> {
 }
 
 /// Events and runs to rows: the asks of an item in order, cut into tries
-/// wherever the model or the size changes or an ask was cut.
+/// wherever the model or the size changes or an ask was cut. The try that
+/// holds the last ask of an item in a run counts by how the item ended in
+/// that run; an earlier try followed by another in the same run was given on.
 pub fn attempts(asks: &[Dispatch], sizes: &[Sized]) -> Vec<Row> {
     let mut items = BTreeMap::<(&str, &str), Vec<&Dispatch>>::new();
     for d in asks {
@@ -142,20 +191,31 @@ pub fn attempts(asks: &[Dispatch], sizes: &[Sized]) -> Vec<Row> {
         for d in list {
             let Some(size) = size_at(sizes, d.at_ms) else { continue };
             match tries.last_mut() {
-                Some((s, asks)) if *s == size && asks[0].model == d.model && asks.last().unwrap().said != Said::Cut => asks.push(d),
+                Some((s, asks)) if *s == size && asks[0].model == d.model && !ends_try(asks.last().unwrap(), d) => asks.push(d),
                 _ => tries.push((size, vec![d])),
             }
         }
         let count = tries.len();
+        let later_in_run: Vec<bool> = (0..count)
+            .map(|n| {
+                let run = &tries[n].1.last().unwrap().run;
+                tries[n + 1..].iter().any(|(_, asks)| asks.iter().any(|d| &d.run == run))
+            })
+            .collect();
         for (n, (size, asks)) in tries.into_iter().enumerate() {
             let last = asks.last().unwrap();
-            let outcome = match last.said {
-                Said::Waiting => continue,
-                Said::Cut => Outcome::Cut,
-                Said::Done if asks.len() == 1 => Outcome::First,
-                Said::Done => Outcome::Repaired,
-                Said::NotDone | Said::Failed if n + 1 < count => Outcome::GivenOn,
-                Said::NotDone | Said::Failed => Outcome::NotDone,
+            let done = if asks.len() == 1 { Outcome::First } else { Outcome::Repaired };
+            let not_done = if n + 1 < count { Outcome::GivenOn } else { Outcome::NotDone };
+            let outcome = match (last.said, last.end) {
+                (Said::Waiting, _) => continue,
+                (Said::Cut, _) => Outcome::Cut,
+                _ if later_in_run[n] => Outcome::GivenOn,
+                (_, End::Pending) => continue,
+                (_, End::Cut) => Outcome::Cut,
+                (_, End::Done) => done,
+                (_, End::NotDone) => not_done,
+                (Said::Done, End::Unknown) => done,
+                (Said::NotDone | Said::Failed, End::Unknown) => not_done,
             };
             let sessions: BTreeSet<_> = asks.iter().filter_map(|d| d.session.clone()).collect();
             rows.push(Row {

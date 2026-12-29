@@ -19,9 +19,15 @@ use std::{
 /// One request reads at most this much of the file of finished runs; the next goes on.
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Bumped when the meaning of the saved asks changes: a cursor of another
+/// reading is dropped and the finished runs are read again from the start.
+/// 2: the end of the item in its run (the run's returned value) is kept with each ask.
+const READING: u32 = 2;
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Cursor {
+    reading: u32,
     offset: u64,
     runs: BTreeMap<String, Vec<Dispatch>>,
 }
@@ -33,7 +39,9 @@ fn asks_of(job: &JobRecord) -> Vec<Dispatch> {
     let ended = job.state.terminal();
     let has = |v: &&Value| v["dispatch"].is_object();
     let saved = if ended { job.metadata.as_ref().filter(has).or(job.result.as_ref().filter(has)) } else { job.result.as_ref().filter(has) };
-    saved.map(|saved| dispatches(&job.id, saved, ended)).unwrap_or_default()
+    // A finished hand-out run returns `[{id, outcome}]`: how each of its items ended.
+    let finals = job.result.as_ref().filter(|_| ended);
+    saved.map(|saved| dispatches(&job.id, saved, finals, ended)).unwrap_or_default()
 }
 
 /// New complete lines of the history from the saved offset; false when more is left.
@@ -45,7 +53,7 @@ fn read_history(path: &Path, cursor: &mut Cursor) -> std::io::Result<bool> {
     };
     let size = file.metadata()?.len();
     if size < cursor.offset {
-        *cursor = Cursor::default();
+        *cursor = Cursor { reading: READING, ..Cursor::default() };
     }
     file.seek(SeekFrom::Start(cursor.offset))?;
     let mut reader = BufReader::with_capacity(1 << 16, file);
@@ -106,7 +114,11 @@ pub fn read(store: &ChannelStore, jobs: &JobRegistry) -> Value {
     let file = store.root().join("model-results.json");
     let lock = fs::OpenOptions::new().create(true).append(true).open(store.root().join("model-results.lock"));
     let locked = lock.as_ref().is_ok_and(|lock| lock.try_lock().is_ok());
-    let mut cursor: Cursor = fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let mut cursor: Cursor = fs::read(&file)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Cursor>(&b).ok())
+        .filter(|cursor| cursor.reading == READING)
+        .unwrap_or(Cursor { reading: READING, ..Cursor::default() });
     if locked {
         match read_history(&jobs.history_path(), &mut cursor) {
             Ok(true) => {}
