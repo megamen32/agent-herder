@@ -248,7 +248,7 @@ pub(crate) fn build_owner(
         .transpose()?;
     // Keep real resource waits disconnected until GPTAdmin #210 is verified.
     let workflows = open_workflow_host(
-        (&policy.db, workflow_jobs, opened.legacy_workflow_owner),
+        (&policy.db, workflow_jobs.clone(), opened.legacy_workflow_owner),
         identity.clone(),
         (create.clone(), deliver.clone()),
         Arc::new(ScopedCreateResolver::new(
@@ -291,7 +291,7 @@ pub(crate) fn build_owner(
         autopilot: autopilot.clone(),
         workflows: workflows.clone(),
     });
-    let app = super::super::owner_coordination::mount(app, registry, &instance.node.0, authority.caller_session());
+    let app = super::super::owner_coordination::mount(app, Some(workflow_jobs), registry, &instance.node.0, authority.caller_session());
     // After the mount, so that `herder()` in a workflow reaches mail and goals too.
     let _ = workflows.attach_reads(app.clone());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
