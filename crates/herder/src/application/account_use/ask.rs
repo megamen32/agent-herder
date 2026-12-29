@@ -2,31 +2,17 @@
 use super::{Name, Request};
 use std::collections::BTreeSet;
 
-const WEEK_S: i64 = 604_800;
 const HOUR_MS: i64 = 3_600_000;
 
 fn plain(text: &str) -> String {
     text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
-/// The name of a `codex@<reset>` week: weeks of one account end at the same
-/// moment of the week, seconds apart between answers.
-fn week_name(reset: i64, names: &[Name]) -> Option<&str> {
-    names
-        .iter()
-        .filter(|n| n.reset_at > 0)
-        .map(|n| {
-            let apart = (reset - n.reset_at).rem_euclid(WEEK_S);
-            (apart.min(WEEK_S - apart), n)
-        })
-        .filter(|(apart, _)| *apart <= 60)
-        .min_by_key(|(apart, _)| *apart)
-        .map(|(_, n)| n.name.as_str())
-}
-
 /// The owner's name of a recorded account, or the record itself.
 pub fn name_of(account: &str, names: &[Name]) -> String {
-    let week = account.strip_prefix("codex@").and_then(|r| r.parse().ok()).and_then(|r| week_name(r, names));
+    let week = account.strip_prefix("codex@").and_then(|r| r.parse().ok()).and_then(|r| {
+        crate::domain::limit_period::same_week(r, names.iter().map(|n| (n.name.as_str(), n.reset_at)))
+    });
     let routed = || {
         let label = account.strip_prefix("opencode:")?.rsplit_once(':')?.1;
         names.iter().find(|n| !n.label.is_empty() && n.label == label).map(|n| n.name.as_str())

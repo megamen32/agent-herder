@@ -32,6 +32,7 @@ fn with_exclusions_a_hit_keeps_only_the_session_s_current_workspace() {
     assert!(project_allowed_with_current(&registry,&session,none,none,&denied));
     assert!(!project_allowed_with_current(&registry,&session,Path::new("/synthetic/allowed"),none,&denied));
     assert!(project_allowed_with_current(&registry,&session,Path::new("/synthetic/allowed"),Path::new("/synthetic/allowed"),&denied));
+    assert!(project_allowed_with_current(&registry,&session,Path::new("/"),Path::new("/"),&denied));
     assert!(!project_allowed_with_current(&registry,&session,Path::new("/synthetic/excluded/p"),Path::new("/synthetic/excluded/p"),&denied));
     assert!(!project_allowed_with_current(&registry,&session,Path::new("/malformed/../path"),Path::new("/malformed/../path"),&denied));
     // Optional exclusions do not alter owner authorization when unset.

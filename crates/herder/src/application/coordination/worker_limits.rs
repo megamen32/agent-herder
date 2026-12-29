@@ -441,7 +441,7 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
             }
         }
         let now: chrono::DateTime<chrono::Utc> = SystemTime::now().into();
-        json!({"checkedAt":now.to_rfc3339(),"limits":limits,"plans":kept})
+        json!({"checkedAt":now.to_rfc3339(),"limits":limits,"plans":super::limit_board::with_last_known(kept, &old["plans"], now_seconds)})
     })
     .await
     .unwrap_or_default();

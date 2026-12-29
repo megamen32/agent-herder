@@ -25,6 +25,7 @@ pub(super) struct DiscoveredSource {
     pub(super) checkpoint_scope:String,
     pub(super) source_scope:String,
     pub(super) checkpoints:PathBuf,
+    pub(super) partial: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,7 +98,7 @@ fn project_allowed_with_current(
     db:&rusqlite::Connection,session:&SessionRef,project:&Path,current:&Path,denied:&[PathBuf],
 )->bool{
     if denied.is_empty() { return true; }
-    let known=|path:&Path|path.as_os_str().is_empty() || paths::lexically_exact(path);
+    let known=|path:&Path|path.as_os_str().is_empty() || path==Path::new("/") || paths::lexically_exact(path);
     if !known(project) || !known(current) || project!=current || excluded(denied,project,current) { return false; }
     authority::workspace_allowed(db,session,denied).unwrap_or(false)
 }
@@ -195,12 +196,13 @@ fn corpus_witness(record:&Record,generation:&str,revision:&str)->Result<super::s
         record.project.to_str().ok_or("RAG source identity mismatch")?.into()];
     Ok(super::source::SourceFingerprint{digest:digest(&fields),last_changed_ms:0})
 }
-fn discovered(record:Record,generation:&str,fingerprint:Option<super::source::SourceFingerprint>)->Result<DiscoveredSource,&'static str> {
+fn discovered(record:Record,generation:&str,fingerprint:Option<super::source::SourceFingerprint>,partial:bool)->Result<DiscoveredSource,&'static str> {
     Ok(DiscoveredSource{
         source:IndexSource{harness:record.harness.clone(),source:record.source.clone()},
         fingerprint, checkpoint_scope:checkpoint_scope(&record.principal,&record.address,&record.harness),
         source_scope:record_source_scope(&record,generation),
         checkpoints:record.owner_profile.parent().ok_or("RAG owner authority unavailable")?.join("rag-qwen1024-v1.checkpoints"),
+        partial,
     })
 }
 
