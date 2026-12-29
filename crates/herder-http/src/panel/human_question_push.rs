@@ -106,9 +106,9 @@ fn push_message(row:&Value,details:bool)->Option<(String,Value)> {
         "answers":answers.into_iter().collect::<serde_json::Map<_,_>>()})))
 }
 fn topic(id:&str)->String {
-    use std::hash::{Hash,Hasher};
-    let mut hasher=std::collections::hash_map::DefaultHasher::new();id.hash(&mut hasher);
-    URL_SAFE_NO_PAD.encode(hasher.finish().to_be_bytes())
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(id.as_bytes());
+    URL_SAFE_NO_PAD.encode(&digest[..16])
 }
 
 #[derive(Debug,PartialEq,Eq)]
