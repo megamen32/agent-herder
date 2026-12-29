@@ -197,7 +197,6 @@ export function Editor(props: Props) {
   const all = { ...knownProjects, ...projects };
   const accounts = accountRows(props.limits, Object.keys(models.accountParallel ?? {}));
   return <>
-    <small>Сначала запас подписки ниже 70%, затем отставание по времени; неизвестные и исчерпанные — последними.</small>
     <Cards {...props} />
     {accounts.length > 0 && <section className="card">
       <h3>Аккаунты</h3>
@@ -384,7 +383,7 @@ export function WorkerModelsSection() {
     <p className="hint">Сначала пастух пробует верхнюю модель. Перетащите её за ручку или нажмите ↑ и ↓. Изменения сохраняются автоматически.</p>
     <details><summary>Как выбирается модель</summary>
     <p><a href="https://huggingface.co/datasets/lmarena-ai/leaderboard-dataset" target="_blank" rel="noreferrer">Место в рейтинге Arena для агентов</a>, меньше значит сильнее.</p>
-    <p>Из равных моделей пастух выбирает ту, у которой больше запаса. Расход указан примерно: работа вне OpenCode завышает оценку. Переключатель включает или выключает модель во всех списках.</p>
+    <p>Из равных моделей пастух выбирает ту, что сильнее отстаёт по времени до сброса. Расход указан примерно: работа вне OpenCode завышает оценку. Переключатель включает или выключает модель во всех списках.</p>
     </details>
     {problem && (state === "idle" || state === "saved") && <p role="alert">{problem}</p>}
     {models && <>

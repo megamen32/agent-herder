@@ -45,7 +45,6 @@ pub mod mailbox_session;
 pub mod mailbox_view;
 #[cfg(unix)]
 pub mod mailbox_wake;
-pub mod owner_notices;
 #[cfg(unix)]
 pub(crate) mod newcomers;
 pub mod offers;

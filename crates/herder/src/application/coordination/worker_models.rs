@@ -223,55 +223,72 @@ pub fn project_route(models: &WorkerModels, topic: &str, names: &[String]) -> Ve
     }).collect()
 }
 
+/// Return the priority class and time gap for one quota reading.
+pub fn urgency(limit: &serde_json::Value, now: i64) -> (u8, f64, Option<f64>) {
+    let Some(remaining) = limit["remainingPercent"].as_f64() else {
+        return (2, 0., None);
+    };
+    if remaining <= 0. {
+        return (3, 0., None);
+    }
+    let (left, size, reset, period) = match limit["weekLeft"].as_f64() {
+        Some(week) => (
+            week,
+            limit["weekSize"].as_f64().unwrap_or(1.),
+            limit["weekReset"].as_i64(),
+            limit["weekPeriodSeconds"].as_u64(),
+        ),
+        None => (
+            remaining,
+            limit["windowSize"].as_f64().unwrap_or(1.),
+            limit["resetAt"].as_i64(),
+            limit["periodSeconds"].as_u64(),
+        ),
+    };
+    let left = left / size.max(f64::MIN_POSITIVE);
+    if left <= 0. {
+        return (3, 0., None);
+    }
+    let period = length_seconds(limit["window"].as_str().unwrap_or_default(), period)
+        .or_else(|| limit["window"].is_null().then_some(WEEK_SECONDS));
+    let Some(behind) = behind(100. - left, reset, period, now) else {
+        return (2, 0., None);
+    };
+    let share = limit["baseItemPercent"].as_f64().or_else(|| limit["itemPercent"].as_f64());
+    let session_left = limit["sessionLeft"].as_f64()
+        .zip(limit["sessionSize"].as_f64())
+        .map(|(left, size)| left / size.max(f64::MIN_POSITIVE) * 100.);
+    let class = match session_left {
+        Some(left) if left > 30. => 0,
+        Some(_) => 1,
+        None => 1,
+    };
+    (class, behind, share)
+}
+
 /// Sort only a working copy. Saving settings must retain the owner's tie order.
 pub fn ranked(mut models: WorkerModels, limits: &serde_json::Value, now: i64) -> WorkerModels {
-    const RESERVE_PERCENT: f64 = 70.;
     let sort = |sizes: &mut Lists, alias: Option<&str>| {
         let limit_for = |name: &String| {
-            let Some(model) = models.places.get(name).and_then(|p| p.model.as_deref()) else { return (1_u8, 0., None) };
-            let limit = &limits[account_model(&models.accounts, alias, model)];
-            let Some(left) = limit["remainingPercent"].as_f64() else { return (1, 0., None) };
-            if left <= 0.0 { return (0, 0., None); }
-            let (left, size, reset, period) = match limit["weekLeft"].as_f64() {
-                Some(week) => (
-                    week,
-                    limit["weekSize"].as_f64().unwrap_or(1.0),
-                    &limit["weekReset"],
-                    limit["weekPeriodSeconds"].as_u64(),
-                ),
-                None => (
-                    left,
-                    limit["windowSize"].as_f64().unwrap_or(1.0),
-                    &limit["resetAt"],
-                    limit["periodSeconds"].as_u64(),
-                ),
+            let Some(model) = models.places.get(name).and_then(|p| p.model.as_deref()) else {
+                return (2_u8, 0., None);
             };
-            let left = left / size.max(f64::MIN_POSITIVE);
-            if left <= 0.0 { return (0, 0., None); }
-            let Some(reset) = reset.as_i64() else { return (1, 0., None) };
-            let period = length_seconds(limit["window"].as_str().unwrap_or_default(), period)
-                .or_else(|| limit["window"].is_null().then_some(WEEK_SECONDS));
-            let Some(behind) = behind(100. - left, Some(reset), period, now) else {
-                return (if reset <= now { 2 } else { 1 }, 0., None);
-            };
-            let share = limit["baseItemPercent"].as_f64().or_else(|| limit["itemPercent"].as_f64());
-            let reserve = period == Some(SESSION_SECONDS) && left < RESERVE_PERCENT;
-            (if reserve { 4 } else { 3 }, behind, share)
+            urgency(&limits[account_model(&models.accounts, alias, model)], now)
         };
         for level in sizes.values_mut().flatten() {
             if let Level::Together(group) = level {
-                let measured: Vec<_> = group.iter().filter_map(|name| {
+                let measured: Vec<_> = group.iter().map(|name| {
                     let (_, _, share) = limit_for(name);
-                    Some((name, share))
+                    (name, share)
                 }).collect();
-                let use_shares = !measured.is_empty() && measured.iter().all(|(_, share)| share.is_some_and(|v| v > 0.0));
+                let use_shares = !measured.is_empty() && measured.iter().all(|(_, share)| share.is_some_and(|v| v > 0.));
                 group.sort_by(|a, b| {
-                    let (bucket_a, rank_a, share_a) = limit_for(a);
-                    let (bucket_b, rank_b, share_b) = limit_for(b);
+                    let (class_a, rank_a, share_a) = limit_for(a);
+                    let (class_b, rank_b, share_b) = limit_for(b);
                     let score = |rank: f64, share: Option<f64>| {
-                        if use_shares && rank > 0.0 { rank / share.unwrap_or(1.0) } else { rank }
+                        if use_shares && rank > 0. { rank / share.unwrap_or(1.) } else { rank }
                     };
-                    bucket_b.cmp(&bucket_a).then_with(|| score(rank_b, share_b).total_cmp(&score(rank_a, share_a)))
+                    class_a.cmp(&class_b).then_with(|| score(rank_b, share_b).total_cmp(&score(rank_a, share_a)))
                 });
             }
         }
@@ -287,7 +304,6 @@ pub fn ranked(mut models: WorkerModels, limits: &serde_json::Value, now: i64) ->
     sort(&mut models.sizes, None);
     models
 }
-
 /// Who may do an item of this size in the project, the first choice first.
 pub fn for_item(models: &WorkerModels, topic: &str, size: Size) -> Vec<String> {
     let project = models.projects.get(topic);
@@ -488,16 +504,22 @@ mod tests {
     }
 
     #[test]
-    fn mixed_share_levels_use_weekly_time_mark() {
+    fn mixed_share_levels_follow_the_quota_table() {
         let set = models(json!({"sizes":{"M":[["GPT","Claude"]]},"places":{
             "GPT":{"instance":"i","model":"gpt"},"Claude":{"instance":"i","model":"claude"}}}));
-        for (claude_left, order) in [(69.0, ["GPT", "Claude"]), (5.0, ["GPT", "Claude"])] {
-            let limits = json!({
-                "gpt":{"remainingPercent":81,"weekLeft":81 * 20,"weekSize":20,"weekReset":90 * 3600,"baseItemPercent":0.0016},
-                "claude":{"remainingPercent":claude_left,"weekLeft":claude_left,"weekSize":1,"weekReset":41 * 3600}
-            });
+        let week = WEEK_SECONDS as i64;
+        for (limits, expected) in [
+            (json!({
+                "gpt":{"remainingPercent":80,"weekLeft":80,"weekSize":1,"weekReset":week},
+                "claude":{"remainingPercent":49,"weekLeft":49,"weekSize":1,"weekReset":week / 10}
+            }), ["Claude", "GPT"]),
+            (json!({
+                "gpt":{"remainingPercent":80,"weekLeft":80,"weekSize":1,"weekReset":week,"sessionLeft":50,"sessionSize":1},
+                "claude":{"remainingPercent":49,"weekLeft":49,"weekSize":1,"weekReset":week,"sessionLeft":25,"sessionSize":1}
+            }), ["GPT", "Claude"]),
+        ] {
             let ranked = ranked(set.clone(), &limits, 0);
-            assert_eq!(for_item(&ranked, "p", Size::M), order);
+            assert_eq!(for_item(&ranked, "p", Size::M), expected);
         }
     }
 

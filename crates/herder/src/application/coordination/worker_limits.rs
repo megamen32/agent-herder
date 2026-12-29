@@ -42,7 +42,7 @@ use super::{
 use crate::{
     adapters::worker_usage::{self as inputs, Tokens, Usage},
     application::model_quotas::{model_plan, read_plans},
-    domain::limit_period::window_length,
+    domain::limit_period::{SESSION_SECONDS, window_length},
 };
 use serde_json::{Value, json};
 use std::{
@@ -299,7 +299,13 @@ fn tightest(pools: &BTreeMap<String, Pool>) -> Option<Value> {
     let (name, pool) = pools
         .iter()
         .min_by(|(_, a), (_, b)| (a.left / a.size).total_cmp(&(b.left / b.size)))?;
-    Some(json!({"remainingPercent":pool.left,"windowSize":pool.size,"window":name,"resetAt":pool.resets.iter().min(),"periodSeconds":pool.period}))
+    let mut reading = json!({"remainingPercent":pool.left,"windowSize":pool.size,"window":name,
+        "resetAt":pool.resets.iter().min(),"periodSeconds":pool.period});
+    if let Some(session) = pools.get("session").filter(|pool| pool.period == Some(SESSION_SECONDS)) {
+        reading["sessionLeft"] = json!(session.left);
+        reading["sessionSize"] = json!(session.size);
+    }
+    Some(reading)
 }
 
 #[cfg(test)]

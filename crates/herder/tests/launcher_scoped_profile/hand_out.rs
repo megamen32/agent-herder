@@ -91,7 +91,8 @@ fn launcher_route_preserves_together_ranking_for_all_limit_states() {
     let list = call("goal_list", json!({"start":100}));
     let starts = list["start"].as_array().unwrap();
     let first = |topic: &str| {
-        starts.iter().find(|start| start["topic"] == topic).unwrap()["route"][0]["model"].clone()
+        starts.iter().find(|start| start["topic"].as_str() == Some(topic))
+            .unwrap_or_else(|| panic!("missing {topic}: {list}"))["route"][0]["model"].clone()
     };
     assert_eq!(first("reserve"), "p/reserve-a", "{list}");
     assert_eq!(first("behind"), "p/behind-a", "{list}");
