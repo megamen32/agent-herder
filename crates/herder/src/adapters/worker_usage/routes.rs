@@ -104,6 +104,11 @@ impl Routes {
         Self { config, direct: BTreeMap::new() }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_config(config: Value) -> Self {
+        Self { config, ..Default::default() }
+    }
+
     pub(crate) fn read() -> Self {
         let config = ["opencode.jsonc", "opencode.json"]
             .into_iter()
