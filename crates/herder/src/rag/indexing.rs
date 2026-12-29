@@ -296,6 +296,14 @@ impl VectorIndex {
 mod tests {
     use super::*;
     #[test]
+    fn native_chunks_fit_operator_text_bound() {
+        let doc=Document{harness:"codex",source:"fixture",id:"same",title:"fixture",directory:"/fixture"};
+        let text="a😀".repeat(1300);
+        let chunks=points(&doc,"owner","scope",[Message{id:"m".into(),role:"user".into(),text,timestamp_ms:1}]).unwrap();
+        assert!(chunks.len()>1);
+        assert!(chunks.iter().all(|row|row["payload"]["text"].as_str().unwrap().chars().count()<=1800));
+    }
+    #[test]
     fn exact_message_point_identity_survives_edit_and_delete() {
         let doc=Document{harness:"codex",source:"fixture",id:"same",title:"fixture",directory:"/fixture"};
         let message=|id:&str,text:&str|Message{id:id.into(),role:"user".into(),text:text.into(),timestamp_ms:1};

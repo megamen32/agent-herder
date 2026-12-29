@@ -240,7 +240,7 @@ mod tests {
     #[test]
     fn verified_activation_defaults_adaptive_but_rejects_malformed_explicit_limits() {
         let mut state = activation();
-        assert_eq!(Budget::from_state(&state), Some(Budget{interval:None,texts:16}));
+        assert_eq!(Budget::from_state(&state), Some(Budget{interval:Duration::from_secs(2),texts:8}));
         for bad in [
             Value::Null,
             json!({"requests_per_second":0,"texts_per_request":8}),
@@ -253,14 +253,14 @@ mod tests {
             assert_eq!(Budget::from_state(&state), None);
         }
         state["qwen_activation"]["indexing_budget"] = json!({"requests_per_second":2,"texts_per_request":8});
-        assert_eq!(Budget::from_state(&state), Some(Budget{interval:Some(Duration::from_millis(500)),texts:8}));
+        assert_eq!(Budget::from_state(&state), Some(Budget{interval:Duration::from_millis(500),texts:8}));
         state["qwen_activation"]["verified"] = json!(false);
         assert_eq!(Budget::from_state(&state), None);
     }
 
     #[tokio::test(start_paused = true)]
     async fn serial_requests_have_no_burst_and_disabled_wait_never_calls_worker() {
-        let mut limiter = Limiter::new(Budget{interval:Some(Duration::from_secs(1)),texts:3});
+        let mut limiter = Limiter::new(Budget{interval:Duration::from_secs(1),texts:3});
         let start = Instant::now();
         let calls = Cell::new(0);
         for expected in [0,1,2] {
@@ -268,7 +268,7 @@ mod tests {
             calls.set(calls.get()+1);
             assert_eq!(Instant::now()-start, Duration::from_secs(expected));
             assert_eq!(limiter.batch_size(),3);
-            limiter.completed();
+            limiter.completed(false);
         }
         let disable_at=Instant::now()+Duration::from_millis(250);
         assert_eq!(limiter.acquire_if(|| Instant::now() < disable_at).await, Err("indexing paused"));
@@ -278,31 +278,26 @@ mod tests {
         assert_eq!(calls.get(),3);
     }
     #[tokio::test(start_paused = true)]
-    async fn adaptive_waits_measured_request_duration_and_cannot_catch_up() {
-        let mut limiter=Limiter::new(Budget{interval:None,texts:16});
-        assert_eq!(limiter.batch_size(),16);
+    async fn default_serial_rate_and_provider_failure_cooldown_apply_to_next_request() {
+        let mut limiter=Limiter::new(Budget::from_state(&activation()).unwrap());
+        assert_eq!(limiter.batch_size(),8);
         let start=Instant::now();
-        for (elapsed,expected_start) in [(100,0),(750,200),(20,1700)] {
-            limiter.acquire_if(||true).await.unwrap();
-            assert_eq!(Instant::now()-start,Duration::from_millis(expected_start));
-            assert_eq!(limiter.acquire_if(||true).await,Err("indexing request still in flight"));
-            sleep(Duration::from_millis(elapsed)).await;
-            limiter.completed();
-        }
-        // Disabled during adaptive cooldown: no next request.
-        let disable=Instant::now()+Duration::from_millis(10);
+        limiter.acquire_if(||true).await.unwrap();
+        assert_eq!(limiter.acquire_if(||true).await,Err("indexing request still in flight"));
+        sleep(Duration::from_millis(500)).await;
+        limiter.completed(false);
+        limiter.acquire_if(||true).await.unwrap();
+        assert_eq!(Instant::now()-start,Duration::from_secs(2));
+        sleep(Duration::from_millis(250)).await;
+        limiter.completed(true);
+        let disable=Instant::now()+Duration::from_millis(250);
         assert_eq!(limiter.acquire_if(||Instant::now()<disable).await,Err("indexing paused"));
-        // The limiter wakes on its precise cooldown (20ms); no request.
-        assert_eq!(Instant::now()-start,Duration::from_millis(1740));
-        sleep(Duration::from_secs(30)).await;
-        let resumed=Instant::now();
         limiter.acquire_if(||true).await.unwrap();
-        assert_eq!(Instant::now(),resumed);
-        sleep(Duration::from_millis(120)).await;
-        limiter.completed();
+        assert_eq!(Instant::now()-start,Duration::from_millis(62250));
+        limiter.completed(false);
         limiter.acquire_if(||true).await.unwrap();
-        assert_eq!(Instant::now()-resumed,Duration::from_millis(240));
-        limiter.completed();
+        assert_eq!(Instant::now()-start,Duration::from_millis(64250));
+        limiter.completed(false);
     }
 
 }

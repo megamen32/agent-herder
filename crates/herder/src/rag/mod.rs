@@ -368,6 +368,61 @@ mod qwen_embedding_identity_tests {
         assert_eq!(MODEL, "qwen3-embedding-fast-1024-v1");
         assert_eq!(DIMENSIONS, 1024);
     }
+    #[tokio::test]
+    async fn actual_qdrant_and_embedding_results_are_distinct_and_only_transient_errors_cool_down() {
+        use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::TcpListener,time::sleep};
+        async fn fake_http(status:Option<u16>,body:String)->(String,tokio::task::JoinHandle<()>) {
+            let server=TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url=format!("http://{}",server.local_addr().unwrap());
+            let response=tokio::spawn(async move {
+                let (mut stream,_)=server.accept().await.unwrap();
+                let mut request=Vec::new();
+                let header=loop {
+                    if let Some(end)=request.windows(4).position(|w|w==b"\r\n\r\n"){break end+4;}
+                    if stream.read_buf(&mut request).await.unwrap()==0 {return;}
+                };
+                let count=String::from_utf8_lossy(&request[..header]).lines().filter_map(|line|line.split_once(':'))
+                    .find(|(key,_)|key.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_,value)|value.trim().parse::<usize>().ok()).unwrap_or(0);
+                while request.len()<header+count {if stream.read_buf(&mut request).await.unwrap()==0{return;}}
+                if let Some(status)=status {
+                    stream.write_all(format!("HTTP/1.1 {status} Synthetic\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+                } else {sleep(Duration::from_secs(2)).await;}
+            });
+            (url,response)
+        }
+        assert_eq!(settings_view()["qdrant_ready"],Value::Null);
+        assert_eq!(settings_view()["embedding_response"],"unknown");
+        let (url,task)=fake_http(Some(200),json!({"status":"ok","result":{"config":{"params":{"vectors":{"size":DIMENSIONS,"distance":"Cosine"}}}}}).to_string()).await;
+        let client=Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+        assert!(check_qdrant(Some(QdrantConnection{client,collection:url,token:None})).await);
+        task.await.unwrap();
+        assert_eq!(qdrant_response_status(),Some(true));
+        assert_eq!(embedding_response_status(),"unknown");
+        for (status,body,cooldown) in [(Some(503),"{}".into(),Some(true)),(Some(400),"{}".into(),Some(false)),
+            (Some(200),"{}".into(),Some(false)),(Some(200),json!({"model":MODEL,"data":[{"index":0,"embedding":vec![0.2f32;DIMENSIONS]}]}).to_string(),None),
+            (None,"{}".into(),Some(true))] {
+            let (url,response)=fake_http(status,body).await;
+            let client=Client::builder().no_proxy().timeout(if status.is_none(){Duration::from_millis(100)}else{Duration::from_secs(5)}).build().unwrap();
+            let index=VectorIndex{qdrant_client:client.clone(),client,collection:String::new(),qdrant_token:None,embeddings:format!("{url}/v1/embeddings"),token:"synthetic".into()};
+            let result=index.embed(&["synthetic fixture".into()]).await;
+            if let Some(expected)=cooldown {
+                assert_eq!(result.unwrap_err().cooldown,expected,"HTTP case {status:?}");
+                assert_eq!(settings_view()["embedding_response"],"failed");
+            } else {
+                assert_eq!(result.unwrap()[0].len(),DIMENSIONS);
+                assert_eq!(settings_view()["embedding_response"],"verified");
+            }
+            assert_eq!(settings_view()["qdrant_ready"],true);
+            response.abort();
+        }
+        let (url,task)=fake_http(Some(503),"{}".into()).await;
+        let client=Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+        assert!(!check_qdrant(Some(QdrantConnection{client,collection:url,token:None})).await);
+        task.await.unwrap();
+        assert_eq!(settings_view()["qdrant_ready"],false);
+        assert_eq!(settings_view()["embedding_response"],"failed");
+    }
     #[test]
     fn migration_preserves_only_opt_in_not_old_checkpoints_or_run() {
         let old = json!({"options":{"enabled":true,"harnesses":{"codex":false,"zcode":true}},"checkpoints":{"old":10},"run":{"status":"done","indexed":200},"qwen_activation":{"verified":true}});
