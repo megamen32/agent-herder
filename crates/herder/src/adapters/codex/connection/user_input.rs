@@ -35,6 +35,9 @@ fn wire_id(v:&Value)->bool { v.as_i64().is_some() || text(v,256).is_some() }
 fn optional_bool(v:&Value,key:&str)->Option<bool> {
     match v.get(key) { None=>Some(false),Some(v)=>v.as_bool() }
 }
+pub(super) fn may_change_questions(event:&Value)->bool {
+    matches!(event["method"].as_str(),Some(METHOD|"serverRequest/resolved"|"turn/completed"))
+}
 fn parse(event:&Value)->Option<Pending> {
     if event["method"]!=METHOD || !wire_id(&event["id"]) {return None;}
     let p=&event["params"];
@@ -153,6 +156,7 @@ impl Inbox {
         let payload=json!({"id":id,"result":{"answers":wire}});
         // Consume before the one write; a lost acknowledgement must not replay.
         self.close(token);
+        crate::mcp::catalog_watch::question_changed();
         Ok((id,thread,payload))
     }
 }

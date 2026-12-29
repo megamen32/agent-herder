@@ -117,6 +117,7 @@ impl Store {
             if changed!=1 {return Err("resolution_changed");}
         }
         tx.commit().map_err(|_| "store_unavailable")?;
+        crate::mcp::catalog_watch::question_changed();
         self.get(scope, &id)
     }
 
@@ -137,6 +138,7 @@ impl Store {
         if changed != 1 {
             return Err("idempotency_conflict");
         }
+        crate::mcp::catalog_watch::question_changed();
         Ok(())
     }
 
@@ -188,6 +190,7 @@ impl Store {
                 params![namespace, id, reference],
             )
             .map_err(|_| "store_unavailable")?;
+        crate::mcp::catalog_watch::question_changed();
         let record = self.get(scope, id)?;
         if record.status == "cancelled" {
             return Err("request_cancelled");
@@ -235,6 +238,7 @@ impl Store {
             .map_err(|_| "store_unavailable")?
             .ok_or("wait_not_bound")?;
         tx.commit().map_err(|_| "store_unavailable")?;
+        if won {crate::mcp::catalog_watch::question_changed();}
         Ok(won)
     }
 
@@ -268,6 +272,7 @@ impl Store {
                 params![namespace, key, r#"{"withdrawn":true}"#],
             )
             .map_err(|_| "store_unavailable")?;
+        if changed==1 {crate::mcp::catalog_watch::question_changed();}
         Ok(changed == 1)
     }
 

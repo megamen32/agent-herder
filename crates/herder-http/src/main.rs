@@ -381,19 +381,6 @@ async fn serve_http<S: ServerHandler + 'static>(
     let principal = owner.principal.clone();
     let instance = owner.instance.clone();
     let peer_profiles = owner.fleet_peers.clone();
-    let service = StreamableHttpService::new(
-        {
-            // The owners are read anew for every request: a listed owner may join a running herder.
-            let (node, instance, launched, readers) = (node.clone(), instance.clone(), sender.is_some(), readers.clone());
-            move || Ok(neighbour_tools::Fleet::new(Arc::new(make_handler()), (&node, &instance), launched, &readers()))
-        },
-        Arc::new(LocalSessionManager::default()),
-        StreamableHttpServerConfig::default()
-            .with_legacy_session_mode(false)
-            .with_json_response(true)
-            .with_allowed_hosts([host])
-            .with_allowed_origins([origin.clone()]),
-    );
     let home = std::env::home_dir().ok_or("owner home directory unavailable")?;
     let native = server.clone();
     let mut peers = vec![Arc::new(fleet_api::Peer {
@@ -447,6 +434,21 @@ async fn serve_http<S: ServerHandler + 'static>(
         harness: harness.clone(),
         host: node.clone(),
     };
+    // Only the owner-scope OAuth gate proves access to private question resources.
+    let questions=(auth_mode=="oauth").then(||panel::human_question_mcp::Questions::start(panel.clone(),oauth.clone()));
+    let service = StreamableHttpService::new(
+        {
+            // The owners are read anew for every request: a listed owner may join a running herder.
+            let (node, instance, launched, readers) = (node.clone(), fleet.profile.clone(), fleet.sender.is_some(), readers.clone());
+            move || Ok(neighbour_tools::Fleet::new(Arc::new(make_handler()), (&node, &instance), launched, &readers(), questions.clone()))
+        },
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true)
+            .with_allowed_hosts([host])
+            .with_allowed_origins([origin.clone()]),
+    );
     let mut routes = Router::new()
         .merge(panel::progress_routes(service.clone(), workflow_sso.clone()))
         .merge(panel::question_push_routes(panel.clone(), workflow_sso.clone(), owner.principal.clone()))
