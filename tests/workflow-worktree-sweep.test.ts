@@ -104,6 +104,11 @@ function world() {
   return { home, repo, at, git, add, age, saved, items, asked, say: (next: typeof answer) => { answer = next; }, end: () => rmSync(home, { recursive: true, force: true }) };
 }
 
+test("a long answer is shortened to whole rows, so one run never blocks the next", () => {
+  const pure = `${tool.slice(0, tool.lastIndexOf("want = "))}\nprint(json.dumps([len(fitting(["x" * 98] * 9, room)) for room in (99, 250, 5000)]))`;
+  expect(JSON.parse(execFileSync("python3", ["-c", pure], { encoding: "utf8" }))).toEqual([0, 2, 9]);
+});
+
 test("what is only in the folder goes into git, then the folder goes, and unfinished work reaches the coordinator", { timeout: 60000 }, async () => {
   const w = world();
   try {

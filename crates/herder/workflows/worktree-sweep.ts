@@ -246,8 +246,8 @@ def look(row, all_paths, said):
             if os.path.isdir(row["entry"] + "/modules"):
                 row["submodules"] = git(path, "submodule", "foreach", "--quiet", "--recursive",
                     'test -z "$(git status --porcelain)$(git rev-list -n1 HEAD --not --remotes)" || echo "$sm_path"').strip()[:200]
-        if len(row["extras"]) > 200:  # the answer of a process is cut at 64 KiB, and one folder must not stop all
-            raise RuntimeError("more than 200 files that git ignores")
+        if len(json.dumps(row["extras"])) > 20000:  # one folder must not fill the whole answer
+            raise RuntimeError("too many files that git ignores")
         row["quietH"] = int((time.time() - last) / 3600)
     except Exception as error:
         row["error"], row["quietH"], row["extras"] = str(error)[:200], row.get("quietH", 0), []
@@ -279,8 +279,17 @@ def scan(want):
         said = users() if chosen else ""
         list(pool.map(lambda common: run(["git", "-C", common, "fetch", "-q", "origin"], must=False, timeout=60), {row["common"] for row in chosen}))
         looked = list(pool.map(lambda row: look(row, paths, said), chosen))
-    return dict(repositories=len(commons), all=len(paths), quiet=len(quiet), broken=broken,
-                rows=looked)
+    return dict(repositories=len(commons), all=len(paths), quiet=len(quiet), broken=broken[:20], rows=fitting(looked, 50000))
+
+def fitting(rows, room):
+    """The first rows whose text fits: the answer of a process is cut at 64 KiB, the rest is for the next run."""
+    chosen = []
+    for row in rows:
+        room -= len(json.dumps(row))
+        if room < 0:
+            break
+        chosen.append(row)
+    return chosen
 
 def save(row, stamp):
     """The state of the folder as a commit nobody pushes: refs/archive is neither a branch nor a tag."""
@@ -369,7 +378,7 @@ const message = (error: unknown) => String((error as Error)?.message ?? error).s
 async function python(command: "scan" | "drop" | "push", want: unknown) {
   const r = await exec({ argv: ["bash", "-c", `export HOME=~\nexec nice -n 15 /usr/bin/python3 -c "$1" "$2"`, "worktree-sweep", tool, command],
     stdin: JSON.stringify(want), timeoutMs: 20 * 60000 });
-  if (r.exitCode !== 0 || r.timedOut || r.truncated) throw Error(`exit ${r.exitCode}: ${r.stderr.trim().split("\n").pop()}`);
+  if (r.exitCode !== 0 || r.timedOut || r.truncated) throw Error(`${r.truncated ? "answer too long" : `exit ${r.exitCode}`}: ${r.stderr.trim().split("\n").pop()}`);
   return JSON.parse(r.stdout);
 }
 
