@@ -11,6 +11,12 @@ SCRIPT = ROOT / "tests/native/browser_fixture_lanes.sh"
 
 
 class Lanes(unittest.TestCase):
+    def test_deepseek_sibling_sign_in_finishes_navigation_before_replying(self):
+        source = (ROOT / "tests/native/chatgpt_stand/world.mjs").read_text()
+        expected = 'await page.goto(' + chr(96) + 'https://' + '$' + '{HOST}/' + chr(96) + ', { waitUntil: "commit" })'
+        self.assertIn(expected, source)
+        self.assertIn("return console.log(JSON.stringify(true));", source)
+
     def test_independent_lanes_keep_every_fixture_and_its_arguments(self):
         with tempfile.TemporaryDirectory() as out:
             result = subprocess.run(
