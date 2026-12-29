@@ -96,5 +96,11 @@ class Traz(unittest.TestCase):
     def test_the_brief_names_sign_and_move(self):
         self.assertEqual(theory.brief([{'name': 'N', 'signs': ['s', 't'], 'moves': [{'do': 'M.'}]}]), '- N. If: s. Then: M.\n')
 
+    def test_the_watchers_word_reaches_only_its_own_question(self):
+        record = 'head\n' + '\n'.join(f'[{n}] AGENT: {n}' for n in range(1, 21)); rows = [self.row(steps=[9, 18])]
+        self.assertEqual([j['id'] for j in theory.watching(rows, {'s1': record}, 'T')], ['watch.s1-0.told', 'watch.s1-0.free'])
+        jobs = {j['id'].rsplit('.', 1)[1]: j['prompt'] for j in theory.told(rows, {'s1': record}, {'watch.s1-0.told': {'value': {'message': 'LOOK'}}, 'watch.s1-0.free': {'value': {'message': None}}}, ['haiku'])}
+        self.assertEqual({k: 'LOOK' in p for k, p in jobs.items()}, {'method': False, 'told': True, 'free': False}); self.assertNotIn('colleague', jobs['free'])
+
 
 if __name__ == '__main__': unittest.main()
