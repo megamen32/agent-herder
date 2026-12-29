@@ -93,3 +93,7 @@
 /* The save row stays in sight while there is something to save. */
 .projects-save { position: sticky; bottom: 0; z-index: 2; padding: 12px 0; background: var(--bg); }
 @media (max-width: 900px) { .projects-save { bottom: calc(60px + env(safe-area-inset-bottom)); } }
+
+/* A link inside the grey line of a model, as small as the line. */
+.worker-models li button.worker-place-set { min-width: 0; min-height: 0; padding: 0; background: none; color: var(--accent); font-size: inherit; text-decoration: underline; }
+@media (max-width: 600px) { .herder-settings-page > .tabs { gap: 13px; } .oc-app .herder-settings-page > .tabs > button { font-size: var(--text-sm); } }

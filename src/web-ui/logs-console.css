@@ -9,7 +9,7 @@
 .log-chip { min-height:40px; padding:var(--space-2) var(--space-3); border:1px solid var(--border); border-radius:var(--radius-s); color:var(--text-2); background:var(--surface-1); font:inherit; cursor:pointer; }
 .log-chip[aria-pressed="true"] { border-color:var(--accent); color:var(--text); }
 .log-chip b { margin-left:var(--space-1); }
-.logs-console-body { min-height:clamp(260px,55dvh,720px); overflow:auto; padding:var(--space-2) var(--space-3); border:1px solid var(--border); border-radius:var(--radius-m); background:var(--surface-1); }
+.logs-console-body { min-height:120px; max-height:max(420px,70dvh); overflow:auto; padding:var(--space-2) var(--space-3); border:1px solid var(--border); border-radius:var(--radius-m); background:var(--surface-1); }
 .log-row { border-bottom:1px solid var(--border); content-visibility:auto; contain-intrinsic-size:auto 48px; }
 .log-row summary { display:grid; grid-template-columns:8ch max-content max-content minmax(0,1fr) max-content; gap:var(--space-2); align-items:center; min-height:48px; cursor:pointer; list-style:none; }
 .log-row summary::-webkit-details-marker { display:none; }

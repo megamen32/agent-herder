@@ -621,7 +621,7 @@ export function LogsConsole(): React.ReactElement {
       <footer className="logs-console-footer">
         <span>Показано {visible.length} из {filtered.length} (в памяти {events.length})</span>
         <span>Обновлено: {at ? formatLogTime(at) : "—"}</span>
-        <span>{paused ? "пауза" : "live"}</span>
+        <span>{paused ? "На паузе" : "Обновляется само"}</span>
       </footer>
     </section>
   );

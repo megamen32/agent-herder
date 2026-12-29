@@ -382,7 +382,7 @@
 .worker-models li label { font-size: var(--text-xs); flex-wrap: nowrap; cursor: pointer; }
 .worker-models li span { overflow-wrap: anywhere; }
 
-.herder-settings-page > .tabs { margin-bottom: 16px; flex-wrap: wrap; row-gap: 0; }
+.herder-settings-page > .tabs { margin-bottom: 16px; }
 .herder-settings-panel { gap: 16px; overflow-wrap: anywhere; }
 .herder-settings-page :is(summary, button) { cursor: pointer; min-height: 44px; }
 .herder-settings-page summary { line-height: 44px; }
