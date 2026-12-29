@@ -350,6 +350,13 @@ test("a green batch with a withdrawn member is built again without it", async ()
   expect(script(calls, "open")[0]).toContain("Batch of 3 PRs: #1 #2 #3");
 });
 
+test("a red batch whose culprit was made a draft goes on at once and whole without it", async () => {
+  const { calls } = world([{ ...batch, checks: [red] }, ...nine.slice(0, 3), { ...nine[3], draft: true }]);
+  await main();
+  expect(script(calls, "gh run rerun")).toEqual([]);
+  expect(script(calls, "open").map(call => call[3])).toEqual(["Batch of 3 PRs: #1 #2 #3"]);
+});
+
 const cancelled = (p: Pull) => ({ ...p, checks: [{ ...p.checks[0], state: "CANCELLED" }] });
 
 test("a red batch runs once more, then goes on in halves; a single one gets its own checks back", async () => {

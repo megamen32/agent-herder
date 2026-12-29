@@ -322,7 +322,9 @@ export default async function main() {
   };
   const land = async (batch: Pull, said: string) => {
     const inside = pulls.filter(p => p.repo === batch.repo && members(batch).includes(p.number));
-    if (said === "red" && !reruns[`${keyOf(batch)}@${batch.head}`]) {
+    // Somebody found the culprit and made it a draft: no second try and no halves.
+    const known = inside.some(withdrawn);
+    if (said === "red" && !known && !reruns[`${keyOf(batch)}@${batch.head}`]) {
       reruns[`${keyOf(batch)}@${batch.head}`] = time;
       await shell(rerun, batch.repo, ...new Set(failed(batch).filter(check => check.run).map(check => String(check.run))));
       return "rerun";
@@ -334,7 +336,7 @@ export default async function main() {
       return `merged ${inside.length} PRs`;
     }
     for (const p of inside.filter(one => !good.includes(one) && !one.draft)) await alone(p);
-    return rebuild(batch, said === "red" ? halves(good) : [good].filter(part => part.length));
+    return rebuild(batch, said === "red" && !known ? halves(good) : [good].filter(part => part.length));
   };
 
   for (const id of over(items, pulls)) await attempt(id, async () => {
