@@ -9,6 +9,7 @@ mod helpers;
 mod mcp;
 mod ops;
 mod registry;
+mod runs;
 mod store_cache;
 mod types;
 

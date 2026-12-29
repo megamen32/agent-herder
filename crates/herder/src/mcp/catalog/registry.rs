@@ -25,7 +25,12 @@ catalog! {
     "job_cancel" => JobCancel(JobCancel) { read: [], mutate: ["cancel"] },
 }
 actions!(Discover {
-    ModelQuotas {},
+    ModelQuotas {
+        /// Name of one account, such as `maha`: answers what ran on it. An unknown name is answered with the known ones.
+        account: Option<String>,
+        /// Start of that period: `reset` (the account's weekly reset, default), `today`, `36h`, `3d` (up to 15 days) or an RFC 3339 time.
+        since: Option<String>,
+    },
     Nodes {},
     Instances { node_ref: Option<String> },
     Models {

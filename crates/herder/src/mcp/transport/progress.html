@@ -27,7 +27,13 @@ ol .now{color:var(--ink);font-weight:600}ol .now::after{background:var(--hot);bo
 ol li:last-child::before{display:none}
 .warn{color:var(--bad);font-weight:600}a{color:inherit}
 .ask{font-weight:600;font-size:17px;overflow-wrap:anywhere}.answers,form{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}form input{flex:1 1 180px;font:inherit;min-height:44px;padding:0 12px;border:1px solid var(--line);border-radius:6px;background:transparent;color:var(--ink)}
-.said{margin:-4px 0 8px}#done{margin-top:26px}details{margin-top:18px}summary{font-size:18px;font-weight:700;min-height:44px;padding:9px 0;cursor:pointer}
+.said{margin:-4px 0 8px}
+.chip{font-size:14px;padding:1px 8px;border:1px solid var(--line);border-radius:999px;color:var(--dim);overflow-wrap:anywhere}.chip.s0{color:var(--hot);border-color:var(--hot);font-weight:600}.chip.s1{color:var(--ink);font-weight:600}
+.facts{display:block;font-size:14px;color:var(--dim);overflow-wrap:anywhere}.facts>span{display:block}
+.kids{margin-top:8px;border:0;border-left:3px solid var(--line);border-radius:0;background:transparent}.kids>li{padding:6px 0 6px 12px;border-top:0}
+.plan details{margin:0}.plan summary{font-size:16px;font-weight:400;padding:4px 0}.plan summary .top{display:inline-flex;width:calc(100% - 24px);vertical-align:top}
+[hidden]{display:none!important}.say{margin-top:8px}.say>button{font-size:15px}
+#done{margin-top:26px}details{margin-top:18px}summary{font-size:18px;font-weight:700;min-height:44px;padding:9px 0;cursor:pointer}
 </style></head><body><main>
 <header><div><h1 id="head" aria-live="polite">Спрашиваю пастуха…</h1><p class="dim" id="fresh"></p></div>
 <select id="project" aria-label="Проект"><option value="">Все проекты</option></select></header>
@@ -43,7 +49,7 @@ const arr = x => Array.isArray(x) ? x : [];
 const firstLine = text => String(text || "").split("\n").find(l => l.trim())?.replace(/^(Goal|Цель):\s*/i, "").trim().slice(0, 220) || "";
 const askOf = p => {
   const text = p?.kind === "agent.ask" ? String(p.args?.prompt || "") : "";
-  const m = /^(\S+): you do this one item of the shared list "([^"]+)"/.exec(text);
+  const m = /^(\S+): you (?:do this one item|decide the next step of this one branch) of the shared list "([^"]+)"/.exec(text);
   if (!m) return null;
   const repair = /\n(PR conflict|Failed checks):\n/.test(text.slice(-6000));
   return { key: m[2] + "/" + m[1], model: [p.args.model, p.args.instance].find(Boolean) || "", repair,
@@ -77,14 +83,18 @@ function view(tasks, waiting, running, failed, now, project) {
     }
   }
   if (arr(running).some(r => workflowOf(r) === "hand-out")) following++;
-  const all = arr(tasks), open = new Set(all.map(t => t.topic + "/" + t.id));
-  const row = t => ({ id: t.id, topic: t.topic, ...itemLabel(t), note: firstLine(t.note), age: ago(now - Date.parse(t.at)) });
+  const all = arr(tasks), open = new Set(all.map(t => t.topic + "/" + t.id)), byKey = keyed(all);
+  const serves = t => { const up = arr(t.path).at(-1); return up ? titleOf(byKey.get(keyOf(t.topic, up))) || up : ""; };
+  const row = t => ({ id: t.id, topic: t.topic, ...itemLabel(t), note: firstLine(t.note), age: ago(now - Date.parse(t.at)), serves: serves(t) });
   const out = { asks: [], work: [], queue: [], stuck: [], others: [...others.values()], rest: [], failed: [], topics: [] };
   for (const t of all) {
     const held = t.state === "active" && String(t.assignee || "").startsWith(HANDS);
     const dealt = held || t.size || arr(t.models).length || arr(t.after).length || t.needsOwner;
     if (!out.topics.includes(t.topic)) out.topics.push(t.topic);
     if (project && t.topic !== project) continue;
+    if (t.standing === "closed") continue;
+    /* Ветки плана показаны в «Плане»; вопрос ветки остаётся в «Ждёт вашего решения», работа планировщика — в «Сейчас в работе». */
+    if ((t.level || t.need || ["branch", "decide"].includes(t.standing)) && !t.question?.text && !(held && asks.has(t.topic + "/" + t.id))) continue;
     if (!dealt && t.state !== "blocked") {
       const who = t.assignee, why = !who ? "исполнителя нет" : t.standing === "later" ? "отложил " + who : t.state === "active" ? "делает " + who : "предложено " + who;
       if (t.state === "active" || t.state === "open") out.rest.push({ ...row(t), why });
@@ -107,6 +117,62 @@ function view(tasks, waiting, running, failed, now, project) {
   out.failed = arr(failed).filter(r => now - r.updated_at_ms < 864e5)
     .map(r => ({ name: workflowOf(r), age: ago(now - r.updated_at_ms), error: firstLine(r.error) }));
   return out;
+}
+/* План: цель, направления под ней, дела и их части на любой глубине. */
+const keyOf = (topic, id) => topic + "/" + String(id || "").trim().toLowerCase();
+const keyed = tasks => new Map(arr(tasks).map(t => [keyOf(t.topic, t.id), t]));
+const titleOf = t => t ? String(t.title || "").trim() || firstLine(t.text) : "";
+const dateOf = due => { const m = /^(\d{4})-(\d\d)-(\d\d)/.exec(String(due || "")); return m ? m[3] + "." + m[2] + "." + m[1] : ""; };
+const NEED = { owner: "ждёт вас", decide: "решается следующий шаг", moving: "движется", closed: "цель достигнута" };
+const later = t => dateOf(t.due) ? "отложено до " + dateOf(t.due) : "отложено";
+function statusOf(t) {
+  if (t.need === "later") return later(t);
+  if (t.need) return t.state === "cancelled" ? "остановлено" : NEED[t.need] || NEED.moving;
+  if (t.needsOwner) return "ждёт вас";
+  if (t.state === "blocked") return "застряло";
+  if (t.state === "done") return "готово";
+  if (t.standing === "later") return later(t);
+  return t.state === "active" ? "в работе" : "в очереди";
+}
+/* Сначала ждёт владельца, потом застрявшее, потом то, что движется, потом отложенное. */
+const RANK = { "ждёт вас": 0, "решается следующий шаг": 1, "застряло": 1, "движется": 2, "в работе": 2, "в очереди": 2 };
+const rankOf = status => status in RANK ? RANK[status] : status.startsWith("отложено") ? 3 : 4;
+function measureText(m) {
+  if (!m || !["what", "start", "now", "target"].some(k => m[k])) return "";
+  const part = k => String(m[k] || "").trim() || "?";
+  return (m.what ? String(m.what).trim() + ": " : "") + [part("start"), part("now"), part("target")].join(" → ");
+}
+function countsText(c) {
+  if (!c) return "";
+  const n = k => Number(c[k]) || 0;
+  return `в работе ${n("active")}, в очереди ${n("open")}, готово ${n("done")}` + (n("stuck") ? `, застряло ${n("stuck")}` : "");
+}
+/* Как у пастуха: неизвестный родитель или круг ничего не держат. */
+function plan(tasks, project) {
+  const shown = arr(tasks).filter(t => (!project || t.topic === project) && t.standing !== "closed");
+  const byKey = keyed(shown);
+  const up = t => t.parent ? byKey.get(keyOf(t.topic, t.parent)) : undefined;
+  const parentOf = t => {
+    const parent = up(t), self = keyOf(t.topic, t.id), seen = new Set();
+    for (let at = parent; at && !seen.has(keyOf(at.topic, at.id)); at = up(at)) {
+      if (keyOf(at.topic, at.id) === self) return null;
+      seen.add(keyOf(at.topic, at.id));
+    }
+    return parent || null;
+  };
+  const under = new Map();
+  for (const t of shown) {
+    const parent = parentOf(t);
+    if (parent) under.set(keyOf(parent.topic, parent.id), [...(under.get(keyOf(parent.topic, parent.id)) || []), t]);
+  }
+  const node = t => {
+    const key = keyOf(t.topic, t.id), status = statusOf(t);
+    const kids = (under.get(key) || []).map(node).sort((a, b) => a.rank - b.rank);
+    return { key, id: t.id, topic: t.topic, title: titleOf(t), status, rank: rankOf(status), branch: !!(t.level || t.need || kids.length),
+      measure: measureText(t.measure), counts: countsText(t.children), note: firstLine(t.note), kids };
+  };
+  const roots = shown.filter(t => (t.level || t.need || under.has(keyOf(t.topic, t.id))) && !parentOf(t)).map(node).sort((a, b) => a.rank - b.rank);
+  return roots.length ? roots : null;
 }
 function headline(v) {
   const parts = v.asks.length ? [plural(v.asks.length, "решение", "решения", "решений") + " за вами"] : [];
@@ -188,6 +254,7 @@ const line = (r, right) => {
   top.append(el("b", "", r.title || r.id || r.name), el("span", "dim", r.title ? [right, r.id].filter(Boolean).join(" · ") : right));
   li.append(top);
   if (r.what) { const w = el("div", "what two", r.what); w.title = r.what; li.append(w); }
+  if (r.serves) li.append(el("p", "dim", "Для: " + r.serves));
   return li;
 };
 const link = url => { const a = el("a", "", "PR " + url.split("/").pop()); a.href = url; a.target = "_blank"; a.rel = "noopener"; a.addEventListener("click", e => { e.preventDefault(); ask("ui/open-link", { url }).catch(() => {}); }); return a; };
@@ -233,6 +300,61 @@ const decide = r => {
   forms.set(key, li);
   return li;
 };
+/* «Сказать своё»: слово владельца ветке. Пастух записывает его как слова владельца и сразу зовёт решить. */
+const sayForms = new Map();
+const sayTo = n => {
+  if (sayForms.has(n.key)) return sayForms.get(n.key);
+  const box = el("div", "say"), open = el("button", "", "Сказать своё"), own = el("form"), text = el("input"), said = el("p", "dim");
+  open.type = "button"; open.setAttribute("aria-expanded", "false"); own.hidden = true; said.setAttribute("role", "status");
+  open.addEventListener("click", () => { own.hidden = !own.hidden; open.setAttribute("aria-expanded", String(!own.hidden)); if (!own.hidden) text.focus(); });
+  const pass = async words => {
+    const parts = box.querySelectorAll("button,input");
+    parts.forEach(p => { p.disabled = true; });
+    said.className = "dim"; said.textContent = "Передаю: " + words;
+    try {
+      const { failed, data } = await call("goal_set", { topic: n.topic, me: "owner", id: n.id, say: words });
+      if (failed) throw new Error(data?.message || data?.code || "отказ");
+      said.textContent = "Передано. Ветка ждёт решения с учётом ваших слов.";
+      setTimeout(() => { sayForms.delete(n.key); refresh(); }, 2500);
+    } catch (e) {
+      said.className = "warn"; said.textContent = "Не дошло: " + e.message + ". Нажмите ещё раз.";
+      parts.forEach(p => { p.disabled = false; });
+    }
+  };
+  const quick = words => { const b = el("button", "", words); b.type = "button"; b.addEventListener("click", () => pass(words)); return b; };
+  text.placeholder = "Например: изменить цель на …"; text.setAttribute("aria-label", "Ваши слова для «" + n.title + "»"); text.maxLength = 500; text.required = true;
+  own.append(text, el("button", "", "Передать"), quick("Это важнее"), quick("Остановить это"));
+  own.addEventListener("submit", e => { e.preventDefault(); if (text.value.trim()) pass(text.value.trim()); });
+  box.append(open, own, said);
+  sayForms.set(n.key, box);
+  return box;
+};
+const head = n => { const top = el("span", "top"); top.append(el("b", "", n.title), el("span", "chip s" + n.rank, n.status)); return top; };
+const facts = n => {
+  const box = el("span", "facts");
+  [n.measure, n.counts, n.note && "Решение: " + n.note].filter(Boolean).forEach(text => box.append(el("span", "", text)));
+  return box;
+};
+const kidsOf = n => { const ul = el("ul", "kids"); n.kids.forEach(k => ul.append(branchLi(k, false))); return ul; };
+/* Корень открыт сразу, направления и дела под ним свёрнуты. */
+const branchLi = (n, root) => {
+  const li = el("li");
+  if (!n.branch) { const top = el("div", "top"); top.append(el("span", "what", n.title), el("span", "chip s" + n.rank, n.status)); li.append(top); return li; }
+  if (root) { li.append(head(n), facts(n), sayTo(n)); if (n.kids.length) li.append(kidsOf(n)); return li; }
+  const d = el("details"), s = el("summary");
+  d.open = opened.has(n.key);
+  d.addEventListener("toggle", () => { if (d.open) opened.add(n.key); else opened.delete(n.key); });
+  s.append(head(n), facts(n));
+  d.append(s, sayTo(n));
+  if (n.kids.length) d.append(kidsOf(n));
+  li.append(d);
+  return li;
+};
+const planned = (box, nodes) => {
+  if (!nodes) return;
+  const ul = el("ul", "plan"); nodes.forEach(n => ul.append(branchLi(n, true)));
+  box.append(el("h2", "", "План"), ul);
+};
 const opened = new Set();
 const folded = (box, title, rows, draw) => {
   if (!rows.length) return;
@@ -255,6 +377,7 @@ function draw() {
   const box = el("div");
   const noRuns = !got.waiting;
   section(box, "Ждёт вашего решения", v.asks, decide);
+  planned(box, plan(got.tasks, project));
   section(box, "Сейчас в работе", v.work, r => {
     const li = line(r, [r.topic, noRuns ? "" : r.model, r.age].filter(Boolean).join(" · "));
     if (!noRuns) {

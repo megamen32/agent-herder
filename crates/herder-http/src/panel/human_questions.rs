@@ -5,6 +5,11 @@ use axum::{Json, Router, extract::State, http::StatusCode, routing::{get, post}}
 use serde::Deserialize;
 use serde_json::{Value,json};
 use std::collections::{BTreeMap,BTreeSet};
+mod forms;
+mod common;
+use common::{digest,project};
+use herder::application::scoped_stop::mcp_task_server::QuestionAdapter;
+pub(crate) use common::answer;
 
 fn workflow_rows(runs: &Value) -> Option<Vec<Value>> {
     let rows = runs["runs"].as_array()?;
@@ -19,8 +24,8 @@ fn workflow_rows(runs: &Value) -> Option<Vec<Value>> {
             let options: Vec<_> = q["options"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             Some(json!({
                 "id":format!("workflow:{run_id}:{question_id}"),"kind":"user","question":text,
-                "source":"workflow","status":"pending","read_only":false,
-                "run_id":run_id,"question_id":question_id,"options":options,"native_form":q["native_form"]==true
+                "source":"workflow","status":"pending","read_only":false,"title":run["metadata"]["workflow_name"].as_str().unwrap_or(run_id),
+                "run_id":run_id,"question_id":question_id,"options":options,"native_form":q["native_form"]==true,"_key":q["form_key"]
             }))
         })
     }).collect())
@@ -28,19 +33,22 @@ fn workflow_rows(runs: &Value) -> Option<Vec<Value>> {
 
 /// Called only from the owner-authorized HTTP route/notification service.
 /// Read each current owner instance once; no fanout across all its sessions.
-pub(super) async fn pending(panel: &Panel) -> Result<Value, Error> {
+async fn snapshot(panel: &Panel) -> Result<Value, Error> {
     let sources = panel.sources();
     let ordinary = futures_util::future::join_all(sources.iter().map(|source| async move {
         source.server.panel_human_requests(source.instance.clone(),source.host.clone(),source.harness.clone()).await
     }));
-    let codex = futures_util::future::join_all(sources.iter().filter(|source|source.harness=="codex").map(|source| async move {
-        source.server.panel_codex_questions(source.instance.clone(),source.host.clone(),source.harness.clone()).await
+    let codex = futures_util::future::join_all(sources.iter().filter(|s|s.server.question_adapter()==Some(QuestionAdapter::Codex)).map(|source| async move {
+        (source,source.server.panel_codex_questions(source.instance.clone(),source.host.clone(),source.harness.clone()).await)
     }));
-    let claude = futures_util::future::join_all(sources.iter().filter(|source|source.harness=="claude").map(|source| async move {
-        (source.host.clone(),source.server.panel_claude_questions(source.instance.clone(),source.host.clone(),source.harness.clone()).await)
+    let claude = futures_util::future::join_all(sources.iter().filter(|s|s.server.question_adapter()==Some(QuestionAdapter::Claude)).map(|source| async move {
+        (source,source.server.panel_claude_questions(source.instance.clone(),source.host.clone(),source.harness.clone()).await)
     }));
     let workflows = panel.call("workflow_runs",json!({"state":"waiting","limit":500}));
-    let (ordinary,workflows,codex,claude) = tokio::join!(ordinary,workflows,codex,claude);
+    let goals=panel.call("goal_list",json!({}));
+    let (ordinary,workflows,codex,claude,goals,forms) = tokio::join!(ordinary,workflows,codex,claude,goals,forms::list(&sources));
+    let mut failed=BTreeSet::<String>::new();
+    let mut covered=BTreeMap::new();
     let mut partial = false;
     let mut items = BTreeMap::new();
     let mut insert = |row:Value| {
@@ -51,17 +59,37 @@ pub(super) async fn pending(panel: &Panel) -> Result<Value, Error> {
     match workflows {
         Ok(value) => {
             if value["runs"].as_array().is_some_and(|rows| rows.len()>=500) { partial=true; }
-            if let Some(rows)=workflow_rows(&value) { for row in rows { insert(row); } }
+            if let Some(rows)=workflow_rows(&value) { for row in rows {
+                if let Some(key)=row["_key"].as_str(){covered.insert(key.to_owned(),row);}else{insert(row);}
+            } }
             else { partial=true; }
         }
         Err(_) => partial=true,
     }
-    for result in ordinary {
-        let Some(result)=result else { partial=true;continue; };
-        if result.is_error==Some(true) { partial=true;continue; }
-        let Some(data)=result.structured_content else { partial=true;continue; };
-        if data["partial"]==true { partial=true; }
-        let Some(rows)=data["questions"].as_array() else { partial=true;continue; };
+    if partial {failed.insert("workflow".into());}
+    for (name,rows,unavailable) in forms {
+        if unavailable {failed.insert(name);}
+        for row in rows {
+            if let Some(workflow)=covered.get_mut(row["_key"].as_str().unwrap_or_default()) {
+                workflow["title"]=row["title"].clone();
+                workflow["session"]=row["session"].clone();
+                if row["fields"].as_array().is_some_and(|f|f.len()==1) {
+                    workflow["fields"]=row["fields"].clone();
+                    workflow["fields"][0]["id"]=json!("answer");
+                }
+            } else {insert(row);}
+        }
+    }
+    for row in covered.into_values(){insert(row);}
+    if let Some(tasks)=goals.as_ref().ok().and_then(|v|v["tasks"].as_array()) {
+        for row in tasks.iter().filter_map(common::goal){insert(row);}
+    } else {failed.insert("goal".into());}
+    for (source,result) in sources.iter().zip(ordinary) {
+        let name=format!("human_request:{}:{}",source.host,source.instance);
+        failed.insert(name.clone());
+        let Some(data)=result.filter(|r|r.is_error!=Some(true)).and_then(|r|r.structured_content) else {continue};
+        let Some(rows)=data["questions"].as_array() else {continue};
+        let mut partial=data["partial"]==true;
         for row in rows {
             // The owner adapter exposes only verified display fields; never
             // forward receipt, answer, incident detail or a secret prompt.
@@ -74,32 +102,51 @@ pub(super) async fn pending(panel: &Panel) -> Result<Value, Error> {
             if kind=="user" { if let Some(text)=row["question"].as_str(){item["question"]=json!(text);} }
             insert(item);
         }
+        if !partial {failed.remove(&name);}
     }
-    for result in codex {
-        let Some(data)=result.filter(|r|r.is_error!=Some(true)).and_then(|r|r.structured_content) else {partial=true;continue;};
-        if data["partial"]==true {partial=true;}
-        let Some(rows)=data["questions"].as_array() else {partial=true;continue;};
+    for (source,result) in codex {
+        let name=format!("codex:{}:{}",source.host,source.instance);
+        failed.insert(name.clone());
+        let Some(data)=result.filter(|r|r.is_error!=Some(true)).and_then(|r|r.structured_content) else {continue};
+        let Some(rows)=data["questions"].as_array() else {continue};
+        let mut partial=data["partial"]==true;
         for row in rows {
             if let Some(item)=codex_row(row) {insert(item);} else {partial=true;}
         }
+        if !partial {failed.remove(&name);}
     }
     // Reject duplicate Claude question IDs rather than silently choosing a
     // different owner source. The native ID binds the registered target.
     let mut claude_items=BTreeMap::new();
     let mut ambiguous=BTreeSet::new();
-    for (host,result) in claude {
-        let Some(data)=result.filter(|r|r.is_error!=Some(true)).and_then(|r|r.structured_content) else {partial=true;continue;};
-        if data["partial"]==true {partial=true;}
-        let Some(rows)=data["questions"].as_array() else {partial=true;continue;};
+    for (source,result) in claude {
+        let host=&source.host;
+        let name=format!("claude:{host}:{}",source.instance);
+        failed.insert(name.clone());
+        let Some(data)=result.filter(|r|r.is_error!=Some(true)).and_then(|r|r.structured_content) else {continue};
+        let Some(rows)=data["questions"].as_array() else {continue};
+        let mut partial=data["partial"]==true;
         for row in rows {
-            if let Some(item)=claude_row(row,&host) {
+            if let Some(item)=claude_row(row,host) {
                 let id=item["id"].as_str().unwrap().to_owned();
                 if claude_items.insert(id.clone(),item).is_some() {ambiguous.insert(id);partial=true;}
             } else {partial=true;}
         }
+        if !partial {failed.remove(&name);}
     }
     for (id,item) in claude_items {if !ambiguous.contains(&id) {insert(item);}}
-    Ok(json!({"questions":items.into_values().collect::<Vec<_>>(),"partial":partial}))
+    for item in items.values_mut().filter(|q|!q["title"].is_string() && q["kind"]!="secret") {
+        let session=&item["session"];
+        if let Some(title)=sources.iter().find(|s|session["hostId"]==s.host.as_str() && session["harness"]==s.harness.as_str())
+            .and_then(|s|s.cached_title(session["nativeSessionId"].as_str()?)) {item["title"]=json!(title);}
+    }
+    Ok(json!({"questions":items.into_values().collect::<Vec<_>>(),"partial":!failed.is_empty(),"failed_sources":failed}))
+}
+
+pub(super) async fn pending(panel:&Panel)->Result<Value,Error>{
+    let mut data=snapshot(panel).await?;
+    for row in data["questions"].as_array_mut().unwrap(){project(row);}
+    Ok(data)
 }
 
 fn codex_row(row:&Value)->Option<Value> {
@@ -117,7 +164,7 @@ fn codex_row(row:&Value)->Option<Value> {
         if fields.is_empty() || fields.len()>32 {return None;}
         let fields=fields.iter().map(|f|Some(json!({"id":f["id"].as_str()?,"question":f["question"].as_str()?,
             "options":f["options"].as_array()?.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?,
-            "allow_free_text":f["allow_free_text"].as_bool()?}))).collect::<Option<Vec<_>>>()?;
+            "descriptions":f["descriptions"],"allow_free_text":f["allow_free_text"].as_bool()?}))).collect::<Option<Vec<_>>>()?;
         item["fields"]=json!(fields);
     }
     Some(item)
@@ -178,7 +225,7 @@ fn claude_row(row:&Value,expected_host:&str)->Option<Value> {
         let options=field["options"].as_array()?.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?;
         if options.is_empty()||options.len()>64||options.iter().any(|s|!bounded(s,4096))||
             options.iter().copied().collect::<BTreeSet<_>>().len()!=options.len() {return None;}
-        projected.push(json!({"id":fid,"question":question,"options":options,"allow_free_text":false,"multi_select":multi}));
+        projected.push(json!({"id":fid,"question":question,"options":options,"descriptions":field["descriptions"],"allow_free_text":false,"multi_select":multi}));
     }
     Some(json!({"id":id,"kind":"user","source":"claude","status":"pending","read_only":false,
         "session":{"hostId":host,"harness":"claude","nativeSessionId":native},"fields":projected}))
@@ -225,7 +272,7 @@ fn answer_arguments(answer: Answer) -> Result<Value, Error> {
 }
 
 async fn read(State(panel):State<Panel>) -> Result<Json<Value>,Error> { pending(&panel).await.map(Json) }
-async fn answer(State(panel):State<Panel>,Json(answer):Json<Answer>) -> Result<Json<Value>,Error> {
+async fn workflow_answer(State(panel):State<Panel>,Json(answer):Json<Answer>) -> Result<Json<Value>,Error> {
     let arguments=answer_arguments(answer)?;
     // The existing application verifies the caller, run affinity, pending
     // question id and exact child delivery/native form; no second route.
@@ -233,7 +280,7 @@ async fn answer(State(panel):State<Panel>,Json(answer):Json<Answer>) -> Result<J
     Ok(Json(json!({"ok":true})))
 }
 pub(super) fn routes()->Router<Panel> {
-    Router::new().route("/api/human-questions",get(read)).route("/api/human-questions/answer",post(answer)).route("/api/human-questions/codex-answer",post(codex_answer)).route("/api/human-questions/claude-answer",post(claude_answer))
+    Router::new().route("/api/human-questions",get(read)).route("/api/human-questions/reply",post(common::reply)).route("/api/human-questions/answer",post(workflow_answer)).route("/api/human-questions/codex-answer",post(codex_answer)).route("/api/human-questions/claude-answer",post(claude_answer))
 }
 
 #[cfg(test)]
@@ -290,6 +337,7 @@ mod claude_http_tests {
             Box::pin(async move {
                 assert!(matches!(identity.caller(),Caller::Principal(p) if p.id.0=="fixture-owner"));
                 match request {
+                    catalog::Request::Coordination{name:"goal_list",..}=>Some(CallToolResult::structured(json!({"tasks":[]}))),
                     catalog::Request::Session(catalog::Session::Resolve{harness,native_session_id,node_ref})=>{
                         if harness!="claude"||native_session_id!="fixture-session"||node_ref.as_deref()!=Some("fixture-host"){
                             return Some(CallToolResult::structured_error(json!({"code":"native_session_not_registered","effect":"none"})));
@@ -335,7 +383,7 @@ mod claude_http_tests {
         let dir=tempfile::tempdir().unwrap();
         let authority=Arc::new(ScopedAuthority::new(dir.path().join("db"),dir.path().join("gate"),"fixture".into()).unwrap());
         let fixture=Arc::new(ClaudeOwner{answers:AtomicUsize::new(0),effects:AtomicUsize::new(0),closed:Mutex::new(BTreeSet::new())});
-        let owner=Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal{id:PrincipalId("fixture-owner".into())}),None),vec![],authority,fixture.clone()));
+        let owner=Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal{id:PrincipalId("fixture-owner".into())}),None),vec![],authority,fixture.clone()).with_question_adapter(Some(QuestionAdapter::Claude)));
         let panel=Panel{sources:crate::panel::fixed_sources(vec![crate::panel::Source::new("fixture-instance","fixture-host","claude",owner.clone())]),server:owner.into(),harness:"claude".into(),host:"fixture-host".into()};
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base=format!("http://{}",listener.local_addr().unwrap());
