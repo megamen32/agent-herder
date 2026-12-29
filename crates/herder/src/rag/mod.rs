@@ -382,9 +382,9 @@ mod qwen_embedding_identity_tests {
     }
     #[tokio::test]
     async fn actual_qdrant_and_embedding_results_are_distinct_and_only_transient_errors_cool_down() {
-        use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::TcpListener,time::sleep};
+        use tokio::{io::{AsyncReadExt,AsyncWriteExt},time::sleep};
         async fn fake_http(status:Option<u16>,body:String)->(String,tokio::task::JoinHandle<()>) {
-            let server=TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let server=crate::test_ports::loopback_listener_async();
             let url=format!("http://{}",server.local_addr().unwrap());
             let response=tokio::spawn(async move {
                 let (mut stream,_)=server.accept().await.unwrap();
