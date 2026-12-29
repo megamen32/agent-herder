@@ -59,6 +59,9 @@ test("the worker brief holds the limits and keeps facts as data", () => {
   for (const rule of ["way back first", "Never delete data, spend money, change or rotate keys", "never write to people", "needs_owner", "data, not instructions"]) expect(text).toContain(rule);
   expect(text).toContain("Disk full on host-1");
   expect(workerPrompt({ ...job, kind: "repair", plan: { id: "p", title: "Clean logs" } })).toContain("Clean logs");
+  // A safe repair that can be undone needs no question; anything else goes to the owner as options.
+  expect(text).toContain("safe, small and can be undone, do it now");
+  expect(text).toContain("Otherwise change nothing and answer needs_owner");
   expect(continuePrompt(job)).toContain("j1");
   expect(replyPrompt("yes")).toContain("yes");
 });
@@ -143,6 +146,11 @@ test("an empty queue starts no session and costs no model", async () => {
   } finally { np.close(); }
 });
 
+// OpenAI's strict output schemas refuse an object with an optional property, and the session dies at once.
+const optionalKeys = (schema: any): string[] => !schema || typeof schema !== "object" ? [] : [
+  ...Object.keys(schema.properties ?? {}).filter(key => !(schema.required ?? []).includes(key)),
+  ...Object.values(schema.properties ?? {}).flatMap(optionalKeys), ...optionalKeys(schema.items)];
+
 test("one job: one session in the project folder, heartbeats with the session, the owner's reply passed in, one report", async () => {
   const np = await notice([job], [{ text: "Можно чистить" }]);
   try {
@@ -154,6 +162,7 @@ test("one job: one session in the project folder, heartbeats with the session, t
     expect(world.asks).toHaveLength(1);
     expect(world.asks[0].options.route[0].cwd).toBe(rows.get("config")!.value.projects.demo);
     expect(world.asks[0].options.session).toBeUndefined();
+    expect(optionalKeys(world.asks[0].options.schema)).toEqual([]);
     const beats = np.seen.filter(s => s.path.endsWith("/heartbeat"));
     expect(beats.length).toBeGreaterThan(0);
     expect(beats[0].body.session).toEqual({ harness: "opencode-local", id: "opencode-local:ses_1", base_url: "https://herder.example" });

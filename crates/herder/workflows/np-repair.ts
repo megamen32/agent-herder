@@ -36,7 +36,8 @@ export type Row = {
 export type Step = "claim" | "wait" | "resume" | "report";
 
 const ANSWER = {
-  type: "object", required: ["outcome", "summary"], additionalProperties: false,
+  // Every property is required: OpenAI's strict schemas refuse the whole turn otherwise.
+  type: "object", required: ["outcome", "summary", "options"], additionalProperties: false,
   properties: {
     outcome: { enum: ["done", "not_done", "needs_owner"] },
     summary: { type: "string", minLength: 1, maxLength: 500 },
@@ -105,7 +106,7 @@ const facts = (job: Job) => JSON.stringify({ incident: job.incident ?? null, pla
 // Pure: the brief of the worker session.
 export function workerPrompt(job: Job): string {
   const task = job.kind === "diagnosis"
-    ? "Diagnose this incident: find the cause and propose up to 4 ways to repair it as options (short id, title in Russian for the owner). Change nothing that is not needed to diagnose."
+    ? "Find the cause of this incident. If a repair is clearly safe, small and can be undone, do it now, check it yourself and answer done with empty options. Otherwise change nothing and answer needs_owner with up to 4 ways to repair it as options (short id, title in Russian for the owner)."
     : job.kind === "repair"
       ? `Repair this incident by the plan the owner chose: ${job.plan?.title ?? "(see the facts)"}.`
       : "The source check of this incident still fails after the repair. Continue the repair.";
@@ -121,7 +122,7 @@ Rules:
 ${job.prompt ? `Notice Place brief:\n${job.prompt}\n\n` : ""}Facts:
 ${facts(job)}
 
-Answer with summary (at most 500 characters) and options.`;
+Answer with summary (in Russian, at most 500 characters) and options (empty when there is nothing to choose).`;
 }
 
 export const continuePrompt = (job: Job) =>
