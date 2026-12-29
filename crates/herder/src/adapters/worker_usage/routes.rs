@@ -99,6 +99,11 @@ pub(crate) struct Routes {
 }
 
 impl Routes {
+    /// Routes from a given OpenCode settings value, without direct keys.
+    pub(crate) fn from_config(config: Value) -> Self {
+        Self { config, direct: BTreeMap::new() }
+    }
+
     pub(crate) fn read() -> Self {
         let config = ["opencode.jsonc", "opencode.json"]
             .into_iter()
