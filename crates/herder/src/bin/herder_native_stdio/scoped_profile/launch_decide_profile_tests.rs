@@ -156,10 +156,10 @@ fn scripted_env_issue_preserves_iteration_order() {
         ),
         (
             std::collections::BTreeMap::from([
-                ("A_BAD".into(), "x".into()),
+                ("0_BAD".into(), "x".into()),
                 ("AGENT_HERDER_WORKLOAD_ISOLATION".into(), "on".into()),
             ]),
-            Some(EnvIssue::Unsupported("A_BAD")),
+            Some(EnvIssue::Unsupported("0_BAD")),
         ),
     ] {
         assert_eq!(scripted_env_issue("k", &env, allowed), expected);

@@ -228,7 +228,7 @@ fn owner_identity_table() {
         (false, "p", "n", "i", true, true, true, false),
         (true, "", "n", "i", true, true, true, false),
         (true, "p", "", "i", true, true, true, false),
-        (true, "p", "n", "i\\n", true, true, true, false),
+        (true, "p", "n", "i\n", true, true, true, false),
         (true, "p", "n", "i", false, true, true, false),
         (true, "p", "n", "i", true, false, true, false),
         (true, "p", "n", "i", true, true, false, false),
