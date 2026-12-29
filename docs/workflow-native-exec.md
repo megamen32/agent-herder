@@ -255,9 +255,20 @@ intended. Legacy runs without native work retain the existing resume behavior.
 The artifact and resume entry points check the same owner, instance and current
 native policy as status and cancellation.
 
-If an external call (MCP, deliver, callback, git or Herder) may have executed
-before its reply became durable, the workflow stops rather than replaying
-that effect. Resume without independent evidence returns
+A stop of herder can cut an external call (MCP, deliver, callback, git or
+Herder) before its reply became durable. The next start decides by the call
+(`crates/herder/src/workflows/cut_call.rs`):
+
+- a read of herder or git, a tick of the autopilot, and a call of herder with a
+  `request_key` or `nonce` is asked again and the run goes on: the key makes the
+  second call answer with the outcome of the first;
+- any other call follows the script's own word in the last argument of `mcp`,
+  `herder` and `callback`. `{ onCut: "repeat" }` is for a read. `{ onCut: "throw" }`
+  is for a write: the call throws `workflow_call_cut`, and the script reads back
+  whether it happened before it writes again;
+- without a word the workflow stops rather than replaying that effect.
+
+Resume without independent evidence returns
 `workflow_resume_requires_reconciliation`. After the run is Failed and the
 original call's successful result has been independently verified, an
 authorized operator can use same-source resume with its saved

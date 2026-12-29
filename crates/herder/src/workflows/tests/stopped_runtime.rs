@@ -53,3 +53,50 @@ async fn a_followed_pr_read_interrupted_by_restart_is_retried_and_finishes() {
     assert_eq!((finished.state, finished.result, finished.error),
         (JobState::Completed, Some(json!(42)), None));
 }
+
+/// The saved record of a run whose first call was cut by a stop of herder, opened by the next herder.
+async fn after_a_cut(source: &str) -> JobRecord {
+    let directory = tempfile::tempdir().unwrap();
+    let child = Arc::new(FakeChild(Arc::new(AtomicUsize::new(0))));
+    let app = hosted(directory.path(), child.clone());
+    let (run, compiled) = immediate_fixture(&app, "cut-call", source);
+    let StepResult::Suspended(pending) = run_step(&compiled, &Journal::new(), &Value::Null) else {
+        panic!("the script must stop at its call")
+    };
+    let journal = Journal::from([(
+        pending[0].key.clone(),
+        JournalValue::Err { ok: false, error: UNCONFIRMED_EXTERNAL_EFFECT.into(), rev: 1, issued_rev: 0 },
+    )]);
+    app.jobs.update(&run.id, |job| {
+        job.result = Some(json!({"source":compiled,"journal":journal,"pending":pending,"dispatch":{}}));
+    }).unwrap();
+    drop(app);
+    terminal_with_ticks(&hosted(directory.path(), child), &run.id).await
+}
+
+/// Live 29.12.2026: 21 ticks of autopilot-discovery, 14 waits of bezbrowser-chat and 4 reads of dots-hourly ended with
+/// workflow_effect_unconfirmed. This host has no relay, so a call that is asked again answers with the relay's own error.
+#[tokio::test]
+async fn calls_that_may_be_repeated_go_on_after_a_restart() {
+    for call in [
+        "autopilot()",
+        "mcp('mcp:shell:server-100:agent-herder', 'session_messages', {session_ref:'session:a', last:1})",
+        "mcp('mcp:shell:server-100:bezbrowser', 'browser_chat', {action:'wait'}, {onCut:'repeat'})",
+    ] {
+        let done = after_a_cut(&format!("async function main() {{ try {{ await {call}; }} catch (error) {{ if (String(error).includes('workflow_')) return String(error); }} return 42; }}")).await;
+        assert_eq!((done.state, done.result, done.error), (JobState::Completed, Some(json!(42)), None), "{call}");
+    }
+}
+
+#[tokio::test]
+async fn a_script_that_asked_for_it_reads_back_a_cut_write() {
+    let source = "async function main() { try { await mcp('shell:a', 'write', {}, {onCut:'throw'}); return 'written'; } catch (error) { if (!String(error).startsWith('workflow_call_cut')) throw error; await herder('goal_list', {}).catch(() => {}); return 'read back'; } }";
+    let done = after_a_cut(source).await;
+    assert_eq!((done.state, done.result, done.error), (JobState::Completed, Some(json!("read back")), None));
+}
+
+#[tokio::test]
+async fn a_cut_write_nobody_can_check_still_ends_the_run() {
+    let done = after_a_cut("async function main() { try { await mcp('shell:a', 'write', {}); } catch {} return 42; }").await;
+    assert_eq!((done.state, done.error.as_deref()), (JobState::Failed, Some(UNCONFIRMED_EXTERNAL_EFFECT)));
+}

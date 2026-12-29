@@ -138,19 +138,20 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
   if (guarded && lastError !== undefined) throw failed();
   throw legacyErrors.length ? new Error(`ask failed on every route step: ${legacyErrors.join("; ")}`) : failed();
 };
+const __onCut = options => options && options.onCut ? { onCut: options.onCut } : {};
 const makeFacade = call => {
   const facade = {};
   facade.ask = (prompt, options = {}, schemaConstraint) => __ask(call, prompt, options, schemaConstraint);
   facade.agent = (harness, model) => ({ ask: (prompt, options = {}) => __TOOL_OWNERS__.includes(harness) && (options.tools || options.finalSchema) ? call("agent.ask", { harness, model, prompt, options }) : facade.ask(prompt, { ...options, harness, model }) });
   facade.sleep = value => call("sleep", { value });
   facade.wait = condition => call("wait", condition);
-  facade.mcp = (target, tool, args) => call("mcp", { target, tool, args });
+  facade.mcp = (target, tool, args, options) => call("mcp", { target, tool, args, ...__onCut(options) });
   facade.exec = options => {
     try { return call("exec", options === undefined ? null : options); }
     catch (_) { return Promise.reject(Object.assign(new Error("exec options must be JSON values"), { code: "exec_invalid_arguments" })); }
   };
   facade.git = operation => call("git", operation);
-  facade.herder = (tool, args) => call("herder", { tool, args });
+  facade.herder = (tool, args, options) => call("herder", { tool, args, ...__onCut(options) });
   facade.http = request => call("http", request);
   facade.browser = (target, tool, args) => call("browser", { target, tool, args });
   facade.state = {
@@ -160,7 +161,7 @@ const makeFacade = call => {
     delete: (key, revision) => call("state.delete", { key, revision }),
   };
   facade.deliver = value => call("deliver", value);
-  facade.callback = (sessionId, text) => call("callback", { sessionId, text });
+  facade.callback = (sessionId, text, options) => call("callback", { sessionId, text, ...__onCut(options) });
   facade.now = () => call("now", {});
   facade.decide = (name, args) => call("decide", { name, args });
   facade.autopilot = () => call("autopilot.tick", {});
