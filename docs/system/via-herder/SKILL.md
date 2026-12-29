@@ -10,8 +10,8 @@ For owner-authorized project work, use Herder when asked “через паст�
 
 The phrases describe intent; do not wait for a magic command or invent missing owner words.
 
-- **“веди план через пастуха”**, **“создай глобальный план через пастуха”** (and equivalent wording): call `goal_list {"topic":"project"}` first. Preserve the owner's stated goal and organize the existing work through goal_set; ask one question only when the owner's goal words are missing.
-- **“работай через пастуха”**: treat the request as one micro-goal. Call `goal_list` first, then file the item with `goal_set`; set parent to the fitting direction when the topic has a tree.
+- **“веди план через пастуха”**, **“создай глобальный план через пастуха”** (and equivalent wording): call `goal_list {"topic":"project"}` first. No tree yet: keep the owner's stated goal, create it (`level:"goal"`) with three to seven directions (`level:"direction"`), each with check, measure and `lead`, and put the open items under the direction they serve (`parent`). There is a tree: take its lead and work the branches that need a decision. Show the owner a short summary and go on without waiting for approval; ask one question only when the owner's goal words are missing.
+- **“работай через пастуха”**: treat the request as one micro-goal. Call `goal_list` first, then file the item with `goal_set`; set parent to the fitting direction when the topic has a tree. Said to the lead of a tree without a small goal, it means the plan.
 
 1. `goal_list {"topic":"project"}` first, for the authorized project only. Reuse existing work; combine tiny jobs. If hand-out is disabled or lacks a worker/folder, report the blocker or use an already authorized path; do not change settings to bypass it.
 2. `goal_set` per item: topic, your own stable `me`, unique id, state: open, title (plain Russian for the owner, one line, up to 80 characters), text, check, size (S routine, M substantial, L hard/unclear). Workers cannot see this chat; provide needed context, paths and constraints, not secrets or unrelated private data.
