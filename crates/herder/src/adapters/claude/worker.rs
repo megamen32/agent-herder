@@ -440,6 +440,7 @@ fn forked_child_lock_copy_does_not_report_worker_not_idle() {
     drop(guard);
     assert!(
         send_with(
+            &CLAUDE,
             &dir,
             "test",
             &json!({"message":"test","inputId":"once"}),
