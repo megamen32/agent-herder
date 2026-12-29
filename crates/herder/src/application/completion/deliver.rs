@@ -2,8 +2,11 @@ use super::*;
 use std::collections::HashSet;
 use super::bundle::{Claim, plans};
 
+/// Every owner that could serve the parent refused it for good; the message
+/// names each owner and its reason.
+pub const CALLBACK_ROUTE_REFUSED: &str = "callback_route_refused";
 /// Errors no retry can cure in this process: there is nothing to send with.
-pub(super) const FINAL_CALLBACK_ERRORS: [&str; 1] = ["callback_parent_unknown"];
+pub(super) const FINAL_CALLBACK_ERRORS: [&str; 2] = ["callback_parent_unknown", CALLBACK_ROUTE_REFUSED];
 
 /// Two short gate sections per row: nothing holds the owner's gate while a
 /// parent is contacted.

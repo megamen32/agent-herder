@@ -34,13 +34,15 @@ impl ScopedAuthority {
                 Action::Write,
             )
             .ok()?;
-        record.session_ref.as_deref().and_then(|child| {
+        let value = record.session_ref.as_deref().and_then(|child| {
             crate::application::completion::callback_descriptor(
                 writer.connection(),
                 child,
                 record.delivery_task.as_deref(),
             )
-        })
+        });
+        drop((_gate, writer));
+        value.map(crate::application::completion::owner_checked)
     }
 }
 impl ScopedAuthority {

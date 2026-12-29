@@ -32,6 +32,8 @@ pub(super) mod stopping;
 mod delivery;
 #[path = "owner_callbacks/spool.rs"]
 mod spool;
+#[path = "owner_callbacks/route_pick.rs"]
+mod route_pick;
 use events::*;
 use tree::*;
 use select::*;
@@ -163,6 +165,11 @@ fn watch_owner(owner: &BoundOwner, wake: &tokio::sync::mpsc::UnboundedSender<Cal
 
 pub(super) fn start(bindings: Weak<Roster<BoundOwner>>) -> CallbackWaker {
     startup::start(&bindings);
+    // create asks the owners whether delivery can route a named parent.
+    let probe_bindings = bindings.clone();
+    herder::application::completion::configure_parent_probe(std::sync::Arc::new(move |peer: &herder::mcp::catalog::DeliveryPeer| {
+        snapshot(&probe_bindings).map_or(Ok(()), |owners| parent_promise(&owners, peer))
+    }));
     // Claude Web enrollments the local daemon spooled on this host.
     let spool_bindings = bindings.clone();
     tokio::spawn(async move {

@@ -68,6 +68,67 @@ mod merge_tests {
     }
 }
 
+/// The owners' own check of a named parent, as delivery will run it, without
+/// adapter calls. Installed by the composition; absent in plain library use.
+pub type ParentProbe =
+    std::sync::Arc<dyn Fn(&crate::mcp::catalog::DeliveryPeer) -> Result<(), String> + Send + Sync>;
+static PARENT_PROBE: std::sync::RwLock<Option<ParentProbe>> = std::sync::RwLock::new(None);
+
+pub fn configure_parent_probe(probe: ParentProbe) {
+    *PARENT_PROBE.write().expect("parent probe lock") = Some(probe);
+}
+
+/// What create says once the store lock is released: an enrolled callback the
+/// owners refuse to route is not promised. Run it outside the store gate: the
+/// owners' check reads the store through the gate.
+pub fn owner_checked(value: Value) -> Value {
+    let probe = PARENT_PROBE.read().expect("parent probe lock").clone();
+    let parent = serde_json::from_value::<crate::mcp::catalog::DeliveryPeer>(value["parent"].clone()).ok();
+    let checked = match (&probe, parent) {
+        (Some(probe), Some(parent)) if value["state"] == "enrolled" => Some(probe(&parent)),
+        _ => None,
+    };
+    promised(value, checked)
+}
+
+/// Pure: an enrolled callback stays enrolled unless the owners' check refused
+/// its parent; then it says why.
+pub(super) fn promised(mut value: Value, checked: Option<Result<(), String>>) -> Value {
+    if let Some(Err(reason)) = checked {
+        value["state"] = json!("unsupported");
+        value["reason"] = json!(reason);
+        if let Some(object) = value.as_object_mut() {
+            object.remove("transport");
+        }
+    }
+    value
+}
+
+#[cfg(test)]
+mod promise_tests {
+    use super::*;
+
+    #[test]
+    fn create_promises_a_callback_only_when_the_owners_can_route_it() {
+        let parent = json!({"hostId":"h","harness":"chatgpt","nativeSessionId":"chatgpt::draft%3Aabc"});
+        let enrolled = || json!({"state":"enrolled","transport":"chatgpt","parent":parent,"key":"k"});
+        let refused = "chatgpt-a: parent_profile_mismatch";
+        let cases: Vec<(Value, Option<Result<(), String>>, &str, &str)> = vec![
+            (enrolled(), None, "enrolled", ""),
+            (enrolled(), Some(Ok(())), "enrolled", ""),
+            (enrolled(), Some(Err(refused.into())), "unsupported", refused),
+            (json!({"state":"unsupported","reason":"no_callback_route"}), None, "unsupported", "no_callback_route"),
+        ];
+        for (value, checked, state, reason) in cases {
+            let value = promised(value, checked);
+            assert_eq!(value["state"], state, "{value}");
+            assert_eq!(value["reason"].as_str().unwrap_or(""), reason, "{value}");
+            assert_eq!(value.get("transport").is_some(), state == "enrolled", "{value}");
+        }
+        assert_eq!(promised(enrolled(), Some(Err(refused.into())))["key"], "k");
+    }
+}
+
 pub fn callback_message_prefix() -> String {
     CALLBACK_PREFIX
         .read()
