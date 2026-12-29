@@ -14,28 +14,37 @@ enum Recovery {
 /// at it. A turn resumed in that moment is cut again and has no attempt left.
 const SETTLE_MS: i64 = 5_000;
 
-fn recovery(stopped: bool, gone: bool, resumed: bool, dead_ms: i64) -> Recovery {
-    match (stopped, gone, resumed) {
-        (true, _, _) => Recovery::Stop,
-        (_, false, _) => Recovery::Wait,
-        (_, _, true) => Recovery::Fail,
+fn recovery(
+    stopped: bool, gone: bool, resumed: bool, dead_ms: i64,
+    resume_deaths: u8, advanced_since_resume: bool,
+) -> Recovery {
+    match (stopped, gone) {
+        (true, _) => Recovery::Stop,
+        (_, false) => Recovery::Wait,
+        _ if !resumed => if dead_ms < SETTLE_MS { Recovery::Wait } else { Recovery::Resume },
+        _ if advanced_since_resume => Recovery::Resume,
         _ if dead_ms < SETTLE_MS => Recovery::Wait,
+        _ if resume_deaths >= 3 => Recovery::Fail,
         _ => Recovery::Resume,
     }
 }
 
 #[test]
 fn recovery_requires_a_dead_worker_and_one_unused_attempt() {
-    for (stop, gone, tried, dead_ms, expected) in [
-        (true, true, false, 0, Recovery::Stop),
-        (true, true, true, SETTLE_MS, Recovery::Stop),
-        (false, false, false, SETTLE_MS, Recovery::Wait),
-        (false, false, true, SETTLE_MS, Recovery::Wait),
-        (false, true, false, SETTLE_MS - 1, Recovery::Wait),
-        (false, true, false, SETTLE_MS, Recovery::Resume),
-        (false, true, true, 0, Recovery::Fail),
+    for (stop, gone, tried, dead_ms, deaths, advanced, expected) in [
+        (true, true, false, 0, 0, false, Recovery::Stop),
+        (true, true, true, SETTLE_MS, 3, false, Recovery::Stop),
+        (false, false, false, SETTLE_MS, 0, false, Recovery::Wait),
+        (false, false, true, SETTLE_MS, 0, false, Recovery::Wait),
+        (false, true, false, SETTLE_MS - 1, 0, false, Recovery::Wait),
+        (false, true, false, SETTLE_MS, 0, false, Recovery::Resume),
+        (false, true, true, SETTLE_MS - 1, 0, false, Recovery::Wait),
+        (false, true, true, SETTLE_MS, 0, false, Recovery::Resume),
+        (false, true, true, SETTLE_MS, 2, false, Recovery::Resume),
+        (false, true, true, SETTLE_MS, 3, false, Recovery::Fail),
+        (false, true, true, 0, 3, true, Recovery::Resume),
     ] {
-        assert_eq!(recovery(stop, gone, tried, dead_ms), expected);
+        assert_eq!(recovery(stop, gone, tried, dead_ms, deaths, advanced), expected);
     }
 }
 
@@ -63,7 +72,14 @@ fn reconcile_with(
                 == crate::process::ProcessObservation::Gone;
         let at = chrono::Utc::now().timestamp_millis();
         let dead_ms = row["deadSince"].as_i64().map_or(0, |since| at - since);
-        let status = match (recovery(stopped, gone, row["resumed"] == true, dead_ms), resume_error(&row)) {
+        let resumed = row["resumed"] == true;
+        let resume_deaths = row["resumeDeaths"].as_u64().unwrap_or(0).min(u8::MAX as u64) as u8;
+        let advanced_since_resume = row["resumeAt"].as_i64().is_some_and(|resume_at|
+            row["info"]["lastActivity"].as_i64().is_some_and(|activity| activity > resume_at));
+        let status = match (
+            recovery(stopped, gone, resumed, dead_ms, resume_deaths, advanced_since_resume),
+            resume_error(&row),
+        ) {
             (Recovery::Wait, _) => {
                 if gone && row["deadSince"].is_null() {
                     row["deadSince"] = json!(at);
@@ -95,6 +111,14 @@ fn reconcile_with(
                 // Keep the original prompt/receipt. Only a new authenticated
                 // process generation may produce new native question forms.
                 row["resumed"] = json!(true);
+                row["resumeAt"] = json!(at);
+                row["resumeDeaths"] = json!(if advanced_since_resume {
+                    0
+                } else if resumed {
+                    resume_deaths.saturating_add(1)
+                } else {
+                    0
+                });
                 row["deadSince"] = Value::Null;
                 atomic(&dir.join("session"), &row)?;
                 match executable().map_err(SpawnFailure::BeforeSpawn).and_then(|exe|
