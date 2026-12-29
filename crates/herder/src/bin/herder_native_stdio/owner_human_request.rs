@@ -45,11 +45,41 @@ async fn handle(
     let Caller::Principal(principal) = identity.caller() else {
         return Err("unauthorized");
     };
+    if let HumanRequest::ListForPanel { instance_ref, host_id, harness } = &op {
+        if principal.id != policy.principal || instance_ref != &policy.instance.instance_id
+            || host_id != &policy.instance.node.0 || harness != &policy.harness
+        {
+            return Err("unauthorized");
+        }
+        let path = policy.db.with_extension("human-requests.sqlite");
+        let Some(store) = Store::open_for_panel(&path)? else {return Ok(json!({"questions":[],"partial":false}));};
+        let (records, partial) = store.pending_for_panel(&principal.id.0, instance_ref, 500)?;
+        let mut questions = Vec::new();
+        for (scope, record) in records {
+            let session = SessionRef(scope.session_ref.clone());
+            let Some(grant) = policy.session_read_grant(&principal.id, &policy.instance, &session)
+                .map_err(|_| "scope_unavailable")? else { continue; };
+            let Ok((address,generation)) = authority.resolve_session_read(identity, &[grant], &session, &policy.instance)
+                else { continue; };
+            if generation != scope.generation || address.native_session_id != scope.native_session_id
+                || address.instance != policy.instance { continue; }
+            let mut item = json!({
+                "id":format!("human_request:{instance_ref}:{}",record.request_id), "kind":record.question.kind,
+                "source":"human_request", "status":"pending", "read_only":true,
+                "session":{"hostId":host_id,"harness":harness,"nativeSessionId":scope.native_session_id}
+            });
+            if record.question.kind == Kind::User { item["question"] = json!(record.question.question); }
+            questions.push(item);
+        }
+        return Ok(json!({"questions":questions,"partial":partial}));
+    }
+    if matches!(&op, HumanRequest::CodexListForPanel{..}|HumanRequest::CodexAnswerForPanel{..}) { return Err("unsupported"); }
     let session = SessionRef(match &op {
         HumanRequest::Create { session_ref, .. }
         | HumanRequest::Get { session_ref, .. }
         | HumanRequest::Resolve { session_ref, .. }
         | HumanRequest::ResolveInteractive { session_ref, .. } => session_ref.clone(),
+        HumanRequest::ListForPanel { .. } | HumanRequest::CodexListForPanel{..} | HumanRequest::CodexAnswerForPanel{..} => unreachable!(),
     });
     let grant = policy
         .session_read_grant(&principal.id, &policy.instance, &session)
@@ -84,6 +114,7 @@ async fn handle(
     let path = policy.db.with_extension("human-requests.sqlite");
     let store = Store::open(&path)?;
     let (id, reference) = match op {
+        HumanRequest::ListForPanel { .. } | HumanRequest::CodexListForPanel{..} | HumanRequest::CodexAnswerForPanel{..} => unreachable!(),
         HumanRequest::Create {
             request_key,
             question,

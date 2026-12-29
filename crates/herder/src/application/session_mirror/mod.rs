@@ -44,12 +44,34 @@ pub struct Place {
     pub private: bool,
 }
 
-pub fn allowed(place: Place, sender: i64, owner: i64) -> bool {
-    place.private && place.chat == owner && sender == owner
+#[derive(Clone, Copy)]
+pub enum Access {
+    Closed,
+    Manage,
+    Addressed(bool),
+    All,
+}
+
+pub fn allowed(place: Place, message: &Value, owner: i64, access: Access) -> bool {
+    let Some(sender) = message["from"]["id"].as_i64() else { return false };
+    if sender <= 0 || message["from"]["is_bot"] == true || !message["sender_chat"].is_null() {
+        return false;
+    }
+    if place.private {
+        return place.chat == owner && sender == owner;
+    }
+    place.chat < 0 && match access {
+        Access::Manage => sender == owner,
+        Access::Closed => false,
+        Access::Addressed(hit) => hit,
+        Access::All => true,
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Topic {
+    #[serde(default)]
+    pub reply_to: Option<i64>,
     pub place: Place,
     pub session_ref: String,
     pub last: Option<String>,

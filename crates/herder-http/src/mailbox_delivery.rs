@@ -76,6 +76,18 @@ impl Owners {
             .filter(|_| answer.is_error != Some(true))
     }
 
+    pub async fn create_child(&self, mut args: Value) -> Result<Value, String> {
+        let address = args["parent"].as_str().ok_or("missing_parent")?;
+        let parent = self.resolve(&canonical(address), Use::Deliver).await?;
+        let owners = self.all();
+        let i = unique(owners.iter().map(|o| o.server.knows_session(&o.instance, &parent)))
+            .ok_or("unknown_parent")?;
+        let instance = &owners[i].instance.instance_id;
+        args["parent"] = json!(parent);
+        args["instance_ref"] = json!(instance);
+        self.on(instance, "session_create", args).await
+    }
+
     pub async fn deliver(self: Arc<Self>, mut args: Value) -> Result<Value, String> {
         let address = args["session_ref"].as_str().unwrap_or_default();
         let (server, session) = self.owner(address, Use::Deliver).await?;

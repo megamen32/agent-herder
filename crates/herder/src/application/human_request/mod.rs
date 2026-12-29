@@ -1,6 +1,7 @@
 //! Ordinary user and secret requests. Native permission decisions use their own dispatcher.
 pub mod escalation;
 mod resolution;
+pub(crate) use resolution::{provider_reader, provider_endpoint};
 mod store;
 pub use resolution::{
     accept_input, continuation, delivery_key, elicit, is_interactive, notice_answer,

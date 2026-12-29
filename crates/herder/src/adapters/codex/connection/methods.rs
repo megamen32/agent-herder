@@ -102,6 +102,7 @@ impl CodexConnection {
             incoming,
             next_request_id: 1,
             notifications: Vec::new(),
+            user_input: super::user_input::Inbox::new(),
         })
     }
 
@@ -183,9 +184,10 @@ impl CodexConnection {
                 RpcDecision::Complete(result) => return result,
                 RpcDecision::TransportLost(error) => {
                     self.outgoing.take();
+                    self.user_input.disable();
                     return Err(error);
                 }
-                RpcDecision::Notification(response) => self.notifications.push(response),
+                RpcDecision::Notification(response) => self.remember_notification(response),
                 // Late or unrelated responses cannot satisfy this request.
                 RpcDecision::Discard => {}
             }
@@ -218,10 +220,11 @@ impl CodexConnection {
             .recv_timeout(deadline.checked_duration_since(Instant::now())?)
         {
             if matches(&message) {
+                self.user_input.observe(&message);
                 return Some(message);
             }
             if message.get("method").is_some() {
-                self.notifications.push(message);
+                self.remember_notification(message);
             }
         }
         None

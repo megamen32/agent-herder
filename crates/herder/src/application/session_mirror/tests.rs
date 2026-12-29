@@ -76,22 +76,27 @@ fn replies() {
     );
 }
 #[test]
-fn private_only() {
+fn place_access() {
     let p = Place {
         chat: 1,
         topic: Some(2),
         private: true,
     };
-    assert!(allowed(p, 1, 1));
-    assert!(!allowed(p, 2, 1));
-    assert!(!allowed(
-        Place {
-            private: false,
-            ..p
-        },
-        1,
-        1
-    ));
+    let group = Place { chat: -5, private: false, ..p };
+    use Access::*;
+    for (place, sender, access, expected) in [
+        (p,1,Closed,true),(p,2,All,false),(group,2,Closed,false),
+        (group,2,Addressed(false),false),(group,2,Addressed(true),true),
+        (group,2,All,true),(group,2,Manage,false),(group,1,Manage,true),
+    ] {
+        let mut m=json!({"from":{"id":sender}});
+        assert_eq!(allowed(place,&m,1,access),expected);
+        m["from"]["is_bot"]=json!(true);
+        assert!(!allowed(place,&m,1,access));
+        m["from"]["is_bot"]=json!(false);
+        m["sender_chat"]=json!({"id":-2});
+        assert!(!allowed(place,&m,1,access));
+    }
 }
 #[test]
 fn an_answer_without_proof_of_its_end_waits_one_look() {
