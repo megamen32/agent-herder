@@ -90,16 +90,6 @@ pub(super) fn builtin_workflows() -> Vec<WorkflowDefinition> {
             used_at_ms: None,
         },
         WorkflowDefinition {
-            name: format!("{BUILTIN_PREFIX}bezbrowser-inbox"),
-            source: include_str!("../../workflows/bezbrowser-inbox.ts").into(),
-            triggers: None,
-            revision: 1,
-            updated_at_ms: 0,
-            builtin: true,
-            keep_days: Some(0),
-            used_at_ms: None,
-        },
-        WorkflowDefinition {
             name: format!("{BUILTIN_PREFIX}hand-out"),
             source: include_str!("../../workflows/hand-out.ts").into(),
             triggers: None,

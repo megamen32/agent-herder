@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn actual_sqlite_reader_reconciles_growth_edit_delete_and_lost_ack_by_exact_message_id() {
+fn word_index_reader_reconciles_growth_edit_delete_and_lost_ack_by_exact_message_id() {
     use std::{collections::BTreeMap, sync::{Arc, Mutex, atomic::{AtomicBool,AtomicUsize,Ordering}},thread::JoinHandle};
     let f=Fixture::new("opencode");
     let qdrant=TcpListener::bind("127.0.0.1:0").unwrap();
@@ -136,14 +136,22 @@ fn actual_sqlite_reader_reconciles_growth_edit_delete_and_lost_ack_by_exact_mess
     assert_eq!(disk(),before_disk);
     assert_eq!(writes.load(Ordering::SeqCst),1);
     assert_eq!(deletes.load(Ordering::SeqCst),0);
-    let db=rusqlite::Connection::open(&f.source).unwrap();
-    let insert=|i:i32,role:&str,text:&str| {
-        let msg=format!("m{i}");
-        db.execute("INSERT INTO message VALUES(?1,?2,?3,?4,?4)",rusqlite::params![msg,NATIVE,json!({"role":role}).to_string(),i]).unwrap();
-        db.execute("INSERT INTO part VALUES(?1,?2,?3,?4,?5)",rusqlite::params![format!("p{i}"),NATIVE,msg,json!({"type":"text","text":text}).to_string(),i]).unwrap();
+    // The session as herder's word index holds it; every change is a new
+    // complete observation, as the word index writer stores one.
+    let rows=std::cell::RefCell::new(vec![("m".to_owned(),"user".to_owned(),TEXT.to_owned())]);
+    let save=||{
+        let rows=rows.borrow();
+        let view:Vec<(&str,&str,&str)>=rows.iter().map(|(id,role,text)|(id.as_str(),role.as_str(),text.as_str())).collect();
+        f.set_messages(&view);
     };
-    let edit=|part:&str,text:&str| db.execute("UPDATE part SET data=?1 WHERE id=?2",rusqlite::params![json!({"type":"text","text":text}).to_string(),part]).unwrap();
-    const GROWTH:&str="New synthetic message added by the genuine SQLite reader.";
+    let insert=|i:i32,role:&str,text:&str|{rows.borrow_mut().push((format!("m{i}"),role.into(),text.into()));save();};
+    let edit=|part:&str,text:&str|{
+        let id=format!("m{}",&part[1..]);
+        rows.borrow_mut().iter_mut().filter(|row|row.0==id).for_each(|row|row.2=text.into());
+        save();
+    };
+    let remove=|id:&str|{rows.borrow_mut().retain(|row|row.0!=id);save();};
+    const GROWTH:&str="New synthetic message added through the word index.";
     insert(2,"assistant",GROWTH);
     assert_eq!(indexed(run()),1);
     assert_eq!(indexed(run()),0);
@@ -162,16 +170,14 @@ fn actual_sqlite_reader_reconciles_growth_edit_delete_and_lost_ack_by_exact_mess
         assert_eq!(data[&growth_id]["payload"]["text"],GROWTH);
         assert_eq!(data["foreign-point"],foreign);
     }
-    db.execute("DELETE FROM part WHERE id='p2'",[]).unwrap();
-    db.execute("DELETE FROM message WHERE id='m2'",[]).unwrap();
+    remove("m2");
     assert_eq!(indexed(run()),1);
     assert_eq!(indexed(run()),0);
     assert!(!store.lock().unwrap().contains_key(&growth_id));
     assert_eq!(deletes.load(Ordering::SeqCst),1);
     // Recipient applies exact deletion then drops ACK. Fresh complete empty
-    // SQLite snapshot and exact absence resolve the pending state.
-    db.execute("DELETE FROM part WHERE id='p'",[]).unwrap();
-    db.execute("DELETE FROM message WHERE id='m'",[]).unwrap();
+    // word index snapshot and exact absence resolve the pending state.
+    remove("m");
     lose_delete.store(true,Ordering::SeqCst);
     assert_failure(run(),"delete outcome unknown");
     assert_eq!(indexed(run()),0);
