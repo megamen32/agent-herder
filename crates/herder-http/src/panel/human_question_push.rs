@@ -377,7 +377,8 @@ pub fn routes(panel:Panel,sso:Option<Arc<crate::oauth::OAuthService>>,owner:Stri
 #[cfg(test)]
 mod tests{
     use super::*;
-    use std::collections::BTreeMap;
+    use herder::{application::scoped_stop::{ScopedAuthority,mcp_task_server::ScopedTaskServer},auth::identity::{Caller,ConnectionIdentity,PrincipalId,VerifiedPrincipal},mcp::{catalog,transport::{ApplicationFuture,ApplicationPort}}};
+    use rmcp::model::CallToolResult;
     fn fixture(endpoint:&str)->Subscription{
         // Public RFC-format test keys; no real browser subscription or network.
         let private=web_push_native::p256::SecretKey::from_slice(&[2_u8;32]).unwrap();
@@ -418,23 +419,43 @@ mod tests{
         store.remove("alice",&sub.endpoint).unwrap();
         assert_eq!(store.save("bob","key",&sub,7000).unwrap(),Save::Saved);
     }
-    #[test]
-    fn common_question_started_by_device_claim_delivers_one_notice_across_repeated_snapshots(){
+    #[tokio::test]
+    async fn common_question_started_by_device_claim_delivers_one_notice_across_repeated_snapshots(){
+        struct DuplicateQuestions;
+        impl ApplicationPort for DuplicateQuestions {
+            fn call<'a>(&'a self, _: &'a ConnectionIdentity, request: catalog::Request)->ApplicationFuture<'a>{
+                Box::pin(async move { Some(match request {
+                    catalog::Request::HumanRequest(catalog::HumanRequest::ListForPanel {instance_ref,..}) => {
+                        let started_by=if instance_ref=="first" {json!({"by":"agent","reason":"workflow"})} else {json!({"by":"owner","reason":"project_thread"})};
+                        CallToolResult::structured(json!({"questions":[{"id":"human_request:duplicate","kind":"user","source":"human_request","status":"pending","read_only":true,
+                            "startedBy":started_by,"session":{"hostId":"fixture-host","harness":"fixture","nativeSessionId":"fixture-session"}}],"partial":false}))
+                    }
+                    catalog::Request::Workflow(catalog::Workflow::Runs {..}) => CallToolResult::structured(json!({"runs":[]})),
+                    catalog::Request::Coordination {name:"goal_list",..} => CallToolResult::structured(json!({"tasks":[]})),
+                    other => panic!("unexpected request {other:?}"),
+                }) })
+            }
+        }
+        let dir=tempfile::tempdir().unwrap();
+        let authority=Arc::new(ScopedAuthority::new(dir.path().join("db"),dir.path().join("gate"),"fixture".into()).unwrap());
+        let owner=Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal{id:PrincipalId("fixture-owner".into())}),None),vec![],authority,Arc::new(DuplicateQuestions)));
+        let panel=Panel{sources:crate::panel::fixed_sources(vec![
+            crate::panel::Source::new("first","fixture-host","fixture",owner.clone()),
+            crate::panel::Source::new("second","fixture-host","fixture",owner.clone()),
+        ]),server:owner.into(),harness:"fixture".into(),host:"fixture-host".into()};
+        let snapshot=human_questions::snapshot(&panel).await.unwrap();
+        let row=&snapshot["questions"][0];
+        assert_eq!(snapshot["questions"].as_array().unwrap().len(),1);
+        assert_eq!(row["startedBy"]["by"],"agent");
         let sub=fixture("https://fcm.googleapis.com/fcm/send/fixture");
         let mut store=Store::new(Connection::open_in_memory().unwrap()).unwrap();
         assert_eq!(store.save("owner","key",&sub,100).unwrap(),Save::Saved);
-        let rows=[
-            json!({"id":"workflow:release:approve","kind":"user","status":"pending","source":"workflow","startedBy":{"by":"agent","reason":"workflow"},"title":"Release review","fields":[{"id":"answer","question":"Ship?","options":["Ship"]}]}),
-            json!({"id":"workflow:release:approve","kind":"user","status":"pending","source":"goal","startedBy":{"by":"agent","reason":"workflow"},"title":"Release review","fields":[{"id":"answer","question":"Ship?","options":["Ship"]}]}),
-        ];
-        let mut common=BTreeMap::new();
-        for row in rows { common.entry(row["id"].as_str().unwrap().to_owned()).or_insert(row); }
-        assert_eq!(common.len(),1);
-        let row=common.into_values().next().unwrap();
-        assert_eq!(row["startedBy"]["by"],"agent");
-        let (id,payload)=push_message(&row,true).unwrap();
+        let (id,payload)=push_message(row,false).unwrap();
         assert_eq!(payload["notification"]["navigate"],format!("/?page=questions&question={id}"));
-        store.observe("owner",&[id.clone()],100).unwrap();
+
+        // A repeated snapshot cannot create a second lifecycle for the same
+        // device. A retry is allowed before acceptance, then acceptance wins.
+        store.observe("owner",&[id.clone()],101).unwrap();
         assert!(store.claim("owner",&sub.endpoint,&id,110).unwrap());
         assert!(!store.claim("owner",&sub.endpoint,&id,111).unwrap());
         store.accepted("owner",&sub.endpoint,&id).unwrap();

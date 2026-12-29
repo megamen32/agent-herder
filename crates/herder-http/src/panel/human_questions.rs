@@ -34,7 +34,7 @@ fn workflow_rows(runs: &Value) -> Option<Vec<Value>> {
 
 /// Called only from the owner-authorized HTTP route/notification service.
 /// Read each current owner instance once; no fanout across all its sessions.
-async fn snapshot(panel: &Panel) -> Result<Value, Error> {
+pub(super) async fn snapshot(panel: &Panel) -> Result<Value, Error> {
     let sources = panel.sources();
     let ordinary = futures_util::future::join_all(sources.iter().map(|source| async move {
         source.server.panel_human_requests(source.instance.clone(),source.host.clone(),source.harness.clone()).await
@@ -100,6 +100,7 @@ async fn snapshot(panel: &Panel) -> Result<Value, Error> {
             let (Some(host),Some(harness),Some(native))=(session.get("hostId").and_then(Value::as_str),session.get("harness").and_then(Value::as_str),session.get("nativeSessionId").and_then(Value::as_str)) else { partial=true;continue; };
             let mut item=json!({"id":id,"kind":kind,"source":"human_request","status":"pending","read_only":true,
                 "session":{"hostId":host,"harness":harness,"nativeSessionId":native}});
+            if let Some(started_by)=row.get("startedBy") { item["startedBy"]=started_by.clone(); }
             if let Some(title)=session.get("title") { item["session"]["title"]=title.clone(); }
             if let Some(project)=row["project"].as_str() { item["project"]=json!(project); }
             if let Some(created)=row["created_at"].as_str() { item["created_at"]=json!(created); }
