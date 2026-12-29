@@ -257,7 +257,8 @@ export default async function main(args: Args = {}) {
         served.push(serve(f, args).catch(error => why(error)).then(done => { busy--; return done; }));
       }
     }
-    if (busy || !awake.length) await sleep(6000);
+    // Every look in between slows the answer in work, so a second person waits a little.
+    if (busy || !awake.length) await sleep(15000);
   }
   return Promise.all(served);
 }
