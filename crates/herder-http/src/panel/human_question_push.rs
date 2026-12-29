@@ -613,6 +613,72 @@ mod tests{
         assert_eq!(read.sources.len(),3);
         assert!(read.failed.contains(CODEX));
     }
+    /// Every source of the list, with fake rows in the shape `human_questions::snapshot`
+    /// gives them (each with its `origin`): a question already waiting when the device
+    /// subscribed stays quiet, a new one rings exactly once, a read-only one rings
+    /// without buttons, and a kept, unconfirmed answer never rings again.
+    #[test]
+    fn a_new_question_of_every_source_rings_once(){
+        let fields=json!([{"id":"answer","question":"Release now?","options":[{"label":"Ship"},{"label":"Wait"}],"multi":false,"allow_free_text":false}]);
+        // (source key as in `sources` and `failed_sources`, card source, id prefix, read_only)
+        let table:Vec<(String,&'static str,String,bool)>=vec![
+            ("workflow".into(),"workflow","workflow:r:".into(),false),
+            ("goal".into(),"goal","goal:".into(),false),
+            ("opencode:h:i".into(),"opencode","opencode:h:".into(),false),
+            ("human_request:h:i".into(),"human_request","human_request:i:".into(),false),
+            ("human_request:h:j".into(),"human_request","human_request:j:".into(),true),
+            ("codex:h:i".into(),"codex","codex:".into(),false),
+            ("claude:h:i".into(),"claude","claude:".into(),false),
+            ("claude-web".into(),"claude","claude-web:session_01:".into(),true),
+            ("chatgpt_dot".into(),"chatgpt_dot","dot:".into(),true),
+        ];
+        let card=|(origin,source,prefix,read_only):&(String,&'static str,String,bool),name:&str|{
+            let mut row=json!({"id":format!("{prefix}{name}"),"origin":origin,"source":source,"kind":"user","status":"pending",
+                "read_only":read_only,"title":"Release review","question":"Release now?","fields":fields});
+            if *read_only && matches!(*source,"claude"|"chatgpt_dot"){row["url"]=json!("https://example.invalid/chat");}
+            row
+        };
+        let sources:Vec<String>=table.iter().map(|t|t.0.clone()).collect();
+        let look_at=|rows:&[Value]|{
+            let value=json!({"questions":rows,"sources":sources,"failed_sources":[]});
+            let notices:Vec<(String,Value)>=rows.iter().filter_map(|row|push_message(row,true)).collect();
+            assert_eq!(notices.len(),rows.len(),"every row makes a notice: {value}");
+            (read_of(&value,&notices),notices)
+        };
+        let mut store=Store::new(Connection::open_in_memory().unwrap()).unwrap();
+        let sub=fixture("https://fcm.googleapis.com/fcm/send/fixture");
+        assert_eq!(store.save("o","key",&sub,100).unwrap(),Save::Saved);
+        let old:Vec<Value>=table.iter().map(|t|card(t,"old")).collect();
+        let (read,_)=look_at(&old);
+        store.record("o",&read,120).unwrap();
+        for row in &old{assert!(!store.claim("o",&sub.endpoint,row["id"].as_str().unwrap(),121).unwrap(),"{row}");}
+        let mut both=old.clone();
+        both.extend(table.iter().map(|t|card(t,"new")));
+        let (read,notices)=look_at(&both);
+        assert_eq!(read.rows.len(),both.len(),"every row carries its source");
+        store.record("o",&read,140).unwrap();
+        for (t,row) in table.iter().zip(&both[old.len()..]){
+            let id=row["id"].as_str().unwrap();
+            assert!(store.claim("o",&sub.endpoint,id,141).unwrap(),"{} rings",t.0);
+            store.accepted("o",&sub.endpoint,id).unwrap();
+            assert!(!store.claim("o",&sub.endpoint,id,500).unwrap(),"{} rings once",t.0);
+            let (_,payload)=notices.iter().find(|(n,_)|n==id).unwrap();
+            assert_eq!(payload["notification"].get("actions").is_some(),!t.3,"{}: buttons only when writable",t.0);
+        }
+        // The owner answers the writable human_request in the inbox: the kept,
+        // unconfirmed answer is listed read-only under the same id and never rings.
+        let mut kept=both.clone();
+        let answered=kept.iter_mut().find(|r|r["id"]=="human_request:i:new").unwrap();
+        answered["read_only"]=json!(true);
+        answered["delivery"]=json!("unconfirmed");
+        answered["question"]=json!("Ответ сохранён, доставка не подтверждена. Вопрос: Release now?");
+        answered.as_object_mut().unwrap().remove("fields");
+        let (read,notices)=look_at(&kept);
+        store.record("o",&read,900).unwrap();
+        let (_,payload)=notices.iter().find(|(n,_)|n=="human_request:i:new").unwrap();
+        assert!(payload["notification"].get("actions").is_none());
+        for row in &kept{assert!(!store.claim("o",&sub.endpoint,row["id"].as_str().unwrap(),2000).unwrap(),"{row}");}
+    }
     fn fake_push()->Push{
         let key=ES256KeyPair::from_bytes(&[1_u8;32]).unwrap();
         let public_key=URL_SAFE_NO_PAD.encode(key.public_key().public_key().to_bytes_uncompressed());

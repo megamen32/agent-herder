@@ -196,6 +196,9 @@ fn ordinary_row(row:&Value)->Option<Value> {
     let (host,harness,native)=(session.get("hostId")?.as_str()?,session.get("harness")?.as_str()?,session.get("nativeSessionId")?.as_str()?);
     let mut item=json!({"id":id,"kind":kind,"source":"human_request","status":"pending","read_only":read_only,
         "session":{"hostId":host,"harness":harness,"nativeSessionId":native}});
+    if let Some(title)=session.get("title") { item["session"]["title"]=title.clone(); }
+    if let Some(project)=row["project"].as_str() { item["project"]=json!(project); }
+    if let Some(created)=row["created_at"].as_str() { item["created_at"]=json!(created); }
     if user {item["question"]=json!(row["question"].as_str()?);}
     if row["delivery"]=="unconfirmed" {item["delivery"]=json!("unconfirmed");}
     if !read_only {
