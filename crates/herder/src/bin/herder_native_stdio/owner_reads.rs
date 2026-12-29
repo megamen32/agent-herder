@@ -49,6 +49,8 @@ mod callback_status;
 pub(super) use callback_status::status_from_session;
 #[path = "owner_children.rs"]
 mod owner_children;
+#[path = "owner_started_by.rs"]
+mod owner_started_by;
 #[path = "owner_status.rs"]
 mod owner_status;
 use owner_children::attribution_rows;
@@ -68,6 +70,8 @@ mod permission_state;
 mod dispatch;
 #[path = "owner_reads/observe.rs"]
 mod observe;
+#[path = "owner_reads/handle_read_decide.rs"]
+mod handle_read_decide;
 #[path = "owner_reads/handle_read.rs"]
 mod handle_read;
 #[path = "owner_reads/dated.rs"]
@@ -84,6 +88,7 @@ pub(super) use types::*;
 pub(super) use decide::*;
 pub(super) use dispatch::*;
 pub(super) use observe::*;
+pub(super) use handle_read_decide::*;
 pub(super) use handle_read::*;
 pub(super) use access::*;
 pub(super) use listing::*;

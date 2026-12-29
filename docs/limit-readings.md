@@ -12,3 +12,18 @@ Some subscriptions are served by a machine whose API herder cannot read. A small
 3. At most 16 regular files of 16 KB are read; broken, too big or stale files count as absent, with one journal line when a file's state changes.
 4. An account herder reads directly in the same pass wins when plan and `reset_at` (within 10 minutes) match, so no account appears twice.
 5. The plan's headline (`used_percent`, `windows`, `pool`) stays as read; only `accounts` grows.
+
+## Requests of a proxy
+
+`limit-readings/requests/*.jsonl` holds copies of a proxy's request log, one line per request, appended by the same kind of job. A proxy that serves several accounts is the only one that knows which account answered; herder matches its lines with the requests the harnesses recorded (same token counts, at most 15 minutes apart) and so learns the session.
+
+```json
+{"account": "maha", "label": "main", "reset_at": 1799105050}
+{"account": "maha", "client": "opencode", "conversation": "ec18…", "model": "gpt-6.3-astra", "at_ms": 1798515306077, "tokens": [606, 994, 48127, 0], "refused": ""}
+```
+
+1. The first kind names an account: `label` is its prefix in OpenCode model ids, `reset_at` the end of its week, by which direct Codex requests are recognised.
+2. `tokens` are input without cached, output, cache read, cache write. `refused` is the error code of a request that was not answered.
+3. herder keeps single requests for 15 days in `limit-history.sqlite`. Files are read from where the last pass stopped; delete old ones when they are 15 days old.
+
+`discover_model_quotas` with `account` answers from this (without it, `accountUse` holds the same in brief for every named account, because ChatGPT keeps an old tool list for days and drops arguments that are new): projects, sessions, models, how the work was started, refusals and the share of the week. That share is worked out from API prices: 1 % of the week of the 20x plan is $22.1 of GPT-6.3 Astra or $10.3 of GPT-6.2 Sol (measured 28.12.2026, 29 steps); other models are counted like Astra and named in `notes`.
