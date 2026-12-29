@@ -1,0 +1,45 @@
+name: Install green main on dev targets
+
+on:
+  workflow_run:
+    workflows: [Fleet session routing]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  rollout:
+    if: >-
+      github.repository == 'megamen32/agent-herder' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_branch == 'main'
+    runs-on: [self-hosted, Linux, X64, agent-herder-installed-server100]
+    timeout-minutes: 30
+    concurrency:
+      group: agent-herder-dev-rollout
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Roll out the green main batch to every configured target
+        env:
+          AGENT_HERDER_DEV_ROLLOUT_CONFIG: ${{ runner.temp }}/agent-herder-dev-rollout/targets.json
+          AGENT_HERDER_DEV_ROLLOUT_RECEIPTS: ${{ runner.temp }}/agent-herder-dev-rollout/receipts
+        run: |
+          test -r "$AGENT_HERDER_DEV_ROLLOUT_CONFIG"
+          python3 deploy/fleet/auto-dev-rollout.py \
+            --config "$AGENT_HERDER_DEV_ROLLOUT_CONFIG" \
+            --sha "${{ github.event.workflow_run.head_sha }}" \
+            --receipt-dir "$AGENT_HERDER_DEV_ROLLOUT_RECEIPTS"
+      - name: Upload dev rollout receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dev-rollout-receipt-${{ github.event.workflow_run.head_sha }}
+          path: ${{ runner.temp }}/agent-herder-dev-rollout/receipts/*.json
+          if-no-files-found: error
+          retention-days: 14

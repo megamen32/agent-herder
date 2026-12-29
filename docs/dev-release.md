@@ -20,6 +20,25 @@ rollout-rust-http.py, который проверяет право на выкл
 Без --apply promote, rollback и stop печатают план и ничего не меняют в
 live-сервисе.
 
+После зелёного `main` workflow `Install green main on dev targets` вызывает
+`deploy/fleet/auto-dev-rollout.py` на self-hosted dev runner. Его приватный
+`targets.json` содержит по одной записи на цель:
+
+```json
+{"targets":[{"name":"server-100",
+  "promote":["python3","deploy/fleet/dev-release.py","--catalog","/path/to/catalog","promote","--sha","{sha}","--apply"],
+  "verify":["/path/to/read-live-revision","{sha}"],
+  "rollback":["python3","deploy/fleet/dev-release.py","--catalog","/path/to/catalog","rollback","--apply","--sha","{sha}"]}]}
+```
+
+`{sha}` обязателен в `promote` и `verify` (rollback использует текущий receipt).
+`verify` обязан печатать последней
+строкой JSON с `{"revision":"<40-char-sha>"}`; rollout принимает цель только
+при точном совпадении с новым SHA. Для каждой цели receipt сначала записывается
+в состояние `running`, затем содержит promote/verify и, при ошибке, rollback;
+ошибка одной цели не отменяет остальные. Финальный receipt остаётся `failed`,
+даже если rollback удался, чтобы batch не исчезал из истории.
+
 Перед promote кандидат должен быть потомком установленной ревизии и входить
 в origin/main. Готовность MCP подтверждается ответом native tools/list от нового
 процесса с настроенными Host и Origin, а не только статусом systemd. Это
