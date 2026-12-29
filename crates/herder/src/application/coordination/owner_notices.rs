@@ -113,6 +113,20 @@ impl NoticeStore {
         self.save()?;
         Ok(true)
     }
+    pub fn release_delivery(
+        &mut self,
+        notice_id: &str,
+        channel: &str,
+        device: &str,
+    ) -> io::Result<bool> {
+        let key = delivery_key(notice_id, channel, device);
+        if !self.data.deliveries.remove(&key) {
+            return Ok(false);
+        }
+        self.save()?;
+        Ok(true)
+    }
+
     pub fn notices(&self) -> impl Iterator<Item = &Notice> {
         self.data.notices.iter()
     }
@@ -184,6 +198,17 @@ mod tests {
             ));
         }
     }
+    #[test]
+    fn failed_delivery_can_be_retried_after_claim_release() {
+        let file = path();
+        let mut store = NoticeStore::open(&file).unwrap();
+        store.publish(question("q1")).unwrap();
+        assert!(store.claim_delivery("q1", "telegram", "phone").unwrap());
+        assert!(store.release_delivery("q1", "telegram", "phone").unwrap());
+        assert!(store.claim_delivery("q1", "telegram", "phone").unwrap());
+        let _ = fs::remove_file(file);
+    }
+
     #[test]
     fn restart_deduplicates_delivery_and_preserves_answer() {
         let file = path();
