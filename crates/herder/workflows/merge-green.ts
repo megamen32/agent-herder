@@ -173,6 +173,15 @@ const press = (p: Pull, how: "squash" | "merge") =>
   shell(`gh api -X PUT "repos/$1/pulls/$2/merge" -f merge_method="$4" -f sha="$3" --silent`, p.repo, String(p.number), p.head, how);
 const aboveOf = (p: Pull, all: Pull[]) => all.filter(other => other.repo === p.repo && other.base === p.branch && !other.fork).map(other => String(other.number));
 
+// A merge into the files of an open batch would make it conflict, and its checks would start from the end of the queue.
+async function sameFiles(one: Pull, other: Pull) {
+  try {
+    const [ours, theirs] = await Promise.all([one, other].map(async p =>
+      (await shell(`gh api --paginate "repos/$1/pulls/$2/files?per_page=100" --jq '.[].filename'`, p.repo, String(p.number))).split("\n").filter(Boolean)));
+    return ours.some(file => theirs.includes(file));
+  } catch { return false; }
+}
+
 // The heads are merged on GitHub itself, so no clone is needed. It prints the numbers that fit together; a
 // repository that takes no merge commits gets none, because only they make GitHub close the members.
 const join = `# batch
@@ -351,6 +360,8 @@ export default async function main() {
         if (time - Math.max(p.updatedMs, p.checkedMs) >= quiet) await repair(p, `Unanswered review remarks:\n${remarks.map(thread => thread.url).join("\n")}`);
         return told[key] ?? "unanswered review remarks";
       }
+      const batch = pulls.find(other => other.repo === p.repo && other.base === p.base && members(other).length);
+      if (batch && await sameFiles(batch, p)) return `waits for the batch #${batch.number}, which changes the same files`;
       touched.push(p.repo);
       const beside = async () => {
         if (reruns[`${key}@beside`]) return false; // once, or a busy repository never merges

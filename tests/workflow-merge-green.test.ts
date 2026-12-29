@@ -80,7 +80,7 @@ test("the worker learns the reason and the limits", () => {
   expect(repairText(pull, "It conflicts with main.")).toMatch(/pull\/9\nIt conflicts with main\.[\s\S]*never merge/);
 });
 
-function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: item app/page", update = "Updating pull request branch.", tasks = [] as any[], refuse = "", files = { ours: [] as string[], theirs: [] as string[] } as any, seen = true, conflicts = [] as string[] } = {}) {
+function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: item app/page", update = "Updating pull request branch.", tasks = [] as any[], refuse = "", files = { ours: [] as string[], theirs: [] as string[] } as any, seen = true, conflicts = [] as string[], touches = {} as { [number: string]: string[] } } = {}) {
   let hiccups = 1; // GitHub answers a heavy list with an error page now and then
   const saved = new Map<string, any>(), calls: string[][] = [], sets: any[] = [];
   if (seen) saved.set("seen", Object.fromEntries(pulls.map(p => [keyOf(p), p.head]))); // the look before found them ready too
@@ -101,6 +101,7 @@ function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: ite
       return done([{ next }, ...pulls.slice(from, from + 2)].map(line => JSON.stringify(line)).join("\n"));
     }
     if (script.includes("reviewThreads")) return done(JSON.stringify({ body, threads }));
+    if (script.includes("--paginate")) return done((touches[argv[5]] ?? []).join("\n"));
     if (script.includes("/compare/")) return files ? done(JSON.stringify(files)) : done("", 1);
     const verb = /# (batch|open|cancel|landed|close)\n/.exec(script)?.[1] ?? ["/merge", "update-branch", "gh run rerun", "refs/heads"].find(part => script.includes(part))!;
     calls.push([verb, ...argv.slice(4)]);
@@ -359,4 +360,14 @@ test("a repository without merge commits gets no batch", async () => {
   await main();
   expect(script(calls, "open")).toEqual([]);
   expect(script(calls, "cancel")).toEqual([]);
+});
+
+test("while a batch is open, a finished PR with the same files waits for it, another one goes on", async () => {
+  const list = [batch, ...nine.slice(0, 4), { ...pull, number: 20, branch: "b20" }].map((p, i) => i ? p : { ...p, checks: [queued] });
+  const same = world(list, { touches: { 50: ["src/a.ts", "src/b.ts"], 20: ["src/b.ts"] } });
+  expect((await main()).told["megamen32/App#20"]).toBe("waits for the batch #50, which changes the same files");
+  expect(same.calls).toEqual([]);
+  const other = world(list, { touches: { 50: ["src/a.ts"], 20: ["src/b.ts"] } });
+  expect((await main()).told["megamen32/App#20"]).toBe("merged");
+  expect(script(other.calls, "/merge")).toHaveLength(1);
 });
