@@ -50,6 +50,56 @@ fn hand_out_route_uses_weekly_reset_mark_before_falling_back() {
 }
 
 #[test]
+fn launcher_route_preserves_together_ranking_for_all_limit_states() {
+    let f = Fixture::new_in(&std::env::temp_dir());
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let dir = f.root.join("channels");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("worker-models.json"), json!({
+        "projects": {
+            "reserve": {"sizes":{"M":[["Reserve A","Reserve B"]]}},
+            "behind": {"sizes":{"M":[["Behind A","Behind B"]]}},
+            "unknown": {"sizes":{"M":[["Unknown A","Known B"]]}},
+            "exhausted": {"sizes":{"M":[["Exhausted A","Available B"]]}}
+        },
+        "places": {
+            "Reserve A":{"instance":"fake","model":"p/reserve-a"},
+            "Reserve B":{"instance":"fake","model":"p/reserve-b"},
+            "Behind A":{"instance":"fake","model":"p/behind-a"},
+            "Behind B":{"instance":"fake","model":"p/behind-b"},
+            "Unknown A":{"instance":"fake","model":"p/unknown-a"},
+            "Known B":{"instance":"fake","model":"p/known-b"},
+            "Exhausted A":{"instance":"fake","model":"p/exhausted-a"},
+            "Available B":{"instance":"fake","model":"p/available-b"}
+        }
+    }).to_string()).unwrap();
+    fs::write(dir.join("worker-limits.json"), json!({"limits":{
+        "p/reserve-a":{"remainingPercent":69,"resetAt":now + 18000,"periodSeconds":18000},
+        "p/reserve-b":{"remainingPercent":80,"resetAt":now + 18000,"periodSeconds":18000},
+        "p/behind-a":{"remainingPercent":50,"resetAt":now + 172800,"periodSeconds":604800},
+        "p/behind-b":{"remainingPercent":50,"resetAt":now + 86400,"periodSeconds":604800},
+        "p/unknown-a":{"remainingPercent":50},
+        "p/known-b":{"remainingPercent":50,"resetAt":now + 86400,"periodSeconds":18000},
+        "p/exhausted-a":{"remainingPercent":0,"resetAt":now + 3600,"periodSeconds":18000},
+        "p/available-b":{"remainingPercent":1,"resetAt":now + 3600,"periodSeconds":18000}
+    }}).to_string()).unwrap());
+    let (_server, mut owner, _) = start_opencode_fixture(&f);
+    let mut call = |name: &str, args| call_opencode_fixture(&mut owner.0, name, args);
+    for topic in ["reserve", "behind", "unknown", "exhausted"] {
+        call("goal_set", json!({"me":"lead","topic":topic,"cwd":f.root,"id":"one","text":"do it","size":"M","state":"open"}));
+    }
+    let list = call("goal_list", json!({"start":100}));
+    let starts = list["start"].as_array().unwrap();
+    let first = |topic: &str| {
+        starts.iter().find(|start| start["topic"] == topic).unwrap()["route"][0]["model"].clone()
+    };
+    assert_eq!(first("reserve"), "p/reserve-a", "{list}");
+    assert_eq!(first("behind"), "p/behind-a", "{list}");
+    assert_eq!(first("unknown"), "p/known-b", "{list}");
+    assert_eq!(first("exhausted"), "p/available-b", "{list}");
+}
+
+#[test]
 fn starting_a_local_item_lists_its_project_once_and_survives_settings_errors() {
     let f = Fixture::new();
     let worktree = f.root.join("linked");
