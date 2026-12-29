@@ -159,6 +159,23 @@ fn new_words_keep_the_item_and_the_same_call_writes_once() {
 }
 
 #[test]
+fn edited_words_clear_a_router_kind_but_keep_a_filers_kind() {
+    for (judged, expected) in [(true, None), (false, Some("security"))] {
+        let mut first = filed("chat", "one", None);
+        first.kind = Some("security".into());
+        first.kind_by = judged.then(|| "free-model".into());
+        first.kind_reason = judged.then(|| "keys are involved".into());
+        let (file, _) = after("", first);
+        let id = fold(&file).tasks.keys().next().unwrap().clone();
+        let mut changed = line("chat", &id, None);
+        changed.goal.text = Some("one, on Android".into());
+        let next = after(&file, changed).1.task;
+        assert_eq!(next.kind.as_deref(), expected, "judged={judged}");
+        assert_eq!(next.kind_by.is_some(), judged && expected.is_some());
+    }
+}
+
+#[test]
 fn waiting_for_the_owner_ends_when_work_goes_on() {
     let item = TaskLine {
         id: "x".into(),

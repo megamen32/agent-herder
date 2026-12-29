@@ -70,6 +70,13 @@ struct SetArgs {
     after: Option<Vec<String>>,
     size: Option<Size>,
     gain: Option<Gain>,
+    kind: Option<String>,
+    #[serde(rename = "kindBy")]
+    kind_by: Option<String>,
+    #[serde(rename = "kindReason")]
+    kind_reason: Option<String>,
+    #[serde(rename = "kindAnswer")]
+    kind_answer: Option<String>,
     #[serde(default, deserialize_with = "yes_or_no")]
     follow: Option<bool>,
     answer: Option<hand_out::Answer>,
@@ -280,7 +287,8 @@ pub fn goals_text(topic: &str, link: &str, channel: &Channel, all: bool, harness
             let waits = if task.needs_owner { ", waits for the owner" } else { "" };
             let due = task.due.as_ref().map_or(String::new(), |due| format!(", not before {}", due.replace('\n', " ")));
             let after = if task.after.is_empty() { String::new() } else { format!(", after {}", task.after.join(", ")) };
-            entry(&format!("{} ({who}{waits}{due}{after})", task.id), &task.goal)
+            let kind = task.kind.as_ref().map_or(String::new(), |kind| format!(", kind {kind}{}", task.kind_reason.as_ref().map_or(String::new(), |reason| format!(": {reason}"))));
+            entry(&format!("{} ({who}{waits}{due}{after}{kind})", task.id), &task.goal)
         })
         .collect();
     let tasks = if tasks.is_empty() {
@@ -347,6 +355,14 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let waits = follows || args.question.is_some();
                 // The caller knows its session better than the connection does.
                 let caller = Context { session: own_session.or(ctx.session.clone()), ..ctx.clone() };
+                let judged = args.kind_answer.as_deref().and_then(|answer| {
+                    let (models, _) = worker_models::file::read(store);
+                    hand_out::router_kind(&models, answer)
+                });
+                let (kind, kind_by, kind_reason) = match args.kind {
+                    Some(kind) => (Some(kind), args.kind_by, args.kind_reason),
+                    None => judged.map_or((None, None, None), |(kind, reason)| (Some(kind), Some(args.kind_by.unwrap_or_else(|| "router".into())), Some(reason))),
+                };
                 let line = TaskLine {
                     id: args.id.unwrap_or_default(),
                     title: args.title,
@@ -360,6 +376,9 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     cwd: args.cwd.filter(|path| std::path::Path::new(path).is_absolute()),
                     size: args.size,
                     gain: args.gain,
+                    kind,
+                    kind_by,
+                    kind_reason,
                     follow: args.follow,
                     trial: None,
                     without_gpt: None,
@@ -410,7 +429,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     "file": path,
                 }));
             }
-            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.due.is_some() || args.after.is_some() || args.size.is_some() || args.gain.is_some() {
+            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.due.is_some() || args.after.is_some() || args.size.is_some() || args.gain.is_some() || args.kind.is_some() || args.kind_by.is_some() || args.kind_reason.is_some() || args.kind_answer.is_some() {
                 return Err("id_required");
             }
             let (goal, changed) = store

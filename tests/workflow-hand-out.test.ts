@@ -185,6 +185,57 @@ test("a GPT cyber_policy refusal moves the item at once to the places that are n
   expect(sets[1].answer).toEqual({ outcome: "done", result: "fixed", again: 1, gptRefused: true });
 });
 
+test("the free router keeps security away from GPT and leaves plain work on GPT", async () => {
+  const starts = [
+    { id: "security", topic: "p", me: "herder-hands-1", prompt: "do security", route: [{ instance: "gpt", model: "gpt" }, { instance: "oc", model: "glm" }], folder: "/srv/p", router: { models: [{ instance: "free", model: "judge" }], prompt: "security?", by: "Free" } },
+    { id: "plain", topic: "p", me: "herder-hands-2", prompt: "do plain", route: [{ instance: "gpt", model: "gpt" }, { instance: "oc", model: "glm" }], folder: "/srv/p", router: { models: [{ instance: "free", model: "judge" }], prompt: "plain?", by: "Free" } },
+  ];
+  const asked: any[] = [];
+  const sets: any[] = [];
+  vi.stubGlobal("retry", (_: number, fn: (attempt: number) => unknown) => fn(1));
+  vi.stubGlobal("herder", async (tool: string, args: any) => {
+    if (tool === "goal_list") return { start: starts, held: [] };
+    if (tool === "goal_set") {
+      sets.push(args);
+      return args.kindAnswer ? { heldBy: null, task: { route: args.id === "security" ? [starts[0].route[1]] : starts[1].route } } : { heldBy: null };
+    }
+    throw new Error(`unexpected ${tool}`);
+  });
+  vi.stubGlobal("ask", async (prompt: string, options: any) => {
+    asked.push({ prompt, route: options.route });
+    return prompt === "security?" ? "security: access and keys" : prompt === "plain?" ? "none: ordinary work" : { outcome: "done", result: "fixed" };
+  });
+  await main();
+  const worker = asked.filter((call) => call.prompt !== "security?" && call.prompt !== "plain?");
+  expect(worker.map((call) => call.route[0].model)).toEqual(["glm", "gpt"]);
+  expect(sets.filter((set) => set.kindAnswer).map((set) => set.kindBy)).toEqual(["Free", "Free"]);
+});
+
+test("a silent free router fails open and a saved kind is judged only once", async () => {
+  const start = { id: "a", topic: "p", me: "herder-hands-1", prompt: "do a", route: [{ instance: "gpt", model: "gpt" }], folder: "/srv/p", router: { models: [{ instance: "free", model: "judge" }], prompt: "judge", by: "Free" } };
+  let pass = 0;
+  let judgeCalls = 0;
+  const workerRoutes: any[] = [];
+  vi.stubGlobal("retry", (_: number, fn: (attempt: number) => unknown) => fn(1));
+  vi.stubGlobal("herder", async (tool: string, args: any) => {
+    if (tool === "goal_list") return { start: [{ ...start, router: pass === 0 ? start.router : undefined }], held: [] };
+    if (tool === "goal_set") return { heldBy: null, task: { route: start.route } };
+    throw new Error(`unexpected ${tool}`);
+  });
+  vi.stubGlobal("ask", async (_prompt: string, options: any) => {
+    if (options.schema.type === "string") { judgeCalls += 1; throw new Error("free judge offline"); }
+    workerRoutes.push(options.route);
+    return { outcome: "done", result: "fixed" };
+  });
+  await main();
+  pass = 1;
+  await main();
+  expect(judgeCalls).toBe(1);
+  expect(workerRoutes).toHaveLength(2);
+  expect(workerRoutes[0][0].model).toBe("gpt");
+  expect(workerRoutes[1][0].model).toBe("gpt");
+});
+
 test("a refused item with no place but GPT waits and is not asked on GPT again", async () => {
   const route = [{ instance: "oc", model: "openai/luna" }, { instance: "codex-maha", model: "luna" }];
   const refusal = new Error("workflow ask failed: code cyber_policy");

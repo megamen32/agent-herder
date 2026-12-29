@@ -63,6 +63,34 @@ pub struct WorkerModels {
     /// What the owner says about a name without a place, shown on its row.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub notes: BTreeMap<String, String>,
+    /// Free models that classify an item before it is handed out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router: Option<Router>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Router {
+    #[serde(default)]
+    pub models: Vec<RouterModel>,
+    #[serde(default)]
+    pub kinds: BTreeMap<String, RouterKind>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RouterModel {
+    Name(String),
+    Place(Place),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouterKind {
+    #[serde(default)]
+    pub about: String,
+    #[serde(default)]
+    pub without: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,7 +153,7 @@ impl Default for WorkerModels {
             (Size::M, list(&["ChatGPT Dot", "ChatGPT Instant", "GPT Astra", "GPT Luna", "GLM 5.4", "Claude Sonnet", "GPT Terra"])),
             (Size::L, list(&["GPT Astra", "MiniMax M4", "Claude Sonnet"])),
         ];
-        Self { accounts: BTreeMap::new(), account_parallel: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new(), notes: BTreeMap::new() }
+        Self { accounts: BTreeMap::new(), account_parallel: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new(), notes: BTreeMap::new(), router: None }
     }
 }
 
@@ -191,7 +219,22 @@ pub fn tidy(models: WorkerModels) -> WorkerModels {
         };
         Some((one_line(&name), place)).filter(|(name, _)| !name.is_empty())
     });
-    WorkerModels { accounts: models.accounts, account_parallel: models.account_parallel, archive_after_minutes: models.archive_after_minutes, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_places: models.account_places, account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes) }
+    let router = models.router.map(|router| Router {
+        models: router.models.into_iter().filter_map(|model| match model {
+            RouterModel::Name(name) => {
+                let name = one_line(&name);
+                (!name.is_empty()).then_some(RouterModel::Name(name))
+            }
+            RouterModel::Place(place) => Some(RouterModel::Place(place)),
+        }).collect(),
+        kinds: router.kinds.into_iter().filter_map(|(kind, rule)| {
+            let kind = one_line(&kind);
+            let about = one_line(&rule.about);
+            let without = names(rule.without);
+            (!kind.is_empty() && !about.is_empty()).then_some((kind, RouterKind { about, without }))
+        }).collect(),
+    });
+    WorkerModels { accounts: models.accounts, account_parallel: models.account_parallel, archive_after_minutes: models.archive_after_minutes, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_places: models.account_places, account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes), router }
 }
 
 /// Whether an entry of `accountPlaces` names this place: its instance, one of its members of
@@ -298,6 +341,33 @@ pub fn for_item(models: &WorkerModels, topic: &str, size: Size) -> Vec<String> {
         without.iter().any(|part| name.contains(&part.to_lowercase()))
     };
     list.into_iter().flat_map(Level::names).filter(|name| !models.off.contains(name) && !banned(name)).collect()
+}
+
+/// The names left after the project and router kind rules. If a rule would leave
+/// no worker at all, keep the usual route: a classification must never stop work.
+pub fn for_item_kind(models: &WorkerModels, topic: &str, size: Size, kind: Option<&str>) -> Vec<String> {
+    let usual = for_item(models, topic, size);
+    let Some(rule) = kind.and_then(|kind| models.router.as_ref()?.kinds.get(kind)) else { return usual; };
+    let filtered = usual.iter().filter(|name| {
+        let lower = name.to_lowercase();
+        !rule.without.iter().any(|part| lower.contains(&part.to_lowercase()))
+    }).cloned().collect::<Vec<_>>();
+    if filtered.is_empty() { usual } else { filtered }
+}
+
+pub fn router_route(models: &WorkerModels, topic: &str) -> Vec<Place> {
+    let Some(router) = &models.router else { return vec![]; };
+    router.models.iter().flat_map(|model| match model {
+        RouterModel::Name(name) => project_route(models, topic, std::slice::from_ref(name)),
+        RouterModel::Place(place) => vec![place.clone()],
+    }).collect()
+}
+
+pub fn router_name(model: &RouterModel) -> String {
+    match model {
+        RouterModel::Name(name) => name.clone(),
+        RouterModel::Place(place) => format!("{}/{}", place.instance, place.model.as_deref().unwrap_or_default()),
+    }
 }
 
 #[cfg(unix)]
@@ -456,6 +526,28 @@ mod tests {
         assert_eq!(json!(defaults.sizes[&Size::S]), json!(["ChatGPT Dot", "ChatGPT Instant", "GPT Luna", "MiniMax M3.1 Flash", "Claude Haiku", "GLM 5.3 Flash"]));
         assert_eq!(json!(defaults.sizes[&Size::M]), json!(["ChatGPT Dot", "ChatGPT Instant", "GPT Astra", "GPT Luna", "GLM 5.4", "Claude Sonnet", "GPT Terra"]));
         assert_eq!(json!(defaults.sizes[&Size::L]), json!(["GPT Astra", "MiniMax M4", "Claude Sonnet"]));
+    }
+
+    #[test]
+    fn router_kinds_filter_model_names_and_fail_open_when_all_are_left_out() {
+        let set = models(json!({
+            "sizes": {"S": ["GPT", "GLM"]},
+            "router": {"models": ["Free"], "kinds": {
+                "security": {"about": "access", "without": ["GPT"]}
+            }}
+        }));
+        assert_eq!(for_item_kind(&set, "p", Size::S, Some("security")), ["GLM"]);
+        assert_eq!(for_item_kind(&set, "p", Size::S, Some("unknown")), ["GPT", "GLM"]);
+        let all = models(json!({"sizes": {"S": ["GPT"]}, "router": {"kinds": {"security": {"about": "access", "without": ["GPT"]}}}}));
+        assert_eq!(for_item_kind(&all, "p", Size::S, Some("security")), ["GPT"]);
+    }
+
+    #[test]
+    fn router_settings_round_trip_through_tidy() {
+        let set = models(json!({"router": {"models": [" Free ", "Free"], "kinds": {
+            " security ": {"about": " sign in and keys ", "without": [" GPT "]}
+        }}}));
+        assert_eq!(json!(set.router), json!({"models": ["Free"], "kinds": {"security": {"about": "sign in and keys", "without": ["GPT"]}}}));
     }
 
     #[test]

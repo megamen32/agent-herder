@@ -14,6 +14,8 @@ const SCHEMA = {
   },
 };
 
+const ROUTER_SCHEMA = { type: "string", minLength: 1 };
+
 const interval = 3 * 60000;
 
 type Follower = { deadlineMs: number; delayMs: number; errors: number; repairs: number; base: string };
@@ -128,6 +130,43 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     const item = { topic, me: start.me, id: start.id };
     const taken = await call("goal_set", { ...item, state: "active" });
     if (taken.heldBy) return { id: start.id, heldBy: taken.heldBy };
+    let route = start.route;
+    if (start.router) {
+      try {
+        const judged = await ask<any>(start.router.prompt, {
+          route: start.router.models.map((place: any) => ({ ...place, cwd: start.folder, retries: 0 })),
+          schema: ROUTER_SCHEMA,
+          maxMs: 90000,
+          questions: false,
+        });
+        const answer = typeof judged === "string" ? judged : judged?.result;
+        if (typeof answer !== "string" || !answer.trim()) {
+          console.log(`router: ${start.id}: unclear answer; using usual route`);
+        } else {
+          const saved = await call("goal_set", {
+            ...item,
+            state: "active",
+            assignee: start.me,
+            kindAnswer: answer,
+            kindBy: start.router.by,
+          });
+          if (typeof saved.task?.kind !== "string") console.log(`router: ${start.id}: unknown kind; using usual route`);
+          const judgedRoute = saved.task?.route;
+          if (Array.isArray(judgedRoute)) {
+            const same = (a: any, b: any) => a.instance === b.instance && a.model === b.model && JSON.stringify(a.members) === JSON.stringify(b.members);
+            route = judgedRoute.filter((place: any) => start.route.some((original: any) => same(original, place)));
+            if (!route.length) {
+              await call("goal_set", { ...item, state: "open", assignee: "", note: "Router kind has no free place; the next pass tries again." });
+              return { id: start.id, outcome: "open" };
+            }
+          } else {
+            console.log(`router: ${start.id}: unknown answer; using usual route`);
+          }
+        }
+      } catch (error) {
+        console.log(`router: ${start.id}: ${String(error).slice(0, 180)}; using usual route`);
+      }
+    }
     let asked = 0;
     const run = (prompt: string, places: any[]) => {
       asked += 1;
@@ -204,7 +243,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     };
     try {
       try {
-        if (await walk(start.route) === "gone") return { id: start.id, outcome: "gone" };
+         if (await walk(route) === "gone") return { id: start.id, outcome: "gone" };
       } catch (error) {
         if (refused || !/cyber_policy/i.test(String(error))) throw error;
         refused = true;
@@ -223,7 +262,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     }
     const told = { outcome: answer.outcome, result: answer.result, again: Math.max(0, asked - 1), ...(refused ? { gptRefused: true } : {}) };
     await call("goal_set", { ...item, answer: told });
-    return { id: start.id, outcome: answer.outcome };
+     return { id: start.id, outcome: answer.outcome };
   };
   const list = await call("goal_list", { start: 100, followsChecks: true });
   const started = Promise.all(list.start.map((start: any) => work(start.topic, start)));
