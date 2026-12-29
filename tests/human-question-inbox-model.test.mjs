@@ -54,3 +54,19 @@ test('a Dot picker is listed read-only with its Dot link only', () => {
   assert.deepEqual(pendingQuestions([{...dot,read_only:false}]),[]);
   assert.equal(questionText(dot),'Which colour?');
 });
+
+test('a chat shows only its own questions',()=>{
+ const at=(hostId,harness,nativeSessionId)=>card('opencode',[one()],{id:hostId+harness+nativeSessionId,session:{hostId,harness,nativeSessionId}});
+ const rows=[at('a','opencode','s'),at('b','opencode','s'),at('a','codex','s'),at('a','opencode','t'),card('goal')];
+ assert.deepEqual(model.questionsOfSession(rows,{hostId:'a',harness:'opencode',sessionId:'s'}),[rows[0]]);
+});
+test('only a confirmed end folds the card, into the question and the answer',()=>{
+ const q=card('goal');
+ assert.deepEqual(model.folded(q,{answer:['Blue']},model.outcome('answered')),{title:'Pick',text:'Blue'});
+ assert.deepEqual(model.folded(q,{answer:['Blue']},model.outcome('already_closed')),{title:'Pick',text:'Уже отвечено'});
+ for(const status of ['unconfirmed',undefined]) assert.equal(model.outcome(status).done,false);
+});
+test('silent sources are named in words, once, without ids',()=>{
+ assert.equal(model.silentSources(['human_request:host:chatgpt-maha','human_request:host:x','opencode:h:i','claude-web','odd:1']),'запросы агентов, OpenCode, claude.ai, другие');
+ assert.equal(model.silentSources(undefined),'');
+});

@@ -39,22 +39,22 @@ impl Store {
     pub fn pending_for_panel(&self, principal: &str, instance: &str, limit: usize) -> Result<(Vec<(Scope, Record)>, bool)> {
         let limit = limit.clamp(1, 500);
         let mut statement = self.0.prepare(
-            "SELECT scope,id FROM requests WHERE json_extract(scope,'$.principal')=?1
+            "SELECT scope,id,creation_key FROM requests WHERE json_extract(scope,'$.principal')=?1
              AND json_extract(scope,'$.instance')=?2 AND resolution IS NULL AND receipt IS NULL
              AND NOT EXISTS(SELECT 1 FROM request_waits w WHERE w.request_id=requests.id AND w.timed_out=1)
              ORDER BY rowid LIMIT ?3"
         ).map_err(|_| "store_unavailable")?;
         let rows = statement.query_map(params![principal, instance, (limit+1) as i64], |r| {
-            Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?))
+            Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?))
         }).map_err(|_| "store_unavailable")?;
         let mut pending = Vec::new();
         let mut partial = false;
         for (index,row) in rows.enumerate() {
             if index >= limit { partial=true;break; }
-            let (scope,id) = row.map_err(|_| "store_unavailable")?;
+            let (scope,id,key) = row.map_err(|_| "store_unavailable")?;
             let scope: Scope = serde_json::from_str(&scope).map_err(|_| "store_unavailable")?;
             let record = self.get(&scope,&id)?;
-            if record.status == "pending" {
+            if record.status == "pending" && !record.question.is_service_note(&key) {
                 pending.push((scope,record));
             }
         }
@@ -464,6 +464,8 @@ mod panel_tests {
         let remote=Scope{instance:"remote".into(),..scope.clone()};
         store.create(&remote,"remote",&q).unwrap();
         let second=store.create(&scope,"two",&q).unwrap();
+        store.create(&scope,"limit-handoff:1:probe:undelivered",&q).unwrap();
+        store.create(&scope,"binding:x",&Question{incident_ref:Some("chatgpt-binding:unseen:x".into()),..q.clone()}).unwrap();
         drop(store);
         let read=Store::open_for_panel(&path).unwrap().unwrap();
         let (rows,partial)=read.pending_for_panel("owner","local",1).unwrap();

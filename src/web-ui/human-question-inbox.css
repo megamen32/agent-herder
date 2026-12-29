@@ -5,9 +5,9 @@
 .question-selected { outline:2px solid var(--accent); }
 .question-source { color:var(--text-2); font-size:.9rem; }
 .question-text { white-space:pre-wrap; margin:1rem 0; }
-.question-card form { display:grid; gap:.75rem; margin-top:1rem; }
-.question-card textarea { display:block; width:100%; min-height:6rem; resize:vertical; box-sizing:border-box; margin-top:.5rem; color:var(--text); background:var(--surface-2); border:1px solid var(--border); border-radius:8px; padding:.75rem; font:inherit; }
-.question-card button { justify-self:start; }
+.question-card form, .session-question form { display:grid; gap:.75rem; margin-top:1rem; }
+.question-own textarea { display:block; width:100%; min-height:3rem; resize:vertical; box-sizing:border-box; margin-top:.5rem; color:var(--text); background:var(--surface-2); border:1px solid var(--border); border-radius:8px; padding:.75rem; font:inherit; }
+.question-card form > button, .session-question form > button { justify-self:start; }
 .question-push { padding:0; }
 .question-options { display:flex; flex-wrap:wrap; gap:.5rem; }
 .question-field { border:1px solid var(--border); border-radius:8px; padding:.75rem; min-width:0; }
@@ -18,17 +18,33 @@
   .question-card { padding:1rem; }
   .question-options { display:grid; grid-template-columns:1fr; }
   .question-options button, .question-card form > button, .question-inbox-head button { min-height:48px; width:100%; justify-content:center; }
-  .question-card textarea { min-height:7rem; }
+  
 }
-
-.question-field .claude-choice { display:flex; align-items:flex-start; gap:.5rem; padding:.2rem 0; }
-.question-field .claude-choice input { flex:0 0 auto; width:auto; margin-top:.2rem; }
 
 /* One tap answers a single-choice question; each option is a large target. */
 .question-taps { display:grid; grid-template-columns:repeat(auto-fill,minmax(12rem,1fr)); gap:.5rem; margin-top:.5rem; }
-.question-card .question-tap { justify-self:stretch; display:grid; gap:.15rem; min-height:44px; padding:.6rem .9rem; text-align:left;
+.question-tap { justify-self:stretch; display:grid; gap:.15rem; min-height:44px; padding:.6rem .9rem; text-align:left;
   color:var(--text); background:var(--surface-2); border:1px solid var(--border); border-radius:10px; font:inherit; cursor:pointer; }
 .question-tap small { color:var(--text-2); }
 .question-tap:hover:not(:disabled), .question-tap:focus-visible { border-color:var(--accent); outline:none; }
-.question-result { margin:0; }
-@media (max-width:600px) { .question-taps { grid-template-columns:1fr; } .question-card .question-tap { min-height:48px; } }
+.question-result { margin:0; overflow-wrap:anywhere; }
+.question-result strong { color:var(--status-done); font-weight:600; }
+.question-own { display:block; margin-top:.75rem; }
+.question-hint { color:var(--text-2); margin:0; }
+.question-choice { box-sizing:border-box; grid-template-columns:auto 1fr; align-items:start; gap:.6rem; }
+.question-choice input { width:auto; margin:.2rem 0 0; }
+.question-words { display:grid; gap:.15rem; }
+.question-tap:has(input:checked) { border-color:var(--accent); background:var(--accent-soft); }
+/* The answer is on its way: the pressed option stays, the others step back. */
+.question-tap.question-picked { background:var(--status-done); color:var(--surface-1); border-color:var(--status-done); opacity:1; }
+.question-picked small { color:inherit; }
+.question-back { opacity:.4; }
+.question-error { margin:0; color:var(--status-error); }
+/* The question of the open chat, right above the message box. */
+.session-question { background:var(--surface-1); border:1px solid var(--border); border-radius:12px; padding:.75rem 1rem; margin-bottom:.5rem;
+  max-height:min(50vh,32rem); overflow:auto; overflow-wrap:anywhere; }
+.session-question-head { display:flex; align-items:center; justify-content:space-between; gap:.5rem; }
+.session-question .question-field { border:0; padding:0; margin:0; }
+.session-question .question-field legend { padding:0; }
+.session-question .question-taps { grid-template-columns:1fr; }
+@media (max-width:600px) { .question-taps { grid-template-columns:1fr; } .question-tap { min-height:48px; } }

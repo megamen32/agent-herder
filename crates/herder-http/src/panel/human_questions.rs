@@ -165,9 +165,10 @@ async fn snapshot(panel: &Panel, limit: std::time::Duration) -> Result<Value, Er
 }
 
 /// The loop and open pages share one snapshot (see [`shared`]).
-pub(super) async fn pending(panel:&Panel)->Result<Value,Error>{
+pub(super) async fn pending(panel:&Panel)->Result<Value,Error>{pending_within(panel,0).await}
+async fn pending_within(panel:&Panel,age:i64)->Result<Value,Error>{
     let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
-    shared::through(&panel.host,now,||async{
+    shared::through(&panel.host,now,age,||async{
         let mut data=snapshot(panel,std::time::Duration::from_secs(SOURCE_SECONDS)).await?;
         for row in data["questions"].as_array_mut().unwrap(){project(row);}
         Ok::<Value,Error>(data)
@@ -331,7 +332,7 @@ async fn claude_answer(State(panel):State<Panel>,Json(answer):Json<ClaudeAnswer>
     else {Ok((StatusCode::ACCEPTED,Json(json!({"ok":false,"status":"submitted_unconfirmed"}))))}
 }
 
-async fn read(State(panel):State<Panel>) -> Result<Json<Value>,Error> { pending(&panel).await.map(Json) }
+async fn read(State(panel):State<Panel>) -> Result<Json<Value>,Error> { pending_within(&panel,shared::PAGE_SECONDS).await.map(Json) }
 pub(super) fn routes()->Router<Panel> {
     Router::new().route("/api/human-questions",get(read)).route("/api/human-questions/reply",post(common::reply))
 }

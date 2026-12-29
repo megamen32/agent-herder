@@ -2,7 +2,7 @@
 const {chromium}=require('playwright');
 const assert=require('node:assert/strict');
 (async()=>{
-  const server=await (await import('vite')).createServer({configFile:false,root:'src/web-ui',server:{host:'127.0.0.1'},plugins:[{name:'fixture',resolveId:id=>id==='/fixture.js'?process.cwd()+'/src/web-ui/fixture.js':null,load:id=>id.endsWith('/fixture.js')?`import React from 'react'; import {createRoot} from 'react-dom/client'; import {HumanQuestionInbox} from './human-question-inbox.tsx'; export {React,createRoot,HumanQuestionInbox}`:null}]});
+  const server=await (await import('vite')).createServer({configFile:false,root:'src/web-ui',server:{host:'127.0.0.1'},plugins:[{name:'fixture',enforce:'pre',resolveId:id=>id==='/fixture.js'?process.cwd()+'/src/web-ui/fixture.js':id==='node:crypto'?'\0no-crypto':null,load:id=>id==='\0no-crypto'?'export const createHash=()=>null':id.endsWith('/fixture.js')?`import React from 'react'; import {createRoot} from 'react-dom/client'; import {HumanQuestionInbox} from './human-question-inbox.tsx'; import {SessionQuestions} from './session-questions.tsx'; export {React,createRoot,HumanQuestionInbox,SessionQuestions}`:null}]});
   await server.listen();
   await server.transformRequest('/fixture.js');
   await server.waitForRequestsIdle();
@@ -51,10 +51,42 @@ const assert=require('node:assert/strict');
       assert.equal(await page.locator('article').nth(1).locator('input[type=checkbox]').count(),2);
       if(width!==1280)await page.screenshot({path:`docs/questions-${width}.png`,fullPage:true});
       await tap.click();
-      await page.getByText(/Месячный отчёт: Ответ принят/).waitFor();
+      await page.locator('.question-result',{hasText:'✓ Сейчас'}).waitFor();
       assert.deepEqual(await page.evaluate(()=>window.replies),[{id:'workflow:r:q',answers:{answer:['Сейчас']}}]);
       assert.equal(await page.locator('article').count(),1);
       if(width!==1280)await page.screenshot({path:`docs/questions-${width}-answered.png`,fullPage:true});
+      // The same question inside its own chat: marked at once, back with an
+      // error when the server refuses, one row when it has the answer.
+      await page.evaluate(async()=>{
+        const {React,createRoot,SessionQuestions}=await import('/fixture.js');
+        const target={hostId:'h',harness:'opencode',sessionId:'s'};
+        const row=(id,sessionId)=>({source:'opencode',id,status:'pending',kind:'user',read_only:false,title:'T',session:{hostId:'h',harness:'opencode',nativeSessionId:sessionId},
+          fields:[{id:'q0',question:'Какой цвет выбрать для '+id+'?',multi:false,allow_free_text:true,options:[{label:'Синий',description:'Спокойный, хорошо читается'},{label:'Красный'}]}]});
+        let rows=[row('one','s'),row('foreign','other')];
+        const request=async(path)=>{
+          if(!path.endsWith('/reply'))return {questions:rows,partial:true,failed_sources:['codex:h:i']};
+          const status=await new Promise(done=>{window.finish=done;});
+          if(status==='answered')rows=[];
+          return {status};
+        };
+        document.body.innerHTML='<div id="chat" style="max-width:760px;margin:auto;padding:12px"></div>';
+        createRoot(document.querySelector('#chat')).render(React.createElement(SessionQuestions,{target,request}));
+      });
+      const chat=page.locator('.session-question'), blue=chat.locator('.question-tap',{hasText:'Синий'}), red=chat.locator('.question-tap',{hasText:'Красный'});
+      await blue.waitFor();
+      assert.ok(!(await chat.innerText()).includes('foreign'),'only this chat');
+      if(width!==1280)await page.screenshot({path:`docs/questions-chat-${width}.png`});
+      await blue.click();
+      assert.match(await blue.getAttribute('class'),/question-picked/);
+      assert.match(await red.getAttribute('class'),/question-back/);
+      assert.match(await blue.innerText(),/^✓ Синий/);
+      await page.evaluate(()=>window.finish('unconfirmed'));
+      await chat.getByRole('alert').waitFor();
+      assert.ok(await red.isEnabled(),'the options come back');
+      await red.click();
+      await page.evaluate(()=>window.finish('answered'));
+      await chat.locator('.question-result',{hasText:'✓ Красный'}).waitFor();
+      assert.equal(await chat.locator('button').count(),0);
       await page.close();
     }
   }finally{await browser.close();await server.close()}

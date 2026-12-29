@@ -18,3 +18,8 @@ export function oneTapField(q:HumanQuestion):CommonField|null;
 export function claudeWebLink(q:HumanQuestion):string|undefined;
 export function pendingQuestions(rows: unknown): HumanQuestion[];
 export function questionText(q: HumanQuestion): string;
+export type Outcome = {done: boolean; text: string};
+export function questionsOfSession(rows: HumanQuestion[], target: {hostId: string; harness: string; sessionId: string}): HumanQuestion[];
+export function outcome(status: string): Outcome;
+export function folded(q: HumanQuestion, answers: Record<string, string[]>, result: Outcome): {title: string; text: string};
+export function silentSources(failed: unknown): string;

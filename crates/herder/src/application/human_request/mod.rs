@@ -14,6 +14,16 @@ pub use store::Store;
 
 pub type Result<T> = std::result::Result<T, &'static str>;
 
+impl Question {
+    /// Filed by herder's own machinery (which chat a first message went to, a
+    /// handover nobody confirmed), not asked by an agent: the chat it belongs to
+    /// deals with it, so the owner's inbox does not list it.
+    pub fn is_service_note(&self, creation_key: &str) -> bool {
+        creation_key.starts_with("limit-handoff:")
+            || self.incident_ref.as_deref().is_some_and(|s| s.starts_with("chatgpt-binding:"))
+    }
+}
+
 pub fn binding_question(candidate: &Value, input: &str) -> Option<Question> {
     let route = candidate["route"].as_str();
     let text = candidate["text"].as_str()?;

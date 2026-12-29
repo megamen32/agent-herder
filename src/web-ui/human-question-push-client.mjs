@@ -1,3 +1,4 @@
+import {silentSources} from "./human-question-inbox-model.mjs";
 const SUBSCRIPTIONS = "/api/human-questions/push/subscriptions";
 const sameKey = (actual, wanted) => actual !== null &&
   new Uint8Array(actual).length === wanted.length &&
@@ -50,19 +51,11 @@ export async function disableQuestionPush({workers,request}) {
   }
 }
 
-const SOURCE_NAMES={goal:'общие дела',workflow:'workflow'};
-function sourceName(key){
-  if(SOURCE_NAMES[key])return SOURCE_NAMES[key];
-  const [kind,host,...instance]=String(key).split(':');
-  const label=kind==='human_request'?'запросы агентов':kind;
-  return host?`${label} на ${host}${instance.length?` (${instance.join(':')})`:''}`:label;
-}
 /** One plain line for sources that have not answered for 15 minutes. */
 export function silentSourcesLine(failed){
   if(!Array.isArray(failed)||failed.length===0)return '';
   const since=Math.min(...failed.map(f=>Number(f.since)||0));
   const time=new Date(since*1000).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'});
-  const many=failed.length>1;
-  return `${many?'Не отвечают':'Не отвечает'} с ${time}: ${failed.map(f=>sourceName(f.source)).join(', ')}. `+
-    `Уведомления о новых вопросах оттуда не придут, пока ${many?'они не ответят':'он не ответит'}.`;
+  const names=silentSources(failed.map(f=>f.source));
+  return `Нет ответа с ${time}: ${names}. Уведомления о новых вопросах оттуда придут, когда ответ появится.`;
 }

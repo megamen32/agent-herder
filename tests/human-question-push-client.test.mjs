@@ -38,6 +38,5 @@ test('one plain Russian line names sources silent for 15 minutes, nothing otherw
  const since=Date.UTC(2026,11,29,9,5)/1000;
  const line=silentSourcesLine([{source:'codex:server-100:codex-local',since},{source:'goal',since:since+60}]);
  assert.equal(line.split('\n').length,1);
- assert.match(line,/^Не отвечают с \d\d:\d\d: codex на server-100 \(codex-local\), общие дела\. Уведомления о новых вопросах оттуда не придут, пока они не ответят\.$/);
- assert.match(silentSourcesLine([{source:'workflow',since}]),/^Не отвечает с \d\d:\d\d: workflow\. Уведомления о новых вопросах оттуда не придут, пока он не ответит\.$/);
+ assert.match(line,/^Нет ответа с \d\d:\d\d: Codex, общие дела\. Уведомления о новых вопросах оттуда придут, когда ответ появится\.$/);
 });

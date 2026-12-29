@@ -46,3 +46,25 @@ export function questionText(q) {
   if (q.kind === "secret") return "Защищённый вопрос. Откройте исходную сессию.";
   return typeof q.question === "string" && q.question.trim() ? q.question : "Вопрос в исходной сессии.";
 }
+/** The questions asked in one chat, by its machine, harness and id. */
+export function questionsOfSession(rows, {hostId, harness, sessionId}) {
+  return rows.filter(q => q.session?.hostId === hostId && q.session.harness === harness && q.session.nativeSessionId === sessionId);
+}
+/** What an answer came to. Only a confirmed end folds the card. */
+export function outcome(status) {
+  if (status === "answered") return {done: true, text: ""};
+  if (status === "already_closed") return {done: true, text: "Уже отвечено"};
+  return {done: false, text: "Ответ не подтвердился. Посмотрите чат: если ответа там нет, нажмите ещё раз."};
+}
+/** One row instead of an answered card: the question and the answer. */
+export function folded(q, answers, result) {
+  const title = commonFields(q)[0]?.question || q.title || questionText(q);
+  return {title, text: result.text || Object.values(answers).flat().join(", ")};
+}
+const plain = {goal: "общие дела", workflow: "процессы", human_request: "запросы агентов", opencode: "OpenCode", codex: "Codex",
+  claude: "Claude", "claude-web": "claude.ai", chatgpt_dot: "ChatGPT Dots"};
+/** Sources that did not answer, in words and each once: never their internal ids. */
+export function silentSources(failed) {
+  const names = (Array.isArray(failed) ? failed : []).map(name => plain[String(name).split(":")[0]] ?? "другие");
+  return [...new Set(names)].join(", ");
+}

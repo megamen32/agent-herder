@@ -22,6 +22,18 @@ A question with one single-choice field and no conditions shows each option as a
 
 The page shows partial/unavailable separately from an empty confirmed queue. It refreshes while visible, and the originating session link binds the exact host, harness and native session ID through the existing cabinet route. Duplicate identities cannot be answered. Only an explicit user click can request browser permission or subscribe; no subscription is considered confirmed until the server acknowledges it.
 
+### In the chat that asks
+
+The chat itself shows its open questions right above the message box (`src/web-ui/session-questions.tsx`, local and remote chats), matched by machine, harness and native session ID. It uses the same form as the Questions page (`human-question-card.tsx`): the pressed option is filled and marked at once, the others step back; a confirmed answer folds the card to one row (question, ✓ answer); an unconfirmed one brings the options back with the reason under them.
+
+### One look for the loop and the pages
+
+While the notice loop runs, a page takes its last look when that is younger than 45 s, so it opens at once. An answered question leaves that look in the same moment. A source that fails keeps the questions it last showed for up to 5 minutes, so the list does not jump. The page names silent sources in words, never by internal ID.
+
+Notes herder files itself (which chat a first ChatGPT message went to, an unconfirmed handover at a limit) are not questions of an agent and are not listed: `Question::is_service_note`.
+
+Text shaped like a key (the shapes of `found_key_shapes.json`) is shown as «[ключ скрыт]» in the web chat's transcript.
+
 ## Web Push transport contract
 
 The web client and service worker implement the standard browser Push API. They are intentionally disabled unless the authenticated server reports an active Web Push configuration:
