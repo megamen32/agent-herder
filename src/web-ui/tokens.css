@@ -1,0 +1,89 @@
+/* Единственное место с цветами, шрифтом, размерами и отступами сайта.
+   Экраны берут отсюда переменные и не заводят своих цветов. */
+:root {
+  color-scheme: dark;
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-family: var(--font);
+
+  --bg: #171513;
+  --surface-1: #211e1b;
+  --surface-2: #2a2622;
+  --surface-3: #342f2a;
+  --surface-4: #3d3731;
+  --surface-hover: rgba(255, 240, 225, .07);
+  --panel: var(--surface-1);
+  --panel-strong: var(--surface-2);
+  --bubble: #2e2925;
+
+  --text: #f3efe9;
+  --text-2: #d3ccc3;
+  --muted: #aaa297;
+  --border: #37322d;
+  --border-2: #4d463f;
+
+  --accent: #ff7a5c;
+  --accent-strong: #ff9076;
+  --accent-soft: rgba(255, 122, 92, .14);
+  --on-accent: #1e0f0a;
+  --send-bg: var(--accent);
+  --send-fg: var(--on-accent);
+
+  --status-running: #7fcf9f;
+  --status-waiting: #efbf6a;
+  --status-error: #ff7d92;
+  --status-idle: #928a80;
+  --status-stopped: #7d766d;
+  --status-done: #7fcf9f;
+  --shadow-menu: 0 18px 50px rgba(0, 0, 0, .45);
+
+  --text-xs: 13px;
+  --text-sm: 14px;
+  --text-md: 15px;
+  --text-lg: 16px;
+  --text-xl: 20px;
+  --text-2xl: 30px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --radius-s: 8px;
+  --radius-m: 12px;
+  --radius-l: 18px;
+  --header-h: 56px;
+  --navigation-rail-width: 212px;
+  --page-width: 1080px;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #efece7;
+  --surface-1: #ffffff;
+  --surface-2: #f7f5f1;
+  --surface-3: #e9e5de;
+  --surface-4: #ffffff;
+  --surface-hover: rgba(50, 30, 10, .06);
+  --bubble: #e6e1d9;
+
+  --text: #1b1815;
+  --text-2: #433d36;
+  --muted: #665f56;
+  --border: #dcd7ce;
+  --border-2: #c4bdb1;
+
+  --accent: #c2371d;
+  --accent-strong: #a42c15;
+  --accent-soft: rgba(194, 55, 29, .1);
+  --on-accent: #ffffff;
+
+  --status-running: #1d7a49;
+  --status-waiting: #8a5a00;
+  --status-error: #b3143c;
+  --status-idle: #7b746a;
+  --status-stopped: #8c857b;
+  --status-done: #1d7a49;
+  --shadow-menu: 0 18px 50px rgba(60, 40, 20, .18);
+}
+
+@media (min-width: 901px) and (max-width: 1180px) { :root { --navigation-rail-width: 168px; } }

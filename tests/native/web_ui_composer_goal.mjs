@@ -38,7 +38,6 @@ for (const [width,harness] of [[1363,'chatgpt'],[390,'opencode'],[1363,'codex']]
         activeReads++;
         return route.fulfill({json:{sessions:[{id:'working-fixture',harness:'codex',title:'Working title',status:'running',activity:{state:'active'}}],partial:false}});
       }
-      if (url.pathname === '/api/shared-tasks') return route.fulfill({json:{tasks:[],failed:[]}});
       if (url.pathname === '/api/unfinished') {
         unfinishedReads++;
         return route.fulfill({json:{items:[],degraded:[],readAtMs:Date.now()}});
@@ -61,7 +60,7 @@ for (const [width,harness] of [[1363,'chatgpt'],[390,'opencode'],[1363,'codex']]
     assert.equal(await page.getByRole('menuitem',{name:/^Цель/}).count(),supported?1:0);
     const [unfinished] = await Promise.all([page.waitForEvent('popup'),menuLink.click()]);
     unfinished.setDefaultTimeout(5000);
-    await unfinished.getByRole('heading',{name:'Начато, но не закончено'}).waitFor();
+    await unfinished.getByText('Начатые и брошенные сессии').click();
     assert.equal(new URL(unfinished.url()).search,'?page=unfinished');
     await unfinished.getByText('Незаконченной работы не нашлось.').waitFor();
     assert.equal(unfinishedReads,1);

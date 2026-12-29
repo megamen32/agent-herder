@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 
 #[cfg(unix)]
 mod newer;
+#[cfg(unix)]
+pub mod strength;
 
 type Lists = BTreeMap<Size, Vec<Level>>;
 
@@ -41,6 +43,8 @@ pub struct WorkerModels {
     pub off: Vec<String>,
     #[serde(default = "default_parallel", skip_serializing_if = "is_default_parallel")]
     pub parallel: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", rename = "accountParallel")]
+    pub account_parallel: BTreeMap<String, std::num::NonZeroUsize>,
     #[serde(default)]
     pub sizes: Lists,
     #[serde(default)]
@@ -53,15 +57,23 @@ pub struct WorkerModels {
     pub account_plans: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", rename = "planSizes")]
     pub plan_sizes: BTreeMap<String, BTreeMap<String, serde_json::Number>>,
+    /// What the owner says about a name without a place, shown on its row.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub notes: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Place {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub instance: String,
     /// A model id of that instance; without it the instance picks its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Members of the mail that take work by letter, instead of an instance;
+    /// the first free one gets the item (`hand_out_member`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,7 +122,7 @@ impl Default for WorkerModels {
             (Size::M, list(&["ChatGPT Dot", "ChatGPT Instant", "GPT Astra", "GPT Luna", "GLM 5.4", "Claude Sonnet", "GPT Terra"])),
             (Size::L, list(&["GPT Astra", "MiniMax M4", "Claude Sonnet"])),
         ];
-        Self { accounts: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new() }
+        Self { accounts: BTreeMap::new(), account_parallel: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new(), notes: BTreeMap::new() }
     }
 }
 
@@ -120,6 +132,15 @@ fn one_line(name: &str) -> String {
 
 fn filled(text: Option<String>) -> Option<String> {
     text.map(|text| text.trim().to_owned()).filter(|text| !text.is_empty())
+}
+
+const NOTE: usize = 200;
+
+fn notes(notes: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    notes.into_iter().filter_map(|(name, text)| {
+        let text = text.trim().chars().take(NOTE).collect::<String>().trim_end().to_owned();
+        Some((one_line(&name), text)).filter(|(name, text)| !name.is_empty() && !text.is_empty())
+    }).collect()
 }
 
 fn names(list: Vec<String>) -> Vec<String> {
@@ -160,10 +181,14 @@ pub fn tidy(models: WorkerModels) -> WorkerModels {
         (project != Project::default()).then_some((topic_for_workspace(&name)?, project))
     });
     let places = models.places.into_iter().filter_map(|(name, place)| {
-        let place = Place { instance: filled(Some(place.instance))?, model: filled(place.model) };
+        // Exactly one of the two: an instance, else members of the mail.
+        let place = match filled(Some(place.instance)) {
+            Some(instance) => Place { instance, model: filled(place.model), members: vec![] },
+            None => Place { instance: String::new(), model: None, members: Some(names(place.members)).filter(|m| !m.is_empty())? },
+        };
         Some((one_line(&name), place)).filter(|(name, _)| !name.is_empty())
     });
-    WorkerModels { accounts: models.accounts, archive_after_minutes: models.archive_after_minutes, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes }
+    WorkerModels { accounts: models.accounts, account_parallel: models.account_parallel, archive_after_minutes: models.archive_after_minutes, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes) }
 }
 
 /// Where herder can start an item given to these models, in their order.
@@ -444,6 +469,28 @@ mod tests {
         assert_eq!(json!(route), json!([{"instance": "pro100"}, {"instance": "oc", "model": "zai/glm"}]));
         assert_eq!(set.projects["p"].folder.as_deref(), Some("/srv/p"));
         assert!(!set.projects.contains_key("q") && !set.places.contains_key("X"));
+    }
+
+    #[test]
+    fn a_place_names_an_instance_or_members_of_the_mail() {
+        let set = models(json!({"places": {
+            "Dot": {"members": [" pro100-dot ", "maha-dot", "pro100-dot"]},
+            "Both": {"instance": "oc", "model": "m", "members": ["x"]},
+            "Neither": {"members": [" "]},
+        }}));
+        assert_eq!(json!(set.places), json!({"Dot": {"members": ["pro100-dot", "maha-dot"]}, "Both": {"instance": "oc", "model": "m"}}));
+        assert_eq!(variants(&set).count(), 1, "members have no model to measure");
+    }
+
+    #[test]
+    fn notes_are_trimmed_cut_and_blank_ones_dropped() {
+        let long = "й".repeat(250);
+        let set = models(json!({"notes":{" Advice  only ":"  by hand  ","Blank":" ","Long":long}}));
+        assert_eq!(set.notes["Advice only"], "by hand");
+        assert_eq!(set.notes["Long"].chars().count(), 200);
+        assert!(!set.notes.contains_key("Blank"));
+        assert_eq!(json!(tidy(set.clone()))["notes"], json!(set.notes));
+        assert!(json!(models(json!({}))).get("notes").is_none());
     }
 
     #[test]

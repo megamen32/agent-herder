@@ -82,7 +82,7 @@ class Herder:
         self.log = log
         start = log.stat().st_size if log.exists() else 0
         argv = [str(binary), "--listen", "127.0.0.1:0"]
-        for name in ("opencode", "chatgpt"):
+        for name in profiles:
             argv += ["--trusted-owner-profile", str(profiles[name])]
         with open(log, "a") as output:
             self.process = subprocess.Popen(argv, env=env, cwd=home, stdout=output, stderr=output)

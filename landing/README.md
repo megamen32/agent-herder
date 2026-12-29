@@ -12,7 +12,9 @@ Python/Node process at a time, Node heap bounded to128MiB, no GPU/daemons,
 under20MiB temporary files, emergency wall/CPU budget300s. Do not rebuild the
 application runtime for public navigation edits.
 
-Buildless Russian product site. Owns index.html, styles.css, landing.js and assets. The first screen positions Agent Herder as a mesh across computers. Five unedited 1680x1050 screenshots were freshly captured from the owner's authenticated https://agent.bezrabotnyi.com/ UI on 2026-10-12: chat, session controls, statistics, activity charts and background tasks. Source/viewport/checksums are in assets/captures.json. They represent the captured state, not a promise of live counters or universal harness capabilities. No mock interface or diagram.
+Buildless Russian product site. Owns index.html, styles.css, landing.js and assets. The first screen positions Agent Herder as a mesh across computers. The page tells what the Habr article tells: mail between agents, hand-out of items, leases, events, workflows.
+
+Screenshots: taken 2026-12-28 with the ordinary test sign-in. Never publish the list of chats or a conversation: titles and texts are private. Crop to the part that the caption describes. Dates, sizes and checksums are in assets/captures.json. No mock interface or diagram.
 
 Source install explicitly sets AGENT_HERDER_WEB_PORT=18787 because src/index.ts enables HTTP/Web UI only with that variable. The unavailable npm package is not advertised.
 

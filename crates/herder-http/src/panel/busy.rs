@@ -3,7 +3,7 @@
 //! рабочие процессы"). Writes are never retried: their outcome may be unknown.
 
 /// Delays before the second and third attempt of a read.
-pub(super) const READ_RETRY_DELAYS_MS: [u64; 2] = [250, 1000];
+pub(crate) const READ_RETRY_DELAYS_MS: [u64; 2] = [250, 1000];
 
 /// Tools that only read; repeating them has no effect on the owner.
 fn read_only(tool: &str) -> bool {
@@ -44,7 +44,7 @@ fn transient(code: &str) -> bool {
 }
 
 /// Whether attempt `attempt` (0-based) of `tool` that failed with `code` is retried.
-pub(super) fn retry_read(tool: &str, code: &str, attempt: usize) -> bool {
+pub(crate) fn retry_read(tool: &str, code: &str, attempt: usize) -> bool {
     attempt < READ_RETRY_DELAYS_MS.len() && read_only(tool) && transient(code)
 }
 

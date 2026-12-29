@@ -5,8 +5,15 @@
 
 /// Herder runtime settings that every runner inherits from the herder process.
 /// A value configured for the runner itself wins.
-pub(super) const INHERITED: [&str; 4] = [
+pub(super) const INHERITED: [&str; 10] = [
     "AGENT_HERDER_HUMAN_STOP_STORE",
+    // The GPT Admin link and the settings of chats that work through commands they write (`chatgpt::text_run`).
+    "AGENT_HERDER_FLEET_CREDENTIAL_PIN",
+    "AGENT_HERDER_FLEET_MESH_CONFIG",
+    "AGENT_HERDER_TEXT_RUN_USER",
+    "AGENT_HERDER_TEXT_RUN_GAP_S",
+    "AGENT_HERDER_TEXT_RUN_PER_HOUR",
+    "AGENT_HERDER_TEXT_RUN_LOCAL_SHELL",
     "AGENT_HERDER_STALL_WATCHDOG",
     "AGENT_HERDER_CHATGPT_AUTO_CONTINUE",
     "AGENT_HERDER_CHATGPT_AUTO_CONTINUE_LIMIT",

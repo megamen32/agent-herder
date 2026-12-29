@@ -65,12 +65,18 @@ pub enum Workflow {
     Save {
         instance_ref: Option<String>,
         name: String,
-        source: String,
+        /// Omit together with `keep_days` to change only the kind of a saved workflow.
+        source: Option<String>,
         triggers: Option<Vec<WorkflowTrigger>>,
         expected_revision: Option<u64>,
+        /// 0 = permanent; 1..=365 = temporary, archived after that many unused days.
+        /// Omitted: an existing workflow keeps its kind; a new one is permanent with triggers, else 14 days.
+        keep_days: Option<u64>,
     },
     List {
         instance_ref: Option<String>,
+        /// true lists only archived (expired temporary) workflows.
+        archived: Option<bool>,
     },
     Get {
         instance_ref: Option<String>,

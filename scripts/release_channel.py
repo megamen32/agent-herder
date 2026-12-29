@@ -108,6 +108,7 @@ def pack(binaries, web, version, sha, out):
     repo = Path(__file__).resolve().parents[1]
     shutil.copy(repo / "LICENSE", root / "LICENSE")
     shutil.copy(repo / "scripts/install.sh", root / "install.sh")
+    shutil.copy(repo / "scripts/start-local.py", root / "start-local.py")
     (root / "VERSION").write_text(version + "\n")
     (root / "SOURCE_SHA").write_text(sha + "\n")
     bundle = out / bundle_name()

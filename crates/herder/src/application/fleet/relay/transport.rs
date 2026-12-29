@@ -405,15 +405,15 @@ impl Relay {
         tool: &str,
         args: Value,
     ) -> Result<Value, RelayCallFailure> {
+        let code = format!("return await mcp.call({},{},{});", json!(target), json!(tool), args);
+        self.exec_code(code).await
+    }
+
+    /// Runs herder's own `code` in the hub's exec and waits up to 30 s for its job; never a user's text.
+    pub(crate) async fn exec_code(&self, code: String) -> Result<Value, RelayCallFailure> {
         let mut submitted = false;
         let mut exec_rejected = false;
         let work = async {
-            let code = format!(
-                "return await mcp.call({},{},{});",
-                json!(target),
-                json!(tool),
-                args
-            );
             let context = self.context().await?;
             // A lost response or failed job poll cannot prove absence. Only an
             // exact rejection of this exec RPC can clear possible admission.

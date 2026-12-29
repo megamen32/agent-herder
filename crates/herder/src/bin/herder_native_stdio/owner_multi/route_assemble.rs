@@ -157,7 +157,36 @@ pub(super) fn paged_answer(
         "coverage":if complete {"complete"} else {"partial"},"complete":complete && next.is_none(),
         "has_more":next.is_some(),"next_cursor":next,"scope":"configured_owner_instances","sources":sources});
     result[field] = json!(&rows[offset..end]);
+    lift_shared_notes(&mut result);
     Ok(result)
+}
+
+/// Lifts a note every answering source carries to the top of the answer once,
+/// and removes it from each source. A note only some sources carry stays with them.
+pub(super) fn lift_shared_notes(answer: &mut Value) {
+    let Some(sources) = answer.get("sources").and_then(Value::as_array).cloned() else {
+        return;
+    };
+    let answering = sources.iter().filter(|source| source.get("result").is_some()).count();
+    for key in ["limitations", "searchError"] {
+        let carried: Vec<Value> = sources
+            .iter()
+            .filter_map(|source| source.get("result"))
+            .filter_map(|result| result.get(key).cloned())
+            .collect();
+        let Some(first) = carried.first().cloned() else { continue };
+        if carried.len() != answering || carried.iter().any(|value| value != &first) {
+            continue;
+        }
+        answer[key] = first;
+        if let Some(sources) = answer["sources"].as_array_mut() {
+            for result in sources.iter_mut().filter_map(|source| source.get_mut("result")) {
+                if let Some(object) = result.as_object_mut() {
+                    object.remove(key);
+                }
+            }
+        }
+    }
 }
 
 /// The merged listing without paging: process gauges for rules, indexed
@@ -249,6 +278,7 @@ pub(super) fn finish_listing(
         value["has_more"] = json!(has_more);
         value["coverage"] = json!(if complete { "complete" } else { "partial" });
     }
+    lift_shared_notes(&mut value);
     value
 }
 

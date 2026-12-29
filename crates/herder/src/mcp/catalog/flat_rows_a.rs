@@ -285,7 +285,7 @@ pub(super) const FLAT_ROWS_A: &[Flat] = &[
         name: "workflow_list",
         tool: "workflow",
         action: Some("list"),
-        description: "List saved durable workflows. Select any owner running a workflow engine with instance_ref.",
+        description: "List saved durable workflows with their kind; expired temporary ones are counted in `archived` and listed with archived=true. Select any owner running a workflow engine with instance_ref.",
         read_only: true,
     },
     Flat {
@@ -306,7 +306,7 @@ pub(super) const FLAT_ROWS_A: &[Flat] = &[
         name: "workflow_save",
         tool: "workflow",
         action: Some("save"),
-        description: "Type-check and save a durable workflow on the engine selected by instance_ref.",
+        description: "Type-check and save a durable workflow on the engine selected by instance_ref. A one-off script needs nothing (temporary, 14 unused days); a lasting one needs keep_days 0. name + keep_days without source changes only the kind.",
         read_only: false,
     },
     Flat {

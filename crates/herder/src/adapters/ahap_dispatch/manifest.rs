@@ -13,7 +13,7 @@ pub(crate) fn declarations(name: &str) -> Value {
         DEFAULT => json!({"turnReceipt":true,"scanWorkspaces":true,"exclusiveWriter":true,
             "nativeWorkflowTurns":true,"quotaProvider":"codex"}),
         CREATE_MODEL_OWNER => {
-            json!({"modelAtCreate":true,"noticeHold":true,"callbackAlias":"openchamber","idleContinuation":true,"idleSessionCosts":true,
+            json!({"create":true,"modelAtCreate":true,"noticeHold":true,"callbackAlias":"openchamber","idleContinuation":true,"idleSessionCosts":true,
                 "extensions":{
                     "mcp":{"scopes":["global","project"],"transports":["stdio","http"],"actions":["list","add","remove","enable","disable"]},
                     "skill":{"scopes":["global","project"],"actions":["list","add","remove"]}}})
@@ -65,12 +65,14 @@ pub(crate) fn quota_model(model: &str) -> Option<&str> {
     quota_provider(provider).then_some(id)
 }
 
-/// The part of a local manifest that callers of a native owner need: what it can attach.
+/// The part of a local manifest that callers of a native owner need: whether it
+/// can create a chat and what it can attach.
 pub fn local_extensions(name: &str) -> Value {
-    match declarations(name).get("extensions") {
-        Some(block) => json!({"extensions":block}),
-        None => json!({}),
+    let mut declared = declarations(name);
+    if let Some(fields) = declared.as_object_mut() {
+        fields.retain(|key, _| matches!(key.as_str(), "create" | "extensions"));
     }
+    declared
 }
 
 #[test]
@@ -119,6 +121,7 @@ fn local_port_contracts() {
         assert_eq!(c.foreign_draft_warnings, name == "chatgpt");
         assert_eq!(c.send_diagnostics, name == "chatgpt");
         assert_eq!(c.preclick_diagnostics, name == "zai");
+        assert_eq!(local_extensions(name)["create"] == true, name == CREATE_MODEL_OWNER);
         assert_eq!(
             ExtensionCaps::declared(&local_extensions(name)) != ExtensionCaps::default(),
             matches!(name, CREATE_MODEL_OWNER | "chatgpt")

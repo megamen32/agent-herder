@@ -50,12 +50,14 @@ async fn gate(reader: &ChatGptReader) -> Result<Option<std::fs::File>, ChatGptRe
 struct Room {
     tbo: String,
     task: bool,
+    root: Option<String>,
 }
 
 impl Room {
     fn args(&self, mut args: Value) -> Value {
         args["tbo"] = json!(self.tbo);
         args["task"] = json!(self.task);
+        args["root"] = json!(self.root);
         args
     }
 }
@@ -123,10 +125,15 @@ impl ChatGptReader {
         if let Some((dot, topic)) = dot_tasks::placed(remote) {
             return self.dot_task_snapshot(dot, topic).await;
         }
+        self.room_snapshot(remote, &[]).await
+    }
+
+    pub(crate) async fn room_snapshot(&mut self, remote: &str, roots: &[String]) -> Result<ConversationSnapshot, ChatGptReadError> {
         let tbo = dots::tbo_id(remote).ok_or(ChatGptReadError::InvalidResponse)?;
         let file = match gate(self).await {
             Ok(file) => file,
             // No request now: the Dot page open in this tab still shows the room.
+            Err(error) if !roots.is_empty() => return Err(error),
             Err(error) => {
                 let rows = self.dots_op("dotRows", json!({"tbo": tbo}), None).await.map_err(|_| error)?;
                 return Ok(ConversationSnapshot { messages: dots::rendered(&rows["rows"]), omitted: Some(true), contiguous_tail_start: None });
@@ -134,7 +141,7 @@ impl ChatGptReader {
         };
         let value = self.dots_op("dotRead", json!({"tbo": tbo}), file).await?;
         let own = dots::owner(&value["tbo"]).ok_or(ChatGptReadError::InvalidResponse)?;
-        let messages: Vec<NormalizedMessage> = dots::messages(&value["page"], own);
+        let messages = dots::room_messages(&value["page"], own, roots);
         Ok(ConversationSnapshot {
             omitted: Some(dots::more_before(&value["page"])),
             contiguous_tail_start: None,
@@ -144,18 +151,24 @@ impl ChatGptReader {
 
     /// The caller's bounded display read: only a room history is paged; task
     /// transcripts and ordinary conversations keep their existing read path.
-    pub(crate) async fn read_conversation_limited(&mut self, remote: &str, limit: usize) -> Result<Vec<NormalizedMessage>, ChatGptReadError> {
+    pub(crate) async fn read_conversation_limited(&mut self, remote: &str, limit: usize, roots: &[String]) -> Result<Vec<NormalizedMessage>, ChatGptReadError> {
         if !dots::is_session(remote) { return self.read_conversation(remote).await; }
-        Ok(self.dot_history_snapshot(remote, limit).await?.messages)
+        Ok(self.filtered_history(remote, limit, roots).await?.messages)
     }
 
+    #[cfg(test)]
     async fn dot_history_snapshot(&mut self, remote: &str, limit: usize) -> Result<ConversationSnapshot, ChatGptReadError> {
+        self.filtered_history(remote, limit, &[]).await
+    }
+
+    async fn filtered_history(&mut self, remote: &str, limit: usize, roots: &[String]) -> Result<ConversationSnapshot, ChatGptReadError> {
         use dots::{history::RoomBinding, FirstHistory};
         let tbo=dots::tbo_id(remote).ok_or(ChatGptReadError::InvalidResponse)?;
         // Keep the existing cooldown/display fallback on the first read; a
         // later refusal stops at the last verified suffix and never retries.
         let file=match gate(self).await {
             Ok(file)=>file,
+            Err(error) if !roots.is_empty()=>return Err(error),
             Err(error)=>{
                 let rows=self.dots_op("dotRows",json!({"tbo":tbo}),None).await.map_err(|_| error)?;
                 return Ok(ConversationSnapshot { messages:dots::rendered(&rows["rows"]), omitted:Some(true), contiguous_tail_start:None });
@@ -165,8 +178,14 @@ impl ChatGptReader {
         let first=self.dots_op("dotRead", base.clone(), file).await?;
         let mut history=match dots::first_history(&tbo,&first["tbo"],&first["page"],limit).map_err(|_|ChatGptReadError::InvalidResponse)? {
             FirstHistory::Page(history)=>history,
-            FirstHistory::Legacy(messages)=>return Ok(ConversationSnapshot { messages, omitted:Some(true), contiguous_tail_start:None }),
+            FirstHistory::Legacy(messages)=>{
+                let messages = if roots.is_empty() { messages } else {
+                    dots::room_messages(&first["page"], dots::owner(&first["tbo"]).ok_or(ChatGptReadError::InvalidResponse)?, roots)
+                };
+                return Ok(ConversationSnapshot { messages, omitted:Some(true), contiguous_tail_start:None });
+            }
         };
+        history.exclude_children(roots);
         let started=Instant::now();
         let room=(self.account_scope.clone(),tbo.clone());
         let known=rooms(|map|map.get(&room).cloned());
@@ -218,6 +237,14 @@ impl ChatGptReader {
 
     async fn dot_task_snapshot(&mut self, dot: &str, topic: &str) -> Result<ConversationSnapshot, ChatGptReadError> {
         let tbo = dots::tbo_id(dot).ok_or(ChatGptReadError::InvalidResponse)?;
+        if dot_tasks::reply_id(topic).is_some() {
+            let file = gate(self).await?;
+            let value = self.dots_op("dotRead", json!({"tbo":tbo,"replyRoot":topic}), file).await?;
+            let own = dots::owner(&value["tbo"]).ok_or(ChatGptReadError::InvalidResponse)?;
+            let messages = dots::messages(&value["page"], own);
+            if messages.is_empty() { return Err(ChatGptReadError::InvalidResponse); }
+            return Ok(ConversationSnapshot { messages, omitted:Some(true), contiguous_tail_start:None });
+        }
         let answer = self.dot_tasks(&tbo, Some(topic), false).await?;
         let (messages, more) = dot_tasks::transcript(&answer).ok_or(ChatGptReadError::InvalidResponse)?;
         Ok(ConversationSnapshot { omitted: Some(more), contiguous_tail_start: None, messages })
@@ -250,7 +277,8 @@ impl ChatGptReader {
             return Err(BeforeSend);
         }
         ends.push(("task", started.elapsed().as_millis()));
-        let outcome = self.submit_opened_dot(&Room { tbo: tbo.clone(), task: topic.is_some() }, text, files, started, &mut ends).await;
+        let root = topic.filter(|id| dot_tasks::reply_id(id).is_some()).map(str::to_owned);
+        let outcome = self.submit_opened_dot(&Room { tbo: tbo.clone(), task: topic.is_some(), root }, text, files, started, &mut ends).await;
         ends.push(("end", started.elapsed().as_millis()));
         super::diag::emit(&super::diag::dot_steps(&ends, &outcome));
         if topic.is_some() && !self.close_dot_task(&tbo).await {

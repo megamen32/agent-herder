@@ -446,7 +446,7 @@ pub fn build_with_registry(
             reconciler.clone(),
             policy.clone(),
         )
-        .with_workflow_jobs(Some(workflow_jobs))
+        .with_workflow_jobs(Some(workflow_jobs.clone()))
         .with_owner_watchdog(adapter.clone())
         .with_automatic_continuation(automatic_continuation)
         .with_recovery_handoff(handoff, adapter.clone()),
@@ -483,7 +483,7 @@ pub fn build_with_registry(
         inventory: Default::default(),
     });
     let app =
-        super::super::owner_coordination::mount(app, registry, &instance.node.0, authority.caller_session());
+        super::super::owner_coordination::mount(app, Some(workflow_jobs), registry, &instance.node.0, authority.caller_session());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
         .with_request_limit(opened.owner.request_limit)
         .with_owner_label(instance.instance_id.clone())

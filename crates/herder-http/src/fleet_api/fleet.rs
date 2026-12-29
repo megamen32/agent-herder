@@ -4,15 +4,21 @@ use super::*;
 
 /// Configured peers first; a neighbour's instance is added unless one of them already names it.
 fn with_neighbours(configured: &[Arc<Peer>], neighbours: Vec<Arc<Peer>>) -> Vec<Arc<Peer>> {
-    let named = |peer: &Peer| configured.iter().any(|p| p.host == peer.host && p.instance == peer.instance);
-    let added: Vec<_> = neighbours.into_iter().filter(|peer| !named(peer)).collect();
-    configured.iter().cloned().chain(added).collect()
+    let mut all = Vec::new();
+    for peer in configured.iter().cloned().chain(neighbours) {
+        if !all.iter().any(|p: &Arc<Peer>| p.host == peer.host && p.instance == peer.instance) { all.push(peer); }
+    }
+    all
 }
 
 impl Fleet {
     /// Every owner this machine can address now, its meshd neighbours included.
     pub(super) async fn everyone(&self) -> Vec<Arc<Peer>> {
-        with_neighbours(&self.peers, super::neighbours::peers().await)
+        let mut configured = self.peers.clone();
+        if let Some(readers) = &self.local_peers {
+            configured.extend((readers)().into_iter().map(Arc::new));
+        }
+        with_neighbours(&configured, super::neighbours::peers().await)
     }
 
     pub(super) async fn session(&self, q: &Params) -> Result<(Arc<Peer>, String, Value), ApiError> {
@@ -26,6 +32,7 @@ impl Fleet {
             .get("sessionId")
             .ok_or_else(|| invalid("fleet_invalid_target"))?;
         let mut found = None;
+        let mut last_error = None;
         for peer in self
             .everyone()
             .await
@@ -40,8 +47,11 @@ impl Fleet {
                     "session_resolve",
                     json!({"node_ref":host,"harness":harness,"native_session_id":id}),
                 )
-                .await
-                .map_err(|error| invalid(metadata.err().unwrap_or(error)))?;
+                .await;
+            let mapping = match mapping {
+                Ok(mapping) => mapping,
+                Err(error) => { last_error = Some(metadata.err().unwrap_or(error)); continue; }
+            };
             let owner = &mapping["owner"];
             if owner["instance_ref"] != peer.instance {
                 continue;
@@ -61,10 +71,10 @@ impl Fleet {
                 json!({"id":id,"harness":harness,"hostId":host}),
             ));
         }
-        found.ok_or((
+        found.ok_or_else(|| last_error.map_or((
             StatusCode::NOT_FOUND,
             Json(json!({"reason":"fleet_session_not_found"})),
-        ))
+        ), invalid))
     }
 }
 
@@ -100,7 +110,25 @@ async fn a_failed_listing_does_not_refuse_a_session_its_owner_still_answers_for(
             })
         }),
     };
-    let fleet = Fleet { local_host: "a".into(), profile: "p".into(), principal: "o".into(), sender: None, peers: vec![Arc::new(peer)] };
+    let fleet = Fleet { local_host: "a".into(), profile: "p".into(), principal: "o".into(), sender: None, peers: vec![Arc::new(peer)], local_peers: None };
     let query = |id: &str| [("hostId", "b"), ("harness", "codex"), ("sessionId", id)].map(|(k, v)| (k.into(), v.into())).into();
     assert_eq!(fleet.session(&query("s")).await.map(|found| found.1).ok(), Some("r".to_owned()));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn lookup_tries_the_next_instance_after_one_refuses() {
+    let peer = |instance: &'static str, available: bool| Arc::new(Peer {
+        host: "b".into(), instance: instance.into(), harness: "claude".into(),
+        call: Box::new(move |tool, _| Box::pin(async move {
+            if tool == "session_resolve" && available {
+                Ok(json!({"session_ref":"r","owner":{"instance_ref":instance,"native_session_id":"s","harness":"claude","node_ref":"b"}}))
+            } else { Err("meshd_send_failed") }
+        })),
+    });
+    let fleet = Fleet { local_host:"a".into(), profile:"p".into(), principal:"o".into(), sender:None,
+        peers:vec![peer("first",false),peer("second",true)], local_peers:None };
+    let query = [("hostId","b"),("harness","claude"),("sessionId","s")].map(|(k,v)|(k.into(),v.into())).into();
+    let found = fleet.session(&query).await.unwrap();
+    assert_eq!(found.0.instance, "second");
 }

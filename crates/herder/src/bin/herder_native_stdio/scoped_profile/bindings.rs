@@ -32,6 +32,7 @@ pub(super) fn allowed_adapter_env(kind: &str, name: &str) -> bool {
             "ENABLE_CLAUDE_SDK"
                 | "HERDER_CLAUDE_WEB_CONFIG_DIR"
                 | "HERDER_CLAUDE_WEB_CONFIG_DIRS"
+                | "HERDER_CLAUDE_WEB_FOLDERS"
                 | "CLAUDE_CONFIG_DIR"
                 | "CLAUDE_BIN"
                 | "CLAUDE_WORKER_PERMISSION_MODE"

@@ -9,7 +9,7 @@ use super::harness_lists::lists_text;
 use crate::domain::unfinished::Listing;
 #[cfg(unix)]
 use super::channel::{
-    Clock, Code, Gain, GoalLine, Outcome, Size, TaskLine, Todo, decide_goal, decide_task, follow_hint, topic_for_workspace,
+    Choice, Clock, Code, Gain, GoalLine, Outcome, OwnerAsk, Size, TaskLine, Todo, decide_goal, decide_task, follow_hint, owner_hint, topic_for_workspace,
     validate_topic,
 };
 #[cfg(unix)]
@@ -23,7 +23,7 @@ use super::offers::missing_context;
 #[cfg(unix)]
 use super::worker_models::{self, WorkerModels};
 #[cfg(unix)]
-use super::hand_out;
+use super::{hand_out, hand_out_member, lessons};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -63,6 +63,8 @@ struct SetArgs {
     area: Option<String>,
     assignee: Option<String>,
     needs_owner: Option<bool>,
+    question: Option<OwnerAsk>,
+    choice: Option<Choice>,
     due: Option<String>,
     after: Option<Vec<String>>,
     size: Option<Size>,
@@ -84,6 +86,40 @@ struct ListArgs {
     /// The calling workflow follows the PR checks itself, so workers may answer
     /// the PR address instead of waiting for CI.
     follows_checks: Option<bool>,
+    /// The hand-out asks which member of a place of the mail is free.
+    hand: Option<HandArgs>,
+    /// The hand-out asks what an item given to a member says now.
+    watch: Option<WatchArgs>,
+}
+
+#[cfg(unix)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HandArgs {
+    topic: String,
+    id: String,
+    members: Vec<String>,
+    /// `session_messages` of the members, read by the caller.
+    #[serde(default)]
+    rooms: serde_json::Map<String, Value>,
+    prompt: String,
+    folder: String,
+}
+
+#[cfg(unix)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WatchArgs {
+    topic: String,
+    id: String,
+    member: String,
+    given_ms: i64,
+    letter_topic: String,
+    letter_seq: Option<u64>,
+    take_ms: Option<i64>,
+    quiet_ms: Option<i64>,
+    #[serde(default)]
+    reminded: bool,
 }
 
 /// The named topic, else the one of the working folder.
@@ -121,19 +157,21 @@ fn task_json(channel: &Channel, topic: &str, task: &Task, now_ms: i64) -> Value 
 /// An open item with its size also says which models to give it to, where they
 /// can be started and in which folder.
 #[cfg(unix)]
-fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerModels, topic: &str, task: &Task) -> Value {
+fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerModels, topic: &str, task: &Task, slots: &hand_out::Slots) -> Value {
     if let Some(size) = task.size.filter(|_| task.goal.state.open()) {
         let names = worker_models::for_item(models, topic, size);
-        value["route"] = json!(worker_models::project_route(models, topic, &names));
+        let route = worker_models::project_route(models, topic, &names);
+        value["route"] = json!(route);
         value["models"] = json!(names);
         let folder = folders.find(models, topic, task.cwd.as_deref());
         value["folder"] = json!(folder);
         if value["standing"] == "free" {
             let enabled = models.projects.get(topic).is_none_or(|p| p.hand_out);
             let exists = folder.is_some_and(|path| std::path::Path::new(path).is_dir());
-            let routed = value["route"].as_array().is_some_and(|route| !route.is_empty());
-            if let Some(reason) = hand_out::reason(enabled, folder, exists, routed) {
+            if let Some(reason) = hand_out::reason(enabled, folder, exists, !route.is_empty()) {
                 value["notStarted"] = json!(reason);
+            } else if slots.fitting(route).is_none() {
+                value["notStarted"] = json!("All accounts on this route are at their parallel limit. Waiting for a slot.");
             }
         }
     }
@@ -143,14 +181,14 @@ fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerMod
 /// The answer of a started worker, as a change of its item. Only while the
 /// worker holds it: a repeated answer must not raise the size twice.
 #[cfg(unix)]
-fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>) -> TaskLine {
+fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>, now_ms: i64) -> TaskLine {
     let mine = |task: &&Task| task.assignee.as_deref() == Some(line.goal.from.as_str());
     let task = channel.tasks.get(&line.id.trim().to_lowercase()).filter(mine);
-    let Some(change) = task.zip(answer).map(|(task, answer)| hand_out::change(task, answer)) else {
-        return line;
-    };
+    let Some((task, answer)) = task.zip(answer) else { return line };
+    let change = hand_out::change(task, answer);
+    let trial = task.trial.as_ref().map(|trial| lessons::end(trial, hand_out::tried(answer, &change), answer.again, now_ms));
     let goal = GoalLine { state: Some(change.state), note: Some(change.note), ..line.goal };
-    TaskLine { size: change.size, assignee: change.assignee, goal, ..line }
+    TaskLine { size: change.size, assignee: change.assignee, trial, goal, ..line }
 }
 
 /// Shared items: what waits for the owner, then what nobody works on, then the
@@ -172,38 +210,6 @@ fn shown_tasks(channel: &Channel, all: bool) -> Vec<&Task> {
     let key = |task: &Task| (rank(task), gains.get(&task.id.trim().to_lowercase()).copied(), task.goal.since.clone());
     tasks.sort_by_cached_key(|task| key(task));
     tasks
-}
-
-/// Whether an item changed since then. People write lines by hand, so the time
-/// may be in any zone, or not a time at all.
-fn changed_since(at: Option<&str>, since_ms: i64) -> bool {
-    at.and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-        .is_some_and(|at| at.timestamp_millis() >= since_ms)
-}
-
-/// The shared items of every topic for the owner's screen: the open ones, and
-/// those that changed since `closed_after_ms`. A topic that cannot be read is
-/// named and hides nothing else.
-#[cfg(unix)]
-pub fn all_tasks(store: &ChannelStore, now_ms: i64, closed_after_ms: i64) -> std::io::Result<Value> {
-    let mut tasks = Vec::new();
-    let mut failed = Vec::new();
-    for topic in store.topics()? {
-        let path = store.topic_path(&topic).expect("a listed topic is valid");
-        let Ok(channel) = store.read(&path) else {
-            failed.push(topic);
-            continue;
-        };
-        tasks.extend(
-            shown_tasks(&channel, true)
-                .into_iter()
-                .filter(|task| {
-                    task.goal.state.open() || changed_since(task.goal.at.as_deref(), closed_after_ms)
-                })
-                .map(|task| task_json(&channel, &topic, task, now_ms)),
-        );
-    }
-    Ok(json!({"tasks": tasks, "failed": failed}))
 }
 
 /// Who declared which part of the work.
@@ -301,7 +307,8 @@ fn decode<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, Code> {
 }
 
 #[cfg(unix)]
-pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Result<Value, Code> {
+pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
+    jobs: Option<&crate::application::automation_jobs::JobRegistry>) -> Result<Value, Code> {
     let io = |_| "coordination_unavailable";
     match name {
         "goal_set" => {
@@ -330,6 +337,8 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                 let _ = super::newcomers::introduce(store, &path, &named, &ctx.at);
                 let me = args.me.trim().to_owned();
                 let follows = args.follow == Some(true);
+                // The answer of the owner has to find whoever asks.
+                let waits = follows || args.question.is_some();
                 // The caller knows its session better than the connection does.
                 let caller = Context { session: own_session.or(ctx.session.clone()), ..ctx.clone() };
                 let line = TaskLine {
@@ -337,12 +346,15 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     area: args.area,
                     assignee: args.assignee,
                     needs_owner: args.needs_owner,
+                    question: args.question,
+                    choice: args.choice.filter(|choice| !choice.answer.trim().is_empty()),
                     due: args.due,
                     after: args.after,
                     cwd: args.cwd.filter(|path| std::path::Path::new(path).is_absolute()),
                     size: args.size,
                     gain: args.gain,
                     follow: args.follow,
+                    trial: None,
                     goal: line,
                 };
                 let clock = Clock {
@@ -350,9 +362,11 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     at: &ctx.at,
                     new_id: &ctx.new_id,
                 };
+                let common = if hand_out::is_hands(&me) { lessons::common(store) } else { vec![] };
                 let (task, plan, decided) = store
                     .transact(&path, |channel| {
-                        let line = answered(channel, line.clone(), args.answer.as_ref());
+                        let line = lessons::taken(channel, &topic, line.clone(), &common, ctx.now_ms);
+                        let line = answered(channel, line, args.answer.as_ref(), ctx.now_ms);
                         match decide_task(channel, &topic, line, &clock) {
                             Ok(decision) => Outcome {
                                 line: decision.line.clone(),
@@ -366,13 +380,13 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     })
                     .map_err(io)??;
                 let unbound = |channel: Channel| channel.members.get(&me).is_none_or(|member| member.session.is_none());
-                if follows && store.read(&path).is_ok_and(unbound) {
+                if waits && store.read(&path).is_ok_and(unbound) {
                     // News is worth nothing to a session that herder cannot
                     // find. An address that is known already stays.
                     let _ = super::mailbox::bind_caller(store, &path, &me, &caller, true);
                 }
                 let task = if decided.task.size.is_some() && decided.task.goal.state.open() {
-                    with_models(&Default::default(), task, &worker_models::file::read(store).0, &topic, &decided.task)
+                    with_models(&Default::default(), task, &worker_models::file::read(store).0, &topic, &decided.task, &Default::default())
                 } else { task };
                 let hint = follow_hint(&decided.task).filter(|_| follows);
                 let wake = follows.then(|| store.read(&path).ok()).flatten().map(|channel| wake_json(&channel, &topic, &me));
@@ -380,7 +394,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     "task": task,
                     "told": decided.told,
                     "wake": wake,
-                    "hint": hint.or(plan).or_else(|| missing_context(&decided.task).map(Into::into)),
+                    "hint": hint.or(plan).or_else(|| owner_hint(&decided.task)).or_else(|| missing_context(&decided.task).map(Into::into)),
                     "changed": decided.line.is_some(),
                     "heldBy": decided.held_by,
                     "asked": decided.asked,
@@ -388,7 +402,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     "file": path,
                 }));
             }
-            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.due.is_some() || args.after.is_some() || args.size.is_some() || args.gain.is_some() {
+            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.due.is_some() || args.after.is_some() || args.size.is_some() || args.gain.is_some() {
                 return Err("id_required");
             }
             let (goal, changed) = store
@@ -413,9 +427,34 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                 Some(topic) => vec![topic.clone()],
                 None => store.topics().map_err(io)?,
             };
+            let key = |id: &str| id.trim().to_lowercase();
+            if let Some(hand) = args.hand {
+                let mut channels = Vec::new();
+                for topic in store.topics().map_err(io)? {
+                    let Some(path) = store.topic_path(&topic) else { continue };
+                    if let Ok(channel) = store.read(&path) { channels.push((topic, channel)); }
+                }
+                let seen = hand_out_member::seen(&hand.members, &channels, &hand.rooms, ctx.now_ms);
+                let task = channels.iter().find(|(topic, _)| *topic == hand.topic).and_then(|(_, channel)| channel.tasks.get(&key(&hand.id)));
+                let pick = seen.iter().find(|seen| seen.why.is_none());
+                let letter = pick.zip(task).map(|(pick, task)| hand_out_member::letter(task, &hand.topic, &pick.id, &hand.prompt, &hand.folder));
+                return Ok(json!({"hand": {"seen": seen, "pick": pick, "letter": letter}}));
+            }
+            if let Some(watch) = args.watch {
+                let read = |topic: &str| store.read(&store.topic_path(topic).ok_or("invalid_topic")?).map_err(io);
+                let (channel, letters) = (read(&watch.topic)?, read(&watch.letter_topic)?);
+                let given = hand_out_member::Given { member: &watch.member, given_ms: watch.given_ms, letter_seq: watch.letter_seq,
+                    reminded: watch.reminded,
+                    take_ms: watch.take_ms.unwrap_or(hand_out_member::TAKE_MS), quiet_ms: watch.quiet_ms.unwrap_or(hand_out_member::QUIET_MS) };
+                return Ok(json!({"watch": hand_out_member::step(channel.tasks.get(&key(&watch.id)), &letters, &given, ctx.now_ms)}));
+            }
+            let (models, _) = worker_models::file::read(store);
+            let (models, limits) = if args.start.is_some() || !models.account_parallel.is_empty() {
+                super::worker_limits::for_start(store, models, ctx.now_ms / 1000)
+            } else { (models, Value::Null) };
+            let mut slots = hand_out::Slots::read(&models, limits, store, jobs, ctx.now_ms).map_err(io)?;
             if let Some(requested) = args.start {
-                let (models, _) = worker_models::file::read(store);
-                let models = super::worker_limits::for_start(store, models, ctx.now_ms / 1000);
+                let common = lessons::common(store);
                 let mut start = Vec::new();
                 let mut held = Vec::new();
                 for topic in &topics {
@@ -433,7 +472,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                             .filter(|path| std::path::Path::new(path).is_dir()).map(str::to_owned)
                     };
                     start.extend(hand_out::startable(resolve, &channel, topic, &models, parallel,
-                        ctx.now_ms, &ctx.new_id, args.follows_checks.unwrap_or(false)));
+                        ctx.now_ms, &ctx.new_id, args.follows_checks.unwrap_or(false), &common, &mut slots));
                 }
                 return Ok(json!({"start": start, "held": held}));
             }
@@ -442,7 +481,6 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
             let mut tasks = Vec::new();
             let mut areas = Vec::new();
             let mut closed = 0;
-            let (models, _) = worker_models::file::read(store);
             for topic in &topics {
                 let path = store.topic_path(topic).ok_or("invalid_topic")?;
                 let channel = store.read(&path).map_err(io)?;
@@ -450,7 +488,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                 let items = shown_tasks(&channel, args.all);
                 closed += channel.goals.len() - shown.len() + channel.tasks.len() - items.len();
                 tasks.extend(items.into_iter().map(|task| {
-                    with_models(&folders, task_json(&channel, topic, task, ctx.now_ms), &models, topic, task)
+                    with_models(&folders, task_json(&channel, topic, task, ctx.now_ms), &models, topic, task, &slots)
                 }));
                 areas.extend(areas_json(topic, &channel));
                 goals.extend(shown.into_iter().map(|goal| goal_json(topic, goal)));
@@ -505,11 +543,11 @@ mod tests {
 
     #[test]
     fn an_answer_counts_only_from_the_worker_that_holds_the_item() {
-        let answer = hand_out::Answer { outcome: hand_out::Ended::NotDone, result: "why".into() };
+        let answer = hand_out::Answer { outcome: hand_out::Ended::NotDone, result: "why".into(), again: 1 };
         for (assignee, raised) in [(r#","assignee":"w1""#, true), (r#","assignee":"w2""#, false), ("", false)] {
             let channel = fold(&format!(r#"{{"type":"task","id":"a","from":"lead","text":"do","size":"S"{assignee}}}"#));
             let line: TaskLine = serde_json::from_value(json!({"id":"a","from":"w1"})).unwrap();
-            let got = answered(&channel, line, Some(&answer));
+            let got = answered(&channel, line, Some(&answer), 0);
             assert_eq!((got.size, got.goal.state.is_some()), (raised.then_some(Size::M), raised), "{assignee}");
         }
     }
@@ -541,17 +579,6 @@ mod tests {
         let page = goals_text("t", "L", &channel, false, &Listing::default());
         for part in ["pay (nobody, waits for the owner) [open]", "work (a) [active]", "Closed: 1."] {
             assert!(page.contains(part), "{part}: {page}");
-        }
-    }
-
-    #[test]
-    fn times_are_compared_in_any_zone() {
-        let since = 1_797_508_800_000; // 2026-12-17T12:00:00Z
-        for at in ["2026-12-17T12:00:00.000Z", "2026-12-17T11:00:00-02:00"] {
-            assert!(changed_since(Some(at), since), "{at}");
-        }
-        for at in [Some("2026-12-17T13:00:00+03:00"), Some("yesterday"), None] {
-            assert!(!changed_since(at, since), "{at:?}");
         }
     }
 

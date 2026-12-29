@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import main, { advance, deadRunNote } from "../crates/herder/workflows/hand-out.js";
+import main, { advance, deadRunNote, parts } from "../crates/herder/workflows/hand-out.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -77,7 +77,7 @@ test("repair a conflict and finish after the fake GitHub reports green", async (
 test("stop after two repairs", async () => {
   const { answer, asked } = await follow(Array(3).fill(bad), [done, done, done]);
   expect(asked).toHaveLength(3);
-  expect(answer).toMatchObject({ outcome: "not_done", result: expect.stringContaining(failure) });
+  expect(answer).toMatchObject({ outcome: "not_done", result: expect.stringContaining(failure), again: 2 });
 });
 
 test("three consecutive read failures leave the item done", async () => {
@@ -94,7 +94,7 @@ test("pending checks time out after 90 minutes", async () => {
 
 test("without a PR the original answer passes straight through", async () => {
   const answer = { outcome: "done", result: "checked" };
-  expect((await run(["a"], [answer])).sets[1].answer).toEqual(answer);
+  expect((await run(["a"], [answer])).sets[1].answer).toEqual({ ...answer, again: 0 });
 });
 
 /** Runs the workflow on one topic; `answers` are what the models say, an Error is an ask that failed. */
@@ -106,7 +106,11 @@ async function run(ids: string[], answers: Array<Record<string, string> | Error>
   vi.stubGlobal("retry", (_: number, fn: (attempt: number) => unknown) => fn(1));
   vi.stubGlobal("herder", async (tool: string, args: any) => {
     if (tool === "goal_list") { lists.push(args); return { start, held: holders }; }
-    if (tool === "workflow_status") return { run: statuses[args.run_id] };
+    if (tool === "workflow_status") {
+      const status = statuses[args.run_id];
+      if (status instanceof Error) throw status;
+      return { run: status };
+    }
     sets.push(args);
     return { heldBy: heldBy ?? null };
   });
@@ -139,6 +143,14 @@ test("next pass reopens only a failed hand-out run and records its error and PR"
   }]);
 });
 
+test("an unavailable holder status does not stop the workflow or release the item", async () => {
+  const held = [{ topic: "p", id: "maybe-live", me: "herder-hands-run-1", run_id: "run-1" }];
+  const { sets, result } = await run(["next"], [done], undefined, held, { "run-1": new Error("unknown workflow run") });
+  expect(result).toEqual([{ id: "next", outcome: "done" }]);
+  expect(sets).toHaveLength(1);
+  expect(sets[0].id).toBe("next");
+});
+
 test("an item is taken, tried twice in its folder and answered", async () => {
   const { result, sets, asked } = await run(["a"], [{ outcome: "not_done", result: "tests fail" }, { outcome: "done", result: "PR 8" }]);
   expect(result).toEqual([{ id: "a", outcome: "done" }]);
@@ -146,7 +158,7 @@ test("an item is taken, tried twice in its folder and answered", async () => {
   expect(asked[1].prompt).toContain("tests fail");
   expect(sets).toEqual([
     { topic: "p", me: "herder-hands-1", id: "a", state: "active" },
-    { topic: "p", me: "herder-hands-1", id: "a", answer: { outcome: "done", result: "PR 8" } },
+    { topic: "p", me: "herder-hands-1", id: "a", answer: { outcome: "done", result: "PR 8", again: 1 } },
   ]);
 });
 
@@ -168,4 +180,83 @@ test.each([
   [{ topic: "p", id: "a", me: "other-agent", run_id: "run-1" }, { state: "failed", error: "x" }, undefined],
 ] as [any, any, string | undefined][]) ("only dead hand-out holders are released %#", (item, run, expected) => {
   expect(deadRunNote(item, run)).toBe(expected);
+});
+
+test.each([
+  [[{ instance: "a" }, { instance: "b" }], [{ models: [{ instance: "a" }, { instance: "b" }] }]],
+  [[{ members: ["d"] }, { instance: "a" }, { members: ["e"] }, { instance: "b" }],
+    [{ members: ["d"] }, { models: [{ instance: "a" }] }, { members: ["e"] }, { models: [{ instance: "b" }] }]],
+] as [any[], any[]][])("the route in parts %#", (route, expected) => {
+  expect(parts(route)).toEqual(expected);
+});
+
+/** A route of one Dot, then a model; `looks` are what herder says of the item given to the Dot. */
+async function member(looks: any[], answers: any[] = []) {
+  let time = 0;
+  vi.stubGlobal("now", async () => time);
+  vi.stubGlobal("sleep", async (ms: number) => { time += ms; });
+  vi.stubGlobal("retry", (_: number, fn: (attempt: number) => unknown) => fn(1));
+  const calls: any[] = [];
+  const asked: any[] = [];
+  const start = [{ id: "a", topic: "p", me: "herder-hands-1", prompt: "do a", folder: "/srv/p",
+    route: [{ members: ["pro100-dot", "maha-dot"] }, { instance: "oc", model: "glm" }] }];
+  vi.stubGlobal("herder", async (tool: string, args: any) => {
+    calls.push([tool, args]);
+    if (tool === "goal_list" && args.start) return { start };
+    if (tool === "goal_list" && args.hand) return { hand: { seen: [{ id: "pro100-dot", topic: "roadmap", session: "chatgpt:x" }], pick: { id: "pro100-dot", topic: "roadmap" }, letter: "Fix it\n\nHow to answer" } };
+    if (tool === "goal_list" && args.watch) return { watch: looks.shift() };
+    if (tool === "session_messages") throw new Error("unreadable");
+    if (tool === "mailbox_post") return { post: { seq: 4 } };
+    return { heldBy: null };
+  });
+  vi.stubGlobal("ask", async (prompt: string, options: any) => { asked.push({ prompt, route: options.route }); return answers.shift(); });
+  const result = await main({ lookMs: 1000 });
+  return { result, calls, asked };
+}
+
+test("a quiet Dot gets one reminder and the next look remembers it", async () => {
+  const text = "Finish a.\nAnswer done or blocked with what stops you.";
+  const { calls } = await member([{ step: "remind", text }, { step: "wait" }, { step: "done", note: "fixed" }]);
+  const posts = calls.filter(([tool]) => tool === "mailbox_post");
+  expect(posts).toHaveLength(2);
+  expect(posts[1][1]).toMatchObject({ text, tag: "important", to: ["pro100-dot"] });
+  expect(calls.filter(([, args]) => args.watch).map(([, args]) => args.watch.reminded)).toEqual([false, true, true]);
+});
+
+test("a Dot takes the item by one letter and closes it", async () => {
+  const { result, calls, asked } = await member([{ step: "wait" }, { step: "done", note: "checked" }]);
+  expect(result).toEqual([{ id: "a", outcome: "done" }]);
+  expect(asked).toEqual([]);
+  const writes = calls.filter(([tool, args]) => tool === "goal_set" || tool === "mailbox_post").map(([tool, args]) => [tool, args]);
+  expect(writes).toEqual([
+    ["goal_set", { topic: "p", me: "herder-hands-1", id: "a", state: "active" }],
+    ["goal_set", { topic: "p", me: "pro100-dot", id: "a", state: "open", assignee: "pro100-dot" }],
+    ["mailbox_post", { topic: "roadmap", me: "herder-hands-1", to: ["pro100-dot"], tag: "important", text: "Fix it\n\nHow to answer", nonce: "herder-hands-1-a-0" }],
+    ["goal_set", { topic: "p", me: "herder-hands-1", id: "a", state: "active", assignee: "herder-hands-1", note: "checked" }],
+    ["goal_set", { topic: "p", me: "herder-hands-1", id: "a", answer: { outcome: "done", result: "checked", again: 0 } }],
+  ]);
+  const watch = calls.find(([tool, args]) => tool === "goal_list" && args.watch)[1].watch;
+  expect(watch).toMatchObject({ member: "pro100-dot", givenMs: 0, letterTopic: "roadmap", letterSeq: 4 });
+});
+
+test("a silent Dot gives the item back and the model hears what it reported", async () => {
+  const { result, calls, asked } = await member([{ step: "back", note: "pro100-dot did not take it within 10 minutes.", late: "went on" }],
+    [{ outcome: "done", result: "fixed" }]);
+  expect(result).toEqual([{ id: "a", outcome: "done" }]);
+  expect(asked).toHaveLength(1);
+  expect(asked[0].route).toEqual([{ instance: "oc", model: "glm", cwd: "/srv/p", retries: 2 }]);
+  expect(asked[0].prompt).toContain("pro100-dot did not take it within 10 minutes.");
+  const late = calls.filter(([tool, args]) => tool === "mailbox_post" && args.tag === "log");
+  expect(late).toEqual([["mailbox_post", { topic: "roadmap", me: "herder-hands-1", to: ["pro100-dot"], tag: "log", text: "went on", nonce: "herder-hands-1-a-0-late" }]]);
+});
+
+test("a Dot's PR is followed and its first repair goes back to it", async () => {
+  vi.stubGlobal("git", async () => looks.shift());
+  const looks: any[] = [bad, good];
+  const { result, calls } = await member([{ step: "done", note: pr, pr }, { step: "done", note: `again ${pr}`, pr }]);
+  expect(result).toEqual([{ id: "a", outcome: "done" }]);
+  const letters = calls.filter(([tool, args]) => tool === "mailbox_post" && args.tag === "important");
+  expect(letters).toHaveLength(2);
+  const hands = calls.filter(([tool, args]) => tool === "goal_list" && args.hand).map(([, args]) => args.hand);
+  expect(hands.at(-1)).toMatchObject({ members: ["pro100-dot"], prompt: expect.stringContaining(failure) });
 });

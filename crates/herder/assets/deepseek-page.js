@@ -31,7 +31,7 @@
     if (path === "/api/v0/chat/stop_stream") { const turn = chatOf(id).turns.at(-1); if (turn) turn.stopped = true; return; }
     // Any request of the page that is answered with the stream of a message: a question, another try, a stream taken up again.
     if (!/^\/api\/v0\/chat\/(completion|regenerate|edit_message|continue|resume_stream)$/.test(path)) return;
-    const turn = { n: ++state.turn, prompt: request.prompt ?? null, parent: request.parent_message_id ?? null, text: "", status: 0, open: true, stopped: false, at: Date.now() };
+    const turn = { n: ++state.turn, sent_at: Date.now(), prompt: request.prompt ?? null, parent: request.parent_message_id ?? null, text: "", status: 0, open: true, stopped: false, at: Date.now() };
     chatOf(id).turns.push(turn); if (state.tools) state.tools.chat ??= id;
     const hear = () => { try { turn.text = xhr.responseText ?? ""; turn.at = Date.now(); } catch { /* not text */ } };
     xhr.addEventListener("progress", hear);
@@ -88,6 +88,8 @@
     if (!tools || tools.chat !== id) return;
     const over = () => { if (state.tools === tools) state.tools = null; };
     const button = () => openChat() === id ? [...document.querySelectorAll(".ds-message")].at(-1)?.querySelector(".ds-markdown .mcp-inline-play") : null;
+    while (blocked() && state.tools === tools) await sleep(250);
+    if (failedRow()) return;
     if (openChat() !== id || chatOf(id).turns.at(-1)?.stopped || tools.left-- <= 0 || !await until(button, 5_000) || state.tools !== tools) return over();
     const turn = state.turn;
     tools.call = button; tools.pressed = false;
@@ -95,12 +97,30 @@
     document.addEventListener("click", pressed, true);
     // The bridge sends with the Enter key, which a site may not take: then the result still stands in the box.
     const written = () => composer()?.box.value.startsWith("[MCP ");
+    while (!tools.pressed && state.turn === turn && state.tools === tools && !written()) await sleep(250);
     const went = await until(() => state.turn > turn || written() || state.tools !== tools, 120_000);
     document.removeEventListener("click", pressed, true); if (tools.call === button) tools.call = null; // else the next round is already at it
     if (!went || state.tools !== tools) return over();
     if (await until(() => state.turn > turn || state.tools !== tools, 6_000)) return;
-    if (written() && enabled(composer().button)) composer().button.click();
+    if (written() && !blocked() && !failedRow() && enabled(composer().button)) composer().button.click();
     if (!await until(() => state.turn > turn, 10_000)) over();
+  };
+  const visible = el => {
+    const r = el.getBoundingClientRect();
+    return el.checkVisibility({opacityProperty:true, visibilityProperty:true, checkOpacity:true, checkVisibilityCSS:true}) &&
+      r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
+  };
+  const challenge = () => [...document.querySelectorAll('iframe[src*="hcaptcha"][src*="challenge"], [data-state="CHALLENGE_REQUIRED"], [role="dialog"], dialog[open]')]
+    .some(el => visible(el) && (el.matches('iframe,[data-state="CHALLENGE_REQUIRED"]') || el.textContent.includes('CHALLENGE_REQUIRED')));
+  const blocked = () => location.pathname.startsWith('/sign_in') || challenge();
+  const failedRow = () => {
+    const row = [...document.querySelectorAll('[data-virtual-list-item-key^="-"]')].at(-1);
+    const label = [...(row?.querySelectorAll('*') ?? [])].find(el => !el.children.length && !el.closest('.ds-message') && shown(el) &&
+      /^(Слишком частые сообщения\. Повторите попытку позже\.|Отправка не удалась\. Попробуйте позже\.)$/.test(el.textContent.trim()));
+    if (!label) return null;
+    const buttons = [...row.querySelectorAll('button,[role="button"]')].filter(el => shown(el) && !el.closest('.ds-message') &&
+      (el.getAttribute('aria-label')?.includes('Повтор') || el.querySelector('svg') || el.textContent.trim() === '↻'));
+    return {key:row.dataset.virtualListItemKey, reason:label.textContent.trim(), button:buttons.length === 1 ? buttons[0] : null};
   };
   const snapshot = async () => {
     const id = openChat(), chat = id ? chatOf(id) : null, base = { origin: location.origin, path: location.pathname, now: Date.now() };
@@ -111,6 +131,20 @@
 
   globalThis.__herderDeepSeek = {
     watch, snapshot,
+    screen() {
+      const row = failedRow();
+      return {origin:location.origin, path:location.pathname, captcha:challenge(), key:row?.key, reason:row?.reason,
+        remaining:state.tools?.left, pressed:state.tools?.pressed, loaded:!!document.querySelector('.ds-message')};
+    },
+    resume(id, left) {
+      if (openChat() !== id || state.tools || blocked()) return false;
+      state.tools = {chat:id, left}; void toolStep(id); return true;
+    },
+    retry(key) {
+      const row = failedRow();
+      if (blocked() || !row?.button || row.key !== key) return false;
+      row.button.click(); return true;
+    },
     /** What Rust made of the chat up to the turn `n` takes the place of the raw streams, which are long. */
     keep(id, n, known) { const chat = chatOf(id); chat.known = known; chat.history = null; chat.turns = chat.turns.filter(turn => turn.open || turn.n > n); return true; },
     /** Puts the text into the box. A person's own text there is kept and comes back after the send. */
@@ -128,12 +162,14 @@
       const ready = await until(() => { const found = composer(); return found?.box.value === text && enabled(found.button); }, 5_000);
       if (!ready) { const box = composer()?.box; if (box?.value === text) put(box, state.draft); return false; }
       state.tools = rounds > 0 ? { chat: null, left: rounds } : null; // the chat is known when the page sends
+      if (blocked() || failedRow()) return false;
       composer().button.click();
       if (state.draft && await until(() => composer()?.box.value === "", 5_000)) put(composer().box, state.draft);
       return true;
     },
     /** Puts the focus on the button of the last call, where the Enter key presses it, and tells how the call stands. */
     aim() {
+      if (blocked() || failedRow()) return null;
       const { tools } = state, button = tools?.call?.();
       button?.focus({ preventScroll: true });
       return { tools: !!tools, focused: !!button && document.activeElement === button, pressed: !!tools?.pressed };

@@ -1,7 +1,7 @@
 //! A task that goes on in a new chat. ChatGPT may stop giving a chat its tools: from some turn on the executor does not
 //! see them, repeated requests change nothing, and a new chat of the same account has them at once. The leader names
 //! that with `new_chat`; the run ends without a report, and the new chat starts with the goal and what is done.
-use super::{ChatRecord, effect_receipt::NOT_SENT, finish, session_edge, tick::{Effect, Intent}};
+use super::{ChatRecord, effect_receipt::NOT_SENT, finish, text_runs, session_edge, tick::{Effect, Intent}};
 use crate::adapters::chatgpt::{autopilot_review::Verdict, prompt_fit::{QUESTION_UNITS, elide}};
 use crate::auth::identity::ConnectionIdentity;
 use crate::mcp::{catalog, transport::ApplicationPort};
@@ -18,7 +18,7 @@ const NEXT_UNITS: usize = 4_000;
 
 /// Pure: how many times the task has already moved, from the text of the command that opened this chat.
 pub fn moves(opening: Option<&str>) -> u32 {
-    opening.and_then(|text| text.strip_prefix(HEAD))
+    opening.and_then(|text| text_runs::task(text).strip_prefix(HEAD))
         .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
         .and_then(|count| count.parse().ok())
         .unwrap_or(0)
@@ -26,9 +26,14 @@ pub fn moves(opening: Option<&str>) -> u32 {
 
 /// Pure: the first message of the new chat. It fits one message of the page.
 pub fn first_message(goal: &str, next: &str, moved: u32) -> String {
+    moved_message(None, goal, next, moved)
+}
+
+fn moved_message(opening: Option<&str>, goal: &str, next: &str, moved: u32) -> String {
     let next = elide(next, NEXT_UNITS);
     let goal = elide(goal, QUESTION_UNITS - NEXT_UNITS);
-    format!("/autopilot\n{HEAD}{moved}.\n\n{goal}\n\nУже сделано и что дальше:\n{next}")
+    let body = format!("{HEAD}{moved}.\n\n{goal}\n\nУже сделано и что дальше:\n{next}");
+    format!("/autopilot\n{}", text_runs::followup(opening, &body))
 }
 
 /// Pure: the verdict as it counts for this run. When the task has used up its moves, `new_chat` asks the person.
@@ -48,7 +53,7 @@ fn effect(verdict: &Verdict, chat: &ChatRecord) -> Option<Effect> {
     let goal = chat.runtime.run.as_ref()?.goal.as_deref()?;
     Some(Effect::OpenChat {
         run_key: start.manual_key.clone(),
-        text: first_message(goal, next, start.moves + 1),
+        text: moved_message(text_runs::opening(start), goal, next, start.moves + 1),
         fallback: finish::effect(chat, NOT_OPENED).map(Box::new),
     })
 }
@@ -77,6 +82,7 @@ pub fn report(intent: &Intent) -> Option<Intent> {
 /// Pure: the create request of the new chat. The key makes a repeated request the same creation.
 fn request(instance: &str, key: &str, text: &str, model: Option<&str>) -> catalog::Request {
     catalog::Request::Create(catalog::Create::Create {
+        parent: None,
         on_complete: Some(catalog::OnComplete::None),
         sender: None,
         settings: None,
@@ -145,6 +151,10 @@ mod tests {
 
     #[test]
     fn autopilot_new_chat_moves_table() {
+        let written = moved_message(Some("@run h:/work\ntask"), "goal", "next", 2);
+        assert!(written.starts_with("/autopilot\n@run h:/work\n"));
+        let sent = crate::application::text_commands::ask::with_instruction(&written);
+        assert_eq!(moves(sent.strip_prefix("/autopilot\n")), 2);
         let moved = first_message("цель", "шаг", 2);
         for (opening, expected) in [(None, 0), (Some("доведи до PR"), 0), (moved.strip_prefix("/autopilot\n"), 2), (Some("Продолжение задачи в новом чате, перенос x"), 0)] {
             assert_eq!(moves(opening), expected, "{opening:?}");

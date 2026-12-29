@@ -171,3 +171,20 @@ async fn an_item_taken_under_an_id_with_the_code_is_the_same_agents() {
     assert_eq!(new.tasks["b"].assignee.as_deref(), Some("old"));
     assert!(!std::fs::read_to_string(mail.store.topic_path("new").unwrap()).unwrap().contains(code), "a code is for its owner alone");
 }
+
+/// A letter that waits for a session without work would never be read.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_important_letter_to_a_finished_session_is_never_left_there() {
+    let mail = Mail::new();
+    mail.close();
+    mail.letter("important", "the build is red", None);
+    let to: Vec<String> = mail.woken("LATER: a hint").await.into_iter().map(|(session, _)| session).collect();
+    assert_eq!(to, ["session:old"], "nobody leads");
+    let mail = Mail::new();
+    mail.close();
+    mail.lead();
+    mail.letter("important", "the build is red", None);
+    mail.woken("LATER: a hint").await;
+    let file = std::fs::read_to_string(mail.store.topic_path("t").unwrap()).unwrap();
+    assert!(file.contains(r#""via":"lead""#), "the lead has it: {file}");
+}

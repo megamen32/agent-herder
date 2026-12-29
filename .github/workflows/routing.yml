@@ -28,7 +28,7 @@ jobs:
           if [ "${{ github.event_name }}" != "pull_request" ] || [ "${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}" = "true" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          if git diff --name-only "origin/${{ github.base_ref }}...HEAD" | grep -Eq '\.(ts|tsx|mts|cts|mjs|cjs)$|(^|/)package(-lock)?\.json$|(^|/)tsconfig[^/]*\.json$|^vite\.config\.ts$|^vitest\.config\.ts$|^\.github/workflows/(fleet-session|routing)\.yml$'; then
+          if git diff --name-only "origin/${{ github.base_ref }}...HEAD" | grep -Eq '\.(ts|tsx|mts|cts|mjs|cjs)$|/progress\.html$|(^|/)package(-lock)?\.json$|(^|/)tsconfig[^/]*\.json$|^vite\.config\.ts$|^vitest\.config\.ts$|^\.github/workflows/(fleet-session|routing)\.yml$'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -53,12 +53,15 @@ jobs:
       - name: Exercise the limit handover across cron ticks
         if: steps.ts.outputs.run == 'true'
         run: node --experimental-strip-types --test tests/limit-handover.test.mjs
+      - name: Exercise the progress window against a fake chat
+        if: steps.ts.outputs.run == 'true'
+        run: node --test tests/progress-window.test.mjs
       - name: Exercise the nightly live path against a fake herder
         if: steps.ts.outputs.run == 'true'
         run: node --experimental-strip-types --test tests/nightly-live-path.test.mjs
       - name: Exercise daily-check fault detection against fake tools
         if: steps.ts.outputs.run == 'true'
-        run: npx vitest run --root . --config vitest.config.ts tests/workflow-daily-check.test.ts
+        run: npx vitest run --root . --config vitest.config.ts tests/workflow-daily-check.test.ts tests/workflow-ci-repair.test.ts tests/workflow-merge-green.test.ts
       - name: Verify web UI controls, loading states, and message activity
         if: steps.ts.outputs.run == 'true'
         run: npx vitest run --root . --config vitest.config.ts tests/web-ui-controls.test.ts tests/autopilot-choice-status.test.tsx tests/web-ui-message-activity.test.ts tests/state-separation-rows-honest.test.ts tests/harness-mesh-protocol.test.ts tests/zcode-queue-resume-receipt.test.ts tests/native-permission-ui.test.ts tests/quota-recovery-controls.test.ts tests/autopilot-goal-panel.test.ts tests/composer-attachments.test.ts tests/l69-ui-label-hint.test.ts
@@ -74,6 +77,7 @@ jobs:
           python3 deploy/fleet/shared-resource-test.py
           python3 -m unittest discover -s deploy/fleet -p test_http_process_pair.py
           python3 -m unittest discover -s tests/native -p test_release_channel.py
+          python3 -m unittest discover -s tests/native -p test_install_local.py
           python3 -m unittest discover -s tests/native -p test_release_reliability.py
           python3 -m unittest discover -s tests/native -p test_main_compiles_mail.py
           python3 -m unittest discover -s tests/native -p test_codex_recovery_goal_timing.py
@@ -85,3 +89,4 @@ jobs:
         run: |
           npx vitest run --root . --config vitest.config.ts tests/session-sidebar.test.tsx tests/session-detail-identity.test.ts
           node --test crates/herder/assets/chatgpt-network.test.mjs crates/herder/src/adapters/chatgpt/foreign-draft-policy.test.mjs crates/herder/src/adapters/chatgpt/handoff.test.mjs
+          node --test tests/human-question-inbox-model.test.mjs tests/human-question-service-worker.test.mjs tests/human-question-push-client.test.mjs

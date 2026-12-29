@@ -1,3 +1,7 @@
+use super::launch_decide::{
+    launch_decision, marker_decision, may_record_launch_failed, systemd_decision, LaunchDecision,
+    MarkerDecision, SpawnFailureFacts, SystemdDecision,
+};
 use super::*;
 
 impl ExecutionStore {
@@ -13,14 +17,24 @@ impl ExecutionStore {
         let _launch_guard = lock(&dir.join("launch.lock"), true)?.expect("blocking lock");
         let record = self.load_record(execution_ref)?;
         let remote = matches!(record.request, ExecutionRequest::RemoteStart(_));
-        if record.state != ExecutionState::Prepared
-            && !(record.receipt.is_some() && record.finalization_pending)
-            && !remote
-        {
-            return self.reconcile(execution_ref);
+        let decide = |worker_lock_held| {
+            launch_decision(
+                record.state,
+                record.receipt.is_some(),
+                record.finalization_pending,
+                remote,
+                worker_lock_held,
+            )
+        };
+        let mut decision = decide(None);
+        if decision == LaunchDecision::ObserveWorkerLock {
+            decision = decide(Some(lock_is_held(&dir.join("worker.lock"))?));
         }
-        if remote && lock_is_held(&dir.join("worker.lock"))? {
-            return self.status(execution_ref);
+        match decision {
+            LaunchDecision::Reconcile => return self.reconcile(execution_ref),
+            LaunchDecision::Status => return self.status(execution_ref),
+            LaunchDecision::Launch => {}
+            LaunchDecision::ObserveWorkerLock => unreachable!("worker lock already observed"),
         }
         let worker_binary = worker_launch::executable(worker_binary, backend, remote)?;
         #[cfg(target_os = "linux")]
@@ -58,17 +72,25 @@ impl ExecutionStore {
         let systemd_available = Path::new("/usr/bin/systemd-run").is_file()
             && fs::metadata(&user_runtime).is_ok_and(|m| m.uid() == unsafe { libc::geteuid() })
             && user_runtime.join("bus").exists();
-        if backend == WorkerBackend::SystemdUser && !systemd_available {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "owned systemd user manager unavailable",
-            ));
-        }
         // The central remote controller is an observer, not the protected
         // process tree. Restarting it must not restart a one-shot command unit.
-        let use_systemd = !remote && backend != WorkerBackend::Direct && systemd_available;
+        let use_systemd = match systemd_decision(backend, remote, systemd_available) {
+            SystemdDecision::Unavailable => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "owned systemd user manager unavailable",
+                ));
+            }
+            SystemdDecision::Use => true,
+            SystemdDecision::DoNotUse => false,
+        };
         let mut command = worker_launch::command(
-            self, &record, &dir, &worker_binary, &user_runtime, use_systemd,
+            self,
+            &record,
+            &dir,
+            &worker_binary,
+            &user_runtime,
+            use_systemd,
         )?;
         command
             .arg("--store")
@@ -89,13 +111,19 @@ impl ExecutionStore {
         }
         if record.receipt.is_none() {
             let marker = serde_json::json!({"version":1,"execution_ref":execution_ref});
-            match read_json::<serde_json::Value>(&dir.join("launch.json")) {
-                Ok(saved) if saved == marker => (),
-                Ok(_) => return Err(conflict("launch admission identity mismatch")),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let saved = match read_json::<serde_json::Value>(&dir.join("launch.json")) {
+                Ok(saved) => Some(saved),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            match marker_decision(saved.as_ref(), &marker) {
+                MarkerDecision::Keep => {}
+                MarkerDecision::Conflict => {
+                    return Err(conflict("launch admission identity mismatch"))
+                }
+                MarkerDecision::Write => {
                     atomic_json(&dir.join("launch.json"), &marker)?;
                 }
-                Err(e) => return Err(e),
             }
         }
         let mut worker = match command.spawn() {
@@ -104,7 +132,11 @@ impl ExecutionStore {
                 // Direct spawn's exec barrier proves the supervisor never ran.
                 // Preserve launch admission and a terminal receipt under the
                 // same lock; do not make an ambiguous attempt replayable.
-                if !use_systemd && !remote && record.receipt.is_none() {
+                if may_record_launch_failed(SpawnFailureFacts::Initial {
+                    use_systemd,
+                    remote,
+                    has_receipt: record.receipt.is_some(),
+                }) {
                     // A previous supervisor may have spawned successfully and
                     // acquired worker.lock after our original Prepared snapshot.
                     // Never publish a tree-complete LaunchFailed over that worker.
@@ -112,7 +144,10 @@ impl ExecutionStore {
                         return Err(error);
                     };
                     let mut record = self.load_record(execution_ref)?;
-                    if record.state != ExecutionState::Prepared || record.receipt.is_some() {
+                    if !may_record_launch_failed(SpawnFailureFacts::Reloaded {
+                        state: record.state,
+                        has_receipt: record.receipt.is_some(),
+                    }) {
                         return Err(error);
                     }
                     let receipt = CompletionReceipt {

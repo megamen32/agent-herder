@@ -175,7 +175,7 @@ pub(super) fn migration_origin_key(
 }
 
 /// The request and exact grants are supplied by trusted application policy.
-/// Native create never sends the prompt. A separate durable delivery key is
+/// Root creation leaves prompt delivery to a separate durable key. That key is
 /// derived from the principal, exact instance, and original create key.
 pub async fn create_with_prompt<'a, C, I, G, N, D, P>(
     authority: &ScopedAuthority,
@@ -262,6 +262,7 @@ where
         payload,
         options,
     )?;
+    let replay = matches!(recovered, RecoveredCreate::Created { .. });
     let session = match recovered {
         RecoveredCreate::Created { session, .. } => session,
         RecoveredCreate::DefinitelyNotSent { diagnostic, .. } => {
@@ -272,9 +273,15 @@ where
         RecoveredCreate::Conflict => return Ok(CreatePromptOutcome::Conflict),
         RecoveredCreate::Missing => {
             delivery.check_attachment_support(payload)?;
+            let mut parent_grants = grants.to_vec();
+            if let Some(parent) = &options.parent {
+                let parent = SessionRef(parent.clone());
+                parent_grants.extend(policy.session_write_grant(&principal.id, instance, &parent).map_err(|_| GateError::Invalid)?);
+                parent_grants.extend(policy.session_read_grant(&principal.id, instance, &parent).map_err(|_| GateError::Invalid)?);
+            }
             let create = match authority.create_bound_root(
                 identity,
-                grants,
+                &parent_grants,
                 creator,
                 issuer,
                 generations,
@@ -359,6 +366,16 @@ where
         } else {
             CreatePromptOutcome::DeliveryUnknownOrBlocked { session }
         });
+    }
+    // A child is opened by the first prompt itself. Recover that receipt even on
+    // the first call so a crash cannot turn the prompt into another delivery.
+    if options.parent.is_some() {
+        return match authority.recover_create_with_options(identity, grants, instance, request.request_key, payload, options)? {
+            RecoveredCreate::Created {native_input:Some(native_id), address, ..} => Ok(CreatePromptOutcome::Admitted {
+                session, receipt:NativeReceipt {target:address, native_id}, recovered:replay,
+            }),
+            _ => Ok(CreatePromptOutcome::CreateUnknown),
+        };
     }
     // A repeated composite request must recover its exact durable delivery
     // receipt, not submit again or erase known admission into UNKNOWN.

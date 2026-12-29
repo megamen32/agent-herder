@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Start a new private, single-user native cabinet from the installed bundle."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import shlex
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+import urllib.request
+import uuid
+
+
+def fail(message):
+    raise RuntimeError(message)
+
+
+def trusted_dir(path):
+    if path.resolve() != path or not path.is_dir():
+        fail(f"Not a canonical directory: {path}")
+    for directory in (path, *path.parents):
+        info = directory.stat()
+        if info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022:
+            fail(f"Owner directory has an untrusted ancestor: {directory}")
+
+
+def private_dir(path):
+    path.mkdir(mode=0o700, exist_ok=True)
+    trusted_dir(path)
+    if path.stat().st_uid != os.geteuid() or stat.S_IMODE(path.stat().st_mode) != 0o700:
+        fail(f"Expected owner-only directory (0700): {path}")
+    return path
+
+
+def private_json(path):
+    if path.is_symlink() or not path.is_file() or path.stat().st_uid != os.geteuid() or path.stat().st_mode & 0o077:
+        fail(f"Expected private owner file: {path}")
+    return json.loads(path.read_text())
+
+
+def setup(bundle, local):
+    owner_home = private_dir(local / 'herder-owner-home')
+    authority = owner_home / 'authority'
+    profile = authority / 'profile.json'
+    code_home = private_dir(local / 'codex-home')
+    workspace = private_dir(local / 'workspace')
+    if not os.path.lexists(authority):
+        # Never provision fake provider credentials or substitute a dummy
+        # executable. A native Codex installation is an explicit prerequisite.
+        executable = os.environ.get('AGENT_HERDER_CODEX_EXECUTABLE') or shutil.which('codex')
+        if not executable:
+            fail("Install the Codex CLI, then rerun --start-local; the Herder binaries are already installed.")
+        executable = Path(executable).resolve(strict=True)
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            fail("The selected Codex executable is unavailable.")
+        subprocess.run([str(bundle/'bin/ahap-owner-bootstrap'),str(owner_home)], check=True,
+                       stdout=subprocess.DEVNULL)
+    trusted_dir(authority)
+    seed = private_json(authority / 'seed.json')
+    expected = {'database':str(authority/'state.db'),'gate':str(authority/'gate')}
+    if any(seed.get(key)!=value or not Path(value).is_file() or Path(value).is_symlink()
+           for key,value in expected.items()) or not isinstance(seed.get('generation'),str) or not seed['generation']:
+        fail("Incomplete owner authority. Its files were preserved; inspect before retrying.")
+    if not os.path.lexists(profile):
+        executable = os.environ.get('AGENT_HERDER_CODEX_EXECUTABLE') or shutil.which('codex')
+        if not executable:
+            fail("Install Codex before completing the owner profile. The authority seed is preserved.")
+        executable = Path(executable).resolve(strict=True)
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            fail("The selected Codex executable is unavailable.")
+        value = {**expected,'generation':seed['generation'],
+                 'owner':{'kind':'codex','principal':f'local-{os.geteuid()}',
+                          'node':socket.gethostname(),'instance':f'local-{uuid.uuid4().hex}',
+                          'executable':str(executable),'code_home':str(code_home),
+                          'cwd':str(workspace),'restrict_cwd':True}}
+        # One writer holds the install-start lock; create once, never replace.
+        with profile.open('x') as stream:
+            json.dump(value,stream)
+    value = private_json(profile)
+    if any(value.get(key)!=expected_value for key,expected_value in expected.items()) or value.get('generation')!=seed['generation']:
+        fail("Existing local profile refers to a different authority; it was not changed.")
+    return profile, code_home
+
+
+def run(home):
+    if os.geteuid()==0:
+        fail("Run --start-local as your normal user, not root.")
+    os.umask(0o077)
+    home=Path(home).absolute()
+    trusted_dir(home)
+    bundle=(home/'current').resolve(strict=True)
+    if bundle.parent != home/'releases':
+        fail("Installed release does not belong to this installation.")
+    local=private_dir(home/'local')
+    with os.fdopen(os.open(local/'start.lock',os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW,0o600),'a') as lock:
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            fail("The local cabinet is already running. No restart was attempted.")
+        port=int(os.environ.get('AGENT_HERDER_LOCAL_PORT','18787'))
+        if not 1024<=port<=65535:
+            fail("Choose a local port between 1024 and 65535.")
+        with socket.socket() as test:
+            test.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+            test.bind(('127.0.0.1',port))
+        profile,code_home=setup(bundle,local)
+        runtime={name:private_dir(local/name) for name in ('home','tmp','leases','autopilot')}
+        env={key:os.environ[key] for key in ('PATH','LANG','LC_ALL','TERM') if key in os.environ}
+        env.update(HOME=str(runtime['home']),TMPDIR=str(runtime['tmp']),CODEX_HOME=str(code_home),
+                   HERDER_LEASE_DIR=str(runtime['leases']),AGENT_HERDER_AUTOPILOT_STATE_DIR=str(runtime['autopilot']),
+                   AGENT_HERDER_COORDINATION_DB=str(local/'coordination.db'),
+                   AGENT_HERDER_OAUTH_STATE=str(local/'oauth.json'))
+        address=f'127.0.0.1:{port}'
+        print("Single-user local mode only: local processes can act as the owner. Never expose this port.",flush=True)
+        log=local/'herder-http.log'
+        # Fresh private log: require this child's actual listening line as
+        # well as the native health response; never trust an unrelated HTTP port.
+        flags=os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW
+        with os.fdopen(os.open(log,flags,0o600),'w') as stream:
+            process=subprocess.Popen([str(bundle/'bin/herder-http'),'--trusted-owner-profile',str(profile),
+                '--listen',address,'--web-root',str(bundle/'web-static')],env=env,stdout=stream,
+                stderr=subprocess.STDOUT,start_new_session=True,cwd=local/'workspace')
+            def stop(signum,_frame):
+                if process.poll() is None:
+                    process.send_signal(signum)
+            for signum in (signal.SIGINT,signal.SIGTERM):
+                signal.signal(signum,stop)
+            try:
+                opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with log.open() as reader:
+                    deadline=time.monotonic()+30
+                    listening=False
+                    tail=''
+                    while time.monotonic()<deadline and process.poll() is None:
+                        # Bound each read even if a failed startup is noisy.
+                        chunk=tail+reader.read(65536)
+                        listening |= f'herder-http: listening on {address}' in chunk
+                        tail=chunk[-128:]
+                        if listening:
+                            try:
+                                with opener.open(f'http://{address}/health',timeout=1) as response:
+                                    if response.status==200 and json.load(response)=={'ok':True} and process.poll() is None:
+                                        break
+                            except (OSError,ValueError):
+                                pass
+                        time.sleep(.2)
+                    else:
+                        fail(f"Cabinet did not become healthy. See {log}; the authority was preserved.")
+                print(f'Healthy local cabinet: http://{address}/',flush=True)
+                print(f'For first Codex sign-in: CODEX_HOME={shlex.quote(str(code_home))} codex login',flush=True)
+                print('Keep this terminal open; Ctrl-C stops this cabinet. Updates never stop active sessions.',flush=True)
+                return process.wait()
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    try:process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill();process.wait()
+
+
+if __name__=='__main__':
+    try:
+        sys.exit(run(sys.argv[1]))
+    except (OSError,ValueError,RuntimeError,subprocess.CalledProcessError) as error:
+        print(f'start-local: {error}',file=sys.stderr)
+        sys.exit(1)

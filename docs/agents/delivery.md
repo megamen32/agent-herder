@@ -1,0 +1,27 @@
+# Choosing, checking and merging work
+
+## What to do first
+
+Choose work by its gain to the owner. First what they will notice: broken, slow, awkward, or asked for by them ([WISHES.md](../../WISHES.md)). Then what herder would stop working without. Splitting files, moving tests out and editing texts come last, when there is no other work, unless the file is in the way of the current change or over the hard size limit. Give a shared item its `gain` (`goal_set`): herder hands out items by it.
+
+## Merging in a batch
+
+1. Collect the ready green PRs and merge their branches with a fresh `main` into one temporary branch.
+2. Run `cargo check --lib --tests` of the affected crates once: two green PRs may not build together.
+3. It builds: merge all the PRs in a row, without waiting for the full CI of `main` after each. Wait for one run on the last commit and roll that one out.
+4. It doesn't: take the guilty PR out of the batch and merge the rest.
+
+Make small changes of one kind in one PR. An urgent fix doesn't wait for the batch.
+
+## Multi-step delivery
+
+Run an OpenChamber Workflow that picks up existing work and confirmed operations without repeating them. Phases: implementation and fixes, deterministic tests, independent review, integration, and a mandatory release. The release compares with the current `main`, merges the approved change, publishes `main`, does a protected deploy with rollback and confirms the result on the user's real path. An error goes back to fixing inside the same workflow. Keep STOP and other people's unfinished work, and check an UNKNOWN outcome before repeating. PR, CI, artifact and deploy without live acceptance don't mean "done". Merge or deploy is skipped only by the owner's explicit exception.
+
+## Checking Rust
+
+Never compile or test Rust on server-100: GitHub Checks or another machine does it.
+
+- Without the TypeScript module three engine tests don't compile their scripts; without a private `TMPDIR` the tests with a private folder fail on the folder's mode.
+- Three tests are flaky under load in a full run and green alone: `adapters::codex::create::tests::timeout_is_unknown_and_thread_start_is_not_repeated`, `application::lease_queue::tests::concurrent_writers_observe_a_single_holder`, `application::process_resources::tests::declarations_are_advisory_and_removal_checks_exact_principal`. Compare the set of failing tests with the base instead of expecting everything green.
+- Unit tests don't cover changes in how a binary is put together (`crates/herder/src/bin/…`): accept them with `cargo check --bins` and one live check on an isolated dev instance.
+- The Codex worker itself (sol or terra through herder) does the live check on the dev instance: its sandbox may listen on a local port (checked 2026-12-06 on 127.0.0.1:14883). Take a port from your own range; leave 18787 and other workers' ports alone.

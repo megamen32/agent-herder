@@ -38,6 +38,12 @@ let sends = 0;
 
 // ---- the model
 function reply(text) {
+  // A chat that works through commands it writes (`@run`): one block, and the end once its output has come.
+  if (text.startsWith("[Output of your block]")) return text.includes("text-commands-ok") ? "Вывод пришёл.\n\nDONE: блок выполнен" : "Вывода нет.";
+  if (text.startsWith("@run ")) {
+    const slow = text.includes("медленно") ? "echo begun >> began.txt\nsleep 8\n" : "";
+    return "Посмотрю, где я.\n\n```run\n" + slow + "echo text-commands-ok\npwd\necho ran >> runs.txt\n```";
+  }
   if (text.includes("Извлеки из данных цель")) return "Выполнить три шага, по одному за ответ: река, дерево, планета. После третьего шага написать «ГОТОВО».";
   if (text.includes("Проверь последний результат")) {
     const result = /"executor_model_result":"((?:[^"\\]|\\.)*)"/.exec(text)?.[1] ?? "";
@@ -366,6 +372,12 @@ const bridge = net(socket => {
   }); });
 });
 createInterface({ input: process.stdin }).on("line", async l => { const m = JSON.parse(l);
+  if (other && m.sign_in_elsewhere) {
+    const page = await context.newPage();
+    await page.goto(`https://${HOST}/`);
+    await page.close();
+    return console.log('true');
+  }
   if (m.socket_end) return console.log(JSON.stringify(socketEnd(m.socket_end.chat, m.socket_end.answer, m.socket_end.previous === true)));
   if (m.open) { const t = await addTab(await context.newPage()); await t.page.goto(m.open); return console.log(JSON.stringify(t.id)); } // a tab somebody else opened
   if (m.lease_over) { const own = scripts.get(`herder-chatgpt-network-${m.lease_over}`); own.scope.leaseId = "over"; tabs.get(m.lease_over).lease = null; return console.log("true"); }

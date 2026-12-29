@@ -106,6 +106,7 @@ class Rules(unittest.TestCase):
         at = m.parse_time("2026-12-25T06:00:00Z")
         said = lambda when: m.offer_end(f"Your turn: x is kept for you until {when}. Take it by then", at) - at
         self.assertEqual(said("09:10 МСК 25.12"), 11 * MIN, "the letter came late; its minute counts to the end")
+        self.assertEqual(said("09:10 MSK 25.12"), 11 * MIN, "letters since 28.12.2026 are in English")
         self.assertEqual(said("09:15 МСК 25.12"), 16 * MIN)
         self.assertEqual(said("?"), 15 * MIN)
         self.assertEqual(said("09:99 МСК 25.12"), 15 * MIN)

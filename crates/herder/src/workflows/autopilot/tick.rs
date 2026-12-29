@@ -2,7 +2,7 @@
 //! Pending intents are for reconciliation by key, never a request to resend.
 use super::{
     Active, ChatRecord, NormalizedMessage, Role, apply_complete_snapshot, backoff, baseline::{self, with_entry}, declared::{Brief, claims_end, refresh},
-    detect_commands, finish, prompts,
+    detect_commands, finish, prompts, text_runs,
     roles::{self, Reservation},
 };
 use crate::adapters::chatgpt::{
@@ -34,9 +34,6 @@ pub struct Runtime {
     pub callbacks: Vec<Intent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub level: Option<super::chat_level::ChatLevel>,
-    /// The settings name the app the executor works through (`idle_turn`).
-    #[serde(default)]
-    pub app: bool,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Run {
@@ -223,7 +220,10 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
         // A read that is not accepted keeps the fresh marker, never its boundary: the boundary would become an
         // established cursor, and the next read would lose the fresh rule (`baseline::unaccepted`).
         let fresh = baseline::fresh_read(chat.cursor.as_deref(), entry_cursor.as_deref());
+        let visible = text_runs::view(snapshot);
+        text_runs::note_progress(chat.runtime.run.as_mut(), snapshot, &visible, at);
         let entered = with_entry(chat, entry_cursor.clone());
+        let snapshot = visible.as_ref();
         let Ok(next) = apply_complete_snapshot(&entered, snapshot, fresh, &chat.runtime.own_ids) else {
             *chat = baseline::unaccepted(chat, entry_cursor);
             // The page may show an old copy of the chat without the place the run stopped at (live 24.12). That says
@@ -465,10 +465,6 @@ fn observe_turn(
             text_fingerprint: fingerprint,
         } => {
             let answer = source.iter().find(|m| m.id == id).unwrap();
-            if super::idle_turn::repeats(chat.runtime.app, answer.tools, claims_end(run), run.state.idle_turns) {
-                return apply(chat, Event::TurnWithoutCall { id, at });
-            }
-            if answer.tools != Some(false) { run.state.idle_turns = 0; }
             run.result = answer.text.clone();
             apply(chat, Event::ResultCompleted { id, fingerprint, at })
         }
@@ -583,7 +579,9 @@ pub(super) fn apply(chat: &mut ChatRecord, event: Event) -> Vec<Effect> {
             // The first correction of the run names the owner as the one who gave the task; `state.corrections`
             // keeps the plain text, so the leader's list of sent corrections never shows the preamble.
             let first = run.state.corrections.len() == 1;
-            vec![Effect::SendCorrection { text: prompts::correction_text(first, &text), delivery_key }]
+            let opening = chat.active.as_ref().and_then(|a| text_runs::opening(&a.start));
+            let text = text_runs::followup(opening, &prompts::correction_text(first, &text));
+            vec![Effect::SendCorrection { text, delivery_key }]
         }
         Action::NotifyPaused { reason } => {
             let mut effects = vec![Effect::NotifyPaused(reason.clone())];

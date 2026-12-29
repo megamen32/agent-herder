@@ -155,6 +155,10 @@ struct Pool {
     resets: Vec<i64>,
 }
 
+fn measured(plan: &Value) -> usize {
+    plan["windows"].as_array().map_or(0, Vec::len)
+}
+
 fn pools(
     plan: &Value,
     settings: &WorkerModels,
@@ -166,10 +170,8 @@ fn pools(
     let mut accounts = json!({});
     let rows = plan["accounts"]
         .as_array()
-        .filter(|a| {
-            a.iter()
-                .any(|r| r["windows"].as_array().is_some_and(|w| !w.is_empty()))
-        })
+        // Totals of the provider stand in for accounts of which none could be read.
+        .filter(|rows| !rows.is_empty() && (measured(plan) == 0 || rows.iter().any(|row| measured(row) > 0)))
         .map(Vec::as_slice)
         .unwrap_or(std::slice::from_ref(plan));
     for row in rows {
@@ -213,6 +215,9 @@ fn pools(
             }
         }
         for (name, (used, w)) in windows {
+            if name == "weekly" {
+                accounts[id]["weekLeft"] = json!((100. - used).max(0.));
+            }
             let weight = settings
                 .plan_sizes
                 .get(&key)
@@ -231,6 +236,29 @@ fn pools(
         }
     }
     (pools, accounts)
+}
+
+#[test]
+fn an_account_stays_known_when_its_limits_cannot_be_read() {
+    let refused = json!({"backend_id":"side","error_class":"auth","windows":[]});
+    let window = json!([{"window":"weekly","used_percent":20}]);
+    for (plan, ids, readable) in [
+        (json!({"provider":"codex","accounts":[refused]}), vec!["side"], false),
+        (json!({"provider":"codex","accounts":[refused, {"backend_id":"main","windows":window}]}), vec!["main", "side"], true),
+        (json!({"provider":"glm","accounts":[refused],"windows":window}), vec!["glm"], true),
+    ] {
+        let (pools, accounts) = pools(&plan, &WorkerModels::default(), &BTreeMap::new());
+        assert_eq!(accounts.as_object().unwrap().keys().collect::<Vec<_>>(), ids, "{plan}");
+        let limit = reading(&pools, accounts);
+        assert_eq!(limit["remainingPercent"].is_number(), readable, "{limit}");
+    }
+}
+
+/// Without a measurement only the accounts are known; the ranking then reads the limit as unknown.
+fn reading(pools: &BTreeMap<String, Pool>, accounts: Value) -> Value {
+    let mut reading = tightest(pools).unwrap_or_else(|| json!({}));
+    reading["accounts"] = accounts;
+    reading
 }
 
 fn tightest(pools: &BTreeMap<String, Pool>) -> Option<Value> {
@@ -323,10 +351,7 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
                 let model = key.as_str();
                 let route = routes.reachable(plan, model, &reported, &models);
                 let (pools, accounts) = pools(&route, &models, &reported);
-                let Some(mut reading) = tightest(&pools) else {
-                    continue;
-                };
-                reading["accounts"] = accounts;
+                let mut reading = reading(&pools, accounts);
                 let week = pools.get("weekly").filter(|w| !w.resets.is_empty());
                 if let Some(w) = week {
                     let (prefix, real) = routes.resolve(model);
@@ -364,20 +389,13 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
     result
 }
 
-pub(super) fn for_start(store: &ChannelStore, models: WorkerModels, now: i64) -> WorkerModels {
+pub(super) fn for_start(store: &ChannelStore, models: WorkerModels, now: i64) -> (WorkerModels, Value) {
     let root = store.root().to_owned();
     let file = root.join(CACHE);
-    let cached = if inputs::fresh(&file, 900) {
-        inputs::load(&file)
-    } else {
-        Value::Null
-    };
-    let grouped = std::iter::once(&models.sizes)
-        .chain(models.projects.values().map(|p| &p.sizes))
-        .flat_map(|sizes| sizes.values())
-        .flatten()
-        .any(|level| matches!(level, super::worker_models::Level::Together(_)));
-    if grouped && !models.places.is_empty() && !inputs::fresh(&file, TTL) {
+    let mut cached = inputs::load(&file);
+    let limits = cached["limits"].take();
+    // The start never waits for the network: what is read now serves the next one.
+    if needs_limits(&models) && !inputs::fresh(&file, TTL) {
         let draft = models.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
@@ -394,5 +412,37 @@ pub(super) fn for_start(store: &ChannelStore, models: WorkerModels, now: i64) ->
             });
         }
     }
-    ranked(models, &cached["limits"], now)
+    // Account identities outlive the quota measurements used to rank peers.
+    let models = if inputs::fresh(&file, 900) { ranked(models, &limits, now) } else { models };
+    (models, limits)
+}
+
+/// Models on one level are ordered by their limits, and a number per account needs to know the accounts.
+fn needs_limits(models: &WorkerModels) -> bool {
+    let grouped = || std::iter::once(&models.sizes)
+        .chain(models.projects.values().map(|p| &p.sizes))
+        .flat_map(|sizes| sizes.values())
+        .flatten()
+        .any(|level| matches!(level, super::worker_models::Level::Together(_)));
+    !models.places.is_empty() && (!models.account_parallel.is_empty() || grouped())
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+
+    #[test]
+    fn limits_are_kept_fresh_for_levels_and_for_numbers_per_account() {
+        let place = json!({"A":{"instance":"oc","model":"p/a"}});
+        for (settings, wanted) in [
+            (json!({"places":place,"sizes":{"S":["A"]}}), false),
+            (json!({"places":place,"sizes":{"S":[["A","B"]]}}), true),
+            (json!({"places":place,"sizes":{"S":["A"]},"projects":{"p":{"sizes":{"M":[["A","B"]]}}}}), true),
+            (json!({"places":place,"sizes":{"S":["A"]},"accountParallel":{"x":1}}), true),
+            (json!({"sizes":{"S":[["A","B"]]},"accountParallel":{"x":1}}), false),
+        ] {
+            let models: WorkerModels = serde_json::from_value(settings.clone()).unwrap();
+            assert_eq!(needs_limits(&models), wanted, "{settings}");
+        }
+    }
 }

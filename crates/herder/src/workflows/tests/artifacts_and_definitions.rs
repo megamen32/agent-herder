@@ -556,10 +556,10 @@ fn reordering_triggers_preserves_the_disabled_schedule() {
     let repo = WorkflowRepository::open(directory.path().join("workflows.json")).unwrap();
     let source = "export default async function main() { return 1; }";
     let triggers = |first, second| serde_json::from_value(json!([{"cron":first}, {"cron":second}])).unwrap();
-    let first = repo.save_source_with_triggers("sample", source, None, Some(triggers("1 * * * *", "2 * * * *"))).unwrap();
+    let first = repo.save_source_with_triggers("sample", source, None, Some(triggers("1 * * * *", "2 * * * *")), None).unwrap();
     let old = repo.list_automations(Some("sample")).unwrap().into_iter().find(|row| row.trigger.cron.as_deref() == Some("1 * * * *")).unwrap();
     repo.set_automation(&old.automation_ref, old.revision, false).unwrap();
-    repo.save_source_with_triggers("sample", source, Some(first.revision), Some(triggers("2 * * * *", "1 * * * *"))).unwrap();
+    repo.save_source_with_triggers("sample", source, Some(first.revision), Some(triggers("2 * * * *", "1 * * * *")), None).unwrap();
     let rows = repo.list_automations(Some("sample")).unwrap();
     assert_eq!(rows.len(), 2);
     for row in rows {

@@ -29,12 +29,18 @@ pub(super) async fn create(
         .await
         .into_iter()
         .filter(|p| p.host == host && p.harness == harness);
-    let Some(peer) = selected.next() else {
-        return Ok(reject("native_create_unavailable"));
-    };
-    if selected.next().is_some() {
-        return Ok(reject("ambiguous_owner_instance"));
+    let mut peer = None;
+    for candidate in selected {
+        let Ok(meta) = candidate.metadata().await else { continue };
+        let methods = meta.pointer("/capabilities/methods").and_then(Value::as_array);
+        if meta.pointer("/capabilities/create") == Some(&Value::Bool(true))
+            || methods.is_some_and(|m| m.iter().any(|v| v == "createSession"))
+        {
+            peer = Some(candidate);
+            break;
+        }
     }
+    let Some(peer) = peer else { return Ok(reject("native_create_unavailable")); };
     if peer.metadata().await.is_err() {
         return Ok(reject("native_preflight_read_failed"));
     }
