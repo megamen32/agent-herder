@@ -276,7 +276,7 @@ fn an_account_stays_known_when_its_limits_cannot_be_read() {
         (json!({"provider":"codex","accounts":[refused, {"backend_id":"main","windows":window}]}), vec!["main", "side"], true),
         (json!({"provider":"glm","accounts":[refused],"windows":window}), vec!["glm"], true),
     ] {
-        let (pools, accounts) = pools(&plan, &WorkerModels::default(), &BTreeMap::new());
+        let (pools, accounts) = pools(&plan, &WorkerModels::default(), &BTreeMap::new(), 0);
         assert_eq!(accounts.as_object().unwrap().keys().collect::<Vec<_>>(), ids, "{plan}");
         let limit = reading(&pools, accounts);
         assert_eq!(limit["remainingPercent"].is_number(), readable, "{limit}");
