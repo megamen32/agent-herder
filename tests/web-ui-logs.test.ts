@@ -230,6 +230,7 @@ it("says what stopped within a day, one row per process and reason, the latest f
   expect(rows.map((row) => [row.title, row.count, row.lastMs])).toEqual([["Исправление ошибок сборки", 1, now - hour], ["Ежедневная проверка", 2, now - 2 * hour]]);
   expect(rows[0]!.reason).toBe("Время ожидания истекло");
   expect(stoppedToday([], now)).toEqual([]);
+  expect(stoppedToday([run("x", "release-prod", 1), run("y", "release_prod", 1)], now)).toHaveLength(2);
 });
 
 it("renders the logs inside the ordinary screen", () => {

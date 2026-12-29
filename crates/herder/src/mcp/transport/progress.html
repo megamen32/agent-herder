@@ -69,7 +69,7 @@ function plural(n, one, few, many) {
   return n + " " + (d === 1 && h !== 11 ? one : d > 1 && d < 5 && (h < 12 || h > 14) ? few : many);
 }
 /* Рядом с вопросом владельцу стоит только русское пояснение: описания для исполнителей английские. */
-const about = r => [r.topic, /[а-яё]/i.test(r.title || r.what || "") ? "" : r.id, "ждёт " + r.age].filter(Boolean).join(" · ");
+const about = r => [r.topic, /[а-яё]/i.test(r.what || "") ? r.what : /[а-яё]/i.test(r.title || "") ? "" : r.id, "ждёт " + r.age].filter(Boolean).join(" · ");
 const itemLabel = t => t.title ? { title: t.title, what: "" } : { what: firstLine(t.text) };
 function view(tasks, waiting, running, failed, now, project) {
   const live = [...arr(waiting), ...arr(running)];
@@ -463,7 +463,7 @@ document.addEventListener("visibilitychange", refresh);
   try {
     const host = await ask("ui/initialize", { protocolVersion: "2026-01-26", appInfo: { name: "herder-progress", version: "1.0.0" }, appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] } });
     paint(host?.hostContext);
-    setTimeout(() => { if (!got.tasks) $("fresh").textContent = "Пастух отвечает дольше обычного. Дела появятся сами, обновлять страницу не нужно."; }, 8000);
+    setTimeout(() => { if (!got.tasks && !bad.tasks) $("fresh").textContent = "Пастух отвечает дольше обычного. Дела появятся сами, обновлять страницу не нужно."; }, 8000);
     notify("ui/notifications/initialized");
   } catch { $("head").textContent = "Прогресс пастуха"; $("problem").textContent = "Этот чат не отвечает окошку. Откройте его в claude.ai или Claude Desktop."; return; }
   ticking = setInterval(refresh, EVERY);

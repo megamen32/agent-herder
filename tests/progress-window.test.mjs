@@ -161,5 +161,6 @@ test("Russian titles replace the worker text on the board, old items keep their 
 
 test("beside a question stands no English text written for the workers", () => {
   assert.equal(page.about({ topic: "t", id: "pr-54", what: "PR #54 no longer merges", age: "6 ч" }), "t · pr-54 · ждёт 6 ч");
-  assert.equal(page.about({ topic: "t", id: "voice", what: "Проверить голос", age: "1 ч" }), "t · ждёт 1 ч");
+  assert.equal(page.about({ topic: "t", id: "voice", what: "Проверить голос", age: "1 ч" }), "t · Проверить голос · ждёт 1 ч");
+  assert.equal(page.about({ topic: "t", id: "voice", title: "Голос", what: "", age: "1 ч" }), "t · ждёт 1 ч");
 });
