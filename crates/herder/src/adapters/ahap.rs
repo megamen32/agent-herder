@@ -396,8 +396,19 @@ impl AhapClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         let owner_managed = held.is_some();
+        #[cfg(unix)]
         if let Some(held) = held {
             keep_across_exec(&mut cmd, held);
+        }
+        // The owner lease must be inherited by exactly this child. Windows
+        // has no Unix pre_exec/CLOEXEC contract; never spawn an owner-managed
+        // writer without an equivalent restricted handle inheritance proof.
+        #[cfg(not(unix))]
+        if owner_managed {
+            return Err(AhapError::Initialization {
+                phase: "owner_lease_inheritance",
+                cause: Box::new(AhapError::Unsupported),
+            });
         }
         #[cfg(unix)]
         {
@@ -530,6 +541,7 @@ use decide::should_restart;
 mod tests;
 
 /// Leave exactly this descriptor open in the child; every other descriptor keeps CLOEXEC.
+#[cfg(unix)]
 fn keep_across_exec(cmd: &mut Command, held: std::fs::File) {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
@@ -545,4 +557,23 @@ fn keep_across_exec(cmd: &mut Command, held: std::fs::File) {
             Ok(())
         });
     }
+}
+
+
+#[cfg(all(test, not(unix)))]
+#[test]
+fn owner_managed_runner_never_starts_without_proven_handle_inheritance() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let held = std::fs::File::create(path.join("lease")).unwrap();
+    let config = AhapConfig {
+        instance_id: "fixture".into(), harness: "fixture".into(),
+        executable: path.join("nonexistent-runner"), args: vec![],
+        cwd: path.into(), env: vec![], timeout: Duration::from_secs(2),
+    };
+    assert!(matches!(
+        AhapClient::open_bounded_startup_holding(config, false, Duration::from_secs(2), Some(held)),
+        Err(AhapError::Initialization {phase: "owner_lease_inheritance", cause})
+            if matches!(*cause, AhapError::Unsupported)
+    ));
 }

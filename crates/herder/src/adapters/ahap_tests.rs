@@ -538,6 +538,7 @@ fn two_runners_that_close_stdin_before_a_mutation_are_not_restarted_forever() {
     assert_eq!(fs::read_to_string(f.0.join("trace")).unwrap(), "initialize\ninit\ninitialize\ninit\n");
 }
 
+#[cfg(unix)]
 #[test]
 fn owner_managed_runner_requires_a_fresh_owner_claim() {
     let script = format!("{SCRIPT} if m=='init': sys.exit(0)\n");
