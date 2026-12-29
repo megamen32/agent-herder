@@ -13,7 +13,7 @@ const runFor = 25 * 60000;
 const roomForExtras = 20 * 1048576; // files outside git up to this size go into the saved state
 
 export type Row = {
-  path: string; common: string; head: string; branch: string; gone: boolean; locked: boolean; error: string; used: string;
+  path: string; common: string; entry: string; head: string; branch: string; gone: boolean; locked: boolean; error: string; used: string;
   inner: string; submodules: string; quietH: number; changed: number; extras: string[]; extraBytes: number; unpushed: boolean;
 };
 export type Verdict = { act: "drop" | "save" | "keep"; why: string };
@@ -87,6 +87,7 @@ ${told.map(({ work, said, pushed }) => `${said.title} (${said.verdict})
 // Facts and effects. `scan` changes nothing; `drop` looks once more before it removes one worktree.
 export const tool = String.raw`
 import glob, json, os, re, shutil, subprocess, sys, tempfile, time
+from concurrent.futures import ThreadPoolExecutor
 HOME = os.path.expanduser("~")
 REBUILT = {"node_modules", "target", "__pycache__", ".next", "dist", "build", ".venv", "venv", ".pytest_cache", ".mypy_cache",
            ".ruff_cache", "coverage", ".turbo", ".svelte-kit", ".gradle", "graphify-out", ".serena", ".playwright-cli", ".DS_Store", ".tmp"}
@@ -107,22 +108,23 @@ def git(cwd, *args, **more):
     return run(["git", "-C", cwd, *args], **more)
 
 def listed(common):
-    rows = []
+    rows, own = [], entries(common)
     for block in git(common, "worktree", "list", "--porcelain").split("\n\n")[1:]:
         said = dict((line.split(" ", 1) + [""])[:2] for line in block.splitlines())
         if "worktree" in said:
-            rows.append(dict(path=said["worktree"], common=common, head=said.get("HEAD", ""), locked="locked" in said,
+            rows.append(dict(path=said["worktree"], common=common, entry=own.get(said["worktree"], ""), head=said.get("HEAD", ""), locked="locked" in said,
                              branch=re.sub("^refs/heads/", "", said.get("branch", "")), gone=not os.path.isdir(said["worktree"])))
     return rows
 
-def admin(common, path):
+def entries(common):
+    """Git's own folder of every worktree, by the path of the worktree."""
+    found = {}
     for one in glob.glob(glob.escape(common) + "/worktrees/*"):
         try:
-            if os.path.dirname(open(one + "/gitdir").read().strip()) == path:
-                return one
+            found[os.path.dirname(open(one + "/gitdir").read().strip())] = one
         except OSError:
             pass
-    raise RuntimeError("no entry in " + common)
+    return found
 
 def newest(paths):
     times = [0]
@@ -144,7 +146,9 @@ def last_step(log):
 
 def moved(row):
     inside = [] if row["gone"] else [row["path"]] + [e.path for e in os.scandir(row["path"])]
-    entry = admin(row["common"], row["path"])
+    entry = row["entry"]
+    if not entry:
+        raise RuntimeError("git has no entry for it")
     return max(newest(inside + [entry + "/" + n for n in ("index", "COMMIT_EDITMSG", "gitdir")]), last_step(entry + "/logs/HEAD"))
 
 def users():
@@ -223,7 +227,7 @@ def look(row, all_paths, said):
             for line in [l for l in status if l[:2] == "??"]:
                 size, inner = weigh(os.path.join(path, line[3:].rstrip("/")))
                 row["inner"], row["extraBytes"] = row["inner"] or inner, row["extraBytes"] + size
-            if os.path.isdir(admin(row["common"], path) + "/modules"):
+            if os.path.isdir(row["entry"] + "/modules"):
                 row["submodules"] = git(path, "submodule", "foreach", "--quiet", "--recursive",
                     'test -z "$(git status --porcelain)$(git rev-list -n1 HEAD --not --remotes)" || echo "$sm_path"').strip()[:200]
         row["quietH"] = int((time.time() - last) / 3600)
@@ -243,22 +247,22 @@ def scan(want):
             rows += listed(common)
         except Exception as error:
             broken.append(str(error)[:200])
-    paths, quiet = [row["path"] for row in rows], []
-    for row in rows:
-        if row["path"] in want["skip"]:
-            continue
+    paths = [row["path"] for row in rows]
+    def when(row):
         try:
-            last = moved(row)
+            return moved(row)
         except Exception:
-            last = 0
-        if time.time() - last > want["quietH"] * 3600:
-            quiet.append((last, row))
-    quiet.sort(key=lambda one: one[0])
-    said = users() if quiet else ""
-    for common in {row["common"] for _, row in quiet[:want["limit"]]}:
-        run(["git", "-C", common, "fetch", "-q", "origin"], must=False)
-    return dict(repositories=len(commons), all=len(rows), quiet=len(quiet), broken=broken,
-                rows=[look(row, paths, said) for _, row in quiet[:want["limit"]]])
+            return 0
+    rows = [row for row in rows if row["path"] not in want["skip"]]
+    with ThreadPoolExecutor(8) as pool:  # a few at once: each waits for the disk
+        quiet = [(last, row) for last, row in zip(pool.map(when, rows), rows) if time.time() - last > want["quietH"] * 3600]
+        quiet.sort(key=lambda one: one[0])
+        chosen = [row for _, row in quiet[:want["limit"]]]
+        said = users() if chosen else ""
+        list(pool.map(lambda common: run(["git", "-C", common, "fetch", "-q", "origin"], must=False, timeout=60), {row["common"] for row in chosen}))
+        looked = list(pool.map(lambda row: look(row, paths, said), chosen))
+    return dict(repositories=len(commons), all=len(paths), quiet=len(quiet), broken=broken,
+                rows=looked)
 
 def save(row, stamp):
     """The state of the folder as a commit nobody pushes: refs/archive is neither a branch nor a tag."""
@@ -266,9 +270,9 @@ def save(row, stamp):
     ref = "refs/archive/worktrees/%s-%s-%s" % (stamp, re.sub(r"[^A-Za-z0-9_-]+", "-", os.path.basename(path)).strip("-") or "worktree", row["head"][:8])
     commit = source = row["head"]
     if not row["gone"]:
-        with tempfile.TemporaryDirectory(dir=admin(common, path)) as room:
+        with tempfile.TemporaryDirectory(dir=row["entry"]) as room:
             env = {"GIT_INDEX_FILE": room + "/index"}
-            shutil.copy2(admin(common, path) + "/index", room + "/index")  # keeps the sizes and times, so git reads only what changed
+            shutil.copy2(row["entry"] + "/index", room + "/index")  # keeps the sizes and times, so git reads only what changed
             git(path, "add", "-A", "--", ".", env=env)
             trees = [git(path, "write-tree", env=env).strip()]
             if row["extras"]:

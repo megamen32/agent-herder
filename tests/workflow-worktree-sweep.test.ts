@@ -8,7 +8,7 @@ import main, { decide, itemText, lookAgain, nextBatch, question, slug, sort, too
 afterEach(() => vi.unstubAllGlobals());
 
 const hour = 3600000, day = 24 * hour;
-const row: Row = { path: "/h/w", common: "/h/p/.git", head: "abc", branch: "b", gone: false, locked: false, error: "", used: "", inner: "",
+const row: Row = { path: "/h/w", common: "/h/p/.git", entry: "/h/p/.git/worktrees/w", head: "abc", branch: "b", gone: false, locked: false, error: "", used: "", inner: "",
   submodules: "", quietH: 100, changed: 0, extras: [], extraBytes: 0, unpushed: false };
 
 test.each([
