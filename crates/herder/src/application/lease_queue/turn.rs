@@ -3,7 +3,7 @@
 //! repeated after a refusal and survives a restart of herder.
 
 use super::notice::until;
-use crate::application::coordination::{channel::key_hash, mailbox_marks, mailbox_session::canonical};
+use crate::application::coordination::{channel::{key_hash, session::split}, mailbox_session::canonical};
 use serde_json::{Value, json};
 
 /// Turn letters have a topic of their own: they concern one reader each.
@@ -15,7 +15,7 @@ pub(super) const HERDER: &str = "herder-queue";
 /// adds to an id is not a part of it.
 pub fn member(holder: &str) -> String {
     let id = holder.split_whitespace().collect::<Vec<_>>().join("-");
-    mailbox_marks::without_code(&id).to_owned()
+    split(&id).0.to_owned()
 }
 
 /// The session a holder names by itself: a herder reference or `harness:id`.

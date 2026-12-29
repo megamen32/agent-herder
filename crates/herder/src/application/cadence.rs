@@ -3,7 +3,9 @@ use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::io;
+#[cfg(unix)]
 mod store;
+#[cfg(unix)]
 pub use store::Store;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -110,6 +112,7 @@ fn migrate(row: &Row, now: i64, busy: bool) -> io::Result<Value> {
 
 /// Freeze the old writer and its original import payload in one fenced commit.
 /// A lost response must replay exactly the same request keys AND values.
+#[cfg(unix)]
 pub fn prepare(store: &Store, now: i64, target: &str) -> io::Result<Vec<Value>> {
     let recipe: Value = serde_json::from_str(RECIPE)?;
     let name = &recipe["name"];
@@ -205,6 +208,7 @@ mod tests {
             ]
         );
     }
+    #[cfg(unix)]
     #[test]
     fn fenced_import_replays_only_the_original_calls() {
         let d = tempdir().unwrap();
@@ -311,6 +315,7 @@ mod tests {
             assert_eq!(current["reason"], status);
         }
     }
+    #[cfg(unix)]
     #[test]
     fn ts_json_round_trips_unknown_fields() {
         let d = tempdir().unwrap();

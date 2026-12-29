@@ -6,9 +6,13 @@
 use super::found_keys::{fill, has_mark, hide, map_strings, mark_text};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::fs::{File, OpenOptions};
+#[cfg(unix)]
 use std::io::{Read, Seek, Write};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
 use std::path::PathBuf;
 
 const KEPT_KEYS: usize = 1000;
@@ -117,12 +121,14 @@ pub fn before(input: &Value, kept: &[Kept]) -> Value {
 
 /// The keys live in the memory of the machine, in a file only its user can
 /// read, and are gone after a restart of the machine. They are never on a disk.
+#[cfg(unix)]
 fn file() -> Option<PathBuf> {
     let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)?;
     dir.is_dir()
         .then(|| dir.join("agent-herder-found-keys.json"))
 }
 
+#[cfg(unix)]
 fn open(path: &PathBuf) -> std::io::Result<(File, Vec<Kept>)> {
     let mut file = OpenOptions::new()
         .read(true)
@@ -137,6 +143,7 @@ fn open(path: &PathBuf) -> std::io::Result<(File, Vec<Kept>)> {
     Ok((file, serde_json::from_str(&text).unwrap_or_default()))
 }
 
+#[cfg(unix)]
 fn save(mut file: File, kept: &[Kept]) -> std::io::Result<()> {
     let text = serde_json::to_vec(kept)?;
     file.set_len(0)?;
@@ -144,12 +151,14 @@ fn save(mut file: File, kept: &[Kept]) -> std::io::Result<()> {
     file.write_all(&text)
 }
 
+#[cfg(unix)]
 fn random_id() -> String {
     let mut raw = [0_u8; 5];
     let _ = File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut raw));
     raw.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+#[cfg(unix)]
 fn answer(input: &Value, path: &PathBuf) -> std::io::Result<Value> {
     if input["hook_event_name"] == "PreToolUse" {
         if !has_mark(&input["tool_input"].to_string()) {
@@ -168,10 +177,27 @@ fn answer(input: &Value, path: &PathBuf) -> std::io::Result<Value> {
 }
 
 /// Both events; on any fault the call goes on as if there were no hook.
+#[cfg(unix)]
 pub fn run(input: &Value) -> Value {
     file()
         .and_then(|path| answer(input, &path).ok())
         .unwrap_or_else(|| json!({}))
+}
+
+/// Without a verified ephemeral secret store, do not mint marks or resolve
+/// them. The hook protocol reports no intervention, with an explicit diagnostic
+/// on a relevant event. No secret material is included in the diagnostic.
+#[cfg(not(unix))]
+pub fn run(input: &Value) -> Value {
+    let needs_store = if input["hook_event_name"] == "PreToolUse" {
+        has_mark(&input["tool_input"].to_string())
+    } else {
+        after(input, &mut Vec::new(), &mut String::new) != json!({})
+    };
+    if needs_store {
+        eprintln!("agent-herder: found-keys hook unavailable on this platform (no verified ephemeral secret store)");
+    }
+    json!({})
 }
 
 #[cfg(test)]

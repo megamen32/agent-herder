@@ -1,7 +1,7 @@
 //! Pure FIFO queue decisions over lease entries (no I/O).
 
 use super::types::*;
-use crate::{application::coordination::mailbox_marks::without_code, domain::lease_holder::HolderInfo};
+use crate::{application::coordination::channel::session::split, domain::lease_holder::HolderInfo};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
@@ -13,6 +13,7 @@ pub(super) const OFFER: u64 = 900;
 
 impl Entry {
     /// Entry of a release owner: its harness, host and pid are the holder info.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn for_owner(
         owner: &super::super::project_release_bridge::ReleaseOwner,
         id: String,
@@ -107,7 +108,7 @@ impl Entry {
 /// One holder under two spellings: a mail notice tells its reader an id with a
 /// code (`id~code`), and both stand for the same agent.
 fn same(a: &str, b: &str) -> bool {
-    without_code(a) == without_code(b)
+    split(a).0 == split(b).0
 }
 
 impl Queue {
@@ -133,12 +134,12 @@ impl Queue {
         let mut sessions = HashSet::new();
         if let Some(e) = &self.holder {
             ids.insert(e.queue_id.clone());
-            sessions.insert(without_code(&e.session_id).to_owned());
+            sessions.insert(split(&e.session_id).0.to_owned());
         }
         self.waiting.retain(|e| {
             e.expiry() > now
                 && ids.insert(e.queue_id.clone())
-                && sessions.insert(without_code(&e.session_id).to_owned())
+                && sessions.insert(split(&e.session_id).0.to_owned())
         });
         if self.holder.is_none()
             && let Some(mut e) = self.waiting.pop_front()
@@ -284,4 +285,28 @@ pub fn acquire_op(
     let ttl = ttl.unwrap_or(if until.is_some() { super::hold::TTL } else { 300 });
     let entry = Entry::new(holder.to_owned(), id, ttl, now.as_secs()).patient().until(until);
     Operation::Acquire(info.cloned().map_or(entry.clone(), |i| entry.with_info(i)))
+}
+
+#[cfg(test)]
+mod portable_tests {
+    use super::*;
+
+    #[test]
+    fn notice_spelling_preserves_the_existing_fifo_position() {
+        let mut q = Queue::default();
+        q.run(Operation::Acquire(Entry::new("agent".into(), "first".into(), 300, 10)), 10);
+        q.run(Operation::Acquire(Entry::new("other".into(), "second".into(), 300, 11)), 11);
+        q.run(Operation::Acquire(Entry::new("agent~0123456789abcdef".into(), "retry".into(), 300, 12)), 12);
+        q.reap(&|_| false, 12);
+        let view = q.run(Operation::Status, 12);
+        assert_eq!(view["holder"]["queue_id"], "first");
+        assert_eq!(view["queue"].as_array().unwrap().len(), 1);
+        assert_eq!(view["queue"][0]["queue_id"], "second");
+    }
+
+    #[test]
+    fn invalid_notice_suffix_does_not_alias_a_holder() {
+        assert!(!same("agent", "agent~not-a-code"));
+        assert!(same("agent", "agent~0123456789abcdef"));
+    }
 }

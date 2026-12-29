@@ -108,6 +108,7 @@ fn old_keys_are_forgotten_first() {
     assert!(kept.iter().any(|key| key.value == "v0") && !kept.iter().any(|key| key.value == "v1"));
 }
 
+#[cfg(unix)]
 #[test]
 fn the_file_outlives_the_program_and_is_private() {
     use std::os::unix::fs::PermissionsExt;

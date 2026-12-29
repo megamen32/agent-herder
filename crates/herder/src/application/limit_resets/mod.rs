@@ -7,10 +7,12 @@ mod letters;
 pub mod plan;
 mod reconcile;
 pub mod settings;
+#[cfg(unix)]
 mod tick;
 pub mod usage;
 
 pub use journal::reading;
+#[cfg(unix)]
 pub use tick::{run, spawn};
 
 use serde::{Deserialize, Serialize};
