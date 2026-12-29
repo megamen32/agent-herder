@@ -1,4 +1,4 @@
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 use super::{
     ahap_contract::{AgentSession, Params},
@@ -13,10 +13,14 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{env, io, path::PathBuf, time::Duration};
 mod events;
+#[cfg(unix)]
 mod job;
 mod methods;
+#[cfg(unix)]
 mod observe;
 mod profile;
+#[cfg(any(windows, test))]
+mod read_only;
 mod raw_transcript;
 mod readiness;
 mod rows;
@@ -24,6 +28,7 @@ mod sink;
 mod steer;
 mod watchdog;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+#[cfg(unix)]
 use job::Job;
 const ERR: Fault = Fault {
     code: -32000,
@@ -149,7 +154,9 @@ struct Gateway {
     url: Url,
     token: String,
     http: Client,
+    #[cfg(unix)]
     observe_bin: std::ffi::OsString,
+    #[cfg(unix)]
     cwd: String,
 }
 impl Gateway {
@@ -174,9 +181,11 @@ impl Gateway {
         }
         serde_json::from_slice(&bytes).map_err(|_| ERR)
     }
+    #[cfg(unix)]
     async fn observed(&self, name: &str, args: Value) -> Option<Value> {
         observe::read_tool(&self.observe_bin, name, args).await
     }
+    #[cfg(unix)]
     async fn find(&self, p: &Params, host: &str) -> Reply {
         let data = self
             .post(json!({"op":"find","name":p.name,"cwd":p.cwd}))
@@ -192,6 +201,7 @@ impl Gateway {
     }
     /// TS `sendActiveMessage`: a previously claimed input is receipt-only; otherwise the exact live
     /// turn is checked on the row, then one `steer` post. The input is claimed before the post.
+    #[cfg(unix)]
     async fn steer(&self, id: &str, o: &Value, host: &str, store: &Store) -> Reply {
         let (input, message, expected) = steer::options(o).ok_or(ERR)?;
         let claimed = store.is_claimed(input)?;
@@ -211,6 +221,7 @@ impl Gateway {
             }
         }
     }
+    #[cfg(unix)]
     async fn call(&self, m: &str, p: &Params, host: &str, store: &Store) -> Reply {
         let id = p.id.as_deref().unwrap_or_default();
         let o = p.options.as_ref().unwrap_or(&Value::Null);
@@ -326,7 +337,9 @@ impl Gateway {
 }
 
 // One private, persistent directory per native profile. Never clear an uncertain claim on disconnect.
+#[cfg(unix)]
 struct Store(PathBuf);
+#[cfg(unix)]
 impl Store {
     fn path(&self, input: &str) -> PathBuf {
         self.0.join(URL_SAFE_NO_PAD.encode(Sha256::digest(input)))
@@ -345,6 +358,7 @@ impl Store {
         }
     }
 }
+#[cfg(unix)]
 pub fn serve() -> io::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -421,6 +435,7 @@ pub fn serve() -> io::Result<()> {
 }
 
 /// One thread reads stdin frames into the shared queue; `None` marks EOF.
+#[cfg(unix)]
 fn pump_stdin(tx: sink::Tx) {
     std::thread::spawn(move || {
         for frame in stdio::frames(io::stdin().lock()) {
@@ -430,4 +445,46 @@ fn pump_stdin(tx: sink::Tx) {
         }
         let _ = tx.send(None);
     });
+}
+
+/// Windows intentionally offers only authenticated gateway reads. The local
+/// CLI job has Unix process-group ownership and cleanup semantics; do not
+/// pretend Child::kill is an equivalent Windows execution backend.
+#[cfg(windows)]
+pub fn serve() -> io::Result<()> {
+    if !matches!(env::var("HERMES_AHAP_MODE").as_deref(), Ok("gateway")) {
+        return Err(io::Error::new(io::ErrorKind::Unsupported,
+            "Windows Hermes supports gateway reads only; local job ownership is not available"));
+    }
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let host = env::var("HERDER_HOST_ID").unwrap_or_else(|_| "local".into());
+    let raw = env::var("AGENT_RESUME_HERMES_ENDPOINT")
+        .unwrap_or_else(|_| "http://127.0.0.1:18791".into());
+    let gateway = Gateway {
+        url: endpoint(&raw).map_err(|_| io::ErrorKind::InvalidInput)?,
+        token: env::var("AGENT_RESUME_HERMES_TOKEN").ok()
+            .filter(|s| !s.trim().is_empty()).ok_or(io::ErrorKind::PermissionDenied)?,
+        http: Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never()).timeout(Duration::from_secs(3))
+            .build().map_err(io::Error::other)?,
+    };
+    let names = read_only::advertised();
+    let profile = Profile::new("hermes", &names).unwrap();
+    // No claim store, launcher capability, event/job lifecycle, subprocess or
+    // write method on this route. Unknown methods fail the profile/plan.
+    let mode = Delivery::from_setting(env::var("AHAP_EVENT_DELIVERY").ok().as_deref());
+    let handle = rt.handle().clone();
+    rt.block_on(async move {
+        tokio::task::spawn_blocking(move || {
+            serve_stream(&profile, mode, stdio::frames(io::stdin().lock()), io::stdout().lock(), |c| {
+                let method = c.method();
+                Observation::Reply(match method {
+                    "init" => Ok(Value::Null),
+                    "listModels" => Ok(json!(methods::models(env::var("HERMES_HEALTH_MODEL").ok().as_deref()))),
+                    _ => handle.block_on(read_only::call(method, &c.params, &host,
+                        |body| gateway.post(body))),
+                })
+            })
+        }).await?
+    })
 }
