@@ -1,10 +1,10 @@
 //! Central owner inbox. Ordinary requests stay in their protected Notice
-//! resolution protocol; workflow and typed Codex input use exact native routes.
+//! resolution protocol; workflow and typed Codex/Claude input use exact native routes.
 use super::{Error, Panel, error};
 use axum::{Json, Router, extract::State, http::StatusCode, routing::{get, post}};
 use serde::Deserialize;
 use serde_json::{Value,json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap,BTreeSet};
 
 fn workflow_rows(runs: &Value) -> Option<Vec<Value>> {
     let rows = runs["runs"].as_array()?;
@@ -36,8 +36,11 @@ pub(super) async fn pending(panel: &Panel) -> Result<Value, Error> {
     let codex = futures_util::future::join_all(sources.iter().filter(|source|source.harness=="codex").map(|source| async move {
         source.server.panel_codex_questions(source.instance.clone(),source.host.clone(),source.harness.clone()).await
     }));
+    let claude = futures_util::future::join_all(sources.iter().filter(|source|source.harness=="claude").map(|source| async move {
+        (source.host.clone(),source.server.panel_claude_questions(source.instance.clone(),source.host.clone(),source.harness.clone()).await)
+    }));
     let workflows = panel.call("workflow_runs",json!({"state":"waiting","limit":500}));
-    let (ordinary,workflows,codex) = tokio::join!(ordinary,workflows,codex);
+    let (ordinary,workflows,codex,claude) = tokio::join!(ordinary,workflows,codex,claude);
     let mut partial = false;
     let mut items = BTreeMap::new();
     let mut insert = |row:Value| {
@@ -80,6 +83,22 @@ pub(super) async fn pending(panel: &Panel) -> Result<Value, Error> {
             if let Some(item)=codex_row(row) {insert(item);} else {partial=true;}
         }
     }
+    // Reject duplicate Claude question IDs rather than silently choosing a
+    // different owner source. The native ID binds the registered target.
+    let mut claude_items=BTreeMap::new();
+    let mut ambiguous=BTreeSet::new();
+    for (host,result) in claude {
+        let Some(data)=result.filter(|r|r.is_error!=Some(true)).and_then(|r|r.structured_content) else {partial=true;continue;};
+        if data["partial"]==true {partial=true;}
+        let Some(rows)=data["questions"].as_array() else {partial=true;continue;};
+        for row in rows {
+            if let Some(item)=claude_row(row,&host) {
+                let id=item["id"].as_str().unwrap().to_owned();
+                if claude_items.insert(id.clone(),item).is_some() {ambiguous.insert(id);partial=true;}
+            } else {partial=true;}
+        }
+    }
+    for (id,item) in claude_items {if !ambiguous.contains(&id) {insert(item);}}
     Ok(json!({"questions":items.into_values().collect::<Vec<_>>(),"partial":partial}))
 }
 
@@ -132,6 +151,68 @@ async fn codex_answer(State(panel):State<Panel>,Json(answer):Json<CodexAnswer>)-
     else {Ok((StatusCode::ACCEPTED,Json(json!({"ok":false,"status":"submitted_unconfirmed"}))))}
 }
 
+fn valid_claude_id(id:&str)->bool {
+    id.strip_prefix("claude:").is_some_and(|v|v.len()==64&&v.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')))
+}
+fn bounded(value:&str,limit:usize)->bool {
+    !value.trim().is_empty() && value.len()<=limit && !value.chars().any(char::is_control)
+}
+fn field_id(value:&str)->bool {
+    bounded(value,256)&&!matches!(value,"__proto__"|"constructor"|"prototype")
+}
+fn claude_row(row:&Value,expected_host:&str)->Option<Value> {
+    let id=row["id"].as_str().filter(|id|valid_claude_id(id))?;
+    if row["source"]!="claude"||row["kind"]!="user"||row["status"]!="pending"||row["read_only"]!=false||
+        row["session"]["harness"]!="claude" {return None;}
+    let host=row["session"]["hostId"].as_str().filter(|h|*h==expected_host&&bounded(h,512))?;
+    let native=row["session"]["nativeSessionId"].as_str().filter(|s|bounded(s,512))?;
+    let fields=row["fields"].as_array()?;
+    if fields.is_empty()||fields.len()>32 {return None;}
+    let mut seen=BTreeSet::new();
+    let mut projected=Vec::new();
+    for field in fields {
+        let fid=field["id"].as_str().filter(|s|field_id(s))?;
+        let question=field["question"].as_str().filter(|s|!s.trim().is_empty()&&s.len()<=16384)?;
+        if !seen.insert(fid)||field["allow_free_text"]!=false {return None;}
+        let multi=field["multi_select"].as_bool()?;
+        let options=field["options"].as_array()?.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?;
+        if options.is_empty()||options.len()>64||options.iter().any(|s|!bounded(s,4096))||
+            options.iter().copied().collect::<BTreeSet<_>>().len()!=options.len() {return None;}
+        projected.push(json!({"id":fid,"question":question,"options":options,"allow_free_text":false,"multi_select":multi}));
+    }
+    Some(json!({"id":id,"kind":"user","source":"claude","status":"pending","read_only":false,
+        "session":{"hostId":host,"harness":"claude","nativeSessionId":native},"fields":projected}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClaudeAnswer {id:String,session:CodexSession,answers:BTreeMap<String,Vec<String>>}
+async fn claude_answer(State(panel):State<Panel>,Json(answer):Json<ClaudeAnswer>)->Result<(StatusCode,Json<Value>),Error> {
+    let ClaudeAnswer{id,session:CodexSession{host_id,harness,native_session_id},answers}=answer;
+    if !valid_claude_id(&id)||harness!="claude"||!bounded(&host_id,512)||!bounded(&native_session_id,512)||
+        answers.is_empty()||answers.len()>32||answers.iter().any(|(key,values)|
+            !field_id(key)||values.is_empty()||values.len()>64||values.iter().any(|v|!bounded(v,4096))||
+            values.iter().collect::<BTreeSet<_>>().len()!=values.len()) {
+        return Err(error(StatusCode::BAD_REQUEST,"invalid_claude_question_answer"));
+    }
+    // Same exact owner registry as Codex; never accept instance/session refs
+    // supplied by the UI. Native dispatcher re-reads the exact pending ID
+    // and validates the whole option selection before any provider effect.
+    let (panel,mapping)=panel.target(&harness,Some(&host_id),&native_session_id).await
+        .map_err(|_|error(StatusCode::CONFLICT,"claude_question_unavailable"))?;
+    let (Some(session_ref),Some(instance_ref))=(mapping["session_ref"].as_str(),mapping["owner"]["instance_ref"].as_str()) else {
+        return Err(error(StatusCode::CONFLICT,"claude_question_unavailable"));
+    };
+    let result=panel.server.now().panel_claude_answer(instance_ref.into(),host_id,harness,session_ref.into(),native_session_id,id,answers).await;
+    let Some(result)=result else {return Ok((StatusCode::ACCEPTED,Json(json!({"ok":false,"status":"submitted_unconfirmed"}))));};
+    let data=result.structured_content.unwrap_or_default();
+    if result.is_error==Some(true) {
+        return Err(error(StatusCode::CONFLICT,data["code"].as_str().unwrap_or("claude_question_unavailable")));
+    }
+    if data["status"]=="resolved" {Ok((StatusCode::OK,Json(json!({"ok":true,"status":"resolved"}))))}
+    else {Ok((StatusCode::ACCEPTED,Json(json!({"ok":false,"status":"submitted_unconfirmed"}))))}
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Answer { run_id:String, question_id:String, text:String }
@@ -152,7 +233,7 @@ async fn answer(State(panel):State<Panel>,Json(answer):Json<Answer>) -> Result<J
     Ok(Json(json!({"ok":true})))
 }
 pub(super) fn routes()->Router<Panel> {
-    Router::new().route("/api/human-questions",get(read)).route("/api/human-questions/answer",post(answer)).route("/api/human-questions/codex-answer",post(codex_answer))
+    Router::new().route("/api/human-questions",get(read)).route("/api/human-questions/answer",post(answer)).route("/api/human-questions/codex-answer",post(codex_answer)).route("/api/human-questions/claude-answer",post(claude_answer))
 }
 
 #[cfg(test)]
@@ -181,5 +262,115 @@ mod tests {
         assert_eq!(answer_arguments(Answer{run_id:"r".into(),question_id:"q1".into(),text:"A".into()}).unwrap(),
             json!({"run_id":"r","question_id":"q1","text":"A"}));
         assert!(serde_json::from_value::<Answer>(json!({"run_id":"r","question_id":"q1","text":"A","kind":"secret"})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod claude_http_tests {
+    use super::*;
+    use herder::{
+        application::scoped_stop::{ScopedAuthority,mcp_task_server::ScopedTaskServer},
+        auth::identity::{Caller,ConnectionIdentity,PrincipalId,VerifiedPrincipal},
+        mcp::{catalog,transport::{ApplicationFuture,ApplicationPort}},
+    };
+    use rmcp::model::CallToolResult;
+    use std::sync::{Arc,atomic::{AtomicUsize,Ordering},Mutex};
+
+    fn question_id(letter:char)->String {format!("claude:{}",letter.to_string().repeat(64))}
+    fn card(id:&str,host:&str)->Value {
+        json!({"id":id,"kind":"user","source":"claude","status":"pending","read_only":false,
+            "session":{"hostId":host,"harness":"claude","nativeSessionId":"fixture-session"},
+            "fields":[{"id":"one","question":"Which?","options":["A","B"],"allow_free_text":false,"multi_select":false},
+                {"id":"many","question":"Which items?","options":["X","Y","Z"],"allow_free_text":false,"multi_select":true}],
+            "internal_secret":"must not escape"})
+    }
+    struct ClaudeOwner {answers:AtomicUsize, effects:AtomicUsize, closed:Mutex<BTreeSet<String>>}
+    impl ApplicationPort for ClaudeOwner {
+        fn call<'a>(&'a self,identity:&'a ConnectionIdentity,request:catalog::Request)->ApplicationFuture<'a>{
+            Box::pin(async move {
+                assert!(matches!(identity.caller(),Caller::Principal(p) if p.id.0=="fixture-owner"));
+                match request {
+                    catalog::Request::Session(catalog::Session::Resolve{harness,native_session_id,node_ref})=>{
+                        if harness!="claude"||native_session_id!="fixture-session"||node_ref.as_deref()!=Some("fixture-host"){
+                            return Some(CallToolResult::structured_error(json!({"code":"native_session_not_registered","effect":"none"})));
+                        }
+                        Some(CallToolResult::structured(json!({"session_ref":"session:fixture","owner":{
+                            "instance_ref":"fixture-instance","node_ref":"fixture-host","harness":"claude","native_session_id":"fixture-session"}})))
+                    }
+                    catalog::Request::HumanRequest(catalog::HumanRequest::ListForPanel{..})=>
+                        Some(CallToolResult::structured(json!({"questions":[],"partial":false}))),
+                    catalog::Request::Workflow(catalog::Workflow::Runs{..})=>
+                        Some(CallToolResult::structured(json!({"runs":[]}))),
+                    catalog::Request::HumanRequest(catalog::HumanRequest::ClaudeListForPanel{instance_ref,host_id,harness})=>{
+                        assert_eq!((instance_ref.as_str(),host_id.as_str(),harness.as_str()),("fixture-instance","fixture-host","claude"));
+                        let closed=self.closed.lock().unwrap();
+                        let mut cards=vec![card(&question_id('f'),"foreign-host")];
+                        for id in [question_id('a'),question_id('b')] {
+                            if !closed.contains(&id) {cards.push(card(&id,"fixture-host"));}
+                        }
+                        Some(CallToolResult::structured(json!({"questions":cards,"partial":false})))
+                    }
+                    catalog::Request::HumanRequest(catalog::HumanRequest::ClaudeAnswerForPanel{
+                        instance_ref,host_id,harness,session_ref,native_session_id,id,answers
+                    })=>{
+                        assert_eq!((instance_ref.as_str(),host_id.as_str(),harness.as_str(),session_ref.as_str(),native_session_id.as_str()),
+                            ("fixture-instance","fixture-host","claude","session:fixture","fixture-session"));
+                        self.answers.fetch_add(1,Ordering::SeqCst);
+                        let expected=BTreeMap::from([("one".to_owned(),vec!["B".to_owned()]),("many".to_owned(),vec!["X".to_owned(),"Z".to_owned()])]);
+                        let mut closed=self.closed.lock().unwrap();
+                        if answers!=expected || ![question_id('a'),question_id('b')].contains(&id) || !closed.insert(id.clone()) {
+                            return Some(CallToolResult::structured_error(json!({"code":"claude_question_stale_or_denied","effect":"none"})));
+                        }
+                        self.effects.fetch_add(1,Ordering::SeqCst);
+                        Some(CallToolResult::structured(json!({"status":if id==question_id('a'){"resolved"}else{"submitted_unconfirmed"}})))
+                    }
+                    other=>panic!("unexpected request {other:?}"),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn actual_claude_inbox_route_exact_owner_structured_answer_and_replay() {
+        let dir=tempfile::tempdir().unwrap();
+        let authority=Arc::new(ScopedAuthority::new(dir.path().join("db"),dir.path().join("gate"),"fixture".into()).unwrap());
+        let fixture=Arc::new(ClaudeOwner{answers:AtomicUsize::new(0),effects:AtomicUsize::new(0),closed:Mutex::new(BTreeSet::new())});
+        let owner=Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal{id:PrincipalId("fixture-owner".into())}),None),vec![],authority,fixture.clone()));
+        let panel=Panel{sources:crate::panel::fixed_sources(vec![crate::panel::Source::new("fixture-instance","fixture-host","claude",owner.clone())]),server:owner.into(),harness:"claude".into(),host:"fixture-host".into()};
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base=format!("http://{}",listener.local_addr().unwrap());
+        let server=tokio::spawn(async move {axum::serve(listener,crate::panel::routes(panel,None,false,false)).await.unwrap()});
+        let client=reqwest::Client::builder().no_proxy().build().unwrap();
+        let read=||client.get(format!("{base}/api/human-questions"));
+        let listing=read().send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+        let rows=listing["questions"].as_array().unwrap();
+        assert_eq!(rows.len(),2);
+        assert_eq!(listing["partial"],true); // foreign row rejected, not silently accepted
+        assert!(rows.iter().all(|r|r["session"]["hostId"]=="fixture-host"&&r.get("internal_secret").is_none()));
+        assert_eq!(rows[0]["fields"][1]["multi_select"],true);
+        assert_eq!(fixture.effects.load(Ordering::SeqCst),0);
+        let payload=|id:String,host:&str|json!({"id":id,"session":{"hostId":host,"harness":"claude","nativeSessionId":"fixture-session"},
+            "answers":{"one":["B"],"many":["X","Z"]}});
+        let url=format!("{base}/api/human-questions/claude-answer");
+        let foreign=client.post(&url).json(&payload(question_id('a'),"foreign-host")).send().await.unwrap();
+        assert_eq!(foreign.status(),reqwest::StatusCode::CONFLICT);
+        assert_eq!(fixture.answers.load(Ordering::SeqCst),0);
+        let duplicate=json!({"id":question_id('a'),"session":{"hostId":"fixture-host","harness":"claude","nativeSessionId":"fixture-session"},
+            "answers":{"one":["B"],"many":["X","X"]}});
+        assert_eq!(client.post(&url).json(&duplicate).send().await.unwrap().status(),reqwest::StatusCode::BAD_REQUEST);
+        assert_eq!(fixture.answers.load(Ordering::SeqCst),0);
+        let reply=client.post(&url).json(&payload(question_id('a'),"fixture-host")).send().await.unwrap();
+        assert_eq!(reply.status(),reqwest::StatusCode::OK);
+        assert_eq!(reply.json::<Value>().await.unwrap(),json!({"ok":true,"status":"resolved"}));
+        let replay=client.post(&url).json(&payload(question_id('a'),"fixture-host")).send().await.unwrap();
+        assert_eq!(replay.status(),reqwest::StatusCode::CONFLICT);
+        assert_eq!(fixture.effects.load(Ordering::SeqCst),1);
+        let unconfirmed=client.post(&url).json(&payload(question_id('b'),"fixture-host")).send().await.unwrap();
+        assert_eq!(unconfirmed.status(),reqwest::StatusCode::ACCEPTED);
+        assert_eq!(unconfirmed.json::<Value>().await.unwrap(),json!({"ok":false,"status":"submitted_unconfirmed"}));
+        assert_eq!(fixture.effects.load(Ordering::SeqCst),2);
+        let after=read().send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+        assert!(after["questions"].as_array().unwrap().is_empty());
+        server.abort();
     }
 }
