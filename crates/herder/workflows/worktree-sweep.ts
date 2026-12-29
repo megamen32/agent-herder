@@ -20,6 +20,7 @@ export type Row = {
 export type Verdict = { act: "drop" | "save" | "keep"; why: string };
 export type Work = { ref: string; commit: string; common: string; folder: string; remote: boolean; path: string; branch: string; tries?: number };
 export type Judged = { ref: string; verdict: "useful" | "useless" | "unclear"; title: string; purpose: string; done: string; missing: string; secrets: boolean };
+export type Told = { work: Work; said: Judged };
 type Kept = { [path: string]: { until: number; why: string } };
 
 // Pure: what happens to one quiet worktree. "save" first writes its state into git.
@@ -41,7 +42,8 @@ export function decide(row: Row): Verdict {
 export const lookAgain = (why: string, time: number) => time + (["in use", "still in work"].includes(why) ? day : 3 * day);
 export const waiting = (kept: Kept, time: number): Kept => Object.fromEntries(Object.entries(kept).filter(([, one]) => one.until > time));
 
-const perAsk = 6; // works of one repository read in one chat
+const perAsk = 6;    // works of one repository read in one chat
+const perLetter = 8; // works in one item; its text may have 16 KiB
 const route = [
   { instance: "opencode-noticeplace-local", model: "opencodex/gpt-6-luna", retries: 2 },
   { instance: "claude-code-local", model: "haiku", retries: 2 },
@@ -76,13 +78,21 @@ export function sort(works: Work[], answers: Judged[]) {
     useless: read.filter(one => one.said.verdict === "useless").map(one => ({ ref: one.work.ref, proof: one.said.done })) };
 }
 
-// Pure: the item the coordinator of the project finds among its own when it begins to work.
-export const itemText = (told: { work: Work; said: Judged; pushed: boolean }[]) => `Unfinished work that agents left in worktrees of this project. The folders are gone, the work is safe. Decide for each: hand it out as an item of its own, put it off with a date, or say why it is not needed.
+// Pure: the project whose coordinator hears now: at most one item a day each, the longest waiting first.
+export function nextLetter(ready: Told[], last: { [folder: string]: number }, time: number): Told[] {
+  const folder = ready.find(one => (last[one.work.folder] ?? 0) <= time - day)?.work.folder;
+  return ready.filter(one => one.work.folder === folder).slice(0, perLetter);
+}
 
-${told.map(({ work, said, pushed }) => `${said.title} (${said.verdict})
-  For: ${said.purpose}
-  Done: ${said.done}
-  Missing: ${said.missing || "nothing named"}
+const cut = (text: string) => text.length > 400 ? `${text.slice(0, 400)}…` : text;
+
+// Pure: the item the coordinator of the project finds among its own when it begins to work.
+export const itemText = (told: (Told & { pushed: boolean })[]) => `Unfinished work that agents left in worktrees of this project. The folders are gone, the work is safe. Decide for each: hand it out as an item of its own, put it off with a date, or say why it is not needed.
+
+${told.map(({ work, said, pushed }) => `${cut(said.title)} (${said.verdict})
+  For: ${cut(said.purpose)}
+  Done: ${cut(said.done)}
+  Missing: ${cut(said.missing) || "nothing named"}
   Where: ${pushed ? `branch leftover/${slug(work)} on origin` : `only on server-100, ${work.folder}, commit ${work.commit}${said.secrets ? "; not pushed, look for secrets first" : ""}`}`).join("\n\n")}`;
 
 // Facts and effects. `scan` changes nothing; `drop` looks once more before it removes one worktree.
@@ -399,25 +409,41 @@ export default async function main(args: { preview?: boolean; repos?: string[]; 
 
   // One chat a run: the queue is kept, nothing waits for it.
   const works = nextBatch(queue);
-  if (!works.length) return swept;
-  let answers: Judged[] = [], told: unknown;
-  try {
-    answers = (await ask<{ works: Judged[] }>(question(works), { route: route.map(place => ({ ...place, cwd: works[0].folder })), schema, maxMs: 2 * hour, questions: false })).works;
-  } catch (error) { told = message(error); }
-  const { again, tell, useless } = sort(works, answers);
-  if (tell.length) { // needsOwner without a question is for the coordinator of the project alone
-    const ready: { work: Work; said: Judged; pushed: boolean }[] = [];
-    for (const one of tell) {
-      let pushed = false;
-      if (one.work.remote && !one.said.secrets) try { pushed = (await python("push", { common: one.work.common, commit: one.work.commit, name: slug(one.work) })).pushed; } catch { /* the item names the commit instead */ }
-      ready.push({ ...one, pushed });
-    }
-    const topic = works[0].folder.split("/").pop()!;
-    told = await retry(3, () => herder("goal_set", { me: "worktree-sweep", topic, cwd: works[0].folder, id: `leftover-${Math.floor(start / 1000)}`, state: "open", gain: "owner",
-      needsOwner: true, text: itemText(ready), check: "Every work above has an item, a date to come back to it, or a reason why it is not needed." })).then(() => `item in ${topic}`);
+  let useless: unknown[] = [], failed: string | undefined;
+  if (works.length) {
+    let answers: Judged[] = [];
+    try {
+      answers = (await ask<{ works: Judged[] }>(question(works), { route: route.map(place => ({ ...place, cwd: works[0].folder })), schema, maxMs: 2 * hour, questions: false })).works;
+    } catch (error) { failed = message(error); }
+    const sorted = sort(works, answers), read = works.map(work => work.ref);
+    useless = sorted.useless;
+    // First noted as read, then taken from the queue: a run that breaks off between the two loses nothing.
+    const ready: Told[] = await state.get("ready") ?? [];
+    await state.set("ready", [...ready.filter(one => !read.includes(one.work.ref)), ...sorted.tell]);
+    queue = [...queue.filter(work => !read.includes(work.ref)), ...sorted.again];
+    await state.set("works", queue);
   }
-  // Written last: a run that broke off before the item asks again instead of losing the work.
-  const read = works.map(work => work.ref);
-  await state.set("works", [...queue.filter(work => !read.includes(work.ref)), ...again]);
-  return { ...swept, works: { read: read.length - again.length, waiting: queue.length - read.length + again.length, useless, told } };
+  const told = await letter(start);
+  return { ...swept, works: { waiting: queue.length, useless, failed, told } };
+}
+
+// Whoever begins to work on a project finds the work as an item: needsOwner without a question is for its coordinator alone.
+async function letter(start: number) {
+  const ready: Told[] = await state.get("ready") ?? [], last: { [folder: string]: number } = await state.get("last") ?? {};
+  const told = nextLetter(ready, last, start);
+  if (!told.length) return null;
+  const folder = told[0].work.folder, topic = folder.split("/").pop()!;
+  const text: (Told & { pushed: boolean })[] = [];
+  for (const one of told) {
+    let pushed = false;
+    if (one.work.remote && !one.said.secrets) try { pushed = (await python("push", { common: one.work.common, commit: one.work.commit, name: slug(one.work) })).pushed; } catch { /* the item names the commit instead */ }
+    text.push({ ...one, pushed });
+  }
+  try {
+    await retry(3, () => herder("goal_set", { me: "worktree-sweep", topic, cwd: folder, id: `leftover-${Math.floor(start / 1000)}`, state: "open", gain: "owner", needsOwner: true,
+      text: itemText(text), check: "Every work above has an item, a date to come back to it, or a reason why it is not needed." }));
+  } catch (error) { return `failed: ${message(error)}`; }
+  await state.set("ready", ready.filter(one => !told.includes(one)));
+  await state.set("last", { ...last, [folder]: start });
+  return `${told.length} in ${topic}`;
 }

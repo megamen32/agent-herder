@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
-import main, { decide, itemText, lookAgain, nextBatch, question, slug, sort, tool, waiting, type Judged, type Row, type Work } from "../crates/herder/workflows/worktree-sweep.js";
+import main, { decide, itemText, lookAgain, nextBatch, nextLetter, question, slug, sort, tool, waiting, type Judged, type Row, type Work } from "../crates/herder/workflows/worktree-sweep.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -49,6 +49,14 @@ test("useful and unclear work is told, useless only noted, an unread one is aske
   expect(said.tell.map(one => [one.work.branch, one.said.verdict])).toEqual([["a", "useful"], ["d", "unclear"]]);
   expect(said.useless).toEqual([{ ref: b.ref, proof: "d" }]);
   expect(said.again).toEqual([{ ...c, tries: 1 }]);
+});
+
+test("a coordinator hears once a day, the next project meanwhile", () => {
+  const told = (name: string, more: Partial<Work> = {}) => ({ work: work(name, more), said: judged(work(name), "useful") });
+  const ready = [told("a"), told("q", { folder: "/h/q" }), ...Array.from({ length: 9 }, (_, n) => told(`b${n}`))], time = 5 * day;
+  expect(nextLetter(ready, {}, time)).toHaveLength(8);
+  expect(nextLetter(ready, { "/h/p": time - hour }, time).map(one => one.work.branch)).toEqual(["q"]);
+  expect(nextLetter(ready, { "/h/p": time - hour, "/h/q": time }, time)).toEqual([]);
 });
 
 test("the item says where the work is, and that a secret kept it from GitHub", () => {
@@ -158,7 +166,8 @@ test("work that main has already is not read again, and a silent model loses not
     const said = await main() as any;
     expect([existsSync(empty), existsSync(left), Object.keys(said.saved)]).toEqual([false, false, [left]]);
     expect(w.git(w.repo, "ls-tree", "-r", "--name-only", said.saved[left]).split("\n")).toEqual([".gitignore", "a new.txt", "a.txt", "c.txt", "gone.txt"]);
-    w.saved.set("works", []); w.asked.length = 0;
+    for (const name of ["works", "ready"]) w.saved.set(name, []);
+    w.saved.set("last", {}); w.items.length = 0; w.asked.length = 0;
 
     const lost = w.add("lost");
     writeFileSync(join(lost, "d.txt"), "d\n"); w.age(join(w.home, "w"));
