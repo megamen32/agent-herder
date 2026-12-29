@@ -11,6 +11,8 @@ pub mod native_stream;
 #[cfg(unix)]
 #[path = "worker/owner_ipc.rs"]
 pub mod owner_ipc;
+#[path = "worker/owner_binding.rs"]
+pub mod owner_binding;
 mod span;
 mod times;
 mod web;

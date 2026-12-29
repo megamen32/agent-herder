@@ -90,6 +90,18 @@ fn snapshot(dir: &Path) -> io::Result<Value> {
 }
 
 pub(super) fn serve() -> io::Result<()> {
+    use super::owner_binding::{OwnerLaunchBinding,OWNER_BINDING_ENV};
+    let metadata=env::var(OWNER_BINDING_ENV).ok();
+    let launch_args=env::args().skip(1).collect::<Vec<_>>();
+    let question_owner=match OwnerLaunchBinding::from_launch(metadata.as_deref(),&launch_args){
+        Ok(binding)=>binding,
+        Err(_)=>{
+            // A mismatch disables metadata propagation, not ordinary
+            // worker execution. No fallback owner identity is invented.
+            crate::adapters::chatgpt::diag_emit("Claude question owner binding unavailable");
+            None
+        }
+    };
     let root = env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute() && p.is_dir())
@@ -127,7 +139,7 @@ pub(super) fn serve() -> io::Result<()> {
     .with_launcher_caps(&["quotaFallback", "statusFromSession", "modelAtCreate"])
     .with_delivery_modes(&["queue"]);
     stdio::serve(&profile, io::stdin().lock(), io::stdout().lock(), |call| {
-        invoke(&root, call).map_err(|_| Fault {
+        invoke(&root, call,question_owner.as_ref()).map_err(|_| Fault {
             code: -32000,
             message: "Claude worker state unavailable",
             data: None,
@@ -135,7 +147,7 @@ pub(super) fn serve() -> io::Result<()> {
     })
 }
 
-fn invoke(root: &Path, call: &Call) -> io::Result<Value> {
+fn invoke(root: &Path, call: &Call,question_owner:Option<&super::owner_binding::OwnerLaunchBinding>) -> io::Result<Value> {
     let opts = call.params.options.as_ref().unwrap_or(&Value::Null);
     let id = call.params.id.as_deref().unwrap_or_default();
     match call.method() {
@@ -203,7 +215,7 @@ fn invoke(root: &Path, call: &Call) -> io::Result<Value> {
             )?;
             Ok(json!({"ok":true}))
         }
-        "sendMessage" => send_with(&dir, id, opts, env::current_exe),
+        "sendMessage" => send_with(&dir, id, opts, env::current_exe,question_owner),
         _ => Ok(json!({"ok":false,"error":"No running turn"})),
     }
 }
@@ -213,6 +225,7 @@ fn send_with(
     id: &str,
     opts: &Value,
     executable: impl FnOnce() -> io::Result<PathBuf>,
+    question_owner:Option<&super::owner_binding::OwnerLaunchBinding>,
 ) -> io::Result<Value> {
     let guard = lock(dir)?;
     let acquired = guard.try_lock().is_ok();
@@ -268,6 +281,10 @@ fn send_with(
     // The helper inherits the locked file on stdin. No pipes to the runner survive exec.
     let mut cmd = Command::new(executable()?);
     crate::child_env::strip_owner_credentials(&mut cmd);
+    cmd.env_remove(super::owner_binding::OWNER_BINDING_ENV);
+    if let Some(binding)=question_owner{
+        binding.forward_to_detached(&mut cmd).map_err(io::Error::other)?;
+    }
     cmd.args(env::args_os().skip(1))
         .env(TASK, id)
         .process_group(0)
@@ -303,7 +320,8 @@ fn failed_writes_and_launches_leave_no_admission() {
                 &dir,
                 "test",
                 &json!({"message":"test","inputId":"once"}),
-                || Ok(dir.join("missing"))
+                || Ok(dir.join("missing")),
+                None,
             )
             .is_err()
         );
@@ -320,4 +338,40 @@ fn session_paths() {
     ] {
         assert_eq!(valid_id(s), ok);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn detached_worker_receives_only_validated_owner_metadata_on_actual_spawn() {
+    use crate::{adapters::claude::owner_binding::{install_verified_owner_metadata,OwnerLaunchBinding,OWNER_BINDING_ENV},
+        auth::identity::{PrincipalId,VerifiedPrincipal},domain::address::{InstanceRef,NodeRef}};
+    use std::os::unix::fs::PermissionsExt;
+    let root=tempfile::tempdir().unwrap();
+    let dir=root.path().join("worker");
+    let original=json!({"info":{"status":"idle"},"messages":[]});
+    create_dir_with(&dir,|path|atomic(path,&original)).unwrap();
+    let exe=root.path().join("fake-worker");
+    // Actual detached process, but only a local fixture writing the reserved
+    // metadata. It never starts Claude or connects to an API.
+    fs::write(&exe,format!(r#"#!/usr/bin/python3
+import os,pathlib,signal
+signal.alarm(5)
+pathlib.Path(__file__).with_name("observed").write_text(os.environ.get("{}", "missing"))
+"#,OWNER_BINDING_ENV)).unwrap();
+    fs::set_permissions(&exe,fs::Permissions::from_mode(0o700)).unwrap();
+    let instance=InstanceRef{node:NodeRef("fixture-host".into()),instance_id:"fixture-instance".into()};
+    let verified=VerifiedPrincipal{id:PrincipalId("fixture-principal".into())};
+    let mut metadata=vec![(OWNER_BINDING_ENV.into(),"profile-spoof".into())];
+    install_verified_owner_metadata(&mut metadata,Some(&verified),&instance,true).unwrap();
+    let launch_args=["--harness","claude","--node","fixture-host","--instance","fixture-instance"].map(str::to_owned);
+    let binding=OwnerLaunchBinding::from_launch(Some(&metadata[0].1),&launch_args).unwrap().unwrap();
+    send_with(&dir,"fixture",&json!({"message":"fixture","inputId":"fixture"}),
+        ||Ok(exe.clone()),Some(&binding)).unwrap();
+    // The existing inherited ownership lock is our completion witness, not a
+    // time sleep or a guess based on an output file appearing.
+    let finished=lock(&dir).unwrap();
+    finished.lock().unwrap();
+    let observed=fs::read_to_string(root.path().join("observed")).unwrap();
+    assert_eq!(observed,metadata[0].1);
+    assert!(!observed.contains("profile-spoof"));
 }

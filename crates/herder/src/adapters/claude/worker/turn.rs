@@ -110,6 +110,8 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
     crate::child_env::strip_owner_credentials(&mut command);
     for key in [
         TASK,
+        super::super::owner_binding::OWNER_BINDING_ENV,
+        "HERDER_CLAUDE_QUESTION_IPC_FD",
         "ANTHROPIC_BASE_URL",
         "ANTHROPIC_AUTH_TOKEN",
         "ANTHROPIC_API_KEY",
