@@ -1,0 +1,101 @@
+# Native Windows process port: invariant and staged acceptance
+
+Baseline: public main 1fe64d21ddd6c81e02a452802d477f2d1362fd4b.
+Windows is not currently a supported execution backend. This directory
+contains a native process-identity prerequisite, not a claim that the
+cabinet or its authority can currently run on Windows.
+
+## Existing execution boundary
+
+- process/mod.rs selects Linux or Darwin only. It delegates capture, observe,
+  supervision, owned scope, descendants, signals, reaping, completion evidence,
+  empty scope proof, boot changes and optional worker launch.
+- process/types.rs persists node/boot/PID/kernel-birth and a tagged-by-shape
+  LinuxCgroup or DarwinCoalition scope. Older receipts must remain readable.
+- process/storage/store_launch.rs records admission before launch and uses
+  Unix pre_exec/setsid on direct launch. Worker supervise.rs records the
+  actual child after spawn, matches exact identities, reaps and signals.
+- process/storage/store_query.rs and remote_deadline/watchdog.rs use real
+  scope/boot evidence to resolve a lost supervisor, never just a PID list.
+- native_spawn.rs uses UnixStream, FD passing, raw exit status; native_io.rs
+  and storage/scratch also depend on Unix ownership/locking boundaries.
+- application/scoped_stop.rs deliberately rejects other platforms at compile
+  time. The authority must be ported with its invariants, not removed.
+
+## Stage A: handle observation
+
+identity.rs uses documented OpenProcess, GetProcessTimes, and
+WaitForSingleObject on the same owned handle. No write/termination access.
+PID zero, access denial, failed reads or waits are not successful absence.
+Tests exercise a live current process, mismatched birth/PID, and the retained
+handle of a disposable child after it exits. Run on a native Windows runner:
+
+    rustc --edition 2024 --test crates/herder/src/process/windows/identity.rs -o identity-tests.exe
+    .\identity-tests.exe
+
+FILETIME is only the birth part of the durable identity. A kernel boot
+generation or equally strong persisted identity contract must be validated
+on minimum supported Windows; GetTickCount64 subtracted from a wall clock is
+not such proof. Do not connect this module as a complete backend until then.
+Reopening a missing/inaccessible process is not sufficient to certify an
+execution or job absent.
+
+## Stage B: supervised scope and crash proof
+
+Target Windows 10/11 x64 first. Use native named Job Objects with no
+breakaway. The owning supervisor must retain exact job handles and a
+private unique name, reject an already-existing job rather than adopt it,
+and use an owner-only security descriptor. Kernel job association at process
+creation via STARTUPINFOEX / PROC_THREAD_ATTRIBUTE_JOB_LIST is required;
+spawning a running process and subsequently assigning it is a race.
+Avoid process-wide mutable working directories or environment variables.
+
+Test ordinary descendants, grandchildren, attempted breakaway, rapid PID
+reuse, worker restart before and after the launch marker, owner death,
+concurrent cancel/status, and external process PID never terminated.
+QueryInformationJobObject active-process membership is a source of proof
+only while the original owned object is authenticated and valid; Toolhelp
+process enumeration is merely advisory. Consider job kill-on-close and
+separate lifetime owner to avoid orphan work, but do not infer completion
+from a missing named handle or an undocumented interrupted CreateProcess
+rollback guarantee. Persist a Windows scope variant with explicit format
+and leave both existing Unix variants unchanged.
+
+Native worker must report exact exit status and bounded stdout/stderr;
+provide Windows handle/pipe semantics replacing UnixStream and raw wait
+status without weakening durable deadlines or owner cancellation. Test
+stop-grace/force termination on the job, not arbitrary taskkill /T of a PID.
+No support claim until zero-live-member and no-replay proofs are tested.
+
+Microsoft references:
+- https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects
+- https://learn.microsoft.com/en-us/windows/win32/api/jobapi2/nf-jobapi2-createjobobjectw
+- https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute
+- https://learn.microsoft.com/en-us/windows/desktop/api/processthreadsapi/nf-processthreadsapi-getprocesstimes
+
+## Stage C: secure storage and owner authority
+
+Use a Windows-specific native kernel-handle identity and DACL/owner SID
+contract for state, gate, executable and directory checks; reject unexpected
+reparse points and junctions. Preserve atomic publication and single ownership
+when opening files, not a path pre-check followed by raceable reopening.
+Use Windows sharing/locking equivalents and durable rename semantics.
+Reject scope mismatches before effect, with concurrent/restart tests.
+Do not add Windows paths to existing Unix mode/uid checks as exceptions.
+Local authority owner bootstrap, scoped HumanStop, and HTTP gates must use
+the same proven security contract.
+
+## Stage D: release and one-command smoke
+
+Use a Windows-native hosted check (target x86_64-pc-windows-msvc) once
+per selected candidate, capture exact locked compiler diagnostics, not
+duplicated full CI. The same verified build creates all required native
+executables and Vite assets, with version/source/target manifest plus hash.
+Use a PowerShell one-line installer, under a user-owned profile directory
+with verified private DACL, atomic current pointer and no elevation;
+no Rust/Node prerequisites. Never install an archive if its SHA, target,
+version or release markers do not match. Release publication only after
+the tested Windows native process, authority, real local bootstrap and
+HTTP health plus UI smoke all pass. Preserve existing installs on every
+failure and downgrade/rollback tests. No stable/dev Windows asset or
+installer advertisement until this is true.
