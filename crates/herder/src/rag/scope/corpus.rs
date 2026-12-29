@@ -22,8 +22,8 @@ pub(super) fn schema_ready(db: &Connection) -> Result<(), &'static str> {
 /// The word index allocates a new snapshot ID on every real change of a
 /// session's messages; reads and identical observations keep it. This is the
 /// only thing a sweep looks at for a session that has not changed.
-pub(super) fn revision(db: &Connection, key: &str) -> Result<Option<String>, &'static str> {
-    db.query_row("SELECT snapshot_id FROM session_search_state WHERE session_ref=?1", [key], |row| row.get(0))
+pub(super) fn revision(db: &Connection, key: &str) -> Result<Option<(String, bool)>, &'static str> {
+    db.query_row("SELECT snapshot_id,content_truncated FROM session_search_state WHERE session_ref=?1", [key], |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)))
         .optional()
         .map_err(|_| WORD_INDEX_UNAVAILABLE)
 }
@@ -89,10 +89,16 @@ mod tests {
     #[test]
     fn the_revision_is_read_without_any_message_and_old_schemas_are_named() {
         let db = word_index();
-        assert_eq!(revision(&db, "a").unwrap().as_deref(), Some("messages:v2:complete:1"));
+        assert_eq!(revision(&db, "a").unwrap(), Some(("messages:v2:complete:1".into(), false)));
         assert_eq!(revision(&db, "b").unwrap(), None);
         assert_eq!(schema_ready(&db), Err(WORD_INDEX_OLD));
         db.pragma_update(None, "user_version", 5).unwrap();
         assert_eq!(schema_ready(&db), Ok(()));
+    }
+    #[test]
+    fn truncated_content_is_reported_as_partial() {
+        let db = word_index();
+        db.execute("UPDATE session_search_state SET content_truncated=1 WHERE session_ref='a'", []).unwrap();
+        assert_eq!(revision(&db, "a").unwrap(), Some(("messages:v2:complete:1".into(), true)));
     }
 }
