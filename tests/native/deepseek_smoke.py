@@ -283,8 +283,13 @@ def run(stack, bins, root):
     sent = len(world.rows('send'))
     # A pre-press pace refusal is returned synchronously: there is no task to wait for
     # because the page never received the message.
-    refused = rpc_tool(rpc, 'deliver_message', {'session_ref': session, 'mode': 'current',
-                                                'message': 'Сверх лимита.', 'request_key': 'over-pace'})
+    pace_request = {'session_ref': session, 'mode': 'current',
+                    'message': 'Сверх лимита.', 'request_key': 'over-pace'}
+    refused = rpc_tool(rpc, 'deliver_message', pace_request)
+    # A concurrent scoped-stop tick may lose the claim before the native handoff;
+    # the explicit none-effect refusal is safe to replay with the same key.
+    if refused.get('structuredContent', {}).get('reason') == 'not_claimed':
+        refused = rpc_tool(rpc, 'deliver_message', pace_request)
     said = json.dumps(refused, ensure_ascii=False)
     check('deepseek_pace' in said and 'retry after' in said and 'outcome_unknown' not in said and 'admissionUnknown' not in said,
           f'a send over the limit is plainly not sent, with when to retry: {said[:1500]}')
