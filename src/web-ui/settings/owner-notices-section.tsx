@@ -11,7 +11,11 @@ type NoticeSettings = {
   extra_wait_seconds: number;
 };
 const PATH = "/api/owner-notices/settings";
-const CHANNELS: [string, string][] = [["web_push", "Уведомления в браузере (телефон и компьютер)"], ["telegram", "Telegram"]];
+const CHANNELS: [string, string][] = [["web_push", "Уведомления в браузере (телефон и компьютер)"]];
+/** A foreign or half answer must not take the settings page down. */
+export const readSettings = (v: Partial<NoticeSettings> | null): NoticeSettings | null =>
+  v && typeof v.questions === "boolean" && typeof v.finished === "boolean" && Array.isArray(v.finished_without)
+    ? {...v, channels: v.channels ?? {}} as NoticeSettings : null;
 
 export function OwnerNoticesSection() {
   const [value, setValue] = React.useState<NoticeSettings | null>(null);
@@ -20,7 +24,11 @@ export function OwnerNoticesSection() {
     let active = true;
     fetch(PATH, {cache: "no-store", credentials: "same-origin"})
       .then(r => r.ok ? r.json() : Promise.reject(Error(String(r.status))))
-      .then(v => { if (active) setValue(v); })
+      .then(v => {
+        const read = readSettings(v);
+        if (!read) throw Error("settings");
+        if (active) setValue(read);
+      })
       .catch(() => { if (active) setStatus("Настройки уведомлений сейчас недоступны."); });
     return () => { active = false; };
   }, []);
@@ -35,8 +43,8 @@ export function OwnerNoticesSection() {
   if (!value) return status ? <section className="herder-settings-block" aria-label="Уведомления"><h3>Уведомления</h3><p>{status}</p></section> : null;
   const number = (key: "agent_minutes" | "quiet_minutes", label: string, hint: string) =>
     <label className="herder-settings-row">{label}
-      <input type="number" min={0} max={key === "agent_minutes" ? 10080 : 1440} value={value[key]}
-        onChange={e => void save({...value, [key]: Math.max(0, Number(e.target.value) || 0)})}/>
+      <input type="number" min={0} max={key === "agent_minutes" ? 10080 : 1440} defaultValue={value[key]}
+        onBlur={e => { const n = Math.max(0, Number(e.target.value) || 0); if (n !== value[key]) void save({...value, [key]: n}); }}/>
       <small>{hint}</small>
     </label>;
   return <section className="herder-settings-block" aria-label="Уведомления">
@@ -48,8 +56,11 @@ export function OwnerNoticesSection() {
     {number("agent_minutes", "Вопрос из сессии агента — через, минут", "Сначала отвечает агент, который её запустил. Если за это время никто не ответил, придёт уведомление.")}
     {number("quiet_minutes", "Сессия закончила — после тишины, минут", "Столько сессия должна молчать после ответа, чтобы считаться законченной.")}
     <label className="herder-settings-row">Без уведомления о конце (через запятую)
-      <input type="text" value={value.finished_without.join(", ")}
-        onChange={e => void save({...value, finished_without: e.target.value.split(",").map(s => s.trim()).filter(Boolean)})}/>
+      <input type="text" defaultValue={value.finished_without.join(", ")}
+        onBlur={e => {
+          const names = e.target.value.split(",").map(s => s.trim()).filter(Boolean);
+          if (names.join() !== value.finished_without.join()) void save({...value, finished_without: names});
+        }}/>
       <small>Например, claude-web: приложение Claude само сообщает о конце.</small>
     </label>
     <fieldset className="herder-settings-row"><legend>Куда присылать</legend>

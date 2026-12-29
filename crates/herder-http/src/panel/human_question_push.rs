@@ -416,8 +416,9 @@ impl Push {
         // The notice source decides what rings and when; this channel sends.
         if let Some(n)=owner{
             let seen=self.store.lock().ok().and_then(|store|store.seen(&self.owner).ok()).unwrap_or_default();
-            let sessions=owner_notices::sessions(panel).await;
+            let sessions=n.rows(panel,&value,now()).await;
             n.look(&value,&sessions,&|id|seen.get(id).copied(),now());
+            n.complete_texts(panel).await;
             let inbox:std::collections::BTreeMap<String,Value>=notices.into_iter().collect();
             channel::deliver(self,n,&subs,&inbox,now()).await;
             return;

@@ -92,6 +92,15 @@ pub(super) fn close_payload(id: &str) -> Value {
     json!({"kind":"close","id":push_id(id)})
 }
 
+/// Safari takes the permission away after a few pushes that show nothing, so
+/// an Apple device keeps the notice; a tap there says «Уже отвечено».
+fn silent_push_allowed(endpoint: &str) -> bool {
+    reqwest::Url::parse(endpoint)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| !h.ends_with("push.apple.com")))
+        .unwrap_or(false)
+}
+
 /// One round of the channel. `inbox` holds the messages of this look's
 /// questions by id.
 pub(super) async fn deliver(push: &Push, notices: &Notices, subs: &[Subscription], inbox: &BTreeMap<String, Value>, now: i64) {
@@ -110,6 +119,7 @@ pub(super) async fn deliver(push: &Push, notices: &Notices, subs: &[Subscription
         }
         let outcome = match &send.message {
             Message::Ring(n) => ring(push, sub, n, inbox, details, now).await,
+            Message::Close { .. } if !silent_push_allowed(&sub.endpoint) => None,
             Message::Close { id } => Some(push.deliver(sub, &push_id(id), &close_payload(id)).await),
         };
         if outcome.is_some() {
@@ -162,6 +172,19 @@ mod tests {
             id: id.into(), kind, session: "s".into(), title: "Release review".into(), text: text.into(),
             address: "/?page=questions&notice=x".into(), at: 1_798_527_600, state: State::Open, whose: Whose::Owner,
             project: Some("agent-herder".into()), ring_at: Some(0), options: vec![], chosen: None,
+        }
+    }
+
+    #[test]
+    fn silent_push_allowed_table() {
+        for (endpoint, want) in [
+            ("https://fcm.googleapis.com/fcm/send/x", true),
+            ("https://updates.push.services.mozilla.com/wpush/v2/x", true),
+            ("https://web.push.apple.com/x", false),
+            ("https://api.push.apple.com/x", false),
+            ("nonsense", false),
+        ] {
+            assert_eq!(silent_push_allowed(endpoint), want, "{endpoint}");
         }
     }
 

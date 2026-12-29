@@ -39,6 +39,17 @@ pub(crate) struct Notices {
     /// Question id -> its source, from the last looks: a question gone from a
     /// source that answered is answered; one of a failed source is not.
     origins: Mutex<BTreeMap<String, String>>,
+    /// The session rows of the last listing and when it was read.
+    rows: Mutex<Option<(i64, std::sync::Arc<Vec<Value>>)>>,
+}
+
+/// The listing asks every harness for its sessions, so a look reuses rows
+/// younger than this; only a question not seen before asks at once.
+const ROWS_SECONDS: i64 = 60;
+pub(crate) const ENDED: &str = "Сессия закончила работу.";
+
+fn rows_young(read_at: Option<i64>, now: i64, new_question: bool) -> bool {
+    !new_question && read_at.is_some_and(|at| (0..ROWS_SECONDS).contains(&(now - at)))
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -70,6 +81,7 @@ impl Notices {
             started_at,
             extras: Mutex::default(),
             origins: Mutex::default(),
+            rows: Mutex::default(),
         })
     }
     /// Read on every look: a change needs no restart.
@@ -81,6 +93,40 @@ impl Notices {
     pub fn save_settings(&self, settings: &Settings) -> io::Result<()> {
         let bytes = serde_json::to_vec_pretty(settings).map_err(io::Error::other)?;
         write_whole(&self.dir.join(SETTINGS_FILE), &bytes)
+    }
+    fn has_new_question(&self, inbox: &Value) -> bool {
+        let store = lock(&self.store);
+        inbox["questions"].as_array().into_iter().flatten().any(|q| {
+            q["status"] == "pending"
+                && !store.data().silenced.contains(&views::question_token(q))
+                && q["id"].as_str().is_some_and(|id| store.notice(id).is_none())
+        })
+    }
+    pub async fn rows(&self, panel: &Panel, inbox: &Value, now: i64) -> std::sync::Arc<Vec<Value>> {
+        let new_question = self.has_new_question(inbox);
+        let kept = lock(&self.rows).clone();
+        if let Some((_, rows)) = kept.filter(|(at, _)| rows_young(Some(*at), now, new_question)) {
+            return rows;
+        }
+        let rows = std::sync::Arc::new(sessions(panel).await);
+        *lock(&self.rows) = Some((now, rows.clone()));
+        rows
+    }
+    /// Most listings carry no last answer: ask the session itself, once, for
+    /// an end that is about to ring.
+    pub async fn complete_texts(&self, panel: &Panel) {
+        let bare: Vec<(String, String)> = lock(&self.store)
+            .data()
+            .notices
+            .iter()
+            .filter(|n| n.kind == Kind::Finished && n.state == State::Open && n.ring_at.is_some() && n.text.is_empty())
+            .map(|n| (n.id.clone(), n.session.clone()))
+            .collect();
+        for (id, session) in bare {
+            let read = tokio::time::timeout(std::time::Duration::from_secs(10), last_answer(panel, &session));
+            let text = read.await.ok().flatten().unwrap_or_else(|| ENDED.to_owned());
+            let _ = lock(&self.store).set_text(&id, text);
+        }
     }
     pub fn set_extra(&self, session: String, extra: Extra) {
         lock(&self.extras).insert(session, extra);
@@ -164,6 +210,13 @@ impl Notices {
     }
 }
 
+async fn last_answer(panel: &Panel, session: &str) -> Option<String> {
+    let (host, harness, id) = views::session_target(session)?;
+    let (panel, target) = panel.target(&harness, Some(host.as_str()), &id).await.ok()?;
+    let reply = panel.call("session_last_assistant", json!({"session_ref":target["session_ref"]})).await.ok()?;
+    views::answer_line(&reply)
+}
+
 /// The listing rows with the owner's «Моя» / «Не моя» applied, as the
 /// session list shows them.
 pub(crate) async fn sessions(panel: &Panel) -> Vec<Value> {
@@ -201,12 +254,13 @@ pub(crate) async fn look_only(panel: &Panel, notices: &Notices) {
     else {
         return;
     };
-    let rows = sessions(panel).await;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
+    let rows = notices.rows(panel, &inbox, now).await;
     notices.look(&inbox, &rows, &|_| Some(now), now);
+    notices.complete_texts(panel).await;
 }
 
 #[cfg(test)]
@@ -250,6 +304,19 @@ mod tests {
         let notices = open();
         notices.look(&inbox(&[]), &sessions, &seen, T + 400);
         assert_eq!(lock(&notices.store).data().notices.len(), 2);
+    }
+
+    #[test]
+    fn rows_young_table() {
+        for (read_at, now, new_question, want) in [
+            (None, T, false, false),
+            (Some(T), T + 20, false, true),
+            (Some(T), T + 20, true, false),
+            (Some(T), T + ROWS_SECONDS, false, false),
+            (Some(T), T - 5, false, false),
+        ] {
+            assert_eq!(rows_young(read_at, now, new_question), want, "{read_at:?} {now} {new_question}");
+        }
     }
 
     #[test]

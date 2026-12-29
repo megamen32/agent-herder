@@ -108,6 +108,8 @@ inside the OpenCode source read: that is the next step.
   subscribed, not heard before), so an upgrade or restart repeats nothing.
   An answer sends `{"kind":"close","id"}`; the service worker closes the shown
   notice, and a later tap opens the page, which says «Уже отвечено».
+  Apple devices get no close message: Safari takes the permission away after a
+  few pushes that show nothing.
 - Files: `AGENT_HERDER_OWNER_NOTICES_DIR`, else `AGENT_HERDER_WEB_PUSH_DIR`:
   `owner-notices.json` (notices and sends) and `owner-notices-settings.json`.
 
@@ -145,5 +147,9 @@ failing device holds up only itself.
 - Call the folder planner inside the OpenCode source read.
 - `waiting` of a session view is read from a `waiting` field of the row; no
   owner fills it yet.
-- `instance` is the row's `instance`, else its harness: `claude-web` must be
-  what the Claude app rows carry.
+- An index that lags may give the answer before the last one as the line of an
+  end notice.
+
+The session list is read at most once a minute, or at once for a question not
+seen before. An end without a line of its own asks the session once for its
+last answer.

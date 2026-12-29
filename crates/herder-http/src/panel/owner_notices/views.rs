@@ -83,10 +83,15 @@ fn project(row: &Value) -> Option<String> {
 
 /// One line of the last answer, whatever field the owner fills.
 fn last_answer(row: &Value) -> String {
-    ["lastAnswer", "lastMessage", "preview", "summary"]
+    ["lastAssistant", "assistant", "lastAnswer", "lastMessage", "preview", "summary"]
         .iter()
         .find_map(|k| text(row, k))
         .unwrap_or_default()
+}
+
+/// One line out of a `session_last_assistant` reply.
+pub(crate) fn answer_line(reply: &Value) -> Option<String> {
+    text(reply, "text").map(|t| first_line(&t, 200))
 }
 
 fn error_text(row: &Value) -> String {
@@ -99,14 +104,17 @@ fn error_text(row: &Value) -> String {
 /// Every session row of the listing as the end-of-session core reads it.
 /// `asking` holds the tokens of sessions with an open question in the inbox.
 pub(crate) fn session_views(rows: &[Value], asking: &[String]) -> Vec<SessionView> {
+    // Thousands of rows on every look: one pass for the parents, not one per row.
+    let busy_parents: std::collections::HashSet<&str> = rows
+        .iter()
+        .filter(|c| busy(c["status"].as_str().unwrap_or("")))
+        .filter_map(parent)
+        .collect();
     rows.iter()
         .filter_map(|row| {
             let session = row_token(row)?;
             let status = row["status"].as_str().unwrap_or("unknown");
-            let key = child_key(row);
-            let unfinished_children = rows
-                .iter()
-                .any(|c| parent(c) == Some(key.as_str()) && busy(c["status"].as_str().unwrap_or("")));
+            let unfinished_children = busy_parents.contains(child_key(row).as_str());
             let ended = matches!(status, "idle" | "error");
             let last_end = seconds(&row["lastActivity"]).filter(|_| ended).map(|at| TurnEnd {
                 turn: at.to_string(),
@@ -254,6 +262,17 @@ mod tests {
         assert_eq!(by("e").last_end.and_then(|e| e.error), Some("quota".into()), "an error carries its text");
         assert_eq!(by("u").whose, Whose::Unknown, "unknown stays unknown");
         assert!(by("ask").open_question, "an open inbox question");
+    }
+
+    #[test]
+    fn answer_line_table() {
+        for (reply, want) in [
+            (json!({"message_no":4,"text":"\nMerged.\nmore","finished_at":null}), Some("Merged.")),
+            (json!({"text":"  "}), None),
+            (json!({"code":"no_completed_assistant"}), None),
+        ] {
+            assert_eq!(answer_line(&reply).as_deref(), want, "{reply}");
+        }
     }
 
     #[test]

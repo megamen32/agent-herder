@@ -123,9 +123,21 @@ impl Store {
         }
         Ok(())
     }
-    /// Forget settled notices older than [`KEEP_SECONDS`] and their sends.
+    /// The line of a notice that came without one.
+    pub fn set_text(&mut self, id: &str, text: String) -> io::Result<()> {
+        if let Some(n) = self.data.notices.iter_mut().find(|n| n.id == id) {
+            n.text = text;
+            self.save()?;
+        }
+        Ok(())
+    }
+    /// Forget settled notices and ends of sessions (nobody settles those)
+    /// older than [`KEEP_SECONDS`], and their sends.
     pub fn prune(&mut self, now: i64) -> io::Result<()> {
-        let old = |n: &Notice| n.state != State::Open && now.saturating_sub(n.at) > KEEP_SECONDS;
+        let old = |n: &Notice| {
+            (n.state != State::Open || n.kind == Kind::Finished)
+                && now.saturating_sub(n.at) > KEEP_SECONDS
+        };
         let gone: BTreeSet<String> = self
             .data
             .notices
@@ -257,6 +269,12 @@ mod tests {
         store.publish(question("old", "s")).unwrap();
         store.publish(question("open", "s")).unwrap();
         store
+            .publish(Notice {
+                kind: Kind::Finished,
+                ..question("finished:s:t", "s")
+            })
+            .unwrap();
+        store
             .claim(&key("ring", "old", "web_push", "phone"))
             .unwrap();
         store.settle("old", State::Answered).unwrap();
@@ -264,7 +282,11 @@ mod tests {
         assert!(store.notice("old").is_none());
         assert!(
             store.notice("open").is_some(),
-            "an open notice is kept however old"
+            "an open question is kept however old"
+        );
+        assert!(
+            store.notice("finished:s:t").is_none(),
+            "nobody settles the end of a session, so it goes by age"
         );
         assert!(store.data().sent.is_empty());
     }

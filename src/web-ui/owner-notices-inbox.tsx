@@ -25,7 +25,10 @@ export function OwnerNoticesInbox({request}: {request: Request}) {
   const [said, setSaid] = React.useState<Record<string, string>>({});
   const selected = new URLSearchParams(window.location.search).get("notice");
   const refresh = React.useCallback(async () => {
-    try { setPage(await request<Page>("/api/owner-notices", {cache: "no-store"})); } catch { /* notices are optional */ }
+    try {
+      const next = await request<Page>("/api/owner-notices", {cache: "no-store"});
+      if ([next?.questions, next?.finished, next?.other].every(Array.isArray)) setPage(next);
+    } catch { /* notices are optional */ }
   }, [request]);
   React.useEffect(() => {
     void refresh();
