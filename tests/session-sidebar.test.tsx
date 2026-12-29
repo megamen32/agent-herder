@@ -50,7 +50,7 @@ describe('sidebar activity evidence (synthetic renderer)', () => {
  it('renders fresh exact activity instead of the obsolete stopped status', () => {
   const html=render([active]);
   expect(html).toContain('data-status="running"');
-  expect(html).toContain('status-dot status-running');
+  expect(html).toContain('<span class="state ok">Работает</span>');
   expect(html).toContain('Выполняет задачу');
   expect(original.status).toBe('stopped');
  });

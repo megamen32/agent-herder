@@ -173,9 +173,11 @@ def run(bins, output, locale="en"):
             exact(snapshot["dots"]["taskSends"], [TASK_TEXT], "messages the task received")
             exact(snapshot["dots"]["sends"], [TEXT, "Dot fixture after read", TEXT + " 2"], "messages the room received")
             record["phase"] = "open a reply chain from a room post"
-            options = {"name":"Replies", "cwd":str(home), "parent":session, "prompt":"Chain root", "requestKey":"start-chain"}
+            # Herder may hold the room under its bare id (pro100, 29.12): the receipt names the parent as it was asked for.
+            asked = session.removeprefix("chatgpt::")
+            options = {"name":"Replies", "cwd":str(home), "parent":asked, "prompt":"Chain root", "requestKey":"start-chain"}
             child = rpc.call("createSession", {"options":options})
-            exact(child.get("parentThreadId"), session, "reply chain parent")
+            exact(child.get("parentThreadId"), asked, "reply chain parent")
             chain = child["id"]
             expected = [("user", "Chain root"), ("assistant", "Dot heard: Chain root")]
             room = texts(rpc.call("getSessionMessages", {"id":session,"limit":20}))
