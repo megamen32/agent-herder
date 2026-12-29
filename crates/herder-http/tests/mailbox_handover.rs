@@ -366,3 +366,46 @@ fn handover_batches_old_letters_once_and_keeps_today_separate() {
     assert!(handover::send(&store, "t", &wake, &ctx).unwrap());
     assert_eq!(fs::read_to_string(&path).unwrap(), first);
 }
+
+#[test]
+fn old_letters_without_a_lead_or_with_a_lead_question_stay_unhanded() {
+    use chrono::{DateTime, Duration, SecondsFormat, Utc};
+    use herder::application::coordination::{
+        channel::{Finished, Wake},
+        handover,
+    };
+    use std::fs;
+
+    const NOW: i64 = 1_798_206_298_705;
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path().join("mail"));
+    let path = store.topic_path("t").unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let now = DateTime::<Utc>::from_timestamp_millis(NOW).unwrap();
+    let old = (now - Duration::hours(25)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    let raw = [
+        json!({"type":"join","from":"old","session":"session:old"}),
+        json!({"type":"join","from":"lead","session":"session:lead"}),
+        json!({"from":"lead","to":["old"],"tag":"report","text":"handover","via":"lead","nonce":"lead-3-old","at":old}),
+        json!({"from":"lead","to":["old"],"replyTo":3,"tag":"question","text":"only old knows","at":old}),
+        json!({"from":"ordinary","to":["old"],"tag":"important","text":"ordinary","at":old}),
+    ];
+    fs::write(&path, raw.into_iter().map(|line| format!("{line}\n")).collect::<String>()).unwrap();
+    let channel = store.read(&path).unwrap();
+    let letters = channel.posts.iter().filter(|post| post.to == ["old"]).cloned().collect::<Vec<_>>();
+    let wake = Wake {
+        member: "old".into(), session: "session:old".into(), up_to: letters.last().unwrap().seq,
+        letters, lapsed: vec![], roles: vec![], waits: None, asks: vec![],
+        finished: Some(Finished { lead: Some("lead".into()), lead_is: Some("session:lead".into()) }),
+    };
+    let ctx = Context {
+        now_ms: NOW, at: now.to_rfc3339_opts(SecondsFormat::Millis, true), new_id: "handover-test".into(),
+        new_key: String::new(), via: "test".into(), session: None, mark: None, public_base: String::new(),
+        harnesses: Default::default(),
+    };
+    assert!(!handover::send(&store, "t", &wake, &ctx).unwrap());
+    let handed = store.read(&path).unwrap().posts.into_iter().filter(|post| post.via.as_deref() == Some(handover::VIA)).collect::<Vec<_>>();
+    assert_eq!(handed.len(), 2);
+    let report = &handed[1];
+    assert!(report.text.contains("#5") && !report.text.contains("#3") && !report.text.contains("#4"), "{}", report.text);
+}

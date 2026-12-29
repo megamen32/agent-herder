@@ -4,6 +4,8 @@
 //! when the lead writes back that only it can answer. Only `send` touches the
 //! disk.
 
+use std::collections::BTreeMap;
+
 use super::{
     channel::{
         Channel, GoalState, Kind, Outcome, Post, PostDecision, PostInput, Tag, Wake, can_wait, coordinator, decide_post, session_key,
@@ -90,28 +92,36 @@ asks. Only if nobody but {me} can know it, ask {me}: a question to it with reply
     quoted(&head, post)
 }
 
-fn old_text(posts: &[&Post]) -> String {
+fn old_text(me: &str, posts: &[&Post]) -> String {
     let rows = posts.iter().map(|post| format!("#{} {} {}", post.seq, post.from, post.at.as_deref().unwrap_or("unknown date"))).collect::<Vec<_>>().join("\n");
-    format!("Older letters from this wake are collected here; read their full text with mailbox_read (tag report):\n{rows}")
+    format!("{me} has finished its work and sleeps. {} letters to it are older than a day; most were probably settled. Read one with mailbox_read {{cursor: seq-1}} if it concerns you (tag report):\n{rows}", posts.len())
 }
 
 /// The lines for the letters of a wake that need somebody now, and whether a
 /// lead has them all then.
 pub fn hand_over(channel: &Channel, wake: &Wake, ctx: &Context) -> (Vec<String>, bool) {
     let pending: Vec<&Post> = wake.letters.iter().filter(|post| !handed(channel, &wake.member, post.seq) && !can_wait(channel, &wake.member, post)).collect();
-    let old_posts: Vec<&Post> = pending.iter().copied().filter(|post| old(post, ctx.now_ms)).collect();
-    let fresh_posts: Vec<&Post> = pending.iter().copied().filter(|post| !old(post, ctx.now_ms)).collect();
-    let mut lines = Vec::new();
+    let mut old_groups: BTreeMap<String, Vec<&Post>> = BTreeMap::new();
+    let mut fresh_posts = Vec::new();
     let mut all = true;
-    if let Some(first) = old_posts.first() {
-        let Some(to) = lead(channel, wake, first, ctx.now_ms).filter(|_| !asks_back(channel, first)) else {
-            return (lines, false);
+    for post in pending {
+        if !old(post, ctx.now_ms) {
+            fresh_posts.push(post);
+            continue;
+        }
+        let Some(to) = lead(channel, wake, post, ctx.now_ms).filter(|_| !asks_back(channel, post)) else {
+            all = false;
+            continue;
         };
-        let seqs = old_posts.iter().map(|post| post.seq).collect::<Vec<_>>();
+        old_groups.entry(to).or_default().push(post);
+    }
+    let mut lines = Vec::new();
+    for (to, posts) in old_groups {
+        let seqs = posts.iter().map(|post| post.seq).collect::<Vec<_>>();
         let batch_nonce = batch_nonce(&seqs, &wake.member);
         let input = PostInput {
             from: &wake.member,
-            text: &old_text(&old_posts),
+            text: &old_text(&wake.member, &posts),
             kind: Kind::Message,
             tag: Some(Tag::Report),
             to: vec![to],
