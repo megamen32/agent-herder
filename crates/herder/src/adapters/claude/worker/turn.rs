@@ -1,6 +1,7 @@
 use super::*;
 use std::{
     io::{BufRead, BufReader},
+    os::unix::process::ExitStatusExt,
     time::Duration,
 };
 
@@ -79,6 +80,49 @@ enum Outcome {
     Answer(String),
     Quota(Option<i64>),
     Stopped,
+    /// Ended by a signal before any result line: recovery may continue it once.
+    Killed,
+}
+
+/// What the CLI printed: the outcome so far and whether a result line came.
+#[derive(Default, Debug, PartialEq)]
+struct Read {
+    outcome: Outcome,
+    result: bool,
+}
+
+/// Decides how a finished CLI run ends. `read` is None when a descendant still
+/// holds the pipe. The helper's group SIGKILL comes only after the CLI has
+/// already exited (or after a stop, decided earlier), so `signal` is never ours.
+fn settle(success: bool, signal: Option<i32>, read: Option<Read>) -> Outcome {
+    let read = read.unwrap_or_default();
+    match read.outcome {
+        quota @ Outcome::Quota(_) => quota,
+        outcome if success => outcome,
+        _ if signal.is_some() && !read.result => Outcome::Killed,
+        _ => Outcome::Unknown,
+    }
+}
+
+#[test]
+fn settle_table() {
+    use Outcome::{Killed, Quota, Unknown};
+    let read = |outcome, result| Some(Read { outcome, result });
+    let answer = || Outcome::Answer("ok".into());
+    for (success, signal, read, expected) in [
+        (true, None, read(answer(), true), answer()),
+        (true, None, None, Unknown),
+        (false, None, read(Unknown, false), Unknown),
+        (false, None, read(Quota(Some(1)), false), Quota(Some(1))),
+        (false, Some(15), read(Unknown, false), Killed),
+        (false, Some(9), read(Unknown, false), Killed),
+        (false, Some(9), None, Killed),
+        (false, Some(9), read(Quota(None), false), Quota(None)),
+        (false, Some(15), read(Unknown, true), Unknown),
+        (false, Some(15), read(answer(), true), Unknown),
+    ] {
+        assert_eq!(settle(success, signal, read), expected);
+    }
 }
 
 fn event(previous: Outcome, v: &Value, id: &str) -> Outcome {
@@ -163,7 +207,7 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
     let session = id.to_owned();
     let usage = dir.join("usage.jsonl");
     let reader = thread::spawn(move || {
-        let mut outcome = Outcome::Unknown;
+        let mut read = Read::default();
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             let Ok(v) = serde_json::from_str::<Value>(&line) else {
                 continue;
@@ -188,12 +232,13 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
                     "isSidechain":!v["parent_tool_use_id"].is_null(),"modelUsage":models});
                 let _ = writeln!(file, "{record}");
             }
-            outcome = event(outcome, &v, &session);
+            read.outcome = event(read.outcome, &v, &session);
             if v["type"] == "result" && v["session_id"].as_str().is_none_or(|s| s == session) {
+                read.result = true;
                 break;
             }
         }
-        outcome
+        read
     });
     let mut input = child.stdin.take().unwrap();
     let prompt = if row["resumed"] == true {
@@ -216,19 +261,15 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
     let deadline = std::time::Instant::now() + Duration::from_secs(1);
     while !reader.is_finished() && !stop.exists() {
         if std::time::Instant::now() >= deadline {
-            return Ok(Outcome::Unknown);
+            return Ok(settle(status.success(), status.signal(), None));
         }
         thread::sleep(Duration::from_millis(20));
     }
     if stop.exists() {
         return Ok(Outcome::Stopped);
     }
-    let result = reader.join().unwrap_or_default();
-    Ok(if status.success() || matches!(result, Outcome::Quota(_)) {
-        result
-    } else {
-        Outcome::Unknown
-    })
+    let read = reader.join().unwrap_or_default();
+    Ok(settle(status.success(), status.signal(), Some(read)))
 }
 
 pub(super) fn run(dir: &Path, mode: &str) -> io::Result<()> {
@@ -245,7 +286,12 @@ pub(super) fn run(dir: &Path, mode: &str) -> io::Result<()> {
             row["info"]["event"] = json!("completed");
             "idle"
         }
-        Outcome::Unknown | Outcome::Quota(_) if row["resumed"] == true => "failed",
+        Outcome::Unknown | Outcome::Quota(_) | Outcome::Killed if row["resumed"] == true => {
+            "failed"
+        }
+        // The row on disk stays "running" with the dead CLI; once this helper exits and frees
+        // the lock, reconcile (a Herder restart or the next poll) continues it once.
+        Outcome::Killed => return Ok(()),
         Outcome::Quota(reset) => {
             row["info"]["failure"] =
                 json!(json!({"message":"quota exhausted","resetsAt":reset}).to_string());
