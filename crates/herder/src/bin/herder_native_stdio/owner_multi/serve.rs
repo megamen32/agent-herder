@@ -439,6 +439,10 @@ impl LiveOwners {
         if !Arc::ptr_eq(&snapshot[index], &self.roster.owners()[index]) {
             return Err(("owner changed during reconnect".into(), false));
         }
+        let desired = self.desired_profiles.read().unwrap_or_else(|e| e.into_inner());
+        if !publication::wanted(desired.as_ref(), &instance, profile.fingerprint.as_deref()) {
+            return Err(("owner profile is no longer desired".into(), false));
+        }
         self.replace(index, binding, list_config, source).map_err(|reason| (reason, false))
     }
 
