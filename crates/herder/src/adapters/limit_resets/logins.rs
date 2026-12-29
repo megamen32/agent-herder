@@ -66,7 +66,7 @@ impl Login {
     }
 }
 
-pub(super) fn claude_cli() -> PathBuf {
+pub(crate) fn claude_cli() -> PathBuf {
     std::env::var_os("HERDER_CLAUDE_WEB_CLI").unwrap_or_else(|| "claude".into()).into()
 }
 
@@ -197,7 +197,8 @@ fn zai_logins(own: Option<String>, routed: Vec<(String, String, Option<String>)>
         .collect()
 }
 
-fn claude_dirs() -> Vec<PathBuf> {
+/// The Claude profile folders herder knows; also listed on the sign-in page.
+pub(crate) fn claude_dirs() -> Vec<PathBuf> {
     let listed = std::env::var("HERDER_CLAUDE_WEB_CONFIG_DIRS").unwrap_or_default();
     let mut dirs: Vec<PathBuf> = listed.split(':').filter(|dir| !dir.is_empty()).map(PathBuf::from).collect();
     dirs.extend(std::env::var_os("HERDER_CLAUDE_WEB_CONFIG_DIR").map(PathBuf::from));

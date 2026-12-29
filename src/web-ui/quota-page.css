@@ -5,3 +5,13 @@
 .cost-section { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .cost-section > button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 .qp-meter small { color: var(--muted); }
+
+/* «Вход в Claude» card */
+.claude-signin { display: grid; gap: 12px; }
+.claude-signin-code { display: grid; gap: 10px; margin-top: 6px; }
+.claude-signin-code input { width: 100%; box-sizing: border-box; }
+.claude-signin-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.claude-signin .btn { min-height: 44px; }
+.claude-signin .row-top { flex-wrap: wrap; }
+.claude-signin .row-top > .state { white-space: normal; }
+.claude-signin-code > .btn { justify-self: start; }
