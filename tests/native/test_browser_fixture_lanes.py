@@ -56,7 +56,7 @@ done
             ("bezbrowser_watchdog_smoke.py", "browser-tabs-watchdog"),
             ("deepseek_smoke.py", "browser-tabs-deepseek"),
         ] + [(f"chatgpt_{n}_smoke.py", f"browser-tabs-{n.replace('_', '-')}")
-             for n in ("draft", "hydrate", "gone_tabs", "closed_tab_read", "receipt", "markup", "lost_end", "old_tab", "cut_stream", "extensions", "text_commands")]
+             for n in ("archive", "draft", "hydrate", "gone_tabs", "closed_tab_read", "receipt", "markup", "lost_end", "old_tab", "cut_stream", "extensions", "text_commands")]
         self.assertCountEqual(kinds["smoke"], expected_smokes)
         self.assertCountEqual(kinds["recovery"], [(n,) for n in ("success", "failed-retry", "lost-receipt", "lost-ack", "stale")])
         native = "tests/native/"

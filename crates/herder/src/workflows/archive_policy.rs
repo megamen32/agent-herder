@@ -9,6 +9,14 @@ pub enum ItemState {
     NotHandedOut,
 }
 
+/// A chat opened for one answer has nothing to wait for.
+const ONE_ANSWER_MINUTES: u64 = 5;
+
+/// How long a session of this kind stays quiet before it is archived; the setting is for the chats of handed-out items.
+pub fn wait_minutes(state: ItemState, after_minutes: u64) -> u64 {
+    if state == ItemState::NotHandedOut { after_minutes.min(ONE_ANSWER_MINUTES) } else { after_minutes }
+}
+
 /// Archive only a quiet, idle workflow-owned session after its configured grace period.
 pub fn should_archive(
     state: ItemState,
@@ -22,7 +30,7 @@ pub fn should_archive(
         && !busy
         && !owner_wrote_after_answer
         && matches!(state, ItemState::Done | ItemState::Cancelled | ItemState::NotHandedOut)
-        && now_ms.saturating_sub(last_movement_ms) >= after_minutes.saturating_mul(60_000)
+        && now_ms.saturating_sub(last_movement_ms) >= wait_minutes(state, after_minutes).saturating_mul(60_000)
 }
 
 #[cfg(test)]
@@ -38,6 +46,10 @@ mod tests {
             (ItemState::Cancelled, 100_000, false, false, after, true),
             (ItemState::AwaitingAnswer, 100_000, false, false, after, false),
             (ItemState::NotHandedOut, 100_000, false, false, after, true),
+            (ItemState::NotHandedOut, 3_400_000, false, false, after, true),
+            (ItemState::NotHandedOut, 3_400_001, false, false, after, false),
+            (ItemState::NotHandedOut, 100_000, false, false, 0, false),
+            (ItemState::Done, 3_400_000, false, false, after, false),
             (ItemState::Blocked, 100_000, false, false, after, false),
             (ItemState::Failed, 100_000, false, false, after, false),
             (ItemState::Active, 100_000, false, false, after, false),

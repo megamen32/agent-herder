@@ -166,7 +166,7 @@ impl Judge {
             Err(_) => return Err("state reservation"),
         }
         let (model, said) =
-            mailbox_first::ask_valid(&first, &prompt, &self.edges, Some(end), |s| {
+            mailbox_first::ask_valid(&first.models.iter().collect::<Vec<_>>(), Duration::from_secs(first.timeout_seconds), &prompt, &self.edges, Some(end), |s| {
                 parse(s).is_some()
             })
             .await;

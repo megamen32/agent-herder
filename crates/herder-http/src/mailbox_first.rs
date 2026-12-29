@@ -30,6 +30,9 @@ const LOOK: Duration = Duration::from_secs(3);
 /// How long the search for facts may take; the question is asked without them.
 const SEARCH: Duration = Duration::from_secs(20);
 
+/// The pauses before each try to put a chat away: the runner may be busy with another one.
+const ARCHIVE_TRIES: [Duration; 3] = [Duration::ZERO, Duration::from_secs(30), Duration::from_secs(120)];
+
 /// What reaches outside: a model, and the chat of a session.
 #[derive(Clone)]
 pub struct Edges {
@@ -75,10 +78,11 @@ async fn all_can_wait(store: &ChannelStore, due: &TopicWake, first: &FirstAnswer
     let member = due.wake.member.as_str();
     let Some(Ok(channel)) = store.topic_path(&due.topic).map(|path| store.read(&path)) else { return false };
     let started = std::time::Instant::now();
+    let (judges, limit) = (letter_judge::judges(&first.models), Duration::from_secs(first.timeout_seconds));
     for letter in letters {
         let text = letter_judge::prompt(&channel, member, letter);
         let left = letter_judge::PATIENCE.saturating_sub(started.elapsed());
-        let (by, said) = tokio::time::timeout(left, ask_any(first, &text, edges)).await.unwrap_or(("nobody", Err("no answer in time".into())));
+        let (by, said) = tokio::time::timeout(left, ask_any(&judges, limit, &text, edges)).await.unwrap_or(("nobody", Err("no answer in time".into())));
         let why = said.as_deref().ok().and_then(letter_judge::later);
         let result = said.unwrap_or_else(|error| error);
         let result: String = result.lines().next().unwrap_or_default().chars().take(200).collect();
@@ -96,10 +100,11 @@ async fn all_can_wait(store: &ChannelStore, due: &TopicWake, first: &FirstAnswer
 async fn try_all(store: &ChannelStore, due: &TopicWake, first: &FirstAnswer, edges: &Edges) -> bool {
     let member = due.wake.member.as_str();
     let Some(Ok(channel)) = store.topic_path(&due.topic).map(|path| store.read(&path)) else { return false };
+    let (models, limit) = (first.models.iter().collect::<Vec<_>>(), Duration::from_secs(first.timeout_seconds));
     for question in open_questions(&channel, &due.wake) {
         let facts = facts(store, due, first, question, edges).await;
         let text = prompt(&channel, &due.topic, member, question, &facts);
-        let (by, said) = ask_any(first, &text, edges).await;
+        let (by, said) = ask_any(&models, limit, &text, edges).await;
         let sent = match next(said.as_deref().map_err(String::as_str)) {
             Next::Send(text) => Context::now("first".into())
                 .and_then(|ctx| send(store, &due.topic, first, (member, question), text, &ctx))
@@ -118,16 +123,16 @@ async fn try_all(store: &ChannelStore, due: &TopicWake, first: &FirstAnswer, edg
 /// The first model that says anything decides; one that is away or busy leaves
 /// the question to the next. The time of each runs from the start of the wait
 /// for a turn, so that a burst of questions wakes nobody late.
-async fn ask_any<'a>(first: &'a FirstAnswer, prompt: &str, edges: &Edges) -> (&'a str, Result<String, String>) {
-    ask_valid(first, prompt, edges, None, |_| true).await
+async fn ask_any<'a>(models: &[&'a Model], limit: Duration, prompt: &str, edges: &Edges) -> (&'a str, Result<String, String>) {
+    ask_valid(models, limit, prompt, edges, None, |_| true).await
 }
 
-pub(crate) async fn ask_valid<'a>(first: &'a FirstAnswer, prompt: &str, edges: &Edges, deadline: Option<tokio::time::Instant>, valid: fn(&str)->bool) -> (&'a str, Result<String, String>) {
+pub(crate) async fn ask_valid<'a>(models: &[&'a Model], limit: Duration, prompt: &str, edges: &Edges, deadline: Option<tokio::time::Instant>, valid: fn(&str)->bool) -> (&'a str, Result<String, String>) {
     let mut last = ("nobody", Err("no model".to_owned()));
-    for (i, model) in first.models.iter().enumerate() {
-        let mut limit = Duration::from_secs(first.timeout_seconds);
+    for (i, &model) in models.iter().enumerate() {
+        let mut limit = limit;
         if let Some(end) = deadline {
-            limit = limit.min(end.saturating_duration_since(tokio::time::Instant::now()) / (first.models.len()-i) as u32);
+            limit = limit.min(end.saturating_duration_since(tokio::time::Instant::now()) / (models.len()-i) as u32);
         }
         let turn = async {
             let _turn = RUNS.acquire().await.map_err(|error| error.to_string())?;
@@ -221,7 +226,18 @@ async fn ask_chat(owners: Arc<Owners>, instance: &str, model: Option<String>, pr
     }
     let created = owners.on(instance, "session_create", args).await?;
     let session = created_session(&created).ok_or_else(|| refusal(&created))?.to_owned();
-    let said = loop {
+    let archive = {
+        let (owners, session) = (owners.clone(), session.clone());
+        async move {
+            for pause in ARCHIVE_TRIES {
+                tokio::time::sleep(pause).await;
+                let args = json!({"request_key": format!("first-done-{key}")});
+                if owners.clone().read("session_archive", &session, args).await.is_some() { break; }
+            }
+        }
+    };
+    let _archived = Afterwards::new(archive);
+    loop {
         tokio::time::sleep(LOOK).await;
         let status = owners.clone().read("session_status", &session, json!({})).await.unwrap_or_default();
         if !is_quiet(&status) {
@@ -229,12 +245,27 @@ async fn ask_chat(owners: Arc<Owners>, instance: &str, model: Option<String>, pr
         }
         let messages = owners.clone().read("session_messages", &session, json!({"last": 1})).await.unwrap_or_default();
         if let Some(said) = last_said(&messages) {
-            break said.to_owned();
+            return Ok(said.to_owned());
         }
-    };
-    let archive = owners.read("session_archive", &session, json!({"request_key": format!("first-done-{key}")}));
-    let _ = tokio::time::timeout(SEARCH, archive).await;
-    Ok(said)
+    }
+}
+
+/// Runs `work` by itself when it is dropped: also when nobody waits for the answer any more, since a question that ran out
+/// of time is dropped in the middle (29.12: such chats stayed in the list for good).
+struct Afterwards(Option<BoxFuture<'static, ()>>);
+
+impl Afterwards {
+    fn new(work: impl Future<Output = ()> + Send + 'static) -> Self {
+        Self(Some(Box::pin(work)))
+    }
+}
+
+impl Drop for Afterwards {
+    fn drop(&mut self) {
+        if let (Some(work), Ok(runtime)) = (self.0.take(), tokio::runtime::Handle::try_current()) {
+            runtime.spawn(work);
+        }
+    }
 }
 
 fn created_session(created: &Value) -> Option<&str> {
@@ -269,6 +300,20 @@ mod tests {
         assert_eq!(last_said(&page("assistant", " ANSWER: 1 ")), Some("ANSWER: 1"));
         for silent in [page("user", "q"), page("assistant", " "), json!({"code":"x"}), Value::Null] {
             assert_eq!(last_said(&silent), None, "{silent}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_chat_is_put_away_after_an_answer_and_after_the_time_ran_out() {
+        for answers in [true, false] {
+            let (done, put_away) = tokio::sync::oneshot::channel();
+            let question = async {
+                let _archived = Afterwards::new(async move { drop(done.send(())) });
+                if !answers { std::future::pending::<()>().await; }
+            };
+            let answered = tokio::time::timeout(Duration::from_millis(20), question).await.is_ok();
+            assert_eq!(answered, answers);
+            tokio::time::timeout(Duration::from_secs(5), put_away).await.unwrap().unwrap();
         }
     }
 

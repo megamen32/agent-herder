@@ -1,6 +1,6 @@
 //! Browser RPC runner: per-connection state and method dispatch.
 
-use super::super::{BrowserSubmitError, Config, drafts::SendState, Provider, RecoveryInput, sessions::{CloseProgress, Sessions, tasks}};
+use super::super::{BrowserSubmitError, Config, drafts::SendState, Provider, RecoveryInput, sessions::{CloseProgress, Sessions, site_archive, tasks}};
 use super::capabilities::*;
 use super::options::*;
 use super::*;
@@ -161,6 +161,9 @@ impl Runner {
         if method == "getSession" && params.pointer("/options/attachmentDeliveryOnly") == Some(&Value::Bool(true)) {
             return super::super::sessions::attachment_metadata(config, session_id(params)?);
         }
+        if config.provider == Provider::ChatGpt && matches!(method, "archiveSession" | "unarchiveSession") {
+            return site_archive::want(config, session_id(params)?, method == "archiveSession");
+        }
         if matches!(method, "listExtensions" | "applyExtension") {
             return super::super::extensions::dispatch(config, method, params).await;
         }
@@ -237,6 +240,9 @@ impl Runner {
         }
         if method != "createSession" && method != "getSession" && tasks::refuses(config, session_id(params)?, method) {
             return Err(RpcError::Unsupported);
+        }
+        if method == "sendMessage" {
+            site_archive::before_send(config, self.sessions.as_mut(), session_id(params)?).await;
         }
         if self.sessions.is_none() && method != "createSession" {
             self.sessions = Some(
