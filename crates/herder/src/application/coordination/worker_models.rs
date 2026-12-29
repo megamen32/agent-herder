@@ -398,6 +398,19 @@ mod tests {
     }
 
     #[test]
+    fn weekly_rate_ties_choose_the_reset_closest_to_now() {
+        let set = models(json!({"sizes":{"M":[["early","late"]]},"places":{
+            "early":{"instance":"i","model":"early"},
+            "late":{"instance":"i","model":"late"}}}));
+        let limits = json!({
+            "early":{"remainingPercent":50,"weekLeft":50,"weekSize":1,"weekReset":50},
+            "late":{"remainingPercent":50,"weekLeft":50,"weekSize":1,"weekReset":100}
+        });
+        let ranked = ranked(set, &limits, 0);
+        assert_eq!(for_item(&ranked, "p", Size::M), ["early", "late"]);
+    }
+
+    #[test]
     fn mixed_share_levels_use_plain_week_fraction_and_per_window_rate() {
         let set = models(json!({"sizes":{"M":[["GPT","Claude"]]},"places":{
             "GPT":{"instance":"i","model":"gpt"},"Claude":{"instance":"i","model":"claude"}}}));
