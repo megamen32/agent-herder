@@ -71,15 +71,17 @@ async fn workflow_native_exec_journal_omits_inputs_and_keeps_only_result_referen
         .await;
     let run = terminal(&app, &id).await;
     assert_eq!(run["state"], "completed", "{run}");
-    let serialized = fs::read_to_string(f.database.with_extension("workflow-jobs.json")).unwrap();
+    let path = f.database.with_extension("workflow-jobs.json");
+    let index: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let row = index["jobs"].as_array().unwrap().iter().find(|job| job["id"] == id).unwrap();
+    let serialized = fs::read_to_string(path.with_extension(format!("run-{}", row["digest"].as_str().unwrap()))).unwrap();
     assert!(
         !serialized.contains("private-stdin"),
         "runtime inputs/output must not be copied into workflow snapshots"
     );
     // Public status omits replay data. Check the durable receipt in the same snapshot.
     assert!(run["metadata"].get("journal").is_none());
-    let store: Value = serde_json::from_str(&serialized).unwrap();
-    let job = store["jobs"].as_array().unwrap().iter().find(|job| job["id"] == id).unwrap();
+    let job: Value = serde_json::from_str(&serialized).unwrap();
     let journal = &job["metadata"]["journal"]["0:exec"]["settlement"]["result"]["native_exec"];
     assert!(journal["optionsHash"].is_string());
     assert!(journal["prepared"]["executionId"].is_string());

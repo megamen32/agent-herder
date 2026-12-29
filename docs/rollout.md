@@ -1,5 +1,47 @@
 # Rollout with one command
 
+## Workflow journal upgrade and `back`
+
+Stop all owners sharing a state directory before switching versions. On first open
+Herder replaces `state.workflow-jobs.json` atomically with an index. Each digest
+names a sibling `state.workflow-jobs.run-<digest>` containing one full job.
+Keep these together when copying state. History and lock paths stay unchanged.
+Rollout reads the same id, request key and state from the index.
+
+Before `back` to a binary predating this format, stop all owners and run this
+once in each state directory (adjust the filename for a custom database). It
+checks every record before replacing the index with the **current** full jobs.
+Keep the owners stopped until the older binary starts.
+
+```sh
+python3 - <<'PY'
+import hashlib, json, os, pathlib
+p = pathlib.Path('state.workflow-jobs.json')
+rows = json.loads(p.read_bytes())['jobs']
+jobs, files = [], []
+for row in rows:
+    if 'digest' not in row:
+        jobs.append(row)
+        continue
+    f = p.with_suffix('.run-' + row['digest'])
+    data = f.read_bytes()
+    if hashlib.sha256(data).hexdigest() != row['digest']:
+        raise ValueError(f)
+    jobs.append(json.loads(data))
+    files.append(f)
+if files:
+    tmp = p.with_suffix('.tmp')
+    with open(tmp, 'w') as out:
+        json.dump({'jobs': jobs}, out)
+        out.flush()
+        os.fsync(out.fileno())
+    tmp.replace(p)
+    os.fsync(os.open('.', os.O_RDONLY))
+    for f in set(files):
+        f.unlink()
+PY
+```
+
 `herder-rollout` (`crates/herder-rollout`) installs a finished main on the server it is started on. Anybody who
 leads the work can run it as the ordinary user; nothing has to be prepared by hand.
 

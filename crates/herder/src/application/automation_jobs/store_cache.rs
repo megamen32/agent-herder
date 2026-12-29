@@ -3,7 +3,7 @@
 //! Every operation on a job looks at the whole store, most of them change
 //! nothing, and one waiting workflow can weigh ten megabytes: parsing it again
 //! each time cost the idle owner more than a core.
-use super::{archive::Index, helpers::invalid_store, types::Store};
+use super::{archive::Index, helpers::invalid_store, runs, types::Store};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -84,12 +84,17 @@ struct Kept {
 
 #[derive(Default)]
 pub(super) struct StoreCache {
+    pub(super) index: Option<runs::Index>,
     kept: Option<Kept>,
     #[cfg(test)]
     pub(super) parses: usize,
 }
 
 impl StoreCache {
+    pub(super) fn previous(&self) -> Option<(&runs::Index, &Store)> {
+        Some((self.index.as_ref()?, &self.kept.as_ref()?.store))
+    }
+
     /// The store in the file at `path`. Writers hold the store lock; a reader without it gets the
     /// store before or after a change, never a mix.
     pub(super) fn read(&mut self, path: &Path) -> io::Result<Store> {
@@ -97,6 +102,7 @@ impl StoreCache {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 self.kept = None;
+                self.index = None;
                 return Ok(Store::default());
             }
             Err(error) => return Err(error),
@@ -105,14 +111,18 @@ impl StoreCache {
         if let Some(kept) = self.kept.as_ref().filter(|kept| Some(kept.stamp) == now) {
             return Ok(kept.store.clone());
         }
-        self.kept = None;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         #[cfg(test)]
         {
             self.parses += 1;
         }
-        let store: Store = serde_json::from_slice(&bytes).map_err(invalid_store)?;
+        let index = runs::workflow(path).then(|| serde_json::from_slice::<runs::Index>(&bytes).ok()).flatten();
+        let store = match &index {
+            Some(index) => index.load(path, self.previous())?,
+            None => serde_json::from_slice(&bytes).map_err(invalid_store)?,
+        };
+        self.index = index;
         self.keep(file, &store);
         Ok(store)
     }
