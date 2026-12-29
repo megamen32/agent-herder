@@ -9,8 +9,8 @@ export type Said = { reply: string; actions: Do[] };
 type Row = { messageId: string; conversationId: string; tabId: number; createdAt: number; status: string };
 type Found = Row & { target: string; browserId: string };
 type Control = { ref: string; line: string };
-type Page = { url: string; title: string; text: string; controls: Control[]; more: boolean };
-type Seat = { session: string; account: string } | null;
+type Page = { url: string; title: string; text: string; controls: Control[]; more: boolean; cut?: boolean };
+type Seat = { session: string; account: string; had?: string } | null;
 
 const herderTarget = "mcp:shell:server-100:agent-herder";
 const minute = 60000, OLD = 30 * minute, TEXT = 7000, CONTROLS = 90;
@@ -64,7 +64,7 @@ Address: ${page.url}
 Title: ${page.title}
 Elements (number, kind, name):
 ${page.controls.map(c => c.line).join("\n") || "none"}
-Text${page.more ? " (cut; \"read\" shows the next part)" : ""}:
+Text${page.more ? " (cut; \"read\" shows the next part)" : page.cut ? " (the page goes on, but this program cannot read further; do not guess the rest)" : ""}:
 ${page.text}`;
 
 const rules = `You are the assistant in the side panel of a person's web browser. You see their open tab and can work in it. A program does what you write; use no tools, apps or search of your own.
@@ -90,22 +90,22 @@ export function attachments(context: any): string {
   return `${text.length > 2 ? text.slice(0, 12000) : ""}${images?.length ? "\n(pictures were attached too; you cannot see them, say so)" : ""}`.trim();
 }
 
-// Pure: the message id inside herder's receipt, and the finished answer that follows it.
-export function receipt(sent: any): string | undefined {
-  const raw = sent?.native_receipt_id;
-  try { return JSON.parse(raw.slice(raw.indexOf("{"))).native_id; } catch { return undefined; }
-}
-export function answerTo(read: any, prompt: string | undefined): string | undefined {
-  const rows: any[] = read?.page?.messages ?? [], ended: string[] = read?.page?.ended_message_ids ?? [];
-  const at = prompt ? rows.findIndex(row => row.id === prompt) : rows.map(row => row.role).lastIndexOf("user");
-  return at < 0 ? undefined : rows.slice(at + 1).reverse().find(row => row.role === "assistant" && row.text?.trim() && ended.includes(row.id))?.text;
+// Pure: the finished answer, if the newest message of the chat is one we have not had yet.
+export function fresh(read: any, had: string | undefined): { id: string; text: string } | undefined {
+  const row = (read?.page?.messages ?? []).at(-1);
+  return row?.role === "assistant" && row.id !== had && row.text?.trim() && (read.page.ended_message_ids ?? []).includes(row.id) ? { id: row.id, text: row.text } : undefined;
 }
 
 const why = (error: unknown) => String((error as Error)?.message ?? error).slice(0, 300);
 const value = (got: any) => typeof got === "string" ? JSON.parse(got) : got;
 const list = (got: any) => Array.isArray(got) ? got : got?.tabs ?? got?.value ?? [];
 
-async function tool(target: string, name: string, args: unknown) { return value(await mcp(target, name, args)); }
+async function tool(target: string, name: string, args: unknown) {
+  const got = value(await mcp(target, name, args));
+  // GPT Admin keeps an answer over 64 KB for itself and hands out a note about it instead.
+  if (got?.name === "exec-result" && got.expand) throw Error(`the answer of ${name} was too big (${got.bytes} bytes)`);
+  return got;
+}
 // Opening a chat can outlast the 30 seconds one call has. The same request key asks for the outcome and never sends twice.
 async function keyed(name: string, args: { request_key: string; [more: string]: unknown }): Promise<any> {
   for (let left = 4; ; left--) try { return await tool(herderTarget, name, args); }
@@ -121,30 +121,30 @@ async function look(f: Found, skip: number): Promise<Page | null> {
   const tab = { browserId: f.browserId, tabId: f.tabId };
   try {
     const snap = await tool(f.target, "browser_dom_snapshot", { ...tab, interactiveOnly: true, limit: CONTROLS, maxText: 90 });
-    const content = await tool(f.target, "browser_content", { ...tab, kind: "page", format: "text", maxChars: 80000 }).catch(() => ({}));
+    // 28000 letters of two bytes just fit into the 64 KB that GPT Admin passes on.
+    const content = await tool(f.target, "browser_content", { ...tab, kind: "page", format: "text", maxChars: 28000 }).catch(() => ({}));
     const text = dense(String(content.text ?? content.content ?? ""));
-    return { url: snap.url, title: snap.title, controls: controls(snap.nodes ?? []), text: text.slice(skip, skip + TEXT), more: text.length > skip + TEXT };
+    return { url: snap.url, title: snap.title, controls: controls(snap.nodes ?? []), text: text.slice(skip, skip + TEXT), more: text.length > skip + TEXT, cut: content.truncated === true };
   } catch { return null; }
 }
 
 // Sends one message to the ChatGPT chat of the conversation, opening it when there is none, and waits for the answer.
 async function talk(seat: Seat, accounts: string[], prompt: string, key: string): Promise<{ seat: Seat; answer: string }> {
-  let sent: any, at = seat;
-  if (at) sent = await keyed("deliver_message", { session_ref: at.session, message: prompt, mode: "start", request_key: key });
+  let at = seat;
+  if (at) await keyed("deliver_message", { session_ref: at.session, message: prompt, mode: "start", request_key: key });
   else for (const account of accounts) try {
     const made = await keyed("session_create", { instance_ref: account, prompt, request_key: `${key}:${account}`, on_complete: "none" });
     if (!made?.create?.session_ref) throw Error(JSON.stringify(made).slice(0, 200));
     at = { session: made.create.session_ref, account };
-    sent = made.prompt;
     break;
   } catch (error) { if (account === accounts[accounts.length - 1]) throw error; }
-  const mine = receipt(sent);
   let trouble = "";
   for (const until = await now() + 3 * minute; await now() < until;) {
     await sleep(2000);
     try {
-      const answer = answerTo(await tool(herderTarget, "session_messages", { session_ref: at!.session, last: 4 }), mine);
-      if (answer) return { seat: at, answer };
+      // Only the newest message: a sent one is in the chat already, and more would not fit into one answer.
+      const answer = fresh(await tool(herderTarget, "session_messages", { session_ref: at!.session, last: 1 }), at!.had);
+      if (answer) return { seat: { ...at!, had: answer.id }, answer: answer.text };
       trouble = "";
     } catch (error) { trouble = `; reading it: ${why(error)}`; }
   }
@@ -179,7 +179,8 @@ async function serve(f: Found, args: Args): Promise<unknown> {
         if (!seat || left !== turns) throw error;
         got = await talk(null, accounts, opening(true, request.text, attached, page), `${key}:new`);
       }
-      if (got.seat!.session !== seat?.session) { seat = got.seat; await state.set(seatKey, seat); }
+      seat = got.seat;
+      await state.set(seatKey, seat);
       const answered = said(got.answer);
       if (!answered.actions.length || left === 1) return await answer(answered.reply || `Не успел закончить. Сделано: ${history.join("; ") || "ничего"}.`);
       // The person may have pressed Cancel or Pause meanwhile.

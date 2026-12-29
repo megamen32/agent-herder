@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import main, { after, answerTo, attachments, call, controls, dense, listenUntil, opening, receipt, requested, said, utf8 } from "../crates/herder/workflows/bezbrowser-chat.js";
+import main, { after, attachments, call, controls, dense, fresh, listenUntil, opening, requested, said, utf8 } from "../crates/herder/workflows/bezbrowser-chat.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -46,13 +46,13 @@ test("attachments are told as text and pictures only as not seen", () => {
   expect(attachments({ selection: "x", images: ["data:"] })).toMatch(/"selection": "x"[^]*cannot see/);
 });
 
-test("the answer is the finished one after our own message", () => {
-  const read = { page: { ended_message_ids: ["a1", "a2"], messages: [
-    { id: "a1", role: "assistant", text: "old" }, { id: "u2", role: "user", text: "q" }, { id: "a2", role: "assistant", text: "new" }] } };
-  expect(answerTo(read, "u2")).toBe("new");
-  expect(answerTo(read, "u3")).toBeUndefined();
-  expect(answerTo({ page: { ...read.page, ended_message_ids: ["a1"] } }, "u2")).toBeUndefined();
-  expect(receipt({ native_receipt_id: 'ahap-receipt:v1:{"kind":"message","native_id":"u2"}' })).toBe("u2");
+test("an answer counts when it is finished, newest and not told before", () => {
+  const read = (id: string, role: string, ended: string[]) => ({ page: { ended_message_ids: ended, messages: [{ id, role, text: "x" }] } });
+  expect(fresh(read("a2", "assistant", ["a2"]), "a1")).toEqual({ id: "a2", text: "x" });
+  expect(fresh(read("a1", "assistant", ["a1"]), "a1")).toBeUndefined();
+  expect(fresh(read("a2", "assistant", []), "a1")).toBeUndefined();
+  expect(fresh(read("u2", "user", []), "a1")).toBeUndefined();
+  expect(fresh({}, undefined)).toBeUndefined();
 });
 
 test("a new chat hears the rules once, and the last turn is told to answer", () => {
@@ -90,7 +90,7 @@ function world(answers: string[]) {
   vi.stubGlobal("state", { get: async (key: string) => kept.get(key) ?? null, set: async (key: string, value: any, options?: any) => {
     if (options?.expectedRevision === 0 && kept.has(key)) throw Error("conflict"); kept.set(key, value); } });
   vi.stubGlobal("mcp", async (target: string, name: string, args: any) => { calls.push({ target, name, args }); return tools[name](args); });
-  tools.session_messages = () => ({ page: { ended_message_ids: ["a"], messages: [{ id: `u${sent}`, role: "user", text: "" }, { id: "a", role: "assistant", text: answers[sent - 1] }] } });
+  tools.session_messages = () => ({ page: { ended_message_ids: [`a${sent}`], messages: [{ id: `a${sent}`, role: "assistant", text: answers[sent - 1] }] } });
   return { calls, kept };
 }
 
