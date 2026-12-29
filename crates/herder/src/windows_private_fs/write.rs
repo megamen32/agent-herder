@@ -2,7 +2,8 @@
 //! can create a guarded store. No arbitrary path operations, ACL repair, or
 //! replacement of an existing target. Native tests only until root proof.
 use super::*;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
+use serde::{Deserialize, Serialize};
 
 const FILE_GENERIC_WRITE: u32 = 0x00120116;
 const DELETE: u32 = 0x00010000;
@@ -113,6 +114,33 @@ pub(crate) enum PublishOutcome {
     RenamedReadbackUnavailable{expected:FileIdentity,error:io::Error},
 }
 
+// Directory identities need the full Windows native file ID. A POSIX inode
+// marker cannot be adopted or silently narrowed to 64 bits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectoryBinding {
+    version: u8,
+    storage_id: String,
+    child: String,
+    volume_serial: u64,
+    root_file_id: [u8; 16],
+    directory_file_id: [u8; 16],
+}
+
+fn directory_binding(root: FileIdentity, child: FileIdentity, name: &str, storage_id: &str)
+    -> io::Result<DirectoryBinding>
+{
+    if storage_id.is_empty() || storage_id.len() > 4096 ||
+        storage_id.chars().any(char::is_control) || root.volume_serial != child.volume_serial {
+        return Err(rejected());
+    }
+    Ok(DirectoryBinding {
+        version: 2, storage_id: storage_id.into(), child: name.into(),
+        volume_serial: root.volume_serial, root_file_id: root.file_id,
+        directory_file_id: child.file_id,
+    })
+}
+
 impl PrivateDir {
     pub(crate) fn try_lock_store(&self,lock_leaf:&OsStr)->io::Result<PrivateStoreLock<'_>>{
         let name=checked_name(lock_leaf)?.to_owned();
@@ -136,6 +164,32 @@ impl PrivateStoreLock<'_> {
     /// The caller must choose one stable lock name per store and supply
     /// record framing/idempotence. A failed write may have appended a prefix;
     /// do not blindly retry it. No alternate path or write fallback.
+    /// Read an existing protected marker under the same pinned root and lock.
+    /// Absence, corruption or mismatch never adopts an existing directory.
+    /// The returned child is opened root-relative and retains its native handle.
+    pub(crate) fn open_marked_child(&self, leaf: &OsStr, marker_leaf: &OsStr, storage_id: &str)
+        -> io::Result<PrivateDir>
+    {
+        self.check(leaf)?;
+        self.check(marker_leaf)?;
+        let child_name = checked_name(leaf)?;
+        directory_binding(self.dir.identity, self.dir.identity, child_name, storage_id)?;
+        if child_name.eq_ignore_ascii_case(checked_name(marker_leaf)?) { return Err(rejected()); }
+        let mut marker = self.dir.open_file(marker_leaf, PrivateFilePolicy::OwnerPrivate)?;
+        let size = marker.file.metadata()?.len();
+        if size > 32768 { return Err(rejected()); }
+        let mut bytes = Vec::new();
+        Read::by_ref(&mut marker.file).take(32769).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != size || marker.file.metadata()?.len() != size { return Err(rejected()); }
+        let stored: DirectoryBinding = serde_json::from_slice(&bytes).map_err(|_| rejected())?;
+        let child = self.dir.open_dir(leaf)?;
+        let actual = directory_binding(self.dir.identity, child.identity, child_name, storage_id)?;
+        let named = self.dir.open_file(marker_leaf, PrivateFilePolicy::OwnerPrivate)?;
+        if actual != stored || !same_object(marker.identity, named.identity) { return Err(rejected()); }
+        self.check(leaf)?;
+        Ok(child)
+    }
+
     pub(crate) fn append_record(&self,leaf:&OsStr,record:&[u8])->io::Result<FileIdentity>{
         self.check(leaf)?;
         let mut target=open_write(self.dir,leaf,SHARE_READ,FILE_OPEN_IF,false)?;
@@ -266,6 +320,41 @@ mod tests{
         drop(dir);
         assert!(!root.0.join("stage-one").exists());
     }
+    #[test]
+    fn native_provisioned_directory_requires_exact_retained_marker(){
+        // The fixture alone creates a root and child under strict owner-only
+        // DACL. Service code has no directory-create or unmarked-adopt path.
+        let root=Fixture::new();
+        create_private_directory(&root.0.join("delivery-bindings"));
+        let dir=root.anchor();
+        let guard=dir.try_lock_store(OsStr::new("store.lock")).unwrap();
+        let leaf=OsStr::new("delivery-bindings");
+        let marker=OsStr::new("delivery-bindings.json");
+        let provisioned=dir.open_dir(leaf).unwrap();
+        let id=provisioned.identity();
+        assert!(guard.open_marked_child(leaf,marker,"storage").is_err());
+        let binding=directory_binding(dir.identity(),id,"delivery-bindings","storage").unwrap();
+        let bytes=serde_json::to_vec(&binding).unwrap();
+        assert!(matches!(guard.publish_new(OsStr::new("stage-dir-marker"),marker,&bytes).unwrap(),PublishOutcome::Verified(_)));
+        let reopened=guard.open_marked_child(leaf,marker,"storage").unwrap();
+        assert_eq!(reopened.identity(),id);
+        assert!(guard.open_marked_child(leaf,marker,"different").is_err());
+        assert!(guard.open_marked_child(leaf,marker,"").is_err());
+        assert!(guard.open_marked_child(OsStr::new("DELIVERY-BINDINGS"),marker,"storage").is_err());
+        assert!(guard.open_marked_child(leaf,OsStr::new("store.lock"),"storage").is_err());
+        assert!(matches!(guard.publish_new(OsStr::new("stage-bad"),OsStr::new("malformed"),b"{}").unwrap(),PublishOutcome::Verified(_)));
+        assert!(guard.open_marked_child(leaf,OsStr::new("malformed"),"storage").is_err());
+        let child_lock=reopened.try_lock_store(OsStr::new("child.lock")).unwrap();
+        assert!(matches!(child_lock.publish_new(OsStr::new("stage"),OsStr::new("record"),b"bound").unwrap(),PublishOutcome::Verified(_)));
+        assert_eq!(read(&reopened,"record"),b"bound");
+        drop(child_lock);drop(reopened);drop(provisioned);drop(guard);drop(dir);
+        // Replace the directory using the host test fixture, not product code.
+        std::fs::rename(root.0.join("delivery-bindings"),root.0.join("retired")).unwrap();
+        create_private_directory(&root.0.join("delivery-bindings"));
+        let dir=root.anchor();let guard=dir.try_lock_store(OsStr::new("store.lock")).unwrap();
+        assert!(guard.open_marked_child(leaf,marker,"storage").is_err());
+    }
+
     #[test]
     fn native_junction_is_neither_append_nor_publication_target(){
         let root=Fixture::new();let nested=root.0.join("nested");
