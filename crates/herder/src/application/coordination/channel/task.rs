@@ -59,6 +59,9 @@ pub struct TaskLine {
     /// Written by the hand-out only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial: Option<Trial>,
+    /// A GPT model refused it as `cyber_policy`: it never goes to a GPT place again.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "withoutGPT")]
+    pub without_gpt: Option<bool>,
     #[serde(flatten)]
     pub goal: GoalLine,
 }
@@ -93,6 +96,9 @@ pub struct Task {
     /// For the comparison of lessons, not for agents.
     #[serde(skip)]
     pub trial: Option<Trial>,
+    /// GPT refused it as `cyber_policy`; the hand-out leaves out every GPT place.
+    #[serde(skip_serializing_if = "std::ops::Not::not", rename = "withoutGPT")]
+    pub without_gpt: bool,
     #[serde(flatten)]
     pub goal: Goal,
 }
@@ -198,6 +204,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         gain: line.gain.or(current.and_then(|task| task.gain)),
         followers,
         trial: line.trial.or_else(|| current.and_then(|task| task.trial.clone())),
+        without_gpt: line.without_gpt.unwrap_or_else(|| current.is_some_and(|task| task.without_gpt)),
         needs_owner,
         question: owner_ask::question(current, line.question, needs_owner),
         goal,

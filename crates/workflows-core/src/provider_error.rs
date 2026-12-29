@@ -27,10 +27,18 @@ pub fn session_is_gone(error: &str) -> bool {
     .any(|marker| error.contains(marker))
 }
 
+/// OpenAI refused the request as cyber abuse. Asking again, also on another GPT
+/// account, endangers the account (a warning came after 24 such refusals).
+pub fn cyber_policy(error: &str) -> bool {
+    error.to_ascii_lowercase().contains("cyber_policy")
+}
+
 pub fn classify(error: &str) -> AskError {
     let error = error.to_ascii_lowercase();
     let contains = |markers: &[&str]| markers.iter().any(|marker| error.contains(marker));
-    if error.starts_with("code: model_catalog_unavailable") {
+    if cyber_policy(&error) {
+        AskError::Permanent
+    } else if error.starts_with("code: model_catalog_unavailable") {
         AskError::Transient
     } else if error.starts_with("code: unsupported_model") {
         AskError::Permanent
@@ -171,6 +179,14 @@ mod tests {
         for (error, expected) in [("reset_at: absent", None), (r#"{\"resetAt\":1700000000}"#, None)] {
             assert_eq!(quota_reset_ms(error), expected);
         }
+    }
+
+    #[test]
+    fn a_cyber_policy_refusal_is_never_asked_again() {
+        let error = r#"Codex turn reported an error: {"class":"cyber_policy","httpStatus":400,"message":"This request was flagged"}"#;
+        assert!(cyber_policy(error));
+        assert_eq!(classify(error), AskError::Permanent);
+        assert!(!cyber_policy("Codex turn reported an error: {\"class\":\"server_error\"}"));
     }
 
     #[test]

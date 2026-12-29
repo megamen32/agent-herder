@@ -16,7 +16,7 @@ type Models = {
   accounts?: Record<string, Record<string, string>>;
   accountParallel?: Record<string, number>;
   sizes: Lists; off?: string[]; parallel?: number; archiveAfterMinutes?: number;
-  accountPlans?: Record<string, string>; planSizes?: Record<string, Record<string, number>>;
+  accountPlans?: Record<string, string>; accountPlaces?: Record<string, string[]>; planSizes?: Record<string, Record<string, number>>;
   projects: Record<string, Project>; places: Record<string, Place>;
   notes?: Record<string, string>;
 };

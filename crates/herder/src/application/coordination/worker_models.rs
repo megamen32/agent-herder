@@ -53,6 +53,9 @@ pub struct WorkerModels {
     /// advice: herder cannot start it.
     #[serde(default)]
     pub places: BTreeMap<String, Place>,
+    /// The places of each account, under `service/account`, e.g. `gpt/pro100`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", rename = "accountPlaces")]
+    pub account_places: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", rename = "accountPlans")]
     pub account_plans: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", rename = "planSizes")]
@@ -122,7 +125,7 @@ impl Default for WorkerModels {
             (Size::M, list(&["ChatGPT Dot", "ChatGPT Instant", "GPT Astra", "GPT Luna", "GLM 5.4", "Claude Sonnet", "GPT Terra"])),
             (Size::L, list(&["GPT Astra", "MiniMax M4", "Claude Sonnet"])),
         ];
-        Self { accounts: BTreeMap::new(), account_parallel: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new(), notes: BTreeMap::new() }
+        Self { accounts: BTreeMap::new(), account_parallel: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new(), notes: BTreeMap::new() }
     }
 }
 
@@ -188,7 +191,25 @@ pub fn tidy(models: WorkerModels) -> WorkerModels {
         };
         Some((one_line(&name), place)).filter(|(name, _)| !name.is_empty())
     });
-    WorkerModels { accounts: models.accounts, account_parallel: models.account_parallel, archive_after_minutes: models.archive_after_minutes, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes) }
+    WorkerModels { accounts: models.accounts, account_parallel: models.account_parallel, archive_after_minutes: models.archive_after_minutes, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_places: models.account_places, account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes) }
+}
+
+/// Whether an entry of `accountPlaces` names this place: its instance, one of its members of
+/// the mail, or `instance/provider` of its model (also an account's own provider).
+fn claims(entry: &str, place: &Place) -> bool {
+    let at = format!("{}/{}", place.instance, place.model.as_deref().unwrap_or_default());
+    place.members.iter().any(|member| member == entry)
+        || !place.instance.is_empty() && (place.instance == entry || at.starts_with(&format!("{entry}/")))
+}
+
+/// Whether a place runs on a GPT account: one named by a `gpt/...` account, or members of the
+/// mail (ChatGPT Dots) that no account names.
+pub fn gpt(models: &WorkerModels, place: &Place) -> bool {
+    let gpt = |account: &str| account.split('/').next().unwrap_or_default().eq_ignore_ascii_case("gpt");
+    let owners: Vec<&String> = models.account_places.iter()
+        .filter(|(_, entries)| entries.iter().any(|entry| claims(entry, place)))
+        .map(|(account, _)| account).collect();
+    owners.iter().any(|account| gpt(account)) || owners.is_empty() && !place.members.is_empty()
 }
 
 /// Where herder can start an item given to these models, in their order.
