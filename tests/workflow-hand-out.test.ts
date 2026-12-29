@@ -86,9 +86,10 @@ test("three consecutive read failures leave the item done", async () => {
   expect(answer).toMatchObject({ outcome: "done", result: expect.stringContaining("checks were not followed: HTTP 403") });
 });
 
-test("pending checks time out after 90 minutes", async () => {
+test("queued checks time out as not_done after 90 minutes", async () => {
   const { answer, sleep } = await follow(Array(30).fill({ state: "OPEN", checks: { ...bad.checks, pending: ["lint"] } }));
   expect(sleep.mock.calls.reduce((sum, [ms]) => sum + ms, 0)).toBe(5400000);
+  expect(answer.outcome).toBe("not_done");
   expect(answer.result).toContain("checks were not followed: 90 minutes");
 });
 
