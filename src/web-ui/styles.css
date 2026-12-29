@@ -343,8 +343,6 @@ details.activity-group .message-activity-rows { padding: 4px 10px; }
 .load-timings span { white-space: nowrap; }.load-timings b { display: inline-block; min-width: 5ch; color: color-mix(in srgb, var(--text) 72%, var(--muted)); font-weight: 500; text-align: right; }
 
 /* ---------- 13. Статистика ---------- */
-.statistics-scroll { min-height: 0; flex: 1; overflow-y: auto; overscroll-behavior-y: contain; background: radial-gradient(circle at 65% -10%, color-mix(in srgb, var(--accent) 10%, transparent), transparent 34%), var(--bg); }
-.statistics-page { width: min(1120px, 100%); margin: 0 auto; padding: var(--space-6) 30px 70px; }
 .statistics-hero { display: flex; align-items: flex-start; justify-content: space-between; gap: 28px; margin-bottom: 22px; }
 .statistics-hero h2 { margin: 5px 0 var(--space-2); font-size: var(--text-2xl); letter-spacing: -.035em; }
 .statistics-hero p { max-width: 680px; margin: 0; color: var(--muted); font-size: var(--text-sm); line-height: 1.6; }
@@ -408,10 +406,6 @@ details.activity-group .message-activity-rows { padding: 4px 10px; }
 .model-bars .ranked-row > div > span { background: linear-gradient(90deg, color-mix(in srgb, var(--status-running) 45%, var(--surface-1)), var(--status-running)); }
 .ranked-row > em { min-width: 58px; color: var(--muted); font: normal 13px ui-monospace, SFMono-Regular, Menlo, monospace; text-align: right; font-style: normal; }
 .session-metric-cards { margin-top: 10px; }
-.daily-chart { height: 185px; display: flex; align-items: flex-end; gap: 3px; overflow-x: auto; padding: var(--space-3) 1px 0; }
-.daily-column { min-width: 18px; height: 100%; display: grid; grid-template-rows: minmax(0, 1fr) 18px; align-items: end; gap: 3px; }
-.daily-column > span { width: 100%; min-height: 3px; border-radius: 3px 3px 1px 1px; background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 80%, var(--on-accent)), color-mix(in srgb, var(--accent) 45%, var(--surface-1))); }
-.daily-column > b { color: var(--muted); font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 400; transform: rotate(-55deg); transform-origin: center; white-space: nowrap; }
 
 /* ---------- 14. Задачи ---------- */
 .jobs-scroll { min-height: 0; flex: 1; overflow-y: auto; overscroll-behavior-y: contain; background: radial-gradient(circle at 68% -12%, color-mix(in srgb, var(--accent) 10%, transparent), transparent 34%), var(--bg); }
@@ -509,7 +503,7 @@ details.activity-group .message-activity-rows { padding: 4px 10px; }
 /* ---------- 16. Адаптив ---------- */
 @media (max-width: 900px) { .oc-app { grid-template-columns: 260px minmax(0, 1fr); } .inspector-pane { display: none; } }
 @media (max-width: 900px) { .oc-app.no-inspector { grid-template-columns: 260px minmax(0, 1fr); }.statistics-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }.statistics-grid { grid-template-columns: 1fr; } }
-@media (max-width: 760px) { .ranked-row { grid-template-columns: minmax(72px, .8fr) 1.4fr auto; }.daily-chart { height: 150px; }.session-metric-cards { grid-template-columns: 1fr 1fr; } }
+@media (max-width: 760px) { .ranked-row { grid-template-columns: minmax(72px, .8fr) 1.4fr auto; }.session-metric-cards { grid-template-columns: 1fr 1fr; } }
 @media (max-width: 900px) {
   :root { --header-h: 56px; }
   body { font-size: 15px; }
@@ -532,7 +526,7 @@ details.activity-group .message-activity-rows { padding: 4px 10px; }
   .runtime-settings-grid label:not(.runtime-toggle-setting) { flex-direction: column; align-items: stretch; gap: 8px; }
   .runtime-settings-grid label:not(.runtime-toggle-setting) input { width: 100%; }
   .technical-note { color: var(--text-2); font-size: var(--text-sm); }
-  .statistics-page { padding: 20px var(--space-3) 50px; }.statistics-hero { display: grid; gap: 15px; }.statistics-controls { justify-content: space-between; }.statistics-cards { grid-template-columns: 1fr 1fr; }.statistics-cards strong { font-size: var(--text-xl); }.statistics-panel { padding: 13px; }.statistics-panel-head { display: grid; gap: var(--space-2); }.statistics-panel-head > small { text-align: left; }.histogram { gap: var(--space-1); overflow-x: auto; }.coverage-row { grid-template-columns: 36px minmax(0, 1fr); }.header-actions .quiet-button.selected-icon:not(.automation-setting-button) { display: inline-block; }
+  .statistics-hero { display: grid; gap: 15px; }.statistics-controls { justify-content: space-between; }.statistics-cards { grid-template-columns: 1fr 1fr; }.statistics-cards strong { font-size: var(--text-xl); }.statistics-panel { padding: 13px; }.statistics-panel-head { display: grid; gap: var(--space-2); }.statistics-panel-head > small { text-align: left; }.histogram { gap: var(--space-1); overflow-x: auto; }.coverage-row { grid-template-columns: 36px minmax(0, 1fr); }.header-actions .quiet-button.selected-icon:not(.automation-setting-button) { display: inline-block; }
   .jobs-page { padding: 20px var(--space-3) 50px; }.jobs-hero { display: grid; gap: 14px; }.jobs-summary { justify-content: flex-start; }.scheduled-tasks-heading { display: grid; gap: 10px; }.scheduled-task-facts { grid-template-columns: 1fr 1fr; }.scheduled-task-head > div { align-items: flex-start; flex-direction: column; gap: 5px; }.scheduled-task-actions { justify-content: flex-start; }.job-head > div { align-items: flex-start; flex-direction: column; gap: var(--space-2); }.job-actions { align-items: flex-start; flex-direction: column; }.job-actions .danger-button { align-self: flex-end; }
 }
 @media (max-width: 900px) { .composer-create-row, .composer-create-row[data-codex="true"] { grid-template-columns: 1fr 1fr; }.composer-create-row label:nth-child(2) { grid-column: 1 / -1; }.composer-create-submit { width: 100%; } }
