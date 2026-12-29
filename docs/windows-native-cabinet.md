@@ -1,0 +1,98 @@
+# Native Windows cabinet: port and release contract
+
+Source inventory: public main `1fe64d21ddd6c81e02a452802d477f2d1362fd4b`.
+This is a blocked native port, not a released Windows target. No Windows compiler
+or live cabinet was run for this inventory. Linux and Mac support remain unchanged.
+The process/Job Object implementation is independent work; this lane owns the
+HTTP composition, private storage, IPC, bootstrap and release gates.
+
+## What must actually change
+
+| Boundary | Current source and behavior | Windows acceptance gate |
+| --- | --- | --- |
+| HTTP executable | `crates/herder-http/src/main.rs:77-79` returns "trusted owner profiles require Linux or macOS"; run and serve_http also Linux/macOS-only; depends on herder | Native owner profile and runtime available, no success-only unsupported executable; actual loopback HTTP health and authenticated owner tool round trip |
+| Private profile and token | `main.rs::write_token_file` uses exclusive create with mode 0600; `adapter_profile.rs::serve` rejects shared profile/state and creates private profile-access.json | Share a checked private-storage interface with native owner bootstrap. Create with protected DACL, not create-then-fix; validate owner SID, effective access, handle identity and non-reparse ancestry; reject unsafe existing paths before parsing or writing |
+| Credentials | `oauth/service.rs::begin_write/save` stable sidecar lock, mode 0600 on Unix; `oauth/types.rs::StoreVersion::read` inode/ctime on Unix, only modified/length elsewhere; `oauth/flows.rs::check_legacy_registration` Unix-only checks | Explicit Windows owner ACL and regular-file validation on all reads, lock and atomic replacement. Cache identity uses opened file identity or re-read each time, never timestamp/length alone. Tests for same-size token replacement, concurrency, corrupted file, foreign owner, link/junction and failed replacement |
+| Attachments | `panel/attachments/store.rs::save/write_new` creates private dir 0700 / files 0600; bounded identity/scoped reads and collision checks | Same checked directory/handle access; preserve attachment limits and scope, and reject reparse traversal and foreign writers. Replace permission-bit assertion in actual private-mode roundtrip test with equivalent native ACL assertion, not no-op |
+| Authenticated IPC | `authority_channel.rs::from_authenticated_stream` takes an already authenticated exclusive UnixStream; serialized exchange invalidates channel on malformed/oversize frame, cancellation or timeout. Mesh, mailbox and other modules are cfg(unix) in lib.rs/main.rs | Generalize frame exchange to authenticated AsyncRead/AsyncWrite while keeping the trusted constructor private. Native local named pipe with owner DACL, reject remote clients, verify expected peer SID/process identity. Do not equate any localhost socket with owner. Preserve all exchange tests and add impersonation/foreign peer tests; separately port Mesh/mailbox/lease/waker or do not register those capabilities on Windows |
+| Graceful stop | `production.rs::shutdown` uses Tokio Unix SIGTERM and Ctrl-C, stops callback scans. main drops runtime before releasing ownership; serve_http closes watchers/drains before finishing | Native foreground console stop and authenticated service stop if later supported; preserve cancellation, drain and lease order. Test in-flight query, watch close, bounded cancellation, unrelated processes left alive. No generic kill by basename |
+| Dependencies | `herder-http/Cargo.toml` unconditional rustix(fs,net), rusqlite inherited bundled feature from herder; `herder-compat` depends on herder | Move platform dependencies under target cfg only after replacing actual uses; test locked MSVC link and SQLite. A platform cfg hiding errors without verified replacement is not a port. Continue to run Linux/macOS tests |
+
+## Bootstrap and one-command Windows installation
+
+`scripts/start-local.py` currently imports fcntl, compares st_uid/mode along
+ancestors, creates mode 0700 and O_NOFOLLOW lock, calls flock/geteuid, and
+expects the symlink current to resolve to a direct child in releases. It
+constructs an isolated HOME, TMPDIR, CODEX_HOME, keeps stable authority identity,
+and waits for exact ready health. Simply replacing these with Path.mkdir or
+using a broad inherited Windows ACL would lose owner isolation.
+
+Native first-run should be a compiled user-level bootstrap executable next to
+herder-http.exe: resolve the current user's local application data using the
+known-folder API (not a caller-controlled environment variable), create a private
+program and state directory with explicit SID ACL, lock with an OS file handle,
+and use the same validated profile schema and authority enrollment as native
+Linux/Mac. An elevated token must not silently change the intended owner.
+Preserve existing validated owner state; refuse a foreign owner, reparse/junction,
+or wrong profile instead of repairing it silently. Prefer a version pointer
+file atomically replaced in the same private directory over junction/symlink
+privilege requirements. Validate pointer target is a direct installed child.
+Set process environment explicitly, preserve provider-login state, provide
+loopback-only cabinet readiness and authenticated owner profile, and keep native
+graceful Ctrl-C cleanup. No service install/admin requirement and no auto-start
+of foreign process.
+
+One documented command should download the release's Windows-specific
+`install.ps1` and execute it explicitly. It can select stable/dev channel, check
+Windows x64, download a matching source-qualified ZIP plus hash from the same
+trusted release, validate file list/root (reject absolute paths, traversal,
+links/reparse, duplicate aliases including case collisions, device names,
+alternate data streams), install into a private staging directory, verify
+VERSION/SOURCE_SHA and PE architecture, atomically select the complete version,
+and optionally start the native bootstrap. Rollback switches to a verified
+prior complete version; it never terminates an already running instance.
+A failed/missing archive or hash leaves the previous version untouched. Do not
+suggest bypassing execution policy or disabling Defender. No script is shipped
+until these gates pass on Windows itself.
+
+## Hosted checks and artifact gate (same build, not a duplicate OS matrix)
+
+1. Native first proof in isolated manual Windows x64 hosted runner with locked
+   repo toolchain. Initial exact target commands:
+   `cargo check --locked --target x86_64-pc-windows-msvc --manifest-path crates/herder/Cargo.toml --all-targets`
+   and analogous herder-http, herder-compat, herder-rollout. Compile/link failures
+   are recorded as real blockers, not skipped green. Existing workflow's release
+   list in fleet-session.yml includes herder-http, herder_native_stdio,
+   herder_process_worker, herder_state_migrate, herder_zcode_ahap,
+   herder-rollout, ahap-owner-bootstrap. Each must be linked/executed or the
+   supported Windows scope explicitly narrowed before claiming parity. Other
+   crate tools (load-watch/leak-watch) are separate native targets; do not
+   silently include unsupported binaries.
+2. Run native Windows storage/SID and process/IPC synthetic adversarial tests
+   before enabling the HTTP composition. Existing tests to port, not discard:
+   `herder-http/tests/authority_channel.rs` four protocol tests,
+   `panel::attachments::store::tests`, `ui_api_routes`,
+   `tests/native/test_install_local.py::test_install_start_health_and_preserve_profile`.
+   Add explicit Windows real fixture tests for SID access, malformed profile,
+   non-owner read/write, reparse path, pointer and ACL races, same-stat replacement,
+   valid/foreign pipe, Ctrl-C during pending request, and stable owner state
+   after install/upgrade/rollback. Fake healthy endpoint alone is insufficient:
+   run actual cabinet and actual scoped owner fixture request.
+3. Build the needed release .exe files and Vite static web once in that same
+   native runner, test the exact packaged ZIP installed in a fresh disposable
+   user directory and upgraded from the previous verified version, check PE
+   architecture and exact SOURCE_SHA/VERSION/hash. Reuse its successful internal
+   artifact for release promotion with the same trusted run/same-repository
+   restrictions as the macOS channel. Never publish from PR; no Windows ZIP
+   until actual native compile, smoke and archive/install gates pass.
+4. Integration with the platform selector after the first real native gate:
+   ordinary changes stay Linux; Windows-specific/shared Windows-sensitive paths,
+   intentional full-ci, release tags, manual and scheduled checks select Windows.
+   Common storage, process or ownership contract change must select affected
+   OS tests. No new required or default broad Windows job before actual evidence;
+   existing required Browser check remains intact.
+
+Current blockers are native process/ownership, private-storage and IPC
+implementation. They must be removed before broadening cfg or enabling the
+Windows release channel. A Linux cross-check by itself cannot establish Windows
+DACL or console/pipe behavior; WSL is not native Windows acceptance.
