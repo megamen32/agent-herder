@@ -476,7 +476,7 @@ impl AhapClient {
             }
         }
         if init["capabilities"]["accountSync"] == true {
-            account::start(&side, &config.harness, &eof, deadline)?;
+            account::start(&side, &config.harness, &state.eof, deadline)?;
         }
         if methods.contains("init") && !lazy_init {
             rpc(
