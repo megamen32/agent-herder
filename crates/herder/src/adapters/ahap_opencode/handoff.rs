@@ -32,6 +32,9 @@ impl BoundedFreshRootCreate for AhapOpenCode {
             native_id:row["nativeInputMessageId"].as_str().filter(|id| valid_native_id(id)).ok_or_else(unknown)?.into(),
         })
     }
+    fn parent_place(&self, address: &SessionAddress) -> SessionPlace {
+        self.session_place(address)
+    }
     fn instance(&self) -> &InstanceRef {
         &self.instance
     }
@@ -142,7 +145,16 @@ impl BoundedFreshRootCreate for AhapOpenCode {
         })
     }
 }
+fn place_of(session: &Value) -> SessionPlace {
+    let text = |key: &str| session[key].as_str().filter(|text| !text.is_empty()).map(str::to_owned);
+    SessionPlace { folder: text("cwd"), model: text("model") }
+}
+
 impl BoundedNativeHandoff for AhapOpenCode {
+    fn session_place(&self, address: &SessionAddress) -> SessionPlace {
+        if !self.matches(address) { return SessionPlace::default(); }
+        self.raw_call("getSession", json!({"id":address.native_session_id})).map(|row| place_of(&row)).unwrap_or_default()
+    }
     fn preferred_delivery_mode(&self) -> Option<SendMode> {
         Some(self.policy.initial_delivery_mode)
     }

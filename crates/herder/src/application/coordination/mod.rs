@@ -15,6 +15,8 @@ pub mod coordinator;
 pub mod first_answer;
 pub mod first_facts;
 pub mod goals;
+mod goal_tree;
+mod goal_brief;
 pub mod hand_out;
 pub mod hand_out_member;
 pub mod harness_lists;
@@ -23,6 +25,7 @@ pub mod handover;
 #[cfg(unix)]
 pub mod letter_judge;
 pub mod lessons;
+pub mod limit_board;
 pub mod limit_relay;
 pub mod mailbox;
 #[cfg(unix)]
