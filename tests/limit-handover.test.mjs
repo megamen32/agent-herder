@@ -238,7 +238,7 @@ test('the same reset used up again after an early hand-back gets a second deputy
 });
 
 test('only a finished hand-back can start again, and only by a newer rejection', () => {
-  const time=reset-30*minute, done={ reset, report:'last', rounds:2, phase:'done', endedAt:time-minute };
+  const time=reset-30*minute, done={ reset, report:'last', rounds:2, phase:'done', endedAt:new Date(time-minute).toISOString().replace('Z','') };
   for (const [item, reading, expected] of [
     [done, seen(limited,time), 'start'], [done, seen(limited,time-minute), 'wait'], [done, limited, 'wait'],
     [done, seen({status:'ok'},time), 'wait'], [{...done,endedAt:undefined}, seen(limited,time), 'start'],

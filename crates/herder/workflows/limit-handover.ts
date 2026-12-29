@@ -7,7 +7,7 @@ type Config = { enabled: boolean; channel: string; project: string; brief: strin
 type Reading = { status: string; resets_at_ms: number; seen_at?: string } | null;
 type Item = { reset: number; phase: "asking" | "pending" | "answered" | "returning" | "retry" | "done" | "unknown";
   failures?: number; retryAt?: number;
-  take?: number; endedAt?: number; // which takeover of this reset, and when the limit was seen clear
+  take?: number; endedAt?: string; // which takeover of this reset, and when the limit was seen clear
   rounds: number; report: string; prompt: string; child?: string; message?: string };
 type Row = { key: string; value: Item; revision: number; last_writer_run: string | null };
 
@@ -18,7 +18,8 @@ export function afterFailure(active: Item, failures: number, error: unknown, tim
     failures: failures + 1, retryAt: time + delay * minute };
 }
 
-const seenAt = (reading: Reading) => Date.parse(reading?.seen_at ?? "") || 0;
+// UTC times of one form, compared as text: workflows have no Date.
+const seenAt = (reading: Reading) => (reading?.seen_at ?? "").replace(/Z$/, "");
 
 export function nextMove(item: Item | null, reading: Reading, time: number) {
   if (!item) return reading?.status === "limited" && Number.isSafeInteger(reading.resets_at_ms)
@@ -26,7 +27,7 @@ export function nextMove(item: Item | null, reading: Reading, time: number) {
   if (item.phase === "retry") return "return";
   // Handed back early and used up again before the same reset: only a rejection newer than the clearance counts.
   if (item.phase === "done") return reading?.status === "limited" && reading.resets_at_ms === item.reset
-    && item.reset - time >= 10 * minute && seenAt(reading) > (item.endedAt ?? 0) ? "start" : "wait";
+    && item.reset - time >= 10 * minute && seenAt(reading) > (item.endedAt ?? "") ? "start" : "wait";
   if (item.phase === "pending") {
     if (time >= item.reset || reading?.status === "ok" || reading?.status === "limited" && reading.resets_at_ms !== item.reset) return "close";
     return !item.child && reading?.status === "limited" && item.reset - time >= 10 * minute
@@ -80,7 +81,7 @@ async function seat(c: Config, reset: number, take: number | undefined, session:
 }
 
 async function handBack(c: Config, key: string, item: Item, revision: number, reading: Reading) {
-  const endedAt = item.endedAt ?? ((reading?.status === "ok" && seenAt(reading)) || await now());
+  const endedAt = item.endedAt ?? (reading?.status === "ok" ? seenAt(reading) : "");
   const message = item.message ?? `Deputy ${item.child ?? "(session unavailable)"}: ${item.report || "no answer received"}`;
   const claim = await save(key, { ...item, message, phase: "returning" }, revision);
   if (!claim) return "already claimed";
@@ -120,7 +121,7 @@ export default async function main() {
   if (move === "wait" && !unseated) return "waiting";
   const reset = item?.reset ?? reading!.resets_at_ms;
   const key = prefix + reset;
-  if (move === "close" && item && row) return save(key, { ...item, phase: "done", endedAt: seenAt(reading) || await now() }, row.revision);
+  if (move === "close" && item && row) return save(key, { ...item, phase: "done", endedAt: seenAt(reading) }, row.revision);
   // A new takeover keeps nothing of the finished one but its number.
   const prior = item?.phase === "done" ? null : item;
   const take = item?.phase === "done" ? (item.take ?? 1) + 1 : item?.take;
