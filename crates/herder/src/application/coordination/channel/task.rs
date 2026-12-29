@@ -175,6 +175,12 @@ fn given(value: &Option<String>) -> Option<&str> {
 pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     let from = line.goal.from.clone();
     let asked = line.goal.state;
+    let text_changed = current.is_some_and(|task| {
+        line.goal
+            .text
+            .as_ref()
+            .is_some_and(|text| text != &task.goal.text)
+    });
     let followers = follow::followers(current, &line);
     if let Some(task) = current.filter(|_| follow::only_follows(&line)) {
         return Some(Task { followers, ..task.clone() });
@@ -217,7 +223,6 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     let waits = current.is_some_and(|task| task.needs_owner);
     let needs_owner =
         goal.state.open() && line.needs_owner.unwrap_or(waits && asked != Some(GoalState::Active));
-    let text_changed = current.is_some_and(|task| line.goal.text.as_ref().is_some_and(|text| text != &task.goal.text));
     let kind_set = line.kind.is_some();
     let new_kind = line.kind.clone().or_else(|| current.and_then(|task| {
         (!text_changed || task.kind_by.is_none()).then(|| task.kind.clone()).flatten()

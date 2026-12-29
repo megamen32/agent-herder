@@ -364,7 +364,7 @@ mod tests {
         let models: WorkerModels = serde_json::from_value(json!({"router": {"models": ["Free"], "kinds": {
             "security": {"about": "access, keys and sessions"}
         }}})).unwrap();
-        let task: Task = serde_json::from_value(json!({"id":"a","from":"lead","text":"rotate a token","size":"S"})).unwrap();
+        let task = fold(&item("a", r#","size":"S""#)).tasks.into_values().next().unwrap();
         let prompt = router_prompt(&models, &task).unwrap();
         for part in ["- security: access, keys and sessions", "- none: everything else", "The item a:", "rotate a token", "one line"] {
             assert!(prompt.contains(part), "{part}: {prompt}");
