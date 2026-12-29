@@ -375,6 +375,7 @@ createInterface({ input: process.stdin }).on("line", async l => { const m = JSON
   if (other && m.sign_in_elsewhere) {
     const page = await context.newPage();
     await page.goto(`https://${HOST}/`, { waitUntil: "commit" });
+    await page.waitForFunction(() => localStorage.getItem("__appKit_userInfo"));
     await page.close();
     return console.log(JSON.stringify(true));
   }
