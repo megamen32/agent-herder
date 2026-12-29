@@ -12,6 +12,10 @@ import {sessionKey as keyOf} from './session-list.js';
 import type {HerderSession} from './session-activity-panel.js';
 import type {HarnessCapabilities,SessionMessageView} from '../types/index.js';
 import './composer-queue.css';
+import {createFleetClient} from './fleet/client.js';
+import {machineName} from './session-sidebar.js';
+import type {FleetHost, FleetHarness} from '../mesh/fleet-contract.js';
+import type {InventorySession} from './fleet/FleetCabinet.js';
 
 export interface UploadedImage { id: string; fileName: string; mimeType: string; bytes: number; url: string; kind?: "image" | "file" }
 
@@ -377,97 +381,152 @@ export function creationPayload(draft: CreationDraft, nowIso: string, uuid: stri
   };
 }
 
-/** Local new-session draft and request lifecycle; App still owns navigation and machine selection. */
-export function useCreateSession(api: CreationApi) {
-  const [showCreateSession, setShowCreateSession] = React.useState(false);
-  const [createHarness, setCreateHarness] = React.useState("fast-agent");
-  const [createServiceTier, setCreateServiceTier] = React.useState<"normal" | "fast">("normal");
-  const [createAdapters, setCreateAdapters] = React.useState<Array<{ id: string; name: string; active: boolean; ready: boolean; status: string }>>([]);
-  const [createCwd, setCreateCwd] = React.useState("/home/roomhacker");
-  const [cwdSuggestions, setCwdSuggestions] = React.useState<Array<{ name: string; path: string }>>([]);
-  const [cwdSuggestionsOpen, setCwdSuggestionsOpen] = React.useState(false);
-  const [createModel, setCreateModel] = React.useState("anthropic.MiniMax-M3.1-Flash");
-  const [createModels, setCreateModels] = React.useState<string[]>([]);
-  const [createModelsRefreshing, setCreateModelsRefreshing] = React.useState(false);
-  const createModelRequestRef = React.useRef(0);
-  const cwdRequestRef = React.useRef(0), createGate = React.useRef(false);
-  const [creatingSession, setCreatingSession] = React.useState(false);
-  const [createSessionError, setCreateSessionError] = React.useState<string>();
-  const loadCreateModels = async (harness: string, preferCurrent = false, pollAttempt = 0) => {
-    const requestId = ++createModelRequestRef.current;
+
+const agentNames = {opencode:'OpenCode', codex:'Codex', zcode:'ZCode'};
+export const projectName = (path:string) => path.split('/').filter(Boolean).pop() || path;
+export const availableHosts = (hosts:FleetHost[],now:number) => hosts.filter(h=>h.state==='ready' && h.createHarnesses.length && (h.expiresAt??0)>now);
+/** The machine just picked on «Машины» wins over the remembered one. */
+export const creationHost = (hosts:FleetHost[],{picked,saved,fallback}:{picked?:string;saved?:string;fallback?:string}) =>
+  [picked,saved,fallback].map(id=>hosts.find(h=>h.hostId===id)).find(Boolean) ?? hosts[0];
+export const creationSummary = (host:FleetHost,agent:FleetHarness,cwd:string) =>
+  `${agentNames[agent]} · ${machineName(host.hostId,host.label)} · ${projectName(cwd)||'Выберите проект'}`;
+export function creationPreset(agents:FleetHarness[], projects:string[], saved?:Partial<CreationDraft>) {
+  return {harness: agents.find(id=>id===saved?.harness) ?? agents[0],
+    cwd: projects.find(path=>path===saved?.cwd) ?? projects[0] ?? ''};
+}
+type Choice = CreationDraft & {hostId:string};
+type Project = {name:string;path:string};
+const fleet = createFleetClient();
+const preferenceKey = 'agent-herder.new-chat';
+function lastChoice():Choice|undefined {
+  try { return JSON.parse(localStorage.getItem(preferenceKey) || 'null') ?? undefined; } catch { return undefined; }
+}
+export function useCreateSession(api:CreationApi) {
+  const [showCreateSession,setShowCreateSession]=React.useState(false);
+  const [task,setTask]=React.useState('');
+  const [hosts,setHosts]=React.useState<FleetHost[]>([]);
+  const [host,setHost]=React.useState<FleetHost>();
+  const [agent,setAgent]=React.useState<FleetHarness>();
+  const [projects,setProjects]=React.useState<string[]>([]);
+  const [cwd,setCwd]=React.useState('');
+  const [query,setQuery]=React.useState<string>();
+  const [dirs,setDirs]=React.useState<Project[]>([]);
+  const [models,setModels]=React.useState<string[]>([]);
+  const [model,setModel]=React.useState('');
+  const [tier,setTier]=React.useState<Choice['serviceTier']>('normal');
+  const [busy,setBusy]=React.useState(false);
+  const [error,setError]=React.useState('');
+  const [locked,setLocked]=React.useState(false);
+  const gate=React.useRef(false), generation=React.useRef(0), edited=React.useRef(false);
+  const inventory=React.useRef<InventorySession[]>([]), local=React.useRef('');
+  const chooseAgent=(id:FleetHarness, saved?:Choice)=>{
+    setAgent(id); setModels([]); setModel(''); setTier(saved?.harness===id && saved.serviceTier==='fast'?'fast':'normal');
+  };
+  const chooseHost=(target:FleetHost, saved?:Choice, folder?:string)=>{
+    const paths=Array.from(new Set(inventory.current.filter(row=>row.address.hostId===target.hostId)
+      .map(row=>row.project.launchCwd || row.project.currentCwd).filter((p):p is string=>!!p?.startsWith('/'))));
+    if(saved?.cwd?.startsWith('/') && !paths.includes(saved.cwd)) paths.push(saved.cwd);
+    const preset=creationPreset(target.createHarnesses,paths,saved ?? {cwd:folder});
+    setHost(target); setProjects(paths); setCwd(preset.cwd); setQuery(undefined); setDirs([]);
+    if(preset.harness) chooseAgent(preset.harness,saved);
+  };
+  const prepare=async(rows:InventorySession[],preferred?:string,folder?:string)=>{
+    if(locked || gate.current) return;
+    const run=++generation.current;
+    edited.current=false;
+    setError(''); setHost(undefined); setHosts([]); setAgent(undefined); inventory.current=rows;
     try {
-      const result = await api<{ models?: string[]; refreshing?: boolean }>(`/api/models?harness=${encodeURIComponent(harness)}`);
-      if (requestId !== createModelRequestRef.current) return;
-      const models = creationModels(harness, Array.isArray(result.models) ? result.models : []);
-      setCreateModels(models);
-      setCreateModelsRefreshing(Boolean(result.refreshing));
-      const preferredModel = models[0] || "";
-      setCreateModel((current) => preferCurrent && current && models.includes(current) ? current : preferredModel);
-      if (result.refreshing && pollAttempt < 5) {
-        window.setTimeout(() => {
-          if (requestId === createModelRequestRef.current) void loadCreateModels(harness, true, pollAttempt + 1);
-        }, 700);
+      const info=await fleet.hosts(AbortSignal.timeout(10000),true);
+      if(run!==generation.current)return;
+      local.current=info.defaultHostId;
+      const available=availableHosts(info.hosts,Date.now());
+      const saved=lastChoice();
+      const target=creationHost(available,{picked:preferred,saved:saved?.hostId,fallback:info.defaultHostId});
+      if(!target){setError('Сейчас нет доступных агентов. Откройте форму позже.');return;}
+      if(!rows.length){
+        const page=await fleet.inventory?.(undefined,AbortSignal.timeout(10000),target.hostId).catch(()=>undefined);
+        if(run!==generation.current)return;
+        inventory.current=page?.pages.flatMap(p=>p.sessions)??[];
       }
-    } catch {
-      if (requestId !== createModelRequestRef.current) return;
-      setCreateModels([]);
-      setCreateModelsRefreshing(false);
-      setCreateModel("");
-    }
+      setHosts(available); chooseHost(target,saved?.hostId===target.hostId?saved:undefined,folder);
+    } catch {if(run===generation.current)setError('Не удалось загрузить машины. Откройте форму ещё раз.');}
   };
-  const loadCreateAdapters = async () => {
-    try {
-      const result = await api<{ adapters?: Array<{ id: string; name: string; active: boolean; ready: boolean; status: string;
-        browserFeatures?: { chatCreation: boolean } }> }>("/api/adapters");
-      setCreateAdapters(Array.isArray(result.adapters)
-        ? result.adapters.filter(adapter => adapter.browserFeatures?.chatCreation !== false)
-        : []);
-    } catch {
-      setCreateAdapters([
-        { id: "opencode", name: "OpenCode", active: true, ready: true, status: "active" },
-        { id: "claude", name: "Claude", active: true, ready: true, status: "active" },
-        { id: "codex", name: "Codex", active: true, ready: true, status: "active" },
-        { id: "qoder", name: "Qoder", active: false, ready: false, status: "disabled" },
-        { id: "hermes", name: "Hermes", active: true, ready: true, status: "active" },
-        { id: "zcode", name: "ZCode", active: true, ready: true, status: "active" },
-        { id: "fast-agent", name: "Fast Agent", active: true, ready: true, status: "active" },
-      ]);
-    }
-  };
-  const loadCwdSuggestions = async (value: string) => {
-    const requestId = ++cwdRequestRef.current;
-    if (!value.trim().startsWith("/") && !value.trim().startsWith("~")) { setCwdSuggestions([]); return; }
-    try {
-      const result = await api<{ dirs?: Array<{ name: string; path: string }> }>(`/api/fs/dirs?path=${encodeURIComponent(value.trim())}`);
-      if (requestId !== cwdRequestRef.current) return;
-      setCwdSuggestions(Array.isArray(result.dirs) ? result.dirs : []);
-      setCwdSuggestionsOpen(true);
-    } catch {
-      if (requestId !== cwdRequestRef.current) return;
-      setCwdSuggestions([]);
-    }
-  };
-  const browserNewChat = browserCreation(createHarness);
-  const createNewSession = async (onCreated: (harness: string, id: string) => void) => {
-    if ((!browserNewChat && !createCwd.trim()) || creatingSession) return;
-    await runAutomationWrite(createGate, async () => {
-      setCreatingSession(true);
-      setCreateSessionError(undefined);
+  React.useEffect(()=>{
+    if(!agent || !host || !showCreateSession)return;
+    let stopped=false, timer:number|undefined;
+    const load=async(attempt:number)=>{
       try {
-        const payload = creationPayload({harness: createHarness, cwd: createCwd, model: createModel, serviceTier: createServiceTier}, new Date().toISOString(), crypto.randomUUID());
-        if (!payload) return;
-        const created = await api<{ sessionId?: string }>("/api/sessions", {method: "POST", body: JSON.stringify(payload)});
-        if (!created.sessionId) throw new Error("Сервер не вернул созданную сессию");
-        setShowCreateSession(false);
-        onCreated(createHarness, created.sessionId);
-      } catch (error) { setCreateSessionError((error as Error).message); }
-      finally { setCreatingSession(false); }
+        const result=await api<{models?:string[];refreshing?:boolean}>(`/api/models?harness=${agent}`);
+        if(stopped)return;
+        const choices=creationModels(agent,result.models??[]), saved=lastChoice();
+        setModels(choices);
+        if(!attempt && saved?.hostId===host.hostId && saved.harness===agent && choices.includes(saved.model))setModel(saved.model);
+        if(result.refreshing && attempt<5)timer=window.setTimeout(()=>void load(attempt+1),700);
+      } catch { /* The agent can choose its own model. */ }
+    };
+    void load(0);
+    return ()=>{stopped=true;clearTimeout(timer);};
+  },[agent,host,showCreateSession]);
+  React.useEffect(()=>{
+    setDirs([]);
+    if(!query?.startsWith('/') || host?.hostId!==local.current)return;
+    let current=true;
+    void api<{dirs:Project[]}>(`/api/fs/dirs?path=${encodeURIComponent(query)}`)
+      .then(r=>{if(current)setDirs(r.dirs??[]);}).catch(()=>{});
+    return ()=>{current=false;};
+  },[query,host]);
+  const suggestions=query===undefined?[]:query.startsWith('/')?dirs:projects.map(path=>({path,name:projectName(path)}))
+    .filter(p=>p.name.toLowerCase().includes(query.toLowerCase()));
+  const pick=(path:string)=>{edited.current=true;setQuery(undefined);setCwd(path);};
+  const canStart=!!(host && agent && cwd.startsWith('/') && task.trim() && !busy && !locked);
+  const createNewSession=async(open:(agent:string,id:string,host:string,task:string)=>void)=>{
+    if(!canStart || !host || !agent)return;
+    await runAutomationWrite(gate,async()=>{
+      const hostId=host.hostId, inputId=crypto.randomUUID();
+      const choice={hostId,harness:agent,cwd,model,serviceTier:tier};
+      const payload=creationPayload(choice,new Date().toISOString(),inputId);
+      if(!payload)return;
+      setBusy(true);setError('');
+      try {
+        const receipt=await fleet.create({...payload,harness:agent,hostId,inputId});
+        if(receipt.state==='not_attempted'){setError('Чат не создан. Проверьте агента и проект и попробуйте снова.');return;}
+        const a=receipt.address;
+        if(receipt.state!=='created'||receipt.inputId!==inputId||a?.hostId!==hostId||a.harness!==agent||!a.nativeSessionId)throw new Error();
+        if(edited.current){
+          try {localStorage.setItem(preferenceKey,JSON.stringify(choice));} catch { /* Preferences are optional. */ }
+        }
+        setTask('');setShowCreateSession(false);open(agent,a.nativeSessionId,hostId,task);
+      } catch {
+        setLocked(true);
+        setError('Ответ не получен. Скопируйте задачу и проверьте список чатов.');
+      } finally {setBusy(false);}
     });
   };
-  return {showCreateSession, setShowCreateSession, createHarness, setCreateHarness, createServiceTier, setCreateServiceTier,
-    createAdapters, createCwd, setCreateCwd, cwdSuggestions, cwdSuggestionsOpen, setCwdSuggestionsOpen,
-    createModel, setCreateModel, createModels, setCreateModels, createModelsRefreshing, creatingSession,
-    createSessionError, setCreateSessionError, loadCreateModels, loadCreateAdapters, loadCwdSuggestions, browserNewChat, createNewSession};
+  return {showCreateSession,setShowCreateSession,prepare,createNewSession,task,setTask,host,hosts,chooseHost,agent,chooseAgent,
+    cwd,query,setQuery,setCwd,pick,suggestions,models,model,setModel,tier,setTier,busy,error,canStart,locked,setLocked,edited};
+}
+
+function NewChat({creation:c}:{creation:ReturnType<typeof useCreateSession>}) {
+  const [expanded,toggle]=React.useState(false);
+  const {host,agent,cwd}=c;
+  return <div className="composer-create-panel">
+    <textarea className="composer-create-task" autoFocus aria-label="Что нужно сделать?" placeholder="Что нужно сделать?" value={c.task} readOnly={c.busy} onChange={e=>c.setTask(e.target.value)}/>
+    <div className="composer-create-actions"><button type="submit" className="btn main composer-create-submit" disabled={!c.canStart}>{c.busy?'Начинаю…':'Начать'}</button>
+      <button type="button" className="btn" disabled={c.busy} onClick={()=>{c.setLocked(false);c.setShowCreateSession(false);}}>Отмена</button></div>
+    {c.error && <div className="notice bad" role="alert">{c.error}</div>}
+    {host && agent && <><div className="hint">{creationSummary(host,agent,cwd)} · <button type="button" className="quiet-button" aria-expanded={expanded} onClick={()=>toggle(!expanded)}>{expanded?'Свернуть':'Изменить'}</button></div>
+    {expanded && <fieldset className="composer-create-row" disabled={c.busy||c.locked} onChange={()=>{c.edited.current=true;}}>
+      <label className="field">Агент<select value={agent} onChange={e=>c.chooseAgent(e.target.value as FleetHarness)}>{host.createHarnesses.map(id=><option key={id} value={id}>{agentNames[id]}</option>)}</select></label>
+      <label className="field">Машина<select value={host.hostId} onChange={e=>c.chooseHost(c.hosts[e.target.selectedIndex]!)}>{c.hosts.map(h=><option key={h.hostId} value={h.hostId}>{machineName(h.hostId,h.label)}</option>)}</select></label>
+      <div className="cwd-picker" onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget))c.setQuery(undefined);}}>
+        <label className="field">Проект<input value={c.query??projectName(cwd)} placeholder="Название или путь" autoComplete="off" onClick={()=>{if(c.query===undefined)c.setQuery('');}} onChange={e=>{const value=e.target.value;c.setQuery(value);c.setCwd(value.startsWith('/')?value:'');}}/></label>
+        <div className="hint">{cwd}</div>
+        {!!c.suggestions.length && <div className="cwd-suggestions">{c.suggestions.map(p=><button type="button" className="btn" key={p.path} onClick={()=>c.pick(p.path)}><span>{p.name}</span><span className="hint">{p.path}</span></button>)}</div>}
+      </div>
+      <label className="field">Модель{c.models.length?<select value={c.model} onChange={e=>c.setModel(e.target.value)}><option value="">обычная модель агента</option>{c.models.map(m=><option key={m}>{m}</option>)}</select>:<input placeholder="обычная модель агента" value={c.model} onChange={e=>c.setModel(e.target.value)}/>}</label>
+      {agent==='codex' && <label className="field">Режим Codex<select value={c.tier} onChange={e=>c.setTier(e.target.value as Choice['serviceTier'])}><option value="normal">Normal</option><option value="fast">Fast</option></select></label>}
+    </fieldset>}</>}
+  </div>;
 }
 
 /** App-owned composer render data: existing state, refs, and callbacks only. */
@@ -475,7 +534,7 @@ type ComposerStackData = {
   goalAllowed: boolean; goalCommandUnavailable: boolean;
   outbox: OutboxEntry[]; dismissOutboxEntry: (inputId: string) => void; checkOutboxEntry: (entry: OutboxEntry) => Promise<void>;
   currentLocalTranscript?: TranscriptView; detailsVerified: boolean; cachedDetails: boolean;
-  details: {session: HerderSession; messages: SessionMessageView[]} | null; activeKey?: string; activeSession?: HerderSession;
+  details: {session: HerderSession; messages: SessionMessageView[]; history?: {source:string}} | null; activeKey?: string; activeSession?: HerderSession;
   sending: boolean; activeOutbox: OutboxEntry[]; scopedOutbox: OutboxEntry[]; creation: ReturnType<typeof useCreateSession>;
   sessionActivity?: {kind: string; label: string}; runningSince?: number; cancellingOutbox: ReadonlySet<string>;
   messageDispatcherRef: React.RefObject<MessageAdmissionDispatcher>;
@@ -486,7 +545,7 @@ type ComposerStackData = {
   createNewSession: () => Promise<void>; submitComposerGoal: (mode?: DeliveryMode) => boolean; isResumeMode: boolean;
   runAction: (action: "resume" | "stop" | "recover") => Promise<void>; sendMessage: (mode?: DeliveryMode) => Promise<void>;
   directory: {hosts: readonly {hostId: string; label: string}[]; localHostId: string};
-  setFleetCreationMode: React.Dispatch<React.SetStateAction<boolean>>; setShowFleet: React.Dispatch<React.SetStateAction<boolean>>;
+  setShowFleet: React.Dispatch<React.SetStateAction<boolean>>;
   supportsImages: boolean; readOnlySession: boolean; imageInputRef: React.RefObject<HTMLInputElement | null>;
   setAttachmentMenuOpen: React.Dispatch<React.SetStateAction<boolean>>; uploadImages: (files: FileList | null, kind?: "image" | "file") => Promise<void>;
   supportsFiles: boolean; fileInputRef: React.RefObject<HTMLInputElement | null>; attachmentMenuOpen: boolean; imageUploading: boolean;
@@ -508,7 +567,7 @@ export function ComposerStack({data}: {data: ComposerStackData}) {
     cachedDetails, details, activeKey, activeSession, sending, activeOutbox, scopedOutbox,
     creation, sessionActivity, runningSince, cancellingOutbox, messageDispatcherRef, harnessAdapters, steerOutboxEntry,
     deleteOutboxEntry, editOutboxEntry, retryOutboxEntry, queueEdit, cancelQueueEdit, queueEditError, createNewSession,
-    submitComposerGoal, isResumeMode, runAction, sendMessage, directory, setFleetCreationMode, setShowFleet,
+    submitComposerGoal, isResumeMode, runAction, sendMessage, directory,
     supportsImages, readOnlySession, imageInputRef, setAttachmentMenuOpen, uploadImages, supportsFiles, fileInputRef,
     attachmentMenuOpen, imageUploading, nativeGoalAllowed, openNativeGoal, attachmentControlRef, openCreateSession, effectiveDeliveryMode,
     deliveryMenuOpen, setDeliveryMenuOpen, deliveryModeChoice, composerImages, imageError, setComposerImages, archivedSession,
@@ -516,31 +575,22 @@ export function ComposerStack({data}: {data: ComposerStackData}) {
     modelSwitching, toggleModelMenu, composerModelPending, modelSwitchError, modelOptionsLoading, modelOptionsHarness, modelOptions,
     changeSessionModel, appendVoiceTranscript, stopError, stopSending, supportsSteer, canOfferSendMode, clickSendButton
   } = data;
-  const {showCreateSession, setShowCreateSession, createHarness, setCreateHarness, setCreateModel, setCreateModels, loadCreateModels, createAdapters,
-    browserNewChat, createCwd, setCreateCwd, loadCwdSuggestions, setCwdSuggestionsOpen, cwdSuggestionsOpen, cwdSuggestions,
-    createModels, createModel, createModelsRefreshing, createServiceTier, setCreateServiceTier, creatingSession, createSessionError} = creation;
+  const {showCreateSession,setShowCreateSession} = creation;
   return <div className="composer-stack">
-      {(goalAllowed || goalCommandUnavailable) && <AutopilotGoalPanel commandUnavailable={goalCommandUnavailable} />}
+      {goalCommandUnavailable && <AutopilotGoalPanel commandUnavailable={goalCommandUnavailable} />}
 
       <UnaddressedQueue entries={outbox} onReviewed={dismissOutboxEntry} onCheck={checkOutboxEntry}/>
-      {currentLocalTranscript && detailsVerified && !cachedDetails && details?.session && keyOf(details.session) === activeKey && details.session.hostId === currentLocalTranscript.scope.hostId && activeSession?.status !== "running" && <QuotaStopLine proof={currentLocalTranscript.quotaStop} status={details.session.status} held={details.session.meta?.humanStopHeld} timestamps={[...currentLocalTranscript.events.map(event=>integratorEventDisplay(event).message.timestamp),...details.messages.map(message=>message.timestamp)]} pending={sending || activeOutbox.length > 0 || scopedOutbox.some(entry => entry.sessionKey === activeKey && entry.createdAt >= (currentLocalTranscript.quotaStop?.observedAtMs ?? 0))}/> }<div className="activity-slot">{!showCreateSession && sessionActivity && <div className={`activity-line activity-${sessionActivity.kind}`} role="status" aria-live="polite"><span className="pulse-dot" aria-hidden="true" />{activeSession?.status === "running" && !sending ? <span><ActivityElapsed sinceMs={runningSince} />{sessionActivity.label ? <em className="activity-detail"> · {sessionActivity.label}</em> : null}</span> : <span>{sessionActivity.label}</span>}</div>}</div>
+      {currentLocalTranscript && detailsVerified && !cachedDetails && details?.session && keyOf(details.session) === activeKey && details.session.hostId === currentLocalTranscript.scope.hostId && activeSession?.status !== "running" && <QuotaStopLine proof={currentLocalTranscript.quotaStop} status={details.session.status} held={details.session.meta?.humanStopHeld} timestamps={[...currentLocalTranscript.events.map(event=>integratorEventDisplay(event).message.timestamp),...details.messages.map(message=>message.timestamp)]} pending={sending || activeOutbox.length > 0 || scopedOutbox.some(entry => entry.sessionKey === activeKey && entry.createdAt >= (currentLocalTranscript.quotaStop?.observedAtMs ?? 0))}/> }<div className="activity-slot">{!showCreateSession && !readOnlySession && details && sessionActivity && <div className={`activity-line activity-${sessionActivity.kind}`} role="status" aria-live="polite"><span className="pulse-dot" aria-hidden="true" />{activeSession?.status === "running" && !sending ? <span><ActivityElapsed sinceMs={runningSince} />{sessionActivity.label ? <em className="activity-detail"> · {sessionActivity.label}</em> : null}</span> : <span>{sessionActivity.label}</span>}</div>}</div>
       {!showCreateSession && activeSession?.harness === "zcode" && activeSession.hostId && <QueueProcessingControl target={{hostId:activeSession.hostId,harness:activeSession.harness,sessionId:activeSession.id}} readState={readSessionQueueProcessing} resume={submitSessionQueueProcessing}/>}
       {activeOutbox.length>0&&<ComposerQueue entries={activeOutbox} busy={cancellingOutbox} pending={id=>messageDispatcherRef.current.hasPending(id)} canSteer={entry=>canSteerOutboxEntry(entry,splitKey(entry.sessionKey).harness,harnessAdapters.find(adapter=>adapter.id===splitKey(entry.sessionKey).harness)?.capabilities?.steer===true)} onSteer={id=>void steerOutboxEntry(id)} onCancel={id=>void deleteOutboxEntry(id)} onEdit={id=>void editOutboxEntry(id)} onCheck={entry=>void checkOutboxEntry(entry)} onRetry={id=>void retryOutboxEntry(id)} onDismiss={dismissOutboxEntry}/>}
       {queueEdit&&<div className="composer-queue-edit"><span>Редактирование сообщения очереди</span><button type="button" onClick={cancelQueueEdit}>Отмена редактирования</button></div>}
       {queueEditError&&<div className="composer-queue-edit-error" role="status">{queueEditError}</div>}
-      {(activeKey || showCreateSession) && <form className="composer" data-creating={showCreateSession} onSubmit={(event) => { event.preventDefault(); if(showCreateSession){void createNewSession();return;} if (submitComposerGoal()) return; if (isResumeMode && !queueEdit) void runAction("resume"); else void sendMessage(); }}>
-        {showCreateSession && <div className="composer-create-panel"><div className="composer-create-machine"><button type="button" className="quiet-button" onClick={() => setShowCreateSession(false)}>Отмена</button><span>Создание на машине: {directory.hosts.find(host => host.hostId === directory.localHostId)?.label || "Текущая машина"}</span><button type="button" className="quiet-button" onClick={() => {setFleetCreationMode(true);setShowFleet(true);}}>Выбрать другую машину</button></div>
-          <div className="composer-create-row" data-codex={createHarness === "codex"}>
-            <label>Агент<select value={createHarness} onChange={(event) => { const harness = event.target.value; setCreateHarness(harness); setCreateModel(""); setCreateModels([]); void loadCreateModels(harness); }}>{(createAdapters.length ? createAdapters : [{ id: "fast-agent", name: "Fast Agent", active: true, ready: true, status: "active" }]).map((adapter) => <option key={adapter.id} value={adapter.id} disabled={!adapter.active}>{adapter.name}{adapter.active ? "" : ` · ${adapter.status}`}</option>)}</select></label>
-            {browserNewChat
-              ? <p className="composer-create-browser-note" role="status">Пустой чат будет сохранён как локальный черновик. На сайте он появится после первого отправленного вами сообщения.</p>
-              : <label className="cwd-picker">Папка<input value={createCwd} onChange={(event) => { const value = event.target.value; setCreateCwd(value); void loadCwdSuggestions(value); }} onFocus={() => void loadCwdSuggestions(createCwd.endsWith("/") ? createCwd : `${createCwd}/`)} onBlur={() => window.setTimeout(() => setCwdSuggestionsOpen(false), 120)} placeholder="/home/roomhacker/project" autoComplete="off" />{cwdSuggestionsOpen && cwdSuggestions.length > 0 && <div className="cwd-suggestions">{cwdSuggestions.map((item) => <button type="button" key={item.path} onMouseDown={(event) => event.preventDefault()} onClick={() => { setCreateCwd(`${item.path}/`); void loadCwdSuggestions(`${item.path}/`); }}><span className="cwd-folder">▱</span><span>{item.name}</span><small>{item.path}</small></button>)}</div>}</label>}
-            {!browserNewChat && <label>Модель{createModels.length > 0 ? <select value={createModel} onChange={(event) => setCreateModel(event.target.value)}>{createModels.map((model) => <option key={model} value={model}>{model === "anthropic.MiniMax-M3.1-Flash" ? "MiniMax M3.1 Flash" : model}</option>)}</select> : createModelsRefreshing ? <select disabled><option>загрузка моделей…</option></select> : <input value={createModel} onChange={(event) => setCreateModel(event.target.value)} placeholder="Каталог недоступен. Введите модель" />}</label>}
-            {createHarness === "codex" && <label>Режим Codex<select aria-label="Режим Codex" title="Fast расходует больше квоты." value={createServiceTier} onChange={(event) => setCreateServiceTier(event.target.value as "normal" | "fast")}><option value="normal">Normal</option><option value="fast">Fast</option></select></label>}
-            <button type="button" className="primary-button composer-create-submit" disabled={creatingSession || (!browserNewChat && !createCwd.trim())} onClick={() => void createNewSession()}>{creatingSession ? "…" : "Создать"}</button>
-          </div>
-          {createSessionError && <div className="create-session-error">{createSessionError}</div>}
-        </div>}
+      {!showCreateSession && activeKey && details && readOnlySession && (cachedDetails || !["unavailable","unknown-draft"].includes(details.history?.source || "")) && <div className="chat-notice" role="status">
+        {cachedDetails ? 'Сохранённая переписка. Отправка станет доступна после проверки соединения.' : archivedSession ? 'Чат в архиве.' : 'В этот чат нельзя писать.'}
+        {!cachedDetails && <button type="button" className="quiet-button" onClick={openCreateSession}>Продолжить в новом чате</button>}
+      </div>}
+      {((activeKey && !readOnlySession) || showCreateSession) && <form className="composer" data-creating={showCreateSession} onSubmit={(event) => { event.preventDefault(); if(showCreateSession){void createNewSession();return;} if (submitComposerGoal()) return; if (isResumeMode && !queueEdit) void runAction("resume"); else void sendMessage(); }}>
+        {showCreateSession && <NewChat creation={creation}/>}
         {!showCreateSession && <><div className="composer-left">{supportsImages && !readOnlySession ? <input ref={imageInputRef} className="composer-file-input" type="file" disabled={Boolean(queueEdit)} accept="image/png,image/jpeg,image/webp" multiple aria-label="Прикрепить изображение" onChange={event => { setAttachmentMenuOpen(false); void uploadImages(event.target.files, "image"); }} /> : null}{supportsFiles && !readOnlySession ? <input ref={fileInputRef} className="composer-file-input" type="file" disabled={Boolean(queueEdit)} multiple aria-label="Прикрепить файл" onChange={event => { setAttachmentMenuOpen(false); void uploadImages(event.target.files, "file"); }} /> : null}{(goalAllowed || supportsImages || supportsFiles) && !readOnlySession ? <>
           <button type="button" className="composer-plus" aria-label="Добавить" title="Незавершённая работа и вложения" aria-haspopup="menu" aria-expanded={attachmentMenuOpen}
             disabled={imageUploading || !activeKey || Boolean(queueEdit)} onClick={() => setAttachmentMenuOpen(current => !current)}>+</button>
@@ -553,7 +603,6 @@ export function ComposerStack({data}: {data: ComposerStackData}) {
         </> : <button type="button" className={`composer-plus ${showCreateSession ? "active" : ""}`} aria-label="Новая сессия" title="Новая сессия агента" onClick={() => { if (showCreateSession) setShowCreateSession(false); else void openCreateSession(); }}>+</button>}{activeKey && !readOnlySession && <button type="button" className="composer-delivery-mode" aria-label="Режим отправки" title={effectiveDeliveryMode === "queue" ? "Поставить сообщение в очередь после ответа" : "Передать в текущий ход агента"} aria-expanded={deliveryMenuOpen} onClick={() => setDeliveryMenuOpen(current => !current)}><span aria-hidden="true">{effectiveDeliveryMode === "queue" ? "↳" : "↪"}</span><span className="composer-delivery-mode-chevron" aria-hidden="true">▾</span></button>}</div>
         {deliveryMenuOpen && <div className="composer-delivery-menu" role="dialog" aria-label="Когда отправлять сообщение">{deliveryModeChoice}</div>}
         {(composerImages.length > 0 || imageUploading || imageError) && <div className="composer-images">{composerImages.map(image => <div className="composer-image" key={image.id}>{image.kind === "file" ? <span className="composer-file-name">📎 {image.fileName}</span> : <img src={image.url} alt={image.fileName} />}{image.reducedPhotoBytes && <small>{photoReductionLabel(image.reducedPhotoBytes)}</small>}<button type="button" disabled={Boolean(queueEdit)} aria-label={`Убрать ${image.fileName}`} onClick={() => setComposerImages(current => current.filter(item => item.id !== image.id))}>×</button></div>)}{imageUploading && <span>Загружаю файл…</span>}{imageError && <span role="alert">{imageError}</span>}</div>}
-        {readOnlySession ? <div className="composer-readonly"><strong>{archivedSession ? "Архивная сессия" : "Только просмотр"}</strong><span>{archivedSession ? "Сохранённая история сессии доступна для просмотра." : "Эта сессия пока не поддерживает отправку сообщений."}</span></div> : <>
           <textarea ref={composerTextareaRef} value={composer} onChange={(event) => setComposer(event.target.value)} placeholder={isResumeMode ? "Продолжите работу…" : activeKey ? "Работайте с агентом" : "Сначала выберите сессию"} disabled={!activeKey || readOnlySession} onKeyDown={(event) => {
             if (event.nativeEvent.isComposing) return;
             if (event.key === "Enter" && !event.shiftKey && submitComposerGoal()) { event.preventDefault(); return; }
@@ -578,7 +627,6 @@ export function ComposerStack({data}: {data: ComposerStackData}) {
           <VoiceComposerControl key={activeKey??"no-session"} sessionKey={activeKey??""} disabled={!activeKey||readOnlySession} onTranscript={appendVoiceTranscript} />
           {stopError && <span className="composer-stop-error" role="alert">{stopError}</span>}
           <ComposerSendControl className={isResumeMode?"resume-button":""} stop={(activeSession?.status === "running" || sending) ? { busy: stopSending, onStop: () => void runAction("stop") } : undefined} disabled={!activeKey||imageUploading||(!isResumeMode&&!composer.trim()&&!composerImages.length)} busy={false} supportsSteer={supportsSteer} allowModeChoice={canOfferSendMode} title={queueEdit?"Сохранить изменения в том же сообщении очереди":isResumeMode?"Возобновить работу в той же сессии":effectiveDeliveryMode==="queue"?"Отправить после ответа агента":"Передать в текущий ход агента"} label={queueEdit?"Сохранить сообщение очереди":isResumeMode?"Продолжить сессию":"Отправить сообщение"} icon={queueEdit?"↑":isResumeMode?<svg className="send-open-icon" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M8 3H3v11h11V9M9 3h5v5M14 3 8 9" /></svg>:"↑"} onSend={clickSendButton} />
-        </>}
         </>}
       </form>}</div>;
 }

@@ -32,6 +32,7 @@ mod hand_out;
 mod opencode_archive;
 mod opencode_messages;
 mod opencode_wait;
+mod wait_next_turn;
 mod owner_exec_cwd;
 mod owner_enroll_all;
 mod owner_launcher;

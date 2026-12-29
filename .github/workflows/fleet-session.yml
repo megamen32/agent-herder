@@ -41,12 +41,14 @@ permissions:
 concurrency:
   # A running check of main is never cancelled; of the pushes waiting behind it GitHub keeps only the newest, so merges
   # in a row do not queue a full run each. The rollout takes the last green main. A build of a skipped commit is
-  # started by hand on a temporary branch (docs/dev-release.md).
+  # started by hand on a temporary branch (docs/dev-release.md). By hand on main itself every job is skipped: that
+  # commit has its own push run, and two full builds of it took 18 of GitHub's machines.
   group: ${{ github.workflow }}-fleet-session-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   routing:
+    if: (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
     uses: ./.github/workflows/routing.yml
     with:
       os: ubuntu-latest
@@ -54,14 +56,14 @@ jobs:
   browser-full:
     # On a PR the browser workflow decides for itself, and it has its own nightly run.
     name: Browser fixture (full tier)
-    if: github.event_name != 'pull_request' && github.event_name != 'schedule'
+    if: github.event_name != 'pull_request' && github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
     permissions:
       contents: read
       pull-requests: read
     uses: ./.github/workflows/fleet-session-browser.yml
 
   web-static:
-    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci'))
+    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
     name: Web UI release build
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -85,7 +87,7 @@ jobs:
 
   rust-core-build:
     # The release builds have separate lock files and share nothing, so each gets its own machine.
-    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci'))
+    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
     name: Rust release build (${{ matrix.part }})
     # The server runs glibc 2.35: a binary linked on a newer image does not start there.
     runs-on: ubuntu-22.04
@@ -135,7 +137,7 @@ jobs:
           if-no-files-found: error
 
   rust-core:
-    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci'))
+    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
     # The deployed binary is herder-http; nothing else in this workflow built it,
     # so a broken release build reached the server. This job must stay green.
     name: Rust core release build and external door (herder-http)
@@ -185,7 +187,7 @@ jobs:
     # Debug unit and integration tests run in parallel with the release build above.
     # One cargo invocation per crate builds the lib test binary and the integration tests together,
     # so dependencies compile once and linking overlaps.
-    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci'))
+    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
     name: Rust core tests (herder-http, herder, cd-updater)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -343,7 +345,7 @@ jobs:
           done
 
   native-recovery:
-    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci'))
+    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
     name: Native Codex and OpenCode recovery with a fake model
     runs-on: ubuntu-24.04
     timeout-minutes: 25
