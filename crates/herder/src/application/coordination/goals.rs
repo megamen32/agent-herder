@@ -174,7 +174,7 @@ fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerMod
             if let Some(reason) = hand_out::reason(enabled, folder, exists, !route.is_empty()) {
                 value["notStarted"] = json!(reason);
             } else if slots.fitting(route).is_none() {
-                value["notStarted"] = json!("All accounts on this route are at their parallel limit. Waiting for a slot.");
+                value["notStarted"] = json!("All accounts on this route are at their parallel limit or have nearly used their short window. Waiting for a slot or the reset.");
             }
         }
     }

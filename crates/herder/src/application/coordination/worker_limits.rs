@@ -218,6 +218,10 @@ fn pools(
             if name == "weekly" {
                 accounts[id]["weekLeft"] = json!((100. - used).max(0.));
             }
+            // A new start avoids an account that has nearly used its short window.
+            if name == "session" {
+                accounts[id]["session"] = json!({"used": used, "resetAt": w["reset_at"].as_i64()});
+            }
             let weight = settings
                 .plan_sizes
                 .get(&key)
@@ -281,6 +285,26 @@ fn an_account_stays_known_when_its_limits_cannot_be_read() {
         let limit = reading(&pools, accounts);
         assert_eq!(limit["remainingPercent"].is_number(), readable, "{limit}");
     }
+}
+
+/// When the short window of each account was read: an old reading must not hold starts back.
+fn seen(mut accounts: Value, at: i64) -> Value {
+    for account in accounts.as_object_mut().into_iter().flat_map(|a| a.values_mut()) {
+        if account["session"].is_object() {
+            account["session"]["seenAt"] = json!(at);
+        }
+    }
+    accounts
+}
+
+#[test]
+fn the_short_window_of_each_account_is_kept_with_its_reading_time() {
+    let plan = json!({"provider":"claude","accounts":[
+        {"backend_id":"a","windows":[{"window":"session","used_percent":91,"reset_at":50},{"window":"weekly","used_percent":100}]},
+        {"backend_id":"b","windows":[{"window":"weekly","used_percent":20}]}]});
+    let accounts = seen(pools(&plan, &WorkerModels::default(), &BTreeMap::new()).1, 7);
+    assert_eq!(accounts["a"]["session"], json!({"used": 91.0, "resetAt": 50, "seenAt": 7}));
+    assert!(accounts["b"]["session"].is_null());
 }
 
 /// Without a measurement only the accounts are known; the ranking then reads the limit as unknown.
@@ -372,6 +396,7 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
         let routes = inputs::Routes::read();
         let mut history = BTreeMap::new();
         let mut limits = json!({});
+        let checked = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
         for plan in plans.as_array().into_iter().flatten() {
             let Some(provider) = plan["provider"].as_str() else {
                 continue;
@@ -380,7 +405,7 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
                 let model = key.as_str();
                 let route = routes.reachable(plan, model, &reported, &models);
                 let (pools, accounts) = pools(&route, &models, &reported);
-                let mut reading = reading(&pools, accounts);
+                let mut reading = reading(&pools, seen(accounts, checked));
                 let week = pools.get("weekly").filter(|w| !w.resets.is_empty());
                 if let Some(w) = week {
                     let (prefix, real) = routes.resolve(model);
@@ -446,14 +471,10 @@ pub(super) fn for_start(store: &ChannelStore, models: WorkerModels, now: i64) ->
     (models, limits)
 }
 
-/// Models on one level are ordered by their limits, and a number per account needs to know the accounts.
+/// Every start to a place asks whether its account has nearly used its short window;
+/// models on one level are ordered by their limits, and a number per account needs to know the accounts.
 fn needs_limits(models: &WorkerModels) -> bool {
-    let grouped = || std::iter::once(&models.sizes)
-        .chain(models.projects.values().map(|p| &p.sizes))
-        .flat_map(|sizes| sizes.values())
-        .flatten()
-        .any(|level| matches!(level, super::worker_models::Level::Together(_)));
-    !models.places.is_empty() && (!models.account_parallel.is_empty() || grouped())
+    !models.places.is_empty()
 }
 
 #[cfg(test)]
@@ -464,7 +485,7 @@ mod start_tests {
     fn limits_are_kept_fresh_for_levels_and_for_numbers_per_account() {
         let place = json!({"A":{"instance":"oc","model":"p/a"}});
         for (settings, wanted) in [
-            (json!({"places":place,"sizes":{"S":["A"]}}), false),
+            (json!({"places":place,"sizes":{"S":["A"]}}), true),
             (json!({"places":place,"sizes":{"S":[["A","B"]]}}), true),
             (json!({"places":place,"sizes":{"S":["A"]},"projects":{"p":{"sizes":{"M":[["A","B"]]}}}}), true),
             (json!({"places":place,"sizes":{"S":["A"]},"accountParallel":{"x":1}}), true),
