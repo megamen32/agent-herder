@@ -73,3 +73,20 @@ use super::*;
             ));
         }
     }
+    #[test]
+    fn the_short_guides_name_only_catalogue_tools() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let catalogue: std::collections::BTreeSet<_> = FLAT.iter().map(|row| row.name).collect();
+        for guide in ["docs/guide.md", "docs/guide.ru.md"] {
+            let path = root.join(guide);
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("cannot read {guide}: {error}"));
+            for name in text.split('`').skip(1).step_by(2) {
+                if name.chars().all(|ch| ch.is_ascii_lowercase() || ch == '_')
+                    && name.contains('_')
+                {
+                    assert!(catalogue.contains(name), "{guide} names unknown tool {name}");
+                }
+            }
+        }
+    }
