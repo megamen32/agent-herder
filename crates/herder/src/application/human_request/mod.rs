@@ -1,5 +1,7 @@
 //! Ordinary user and secret requests. Native permission decisions use their own dispatcher.
 pub mod escalation;
+pub mod choices;
+pub use choices::{Choice, ChoiceInput, Choices};
 mod resolution;
 pub(crate) use resolution::{provider_reader, provider_endpoint};
 mod store;
@@ -26,6 +28,7 @@ pub fn binding_question(candidate: &Value, input: &str) -> Option<Question> {
     Some(Question {
         kind: Kind::User,
         incident_ref: Some(format!("chatgpt-binding:{digest}:{input}")),
+        choices: Choices::default(),
         question: match route {
             Some(route) => format!(
                 "Привязать сообщение к https://chatgpt.com/c/{route}? Ответьте «Да» или «Нет». Текст сообщения: {preview}{suffix}"
@@ -122,6 +125,9 @@ pub struct Question {
     pub kind: Kind,
     pub question: String,
     pub incident_ref: Option<String>,
+    /// Options the owner may press; empty for a plain question.
+    #[serde(default, skip_serializing_if = "Choices::is_plain")]
+    pub choices: Choices,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

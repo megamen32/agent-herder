@@ -157,7 +157,16 @@ actions!(HumanRequest {
     ClaudeAnswerForPanel { instance_ref: String, host_id: String, harness: String,
         session_ref: String, native_session_id: String, id: String, answers: std::collections::BTreeMap<String,Vec<String>> },
 
-    Create { session_ref: String, question: String, request_key: String, kind: Option<crate::application::human_request::Kind>, incident_ref: Option<String> },
+    #[serde(skip)]
+    #[schemars(skip)]
+    AnswerForPanel { instance_ref: String, host_id: String, harness: String,
+        session_ref: String, native_session_id: String, id: String, answers: Vec<String> },
+
+    /// session_ref may be left out when herder knows the calling session.
+    /// options: up to six, the advised one first; multi lets the owner press
+    /// several; allow_free_text (default true) lets the owner type own text.
+    Create { session_ref: Option<String>, question: String, request_key: String, kind: Option<crate::application::human_request::Kind>, incident_ref: Option<String>,
+        options: Option<Vec<crate::application::human_request::ChoiceInput>>, multi: Option<bool>, allow_free_text: Option<bool> },
     Get { session_ref: String, request_id: String, include_answer: Option<bool> },
     Resolve { session_ref: String, request_id: String, resolution_ref: String },
     ResolveInteractive { session_ref: String, request_id: String, resolution_ref: Option<String> },

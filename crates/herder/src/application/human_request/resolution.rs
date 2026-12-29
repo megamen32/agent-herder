@@ -121,6 +121,9 @@ pub async fn notice_answer(
     let Some(reference) = record.resolution_ref.as_deref() else {
         return Ok(None);
     };
+    if let Some(text) = super::choices::owner_text(Some(reference)) {
+        return Ok(Some(text.to_owned()));
+    }
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let configured = std::env::var_os("ASK_HUMAN_ENV_FILE").map(std::path::PathBuf::from);
     let file = home

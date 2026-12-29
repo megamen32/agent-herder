@@ -192,6 +192,25 @@ pub(crate) async fn answer(
                 Some(204)=>"answered",Some(404|409)=>"already_closed",_=>"unconfirmed"
             });
         }
+        Some("human_request")=>{
+            let Some((field,values))=answers.iter().next().filter(|_|answers.len()==1) else {return Err(invalid())};
+            if field!="answer" || values.is_empty() || values.len()>6 || values.iter().any(|v|!bounded(v,4096)) {return Err(invalid());}
+            let target=session()?;
+            let local=id.rsplit_once(':').map(|(_,request)|request).filter(|r|!r.is_empty()).ok_or_else(invalid)?;
+            let (panel,mapping)=panel.target(&target.harness,Some(&target.host_id),&target.native_session_id).await
+                .map_err(|_|error(StatusCode::CONFLICT,"human_request_unavailable"))?;
+            let (Some(session_ref),Some(instance_ref))=(mapping["session_ref"].as_str(),mapping["owner"]["instance_ref"].as_str()) else {return Ok("unconfirmed")};
+            if id!=format!("human_request:{instance_ref}:{local}") {return Err(invalid());}
+            let Some(result)=panel.server.now().panel_human_answer(instance_ref.into(),target.host_id,target.harness,session_ref.into(),
+                target.native_session_id,local.into(),values.clone()).await else {return Ok("unconfirmed")};
+            let data=result.structured_content.unwrap_or_default();
+            return Ok(match (result.is_error==Some(true),data["status"].as_str()) {
+                (false,Some("resolved"))=>"answered",
+                (false,Some("already_closed"))=>"already_closed",
+                (true,_) if matches!(data["code"].as_str(),Some("empty_answer"|"single_choice"|"duplicate_answer"|"unknown_option"))=>return Err(invalid()),
+                _=>"unconfirmed",
+            });
+        }
         Some("goal")=>{
             let choice=json!({"answer":single().ok_or_else(invalid)?,"question":row["question"]});
             let args=json!({"topic":row["_topic"],"id":row["_item"],"me":"owner","choice":choice});

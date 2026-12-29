@@ -91,16 +91,7 @@ async fn snapshot(panel: &Panel) -> Result<Value, Error> {
         let Some(rows)=data["questions"].as_array() else {continue};
         let mut partial=data["partial"]==true;
         for row in rows {
-            // The owner adapter exposes only verified display fields; never
-            // forward receipt, answer, incident detail or a secret prompt.
-            if row["source"]!="human_request" || row["status"]!="pending" || row["read_only"]!=true { partial=true;continue; }
-            let (Some(id),Some(kind),Some(session))=(row["id"].as_str(),row["kind"].as_str(),row["session"].as_object()) else { partial=true;continue; };
-            if !matches!(kind,"user"|"secret") { partial=true;continue; }
-            let (Some(host),Some(harness),Some(native))=(session.get("hostId").and_then(Value::as_str),session.get("harness").and_then(Value::as_str),session.get("nativeSessionId").and_then(Value::as_str)) else { partial=true;continue; };
-            let mut item=json!({"id":id,"kind":kind,"source":"human_request","status":"pending","read_only":true,
-                "session":{"hostId":host,"harness":harness,"nativeSessionId":native}});
-            if kind=="user" { if let Some(text)=row["question"].as_str(){item["question"]=json!(text);} }
-            insert(item);
+            if let Some(item)=ordinary_row(row) {insert(item);} else {partial=true;}
         }
         if !partial {failed.remove(&name);}
     }
@@ -147,6 +138,31 @@ pub(super) async fn pending(panel:&Panel)->Result<Value,Error>{
     let mut data=snapshot(panel).await?;
     for row in data["questions"].as_array_mut().unwrap(){project(row);}
     Ok(data)
+}
+
+/// The owner adapter exposes only verified display fields; never forward
+/// receipt, answer, incident detail or a secret prompt. A user question is
+/// answered here (herder keeps the answer); a secret one stays read-only.
+fn ordinary_row(row:&Value)->Option<Value> {
+    let kind=row["kind"].as_str()?;
+    let user=match kind {"user"=>true,"secret"=>false,_=>return None};
+    let read_only=row["read_only"].as_bool()?;
+    if row["source"]!="human_request" || row["status"]!="pending" || (!user && !read_only) {return None;}
+    let id=row["id"].as_str()?;
+    let session=row["session"].as_object()?;
+    let (host,harness,native)=(session.get("hostId")?.as_str()?,session.get("harness")?.as_str()?,session.get("nativeSessionId")?.as_str()?);
+    let mut item=json!({"id":id,"kind":kind,"source":"human_request","status":"pending","read_only":read_only,
+        "session":{"hostId":host,"harness":harness,"nativeSessionId":native}});
+    if user {item["question"]=json!(row["question"].as_str()?);}
+    if !read_only {
+        let options=row["options"].as_array().map_or(&[][..],Vec::as_slice);
+        if options.len()>herder::application::human_request::choices::MAX_OPTIONS
+            || options.iter().any(|o|!o["label"].as_str().is_some_and(|l|bounded(l,1024))) {return None;}
+        let free=row["allow_free_text"].as_bool().unwrap_or(true);
+        item["fields"]=json!([{"id":"answer","question":row["question"],"options":options,
+            "multi":row["multi"]==true,"allow_free_text":free}]);
+    }
+    Some(item)
 }
 
 fn codex_row(row:&Value)->Option<Value> {
@@ -286,6 +302,39 @@ pub(super) fn routes()->Router<Panel> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_ordinary_user_question_is_answered_in_the_inbox_and_a_secret_stays_read_only() {
+        let session=json!({"hostId":"h","harness":"chatgpt","nativeSessionId":"n"});
+        let user=json!({"id":"human_request:i:q","kind":"user","source":"human_request","status":"pending","read_only":false,
+            "session":session,"question":"Какой цвет?","options":[{"label":"Синий","description":"советую"},{"label":"Красный"}],
+            "multi":false,"allow_free_text":false,"receipt":"never forwarded"});
+        let secret=json!({"id":"human_request:i:s","kind":"secret","source":"human_request","status":"pending","read_only":true,
+            "session":session,"question":"PRIVATE"});
+        let row=ordinary_row(&user).unwrap();
+        assert_eq!(row["read_only"],false);
+        assert_eq!(row["fields"][0]["options"][0]["label"],"Синий");
+        assert_eq!(row["fields"][0]["allow_free_text"],false);
+        assert!(row.get("receipt").is_none());
+        let mut projected=row.clone();
+        common::project(&mut projected);
+        assert_eq!(projected["fields"][0]["options"][0]["description"],"советую");
+        let hidden=ordinary_row(&secret).unwrap();
+        assert_eq!(hidden["read_only"],true);
+        assert!(!hidden.to_string().contains("PRIVATE"));
+        let too_many=json!(["1","2","3","4","5","6","7"].map(|l|json!({"label":l})));
+        let mut filed=user.clone();
+        filed["read_only"]=json!(true);
+        let filed=ordinary_row(&filed).unwrap();
+        assert!(filed["read_only"]==true && filed.get("fields").is_none(),"a question herder filed itself is shown, not answered");
+        for (index,(key,value)) in [("read_only",json!("no")),("options",too_many),("kind",json!("other")),("status",json!("answered"))].into_iter().enumerate() {
+            let mut bad=user.clone();
+            bad[key]=value;
+            assert!(ordinary_row(&bad).is_none(),"case {index}");
+        }
+        let mut writable_secret=secret.clone();
+        writable_secret["read_only"]=json!(false);
+        assert!(ordinary_row(&writable_secret).is_none(),"a secret is never answered here");
+    }
     #[test]
     fn codex_secret_projection_never_forwards_fields_or_raw_prompt() {
         let id=format!("codex:{}","a".repeat(64));

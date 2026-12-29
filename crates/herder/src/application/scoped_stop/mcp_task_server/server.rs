@@ -321,6 +321,16 @@ impl ScopedTaskServer {
         }).await
     }
 
+    /// Internal owner panel answer to an ordinary user question; herder keeps
+    /// the answer and delivers it once into the asking session.
+    pub async fn panel_human_answer(&self,instance_ref:String,host_id:String,harness:String,
+        session_ref:String,native_session_id:String,id:String,answers:Vec<String>)->Option<CallToolResult> {
+        self.inner.call_application_entry(catalog::Dispatched {
+            request:catalog::Request::HumanRequest(catalog::HumanRequest::AnswerForPanel {instance_ref,host_id,harness,session_ref,native_session_id,id,answers}),
+            access:catalog::Access::Mutate,
+        }).await
+    }
+
     pub async fn panel_codex_questions(&self,instance_ref:String,host_id:String,harness:String)->Option<CallToolResult> {
         self.inner.call_application_entry(catalog::Dispatched {
             request:catalog::Request::HumanRequest(catalog::HumanRequest::CodexListForPanel {instance_ref,host_id,harness}),

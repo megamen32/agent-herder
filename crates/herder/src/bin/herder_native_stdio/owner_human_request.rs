@@ -3,10 +3,11 @@ use herder::{
     application::{
         human_request::{
             Kind, Question, Record, Scope, Store, continuation, delivery_key, notice_answer,
+            choices::{choices, owner_answer, owner_text},
         },
         scoped_stop::{ScopedAuthority, create_prompt::FreshSessionGrantPolicy},
     },
-    auth::identity::{Caller, ConnectionIdentity},
+    auth::identity::{Caller, ConnectionIdentity, Grant},
     domain::{adapter::SendMode, address::SessionRef},
     mcp::{
         catalog::{Deliver, DeliveryMode, HumanRequest, Request},
@@ -54,28 +55,45 @@ async fn handle(
         let path = policy.db.with_extension("human-requests.sqlite");
         let Some(store) = Store::open_for_panel(&path)? else {return Ok(json!({"questions":[],"partial":false}));};
         let (records, partial) = store.pending_for_panel(&principal.id.0, instance_ref, 500)?;
+        let kept = store.undelivered_owner_answers(&principal.id.0, instance_ref)?;
+        drop(store);
+        let current = |scope: &Scope| -> Option<Grant> {
+            let session = SessionRef(scope.session_ref.clone());
+            let grant = policy.session_read_grant(&principal.id, &policy.instance, &session).ok()??;
+            let (address,generation) = authority.resolve_session_read(identity, std::slice::from_ref(&grant), &session, &policy.instance).ok()?;
+            (generation == scope.generation && address.native_session_id == scope.native_session_id
+                && address.instance == policy.instance).then_some(grant)
+        };
         let mut questions = Vec::new();
         for (scope, record) in records {
-            let session = SessionRef(scope.session_ref.clone());
-            let Some(grant) = policy.session_read_grant(&principal.id, &policy.instance, &session)
-                .map_err(|_| "scope_unavailable")? else { continue; };
-            let Ok((address,generation)) = authority.resolve_session_read(identity, &[grant], &session, &policy.instance)
-                else { continue; };
-            if generation != scope.generation || address.native_session_id != scope.native_session_id
-                || address.instance != policy.instance { continue; }
-            let mut item = json!({
-                "id":format!("human_request:{instance_ref}:{}",record.request_id), "kind":record.question.kind,
-                "source":"human_request", "status":"pending", "read_only":true,
-                "session":{"hostId":host_id,"harness":harness,"nativeSessionId":scope.native_session_id}
-            });
-            if record.question.kind == Kind::User { item["question"] = json!(record.question.question); }
-            questions.push(item);
+            if current(&scope).is_none() { continue; }
+            questions.push(panel_row(instance_ref, host_id, harness, &scope, &record));
+        }
+        // An owner answer kept before a restart goes out again under the same
+        // delivery key: the receipt lookup finds a sent one, so never twice.
+        for (scope, record) in kept {
+            let (Some(grant), Some(text)) = (current(&scope), owner_text(record.resolution_ref.as_deref()).map(str::to_owned)) else { continue; };
+            let _ = settle(identity, writer, authority, adapter, mode, &[grant], &path, &scope, record, text).await;
         }
         return Ok(json!({"questions":questions,"partial":partial}));
     }
     if matches!(&op, HumanRequest::CodexListForPanel{..}|HumanRequest::CodexAnswerForPanel{..}|HumanRequest::ClaudeListForPanel{..}|HumanRequest::ClaudeAnswerForPanel{..}) { return Err("unsupported"); }
+    if let HumanRequest::AnswerForPanel { instance_ref, host_id, harness, .. } = &op {
+        if principal.id != policy.principal || instance_ref != &policy.instance.instance_id
+            || host_id != &policy.instance.node.0 || harness != &policy.harness
+        {
+            return Err("unauthorized");
+        }
+    }
     let session = SessionRef(match &op {
-        HumanRequest::Create { session_ref, .. }
+        // The calling session, when herder knows it, needs no session_ref.
+        HumanRequest::Create { session_ref: Some(session_ref), .. } => session_ref.clone(),
+        HumanRequest::Create { session_ref: None, .. } => identity
+            .require_self(None)
+            .map_err(|_| "session_ref_required")?
+            .0
+            .clone(),
+        HumanRequest::AnswerForPanel { session_ref, .. }
         | HumanRequest::Get { session_ref, .. }
         | HumanRequest::Resolve { session_ref, .. }
         | HumanRequest::ResolveInteractive { session_ref, .. } => session_ref.clone(),
@@ -111,17 +129,48 @@ async fn handle(
         session_ref: session.0.clone(),
         native_session_id: address.native_session_id.clone(),
     };
+    if let HumanRequest::AnswerForPanel { native_session_id, .. } = &op {
+        if native_session_id != &scope.native_session_id {
+            return Err("scope_changed");
+        }
+    }
     let path = policy.db.with_extension("human-requests.sqlite");
     let store = Store::open(&path)?;
     let (id, reference) = match op {
         HumanRequest::ListForPanel { .. } | HumanRequest::CodexListForPanel{..} | HumanRequest::CodexAnswerForPanel{..}|HumanRequest::ClaudeListForPanel{..}|HumanRequest::ClaudeAnswerForPanel{..} => unreachable!(),
+        HumanRequest::AnswerForPanel { id, answers, .. } => {
+            let record = store.get(&scope, &id)?;
+            if !answered_in_inbox(&record) {
+                return Err("protected_answer_channel");
+            }
+            let text = owner_answer(&record.question.question, &record.question.choices, &answers)?;
+            let kept = store.admit_owner(&scope, &id, &text)?;
+            if kept.status == "cancelled" || owner_text(kept.resolution_ref.as_deref()) != Some(text.as_str()) {
+                return Ok(json!({"status":"already_closed"}));
+            }
+            if kept.receipt.is_some() {
+                return Ok(json!({"status":"resolved"}));
+            }
+            drop(store);
+            let result = settle(identity, writer, authority, adapter, mode, &grants, &path, &scope, kept, text).await?;
+            return Ok(answer_status(&result));
+        }
         HumanRequest::Create {
             request_key,
             question,
             kind,
             incident_ref,
+            options,
+            multi,
+            allow_free_text,
             ..
         } => {
+            let kind = kind.unwrap_or_default();
+            let choices = choices(options, multi, allow_free_text)?;
+            if kind == Kind::Secret && !choices.is_plain() {
+                // A secret answer stays with Notice Place and is never pressed in the inbox.
+                return Err("secret_without_options");
+            }
             if incident_ref
                 .as_deref()
                 .is_some_and(|s| s.starts_with("chatgpt-binding:"))
@@ -142,8 +191,9 @@ async fn handle(
                 &request_key,
                 &Question {
                     question,
-                    kind: kind.unwrap_or_default(),
+                    kind,
                     incident_ref,
+                    choices,
                 },
             )?;
             return Ok(view(record, false));
@@ -288,6 +338,26 @@ async fn handle(
     // Drop SQLite handle before invoking an async writer. The committed resolution
     // and stable delivery key survive loss of the writer acknowledgement.
     drop(store);
+    let message = continuation(&id, &scope.session_ref);
+    settle(identity, writer, authority, adapter, mode, &grants, &path, &scope, record, message).await
+}
+
+/// Delivers one message for an admitted request under its stable key and keeps
+/// the receipt. A lost acknowledgement is looked up, never sent blindly again.
+#[allow(clippy::too_many_arguments)]
+async fn settle(
+    identity: &ConnectionIdentity,
+    writer: &dyn ApplicationPort,
+    authority: &ScopedAuthority,
+    adapter: &impl herder::domain::adapter::NativeSessionReader,
+    mode: SendMode,
+    grants: &[Grant],
+    path: &std::path::Path,
+    scope: &Scope,
+    record: Record,
+    message: String,
+) -> Result<Value> {
+    let id = record.request_id.clone();
     let key = delivery_key(&id);
     let lookup = Deliver::Receipt {
         reconcile: false,
@@ -308,7 +378,7 @@ async fn handle(
                     mode,
                     session_ref: scope.session_ref.clone(),
                     request_key: key.clone(),
-                    message: continuation(&id, &scope.session_ref),
+                    message,
                     sender: None,
                     settings: None,
                     attachments: None,
@@ -332,7 +402,7 @@ async fn handle(
     if evidence["found"] == true && evidence["state"] != "confirmed" {
         let task = evidence["task_ref"].as_str().ok_or("receipt_unavailable")?;
         authority
-            .reconcile_delivery_task(identity, &grants, task, adapter)
+            .reconcile_delivery_task(identity, grants, task, adapter)
             .await
             .map_err(|_| "receipt_unavailable")?;
         evidence = deliver(identity, writer, lookup).await?;
@@ -345,7 +415,7 @@ async fn handle(
     }
     if evidence["native_receipt"]["native_id"].as_str().is_some() {
         return Ok(view(
-            Store::open(&path)?.confirm(&scope, &id, &evidence["native_receipt"])?,
+            Store::open(path)?.confirm(scope, &id, &evidence["native_receipt"])?,
             false,
         ));
     }
@@ -353,6 +423,46 @@ async fn handle(
         json!({"request":view(record,false)["request"],"complete":false,"delivery_state":evidence["state"],"request_key":key}),
     )
 }
+
+/// The inbox row of an ordinary request. A user question is answered right
+/// there; a secret one stays read-only with Notice Place and shows no text.
+fn panel_row(instance_ref: &str, host_id: &str, harness: &str, scope: &Scope, record: &Record) -> Value {
+    let user = record.question.kind == Kind::User;
+    let writable = answered_in_inbox(record);
+    let mut item = json!({
+        "id":format!("human_request:{instance_ref}:{}",record.request_id), "kind":record.question.kind,
+        "source":"human_request", "status":"pending", "read_only":!writable,
+        "session":{"hostId":host_id,"harness":harness,"nativeSessionId":scope.native_session_id}
+    });
+    if user {
+        item["question"] = json!(record.question.question);
+    }
+    if writable {
+        let c = &record.question.choices;
+        item["options"] = json!(c.options);
+        item["multi"] = json!(c.multi);
+        item["allow_free_text"] = json!(c.allow_free_text);
+    }
+    item
+}
+
+/// Only a user question asked through human_request_create; a secret, a
+/// chat binding or a permission herder filed itself keeps its own path.
+fn answered_in_inbox(record: &Record) -> bool {
+    record.question.kind == Kind::User
+        && record.question.choices.in_inbox
+        && !record.question.incident_ref.as_deref().is_some_and(|s| s.starts_with("chatgpt-binding:"))
+}
+
+/// What the inbox tells the owner: delivered with a receipt, or not seen yet.
+fn answer_status(result: &Value) -> Value {
+    if result["request"]["receipt"].is_null() {
+        json!({"status":"submitted_unconfirmed","delivery":result["delivery_status"].as_str().or(result["delivery_state"].as_str())})
+    } else {
+        json!({"status":"resolved"})
+    }
+}
+
 async fn deliver(
     identity: &ConnectionIdentity,
     writer: &dyn ApplicationPort,
