@@ -21,8 +21,10 @@ fn actual_sqlite_reader_reconciles_growth_edit_delete_and_lost_ack_by_exact_mess
     let embedded=Arc::new(AtomicUsize::new(0));
     let lose=Arc::new(AtomicBool::new(false));
     let drop_before_effect=Arc::new(AtomicBool::new(false));
+    let drop_at=Arc::new(AtomicUsize::new(usize::MAX));
+    let delayed=Arc::new(Mutex::new(None::<Value>));
     let qthread:JoinHandle<()> = {
-        let (done,store,writes,lose,drop_before_effect,deletes,lose_delete)=(done.clone(),store.clone(),writes.clone(),lose.clone(),drop_before_effect.clone(),deletes.clone(),lose_delete.clone());
+        let (done,store,writes,lose,drop_before_effect,deletes,lose_delete,drop_at,delayed)=(done.clone(),store.clone(),writes.clone(),lose.clone(),drop_before_effect.clone(),deletes.clone(),lose_delete.clone(),drop_at.clone(),delayed.clone());
         thread::spawn(move || {
             while !done.load(Ordering::SeqCst) {
                 let mut stream=match qdrant.accept(){
@@ -43,7 +45,10 @@ fn actual_sqlite_reader_reconciles_growth_edit_delete_and_lost_ack_by_exact_mess
                     let found:Vec<_>=body["ids"].as_array().unwrap().iter().filter_map(|id|data.get(id.as_str().unwrap()).map(|r|json!({"id":r["id"],"payload":r["payload"]}))).collect();
                     respond(&mut stream,"200 OK",json!({"status":"ok","result":found}));
                 } else if line==format!("PUT /collections/{COLLECTION}/points?wait=true HTTP/1.1") {
-                    if drop_before_effect.swap(false,Ordering::SeqCst) {continue;}
+                    if drop_before_effect.swap(false,Ordering::SeqCst) || drop_at.compare_exchange(writes.load(Ordering::SeqCst),usize::MAX,Ordering::SeqCst,Ordering::SeqCst).is_ok() {
+                        *delayed.lock().unwrap()=Some(body.clone());
+                        continue;
+                    }
                     let mut data=store.lock().unwrap();
                     for row in body["points"].as_array().unwrap() {
                         if let Some(old)=data.insert(row["id"].as_str().unwrap().into(),row.clone()) {
@@ -156,6 +161,42 @@ fn actual_sqlite_reader_reconciles_growth_edit_delete_and_lost_ack_by_exact_mess
     drop_before_effect.store(true,Ordering::SeqCst);
     assert_failure(run(),"upsert outcome unknown");
     assert_eq!(indexed(run()),1);
+    assert_eq!(writes.load(Ordering::SeqCst),4);
+    assert_eq!(embedded.load(Ordering::SeqCst),5);
+
+    // First 16-point batch is acknowledged; the next batch is unresolved.
+    // An unrelated newer edit must not make the old pending batch unrecoverable.
+    for i in 4..=20 {
+        let msg=format!("m{i}");
+        db.execute("INSERT INTO message VALUES(?1,?2,'{\"role\":\"user\"}',?3,?3)",rusqlite::params![msg,NATIVE,i]).unwrap();
+        db.execute("INSERT INTO part VALUES(?1,?2,?3,?4,?5)",rusqlite::params![format!("p{i}"),NATIVE,msg,json!({"type":"text","text":format!("Synthetic native growth message {i} with enough text.")}).to_string(),i]).unwrap();
+    }
+    drop_at.store(20,Ordering::SeqCst);
+    assert_failure(run(),"upsert outcome unknown");
+    assert_eq!(writes.load(Ordering::SeqCst),20);
+    assert_eq!(delayed.lock().unwrap().as_ref().unwrap()["points"].as_array().unwrap().len(),1);
+    db.execute("UPDATE part SET data=?1 WHERE id='p3'",[json!({"type":"text","text":"Unrelated native message now edited while last growth batch is pending."}).to_string()]).unwrap();
+    assert_eq!(indexed(run()),1); // finish only the old missing batch
+    assert_eq!(indexed(run()),1); // now apply the unrelated edit
+    assert_eq!(indexed(run()),0);
+
+    // A newer edit to an affected ID cannot overwrite an indeterminate old
+    // request. If that old request later becomes visible, the next round resolves
+    // its exact receipt and replaces the same ID with current source text.
+    drop_before_effect.store(true,Ordering::SeqCst);
+    db.execute("UPDATE part SET data=?1 WHERE id='p20'",[json!({"type":"text","text":"Synthetic prior revision whose upsert response was lost."}).to_string()]).unwrap();
+    assert_failure(run(),"upsert outcome unknown");
+    db.execute("UPDATE part SET data=?1 WHERE id='p20'",[json!({"type":"text","text":"Latest synthetic revision after the previous outcome became unknown."}).to_string()]).unwrap();
+    let before=store.lock().unwrap().clone();
+    assert_failure(run(),"reconciliation required");
+    assert_eq!(*store.lock().unwrap(),before);
+    let late=delayed.lock().unwrap().take().unwrap()["points"][0].clone();
+    let late_id=late["id"].as_str().unwrap().to_owned();
+    store.lock().unwrap().insert(late_id.clone(),late);
+    assert_eq!(indexed(run()),1);
+    assert_eq!(store.lock().unwrap()[&late_id]["payload"]["text"],"Latest synthetic revision after the previous outcome became unknown.");
+    assert_eq!(indexed(run()),0);
+
     // No checkpoint cannot adopt any existing source point even if the
     // recipient's hash matches the current source.
     let dir=f.profile.parent().unwrap().join("rag-qwen1024-v1.checkpoints");
@@ -164,8 +205,6 @@ fn actual_sqlite_reader_reconciles_growth_edit_delete_and_lost_ack_by_exact_mess
     let before=store.lock().unwrap().clone();
     assert_failure(run(),"reconciliation required");
     assert_eq!(*store.lock().unwrap(),before);
-    assert_eq!(writes.load(Ordering::SeqCst),4);
-    assert_eq!(embedded.load(Ordering::SeqCst),5);
     done.store(true,Ordering::SeqCst);
     qthread.join().unwrap();
     ethread.join().unwrap();
