@@ -141,3 +141,44 @@ cabinet, so repeating the known full compile for each isolated prerequisite
 adds no evidence. The full compile remains a strict explicit/manual gate
 when the branch is ready for core integration; no release or publish is
 enabled and the existing full compile failure is not waived.
+
+### Shared handle-relative private filesystem prerequisite
+
+The prior leaf validator now lives once in
+`crates/herder/src/windows_private_fs.rs`; the old HTTP proof entry is a thin
+module path reference, so the existing standalone rustc witness continues to
+exercise the same implementation. The future shared API is:
+- `PrivateDir::from_preverified_anchor(File)`: verifies the already pinned
+  intended directory, protected owner/SYSTEM-only DACL and native identity.
+  It cannot establish the meaning of an arbitrary anchor path; bootstrap
+  still must supply that trusted root without following a wrong ancestor.
+- `open_dir(&self, &OsStr)` / `open_file(&self, &OsStr, PrivateFilePolicy)`:
+  one fixed ASCII leaf per native root-handle-relative open. Open type-neutrally
+  with FILE_OPEN_REPARSE_POINT, validate directory/file and reparse attribute
+  on that same returned handle, require the same volume and owner. No path
+  reconstruction or fallback. Repeated verified directory handles give
+  traversal from the established anchor. A regular leaf must have one link.
+- `PrivateFile { file, identity }`: returns the exact read-only checked
+  file handle and volume serial + 128-bit file ID + link count. The caller
+  must not reopen by path or treat these fields as a Unix uid/dev/ino mapping.
+- `OwnerReadOnly` additionally rejects owner ACEs with rights outside
+  FILE_GENERIC_READ; implicit owner ability to change DACL and privileged
+  SYSTEM remain. No claim that ACL proves immutable contents.
+
+There is no write, no create, no atomic publish, no directory fsync equivalence,
+and no existing runtime activation. A separate write-handle/secure creation and
+durable no-replace publication contract must be designed and actually tested;
+do not infer it from this read-only primitive. Initial root anchor provenance
+and reparse-race handling before the anchor remain bootstrap blockers.
+The new native nested fixture checks two exact same-file identities, wrong
+object type, parent traversal, read-only policy and rejection of hardlink aliases.
+Actual junction negative witness, native compiler and test results are still
+needed before this can authorize production reads. Existing Unix behavior is
+unchanged.
+
+Additional primary API contracts:
+- [NtCreateFile user-mode root-directory-relative open](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntcreatefile)
+- [OBJECT_ATTRIBUTES root directory](https://learn.microsoft.com/en-us/windows/win32/api/ntdef/ns-ntdef-_object_attributes)
+- [GetFileInformationByHandleEx](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getfileinformationbyhandleex)
+- [File ID and volume identity](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_id_info)
+- [File standard info including links and directory type](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_standard_info)
