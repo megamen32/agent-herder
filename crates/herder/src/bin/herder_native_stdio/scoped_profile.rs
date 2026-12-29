@@ -5,6 +5,8 @@ mod browser_backend;
 mod bindings;
 #[path = "scoped_profile/launch.rs"]
 mod launch;
+#[path = "scoped_profile/launch_decide.rs"]
+mod launch_decide;
 use herder::protected_read;
 #[path = "scoped_profile/fingerprint.rs"]
 mod fingerprint;
