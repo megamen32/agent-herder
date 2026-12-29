@@ -119,15 +119,23 @@ async fn try_all(store: &ChannelStore, due: &TopicWake, first: &FirstAnswer, edg
 /// the question to the next. The time of each runs from the start of the wait
 /// for a turn, so that a burst of questions wakes nobody late.
 async fn ask_any<'a>(first: &'a FirstAnswer, prompt: &str, edges: &Edges) -> (&'a str, Result<String, String>) {
-    let limit = Duration::from_secs(first.timeout_seconds);
+    ask_valid(first, prompt, edges, None, |_| true).await
+}
+
+pub(crate) async fn ask_valid<'a>(first: &'a FirstAnswer, prompt: &str, edges: &Edges, deadline: Option<tokio::time::Instant>, valid: fn(&str)->bool) -> (&'a str, Result<String, String>) {
     let mut last = ("nobody", Err("no model".to_owned()));
-    for model in &first.models {
+    for (i, model) in first.models.iter().enumerate() {
+        let mut limit = Duration::from_secs(first.timeout_seconds);
+        if let Some(end) = deadline {
+            limit = limit.min(end.saturating_duration_since(tokio::time::Instant::now()) / (first.models.len()-i) as u32);
+        }
         let turn = async {
             let _turn = RUNS.acquire().await.map_err(|error| error.to_string())?;
-            (edges.ask)(model.clone(), prompt.to_owned()).await
+            let answer = (edges.ask)(model.clone(), prompt.to_owned()).await?;
+            valid(&answer).then_some(answer).ok_or_else(|| "unreadable".to_owned())
         };
         let said = tokio::time::timeout(limit, turn).await.unwrap_or_else(|_| Err("no answer in time".into()));
-        if let Err(error) = &said {
+        if deadline.is_none() && let Err(error) = &said {
             herder::qlog!("mailbox first answer by={}: {error}", model.name());
         }
         last = (model.name(), said);
@@ -243,7 +251,7 @@ fn last_said(messages: &Value) -> Option<&str> {
     last["text"].as_str().map(str::trim).filter(|text| last["role"] == "assistant" && !text.is_empty())
 }
 
-async fn ask_api(url: &str, model: &str, prompt: String) -> Result<String, String> {
+pub async fn ask_api(url: &str, model: &str, prompt: String) -> Result<String, String> {
     let body = json!({"model": model, "messages": [{"role": "user", "content": prompt}], "stream": false});
     let answer = reqwest::Client::new().post(url).json(&body).send().await.and_then(reqwest::Response::error_for_status);
     let answer: Value = answer.map_err(|error| error.to_string())?.json().await.map_err(|error| error.to_string())?;
