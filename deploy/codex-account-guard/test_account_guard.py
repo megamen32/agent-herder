@@ -1,6 +1,6 @@
 import unittest
 
-from account_guard import inside, refusal, refused, repo_name, topic
+from account_guard import effective_cwd, inside, refusal, refused, repo_name, session_key, topic
 
 MODELS = {
     "accountPlaces": {"gpt/one": ["codex-local"], "gpt/two": ["oc/pool"]},
@@ -46,6 +46,22 @@ class Guard(unittest.TestCase):
         text = refusal(*refused(MODELS, "codex-local", "/w/films", ""))
         for part in ("films", "gpt/two", "gpt/one", "OpenCode"):
             self.assertIn(part, text)
+
+
+    def test_cwd_isolated_per_session_and_command_updates_prompt(self):
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as root:
+            first = {"session_id": "one"}
+            second = {"session_id": "two"}
+            self.assertEqual(session_key(first), "one")
+            self.assertEqual(effective_cwd(root, "one", "/safe", update=True), "/safe")
+            self.assertEqual(effective_cwd(root, "two", "/other", update=True), "/other")
+            self.assertEqual(effective_cwd(root, "one", "/stale-prompt-cwd", update=False), "/safe")
+            self.assertEqual(effective_cwd(root, "two", "/stale-prompt-cwd", update=False), "/other")
+            self.assertEqual(effective_cwd(root, "three", "/new", update=False), "/new")
+
+
 
 
 if __name__ == "__main__":
