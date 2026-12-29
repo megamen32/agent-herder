@@ -29,6 +29,7 @@ import { ProjectsSection } from "./projects-section.js";
 import { FleetConfirmation } from "./fleet-confirmation.js";
 import { CommonSettingsSection } from "./common-settings-section.js";
 import "./settings.css";
+import "./settings-polish.css";
 
 /**
  * The screen of the settings of the herder.
@@ -99,9 +100,10 @@ export function SettingsScreen({
   const current = connecting && tab === "settings" ? "connection" : tab;
   return (
     <PageFrame section={tab === "projects" ? "projects" : "settings"}>
+    {tab === "projects" ? <ProjectsSettings onOpenLaunchSettings={onOpenLaunchSettings} /> :
     <section className="herder-settings-page" aria-label="Настройки">
       <div className="tabs" role="tablist" aria-label="Разделы настроек">
-        {([['settings', 'Раздача дел'], ['harnesses', 'Среды'], ['hooks', 'События'], ['connection', 'Подключение'], ['projects', 'Модели проекта']] as const).map(([key, label]) =>
+        {([['settings', 'Раздача дел'], ['harnesses', 'Среды'], ['hooks', 'События'], ['connection', 'Подключение']] as const).map(([key, label]) =>
           <button key={key} type="button" role="tab" aria-selected={current === key} onClick={() => {
             setConnecting(key === 'connection');
             onTabChange(key === 'connection' ? 'settings' : key);
@@ -111,7 +113,6 @@ export function SettingsScreen({
         {current === 'harnesses' && <HarnessRuntimeSection />}
         {current === 'connection' && <McpConnectionSection />}
         {current === 'hooks' && <><HooksRuntimeSwitch /><HooksSection /></>}
-        {current === 'projects' && <ProjectsSettings onOpenLaunchSettings={onOpenLaunchSettings} />}
         {current === 'settings' && <>
           <WorkerModelsSection />
           <div className="herder-settings-actions">
@@ -125,7 +126,7 @@ export function SettingsScreen({
           </details>
         </>}
       </div>
-    </section>
+    </section>}
     </PageFrame>
   );
 }

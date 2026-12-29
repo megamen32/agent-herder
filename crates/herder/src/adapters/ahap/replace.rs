@@ -103,6 +103,9 @@ impl AhapClient {
         let mut config = before.config.clone();
         config.executable = launch.executable;
         config.args = launch.args;
+        // A replacement executable is not the verified owner constructor.
+        // Never propagate its reserved owner-launch metadata or event gate.
+        config.env.retain(|(key,_)|key!=crate::adapters::claude::owner_binding::OWNER_BINDING_ENV);
         let startup = STARTUP_BOUND.min(config.timeout);
         // Step 1: a failure drops the new process here; the old runner is untouched.
         let fresh = Self::open_bounded_startup(config, true, startup)
@@ -160,10 +163,11 @@ impl AhapClient {
     /// restarts it.
     fn roll_back(&self, slot: &mut State, old: &Live, cause: &AhapError) -> ReplaceError {
         let kind = cause_kind(cause);
-        let restored = Self::open_bounded_startup(
+        let restored = Self::open_inner(
             old.config.clone(),
-            true,
-            STARTUP_BOUND.min(old.config.timeout),
+            !old.allow_owner_question_events,
+            Some(STARTUP_BOUND.min(old.config.timeout)),
+            None,old.allow_owner_question_events,
         )
         .ok()
         .and_then(|back| take_state(back).ok());

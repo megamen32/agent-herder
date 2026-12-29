@@ -62,6 +62,7 @@ function plural(n, one, few, many) {
   const d = n % 10, h = n % 100;
   return n + " " + (d === 1 && h !== 11 ? one : d > 1 && d < 5 && (h < 12 || h > 14) ? few : many);
 }
+const itemLabel = t => t.title ? { title: t.title, what: "" } : { what: firstLine(t.text) };
 function view(tasks, waiting, running, failed, now, project) {
   const live = [...arr(waiting), ...arr(running)];
   const asks = new Map(), others = new Map();
@@ -77,7 +78,7 @@ function view(tasks, waiting, running, failed, now, project) {
   }
   if (arr(running).some(r => workflowOf(r) === "hand-out")) following++;
   const all = arr(tasks), open = new Set(all.map(t => t.topic + "/" + t.id));
-  const row = t => ({ id: t.id, topic: t.topic, what: firstLine(t.text), note: firstLine(t.note), age: ago(now - Date.parse(t.at)) });
+  const row = t => ({ id: t.id, topic: t.topic, ...itemLabel(t), note: firstLine(t.note), age: ago(now - Date.parse(t.at)) });
   const out = { asks: [], work: [], queue: [], stuck: [], others: [...others.values()], rest: [], failed: [], topics: [] };
   for (const t of all) {
     const held = t.state === "active" && String(t.assignee || "").startsWith(HANDS);
@@ -122,7 +123,7 @@ function headline(v) {
 function doneToday(tasks, midnight) {
   return arr(tasks).filter(t => t.state === "done" && Date.parse(t.at) >= midnight)
     .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
-    .map(t => ({ id: t.id, topic: t.topic, what: firstLine(t.text), pr: prOf(t.note), at: Date.parse(t.at) }));
+    .map(t => ({ id: t.id, topic: t.topic, ...itemLabel(t), pr: prOf(t.note), at: Date.parse(t.at) }));
 }
 /* Несколько хозяев сценариев: пастух не выбирает сам, а называет их в отказе. */
 const hostsOf = answer => arr(answer?.candidates).map(c => c.instance_ref).filter(Boolean);
@@ -189,7 +190,7 @@ const call = async (name, args) => { const r = await ask("tools/call", { name, a
 
 const line = (r, right) => {
   const li = el("li"), top = el("div", "top");
-  top.append(el("b", "", r.id || r.name), el("span", "dim", right));
+  top.append(el("b", "", r.title || r.id || r.name), el("span", "dim", r.title ? [right, r.id].filter(Boolean).join(" · ") : right));
   li.append(top);
   if (r.what) { const w = el("div", "what two", r.what); w.title = r.what; li.append(w); }
   return li;
@@ -208,10 +209,12 @@ const section = (box, title, rows, draw) => {
 /* Ответ владельца: кнопки и своё слово. */
 const forms = new Map();
 const decide = r => {
-  const key = JSON.stringify([r.topic, r.id, r.question, r.options]);
+  const key = JSON.stringify([r.topic, r.id, r.title, r.question, r.options]);
   if (forms.has(key)) return forms.get(key);
   const li = el("li"), box = el("div", "answers"), own = el("form"), text = el("input"), said = el("p", "dim");
-  li.append(el("p", "ask", r.question), el("p", "dim", r.topic + ": " + (r.what || r.id) + " · ждёт " + r.age));
+  if (r.title) {
+    li.append(el("b", "", r.title), el("p", "dim", r.topic + " · " + r.id + " · ждёт " + r.age), el("p", "ask", r.question));
+  } else li.append(el("p", "ask", r.question), el("p", "dim", r.topic + ": " + (r.what || r.id) + " · ждёт " + r.age));
   const answer = async choice => {
     const parts = li.querySelectorAll("button,input");
     parts.forEach(p => { p.disabled = true; });

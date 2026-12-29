@@ -254,3 +254,32 @@ fn an_author_who_closes_its_own_item_gets_no_letter() {
     let letters = fold(&file).posts.len();
     assert_eq!(fold(&after(&file, done("chat", &id)).0).posts.len(), letters);
 }
+
+#[test]
+fn title_is_optional_and_one_line_of_at_most_eighty_characters() {
+    for (title, valid) in [
+        (None, true),
+        (Some("Починить доску".into()), true),
+        (Some("я".repeat(80)), true),
+        (Some("я".repeat(81)), false),
+        (Some("".into()), false),
+        (Some("   ".into()), false),
+        (Some("два\nслова".into()), false),
+        (Some("два\rслова".into()), false),
+        (Some("два\u{2028}слова".into()), false),
+    ] {
+        let line = TaskLine { id: "x".into(), title, ..filed("lead", "Worker text", None) };
+        assert_eq!(check_task_line(&line), if valid { Ok(()) } else { Err("invalid_title") });
+    }
+}
+
+#[test]
+fn title_survives_folding_and_updates_without_changing_worker_text() {
+    let (file, _) = after("", TaskLine {
+        id: "x".into(), title: Some("Починить доску".into()), ..filed("lead", "Worker text", None)
+    });
+    let (file, _) = after(&file, line("lead", "x", Some(GoalState::Active)));
+    let channel = fold(&file);
+    assert_eq!(channel.tasks["x"].title.as_deref(), Some("Починить доску"));
+    assert_eq!(channel.tasks["x"].goal.text, "Worker text");
+}

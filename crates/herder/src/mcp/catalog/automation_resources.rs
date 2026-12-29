@@ -149,6 +149,14 @@ actions!(HumanRequest {
     CodexAnswerForPanel { instance_ref: String, host_id: String, harness: String,
         session_ref: String, native_session_id: String, id: String, answers: std::collections::BTreeMap<String,String> },
 
+    #[serde(skip)]
+    #[schemars(skip)]
+    ClaudeListForPanel { instance_ref: String, host_id: String, harness: String },
+    #[serde(skip)]
+    #[schemars(skip)]
+    ClaudeAnswerForPanel { instance_ref: String, host_id: String, harness: String,
+        session_ref: String, native_session_id: String, id: String, answers: std::collections::BTreeMap<String,Vec<String>> },
+
     Create { session_ref: String, question: String, request_key: String, kind: Option<crate::application::human_request::Kind>, incident_ref: Option<String> },
     Get { session_ref: String, request_id: String, include_answer: Option<bool> },
     Resolve { session_ref: String, request_id: String, resolution_ref: String },

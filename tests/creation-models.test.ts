@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { creationModels } from "../src/web-ui/creation-models.js";
-import { creationPreset, projectName, availableHosts, creationSummary } from '../src/web-ui/composer-queue.js';
+import { creationPreset, projectName, availableHosts, creationHost, creationSummary } from '../src/web-ui/composer-queue.js';
 it('offers only live machines with creation and shows a human-readable preset',()=>{
   const host={hostId:'roomhacker-server-100',label:'local',state:'ready' as const,expiresAt:12,createHarnesses:['opencode' as const],fetchedAt:1,generation:null};
   expect(availableHosts([{...host,state:'offline'},{...host,expiresAt:10},{...host,createHarnesses:[]},host],10)).toEqual([host]);
@@ -11,6 +11,15 @@ it('uses only available agents and remembers an explicit project',()=>{
   expect(creationPreset(['opencode'],['/work/a'],{harness:'codex',cwd:'/gone'})).toEqual({harness:'opencode',cwd:'/work/a'});
   expect(creationPreset([],[]).harness).toBeUndefined();
   expect(projectName('/work/a/')).toBe('a');
+});
+it('starts on the machine the person just picked, then the remembered one, then the default one',()=>{
+  const at=(hostId:string)=>({hostId,label:hostId,state:'ready' as const,expiresAt:12,createHarnesses:['opencode' as const],fetchedAt:1,generation:null});
+  const hosts=[at('first'),at('default'),at('saved'),at('picked')];
+  expect(creationHost(hosts,{picked:'picked',saved:'saved',fallback:'default'})?.hostId).toBe('picked');
+  expect(creationHost(hosts,{picked:'gone',saved:'saved',fallback:'default'})?.hostId).toBe('saved');
+  expect(creationHost(hosts,{saved:'gone',fallback:'default'})?.hostId).toBe('default');
+  expect(creationHost(hosts,{})?.hostId).toBe('first');
+  expect(creationHost([],{picked:'picked'})).toBeUndefined();
 });
 describe("native new-session model choices", () => {
   it("offers the required ZCode reasoning selection instead of its rejected alias", () => {
