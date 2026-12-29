@@ -215,7 +215,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "mailbox_post",
         tool: "mailbox_post",
         action: None,
-        description: "Write a letter to a shared mailbox topic (created on first letter). me is your self-chosen id; pass a random nonce so a retry never writes twice; to and replyTo are optional; always set tag: important or question wake the reader, report or log do not. Few letters, each with its whole context. to can be a member id, an alias, or a role such as coordinator@bezhands («отдай координатору»): herder finds who holds it now, and the answer's addresses says where each role is. Without topic the letter goes to the project of its role@project, else agents. wakes lists the members herder will notify, asleep those you meant whom it cannot wake, and why.",
+        description: "Write a letter to a shared mailbox topic (created on first letter). me is your self-chosen id; pass a random nonce so a retry never writes twice; to and replyTo are optional; always set tag: important, question or an answer to a question requests a wake; other letters can wait. Few letters, each with its whole context. to can be a member id, an alias, or a role such as coordinator@bezhands («отдай координатору»): herder finds who holds it now, and the answer's addresses says where each role is. Without topic the letter goes to the project of its role@project, else agents. wakes lists members herder will try to wake; delivery is not confirmed. asleep lists those it cannot wake and why.",
         read_only: false,
     },
     Flat {

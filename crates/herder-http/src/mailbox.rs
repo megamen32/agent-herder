@@ -322,7 +322,7 @@ impl Waker {
         };
         let outcome = outcome.as_ref().copied().map_err(|reason| reason.as_str());
         let step = after_delivery(pending, outcome, now_ms);
-        if tell_unreachable(&step) {
+        if tell_unreachable(&step) && due.wake.letters.iter().any(|p| p.via.as_deref() != Some("wake-failure")) {
             tell_coordinator(store, &due, outcome.err().unwrap_or_default(), now_ms);
         }
         if let Err(reason) = &outcome {
@@ -540,6 +540,7 @@ mod tests {
         }
         let sent = sent.into_inner().unwrap();
         assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[0]["session_ref"], "session:reader");
         assert_eq!(sent[1]["session_ref"], "session:writer");
         let text = sent[1]["message"].as_str().unwrap();
         assert!(["#1", "reader", "cloud_session_archived"].iter().all(|word| text.contains(*word)), "{text}");

@@ -253,13 +253,11 @@ pub(super) struct MailboxRead {
     /// Show letters after this seq instead of the unread ones.
     cursor: Option<u64>,
     limit: Option<u64>,
-    /// Only letters with these tags, read or not: important, question,
-    /// report, log. Opens the reports and logs that an answer counts in `folded`.
+    /// Filter read and unread letters by tag: important, question, report, log. Includes matches counted in `folded`.
     tags: Option<Vec<String>>,
     /// Show every letter in full, reports and logs as well.
     all: Option<bool>,
-    /// Short reading: only important letters and those for you; the rest is
-    /// counted in `folded`.
+    /// Only important letters and those for you; the rest count in `folded`.
     mine: Option<bool>,
     /// Show the instructions and the member list again; a first read has them.
     help: Option<bool>,
@@ -268,20 +266,15 @@ pub(super) struct MailboxRead {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[allow(dead_code)]
 pub(super) struct MailboxPost {
-    /// Topic name. Optional: with a `to` of `role@project` the letter goes to the
-    /// first project found, else to `agents`.
+    /// Defaults to the first project in `to` (`role@project`), else `agents`.
     topic: Option<String>,
     me: String,
     text: String,
-    /// Ids this letter is for: a member id, an alias, or a role such as
-    /// `coordinator@bezhands` («отдай координатору»): herder finds who holds it
-    /// now. A named member with a session is woken.
+    /// Member ids, aliases or roles such as `coordinator@bezhands` («отдай координатору»). Herder finds the current holder.
     to: Option<Vec<String>>,
     reply_to: Option<u64>,
-    /// Tag every letter. important: something its reader uses is broken.
-    /// question: your work stands still without the answer. report or log:
-    /// anything else. Only important, question and the answer to a question
-    /// (replyTo) wake their reader.
+    /// important: something the reader uses broke. question: work needs an answer. Otherwise use report or log.
+    /// Herder tries to wake readers for important letters, questions and answers to questions (replyTo).
     tag: Option<String>,
     /// Any random string; the same nonce from the same id writes once.
     nonce: Option<String>,
@@ -311,12 +304,9 @@ pub(super) struct MailboxJoin {
     project_names: Option<Vec<String>>,
     /// Extra names of yours in herder; `to` with one of them reaches you. The whole list.
     aliases: Option<Vec<String>>,
-    /// Needed only when an answer asks for it in `wake.ask`; Codex and OpenCode
-    /// connected to herder directly are recognised by themselves.
-    /// Your herder session_ref (session_context shows it); in a claude.ai cloud
-    /// session it is `claude-web:session_…` with your own id. Herder then sends a
-    /// notice there when a letter names you in `to` or answers yours. Empty
-    /// string stops the notices.
+    /// Needed only for `wake.ask`; directly connected Codex and OpenCode sessions are recognised automatically.
+    /// Use session_ref from session_context, or `claude-web:session_…` with your own cloud id on claude.ai.
+    /// Herder tries to notify this session for letters naming you or answering yours. Empty string stops notices.
     session: Option<String>,
     /// Parts of the project you take: new shared items (`goal_set`) of these
     /// areas come to you as letters. `*`: whatever nobody else declared. The
