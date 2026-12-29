@@ -137,21 +137,101 @@ fn readback_points(ids:&[String],body:&Value)->Result<Points,&'static str> {
     Ok(found)
 }
 
+// An exact current source is read only after it passes the cheap revision
+// witness and the existing private checkpoint. Keep its lock through effects.
+pub struct PreparedSource {
+    permit: scope::SourcePermit,
+    transcript: super::source::Transcript,
+    receipt: PreparedReceipt,
+}
+struct PreparedReceipt {
+    checkpoint: Checkpoint,
+    state: index_receipt::State,
+    exists: bool,
+    fingerprint: Option<super::source::SourceFingerprint>,
+}
+const STABLE_MS: i64 = 10 * 60 * 1000;
+fn same_fingerprint(left: &super::source::SourceFingerprint, right: &super::source::SourceFingerprint) -> bool {
+    left.digest == right.digest && left.last_changed_ms == right.last_changed_ms
+}
+
+/// The real background selection boundary, with injected clock and read observation so
+/// the integration fixture can witness exactly which source bodies were read.
+pub fn prepare_source(
+    permit: scope::SourcePermit, now_ms: i64,
+    mut on_read: impl FnMut(),
+) -> Result<Option<PreparedSource>, &'static str> {
+    active(&permit,permit.harness())?;
+    let Some(fingerprint)=super::source::fingerprint(&permit).map_err(|_|"RAG source fingerprint unavailable")? else {
+        return Ok(None); // No exact cheap revision witness: never read this source in a sweep.
+    };
+    if fingerprint.digest.len()!=64 || !fingerprint.digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("RAG source fingerprint unavailable");
+    }
+    if !now_ms.checked_sub(fingerprint.last_changed_ms).is_some_and(|age| age>=STABLE_MS) {
+        return Ok(None);
+    }
+    let checkpoint=Checkpoint::open(permit.checkpoints(),&permit.checkpoint_scope())?;
+    let (state,exists)=checkpoint.load(&permit.source_scope())?;
+    if exists && state.pending.is_none() && state.source_fingerprint.as_ref()==Some(&fingerprint.digest) {
+        return Ok(None);
+    }
+    active(&permit,permit.harness())?;
+    on_read();
+    let transcript=super::source::read(&permit).map_err(|_|"source read unavailable")?;
+    let current=super::source::fingerprint(&permit).map_err(|_|"RAG source fingerprint unavailable")?;
+    if !current.as_ref().is_some_and(|current|same_fingerprint(&fingerprint,current)) {
+        return Err("RAG source changed during read");
+    }
+    Ok(Some(PreparedSource{permit,transcript,receipt:PreparedReceipt{checkpoint,state,exists,fingerprint:Some(fingerprint)}}))
+}
+
 impl VectorIndex {
-    pub async fn index_with_budget(
-        &self, permit: &scope::SourcePermit, doc: &Document<'_>,
-        messages: impl IntoIterator<Item = Message>,
-        limiter: &mut super::background::Limiter,
+    pub async fn index_prepared_with_budget(
+        &self, prepared: PreparedSource, limiter: &mut super::background::Limiter,
+        on_read: impl FnMut(),
     )->Result<usize,&'static str> {
+        let PreparedSource{permit,transcript,receipt}=prepared;
+        let doc=Document{harness:permit.harness(),source:permit.source(),id:&transcript.id,
+            title:&transcript.title,directory:&transcript.cwd};
+        self.index_checked(&permit,&doc,transcript.messages,limiter,receipt,on_read).await
+    }
+
+    /// Explicit caller-supplied complete snapshot, still checked against the
+    /// actual native reader before effects. It cannot record a cheap witness.
+    pub async fn index_with_budget(
+        &self, permit:&scope::SourcePermit, doc:&Document<'_>,
+        messages:impl IntoIterator<Item=Message>, limiter:&mut super::background::Limiter,
+    )->Result<usize,&'static str> {
+        permit.require(doc.harness,doc.source,doc.id,doc.directory)?;
+        active(permit,doc.harness)?;
+        let checkpoint=Checkpoint::open(permit.checkpoints(),&permit.checkpoint_scope())?;
+        let (state,exists)=checkpoint.load(&permit.source_scope())?;
+        self.index_checked(permit,doc,messages,limiter,PreparedReceipt{checkpoint,state,exists,fingerprint:None},
+            ||{}).await
+    }
+
+    async fn index_checked(
+        &self,permit:&scope::SourcePermit,doc:&Document<'_>,
+        messages:impl IntoIterator<Item=Message>,limiter:&mut super::background::Limiter,
+        receipt:PreparedReceipt,mut on_read:impl FnMut(),
+    )->Result<usize,&'static str> {
+        let PreparedReceipt{checkpoint,mut state,exists,fingerprint}=receipt;
+        let digest=fingerprint.as_ref().map(|value|value.digest.as_str());
         permit.require(doc.harness,doc.source,doc.id,doc.directory)?;
         active(permit,doc.harness)?;
         let owner=permit.owner_scope();
         let scope=permit.source_scope();
         let rows=points(doc,&owner,&scope,messages)?;
         let desired=point_entries(&rows);
-        let checkpoint=Checkpoint::open(permit.checkpoints(),&permit.checkpoint_scope())?;
-        let (mut state,exists)=checkpoint.load(&scope)?;
-        if exists&&state.pending.is_none()&&state.committed==desired {return Ok(0);}
+        if exists&&state.pending.is_none()&&state.committed==desired {
+            if let Some(digest)=digest.filter(|digest|state.source_fingerprint.as_deref()!=Some(*digest)) {
+                state.source_fingerprint=Some(digest.to_owned());
+                active(permit,doc.harness)?;
+                checkpoint.save(&state)?;
+            }
+            return Ok(0);
+        }
         let collection=self.qdrant(self.qdrant_client.get(&self.collection)).send().await
             .map_err(|_|"Qdrant unavailable")?;
         if collection.status()!=reqwest::StatusCode::OK {return Err("collection unavailable");}
@@ -168,6 +248,7 @@ impl VectorIndex {
                 // Exact recipient receipt after a dropped ACK. Finalize only
                 // this batch before planning the latest source revision.
                 state.committed=pending;
+                state.source_fingerprint=digest.filter(|_|state.committed==desired).map(str::to_owned);
                 active(permit,doc.harness)?;
                 checkpoint.save(&state)?;
             } else {
@@ -184,7 +265,10 @@ impl VectorIndex {
             return Err(RECONCILE);
         }
         if state.committed==desired&&state.pending.is_none() {
-            if !exists {active(permit,doc.harness)?;checkpoint.save(&state)?;}
+            if !exists || digest.is_some_and(|digest|state.source_fingerprint.as_deref()!=Some(digest)) {
+                state.source_fingerprint=digest.map(str::to_owned);
+                active(permit,doc.harness)?;checkpoint.save(&state)?;
+            }
             return Ok(0);
         }
         let mut changed:Vec<_>=rows.into_iter().filter(|row| {
@@ -207,7 +291,14 @@ impl VectorIndex {
         // SQLite readers return a complete transaction snapshot; a new
         // committed edit between initial read and embedding cannot authorize
         // an obsolete deletion/overwrite.
+        on_read();
         let fresh=super::source::read(permit).map_err(|_|"RAG source changed during read")?;
+        if let Some(fingerprint)=&fingerprint {
+            let current=super::source::fingerprint(permit).map_err(|_|"RAG source fingerprint unavailable")?;
+            if !current.as_ref().is_some_and(|current|same_fingerprint(fingerprint,current)) {
+                return Err("RAG source changed during read");
+            }
+        }
         if fresh.id!=doc.id||fresh.cwd!=doc.directory||fresh.title!=doc.title||
             point_entries(&points(doc,&owner,&scope,fresh.messages)?)!=desired {
             return Err("RAG source changed during read");
@@ -223,7 +314,7 @@ impl VectorIndex {
                 after.insert(id.to_owned(),target[id].clone());
             }
             let final_ids=(deleted.is_empty()&&i+1==changed.len().div_ceil(16)).then_some(&ids);
-            self.write_batch(permit,doc,&checkpoint,&mut state,after,json!({"points":batch}),false,final_ids).await?;
+            self.write_batch(permit,doc,&checkpoint,&mut state,after,json!({"points":batch}),false,final_ids,digest.filter(|_|final_ids.is_some()&&target==desired)).await?;
         }
         for (i,batch) in deleted.chunks(16).enumerate() {
             let exact: BTreeSet<_>=batch.iter().cloned().collect();
@@ -232,7 +323,7 @@ impl VectorIndex {
             let mut after=state.pending.clone().unwrap_or_else(||state.committed.clone());
             for id in batch {after.remove(id);}
             let final_ids=(i+1==deleted.len().div_ceil(16)).then_some(&ids);
-            self.write_batch(permit,doc,&checkpoint,&mut state,after,json!({"points":batch}),true,final_ids).await?;
+            self.write_batch(permit,doc,&checkpoint,&mut state,after,json!({"points":batch}),true,final_ids,digest.filter(|_|final_ids.is_some()&&target==desired)).await?;
         }
         if state.committed!=target||state.pending.is_some(){return Err(RECONCILE);}
         Ok(changed.len()+deleted.len())
@@ -241,10 +332,12 @@ impl VectorIndex {
     /// A single exact batch receipt, not an entire source intent. Known
     /// completed prefixes remain durable even if later source messages change.
     async fn write_batch(&self,permit:&scope::SourcePermit,doc:&Document<'_>,checkpoint:&Checkpoint,
-        state:&mut index_receipt::State,after:Points,body:Value,delete:bool,final_ids:Option<&BTreeSet<String>>)->Result<(),&'static str>{
+        state:&mut index_receipt::State,after:Points,body:Value,delete:bool,final_ids:Option<&BTreeSet<String>>,
+        final_fingerprint:Option<&str>)->Result<(),&'static str>{
         let (affected,is_delete)=batch_ids(&state.committed,&after).ok_or(RECONCILE)?;
         if is_delete!=delete||state.pending.as_ref().is_some_and(|pending|pending!=&after){return Err(RECONCILE);}
         active(permit,doc.harness)?;
+        state.source_fingerprint=None;
         state.pending=Some(after.clone());
         checkpoint.save(state)?;
         active(permit,doc.harness)?;
@@ -265,6 +358,7 @@ impl VectorIndex {
         active(permit,doc.harness)?;
         state.committed=after;
         state.pending=None;
+        state.source_fingerprint=final_fingerprint.map(str::to_owned);
         // The acknowledged batch remains durably pending until the next
         // pre-send checkpoint (or final save); a crash reconciles it exactly.
         if final_ids.is_some(){checkpoint.save(state)}else{Ok(())}

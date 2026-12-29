@@ -182,7 +182,7 @@ async fn run(profiles: Vec<PathBuf>, stop: Arc<AtomicBool>, wake: Arc<tokio::syn
 }
 
 async fn sweep(profiles: &[PathBuf], limit: &mut Limiter, stop: &Arc<AtomicBool>) {
-    use super::{VectorIndex, indexing::Document, scope::IndexScope};
+    use super::{VectorIndex, scope::IndexScope};
     let allowed = |budget| !stop.load(Ordering::Acquire) && Budget::configured() == Some(budget);
     let Some(index) = VectorIndex::configured() else { return; };
     for profile in profiles {
@@ -193,7 +193,7 @@ async fn sweep(profiles: &[PathBuf], limit: &mut Limiter, stop: &Arc<AtomicBool>
         }).await else { continue; };
         for source in sources {
             if !allowed(limit.budget) { return; }
-            if !indexing::enabled(&source.harness) { continue; }
+            if !indexing::enabled(&source.harness) || !super::source::fingerprint_supported(&source.harness) { continue; }
             let harness = source.harness;
             let source_id = source.source;
             let path = profile.clone();
@@ -201,22 +201,22 @@ async fn sweep(profiles: &[PathBuf], limit: &mut Limiter, stop: &Arc<AtomicBool>
             let read_source = source_id.clone();
             let expected_budget=limit.budget;
             let read_stop=Arc::clone(stop);
-            let Ok(Ok((permit, transcript))) = tokio::task::spawn_blocking(move || {
+            let Ok(Ok(Some(prepared))) = tokio::task::spawn_blocking(move || {
                 if read_stop.load(Ordering::Acquire) || Budget::configured()!=Some(expected_budget) || !indexing::enabled(&read_harness) {
                     return Err("indexing paused");
                 }
-                // Fresh authority at the exact source boundary.
+                // Fresh authority at the exact source boundary, then skip
+                // unchanged and hot sources before any transcript body read.
                 let permit = IndexScope::for_owner_profile(path)?.authorize(&read_harness, &read_source)?;
-                let transcript = super::source::read(&permit).map_err(|_| "source read unavailable")?;
-                Ok((permit, transcript))
+                if read_stop.load(Ordering::Acquire) || Budget::configured()!=Some(expected_budget) {
+                    return Err("indexing paused");
+                }
+                indexing::prepare_source(permit, chrono::Utc::now().timestamp_millis(), ||{})
             }).await else { continue; };
             if !allowed(limit.budget) { return; }
             // Source-specific failure (including revoked authority) never starts
             // another concurrent task; other approved sources remain eligible.
-            let _ = index.index_with_budget(&permit, &Document{
-                harness:&harness, source:&source_id, id:&transcript.id,
-                title:&transcript.title, directory:&transcript.cwd,
-            }, transcript.messages, limit).await;
+            let _ = index.index_prepared_with_budget(prepared, limit, ||{}).await;
         }
     }
 }

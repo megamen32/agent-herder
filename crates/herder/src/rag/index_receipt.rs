@@ -30,13 +30,16 @@ pub(super) struct State {
     version: u8,
     pub scope: String,
     pub committed: Points,
+    // Only a fully reconciled source revision may suppress its next read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_fingerprint: Option<String>,
     // Version 4 records only one homogeneous <=16-ID mutation batch's
     // exact post-state. Older full-source pending receipts are not adopted.
     pub pending: Option<Points>,
 }
 impl State {
     pub fn new(scope: &str) -> Self {
-        Self { version: 4, scope: scope.into(), committed: Points::new(), pending: None }
+        Self { version: 4, scope: scope.into(), committed: Points::new(), source_fingerprint: None, pending: None }
     }
 }
 
@@ -99,7 +102,8 @@ impl Checkpoint {
     pub fn load(&self, scope: &str) -> Result<(State,bool), &'static str> {
         let Some(bytes) = read_private(&self.path)? else {return Ok((State::new(scope),false));};
         let state: State = serde_json::from_slice(&bytes).map_err(|_| RECEIPT_ERROR)?;
-        if state.version != 4 || state.scope != scope {return Err(RECONCILE);}
+        if state.version != 4 || state.scope != scope || state.source_fingerprint.as_ref().is_some_and(|digest|
+            state.pending.is_some() || digest.len()!=64 || !digest.bytes().all(|b| b.is_ascii_hexdigit())) {return Err(RECONCILE);}
         Ok((state,true))
     }
     pub fn save(&self, state: &State) -> Result<(), &'static str> {
@@ -126,6 +130,28 @@ mod tests {
         assert!(!completed_response(200,&json!({"result":{"status":"completed"}})));
         assert!(completed_response(200,&json!({"status":"ok","result":{"status":"completed"}})));
         assert_eq!(count_response(200,&json!({"status":"ok","result":{"count":3}})),Some(3));
+    }
+
+    #[test]
+    fn only_a_completed_v4_receipt_can_retain_a_source_fingerprint() {
+        let tmp=tempfile::tempdir().unwrap();
+        let dir=tmp.path().join("receipts");
+        let lock=Checkpoint::open(&dir,&"b".repeat(64)).unwrap();
+        let mut state=State::new("scope");
+        // Old v4 JSON omits the optional field; it never suppresses the first read.
+        lock.save(&state).unwrap();
+        assert!(lock.load("scope").unwrap().0.source_fingerprint.is_none());
+        let digest="c".repeat(64);
+        state.source_fingerprint=Some(digest.clone());
+        lock.save(&state).unwrap();
+        assert_eq!(lock.load("scope").unwrap().0.source_fingerprint,Some(digest));
+        state.pending=Some(Points::new());
+        lock.save(&state).unwrap();
+        assert!(lock.load("scope").is_err());
+        state.pending=None;
+        state.source_fingerprint=Some("bad".into());
+        lock.save(&state).unwrap();
+        assert!(lock.load("scope").is_err());
     }
 
     #[test]
