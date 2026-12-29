@@ -1,34 +1,36 @@
 # Delivering to claude.ai cloud sessions
 
-## Open a successor chat (adapter only)
+## Open a successor chat with a routine
 
-With web profiles configured, the Claude adapter advertises AHAP `createSession`.
+The Claude Web adapter advertises AHAP `createSession` and `createFromSession`
+only with a matching routine in `HERDER_CLAUDE_WEB_ROUTINES`. Set this to a JSON
+array. Each entry has `fire_url` (the official Anthropic routine fire URL),
+`token_file` (absolute path to a private 0600 file), `config_dir` (absolute path
+of the owning web profile), and `repositories` (an array of `owner/name` strings).
+Keep the URL and token out of source control. The owner sets the model, environment,
+repositories and saved prompt on the routine. Restart the adapter after provisioning.
 Example parameters:
 
 ```json
 {"options":{"name":"Continue work","cwd":"/","sourceSessionId":"session_ABC","prompt":"Continue the investigation."}}
 ```
 
-`name` and `cwd` satisfy the common AHAP contract. The CLI chooses the title.
-Only the profile that reads the source row runs the command. Configure
-`HERDER_CLAUDE_WEB_FOLDERS` on the adapter as a JSON map from lowercase GitHub
-repository to absolute checkout root, e.g. `{"team/app":"/srv/checkouts/app"}`.
-Use dedicated checkouts with no concurrent writers. The source must have one
-repository, matching `origin`, a clean tree and a branch whose remote tip equals
-HEAD. The source model is required. No caller-supplied folder or model overrides it.
+Only routines belonging to the profile that reads the source are eligible. Prefer
+the first covering all repositories, then the first covering the first repository.
+The task and `missingRepositories` name any missing sources. No match or no sources
+means no POST. The 65,536-character limit preserves the brief and every letter;
+only the oldest part of the cut can be dropped. Oversized letters refuse creation.
 
-The delivery CLI runs once with `-p --cloud --output-format json --model MODEL`
-and a marked task on stdin. This headless contract has only been tested with a
-fixture. Allow time for the CLI deadline (45 seconds), API reads and a possible
-30-second reconciliation interval. Success returns `id`, `hostId`, actual `model`
-and `bound_device_uuid`. If readback fails, keep the ID and re-read before use:
-null fields can mean missing information. A device-bound chat may reject delivery.
+The adapter sends one [routine fire](https://platform.claude.com/docs/en/api/claude-code/routines-fire)
+with redirects and retries disabled. A successful session ID is sufficient even
+when the session has no model or repositories yet. `cse_` becomes `session_`.
+HTTP 400, 401, 403, 404 and 429 are definite refusals. The adapter bounds the
+operation at 210 seconds; its caller allows at least 240 seconds for this RPC.
 
 On an ambiguous receipt, only GET requests follow: scan the owner's sessions
-since launch and inspect opening events for the unique first line. Two complete
+since launch and inspect user events for the marker inside the routine payload. Two complete
 misses return `error.data.outcome: not_created`, as do explicit refusals.
 An unreadable scan returns `unknown`. Never retry an ambiguous creation.
-This operation has no automatic caller yet.
 
 `deliver_message` accepts an explicit claude.ai target as
 `claude-web:<session_id>`, where the ID starts with `session_` or `cse_` and
