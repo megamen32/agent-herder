@@ -193,7 +193,7 @@ function Expand-VerifiedZip([string]$Archive,[string]$Stage) {
             try {
                 $in=$entry.Open()
                 try {
-                    $buffer=New-Object byte[] 65536; $written=[long]0
+                    $buffer=[byte[]]::new(65536); $written=[long]0
                     while (($count=$in.Read($buffer,0,$buffer.Length)) -gt 0) {
                         $written += $count
                         if ($written -gt $entry.Length) { throw 'ZIP entry exceeds its declared length.' }

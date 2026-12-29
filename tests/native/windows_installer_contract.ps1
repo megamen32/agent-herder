@@ -12,7 +12,7 @@ function Expect-Failure([scriptblock]$Action,[string]$Message) {
     Check $failed $Message
 }
 function Test-PE([UInt16]$Machine) {
-    $bytes=New-Object byte[] 70
+    $bytes=[byte[]]::new(70)
     $bytes[0]=0x4d; $bytes[1]=0x5a; $bytes[60]=64
     $bytes[64]=0x50; $bytes[65]=0x45
     $machineBytes=[BitConverter]::GetBytes($Machine)
@@ -74,6 +74,8 @@ try {
     # Native readiness proof against a disposable known child only. It is not
     # a simulation of Herder's owner bootstrap or a production release.
     $local=Join-Path $root 'fixture-local';New-PrivateDir $local
+    $emptyLog=Join-Path $local 'empty.log';[IO.File]::WriteAllBytes($emptyLog,[byte[]]::new(0))
+    Check ((Read-LogTail $emptyLog) -eq '') 'empty initial child log should not fail readiness'
     $fake=Join-Path $local 'health-fixture.ps1'
     @'
 param([int]$Port,[string]$Mode)

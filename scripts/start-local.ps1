@@ -79,8 +79,9 @@ function Read-LogTail([string]$Path) {
     $stream=[IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
     try {
         $length=[int][Math]::Min(65536,$stream.Length)
+        if ($length -eq 0) { return '' }
         $stream.Position=$stream.Length-$length
-        $data=New-Object byte[] $length
+        $data=[byte[]]::new($length)
         $count=$stream.Read($data,0,$length)
         return [Text.Encoding]::UTF8.GetString($data,0,$count)
     } finally { $stream.Dispose() }
