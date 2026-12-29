@@ -85,3 +85,12 @@ fn the_model_that_takes_least_comes_first_and_measures_the_others() {
     // Too little of it to measure: the common rate, and never a yardstick.
     assert_eq!((&row("free")["estimated"], &row("free")["ratioTo"]), (&json!(true), &Value::Null));
 }
+
+#[test]
+fn a_provider_that_cannot_be_read_keeps_its_rates() {
+    let row = |id: &str| json!({"accountId": id});
+    let before = json!([row("codex:maha"), row("codex:gone"), row("claude:claude")]);
+    let plans = json!([{"provider":"codex","windows":[{"window":"weekly"}]}, {"provider":"claude","windows":[]}]);
+    assert_eq!(with_unread(vec![row("codex:maha")], &before, &plans), [row("codex:maha"), row("claude:claude")]);
+    assert!(with_unread(vec![], &Value::Null, &plans).is_empty());
+}

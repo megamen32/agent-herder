@@ -312,6 +312,22 @@ pub fn build_at(path: &Path, home: &Path, plans: &Value, prices: &Value, now_ms:
     out
 }
 
+/// The shown accounts, with those of before whose provider gave no reading now:
+/// a limit that cannot be read for a minute does not take its rates away.
+pub fn with_unread(mut shown: Vec<Value>, before: &Value, plans: &Value) -> Vec<Value> {
+    let read = |id: &str| {
+        plans.as_array().into_iter().flatten().any(|plan| {
+            id.split(':').next() == plan["provider"].as_str() && plan["windows"].as_array().is_some_and(|w| !w.is_empty())
+        })
+    };
+    let lost = before.as_array().into_iter().flatten().filter(|row| {
+        row["accountId"].as_str().is_some_and(|id| !read(id)) && shown.iter().all(|now| now["accountId"] != row["accountId"])
+    });
+    let lost: Vec<_> = lost.cloned().collect();
+    shown.extend(lost);
+    shown
+}
+
 /// The newest calculations, without a new one: this answer never waits.
 pub fn stored(state_dir: &Path) -> Vec<Value> {
     limit_history::latest_fits(&limit_history::path(state_dir)).unwrap_or_default().iter().map(short).collect()
