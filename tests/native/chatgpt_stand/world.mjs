@@ -35,11 +35,15 @@ const account = "acct-fixture", user = "user-fixture";
 const scope = createHash("sha256").update(other?.ACCOUNT ?? account).digest("hex");
 const chats = new Map(); // id -> rows
 let sends = 0;
+let longRounds = 0;
 
 // ---- the model
 function reply(text) {
   // A chat that works through commands it writes (`@run`): one block, and the end once its output has come.
-  if (text.startsWith("[Output of your block]")) return text.includes("text-commands-ok") ? "Вывод пришёл.\n\nDONE: блок выполнен" : "Вывода нет.";
+  if (text.startsWith("[Output of your block]")) {
+    if (flag("seven-rounds")) { longRounds++; return longRounds >= 7 ? "DONE: семь раундов" : "Ещё один шаг.\n\n```run\necho text-commands-ok\necho ran >> runs.txt\n```"; }
+    return text.includes("text-commands-ok") ? "Вывод пришёл.\n\nDONE: блок выполнен" : "Вывода нет.";
+  }
   if (text.startsWith("@run ")) {
     const slow = text.includes("медленно") ? "echo begun >> began.txt\nsleep 8\n" : "";
     return "Посмотрю, где я.\n\n```run\n" + slow + "echo text-commands-ok\npwd\necho ran >> runs.txt\n```";
@@ -58,7 +62,8 @@ function reply(text) {
 }
 function conversation(id) {
   const mapping = {}; let parent = null;
-  for (const r of chats.get(id)) {
+  const rows = flag("short-window") ? chats.get(id).slice(-10) : chats.get(id);
+  for (const r of rows) {
     if (parent) mapping[parent].children.push(r.id);
     mapping[r.id] = { id: r.id, parent, children: [], message: { id: r.id, author: { role: r.role }, create_time: r.time, channel: r.role === "assistant" ? "final" : null,
       content: { content_type: "text", parts: [r.text] }, metadata: { model_slug: "gpt-6-2" }, status: "finished_successfully", end_turn: r.role === "assistant" ? true : null, recipient: "all" } };
