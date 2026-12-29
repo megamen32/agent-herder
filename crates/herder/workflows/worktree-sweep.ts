@@ -11,7 +11,7 @@ const quietDays = 3;            // the measure the owner agreed to on 26.12
 const perRun = 40;              // looked at in one run: the disk is shared
 const perCall = 10;
 const runFor = 25 * 60000;
-const roomForExtras = 20 * 1048576; // files outside git up to this size go into the saved state
+const roomForExtras = 100 * 1048576; // files outside git up to this size go into the saved state
 
 export type Row = {
   path: string; common: string; entry: string; head: string; branch: string; gone: boolean; locked: boolean; error: string; used: string;
