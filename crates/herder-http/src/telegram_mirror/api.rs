@@ -29,6 +29,10 @@ impl Bot {
             }
             .await
             .map_err(reqwest::Error::without_url);
+            let retryable_connect_error = reply
+                .as_ref()
+                .err()
+                .is_some_and(reqwest::Error::is_connect);
             if let Ok(v) = reply {
                 if v["ok"] == true {
                     return Ok(v["result"].clone());
@@ -58,7 +62,13 @@ impl Bot {
                     _ => {}
                 }
             } else if method == "sendMessage" {
-                return Err(UNKNOWN_OUTCOME);
+                // A connect error means no HTTP request was established.  The
+                // request may still be retried safely.  Once the connection
+                // got far enough for request/response processing to begin,
+                // Telegram may have accepted the message already.
+                if !retryable_connect_error {
+                    return Err(UNKNOWN_OUTCOME);
+                }
             }
             sleep(Duration::from_secs(wait)).await;
             wait = (wait * 2).min(60);
@@ -194,9 +204,9 @@ mod tests {
                 if attempt == 0 {
                     continue;
                 }
-                let body = br#"{\"ok\":true,\"result\":[]}"#;
+                let body = br#"{"ok":true,"result":[]}"#;
                 let response = format!(
-                    "HTTP/1.1 200 OK\\r\\nContent-Length: {}\\r\\nContent-Type: application/json\\r\\nConnection: close\\r\\n\\r\\n",
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 stream.write_all(response.as_bytes()).await.unwrap();
@@ -216,6 +226,41 @@ mod tests {
         )
         .await
         .expect("pre-send failure should remain retryable");
+        assert_eq!(result, Ok(json!([])));
+    }
+
+    #[tokio::test]
+    async fn retries_send_message_when_connection_is_refused_before_post() {
+        let probe = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = probe.local_addr().unwrap();
+        drop(probe);
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(100)).await;
+            let listener = TcpListener::bind(address).await.unwrap();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request).await;
+            let body = br#"{"ok":true,"result":[]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.write_all(body).await.unwrap();
+        });
+
+        let bot = Bot {
+            conflict: Mutex::new(None),
+            base: format!("http://{address}"),
+            token: "token".into(),
+            client: reqwest::Client::new(),
+        };
+        let result = timeout(
+            Duration::from_secs(3),
+            bot.call("sendMessage", json!({"chat_id": 1, "text": "retry"})),
+        )
+        .await
+        .expect("connection refusal before POST should remain retryable");
         assert_eq!(result, Ok(json!([])));
     }
 }
