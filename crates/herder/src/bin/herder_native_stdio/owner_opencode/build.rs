@@ -117,8 +117,7 @@ fn open_adapter_shared_for_owner(
     let native_question_worker = harness==herder::adapters::claude::HARNESS && owner.ahap_script.is_none()
         && matches!(owner.ahap_env.get("ENABLE_CLAUDE_SDK").map(String::as_str),Some("0"|"false"|"no"))
         && matches!(owner.ahap_env.get("CLAUDE_WORKER_PERMISSION_MODE").map(String::as_str),Some("dontAsk"|"acceptEdits"))
-        && matches!(owner.executable.file_name().and_then(|name|name.to_str()),
-            Some("herder_claude_ahap"|"herder_native_stdio"));
+        && herder::adapters::claude::owner_binding::native_worker(&owner.executable);
     herder::adapters::claude::owner_binding::install_verified_owner_metadata(
         &mut env,question_owner,instance,native_question_worker)?;
     let (lease_env, claim) = writer_lease(owner, instance, lease_dir);
