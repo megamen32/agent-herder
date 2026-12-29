@@ -274,3 +274,73 @@ async fn a_fresh_chat_gets_the_old_one_as_it_is_now() {
         }
     }
 }
+
+#[test]
+fn handover_batches_old_letters_once_and_keeps_today_separate() {
+    use chrono::{DateTime, Duration, SecondsFormat, Utc};
+    use herder::application::coordination::{
+        channel::{Finished, Wake},
+        handover,
+    };
+    use std::fs;
+
+    const NOW: i64 = 1_798_206_298_705;
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path().join("mail"));
+    let path = store.topic_path("t").unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let now = DateTime::<Utc>::from_timestamp_millis(NOW).unwrap();
+    let today = now.to_rfc3339_opts(SecondsFormat::Millis, true);
+    let old = (now - Duration::hours(25)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    let mut raw = vec![
+        json!({"type":"join","from":"old","session":"session:old"}),
+        json!({"type":"join","from":"lead","session":"session:lead"}),
+    ];
+    for seq in 0..25 {
+        raw.push(json!({"from":format!("writer-{seq}"),"to":["old"],"tag":"important","text":format!("old-{seq}"),"at":old}));
+    }
+    raw.push(json!({"from":"writer-today","to":["old"],"tag":"important","text":"today","at":today}));
+    fs::write(&path, raw.into_iter().map(|line| format!("{line}\n")).collect::<String>()).unwrap();
+
+    let channel = store.read(&path).unwrap();
+    let letters = channel
+        .posts
+        .iter()
+        .filter(|post| post.to == ["old"])
+        .cloned()
+        .collect::<Vec<_>>();
+    let wake = Wake {
+        member: "old".into(),
+        session: "session:old".into(),
+        up_to: letters.last().unwrap().seq,
+        letters,
+        lapsed: vec![],
+        roles: vec![],
+        waits: None,
+        asks: vec![],
+        finished: Some(Finished { lead: Some("lead".into()), lead_is: Some("session:lead".into()) }),
+    };
+    let ctx = Context {
+        now_ms: NOW,
+        at: today,
+        new_id: "handover-test".into(),
+        new_key: String::new(),
+        via: "test".into(),
+        session: None,
+        mark: None,
+        public_base: String::new(),
+        harnesses: Default::default(),
+    };
+
+    assert!(handover::send(&store, "t", &wake, &ctx).unwrap());
+    let first = fs::read_to_string(&path).unwrap();
+    let first_channel = store.read(&path).unwrap();
+    let handed = first_channel.posts.iter().filter(|post| post.via.as_deref() == Some(handover::VIA)).collect::<Vec<_>>();
+    assert_eq!(handed.len(), 2, "{first}");
+    assert_eq!(handed[0].tag.as_ref().map(|tag| tag.as_str()), Some("report"));
+    assert!(handed[0].text.contains("#3") && handed[0].text.contains("#27") && handed[0].text.contains("mailbox_read"));
+    assert_eq!(handed[1].text, "old has finished its work and sleeps, so this letter comes to you, who lead it now. Answer writer-today yourself, or do what it asks. Only if nobody but old can know it, ask old: a question to it with replyTo set to this letter wakes it. Letter #28:\ntoday");
+
+    assert!(handover::send(&store, "t", &wake, &ctx).unwrap());
+    assert_eq!(fs::read_to_string(&path).unwrap(), first);
+}
