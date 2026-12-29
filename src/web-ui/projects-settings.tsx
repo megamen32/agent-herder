@@ -246,7 +246,7 @@ export function isRealProjectPath(path: string): boolean {
   const normalized = normalizePath(path);
   if (!normalized.startsWith("/")) return false;
   const segments = normalized.split("/").filter(Boolean);
-  if (segments.some((segment) => JUNK_PATH_PARTS.has(segment))) return false;
+  if (segments.some((segment) => JUNK_PATH_PARTS.has(segment) || /[-_.]worktrees?$|^herder-artifacts$/.test(segment))) return false;
   const last = segments[segments.length - 1] ?? "";
   if (/^\.lhc-|\.lhc-|\.herder-|snapshot|scratch/i.test(last)) return false;
   return true;
