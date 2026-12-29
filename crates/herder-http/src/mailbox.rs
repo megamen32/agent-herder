@@ -520,6 +520,31 @@ pub use delivery::spawn_waker;
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_final_refusal_wakes_the_writer_once_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChannelStore::new(dir.path());
+        let call = |name, args| mailbox::call(&store, name, args, &Context::now("test".into()).unwrap()).unwrap();
+        for me in ["writer", "reader"] {
+            call("mailbox_join", json!({"topic":"t","me":me,"session":format!("session:{me}")}));
+        }
+        call("mailbox_post", json!({"topic":"t","me":"writer","to":["reader"],"tag":"important","text":"broken"}));
+        let sent = std::sync::Mutex::new(Vec::new());
+        for _ in 0..3 {
+            let mut waker = Waker::default();
+            waker.round(&store, true, |args| {
+                sent.lock().unwrap().push(args);
+                std::future::ready(Err("cloud_session_archived".into()))
+            }).await.unwrap();
+            while waker.settle(&store).await.unwrap() {}
+        }
+        let sent = sent.into_inner().unwrap();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[1]["session_ref"], "session:writer");
+        let text = sent[1]["message"].as_str().unwrap();
+        assert!(["#1", "reader", "cloud_session_archived"].iter().all(|word| text.contains(*word)), "{text}");
+    }
+
     #[test]
     fn wake_diagnostic_marks_retry_decision() {
         assert!(will_retry(&Step::Retry(Pending { failures: 1, retry_at_ms: 10 })));

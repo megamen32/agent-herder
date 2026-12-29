@@ -244,7 +244,7 @@ jobs:
           cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core \
             --test workflow_native_mcp native_mcp_bash_defaults_to_service_user_without_exec_configuration
           cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core \
-            --test launcher_scoped_profile -- owner_exec_cwd trusted_owner_other_ahap_types
+            --test launcher_scoped_profile -- owner_exec_cwd trusted_owner_other_ahap_types wait_next_turn::idle_codex_wait_survives_restart_and_wakes_once_for_next_turn
 
   rust-fast:
     # Fast tier for PRs: debug check + unit tests only for crates the diff touches
@@ -321,7 +321,7 @@ jobs:
               cargo test --locked --manifest-path "$m" --test meshd_fleet
               # Runs unprivileged (GitHub runner user): root skips default native exec.
               cargo test --locked --manifest-path "$m" --test workflow_native_mcp native_mcp_bash_defaults_to_service_user_without_exec_configuration -- --exact
-              cargo test --locked --manifest-path "$m" --test launcher_scoped_profile -- owner_exec_cwd trusted_owner_other_ahap_types codex_links::native_codex_owner_ codex_links::native_codex_workspace_handoff_ opencode_archive::a_reopened_item_is_rechecked_after_the_last_history_page
+              cargo test --locked --manifest-path "$m" --test launcher_scoped_profile -- owner_exec_cwd trusted_owner_other_ahap_types codex_links::native_codex_owner_ codex_links::native_codex_workspace_handoff_ opencode_archive::a_reopened_item_is_rechecked_after_the_last_history_page wait_next_turn::idle_codex_wait_survives_restart_and_wakes_once_for_next_turn
               # Parity with the removed TS ZCode runner (zcode_ts_parity).
               cargo test --locked --manifest-path "$m" --test zcode_ts_parity
               cargo test --locked --manifest-path "$m" --test zcode_create_stdio
