@@ -129,6 +129,27 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn short_window_over_ninety_percent_skips_account_for_new_start() {
+        let models: WorkerModels = serde_json::from_value(json!({
+            "accountParallel": {"shared": 1, "second": 1}
+        }))
+        .unwrap();
+        let slots = Slots::new(
+            &models,
+            json!({
+                "p/a": {"accounts": {"shared": {"sessionLeft": 9.0}}},
+                "q/c": {"accounts": {"second": {"sessionLeft": 50.0}}}
+            }),
+        );
+
+        assert_eq!(
+            slots.fitting(places(&["p/a", "q/c"])),
+            Some(places(&["q/c"])),
+            "a 91% used short window must not start new work"
+        );
+    }
+
+    #[test]
     fn only_the_current_model_counts_once() {
         let run = json!({"dispatch":{
             "new":{"hand_out_item":["a","one"],"model":"p/b","dispatched_at":9},
