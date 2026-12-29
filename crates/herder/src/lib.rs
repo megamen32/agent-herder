@@ -213,6 +213,7 @@ pub mod application {
     pub mod scoped_stop;
     pub mod session_children;
     pub mod settings;
+    pub mod started_by;
     pub mod target;
     pub mod target_gate;
     pub mod text_commands;
