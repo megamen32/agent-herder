@@ -206,7 +206,7 @@ mod tests {
                 }
                 let mut request = [0_u8; 4096];
                 let _ = stream.read(&mut request).await;
-                let body = br#"{\"ok\":true,\"result\":[]}"#;
+                let body = br#"{"ok":true,"result":[]}"#;
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
                     body.len()
