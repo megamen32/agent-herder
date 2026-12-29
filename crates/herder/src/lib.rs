@@ -211,6 +211,7 @@ pub mod application {
     pub mod settings;
     pub mod target;
     pub mod target_gate;
+    pub mod text_commands;
     pub mod workspace;
 }
 pub mod auth {

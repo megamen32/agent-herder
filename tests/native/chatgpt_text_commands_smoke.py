@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""A chat that works through commands it writes. A message `@run <host>:<folder>` gets an answer that ends with one
+```run block; herder runs it once, sends its output as the next message, and the answer without a block ends the turn.
+The same with the runner stopped while the block runs: the new runner reads the outcome and sends it, the block still ran
+once. The host is a local shell of the stand (AGENT_HERDER_TEXT_RUN_LOCAL_SHELL); GPT Admin is not called.
+"""
+import sys
+
+from ahap_opencode_stand import RpcProcess
+from bezbrowser_smoke import mutate
+from browser_adapter_smoke import check, exact
+from chatgpt_draft_smoke import HERE, main
+from deepseek_smoke import status, texts
+from stand import CHATGPT, World, base_env, bridge_config, owner_profiles, wait_for
+
+
+def lines(path):
+    return path.read_text().splitlines() if path.exists() else []
+
+
+def ask(rpc, key, folder, task):
+    prompt = f"@run stand:{folder}\n{task}"
+    return mutate(rpc, "session_create", {"instance_ref": CHATGPT, "request_key": key, "prompt": prompt})["create"]["session_ref"]
+
+
+def check_turn(rows, folder, task, name):
+    exact(len(rows), 4, f"{name}: the ask, the block, its output, the end: {rows}")
+    check(rows[0].startswith(f"@run stand:{folder}\nYou work on stand") and rows[0].endswith(f"The task:\n{task}"),
+          f"{name}: the instruction is in front of the task: {rows[0][:200]}")
+    check(rows[1].rstrip().endswith("echo ran >> runs.txt\n```"), f"{name}: the answer ends with the block: {rows[1]}")
+    check(rows[2].startswith("[Output of your block]\nexit 0\n") and "text-commands-ok" in rows[2] and str(folder) in rows[2],
+          f"{name}: the output came back as the next message: {rows[2]}")
+    check(rows[3].endswith("DONE: блок выполнен"), f"{name}: the answer without a block: {rows[3]}")
+
+
+def run(stack, bins, root):
+    world = World(root)
+    stack.callback(world.close)
+    home = root / "home"
+    home.mkdir(mode=0o700)
+    env = {**base_env(home), "AGENT_HERDER_TEXT_RUN_LOCAL_SHELL": str(HERE / "chatgpt_stand" / "text_shell.py"),
+           "AGENT_HERDER_TEXT_RUN_GAP_S": "1"}
+    profile = owner_profiles(bins, home, world, bridge_config(root, world), env)["chatgpt"]
+    rpc = RpcProcess(bins["herder_native_stdio"], profile, env)
+    stack.callback(rpc.close)
+    rpc.preflight()
+
+    work = root / "work"
+    work.mkdir()
+    task = "Скажи, где ты."
+    session = ask(rpc, "plain", work, task)
+    exact(wait_for(lambda: len(texts(rpc, session)) >= 4, 60), True, f"the turn goes on by itself: {texts(rpc, session)}")
+    exact(wait_for(lambda: status(rpc, session) == "idle", 30), True, "the answer without a block ends the turn")
+    check_turn(texts(rpc, session), work, task, "plain")
+    exact(lines(work / "runs.txt"), ["ran"], "the block ran once, in its folder")
+    exact(len(world.rows("send")), 2, "the ask and the output: nothing more is sent")
+
+    # The runner stops while the block runs; the new one reads what the host kept and sends it.
+    slow = root / "slow"
+    slow.mkdir()
+    task = "Сделай медленно."
+    session = ask(rpc, "slow", slow, task)
+    exact(wait_for(lambda: lines(slow / "began.txt"), 60), ["begun"], "the slow block began")
+    exact(status(rpc, session), "running", "a turn that ended with a block works")
+    rpc.close()
+    again = RpcProcess(bins["herder_native_stdio"], profile, env)
+    stack.callback(again.close)
+    again.preflight()
+    exact(wait_for(lambda: len(texts(again, session)) >= 4, 90), True, f"the new runner sends the output: {texts(again, session)}")
+    check_turn(texts(again, session), slow, task, "after a restart")
+    exact((lines(slow / "began.txt"), lines(slow / "runs.txt")), (["begun"], ["ran"]), "the block still ran once")
+    exact(wait_for(lambda: status(again, session) == "idle", 30), True, "the turn ends after the restart")
+    exact(len(world.rows("send")), 4, "two more sends: the slow ask and its output")
+    exact(world.rows("unexpected"), [], "herder makes no request of its own")
+    return {"turns": 2}
+
+
+if __name__ == "__main__":
+    sys.exit(main(run, __doc__))

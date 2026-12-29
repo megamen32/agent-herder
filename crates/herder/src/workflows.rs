@@ -67,7 +67,7 @@ mod http;
 use http::*;
 mod browser_relay;
 pub use browser_relay::*;
-mod remote_poll;
+mod remote_poll; mod remote_pace; use remote_pace::*;
 pub use remote_poll::*;
 mod sent_prompt;
 mod ask_timing;

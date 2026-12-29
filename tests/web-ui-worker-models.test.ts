@@ -1,4 +1,5 @@
 import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test, vi } from "vitest";
 import { add, available, Cards, Editor, limitText, strengthText, move, remove, toggle, autosave, SaveStatus } from "../src/web-ui/settings/worker-models.js";
 
@@ -151,7 +152,10 @@ test.each([
 test("a name with a place shows its strength, a name without one shows the note or why it gets nothing", () => {
   const draft = { ...models, sizes: { S: ["A", "B", "D"] }, notes: { A: "Работает только в браузере" } };
   const strength = { D: { rank: 8, of: 81, effort: "medium", ours: "low" } };
-  const text = JSON.stringify(Cards({ models: draft, change: vi.fn(), limits: {}, strength }));
+  const text = renderToStaticMarkup(Cards({ models: draft, change: vi.fn(), limits: { A: { remainingPercent: 42 } }, strength }))
+    .replace(/<details\b[^>]*>.*?<\/details>/gs, '');
+  expect(text).not.toContain('лимит неизвестен');
+  expect(text).not.toContain('осталось 42');
   expect(text).toContain("Сила: 8-е место из 81 (замер на Medium, у нас Low)");
   expect(text).toContain("Работает только в браузере");
   expect(text).toContain("Дела не получает: не указано, где запускать");

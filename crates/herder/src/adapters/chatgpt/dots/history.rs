@@ -46,6 +46,7 @@ pub enum HistoryError {
 #[derive(Clone, PartialEq)]
 struct CheckedRow {
     id: String,
+    root: Option<String>,
     kind: RowKind,
 }
 
@@ -72,8 +73,8 @@ impl CheckedRow {
         }
     }
 
-    fn visible(&self) -> bool {
-        matches!(&self.kind, RowKind::Text {..})
+    fn visible(&self, excluded: &HashSet<String>) -> bool {
+        matches!(&self.kind, RowKind::Text {..}) && self.root.as_ref().is_none_or(|root| !excluded.contains(root))
     }
 
     fn into_message(self) -> Option<NormalizedMessage> {
@@ -137,7 +138,7 @@ fn checked_row(item: &Value, own: &str) -> Result<CheckedRow,HistoryError> {
         let stamp=deleted.as_str().filter(|stamp|stamp.len()<=128).ok_or(HistoryError::MalformedPage)?;
         chrono::DateTime::parse_from_rfc3339(stamp).map_err(|_|HistoryError::MalformedPage)?;
         // Never retain the deleted content, only its exact native tombstone identity.
-        return Ok(CheckedRow {id,kind:RowKind::Deleted {raw_deleted_at:stamp.into()}});
+        return Ok(CheckedRow {id,root:None,kind:RowKind::Deleted {raw_deleted_at:stamp.into()}});
     }
     let author=native_id(&item["account_user_id"]).ok_or(HistoryError::MalformedPage)?;
     let raw_time=item["created_at"].as_str().filter(|stamp|stamp.len()<=128).ok_or(HistoryError::MalformedPage)?;
@@ -158,7 +159,7 @@ fn checked_row(item: &Value, own: &str) -> Result<CheckedRow,HistoryError> {
             _ => return Err(HistoryError::MalformedPage),
         }
     };
-    Ok(CheckedRow {id,kind})
+    Ok(CheckedRow {id,kind,root:native_id(&item["reply_root_message_id"]).map(str::to_owned)})
 }
 
 fn parse(room: &RoomBinding, page: &Value) -> Result<Page, HistoryError> {
@@ -214,6 +215,7 @@ pub struct Remembered {
 }
 
 pub struct RoomHistory {
+    excluded: HashSet<String>,
     paging: Paging,
     room: RoomBinding,
     limit: usize,
@@ -233,6 +235,10 @@ pub struct HistoryResult {
 }
 
 impl RoomHistory {
+    pub(crate) fn exclude_children(&mut self, roots: &[String]) {
+        self.excluded.extend(roots.iter().cloned());
+    }
+
     /// Call only after the first native request has returned successfully; a
     /// first provider error stays the original error at the I/O boundary.
     pub fn start(room: RoomBinding, first: &Value, limit: usize) -> Result<Self,HistoryError> {
@@ -249,7 +255,7 @@ impl RoomHistory {
         if limit==0 { return Err(HistoryError::MalformedPage); }
         let page=parse(&room,first)?;
         let next=page.next(paging)?;
-        Ok(Self {paging,room,limit,rows:page.rows,next,requested:HashSet::new(),
+        Ok(Self {paging,room,limit,rows:page.rows,next,requested:HashSet::new(),excluded:HashSet::new(),
             pages:1,unseen_newer:page.has_newer,stopped:false})
     }
 
@@ -319,7 +325,7 @@ impl RoomHistory {
     }
 
     fn visible_count(&self) -> usize {
-        self.rows.iter().filter(|row| row.visible()).count()
+        self.rows.iter().filter(|row| row.visible(&self.excluded)).count()
     }
 
     pub fn finish(self) -> Result<HistoryResult,HistoryError> {
@@ -327,7 +333,7 @@ impl RoomHistory {
         let omitted=self.stopped || self.next.is_some() || self.unseen_newer || visible>self.limit;
         if omitted && visible==0 { return Err(HistoryError::IncompleteWithoutMessages); }
         let skip=visible.saturating_sub(self.limit);
-        Ok(HistoryResult {messages:self.rows.into_iter().filter_map(CheckedRow::into_message).skip(skip).collect(),
+        Ok(HistoryResult {messages:self.rows.into_iter().filter(|row| row.visible(&self.excluded)).filter_map(CheckedRow::into_message).skip(skip).collect(),
             omitted,pages_read:self.pages})
     }
 }

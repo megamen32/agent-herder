@@ -80,6 +80,12 @@ async fn observe_with(
 ) -> Result<Value, RpcError> {
     let mut sessions = sessions;
     let route = session_id(params).and_then(|session| super::Sessions::cached_route(config, session)).ok();
+    // The page can already be idle while the host runs the block. Check before reusing a quiet page.
+    if let (Some(route), Some(sessions)) = (route.as_deref(), sessions.as_deref())
+        && sessions.text_running(route)
+    {
+        return Ok(json!({"id": session_id(params)?, "status": "running", "turn": "running"}));
+    }
     let chat = route.as_deref().and_then(watchdog_id);
     let quiet_key = chat.map(|chat| super::quiet_poll::key(chat, params["statusOnly"] == true));
     let now = chrono::Utc::now().timestamp_millis().max(0) as u64;

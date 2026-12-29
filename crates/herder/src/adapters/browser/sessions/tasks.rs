@@ -18,6 +18,14 @@ pub(super) fn known(config: &Config, remote: &str) -> Option<Seen> {
     seen_chats::known(config).remove(remote).filter(|seen| seen.task.is_some())
 }
 
+pub(in crate::adapters::browser) fn child_roots(config: &Config, dot: &str) -> Vec<String> {
+    if config.provider != Provider::ChatGpt || !dots::is_session(dot) { return Vec::new(); }
+    seen_chats::known(config).into_iter().filter_map(|(id, seen)| {
+        let task = seen.task?;
+        (task.dot == dot && dot_tasks::reply_id(&task.topic)? == id).then_some(task.topic)
+    }).collect()
+}
+
 /// The session whose tab answers for `id`: the Dot of a task, `id` itself for everything else.
 pub(in crate::adapters::browser) fn tab_of(config: &Config, id: &str) -> String {
     let task = match config.provider.parse_id(id) {

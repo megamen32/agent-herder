@@ -178,7 +178,11 @@ def run(bins, output, locale="en"):
             exact(child.get("parentThreadId"), session, "reply chain parent")
             chain = child["id"]
             expected = [("user", "Chain root"), ("assistant", "Dot heard: Chain root")]
+            room = texts(rpc.call("getSessionMessages", {"id":session,"limit":20}))
+            record["phase"] = f"unrendered root; child answer leaked: {expected[-1] in room}"
             exact(texts(rpc.call("getSessionMessages", {"id":chain,"limit":20})), expected, "isolated chain")
+            check(expected[-1] not in room and expected[0] in room, "room must exclude child answers")
+            check(("assistant", "Dot heard: " + TEXT + " 2") in room, "other chains stay in room")
             sent = rpc.call("sendMessage", {"id":chain,"options":{"queue":True,"activeTurnOnly":False,"message":"Follow up","inputId":"follow"}})
             check(sent.get("ok") is True, f"chain send: {sent}")
             exact(fixture.call("snapshot")["dots"]["editor"].strip(), DRAFT, "chain preserved room draft")

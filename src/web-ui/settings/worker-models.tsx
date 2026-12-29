@@ -103,7 +103,10 @@ export function Cards({ models, limits, strength = {}, change, project }: Props 
     return <div className="worker-card" key={size}>
       <strong><small>{size}</small> {titles[size]}</strong>
       {own && (override ? <button type="button" onClick={() => update()}>Вернуть общий список</button> : <small>как у всех</small>)}
-      <ol>{list.map((name, index) => <li key={name}
+      <ol>{list.map((name, index) => {
+        const provider = models.places[name]?.model?.split('/')[0] ?? '';
+        const limit = own?.account && models.accounts?.[own.account]?.[provider] ? limits[`${own.account}/${name}`] : limits[name];
+        return <li key={name}
         data-joined={positions[index] === positions[index - 1] || undefined}
         data-next={positions[index] === positions[index + 1] || undefined} className={off.includes(name) ? "worker-off" : undefined}>
         <button type="button" className="worker-grip" aria-label={`Переместить ${name}`} title="Перетащите или нажмите ↑ либо ↓"
@@ -133,17 +136,21 @@ export function Cards({ models, limits, strength = {}, change, project }: Props 
             const target = rows.findIndex(row => event.clientY < row.getBoundingClientRect().bottom);
             reorder(index, target < 0 ? rows.length - 1 : target);
           }}>⠿</button>
-        <span>{index + 1}. {name}<small>{limitText(own?.account && models.accounts?.[own.account]?.[models.places[name]?.model?.split("/")[0] ?? ""] ? limits[`${own.account}/${name}`] : limits[name])}</small>
-          {Object.hasOwn(models.places, name)
-            ? strength[name] && <small>{strengthText(strength[name])}</small>
-            : <small>{models.notes?.[name] || placeless}</small>}
-          {index > 0 && <label><input type="checkbox" aria-label={`${name} наравне с предыдущей`}
-            checked={positions[index] === positions[index - 1]} onChange={() => join(index)} />наравне с предыдущей</label>}
+        <span>{index + 1}. {name}
+          {Object.hasOwn(models.places, name) ? <>
+            {limit && Number.isFinite(limit.remainingPercent) && <small>{limitText(limit)}</small>}
+            {strength[name] && <small>{strengthText(strength[name])}</small>}
+          </> : <small>{models.notes?.[name] || placeless}</small>}
         </span>
         <input type="checkbox" role="switch" aria-label={`${name} во всех списках`} title="Во всех списках"
           checked={!off.includes(name)} onChange={() => change({ ...models, off: toggle(off, name) })} />
-        <button type="button" aria-label={`Убрать ${name}`} onClick={() => update(pack(groups.map(group => remove(group, name))))}>×</button>
-      </li>)}</ol>
+        <details className="worker-options"><summary aria-label={`Действия: ${name}`}>⋯</summary>
+          {index > 0 && <label><input type="checkbox" aria-label={`${name} наравне с предыдущей`}
+            checked={positions[index] === positions[index - 1]} onChange={() => join(index)} />наравне с предыдущей</label>}
+          <button type="button" aria-label={`Убрать ${name}`} onClick={() => update(pack(groups.map(group => remove(group, name))))}>× Убрать</button>
+        </details>
+      </li>;
+      })}</ol>
       <select aria-label={`Добавить модель: ${titles[size]}`} value="" disabled={!choices.length}
         onChange={event => update([...levels, event.target.value])}>
         <option value="" disabled>Добавить модель</option>
@@ -167,13 +174,14 @@ export function Editor(props: Props) {
   const { projects, places } = models;
   const all = { ...knownProjects, ...projects };
   return <>
+    <Cards {...props} />
+    <details className="card"><summary>Настройки проектов и архива</summary>
     <label>Убирать законченные чаты в архив: <select aria-label="Убирать законченные чаты в архив"
       value={models.archiveAfterMinutes ?? 0}
       onChange={event => change({ ...models, archiveAfterMinutes: Number(event.target.value) })}>
       <option value={0}>никогда</option><option value={60}>через 1 час</option>
       <option value={360}>через 6 часов</option><option value={1440}>через сутки</option>
     </select></label>
-    <Cards {...props} />
     <h3>Проекты</h3>
     {Object.keys(all).map(name => {
       const project: Project = projects[name] ?? { sizes: {} };
@@ -255,6 +263,7 @@ export function Editor(props: Props) {
       </div>)}
       <AddName label="Добавить место запуска" taken={places} create={name => change({ ...models, places: { ...places, [name]: { instance: "" } } })} />
     </details>
+    </details>
   </>;
 }
 
@@ -325,9 +334,11 @@ export function WorkerModelsSection() {
     }).catch(() => {});
   }, [settled]);
   return <section className="worker-models" aria-label="Кому раздавать дела">
-    <h2>Кому раздавать дела</h2>
+    <p className="hint">Сначала пастух пробует верхнюю модель. Перетащите её за ручку или нажмите ↑ и ↓. Изменения сохраняются автоматически.</p>
+    <details><summary>Как выбирается модель</summary>
     <p><a href="https://huggingface.co/datasets/lmarena-ai/leaderboard-dataset" target="_blank" rel="noreferrer">Место в рейтинге Arena для агентов</a>, меньше значит сильнее.</p>
-    <p>Уровни пробуем по порядку. Внутри уровня выбираем по лимитам. Расход указан примерно: работа вне OpenCode завышает оценку. Переключатель включает или выключает модель во всех списках.</p>
+    <p>Из равных моделей пастух выбирает ту, у которой больше запаса. Расход указан примерно: работа вне OpenCode завышает оценку. Переключатель включает или выключает модель во всех списках.</p>
+    </details>
     {problem && (state === "idle" || state === "saved") && <p role="alert">{problem}</p>}
     {models && <>
       <SaveStatus state={state} retry={() => save(models)} />
