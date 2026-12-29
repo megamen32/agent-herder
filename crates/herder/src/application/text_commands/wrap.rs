@@ -1,6 +1,7 @@
 //! The script that runs a block on its host at most once. The host itself keeps the outcome under the key of the block
 //! (the id of the answer): the first run takes a lock directory and writes the output and the exit code beside it; any
-//! later run of the same script only reads them, waiting a little while the block still runs. So herder may send the same
+//! later run of the same script only reads them, waiting a little while the block still runs. A block over its limit
+//! (`LIMIT_S`) is stopped with its whole process group and ends with exit 124. So herder may send the same
 //! script again after a lost answer or a restart, and the block never runs twice.
 
 /// Where the host keeps the outcomes, under the home of the user that runs them.
@@ -12,6 +13,15 @@ pub const TAIL_ERR: usize = 6_000;
 const READ_WAIT: u32 = 20;
 /// The last line of the output: the exit code (or `running`) and the sizes of both streams.
 const TRAILER: &str = "\u{1f}herder-run ";
+/// How long a block may run, in seconds: above the usual `sleep 900` of a CI wait, below the 30 minutes after which the
+/// autopilot gives a silent chat up. Then the wrapper stops the process group of the block, and only it, with exit 124.
+pub const LIMIT_S: u64 = 1_200;
+/// The shell variable that sets another limit (`limited`); the stand uses it to make the limit short.
+const LIMIT_VAR: &str = "herder_limit_s";
+/// How long a stopped block has to end after TERM before it gets KILL, in seconds.
+const KILL_AFTER: u32 = 5;
+/// The plain line added to the stderr of a stopped block; `%s` is the limit, as `20 minutes`.
+const STOPPED: &str = "herder stopped the block after %s: narrow the command, or put a long wait in shorter pieces.";
 
 /// A key that is safe in a file name.
 pub fn key(answer_id: &str) -> String {
@@ -31,17 +41,29 @@ pub fn output_path(key: &str) -> String {
 pub fn script(script: &str, folder: &str, key: &str) -> String {
     let (folder, key) = (quoted(folder), quoted(key));
     format!(
-        r#"d="$HOME/{DIR}"; k={key}; mkdir -p -m 700 "$d" && chmod 700 "$d" || exit 96
+        r#"d="$HOME/{DIR}"; k={key}; l=${{{LIMIT_VAR}:-{LIMIT_S}}}; mkdir -p -m 700 "$d" && chmod 700 "$d" || exit 96
 report() {{ c=$(cat "$d/$k.exit" 2>/dev/null || echo running); tail -c {TAIL_OUT} "$d/$k.out" 2>/dev/null; tail -c {TAIL_ERR} "$d/$k.err" >&2 2>/dev/null
 printf '\n\037herder-run %s %s %s\n' "$c" "$(wc -c <"$d/$k.out" 2>/dev/null || echo 0)" "$(wc -c <"$d/$k.err" 2>/dev/null || echo 0)"; }}
 if ! mkdir "$d/$k.lock" 2>/dev/null; then i=0; while [ ! -e "$d/$k.exit" ] && [ $i -lt {READ_WAIT} ]; do sleep 1; i=$((i+1)); done; report; exit 0; fi
 find "$d" -maxdepth 1 -type f \( -name '*.out' -o -name '*.err' -o -name '*.exit' \) -mmin +10080 -delete
 cd -- {folder} 2>"$d/$k.err" || {{ : >"$d/$k.out"; echo 97 >"$d/$k.exit"; report; exit 0; }}
+exec 3>&2 2>/dev/null; set -m
 (
 {script}
-) >"$d/$k.out" 2>"$d/$k.err" </dev/null; echo $? >"$d/$k.exit"
+) >"$d/$k.out" 2>"$d/$k.err" </dev/null & p=$!
+( sleep "$l"; : >"$d/$k.lock/stopped"; kill -TERM -- -$p; i=0
+while kill -0 -- -$p && [ $i -lt {KILL_AFTER} ]; do sleep 1; i=$((i+1)); done; kill -KILL -- -$p ) </dev/null >/dev/null 2>&1 & w=$!
+set +m; wait $p; c=$?
+if [ -e "$d/$k.lock/stopped" ]; then wait $w; c=124; [ $((l % 60)) -eq 0 ] && t="$((l / 60)) minutes" || t="$l seconds"
+printf '{STOPPED}\n' "$t" >>"$d/$k.err"; else kill -- -$w; fi
+exec 2>&3 3>&-; echo $c >"$d/$k.exit"
 report"#,
     )
+}
+
+/// The script with the time limit of its block set to `limit_s` seconds instead of `LIMIT_S`.
+pub fn limited(wrapped: &str, limit_s: u64) -> String {
+    format!("{LIMIT_VAR}={limit_s}\n{wrapped}")
 }
 
 /// What a run of the script told.
@@ -111,6 +133,44 @@ mod tests {
         assert!(text.contains("(\necho 'hi'\ngit status\n) >\"$d/$k.out\""), "{text}");
         assert!(text.contains("if ! mkdir \"$d/$k.lock\""), "a second run only reads: {text}");
         assert!(text.contains(r"printf '\n\037herder-run %s"), "{text}");
+    }
+
+    #[test]
+    fn table_a_block_over_its_limit_is_stopped_with_its_group_and_read_again_never_run_again() {
+        let home = tempfile::tempdir().unwrap();
+        let work = home.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let run = |block: &str, key: &str, limit: Option<u64>| {
+            let text = script(block, work.to_str().unwrap(), key);
+            let text = limit.map_or_else(|| text.clone(), |s| limited(&text, s));
+            let started = std::time::Instant::now();
+            let result = std::process::Command::new("bash").env("HOME", home.path()).args(["-c", &text]).output().unwrap();
+            let stdout = String::from_utf8(result.stdout).unwrap();
+            let told = told(&stdout).map(|t| (t.exit, t.stdout.to_owned()));
+            (told, String::from_utf8(result.stderr).unwrap(), started.elapsed().as_secs())
+        };
+        let hang = "echo ran >>runs.txt; echo partial; sleep 300 & echo $! >child.txt; trap '' TERM; sleep 300";
+        for (block, key, limit, exit, out, line, most_s) in [
+            ("echo fast; exit 3", "fast", None, 3, "fast", None, 3),
+            ("echo partial; sleep 300", "plain", Some(1), 124, "partial", Some("after 1 seconds:"), 4),
+            (hang, "deaf", Some(1), 124, "partial", Some("after 1 seconds:"), 9),
+        ] {
+            let (told, stderr, took) = run(block, key, limit);
+            assert_eq!(told, Some((Some(exit), out.to_owned())), "{key}: {stderr}");
+            assert_eq!(line.is_some_and(|l| stderr.contains(l)), line.is_some(), "{key}: {stderr}");
+            assert!(!stderr.contains("Terminated") && !stderr.contains("Killed"), "{key}: no job noise: {stderr}");
+            assert!(took <= most_s, "{key}: took {took} s");
+        }
+        let child = std::fs::read_to_string(work.join("child.txt")).unwrap();
+        assert!(!std::path::Path::new(&format!("/proc/{}", child.trim())).exists(), "the whole group of the block is gone");
+        let first = std::fs::read_to_string(work.join("runs.txt")).unwrap();
+        let (again, stderr, _) = run(hang, "deaf", Some(1));
+        assert_eq!(again, Some((Some(124), "partial".to_owned())), "a later run only reads the outcome");
+        assert!(stderr.contains("herder stopped the block after 1 seconds"), "{stderr}");
+        assert_eq!(std::fs::read_to_string(work.join("runs.txt")).unwrap(), first, "the block did not run again");
+        let text = script("x", "/", "k");
+        assert!(text.contains("l=${herder_limit_s:-1200};"), "20 minutes unless the stand sets another: {text}");
+        assert!(text.contains("t=\"$((l / 60)) minutes\""), "a whole number of minutes is told in minutes: {text}");
     }
 
     #[test]
