@@ -29,14 +29,14 @@ template:
           capabilities: {drop: [ALL]}
         resources:
           requests: {cpu: 500m, memory: 1Gi, ephemeral-storage: 256Mi}
-          # Memory includes the two folders below.
-          limits: {cpu: "4", memory: 6Gi, ephemeral-storage: 1Gi}
+          # Memory includes the two folders below. All pods of server-100 together may use 26.8 GB.
+          limits: {cpu: "4", memory: 4Gi, ephemeral-storage: 1Gi}
         volumeMounts:
           - {name: work, mountPath: /home/runner/_work}
           - {name: tmp, mountPath: /tmp}
     # In memory: the SSD of the machine is its narrow place.
     volumes:
       - name: work
-        emptyDir: {medium: Memory, sizeLimit: 4Gi}
+        emptyDir: {medium: Memory, sizeLimit: 3Gi}
       - name: tmp
-        emptyDir: {medium: Memory, sizeLimit: 1Gi}
+        emptyDir: {medium: Memory, sizeLimit: 512Mi}
