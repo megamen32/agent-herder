@@ -45,6 +45,7 @@ jobs:
                 'crates/herder/src/windows_private_fs.rs',
                 'crates/herder/src/windows_private_fs/profile.rs',
                 'crates/herder/src/windows_private_fs/write.rs',
+                'crates/herder/src/adapters/codex/connection/windows_pipe.rs',
                 'crates/herder/src/application/delivery_keys/windows_publish.rs',
                 'crates/herder/src/ownership/migration_hold/windows_snapshot.rs',
                 'crates/herder/src/adapters/chatgpt/throttle/windows_marker.rs'
@@ -124,6 +125,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$env:RUNNER_TEMP\herder-win32-throttle-marker-tests.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Native Win32 Codex overlapped pipe witness tests
+        if: ${{ always() && !cancelled() && steps.checkout.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          rustc --edition 2024 --test crates/herder/src/adapters/codex/connection/windows_pipe.rs -o "$env:RUNNER_TEMP\herder-win32-codex-pipe-tests.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP\herder-win32-codex-pipe-tests.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Per-user Windows installer and synthetic readiness contract
+        if: ${{ always() && !cancelled() && steps.checkout.outcome == 'success' }}
+        shell: powershell
+        run: |
+          & .\tests\native\windows_installer_contract.ps1
       - name: Actual locked HTTP cabinet compile (changed core or manual full gate)
         if: ${{ always() && !cancelled() && steps.checkout.outcome == 'success' && (github.event_name == 'workflow_dispatch' || steps.compile.outputs.full == 'true') }}
         shell: pwsh
