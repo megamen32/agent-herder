@@ -38,12 +38,33 @@ impl Refused {
 /// with its first refusal. Asks record when they failed and why (workflows/app_ask_fail.rs).
 pub(in crate::application::coordination) fn refused<'a>(runs: impl Iterator<Item = &'a Value>, now_ms: u64) -> Vec<Refused> {
     let mut places: BTreeMap<(Option<&str>, &str), Refused> = BTreeMap::new();
-    let rows = runs.flat_map(|run| run["dispatch"].as_object().into_iter().flat_map(|rows| rows.values()));
+    let rows: Vec<&Value> = runs
+        .flat_map(|run| run["dispatch"].as_object().into_iter().flat_map(|rows| rows.values()))
+        .collect();
+    let successful: BTreeMap<(Option<&str>, &str), u64> = rows
+        .iter()
+        .filter_map(|row| {
+            let model = row["model"].as_str()?;
+            if row["last_error"].is_string() {
+                return None;
+            }
+            let at = row["dispatched_at"].as_u64().or_else(|| row["started_at"].as_u64())?;
+            let instance = row["instance"].as_str().filter(|instance| !instance.is_empty());
+            Some(((instance, model), at))
+        })
+        .fold(BTreeMap::new(), |mut latest, (key, at)| {
+            latest.entry(key).and_modify(|current| *current = (*current).max(at)).or_insert(at);
+            latest
+        });
     for row in rows {
         let (Some(error), Some(model), Some(at)) = (row["last_error"].as_str(), row["model"].as_str(), row["failed_at"].as_u64()) else {
             continue;
         };
-        if now_ms.saturating_sub(at) >= REFUSED_MS || !workflows_core::provider_error::sign_in_refused(error) {
+        let instance = row["instance"].as_str().filter(|instance| !instance.is_empty());
+        if now_ms.saturating_sub(at) >= REFUSED_MS
+            || !workflows_core::provider_error::sign_in_refused(error)
+            || successful.get(&(instance, model)).is_some_and(|success_at| *success_at > at)
+        {
             continue;
         }
         let instance = row["instance"].as_str().filter(|instance| !instance.is_empty());
@@ -263,6 +284,18 @@ mod tests {
         let other = Place { instance: "elsewhere".into(), model: Some("p/a".into()), members: vec![] };
         assert_eq!(slots.fitting(vec![other.clone()]), Some(vec![other]));
         assert!(refused(std::iter::once(&run), 2_000 + REFUSED_MS + 5_000).is_empty());
+    }
+
+    #[test]
+    fn successful_later_dispatch_clears_prior_sign_in_refusal() {
+        let auth = r#"OpenCode turn reported an error: {"cause":"auth","httpStatus":401}"#;
+        let run = json!({"dispatch":{
+            "failed":{"model":"p/a","instance":"fixture","last_error":auth,"failed_at":1_000,
+                "dispatched_at":1_000,"hand_out_item":["t","one"]},
+            "succeeded":{"model":"p/a","instance":"fixture","dispatched_at":2_000,
+                "hand_out_item":["t","two"]}
+        }});
+        assert!(refused(std::iter::once(&run), 2_000 + 1_000).is_empty());
     }
 
     fn places(names: &[&str]) -> Vec<Place> {
