@@ -9,6 +9,9 @@
 mod profile;
 #[path = "windows_private_fs/write.rs"]
 mod write;
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use write::tests::marked_topic_fixture;
 pub(crate) use write::{
     PrivateStoreLock, PublishOutcome, AppendOutcome, WindowsTopicRecords, with_owner_private_security_attributes,
     verify_owner_private_descriptor, verify_owner_private_pipe,

@@ -9,7 +9,7 @@ use std::{
 
 pub mod channel;
 pub(crate) mod channel_records;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod channel_store;
 pub mod coordinator;
 pub mod first_answer;

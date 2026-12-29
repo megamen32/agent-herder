@@ -443,7 +443,7 @@ fn rename_no_replace(file:&File,target:&OsStr)->io::Result<()>{
 }
 
 #[cfg(test)]
-mod tests{
+pub(crate) mod tests{
     use super::*;
     use std::{io::Read,path::PathBuf};
     #[repr(C)]
@@ -570,6 +570,23 @@ mod tests{
         create_private_directory(&root.0.join("delivery-bindings"));
         let dir=root.anchor();let guard=dir.try_lock_store(OsStr::new("store.lock")).unwrap();
         assert!(guard.open_marked_child(leaf,marker,"storage").is_err());
+    }
+
+    // Only synthetic caller-owned fixtures; uses the same native DACL and
+    // versioned marker publication as the standalone prerequisite proof.
+    #[allow(dead_code)]
+    pub(crate) fn marked_topic_fixture(storage_id: &str) -> (impl Drop, PrivateDir) {
+        let root = Fixture::new();
+        create_private_directory(&root.0.join("topics"));
+        let dir = root.anchor();
+        let guard = dir.try_lock_store(OsStr::new("channels.lock")).unwrap();
+        let child = dir.open_dir(OsStr::new("topics")).unwrap();
+        let binding = directory_binding(dir.identity(), child.identity(), "topics", storage_id).unwrap();
+        assert!(matches!(guard.publish_new(OsStr::new("marker-stage"), OsStr::new("topics.json"),
+            &serde_json::to_vec(&binding).unwrap()).unwrap(), PublishOutcome::Verified(_)));
+        drop(child);
+        drop(guard);
+        (root, dir)
     }
 
     #[test]
