@@ -399,12 +399,12 @@ mod tests {
 
     #[test]
     fn weekly_rate_ties_choose_the_reset_closest_to_now() {
-        let set = models(json!({"sizes":{"M":[["early","late"]]},"places":{
+        let set = models(json!({"sizes":{"M":[["late","early"]]},"places":{
             "early":{"instance":"i","model":"early"},
             "late":{"instance":"i","model":"late"}}}));
         let limits = json!({
             "early":{"remainingPercent":50,"weekLeft":50,"weekSize":1,"weekReset":50},
-            "late":{"remainingPercent":50,"weekLeft":50,"weekSize":1,"weekReset":100}
+            "late":{"remainingPercent":50,"weekLeft":100,"weekSize":1,"weekReset":100}
         });
         let ranked = ranked(set, &limits, 0);
         assert_eq!(for_item(&ranked, "p", Size::M), ["early", "late"]);
