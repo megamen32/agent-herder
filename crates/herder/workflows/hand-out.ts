@@ -189,7 +189,11 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
         }
       }
       if (!answer) answer = { outcome: "not_done", result: prompt.slice(start.prompt.length).trim() };
-    } catch (error) { answer = { outcome: "lost", result: String(error).slice(0, 600) }; }
+    } catch (error) {
+      // Herder proved that nothing was sent (the node stayed busy): the item is open for the next run.
+      const busy = (error as any)?.unsent === true && (error as any)?.busy === true;
+      answer = { outcome: busy ? "unsent" : "lost", result: String(error).slice(0, 600) };
+    }
     await call("goal_set", { ...item, answer: { outcome: answer.outcome, result: answer.result, again: Math.max(0, asked - 1) } });
     return { id: start.id, outcome: answer.outcome };
   };

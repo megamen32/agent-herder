@@ -149,6 +149,8 @@ pub enum Ended {
     NotDone,
     /// No answer came. The worker may still be at it, so nobody else is sent.
     Lost,
+    /// Herder proved that nothing was sent (the node stayed busy): no worker started.
+    Unsent,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -183,6 +185,7 @@ pub fn change(task: &Task, answer: &Answer) -> Change {
         (Ended::NotDone, Some(size)) => Change { state: GoalState::Open, size: Some(size), assignee: None, note: format!("Not finished: {result}") },
         (Ended::NotDone, None) => back(format!("Not finished by the strongest models: {result}")),
         (Ended::Lost, _) => back(format!("The worker did not answer and may still be at it, check before starting it again: {result}")),
+        (Ended::Unsent, _) => Change { state: GoalState::Open, size: None, assignee: None, note: format!("Not started, the place stayed busy; the next run tries again: {result}") },
     }
 }
 
@@ -190,7 +193,7 @@ pub fn change(task: &Task, answer: &Answer) -> Change {
 pub fn tried(answer: &Answer, change: &Change) -> Try {
     match (answer.outcome, change.state) {
         (Ended::Done, _) => Try::Done,
-        (Ended::Lost, _) => Try::Lost,
+        (Ended::Lost | Ended::Unsent, _) => Try::Lost,
         (Ended::NotDone, GoalState::Open) => Try::Raised,
         (Ended::NotDone, _) => Try::GaveUp,
     }
@@ -357,6 +360,7 @@ mod tests {
             ("M", Ended::NotDone, GoalState::Open, Some(Size::L), None, Try::Raised),
             ("L", Ended::NotDone, GoalState::Blocked, None, Some("lead"), Try::GaveUp),
             ("S", Ended::Lost, GoalState::Blocked, None, Some("lead"), Try::Lost),
+            ("S", Ended::Unsent, GoalState::Open, None, None, Try::Lost),
         ] {
             let channel = fold(&item("a", &format!(r#","size":"{size}""#)));
             let answer = Answer { outcome, result: "why".into(), again: 0 };
