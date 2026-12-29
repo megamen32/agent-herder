@@ -12,7 +12,7 @@ Works on the copy of the sessions (`scripts/session_copy`), on the server that h
 
 - The catalogue pasted into the prompt helped none of five models. Naming the trouble is the hard part: with the situation retold, a model found the move that worked in about half of the cases; from the raw record in about one of ten.
 - Going on from the model's own hand-over instead of the full record made it worse (Haiku 10 better, 30 worse; Sonnet 13 better, 23 worse).
-- The method (five questions before the next move) made no difference on GPT with many cases: Luna 40 better, 36 worse of 377; Terra 21 better, 25 worse of 381.
+- The method (five questions before the next move) made no sure difference on any model with many cases: Luna 40 better, 36 worse of 377; Terra 21 better, 25 worse of 381; Sonnet 39 better, 37 worse of 380; Haiku 61 better, 44 worse of 379, which may be chance.
 - The wording that won the rounds of `evolve.py` on Luna, 20 to 2 on the held cases, lost on Terra with 381 cases, 27 to 51. An edited prompt belongs to the model it was tuned on.
 
 So a change of the wording counts only when it wins on many cases and on the model that will use it.

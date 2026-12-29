@@ -1,4 +1,4 @@
-import os, sys, unittest
+import json, os, sys, tempfile, threading, unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../scripts/traz'))
 import ask, evolve, reading, stretch, theory
 
@@ -130,6 +130,25 @@ class Traz(unittest.TestCase):
         order = theory.shuffled(range(3), 's1-0t')
         got = evolve.scored({'judge.s1-0.t': {'value': {'scores': [n * 1 for n in order]}}}, [self.row(), self.row('s2-0')], 't', 3)
         self.assertEqual(got, [{'s1-0': 0}, {'s1-0': 1}, {'s1-0': 2}])
+
+    def test_a_score_outside_the_scale_drops_the_case(self):
+        for bad in (3, -1, float('nan'), True, 1.5):
+            self.assertEqual(evolve.scored({'judge.s1-0.t': {'value': {'scores': [0, bad]}}}, [self.row()], 't', 2), [{}, {}])
+
+    def test_an_empty_answer_is_no_move(self):
+        got = {'a': {'value': {'move': 'look'}}, 'b': {'value': {}}, 'c': {'value': ['x']}, 'd': {'value': {'move': ' '}}}
+        self.assertEqual([theory.proposed(got, k) for k in 'abcde'], ['look', None, None, None, None])
+
+    def test_an_editor_without_versions_gives_no_edit(self):
+        self.assertEqual(evolve.edits({'value': {'pattern': 'p', 'versions': [' a ', '', 3]}}), ('p', ['a\n\n']))
+        self.assertEqual([evolve.edits(a) for a in (None, {'value': {}}, {'value': {'versions': 'text'}}, {'value': {'versions': []}})], [None] * 4)
+
+    def test_an_old_answer_is_not_read_for_a_changed_question(self):
+        job = {'id': 'j', 'model': 'gpt-x', 'system': 's', 'prompt': 'new'}; stop = threading.Event(); stop.set()
+        with tempfile.TemporaryDirectory() as root:
+            os.mkdir(root + '/out')
+            with open(root + '/out/j.json', 'w') as f: json.dump({'mark': ask.mark({**job, 'prompt': 'old'}), 'value': {}}, f)
+            self.assertEqual(ask.ask(job, root + '/out', stop, root), 'stopped'); self.assertEqual(theory.answers(root, 'out'), {})
 
     def test_examples_show_only_the_wanted_scores(self):
         text = evolve.examples([self.row(), self.row('s2-0', situation='other')], {'s1-0': 'm1', 's2-0': 'm2'}, {'s1-0': 0, 's2-0': 2}, (0,), 9)
