@@ -500,3 +500,4 @@ export function CostSection({ days, setDays, reload, report }: {
     </details>)}
   </section>;
 }
+import "./quota-page.css";
