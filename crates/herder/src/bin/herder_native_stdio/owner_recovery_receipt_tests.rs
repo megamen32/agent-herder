@@ -153,6 +153,7 @@ async fn admitted_receipt_reads_only_the_exact_turns_and_keeps_uncertainty() {
                     CodexCreateControl::open(process, instance.clone(), timeout).unwrap(),
                 ),
                 database: std::path::PathBuf::from(":memory:"),
+                metadata_inventory_home: None,
             }),
         };
         let receipt = NativeReceipt {

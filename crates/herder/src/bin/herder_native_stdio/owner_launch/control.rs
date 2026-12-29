@@ -1,9 +1,12 @@
 use super::*;
+use herder::application::scoped_stop::registration::discovery::NativeActiveInventory;
+use std::collections::BTreeSet;
 
 pub(crate) struct Control {
     pub(crate) create: Arc<CodexCreateControl>,
     pub(crate) reader: Arc<Mutex<CodexReader>>,
     pub(crate) database: std::path::PathBuf,
+    pub(crate) metadata_inventory_home: Option<std::path::PathBuf>,
 }
 impl BoundedFreshRootCreate for Control {
     fn instance(&self) -> &InstanceRef {
@@ -143,6 +146,14 @@ impl BoundedSessionProbe for Control {
         Ok(super::super::native_reader::snapshot_from_metadata(
             &target, &thread,
         ))
+    }
+}
+impl NativeActiveInventory for Control {
+    fn active_ids(&self) -> Result<BTreeSet<String>, ReadError> {
+        let Some(home) = &self.metadata_inventory_home else {
+            return Err(ReadError("Codex metadata inventory is disabled".into()));
+        };
+        herder::adapters::codex::inventory::registerable_metadata_ids(home).map_err(ReadError)
     }
 }
 impl RecoveryListing for Control {

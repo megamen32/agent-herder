@@ -7,11 +7,32 @@ use rusqlite::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     time::Duration,
 };
+
+/// Select owner-created Codex chats without opening rollouts or calling a model.
+pub fn registerable_ids(sessions: &[Value]) -> BTreeSet<String> {
+    sessions.iter().filter(|session| {
+        !session["archived"].as_bool().unwrap_or(true)
+            && !matches!(session["source"].as_str(), Some("exec"))
+            && !session["source"].as_str().is_some_and(|s| s.starts_with("subAgent"))
+    }).filter_map(|session| session["native_session_id"].as_str().map(str::to_owned)).collect()
+}
+
+pub fn registerable_metadata_ids(home: &Path) -> Result<BTreeSet<String>, String> {
+    let mut cursor = None;
+    let mut ids = BTreeSet::new();
+    loop {
+        let page = list_metadata(home, cursor.as_deref(), 200, None, None, Some(false))?;
+        let sessions = page["sessions"].as_array().ok_or("inventory_invalid_response")?;
+        ids.extend(registerable_ids(sessions));
+        cursor = page["next_cursor"].as_str().map(str::to_owned);
+        if cursor.is_none() { return Ok(ids); }
+    }
+}
 
 pub(crate) fn open_state(home: &Path) -> Result<Connection, String> {
     let mut newest: Option<(u32, PathBuf)> = None;
@@ -373,6 +394,17 @@ mod tests {
             unindexed_ids(&fixture.0, &["a".into(), "new".into()]).unwrap(),
             vec!["new"]
         );
+    }
+
+    #[test]
+    fn registerable_ids_keep_owner_chats_only() {
+        let rows = vec![
+            json!({"native_session_id":"owner","archived":false,"source":"cli"}),
+            json!({"native_session_id":"exec","archived":false,"source":"exec"}),
+            json!({"native_session_id":"subagent","archived":false,"source":"subAgentThreadSpawn"}),
+            json!({"native_session_id":"archived","archived":true,"source":"cli"}),
+        ];
+        assert_eq!(registerable_ids(&rows), BTreeSet::from(["owner".into()]));
     }
 
     #[test]
