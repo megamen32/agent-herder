@@ -254,13 +254,13 @@ pub fn ranked(mut models: WorkerModels, limits: &serde_json::Value, now: i64) ->
             let Some(behind) = behind(100. - left, Some(reset), period, now) else { return (1, 0., None) };
             let share = limit["baseItemPercent"].as_f64().or_else(|| limit["itemPercent"].as_f64());
             let reserve = period == Some(SESSION_SECONDS) && left < RESERVE_PERCENT;
-            (if reserve { 2 } else { 3 }, behind, share)
+            (if reserve { 4 } else { 3 }, behind, share)
         };
         for level in sizes.values_mut().flatten() {
             if let Level::Together(group) = level {
                 let measured: Vec<_> = group.iter().filter_map(|name| {
-                    let (rank, share) = limit_for(name);
-                    (rank >= 0.0).then_some((name, share))
+                    let (_, _, share) = limit_for(name);
+                    Some((name, share))
                 }).collect();
                 let use_shares = !measured.is_empty() && measured.iter().all(|(_, share)| share.is_some_and(|v| v > 0.0));
                 group.sort_by(|a, b| {
@@ -439,7 +439,7 @@ mod tests {
         let ranked = ranked(set, &limits, now);
         assert_eq!(
             for_item(&ranked, "p", Size::M),
-            ["weekly", "tie-a", "tie-b", "reserve", "unknown", "stale", "used"]
+            ["reserve", "weekly", "tie-a", "tie-b", "unknown", "stale", "used"]
         );
     }
 
