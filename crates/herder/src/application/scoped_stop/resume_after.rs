@@ -50,6 +50,15 @@ pub(super) fn validate_binding(rule: &AutomationRule) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn wait_for_next(rule: &AutomationRule, proof: &super::SessionProof) -> bool {
+    binding(rule).and_then(|b| b.turns.get(&proof.session_ref)).is_none()
+        && proof.native_turn.as_ref().is_some_and(|t| t.status.terminal())
+}
+
+pub(super) fn matches_dependency(captured: Option<&str>, next: bool, observed: &str) -> bool {
+    captured.is_some_and(|id| if next { id != observed } else { id == observed })
+}
+
 pub(super) fn check_turn(rule: &AutomationRule, proof: &super::SessionProof) -> Result<()> {
     if let Some(expected) = binding(rule).and_then(|b| b.turns.get(&proof.session_ref))
         && proof.native_turn.as_ref().map(|t| &t.turn_id) != Some(expected)
@@ -405,6 +414,7 @@ pub(super) mod tests {
                 native_turn: None,
             },
             dependencies: vec![],
+            next_dependencies: Default::default(),
         }
     }
 
@@ -595,3 +605,20 @@ pub(super) mod tests {
 #[cfg(test)]
 #[path = "wait_binding_tests.rs"]
 mod wait_binding_tests;
+
+#[cfg(test)]
+mod dependency_selection_tests {
+    use super::*;
+    #[test]
+    fn matching_turn_identity() {
+        for (captured, next, observed, expected) in [
+            (Some("old"), true, "old", false),
+            (Some("old"), true, "next", true),
+            (Some("old"), false, "old", true),
+            (Some("old"), false, "next", false),
+            (None, true, "next", false),
+        ] {
+            assert_eq!(matches_dependency(captured, next, observed), expected);
+        }
+    }
+}

@@ -206,21 +206,6 @@ h1 { font-size: var(--text-xl); } h2 { font-size: var(--text-lg); }
 .composer-send-mode-menu small { color: var(--muted); font-size: var(--text-xs); }
 .composer-send-mode-menu .composer-send-mode-cancel { color: var(--muted); }
 .composer-plus.active { background: var(--accent-soft); color: var(--accent); }
-.composer-create-panel { position: absolute; left: 0; right: 0; bottom: calc(100% + 9px); z-index: 12; padding: 10px; border: 1px solid color-mix(in srgb, var(--accent) 25%, var(--border)); border-radius: var(--radius-m); background: var(--surface-2); box-shadow: 0 16px 42px var(--shadow-menu); }
-.composer-create-row { display: grid; grid-template-columns: 120px minmax(180px, 1.4fr) minmax(160px, 1fr) auto; align-items: end; gap: var(--space-2); }
-.composer-create-row[data-codex="true"] { grid-template-columns: 110px minmax(150px, 1.4fr) minmax(130px, 1fr) 110px auto; }
-.composer-create-row label { display: grid; gap: var(--space-1); color: var(--muted); font-size: var(--text-xs); font-weight: 600; }
-.composer-create-row select, .composer-create-row input { width: 100%; min-width: 0; height: 31px; padding: 5px 8px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-1); color: var(--text); font-size: var(--text-xs); text-transform: none; letter-spacing: normal; }
-.composer-create-row select:focus, .composer-create-row input:focus { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); box-shadow: 0 0 0 2px var(--accent-soft); }
-.composer-create-submit { height: 31px; white-space: nowrap; }
-.composer-create-panel .create-session-error { margin-top: 7px; }
-.cwd-picker { position: relative; }
-.cwd-suggestions { position: absolute; left: 0; right: 0; top: calc(100% + var(--space-1)); z-index: 30; max-height: 260px; overflow: auto; padding: 5px; border: 1px solid color-mix(in srgb, var(--accent) 25%, var(--border)); border-radius: var(--radius-m); background: var(--surface-2); box-shadow: 0 14px 36px var(--shadow-menu); }
-.cwd-suggestions button { width: 100%; display: grid; grid-template-columns: 18px minmax(0, auto) 1fr; align-items: center; gap: 5px; padding: 7px 8px; border: 0; border-radius: var(--radius-s); background: transparent; color: var(--text); text-align: left; }
-.cwd-suggestions button:hover { background: var(--surface-hover); }
-.cwd-suggestions .cwd-folder { color: color-mix(in srgb, var(--accent) 70%, var(--on-accent)); font-size: 14px; }
-.cwd-suggestions button > span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-xs); }
-.cwd-suggestions small { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: var(--text-xs); text-align: right; }
 
 /* ---------- 10. Инспектор ---------- */
 .inspector-pane { overflow-y: auto; border-left: 1px solid var(--border); padding: 19px var(--space-4); } .inspector-heading { margin-bottom: 27px; } .inspector-title { font-size: 14px; font-weight: 600; line-height: 1.35; } .inspector-status { display: flex; align-items: center; gap: 7px; margin-top: 14px; color: var(--muted); font-size: var(--text-sm); }
@@ -535,7 +520,6 @@ details.activity-group .message-activity-rows { padding: 4px 10px; }
   .statistics-page { padding: 20px var(--space-3) 50px; }.statistics-hero { display: grid; gap: 15px; }.statistics-controls { justify-content: space-between; }.statistics-cards { grid-template-columns: 1fr 1fr; }.statistics-cards strong { font-size: var(--text-xl); }.statistics-panel { padding: 13px; }.statistics-panel-head { display: grid; gap: var(--space-2); }.statistics-panel-head > small { text-align: left; }.histogram { gap: var(--space-1); overflow-x: auto; }.coverage-row { grid-template-columns: 36px minmax(0, 1fr); }.header-actions .quiet-button.selected-icon:not(.automation-setting-button) { display: inline-block; }
   .jobs-page { padding: 20px var(--space-3) 50px; }.jobs-hero { display: grid; gap: 14px; }.jobs-summary { justify-content: flex-start; }.scheduled-tasks-heading { display: grid; gap: 10px; }.scheduled-task-facts { grid-template-columns: 1fr 1fr; }.scheduled-task-head > div { align-items: flex-start; flex-direction: column; gap: 5px; }.scheduled-task-actions { justify-content: flex-start; }.job-head > div { align-items: flex-start; flex-direction: column; gap: var(--space-2); }.job-actions { align-items: flex-start; flex-direction: column; }.job-actions .danger-button { align-self: flex-end; }
 }
-@media (max-width: 900px) { .composer-create-row, .composer-create-row[data-codex="true"] { grid-template-columns: 1fr 1fr; }.composer-create-row label:nth-child(2) { grid-column: 1 / -1; }.composer-create-submit { width: 100%; } }
 .oc-app.no-inspector { grid-template-columns: 280px minmax(0, 1fr); }
 .oc-app.no-inspector .inspector-pane { display: none; }
 @container chat-pane (max-width: 900px) { .header-actions .automation-setting-button { display: none; } }
@@ -998,3 +982,11 @@ details.activity-group .message-activity-rows { padding: 4px 10px; }
   .chat-header-chat:not(.chat-header-noactive) .header-actions { position: absolute; top: 8px; right: 16px; margin-left: 0; pointer-events: auto; }
   .chat-header-chat:not(.chat-header-noactive) .chat-menu { top: 48px; right: 16px; pointer-events: auto; }
 }
+.composer-stack:has(.composer-create-panel) { flex: 1; min-height: 0; overflow: auto; align-content: start; }
+.composer-create-panel, .composer-create-row, .cwd-suggestions { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); overflow-wrap: anywhere; }
+.composer .composer-create-panel textarea { grid-area: auto; width: 100%; min-height: 120px; padding: var(--space-2); }
+.composer-create-actions { display: flex; gap: var(--space-2); }
+.composer-create-panel :is(button,select,input) { min-height: 44px; min-width: 0; max-width: 100%; }
+.composer-create-row { border: 0; margin: 0; padding: 0; min-width: 0; }
+.cwd-suggestions { max-height: 12rem; overflow: auto; gap: var(--space-1); }
+.cwd-suggestions .btn { display: grid; height: auto; text-align: left; justify-content: start; white-space: normal; }

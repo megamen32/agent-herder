@@ -223,6 +223,7 @@ async function serve(q, s) {
     line({ p: "/message/content/parts/0", o: "append", v: answer.text.slice(0, half) }); if (!cut) line({ v: answer.text.slice(half) });
     if (!cut) line({ p: "", o: "patch", v: [{ p: "/message/status", o: "replace", v: "finished_successfully" }, { p: "/message/end_turn", o: "replace", v: true }] });
     chats.get(id).push({ id: answer.id, role: "assistant", text: answer.text, time: Date.now() / 1000 });
+    if (text.startsWith("[Output of your block]")) appendFileSync(join(dir, "block-answers"), answer.id + "\n");
     if (cut || flag("cut")) { fixture(); return setTimeout(() => s.destroy(), 200); }
     line({ type: "message_stream_complete", conversation_id: id }); fixture(); line("[DONE]"); return s.end();
   }
