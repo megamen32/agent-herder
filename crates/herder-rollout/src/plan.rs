@@ -172,6 +172,12 @@ pub fn moved_profile(profile: &Value, program: &str) -> Result<(String, Vec<u8>)
     Ok((format!("profile-{instance}-{}.json", hex(&bytes)), bytes))
 }
 
+/// Instance names in herder's own owner list.
+pub fn profile_instances(profiles: &[Value]) -> Vec<String> {
+    profiles.iter().filter_map(|p| p["owner"]["instance"].as_str())
+        .map(str::to_owned).collect()
+}
+
 /// Adapters that herder reads from its list, by the program to give them: those that run a release program,
 /// of whichever release (`runners` holds one folder a release), other than the new one.
 pub fn listed_moves(profiles: &[Value], runners: &str, sha: &str) -> BTreeMap<String, Vec<String>> {
@@ -369,10 +375,15 @@ pub fn next(result: &Value, missing: &[String], ours: bool) -> Next {
 
 /// The adapters that ran before the restart, by the program each must run after it. Two owners of one
 /// program of which one ran are one adapter to wait for.
-pub fn expected<'a>(moves: impl Iterator<Item = (&'a str, &'a str)>, ran: &[String]) -> Vec<String> {
+pub fn expected<'a>(
+    moves: impl Iterator<Item = (&'a str, &'a str, &'a str)>,
+    ran: &[String],
+    listed: &[String],
+) -> Vec<String> {
     let mut left = ran.to_vec();
     let mut runs = |from: &str| left.iter().position(|r| r == from).map(|at| left.swap_remove(at)).is_some();
-    moves.filter(|(from, _)| runs(from)).map(|(_, to)| to.to_owned()).collect()
+    moves.filter(|(from, _, instance)| !listed.iter().any(|name| name.as_str() == *instance) && runs(from))
+        .map(|(_, to, _)| to.to_owned()).collect()
 }
 
 /// What a person should look at after the restart; nothing when all is well.

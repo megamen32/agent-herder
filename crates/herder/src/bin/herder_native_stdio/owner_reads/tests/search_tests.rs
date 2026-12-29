@@ -347,3 +347,102 @@ use super::*;
         assert_eq!(result["refresh"]["indexed"], 0);
         assert!(result.get("run").is_none(), "no process updates the run state: {result}");
     }
+
+    #[test]
+    fn semantic_growth_uses_the_current_lexical_authority_after_fake_vector_search() {
+        use crate::local_owner::owner_rag::{Stages, current_text};
+        use herder::{mcp::catalog::{IndexedSearch, SearchMode}, rag};
+        let f = Fixture::new();
+        f.own();
+        f.create("bob", "foreign", &f.policy.instance, "native-foreign");
+        f.index(&[]);
+        let old = r#"{"messages":[{"text":"First observation."}]}"#;
+        let new_text = "A newly appended synthetic message uniquely searchable.";
+        let grown = json!({"messages":[{"text":"First observation."},{"text":new_text}]}).to_string();
+        let refresh = |snapshot: &str| {
+            payload(f.invoke(search("First"), |method, params| {
+                if method == "listSessions" {
+                    return Ok(json!([{"id":"native-owned"},{"id":"unregistered-hidden"},{"id":"native-foreign"}]));
+                }
+                assert_eq!(method, "getRawTranscript");
+                assert_eq!(params["id"], "native-owned");
+                Ok(raw_text(snapshot, true))
+            }))
+        };
+        assert_eq!(refresh(old)["refresh"]["indexed"], 1);
+        let owner = rag::scope::owner_scope(&f.policy.principal.0, &f.policy.instance,
+            &f.policy.generation, &f.policy.harness);
+        let settings = json!({"options":{"enabled":true,"harnesses":{"opencode":true}},
+            "qwen_activation":{"collection":rag::COLLECTION,"model":rag::MODEL,
+                "dimensions":rag::DIMENSIONS,"verified":true}});
+        let input: IndexedSearch = serde_json::from_value(json!({
+            "query":"recent unique addition", "mode":"semantic"
+        })).unwrap();
+        assert!(!new_text.contains(&input.query));
+        // The fake embedding maps the synonymous query to a matching point.
+        // The fake vector server deliberately ignores its filter and returns
+        // extra duplicate/foreign/hidden points; the real reducer must reject them.
+        let fake = |query: &str, filter: Vec<Value>, _: usize| {
+            assert_eq!(query, "recent unique addition");
+            assert!(filter.contains(&json!({"key":"owner_scope","match":{"value":owner}})));
+            assert!(filter.contains(&json!({"key":"session_id","match":{"any":["native-owned"]}})));
+            let hit = |id: &str, scope: &str, text: &str| rag::Hit { score: 0.99, payload: json!({
+                "owner_scope":scope, "harness":"opencode", "session_id":id,
+                "embedding_model":rag::MODEL, "embedding_dimensions":rag::DIMENSIONS,
+                "project":"/synthetic/project", "text":text
+            }) };
+            Ok(vec![hit("native-owned", "foreign-scope", "foreign secret"),
+                hit("native-foreign", &owner, "foreign secret"),
+                hit("unregistered-hidden", &owner, "hidden secret"),
+                hit("native-owned", &owner, new_text), hit("native-owned", &owner, new_text)])
+        };
+        let lexical = || registered_corpus_with_limit(&identity("alice"), &f.policy,
+            &f.policy.instance, REGISTRY_LIMIT, None).unwrap();
+        assert_eq!(lexical().sessions.iter().map(|(_,address)|address.native_session_id.as_str()).collect::<Vec<_>>(), ["native-owned"]);
+        let scope_owner=rag::scope::SemanticOwner{profile:f.policy.semantic_profile.as_deref(),
+            principal:&f.policy.principal.0,generation:&f.policy.generation,harness:&f.policy.harness,
+            db:&f.policy.db,gate:&f.policy.gate};
+        let collect = |stages: Stages, allow_project: bool| {
+            let db = read_store(&f.policy).unwrap();
+            let (visible, _) = rag::scope::registered_visible(&db, &f.policy.principal.0,
+                &f.policy.instance, &f.policy.generation, &f.policy.harness, REGISTRY_LIMIT).unwrap();
+            assert_eq!(visible,lexical().sessions);
+            let bindings = visible.iter().map(|(session,address)|
+                (address.native_session_id.as_str(),session.0.as_str())).collect();
+            let mut output = json!({"hits":[]});
+            let options = if allow_project { json!({}) } else { json!({"excludedFolders":["/synthetic"]}) };
+            stages.combine(&mut output, bindings, "opencode", 0, 0, |id, row| {
+                visible.iter().find(|(_,address)| address.native_session_id == id)
+                    .is_some_and(|(session,address)| row["project"].as_str().is_some_and(|project|
+                        rag::scope::semantic_project_allowed(&db, session, address, &scope_owner, project, &options))
+                        && current_text(&db, address, row))
+            });
+            output
+        };
+        let query = || {
+            let corpus=lexical();
+            let ids=corpus.sessions.iter().map(|(_,address)|address.native_session_id.as_str()).collect();
+            Stages::fetch_with(&input,&owner,"opencode",ids,None,5,&settings,fake).unwrap()
+        };
+        assert_eq!(collect(query(), true)["results"], json!([]), "unobserved vector text is not authoritative");
+        assert_eq!(refresh(&grown)["refresh"]["indexed"], 1);
+        for _ in 0..2 {
+            let output = collect(query(), true);
+            assert_eq!(output["results"].as_array().unwrap().len(), 1);
+            assert_eq!(output["results"][0]["session_ref"], "owned");
+            assert_eq!(output["results"][0]["text"], new_text);
+            assert!(!output.to_string().contains("foreign secret"));
+            assert!(!output.to_string().contains("hidden secret"));
+        }
+        assert_eq!(collect(query(), false)["results"], json!([]), "current exclusion rejects a stale point");
+        let inflight = query();
+        // Same protected fixture mutation as existing revocation-during-refresh test.
+        {
+            let m = fs::metadata(&f.policy.gate).unwrap();
+            let _guard = acquire_pinned(&f.policy.gate, m.dev(), m.ino()).unwrap();
+            let db = Connection::open(&f.policy.db).unwrap();
+            db.create_scalar_function("herder_writer_version", 0, FunctionFlags::SQLITE_UTF8, |_| Ok(4)).unwrap();
+            assert_eq!(db.execute("DELETE FROM intents WHERE intent_id='owned'", []).unwrap(), 1);
+        }
+        assert_eq!(collect(inflight, true)["results"], json!([]));
+    }

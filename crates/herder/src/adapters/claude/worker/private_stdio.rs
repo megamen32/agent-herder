@@ -73,6 +73,7 @@ fn private(raw:&[u8],launch:&OwnerLaunchBinding,registry:&Registry,active:&Atomi
 
 pub(super) fn serve(
     profile:&Profile<'_>,launch:&OwnerLaunchBinding,output:impl io::Write,
+    watch:impl FnOnce(Arc<Registry>,Arc<AtomicBool>),
     mut invoke:impl FnMut(&Call,Option<&Registry>)->Result<Value,Fault>,
 )->io::Result<()>{
     let (send,recv)=mpsc::sync_channel::<io::Result<Input>>(32);
@@ -85,17 +86,18 @@ pub(super) fn serve(
     });
     let dirty=Arc::new(AtomicBool::new(false));
     let event_dirty=Arc::clone(&dirty);
-    let registry=Registry::new(Arc::new(move||{
+    let registry=Arc::new(Registry::new(Arc::new(move||{
         if send.try_send(Ok(Input::Event(invalidation()))).is_err(){
             event_dirty.store(true,Ordering::Release);
         }
-    }));
-    let active=AtomicBool::new(false);
+    })));
+    let active=Arc::new(AtomicBool::new(false));
+    watch(Arc::clone(&registry),Arc::clone(&active));
     let stream=std::iter::from_fn(||{
         if dirty.swap(false,Ordering::AcqRel){Some(Ok(Input::Event(invalidation())))}
         else{recv.recv().ok()}
     });
     stdio::serve_owned_claude_stream(profile,stream,output,
-        |call|Observation::Reply(invoke(call,active.load(Ordering::Acquire).then_some(&registry))),
+        |call|Observation::Reply(invoke(call,active.load(Ordering::Acquire).then_some(&*registry))),
         |line|private(line,launch,&registry,&active))
 }

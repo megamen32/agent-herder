@@ -420,7 +420,7 @@ impl AhapClient {
         cmd.args(&config.args)
             .current_dir(&config.cwd)
             .env_clear()
-            .envs(env::forwarded(&config.env, |name| std::env::var(name).ok()))
+            .envs(env::forwarded(&config.env, env::current))
             .env("AHAP_VERSION", "0.1")
             .env("AHAP_HARNESS", &config.harness)
             .env("AHAP_ROLE", "adapter")
