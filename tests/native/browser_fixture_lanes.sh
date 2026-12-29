@@ -51,9 +51,10 @@ lane_sends() {
 }
 
 lane_pages() {
+  (cd "$native" && run /usr/bin/python3 -uB test_chatgpt_stand_world.py)
   (cd "$native" && run /usr/bin/python3 -uB test_chatgpt_chain_stand.py)
   local name
-  for name in draft hydrate gone_tabs receipt text_commands; do
+  for name in archive draft hydrate gone_tabs receipt text_commands; do
     smoke "chatgpt_${name}_smoke.py" "browser-tabs-${name//_/-}"
   done
 }

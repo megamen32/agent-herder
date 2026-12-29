@@ -112,7 +112,7 @@ function bridgeMain() {
     block.append(button);
   }), 200);
 }
-const render = () => `<!doctype html><meta charset="utf-8"><title>DeepSeek - В неизвестность</title>
+const render = unanswered => `<!doctype html><meta charset="utf-8"><title>DeepSeek - В неизвестность</title>
   <div style="visibility:hidden"><iframe src="about:blank#hcaptcha-challenge"></iframe></div>
   <div style="opacity:0"><iframe src="about:blank#hcaptcha-challenge"></iframe></div>
   <div style="position:fixed;left:-3000px"><iframe src="about:blank#hcaptcha-challenge"></iframe></div>
@@ -121,13 +121,15 @@ const render = () => `<!doctype html><meta charset="utf-8"><title>DeepSeek - В 
   <div class="ec4f5d61"><div><div tabindex="0" aria-pressed="false" class="ds-toggle-button ds-toggle-button--m"><span>Глубокое мышление</span></div><div tabindex="0" aria-pressed="true" class="ds-toggle-button ds-toggle-button--m ds-toggle-button--selected"><span>Поиск</span></div></div>
   <div class="bf38813a"><div role="button" tabindex="0" class="ds-button ds-button--iconLabelPrimary ds-button--icon"><div class="ds-button__icon">+</div></div><input type="file" multiple style="display:none"><div><div role="button" id="send" class="ds-button ds-button--primary ds-button--filled ds-button--circle"><div class="ds-button__icon">^</div></div></div></div></div></div>
   <div id="mcp-toolbar"><input type="text" value="https://mcp.bezrabotnyi.com" hidden><button class="mcp-btn">MCP All</button><button class="mcp-btn">MCP Tools</button></div>
-  <script>(${pageMain})(${JSON.stringify(ACCOUNT)});(${bridgeMain})()</script>`;
+  <script>(${pageMain})(${JSON.stringify(ACCOUNT)});(${bridgeMain})()</script>${unanswered ? '<script src="/fixture-unanswered.js"></script>' : ''}`;
 
 export async function serve(q, s, { flag, log }) {
   const url = new URL(q.url, `https://${HOST}`), p = url.pathname;
   const json = body => s.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" }).end(JSON.stringify(body));
-  if (q.method === "GET" && (p === "/" || p.startsWith("/a/chat/s/"))) { log("document", { p }); return s.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(render()); }
+  if (q.method === "GET" && (p === "/" || p.startsWith("/a/chat/s/"))) { log("document", { p }); return s.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(render(flag('unanswered-extra'))); }
   if (p === '/fixture-state') return json({captcha:flag('captcha'), login:flag('login')});
+  if (p === '/fixture-unanswered.js') { s.writeHead(200, { "content-type": "application/javascript" }); return; }
+  if (p === '/fixture-probe') return s.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end('\<!doctype html><title>probe</title>');
   if (p === "/bridge-call") { const chunks = []; for await (const chunk of q) chunks.push(chunk); log("call", JSON.parse(Buffer.concat(chunks))); return json({}); }
   if (p === "/favicon.ico") return s.writeHead(204).end();
   if (p === "/api/v0/chat_session/create") { const id = randomUUID(); chats.set(id, []); return json(envelope({ chat_session: { id } })); }

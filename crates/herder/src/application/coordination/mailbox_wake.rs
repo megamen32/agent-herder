@@ -3,7 +3,7 @@
 //! Letters written by hand into the file wake their addressee as well.
 
 use super::{
-    channel::{Channel, Clock, Entry, OUTCOME_UNKNOWN, Outcome, Wake, Work, due_lines, key_hash, render_entry, wakes_for},
+    channel::{Channel, Clock, Entry, OUTCOME_UNKNOWN, Outcome, Wake, Work, due_lines, failure_lines, key_hash, render_entry, wakes_for},
     channel_store::ChannelStore,
     mailbox::{Context, topic_key, topic_link},
     mailbox_notice::{Notice, notice},
@@ -204,16 +204,18 @@ pub fn record(
         .topic_path(&due.topic)
         .ok_or_else(|| io::Error::other("invalid topic"))?;
     let refused = failed.is_some_and(|why| why != OUTCOME_UNKNOWN);
-    store.transact(&path, |_| Outcome {
-        line: Some(render_entry(&Entry::Wake {
+    store.transact(&path, |channel| {
+        let mut lines = failure_lines(channel, &due.wake, failed, now_ms);
+        // Write the wake last: a partial append can replay a notice by nonce.
+        lines.push(render_entry(&Entry::Wake {
             from: due.wake.member.clone(),
             up_to: due.wake.up_to,
             at_ms: now_ms,
             failed: failed.filter(|why| *why != OUTCOME_UNKNOWN).map(Into::into),
             unconfirmed: failed == Some(OUTCOME_UNKNOWN),
             given: if refused { Vec::new() } else { given.to_vec() },
-        })),
-        result: (),
+        }));
+        Outcome { line: Some(lines.join("\n")), result: () }
     })
 }
 

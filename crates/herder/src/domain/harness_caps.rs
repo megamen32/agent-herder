@@ -75,7 +75,7 @@ pub struct HarnessCaps {
     pub inventory: bool,
     pub reconcile_inventory: bool,
     pub settle_completed: bool,
-    /// A finished session keeps spending until it is archived (OpenCode warms its prompt cache).
+    /// A finished session keeps spending until it is archived (OpenCode warms its prompt cache, a ChatGPT chat stays in the owner's list).
     pub idle_session_costs: bool,
 }
 

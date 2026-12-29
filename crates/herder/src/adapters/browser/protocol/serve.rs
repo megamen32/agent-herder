@@ -45,6 +45,9 @@ impl Dispatcher for Runner {
     async fn answer_while_busy(config: &Config, method: &str, params: &Value) -> Option<Result<Value, RpcError>> {
         if method == "accountSync" { return Some(account_sync(config, params)); }
         if let Some(answer) = super::methods::local_draft_history(config, method, params) { return Some(Ok(answer)); }
+        if config.provider == super::super::Provider::ChatGpt && matches!(method, "archiveSession" | "unarchiveSession") {
+            return Some(super::session_id(params).and_then(|id| super::super::sessions::site_archive::want(config, id, method == "archiveSession")));
+        }
         // A chat that a tab of this profile already shows is read from that tab at once (no claim of the anchor, no write
         // lock): only a chat nobody shows waits for the call in flight, and is refused after the grace.
         if method == "getSessionMessages" && let Some(rows) = super::busy_read::passive(config, params).await {
@@ -73,6 +76,7 @@ impl Dispatcher for Runner {
         if method == "getSessionMessages" { super::read_refusals::note(params, matches!(result, Err(RpcError::Unavailable))); }
         if matches!(method, "getSessionMessages" | "watchdogObserve" | "listSessions") {
             super::super::tab_room::sweep_idle_if_due(&self.config).await;
+            super::super::sessions::site_archive::sweep_if_due(&self.config, self.sessions.as_mut()).await;
         }
         if let Some(line) = super::outcome_line::of(method, &result) {
             let line = match super::super::cause::current() { Some(cause) => format!("{line} cause={cause}"), None => line };
