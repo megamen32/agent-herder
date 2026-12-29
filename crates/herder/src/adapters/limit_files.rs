@@ -184,7 +184,7 @@ pub fn apply(plans: &mut [Value]) {
         .collect();
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     for line in changes(&seen, &current) {
-        eprintln!("{line}");
+        crate::qlog!("{line}");
     }
     *seen = current;
     for plan in plans.iter_mut() {

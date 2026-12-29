@@ -162,6 +162,7 @@ impl Machine {
             fs::create_dir_all(self.at(&format!("{proc}/{pid}"))).unwrap();
             let program = match *name {
                 "elsewhere" => self.at("elsewhere/runner"),
+                "old" => self.at(&format!("herder-artifacts/browser-runners/{OLD}/runner")),
                 name => self.at(&format!("herder-artifacts/browser-runners/{sha}/{name}")),
             };
             symlink(program, self.at(&format!("{proc}/{pid}/exe"))).unwrap();
@@ -225,7 +226,8 @@ fn one_command_installs_the_newest_green_main_and_moves_the_adapters_that_run_it
 #[test]
 fn an_adapter_of_the_list_moves_after_the_restart_without_another_one() {
     let m = Machine::new();
-    m.listed("later");
+    m.listed("chat");
+    m.children("proc-new", NEW, &["old", "runner"]);
     let (code, said) = m.run(&["apply"]);
     assert_eq!(code, 0, "{said}\n{}", m.calls());
     let new = m.at(&format!("herder-artifacts/browser-runners/{NEW}/runner"));
@@ -233,7 +235,8 @@ fn an_adapter_of_the_list_moves_after_the_restart_without_another_one() {
     let at = |what: &str| calls.lines().position(|l| l.contains(what) && l.contains("--apply")).unwrap_or_else(|| panic!("{what}: {calls}"));
     assert!(at("rollout-rust-http.py") < at("adapter_refresh.py"), "{calls}");
     let call = calls.lines().nth(at("adapter_refresh.py")).unwrap();
-    assert!(call.contains(&format!("--runner {} {} --instance later", new.display(), hex(&new))), "{call}");
+    assert!(call.contains(&format!("--runner {} {} --instance chat", new.display(), hex(&new))), "{call}");
+    assert!(said.contains(&format!("now running: {NEW}")), "{said}");
 
     let m = Machine::new();
     m.listed("later");

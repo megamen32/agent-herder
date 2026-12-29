@@ -69,7 +69,21 @@ pub fn acquire_pinned(
     device: u64,
     inode: u64,
 ) -> io::Result<PinnedTargetGateGuard> {
-    acquire_pinned_inner(path, device, inode, false)
+    acquire_pinned_inner(path, device, inode, try_acquire)
+}
+
+/// For opening a profile: another owner of the same profile holds the gate for a
+/// moment while its background pass reads. One second is waited, not longer.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn acquire_pinned_soon(
+    path: &std::path::Path,
+    device: u64,
+    inode: u64,
+) -> io::Result<PinnedTargetGateGuard> {
+    acquire_pinned_inner(path, device, inode, |file| {
+        super::lock_blip::try_lock(&file)?;
+        Ok(TargetGateGuard { _file: file })
+    })
 }
 
 /// Wait for the same pinned gate, without polling, before recording a stop.
@@ -79,7 +93,10 @@ pub fn acquire_pinned_wait(
     device: u64,
     inode: u64,
 ) -> io::Result<PinnedTargetGateGuard> {
-    acquire_pinned_inner(path, device, inode, true)
+    acquire_pinned_inner(path, device, inode, |file| {
+        file.lock()?;
+        Ok(TargetGateGuard { _file: file })
+    })
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -87,7 +104,7 @@ fn acquire_pinned_inner(
     path: &std::path::Path,
     device: u64,
     inode: u64,
-    wait: bool,
+    lock: impl FnOnce(File) -> io::Result<TargetGateGuard>,
 ) -> io::Result<PinnedTargetGateGuard> {
     use std::{
         fs::OpenOptions,
@@ -129,12 +146,7 @@ fn acquire_pinned_inner(
     if !check(file.metadata()?) || !check(std::fs::symlink_metadata(path)?) {
         return Err(invalid());
     }
-    let guard = if wait {
-        file.lock()?;
-        TargetGateGuard { _file: file }
-    } else {
-        try_acquire(file)?
-    };
+    let guard = lock(file)?;
     if !check(guard._file.metadata()?) || !check(std::fs::symlink_metadata(path)?) {
         return Err(invalid());
     }
@@ -142,4 +154,29 @@ fn acquire_pinned_inner(
         guard,
         path: path.to_owned(),
     })
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod soon_tests {
+    use super::*;
+    use std::{os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt}, time::Duration};
+
+    #[test]
+    fn an_opening_waits_out_a_short_holder_and_refuses_a_lasting_one() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().canonicalize().unwrap().join("gate");
+        let meta = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&path).unwrap().metadata().unwrap();
+        let (device, inode) = (meta.dev(), meta.ino());
+        let holder = acquire_pinned(&path, device, inode).unwrap();
+        assert_eq!(acquire_pinned(&path, device, inode).err().map(|e| e.kind()), Some(io::ErrorKind::WouldBlock));
+        let pass = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            drop(holder);
+        });
+        let opened = acquire_pinned_soon(&path, device, inode).expect("the pass is short");
+        pass.join().unwrap();
+        assert_eq!(acquire_pinned_soon(&path, device, inode).err().map(|e| e.kind()), Some(io::ErrorKind::WouldBlock));
+        drop(opened);
+    }
 }

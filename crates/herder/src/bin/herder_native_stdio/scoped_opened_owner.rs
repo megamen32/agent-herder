@@ -9,6 +9,7 @@ pub struct OpenedOwner {
     pub legacy_workflow_owner: bool,
     pub gate: PathBuf,
     pub generation: String,
+    pub(crate) profile_path: Option<PathBuf>,
     pub(crate) owner_host_exec: bool,
     pub codex_http_start: Option<herder::application::adapter_lease::Journal>,
     /// Fingerprint of the profile file as it was read (see owner_refresh::fingerprint).
@@ -31,6 +32,7 @@ impl OpenedOwner {
             legacy_workflow_owner,
             gate,
             generation,
+            profile_path: None,
             owner_host_exec: false,
             codex_http_start: None,
             fingerprint: None,

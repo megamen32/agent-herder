@@ -5,7 +5,7 @@ use super::{
     Config,
     protocol::RpcError,
     sessions::Sessions,
-    tab_capacity::{self, Plan, POLL, Slot},
+    tab_capacity::{self, Plan, POLL, Slot, Use},
     tab_memory::TabMemory,
     tab_open,
 };
@@ -46,24 +46,36 @@ pub(in crate::adapters::browser) async fn ask_details(config: &Config) -> Value 
     snapshot(config).await.map(|slots| tab_capacity::ask_details(&slots)).unwrap_or(Value::Null)
 }
 
+/// The tabs herder's own records name (see `tab_capacity::recorded`). Unreadable records name none: the count of
+/// ours is then lower, and a create is refused less, never more.
+pub(in crate::adapters::browser) fn recorded(config: &Config, memory: &TabMemory) -> HashSet<u64> {
+    let entries = memory.snapshot().unwrap_or_default();
+    let drafts = Sessions::store(config).list().unwrap_or_default();
+    tab_capacity::recorded(&entries, &drafts)
+}
+
 /// Fail open at the tab cap. Returns once a slot is free and asks the owner
 /// (`RpcError::TabAsk`) when nothing herder owns may close. Tabs in `held`
-/// carry a page of this process and are left to their owner.
+/// carry a page of this process and are left to their owner. `ours_only`: the
+/// profile is `Room::Crowded`, only a tab of herder's own may close.
 pub(in crate::adapters::browser) async fn make_room(
     config: &Config,
     memory: &TabMemory,
     wait: Duration,
     held: &[u64],
+    ours_only: bool,
 ) -> Result<(), RpcError> {
     let started = Instant::now();
     let hard = started + wait + PROBE_BUDGET;
     let mut skipped = HashSet::new();
     loop {
         let listing = tab_open::list_tabs(config).await?;
-        if tab_open::below_limit(listing["tabs"].as_array().ok_or(RpcError::Unavailable)?) {
+        let room = tab_open::room(listing["tabs"].as_array().ok_or(RpcError::Unavailable)?, &recorded(config, memory));
+        if room != tab_open::Room::Full && !(ours_only && room == tab_open::Room::Crowded) {
             return Ok(());
         }
-        let slots: Vec<Slot> = classify(config, memory, &listing).await?.into_iter().filter(|slot| !held.contains(&slot.id)).collect();
+        let slots: Vec<Slot> = classify(config, memory, &listing).await?.into_iter()
+            .filter(|slot| !held.contains(&slot.id) && (!ours_only || slot.herder || slot.used == Use::Spare)).collect();
         let waited = started.elapsed().as_millis() as u64;
         match tab_capacity::eviction_plan(&slots, waited, wait.as_millis() as u64, &skipped) {
             Plan::Evict(id) => {
