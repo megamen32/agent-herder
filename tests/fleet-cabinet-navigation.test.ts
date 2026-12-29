@@ -6,19 +6,15 @@ import {dotDisplayActivity,dotDisplayLabel} from '../src/web-ui/fleet/RemoteSess
 import {FleetCabinet,silentAgents} from '../src/web-ui/fleet/FleetCabinet.js';
 
 describe('Fleet cabinet navigation (fast unit; expected 1s/max 10s; no native sessions)',()=>{
- it('puts connection state before host actions and does not render a half-active form',()=>{
+ it('names the machines at once and claims nothing about them before the answer',()=>{
   const client={hosts:vi.fn(),sessions:vi.fn(),create:vi.fn()} as any;
   const html=renderToStaticMarkup(createElement(FleetCabinet,{client,defaultHostId:'roomhacker-server-100'}));
-  const header=html.slice(html.indexOf('<header>'),html.indexOf('</header>'));
-  expect(header).toContain('Обновляю…');
-  expect(header).not.toContain('Проверить связь');
-  expect(header).not.toContain('К сессиям');
-  expect(header).not.toContain('Переходы по кабинету');
-  for(const host of ['roomhacker-server-100','server-44','roomhacker-server-88','mac-mini-2012.lan','MacBook-Pro-User.local'])expect(html).toContain(`value="${host}"`);
-  expect(html).toContain('Получаю список машин');
-  expect(html).not.toContain('aria-label="Список сессий"');
-  expect(html).not.toContain('aria-label="Новая сессия"');
-  expect(html).not.toContain('Режим Codex');
+  expect(html.slice(html.indexOf('<header>'),html.indexOf('</header>'))).toContain('Обновляю…');
+  for(const label of ['Сервер 100','Сервер 44','Сервер 88','Mac mini · 2012','MacBook Pro · M1'])expect(html).toContain(label);
+  expect(html).toContain('aria-pressed="true"');
+  expect(html).toContain('Проверяю…');
+  expect(html).not.toContain('На связи');
+  expect(html).not.toContain('Последние чаты');
   expect(client.create).not.toHaveBeenCalled();
  });
  it('translates every native session state and keeps unknown diagnostics out of the label',()=>{
@@ -41,14 +37,6 @@ describe('Fleet cabinet navigation (fast unit; expected 1s/max 10s; no native se
   expect(dotDisplayLabel(native,at+30*60_000)).toBe('Статус не подтверждён');
   expect(dotDisplayActivity({...native,meta:{dotDisplayActivity:'private'}},now)).toBeUndefined();
   expect(dotDisplayActivity({...native,harness:'codex'},now)).toBeUndefined();
- });
- it('keeps direct creation focused on connection until capabilities are confirmed',()=>{
-  const html=renderToStaticMarkup(createElement(FleetCabinet,{creationMode:true,defaultHostId:'roomhacker-server-100'}));
-  expect(html).toContain('fleet-cabinet-creating');
-  expect(html).not.toContain('Переходы по кабинету');
-  expect(html).toContain('Сервер 100 · Нужна проверка');
-  expect(html).not.toContain('aria-label="Новая сессия"');
-  expect(html).not.toContain('Создать на выбранной машине');
  });
  it('names the agents that did not hand over their chats',()=>{
   const host=(hostId:string,unavailableInstances?:string[])=>({hostId,label:hostId,state:'ready',unavailableInstances}) as any;

@@ -68,11 +68,38 @@ export function visibleScheduledCancelWarnings(tasks: readonly (ScheduledIdentit
 export function scheduledTaskName(task: Pick<ScheduledTask, "message" | "state">): string {
   return task.message.trim() || "Продолжить задачу";
 }
-export function jobTaskName(task: Pick<HerderJob, "kind" | "statusMessage">): string {
-  const kind = task.kind.replaceAll(/[._-]+/g, " ").toLocaleLowerCase("ru-RU");
+type WorkItem = readonly [list: string, item: string];
+/** `ui-chats: you do this one item of the shared list "agent-herder"` → ["agent-herder", "ui-chats"]. */
+export function promptItem(prompt: unknown): [string, string] | undefined {
+  const match = typeof prompt === "string" ? /^([\w.-]+): you do this one item of the shared list "([^"]+)"/.exec(prompt) : null;
+  return match ? [match[2], match[1]] : undefined;
+}
+/** Items of the shared lists in words: "ui chats (agent-herder)", items of one list joined. */
+export function workSubject(items: readonly WorkItem[]): string {
+  const lists = new Map<string, string[]>();
+  for (const [list, item] of items) { const names = lists.get(list) ?? []; if (!names.includes(item)) names.push(item); lists.set(list, names); }
+  const words = (item: string) => item.replace(/[-_]+/g, " ");
+  return [...lists].flatMap(([list, names]) => lists.size === 1 ? [`${names.map(words).join(", ")} (${list})`] : names.map(name => `${words(name)} (${list})`)).join(", ");
+}
+const STEP_WORDS: Record<string, string> = { "autopilot.tick": "Шаг автопилота", "agent.ask": "Вопрос агенту", sleep: "Пауза перед следующим шагом" };
+const RESULT_SHAPES: ReadonlyArray<readonly [string[], string]> = [[["chats", "sweep"], "Поиск задач для автопилота"], [["open", "told", "waiting"], "Слияние проверенных изменений"], [["repos", "red"], "Исправление ошибок сборки"]];
+const isWorkItem = (value: unknown): value is WorkItem => Array.isArray(value) && value.length === 2 && value.every(part => typeof part === "string");
+type JobNaming = Pick<HerderJob, "kind" | "statusMessage"> & Partial<Pick<HerderJob, "result" | "ownerSessionId">>;
+export const jobTaskName = (task: JobNaming): string => { const { title, subject } = jobTaskParts(task); return subject ? `${title} · ${subject}` : title; };
+/** What a background job is, from whatever its answer holds: description, hand-out items, step, answer shape, chat, kind. */
+export function jobTaskParts(task: JobNaming): { title: string; subject: string } {
+  const named = (title: string, subject = "") => ({ title, subject });
   const description = task.statusMessage?.trim();
-  if (description && !/^workflow\s+(completed|suspended|failed|waiting|running)$/iu.test(description)) return description;
-  return kind === "workflow" ? "Фоновая задача" : kind.replace(/^./, (letter) => letter.toLocaleUpperCase("ru-RU"));
+  if (description && !/^workflow\s+(completed|suspended|failed|waiting|running)$/iu.test(description)) return named(description);
+  const result = (task.result && typeof task.result === "object" ? task.result : {}) as Record<string, unknown>;
+  const items = Object.values((result.dispatch ?? {}) as Record<string, { hand_out_item?: unknown } | null>).map(step => step?.hand_out_item).filter(isWorkItem);
+  if (items.length) return named("Раздача задач агентам", workSubject(items));
+  const step = Array.isArray(result.pending) ? result.pending.map(item => STEP_WORDS[(item as { kind?: string } | null)?.kind ?? ""]).find(Boolean) : undefined;
+  if (step) return named(step);
+  const shape = RESULT_SHAPES.find(([keys]) => keys.every(key => key in result));
+  if (shape) return named(shape[1]);
+  if (task.ownerSessionId) return named("Работа для чата");
+  return named(task.kind === "workflow" ? "Процесс без описания" : task.kind.replaceAll(/[._-]+/g, " ").replace(/^./, (letter) => letter.toLocaleUpperCase("ru-RU")));
 }
 export function visibleCompletedJobs<T extends {state: string; updatedAt: string}>(jobs: readonly T[], all = false): T[] {
   return jobs.filter((job) => ["completed", "failed", "cancelled", "interrupted"].includes(job.state))
@@ -85,7 +112,7 @@ export function visibleScheduledHistory<T extends {state: string; createdAt: str
 function History<T>({items, render}: {items: T[]; render: (item: T) => React.ReactNode}) {
   const [all, showAll] = React.useState(false);
   return items.length ? <details className="scheduled-history"><summary>Выполнено · {items.length}</summary>
-    <div className="rows">{items.slice(0, all ? undefined : 10).map(render)}</div>
+    <ul className="rows">{items.slice(0, all ? undefined : 10).map(render)}</ul>
     {items.length > 10 && <button className="btn" onClick={() => showAll(!all)}>{all ? "Только последние 10" : "Показать все"}</button>}
   </details> : null;
 }
@@ -95,7 +122,7 @@ export function scheduledCancellationMessage(task: ScheduledIdentity, status: nu
   return knownScheduleRefusal(status,detail) ? "Задача уже изменилась или не может быть отменена." : "Не удалось подтвердить остановку. Обновите список и проверьте состояние.";
 }
 
-export function ScheduledTasksPanel() {
+export function ScheduledTasksPanel({ onRefresh, refreshing = false }: { onRefresh?: () => void; refreshing?: boolean } = {}) {
   const [tasks, setTasks] = React.useState<ScheduledTask[]>([]);
   const [errors, setErrors] = React.useState<ScheduledTasksResponse["errors"]>([]);
   const [loading, setLoading] = React.useState(true);
@@ -164,34 +191,32 @@ export function ScheduledTasksPanel() {
   const pending = tasks.filter((task) => !scheduledTerminalStates.includes(task.state));
   const history = visibleScheduledHistory(tasks, true);
   return <section className="scheduled-tasks-panel card" aria-labelledby="scheduled-tasks-title">
-    <div className="scheduled-tasks-heading">
-      <div><h3 id="scheduled-tasks-title">Запустится само</h3></div>
-      <button className="quiet-button" disabled={loading} onClick={() => void load()} aria-label="Обновить расписание">{loading ? "Читаю…" : "Обновить"}</button>
+    <div className="jobs-card-head">
+      <h3 id="scheduled-tasks-title" className="section-title">Запустится само</h3>
+      <button className="btn" disabled={loading || refreshing} onClick={() => { void load(); onRefresh?.(); }} aria-label="Обновить расписание и задачи">{loading || refreshing ? "Обновляю…" : "Обновить"}</button>
     </div>
-    {error && <div className="scheduled-tasks-error notice wait" role="alert">{error}</div>}
-    {visibleScheduledCancelWarnings(tasks,cancelErrors).map(warning => <div className="scheduled-tasks-warning" role="alert" key={warning}>{warning}</div>)}
+    {error && <div className="notice wait scheduled-tasks-error" role="alert">{error}</div>}
+    {visibleScheduledCancelWarnings(tasks,cancelErrors).map(warning => <div className="notice wait scheduled-tasks-warning" role="alert" key={warning}>{warning}</div>)}
     {!error && errors.length > 0 && <div className="notice wait">Не удалось получить часть расписания. Попробуйте обновить список.</div>}
-    {loading && tasks.length === 0 && <div className="scheduled-tasks-empty">Загружаю расписание…</div>}
-    {!loading && !error && !errors.length && pending.length === 0 && <div className="empty">Нет задач, которые запустятся сами.</div>}
-    <div className="rows scheduled-tasks-list">
+    {loading && tasks.length === 0 && <p className="row-sub">Загружаю расписание…</p>}
+    {!loading && !error && !errors.length && pending.length === 0 && <p className="row-sub">Нет задач, которые запустятся сами.</p>}
+    {pending.length > 0 && <ul className="rows scheduled-tasks-list">
       {pending.map((task) => {
         const key = scheduleKey(task);
         const due = task.dueAt ? formatTime(task.dueAt) : "после завершения зависимостей";
-        return <article className="scheduled-task-card row" key={key}>
-          <div className="scheduled-task-head">
-            <div className="row-top"><strong>{scheduledTaskName(task)}</strong><span className="state wait">{task.overdue ? "пора запускать" : stateLabels[task.state] || "ожидает запуска"}</span></div>
-          </div>
-          <p className="row-sub">Следующий запуск: {due}</p>
+        return <li className="scheduled-task-card" key={key}>
+          <div className="row-top"><strong>{scheduledTaskName(task)}</strong>
+            {task.actions.length > 0 && <span className="scheduled-task-actions">{task.actions.map((action) => <button key={action} className="btn stop" disabled={saving !== undefined} onClick={() => void control(task, action)}>{saving === key ? "Сохраняю…" : "Отменить"}</button>)}</span>}</div>
+          <span className="row-sub"><span className="state wait">{task.overdue ? "Пора запускать" : stateLabels[task.state] || "Ожидает запуска"}</span> · следующий запуск {due}</span>
           <details className="settings-advanced"><summary>Подробности</summary><p>{task.sessionTitle || "Текущая задача"} · {task.harness}{task.project ? ` · ${task.project}` : ""}</p>{task.reason && <p>{task.reason}</p>}<small>{formatTime(task.createdAt)}{task.lastWakeAt ? ` · последний запуск ${formatTime(task.lastWakeAt)}` : ""}</small><code>{task.id}</code></details>
-          {task.actions.length > 0 && <div className="scheduled-task-actions">{task.actions.map((action) => <button key={action} className={"danger-button"} disabled={saving !== undefined} onClick={() => void control(task, action)}>{saving === key ? "Сохраняю…" : "Отменить"}</button>)}</div>}
-        </article>;
+        </li>;
       })}
-    </div>
-    <History items={history} render={task => <article className="scheduled-task-card row" key={scheduleKey(task)}>
+    </ul>}
+    <History items={history} render={task => <li className="scheduled-task-card" key={scheduleKey(task)}>
       <div className="row-top"><strong>{scheduledTaskName(task)}</strong><span className="state">{stateLabels[task.state]}</span></div>
-      <details className="settings-advanced"><summary>Подробности</summary>{task.reason && <p>{task.reason}</p>}<code>{task.id}</code></details>
       <span className="row-sub">{formatTime(task.lastWakeAt || task.createdAt)}</span>
-    </article>} />
+      <details className="settings-advanced"><summary>Подробности</summary>{task.reason && <p>{task.reason}</p>}<code>{task.id}</code></details>
+    </li>} />
   </section>;
 }
 
@@ -211,16 +236,15 @@ const formatSessionAge = (value: string, now: number) => {
   if (ageMs < 31 * day) return `${Math.floor(ageMs / day)} дн`;
   return `${Math.max(1, Math.floor(ageMs / (30 * day)))} мес`;
 };
-const jobStateLabel = (state: HerderJobState) => ({
-  queued: "В очереди",
-  running: "Выполняется",
-  waiting: "Ожидание",
-  cancelling: "Отмена",
-  completed: "Завершена",
-  failed: "Ошибка",
-  cancelled: "Отменена",
-  interrupted: "Прервана",
-}[state] ?? state);
+const JOB_STATES: Record<HerderJobState, readonly [tone: "" | "ok" | "wait" | "bad", word: string]> = {
+  queued: ["wait", "В очереди"], running: ["ok", "Идёт"], waiting: ["wait", "Ждёт"], cancelling: ["wait", "Останавливается"],
+  completed: ["", "Завершена"], failed: ["bad", "Ошибка"], cancelled: ["", "Отменена"], interrupted: ["bad", "Прервана"],
+};
+/** The state of a job as a coloured word for its muted line. */
+export function jobLine(state: HerderJobState): { tone: string; word: string } {
+  const [tone, word] = JOB_STATES[state] ?? ["", state];
+  return { tone, word };
+}
 
 export function backgroundJobSummary(jobs: readonly Pick<HerderJob, "state">[]) {
   return {
@@ -289,30 +313,38 @@ export function JobsView({ jobs, loading, error, cancelWarnings = [], cancelling
 }) {
   const activeJobs = jobs.filter((job) => ["queued", "running", "waiting"].includes(job.state));
   const completedJobs = visibleCompletedJobs<HerderJob>(jobs, true);
-  const renderJob = (job: HerderJob) => {
-      const cancellable = job.state === "queued" || job.state === "running" || job.state === "waiting";
-      const progress = Math.max(0, Math.min(1, job.progress ?? (job.state === "completed" ? 1 : 0)));
-      return <article className={`job-card job-${job.state}`} key={job.id}>
-        <div className="job-head"><div><span className={`job-state job-state-${job.state}`}>{jobStateLabel(job.state)}</span><strong>{jobTaskName(job)}</strong></div><time>{formatSessionAge(job.updatedAt, Date.now())}</time></div>
-        {cancellable && <div className="job-progress"><span style={{ width: `${progress * 100}%` }} /></div>}
-        {job.error && <details className="settings-advanced"><summary>Подробности</summary><p>{job.error}</p><code>{job.id}</code></details>}
-        {job.result !== undefined && <details className="job-result"><summary>Результат</summary><pre>{JSON.stringify(job.result, null, 2)}</pre></details>}
-        {cancellable && <div className="job-actions"><button className="btn danger" disabled={cancellingJobIds.has(job.id)} onClick={() => onCancel(job.id)}>{cancellingJobIds.has(job.id) ? "Останавливаю…" : "Остановить"}</button></div>}
-      </article>;
-  };
+  const renderJob = (job: HerderJob) => <JobRow key={job.id} job={job} cancelling={cancellingJobIds.has(job.id)} onCancel={onCancel} />;
   return <div className="jobs-scroll"><div className="jobs-page">
-    <ScheduledTasksPanel />
+    <ScheduledTasksPanel onRefresh={onRefresh} refreshing={loading} />
     <section className="background-jobs-panel card" aria-labelledby="background-jobs-title">
-    <div className="jobs-hero">
-      <div><h3 id="background-jobs-title">Идёт сейчас</h3></div>
-      <button className="quiet-button" disabled={loading} onClick={onRefresh} aria-label="Обновить фоновые задачи">{loading ? "Обновляю…" : "Обновить"}</button>
-    </div>
-    {error && <div className="statistics-warning">Не удалось обновить задачи: {error}</div>}
-    {cancelWarnings.map(warning => <div className="statistics-warning" key={warning}>{warning}</div>)}
-    {loading && jobs.length === 0 && <div className="statistics-loading"><div className="session-loading-orbit"><span /><span /><span /></div><strong>Загружаю задачи…</strong></div>}
-    {!loading && !activeJobs.length && <div className="empty">Сейчас нет выполняющихся задач.</div>}
-    <div className="jobs-list rows">{activeJobs.map(renderJob)}</div>
+    <h3 id="background-jobs-title" className="section-title">Идёт сейчас</h3>
+    {error && <div className="notice wait statistics-warning">Не удалось обновить задачи: {error}</div>}
+    {cancelWarnings.map(warning => <div className="notice wait statistics-warning" key={warning}>{warning}</div>)}
+    {loading && jobs.length === 0 && <p className="row-sub">Загружаю задачи…</p>}
+    {!loading && !activeJobs.length && <p className="row-sub">Сейчас ничего не выполняется.</p>}
+    {activeJobs.length > 0 && <ul className="jobs-list rows">{activeJobs.map(renderJob)}</ul>}
     <History items={completedJobs} render={renderJob} />
     </section>
   </div></div>;
+}
+
+/** One row: name and a muted state line; a press opens the result, the stop button stays on the right. */
+function JobRow({ job, cancelling, onCancel }: { job: HerderJob; cancelling: boolean; onCancel: (jobId: string) => void }) {
+  const [open, setOpen] = React.useState(false);
+  const cancellable = job.state === "queued" || job.state === "running" || job.state === "waiting";
+  const { tone, word } = jobLine(job.state), { title, subject } = jobTaskParts(job);
+  return <li className={`job-card job-${job.state}`}>
+    <div className="job-line">
+      <button type="button" className="job-open" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <strong>{title}{subject && <span className="job-subject"><span className="job-sep"> · </span>{subject}</span>}</strong>
+        <span className="row-sub"><span className={`state ${tone}`}>{word}</span> <time>{formatSessionAge(job.updatedAt, Date.now())}</time></span>
+      </button>
+      {cancellable && <button type="button" className="btn stop" disabled={cancelling} onClick={() => onCancel(job.id)}>{cancelling ? "Останавливаю…" : "Остановить"}</button>}
+    </div>
+    {open && <div className="job-more">
+      {job.error && <p className="notice bad">{job.error}</p>}
+      {job.result !== undefined ? <pre className="job-result">{JSON.stringify(job.result, null, 2)}</pre> : <p className="row-sub">Результата пока нет.</p>}
+      <code className="row-sub">{job.id}</code>
+    </div>}
+  </li>;
 }
