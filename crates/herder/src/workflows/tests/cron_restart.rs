@@ -6,7 +6,7 @@
         let source = "export const on = {cron: '* * * * *'}; async function main() { return 42; }";
         let definition = app.workflows.save_source("sample", source, Some(0)).unwrap();
         let due = unix_ms();
-        let mut file = app.workflows.read().unwrap();
+        let mut file = app.workflows.read_to_change().unwrap();
         file.automations[0].next_fire_at_ms = Some(due);
         app.workflows.write(&file).unwrap();
         let occurrence = app.workflows.claim_due_cron(due).unwrap().remove(0);

@@ -33,7 +33,7 @@ impl WorkflowRepository {
         }
         let _guard = self.lock.lock().map_err(lock_error)?;
         let _file_guard = self.lock_file()?;
-        let mut file = self.read()?;
+        let mut file = self.read_to_change()?;
         let now = self.now();
         let index = file
             .workflows
@@ -56,7 +56,7 @@ impl WorkflowRepository {
     /// Returns whether the run brought an archived workflow back.
     pub(in crate::workflows) fn record_manual_use(&self, name: &str) -> io::Result<bool> {
         let now = self.now();
-        let Some(current) = self.read()?.workflows.into_iter().find(|item| item.name == name) else {
+        let Some(current) = self.read()?.workflows.iter().find(|item| item.name == name).cloned() else {
             return Ok(false);
         };
         let was_archived = current.is_archived(now);
@@ -65,7 +65,7 @@ impl WorkflowRepository {
         }
         let _guard = self.lock.lock().map_err(lock_error)?;
         let _file_guard = self.lock_file()?;
-        let mut file = self.read()?;
+        let mut file = self.read_to_change()?;
         let Some(definition) = file.workflows.iter_mut().find(|item| item.name == name) else {
             return Ok(was_archived);
         };

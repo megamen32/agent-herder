@@ -19,7 +19,7 @@ fn release_sync_updates_an_unchanged_copy_and_keeps_schedule_state_and_back_rest
     let repository = WorkflowRepository::open(directory.path().join("owner.workflows.json")).unwrap();
     let saved = repository.save_source("daily", OLD, Some(0)).unwrap();
     repository.set_state("daily", "cursor", json!(7), false, None, None, None, "test").unwrap();
-    let mut file = repository.read().unwrap();
+    let mut file = repository.read_to_change().unwrap();
     file.automations[0].enabled = false;
     file.automations[0].next_fire_at_ms = None;
     repository.write(&file).unwrap();

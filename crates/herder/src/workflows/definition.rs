@@ -1,5 +1,6 @@
 use super::*;
 pub(super) mod file_format;
+pub(super) mod store_cache;
 mod repository;
 mod release_sync;
 #[cfg(test)]

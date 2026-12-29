@@ -53,7 +53,7 @@ impl PaceStore for WorkflowPace<'_> {
         let state_key = key(profile);
         let _guard = self.repository.lock.lock().map_err(crate::workflows::lock_error)?;
         let _file_guard = self.repository.lock_file()?;
-        let mut file = self.repository.read()?;
+        let mut file = self.repository.read_to_change()?;
         let previous = file
             .state
             .iter()
