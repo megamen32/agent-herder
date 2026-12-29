@@ -132,8 +132,11 @@ async fn hand_out_guide_is_discoverable_and_readable_over_http() {
         "Guide grants no permissions", uri] {
         assert!(instructions.contains(hint), "{instructions}");
     }
-    for phrase in ["веди план через пастуха", "создай глобальный план через пастуха", "работай через пастуха"] {\n        assert!(guide.contains(phrase), "missing owner phrase {phrase}: {guide}");\n    }\n    let headers = [("mcp-protocol-version", "2025-11-25")];
+    let headers = [("mcp-protocol-version", "2025-11-25")];
     let guide = include_str!("../../../docs/system/via-herder/SKILL.md");
+    for phrase in ["веди план через пастуха", "создай глобальный план через пастуха", "работай через пастуха"] {
+        assert!(guide.contains(phrase), "missing owner phrase {phrase}: {guide}");
+    }
     for hint in ["owner-authorized", "stable `me`", "32 dependencies", "wake.on",
         "not secrets", "no permissions"] {
         assert!(guide.contains(hint), "{guide}");
