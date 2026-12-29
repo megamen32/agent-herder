@@ -46,6 +46,9 @@ describe("статус индекса поиска", () => {
     expect(ragIndexNoticeRu({ status: "invalid_rate" })).toEqual({
       tone: "warning", text: "Индексация приостановлена: некорректный лимит запросов.",
     });
+    expect(ragIndexNoticeRu({ status: "elsewhere" })).toEqual({
+      tone: "status", text: "Индексирует другой процесс herder.",
+    });
   });
 });
 

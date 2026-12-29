@@ -249,11 +249,8 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         }
     }
     ownership.claim(&mut profiles)?;
-    let _rag_worker = if ownership.enabled() {
-        herder::rag::background::start(profile_paths.clone())
-    } else {
-        None
-    };
+    // The index worker has its own cross-process lock, not the adapter claim.
+    let _rag_worker = herder::rag::background::start(profile_paths.clone());
     let owner = profiles[0].owner.clone();
     if profiles.len() == 1 && watch.is_none() {
         if ownership.embedded_opencode() {
