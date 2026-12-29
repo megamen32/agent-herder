@@ -82,6 +82,14 @@ export function hostOutbox<T extends Address>(entries: readonly T[], hostId?: st
 
 export const canEditQueuedEntry=(entry:OutboxEntry)=>entry.mode==='queue'&&entry.status==='ready'&&!entry.jobId&&!entry.nativeTurnId;
 
+/** What the row of a message says when it did not get through; undefined = nothing to say. */
+export function queueTrouble(entry:Pick<OutboxEntry,'status'|'error'>):string|undefined{
+  if(entry.status==='unknown')return 'Дошло ли сообщение, неизвестно.';
+  if(entry.status!=='failed')return undefined;
+  if(entry.error?.includes('owner_sso_required'))return 'Не отправлено: писать в чаты может только владелец.';
+  return `Не отправлено: ${entry.error&&/[а-яё]/i.test(entry.error)?entry.error:'сервер не принял сообщение.'}`;
+}
+
 export function ComposerQueue({entries,busy,pending,canSteer,onSteer,onCancel,onEdit,onCheck,onRetry,onDismiss}:{
   entries:OutboxEntry[];busy:ReadonlySet<string>;pending:(id:string)=>boolean;canSteer:(entry:OutboxEntry)=>boolean;
   onSteer:(id:string)=>void;onCancel:(id:string)=>void;onEdit:(id:string)=>void;onCheck:(entry:OutboxEntry)=>void;onRetry:(id:string)=>void;onDismiss:(id:string)=>void;
@@ -98,6 +106,7 @@ export function ComposerQueue({entries,busy,pending,canSteer,onSteer,onCancel,on
       {canDeleteOutboxEntry(entry)&&<button type="button" className="composer-queue-action" disabled={busy.has(entry.inputId)} aria-label="Отменить сообщение очереди" title="Отменить" onClick={()=>onCancel(entry.inputId)}><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 5h12M8 5V3h4v2M6 5l1 12h6l1-12M9 8v6M11 8v6"/></svg></button>}
       <button type="button" className="composer-queue-action" aria-label="Подробнее о сообщении очереди" aria-expanded={expanded.has(entry.inputId)} title="Подробнее" onClick={()=>toggle(entry.inputId)}>···</button>
     </div>
+    {queueTrouble(entry)&&!expanded.has(entry.inputId)&&<p className="composer-queue-trouble" role="status">{queueTrouble(entry)}{entry.status==='unknown'?<button type="button" onClick={()=>onCheck(entry)}>Проверить</button>:entry.nonRetryable!==true&&<button type="button" onClick={()=>onRetry(entry.inputId)}>Повторить</button>}</p>}
     {expanded.has(entry.inputId)&&<div className="composer-queue-details">
       <small>{outboxStatusLabel(entry.status)}</small><p>{entry.text}</p>
       {entry.images?.map(image=><img src={image.url} alt={image.fileName} key={image.id}/>)}

@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { FleetClientError } from "../src/web-ui/fleet/client.js";
 import { creationModels } from "../src/web-ui/creation-models.js";
-import { creationPreset, projectName, availableHosts, creationHost, creationSummary, recentProjects, startFailure, whyNotStart } from '../src/web-ui/composer-queue.js';
+import { queueTrouble, creationPreset, projectName, availableHosts, creationHost, creationSummary, recentProjects, startFailure, whyNotStart } from '../src/web-ui/composer-queue.js';
 it('offers only live machines with creation and shows a human-readable preset',()=>{
   const host={hostId:'roomhacker-server-100',label:'local',state:'ready' as const,expiresAt:12,createHarnesses:['opencode' as const],fetchedAt:1,generation:null};
   expect(availableHosts([{...host,state:'offline'},{...host,expiresAt:10},{...host,createHarnesses:[]},host],10)).toEqual([host]);
@@ -74,5 +74,15 @@ describe("local session creation request", () => {
       });
     }
     expect(creationPayload({harness:"codex",cwd:" ",model:"m",serviceTier:"normal"},now,uuid)).toBeUndefined();
+  });
+});
+
+describe("a message that did not get through", () => {
+  it("says so in the row, in plain words", () => {
+    expect(queueTrouble({ status: "failed", error: "owner_sso_required" })).toBe("Не отправлено: писать в чаты может только владелец.");
+    expect(queueTrouble({ status: "failed", error: "сессия занята" })).toBe("Не отправлено: сессия занята");
+    expect(queueTrouble({ status: "failed", error: "HTTP 500" })).toBe("Не отправлено: сервер не принял сообщение.");
+    expect(queueTrouble({ status: "unknown" })).toBe("Дошло ли сообщение, неизвестно.");
+    expect(queueTrouble({ status: "delivered" })).toBeUndefined();
   });
 });
