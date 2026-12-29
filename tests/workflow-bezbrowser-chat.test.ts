@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import main, { after, attachments, call, controls, dense, fresh, listenUntil, opening, requested, said, sameView, utf8 } from "../crates/herder/workflows/bezbrowser-chat.js";
+import main, { after, attachments, call, controls, dense, fresh, listenUntil, opening, requested, said, sameView, seated, utf8 } from "../crates/herder/workflows/bezbrowser-chat.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -127,4 +127,17 @@ test("a second click waits for a new look at the page", async () => {
   await main({ browsers: ["b"], listenMs: 60000 });
   expect(calls.filter(c => c.name === "browser_locator")).toHaveLength(1);
   expect(calls.find(c => c.name === "deliver_message").args.message).toContain("1 more not done");
+});
+
+test("a conversation begun on an account no longer used goes on in a new chat on pro100", async () => {
+  const { calls, kept } = world(['{"actions":[],"reply":"ок"}']);
+  kept.set("chat:c1", { session: "old", account: "chatgpt-maha-srv", had: "x" });
+  expect(await main({ browsers: ["b"], listenMs: 60000 })).toEqual(["ок"]);
+  expect(calls.filter(c => c.name === "deliver_message")).toEqual([]);
+  expect(new Set(calls.filter(c => c.name === "session_create").map(c => c.args.instance_ref))).toEqual(new Set(["chatgpt-pro100-srv"]));
+});
+
+test("a kept chat counts only on an account in use", () => {
+  const kept = { session: "s", account: "a" };
+  expect([seated(kept, ["a"]), seated(kept, ["b"]), seated(null, ["a"])]).toEqual([kept, null, null]);
 });

@@ -144,6 +144,9 @@ async function look(f: Found, skip: number): Promise<Page | null> {
   return null;
 }
 
+// Pure: the chat kept for a conversation, unless its account is no longer among those to use.
+export const seated = (kept: Seat, accounts: string[]): Seat => kept && accounts.includes(kept.account) ? kept : null;
+
 // Sends one message to the ChatGPT chat of the conversation, opening it when there is none, and waits for the answer.
 async function talk(seat: Seat, accounts: string[], prompt: string, key: string): Promise<{ seat: Seat; answer: string }> {
   let at = seat;
@@ -182,8 +185,9 @@ async function serve(f: Found, args: Args): Promise<unknown> {
     for (let i = 0; offset !== null && i < 6; i++) { const part: any = await chat("get", { offset }); bytes += part.data; offset = part.nextOffset; }
     const request = requested(utf8(bytes), offset !== null);
     const seatKey = `chat:${f.conversationId}`, turns = args.turns ?? 12;
-    const accounts = args.accounts ?? ["chatgpt-pro100-srv", "chatgpt-maha-srv"];
-    let seat: Seat = await state.get(seatKey), page = await look(f, 0), skip = 0;
+    // Owner 29.12: Instant runs on pro100 only, never on maha.
+    const accounts = args.accounts ?? ["chatgpt-pro100-srv"];
+    let seat: Seat = seated(await state.get(seatKey), accounts), page = await look(f, 0), skip = 0;
     const attached = attachments(request.context);
     let prompt = opening(!seat, request.text, attached, page);
     for (let left = turns; left > 0; left--) {
