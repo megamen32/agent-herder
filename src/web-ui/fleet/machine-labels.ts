@@ -8,7 +8,7 @@ export const machineName = (host: Pick<FleetHost,'hostId'|'label'>): string => (
  'mac-mini-2012.lan':'Mac mini · 2012',
 } as Record<string,string>)[host.hostId] ?? host.label;
 
-export const machineStatus = (host: FleetHost): string => ({ready:'Доступна',offline:'Нет связи',unavailable:'Не отвечает',stale:'Нужна проверка'} as const)[host.state];
+export const machineStatus = (host: FleetHost): string => ({ready:'Доступна',metadata_only:'Только просмотр',offline:'Нет связи',unavailable:'Не отвечает',stale:'Нужна проверка'} as Record<string,string>)[host.state]??'';
 
 export const machineReason = (host: FleetHost): string => {
  const missing=host.unavailableInstances?.length?` Не отвечают агенты: ${host.unavailableInstances.join(', ')}.`:'';
