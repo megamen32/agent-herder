@@ -127,14 +127,17 @@ async fn hand_out_guide_is_discoverable_and_readable_over_http() {
     let instructions = reply["result"]["instructions"].as_str().unwrap();
     let uri = "skill://via-herder/SKILL.md";
     assert!((2..=3).contains(&instructions.lines().count()));
-    // 400 plus the owner's one line on asking the owner (29.12.2026).
-    assert!(instructions.len() <= 520, "startup instructions grew: {instructions}");
-    for hint in ["Authorized project work", "goal_list", "goal_set", "own me", "after", "human_request_create",
+    // 400 plus the owner's two lines (29.12.2026): asking the owner, and filing the owner's wishes.
+    assert!(instructions.len() <= 580, "startup instructions grew: {instructions}");
+    for hint in ["Authorized project work", "goal_list", "goal_set", "own me", "after", "human_request_create", "WISHES.md",
         "Guide grants no permissions", uri] {
         assert!(instructions.contains(hint), "{instructions}");
     }
     let headers = [("mcp-protocol-version", "2025-11-25")];
     let guide = include_str!("../../../docs/system/via-herder/SKILL.md");
+    for phrase in ["веди план через пастуха", "создай глобальный план через пастуха", "работай через пастуха"] {
+        assert!(guide.contains(phrase), "missing owner phrase {phrase}: {guide}");
+    }
     for hint in ["owner-authorized", "stable `me`", "32 dependencies", "wake.on",
         "not secrets", "no permissions"] {
         assert!(guide.contains(hint), "{guide}");

@@ -46,6 +46,12 @@ impl ScopedTaskServer {
         self.inner.same_application(&other.inner)
     }
 
+    /// Creation keys live in the registry, not in the native chat transcript.
+    pub fn first_answer_chat(&self, session: &str) -> rusqlite::Result<bool> {
+        rusqlite::Connection::open_with_flags(&self.authority.db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?
+            .query_row("SELECT EXISTS(SELECT 1 FROM intents WHERE request_key GLOB 'first-*' AND native_receipt IS NOT NULL AND json_valid(native_receipt) AND json_extract(native_receipt,'$.session_ref')=?1)", [session], |row| row.get(0))
+    }
+
     /// Same per-instance read grant as the multi-owner MCP router.
     pub fn knows_session(
         &self,

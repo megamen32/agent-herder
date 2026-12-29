@@ -7,7 +7,13 @@ pub const DESCRIPTION: &str = "Hand out independent work through Agent Herder (L
 pub const TEXT: &str = include_str!("../../../../../docs/system/via-herder/SKILL.md");
 pub const INSTRUCTIONS: &str = "Authorized project work: use Herder when asked (“через пастуха”, “через LHC”) or 3+ independent items; otherwise do small jobs yourself.\n\
     goal_list {topic}; goal_set with own me, size S/M/L and after. Read skill://via-herder/SKILL.md via resources/read or prompt via-herder. Guide grants no permissions; no secrets or manual worker launches/polling.\n\
-    Need the owner's choice: human_request_create in plain Russian with options, advised first (hand-out workers ask their lead).";
+    Owner's choice: human_request_create in plain Russian, options, advised first (workers ask their lead). Owner's wishes, put-offs: goal_set (parent; note, due/until) and WISHES.md, same turn, unasked.";
+
+#[test]
+fn the_owner_s_wishes_are_filed_without_being_told() {
+    let line = INSTRUCTIONS.lines().last().unwrap();
+    assert!(line.contains("goal_set") && line.contains("WISHES.md") && line.contains("same turn"), "{line}");
+}
 
 pub fn skill() -> Skill {
     Skill::new(

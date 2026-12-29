@@ -98,7 +98,8 @@ fn pull_fact(url: &str, answer: &Value) -> Value {
         match check_result(check) {
             Some("SUCCESS") => passed += 1,
             Some("NEUTRAL" | "SKIPPED") => (),
-            None | Some("PENDING" | "EXPECTED") => pending.push(name),
+            // Whoever cancelled the run (a batch, a newer push) decides about it; it says nothing about the code.
+            None | Some("PENDING" | "EXPECTED" | "CANCELLED") => pending.push(name),
             Some(_) => failed.push(json!({"name": name, "detailsUrl": check["detailsUrl"].as_str().or(check["targetUrl"].as_str())})),
         }
     }
@@ -268,10 +269,10 @@ fi
     fn checks_are_told_apart() {
         let answer = json!({"state": "OPEN", "isDraft": false, "headRefName": "f", "mergeable": "MERGEABLE", "statusCheckRollup": [
             {"name": "unit", "conclusion": "SUCCESS"}, {"name": "e2e", "conclusion": "FAILURE"},
-            {"name": "lint", "conclusion": "", "status": "IN_PROGRESS"}, {"context": "legacy", "state": "ERROR"}, {"name": "skip", "conclusion": "SKIPPED"},
+            {"name": "lint", "conclusion": "", "status": "IN_PROGRESS"}, {"name": "parked", "conclusion": "CANCELLED"}, {"context": "legacy", "state": "ERROR"}, {"name": "skip", "conclusion": "SKIPPED"},
         ]});
         let fact = pull_fact("u", &answer);
-        assert_eq!(leader_fact("u", Ok(fact))["checks"], json!({"passed": 1, "failed": ["e2e", "legacy"], "pending": ["lint"]}));
+        assert_eq!(leader_fact("u", Ok(fact))["checks"], json!({"passed": 1, "failed": ["e2e", "legacy"], "pending": ["lint", "parked"]}));
         assert_eq!(leader_fact("u", Err("offline".into())), json!({"url": "u", "state": "unknown"}));
     }
 
