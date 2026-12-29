@@ -298,7 +298,7 @@ async fn legacy_initialize_handshake_negotiates_a_revision_and_serves_without_in
         .unwrap_or_default();
     assert!(
         [
-            "discover_nodes",
+            "discover_instances",
             "session_list",
             "session_create",
             "deliver_message"
