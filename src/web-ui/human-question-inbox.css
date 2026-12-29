@@ -19,3 +19,6 @@
   .question-options button, .question-card form > button, .question-inbox-head button { min-height:48px; width:100%; justify-content:center; }
   .question-card textarea { min-height:7rem; }
 }
+
+.question-field .claude-choice { display:flex; align-items:flex-start; gap:.5rem; padding:.2rem 0; }
+.question-field .claude-choice input { flex:0 0 auto; width:auto; margin-top:.2rem; }

@@ -1,6 +1,6 @@
 import * as React from "react";
 import { HumanQuestionPush } from "./human-question-push.js";
-import { codexFields, codexQuestionAnswer, codexResolution, pendingQuestions, questionAnswer, questionText, type HumanQuestion } from "./human-question-inbox-model.mjs";
+import { claudeFields, claudeSelection, claudeQuestionAnswer, claudeResolution, codexFields, codexQuestionAnswer, codexResolution, pendingQuestions, questionAnswer, questionText, type HumanQuestion } from "./human-question-inbox-model.mjs";
 import { sessionAddress } from "./session-sidebar.js";
 import "./human-question-inbox.css";
 
@@ -23,6 +23,7 @@ export function HumanQuestionInbox({request}: {request: Request}) {
   const [loading,setLoading] = React.useState(true);
   const [error,setError] = React.useState("");
   const [answers,setAnswers] = React.useState<Record<string,string>>({});
+  const [claudeAnswers,setClaudeAnswers] = React.useState<Record<string,Record<string,string[]>>>({});
   const [nativeAnswers,setNativeAnswers] = React.useState<Record<string,Record<string,string>>>({});
   const [uncertain,setUncertain] = React.useState<Record<string,boolean>>({});
   const [feedback,setFeedback] = React.useState<Record<string,string>>({});
@@ -97,6 +98,32 @@ export function HumanQuestionInbox({request}: {request: Request}) {
       inFlight.current.delete(q.id);
     }
   };
+  const answerClaude = async (q:HumanQuestion) => {
+    const payload=claudeQuestionAnswer(q,claudeAnswers[q.id]??{});
+    if (!payload || inFlight.current.has(q.id) || error || uncertain[q.id]) return;
+    inFlight.current.add(q.id);setSending(old=>({...old,[q.id]:true}));
+    try {
+      const result=await request("/api/human-questions/claude-answer",{method:"POST",body:JSON.stringify(payload)});
+      if (alive.current) {
+        const resolved=claudeResolution(result)==="resolved";
+        // Never submit the same native card again, including if a stale
+        // poll still shows it after the provider's confirmed receipt.
+        setUncertain(old=>({...old,[q.id]:true}));
+        setFeedback(old=>({...old,[q.id]:resolved
+          ? "Claude подтвердил закрытие вопроса."
+          : "Ответ отправлен, но Claude ещё не подтвердил его. Проверьте исходную сессию."}));
+      }
+    } catch {
+      if (alive.current) {
+        setUncertain(old=>({...old,[q.id]:true}));
+        setFeedback(old=>({...old,[q.id]:"Ответ не подтверждён. Проверьте исходную сессию; повторная отправка отключена."}));
+      }
+    } finally {
+      if (alive.current) {await refresh();setSending(old=>({...old,[q.id]:false}));}
+      inFlight.current.delete(q.id);
+    }
+  };
+
   return <div className="question-inbox">
     <HumanQuestionPush request={request} />
     <div className="question-inbox-head"><strong>{loading ? "Загрузка…" : `Ожидают решения: ${rows.length}`}</strong>
@@ -113,10 +140,11 @@ export function HumanQuestionInbox({request}: {request: Request}) {
         ? window.location.pathname+sessionAddress(session.harness+":"+session.nativeSessionId,session.hostId) : undefined;
       const allowed=questionAnswer(q,"проверка")!==null;
       const fields=codexFields(q);
+      const claude=claudeFields(q);
       const nativeAllowed=fields.length>0&&!q.read_only;
       const nativeDisabled=!!sending[q.id]||!!error||!!uncertain[q.id];
       return <article className={`question-card${selected===q.id?" question-selected":""}`} id={"question-"+q.id} key={q.id}>
-        <div className="question-source">{q.source==="workflow"?"Процесс":q.source==="codex"?"Codex":"Запрос агента"}{session ? ` · ${session.harness} · ${session.hostId}` : ""}</div>
+        <div className="question-source">{q.source==="workflow"?"Процесс":q.source==="codex"?"Codex":q.source==="claude"?"Claude":"Запрос агента"}{session ? ` · ${session.harness} · ${session.hostId}` : ""}</div>
         {!fields.length && <p className="question-text">{questionText(q)}</p>}
         {link && <a className="quiet-button" href={link}>Открыть исходную сессию</a>}
         {allowed ? <form onSubmit={event=>{event.preventDefault();void answer(q);}}>
@@ -142,6 +170,25 @@ export function HumanQuestionInbox({request}: {request: Request}) {
           })}
           <button type="submit" className="quiet-button" disabled={nativeDisabled||!codexQuestionAnswer(q,nativeAnswers[q.id]??{})}>
             {sending[q.id]?"Отправляем…":"Ответить в Codex"}</button>
+        </form> : claude.length>0 ? <form onSubmit={event=>{event.preventDefault();void answerClaude(q);}}>
+          {claude.map(field=>{
+            const values=claudeAnswers[q.id]?.[field.id]??[];
+            return <fieldset key={field.id} className="question-field" disabled={nativeDisabled}>
+              <legend>{field.question}</legend>
+              {field.options.map((option,index)=><label className="claude-choice" key={index}>
+                <input type={field.multi_select?"checkbox":"radio"} name={q.id+":"+field.id}
+                  checked={values.includes(option)} disabled={nativeDisabled}
+                  onChange={event=>{
+                    const checked=event.target.checked;
+                    setClaudeAnswers(old=>({...old,[q.id]:{...old[q.id],
+                      [field.id]:claudeSelection(field,old[q.id]?.[field.id]??[],option,checked)}}));
+                  }}/>
+                {option}
+              </label>)}
+            </fieldset>;
+          })}
+          <button type="submit" className="quiet-button" disabled={nativeDisabled||!claudeQuestionAnswer(q,claudeAnswers[q.id]??{})}>
+            {sending[q.id]?"Отправляем…":"Ответить в Claude"}</button>
         </form> : <p>Ответьте через исходную сессию. Этот тип запроса здесь не отправляется.</p>}
         {feedback[q.id] && <p role="status">{feedback[q.id]}</p>}
       </article>;
