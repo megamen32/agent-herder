@@ -80,16 +80,16 @@ test("stop after two repairs", async () => {
   expect(answer).toMatchObject({ outcome: "not_done", result: expect.stringContaining(failure), again: 2 });
 });
 
-test("three consecutive read failures leave the item done", async () => {
+test("three consecutive read failures leave the item unfinished", async () => {
   const { answer, git } = await follow([new Error("offline"), empty, new Error("offline"), new Error("not found"), new Error("HTTP 403")]);
   expect(git).toHaveBeenCalledTimes(5);
-  expect(answer).toMatchObject({ outcome: "done", result: expect.stringContaining("checks were not followed: HTTP 403") });
+  expect(answer).toMatchObject({ outcome: "not_done", result: expect.stringContaining("checks were not followed: HTTP 403") });
 });
 
-test("pending checks time out after 90 minutes", async () => {
+test("pending checks time out after 90 minutes without closing the item", async () => {
   const { answer, sleep } = await follow(Array(30).fill({ state: "OPEN", checks: { ...bad.checks, pending: ["lint"] } }));
   expect(sleep.mock.calls.reduce((sum, [ms]) => sum + ms, 0)).toBe(5400000);
-  expect(answer.result).toContain("checks were not followed: 90 minutes");
+  expect(answer).toMatchObject({ outcome: "not_done", result: expect.stringContaining("checks were not followed: 90 minutes") });
 });
 
 test("without a PR the original answer passes straight through", async () => {
