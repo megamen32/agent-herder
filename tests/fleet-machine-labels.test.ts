@@ -21,7 +21,8 @@ describe('machine selection explanations',()=>{
  });
  it('separates unavailable agent from live computer and expired proof',()=>{
   expect(machineReason(host({reason:'direct_peer_unavailable'}))).toContain('Сама машина может продолжать работать');
-  expect(machineStatus(host({state:'stale'}))).toBe('Нужна проверка');
+   expect(machineStatus(host({state:'stale'}))).toBe('Нужна проверка');
+   expect(machineStatus(host({state:'metadata_only' as FleetHost['state']}))).toBe('Только просмотр');
   expect(machineReason(host({reason:'metadata_expired'}))).toContain('Срок свежих данных истёк');
   expect(machineReason(host({reason:'metadata_expired'}))).not.toContain('машина выключена');
  });
