@@ -239,6 +239,35 @@ fn pools(
 }
 
 #[test]
+fn a_fresh_limit_file_gives_the_pinned_account_its_week() {
+    use crate::adapters::limit_files::{accounts as file_accounts, join};
+    let now = 1_798_515_306_077;
+    let file = |observed_ms: i64| json!({"observed_ms": observed_ms, "provider": "codex",
+        "accounts": [{"id": "pro100", "plan_type": "prolite", "windows": [{"window": "weekly",
+            "limit_window_seconds": 604800, "used_percent": 4, "reset_at": 1_799_105_201, "observed_ms": observed_ms}]}]});
+    let plan = json!({"provider": "codex", "plan_type": "pro", "backend_id": "main", "state": "reported",
+        "used_percent": 30, "windows": [{"window": "primary_window", "limit_window_seconds": 604800,
+            "used_percent": 30, "reset_at": 1_799_000_000}]});
+    let routes = inputs::Routes::with_config(
+        json!({"providers": {"opencodex": {"models": {"astra": {"modelID": "p100/gpt-6-astra"}}}}}));
+    let mut settings = WorkerModels::default();
+    settings.accounts = serde_json::from_value(json!({"pro100": {"opencodex": "p100"}})).unwrap();
+    settings.account_plans = serde_json::from_value(json!({"pro100": "prolite"})).unwrap();
+    let week_left = |plan: &Value| {
+        let route = routes.reachable(plan, "opencodex/astra", &BTreeMap::new(), &settings);
+        pools(&route, &settings, &BTreeMap::new()).1["pro100"]["weekLeft"].as_f64()
+    };
+    let (_, rows) = file_accounts(&file(now - 60_000), now).unwrap();
+    let joined = join(plan.clone(), &rows);
+    assert_eq!(joined["used_percent"], plan["used_percent"]);
+    assert_eq!(week_left(&joined), Some(96.));
+    // Older than ten minutes, or from the future: nothing is added.
+    assert!(file_accounts(&file(now - 11 * 60_000), now).is_err());
+    assert!(file_accounts(&file(now + 3_600_000), now).is_err());
+    assert_eq!(week_left(&plan), None);
+}
+
+#[test]
 fn an_account_stays_known_when_its_limits_cannot_be_read() {
     let refused = json!({"backend_id":"side","error_class":"auth","windows":[]});
     let window = json!([{"window":"weekly","used_percent":20}]);
