@@ -5,7 +5,7 @@ import test from "node:test";
 
 const html = readFileSync(new URL("../crates/herder/src/mcp/transport/progress.html", import.meta.url), "utf8");
 const pure = html.split("/* pure:start")[1].split("/* pure:end */")[0].replace(/^[^\n]*\n/, "");
-const page = new Function(`${pure};return{view,headline,doneToday,plural,ago,hostsOf,dataOf,once}`)();
+const page = new Function(`${pure};return{view,headline,doneToday,plural,ago,hostsOf,dataOf,once,about}`)();
 
 const now = Date.parse("2026-12-28T18:00:00Z");
 const at = "2026-12-28T17:30:00Z";
@@ -81,4 +81,9 @@ test("Russian titles replace the worker text on the board, old items keep their 
     [["new", "t", "Починить доску", ""], ["old", "t", undefined, "Old goal"]]);
   const done = page.doneToday([{ ...titled, state: "done" }, { ...legacy, state: "done" }], now - 864e5);
   assert.deepEqual(done.map(r => [r.title, r.what]), [["Починить доску", ""], [undefined, "Old goal"]]);
+});
+
+test("beside a question stands no English text written for the workers", () => {
+  assert.equal(page.about({ topic: "t", id: "pr-54", what: "PR #54 no longer merges", age: "6 ч" }), "t · pr-54 · ждёт 6 ч");
+  assert.equal(page.about({ topic: "t", id: "voice", what: "Проверить голос", age: "1 ч" }), "t · ждёт 1 ч");
 });

@@ -44,3 +44,5 @@
 .log-warning-summary { margin:0; }
 .logs-console-footer { display:flex; flex-wrap:wrap; gap:var(--space-3); color:var(--muted); font-size:var(--text-xs); }
 @media(max-width:600px) { .logs-console-controls .field { min-width:0; flex:1 1 95px; } .logs-console-controls .log-search { flex:1 1 100%; } .logs-console-controls>.btn { flex:none; } .log-row summary { grid-template-columns:8ch max-content minmax(0,1fr); } .log-message { grid-column:2/-1; } .logs-summary { overflow:auto; } }
+.log-stopped { margin-bottom: var(--space-3); }
+.log-stopped .section-title:last-child { margin-top: var(--space-4); }

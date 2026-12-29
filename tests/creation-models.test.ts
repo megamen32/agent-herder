@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
+import { FleetClientError } from "../src/web-ui/fleet/client.js";
 import { creationModels } from "../src/web-ui/creation-models.js";
-import { creationPreset, projectName, availableHosts, creationHost, creationSummary, recentProjects, whyNotStart } from '../src/web-ui/composer-queue.js';
+import { creationPreset, projectName, availableHosts, creationHost, creationSummary, recentProjects, startFailure, whyNotStart } from '../src/web-ui/composer-queue.js';
 it('offers only live machines with creation and shows a human-readable preset',()=>{
   const host={hostId:'roomhacker-server-100',label:'local',state:'ready' as const,expiresAt:12,createHarnesses:['opencode' as const],fetchedAt:1,generation:null};
   expect(availableHosts([{...host,state:'offline'},{...host,expiresAt:10},{...host,createHarnesses:[]},host],10)).toEqual([host]);
@@ -30,13 +31,17 @@ it('offers the real folders of one machine, the last used first, without scratch
   expect(recentProjects([{cwd:'/home/me/site'}],'b','a')).toEqual([]);
 });
 it('says beside a grey button what is still missing, one thing at a time',()=>{
-  const ready={loading:false,host:true,cwd:'/work/a',task:'x',busy:false,locked:false};
+  const ready={loading:false,host:true,cwd:'/work/a',task:'x',busy:false};
   expect(whyNotStart(ready)).toBeUndefined();
   expect(whyNotStart({...ready,cwd:'',task:''})).toContain('Выберите проект');
   expect(whyNotStart({...ready,task:'  '})).toBe('Напишите, что нужно сделать.');
   expect(whyNotStart({...ready,host:false,loading:true})).toBe('Ищу свободного агента…');
   expect(whyNotStart({...ready,host:false})).toBeUndefined();
   expect(whyNotStart({...ready,cwd:'',busy:true})).toBeUndefined();
+});
+it('tells a refused start from an answer that never came, and never asks to copy the text',()=>{
+  expect(startFailure(new FleetClientError('forbidden',403))).toMatch(/^Чат не создан, задача не начата\./);
+  for(const problem of [new FleetClientError('x',502),new TypeError('Failed to fetch')]) expect(startFailure(problem)).toMatch(/^Ответ не пришёл, задача не отправлена\./);
 });
 describe("native new-session model choices", () => {
   it("offers the required ZCode reasoning selection instead of its rejected alias", () => {

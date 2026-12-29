@@ -12,7 +12,8 @@ import {sessionKey as keyOf} from './session-list.js';
 import type {HerderSession} from './session-activity-panel.js';
 import type {HarnessCapabilities,SessionMessageView} from '../types/index.js';
 import './composer-queue.css';
-import {createFleetClient} from './fleet/client.js';
+import {createFleetClient, FleetClientError} from './fleet/client.js';
+import {readProblem} from './codex-navigation.js';
 import {machineName} from './session-sidebar.js';
 import {filterKnownProjectPaths} from './projects-settings.js';
 import type {FleetHost, FleetHarness} from '../mesh/fleet-contract.js';
@@ -390,13 +391,17 @@ export const creationHost = (hosts:FleetHost[],{picked,saved,fallback}:{picked?:
   [picked,saved,fallback].map(id=>hosts.find(h=>h.hostId===id)).find(Boolean) ?? hosts[0];
 export const creationSummary = (host:FleetHost,agent:FleetHarness,cwd:string) =>
   `${agentNames[agent]} · ${machineName(host.hostId,host.label)} · ${projectName(cwd)||'проект не выбран'}`;
+/** What a failed start means. The task goes out only into a created chat, so trying again never sends it twice. */
+export const startFailure = (error:unknown) => error instanceof FleetClientError && error.status>=400 && error.status<500
+  ? ['Чат не создан, задача не начата.',readProblem(error),'Текст сохранён здесь.'].filter(Boolean).join(' ')
+  : 'Ответ не пришёл, задача не отправлена. Текст сохранён здесь. В списке мог остаться пустой чат.';
 type ChatFolder = {cwd?:string|null; hostId?:string|null};
 /** Real project folders of one machine, the one worked in last first. A chat without a machine belongs to the local one. */
 export const recentProjects = (chats:readonly ChatFolder[],hostId:string,localHostId:string) =>
   [...new Set(filterKnownProjectPaths(chats.filter(chat=>(chat.hostId||localHostId)===hostId).map(chat=>(chat.cwd??'').replace(/(.)\/+$/,'$1'))))];
 /** Why «Начать» is grey, in words that say what to do. Nothing while it can be pressed. */
-export function whyNotStart(state:{loading:boolean;host:boolean;cwd:string;task:string;busy:boolean;locked:boolean}):string|undefined {
-  if(state.busy || state.locked) return undefined;
+export function whyNotStart(state:{loading:boolean;host:boolean;cwd:string;task:string;busy:boolean}):string|undefined {
+  if(state.busy) return undefined;
   if(!state.host) return state.loading ? 'Ищу свободного агента…' : undefined;
   if(!state.cwd.startsWith('/')) return 'Выберите проект: это папка, в которой агент будет работать.';
   return state.task.trim() ? undefined : 'Напишите, что нужно сделать.';
@@ -429,7 +434,7 @@ export function useCreateSession(api:CreationApi) {
   const [tier,setTier]=React.useState<Choice['serviceTier']>('normal');
   const [busy,setBusy]=React.useState(false);
   const [error,setError]=React.useState('');
-  const [locked,setLocked]=React.useState(false);
+  const [failed,setFailed]=React.useState(false);
   const gate=React.useRef(false), generation=React.useRef(0), edited=React.useRef(false);
   const chats=React.useRef<readonly ChatFolder[]>([]), local=React.useRef('');
   const chooseAgent=(id:FleetHarness, saved?:Choice)=>{
@@ -443,10 +448,10 @@ export function useCreateSession(api:CreationApi) {
     if(preset.harness) chooseAgent(preset.harness,saved);
   };
   const prepare=async(rows:readonly ChatFolder[],preferred?:string,folder?:string)=>{
-    if(locked || gate.current) return;
+    if(gate.current) return;
     const run=++generation.current;
     edited.current=false;
-    setError(''); setHost(undefined); setHosts([]); setAgent(undefined); chats.current=rows;
+    setError(''); setFailed(false); setHost(undefined); setHosts([]); setAgent(undefined); chats.current=rows;
     try {
       const [info,page]=await Promise.all([fleet.hosts(AbortSignal.timeout(10000),true),
         api<{sessions:ChatFolder[]}>('/api/fleet/chats?scope=all&limit=500',{signal:AbortSignal.timeout(10000)}).catch(()=>undefined)]);
@@ -487,7 +492,7 @@ export function useCreateSession(api:CreationApi) {
   const suggestions=query===undefined?[]:query.startsWith('/')?dirs:projects.map(path=>({path,name:projectName(path)}))
     .filter(p=>p.name.toLowerCase().includes(query.toLowerCase()));
   const pick=(path:string)=>{edited.current=true;setQuery(undefined);setCwd(path);};
-  const canStart=!!(host && agent && cwd.startsWith('/') && task.trim() && !busy && !locked);
+  const canStart=!!(host && agent && cwd.startsWith('/') && task.trim() && !busy);
   const createNewSession=async(open:(agent:string,id:string,host:string,task:string)=>void)=>{
     if(!canStart || !host || !agent)return;
     await runAutomationWrite(gate,async()=>{
@@ -495,25 +500,25 @@ export function useCreateSession(api:CreationApi) {
       const choice={hostId,harness:agent,cwd,model,serviceTier:tier};
       const payload=creationPayload(choice,new Date().toISOString(),inputId);
       if(!payload)return;
-      setBusy(true);setError('');
+      setBusy(true);setError('');setFailed(false);
       try {
         const receipt=await fleet.create({...payload,harness:agent,hostId,inputId});
-        if(receipt.state==='not_attempted'){setError('Чат не создан. Проверьте агента и проект и попробуйте снова.');return;}
+        if(receipt.state==='not_attempted'){setFailed(true);setError('Чат не создан, задача не начата. Выберите другого агента или проект и попробуйте ещё раз.');return;}
         const a=receipt.address;
         if(receipt.state!=='created'||receipt.inputId!==inputId||a?.hostId!==hostId||a.harness!==agent||!a.nativeSessionId)throw new Error();
         if(edited.current){
           try {localStorage.setItem(preferenceKey,JSON.stringify(choice));} catch { /* Preferences are optional. */ }
         }
         setTask('');setShowCreateSession(false);open(agent,a.nativeSessionId,hostId,task);
-      } catch {
-        setLocked(true);
-        setError('Ответ не получен. Скопируйте задачу и проверьте список чатов.');
+      } catch(problem) {
+        setFailed(true);
+        setError(startFailure(problem));
       } finally {setBusy(false);}
     });
   };
-  const reason=whyNotStart({loading:!error,host:!!(host&&agent),cwd,task,busy,locked});
+  const reason=whyNotStart({loading:!error,host:!!(host&&agent),cwd,task,busy});
   return {reason,showCreateSession,setShowCreateSession,prepare,createNewSession,task,setTask,host,hosts,chooseHost,agent,chooseAgent,
-    cwd,query,setQuery,setCwd,pick,suggestions,models,model,setModel,tier,setTier,busy,error,canStart,locked,setLocked,edited};
+    cwd,query,setQuery,setCwd,pick,suggestions,models,model,setModel,tier,setTier,busy,error,canStart,failed,edited};
 }
 
 function NewChat({creation:c}:{creation:ReturnType<typeof useCreateSession>}) {
@@ -526,12 +531,12 @@ function NewChat({creation:c}:{creation:ReturnType<typeof useCreateSession>}) {
   const openProjects=()=>{if(c.query===undefined)c.setQuery('');};
   return <div className="composer-create-panel">
     <textarea className="composer-create-task" autoFocus aria-label="Что нужно сделать?" placeholder="Что нужно сделать?" value={c.task} readOnly={c.busy} onChange={e=>c.setTask(e.target.value)}/>
-    <div className="composer-create-actions"><button type="submit" className="btn main composer-create-submit" disabled={!c.canStart}>{c.busy?'Начинаю…':'Начать'}</button>
-      <button type="button" className="btn" disabled={c.busy} onClick={()=>{c.setLocked(false);c.setShowCreateSession(false);}}>Отмена</button>
+    <div className="composer-create-actions"><button type="submit" className="btn main composer-create-submit" disabled={!c.canStart}>{c.busy?'Начинаю…':c.failed?'Попробовать ещё раз':'Начать'}</button>
+      <button type="button" className="btn" disabled={c.busy} onClick={()=>c.setShowCreateSession(false)}>Отмена</button>
       {c.reason && <span className="composer-create-reason" role="status">{c.reason}</span>}</div>
     {c.error && <div className="notice bad" role="alert">{c.error}</div>}
     {host && agent && <><div className="hint">{creationSummary(host,agent,cwd)} <button type="button" className="quiet-button" aria-expanded={expanded} onClick={()=>toggle(!expanded)}>{expanded?'Скрыть настройки':'Изменить'}</button></div>
-    {expanded && <fieldset className="composer-create-row" disabled={c.busy||c.locked} onChange={()=>{c.edited.current=true;}}>
+    {expanded && <fieldset className="composer-create-row" disabled={c.busy} onChange={()=>{c.edited.current=true;}}>
       <div className="cwd-picker" onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget))c.setQuery(undefined);}}>
         <label className="field">Проект<input value={c.query??projectName(cwd)} placeholder="Название или путь" autoComplete="off" onFocus={openProjects} onClick={openProjects} onChange={e=>{const value=e.target.value;c.setQuery(value);c.setCwd(value.startsWith('/')?value:'');}}/></label>
         {(!c.suggestions.length || !cwd) && <div className="hint">{cwd || 'Папка, в которой агент будет работать.'}</div>}

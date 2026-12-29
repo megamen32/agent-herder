@@ -74,6 +74,7 @@ const triggerText = ({trigger}:WorkflowAutomation) => trigger.kind==='cron' ? sc
 export const runReason = (error?:string) => {
   if (/trusted policy/.test(error ?? '')) return 'Команда отклонена: проверьте параметры запуска';
   if (/owner exited/.test(error ?? '')) return 'Исполнитель завершил работу раньше времени';
+  if (/effect_unconfirmed|requires reconciliation/.test(error ?? '')) return 'Связь оборвалась посреди шага, чем он закончился, неизвестно';
   if (/timeout|timed out/i.test(error ?? '')) return 'Время ожидания истекло';
   return error && /^[А-Яа-яЁё ,.!?]+$/.test(error) ? error : 'Не удалось завершить процесс';
 };

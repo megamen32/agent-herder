@@ -5,7 +5,7 @@ import {
   chipFields, filterEvents, formatLogTime, inferLevel, levelClass, lineToRow, logFacets, mergeEvents, messageTemplate,
   normalizeComponent, parseKeyValues, parseMessage, splitOutcome, readLogWindow, responseRows, sessionRefs, summarizePatterns, tailWindow, toEvent,
   LogsConsole, type LogFilter, type LogLevel, type LogRow,
-  humanLogText, warningSummary,
+  humanLogText, stoppedToday, warningSummary,
 } from "../src/web-ui/logs-console.js";
 
 const base: LogRow = { time: "2026-12-15T22:35:00+00:00", last_time: "2026-12-15T22:35:00+00:00", level: "info", priority: 6, pid: 7, target: "herder-http", unit: "agent-herder.service", message: "", count: 1 };
@@ -220,6 +220,16 @@ describe("readLogWindow", () => {
       expect(calls).toBe(1);
     }
   });
+});
+
+it("says what stopped within a day, one row per process and reason, the latest first", () => {
+  const now = 1_800_000_000_000, hour = 3_600_000;
+  const run = (id: string, workflow: string, ago: number, state = "failed", error = "timed out") => ({ id, state, error, updated_at_ms: now - ago * hour, metadata: { workflow } });
+  const rows = stoppedToday([run("a", "daily-check", 5), run("b", "daily-check", 2), run("b", "daily-check", 2), run("c", "ci-repair", 1, "interrupted"),
+    run("d", "daily-check", 30), run("e", "daily-check", 1, "completed")], now);
+  expect(rows.map((row) => [row.title, row.count, row.lastMs])).toEqual([["Исправление ошибок сборки", 1, now - hour], ["Ежедневная проверка", 2, now - 2 * hour]]);
+  expect(rows[0]!.reason).toBe("Время ожидания истекло");
+  expect(stoppedToday([], now)).toEqual([]);
 });
 
 it("renders the logs inside the ordinary screen", () => {
