@@ -141,23 +141,34 @@ pub(super) fn cyclic<T: Eq + std::hash::Hash>(root: &T, parents: &std::collectio
     false
 }
 
-pub(super) fn callback_parent_route(
+/// The parent as this owner already has it bound: a store read, no adapter call.
+pub(super) fn bound_parent_route(
     binding: &BoundOwner,
     parent: &herder::mcp::catalog::DeliveryPeer,
-    runtime: &tokio::runtime::Handle,
 ) -> Result<(herder::domain::address::SessionRef, SessionAddress), &'static str> {
     if parent.host_id != binding.instance.node.0
         || !harness_serves(&binding.harness, &parent.harness)
     {
         return Err("parent_profile_mismatch");
     }
-    if let Ok((reference, address, _)) = authorize_reference(
+    authorize_reference(
         &binding.identity,
         &binding.policy,
         &binding.instance,
         &parent.native_session_id,
-    ) {
-        return Ok((reference, address));
+    )
+    .map(|(reference, address, _)| (reference, address))
+}
+
+pub(super) fn callback_parent_route(
+    binding: &BoundOwner,
+    parent: &herder::mcp::catalog::DeliveryPeer,
+    runtime: &tokio::runtime::Handle,
+) -> Result<(herder::domain::address::SessionRef, SessionAddress), &'static str> {
+    match bound_parent_route(binding, parent) {
+        Err("parent_profile_mismatch") => return Err("parent_profile_mismatch"),
+        Ok(route) => return Ok(route),
+        Err(_) => {}
     }
 
     let digest = Sha256::digest(parent.native_session_id.as_bytes())
