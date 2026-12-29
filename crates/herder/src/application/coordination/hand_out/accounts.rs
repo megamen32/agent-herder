@@ -161,6 +161,17 @@ mod tests {
         assert_eq!(slots.fitting(places(&["@dot", "q/c"])), None);
     }
 
+    #[test]
+    fn queued_pr_checks_do_not_consume_a_slot() {
+        let run = json!({"dispatch":{
+            "queued":{"hand_out_item":["a","queued"],"model":"p/b","dispatched_at":9,"awaiting_receipt":false},
+            "running":{"hand_out_item":["a","running"],"model":"p/b","dispatched_at":10,"awaiting_receipt":true}
+        }});
+        let items = current(std::iter::once(&run));
+        assert_eq!(items.len(), 1, "queued checks must not count as current work");
+        assert!(items.contains_key(&("a", "running")));
+    }
+
     fn places(names: &[&str]) -> Vec<Place> {
         let place = |name: &&str| match name.strip_prefix('@') {
             Some(member) => Place { instance: String::new(), model: None, members: vec![member.into()] },
