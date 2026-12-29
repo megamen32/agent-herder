@@ -228,7 +228,7 @@ pub fn ranked(mut models: WorkerModels, limits: &serde_json::Value, now: i64) ->
     const RESERVE_PERCENT: f64 = 70.;
     let sort = |sizes: &mut Lists, alias: Option<&str>| {
         let limit_for = |name: &String| {
-            let Some(model) = models.places.get(name).and_then(|p| p.model.as_deref()) else { return (0_u8, f64::NEG_INFINITY, None) };
+            let Some(model) = models.places.get(name).and_then(|p| p.model.as_deref()) else { return (1_u8, 0., None) };
             let limit = &limits[account_model(&models.accounts, alias, model)];
             let Some(left) = limit["remainingPercent"].as_f64() else { return (1, 0., None) };
             if left <= 0.0 { return (0, 0., None); }
