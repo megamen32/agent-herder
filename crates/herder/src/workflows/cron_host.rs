@@ -60,7 +60,7 @@ impl WorkflowRepository {
     ) -> io::Result<()> {
         let _guard = self.lock.lock().map_err(lock_error)?;
         let _file_guard = self.lock_file()?;
-        let mut file = self.read()?;
+        let mut file = self.read_to_change()?;
         let scheduled_at = occurrence.scheduled_at_ms;
         let Some(automation) = file.automations.iter_mut().find(|item| {
             item.automation_ref == occurrence.automation_ref
