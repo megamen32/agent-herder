@@ -111,7 +111,7 @@ try {
     });
     await jobsPage.goto(origin+'/?page=jobs');
     await jobsPage.getByText('initial refresh',{exact:true}).first().waitFor();
-    const refresh=jobsPage.getByRole('button',{name:'Обновить фоновые операции'});
+    const refresh=jobsPage.getByRole('button',{name:'Обновить фоновые задачи'});
     const oldRead=jobsPage.waitForRequest(req=>new URL(req.url()).pathname==='/api/jobs',{timeout:10000});
     await Promise.all([refresh.click(),oldRead]);
     await jobsPage.evaluate(()=>window.emitFixtureJobs());
@@ -122,7 +122,7 @@ try {
     const visible={old:await jobsPage.getByText('old refresh',{exact:true}).count(),current:await jobsPage.getByText('new refresh',{exact:true}).count()};
     const firstA=jobsPage.waitForRequest(req=>req.method()==='POST'&&new URL(req.url()).pathname==='/api/jobs/job-a/cancel',{timeout:10000});
     const firstB=jobsPage.waitForRequest(req=>req.method()==='POST'&&new URL(req.url()).pathname==='/api/jobs/job-b/cancel',{timeout:10000});
-    await Promise.all([jobsPage.locator('.jobs-list').evaluate(list=>{const buttons=list.querySelectorAll('button.danger-button');buttons[0].click();buttons[0].click();buttons[1].click();}),firstA,firstB]);
+    await Promise.all([jobsPage.locator('.jobs-list').evaluate(list=>{const buttons=list.querySelectorAll('button.btn.danger');buttons[0].click();buttons[0].click();buttons[1].click();}),firstA,firstB]);
     releaseCancels();
     await jobsPage.waitForFunction(()=>[...document.querySelectorAll('.jobs-list button.danger-button')].every(button=>!button.disabled));
     await jobsPage.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
@@ -131,7 +131,7 @@ try {
     const failed=[];
     const warnings=()=>jobsPage.locator('.background-jobs-panel .statistics-warning').allTextContents().then(lines=>lines.join(' '));
     const settle=async()=>{
-      await jobsPage.waitForFunction(()=>[...document.querySelectorAll('.jobs-list button.danger-button')].every(button=>!button.disabled));
+      await jobsPage.waitForFunction(()=>[...document.querySelectorAll('.jobs-list button.btn.danger')].every(button=>!button.disabled));
       await jobsPage.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
     };
     for(const [mode,id] of [['http','job-a'],['network','job-b']]){
@@ -141,7 +141,7 @@ try {
       const settled=mode==='http'
         ? jobsPage.waitForResponse(res=>res.request().method()==='POST'&&new URL(res.url()).pathname===requestPath,{timeout:10000})
         : jobsPage.waitForEvent('requestfailed',{predicate:req=>req.method()==='POST'&&new URL(req.url()).pathname===requestPath,timeout:10000});
-      const button=jobsPage.locator('.job-card').filter({hasText:id}).getByRole('button',{name:'Отмена',exact:true});
+      const button=jobsPage.locator('.job-card').nth(id==='job-a'?0:1).getByRole('button',{name:'Остановить',exact:true});
       await Promise.all([button.click(),settled]);await settle();
       const warning=await warnings();
       failed.push({mode,reloads:reads-beforeReads,posts:cancels.length-beforeCancels,unknown:warning.includes(id)&&warning.includes('Исход неизвестен'),detail:mode==='http'?warning.includes('fixture cancel refusal'):Boolean(warning),unhandled:pageErrors.length-beforeErrors});
@@ -150,14 +150,14 @@ try {
     const parallelStart=cancels.length,parallelReads=reads;
     const parallelA=jobsPage.waitForRequest(req=>req.method()==='POST'&&new URL(req.url()).pathname==='/api/jobs/job-a/cancel',{timeout:10000});
     const parallelB=jobsPage.waitForRequest(req=>req.method()==='POST'&&new URL(req.url()).pathname==='/api/jobs/job-b/cancel',{timeout:10000});
-    await Promise.all([jobsPage.locator('.jobs-list').evaluate(list=>{const buttons=list.querySelectorAll('button.danger-button');buttons[0].click();buttons[0].click();buttons[1].click();}),parallelA,parallelB]);
+    await Promise.all([jobsPage.locator('.jobs-list').evaluate(list=>{const buttons=list.querySelectorAll('button.btn.danger');buttons[0].click();buttons[0].click();buttons[1].click();}),parallelA,parallelB]);
     releaseParallelFailures();await settle();
     const both=await warnings();
     const observed={a:both.includes('job-a')&&both.includes('parallel A refusal'),b:both.includes('job-b'),posts:cancels.slice(parallelStart).map(item=>item.id).sort(),reloads:reads-parallelReads};
     failMode=undefined;
     const successStart=cancels.length,successReads=reads;
     const success=jobsPage.waitForResponse(res=>res.request().method()==='POST'&&new URL(res.url()).pathname==='/api/jobs/job-a/cancel',{timeout:10000});
-    await Promise.all([jobsPage.locator('.job-card').filter({hasText:'job-a'}).getByRole('button',{name:'Отмена',exact:true}).click(),success]);await settle();
+    await Promise.all([jobsPage.locator('.job-card').nth(0).getByRole('button',{name:'Остановить',exact:true}).click(),success]);await settle();
     const remaining=await warnings();
     assert.deepEqual({failed,observed,remaining:{a:remaining.includes('job-a'),b:remaining.includes('job-b'),posts:cancels.slice(successStart).map(item=>item.id),reloads:reads-successReads}},{
       failed:[{mode:'http',reloads:1,posts:1,unknown:true,detail:true,unhandled:0},{mode:'network',reloads:1,posts:1,unknown:true,detail:true,unhandled:0}],
@@ -169,7 +169,7 @@ try {
     const repeatStart=cancels.length,repeatReads=reads;
     const againA=jobsPage.waitForRequest(req=>req.method()==='POST'&&new URL(req.url()).pathname==='/api/jobs/job-a/cancel',{timeout:10000});
     const againB=jobsPage.waitForRequest(req=>req.method()==='POST'&&new URL(req.url()).pathname==='/api/jobs/job-b/cancel',{timeout:10000});
-    await Promise.all([jobsPage.locator('.jobs-list').evaluate(list=>{const buttons=list.querySelectorAll('button.danger-button');buttons[0].click();buttons[1].click();}),againA,againB]);await settle();
+    await Promise.all([jobsPage.locator('.jobs-list').evaluate(list=>{const buttons=list.querySelectorAll('button.btn.danger');buttons[0].click();buttons[1].click();}),againA,againB]);await settle();
     const activeWarnings=await warnings();
     const pending={a:activeWarnings.includes('job-a'),b:activeWarnings.includes('job-b'),prefixed:activeWarnings.includes('Не удалось обновить задачи:'),posts:cancels.slice(repeatStart).map(item=>item.id).sort(),reloads:reads-repeatReads};
     rows[0].state='completed';

@@ -23,6 +23,7 @@ type ScheduledTasksResponse = {
   tasks: ScheduledTask[];
   errors: Array<{ source: string; error: string }>;
 };
+const scheduledTerminalStates = ["resumed", "cancelled", "complete", "confirmed", "rejected", "failed"];
 
 export function isScheduledTasksResponse(value: unknown): value is ScheduledTasksResponse {
   const result = value as Partial<ScheduledTasksResponse> | null | undefined;
@@ -61,9 +62,27 @@ export function visibleScheduledCancelWarnings(tasks: readonly (ScheduledIdentit
   const terminal = new Set(tasks.filter(scheduledTerminal).map(scheduleKey));
   return [...warnings].filter(([key]) => !terminal.has(key)).map(([, warning]) => warning);
 }
+export function scheduledTaskName(task: Pick<ScheduledTask, "message" | "state">): string {
+  return task.message.trim() || "Продолжить задачу";
+}
+export function jobTaskName(task: Pick<HerderJob, "kind" | "statusMessage">): string {
+  const kind = task.kind.replaceAll(/[._-]+/g, " ").toLocaleLowerCase("ru-RU");
+  const description = task.statusMessage?.trim();
+  if (description && !/^workflow\s+(completed|suspended|failed|waiting|running)$/iu.test(description)) return description;
+  return kind === "workflow" ? "Фоновая задача" : kind.replace(/^./, (letter) => letter.toLocaleUpperCase("ru-RU"));
+}
+export function visibleCompletedJobs<T extends {state: string; updatedAt: string}>(jobs: readonly T[]): T[] {
+  return jobs.filter((job) => ["completed", "failed", "cancelled", "interrupted"].includes(job.state))
+    .slice().sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)).slice(0, 10);
+}
+export function visibleScheduledHistory<T extends {state: string; updatedAt: string}>(tasks: readonly T[]): T[] {
+  return tasks.filter((task) => scheduledTerminalStates.includes(task.state))
+    .slice().sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)).slice(0, 10);
+}
 const knownScheduleRefusal = (status: number | undefined, detail: string) => status === 409 && ["schedule_changed", "schedule_not_cancellable"].includes(detail);
 export function scheduledCancellationMessage(task: ScheduledIdentity, status: number | undefined, detail: string): string {
-  return knownScheduleRefusal(status,detail) ? `Отмена расписания ${task.id} отклонена: ${detail}` : `Отмена расписания ${task.id} не подтверждена. Исход неизвестен. ${detail}`;
+  void task;
+  return knownScheduleRefusal(status,detail) ? "Задача уже изменилась или не может быть отменена." : "Не удалось подтвердить остановку. Обновите список и проверьте состояние.";
 }
 
 export function ScheduledTasksPanel() {
@@ -80,7 +99,7 @@ export function ScheduledTasksPanel() {
     try {
       const response = await fetch("/api/scheduled-tasks", { cache: "no-store", signal: AbortSignal.timeout(15_000) });
       const body = await response.json().catch(() => undefined) as ScheduledTasksResponse | { error?: string } | undefined;
-      if (!response.ok) throw new Error((body && "error" in body && body.error) || "Не удалось прочитать расписания.");
+      if (!response.ok) throw new Error("Не удалось прочитать расписание.");
       if (request !== readSequence.current) return;
       if (!isScheduledTasksResponse(body)) throw new Error("Не удалось прочитать расписания: некорректный ответ.");
       const rows = body.tasks;
@@ -89,7 +108,7 @@ export function ScheduledTasksPanel() {
       setErrors(body.errors);
       setError(undefined);
     } catch (cause) {
-      if (request === readSequence.current) setError((cause instanceof Error ? cause.message : String(cause)) || "Не удалось прочитать расписания.");
+      if (request === readSequence.current) setError("Расписание сейчас недоступно. Попробуйте обновить список.");
     } finally {
       if (request === readSequence.current) setLoading(false);
     }
@@ -132,39 +151,33 @@ export function ScheduledTasksPanel() {
     }
   };
 
-  return <section className="scheduled-tasks-panel" aria-labelledby="scheduled-tasks-title">
+  const pending = tasks.filter((task) => !scheduledTerminalStates.includes(task.state));
+  const history = visibleScheduledHistory(tasks);
+  return <section className="scheduled-tasks-panel card" aria-labelledby="scheduled-tasks-title">
     <div className="scheduled-tasks-heading">
-      <div><h3 id="scheduled-tasks-title">По расписанию</h3><p>Одноразовые действия с заданным временем запуска.</p></div>
+      <div><h3 id="scheduled-tasks-title">Запустится само</h3></div>
       <button className="quiet-button" disabled={loading} onClick={() => void load()} aria-label="Обновить расписание">{loading ? "Читаю…" : "Обновить"}</button>
     </div>
     {error && <div className="scheduled-tasks-error" role="alert">{error}</div>}
     {visibleScheduledCancelWarnings(tasks,cancelErrors).map(warning => <div className="scheduled-tasks-warning" role="alert" key={warning}>{warning}</div>)}
-    {errors?.map((item) => <div className="scheduled-tasks-warning" key={item.source}>Источник {item.source} недоступен: {item.error}</div>)}
+    {errors.length > 0 && <div className="notice wait">Не удалось получить часть расписания. Попробуйте обновить список.</div>}
     {loading && tasks.length === 0 && <div className="scheduled-tasks-empty">Загружаю расписание…</div>}
-    {!loading && !error && tasks.length === 0 && !errors.length && <div className="scheduled-tasks-empty">Запланированных задач нет.</div>}
-    <div className="scheduled-tasks-list">
-      {tasks.map((task) => {
+    {!loading && !error && pending.length === 0 && <div className="empty">Нет задач, которые запустятся сами.</div>}
+    <div className="rows scheduled-tasks-list">
+      {pending.map((task) => {
         const key = scheduleKey(task);
         const due = task.dueAt ? formatTime(task.dueAt) : "после завершения зависимостей";
-        return <article className={"scheduled-task-card" + (task.overdue ? " scheduled-task-overdue" : "")} key={key}>
+        return <article className="scheduled-task-card row" key={key}>
           <div className="scheduled-task-head">
-            <div><span className={"job-state job-state-" + task.state}>{task.overdue ? "просрочено · " : ""}{stateLabels[task.state] || task.state}</span><strong>Одноразовое продолжение</strong></div>
-            <span className="scheduled-task-harness">{task.harness}</span>
+            <div className="row-top"><strong>{scheduledTaskName(task)}</strong><span className="state wait">{task.overdue ? "пора запускать" : stateLabels[task.state] || "ожидает запуска"}</span></div>
           </div>
-          <p className="scheduled-task-message">{task.message}</p>
-          <dl className="scheduled-task-facts">
-            <div><dt>Следующее время</dt><dd className={task.overdue ? "scheduled-task-due-overdue" : ""}>{due}</dd></div>
-            <div><dt>Проект</dt><dd title={task.project || undefined}>{task.project || "не определён"}</dd></div>
-            <div><dt>Сессия</dt><dd title={task.sessionId}>{task.sessionTitle || task.sessionId}</dd></div>
-            <div><dt>Создано</dt><dd>{formatTime(task.createdAt)}</dd></div>
-            {task.lastWakeAt && <div><dt>Последний wake</dt><dd>{formatTime(task.lastWakeAt)}</dd></div>}
-            {task.reason && <div><dt>Причина</dt><dd>{task.reason}</dd></div>}
-          </dl>
-          <div className="scheduled-task-meta"><code>{task.id}</code>{task.requestId && <span>ключ · <code>{task.requestId}</code></span>}{task.sequence !== null && <span>выполнений · {task.sequence}</span>}</div>
+          <p className="row-sub">Следующий запуск: {due}</p>
+          <details className="settings-advanced"><summary>Подробности</summary><p>{task.sessionTitle || "Текущая задача"} · {task.harness}{task.project ? ` · ${task.project}` : ""}</p>{task.reason && <p>{task.reason}</p>}<small>{formatTime(task.createdAt)}{task.lastWakeAt ? ` · последний запуск ${formatTime(task.lastWakeAt)}` : ""}</small><code>{task.id}</code></details>
           {task.actions.length > 0 && <div className="scheduled-task-actions">{task.actions.map((action) => <button key={action} className={"danger-button"} disabled={saving !== undefined} onClick={() => void control(task, action)}>{saving === key ? "Сохраняю…" : "Отменить"}</button>)}</div>}
         </article>;
       })}
     </div>
+    {!!history.length && <details className="scheduled-history"><summary>Выполнено · последние {history.length}</summary><div className="rows">{history.map((task) => <div className="row" key={scheduleKey(task)}><strong>{scheduledTaskName(task)}</strong><span className="row-sub">{formatTime(task.lastWakeAt || task.createdAt)}</span></div>)}</div></details>}
   </section>;
 }
 
@@ -260,31 +273,32 @@ export function useJobs(api: JobsApi) {
 export function JobsView({ jobs, loading, error, cancelWarnings = [], cancellingJobIds, onRefresh, onCancel }: {
   jobs: HerderJob[]; loading: boolean; error?: string; cancelWarnings?: readonly string[]; cancellingJobIds: ReadonlySet<string>; onRefresh: () => void; onCancel: (jobId: string) => void;
 }) {
-  const {active, failed} = backgroundJobSummary(jobs);
+  const activeJobs = jobs.filter((job) => ["queued", "running", "waiting"].includes(job.state));
+  const completedJobs = visibleCompletedJobs(jobs);
+  const renderJob = (job: HerderJob) => {
+      const cancellable = job.state === "queued" || job.state === "running" || job.state === "waiting";
+      const progress = Math.max(0, Math.min(1, job.progress ?? (job.state === "completed" ? 1 : 0)));
+      return <article className={`job-card job-${job.state}`} key={job.id}>
+        <div className="job-head"><div><span className={`job-state job-state-${job.state}`}>{jobStateLabel(job.state)}</span><strong>{jobTaskName(job)}</strong></div><time>{formatSessionAge(job.updatedAt, Date.now())}</time></div>
+        {cancellable && <div className="job-progress"><span style={{ width: `${progress * 100}%` }} /></div>}
+        {job.error && <details className="settings-advanced"><summary>Подробности</summary><p>{job.error}</p><code>{job.id}</code></details>}
+        {job.result !== undefined && <details className="job-result"><summary>Результат</summary><pre>{JSON.stringify(job.result, null, 2)}</pre></details>}
+        {cancellable && <div className="job-actions"><button className="btn danger" disabled={cancellingJobIds.has(job.id)} onClick={() => onCancel(job.id)}>{cancellingJobIds.has(job.id) ? "Останавливаю…" : "Остановить"}</button></div>}
+      </article>;
+  };
   return <div className="jobs-scroll"><div className="jobs-page">
     <ScheduledTasksPanel />
-    <section className="background-jobs-panel" aria-labelledby="background-jobs-title">
+    <section className="background-jobs-panel card" aria-labelledby="background-jobs-title">
     <div className="jobs-hero">
-      <div><h3 id="background-jobs-title">В фоне</h3><p>Операции BezHarness: текущее состояние, история и результат.</p></div>
-      <div className="jobs-summary"><span><b>{active}</b> активных</span><span><b>{jobs.length}</b> в истории</span>{failed > 0 && <span className="jobs-failed-count"><b>{failed}</b> с ошибками</span>}<button className="quiet-button" disabled={loading} onClick={onRefresh} aria-label="Обновить фоновые операции">{loading ? "Обновляю…" : "Обновить"}</button></div>
+      <div><h3 id="background-jobs-title">Идёт сейчас</h3></div>
+      <button className="quiet-button" disabled={loading} onClick={onRefresh} aria-label="Обновить фоновые задачи">{loading ? "Обновляю…" : "Обновить"}</button>
     </div>
     {error && <div className="statistics-warning">Не удалось обновить задачи: {error}</div>}
     {cancelWarnings.map(warning => <div className="statistics-warning" key={warning}>{warning}</div>)}
     {loading && jobs.length === 0 && <div className="statistics-loading"><div className="session-loading-orbit"><span /><span /><span /></div><strong>Загружаю задачи…</strong></div>}
-    {!loading && jobs.length === 0 && <div className="jobs-empty">Задач пока нет. Здесь появятся фоновые экспорты, конвертации, браузерная работа и сверка.</div>}
-    <div className="jobs-list">{jobs.map((job) => {
-      const cancellable = job.state === "queued" || job.state === "running" || job.state === "waiting";
-      const progress = Math.max(0, Math.min(1, job.progress ?? (job.state === "completed" ? 1 : 0)));
-      return <article className={`job-card job-${job.state}`} key={job.id}>
-        <div className="job-head"><div><span className={`job-state job-state-${job.state}`}>{jobStateLabel(job.state)}</span><strong>{job.kind}</strong></div><time title={new Date(job.updatedAt).toLocaleString()}>{formatSessionAge(job.updatedAt, Date.now())}</time></div>
-        <div className="job-progress"><span style={{ width: `${progress * 100}%` }} /></div>
-        <div className="job-meta"><code>{job.id}</code>{job.ownerSessionId && <span>владелец · <code>{job.ownerSessionId}</code></span>}<span>обновлено · {new Date(job.updatedAt).toLocaleString()}</span></div>
-        {job.statusMessage && <p className="job-status-message">{job.statusMessage}</p>}
-        {job.error && <div className="job-error">{job.error}</div>}
-        {job.result !== undefined && <details className="job-result"><summary>Результат</summary><pre>{JSON.stringify(job.result, null, 2)}</pre></details>}
-        <div className="job-actions"><code>{job.resultRef}</code>{cancellable && <button className="danger-button" disabled={cancellingJobIds.has(job.id)} onClick={() => onCancel(job.id)}>{cancellingJobIds.has(job.id) ? "Отменяю…" : "Отмена"}</button>}</div>
-      </article>;
-    })}</div>
+    {!loading && !activeJobs.length && <div className="empty">Сейчас нет выполняющихся задач.</div>}
+    <div className="jobs-list rows">{activeJobs.map(renderJob)}</div>
+    {!!completedJobs.length && <details className="scheduled-history"><summary>Выполнено · последние {completedJobs.length}</summary><div className="jobs-list rows">{completedJobs.map(renderJob)}</div>{jobs.filter((job) => ["completed", "failed", "cancelled", "interrupted"].includes(job.state)).length > completedJobs.length && <p>Показаны последние 10 задач.</p>}</details>}
     </section>
   </div></div>;
 }
