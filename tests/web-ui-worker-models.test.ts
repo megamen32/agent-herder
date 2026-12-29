@@ -1,4 +1,5 @@
 import React from "react";
+import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test, vi } from "vitest";
 import { accountRows, add, available, Cards, Editor, limitText, strengthText, move, remove, toggle, autosave, SaveStatus } from "../src/web-ui/settings/worker-models.js";
@@ -11,6 +12,11 @@ test.each([
   [remove(["A", "B"], "A"), ["B"]], [remove([], "A"), []],
   [available(models, ["A", "B"]), ["C", "D", "E"]], [available(models, []), ["A", "B", "C", "D", "E"]],
 ])("list operation %j gives %j", (actual, expected) => expect(actual).toEqual(expected));
+
+test("account parallel placeholder stays readable at desktop and phone widths", () => {
+  const css = readFileSync(new URL("../src/web-ui/settings/settings.css", import.meta.url), "utf8");
+  expect(css).toMatch(/\.worker-models input\[type=number\]\s*\{\s*width: min\(12em, 100%\)/);
+});
 
 test.each([[undefined, "лимит неизвестен"], [{ remainingPercent: 0, window: "weekly" }, "осталось 0 % на неделю"],
   [{ remainingPercent: 94, window: "session" }, "осталось 94 % на сессию"],

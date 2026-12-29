@@ -166,10 +166,7 @@ fn pools(
     let mut accounts = json!({});
     let rows = plan["accounts"]
         .as_array()
-        .filter(|a| {
-            a.iter()
-                .any(|r| r["windows"].as_array().is_some_and(|w| !w.is_empty()))
-        })
+        .filter(|rows| !rows.is_empty())
         .map(Vec::as_slice)
         .unwrap_or(std::slice::from_ref(plan));
     for row in rows {
@@ -234,6 +231,27 @@ fn pools(
         }
     }
     (pools, accounts)
+}
+
+fn reading_with_accounts(reading: Option<Value>, accounts: Value) -> Value {
+    let mut reading = reading.unwrap_or_else(|| json!({"quotaUnknown": true}));
+    reading["accounts"] = accounts;
+    reading
+}
+
+#[test]
+fn auth_error_accounts_keep_unknown_reading() {
+    let value = reading_with_accounts(None, json!({"opencodex-herder-pro100": {"reported": false}}));
+    assert_eq!(value["quotaUnknown"], true);
+    assert!(value["accounts"]["opencodex-herder-pro100"].is_object());
+}
+
+#[test]
+fn auth_error_accounts_are_retained_without_quota_windows() {
+    let plan = json!({"provider":"codex","accounts":[{"backend_id":"opencodex-herder-pro100","windows":[]}]});
+    let (_, accounts) = pools(&plan, &WorkerModels::default(), &BTreeMap::new());
+    assert!(accounts["opencodex-herder-pro100"].is_object());
+    assert!(accounts["codex"].is_null());
 }
 
 fn tightest(pools: &BTreeMap<String, Pool>) -> Option<Value> {
@@ -326,10 +344,7 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
                 let model = key.as_str();
                 let route = routes.reachable(plan, model, &reported, &models);
                 let (pools, accounts) = pools(&route, &models, &reported);
-                let Some(mut reading) = tightest(&pools) else {
-                    continue;
-                };
-                reading["accounts"] = accounts;
+                let mut reading = reading_with_accounts(tightest(&pools), accounts);
                 let week = pools.get("weekly").filter(|w| !w.resets.is_empty());
                 if let Some(w) = week {
                     let (prefix, real) = routes.resolve(model);
