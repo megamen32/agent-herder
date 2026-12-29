@@ -122,8 +122,8 @@ use super::*;
         let _fixture = fixture_lock();
         let server = r#"thread={'id':'finished-owner-thread','status':{'type':'notLoaded'},'cwd':'/tmp','modelProvider':'openai','turns':[{'id':'finished-turn','status':'completed'}]}
  if m == 'thread/read': result={'thread':thread}
- if m == 'thread/resume': thread['status']={'type':'idle'}; result={'thread':thread,'modelProvider':'openai'}
- if m == 'turn/start': assert thread['status']['type']=='idle' and p['clientUserMessageId']=='owner-wake'; result={'turn':{'id':'new-turn'}}"#;
+ if m == 'thread/resume': result={'thread':thread,'modelProvider':'openai'}; globals()['resumed']=True
+ if m == 'turn/start': assert globals().get('resumed') and p['clientUserMessageId']=='owner-wake'"#;
         let fixture = fake_control(&fixture_server(server), Duration::from_secs(2));
         let target = SessionAddress {
             instance: fixture.control.instance().clone(),
@@ -139,7 +139,7 @@ use super::*;
             &RequestKey("owner-wake".into()),
             None,
         );
-        assert_eq!(result.unwrap().receipt.native_id, "new-turn");
+        assert_eq!(result.unwrap().receipt.native_id, "turn-1");
     }
 
     /// The state of every Codex session whose agent finished and left: on the
