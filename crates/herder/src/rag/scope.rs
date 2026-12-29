@@ -31,8 +31,10 @@ pub struct IndexScope {
     owner_profile: PathBuf,
 }
 
-fn supported(harness: &str) -> bool {
-    matches!(harness, "codex" | "zcode" | "opencode")
+/// Native semantic sources use the same trusted local reader capability.
+pub fn supports_native(harness: &str) -> bool {
+    let profile=crate::adapters::profiles::profile(harness);
+    profile.search_refresh&&(profile.rollout||profile.sqlite.is_some())
 }
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 4096 && !id.chars().any(char::is_control)

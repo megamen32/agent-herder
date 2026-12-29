@@ -232,7 +232,7 @@ fn by_meaning(value: &mut Value, policy: &OwnerPolicy, input: &IndexedSearch, wi
     // from this fresh read transaction, then intersect exact bindings with
     // the original date corpus. Revoked/rebound sessions cannot surface.
     let revalidate = input.mode != SearchMode::Exact
-        && matches!(policy.harness.as_str(), "codex" | "zcode" | "opencode");
+        && rag::scope::supports_native(&policy.harness);
     let current = if revalidate {
         match rag::scope::registered_visible(
             &db, &policy.principal.0, &policy.instance, &policy.generation,

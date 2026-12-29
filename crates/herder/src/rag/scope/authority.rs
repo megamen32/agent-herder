@@ -1,5 +1,5 @@
 //! Canonical word-search candidates and exact current registration proof.
-use super::{Record,IndexSource,REGISTRY_LIMIT,supported,excluded,paths,valid_id};
+use super::{Record,IndexSource,REGISTRY_LIMIT,supports_native,excluded,paths,valid_id};
 use crate::{
     adapters::profiles::profile,
     application::{scoped_stop::registration,target::SessionRegistry},
@@ -28,7 +28,7 @@ pub(crate) fn registered_candidates(db:&Connection,principal:&str,instance:&Inst
 pub fn registered_visible(db:&Connection,principal:&str,instance:&InstanceRef,generation:&str,harness:&str,limit:usize)
     ->Result<(Vec<(SessionRef,SessionAddress)>,bool),&'static str>
 {
-    if !supported(harness) || profile(harness).enroll { return Err("RAG scope denied"); }
+    if !supports_native(harness) || profile(harness).enroll { return Err("RAG scope denied"); }
     let (candidates,truncated)=registered_candidates(db,principal,instance,generation,limit).map_err(|_|"scope_unavailable")?;
     let proofs=registration::ListingProofs::load(db,principal,instance,generation,harness).map_err(|_|"scope_unavailable")?;
     let mut visible=Vec::new();
@@ -65,7 +65,7 @@ fn instance(owner:&scoped_profile::OpenedOwner)->InstanceRef {
 pub(super) fn sources(path:&Path,denied:&[PathBuf])->Result<Vec<IndexSource>,&'static str>{
     let owner=opened(path,denied)?;
     let harness=&owner.owner.kind;
-    if !supported(harness) || !super::super::indexing::enabled(harness) { return Ok(Vec::new()); }
+    if !supports_native(harness) || !super::super::indexing::enabled(harness) { return Ok(Vec::new()); }
     let store=owner.authority.list_read().map_err(|_|"scope_unavailable")?;
     let db=store.connection();
     let (visible,_)=registered_visible(db,&owner.owner.principal,&instance(&owner),&owner.generation,harness,REGISTRY_LIMIT)?;
@@ -138,7 +138,7 @@ pub(super) fn resolve(path:&Path,harness:&str,source:&str,denied:&[PathBuf])->Re
     let owner=opened(path,denied)?;
     // The retired manual index CLI accepted an absolute Codex rollout path.
     // Only the exact registered native ID is a source selector now.
-    if !supported(harness) || owner.owner.kind!=harness || !super::super::indexing::enabled(harness)
+    if !supports_native(harness) || owner.owner.kind!=harness || !super::super::indexing::enabled(harness)
         || !valid_id(source) || (profile(harness).rollout && Path::new(source).is_absolute()) {
         return Err("RAG scope denied");
     }

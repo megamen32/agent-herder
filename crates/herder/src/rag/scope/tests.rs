@@ -15,8 +15,8 @@ fn optional_exclusions_are_component_aware_and_malformed_is_not_open_scope() {
 
 #[test]
 fn only_native_search_harnesses_and_scopes_stay_distinct() {
-    for harness in ["codex","opencode","zcode"] { assert!(supported(harness)); }
-    for harness in ["chatgpt","claude","unknown"] { assert!(!supported(harness)); }
+    for harness in ["codex","opencode","zcode"] { assert!(supports_native(harness)); }
+    for harness in ["chatgpt","claude","qoder","fast-agent","unknown"] { assert!(!supports_native(harness)); }
     let instance=InstanceRef{node:crate::domain::address::NodeRef("node".into()),instance_id:"instance".into()};
     assert_ne!(owner_scope("owner-a",&instance,"generation","codex"),owner_scope("owner-b",&instance,"generation","codex"));
     assert_ne!(owner_scope("owner-a",&instance,"generation","codex"),owner_scope("owner-a",&instance,"new-generation","codex"));
