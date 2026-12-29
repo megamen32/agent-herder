@@ -95,10 +95,11 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
           max_ms: mutating ? null : step.maxMs ?? options.maxMs ?? null, effort: step.effort ?? options.effort ?? null,
           options_effort: options.effort ?? null, schema: options.schema ?? null, schema_constraint: schemaConstraint,
           questions: options.questions ?? null,
-          schema_retries: step.schemaRetries ?? options.schemaRetries ?? 2,
-          retries: step.retries ?? options.retries ?? null, backoff_ms: step.backoffMs ?? options.backoffMs ?? null,
-          attempt, has_fallback: index + 1 < route.length, continue_key: previous,
-          ...(mutating ? { mutating: true } : {}),
+           schema_retries: step.schemaRetries ?? options.schemaRetries ?? 2,
+           retries: step.retries ?? options.retries ?? null, backoff_ms: step.backoffMs ?? options.backoffMs ?? null,
+           attempt, has_fallback: index + 1 < route.length, continue_key: previous,
+           release_long_quota: options.releaseLongQuota === true,
+           ...(mutating ? { mutating: true } : {}),
           ...(options.session ? { session: options.session } : {})
         }, key);
         if (legacyErrors.length) await call("log", { value: { ask: "recovered", instance: step.instance ?? null, model: step.model ?? null, attempt, after: legacyErrors } });

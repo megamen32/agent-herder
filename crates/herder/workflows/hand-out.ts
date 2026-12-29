@@ -15,6 +15,8 @@ const SCHEMA = {
 };
 
 const interval = 3 * 60000;
+const quotaWaitMs = 60 * 60000;
+const quotaHoldMarker = /\[hand-out-quota-until:(\d+)\]/;
 
 type Follower = { deadlineMs: number; delayMs: number; errors: number; repairs: number; base: string };
 
@@ -31,6 +33,50 @@ type Move =
   | { move: "finish"; outcome: string; result: string };
 
 const finish = (base: string, note: string, outcome = "done"): Move => ({ move: "finish", outcome, result: `${base}${note}` });
+
+function quotaResetAt(error: unknown): number | undefined {
+  const text = String(error);
+  const numeric = text.match(/(?:reset_at_ms|resetAtMs|resets_at_ms|resetsAtMs|reset_at|resetAt|resets_at|resetsAt)["']?\s*[:=]\s*["']?(\d{10,13})/i);
+  if (numeric) {
+    const value = Number(numeric[1]);
+    return Number.isFinite(value) ? (numeric[1].length <= 10 ? value * 1000 : value) : undefined;
+  }
+  const date = text.match(/reset(?:s)?(?:\s+at|_at)?[^0-9]*(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?)/i)?.[1];
+  if (!date) return undefined;
+  const parts = date.match(/^(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d):(\d\d)(?:\.(\d+))?(Z|[+-]\d\d:?\d\d)?$/);
+  if (!parts) return undefined;
+  const year = Number(parts[1]);
+  const month = Number(parts[2]);
+  const day = Number(parts[3]);
+  const y = year - (month <= 2 ? 1 : 0);
+  const era = Math.floor(y / 400);
+  const yearOfEra = y - era * 400;
+  const dayOfYear = Math.floor((153 * (month + (month > 2 ? -3 : 9)) + 2) / 5) + day - 1;
+  const dayOfEra = yearOfEra * 365 + Math.floor(yearOfEra / 4) - Math.floor(yearOfEra / 100) + dayOfYear;
+  const days = era * 146097 + dayOfEra - 719468;
+  let value = days * 86400000 + Number(parts[4]) * 3600000 + Number(parts[5]) * 60000 + Number(parts[6]) * 1000;
+  if (parts[8] && parts[8] !== "Z") {
+    const offset = parts[8].match(/^([+-])(\d\d):?(\d\d)$/);
+    if (offset) value -= (Number(offset[2]) * 60 + Number(offset[3])) * 60000 * (offset[1] === "+" ? 1 : -1);
+  }
+  return value;
+}
+
+function longQuotaHold(error: unknown, route: any[], nowMs: number): { until: number; note: string } | undefined {
+  const text = String(error);
+  if (!/(quota|usage limit|plan window|limit exhausted)/i.test(text)) return undefined;
+  const until = quotaResetAt(text);
+  if (until === undefined || until <= nowMs || until - nowMs <= quotaWaitMs) return undefined;
+  const models = route.filter(place => place.model).map(place => String(place.model));
+  const names = models.length ? models.join(", ") : "the configured route";
+  const label = text.match(/\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?/)?.[0] ?? `${until} ms since Unix epoch`;
+  return { until, note: `Quota hold for ${names} until ${label} [hand-out-quota-until:${until}]` };
+}
+
+function heldUntil(note: unknown): number | undefined {
+  const value = String(note ?? "").match(quotaHoldMarker)?.[1];
+  return value ? Number(value) : undefined;
+}
 
 // Pure: what a follower does next after the clock moved, a check read or the
 // worker's repair. followChecks below only runs the returned action.
@@ -132,7 +178,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     const run = (prompt: string, places: any[]) => {
       asked += 1;
       const route = places.map((place: any) => ({ ...place, cwd: start.folder, retries: 2 }));
-      return ask<any>(prompt, { route, schema: SCHEMA, maxMs: 6 * 3600000, questions: false });
+      return ask<any>(prompt, { route, schema: SCHEMA, maxMs: 6 * 3600000, questions: false, releaseLongQuota: true });
     };
     // A member of the mail gets the item and one letter; herder decides who and what its answers mean.
     const give = async (members: string[], prompt: string): Promise<any> => {
@@ -200,6 +246,11 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       }
       if (!answer) answer = { outcome: "not_done", result: prompt.slice(start.prompt.length).trim() };
     } catch (error) {
+      const hold = longQuotaHold(error, start.route, await now());
+      if (hold) {
+        await call("goal_set", { ...item, state: "open", assignee: "", note: hold.note });
+        return { id: start.id, outcome: "quota_wait", until: hold.until };
+      }
       // Herder proved that nothing was sent (the node stayed busy): the item is open for the next run.
       const busy = (error as any)?.unsent === true && (error as any)?.busy === true;
       answer = { outcome: busy ? "unsent" : "lost", result: String(error).slice(0, 600) };
@@ -208,7 +259,11 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     return { id: start.id, outcome: answer.outcome };
   };
   const list = await call("goal_list", { start: 100, followsChecks: true });
-  const started = Promise.all(list.start.map((start: any) => work(start.topic, start)));
+  const nowMs = await now();
+  const started = Promise.all(list.start.filter((start: any) => {
+    const until = heldUntil(start.note);
+    return until === undefined || until <= nowMs;
+  }).map((start: any) => work(start.topic, start)));
   for (const item of list.held ?? []) {
     try {
       const run = (await herder("workflow_status", { run_id: item.run_id }))?.run;

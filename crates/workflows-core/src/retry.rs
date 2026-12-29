@@ -3,10 +3,11 @@
 use crate::{
     digest::digest,
     model::PendingCall,
-    provider_error::{AskError, quota_reset_ms},
+    provider_error::{quota_reset_ms, AskError},
 };
 
 pub const RETRY_CAP_MS: u64 = 300_000;
+pub const QUOTA_WAIT_CAP_MS: u64 = 60 * 60 * 1_000;
 
 pub fn retry_at(
     call: &PendingCall,
@@ -17,11 +18,14 @@ pub fn retry_at(
 ) -> Option<u64> {
     let attempt = call.args["attempt"].as_u64().unwrap_or(1);
     match class {
-        AskError::Quota if call.args["has_fallback"] != true => Some(
-            quota_reset_ms(error)
-                .filter(|time| *time > now)
-                .unwrap_or_else(|| now.saturating_add(RETRY_CAP_MS)),
-        ),
+        AskError::Quota if call.args["has_fallback"] != true => {
+            match quota_reset_ms(error).filter(|time| *time > now) {
+                Some(time) if time.saturating_sub(now) <= QUOTA_WAIT_CAP_MS => Some(time),
+                Some(_) if call.args["release_long_quota"] == true => None,
+                Some(time) => Some(time),
+                None => Some(now.saturating_add(RETRY_CAP_MS)),
+            }
+        }
         AskError::Transient
             if call.args["retries"]
                 .as_u64()
@@ -51,12 +55,59 @@ mod tests {
 
     #[test]
     fn retries_use_fixed_time_entropy_and_quota_reset() {
-        let call = PendingCall { key:"key".into(), kind:"agent.ask".into(), args:json!({"attempt":1,"backoff_ms":100}), issued_rev:0 };
-        for (class, error, expected) in [(AskError::Permanent, "failure", None), (AskError::Quota, "quota", Some(301_000))] {
+        let call = PendingCall {
+            key: "key".into(),
+            kind: "agent.ask".into(),
+            args: json!({"attempt":1,"backoff_ms":100}),
+            issued_rev: 0,
+        };
+        for (class, error, expected) in [
+            (AskError::Permanent, "failure", None),
+            (AskError::Quota, "quota", Some(301_000)),
+        ] {
             assert_eq!(retry_at(&call, class, error, 1_000, "fixed"), expected);
         }
         let first = retry_at(&call, AskError::Transient, "timeout", 1_000, "fixed").unwrap();
         assert!((1_000..=1_100).contains(&first));
-        assert_eq!(retry_at(&call, AskError::Transient, "timeout", 1_000, "fixed"), Some(first));
+        assert_eq!(
+            retry_at(&call, AskError::Transient, "timeout", 1_000, "fixed"),
+            Some(first)
+        );
+    }
+
+    #[test]
+    fn quota_retry_waits_at_most_an_hour() {
+        let call = PendingCall {
+            key: "key".into(),
+            kind: "agent.ask".into(),
+            args: json!({"attempt":1,"backoff_ms":100,"release_long_quota":true}),
+            issued_rev: 0,
+        };
+        for (reset, expected) in [
+            (3_600_000u64, Some(3_600_000)),
+            (3_600_001, None),
+            (86_400_000, None),
+        ] {
+            let error = format!(r#"{{"reset_at_ms":{reset}}}"#);
+            assert_eq!(
+                retry_at(&call, AskError::Quota, &error, 0, "fixed"),
+                expected,
+                "reset={reset}"
+            );
+        }
+        let other_workflow = PendingCall {
+            args: json!({"attempt":1,"backoff_ms":100}),
+            ..call
+        };
+        assert_eq!(
+            retry_at(
+                &other_workflow,
+                AskError::Quota,
+                r#"{"reset_at_ms":86400000}"#,
+                0,
+                "fixed"
+            ),
+            Some(86_400_000)
+        );
     }
 }
