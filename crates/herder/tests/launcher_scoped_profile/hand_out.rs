@@ -28,6 +28,27 @@ fn two_projects_share_one_subscription_across_models() {
 }
 
 #[test]
+fn hand_out_route_uses_weekly_reset_mark_before_falling_back() {
+    let f = Fixture::new_in(&std::env::temp_dir());
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let dir = f.root.join("channels");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("worker-models.json"), json!({
+        "sizes":{"M":[["Late","Early"]]},
+        "places":{"Late":{"instance":"fake","model":"p/late"},"Early":{"instance":"fake","model":"p/early"}}
+    }).to_string()).unwrap();
+    fs::write(dir.join("worker-limits.json"), json!({"limits":{
+        "p/late":{"remainingPercent":90,"weekLeft":90,"weekSize":1,"weekReset":now + 6 * 86400,"weekPeriodSeconds":604800},
+        "p/early":{"remainingPercent":70,"weekLeft":70,"weekSize":1,"weekReset":now + 86400,"weekPeriodSeconds":604800}
+    }}).to_string()).unwrap();
+    let (_server, mut owner, _) = start_opencode_fixture(&f);
+    let mut call = |name: &str, args| call_opencode_fixture(&mut owner.0, name, args);
+    call("goal_set", json!({"me":"lead","topic":"plan","cwd":f.root,"id":"one","text":"do it","size":"M","state":"open"}));
+    let list = call("goal_list", json!({"start":100}));
+    assert_eq!(list["start"][0]["route"][0]["model"], "p/early", "{list}");
+}
+
+#[test]
 fn starting_a_local_item_lists_its_project_once_and_survives_settings_errors() {
     let f = Fixture::new();
     let worktree = f.root.join("linked");
