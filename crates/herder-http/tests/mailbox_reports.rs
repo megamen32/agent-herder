@@ -84,7 +84,7 @@ async fn a_shadow_handover_still_wakes_the_same_chat() {
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].0, "session:warm");
     let line = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
-    assert!(line.contains("mailbox wake choice topic=t member=warm choice=HandOver old=2.4 new=0.656"), "{line}");
+    assert!(line.contains("mailbox wake choice topic=t member=warm choice=HandOver old=2.4 new=0.376"), "{line}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

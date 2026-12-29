@@ -465,8 +465,7 @@ function App() {
   const [stopSending, setStopSending] = React.useState(false);
   const [stopError, setStopError] = React.useState<string>();
   const creation = useCreateSession(api);
-  const {showCreateSession, setShowCreateSession, createHarness, setCreateCwd, setCreateSessionError, setCreateServiceTier,
-    loadCreateAdapters, loadCreateModels, loadCwdSuggestions} = creation;
+  const {showCreateSession, setShowCreateSession} = creation;
   // чип модели в композере: список моделей харнесса и результат смены
   const [harnessAdapters, setHarnessAdapters] = React.useState<CabinetAdapter[]>([]);
   const [modelMenuOpen, setModelMenuOpen] = React.useState(false);
@@ -851,13 +850,9 @@ function App() {
   React.useEffect(() => { if (automationSettings) void loadRuntimeModels(); }, [automationSettings, loadRuntimeModels]);
   const toggleGlobalContinuation = () => automation.toggleGlobalContinuation(activeSession && AUTOCONTINUE_HARNESSES.has(activeSession.harness) ? refreshSessionAutostart : undefined);
   const openCreateSession = () => {
-    if(selectedCreationHostId && selectedCreationHostId !== directory.localHostId){setFleetCreationMode(true);setShowFleet(true);setAutomationSettings(undefined);return;}
-    const cwd = listSettings.cwd || activeSession?.cwd || "/home/roomhacker";
-    setCreateCwd(cwd);
-    setCreateSessionError(undefined);
+    void creation.prepare(directory.rows, selectedCreationHostId, listSettings.cwd);
     setShowJobs(false);
     setWorkSection(undefined);
-    setCreateServiceTier("normal");
     setShowStatistics(false);
     setShowQuota(false);
     setAutomationSettings(undefined);
@@ -865,14 +860,11 @@ function App() {
     setShowFleet(false);
     setRemoteSelection(undefined);
     setShowCreateSession(true);
-    void loadCreateAdapters();
-    void loadCreateModels(createHarness);
-    void loadCwdSuggestions(cwd.endsWith("/") ? cwd : `${cwd}/`);
   };
-  const createNewSession = () => creation.createNewSession((harness, sessionId) => {
+  const createNewSession = () => creation.createNewSession((harness, sessionId, hostId) => {
     setListSettings((current) => ({ ...current, harness, cwd: "", sort: current.sort, showAll: true }));
     const key = `${harness}:${sessionId}`;
-    selectSession(key);
+    selectSession(key, hostId);
     setMobileView("chat");
     // The active-key effect loads this exact chat while the list refreshes.
     // A slow unrelated adapter must not leave the user in the old chat.
@@ -1466,7 +1458,7 @@ function App() {
     {!dedicatedSection && <SessionList activityRows={activity.error ? [] : activity.snapshot.confirmed} scope={scope} onScope={setScope} onClearFilters={clearSessionFilters} onCreate={openCreateSession} error={chatError} pending={!currentPage || currentPage.warming && !currentPage.total} pins={sessionPins.pins} pinScope={directory.scope} onPin={sessionPins.toggle} pinError={sessionPins.error} onAdvancedSearch={(query) => { setAdvancedSearchQuery(query || undefined); setShowSessionSearch(false); setShowSearch(true); setMobileView("chat"); }} cacheSettings={viewCacheSettings} onCacheSettings={changeCacheSettings} onCacheClear={()=>{void viewCache.clear();if(cachedDetails)setDetails(null);setCacheEpoch(n=>n+1);}} directoryStatus={directory.error || (currentPage?.partial?"Показаны сессии доступных машин.":"") ||(directory.pending?"Обновляются названия сессий…":directory.stale?"Показаны сохранённые сессии — обновляю список в фоне.":directory.partial?"Часть машин ещё не передала полный список.":"")} onLoadMore={directory.more&&!directory.pending?()=>void directory.load(true):undefined} entries={visibleSessionEntries} activeKey={remoteSelection?`mesh:${JSON.stringify([remoteSelection.hostId,remoteSelection.harness,remoteSelection.nativeSessionId])}`:activeKey} loading={loading} refreshing={sessionsRefreshing && !loading} settings={effectiveListSettings} settingsOpen={showSessionSettings} searchOpen={showSessionSearch} searchQuery={sessionSearch} options={listOptions} collapsedChildren={collapsedChildren} onSearchChange={setSessionSearch} onSettingsToggle={() => setShowSessionSettings((value) => !value)} onSettingsChange={(patch) => setListSettings((current) => ({ ...current, ...patch }))} onToggleChildren={(key) => setCollapsedChildren((current) => { const next = new Set(current); if (next.has(key)) next.delete(key); else next.add(key); return next; })} loadedCount={currentPage?.sessions.length??0} total={currentPage?.total} onLoadMoreSessions={currentPage?.nextCursor?()=>{void loadMoreSessions();}:undefined} quickCounts={quickFilterCounts} quickStatus={listStatusFilter} onQuickStatusChange={setListStatusFilter}
       activeHost={remoteSelection?.hostId ?? draftHost} isSessionOnAutopilot={isSessionOnAutopilot} onSelect={(key, selected) => { setWorkSection(undefined); setShowProjects(false); setAutomationSettings(undefined); setShowSearch(false); setShowFleet(false); if(selected.remote&&selected.hostId){setRemoteSelection({hostId:selected.hostId,harness:selected.harness,nativeSessionId:selected.id});setMobileView("chat");return;}setRemoteSelection(undefined);shouldFollowRef.current = true; setShowScrollToLatest(false); setShowStatistics(false); setShowJobs(false); selectSession(key, selected.hostId); setMobileView("chat"); }} />}
     {showProjects && <SettingsScreen onOpenAutomationSettings={(section) => { setShowProjects(false); setAutomationSettings(section); }} tab={settingsTab} onTabChange={setSettingsTab} onOpenLaunchSettings={() => { setShowProjects(false); setAutomationSettings("launch-policy"); }} />}
-{showSearch && <RagSearchView initialQuery={advancedSearchQuery} onInitialQueryApplied={consumeAdvancedSearchInitialQuery} onOpenSession={(harness, id) => { setShowSearch(false); setShowFleet(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); selectSession(`${harness}:${id}`); setMobileView("chat"); }} />}
+{showSearch && <PageFrame section="search"><RagSearchView initialQuery={advancedSearchQuery} onInitialQueryApplied={consumeAdvancedSearchInitialQuery} onOpenSession={(harness, id) => { setShowSearch(false); setShowFleet(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); selectSession(`${harness}:${id}`); setMobileView("chat"); }} /></PageFrame>}
     {showFleet && <PageFrame section={fleetCreationMode ? undefined : "machines"} label="Машины флота"><FleetCabinet creationMode={fleetCreationMode} defaultHostId={selectedCreationHostId} onSelectedHostChange={setSelectedCreationHostId} activityRows={activity.snapshot.confirmed} /></PageFrame>}
     {remoteSelection&&directory.hosts.find(h=>h.hostId===remoteSelection.hostId)&&<RemoteSessionView key={JSON.stringify(remoteSelection)+cacheEpoch} renderMessage={message=>!hasVisibleMessage(message,showReasoning,showTools)?null:serviceNoteLabel(message)?<ServiceNote label={serviceNoteLabel(message)!} message={message}/>:<CollapsibleMessage message={message} showReasoning={showReasoning} showTools={showTools} jsonRendering={jsonRendering} collapseLongMessages={collapseLongMessages} groupThinkingTools={groupThinkingTools}/>} address={remoteSelection} host={directory.hosts.find(h=>h.hostId===remoteSelection.hostId)!} scope={directory.scope} cache={viewCache} onClose={()=>{setRemoteSelection(undefined);setMobileView("sessions");}}/>}
     {workSection && <PageFrame section={workSection}>{workSection === "workflows" ? <WorkflowScreen /> : workSection === "logs" ? <LogsConsole /> : workSection === "questions" ? <HumanQuestionInbox request={api} /> : <ProgressScreen />}</PageFrame>}
