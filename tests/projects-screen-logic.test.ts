@@ -7,6 +7,10 @@ import {
   isRealProjectPath,
   isRestrictedProject,
   projectName,
+  projectHasOwnRules,
+  projectParallelValue,
+  resetProjectRules,
+  updateProjectParallel,
   sortProjectEntries,
   type FleetHostFact,
   type FleetSessionFact,
@@ -135,5 +139,52 @@ describe("the closed projects of the rule of the owner", () => {
     expect(isRestrictedProject("/home/roomhacker/PycharmProjects/video_watching")).toBe(true);
     expect(isRestrictedProject("/home/roomhacker/PycharmProjects/video_watching/sub")).toBe(true);
     expect(isRestrictedProject("/home/roomhacker/agents-projects/agent-herder")).toBe(false);
+  });
+});
+
+
+describe("project summary decisions", () => {
+  const common = {
+    harnesses: ["opencode"],
+    models: { opencode: "omniroute/minimax-combo-m3.1" },
+    allowedModels: [],
+    deniedModels: [],
+    fallbackModels: {},
+  };
+
+  it("marks only routes that differ from common rules", () => {
+    expect(projectHasOwnRules({ harnesses: ["opencode"] }, common)).toBe(false);
+    expect(projectHasOwnRules({
+      harnesses: ["opencode"],
+      models: { opencode: "different/model" },
+    }, common)).toBe(true);
+    expect(projectHasOwnRules({
+      harnesses: ["opencode"],
+      allowedModels: ["omniroute/*"],
+    }, common)).toBe(true);
+  });
+});
+
+
+describe("project parallel decisions", () => {
+  it("uses the project value, then the common value, then five", () => {
+    expect(projectParallelValue({ parallel: 7, projects: { "/a": { parallel: 3 } } }, "/a")).toBe(3);
+    expect(projectParallelValue({ parallel: 7, projects: {} }, "/a")).toBe(7);
+    expect(projectParallelValue({ projects: {} }, "/a")).toBe(5);
+  });
+
+  it("updates only the selected project's parallel value", () => {
+    const before = { parallel: 5, projects: { "/a": { parallel: 2, sizes: {} }, "/b": { sizes: {} } } };
+    expect(updateProjectParallel(before, "/a", 4)).toEqual({ parallel: 5, projects: { "/a": { parallel: 4, sizes: {} }, "/b": { sizes: {} } } });
+  });
+});
+
+
+describe("project rule reset", () => {
+  it("keeps identity fields while restoring the common rules", () => {
+    const route = { harnesses: ["zcode"], profileId: "keep-me", aliases: ["card"], allowedModels: ["old"] };
+    expect(resetProjectRules(route, { harnesses: ["opencode"], models: { opencode: "common/model" }, allowedModels: [], deniedModels: [], fallbackModels: {} })).toEqual({
+      harnesses: ["opencode"], models: { opencode: "common/model" }, allowedModels: [], deniedModels: [], fallbackModels: {}, profileId: "keep-me", aliases: ["card"],
+    });
   });
 });
