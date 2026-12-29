@@ -1,5 +1,5 @@
 use super::*;
-use crate::adapters::{claude::channels::address, limit_resets::claude_reset_ms};
+use crate::adapters::{claude::{channels::address, own_limit::{self, OwnLimit}}, limit_resets::claude_reset_ms};
 use crate::application::coordination::mailbox_choice::cut;
 
 #[test]
@@ -19,7 +19,10 @@ fn context_tokens(events: &[Value]) -> Option<u64> {
         .checked_add(usage["cache_read_input_tokens"].as_u64()?)
 }
 
-pub(crate) fn observation(page: &Value, now: i64) -> Value {
+#[cfg(test)]
+pub(crate) fn observation(page: &Value, now: i64) -> Value { observe(page, now, None) }
+
+fn observe(page: &Value, now: i64, own: Option<OwnLimit>) -> Value {
     let event = page["data"].as_array().into_iter().flatten()
         .find(|e| e["payload"]["type"] == "rate_limit_event").unwrap_or(&Value::Null);
     let info = &event["payload"]["rate_limit_info"];
@@ -30,6 +33,11 @@ pub(crate) fn observation(page: &Value, now: i64) -> Value {
         (Some("rejected"), Some(_)) | (Some("allowed" | "allowed_warning"), _) => "ok",
         _ => "unknown",
     };
+    let held = own.filter(|_| status != "limited")
+        .and_then(|own| own_limit::reached(own, &own_limit::of_event(&event["payload"]), now));
+    if let Some((window, used, reset)) = held {
+        return json!({"status":"limited","window":window,"resets_at_ms":reset,"seen_at":said_at(event),"own":true,"used_percent":used});
+    }
     json!({"status":status,"window":window,"resets_at_ms":reset,"seen_at":said_at(event)})
 }
 
@@ -45,7 +53,7 @@ impl Web {
             self.fetch(&path, &[("limit", "100"), ("sort_order", "desc")], false).await.unwrap_or_default()
         } else { Value::Null };
         let now = chrono::DateTime::parse_from_rfc3339(now).map_err(|_| ERROR)?.timestamp_millis();
-        let mut limit = observation(&page, now);
+        let mut limit = observe(&page, now, own_limit::read(now));
         if limit["status"] == "unknown" { limit["warning"] = json!("No usable Claude limit observation"); }
         row["meta"]["limit"] = limit;
         use crate::application::coordination::{channel_store::ChannelStore, mailbox_choice::live, mailbox_cold};
@@ -89,4 +97,19 @@ fn only_the_latest_explicit_refusal_before_reset_counts() {
         (json!([event("allowed"), hit]), 1, "ok"), (json!([event("allowed_warning")]), 1, "ok"),
         (json!([]), 1, "unknown"), (json!([{"payload":{"type":"result","api_error_status":429}}]), 1, "unknown"),
     ] { assert_eq!(observation(&json!({"data":data}), now)["status"], expected); }
+}
+
+#[test]
+fn an_own_limit_reads_like_a_refusal_until_it_is_raised() {
+    let page = json!({"data":[{"created_at":"2026-12-29T07:00:00Z","payload":{"type":"rate_limit_event","rate_limit_info":{
+        "status":"allowed","rateLimitType":"five_hour","resetsAt":10,"unifiedWindows":{
+            "five_hour":{"status":"allowed","utilization":0.5,"resetsAt":10},"seven_day":{"status":"allowed","utilization":0.71,"resetsAt":50}}}}}]});
+    for (own, status, window, reset) in [
+        (None, "ok", "five_hour", 10000), (Some(own_limit::of(51.0, 100.0)), "ok", "five_hour", 10000),
+        (Some(own_limit::of(50.0, 100.0)), "limited", "five_hour", 10000), (Some(own_limit::of(50.0, 70.0)), "limited", "seven_day", 50000),
+    ] {
+        let seen = observe(&page, 1, own);
+        assert_eq!((&seen["status"], &seen["window"], &seen["resets_at_ms"]), (&json!(status), &json!(window), &json!(reset)));
+        assert_eq!(seen["seen_at"], "2026-12-29T07:00:00Z");
+    }
 }
