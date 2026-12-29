@@ -117,6 +117,31 @@ use super::*;
         assert_eq!(result.unwrap().receipt.native_id, "turn-1");
     }
 
+    #[test]
+    fn finished_unloaded_owner_thread_starts_with_a_native_receipt() {
+        let _fixture = fixture_lock();
+        let server = r#"thread={'id':'finished-owner-thread','status':{'type':'notLoaded'},'cwd':'/tmp','modelProvider':'openai','turns':[{'id':'finished-turn','status':'completed'}]}
+ if m == 'thread/read': result={'thread':thread}
+ if m == 'thread/resume': thread['status']={'type':'idle'}; result={'thread':thread,'modelProvider':'openai'}
+ if m == 'turn/start': assert thread['status']['type']=='idle' and p['clientUserMessageId']=='owner-wake'; result={'turn':{'id':'new-turn'}}"#;
+        let fixture = fake_control(&fixture_server(server), Duration::from_secs(2));
+        let target = SessionAddress {
+            instance: fixture.control.instance().clone(),
+            native_session_id: "finished-owner-thread".into(),
+        };
+        let result = fixture.control.submit_with_settings(
+            DispatchPlan {
+                target,
+                mode: SendMode::Start,
+                expected_turn: None,
+            },
+            json!([{"type":"text","text":"resume work"}]),
+            &RequestKey("owner-wake".into()),
+            None,
+        );
+        assert_eq!(result.unwrap().receipt.native_id, "new-turn");
+    }
+
     /// The state of every Codex session whose agent finished and left: on the
     /// disk, not in the app-server's memory. A wake must still reach it.
     #[test]
