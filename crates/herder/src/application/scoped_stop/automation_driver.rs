@@ -36,9 +36,12 @@ pub(crate) fn has_rule_hint(authority: &super::ScopedAuthority, scope: &str) -> 
         let conn = store(&authority.db).reader(&authority.db, Wait::Try).ok()?.into_lease();
         conn.execute_batch("BEGIN").ok()?;
         crate::store::Writer::validate_scoped_schema(&conn).ok()?;
-        let bound:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM humanstop_authority WHERE singleton=1 AND generation=?1 AND gate_device=?2 AND gate_inode=?3 AND database_device=?4 AND database_inode=?5)",
-            rusqlite::params![authority.generation,i64::try_from(gate.dev()).ok()?,i64::try_from(gate.ino()).ok()?,i64::try_from(db.dev()).ok()?,i64::try_from(db.ino()).ok()?],|r|r.get(0)).ok()?;
-        if !bound {
+        use crate::store::authority_identity::AuthorityBinding;
+        let expected = AuthorityBinding::from_unix(
+            &authority.generation, (gate.dev(), gate.ino()), (db.dev(), db.ino()),
+        )?;
+        let actual = AuthorityBinding::read_legacy(&conn).ok()?;
+        if actual != Some(expected) {
             return None;
         }
         let present=conn.query_row("SELECT EXISTS(SELECT 1 FROM settings WHERE scope=?1 AND substr(setting_key,1,5)='rule:')",[scope],|r|r.get(0)).ok()?;

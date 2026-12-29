@@ -130,15 +130,12 @@ impl Writer {
             return Ok(false);
         }
         let (device, inode) = gate.identity().map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let device = i64::try_from(device).map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let inode = i64::try_from(inode).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let gate_id = super::authority_identity::FileIdentity::try_from_unix(device, inode)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let authority: Option<String> = tx.query_row(
-            "SELECT generation FROM humanstop_authority WHERE singleton=1 AND gate_device=?1 AND gate_inode=?2 AND (SELECT user_version FROM pragma_user_version) IN (3,4,5) AND herder_writer_version()=(SELECT user_version FROM pragma_user_version)",
-            params![device, inode], |r| r.get(0),
-        ).optional()?;
+        let authority = super::authority_identity::AuthorityBinding::legacy_generation_for_gate(&tx, gate_id)?;
         let Some(authority) = authority else {
             return Ok(false);
         };

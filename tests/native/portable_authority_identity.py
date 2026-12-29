@@ -65,6 +65,28 @@ class AuthorityIdentity(unittest.TestCase):
         self.assertEqual(db.execute("SELECT COUNT(*) FROM humanstop_authority WHERE gate_file_id=?", (high_b,)).fetchone(), (0,))
         with self.assertRaises(sqlite3.IntegrityError):
             db.execute("UPDATE humanstop_authority SET gate_file_id=?", (high_b,))
+    def test_legacy_migration_lineage_and_snapshot_predicates(self):
+        # Actual deployed v5 rows and unchanged native SQL predicates. Rust
+        # integration tests separately exercise the common typed binding.
+        db, version = fixture()
+        codec = (STORE / "authority_identity.rs").read_text()
+        # Assert the real deployed queries remain exact and test each against
+        # both matching and mismatched native identity inputs.
+        files = "SELECT EXISTS(SELECT 1 FROM humanstop_authority WHERE singleton=1 AND gate_device=?1 AND gate_inode=?2 AND database_device=?3 AND database_inode=?4)"
+        lineage = "SELECT generation FROM humanstop_authority WHERE singleton=1 AND gate_device=?1 AND gate_inode=?2 AND (SELECT user_version FROM pragma_user_version) IN (3,4,5) AND herder_writer_version()=(SELECT user_version FROM pragma_user_version)"
+        snapshot = "SELECT generation,gate_device,gate_inode,database_device,database_inode FROM humanstop_authority WHERE singleton=1"
+        for query in (files,lineage,snapshot):
+            self.assertIn(query, codec)
+        self.assertEqual(db.execute(files,(2,3,4,5)).fetchone(),(1,))
+        for mismatch in ((9,3,4,5),(2,9,4,5),(2,3,9,5),(2,3,4,9)):
+            self.assertEqual(db.execute(files,mismatch).fetchone(),(0,))
+        self.assertEqual(db.execute(snapshot).fetchone(),("old",2,3,4,5))
+        self.assertEqual(db.execute(lineage,(2,3)).fetchone(),("old",))
+        self.assertIsNone(db.execute(lineage,(2,4)).fetchone())
+        version[0] = 4
+        self.assertIsNone(db.execute(lineage,(2,3)).fetchone())
+        version[0] = 5
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone(),(5,))
     def test_requires_exact_writer_and_no_mixed_identity(self):
         db, version = fixture(False)
         version[0] = 4

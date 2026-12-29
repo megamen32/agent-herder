@@ -39,7 +39,7 @@ fn refused(reason: impl std::fmt::Display) -> rusqlite::Error {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-type FileId = (i64, i64);
+use super::authority_identity::{AuthorityBinding, FileIdentity};
 
 impl Writer {
     /// Device and inode of the gate and of the store, after the location check.
@@ -47,11 +47,9 @@ impl Writer {
     fn migration_identity(
         connection: &Connection,
         gate: &crate::application::target_gate::PinnedTargetGateGuard,
-    ) -> Result<(FileId, FileId)> {
+    ) -> Result<(FileIdentity, FileIdentity)> {
         use std::os::unix::fs::MetadataExt;
-        let id = |(dev, ino): (u64, u64)| -> Result<FileId> {
-            Ok((i64::try_from(dev).map_err(refused)?, i64::try_from(ino).map_err(refused)?))
-        };
+        let id = |(dev, ino): (u64, u64)| FileIdentity::try_from_unix(dev, ino).map_err(refused);
         let database: String =
             connection.query_row("SELECT file FROM pragma_database_list WHERE name='main'", [], |r| r.get(0))?;
         let path = Path::new(&database);
@@ -72,13 +70,8 @@ impl Writer {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn migration_bound(connection: &Connection, gate: FileId, store: FileId) -> Result<bool> {
-        connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM humanstop_authority WHERE singleton=1 \
-             AND gate_device=?1 AND gate_inode=?2 AND database_device=?3 AND database_inode=?4)",
-            params![gate.0, gate.1, store.0, store.1],
-            |r| r.get(0),
-        )
+    fn migration_bound(connection: &Connection, gate: FileIdentity, store: FileIdentity) -> Result<bool> {
+        AuthorityBinding::matches_legacy_files(connection, gate, store)
     }
 
     /// Migrate a validated v3 store atomically. The old writer is consumed;

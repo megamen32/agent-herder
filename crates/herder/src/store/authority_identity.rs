@@ -18,7 +18,11 @@ pub(crate) struct IdentityColumns {
 
 impl FileIdentity {
     pub(crate) fn from_unix(device: u64, inode: u64) -> Option<Self> {
-        Self::from_legacy_unix(i64::try_from(device).ok()?, i64::try_from(inode).ok()?)
+        Self::try_from_unix(device, inode).ok()
+    }
+
+    pub(crate) fn try_from_unix(device: u64, inode: u64) -> Result<Self, std::num::TryFromIntError> {
+        Ok(Self::Unix { device: i64::try_from(device)?, inode: i64::try_from(inode)? })
     }
 
     fn from_legacy_unix(device: i64, inode: i64) -> Option<Self> {
@@ -81,6 +85,40 @@ impl AuthorityBinding {
         })
     }
 
+    /// Legacy migrations verify the two file identities while holding the
+    /// existing authority pin; they intentionally do not invent a generation.
+    pub(crate) fn matches_legacy_files(
+        connection: &rusqlite::Connection,
+        gate: FileIdentity,
+        database: FileIdentity,
+    ) -> rusqlite::Result<bool> {
+        let (Some((gd, gi)), Some((dd, di))) =
+            (gate.legacy_unix_columns(), database.legacy_unix_columns())
+        else {
+            return Ok(false);
+        };
+        connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM humanstop_authority WHERE singleton=1 AND gate_device=?1 AND gate_inode=?2 AND database_device=?3 AND database_inode=?4)",
+            rusqlite::params![gd,gi,dd,di], |r| r.get(0),
+        )
+    }
+
+    /// The lineage entrypoint already receives the verified gate guard, but
+    /// not a database identity: preserve its gate-only query and writer fence.
+    pub(crate) fn legacy_generation_for_gate(
+        connection: &rusqlite::Connection,
+        gate: FileIdentity,
+    ) -> rusqlite::Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        let Some((device, inode)) = gate.legacy_unix_columns() else {
+            return Ok(None);
+        };
+        connection.query_row(
+            "SELECT generation FROM humanstop_authority WHERE singleton=1 AND gate_device=?1 AND gate_inode=?2 AND (SELECT user_version FROM pragma_user_version) IN (3,4,5) AND herder_writer_version()=(SELECT user_version FROM pragma_user_version)",
+            rusqlite::params![device, inode], |r| r.get(0),
+        ).optional()
+    }
+
     /// The deployed v3-v5 read path. Do not select v6-only columns, migrate,
     /// or infer a Windows identity from the legacy signed columns.
     pub(crate) fn read_legacy(connection: &rusqlite::Connection) -> rusqlite::Result<Option<Self>> {
@@ -135,6 +173,15 @@ mod tests {
         }
         assert_eq!(correct.gate.legacy_unix_columns(), Some((2,3)));
         assert_eq!(correct.database.legacy_unix_columns(), Some((4,5)));
+        assert!(AuthorityBinding::matches_legacy_files(&connection, correct.gate, correct.database).unwrap());
+        assert!(!AuthorityBinding::matches_legacy_files(&connection, correct.database, correct.gate).unwrap());
+        assert!(!AuthorityBinding::matches_legacy_files(&connection, correct.gate, FileIdentity::Windows { volume: 4, file_id: [5;16] }).unwrap());
+        connection.create_scalar_function("herder_writer_version", 0, rusqlite::functions::FunctionFlags::SQLITE_UTF8, |_| Ok(5)).unwrap();
+        assert_eq!(AuthorityBinding::legacy_generation_for_gate(&connection, correct.gate).unwrap().as_deref(), Some("generation"));
+        assert_eq!(AuthorityBinding::legacy_generation_for_gate(&connection, correct.database).unwrap(), None);
+        connection.pragma_update(None, "user_version", 6).unwrap();
+        assert_eq!(AuthorityBinding::legacy_generation_for_gate(&connection, correct.gate).unwrap(), None);
+        connection.pragma_update(None, "user_version", 5).unwrap();
         assert!(AuthorityBinding::from_unix("generation", (u64::MAX,3), (4,5)).is_none());
         assert_eq!(FileIdentity::Windows { volume: 2, file_id: [3; 16] }.legacy_unix_columns(), None);
         connection.execute("UPDATE humanstop_authority SET database_inode=-1", []).unwrap();
