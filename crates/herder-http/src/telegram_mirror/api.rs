@@ -57,7 +57,7 @@ impl Bot {
                     code if code < 500 => return Err(code),
                     _ => {}
                 }
-            } else {
+            } else if method == "sendMessage" {
                 return Err(UNKNOWN_OUTCOME);
             }
             sleep(Duration::from_secs(wait)).await;
@@ -158,9 +158,12 @@ mod tests {
         let seen = Arc::clone(&requests);
         tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            seen.fetch_add(1, Ordering::SeqCst);
             let mut request = [0_u8; 4096];
-            let _ = stream.read(&mut request).await;
+            let n = stream.read(&mut request).await.unwrap();
+            if request[..n].starts_with(b"POST /bot/token/sendMessage ") {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+            // Drop the accepted connection after observing the actual request line.
         });
 
         let bot = Bot {
@@ -177,5 +180,42 @@ mod tests {
         .expect("ambiguous close must return without retry");
         assert_eq!(result, Err(UNKNOWN_OUTCOME));
         assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn retries_a_pre_send_transport_failure_for_non_send_calls() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0_u8; 4096];
+                let _ = stream.read(&mut request).await;
+                if attempt == 0 {
+                    continue;
+                }
+                let body = br#"{\"ok\":true,\"result\":[]}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\\r\\nContent-Length: {}\\r\\nContent-Type: application/json\\r\\nConnection: close\\r\\n\\r\\n",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.write_all(body).await.unwrap();
+            }
+        });
+
+        let bot = Bot {
+            conflict: Mutex::new(None),
+            base: format!("http://{address}"),
+            token: "token".into(),
+            client: reqwest::Client::new(),
+        };
+        let result = timeout(
+            Duration::from_secs(3),
+            bot.call("getUpdates", json!({})),
+        )
+        .await
+        .expect("pre-send failure should remain retryable");
+        assert_eq!(result, Ok(json!([])));
     }
 }
