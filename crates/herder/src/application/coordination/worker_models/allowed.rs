@@ -1,0 +1,212 @@
+//! Which accounts a project may use, in every harness. The settings name the
+//! places of each account; an adapter only says where a session runs. Nothing
+//! here knows a harness: a place is an instance, or an instance and the start
+//! of a model id.
+
+use super::{Project, WorkerModels, topic_for_workspace};
+use std::path::{Component, Path, PathBuf};
+
+/// Where a session works, as far as its adapter can tell.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionPlace {
+    pub folder: Option<String>,
+    pub model: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub project: String,
+    pub account: String,
+    pub allowed: Vec<String>,
+}
+
+impl Refusal {
+    /// Without `/`: refusal texts lose everything that looks like a path.
+    pub fn text(&self) -> String {
+        let shown = |account: &str| account.replace('/', " ");
+        let allowed = self.allowed.iter().map(|account| shown(account)).collect::<Vec<_>>().join(", ");
+        format!("account_not_allowed: project {} takes only {allowed}, this session runs on {}", self.project, shown(&self.account))
+    }
+}
+
+/// `part` is `whole` or begins it, cut at a `/`.
+fn begins(whole: &str, part: &str) -> bool {
+    whole.strip_prefix(part).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The account of an instance and model; the most exact place wins.
+fn account<'a>(models: &'a WorkerModels, instance: &str, model: Option<&str>) -> Option<&'a str> {
+    let place = model.map_or(instance.to_owned(), |model| format!("{instance}/{model}"));
+    models.account_places.iter()
+        .flat_map(|(account, places)| places.iter().map(move |known| (known, account)))
+        .filter(|(known, _)| begins(&place, known))
+        .max_by_key(|(known, _)| known.len())
+        .map(|(_, account)| account.as_str())
+}
+
+fn service(account: &str) -> &str {
+    account.split_once('/').map_or(account, |(service, _)| service)
+}
+
+/// The names of one service limit only that service: `gpt/pro100` says
+/// nothing about Claude.
+fn permits(allowed: &[String], account: &str) -> bool {
+    allowed.iter().any(|name| name == account) || !allowed.iter().any(|name| service(name) == service(account))
+}
+
+fn called(topic: &str, project: &Project, name: &str) -> bool {
+    topic == name || project.parts.iter().any(|part| part == name)
+}
+
+fn holds(topic: &str, project: &Project, path: &Path) -> bool {
+    project.folder.as_deref().is_some_and(|folder| path.starts_with(folder))
+        || path.components().any(|part| match part {
+            Component::Normal(name) => name.to_str().and_then(topic_for_workspace).is_some_and(|name| called(topic, project, &name)),
+            _ => false,
+        })
+}
+
+/// The first project of these paths (the folder of a session, its repository
+/// and the name of that repository) that does not take the account.
+pub fn refusal(models: &WorkerModels, paths: &[PathBuf], instance: &str, model: Option<&str>) -> Option<Refusal> {
+    let account = account(models, instance, model)?;
+    models.projects.iter()
+        .filter(|(_, project)| !permits(&project.only_accounts, account))
+        .find(|(topic, project)| paths.iter().any(|path| holds(topic, project, path)))
+        .map(|(topic, project)| Refusal {
+            project: topic.clone(),
+            account: account.to_owned(),
+            allowed: project.only_accounts.iter().filter(|name| service(name) == service(account)).cloned().collect(),
+        })
+}
+
+/// Whether any project could refuse a session of this instance. If not, nobody
+/// has to ask the adapter where the session works.
+pub fn concerns(models: &WorkerModels, instance: &str) -> bool {
+    models.account_places.iter()
+        .filter(|(_, places)| places.iter().any(|place| begins(place, instance)))
+        .any(|(account, _)| models.projects.values().any(|project| !permits(&project.only_accounts, account)))
+}
+
+/// Whether the project takes this place of the hand-out.
+pub fn takes(models: &WorkerModels, topic: &str, instance: &str, model: Option<&str>) -> bool {
+    account(models, instance, model).is_none_or(|account| {
+        models.projects.iter().filter(|(name, project)| called(name, project, topic)).all(|(_, project)| permits(&project.only_accounts, account))
+    })
+}
+
+/// The repository of a linked worktree, from the text of its `.git` file.
+fn main_repository(git_file: &str) -> Option<PathBuf> {
+    let git = git_file.trim().strip_prefix("gitdir:")?.trim();
+    let (main, _) = git.split_once("/.git/worktrees/").or_else(|| git.split_once(".git/worktrees/"))?;
+    Some(PathBuf::from(main)).filter(|path| path.is_absolute())
+}
+
+/// The name of the repository behind the remote `origin`, from a git config.
+fn origin(config: &str) -> Option<PathBuf> {
+    let (_, section) = config.split_once("[remote \"origin\"]")?;
+    let url = section.lines().map(str::trim).take_while(|line| !line.starts_with('['))
+        .find_map(|line| line.strip_prefix("url")?.trim_start().strip_prefix('='))?;
+    let name = url.trim().trim_end_matches('/').rsplit(['/', ':']).next()?;
+    Some(PathBuf::from(name.trim_end_matches(".git"))).filter(|name| !name.as_os_str().is_empty())
+}
+
+/// The folder itself and, if git on this machine knows more, the repository of
+/// its worktree and the name of that repository.
+pub fn paths(folder: &str) -> Vec<PathBuf> {
+    let folder = PathBuf::from(folder);
+    let root = folder.ancestors().find(|path| path.join(".git").exists());
+    let main = root.and_then(|root| std::fs::read_to_string(root.join(".git")).ok()).and_then(|text| main_repository(&text));
+    let config = main.as_deref().or(root).and_then(|main| std::fs::read_to_string(main.join(".git/config")).ok());
+    let name = config.and_then(|text| origin(&text));
+    [Some(folder), main, name].into_iter().flatten().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn models() -> WorkerModels {
+        super::super::tidy(serde_json::from_value(json!({
+            "accountPlaces": {
+                "gpt/maha": ["codex", "oc/pool/main", "maha-dot"],
+                "gpt/pro100": ["oc/pool"],
+                "claude/own": ["claude-code"],
+            },
+            "projects": {
+                "video_watching": {"onlyAccounts": [" gpt/pro100 ", "gpt/pro100"], "folder": "/srv/films", "parts": ["/x/Film_Tools"]},
+                "free": {"folder": "/srv/free"},
+            },
+        })).unwrap())
+    }
+
+    #[test]
+    fn a_project_refuses_only_other_accounts_of_the_named_service() {
+        let set = models();
+        for (path, instance, model, refused) in [
+            ("/w/video_watching", "codex", None, true),
+            ("/w/Video_Watching/sub", "codex", Some("gpt-6"), true),
+            ("/srv/films/deep", "codex", None, true),
+            ("/srv/films-other", "codex", None, false),
+            ("/w/film_tools", "codex", None, true),
+            ("film_tools", "codex", None, true),
+            ("/w/other", "codex", None, false),
+            ("/w/video_watching", "codex-2", None, false),
+            ("/w/video_watching", "oc", Some("pool/gpt-6"), false),
+            ("/w/video_watching", "oc", Some("pool/main/gpt-6"), true),
+            ("/w/video_watching", "oc", Some("zai/glm"), false),
+            ("/w/video_watching", "oc", None, false),
+            ("/w/video_watching", "claude-code", Some("opus"), false),
+        ] {
+            let found = refusal(&set, &[path.into()], instance, model);
+            assert_eq!(found.is_some(), refused, "{path} {instance} {model:?}");
+        }
+        let found = refusal(&set, &["/tmp/tree".into(), "/w/video_watching".into()], "codex", None).unwrap();
+        assert_eq!(found.text(), "account_not_allowed: project video_watching takes only gpt pro100, this session runs on gpt maha");
+        assert_eq!(crate::error::delivery_refusal_reason(&found.text(), "hello"), Some(found.text()));
+    }
+
+    #[test]
+    fn only_an_instance_that_can_be_refused_is_looked_up() {
+        let set = models();
+        for (instance, expected) in [("codex", true), ("oc", true), ("claude-code", false), ("unknown", false)] {
+            assert_eq!(concerns(&set, instance), expected, "{instance}");
+        }
+        assert!(!concerns(&WorkerModels::default(), "codex"));
+    }
+
+    #[test]
+    fn the_hand_out_leaves_out_places_and_members_the_project_refuses() {
+        let set = models();
+        for (topic, place, expected) in [("video_watching", "maha-dot", false), ("film_tools", "maha-dot", false), ("video_watching", "pro100-dot", true), ("free", "maha-dot", true), ("new", "codex", true)] {
+            assert_eq!(takes(&set, topic, place, None), expected, "{topic} {place}");
+        }
+    }
+
+    #[test]
+    fn the_origin_names_a_clone_in_any_folder() {
+        for (url, expected) in [
+            ("git@github.com:o/Films.git", Some("Films")),
+            ("https://github.com/o/Films/", Some("Films")),
+            ("host:Films.git", Some("Films")),
+            ("", None),
+        ] {
+            let config = format!("[core]\n\tbare = false\n[remote \"origin\"]\n\tfetch = x\n\turl = {url}\n[branch \"main\"]\n\tremote = origin\n");
+            assert_eq!(origin(&config), expected.map(PathBuf::from), "{url}");
+        }
+        assert_eq!(origin("[remote \"origin\"]\n[remote \"fork\"]\n\turl = x/y"), None);
+    }
+
+    #[test]
+    fn a_worktree_names_its_repository() {
+        for (text, expected) in [
+            ("gitdir: /w/broker/.git/worktrees/peers\n", Some("/w/broker")),
+            ("gitdir: /w/broker.git/worktrees/peers", Some("/w/broker")),
+            ("gitdir: ../.git/modules/x", None),
+            ("", None),
+        ] {
+            assert_eq!(main_repository(text), expected.map(PathBuf::from), "{text}");
+        }
+    }
+}

@@ -5,6 +5,8 @@ mod browser_backend;
 mod bindings;
 #[path = "scoped_profile/launch.rs"]
 mod launch;
+#[path = "scoped_profile/launch_decide.rs"]
+mod launch_decide;
 use herder::protected_read;
 #[path = "scoped_profile/fingerprint.rs"]
 mod fingerprint;
@@ -27,7 +29,7 @@ pub use protected_read::read_trusted_text;
 // Public paths kept for callers outside this binary; the integration test that
 // includes this file does not use every re-export.
 #[allow(unused_imports)]
-pub use launch::open_http_owner;
+pub use launch::{open_http_owner,open_read_owner};
 pub use opened_owner::OpenedOwner;
 #[allow(unused_imports)]
 pub use types::FleetPeerProfile;

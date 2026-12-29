@@ -56,6 +56,8 @@ mod route_decide;
 mod tabs_decide;
 #[path = "browser_chat_parent/wire.rs"]
 mod wire;
+#[path = "browser_chat_parent/open_flow_decide.rs"]
+mod open_flow_decide;
 #[path = "browser_chat_parent/open_flow.rs"]
 mod open_flow;
 #[path = "browser_chat_parent/transports.rs"]
@@ -70,6 +72,7 @@ mod route_memory;
 mod cloud_callback;
 pub use types::*;
 pub use route_decide::*;
+pub use open_flow_decide::*;
 pub use tabs_decide::*;
 pub use wire::*;
 pub use open_flow::*;

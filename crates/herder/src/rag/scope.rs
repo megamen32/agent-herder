@@ -1,287 +1,207 @@
-//! Explicit owner-authorized, per-session RAG scope. No broad enrollment.
+//! Canonical owner-visible session scope for semantic indexing. The text of a
+//! session comes from herder's own word index, never a native transcript.
 mod authority;
+mod corpus;
 mod paths;
 
-use crate::{
-    adapters::profiles::profile,
-    domain::address::{InstanceRef, SessionAddress, SessionRef},
-};
-use serde::Deserialize;
+use crate::domain::address::{InstanceRef, SessionAddress, SessionRef};
 use sha2::{Digest, Sha256};
-use std::{
-    collections::BTreeMap,
-    env,
-    fs::File,
-    io::Read,
-    path::{Path, PathBuf},
-};
+use std::{io::Read, path::{Path, PathBuf}};
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Manifest {
-    version: u8,
-    denied_roots: Vec<PathBuf>,
-    allowed: Vec<Record>,
+pub const REGISTRY_LIMIT: usize = 2048;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct IndexSource {
+    pub harness: String,
+    /// Exact native session ID; no filesystem walk or body read in discovery.
+    pub source: String,
 }
 
-/// The private operator manifest binds an exact already-registered source, not a
-/// name inferred from the transcript. Files must be independently verified by the operator.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Metadata-only observation for deciding whether a fresh permit is needed.
+/// It cannot authorize any body read, indexing effect or search visibility.
+pub(super) struct DiscoveredSource {
+    pub(super) source:IndexSource,
+    pub(super) fingerprint:Option<super::source::SourceFingerprint>,
+    pub(super) checkpoint_scope:String,
+    pub(super) source_scope:String,
+    pub(super) checkpoints:PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Record {
     harness: String,
     source: String,
+    /// Declared registration workspace, empty when none was declared.
     project: PathBuf,
     owner_profile: PathBuf,
     principal: String,
     address: SessionAddress,
     session_ref: SessionRef,
-    file: PathBuf,
-    device: u64,
-    inode: u64,
 }
 
 pub struct IndexScope {
-    allowed: BTreeMap<(String, String), Record>,
-    denied: Vec<PathBuf>,
-    manifest: PathBuf,
+    owner_profile: PathBuf,
 }
 
+/// Every harness whose sessions herder keeps in its word index and whose
+/// registrations prove visibility without explicit-owner enrollment.
+pub fn supports_semantic(harness: &str) -> bool {
+    let profile=crate::adapters::profiles::profile(harness);
+    profile.indexed_search && !profile.enroll
+}
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 4096 && !id.chars().any(char::is_control)
 }
-fn record_valid(record: &Record) -> bool {
-    let caps = profile(&record.harness);
-    let source_matches = if caps.rollout {
-        Path::new(&record.source).as_os_str() == record.file.as_os_str()
-    } else if caps.sqlite.is_some() {
-        record.source == record.address.native_session_id
-    } else {
-        false
-    };
-    source_matches
-        && [
-            record.harness.as_str(),
-            &record.source,
-            &record.principal,
-            &record.address.instance.node.0,
-            &record.address.instance.instance_id,
-            &record.address.native_session_id,
-            &record.session_ref.0,
-        ]
-        .into_iter()
-        .all(valid_id)
-        && [&record.project, &record.owner_profile, &record.file]
-            .into_iter()
-            .all(|p| paths::absolute(p))
-        && record.inode != 0
-}
-fn parse(raw: &str) -> Result<Manifest, &'static str> {
-    let document: Manifest = serde_json::from_str(raw).map_err(|_| "invalid RAG scope manifest")?;
-    if document.version != 2
-        || document.denied_roots.is_empty()
-        || document.allowed.is_empty()
-        || !document
-            .denied_roots
-            .iter()
-            .all(|p| paths::lexically_exact(p))
-        || !document.allowed.iter().all(record_valid)
-    {
-        return Err("invalid RAG scope manifest");
-    }
-    Ok(document)
-}
 fn excluded(denied: &[PathBuf], file: &Path, project: &Path) -> bool {
-    denied
-        .iter()
-        .any(|root| file.starts_with(root) || project.starts_with(root))
+    denied.iter().any(|root| file.starts_with(root) || project.starts_with(root))
 }
 
-/// Activation state uses exactly the protected manifest's local-file boundary.
+fn excluded_roots(options: &serde_json::Value) -> Result<Vec<PathBuf>, &'static str> {
+    let Some(value) = options.get("excludedFolders") else { return Ok(Vec::new()); };
+    let roots = value.as_array().ok_or("invalid RAG excluded folders")?;
+    roots.iter().map(|value| {
+        let path = PathBuf::from(value.as_str().ok_or("invalid RAG excluded folders")?);
+        if !paths::lexically_exact(&path) { return Err("invalid RAG excluded folders"); }
+        Ok(path)
+    }).collect()
+}
+fn denied_roots() -> Result<Vec<PathBuf>, &'static str> {
+    excluded_roots(&super::settings()["options"])
+}
+
+/// The protected launcher identity already authorized by the owner router.
+pub struct SemanticOwner<'a>{
+    pub profile:Option<&'a Path>,
+    pub principal:&'a str,
+    pub generation:&'a str,
+    pub harness:&'a str,
+    pub db:&'a Path,
+    pub gate:&'a Path,
+}
+
+/// Fresh semantic result exclusion after the caller has re-established
+/// canonical registration membership. When exclusions are configured, a hit
+/// stays only if its project is the session's current declared workspace.
+pub fn semantic_project_allowed(
+    db:&rusqlite::Connection,session:&SessionRef,address:&SessionAddress,owner:&SemanticOwner<'_>,project:&str,options:&serde_json::Value,
+)->bool{
+    let Ok(denied)=excluded_roots(options) else { return false; };
+    if denied.is_empty() { return true; }
+    let path=Path::new(project);
+    if excluded(&denied,path,path) || authority::owner_matches(owner,address,&denied).is_err() { return false; }
+    let Ok(current)=authority::workspace_project(db,session) else { return false; };
+    project_allowed_with_current(db,session,path,&current,&denied)
+}
+
+fn project_allowed_with_current(
+    db:&rusqlite::Connection,session:&SessionRef,project:&Path,current:&Path,denied:&[PathBuf],
+)->bool{
+    if denied.is_empty() { return true; }
+    let known=|path:&Path|path.as_os_str().is_empty() || paths::lexically_exact(path);
+    if !known(project) || !known(current) || project!=current || excluded(denied,project,current) { return false; }
+    authority::workspace_allowed(db,session,denied).unwrap_or(false)
+}
+
+pub use authority::{registered_candidates,registered_visible};
+
+/// Activation state still uses the protected, canonical local-file boundary.
 pub(super) fn read_private_activation(path: &Path) -> Result<Vec<u8>, &'static str> {
-    let file = paths::private_manifest(path)?;
+    let file = paths::private_file(path)?;
     let mut bytes = Vec::new();
     file.take(1_048_577).read_to_end(&mut bytes).map_err(|_| "RAG activation unavailable")?;
-    if bytes.len() > 1_048_576 {
-        return Err("RAG activation unavailable");
-    }
+    if bytes.len() > 1_048_576 { return Err("RAG activation unavailable"); }
     Ok(bytes)
 }
 
 impl IndexScope {
-    pub fn configured() -> Result<Self, &'static str> {
-        let path = env::var_os("AGENT_HERDER_RAG_SCOPE_FILE").ok_or("RAG scope required")?;
-        Self::read(PathBuf::from(path))
-    }
-    fn read(path: PathBuf) -> Result<Self, &'static str> {
-        let file = paths::private_manifest(&path).map_err(|_| "RAG scope unavailable")?;
-        let mut raw = String::new();
-        file.take(1_048_577)
-            .read_to_string(&mut raw)
-            .map_err(|_| "invalid RAG scope manifest")?;
-        if raw.len() > 1_048_576 {
-            return Err("invalid RAG scope manifest");
-        }
-        let doc = parse(&raw)?;
-        let mut allowed = BTreeMap::new();
-        for item in doc.allowed {
-            let key = (item.harness.clone(), item.source.clone());
-            if allowed.insert(key, item).is_some() {
-                return Err("duplicate RAG scope source");
-            }
-        }
-        // Exclusion roots are owner-prevalidated lexical names. Never stat or
-        // canonicalize a prohibited root. The private manifest is required.
-        Ok(Self {
-            allowed,
-            denied: doc.denied_roots,
-            manifest: path,
-        })
+    /// The caller supplies an existing trusted launcher profile, not a RAG
+    /// specific allowlist. No source body or native history is read here.
+    pub fn for_owner_profile(path: PathBuf) -> Result<Self, &'static str> {
+        paths::private_file(&path)?;
+        Ok(Self { owner_profile:path })
     }
 
-    pub fn authorize(&self, harness: &str, source: &str) -> Result<SourcePermit, &'static str> {
-        let record = self
-            .allowed
-            .get(&(harness.into(), source.into()))
-            .ok_or("RAG scope denied")?;
-        if excluded(&self.denied, &record.file, &record.project)
-            || excluded(&self.denied, &record.owner_profile, &record.project)
-        {
-            return Err("RAG scope denied");
-        }
-        paths::canonical_dir(&record.project)?;
-        let generation = authority::verify(record, &self.denied)?;
-        // Only after verified owner/session membership, inspect the exact pinned file.
-        let pin = paths::open_source(&record.file, record.device, record.inode)?;
-        let rollout_stamp = profile(&record.harness)
-            .rollout
-            .then(|| paths::stamp(&pin))
-            .transpose()?;
-        Ok(SourcePermit {
-            record: record.clone(),
-            generation,
-            pin,
-            rollout_stamp,
-            receipts: record
-                .owner_profile
-                .parent()
-                .ok_or("RAG owner authority unavailable")?
-                .join("rag-qwen1024-v1.receipts"),
-            manifest: self.manifest.clone(),
-        })
+    pub(super) fn discovered_sources(&self)->Result<authority::Discovery,&'static str> {
+        authority::discovered_sources(&self.owner_profile,&denied_roots()?)
+    }
+
+    pub fn authorize(&self, harness:&str, source:&str) -> Result<SourcePermit,&'static str> {
+        let (record,generation,revision,()) = authority::resolve_with(&self.owner_profile,harness,source,&denied_roots()?,|_,_|Ok(()))?;
+        let checkpoints = self.owner_profile.parent().ok_or("RAG owner authority unavailable")?.join("rag-qwen1024-v1.checkpoints");
+        Ok(SourcePermit { record,generation,revision,checkpoints })
     }
 }
 
-/// Opaque proof: only a protected manifest entry plus current verified owner
-/// membership, source identity and exclusion roots can produce this value.
+/// Opaque current owner registration and the word index revision it was
+/// granted at. No caller-supplied path, ID or grant.
 pub struct SourcePermit {
-    record: Record,
-    generation: String,
-    pin: File,
-    rollout_stamp: Option<paths::Stamp>,
-    receipts: PathBuf,
-    manifest: PathBuf,
+    record:Record,
+    generation:String,
+    revision:String,
+    checkpoints:PathBuf,
 }
 impl SourcePermit {
-    pub fn file(&self) -> &Path {
-        &self.record.file
+    pub fn harness(&self)->&str { &self.record.harness }
+    pub fn source(&self)->&str { &self.record.source }
+    pub(super) fn native_id(&self)->&str { &self.record.address.native_session_id }
+    pub(super) fn project_label(&self)->Result<&str,&'static str> {
+        self.record.project.to_str().ok_or("RAG source identity mismatch")
     }
-    pub fn native_id(&self) -> &str {
-        &self.record.address.native_session_id
-    }
-    pub fn open_file(&self) -> Result<File, &'static str> {
-        self.recheck_file()?;
-        self.pin.try_clone().map_err(|_| "RAG source unavailable")
-    }
-    pub fn recheck_file(&self) -> Result<(), &'static str> {
-        self.check_scope()?;
-        paths::verify_source(
-            &self.record.file,
-            &self.pin,
-            self.record.device,
-            self.record.inode,
-        )?;
-        if let Some(expected) = self.rollout_stamp {
-            if paths::stamp(&self.pin)? != expected {
-                return Err("RAG source changed during read");
-            }
-        }
-        Ok(())
-    }
-    pub fn verify_metadata(&self, native: &str, project: &str) -> Result<(), &'static str> {
-        if native != self.native_id() || Path::new(project) != self.record.project {
-            return Err("RAG source identity mismatch");
-        }
-        self.check_scope()?;
-        paths::canonical_dir(Path::new(project))
-    }
-    pub(super) fn require(
-        &self,
-        harness: &str,
-        source: &str,
-        native: &str,
-        project: &str,
-    ) -> Result<(), &'static str> {
-        if harness != self.record.harness || source != self.record.source {
-            return Err("RAG source identity mismatch");
-        }
-        self.verify_metadata(native, project)?;
+    pub(super) fn require(&self,harness:&str,source:&str,native:&str,project:&str)->Result<(),&'static str> {
+        if harness!=self.harness() || source!=self.source() { return Err("RAG source identity mismatch"); }
+        if native!=self.native_id() || Path::new(project)!=self.record.project { return Err("RAG source identity mismatch"); }
         self.recheck()
     }
-    fn check_scope(&self) -> Result<IndexScope, &'static str> {
-        let scope = IndexScope::read(self.manifest.clone())?;
-        if scope
-            .allowed
-            .get(&(self.record.harness.clone(), self.record.source.clone()))
-            != Some(&self.record)
-            || excluded(&scope.denied, &self.record.file, &self.record.project)
-            || excluded(
-                &scope.denied,
-                &self.record.owner_profile,
-                &self.record.project,
-            )
-        {
-            return Err("RAG scope changed");
-        }
-        Ok(scope)
+    /// Re-evaluate the exact native ID rather than replay an old grant. A
+    /// moved/revoked session never acquires a different owner's grant, and a
+    /// changed word index revision is a changed source.
+    fn current<T>(&self,with:impl FnOnce(&rusqlite::Connection,&str)->Result<T,&'static str>)->Result<T,&'static str> {
+        let (current,generation,revision,value) = authority::resolve_with(&self.record.owner_profile,self.harness(),self.native_id(),&denied_roots()?,with)?;
+        if generation!=self.generation || current!=self.record { return Err("RAG scope changed"); }
+        if revision!=self.revision { return Err("RAG source changed during read"); }
+        Ok(value)
     }
-    pub(super) fn recheck(&self) -> Result<(), &'static str> {
-        let scope = self.check_scope()?;
-        self.recheck_file()?;
-        paths::canonical_dir(&self.record.project)?;
-        let generation = authority::verify(&self.record, &scope.denied)?;
-        if generation != self.generation {
-            return Err("RAG authority changed");
-        }
-        Ok(())
+    pub(super) fn recheck(&self)->Result<(),&'static str> { self.current(|_,_|Ok(())) }
+    /// The session's messages as the word index holds them, read in the same
+    /// transaction that proves registration and revision.
+    pub(super) fn messages(&self)->Result<Vec<super::indexing::Message>,&'static str> {
+        self.current(|db,key|corpus::rows(db,key)).map(corpus::messages)
     }
-    pub(super) fn owner_scope(&self) -> String {
-        owner_scope(
-            &self.record.principal,
-            &self.record.address.instance,
-            &self.generation,
-            &self.record.harness,
-        )
+    /// Recheck full authority before returning a witness for an actual read.
+    pub(super) fn metadata_fingerprint(&self)->Result<Option<super::source::SourceFingerprint>,&'static str> {
+        self.recheck()?;
+        corpus_witness(&self.record,&self.generation,&self.revision).map(Some)
     }
-    pub(super) fn source_scope(&self) -> String {
-        digest(&[
-            self.owner_scope(),
-            self.record.session_ref.0.clone(),
-            self.native_id().into(),
-        ])
+    pub(super) fn owner_scope(&self)->String {
+        owner_scope(&self.record.principal,&self.record.address.instance,&self.generation,self.harness())
     }
-    pub(super) fn attempt_scope(&self) -> String {
-        // Unlike the vector scope, this survives an authority generation change;
-        // a lost upsert receipt must not be bypassed by re-enrollment.
-        attempt_scope(
-            &self.record.principal,
-            &self.record.address,
-            &self.record.harness,
-        )
+    pub(super) fn source_scope(&self)->String {
+        record_source_scope(&self.record,&self.generation)
     }
-    pub(super) fn receipts(&self) -> &Path {
-        &self.receipts
+    pub(super) fn checkpoint_scope(&self)->String {
+        checkpoint_scope(&self.record.principal,&self.record.address,self.harness())
     }
+    pub(super) fn checkpoints(&self)->&Path { &self.checkpoints }
+}
+
+fn record_source_scope(record:&Record,generation:&str)->String {
+    digest(&[owner_scope(&record.principal,&record.address.instance,generation,&record.harness),
+        record.session_ref.0.clone(),record.address.native_session_id.clone()])
+}
+/// The word index revision is the whole change witness; it has no quiet
+/// period of its own because it moves only after herder stored a change.
+fn corpus_witness(record:&Record,generation:&str,revision:&str)->Result<super::source::SourceFingerprint,&'static str> {
+    let fields=vec!["rag-source-word-index-v1".into(),revision.into(),record_source_scope(record,generation),
+        record.project.to_str().ok_or("RAG source identity mismatch")?.into()];
+    Ok(super::source::SourceFingerprint{digest:digest(&fields),last_changed_ms:0})
+}
+fn discovered(record:Record,generation:&str,fingerprint:Option<super::source::SourceFingerprint>)->Result<DiscoveredSource,&'static str> {
+    Ok(DiscoveredSource{
+        source:IndexSource{harness:record.harness.clone(),source:record.source.clone()},
+        fingerprint, checkpoint_scope:checkpoint_scope(&record.principal,&record.address,&record.harness),
+        source_scope:record_source_scope(&record,generation),
+        checkpoints:record.owner_profile.parent().ok_or("RAG owner authority unavailable")?.join("rag-qwen1024-v1.checkpoints"),
+    })
 }
 
 fn digest(parts: &[String]) -> String {
@@ -307,9 +227,9 @@ pub fn owner_scope(
     ])
 }
 
-fn attempt_scope(principal: &str, address: &SessionAddress, harness: &str) -> String {
+fn checkpoint_scope(principal: &str, address: &SessionAddress, harness: &str) -> String {
     digest(&[
-        "rag-attempt-v1".into(),
+        "rag-checkpoint-v1".into(),
         principal.into(),
         address.instance.node.0.clone(),
         address.instance.instance_id.clone(),

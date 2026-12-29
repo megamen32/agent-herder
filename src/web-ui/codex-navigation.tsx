@@ -1,3 +1,4 @@
+import { workflowReadRetryDelay } from "./workflow-api.js";
 import * as React from "react";
 
 /** Разделы сайта: название, пояснение и место в меню. Чистые данные, общие для меню и заголовков. */
@@ -20,6 +21,31 @@ export const SECTIONS: Record<SectionId, { label: string; lead: string }> = {
 
 export type NavigationId = SectionId | "new" | "menu";
 /** Порядок меню. Между группами отступ. */
+/** Why a list did not load, in the words of the owner; empty when the server gave no reason a person can use. */
+export const readProblem = (error: unknown): string => {
+  const code = error instanceof Error ? error.message : String(error ?? "");
+  if (code === "owner_sso_unavailable") return "Проверка входа не отвечает, попробуем ещё раз сами.";
+  if (code === "owner_sso_required") return "Вход закончился: обновите страницу и войдите снова.";
+  return /failed to fetch|networkerror|load failed/i.test(code) ? "Нет связи с пастухом, попробуем ещё раз сами." : "";
+};
+
+/** How long to wait before the same read again; nothing when it must not repeat: a write may already have happened. */
+export const readAgainAfter = (method: string | undefined, error: string | undefined, attempt: number): number | undefined =>
+  (method ?? "GET").toUpperCase() === "GET" ? workflowReadRetryDelay({ code: error }, attempt) : undefined;
+
+/** Reads and writes of the panel. A full server refuses a read at once, so the page asks again instead of the person. */
+export const createApi = (send: typeof fetch = (path, init) => fetch(path, init), wait = (ms: number) => new Promise<void>(done => setTimeout(done, ms))) =>
+  async <T,>(path: string, init?: RequestInit): Promise<T> => {
+    for (let attempt = 0; ; attempt++) {
+      const response = await send(path, { ...init, headers: { "content-type": "application/json", ...(init?.headers || {}) } });
+      if (response.ok) return response.json() as Promise<T>;
+      const failure = await response.json().catch(() => undefined) as { error?: string } | undefined;
+      const delay = init?.signal?.aborted ? undefined : readAgainAfter(init?.method, failure?.error, attempt);
+      if (delay === undefined) throw new Error(failure?.error || `${response.status} ${response.statusText}`);
+      await wait(delay);
+    }
+  };
+
 export const NAVIGATION_GROUPS: readonly (readonly NavigationId[])[] = [
   ["new", "chat", "questions", "unfinished", "workflows", "jobs"],
   ["search", "machines", "statistics", "quota", "logs"],

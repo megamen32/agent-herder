@@ -227,7 +227,7 @@ fn apply(channel: &mut Channel, entry: Entry) -> bool {
             let Some(task) = next_task(channel.tasks.get(&key), line) else {
                 return false;
             };
-            channel.tasks.insert(key, task);
+            super::tree::record(channel, key, task);
         }
         Entry::Join(member) => {
             let slot = channel

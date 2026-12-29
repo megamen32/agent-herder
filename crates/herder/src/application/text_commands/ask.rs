@@ -8,7 +8,7 @@ pub const WORD: &str = "@run";
 pub const AUTOPILOT: &str = "/autopilot";
 
 /// Where the blocks of a chat run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Target {
     pub host: String,
     pub folder: String,
@@ -63,7 +63,10 @@ pub fn instruction(target: &Target) -> String {
 your message with exactly one block:\n\n```run\n<bash, one or several commands>\n```\n\nThe block runs in {folder} as soon \
 as your message ends, and its output is the next message you get. Do not use your own tools or apps for this work: the \
 block is the only way that works here. Never guess an output; stop after the block. Print at most about 200 lines at a \
-time (sed -n, tail). When the whole task is done, end with a line that begins with DONE: and the proof, without a block."
+time (sed -n, tail).\nA block is stopped after {minutes} minutes: narrow a command, put a long wait in shorter pieces.\nThe AGENTS.md \
+of the project is in {folder} or at the root of its git repository: do not search outside that repository.\nWhen the whole task is done, end with a line that \
+begins with DONE: and the proof, without a block.",
+        minutes = super::wrap::LIMIT_S / 60,
     )
 }
 
@@ -127,5 +130,16 @@ mod tests {
             assert_eq!(with_instruction(plain), plain, "{plain:?}");
         }
         assert!(!instruction(&Target { host: "h".into(), folder: "/f".into() }).contains("ChatGPT"), "no adapter is named");
+    }
+
+    #[test]
+    fn table_the_instruction_tells_the_limit_and_where_agents_md_is_in_one_line_each() {
+        let text = instruction(&Target { host: "h".into(), folder: "/w/p".into() });
+        for line in [
+            "A block is stopped after 20 minutes: narrow a command, put a long wait in shorter pieces.",
+            "The AGENTS.md of the project is in /w/p or at the root of its git repository: do not search outside that repository.",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line:?} is a line of its own: {text}");
+        }
     }
 }

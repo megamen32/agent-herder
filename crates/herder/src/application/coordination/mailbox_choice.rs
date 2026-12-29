@@ -155,6 +155,32 @@ fn tool(block: &Value) -> String {
     )
 }
 
+/// What a fresh chat can be given besides the letters. Twenty replayed wakes were judged on cuts of about this size.
+pub const CUT_CHARS: usize = 60_000;
+/// The part of it that the owner's own words may take.
+const OWNER_CHARS: usize = 20_000;
+
+/// The newest lines that fit, in their order. The oldest of them may be given in part.
+fn newest(lines: &[String], room: usize) -> String {
+    let mut left = room;
+    let mut kept = Vec::new();
+    for line in lines.iter().rev() {
+        let part: String = line.chars().take(left).collect();
+        left = left.saturating_sub(part.chars().count() + 1);
+        kept.push(part);
+        if left == 0 {
+            break;
+        }
+    }
+    kept.reverse();
+    kept.join("\n")
+}
+
+/// Whether older events could still add to this cut: it has room and does not begin with the chat's own summary.
+pub fn wants_more(cut: &str) -> bool {
+    cut.chars().count() < CUT_CHARS * 9 / 10 && !cut.contains("SUMMARY: This session is being continued")
+}
+
 /// Events in chronological order. Owner quotes survive even a later summary.
 pub fn cut(events: &[Value]) -> String {
     static OWNER: LazyLock<Regex> = LazyLock::new(|| {
@@ -217,10 +243,12 @@ pub fn cut(events: &[Value]) -> String {
             lines.push(format!("INCOMING: {}", text.chars().take(3000).collect::<String>()));
         }
     }
-    if !owners.is_empty() {
-        lines.insert(0, format!("OWNER:\n{}", owners.join("\n")));
-    }
-    lines.join("\n")
+    let owner = match newest(&owners, OWNER_CHARS) {
+        words if words.is_empty() => words,
+        words => format!("OWNER:\n{words}\n"),
+    };
+    let said = newest(&lines, CUT_CHARS - owner.chars().count());
+    format!("{owner}{said}").trim_end().to_owned()
 }
 
 #[cfg(test)]
