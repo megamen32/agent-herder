@@ -28,6 +28,7 @@ pub(super) fn read_responses(stdout: impl io::Read, sender: mpsc::Sender<Result<
     }
 }
 
+#[cfg(unix)]
 pub(super) fn resolve_socket(path: &Path, uid: u32) -> io::Result<PathBuf> {
     validate_socket_path(path)?;
     let configured = fs::symlink_metadata(path)?;
@@ -67,6 +68,7 @@ pub(super) fn resolve_socket(path: &Path, uid: u32) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
+#[cfg(unix)]
 pub(super) fn validate_socket_path(path: &Path) -> io::Result<()> {
     if !path.is_absolute()
         || path.components().any(|part| part == Component::ParentDir)
@@ -84,6 +86,7 @@ pub(super) fn validate_socket_path(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 pub(super) fn verify_socket_directories(path: &Path, uid: u32) -> io::Result<()> {
     // The CLI connects by pathname. A sticky parent such as /tmp is safe
     // for entries owned by the runtime user or root.
@@ -124,4 +127,22 @@ pub(super) fn require_directory(name: &'static str, path: &Path) -> Result<(), O
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod portable_read_tests {
+    use super::*;
+    #[test]
+    fn response_decoder_is_transport_independent_and_stops_on_malformed_frame() {
+        let (tx, rx) = mpsc::channel();
+        let data = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\
+{\"jsonrpc\":\"2.0\",\"method\":\"notification\"}\n\
+not-json\n\
+{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n";
+        read_responses(io::Cursor::new(data), tx);
+        assert!(matches!(rx.recv().unwrap(), Ok(v) if v["id"] == 1));
+        assert!(matches!(rx.recv().unwrap(), Ok(v) if v["method"] == "notification"));
+        assert!(matches!(rx.recv().unwrap(), Err(IncomingError::Malformed(_))));
+        assert!(rx.try_recv().is_err());
+    }
 }

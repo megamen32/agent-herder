@@ -8,18 +8,17 @@ use std::{
     ffi::OsString,
     fs, io,
     io::{BufRead, BufReader, Write},
-    os::{
-        fd::OwnedFd,
-        unix::{
-            fs::{FileTypeExt, MetadataExt},
-            net::{SocketAddr, UnixStream},
-        },
-    },
     path::{Component, Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc::{self, Receiver, RecvTimeoutError},
     thread,
     time::{Duration, Instant},
+};
+
+#[cfg(unix)]
+use std::os::{
+    fd::OwnedFd,
+    unix::{fs::{FileTypeExt, MetadataExt}, net::{SocketAddr, UnixStream}},
 };
 
 use futures_util::{SinkExt, StreamExt};
@@ -29,12 +28,16 @@ use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
 mod methods;
 mod socket;
+#[cfg(unix)]
 mod transport;
+#[cfg(windows)]
+mod windows_pipe;
 #[cfg(test)]
 pub(super) mod test_fixture;
 #[cfg(all(test, unix))]
 mod tests;
 use socket::*;
+#[cfg(unix)]
 use transport::*;
 
 const PROXY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -189,10 +192,17 @@ pub struct CodexConnection {
 }
 
 enum Outgoing {
+    #[cfg(unix)]
     Stdio(ChildStdin),
+    #[cfg(unix)]
     Proxy(async_mpsc::Sender<ProxyWrite>),
+    // Native bounded Windows IO, not constructed until the owned JobObject
+    // launcher supplies authenticated overlapped stdio handles.
+    #[cfg(windows)]
+    WindowsPipe(windows_pipe::PipeWriter),
 }
 
+#[cfg(unix)]
 struct ProxyWrite {
     text: String,
     deadline: Instant,
@@ -202,6 +212,7 @@ struct ProxyWrite {
 impl Outgoing {
     fn send(&mut self, mut text: String, deadline: Option<Instant>) -> io::Result<()> {
         match self {
+            #[cfg(unix)]
             Self::Stdio(stdin) => {
                 text.push('\n');
                 match deadline {
@@ -211,6 +222,7 @@ impl Outgoing {
                         .and_then(|()| stdin.flush()),
                 }
             }
+            #[cfg(unix)]
             Self::Proxy(sender) => {
                 let deadline = deadline.unwrap_or_else(|| Instant::now() + PROXY_TIMEOUT);
                 if deadline <= Instant::now() {
@@ -225,6 +237,12 @@ impl Outgoing {
                     })
                     .map_err(|_| proxy_disconnected())?;
                 wait_for_proxy(written, deadline)
+            }
+            #[cfg(windows)]
+            Self::WindowsPipe(writer) => {
+                text.push('\n');
+                writer.write_before_deadline(text.as_bytes(),
+                    deadline.unwrap_or_else(|| Instant::now() + PROXY_TIMEOUT))
             }
         }
     }

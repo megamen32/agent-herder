@@ -7,6 +7,7 @@ impl CodexConnection {
         Self::open_with_deadline(instance, None)
     }
 
+    #[cfg(unix)]
     pub(in crate::adapters::codex) fn open_with_deadline(
         instance: CodexInstance,
         deadline: Option<Instant>,
@@ -63,6 +64,20 @@ impl CodexConnection {
         Self::spawn(instance, command, proxy_stream, deadline)
     }
 
+    #[cfg(windows)]
+    pub(in crate::adapters::codex) fn open_with_deadline(
+        _instance: CodexInstance,
+        _deadline: Option<Instant>,
+    ) -> Result<Self, OpenError> {
+        // Neither the Unix socket ACL/peer proof nor anonymous blocking
+        // stdio + Child::kill is an equivalent Windows owner transport.
+        // Do not spawn an app-server, silently fall back to another profile,
+        // or advertise direct reads until the owned JobObject launcher can
+        // supply private overlapped handles and explicit cwd/environment.
+        Err(OpenError::Spawn(io::Error::new(io::ErrorKind::Unsupported,
+            "Windows Codex app-server owner transport is not yet available")))
+    }
+
     #[cfg(target_os = "linux")]
     pub(in crate::adapters::codex) fn spawn_isolated_stdio(
         instance: CodexInstance,
@@ -72,6 +87,7 @@ impl CodexConnection {
         Self::spawn(instance, command, None, None)
     }
 
+    #[cfg(unix)]
     pub(super) fn spawn(
         instance: CodexInstance,
         mut command: Command,
@@ -292,5 +308,22 @@ impl CodexConnection {
             self.outgoing.take();
             error(source)
         })
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_open_tests {
+    use super::*;
+    #[test]
+    fn incomplete_native_owner_transport_does_not_invoke_cli_or_unix_proxy() {
+        let instance = CodexInstance {
+            instance_id: "fixture".into(),
+            executable: PathBuf::from(r"C:\missing\do-not-launch.exe"),
+            code_home: PathBuf::from(r"C:\missing\no-profile"),
+            cwd: PathBuf::from(r"C:\missing\no-directory"),
+            socket_path: Some(PathBuf::from(r"C:\missing\no-socket")),
+        };
+        assert!(matches!(CodexConnection::open(instance), Err(OpenError::Spawn(e))
+            if e.kind() == io::ErrorKind::Unsupported));
     }
 }
