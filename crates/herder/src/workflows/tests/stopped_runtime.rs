@@ -50,6 +50,6 @@ async fn a_followed_pr_read_interrupted_by_restart_is_retried_and_finishes() {
 
     let restarted = hosted(directory.path(), child);
     let finished = terminal_with_ticks(&restarted, &run.id).await;
-    assert_eq!((finished.state, finished.result.as_ref().and_then(|result| result["result"].as_i64()), finished.error),
-        (JobState::Completed, Some(42), None));
+    assert_eq!((finished.state, finished.result, finished.error),
+        (JobState::Completed, Some(json!(42)), None));
 }

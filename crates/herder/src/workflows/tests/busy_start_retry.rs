@@ -45,7 +45,7 @@ async fn a_start_refused_as_node_busy_is_tried_again_and_gives_one_worker() {
       try {
         const answer = await ask('work', { route: [{ model: 'm', retries: 2, backoffMs: 1 }] });
         return { outcome: answer === 'done' ? 'done' : 'not_done' };
-      } catch (error) { return { outcome: error.unsent === true ? 'unsent' : 'lost', error: String(error) }; }
+      } catch (error: any) { return { outcome: error.unsent === true ? 'unsent' : 'lost', error: String(error) }; }
     }";
     compile_workflow(source).unwrap();
     let run = application.start_run("busy-start".into(), source.into(), Value::Null).unwrap();
