@@ -1,8 +1,8 @@
 import * as React from "react";
-import { disableQuestionPush, enableQuestionPush } from "./human-question-push-client.mjs";
+import { disableQuestionPush, enableQuestionPush, silentSourcesLine } from "./human-question-push-client.mjs";
 
 type Request = <T>(path: string, init?: RequestInit) => Promise<T>;
-type PushConfig = {available: boolean; applicationServerKey?: string; devices?:{id:string;name:string}[]};
+type PushConfig = {available: boolean; applicationServerKey?: string; devices?:{id:string;name:string}[]; failed_sources?:{source:string;since:number}[]};
 const CONFIG = "/api/human-questions/push";
 
 export function HumanQuestionPush({request}: {request: Request}) {
@@ -26,7 +26,11 @@ export function HumanQuestionPush({request}: {request: Request}) {
         if (active && registration && await registration.pushManager.getSubscription()) setLocal(true);
       }).catch(() => { if (active) setConfig({available:false}); });
     }
-    return () => {active = false;};
+    // Refresh so the "not answering" line appears and goes away by itself.
+    const timer = supported ? window.setInterval(() => {
+      void request<PushConfig>(CONFIG, {cache: "no-store"}).then(value => { if (active) setConfig(value); }).catch(() => undefined);
+    }, 60_000) : undefined;
+    return () => {active = false; window.clearInterval(timer);};
   }, [request, supported]);
   const change = async (enable: boolean,remote?:string) => {
     if (!supported || !config?.available || !config.applicationServerKey || busy) return;
@@ -64,6 +68,7 @@ export function HumanQuestionPush({request}: {request: Request}) {
     }catch{setNotice('Пробное уведомление не отправлено. Повторите через 10 секунд.');}
     finally{setBusy(false);}
   };
+  const silent = silentSourcesLine(config?.failed_sources);
   if(iosHomeScreenRequired)return <p>1. Нажмите «Поделиться». 2. Выберите «На экран Домой». 3. Откройте «Пастух» с экрана Домой.</p>;
   return <div className="question-push">
     {!supported ? <p>Пуш-уведомления недоступны в этом браузере. Вопросы можно читать здесь.</p>
@@ -76,6 +81,7 @@ export function HumanQuestionPush({request}: {request: Request}) {
         </>
       : config ? <p>Пуш-уведомления не настроены на сервере. Список вопросов работает без них.</p>
       : null}
+    {silent && <p role="status">{silent}</p>}
     {notice && <p role="status">{notice}</p>}
   </div>;
 }

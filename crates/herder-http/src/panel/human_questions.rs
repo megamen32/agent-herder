@@ -32,44 +32,56 @@ fn workflow_rows(runs: &Value) -> Option<Vec<Value>> {
     }).collect())
 }
 
+/// Each source gets this long; a slower one is reported failed and the rows
+/// of all the others still come back.
+pub(super) const SOURCE_SECONDS: u64 = 15;
+async fn within<T>(work: impl std::future::Future<Output = T>, limit: std::time::Duration) -> Option<T> {
+    tokio::time::timeout(limit, work).await.ok()
+}
+
 /// Called only from the owner-authorized HTTP route/notification service.
 /// Read each current owner instance once; no fanout across all its sessions.
-async fn snapshot(panel: &Panel) -> Result<Value, Error> {
+/// Every row carries `origin`: its source key, the same name as in
+/// `failed_sources`; `sources` lists every source asked.
+async fn snapshot(panel: &Panel, limit: std::time::Duration) -> Result<Value, Error> {
     let sources = panel.sources();
     let ordinary = futures_util::future::join_all(sources.iter().map(|source| async move {
-        source.server.panel_human_requests(source.instance.clone(),source.host.clone(),source.harness.clone()).await
+        within(source.server.panel_human_requests(source.instance.clone(),source.host.clone(),source.harness.clone()),limit).await.flatten()
     }));
     let codex = futures_util::future::join_all(sources.iter().filter(|s|s.server.question_adapter()==Some(QuestionAdapter::Codex)).map(|source| async move {
-        (source,source.server.panel_codex_questions(source.instance.clone(),source.host.clone(),source.harness.clone()).await)
+        (source,within(source.server.panel_codex_questions(source.instance.clone(),source.host.clone(),source.harness.clone()),limit).await.flatten())
     }));
     let claude = futures_util::future::join_all(sources.iter().filter(|s|s.server.question_adapter()==Some(QuestionAdapter::Claude)).map(|source| async move {
-        (source,source.server.panel_claude_questions(source.instance.clone(),source.host.clone(),source.harness.clone()).await)
+        (source,within(source.server.panel_claude_questions(source.instance.clone(),source.host.clone(),source.harness.clone()),limit).await.flatten())
     }));
-    let workflows = panel.call("workflow_runs",json!({"state":"waiting","limit":500}));
-    let goals=panel.call("goal_list",json!({}));
+    let workflows = async {within(panel.call("workflow_runs",json!({"state":"waiting","limit":500})),limit).await.and_then(Result::ok)};
+    let goals=async {within(panel.call("goal_list",json!({})),limit).await.and_then(Result::ok)};
     let (ordinary,workflows,codex,claude,goals,forms) = tokio::join!(ordinary,workflows,codex,claude,goals,forms::list(&sources));
     let mut failed=BTreeSet::<String>::new();
+    let mut asked=BTreeSet::<String>::from(["workflow".to_owned(),"goal".to_owned()]);
     let mut covered=BTreeMap::new();
     let mut partial = false;
     let mut items = BTreeMap::new();
-    let mut insert = |row:Value| {
+    let mut insert = |mut row:Value,origin:&str| {
         if let Some(id) = row["id"].as_str().map(str::to_owned) {
+            if !row["origin"].is_string() {row["origin"]=json!(origin);}
             items.entry(id).or_insert(row);
         }
     };
     match workflows {
-        Ok(value) => {
+        Some(value) => {
             if value["runs"].as_array().is_some_and(|rows| rows.len()>=500) { partial=true; }
             if let Some(rows)=workflow_rows(&value) { for row in rows {
-                if let Some(key)=row["_key"].as_str(){covered.insert(key.to_owned(),row);}else{insert(row);}
+                if let Some(key)=row["_key"].as_str(){covered.insert(key.to_owned(),row);}else{insert(row,"workflow");}
             } }
             else { partial=true; }
         }
-        Err(_) => partial=true,
+        None => partial=true,
     }
     if partial {failed.insert("workflow".into());}
     for (name,rows,unavailable) in forms {
-        if unavailable {failed.insert(name);}
+        asked.insert(name.clone());
+        if unavailable {failed.insert(name.clone());}
         for row in rows {
             if let Some(workflow)=covered.get_mut(row["_key"].as_str().unwrap_or_default()) {
                 workflow["title"]=row["title"].clone();
@@ -78,15 +90,16 @@ async fn snapshot(panel: &Panel) -> Result<Value, Error> {
                     workflow["fields"]=row["fields"].clone();
                     workflow["fields"][0]["id"]=json!("answer");
                 }
-            } else {insert(row);}
+            } else {insert(row,&name);}
         }
     }
-    for row in covered.into_values(){insert(row);}
-    if let Some(tasks)=goals.as_ref().ok().and_then(|v|v["tasks"].as_array()) {
-        for row in tasks.iter().filter_map(common::goal){insert(row);}
+    for row in covered.into_values(){insert(row,"workflow");}
+    if let Some(tasks)=goals.as_ref().and_then(|v|v["tasks"].as_array()) {
+        for row in tasks.iter().filter_map(common::goal){insert(row,"goal");}
     } else {failed.insert("goal".into());}
     for (source,result) in sources.iter().zip(ordinary) {
         let name=format!("human_request:{}:{}",source.host,source.instance);
+        asked.insert(name.clone());
         failed.insert(name.clone());
         let Some(data)=result.filter(|r|r.is_error!=Some(true)).and_then(|r|r.structured_content) else {continue};
         let Some(rows)=data["questions"].as_array() else {continue};
@@ -104,18 +117,19 @@ async fn snapshot(panel: &Panel) -> Result<Value, Error> {
             if let Some(project)=row["project"].as_str() { item["project"]=json!(project); }
             if let Some(created)=row["created_at"].as_str() { item["created_at"]=json!(created); }
             if kind=="user" { if let Some(text)=row["question"].as_str(){item["question"]=json!(text);} }
-            insert(item);
+            insert(item,&name);
         }
         if !partial {failed.remove(&name);}
     }
     for (source,result) in codex {
         let name=format!("codex:{}:{}",source.host,source.instance);
+        asked.insert(name.clone());
         failed.insert(name.clone());
         let Some(data)=result.filter(|r|r.is_error!=Some(true)).and_then(|r|r.structured_content) else {continue};
         let Some(rows)=data["questions"].as_array() else {continue};
         let mut partial=data["partial"]==true;
         for row in rows {
-            if let Some(item)=codex_row(row) {insert(item);} else {partial=true;}
+            if let Some(item)=codex_row(row) {insert(item,&name);} else {partial=true;}
         }
         if !partial {failed.remove(&name);}
     }
@@ -126,29 +140,31 @@ async fn snapshot(panel: &Panel) -> Result<Value, Error> {
     for (source,result) in claude {
         let host=&source.host;
         let name=format!("claude:{host}:{}",source.instance);
+        asked.insert(name.clone());
         failed.insert(name.clone());
         let Some(data)=result.filter(|r|r.is_error!=Some(true)).and_then(|r|r.structured_content) else {continue};
         let Some(rows)=data["questions"].as_array() else {continue};
         let mut partial=data["partial"]==true;
         for row in rows {
-            if let Some(item)=claude_row(row,host) {
+            if let Some(mut item)=claude_row(row,host) {
+                item["origin"]=json!(name);
                 let id=item["id"].as_str().unwrap().to_owned();
                 if claude_items.insert(id.clone(),item).is_some() {ambiguous.insert(id);partial=true;}
             } else {partial=true;}
         }
         if !partial {failed.remove(&name);}
     }
-    for (id,item) in claude_items {if !ambiguous.contains(&id) {insert(item);}}
+    for (id,item) in claude_items {if !ambiguous.contains(&id) {insert(item,"claude");}}
     for item in items.values_mut().filter(|q|!q["title"].is_string() && q["kind"]!="secret") {
         let session=&item["session"];
         if let Some(title)=sources.iter().find(|s|session["hostId"]==s.host.as_str() && session["harness"]==s.harness.as_str())
             .and_then(|s|s.cached_title(session["nativeSessionId"].as_str()?)) {item["title"]=json!(title);}
     }
-    Ok(json!({"questions":items.into_values().collect::<Vec<_>>(),"partial":!failed.is_empty(),"failed_sources":failed}))
+    Ok(json!({"questions":items.into_values().collect::<Vec<_>>(),"partial":!failed.is_empty(),"failed_sources":failed,"sources":asked}))
 }
 
 pub(super) async fn pending(panel:&Panel)->Result<Value,Error>{
-    let mut data=snapshot(panel).await?;
+    let mut data=snapshot(panel,std::time::Duration::from_secs(SOURCE_SECONDS)).await?;
     for row in data["questions"].as_array_mut().unwrap(){project(row);}
     Ok(data)
 }
@@ -317,7 +333,7 @@ mod claude_http_tests {
                 {"id":"many","question":"Which items?","options":["X","Y","Z"],"allow_free_text":false,"multi_select":true}],
             "internal_secret":"must not escape"})
     }
-    struct ClaudeOwner {answers:AtomicUsize, effects:AtomicUsize, closed:Mutex<BTreeSet<String>>, foreign:AtomicBool}
+    struct ClaudeOwner {answers:AtomicUsize, effects:AtomicUsize, closed:Mutex<BTreeSet<String>>, foreign:AtomicBool, slow:AtomicBool}
     impl ApplicationPort for ClaudeOwner {
         fn call<'a>(&'a self,identity:&'a ConnectionIdentity,request:catalog::Request)->ApplicationFuture<'a>{
             Box::pin(async move {
@@ -333,10 +349,14 @@ mod claude_http_tests {
                     }
                     catalog::Request::HumanRequest(catalog::HumanRequest::ListForPanel{..})=>
                         Some(CallToolResult::structured(json!({"questions":[],"partial":false}))),
+                    catalog::Request::Workflow(catalog::Workflow::Runs{..}) if self.slow.load(Ordering::SeqCst)=>
+                        Some(CallToolResult::structured(json!({"runs":[{"id":"r","state":"waiting",
+                            "human_questions":[{"question_id":"q1","question":"Ship?","options":["Yes","No"]}]}]}))),
                     catalog::Request::Workflow(catalog::Workflow::Runs{..})=>
                         Some(CallToolResult::structured(json!({"runs":[]}))),
                     catalog::Request::HumanRequest(catalog::HumanRequest::ClaudeListForPanel{instance_ref,host_id,harness})=>{
                         assert_eq!((instance_ref.as_str(),host_id.as_str(),harness.as_str()),("fixture-instance","fixture-host","claude"));
+                        if self.slow.load(Ordering::SeqCst) {std::future::pending::<()>().await;}
                         let closed=self.closed.lock().unwrap();
                         let mut cards=Vec::new();
                         if self.foreign.load(Ordering::SeqCst) {cards.push(card(&question_id('f'),"foreign-host"));}
@@ -369,7 +389,7 @@ mod claude_http_tests {
     async fn claude_question_answers_once_through_common_reply_route() {
         let dir=tempfile::tempdir().unwrap();
         let authority=Arc::new(ScopedAuthority::new(dir.path().join("db"),dir.path().join("gate"),"fixture".into()).unwrap());
-        let fixture=Arc::new(ClaudeOwner{answers:AtomicUsize::new(0),effects:AtomicUsize::new(0),closed:Mutex::new(BTreeSet::new()),foreign:AtomicBool::new(true)});
+        let fixture=Arc::new(ClaudeOwner{answers:AtomicUsize::new(0),effects:AtomicUsize::new(0),closed:Mutex::new(BTreeSet::new()),foreign:AtomicBool::new(true),slow:AtomicBool::new(false)});
         let owner=Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal{id:PrincipalId("fixture-owner".into())}),None),vec![],authority,fixture.clone()).with_question_adapter(Some(QuestionAdapter::Claude)));
         let panel=Panel{sources:crate::panel::fixed_sources(vec![crate::panel::Source::new("fixture-instance","fixture-host","claude",owner.clone())]),server:owner.into(),harness:"claude".into(),host:"fixture-host".into()};
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -412,5 +432,27 @@ mod claude_http_tests {
         let after=read().send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
         assert!(after["questions"].as_array().unwrap().is_empty());
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_source_slower_than_its_limit_does_not_hold_up_the_others() {
+        let dir=tempfile::tempdir().unwrap();
+        let authority=Arc::new(ScopedAuthority::new(dir.path().join("db"),dir.path().join("gate"),"fixture".into()).unwrap());
+        let fixture=Arc::new(ClaudeOwner{answers:AtomicUsize::new(0),effects:AtomicUsize::new(0),closed:Mutex::new(BTreeSet::new()),foreign:AtomicBool::new(false),slow:AtomicBool::new(true)});
+        let owner=Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal{id:PrincipalId("fixture-owner".into())}),None),vec![],authority,fixture.clone()).with_question_adapter(Some(QuestionAdapter::Claude)));
+        let panel=Panel{sources:crate::panel::fixed_sources(vec![crate::panel::Source::new("fixture-instance","fixture-host","claude",owner.clone())]),server:owner.into(),harness:"claude".into(),host:"fixture-host".into()};
+        let started=std::time::Instant::now();
+        // The Claude source never answers; the workflow question still arrives.
+        let value=snapshot(&panel,std::time::Duration::from_millis(200)).await.unwrap();
+        assert!(started.elapsed()<std::time::Duration::from_secs(10));
+        let rows=value["questions"].as_array().unwrap();
+        assert_eq!(rows.len(),1);
+        assert_eq!(rows[0]["id"],"workflow:r:q1");
+        assert_eq!(rows[0]["origin"],"workflow");
+        assert_eq!(value["failed_sources"],json!(["claude:fixture-host:fixture-instance"]));
+        let asked:Vec<_>=value["sources"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        for name in ["workflow","goal","claude:fixture-host:fixture-instance","human_request:fixture-host:fixture-instance"]{
+            assert!(asked.contains(&name),"{name}");
+        }
     }
 }

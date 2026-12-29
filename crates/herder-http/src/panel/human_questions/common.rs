@@ -145,7 +145,7 @@ pub(crate) async fn answer(
     // Serialize competing phone/web replies through the fresh source read.
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = LOCK.lock().await;
-    let data = snapshot(panel).await?;
+    let data = snapshot(panel, std::time::Duration::from_secs(super::SOURCE_SECONDS)).await?;
     let Some(row) = data["questions"]
         .as_array()
         .unwrap()
