@@ -53,7 +53,7 @@ use tower_http::services::ServeDir;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use caller::has_local_opencode_caller;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(test,target_os = "linux", target_os = "macos"))]
 fn sso_owner_subject(principal: &str, configured: Option<String>) -> String {
     configured.unwrap_or_else(|| principal.to_owned())
 }
@@ -70,7 +70,7 @@ mod sso_owner_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test,any(target_os = "linux", target_os = "macos")))]
 #[path = "../tests/owner_admission.rs"]
 mod owner_admission;
 

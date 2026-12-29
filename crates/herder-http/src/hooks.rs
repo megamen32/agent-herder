@@ -1,17 +1,18 @@
-use axum::{
-    Router,
-    body::Bytes,
-    extract::{Path, State},
-    http::{HeaderMap, StatusCode, header::HeaderName},
-    response::IntoResponse,
-    routing::post,
-};
+use axum::http::{HeaderMap,header::HeaderName};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use axum::{Router,body::Bytes,extract::{Path,State},http::StatusCode,response::IntoResponse,routing::post};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use herder_http::primary::Primary;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use serde_json::Value;
-use std::{path::PathBuf, sync::Arc};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::{path::PathBuf,sync::Arc};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod coderabbit;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use coderabbit::CodeRabbit;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone)]
 pub struct HookState {
     pub server: Primary,
@@ -19,12 +20,14 @@ pub struct HookState {
     pub coderabbit: Option<Arc<CodeRabbit>>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn router(state: HookState) -> Router {
     Router::new()
         .route("/hooks/{source}", post(receive))
         .with_state(state)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn receive(
     State(state): State<HookState>,
     Path(source): Path<String>,

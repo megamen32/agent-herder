@@ -14,6 +14,8 @@ pub mod mailbox_first;
 pub mod mailbox_limit;
 #[cfg(unix)]
 pub mod mailbox_said;
+// Native owner dispatch requires the platform authority implementation.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod primary;
 
 /// Collect the trusted owner profiles passed to the HTTP runtime.
