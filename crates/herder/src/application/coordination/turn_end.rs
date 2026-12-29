@@ -5,6 +5,7 @@
 //! ending its turn a second time.
 
 use super::channel::{Channel, GoalState, quiet_for};
+#[cfg(unix)]
 use super::channel_store::ChannelStore;
 use serde_json::{Value, json};
 
@@ -57,6 +58,7 @@ pub fn hook(input: &Value, topics: impl FnOnce() -> Vec<(String, Channel)>, now_
 }
 
 /// Works on the files alone, so it needs no running herder and no key.
+#[cfg(unix)]
 pub fn run(input: &Value) -> Value {
     let topics = || {
         let Some(store) = ChannelStore::from_env() else { return Vec::new() };
@@ -66,10 +68,30 @@ pub fn run(input: &Value) -> Value {
     hook(input, topics, super::now_ms())
 }
 
+/// Do not infer that there is no unfinished work from an unverified store.
+/// The hook protocol permits ending a turn without a question; report why
+/// no question was evaluated instead of supplying an invented channel view.
+#[cfg(not(unix))]
+pub fn run(input: &Value) -> Value {
+    if input["stop_hook_active"] != true
+        && input["session_id"].as_str().is_some_and(|id| !id.is_empty())
+    {
+        eprintln!("agent-herder: turn-end channel check unavailable on this platform");
+    }
+    json!({})
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::channel::fold;
     use super::*;
+
+    #[test]
+    fn no_session_or_reentrant_hook_never_reads_a_channel() {
+        for input in [json!({}), json!({"session_id":"1","stop_hook_active":true})] {
+            assert_eq!(hook(&input, || panic!("unexpected channel read"), 0), json!({}));
+        }
+    }
 
     const HOUR: i64 = 60 * 60 * 1000;
     const NOW: i64 = 100 * HOUR;

@@ -5,12 +5,13 @@
 //! Without a deputy its writer hears that, and until when, so that nobody
 //! stands still for an answer that cannot come. Only `send` touches the disk.
 
+#[cfg(unix)]
+use super::{channel::Outcome, channel_store::ChannelStore};
 use super::{
     channel::{
-        Channel, Kind, MAX_TEXT_BYTES, Outcome, Post, PostDecision, PostInput, Wake, address::holder_of, can_wait,
+        Channel, Kind, MAX_TEXT_BYTES, Post, PostDecision, PostInput, Wake, address::holder_of, can_wait,
         decide_post, session::canonical,
     },
-    channel_store::ChannelStore,
     mailbox::Context,
     timestamp,
 };
@@ -116,6 +117,7 @@ pub fn relay_lines(channel: &Channel, wake: &Wake, until_ms: i64, ctx: &Context)
 }
 
 /// Writes them; the number of letters written.
+#[cfg(unix)]
 pub fn send(store: &ChannelStore, topic: &str, wake: &Wake, until_ms: i64, ctx: &Context) -> std::io::Result<usize> {
     let path = store.topic_path(topic).ok_or_else(|| std::io::Error::other("invalid topic"))?;
     store.transact(&path, |channel| {

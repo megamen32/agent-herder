@@ -5,11 +5,11 @@
 //! report does. Checked on 60 letters of 28.12: 5 of 48 written by agents could
 //! wait, and all 12 that said that an item was closed.
 
+#[cfg(unix)]
+use super::{channel::{Entry, Outcome, render_entry}, channel_store::ChannelStore, mailbox::Context};
 use super::{
-    channel::{Channel, Entry, Outcome, Post, Tag, render_entry},
-    channel_store::ChannelStore,
+    channel::{Channel, Post, Tag},
     first_facts::short,
-    mailbox::Context,
 };
 use std::time::Duration;
 
@@ -83,6 +83,7 @@ pub fn later(printed: &str) -> Option<String> {
 }
 
 /// Writes down that the letter waits, so that nobody asks again.
+#[cfg(unix)]
 pub fn keep_back(store: &ChannelStore, topic: &str, member: &str, (seq, by): (u64, &str), why: &str, ctx: &Context) -> std::io::Result<()> {
     let path = store.topic_path(topic).ok_or_else(|| std::io::Error::other("invalid topic"))?;
     let line = Entry::Later { from: member.into(), seq, by: by.into(), why: why.into(), at: Some(ctx.at.clone()) };

@@ -4,12 +4,13 @@
 //! when the lead writes back that only it can answer. Only `send` touches the
 //! disk.
 
+#[cfg(unix)]
+use super::{channel::Outcome, channel_store::ChannelStore};
 use super::{
     channel::{
-        Channel, GoalState, Kind, Outcome, Post, PostDecision, PostInput, Wake, can_wait, coordinator, decide_post, session_key,
+        Channel, GoalState, Kind, Post, PostDecision, PostInput, Wake, can_wait, coordinator, decide_post, session_key,
         session::canonical,
     },
-    channel_store::ChannelStore,
     limit_relay::quoted,
     mailbox::Context,
 };
@@ -99,6 +100,7 @@ pub fn hand_over(channel: &Channel, wake: &Wake, ctx: &Context) -> (Vec<String>,
 }
 
 /// Writes them; whether nobody needs to be woken any more.
+#[cfg(unix)]
 pub fn send(store: &ChannelStore, topic: &str, wake: &Wake, ctx: &Context) -> std::io::Result<bool> {
     let path = store.topic_path(topic).ok_or_else(|| std::io::Error::other("invalid topic"))?;
     store.transact(&path, |channel| {

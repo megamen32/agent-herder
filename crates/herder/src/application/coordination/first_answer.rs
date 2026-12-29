@@ -8,11 +8,11 @@
 //! without it nothing here happens. The next one is asked only when the one
 //! before did not answer at all.
 
+#[cfg(unix)]
+use super::{channel_store::ChannelStore, mailbox::Context};
 use super::{
     channel::{Channel, Post, Tag, Wake},
-    channel_store::ChannelStore,
     first_facts::{Facts, short},
-    mailbox::Context,
     mailbox_cold::settings,
 };
 use serde::Deserialize;
@@ -195,6 +195,7 @@ pub fn next<'a>(printed: Result<&'a str, &'a str>) -> Next<'a> {
 }
 
 /// Writes the answer, which wakes whoever asked.
+#[cfg(unix)]
 pub fn send(
     store: &ChannelStore,
     topic: &str,

@@ -12,16 +12,13 @@ pub(crate) mod channel_records;
 #[cfg(unix)]
 pub mod channel_store;
 pub mod coordinator;
-#[cfg(unix)]
 pub mod first_answer;
 pub mod first_facts;
 pub mod goals;
 pub mod hand_out;
 pub mod hand_out_member;
 pub mod harness_lists;
-#[cfg(unix)]
 pub mod handover;
-#[cfg(unix)]
 pub mod letter_judge;
 pub mod lessons;
 pub mod limit_relay;
@@ -35,11 +32,8 @@ pub mod mailbox_home;
 pub mod mailbox_page;
 #[cfg(unix)]
 pub(crate) mod mailbox_marks;
-#[cfg(unix)]
 mod mailbox_notice;
-#[cfg(unix)]
 pub use mailbox_notice::is_letter;
-#[cfg(unix)]
 pub mod mailbox_said;
 pub mod mailbox_session;
 pub mod mailbox_view;

@@ -7,14 +7,17 @@
 //! Only a letter that a notice gave to this very session can be answered this
 //! way, once, and an answer sent by a tool counts as well.
 
+#[cfg(unix)]
+use super::channel_store::ChannelStore;
 use super::{
     channel::{Channel, Code, Kind, MAX_TEXT_BYTES, Outcome, PostDecision, PostInput, Tag, decide_post},
-    channel_store::ChannelStore,
     mailbox::Context,
 };
 use regex::Regex;
 use serde_json::Value;
-use std::{collections::BTreeSet, io, sync::LazyLock};
+use std::{collections::BTreeSet, sync::LazyLock};
+#[cfg(unix)]
+use std::io;
 
 const MINUTE_MS: i64 = 60_000;
 /// An agent at work may answer late, but not a day later.
@@ -121,6 +124,7 @@ pub fn finished_words(page: &Value, over: bool) -> Vec<&str> {
 /// Sends the answers found in `words`; gives the numbers of the letters they
 /// answer. The topic is asked again under its lock, since the agent may have
 /// answered by a tool in the meantime.
+#[cfg(unix)]
 pub fn send(store: &ChannelStore, listen: &Listen, words: &[&str]) -> io::Result<Vec<u64>> {
     let mut sent = Vec::new();
     let found = words.iter().flat_map(|text| answers(text, &listen.topic));
@@ -306,7 +310,17 @@ mod tests {
     #[test]
     fn an_answer_by_a_tool_in_the_meantime_is_enough() {
         let listen = listens(&fold(TOPIC), "t", 2000).remove(0);
-        let ctx = Context::now("said".into()).unwrap();
+        let ctx = Context {
+            now_ms: 2000,
+            at: "1970-01-01T00:00:02Z".into(),
+            new_id: "fixture-answer".into(),
+            new_key: "fixture-key".into(),
+            via: "said".into(),
+            session: None,
+            mark: None,
+            public_base: "https://herder.example/".into(),
+            harnesses: Default::default,
+        };
         let line = |topic: &str| answer_outcome(&fold(topic), &listen, 1, "x", &ctx).line;
         assert!(line(TOPIC).unwrap().contains("\"replyTo\":1"));
         assert_eq!(line(&format!("{TOPIC}\n{}", r#"{"from":"b","text":"y","replyTo":1}"#)), None);
