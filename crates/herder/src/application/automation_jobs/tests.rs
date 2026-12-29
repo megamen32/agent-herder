@@ -214,6 +214,24 @@ fn review_stop_post_rename_sync_failure_reports_unknown_effect() {
     assert_eq!(registry.get(&job.id).unwrap().unwrap().state, JobState::Cancelling);
 }
 
+#[cfg(unix)]
+#[test]
+fn workflow_records_survive_unconfirmed_index_publication() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("jobs.workflow-jobs.json");
+    let registry = JobRegistry::open(&path).unwrap();
+    let job = registry.start("workflow", "retained-record", None).unwrap();
+    let old_records: Vec<_> = fs::read_dir(directory.path()).unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().contains(".run-"))
+        .map(|entry| entry.path())
+        .collect();
+
+    registry.fail_next_directory_sync();
+    assert!(registry.cancel(&job.id).is_err());
+    assert!(old_records.iter().all(|record| record.exists()));
+}
+
 #[test]
 fn native_job_publication_opens_directory_before_rename() {
     use std::os::unix::fs::PermissionsExt;

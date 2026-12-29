@@ -6,6 +6,7 @@ use super::runs;
 pub(super) struct Publication {
     pub archived: bool,
     records: Vec<File>,
+    retired: Option<(runs::Index, runs::Index)>,
 }
 
 pub struct JobRegistry {
@@ -283,12 +284,11 @@ impl JobRegistry {
         }.map_err(invalid_store)?;
         file.write_all(&bytes)?;
         fs::rename(temporary, &self.path)?;
-        if let (Some(old), Some(next)) = (&cache.index, &index) {
-            old.retire(&self.path, next);
-        }
+        let retired = cache.index.as_ref().zip(index.as_ref())
+            .map(|(old, next)| (runs::Index::clone(old), runs::Index::clone(next)));
         cache.index = index;
         cache.keep(file, visible);
-        Ok(Publication { archived: live.is_some(), records })
+        Ok(Publication { archived: live.is_some(), records, retired })
     }
 
     #[cfg(unix)]
@@ -319,6 +319,11 @@ impl JobRegistry {
             self.directory()?.sync_all()?;
             Ok(())
         };
-        crate::store::durability::aside(sync).map_err(|error| io::Error::other(UnconfirmedPublication(error)))
+        crate::store::durability::aside(sync)
+            .map_err(|error| io::Error::other(UnconfirmedPublication(error)))?;
+        if let Some((old, next)) = publication.retired {
+            old.retire(&self.path, &next);
+        }
+        Ok(())
     }
 }

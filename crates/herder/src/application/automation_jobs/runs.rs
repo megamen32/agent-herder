@@ -13,7 +13,7 @@ use std::{
     sync::Arc,
 };
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Index {
     pub jobs: Vec<Entry>,
 }
