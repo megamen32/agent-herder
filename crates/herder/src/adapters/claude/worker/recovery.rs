@@ -1,4 +1,5 @@
-//! Recover at most one interrupted turn under its original receipt.
+//! Recover an interrupted turn under its original receipt, again and again
+//! while it moves on.
 use super::*;
 use super::super::owner_binding::OwnerLaunchBinding;
 use std::sync::{mpsc,Mutex};
@@ -12,31 +13,59 @@ enum Recovery {
 }
 
 /// A herder restart may kill the CLI some seconds before the runner that looks
-/// at it. A turn resumed in that moment is cut again and has no attempt left.
+/// at it. A turn resumed in that moment is cut again and waits once more.
 const SETTLE_MS: i64 = 5_000;
+/// A resumed generation that produced no new frame and died within this time
+/// died at once. Rollouts come hours apart, so a cut after this much life is
+/// a fresh event, not a crash loop.
+const AT_ONCE_MS: i64 = 30_000;
+/// How many deaths in a row may come without any new frame before the turn
+/// stops being resumed.
+const AT_ONCE_LIMIT: u32 = 3;
 
-fn recovery(stopped: bool, gone: bool, resumed: bool, dead_ms: i64) -> Recovery {
-    match (stopped, gone, resumed) {
-        (true, _, _) => Recovery::Stop,
-        (_, false, _) => Recovery::Wait,
-        (_, _, true) => Recovery::Fail,
-        _ if dead_ms < SETTLE_MS => Recovery::Wait,
-        _ => Recovery::Resume,
-    }
+/// One recovery decision for a dead turn, and the death count to store when
+/// it resumes. The turn waits while its process lives or its death is younger
+/// than the settle window, stops when asked, and resumes while it moves on:
+/// a new frame since the last resume, or a generation that lived past
+/// AT_ONCE_MS, start the count over. Only a turn that dies at once without
+/// any new frame again and again is failed, at AT_ONCE_LIMIT such deaths.
+/// The turn was resumed before when `attempts` carries its death count, the
+/// frame watermark progress, and the ms since that resume.
+fn recovery(
+    stopped: bool,
+    gone: bool,
+    dead_ms: i64,
+    attempts: Option<(u32, bool, i64)>,
+) -> (Recovery, u32) {
+    let streak = attempts.map_or(0, |(streak, _, _)| streak);
+    if stopped { return (Recovery::Stop, streak); }
+    if !gone { return (Recovery::Wait, streak); }
+    if dead_ms < SETTLE_MS { return (Recovery::Wait, streak); }
+    let Some((streak, progressed, lived_ms)) = attempts else {
+        return (Recovery::Resume, 0);
+    };
+    if progressed || lived_ms >= AT_ONCE_MS { return (Recovery::Resume, 0); }
+    let streak = streak + 1;
+    if streak >= AT_ONCE_LIMIT { return (Recovery::Fail, streak); }
+    (Recovery::Resume, streak)
 }
 
 #[test]
-fn recovery_requires_a_dead_worker_and_one_unused_attempt() {
-    for (stop, gone, tried, dead_ms, expected) in [
-        (true, true, false, 0, Recovery::Stop),
-        (true, true, true, SETTLE_MS, Recovery::Stop),
-        (false, false, false, SETTLE_MS, Recovery::Wait),
-        (false, false, true, SETTLE_MS, Recovery::Wait),
-        (false, true, false, SETTLE_MS - 1, Recovery::Wait),
-        (false, true, false, SETTLE_MS, Recovery::Resume),
-        (false, true, true, 0, Recovery::Fail),
-    ] {
-        assert_eq!(recovery(stop, gone, tried, dead_ms), expected);
+fn recovery_resumes_a_moving_turn_and_fails_one_that_dies_at_once(){
+    let attempts=|streak,progressed,lived|Some((streak,progressed,lived));
+    for (stop,gone,dead_ms,attempts,expected,streak) in [
+        (true,true,0,None,Recovery::Stop,0),
+        (false,false,SETTLE_MS,attempts(2,false,0),Recovery::Wait,2),
+        (false,true,SETTLE_MS-1,None,Recovery::Wait,0),
+        (false,true,SETTLE_MS,None,Recovery::Resume,0),
+        (false,true,SETTLE_MS,attempts(2,true,0),Recovery::Resume,0),
+        (false,true,SETTLE_MS,attempts(2,false,AT_ONCE_MS),Recovery::Resume,0),
+        (false,true,SETTLE_MS,attempts(0,false,0),Recovery::Resume,1),
+        (false,true,SETTLE_MS,attempts(1,false,1),Recovery::Resume,2),
+        (false,true,SETTLE_MS,attempts(2,false,1),Recovery::Fail,3),
+        (false,true,SETTLE_MS-1,attempts(2,false,1),Recovery::Wait,2),
+    ]{
+        assert_eq!(recovery(stop,gone,dead_ms,attempts),(expected,streak));
     }
 }
 
@@ -44,6 +73,13 @@ pub(super) fn reconcile(
     dir:&Path,guard:&File,question_owner:Option<&OwnerLaunchBinding>,registry:Option<&registry::Registry>,
 )->io::Result<Value>{
     reconcile_with(dir,guard,question_owner,registry,env::current_exe)
+}
+
+/// The usage trace is the record of the turn's frames: one line per assistant
+/// or result frame the CLI produced, appended while it lives.
+fn frames(dir:&Path)->u64{
+    fs::read_to_string(dir.join("usage.jsonl")).map_or(0,|text|
+        text.bytes().filter(|byte|*byte==b'\n').count() as u64)
 }
 
 fn reconcile_with(
@@ -64,7 +100,14 @@ fn reconcile_with(
                 == crate::process::ProcessObservation::Gone;
         let at = chrono::Utc::now().timestamp_millis();
         let dead_ms = row["deadSince"].as_i64().map_or(0, |since| at - since);
-        let status = match recovery(stopped, gone, row["resumed"] == true, dead_ms) {
+        let frames = frames(dir);
+        let attempts = row["resumedAt"].as_i64().map(|resumed_at|(
+            row["resumedDeaths"].as_u64().unwrap_or(0) as u32,
+            frames > row["resumedFrames"].as_u64().unwrap_or(0),
+            at - resumed_at,
+        ));
+        let (decision, streak) = recovery(stopped, gone, dead_ms, attempts);
+        let status = match decision {
             Recovery::Wait => {
                 if gone && row["deadSince"].is_null() {
                     row["deadSince"] = json!(at);
@@ -89,16 +132,19 @@ fn reconcile_with(
                         return unknown(dir,row);
                     }
                     let Some(registry)=registry else{return Ok(row);};
-                    // The dead process's closed entry yields this one resume
-                    // and is replaced. A live helper's open entry, or a turn
-                    // resumed here before, never starts a second process.
-                    if !registry.claim_resume(id,turn)?{return unknown(dir,row);}
+                    // The dead process's closed entry yields the resume the
+                    // row's streak policy allows and is replaced. A live
+                    // helper's open entry never starts a second process.
+                    if !registry.claim_resume(id,turn,row["resumed"]==true)?{return unknown(dir,row);}
                     Some(registry)
                 };
                 // Keep the original prompt/receipt. Only a new authenticated
                 // process generation may produce new native question forms.
                 row["resumed"] = json!(true);
                 row["deadSince"] = Value::Null;
+                row["resumedAt"] = json!(at);
+                row["resumedFrames"] = json!(frames);
+                row["resumedDeaths"] = json!(streak);
                 atomic(&dir.join("session"), &row)?;
                 match executable().map_err(SpawnFailure::BeforeSpawn).and_then(|exe|
                     launch(exe,row["info"]["id"].as_str().unwrap(),row["turn"].as_str().unwrap(),guard,

@@ -281,6 +281,9 @@ fn send_with(
     row["info"]["nativeLastTurn"] = json!({"turnId":mid,"status":"running"});
     row["turn"] = mid.clone();
     row["resumed"] = json!(false);
+    row["resumedAt"] = Value::Null;
+    row["resumedFrames"] = Value::Null;
+    row["resumedDeaths"] = json!(0);
     row["deadSince"] = Value::Null;
     row["process"] = Value::Null;
     // Only compare this inert binding with a fresh, protected launch after
