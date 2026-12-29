@@ -14,8 +14,9 @@ pub const MAX_CORRECTIONS: usize = 60;
 pub const MAX_SAME_RESULTS: usize = 3;
 /// Turns in a row that end without a final answer and are only told to go on; at the next one the run pauses and asks.
 pub const MAX_BROKEN_TURNS: usize = 3;
-/// Turns in a row without a tool call that are only told to call; the next one goes to the leader.
-pub const MAX_IDLE_TURNS: usize = 4;
+/// Turns in a row without a tool call that are only told to call; the next one goes to the leader. The word brings a
+/// call back in a chat that has worked, once; one that has stopped for good (12 turns, 26.12.2026) takes no more of them.
+pub const MAX_IDLE_TURNS: usize = 2;
 /// What the executor is told after a turn without a tool call.
 pub const CALL_NOW: &str = "В прошлом ходе не было ни одного вызова инструмента. Вызови его сейчас и ответь по его результату.";
 /// What the executor is told when its turn broke off.
@@ -27,6 +28,8 @@ pub const MAX_RETURNED_CLAIMS: usize = 5;
 pub const OUTAGE_WAITS_MIN: [u64; 6] = [2, 5, 10, 20, 30, 60];
 /// What a run that waits for a tool or a check says about itself.
 pub const OUTAGE: &str = "ждёт инструмент или проверку, автопилот продолжит сам";
+/// What a run says about itself while it waits to open the next chat of its task.
+pub const QUIET: &str = "ChatGPT не вызывает инструмент, автопилот сам продолжит в новом чате";
 /// The stop reason of a run the owner ended with a message in the session.
 pub const OWNER_STOP: &str = "остановлено владельцем";
 /// The stop reason of a run whose task goes on in a new chat.
@@ -47,12 +50,15 @@ pub struct Correction {
     pub confirmed: bool,
 }
 
-/// The correction a run sends by itself when its wait for a tool is over.
+/// What a run does by itself when its wait is over: it sends this correction, or opens a new chat with it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Resume {
     pub at: u64,
     pub result_id: String,
     pub text: String,
+    /// `text` is the first message of the chat the task goes on in.
+    #[serde(default)]
+    pub new_chat: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -77,9 +83,12 @@ pub struct State {
     /// Turns in a row that ended without a final answer.
     #[serde(default)]
     pub broken_turns: usize,
-    /// Turns in a row that ended without a tool call and were answered with the short word to call.
+    /// Turns in a row that ended without a tool call, in an account whose executor works through an app.
     #[serde(default)]
     pub idle_turns: usize,
+    /// The executor's last answer to a turn that called a tool; None while this chat has called none.
+    #[serde(default)]
+    pub worked: Option<String>,
     /// Since when the page has not worked on the open turn.
     #[serde(default)]
     pub idle_since: Option<u64>,
@@ -97,7 +106,7 @@ pub struct State {
 impl State {
     pub fn new(run_key: String, at: u64) -> Self {
         Self { run_key, phase: Phase::Waiting, corrections: Vec::new(), results: Vec::new(),
-            correction_count: 0, repeats: 0, series_from: 0, returned_claims: 0, owner_stop_refused: false, outage_waits: 0, broken_turns: 0, idle_turns: 0, idle_since: None, resume: None, last_progress_at: at, pause_started_at: None, pause_deadline: None }
+            correction_count: 0, repeats: 0, series_from: 0, returned_claims: 0, owner_stop_refused: false, outage_waits: 0, broken_turns: 0, idle_turns: 0, worked: None, idle_since: None, resume: None, last_progress_at: at, pause_started_at: None, pause_deadline: None }
     }
 }
 
@@ -116,6 +125,8 @@ pub enum Event {
     TurnBrokeOff { input: String, at: u64 },
     /// The turn ended with the answer `id` and called no tool.
     TurnWithoutCall { id: String, at: u64 },
+    /// The task leaves this chat after the answer `id`, in `wait_s` seconds; `text` opens the next chat.
+    MoveChat { id: String, text: String, wait_s: u64, at: u64 },
     TimedOut,
     LeaderTimedOut,
     PauseExpired { at: u64 },
@@ -181,7 +192,7 @@ fn hold(state: State, result_id: String, text: String, at: u64) -> (State, Actio
     // The answers of an outage look alike: they do not count as results that change nothing.
     state.repeats = 0;
     state.series_from = state.results.len();
-    state.resume = Some(Resume { at: at.saturating_add(minutes * 60), result_id, text });
+    state.resume = Some(Resume { at: at.saturating_add(minutes * 60), result_id, text, new_chat: false });
     (state, Action::Noop)
 }
 
@@ -275,6 +286,7 @@ pub fn advance(mut state: State, event: Event) -> (State, Action) {
         }
         Event::Tick { at } if state.resume.as_ref().is_some_and(|resume| at >= resume.at) => {
             if let Some(resume) = state.resume.take() {
+                if resume.new_chat { return stop(state, MOVED); }
                 state.pause_started_at = None;
                 state.pause_deadline = None;
                 state.last_progress_at = at;
@@ -295,6 +307,15 @@ pub fn advance(mut state: State, event: Event) -> (State, Action) {
             state.broken_turns = 0;
             state.last_progress_at = at;
             return correct(state, id, CALL_NOW.into(), at);
+        }
+        // The leader has judged the answer, or it is the first one of the chat and nothing was asked about it.
+        Event::MoveChat { id, text, wait_s, at }
+            if state.phase == (Phase::Reviewing { result_id: id.clone() }) || state.phase == Phase::Waiting && state.results.is_empty() => {
+            state.last_progress_at = at;
+            if wait_s == 0 { return stop(state, MOVED); }
+            let (mut state, _) = pause(state, QUIET.into(), at);
+            state.resume = Some(Resume { at: at.saturating_add(wait_s), result_id: id, text, new_chat: true });
+            return (state, Action::Noop);
         }
         Event::TurnFailed => return stop(state, "turn failed"),
         Event::TimedOut if !matches!(state.phase, Phase::Paused { .. }) => return stop(state, "progress timed out"),

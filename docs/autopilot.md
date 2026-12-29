@@ -83,14 +83,25 @@ The goal is kept: its run begins with the first answer in that session. A turn a
   step, up to 3 results in a row; an answer that comes later is ignored. A result the executor itself declared done or blocked
   always waits for the leader, and a question that never reached the leader is asked again instead.
 - A ChatGPT chat may stop seeing its tools. When the executor says so twice in a row, the leader answers `new_chat`: the run ends
-  without a report, and herder opens a new chat of the same account with the goal and what is done. A task moves at most twice; then
+  without a report, and herder opens a new chat of the same account with the goal, what is done and the last report of a turn that called a tool.
+  While no read says whether the chats called anything, a task moves at most twice in a row; then
   the run pauses and asks. A chat that came up without its first message gets it in place. If the
   new chat or its first message is never confirmed, the thread gets a report that says so. A session of another
   harness starts the task anew in place.
-- ChatGPT may see its app and still call nothing (26.12.2026: about 4 of 14 new chats called at once). When the settings name the
-  app (`mention`) and a finished turn had no tool call at all (a look at the list of its own tools, `functions.exec`, is not one), the executor is told at once, without the leader, to call it now, up
-  to 4 turns in a row; the next such turn goes to the leader. A read that does not know, as with a reasoning model that
-  hides its calls, changes nothing.
+- ChatGPT may see its app and still call nothing. On the level Instant the site lets some turns think and some not, and only a turn that
+  thinks calls the app (24-28.12.2026: every recorded turn with thoughts called, none without them did). The text does not decide it: the same message
+  called in one chat and not in the next. A chat that begins without a call mostly stays so (a word to call helped once in nine), while new
+  chats of the same minutes called; so the task changes the chat rather than the wording. This works when the settings name the
+  app (`mention`) and a finished turn is known to have had no call (a look at the list of its own tools, `functions.exec`, is not one). A read that
+  does not know, as with a reasoning model that hides its calls, changes nothing, and neither does a turn whose executor declared its goal done or blocked.
+  - First answer of the task: the leader judges it at once, since the task may need no tool. Its question says how many turns in a row called nothing.
+  - First answer of a chat the task has moved to: the next chat opens without the leader and with the same text, up to 3 times in a row; then the leader is asked again.
+  - A chat in the middle of its work: the executor is told to call now, up to 2 turns in a row; the next such turn goes to the leader. A further
+    correction of the leader then opens a new chat instead of going into this one, unless the task came with files, which a new chat would not have.
+  - The first two new chats open at once, the later ones after 2, 5, 10, 20 and 30 minutes and then every hour, because such hours pass. Meanwhile the
+    run shows that it waits; a message in the chat keeps the task there. After 24 quiet chats in a row, or 40 chats of one task in all, the run pauses and asks.
+    A chat that has called a tool starts the row anew.
+  - herder never raises the level of a task to get a call: a level above Instant is paid.
 - A tool or service the executor works through may be down for a while (429, 502, 503, 504, `owner_unavailable`), or a CI check may still
   be running with nothing else to do. The leader answers `wait`, and the run goes on by itself after 2, 5, 10, 20, 30 and 60 minutes in a row; nobody is asked before that. A message in
   the session goes on at once. After the last wait the run pauses and asks.

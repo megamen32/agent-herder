@@ -167,8 +167,8 @@ struct Outcome {
     opened_at: Vec<u64>,
 }
 
-/// Runs the minutes of herder until the task is reported or `minutes` are over.
-fn run(site: &Arc<Site>, task: &str, on_quiet: &Value, minutes: u64) -> Outcome {
+/// Runs herder at these minutes until the task is reported or they are over.
+fn run(site: &Arc<Site>, task: &str, on_quiet: &Value, minutes: impl Iterator<Item = u64>) -> Outcome {
     let directory = tempfile::tempdir().unwrap();
     let claude = Arc::new(Claude::default());
     let app: WorkflowApplication = opened(directory.path(), site.clone(), &claude);
@@ -179,7 +179,7 @@ fn run(site: &Arc<Site>, task: &str, on_quiet: &Value, minutes: u64) -> Outcome 
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let mut opened_at = vec![];
     site.open(&format!("/autopilot\n{task}"));
-    for minute in 1..=minutes {
+    for minute in minutes {
         for chat in 0..site.chats() {
             if chat == opened_at.len() { opened_at.push(minute); }
             let before = record(chat);
@@ -207,10 +207,12 @@ fn assert_finished(site: &Site, outcome: &Outcome) {
 #[test]
 fn a_task_whose_first_chats_call_nothing_gets_to_its_pull_request() {
     let site = Site::new(|chat, _| chat >= 5);
-    let outcome = run(&site, TASK, &verdict("new_chat", "Ничего не сделано. Первый шаг: прогони тесты."), 240);
+    let outcome = run(&site, TASK, &verdict("new_chat", "Ничего не сделано. Первый шаг: прогони тесты."), 1..=240);
     assert_finished(&site, &outcome);
     assert_eq!(site.chats(), 6, "{:?}", outcome.opened_at);
     assert!(site.openings().iter().all(|text| text.starts_with("/autopilot\n") && text.contains(TASK)), "{:?}", site.openings());
+    let waits: Vec<u64> = outcome.opened_at.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert!(waits[0] < 5 && waits[4] >= 10, "the later chats wait for a better hour: {waits:?}");
 }
 
 /// The recorded chats of 26.12 09:39 and 10:14: the chat has worked and then calls no more. The leader answers with one more
@@ -218,9 +220,28 @@ fn a_task_whose_first_chats_call_nothing_gets_to_its_pull_request() {
 #[test]
 fn a_chat_that_stops_calling_in_the_middle_of_its_task_hands_it_on() {
     let site = Site::new(|chat, turn| chat > 0 || turn == 0);
-    let outcome = run(&site, TASK, &verdict("continue", "Вызови GPT Admin и почини красные тесты."), 240);
+    let outcome = run(&site, TASK, &verdict("continue", "Вызови GPT Admin и почини красные тесты."), 1..=240);
     assert_finished(&site, &outcome);
     let openings = site.openings();
     assert_eq!(openings.len(), 2, "{openings:?}");
     assert!(openings[1].contains(TASK) && openings[1].contains("/tmp/pace-1.log"), "{}", openings[1]);
+}
+
+/// A task that needs no tool: its first answer is the result, and nothing more is sent anywhere.
+#[test]
+fn an_answer_that_needed_no_tool_is_accepted_at_once() {
+    let site = Site::new(|_, _| false);
+    let outcome = run(&site, "Чем отличается 429 от 503?", &json!({"verdict": "done", "next_prompt": null, "reason": null}), 1..=30);
+    assert_eq!((outcome.stops, outcome.told.len()), (vec![Some("done".to_owned())], 1));
+    assert!(site.world.lock().unwrap().levels.is_empty(), "no message and no new chat");
+}
+
+/// Quiet chats do not go on for ever: after most of a day the person is asked, once.
+#[test]
+fn a_task_no_chat_ever_calls_for_asks_a_person_in_the_end() {
+    let site = Site::new(|_, _| false);
+    let outcome = run(&site, TASK, &verdict("new_chat", "Первый шаг: прогони тесты."), (1..=48 * 60).step_by(5));
+    assert_eq!(outcome.told.len(), 1, "{:?}", outcome.told);
+    assert!(outcome.told[0].contains("после 24 новых чатов"), "{:?}", outcome.told);
+    assert_eq!((site.chats(), outcome.stops.last().unwrap()), (25, &None), "the last chat waits for the person's word");
 }

@@ -108,7 +108,7 @@ fn start_of_the_new_chat(text: &str) -> super::Start {
 fn the_moves_of_one_task_are_limited() {
     let directory = tempfile::tempdir().unwrap();
     let owner = Arc::new(Owner { answers: Mutex::new([Answer::Sent].into()), ..Owner::default() });
-    let last = start_of_the_new_chat(&new_chat::first_message("цель", "шаг 2", new_chat::MAX_MOVES));
+    let last = start_of_the_new_chat(&new_chat::first_message("цель", "шаг 2", None, new_chat::Moves { row: new_chat::MAX_MOVES, total: new_chat::MAX_MOVES }));
     let (app, page) = reviewed(directory.path(), &owner, &Arc::default(), &new_chat_verdict(), last.moves);
     minutes(&app, &page, 1);
     assert!(owner.created.lock().unwrap().is_empty());

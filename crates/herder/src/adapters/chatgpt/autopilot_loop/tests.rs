@@ -283,3 +283,22 @@ fn a_turn_without_a_call_is_told_to_call_and_a_person_starts_the_count_anew() {
     assert_eq!((s.phase.clone(), s.idle_turns, s.last_progress_at), (Phase::Waiting, 1, 60));
     assert_eq!(advance(s, Event::HumanInput { at: 70 }).0.idle_turns, 0);
 }
+
+#[test]
+fn a_move_to_a_new_chat_happens_at_once_or_after_its_wait() {
+    let leave = |s: State, id: &str, wait_s: u64| advance(s, Event::MoveChat { id: id.into(), text: "next".into(), wait_s, at: 100 });
+    let reviewing = result(state(), "a1", "nothing", 90).0;
+    for s in [state(), reviewing.clone()] {
+        assert_eq!(leave(s.clone(), "a1", 0).1, Action::Stop { reason: MOVED.into() });
+        let (held, action) = leave(s, "a1", 300);
+        assert_eq!((action, held.phase.clone()), (Action::Noop, Phase::Paused { reason: QUIET.into() }), "nobody is told");
+        assert_eq!(advance(held.clone(), Event::Tick { at: 399 }).1, Action::Noop);
+        assert_eq!(advance(held.clone(), Event::Tick { at: 400 }).1, Action::Stop { reason: MOVED.into() });
+        let (s, _) = advance(held, Event::HumanInput { at: 200 });
+        assert_eq!((s.phase.clone(), s.resume.clone()), (Phase::Waiting, None), "a person's word keeps the task in this chat");
+    }
+    // A late verdict is about a result the chat has left.
+    assert_eq!(leave(reviewing.clone(), "a0", 0), (reviewing.clone(), Action::Noop));
+    let (sent, _) = verdict(reviewing, "a1", Verdict::Continue("go".into()), 95);
+    assert_eq!(leave(sent.clone(), "a1", 0), (sent, Action::Noop));
+}

@@ -1,12 +1,12 @@
 //! Commit the returned record via chat CAS before consuming the new intents.
 //! Pending intents are for reconciliation by key, never a request to resend.
 use super::{
-    Active, ChatRecord, NormalizedMessage, Role, apply_complete_snapshot, backoff, baseline::{self, with_entry}, declared::{Brief, claims_end, refresh},
+    Active, ChatRecord, NormalizedMessage, Role, apply_complete_snapshot, backoff, baseline::{self, with_entry}, declared::{Brief, refresh},
     detect_commands, finish, prompts,
     roles::{self, Reservation},
 };
 use crate::adapters::chatgpt::{
-    autopilot_loop::{self, Action, Event, MAX_CORRECTIONS, Phase, State, review_event},
+    autopilot_loop::{self, Action, Event, MAX_CORRECTIONS, Phase, State},
     autopilot_review::{OWNER_STOP_REFUSED, Verdict, parse_verdict, review_context},
     autopilot_turn::{Status, Turn, classify_turn},
     passive::ConversationSnapshot,
@@ -404,7 +404,7 @@ fn observe_turn(
 ) -> Vec<Effect> {
     let run = chat.runtime.run.as_mut().unwrap();
     if !matches!(run.state.phase, Phase::Waiting) || !chat.runtime.pending.is_empty() {
-        return apply(chat, Event::Tick { at });
+        return super::new_chat::ticked(chat, at);
     }
     let start = &chat.active.as_ref().unwrap().start;
     let (source, own) = if let Some(user) = run.expected_user.as_deref() {
@@ -464,13 +464,8 @@ fn observe_turn(
             assistant_id: id,
             text_fingerprint: fingerprint,
         } => {
-            let answer = source.iter().find(|m| m.id == id).unwrap();
-            if super::idle_turn::repeats(chat.runtime.app, answer.tools, claims_end(run), run.state.idle_turns) {
-                return apply(chat, Event::TurnWithoutCall { id, at });
-            }
-            if answer.tools != Some(false) { run.state.idle_turns = 0; }
-            run.result = answer.text.clone();
-            apply(chat, Event::ResultCompleted { id, fingerprint, at })
+            let answer = source.iter().find(|m| m.id == id).unwrap().clone();
+            super::idle_turn::finished(chat, answer, fingerprint, at)
         }
     }
 }
@@ -480,6 +475,7 @@ fn ask_leader(run: &Run, hint: Option<&str>, goal: &str, result_id: String) -> E
     let sent: Vec<_> = run.state.corrections.iter().filter(|c| c.confirmed).map(|c| c.text.as_str()).collect();
     let prompt = review_context(Some(goal), Some(&run.result), &sent, hint, &run.human, MAX_CORRECTIONS.saturating_sub(run.state.correction_count), run.declared.as_ref(), run.facts.as_ref());
     let prompt = if run.state.owner_stop_refused { format!("{OWNER_STOP_REFUSED}\n\n{prompt}") } else { prompt };
+    let prompt = super::idle_turn::noted(run.state.idle_turns, prompt);
     Effect::AskLeader { result_id, session: run.reservation.leader.clone(), prompt }
 }
 
@@ -504,12 +500,7 @@ fn receive(chat: &mut ChatRecord, effect: Effect, body: String, at: u64) -> Opti
             Some(vec![ask_leader(run, hint, &goal, result_id)])
         }
         Effect::AskLeader { result_id, .. } => Some(match parse_verdict(&body) {
-            Ok(verdict) => {
-                let (verdict, open) = super::new_chat::prepared(verdict, chat);
-                let run = chat.runtime.run.as_ref().unwrap();
-                let event = review_event(result_id, verdict, run.human.len(), claims_end(run), at);
-                super::new_chat::followed(apply(chat, event), open)
-            }
+            Ok(verdict) => super::new_chat::judged(chat, result_id, verdict, at),
             Err(_) => fail(chat),
         }),
         Effect::SendCorrection { delivery_key, .. } => {

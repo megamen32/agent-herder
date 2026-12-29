@@ -1,7 +1,7 @@
 //! A turn without a single tool call. Live 26.12.2026 12:00-12:15, three tasks in a row: the executor saw GPT Admin, called
 //! nothing and answered in two seconds; the leader wrote a long correction, then moved the task to a new chat, twice, and
-//! the run asked for a person. A short word in the same chat brought the call in most chats. The production
-//! `tick_edge::settle` over a real store.
+//! the run asked for a person. What a chat in the middle of its work gets; the whole task is in `quiet_chats_e2e_tests`. The
+//! production `tick_edge::settle` over a real store.
 use super::{
     ChatRecord, DiscoveryEdge,
     chat_delivery_e2e_tests::{Answer, CHAT, Claude, Owner, T0, account, record},
