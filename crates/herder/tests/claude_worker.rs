@@ -76,7 +76,26 @@ fn fixture(root: &Path) {
     fs::write(&cli,r#"#!/bin/sh
 set -eu
 echo "$*" >> calls
+mode=; sid=; prev=
+for a in "$@"; do
+  case "$prev" in --session-id|--resume) mode=$prev; sid=$a;; esac
+  prev=$a
+done
+conv="$CLAUDE_CONFIG_DIR/projects/$(printf %s "$PWD" | sed 's|[/.]|-|g')/$sid.jsonl"
+if [ "$mode" = "--resume" ] && [ ! -e "$conv" ]; then
+  echo "No conversation found with session ID $sid" >&2
+  exit 1
+fi
 read -r prompt || :
+case "$prompt" in
+  # Dies before Claude Code wrote anything down: no init frame, no transcript.
+  startup*) if [ ! -e go ]; then while [ ! -e cut ]; do /bin/sleep .02; done; kill -9 "$PPID"; exit 1; fi;;
+esac
+if [ "$mode" = "--session-id" ]; then
+  echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$sid\"}"
+  mkdir -p "${conv%/*}"
+  touch "$conv"
+fi
 case "$prompt" in
  restart*|twice*) while [ ! -e cut ]; do /bin/sleep .02; done; kill -9 "$PPID"; exit 1;;
  'Your turn was cut off'*) if [ -e twice ]; then kill -9 "$PPID"; exit 1; fi
@@ -361,10 +380,19 @@ fn workflow_ask_replays_answer_or_dispatches_the_opencode_place() {
 
 /// Speaks the question protocol of the real CLI. `ask*` asks its question again when resumed.
 const OWNED_CLI: &str = r#"#!/usr/bin/python3
-import json,os,signal,sys,time
+import json,os,re,signal,sys,time
 signal.alarm(60)
 open("calls","a").write(" ".join(sys.argv[1:])+"\n")
+mode=sid=""
+for n,a in enumerate(sys.argv[1:]):
+    if a in ("--session-id","--resume"): mode,sid=a,sys.argv[n+2]
+conv=os.path.join(os.environ["CLAUDE_CONFIG_DIR"],"projects",re.sub(r"[/.]","-",os.getcwd()),sid+".jsonl")
+if mode=="--resume" and not os.path.exists(conv):
+    sys.stderr.write("No conversation found with session ID "+sid+"\n"); sys.exit(1)
 def send(frame): print(json.dumps(frame),flush=True)
+# Like the real CLI: the init frame names the session, the transcript appears with it.
+send({"type":"system","subtype":"init","session_id":sid,"modelUsage":{}})
+os.makedirs(os.path.dirname(conv),exist_ok=True); open(conv,"a").close()
 i=json.loads(sys.stdin.readline())
 # Claude Code 2.1.333 names all its commands and agents here: 77 KB on server-100.
 send({"type":"control_response","response":{"subtype":"success","request_id":i["request_id"],"response":{"commands":"x"*77000}}})
@@ -472,4 +500,95 @@ fn a_cut_turn_goes_on_without_being_asked_about() {
         }
         assert_eq!(status, "idle", "owned {owned}");
     }
+}
+
+/// A first turn killed before the CLI wrote its conversation used to be
+/// unresumable: `--resume` found nothing. It now starts the conversation over.
+#[test]
+fn a_first_turn_killed_before_any_output_answers_when_resumed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let mut rpc = runner(root);
+    let create = json!({"options":{"name":"test","cwd":root,"model":"opus"}});
+    let id = rpc("createSession", create)["id"].clone();
+    let key = json!({"id":id});
+    assert_eq!(
+        rpc("sendMessage", json!({"id":id,"options":{"message":"startup","inputId":"once"}}))["ok"],
+        true
+    );
+    for _ in 0..250 {
+        if root.join("calls").exists() { break; }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(rpc);
+    fs::write(root.join("cut"), "").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    // Let the retried turn through: the CLI answers a fresh start only.
+    fs::remove_file(root.join("cut")).unwrap();
+    fs::write(root.join("go"), "").unwrap();
+    rpc = runner(root);
+    let mut row = Value::Null;
+    for _ in 0..1000 {
+        row = rpc("getSession", key.clone());
+        if row["status"] != "running" { break; }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(row["status"], "idle", "{row}");
+    let calls = fs::read_to_string(root.join("calls")).unwrap();
+    let id = id.as_str().unwrap();
+    assert_eq!(calls.matches(&format!("--resume {id}")).count(), 0, "{calls}");
+    assert_eq!(calls.matches(&format!("--session-id {id}")).count(), 2, "{calls}");
+    let messages = rpc("getSessionMessages", key);
+    assert_eq!(messages.as_array().unwrap().last().unwrap()["text"], r#"{"ok":true}"#);
+}
+
+/// The first turn failed for good; the next message begins the conversation
+/// the CLI never wrote, with the new message as its first prompt.
+#[test]
+fn a_second_message_after_a_failed_first_turn_answers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let mut rpc = runner(root);
+    let create = json!({"options":{"name":"test","cwd":root,"model":"opus"}});
+    let id = rpc("createSession", create)["id"].clone();
+    let key = json!({"id":id});
+    assert_eq!(
+        rpc("sendMessage", json!({"id":id,"options":{"message":"startup","inputId":"once"}}))["ok"],
+        true
+    );
+    for _ in 0..250 {
+        if root.join("calls").exists() { break; }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(rpc);
+    fs::write(root.join("cut"), "").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    rpc = runner(root);
+    let mut row = Value::Null;
+    for _ in 0..1000 {
+        row = rpc("getSession", key.clone());
+        if row["status"] == "failed" { break; }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(row["status"], "failed", "{row}");
+    assert_eq!(
+        rpc("sendMessage", json!({"id":id,"options":{"message":"now answer","inputId":"twice"}}))["ok"],
+        true
+    );
+    for _ in 0..1000 {
+        row = rpc("getSession", key.clone());
+        if row["status"] != "running" { break; }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(row["status"], "idle", "{row}");
+    let calls = fs::read_to_string(root.join("calls")).unwrap();
+    assert_eq!(
+        calls.matches(&format!("--resume {}", id.as_str().unwrap())).count(),
+        0,
+        "{calls}"
+    );
+    let messages = rpc("getSessionMessages", key);
+    assert_eq!(messages.as_array().unwrap().last().unwrap()["text"], r#"{"ok":true}"#);
 }

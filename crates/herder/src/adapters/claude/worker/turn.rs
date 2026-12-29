@@ -160,7 +160,47 @@ fn event(previous: Outcome, v: &Value, id: &str) -> Outcome {
     }
 }
 
+/// Claude Code resumes only a conversation it has written down. Existing
+/// transcripts also cover sessions created before the marker was introduced.
+fn resumable(seen: bool, transcript: bool) -> bool {
+    // Existing transcripts predate the marker; they are still valid conversations.
+    seen || transcript
+}
+
+#[test]
+fn without_a_written_conversation_a_turn_starts_over() {
+    for (seen, transcript, resume) in [
+        (false, false, false), // cut before any output: the CLI never began
+        (false, true, true),   // existing transcript is enough after an upgrade
+        (true, false, true),   // the marker proves the CLI knows the conversation
+        (true, true, true),    // a conversation to continue
+    ] {
+        assert_eq!(resumable(seen, transcript), resume);
+    }
+}
+
+/// Where Claude Code keeps a conversation: <config>/projects/<cwd, / and . as ->/<id>.jsonl.
+fn transcript_path(config: &Path, cwd: &str, id: &str) -> PathBuf {
+    config.join("projects").join(cwd.replace(['/', '.'], "-")).join(format!("{id}.jsonl"))
+}
+
+#[test]
+fn the_transcript_lives_under_the_slashed_cwd() {
+    assert_eq!(
+        transcript_path(Path::new("/cfg"), "/home/w/.proj", "s1"),
+        Path::new("/cfg/projects/-home-w--proj/s1.jsonl")
+    );
+}
+
 fn observe_frame(line: &str, v: &Value, session: &str, usage: &Path) {
+    // A frame naming this session proves the CLI knows the conversation.
+    if v["session_id"].as_str() == Some(session)
+        && let Some(dir) = usage.parent()
+        && let Ok(seen) = dir.join("seen").try_exists()
+        && !seen
+    {
+        let _ = File::create(dir.join("seen"));
+    }
     if v["type"] == "rate_limit_event" {
         let _ = publish(line);
     }
@@ -181,9 +221,9 @@ fn observe_frame(line: &str, v: &Value, session: &str, usage: &Path) {
     }
 }
 
-/// The words the CLI gets: the message, or a nudge when the turn was cut.
-pub(in crate::adapters) fn prompt(row: &Value) -> &str {
-    if row["resumed"] == true {
+/// The words the CLI gets: the message, or a nudge when a real conversation continues.
+pub(in crate::adapters) fn prompt(row: &Value, fresh: bool) -> &str {
+    if row["resumed"] == true && !fresh {
         "Your turn was cut off by a Herder restart. Continue where you left off."
     } else {
         row["messages"].as_array().unwrap().last().unwrap()["text"].as_str().unwrap()
@@ -218,7 +258,16 @@ pub(in crate::adapters) fn supervise(child: &mut std::process::Child, stop: &Pat
 pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<super::super::owner_ipc::ChildChannel>) -> io::Result<Outcome> {
     let info = &row["info"];
     let id = info["id"].as_str().unwrap();
-    let messages = row["messages"].as_array().unwrap();
+    // No frame of this session was ever read, or the transcript is gone:
+    // Claude Code has no conversation to resume, so the turn starts it over.
+    let fresh = !resumable(
+        dir.join("seen").exists(),
+        env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| {
+            env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude"))
+        }).is_some_and(|config| {
+            transcript_path(&config, info["cwd"].as_str().unwrap(), id).exists()
+        }),
+    );
     let stop = dir.join(format!("stop-{}", row["turn"].as_str().unwrap()));
     if stop.exists() {
         return Ok(Outcome::Stopped);
@@ -262,7 +311,7 @@ pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<sup
             info["model"].as_str().unwrap(),
             "--permission-mode",
             mode,
-            if messages.len() == 1 && row["resumed"] != true {
+            if fresh {
                 "--session-id"
             } else {
                 "--resume"
@@ -286,7 +335,7 @@ pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<sup
     let stdout = child.stdout.take().unwrap();
     let session = id.to_owned();
     let usage = dir.join("usage.jsonl");
-    let prompt = prompt(row).to_owned();
+    let prompt = prompt(row, fresh).to_owned();
     if let Some(owner) = owner {
         return owned::drive(child, stdout, owner, prompt, &session, &usage, &stop);
     }
