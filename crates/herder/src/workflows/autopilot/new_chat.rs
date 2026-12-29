@@ -1,7 +1,7 @@
 //! A task that goes on in a new chat. ChatGPT may stop giving a chat its tools: from some turn on the executor does not
 //! see them, repeated requests change nothing, and a new chat of the same account has them at once. The leader names
 //! that with `new_chat`; the run ends without a report, and the new chat starts with the goal and what is done.
-use super::{ChatRecord, effect_receipt::NOT_SENT, finish, idle_turn, session_edge, tick::{Effect, Intent}};
+use super::{ChatRecord, effect_receipt::NOT_SENT, finish, text_runs, session_edge, tick::{Effect, Intent}};
 use crate::adapters::chatgpt::{autopilot_review::Verdict, prompt_fit::{QUESTION_UNITS, elide}};
 use crate::auth::identity::ConnectionIdentity;
 use crate::mcp::{catalog, transport::ApplicationPort};
@@ -13,44 +13,27 @@ pub const MAX_MOVES: u32 = 2;
 pub use crate::adapters::chatgpt::autopilot_loop::MOVED;
 pub const NOT_OPENED: &str = "новый чат для продолжения не подтверждён";
 const HEAD: &str = "Продолжение задачи в новом чате, перенос ";
-/// The line above a task that starts anew, around its number.
-const RESTART: &str = "Новый чат для той же задачи, номер ";
-const RESTART_END: &str = ".\n\n";
 /// What the text about the work done takes at most, in units; the goal gets the rest.
 const NEXT_UNITS: usize = 4_000;
 
 /// Pure: how many times the task has already moved, from the text of the command that opened this chat.
 pub fn moves(opening: Option<&str>) -> u32 {
-    opening.and_then(|text| restart(text).1.strip_prefix(HEAD))
+    opening.and_then(|text| text_runs::task(text).strip_prefix(HEAD))
         .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
         .and_then(|count| count.parse().ok())
         .unwrap_or(0)
 }
 
-/// Pure: how many times the same task has started anew before this chat, and the task itself.
-fn restart(opening: &str) -> (u32, &str) {
-    opening.strip_prefix(RESTART)
-        .and_then(|rest| rest.split_once(RESTART_END))
-        .and_then(|(count, task)| Some((count.parse().ok()?, task)))
-        .unwrap_or((0, opening))
-}
-
-/// Pure: how many chats before this one were given up on their first turn (`idle_turn`).
-pub fn restarts(opening: &str) -> u32 {
-    restart(opening).0
-}
-
-/// Pure: the first message of a chat that starts the task of `opening` once more, word for word.
-pub fn restart_message(opening: &str) -> String {
-    let (count, task) = restart(opening);
-    format!("/autopilot\n{RESTART}{}{RESTART_END}{task}", count + 1)
-}
-
 /// Pure: the first message of the new chat. It fits one message of the page.
 pub fn first_message(goal: &str, next: &str, moved: u32) -> String {
+    moved_message(None, goal, next, moved)
+}
+
+fn moved_message(opening: Option<&str>, goal: &str, next: &str, moved: u32) -> String {
     let next = elide(next, NEXT_UNITS);
     let goal = elide(goal, QUESTION_UNITS - NEXT_UNITS);
-    format!("/autopilot\n{HEAD}{moved}.\n\n{goal}\n\nУже сделано и что дальше:\n{next}")
+    let body = format!("{HEAD}{moved}.\n\n{goal}\n\nУже сделано и что дальше:\n{next}");
+    format!("/autopilot\n{}", text_runs::followup(opening, &body))
 }
 
 /// Pure: the verdict as it counts for this run. When the task has used up its moves, `new_chat` asks the person.
@@ -70,17 +53,7 @@ fn effect(verdict: &Verdict, chat: &ChatRecord) -> Option<Effect> {
     let goal = chat.runtime.run.as_ref()?.goal.as_deref()?;
     Some(Effect::OpenChat {
         run_key: start.manual_key.clone(),
-        text: first_message(goal, next, start.moves + 1),
-        fallback: finish::effect(chat, NOT_OPENED).map(Box::new),
-    })
-}
-
-/// Pure: the new chat that starts the task of `chat` anew, read from the record before its run is cleared.
-pub fn anew(chat: &ChatRecord) -> Option<Effect> {
-    let start = &chat.active.as_ref()?.start;
-    Some(Effect::OpenChat {
-        run_key: start.manual_key.clone(),
-        text: restart_message(idle_turn::opening(start)?),
+        text: moved_message(text_runs::opening(start), goal, next, start.moves + 1),
         fallback: finish::effect(chat, NOT_OPENED).map(Box::new),
     })
 }
@@ -178,26 +151,14 @@ mod tests {
 
     #[test]
     fn autopilot_new_chat_moves_table() {
+        let written = moved_message(Some("@run h:/work\ntask"), "goal", "next", 2);
+        assert!(written.starts_with("/autopilot\n@run h:/work\n"));
+        let sent = crate::application::text_commands::ask::with_instruction(&written);
+        assert_eq!(moves(sent.strip_prefix("/autopilot\n")), 2);
         let moved = first_message("цель", "шаг", 2);
         for (opening, expected) in [(None, 0), (Some("доведи до PR"), 0), (moved.strip_prefix("/autopilot\n"), 2), (Some("Продолжение задачи в новом чате, перенос x"), 0)] {
             assert_eq!(moves(opening), expected, "{opening:?}");
         }
-    }
-
-    #[test]
-    fn autopilot_restart_message_table() {
-        let body = |text: &str| restart_message(text).strip_prefix("/autopilot\n").unwrap().to_owned();
-        let moved = body(first_message("цель", "шаг", 2).strip_prefix("/autopilot\n").unwrap());
-        for (name, opening, expected) in [
-            ("a person's task", "доведи до PR".to_owned(), (0, 0)),
-            ("once", body("доведи до PR"), (1, 0)),
-            ("twice", body(&body("доведи до PR")), (2, 0)),
-            ("a moved task", moved, (1, 2)),
-            ("a task that begins alike", format!("{RESTART}x{RESTART_END}цель"), (0, 0)),
-        ] {
-            assert_eq!((restarts(&opening), moves(Some(&opening))), expected, "{name}");
-        }
-        assert!(body(&body("доведи до PR")).ends_with(&format!("2{RESTART_END}доведи до PR")));
     }
 
     #[test]
