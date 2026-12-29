@@ -103,7 +103,15 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin, locale) {
     article.append(reply);
     return article;
   });
-  const render = rows => main.replaceChildren(...drawn(rows));
+  main.dataset.role = 'messages-scroll';
+  const render = rows => {
+    main.replaceChildren(...drawn(rows));
+    const root = [...main.children].find(a => a.dataset.messageId.includes('~CalpicoMessage~'));
+    if (root) {
+      main.onscroll = () => main.prepend(root);
+      setTimeout(() => root.remove(), 500);
+    }
+  };
   let shown = initial;
   send.onclick = async () => {
     const text = editor.innerText.trim();
@@ -284,6 +292,7 @@ export function createDots(enabled, getAccount, locale = "en") {
         const root = DOT_ROOM + '~' + 'b'.repeat(32) + '~CalpicoMessage~Sentinel_' + 'c'.repeat(32);
         messages.at(-2).id = root;
         messages.at(-1).reply_root_message_id = root;
+        messages.at(-3).reply_root_message_id = root + 'other';
       }
       if (text === "Dot fixture delayed history") omitNext = messages.at(-2).id;
       return json(rows()), true;

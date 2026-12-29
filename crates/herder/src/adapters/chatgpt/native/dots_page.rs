@@ -21,6 +21,15 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
     return memo.list.data;
   }
   if (!validTbo(request.tbo)) fail('invalid');
+  const replies = async (room, root) => {
+    if (!root.startsWith(room + '~')) fail('identity');
+    const path = '/backend-api/messaging/rooms/' + room + '/messages?limit=20&reply_root_message_id=' + encodeURIComponent(root);
+    window[Symbol.for('agent-herder.chatgpt.read-cache')]?.entries.delete(path);
+    const page = await get(path);
+    if (!await sameAccount()) fail('account');
+    if (!Array.isArray(page?.items)) fail('invalid');
+    return {...page, items:page.items.filter(m => m?.id === root || m?.reply_root_message_id === root)};
+  };
   if (request.op === 'dotRead') {
     let doc = memo.docs.get(request.tbo);
     // Older page-script memos did not keep the document's own native id.
@@ -46,10 +55,10 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
       return {file};
     }) : null;
     if (!request.history) {
-      const page = await get(path);
+      const page = request.replyRoot ? await replies(doc.messaging_room_id, request.replyRoot) : await get(path);
       if (!await sameAccount()) fail('account');
       const items = Array.isArray(page?.items) ? page.items.map(item => ({
-        id: item?.id, account_user_id: item?.account_user_id, content: {text: item?.content?.text,
+        id: item?.id, reply_root_message_id: item?.reply_root_message_id, account_user_id: item?.account_user_id, content: {text: item?.content?.text,
           ...(item?.deleted_at == null && object(item?.content) && Object.hasOwn(item.content, 'attachments') ?
             {attachments: attachmentMetadata(item.content.attachments)} : {})},
         created_at: item?.created_at, deleted_at: item?.deleted_at ?? null,
@@ -73,6 +82,7 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
       if (!object(item)) return null;
       const row = {id: scalar(item.id), deleted_at: scalar(item.deleted_at ?? null)};
       if (row.deleted_at !== null) return row; // never export deleted content
+      row.reply_root_message_id = scalar(item.reply_root_message_id);
       row.account_user_id = scalar(item.account_user_id);
       row.created_at = scalar(item.created_at);
       row.content = null;
@@ -132,8 +142,24 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
   if (request.op === 'dotTasks' && request.topic?.includes('~CalpicoMessage~')) {
     if (!await closeTask()) return {task:null};
     const root = request.topic;
-    const button = await until(() => Array.from(document.querySelectorAll('article[data-message-id]'))
-      .find(row => row.dataset.messageId === root)?.querySelector('button[data-action="reply"]'), 4000);
+    const articles = () => Array.from(document.querySelectorAll('article[data-message-id]'));
+    const direct = () => articles().find(row => row.dataset.messageId === root)?.querySelector('button[data-action="reply"]');
+    let button = direct();
+    if (!button) {
+      // Пэт: later replies have an Open activity button; scrolling to the top loads another before page.
+      const scroll = await until(() => document.querySelector('[data-role="messages-scroll"]'), 3000);
+      if (!scroll) return {task:null};
+      const room = memo.docs.get(request.tbo)?.messaging_room_id ?? (await get('/backend-api/tbo/' + request.tbo))?.messaging_room_id;
+      const ids = new Set((await replies(room, root)).items.map(m => m.id));
+      const find = () => direct() || articles().find(row => ids.has(row.dataset.messageId) && row.querySelector('button.reply-chain-reference'))?.querySelector('button.reply-chain-reference');
+      const end = Math.min(last - 3000, performance.now() + 7000);
+      while (!(button = find()) && performance.now() < end) {
+        const first = articles()[0]?.dataset.messageId;
+        scroll.scrollTop = 0;
+        scroll.dispatchEvent(new Event('scroll'));
+        if (!await until(() => find() || articles()[0]?.dataset.messageId !== first, 0, Math.min(end, performance.now()+2000))) break;
+      }
+    }
     if (!button) return {task:null};
     button.click();
     request.task = true;
