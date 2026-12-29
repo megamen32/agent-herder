@@ -224,10 +224,13 @@ pub(super) fn counts(tabs: &[Value], recorded: &std::collections::HashSet<u64>) 
 /// chat from being created or sent to. The ceiling counts every ChatGPT tab, but stops a create only when ours fill the limit.
 pub(super) fn room(tabs: &[Value], recorded: &std::collections::HashSet<u64>) -> Room {
     let (chat, own) = counts(tabs, recorded);
+    // The limit and its reserve count route labels only, as before; herder's records decide only whether a full
+    // profile is ours to clear (`Full`) or filled by others (`Crowded`).
+    let labelled = counts(tabs, &std::collections::HashSet::new()).1;
     let limit = super::tab_capacity::LIMIT;
-    if own >= limit + RESERVE || (chat >= HARD_CEILING && own >= limit) { Room::Full }
+    if labelled >= limit + RESERVE || (chat >= HARD_CEILING && own >= limit) { Room::Full }
     else if chat >= HARD_CEILING { Room::Crowded }
-    else if own >= limit { Room::Reserve } else { Room::Free }
+    else if labelled >= limit { Room::Reserve } else { Room::Free }
 }
 
 pub(super) fn below_limit(tabs: &[Value], recorded: &std::collections::HashSet<u64>) -> bool {
