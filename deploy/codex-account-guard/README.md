@@ -15,12 +15,13 @@ and TGC) and autogram run on `pro100` only. The list is no code: it is `onlyAcco
 itself refuses such a session at its creation and before every message, in every harness.
 
 `account_guard.py` holds the same rule for a Codex started without herder. It is a
-`UserPromptSubmit` and `CommandExecution` hook pair and reads the same setting. Command events persist the effective folder per stable session/thread id in a 0600 state file; prompt events read that state so a later shell `cd` cannot escape the guard; a machine without herder needs a copy of
+`UserPromptSubmit` hook and reads the same setting; a machine without herder needs a copy of
 `worker-models.json` beside the script. It finds the project by the folder or by
 the `origin` of the Git repository, so worktrees are covered too, and refuses the prompt with a
-text that names the way out. If the hook itself fails, the prompt passes. It follows the effective folder of each stable session; if the event payload has no stable session/thread id, the guard fails open rather than sharing state.
+text that names the way out. If the hook itself fails, the prompt passes. It looks at the folder a session
+was started in, not at folders a command later goes to.
 
-Install: copy the folder to `~/.codex/hooks/account-guard`, add the same command to both `UserPromptSubmit` and `CommandExecution`
+Install: copy the folder to `~/.codex/hooks/account-guard`, add the command to `UserPromptSubmit`
 in `~/.codex/hooks.json`, then trust it: Codex skips an untrusted hook. `hooks/list` of
 `codex app-server` gives its `currentHash` for `[hooks.state."…"] trusted_hash` in `config.toml`.
 

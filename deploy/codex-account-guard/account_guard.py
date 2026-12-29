@@ -78,58 +78,10 @@ def remote_of(cwd):
     return result.stdout if result.returncode == 0 else ""
 
 
-def session_key(payload):
-    """Stable per-session key; missing identity keeps the hook fail-open."""
-    return payload.get("session_id") or payload.get("thread_id") or ""
-
-
-def state_file(root, session_id):
-    if not session_id:
-        return None
-    digest = hashlib.sha256(str(session_id).encode("utf-8")).hexdigest()
-    return Path(root) / f"{digest}.json"
-
-
-def read_session_cwd(root, session_id):
-    path = state_file(root, session_id)
-    if path is None:
-        return ""
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        return payload.get("cwd", "") if isinstance(payload, dict) else ""
-    except (OSError, ValueError, TypeError):
-        return ""
-
-
-def write_session_cwd(root, session_id, cwd):
-    path = state_file(root, session_id)
-    if path is None or not cwd:
-        return
-    root = Path(root)
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps({"cwd": str(Path(cwd).resolve())}), encoding="utf-8")
-    temporary.chmod(0o600)
-    os.replace(temporary, path)
-
-
-def effective_cwd(root, session_id, event_cwd, *, update):
-    """Keep cwd isolated per session; command events update, prompts read it."""
-    if update and session_id and event_cwd:
-        write_session_cwd(root, session_id, event_cwd)
-        return str(Path(event_cwd).resolve())
-    remembered = read_session_cwd(root, session_id)
-    return remembered or (str(Path(event_cwd).resolve()) if event_cwd else "")
-
-
 def main():
     try:
         models = json.loads(settings().read_text())
-        payload = json.load(sys.stdin)
-        session = session_key(payload)
-        hook = payload.get("hook_event_name", "UserPromptSubmit")
-        state_root = os.environ.get("CODEX_ACCOUNT_GUARD_STATE_DIR", str(Path.home() / ".codex/account-guard/state"))
-        cwd = effective_cwd(state_root, session, payload.get("cwd", ""), update=hook == "CommandExecution")
+        cwd = str(Path(json.load(sys.stdin)["cwd"]).resolve())
         found = refused(models, "codex-local", cwd, remote_of(cwd))
     except Exception as error:  # noqa: BLE001  fail open: a broken guard must not stop Codex
         print(f"account guard skipped: {error}", file=sys.stderr)
