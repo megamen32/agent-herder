@@ -2,11 +2,11 @@
 """Ask a model many small questions without tools, one answer file each.
 
 usage: ask.py JOBS.jsonl OUT_DIR [PARALLEL]
-A job is {"id", "model", "effort", "system", "prompt"}. An answer that is
-already there is not asked again, so an interrupted run just goes on. GPT models are asked
+A job is {"id", "model", "effort", "system", "prompt"}. The answer to the
+very same job is not asked for again, so an interrupted run just goes on. GPT models are asked
 through the gateway of OpenCode's own configuration, all others through `claude -p`.
 """
-import collections, concurrent.futures, json, os, re, subprocess, sys, threading, time, urllib.error, urllib.request
+import collections, concurrent.futures, hashlib, json, os, re, subprocess, sys, threading, time, urllib.error, urllib.request
 
 
 def command(job):
@@ -37,12 +37,17 @@ def gateway_answer(lines):
     return {'is_error': bool(error) or model is None, 'result': error or ''.join(text), 'modelUsage': {model: usage} if model else {}}
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect would carry the key to another address; it counts as an error instead."""
+    def redirect_request(self, *_): return None
+
+
 def through_gateway(job):
     url, key = provider(open(os.path.expanduser('~/.config/opencode/opencode.jsonc')).read())
     if key.startswith('{file:'): key = open(key[6:-1]).read().strip()
     request = urllib.request.Request(url + '/responses', json.dumps(gateway_body(job)).encode(), {'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json', 'User-Agent': 'traz'})
     try:
-        with urllib.request.urlopen(request, timeout=600) as answer: return gateway_answer(line.decode('utf-8', 'replace') for line in answer)
+        with urllib.request.build_opener(NoRedirect).open(request, timeout=600) as answer: return gateway_answer(line.decode('utf-8', 'replace') for line in answer)
     except urllib.error.HTTPError as error: return {'is_error': True, 'api_error_status': error.code, 'result': error.read().decode('utf-8', 'replace')[:300]}
     except OSError as error: return {'is_error': True, 'result': repr(error)}
 
@@ -66,15 +71,22 @@ def limited(answer):
     return bool(answer.get('is_error')) and (answer.get('api_error_status') == 429 or bool(re.search(r'(usage|session|weekly) limit|limit reached', text, re.I)))
 
 
+def mark(job):
+    """Tells one job from another with the same id: other words, another model."""
+    return hashlib.sha256(json.dumps([job['model'], job.get('effort') or 'medium', job['system'], job['prompt']]).encode()).hexdigest()
+
+
 def record(job, answer):
     usage = answer.get('modelUsage') or {}
-    return {'id': job['id'], 'asked': job['model'], 'effort': job.get('effort') or 'medium', 'model': next(iter(usage), None),
+    return {'id': job['id'], 'mark': mark(job), 'asked': job['model'], 'effort': job.get('effort') or 'medium', 'model': next(iter(usage), None),
             'cost': answer.get('total_cost_usd'), 'ms': answer.get('duration_ms'), 'value': parsed(str(answer.get('result', ''))), 'text': answer.get('result')}
 
 
 def ask(job, out, stop, empty):
     path = os.path.join(out, job['id'] + '.json')
-    if os.path.exists(path): return 'kept'
+    if os.path.exists(path):
+        with open(path) as f: old = json.load(f)
+        if old.get('mark') == mark(job): return 'kept'
     for attempt in range(3):
         if stop.is_set(): return 'stopped'
         try:

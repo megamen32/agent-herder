@@ -122,8 +122,9 @@ class Traz(unittest.TestCase):
         self.assertEqual((len(got), len(used), len(set(used))), (3, 45, 45))
 
     def test_a_new_version_must_win_by_more_than_chance(self):
-        self.assertEqual(evolve.winner([[0, 1, 0, 1], [1, 1, 1, 1]]), 1)
-        self.assertEqual(evolve.winner([[0, 1, 2, 0, 1], [1, 0, 2, 1, 1]]), 0); self.assertEqual(evolve.winner([[1, 1], [1, 1]]), 0)
+        self.assertEqual(evolve.winner([[0, 1] * 20, [1, 1] * 20]), 1)
+        self.assertEqual(evolve.winner([[0], [2]]), 0); self.assertEqual(evolve.winner([[0] * 40, [1] + [0] * 39]), 0)
+        self.assertEqual(evolve.winner([[0, 1, 2, 0, 1] * 8, [1, 0, 2, 0, 1] * 8]), 0); self.assertEqual(evolve.winner([[1, 1], [1, 1]]), 0)
 
     def test_scores_go_back_to_their_version(self):
         order = theory.shuffled(range(3), 's1-0t')
@@ -133,6 +134,37 @@ class Traz(unittest.TestCase):
     def test_examples_show_only_the_wanted_scores(self):
         text = evolve.examples([self.row(), self.row('s2-0', situation='other')], {'s1-0': 'm1', 's2-0': 'm2'}, {'s1-0': 0, 's2-0': 2}, (0,), 9)
         self.assertIn('m1', text); self.assertNotIn('other', text)
+
+    def test_a_secret_is_hidden_even_when_the_cut_parts_it_from_its_name(self):
+        text = 'x' * 500 + ' password=' + 'Canary1Secret7' + ' ' + 'y' * 405
+        self.assertNotIn('Secret7', stretch.cut(text, 420, True)); self.assertNotIn('Secret7', stretch.cut('z' * 9000 + text, 420, True))
+
+    def test_opencode_messages_of_both_tables(self):
+        old = [{'table': 'message', 'row': {'id': 'm1', 'data': '{"role": "user"}'}}, {'table': 'part', 'row': {'message_id': 'm1', 'time_created': 107, 'data': '{"type": "text", "text": "copy"}'}}]
+        new = [{'table': 'session_message', 'row': {'id': 'm1', 'type': 'user', 'seq': 1, 'time_created': 500, 'data': '{"text": "copy"}'}},
+               {'table': 'session_message', 'row': {'id': 'm3', 'type': 'assistant', 'seq': 2, 'time_created': 510, 'data': '{"content": [{"type": "text", "text": "closed"}]}'}}]
+        self.assertEqual([e for e in stretch.opencode(old)], [(107, 9, 'USER', 'copy')])
+        self.assertEqual([e for e in stretch.opencode(old + new)], [(500, 9, 'USER', 'copy'), (510, 4, 'AGENT', 'closed')])
+
+    def test_codex_history_steps(self):
+        item = lambda **i: {'table': 'thread_items', 'row': {'created_at_ms': 5, 'item_json': i}}
+        got = list(stretch.codex_history([item(type='agentMessage', text='hi'), item(type='commandExecution', command='ls', aggregatedOutput='bad', exitCode=2), {'table': 'other'}]))
+        self.assertEqual([(e[1], e[2]) for e in got], [(4, 'AGENT'), (6, 'FAILED shell')])
+
+    def test_another_question_is_another_job(self):
+        job = theory.job('a', 'opus', 'S', 'P')
+        self.assertEqual(ask.mark(job), ask.mark({**job, 'id': 'b'})); self.assertNotEqual(ask.mark(job), ask.mark({**job, 'prompt': 'Q'}))
+        self.assertEqual(ask.record(job, {'result': '{"x": 1}'})['mark'], ask.mark(job))
+
+    def test_the_gateway_gets_system_prompt_and_effort(self):
+        body = ask.gateway_body(theory.job('a', 'gpt-6-luna', 'S', 'P', 'low'))
+        self.assertEqual((body['instructions'], body['input'][0]['content'][0]['text'], body['reasoning'], body['store']), ('S', 'P', {'effort': 'low'}, False))
+
+    def test_the_judge_does_not_see_which_help_was_given(self):
+        kinds = ['none', 'method']; tries = {f'try.s1-0.haiku.{k}': {'value': {'move': f'move {n}'}} for n, k in enumerate(kinds)}
+        prompt = theory.judging([self.row()], tries, ['haiku'], kinds)[0]['prompt']
+        self.assertTrue('move 0' in prompt and 'move 1' in prompt); self.assertNotIn('method', prompt)
+        self.assertEqual(theory.judging([self.row()], {}, ['haiku'], kinds), [])
 
 
 if __name__ == '__main__': unittest.main()

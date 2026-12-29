@@ -35,8 +35,9 @@ def examples(rows, moves, scores, wanted, count):
     return '\n'.join(json.dumps({'situation': r['situation'], 'agent': moves[r['case']], 'what helped': r['way_out']}, ensure_ascii=False) for r in picked) or 'none'
 
 
-def winner(totals, sure=1.0):
-    """The first is the present one; another must beat it by more than chance on the same cases."""
+def winner(totals, sure=1.6, least=30):
+    """The first is the present one; another must beat it by more than chance on enough of the same cases."""
+    if len(totals[0]) < least: return 0
     best = max(range(len(totals)), key=lambda n: sum(totals[n]))
     differ = [a - b for a, b in zip(totals[best], totals[0])]
     spread = sum(d * d for d in differ) ** 0.5
@@ -101,7 +102,7 @@ def main(root, rounds='3', agent='gpt-6-luna', judge='gpt-6.1-terra', editor='op
     held = [r for r, _ in lab.held]
     _, scores = lab.trial('held', held, ['', theory.METHOD, best])
     whole = [c for c in scores[0] if all(c in s for s in scores)]
-    print(json.dumps({'held': len(whole), 'none, first, best': [round(sum(s[c] for c in whole) / len(whole), 3) for s in scores]}), flush=True)
+    print(json.dumps({'held': len(whole), 'none, first, best': [round(sum(s[c] for c in whole) / len(whole), 3) for s in scores] if whole else 'no complete answers'}), flush=True)
 
 
 if __name__ == '__main__': main(*sys.argv[1:])

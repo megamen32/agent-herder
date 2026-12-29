@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Cuts the stretch with the most trouble out of copied agent sessions and masks what looks like a key.
 
-  stretch.py pick OUT COUNT   choose sessions over harnesses, projects and months, write OUT/<n>.txt
+  stretch.py pick OUT COUNT PER_HARNESS   look at the newest PER_HARNESS sessions of each harness, write the COUNT best stretches to OUT/<n>.txt
 """
 import collections, hashlib, json, math, os, random, re, sqlite3, subprocess, sys
 from concurrent.futures import ProcessPoolExecutor
@@ -38,7 +38,10 @@ def mask(t):
 
 
 def cut(t, n, tail=False):
-    t = re.sub(r'\n{2,}', '\n', (t or '').strip())
+    """Shortens a text and masks it before, because a cut can part a secret from the word that gives it away."""
+    t, room = (t or '').strip(), 4 * n + 500
+    t = mask(t if len(t) <= 2 * room else t[:room] + '\n' + t[-room:])
+    t = re.sub(r'\n{2,}', '\n', t)
     return t if len(t) <= n else ('…' + t[-n:] if tail else t[:n * 2 // 3] + ' … ' + t[-n // 3:])
 
 
@@ -130,7 +133,7 @@ def opencode(rows):
         if not isinstance(data, dict): continue
         if t == 'message': roles[row['id']] = data.get('role')
         elif t == 'part': parts.append((ms(row.get('time_created')), row.get('message_id'), data.get('type'), data))
-        elif t == 'session_message': heads.append((row.get('seq') or 0, row.get('id'), row.get('type'), data))
+        elif t == 'session_message': heads.append((row.get('seq') or 0, row.get('id'), row.get('type'), data, row.get('time_created')))
         elif t == 'session_part': new[row.get('message_id')].append((row.get('ordinal') or 0, row.get('type'), data))
     def part(at, role, k, p):
         if k == 'text' and not p.get('synthetic'):
@@ -143,14 +146,17 @@ def opencode(rows):
             code = (st.get('metadata') or {}).get('exit')
             out = words(st.get('error') or st.get('output') or st.get('content'))
             return (at, *tool(p.get('tool') or p.get('name'), what, out, st.get('status') == 'error' or code not in (0, None)))
-    for at, mid, k, p in sorted(parts, key=lambda x: x[0] or 0):
+    # After a move to the new tables a message can stand in both; the new copy counts.
+    moved = {mid for _, mid, t, _, _ in heads if t in ('user', 'assistant')}
+    for at, mid, k, p in sorted((x for x in parts if x[1] not in moved), key=lambda x: x[0] or 0):
         e = part(at, roles.get(mid), k, p)
         if e: yield e
-    for _, mid, t, m in sorted(heads, key=lambda x: x[0]):
-        at = ms((m.get('time') or {}).get('created'))
+    for _, mid, t, m, created in sorted(heads, key=lambda x: x[0]):
+        at = ms(created or (m.get('time') or {}).get('created'))
         if t == 'user' and not injected(m.get('text')): yield at, 9, 'USER', m.get('text') or ''
         elif t == 'assistant':
-            for _, k, p in sorted(new[mid], key=lambda x: x[0]):
+            inside = [(n, p.get('type'), p) for n, p in enumerate(m.get('content') or []) if isinstance(p, dict)] if isinstance(m.get('content'), list) else []
+            for _, k, p in inside + sorted(new[mid], key=lambda x: x[0]):
                 e = part(at, 'assistant', k, p)
                 if e: yield e
 
