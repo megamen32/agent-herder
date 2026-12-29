@@ -24,7 +24,9 @@ export function mayPass({ method, url }, allow = []) {
 export function atHome(url, home) {
   const { protocol, hostname } = new URL(url);
   if (!protocol.startsWith("http")) return protocol === "about:" || protocol === "blob:";
-  const base = new URL(home).hostname, own = /^[\d.]+$/.test(base) ? base : base.split(".").slice(-2).join(".");
+  const base = new URL(home).hostname, labels = base.split("."), suffix = labels.slice(-2).join(".");
+  const own = /^[\d.]+$/.test(base) || ["co.uk", "org.uk", "ac.uk", "com.au", "net.au", "org.au", "co.nz", "com.br", "com.cn", "co.jp", "co.in"].includes(suffix)
+    ? base : labels.slice(-2).join(".");
   return hostname === base || hostname === own || hostname.endsWith(`.${own}`);
 }
 
