@@ -34,12 +34,21 @@ def status(rpc, session):
     return tool(rpc, "session_status", session_ref=session).get("status")
 
 
-def notice_sink(stack, home):
+def notice_sink(stack, home, env):
     received = []
+    attempts = []
 
     class Sink(BaseHTTPRequestHandler):
         def do_POST(self):
-            received.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            if self.path != '/v1/human-requests' or self.headers.get('Authorization') != 'Bearer fixture' or body['project'] != 'fixture':
+                self.send_error(400)
+                return
+            attempts.append((body['request_id'], time.monotonic()))
+            if len(attempts) == 2:
+                self.send_error(503)
+                return
+            received.append(body)
             self.send_response(200)
             self.end_headers()
 
@@ -47,12 +56,12 @@ def notice_sink(stack, home):
     stack.callback(server.server_close)
     Thread(target=server.serve_forever, daemon=True).start()
     stack.callback(server.shutdown)
-    config = home / '.config/ask-human/env'
+    config = home / '.config/agent-herder/herder.env'
     config.parent.mkdir(parents=True, exist_ok=True)
-    config.write_text(f'ASK_HUMAN_URL=http://127.0.0.1:{server.server_port}/v1/human-requests\n'
-                      'NOTIFY_CENTER_PROJECT=fixture\nNOTIFY_CENTER_TOKEN=fixture\n')
+    config.write_text(f'NOTIFY_CENTER_EVENT_URL=http://127.0.0.1:{server.server_port}/v1/events\n')
+    env.update(ASK_HUMAN_ENV_FILE=str(config), NOTIFY_CENTER_PROJECT='fixture', NOTIFY_CENTER_TOKEN='fixture')
     config.chmod(0o600)
-    return received
+    return received, attempts
 
 
 def run(stack, bins, root):
@@ -61,7 +70,7 @@ def run(stack, bins, root):
     home = root / "home"
     home.mkdir(mode=0o700)
     env = base_env(home)
-    notices = notice_sink(stack, home)
+    notices, attempts = notice_sink(stack, home, env)
     runner = root / 'runner'
     runner.mkdir(mode=0o700)
     config = bridge_config(root, world)
@@ -175,8 +184,21 @@ def run(stack, bins, root):
         paused = mutate(rpc, 'session_create', {'instance_ref': INSTANCE, 'request_key': flag,
             'prompt': '@mcp Проверка паузы'})['create']['session_ref']
         sent = len(world.rows('send'))
+        topic = home / state / mailbox
+        if n == 1:
+            topic.mkdir(parents=True)  # a directory where the mailbox needs a file
         world.flag(flag)
-        exact(wait_for(lambda: len(notices) == n, 20), True, 'one owner request')
+        exact(wait_for(lambda: len(notices) == n, 55), True, 'one owner request even with mailbox down')
+        if n == 1:
+            topic.rmdir()
+            exact(wait_for(topic.is_file, 45), True, 'mailbox recovers independently')
+        else:
+            exact(len(attempts), 3, 'only the failed request retried')
+            exact(attempts[1][0], attempts[2][0], 'stable request key')
+            check(attempts[2][1] - attempts[1][1] >= 29.9, 'no hot retry')
+        message = notices[-1]['message']
+        check('DeepSeek приостановлен' in message and 'https://chat.deepseek.com' in message and 'Chrome на stand' in message, message)
+        check(('капчу' if n == 1 else 'войдите') in message, message)
         letters(n)
         exact(status(rpc, session), 'idle', 'finished sibling keeps its status')
         exact(status(rpc, paused), 'running', 'paused work is still running')
