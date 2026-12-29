@@ -162,7 +162,14 @@ mod tests {
             assert!(took <= most_s, "{key}: took {took} s");
         }
         let child = std::fs::read_to_string(work.join("child.txt")).unwrap();
-        assert!(!std::path::Path::new(&format!("/proc/{}", child.trim())).exists(), "the whole group of the block is gone");
+        // A killed orphan stays as a zombie until the first process of the machine collects it, which is not ours to time.
+        let stat = format!("/proc/{}/stat", child.trim());
+        let alive = || std::fs::read_to_string(&stat).is_ok_and(|text| !text.rsplit(')').next().unwrap().trim_start().starts_with(['Z', 'X']));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while alive() && std::time::Instant::now() < until {
+            std::thread::yield_now();
+        }
+        assert!(!alive(), "the whole group of the block is gone");
         let first = std::fs::read_to_string(work.join("runs.txt")).unwrap();
         let (again, stderr, _) = run(hang, "deaf", Some(1));
         assert_eq!(again, Some((Some(124), "partial".to_owned())), "a later run only reads the outcome");

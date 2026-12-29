@@ -185,9 +185,12 @@ impl Sessions {
         let path = ledger_path(config);
         let mut ledger = text_run::load(&path);
         // A page older than herder's last message tells nothing: the chat stays as it was (the tick reloads a late one).
-        let page = sent::page(&parsed, ledger.sent.get(remote), now_s());
+        let page = sent::page(&parsed, ledger.sent.get(remote), sent::show_within(text_run::settings().stall_s), now_s());
         match page {
-            Page::Shows if ledger.sent.remove(remote).is_some() => save_working(&path, &ledger),
+            Page::Shows if ledger.sent.get(remote).is_some_and(|awaited| sent::settled(&parsed, awaited)) => {
+                ledger.sent.remove(remote);
+                save_working(&path, &ledger);
+            }
             Page::Shows => (),
             Page::Old | Page::Reload | Page::GiveUp => return self.text_runs.contains_key(remote),
         }
@@ -315,7 +318,7 @@ impl Sessions {
         }
         let session = run.session.clone();
         let rows = self.read_messages_for_remote(config, (remote, remote), &session, turn::READ_LIMIT).await?;
-        match self.current_rows(config, path, remote, &session, rows).await {
+        match self.current_rows(config, settings.stall_s, path, remote, &session, rows).await {
             Some(rows) => self.advance_text_run(config, settings, path, remote, &session, &rows).await,
             None => self.look_later(remote, LOOK),
         }
@@ -324,10 +327,10 @@ impl Sessions {
 
     /// The rows the chat is judged by: these, once they show herder's last message. `None`: the page is still older than
     /// the send. A page old for too long is loaded again; after the last reload it is judged as it stands, and the diag says so.
-    async fn current_rows(&mut self, config: &Config, path: &Path, remote: &str, session: &str, rows: Value) -> Option<Value> {
+    async fn current_rows(&mut self, config: &Config, stall_s: u64, path: &Path, remote: &str, session: &str, rows: Value) -> Option<Value> {
         let mut ledger = text_run::load(path);
         let Some(awaited) = ledger.sent.get(remote).cloned() else { return Some(rows) };
-        let page = sent::page(&messages(&rows), Some(&awaited), now_s());
+        let page = sent::page(&messages(&rows), Some(&awaited), sent::show_within(stall_s), now_s());
         let found = match page {
             Page::Shows => Some(rows),
             Page::Old => return None,
@@ -349,7 +352,8 @@ impl Sessions {
                 Some(rows)
             }
         };
-        if ledger.sent.remove(remote).is_some() {
+        if page == Page::GiveUp || found.as_ref().is_some_and(|rows| sent::settled(&messages(rows), &awaited)) {
+            ledger.sent.remove(remote);
             save_working(path, &ledger);
         }
         found
@@ -426,7 +430,11 @@ impl Sessions {
         if !stall::reload_due(settings.stall_s, reloads, now.duration_since(since).as_secs()) {
             return;
         }
-        let moved = move |rows: &Value| turn::next(&messages(rows), ask.as_ref()) != Next::Wait;
+        let on = last;
+        let moved = move |rows: &Value| {
+            let rows = messages(rows);
+            sent::moved_on(&rows, &on, &turn::next(&rows, ask.as_ref()))
+        };
         let found = super::super::page::settling(super::reread::reread(config, remote, session, turn::READ_LIMIT, moved)).await;
         let Some(run) = self.text_runs.get_mut(remote) else { return };
         match found {

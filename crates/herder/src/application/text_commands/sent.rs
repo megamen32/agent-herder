@@ -4,10 +4,13 @@
 //! while the tab is loaded again; only after a few reloads that still lack the message is the page judged as it stands.
 
 use super::ask::asked;
-use super::turn::{Author, Message};
+use super::turn::{Author, Message, Next};
 
-/// How long a page may lag behind a send before its tab is loaded again, in seconds; again after each reload.
-pub const SHOW_WITHIN_S: u64 = 120;
+/// How long a page may lag behind a send before its tab is loaded again, in seconds; again after each reload. `stall_s`:
+/// the wait before the first reload of a chat that shows nothing new (`stall::FIRST_S`).
+pub fn show_within(stall_s: u64) -> u64 {
+    stall_s.max(1).saturating_mul(2)
+}
 /// How many reloads of the tab before the page is judged as it stands.
 pub const RELOADS: u32 = 2;
 
@@ -52,12 +55,23 @@ pub fn shows(messages: &[Message<'_>], awaited: &Awaited) -> bool {
     }
 }
 
-/// Pure: what the page of a chat is good for, `now_s` seconds since the epoch.
-pub fn page(messages: &[Message<'_>], awaited: Option<&Awaited>, now_s: u64) -> Page {
+/// Pure: the page shows the awaited message with a finished answer after it, so nothing older can come for it any more. Until
+/// then the message stays awaited: a page loaded again meanwhile may be older than the one before it.
+pub fn settled(messages: &[Message<'_>], awaited: &Awaited) -> bool {
+    shows(messages, awaited) && messages.last().is_some_and(|m| m.author == Author::Assistant && m.finished)
+}
+
+/// Pure: `messages` are no older than a page that ended with the message `last`, and tell more than to wait.
+pub fn moved_on(messages: &[Message<'_>], last: &str, next: &Next<'_>) -> bool {
+    *next != Next::Wait && messages.iter().any(|m| m.id == last)
+}
+
+/// Pure: what the page of a chat is good for, `now_s` seconds since the epoch. `within_s`: see `show_within`.
+pub fn page(messages: &[Message<'_>], awaited: Option<&Awaited>, within_s: u64, now_s: u64) -> Page {
     let Some(awaited) = awaited else { return Page::Shows };
     if shows(messages, awaited) {
         Page::Shows
-    } else if now_s < awaited.at_s + SHOW_WITHIN_S * (u64::from(awaited.reloads) + 1) {
+    } else if now_s < awaited.at_s.saturating_add(within_s.saturating_mul(u64::from(awaited.reloads) + 1)) {
         Page::Old
     } else if awaited.reloads < RELOADS {
         Page::Reload
@@ -90,16 +104,17 @@ mod tests {
         let mut new = old.clone();
         new.extend([user("u3", AGAIN), answer("a3", "```run\nls\n```")]);
         let short_old = vec![user("u2", OUTPUT), answer("a2", "DONE: готово")];
-        let at = 1_000;
+        let (at, within) = (1_000, show_within(60));
+        assert_eq!((within, show_within(0)), (120, 2));
         for (name, page_of, waits, now, expected) in [
             ("nothing awaited", &old, None, at, Page::Shows),
             ("the id is on the page", &new, Some(awaited(Some("u3"), None, 0)), at + 2, Page::Shows),
             ("an old page right after the send", &old, Some(awaited(Some("u3"), None, 0)), at + 2, Page::Old),
-            ("an old page, a while later", &old, Some(awaited(Some("u3"), None, 0)), at + SHOW_WITHIN_S - 1, Page::Old),
-            ("an old page for too long", &old, Some(awaited(Some("u3"), None, 0)), at + SHOW_WITHIN_S, Page::Reload),
-            ("old after one reload, not yet due", &old, Some(awaited(Some("u3"), None, 1)), at + SHOW_WITHIN_S + 1, Page::Old),
-            ("old after one reload", &old, Some(awaited(Some("u3"), None, 1)), at + 2 * SHOW_WITHIN_S, Page::Reload),
-            ("old after every reload", &old, Some(awaited(Some("u3"), None, RELOADS)), at + 3 * SHOW_WITHIN_S, Page::GiveUp),
+            ("an old page, a while later", &old, Some(awaited(Some("u3"), None, 0)), at + within - 1, Page::Old),
+            ("an old page for too long", &old, Some(awaited(Some("u3"), None, 0)), at + within, Page::Reload),
+            ("old after one reload, not yet due", &old, Some(awaited(Some("u3"), None, 1)), at + within + 1, Page::Old),
+            ("old after one reload", &old, Some(awaited(Some("u3"), None, 1)), at + 2 * within, Page::Reload),
+            ("old after every reload", &old, Some(awaited(Some("u3"), None, RELOADS)), at + 3 * within, Page::GiveUp),
             ("no id: a newer ask than the one it replaces", &new, Some(awaited(None, Some("u1"), 0)), at + 2, Page::Shows),
             ("no id: the replaced ask is still the last", &old, Some(awaited(None, Some("u1"), 0)), at + 2, Page::Old),
             ("no id: a short page without any ask", &short_old, Some(awaited(None, Some("u1"), 0)), at + 2, Page::Old),
@@ -107,7 +122,24 @@ mod tests {
             ("nothing to look for", &old, Some(awaited(None, None, 0)), at + 2, Page::Shows),
             ("the id names an answer, not a sent message", &new, Some(awaited(Some("a3"), None, 0)), at + 2, Page::Old),
         ] {
-            assert_eq!(page(page_of, waits.as_ref(), now), expected, "{name}");
+            assert_eq!(page(page_of, waits.as_ref(), within, now), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn table_the_message_is_awaited_until_its_answer_is_whole() {
+        let old = vec![user("u1", ASK), answer("a1", "DONE: готово")];
+        let asked = [old.clone(), vec![user("u2", AGAIN)]].concat();
+        let writing = [asked.clone(), vec![Message { finished: false, ..answer("a2", "```run") }]].concat();
+        let whole = [asked.clone(), vec![answer("a2", "```run\nls\n```")]].concat();
+        for (name, rows, is_settled, moves) in [
+            ("a page from before the send", &old, false, false),
+            ("only the sent message", &asked, false, false),
+            ("the answer is written", &writing, false, false),
+            ("the answer is whole", &whole, true, true),
+        ] {
+            assert_eq!(settled(rows, &awaited(Some("u2"), Some("u1"), 0)), is_settled, "{name}");
+            assert_eq!(moved_on(rows, "u2", &super::super::turn::next(rows, None)), moves, "{name}");
         }
     }
 

@@ -131,7 +131,7 @@ def old_page(world, rpc, folder):
     exact(lines(folder / "runs.txt"), ["ran"], "the first block ran")
     before = len(world.rows("send"))
     world.flag("drop-events")  # the end of the new turn is not told by the page script: only the page's data tell it
-    world.flag("old-reads", "6")
+    world.flag("old-reads", "2")
     mutate(rpc, "deliver_message", {"session_ref": session, "mode": "queue", "request_key": "again-second",
                                     "message": f"@run stand:{folder}\nСделай ещё раз."})
     check(wait_for(lambda: len(lines(folder / "runs.txt")) >= 2, 60),
@@ -150,8 +150,9 @@ def hanging_block(world, rpc, hang):
     before = len(world.rows("send"))
     hang.mkdir()
     session = ask(rpc, "hang", hang, "Зависни.")
-    check(wait_for(lambda: world.rows("send")[-1]["reply"].endswith("DONE: блок остановлен"), 60),
-          f"the hanging block is stopped and its output sent: {world.rows('send')[-1]}")
+    check(wait_for(lambda: any(row["reply"].endswith("DONE: блок остановлен") for row in world.rows("send")[before:]), 60),
+          f"the hanging block is stopped and its output sent: {world.rows('send')[before:]}")
+    check(wait_for(lambda: len(texts(rpc, session)) >= 4, 30), "the chat shows the output and the last answer")
     rows = texts(rpc, session)
     check("\nA block is stopped after 20 minutes: narrow a command, put a long wait in shorter pieces.\n" in rows[0]
           and f"\nThe AGENTS.md of the project is in {hang} itself: do not search above that folder.\n" in rows[0],
