@@ -457,4 +457,5 @@ impl ChildChannel{
 }
 
 #[cfg(test)]
+#[path = "owner_ipc/tests.rs"]
 mod tests;

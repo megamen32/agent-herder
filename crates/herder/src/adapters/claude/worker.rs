@@ -459,7 +459,7 @@ fn actual_send_admission_attaches_owned_registry_and_native_answer() {
     // Real send_with spawn, inherited ownership lock + anonymous FD. The
     // fixture wrapper supplies only synthetic CLI code and execs our actual
     // detached entry boundary inside a separate test process.
-    fs::write(&wrapper,format!(r#"#!/usr/bin/python3
+    fs::write(&wrapper,format!(r##"#!/usr/bin/python3
 import os,pathlib,signal
 signal.alarm(12)
 dir=pathlib.Path({})
@@ -470,7 +470,7 @@ cli.chmod(0o700)
 os.environ["CLAUDE_BIN"]=str(cli)
 os.environ["HERDER_CLAUDE_OWNED_SPAWN_FIXTURE"]=str(dir)
 os.execv({},[{},"--exact","adapters::claude::worker::owned_spawn_fixture_child","--nocapture"])
-"#,literal(&dir),literal(&template),literal(&test_exe),literal(&test_exe))).unwrap();
+"##,literal(&dir),literal(&template),literal(&test_exe),literal(&test_exe))).unwrap();
     fs::set_permissions(&wrapper,fs::Permissions::from_mode(0o700)).unwrap();
     let instance=InstanceRef{node:NodeRef("fixture-host".into()),instance_id:"fixture-instance".into()};
     let owner=VerifiedPrincipal{id:PrincipalId("fixture-principal".into())};
