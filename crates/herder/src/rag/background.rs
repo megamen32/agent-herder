@@ -1,6 +1,6 @@
 //! One serial indexing worker with default or explicitly approved limits.
 //! A configuration switch never grants source authority.
-use super::{indexing, migration_active, settings};
+use super::{indexing, migration_active, settings, worker_lock};
 use serde_json::Value;
 use std::{path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
 use tokio::time::{Instant, sleep};
@@ -99,19 +99,16 @@ impl Limiter {
     }
 }
 
-// Only the HTTP owner lifecycle starts this guard. A second start is ignored;
-// no task is detached silently from its owner.
+// Every herder-http process starts this worker; a second start in the same
+// process is ignored. Across processes only the holder of the worker lock
+// (worker_lock.rs) sends requests.
 static STARTED: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
+static ELSEWHERE: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn status() -> &'static str {
-    if RUNNING.load(Ordering::Acquire) {
-        "running"
-    } else if STARTED.load(Ordering::Acquire) {
-        "idle"
-    } else {
-        "paused"
-    }
+    worker_lock::status(RUNNING.load(Ordering::Acquire), STARTED.load(Ordering::Acquire),
+        ELSEWHERE.load(Ordering::Acquire))
 }
 
 pub struct Worker {
@@ -130,6 +127,7 @@ struct Reset;
 impl Drop for Reset {
     fn drop(&mut self) {
         RUNNING.store(false, Ordering::Release);
+        ELSEWHERE.store(false, Ordering::Release);
         STARTED.store(false, Ordering::Release);
     }
 }
@@ -153,8 +151,18 @@ pub fn start(profiles: Vec<PathBuf>) -> Option<Worker> {
 
 async fn run(profiles: Vec<PathBuf>, stop: Arc<AtomicBool>, wake: Arc<tokio::sync::Notify>) {
     let mut limiter: Option<Limiter> = None;
+    // Held for the worker's life; the kernel frees it on exit or crash.
+    let mut right: Option<std::fs::File> = None;
     while !stop.load(Ordering::Acquire) {
-        if let Some(budget) = Budget::configured() {
+        let budget = Budget::configured();
+        if worker_lock::turn(budget.is_some(), right.is_some()) == worker_lock::Turn::Claim {
+            let path = worker_lock::path();
+            let claim = tokio::task::spawn_blocking(move || worker_lock::try_claim(&path))
+                .await.unwrap_or(Err("RAG worker lock stopped"));
+            ELSEWHERE.store(matches!(claim, Ok(None)), Ordering::Release);
+            right = claim.ok().flatten();
+        }
+        if let Some(budget) = budget.filter(|_| right.is_some()) {
             let limit = limiter.get_or_insert_with(|| Limiter::new(budget));
             limit.stop = Some(Arc::clone(&stop));
             // Configuration edits may lower the allowed rate. Preserve the
