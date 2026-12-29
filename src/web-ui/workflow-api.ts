@@ -35,7 +35,7 @@ export interface WorkflowStateVariable {
 }
 export interface WorkflowExecution {
   id: string;
-  workflowName: string; pendingStep?: string;
+  workflowName: string; pendingStep?: string; prompts?: string[];
   status: WorkflowRunStatus;
   trigger: string;
   startedAt: string; updatedAtMs?: number;
@@ -69,7 +69,7 @@ export interface WorkflowClient { archive?(): Promise<WorkflowDefinitionSummary[
 type ApiFailure = { error?: string; message?: string; admissionUnknown?: boolean };
 type RuntimeDefinition = { kind?: string; expires_at_ms?: number; used_at_ms?: number; description?: string; name: string; source: string; revision: number; updated_at_ms: number };
 type RuntimeAutomation = { archived?: boolean; automation_ref: string; workflow: string; enabled: boolean; revision: number; trigger: { cron?: string | null; webhook?: unknown; kind?: string; label?: string; resource?: WorkflowResourceTriggerState }; updated_at_ms: number; next_fire_at_ms?: number | null; diagnostic?: string | null };
-type RuntimeRun = { id: string; state: WorkflowRunStatus; created_at_ms: number; updated_at_ms: number; metadata?: { workflow?: string; pending?: {kind:string}[] } | null; error?: string | null };
+type RuntimeRun = { id: string; state: WorkflowRunStatus; created_at_ms: number; updated_at_ms: number; metadata?: { workflow?: string; pending?: {kind:string; args?: {prompt?: unknown} | null}[] } | null; error?: string | null };
 type RuntimeNode = { id: string; kind: string; label?: string; operation?: string; status?: string; session?: { label: string; url: string }; native_session_id?: string; harness?: string; remote?: boolean }; type RuntimeState = { key: string; value: unknown; secret: boolean; redacted: boolean; revision: number; last_writer_run?: string | null; last_writer_at_ms: number };
 const operationKind = (operation: string): WorkflowStepKind => ({ trigger: "trigger", agent: "agent", ask: "agent", "agent.ask": "agent", phase: "phase", wait: "wait", sleep: "wait", retry: "retry", fallback: "branch", branch: "branch", receipt: "receipt", deliver: "receipt", callback: "receipt", mcp: "receipt", code: "code" } as Record<string, WorkflowStepKind>)[operation] ?? "code";
 const date = (value: number) => new Date(value).toISOString();
@@ -88,7 +88,7 @@ const automationView = (value: RuntimeAutomation): WorkflowAutomation => ({
   diagnostic: value.diagnostic ?? undefined,
 });
 const runView = (value: RuntimeRun, nodes: RuntimeNode[] = [], state: RuntimeState[] = []): WorkflowExecution => ({
-  id: value.id, pendingStep:value.metadata?.pending?.[0]?.kind, workflowName: value.metadata?.workflow ?? "", status: value.state, trigger: "Manual / automation",
+  id: value.id, pendingStep:value.metadata?.pending?.[0]?.kind, prompts:(value.metadata?.pending ?? []).map(step => step.args?.prompt).filter((prompt): prompt is string => typeof prompt === "string"), workflowName: value.metadata?.workflow ?? "", status: value.state, trigger: "Manual / automation",
   startedAt: date(value.created_at_ms), updatedAtMs: value.updated_at_ms, finishedAt: ["completed", "failed", "cancelled", "interrupted"].includes(value.state) ? date(value.updated_at_ms) : undefined,
   error: value.error ?? undefined,
   steps: nodes.map((node) => ({ id: node.id, kind: operationKind(node.kind), label: node.kind, status: (["pending", "running", "waiting", "completed", "failed", "skipped"].includes(node.status ?? "") ? node.status : "unknown") as WorkflowStepStatus, session: node.session ?? (node.remote === false && node.harness && node.native_session_id ? { label: node.native_session_id, url: sessionUrl({ harness: node.harness, id: node.native_session_id }) } : undefined) })),
