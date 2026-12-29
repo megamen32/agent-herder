@@ -78,7 +78,9 @@ if msg in ('firstcut','latercut'):
   if (home/(msg+'.exit')).exists(): break
   time.sleep(.01)
  sys.exit(1)
-if msg=='termcut':
+if msg.startswith('Your turn') and (home/'quota-gone').exists(): sys.exit('429 rate limit exceeded')
+if msg in ('termcut','cutlimit'):
+ if msg=='cutlimit': (home/'quota-gone').touch()
  for _ in range(500):
   if json.loads((p.parent/'session').read_text()).get('process'): break
   time.sleep(.01)
@@ -128,6 +130,7 @@ print('ok')
         (&a, "termcut", "idle"),
         (&a, long.as_str(), "idle"),
         (&a, "limit", "failed"),
+        (&a, "cutlimit", "failed"),
         (&a, "crash", "failed"),
         (&a, "empty", "failed"),
         (&a, "mismatch", "unknown"),
@@ -166,7 +169,7 @@ print('ok')
         if msg == "mismatch" {
             assert_ne!(rpc("sendMessage", send(id, msg))["admitted"], true);
         }
-        if msg == "limit" {
+        if matches!(msg, "limit" | "cutlimit") {
             assert!(row.to_string().contains("quota exhausted"));
         }
         if msg == "crash" {
@@ -183,7 +186,7 @@ print('ok')
         1
     );
     let calls = fs::read_to_string(root.join("calls")).unwrap();
-    for (prompt, count) in [("firstcut", 1), ("latercut", 1), ("termcut", 1), ("Your tur", 2)] {
+    for (prompt, count) in [("firstcut", 1), ("latercut", 1), ("termcut", 1), ("Your tur", 3)] {
         assert_eq!(
             calls.lines().filter(|line| *line == prompt).count(),
             count,

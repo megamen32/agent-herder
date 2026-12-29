@@ -312,7 +312,7 @@ pub(super) fn run(execute: Execute, dir: &Path, mode: &str, owner: Option<super:
             row["info"]["event"] = json!("completed");
             "idle"
         }
-        Outcome::Unknown | Outcome::Quota(_) if row["resumed"] == true => "failed",
+        Outcome::Unknown if row["resumed"] == true => "failed",
         Outcome::Quota(reset) => {
             row["info"]["failure"] =
                 json!(json!({"message":"quota exhausted","resetsAt":reset}).to_string());

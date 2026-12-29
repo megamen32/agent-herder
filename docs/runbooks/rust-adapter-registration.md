@@ -63,6 +63,7 @@
     "harness": "qoder",
     "command": "/ABS/PATH/TO/herder_qoder_ahap",
     "env": {
+      "QODER_DIR": "/ABS/PATH/TO/qoder-home",
       "HERDER_HOST_ID": "<host-id>"
     }
   }
