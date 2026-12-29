@@ -1,6 +1,6 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { NAVIGATION_GROUPS, createApi, readAgainAfter, PHONE_NAVIGATION, SECTIONS, phoneMenuSections, pageFromLocation, pageFromSearch, pagePath, readProblem, screensOf, sectionHref, sectionOfPage, type HerderPage, type SectionId } from "../src/web-ui/codex-navigation.js";
+import { NAVIGATION_GROUPS, createApi, readAgainAfter, PHONE_NAVIGATION, SECTIONS, phoneMenuSections, legacyPagePath, pageFromLocation, pageFromSearch, pagePath, readProblem, screensOf, sectionHref, sectionOfPage, type HerderPage, type SectionId } from "../src/web-ui/codex-navigation.js";
 
 const root = new URL("../src/web-ui/", import.meta.url);
 const sheets = readdirSync(root, { recursive: true }).map(String).filter(file => file.endsWith(".css"))
@@ -31,6 +31,7 @@ describe("меню сайта", () => {
     expect(pageFromLocation("/statistics", "")).toBe("statistics");
     expect(pageFromLocation("/limits", "")).toBe("quota");
     expect(pageFromLocation("/", "?page=questions&question=fixture")).toBe("questions");
+    expect(legacyPagePath("?page=questions&question=fixture")).toBe("/questions");
   });
   it("открывает ровно один экран на каждом адресе, а в чатах ни одного", () => {
     const opened = (page: HerderPage) => Object.values(screensOf(page)).filter(Boolean).length;

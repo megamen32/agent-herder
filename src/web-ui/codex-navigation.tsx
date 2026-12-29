@@ -99,6 +99,10 @@ export const pageFromLocation = (pathname: string, search: string): HerderPage =
   const entry = (Object.entries(PAGE_PATHS) as [HerderPage, string][]).find(([, path]) => path === pathname);
   return entry?.[0] ?? "chat";
 };
+export const legacyPagePath = (search: string): string | undefined => {
+  const page = pageFromSearch(search);
+  return page === "chat" ? undefined : pagePath(page);
+};
 
 /** Что открыто на адресе страницы. Всегда открыт ровно один экран. */
 export const screensOf = (page: HerderPage) => ({

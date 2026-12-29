@@ -26,7 +26,7 @@ import "./codex-theme.css";
 import "./interface-polish.css";
 import "./projects-screen.css";
 import { HumanQuestionInbox } from "./human-question-inbox.js";
-import { CodexNavigation, createApi, PageFrame, SECTIONS, phoneMenuSections, pageFromLocation, pageFromSearch, pagePath, readProblem, screensOf, sectionOfPage, type HerderPage } from "./codex-navigation.js";
+import { CodexNavigation, createApi, PageFrame, SECTIONS, phoneMenuSections, legacyPagePath, pageFromLocation, pageFromSearch, pagePath, readProblem, screensOf, sectionOfPage, type HerderPage } from "./codex-navigation.js";
 import { LogsConsole } from "./logs-console.js";
 import "./chat-empty.css";
 import {useFleetDirectory} from './fleet/use-directory.js';
@@ -65,11 +65,9 @@ import "./workspace.css";
 import "./session-inspector.css";
 import "./composer-goal.css";
 import "./navigation.css"; import "./design.css";
-
 type SessionMessage = SessionMessageView;
 type CabinetAdapter = { id: string; active?: boolean; capabilities?: Partial<HarnessCapabilities> | null };
 type PermissionModeRead = ReturnType<typeof decodeReadonlyPermissionMode>;
-
 const api = createApi();
 const keyOf = sessionKey;
 // deep link: #/session/<harness>:<id> — восстанавливает выбор сессии из URL
@@ -891,15 +889,7 @@ function App() {
     if (page !== "search") for (const key of ["q","harness","from","to","project"]) url.searchParams.delete(key);
     history.pushState(null, "", url);
   }, [page]);
-  React.useEffect(() => {
-    if (window.location.pathname !== "/") return;
-    const legacy = new URL(window.location.href);
-    const oldPage = legacy.searchParams.get("page");
-    if (!oldPage || pageFromSearch(legacy.search) === "chat") return;
-    legacy.pathname = pagePath(pageFromSearch(legacy.search));
-    legacy.searchParams.delete("page");
-    history.replaceState(null, "", legacy);
-  }, []);
+  React.useEffect(() => { const path = window.location.pathname === "/" ? legacyPagePath(window.location.search) : undefined; if (!path) return; const url = new URL(window.location.href); url.pathname = path; url.searchParams.delete("page"); history.replaceState(null, "", url); }, []);
   React.useEffect(() => {
     const followPage = () => {
       const next = readPage(); pageRef.current = next; goToRef.current(next);
