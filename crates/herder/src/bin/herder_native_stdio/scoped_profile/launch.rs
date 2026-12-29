@@ -1,5 +1,5 @@
 use super::{adapter, browser_backend, bindings::{allowed_adapter_env, validate_browser_binding, validate_codex_native_binding, validate_native_browser}, trust::{invalid, trusted_executable}, types::OwnerProfile, OpenedOwner, Reader, THREAD_OWNER};
-use herder::{application::{scoped_stop::{ScopedAuthority, session_recovery::RecoveryRunner}, target_gate::acquire_pinned}, store::Writer};
+use herder::{application::{scoped_stop::{ScopedAuthority, session_recovery::RecoveryRunner}, target_gate::acquire_pinned_soon}, store::Writer};
 use serde::Deserialize;
 use std::{fs::OpenOptions, io, os::unix::fs::{MetadataExt, OpenOptionsExt}, path::{Path, PathBuf}};
 
@@ -256,7 +256,7 @@ fn open_profile(path: &Path) -> Result<(ScopedAuthority, Profile, String), Box<d
         return Err(invalid().into());
     }
     let gm = std::fs::symlink_metadata(&p.gate)?;
-    let _guard = acquire_pinned(&p.gate, gm.dev(), gm.ino())?;
+    let _guard = acquire_pinned_soon(&p.gate, gm.dev(), gm.ino())?;
     // O_NOFOLLOW | O_NONBLOCK prevents symlink and special-file blocking.
     let database = OpenOptions::new()
         .read(true)
