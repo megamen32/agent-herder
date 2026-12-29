@@ -125,8 +125,8 @@ pub async fn build_with_startup_retry(
     let started = std::time::Instant::now();
     let mut failures = 0u32;
     loop {
-        let remaining = herder::adapters::opencode::start_retry::STARTUP_BUDGET
-            .saturating_sub(started.elapsed());
+        let remaining =
+            herder::adapters::opencode::start_retry::remaining_budget(started.elapsed());
         if remaining.is_zero() {
             return Err(Box::new(
                 herder::adapters::opencode::connection::OpenCodeConnectionError::Transport,
