@@ -12,3 +12,6 @@
 .question-field { border:1px solid var(--border); border-radius:8px; padding:.75rem; min-width:0; }
 .question-field legend { white-space:pre-wrap; overflow-wrap:anywhere; }
 .question-options button[aria-pressed=true] { outline:2px solid var(--accent); }
+
+.question-field .claude-choice { display:flex; align-items:flex-start; gap:.5rem; padding:.2rem 0; }
+.question-field .claude-choice input { flex:0 0 auto; width:auto; margin-top:.2rem; }
