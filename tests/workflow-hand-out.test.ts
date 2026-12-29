@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import main, { advance, parts } from "../crates/herder/workflows/hand-out.js";
+import main, { advance, deadRunNote, parts } from "../crates/herder/workflows/hand-out.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -103,14 +103,19 @@ test("a planner's refusal is recorded without an immediate retry", async () => {
   expect(asked).toHaveLength(1);
   expect(sets[1].answer.outcome).toBe("not_done");
 });
-async function run(ids: string[], answers: Array<Record<string, string> | Error>, heldBy?: string, planner = false) {
+async function run(ids: string[], answers: Array<Record<string, string> | Error>, heldBy?: string, planner = false, holders: any[] = [], statuses: Record<string, any> = {}) {
   const sets: any[] = [];
   const asked: any[] = [];
   const lists: any[] = [];
   const start = ids.map((id) => ({ id, planner, topic: "p", me: "herder-hands-1", prompt: `do ${id}`, route: [{ instance: "oc", model: "glm" }], folder: "/srv/p" }));
   vi.stubGlobal("retry", (_: number, fn: (attempt: number) => unknown) => fn(1));
   vi.stubGlobal("herder", async (tool: string, args: any) => {
-    if (tool === "goal_list") { lists.push(args); return { start }; }
+    if (tool === "goal_list") { lists.push(args); return { start, held: holders }; }
+    if (tool === "workflow_status") {
+      const status = statuses[args.run_id];
+      if (status instanceof Error) throw status;
+      return { run: status };
+    }
     sets.push(args);
     return { heldBy: heldBy ?? null };
   });
@@ -126,6 +131,42 @@ async function run(ids: string[], answers: Array<Record<string, string> | Error>
 test("the saved workflow says that it follows checks itself", async () => {
   const { lists } = await run(["a"], [{ outcome: "not_done", result: "x" }, { outcome: "done", result: "PR 8" }]);
   expect(lists).toEqual([{ start: 100, followsChecks: true }]);
+});
+test("next pass reopens only a failed hand-out run and records its error and PR", async () => {
+  const held = [
+    { topic: "p", id: "dead", me: "herder-hands-dead-run", run_id: "dead-run" },
+    { topic: "p", id: "live", me: "herder-hands-live-run", run_id: "live-run" },
+    { topic: "p", id: "person", me: "owner", run_id: "someone" },
+  ];
+  const { sets } = await run([], [], undefined, held, {
+    "dead-run": { state: "failed", error: "workflow read broke", result: "https://github.com/team/project/pull/8" },
+    "live-run": { state: "running" },
+  });
+  expect(sets).toEqual([{
+    topic: "p", id: "dead", me: "herder-hands-dead-run", state: "open",
+    note: "Hand-out run dead-run ended failed: workflow read broke; PR https://github.com/team/project/pull/8",
+  }]);
+});
+
+test("an unknown holder status does not stop the pass or release that item", async () => {
+  const order: string[] = [];
+  vi.stubGlobal("retry", (_: number, fn: (attempt: number) => unknown) => fn(1));
+  vi.stubGlobal("herder", async (tool: string, args: any) => {
+    if (tool === "goal_list") return { start: [{ id: "new", topic: "p", me: "herder-hands-current", prompt: "do new", route: [{ instance: "oc", model: "glm" }], folder: "/srv/p" }], held: [
+      { topic: "p", id: "unknown", me: "herder-hands-no-record", run_id: "no-record" },
+      { topic: "p", id: "dead", me: "herder-hands-dead", run_id: "dead" },
+    ] };
+    if (tool === "goal_set") { order.push(`set:${args.id}:${args.state}`); return { heldBy: null }; }
+    if (tool === "workflow_status") {
+      order.push(`status:${args.run_id}`);
+      if (args.run_id === "no-record") throw new Error("unknown run id");
+      return { run: { state: "failed", error: "worker stopped" } };
+    }
+    throw new Error(`unexpected ${tool}`);
+  });
+  vi.stubGlobal("ask", async () => ({ outcome: "done", result: "finished" }));
+  await main();
+  expect(order).toEqual(["set:new:active", "status:no-record", "status:dead", "set:dead:open", "set:new:undefined"]);
 });
 
 test("an item is taken, tried twice in its folder and answered", async () => {
@@ -145,9 +186,25 @@ test("a worker that may still be running is not started again", async () => {
   expect(sets[1].answer.outcome).toBe("lost");
 });
 
+test("a start the node kept refusing as busy goes back to the list, a merely unsent one does not", async () => {
+  const busy = Object.assign(new Error("code: node_busy"), { unsent: true, busy: true });
+  expect((await run(["a"], [busy])).sets[1].answer.outcome).toBe("unsent");
+  const unreachable = Object.assign(new Error("workflow child instance is unreachable"), { unsent: true });
+  expect((await run(["a"], [unreachable])).sets[1].answer.outcome).toBe("lost");
+});
+
 test("an item somebody took meanwhile is left alone", async () => {
   const { result, asked } = await run(["a"], [], "dot");
   expect([result, asked]).toEqual([[{ id: "a", heldBy: "dot" }], []]);
+});
+test.each([
+  [{ topic: "p", id: "a", me: "herder-hands-run-1", run_id: "run-1" }, { state: "failed", error: "checks failed", result: "PR https://github.com/team/project/pull/8" }, "Hand-out run run-1 ended failed: checks failed; PR https://github.com/team/project/pull/8"],
+  [{ topic: "p", id: "a", me: "herder-hands-run-1", run_id: "run-1" }, { state: "cancelled" }, "Hand-out run run-1 ended cancelled: no error recorded"],
+  [{ topic: "p", id: "a", me: "herder-hands-run-1", run_id: "run-1" }, { state: "running" }, undefined],
+  [{ topic: "p", id: "a", me: "person", run_id: "run-1" }, { state: "failed", error: "x" }, undefined],
+  [{ topic: "p", id: "a", me: "other-agent", run_id: "run-1" }, { state: "failed", error: "x" }, undefined],
+] as [any, any, string | undefined][]) ("only dead hand-out holders are released %#", (item, run, expected) => {
+  expect(deadRunNote(item, run)).toBe(expected);
 });
 
 test.each([

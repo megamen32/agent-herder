@@ -91,6 +91,8 @@ struct ListArgs {
     /// The calling workflow follows the PR checks itself, so workers may answer
     /// the PR address instead of waiting for CI.
     follows_checks: Option<bool>,
+    /// Workflow identity used to make an active hand-out item recoverable.
+    run_id: Option<String>,
     /// The hand-out asks which member of a place of the mail is free.
     hand: Option<HandArgs>,
     /// The hand-out asks what an item given to a member says now.
@@ -483,23 +485,25 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     .iter().filter_map(hand_out::refusal_letter).collect();
                 let common = lessons::common(store);
                 let mut start = Vec::new();
+                let mut held = Vec::new();
                 for topic in &topics {
                     let parallel = hand_out::limit(&models, topic, picked.is_some(), requested);
-                    if parallel == 0 { continue; }
                     let Some(path) = store.topic_path(topic) else { continue };
                     let channel = match store.read(&path) {
                         Ok(channel) => channel,
                         Err(_) if picked.is_none() => continue,
                         Err(error) => return Err(io(error)),
                     };
+                    held.extend(hand_out::held(&channel, topic));
+                    if parallel == 0 { continue; }
                     let resolve = |models: &WorkerModels, topic: &str, task: &Task| {
                         folders.find(models, topic, task.cwd.as_deref())
                             .filter(|path| std::path::Path::new(path).is_dir()).map(str::to_owned)
                     };
                     start.extend(hand_out::startable(resolve, &channel, topic, &models, parallel,
-                        ctx.now_ms, &ctx.new_id, args.follows_checks.unwrap_or(false), &common, &mut slots));
+                        ctx.now_ms, args.run_id.as_deref().unwrap_or(&ctx.new_id), args.follows_checks.unwrap_or(false), &common, &mut slots));
                 }
-                return Ok(json!({"start": start, "letters": letters}));
+                return Ok(json!({"start": start, "held": held, "letters": letters}));
             }
             let harnesses = lists_json(&(ctx.harnesses)(), picked.as_deref());
             let mut goals = Vec::new();

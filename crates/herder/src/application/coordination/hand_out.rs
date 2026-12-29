@@ -54,6 +54,26 @@ pub struct Start {
     pub folder: String,
 }
 
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Held {
+    pub topic: String,
+    pub id: String,
+    pub me: String,
+    pub run_id: String,
+}
+
+/// The workflow checks these holders before choosing new work. Human and other
+/// agent claims are intentionally absent from this recovery list.
+pub fn held(channel: &Channel, topic: &str) -> Vec<Held> {
+    channel.tasks.values().filter_map(|task| {
+        let me = task.assignee.as_deref()?;
+        let run_id = me.strip_prefix(HANDS)?;
+        (task.goal.state == GoalState::Active && !run_id.is_empty()).then(|| Held {
+            topic: topic.into(), id: task.id.clone(), me: me.into(), run_id: run_id.into(),
+        })
+    }).collect()
+}
+
 /// A manual request selects one project even if automatic hand-out is off.
 pub fn limit(models: &WorkerModels, topic: &str, named: bool, start: usize) -> usize {
     let project = models.projects.get(topic);
@@ -193,6 +213,8 @@ pub enum Ended {
     NotDone,
     /// No answer came. The worker may still be at it, so nobody else is sent.
     Lost,
+    /// Herder proved that nothing was sent (the node stayed busy): no worker started.
+    Unsent,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -227,6 +249,7 @@ pub fn change(task: &Task, answer: &Answer) -> Change {
         (Ended::NotDone, Some(size)) => Change { state: GoalState::Open, size: Some(size), assignee: None, note: format!("Not finished: {result}") },
         (Ended::NotDone, None) => back(format!("Not finished by the strongest models: {result}")),
         (Ended::Lost, _) => back(format!("The worker did not answer and may still be at it, check before starting it again: {result}")),
+        (Ended::Unsent, _) => Change { state: GoalState::Open, size: None, assignee: None, note: format!("Not started, the place stayed busy; the next run tries again: {result}") },
     }
 }
 
@@ -234,7 +257,7 @@ pub fn change(task: &Task, answer: &Answer) -> Change {
 pub fn tried(answer: &Answer, change: &Change) -> Try {
     match (answer.outcome, change.state) {
         (Ended::Done, _) => Try::Done,
-        (Ended::Lost, _) => Try::Lost,
+        (Ended::Lost | Ended::Unsent, _) => Try::Lost,
         (Ended::NotDone, GoalState::Open) => Try::Raised,
         (Ended::NotDone, _) => Try::GaveUp,
     }
@@ -349,6 +372,16 @@ mod tests {
     }
 
     #[test]
+    fn recovery_candidates_are_only_active_hand_out_holders() {
+        let file = item("dead", r#","size":"S","state":"active","assignee":"herder-hands-run-1""#)
+            + &item("person", r#","size":"S","state":"active","assignee":"lead""#)
+            + &item("open", r#","size":"S","assignee":"herder-hands-run-2""#);
+        assert_eq!(held(&fold(&file), "p"), [Held {
+            topic: "p".into(), id: "dead".into(), me: "herder-hands-run-1".into(), run_id: "run-1".into(),
+        }]);
+    }
+
+    #[test]
     fn an_item_given_to_a_member_of_the_mail_counts_in_parallel() {
         let set: WorkerModels = serde_json::from_value(json!({"sizes":{"S":["Dot","GLM"]},"projects":{"p":{"folder":"/srv/p"}},
             "places":{"Dot":{"members":["pro100-dot","maha-dot"]},"GLM":{"instance":"oc","model":"glm"}}})).unwrap();
@@ -422,6 +455,7 @@ mod tests {
             ("M", Ended::NotDone, GoalState::Open, Some(Size::L), None, Try::Raised),
             ("L", Ended::NotDone, GoalState::Blocked, None, Some("lead"), Try::GaveUp),
             ("S", Ended::Lost, GoalState::Blocked, None, Some("lead"), Try::Lost),
+            ("S", Ended::Unsent, GoalState::Open, None, None, Try::Lost),
         ] {
             let channel = fold(&item("a", &format!(r#","size":"{size}""#)));
             let answer = Answer { outcome, result: "why".into(), again: 0 };
