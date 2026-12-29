@@ -9,6 +9,9 @@ use super::worker_models::{self, Place, WorkerModels};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 
+mod accounts;
+pub(super) use accounts::Slots;
+
 /// Every start has its own id, so a second run cannot take over an item.
 const HANDS: &str = "herder-hands-";
 
@@ -83,7 +86,7 @@ pub fn known_projects(store: &super::channel_store::ChannelStore, models: &Worke
 
 /// Items to start now, at most `parallel` in work: what is good for the owner first, then the longest chain.
 /// An item without a size, a folder or a place to run is left alone.
-pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<String>, channel: &Channel, topic: &str, models: &WorkerModels, parallel: usize, now_ms: i64, run: &str, follows_checks: bool, common: &[Lesson]) -> Vec<Start> {
+pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<String>, channel: &Channel, topic: &str, models: &WorkerModels, parallel: usize, now_ms: i64, run: &str, follows_checks: bool, common: &[Lesson], slots: &mut Slots) -> Vec<Start> {
     let of = |wanted| move |task: &&Task| standing(channel, task, now_ms) == wanted;
     // An item given to a member of the mail counts as well, asked or taken.
     let members: Vec<&String> = models.places.values().flat_map(|place| &place.members).collect();
@@ -96,9 +99,11 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
     let fitting = lessons::fitting(topic, channel, common);
     let start = |(_, task): (&String, &Task)| {
         let names = worker_models::for_item(models, topic, task.size?);
-        let route: Vec<Place> = worker_models::project_route(models, topic, &names);
+        let route = worker_models::project_route(models, topic, &names);
         if route.is_empty() { return None; }
         let folder = resolve(models, topic, task)?;
+        let route = slots.fitting(route)?;
+        slots.take(&route);
         Some(Start {
             topic: topic.to_owned(),
             id: task.id.clone(),
@@ -258,12 +263,12 @@ mod tests {
     fn no_lookup_without_free_routable_work() {
         for (more, slots) in [("", 1), (r#","size":"M""#, 1), (r#","size":"S""#, 0)] {
             let channel = fold(&item("task", more));
-            assert!(startable(|_, _, _| panic!("unexpected lookup"), &channel, "p", &models(), slots, 0, "r", false, &[]).is_empty());
+            assert!(startable(|_, _, _| panic!("unexpected lookup"), &channel, "p", &models(), slots, 0, "r", false, &[], &mut Slots::default()).is_empty());
         }
     }
 
     fn ids(file: &str, topic: &str, parallel: usize) -> Vec<String> {
-        let starts = startable(configured, &fold(file), topic, &models(), parallel, 0, "r1", false, &[]);
+        let starts = startable(configured, &fold(file), topic, &models(), parallel, 0, "r1", false, &[], &mut Slots::default());
         starts.into_iter().map(|start| start.id).collect()
     }
 
@@ -271,7 +276,7 @@ mod tests {
     fn the_pr_instruction_waits_for_a_workflow_that_follows_checks() {
         let file = item("ui", r#","size":"S""#);
         for (follows_checks, wanted) in [(false, false), (true, true)] {
-            let start = &startable(configured, &fold(&file), "p", &models(), 1, 0, "r1", follows_checks, &[])[0];
+            let start = &startable(configured, &fold(&file), "p", &models(), 1, 0, "r1", follows_checks, &[], &mut Slots::default())[0];
             let said = start.prompt.contains("with its address (https://github.com/OWNER/REPO/pull/N) in pr");
             assert_eq!(said, wanted, "{follows_checks}: {}", start.prompt);
         }
@@ -304,7 +309,7 @@ mod tests {
             "places":{"Dot":{"members":["pro100-dot","maha-dot"]},"GLM":{"instance":"oc","model":"glm"}}})).unwrap();
         let given = item("given", r#","size":"S","assignee":"maha-dot","at":"1970-01-01T00:00:00Z""#);
         let file = item("a", r#","size":"S""#) + &item("b", r#","size":"S""#) + &given;
-        let starts = startable(configured, &fold(&file), "p", &set, 2, 0, "r1", false, &[]);
+        let starts = startable(configured, &fold(&file), "p", &set, 2, 0, "r1", false, &[], &mut Slots::default());
         assert_eq!(starts.len(), 1, "{starts:?}");
         assert_eq!(json!(starts[0].route), json!([{"members":["pro100-dot","maha-dot"]},{"instance":"oc","model":"glm"}]));
     }
@@ -314,7 +319,7 @@ mod tests {
         let file = item("api", r#","state":"done","note":"PR 7""#)
             + &item("other", r#","state":"done","note":"not yours""#)
             + &item("ui", r#","size":"S","after":["API"],"check":"page opens""#);
-        let start = &startable(configured, &fold(&file), "p", &models(), 1, 0, "r1", false, &[])[0];
+        let start = &startable(configured, &fold(&file), "p", &models(), 1, 0, "r1", false, &[], &mut Slots::default())[0];
         assert_eq!((start.me.as_str(), start.folder.as_str()), ("herder-hands-r1", "/srv/p"));
         for part in ["do ui", "Done when: page opens", "- api: PR 7", "`Requested: item p/ui, filed by lead`"] {
             assert!(start.prompt.contains(part), "{part}: {}", start.prompt);
@@ -326,7 +331,7 @@ mod tests {
     fn half_of_the_workers_read_the_lesson() {
         let file: String = (0..20).map(|n| item(&format!("i{n}"), r#","size":"S""#)).collect();
         let lesson = Lesson { key: "lessons/a".into(), text: "check the network first".into(), source: None };
-        let starts = startable(configured, &fold(&file), "p", &models(), 20, 0, "r1", false, &[lesson]);
+        let starts = startable(configured, &fold(&file), "p", &models(), 20, 0, "r1", false, &[lesson], &mut Slots::default());
         let read = starts.iter().filter(|start| start.prompt.contains("where it fits this one:\n- check the network first")).count();
         assert_eq!(starts.len(), 20);
         assert!((5..=15).contains(&read), "{read}");
@@ -335,7 +340,7 @@ mod tests {
     #[test]
     fn the_first_line_names_the_item_so_the_sessions_tell_themselves_apart() {
         let file = item("relay-off-reason", r#","size":"S""#);
-        let start = &startable(configured, &fold(&file), "p", &models(), 1, 0, "r1", false, &[])[0];
+        let start = &startable(configured, &fold(&file), "p", &models(), 1, 0, "r1", false, &[], &mut Slots::default())[0];
         let first = start.prompt.lines().next().unwrap();
         assert!(first.starts_with("relay-off-reason:"), "{first}");
         let title = child_title("hand-out", None, &start.prompt);

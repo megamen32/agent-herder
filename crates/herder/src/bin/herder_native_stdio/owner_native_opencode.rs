@@ -268,7 +268,7 @@ pub(super) async fn prepare(
     });
     let messages = Arc::new(Mutex::new((*reader).clone()));
     let workflows = open_workflow_host(
-        (&policy.db, workflow_jobs, false),
+        (&policy.db, workflow_jobs.clone(), false),
         identity.clone(),
         (create.clone(), deliver.clone()),
         Arc::new(ScopedCreateResolver::new(
@@ -300,7 +300,7 @@ pub(super) async fn prepare(
         waits: waits.clone(),
         workflows: workflows.clone(),
     });
-    let app = super::owner_coordination::mount(app, registry, &instance.node.0, authority.caller_session());
+    let app = super::owner_coordination::mount(app, Some(workflow_jobs), registry, &instance.node.0, authority.caller_session());
     // After the mount, so that `herder()` in a workflow reaches mail and goals too.
     let reads = app.clone();
     let activate = move || {

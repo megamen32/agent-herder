@@ -14,12 +14,14 @@ type Project = { account?: string; sizes: Lists; folder?: string; handOut?: bool
 type Place = { instance?: string; model?: string; members?: string[] };
 type Models = {
   accounts?: Record<string, Record<string, string>>;
+  accountParallel?: Record<string, number>;
   sizes: Lists; off?: string[]; parallel?: number; archiveAfterMinutes?: number;
   accountPlans?: Record<string, string>; planSizes?: Record<string, Record<string, number>>;
   projects: Record<string, Project>; places: Record<string, Place>;
   notes?: Record<string, string>;
 };
-type Limit = { remainingPercent: number; window: string; resetAt?: number; itemPercent?: number; estimated?: boolean; weekEstimated?: boolean; accounts?: Record<string, { name?: string; reported: boolean; options: string[] }> };
+type Account = { name?: string; reported: boolean; options: string[]; weekLeft?: number };
+type Limit = { remainingPercent: number; window: string; resetAt?: number; itemPercent?: number; estimated?: boolean; weekEstimated?: boolean; accounts?: Record<string, Account> };
 type Strength = { rank: number; of: number; effort?: string | null; ours?: string | null };
 type KnownProjects = Record<string, { folder?: string | null; openSized: number }>;
 type Props = { knownProjects?: KnownProjects; models: Models; limits: Record<string, Limit>; strength?: Record<string, Strength>; change: (next: Models) => void };
@@ -169,12 +171,53 @@ function AddName({ label, taken, create }: { label: string; taken: object; creat
   </div>;
 }
 
+/** One row per subscription, called by what the owner sees elsewhere: the family of its models and the account's own name. */
+export function accountRows(limits: Record<string, Limit>, limited: string[]): { id: string; title: string; account?: Account }[] {
+  const seen = new Map<string, { account?: Account; families: Set<string>; aliases: Set<string> }>();
+  for (const id of limited) seen.set(id, { families: new Set(), aliases: new Set() });
+  for (const [key, limit] of Object.entries(limits)) {
+    const [alias, name] = key.includes("/") ? [key.slice(0, key.indexOf("/")), key.slice(key.indexOf("/") + 1)] : ["", key];
+    for (const [id, account] of Object.entries(limit.accounts ?? {})) {
+      const row = seen.get(id) ?? { families: new Set<string>(), aliases: new Set<string>() };
+      row.account = account;
+      if (name) row.families.add(name.split(" ")[0]);
+      if (alias) row.aliases.add(alias);
+      seen.set(id, row);
+    }
+  }
+  return Array.from(seen, ([id, { account, families, aliases }]) =>
+    ({ id, account, title: [...families, ...aliases].join(" ") || id }))
+    .sort((a, b) => a.title.localeCompare(b.title));
+}
+
 export function Editor(props: Props) {
   const { models, change, knownProjects = {} } = props;
   const { projects, places } = models;
   const all = { ...knownProjects, ...projects };
+  const accounts = accountRows(props.limits, Object.keys(models.accountParallel ?? {}));
   return <>
     <Cards {...props} />
+    {accounts.length > 0 && <section className="card">
+      <h3>Аккаунты</h3>
+      {accounts.map(({ id, title, account }) => {
+        const plan = account?.name || models.accountPlans?.[id];
+        return <div key={id} className="worker-line">
+          <strong>{title}</strong>
+          {plan && <span>Тариф: {plan}</span>}
+          {account?.weekLeft != null && <span>Осталось {Math.round(account.weekLeft)} % на неделю</span>}
+          <label>Одновременно дел <input type="number" min="1" step="1" placeholder="Без ограничения"
+            aria-label={`Одновременно дел: ${title}`} defaultValue={models.accountParallel?.[id] ?? ""}
+            onChange={event => {
+              const input = event.target;
+              if (!input.validity.valid) return;
+              const accountParallel = { ...models.accountParallel };
+              if (input.value) accountParallel[id] = input.valueAsNumber;
+              else delete accountParallel[id];
+              change({ ...models, accountParallel });
+            }} onBlur={event => { event.target.value = String(models.accountParallel?.[id] ?? ""); }} /></label>
+        </div>;
+      })}
+    </section>}
     <details className="card"><summary>Настройки проектов и архива</summary>
     <label>Убирать законченные чаты в архив: <select aria-label="Убирать законченные чаты в архив"
       value={models.archiveAfterMinutes ?? 0}
