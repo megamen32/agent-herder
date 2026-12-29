@@ -477,6 +477,8 @@ async fn read_uncached() -> Value {
         openrouter["windows"] = pool["windows"].take();
     }
     let openrouter = super::omniroute_credits::merge(openrouter, or_live);
+    let mut providers = providers;
+    crate::domain::limit_period::annotate_plans(&mut providers, now / 1000);
     // `providers` keeps its published three-plan contract; the account-pool
     // facts and the dollar-balance provider are sibling fields.
     json!({"checkedAt":chrono::DateTime::from_timestamp_millis(now).map(|t|t.to_rfc3339()),"providers":providers,"opencodex":opencodex,"openrouter":openrouter,

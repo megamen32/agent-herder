@@ -79,6 +79,8 @@ pub struct ChatRecord {
     pub profile: String,
     pub chat: String,
     pub cursor: Option<String>,
+    #[serde(default)]
+    pub ask: Option<text_runs::KeptAsk>,
     pub last_answer: Option<NormalizedMessage>,
     pub active: Option<Active>,
     pub queue: Vec<Start>,
@@ -145,6 +147,7 @@ impl ChatRecord {
             profile: profile.into(),
             chat: chat.into(),
             cursor: None,
+            ask: None,
             last_answer: None,
             active: None,
             queue: Vec::new(),

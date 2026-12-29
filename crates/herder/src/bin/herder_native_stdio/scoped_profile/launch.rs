@@ -1,5 +1,5 @@
 use super::{adapter, browser_backend, bindings::{allowed_adapter_env, validate_browser_binding, validate_codex_native_binding, validate_native_browser}, trust::{invalid, trusted_executable}, types::OwnerProfile, OpenedOwner, Reader, THREAD_OWNER};
-use herder::{application::{scoped_stop::{ScopedAuthority, session_recovery::RecoveryRunner}, target_gate::acquire_pinned}, store::Writer};
+use herder::{application::{scoped_stop::{ScopedAuthority, session_recovery::RecoveryRunner}, target_gate::acquire_pinned_soon}, store::Writer};
 use serde::Deserialize;
 use std::{fs::OpenOptions, io, os::unix::fs::{MetadataExt, OpenOptionsExt}, path::{Path, PathBuf}};
 
@@ -21,13 +21,17 @@ pub fn open(path: &Path) -> Result<ScopedAuthority, Box<dyn std::error::Error>> 
 
 /// Explicit opt-in only; an ordinary scoped profile never establishes caller identity.
 pub fn open_owner(path: &Path) -> Result<OpenedOwner, Box<dyn std::error::Error>> {
-    open_bound_owner(path, true)
+    open_bound_owner(path, true, true)
 }
 
 pub fn open_http_owner(path: &Path) -> Result<OpenedOwner, Box<dyn std::error::Error>> {
-    open_bound_owner(path, false)
+    open_bound_owner(path, false, true)
 }
-fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std::error::Error>> {
+/// The same checked owner profile without the startup workspace repair.
+pub fn open_read_owner(path: &Path) -> Result<OpenedOwner, Box<dyn std::error::Error>> {
+    open_bound_owner(path, false, false)
+}
+fn open_bound_owner(path: &Path, stdio: bool, restore_workspace: bool) -> Result<OpenedOwner, Box<dyn std::error::Error>> {
     let (authority, profile, raw) = open_profile(path)?;
     let mut owner = profile.owner.ok_or_else(invalid)?; owner.request_limit = herder::mcp::limits::resolve_limit(std::env::var("HERDER_OWNER_REQUEST_LIMIT").ok().as_deref(), owner.request_limit, 1, herder::mcp::transport::MAX_OWNER_REQUEST_LIMIT);
     // Local Codex supplies this process-scoped identity to its stdio children.
@@ -207,9 +211,13 @@ fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std
     }) {
         return Err(invalid().into());
     }
-    super::workspace::restore(&owner.instance, &owner.cwd);
+    if restore_workspace {
+        super::workspace::restore(&owner.instance, &owner.cwd);
+    }
     let fingerprint = super::fingerprint::fingerprint(&raw).ok();
-    Ok(OpenedOwner::new(authority, owner, profile.database, profile.gate, profile.generation).with_fingerprint(fingerprint))
+    let mut opened=OpenedOwner::new(authority, owner, profile.database, profile.gate, profile.generation).with_fingerprint(fingerprint);
+    opened.profile_path=Some(path.to_path_buf());
+    Ok(opened)
 }
 /// A protected profile grants only exact existing native identities in its
 /// pinned account. No wildcard, native draft alias, or cross-provider import.
@@ -256,7 +264,7 @@ fn open_profile(path: &Path) -> Result<(ScopedAuthority, Profile, String), Box<d
         return Err(invalid().into());
     }
     let gm = std::fs::symlink_metadata(&p.gate)?;
-    let _guard = acquire_pinned(&p.gate, gm.dev(), gm.ino())?;
+    let _guard = acquire_pinned_soon(&p.gate, gm.dev(), gm.ino())?;
     // O_NOFOLLOW | O_NONBLOCK prevents symlink and special-file blocking.
     let database = OpenOptions::new()
         .read(true)
@@ -352,6 +360,11 @@ fn open_profile(path: &Path) -> Result<(ScopedAuthority, Profile, String), Box<d
 
 /// Every configured key is one the selected harness documents.
 pub(super) fn validate_adapter_env(owner: &OwnerProfile) -> io::Result<()> {
+    for key in herder::adapters::profiles::profile(&owner.kind).runner_paths {
+        if !owner.ahap_env.get(*key).is_some_and(|v| Path::new(v).is_absolute()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("expected absolute {key}")));
+        }
+    }
     for (key, value) in &owner.ahap_env {
         if !allowed_adapter_env(&owner.kind, key) || value.contains('\0') || value.len() > 8192 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput,

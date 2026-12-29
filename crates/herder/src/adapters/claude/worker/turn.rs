@@ -76,17 +76,18 @@ fn publish(line: &str) -> io::Result<()> {
 }
 
 #[derive(Default, Debug, PartialEq)]
-enum Outcome {
+pub(in crate::adapters) enum Outcome {
     #[default]
     Unknown,
     Answer(String),
     Quota(Option<i64>),
+    Failed(String),
     Stopped,
     /// Killed from outside before a result: the runner resumes the turn once.
     Cut,
 }
 
-fn ended(result: Outcome, status: std::process::ExitStatus) -> Outcome {
+pub(in crate::adapters) fn ended(result: Outcome, status: std::process::ExitStatus) -> Outcome {
     outcome(result, status.code(), status.signal())
 }
 
@@ -159,19 +160,19 @@ fn event(previous: Outcome, v: &Value, id: &str) -> Outcome {
     }
 }
 
-/// Claude Code resumes only a conversation it has written down: without a
-/// frame of this session or the transcript file there is nothing to continue,
-/// and the turn starts the conversation over under the same id.
+/// Claude Code resumes only a conversation it has written down. Existing
+/// transcripts also cover sessions created before the marker was introduced.
 fn resumable(seen: bool, transcript: bool) -> bool {
-    seen && transcript
+    // Existing transcripts predate the marker; they are still valid conversations.
+    seen || transcript
 }
 
 #[test]
 fn without_a_written_conversation_a_turn_starts_over() {
     for (seen, transcript, resume) in [
         (false, false, false), // cut before any output: the CLI never began
-        (false, true, false),  // transcript the runner never saw a frame of
-        (true, false, false),  // frames seen, transcript gone: nothing to read
+        (false, true, true),   // existing transcript is enough after an upgrade
+        (true, false, true),   // the marker proves the CLI knows the conversation
         (true, true, true),    // a conversation to continue
     ] {
         assert_eq!(resumable(seen, transcript), resume);
@@ -220,10 +221,43 @@ fn observe_frame(line: &str, v: &Value, session: &str, usage: &Path) {
     }
 }
 
-fn execute(dir: &Path, row: &Value, mode: &str, owner: Option<super::super::owner_ipc::ChildChannel>) -> io::Result<Outcome> {
+/// The words the CLI gets: the message, or a nudge when a real conversation continues.
+fn prompt(row: &Value, fresh: bool) -> &str {
+    if row["resumed"] == true && !fresh {
+        "Your turn was cut off by a Herder restart. Continue where you left off."
+    } else {
+        row["messages"].as_array().unwrap().last().unwrap()["text"].as_str().unwrap()
+    }
+}
+
+/// Record the CLI before giving it work: the helper can die first.
+pub(in crate::adapters) fn record_process(dir: &Path, row: &Value, child: &mut std::process::Child) -> io::Result<()> {
+    let mut running = row.clone();
+    let observed=crate::process::capture_process(child.id(),"local").and_then(|identity|{
+        running["process"]=json!(identity);
+        atomic(&dir.join("session"),&running)
+    });
+    if observed.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    observed
+}
+
+/// Wait for the end or a stop, then take the CLI's whole process group down.
+pub(in crate::adapters) fn supervise(child: &mut std::process::Child, stop: &Path) -> io::Result<std::process::ExitStatus> {
+    while !stop.exists() && !crate::process::child_exited_without_reap(child.id())? {
+        thread::sleep(Duration::from_millis(50));
+    }
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
+    child.wait()
+}
+
+pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<super::super::owner_ipc::ChildChannel>) -> io::Result<Outcome> {
     let info = &row["info"];
     let id = info["id"].as_str().unwrap();
-    let messages = row["messages"].as_array().unwrap();
     // No frame of this session was ever read, or the transcript is gone:
     // Claude Code has no conversation to resume, so the turn starts it over.
     let fresh = !resumable(
@@ -237,6 +271,14 @@ fn execute(dir: &Path, row: &Value, mode: &str, owner: Option<super::super::owne
     let stop = dir.join(format!("stop-{}", row["turn"].as_str().unwrap()));
     if stop.exists() {
         return Ok(Outcome::Stopped);
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    // Work that has begun goes on; a new turn is refused as the provider would do it.
+    let held = own_limit::read(now_ms).filter(|_| row["resumed"] != true).and_then(|own| {
+        own_limit::reached(own, &own_limit::of_plan(&cached_plan(None)?), now_ms)
+    });
+    if let Some((_, _, reset)) = held {
+        return Ok(Outcome::Quota(Some(reset / 1000)));
     }
     let mut command = Command::new(env::var_os("CLAUDE_BIN").unwrap_or_else(|| "claude".into()));
     crate::child_env::strip_owner_credentials(&mut command);
@@ -289,17 +331,7 @@ fn execute(dir: &Path, row: &Value, mode: &str, owner: Option<super::super::owne
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    // Record the CLI before giving it work: the helper can die first.
-    let mut running = row.clone();
-    let observed=crate::process::capture_process(child.id(),"local").and_then(|identity|{
-        running["process"]=json!(identity);
-        atomic(&dir.join("session"),&running)
-    });
-    if let Err(error) = observed {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error);
-    }
+    record_process(dir, row, &mut child)?;
     let stdout = child.stdout.take().unwrap();
     let session = id.to_owned();
     let usage = dir.join("usage.jsonl");
@@ -332,13 +364,7 @@ fn execute(dir: &Path, row: &Value, mode: &str, owner: Option<super::super::owne
     thread::spawn(move || {
         let _ = input.write_all(prompt.as_bytes());
     });
-    while !stop.exists() && !crate::process::child_exited_without_reap(child.id())? {
-        thread::sleep(Duration::from_millis(50));
-    }
-    unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
-    }
-    let status = child.wait()?;
+    let status = supervise(&mut child, &stop)?;
     // A detached descendant may still hold the pipe after a crash.
     let deadline = std::time::Instant::now() + Duration::from_secs(1);
     while !reader.is_finished() && !stop.exists() {
@@ -354,20 +380,13 @@ fn execute(dir: &Path, row: &Value, mode: &str, owner: Option<super::super::owne
     Ok(ended(result, status))
 }
 
-pub(super) fn run(dir: &Path, mode: &str, owner: Option<super::super::owner_ipc::ChildChannel>) -> io::Result<()> {
+type Execute = fn(&Path, &mut Value, &str, Option<super::super::owner_ipc::ChildChannel>) -> io::Result<Outcome>;
+pub(super) fn run(execute: Execute, dir: &Path, mode: &str, owner: Option<super::super::owner_ipc::ChildChannel>) -> io::Result<()> {
     let mut row = read(dir)?;
     if row["info"]["status"] != "running" {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    // Work that has begun goes on; a new turn is refused as the provider would do it.
-    let held = own_limit::read(now_ms).filter(|_| row["resumed"] != true).and_then(|own| {
-        own_limit::reached(own, &own_limit::of_plan(&cached_plan(None)?), now_ms)
-    });
-    let outcome = match held {
-        Some((_, _, reset)) => Outcome::Quota(Some(reset / 1000)),
-        None => execute(dir, &row, mode, owner).unwrap_or_default(),
-    };
+    let outcome = execute(dir, &mut row, mode, owner).unwrap_or_default();
     if outcome == Outcome::Cut {
         // The session stays running with a dead process: recovery takes it from here.
         return Ok(());
@@ -380,10 +399,14 @@ pub(super) fn run(dir: &Path, mode: &str, owner: Option<super::super::owner_ipc:
             row["info"]["event"] = json!("completed");
             "idle"
         }
-        Outcome::Unknown | Outcome::Quota(_) if row["resumed"] == true => "failed",
+        Outcome::Unknown if row["resumed"] == true => "failed",
         Outcome::Quota(reset) => {
             row["info"]["failure"] =
                 json!(json!({"message":"quota exhausted","resetsAt":reset}).to_string());
+            "failed"
+        }
+        Outcome::Failed(text) => {
+            row["info"]["failure"] = json!(text);
             "failed"
         }
         Outcome::Unknown => {

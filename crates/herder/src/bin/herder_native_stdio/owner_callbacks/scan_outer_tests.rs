@@ -68,7 +68,7 @@ for line in sys.stdin:
     let opened = super::super::scoped_profile::OpenedOwner {
         authority:authority.clone(), owner:profile, database:db, gate,
         codex_http_start: None,
-        generation:"generation".into(), legacy_workflow_owner:false, owner_host_exec:false, fingerprint:None,
+        generation:"generation".into(), legacy_workflow_owner:false, owner_host_exec:false, fingerprint:None, profile_path:None,
     };
     let binding = super::super::owner_opencode::build_with_registry(opened, Arc::new(DependencyRegistry::new())).unwrap();
     assert!(binding.adapter_available);
