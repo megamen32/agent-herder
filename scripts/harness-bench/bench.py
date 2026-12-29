@@ -25,6 +25,17 @@ MODELS = {  # name -> harness -> model id
 }
 
 
+def clean_env(out):
+    """OpenCode without the machine's MCP servers, plugins and global rules: shows what the harness itself costs."""
+    conf = out / "clean/config/opencode"; conf.mkdir(parents=True, exist_ok=True)
+    levels = {l: {"reasoningEffort": l} for l in ("low", "medium")}
+    (conf / "opencode.json").write_text(json.dumps({"provider": {"opencodex": {"npm": "@ai-sdk/openai", "options": {
+        "baseURL": "https://ocx.bezrabotnyi.com/v1", "apiKey": "{file:%s/.config/opencode/ocx-hub44.key}" % HOME},
+        "models": {"gpt-6.3-astra": {"reasoning": True, "limit": {"context": 272000, "output": 32000}, "variants": levels}}}}}))
+    return {"XDG_CONFIG_HOME": str(out / "clean/config"), "XDG_DATA_HOME": str(out / "clean/data"), "XDG_STATE_HOME": str(out / "clean/state"),
+            "OPENCODE_DISABLE_CLAUDE_CODE": "1"}
+
+
 def prompt(title, files, tests):
     return (f"Task: {title}.\nThe tests in {', '.join(tests)} describe the wanted behaviour and fail now. "
             f"Make them pass by changing or creating {', '.join(files)}. Do not change the tests.\n"
@@ -42,7 +53,7 @@ def command(harness, model, work, text, log):
     if harness == "fastagent":
         return [str(FA / "venv-0.11.8/bin/fast-agent"), "go", "--home", str(FA / "home"), "--workspace", str(work), "-x",
                 "--quiet", "--model", model, "--trajectory-output", str(log) + ".atif.json", "--message", text]
-    if harness == "opencode":
+    if harness in ("opencode", "opencode-clean"):
         return ["opencode", "run", "--standalone", "--auto", "--archived", "--format", "json", "-m", model, text]
     raise ValueError(harness)
 
@@ -98,9 +109,10 @@ def one(repo, out, harness, model, task, n, limit):
     sh(["git", "-c", "user.name=bench", "-c", "user.email=bench@localhost", "commit", "-qm", "start"], work)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("OPENCODE", "HERDER", "AGENT_HERDER"))}
     if harness == "fastagent": env["OPENAI_API_KEY"] = (HOME / ".config/opencode/ocx-hub44.key").read_text().strip()
+    if harness == "opencode-clean": env.update(clean_env(out))
     start = time.time(); ended = "exit"
     with open(str(log) + ".out", "w") as so, open(str(log) + ".err", "w") as se:
-        p = subprocess.Popen(command(harness, MODELS[model][harness], work, prompt(title, files, tests), log), cwd=work, env=env,
+        p = subprocess.Popen(command(harness, MODELS[model][harness.split("-")[0]], work, prompt(title, files, tests), log), cwd=work, env=env,
                              stdin=subprocess.DEVNULL, stdout=so, stderr=se, start_new_session=True)
         try: code = p.wait(limit)
         except subprocess.TimeoutExpired: ended, code = "timeout", None
