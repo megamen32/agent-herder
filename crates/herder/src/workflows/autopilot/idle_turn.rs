@@ -4,7 +4,9 @@
 //! of the same minutes calls; a chat that has worked may come back after a short word.
 use super::{ChatRecord, NormalizedMessage, declared::claims_end, new_chat, tick::{Effect, apply}};
 use crate::adapters::chatgpt::autopilot_loop::Event;
-pub use crate::adapters::chatgpt::autopilot_loop::{CALL_NOW, MAX_IDLE_TURNS};
+#[cfg(test)]
+pub use crate::adapters::chatgpt::autopilot_loop::CALL_NOW;
+pub use crate::adapters::chatgpt::autopilot_loop::MAX_IDLE_TURNS;
 
 /// What happens after a finished turn.
 #[derive(Debug, PartialEq)]
