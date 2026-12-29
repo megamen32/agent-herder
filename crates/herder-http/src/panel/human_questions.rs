@@ -7,6 +7,7 @@ use serde_json::{Value,json};
 use std::collections::{BTreeMap,BTreeSet};
 mod forms;
 mod common;
+pub(crate) mod shared;
 use common::{digest,project};
 use herder::application::scoped_stop::mcp_task_server::QuestionAdapter;
 pub(crate) use common::answer;
@@ -163,10 +164,14 @@ async fn snapshot(panel: &Panel, limit: std::time::Duration) -> Result<Value, Er
     Ok(json!({"questions":items.into_values().collect::<Vec<_>>(),"partial":!failed.is_empty(),"failed_sources":failed,"sources":asked}))
 }
 
+/// The loop and open pages share one snapshot (see [`shared`]).
 pub(super) async fn pending(panel:&Panel)->Result<Value,Error>{
-    let mut data=snapshot(panel,std::time::Duration::from_secs(SOURCE_SECONDS)).await?;
-    for row in data["questions"].as_array_mut().unwrap(){project(row);}
-    Ok(data)
+    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    shared::through(&panel.host,now,||async{
+        let mut data=snapshot(panel,std::time::Duration::from_secs(SOURCE_SECONDS)).await?;
+        for row in data["questions"].as_array_mut().unwrap(){project(row);}
+        Ok::<Value,Error>(data)
+    }).await
 }
 
 /// Owner answers kept but not confirmed go out apart from the list: the page

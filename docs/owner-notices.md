@@ -79,18 +79,71 @@ Read on every look, no restart needed; broken text gives the defaults.
 | `channels` | all on | Какие каналы включены |
 | `extra_wait_seconds` | 0 | Сколько ждать подсказку, как продолжить |
 
-## Standing cost (`look.rs`)
+## Standing cost (`look.rs`, `human_questions/shared.rs`)
 
-The notice loop looks every 20 s. One snapshot is shared between the loop and
-open pages (a page takes a snapshot younger than 15 s). A look rereads only the
-folders whose sessions moved since the last look, with a full look every
-5 minutes. Test `an_idle_minute_costs_few_requests`: an idle minute with 14
-folders and 5 listing pages drops from 57 requests to 15.
+The notice loop looks every 20 s. One question snapshot is shared between the
+loop and open pages: a snapshot younger than 15 s is handed out as it is, and
+an answer forgets it so the page never shows a question just answered
+(`shared.rs`, test `an_idle_minute_reads_the_sources_far_less_often`: 7 looks
+of an idle minute, at most 4 reads). The folder planner (`look::plan`, reread
+only folders whose sessions moved, a full look every 5 minutes; core test
+`an_idle_minute_costs_few_requests`, 57 requests down to 15) is not yet called
+inside the OpenCode source read: that is the next step.
 
-## Status
+## In herder-http
 
-The core (types, store, decisions, fan-out, page, look planner) is in place
-with table tests. Still to wire in `herder-http`: the Web Push channel adapter
-over `panel/human_question_push`, the feed of session views into
-`owner_session_finished`, the settings and page endpoints and UI, and the
-look planner inside `human_questions::pending`.
+- `panel/owner_notices.rs`: the `Notices` shell. `look` takes the question
+  snapshot and the session listing (with the owner's «Моя» / «Не моя» labels
+  applied), publishes question notices (`ring::question_ring`), settles the
+  ones gone from a source that answered, and feeds every session row to
+  `finished::owner_session_finished`. Settings are read from
+  `owner-notices-settings.json` on every look.
+- `panel/owner_notices/views.rs`: pure projections of rows into
+  `SessionView` and `QuestionFacts` (table tests). A session is named by a
+  token, `s` + hex of `[host, harness, id]`, safe as a push id and decodable
+  for `deliver_message`.
+- `panel/human_question_push/channel.rs`: the Web Push channel. It plans with
+  `fanout::plan`, claims each send per device, gives it back on failure.
+  A question also passes the device's own memory (asked after the device
+  subscribed, not heard before), so an upgrade or restart repeats nothing.
+  An answer sends `{"kind":"close","id"}`; the service worker closes the shown
+  notice, and a later tap opens the page, which says «Уже отвечено».
+- Files: `AGENT_HERDER_OWNER_NOTICES_DIR`, else `AGENT_HERDER_WEB_PUSH_DIR`:
+  `owner-notices.json` (notices and sends) and `owner-notices-settings.json`.
+
+### HTTP (owner only, inside the cabinet)
+
+| Route | What |
+| --- | --- |
+| `GET /api/owner-notices` | `questions`, `finished` (24 h), `other`, each with `target` {hostId, harness, sessionId}; `settings` |
+| `GET/POST /api/owner-notices/settings` | the settings above |
+| `POST /api/owner-notices/silence` {id} | «Не моя»: that session is silent for good |
+| `POST /api/owner-notices/choose` {id, index} | delivers the option once with `deliver_message`, request key `id:index` |
+| `POST /api/owner-notices/extra` {hostId, harness, sessionId, summary?, options} | from «Подсказывать, как продолжить сессию»; kept in memory until the end notice goes out |
+
+### Page
+
+«Вопросы» shows open questions, then «Чья сессия, неизвестно» with «Моя» /
+«Не моя» (stored as the session's label, as in the session list), then
+«Закончили» of the last 24 hours with the options and a link into the session,
+then «Другие сессии». The settings page has the section «Уведомления».
+
+## Tests at the outer boundary
+
+`panel/human_question_push/notice_tests.rs`: the real Web Push channel
+against a fake push service that decrypts every message, the notice routes
+behind a real listener, a fake owner that resolves a session and records
+deliveries. It checks: the owner's question rings once at once on every
+device; an unknown one once with the mark and never after «Не моя»; an
+agent's only after `agent_minutes`; one end notice for the owner's session
+and none for an agent's, unknown, stopped or old one; an answer closes the
+others; a chosen option is delivered once; a restart repeats nothing; a
+failing device holds up only itself.
+
+## Left
+
+- Call the folder planner inside the OpenCode source read.
+- `waiting` of a session view is read from a `waiting` field of the row; no
+  owner fills it yet.
+- `instance` is the row's `instance`, else its harness: `claude-web` must be
+  what the Claude app rows carry.

@@ -7,7 +7,9 @@ const script=()=>readFileSync(new URL('../src/web-ui/public/questions-sw.js',imp
 function fixture(fetchImpl=async()=>({ok:true,status:200,headers:{get:()=> 'application/json'},json:async()=>({ok:true})})) {
   const handlers={}, calls=[];
   const client={url:'https://herder.example/?page=chat',navigate:async path=>{calls.push(['navigate',path]);return client},focus:async()=>calls.push(['focus'])};
-  const self={location:{origin:'https://herder.example'},Notification:{maxActions:2},registration:{showNotification:(title,options)=>{calls.push(['notify',title,options]);return Promise.resolve()}},
+  const shown=[];
+  const self={location:{origin:'https://herder.example'},Notification:{maxActions:2},registration:{showNotification:(title,options)=>{calls.push(['notify',title,options]);shown.push({tag:options.tag,close(){calls.push(['close',options.tag])}});return Promise.resolve()},
+    getNotifications:async({tag})=>shown.filter(n=>n.tag===tag)},
     clients:{matchAll:async()=>[client],openWindow:async path=>calls.push(['open',path])},
     addEventListener:(name,cb)=>handlers[name]=cb};
   vm.runInNewContext(script(),{self,URL,URLSearchParams,fetch:fetchImpl});
@@ -155,4 +157,26 @@ test('an incident with broken fields still shows a notice', async()=>{
  assert.equal(title,'Авария');
  assert.equal(typeof options.body,'string');
  assert.ok(options.tag.length<=200);
+});
+
+test('an answer on another device closes the shown notice; a close never shows anything', async()=>{
+ const f=fixture();
+ await f.call('push',{data:{json:()=>({web_push:8030,kind:'question',id:'codex:q1',notification:{title:'T',body:'Ship?'}})}});
+ await f.call('push',{data:{json:()=>({kind:'close',id:'codex:q1'})}});
+ assert.deepEqual(f.calls.filter(c=>c[0]!=='notify'),[['close','herder-question-codex:q1']]);
+ assert.equal(f.calls.filter(c=>c[0]==='notify').length,1);
+});
+
+test('the end of a session opens its notice on the page, not a missing question', async()=>{
+ const f=fixture();
+ await f.call('push',{data:{json:()=>({web_push:8030,kind:'finished',id:'notice:abc',notification:{title:'Release review · agent-herder',body:'Merged.',navigate:'/?page=questions&notice=finished:s1:2'}})}});
+ const [,title,options]=f.calls[0];
+ assert.equal(title,'Release review · agent-herder');
+ assert.equal(options.data.kind,'finished');
+ await f.call('notificationclick',{notification:{data:options.data,close(){}}});
+ const nav=f.calls.find(c=>c[0]==='navigate');
+ assert.ok(nav,'opens the page');
+ const url=new URL(nav[1]);
+ assert.equal(url.searchParams.get('notice'),'finished:s1:2');
+ assert.equal(url.searchParams.get('question'),null);
 });

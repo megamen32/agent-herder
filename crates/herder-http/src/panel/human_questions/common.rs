@@ -129,7 +129,10 @@ pub(super) async fn reply(
     State(panel): State<Panel>,
     Json(input): Json<Reply>,
 ) -> Result<Json<Value>, Error> {
-    let status = super::answer(&panel, &input.id, input.answers).await?;
+    let status = super::answer(&panel, &input.id, input.answers).await;
+    // Answered or not, the next look reads afresh.
+    super::shared::forget();
+    let status = status?;
     Ok(Json(json!({"ok":status=="answered","status":status})))
 }
 

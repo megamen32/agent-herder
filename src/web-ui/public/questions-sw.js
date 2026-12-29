@@ -51,6 +51,15 @@ self.addEventListener('push', event => {
     return;
   }
   const id = questionId(message.id);
+  /* Answered on another device: take it off this one as far as the browser
+   * allows; a later tap opens the page, which says «Уже отвечено». */
+  if (message?.kind === 'close') {
+    event.waitUntil((async () => {
+      if (!id || !self.registration.getNotifications) return;
+      for (const shown of await self.registration.getNotifications({tag: 'herder-question-' + id})) shown.close();
+    })());
+    return;
+  }
   let navigate = null;
   try {
     const candidate = new URL(message.notification?.navigate, self.location.origin);
@@ -68,7 +77,7 @@ self.addEventListener('push', event => {
     body: when ? `${body} · ${when.label}` : body,
     icon: '/assets/herder-icon-192.png',
     tag: id ? 'herder-question-' + id : 'herder-question',
-    data: { id, url: navigate, reply: actions.length ? message.reply : undefined },
+    data: { id, url: navigate, reply: actions.length ? message.reply : undefined, ...(message.kind === 'finished' ? {kind: 'finished'} : {}) },
     ...(when ? {timestamp: when.timestamp} : {}),
     ...(actions.length ? {actions} : {}),
     ...(message.kind === 'question' && !/Android|iPhone|iPad|iPod/.test(self.navigator?.userAgent ?? '') ? {requireInteraction: true} : {}),
@@ -84,7 +93,8 @@ self.addEventListener('notificationclick', event => {
   }
   const url = new URL(event.notification.data?.url || '/', self.location.origin);
   url.searchParams.set('page', 'questions');
-  const id = questionId(event.notification.data?.id);
+  const finished = event.notification.data?.kind === 'finished';
+  const id = finished ? null : questionId(event.notification.data?.id);
   if (id) url.searchParams.set('question', id);
   event.waitUntil((async () => {
     const answer = event.action ? buttonReply(id, event.notification.data?.reply, event.action) : null;
