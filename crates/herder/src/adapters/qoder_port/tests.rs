@@ -259,6 +259,7 @@ fn models_filters_non_model_lines() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn shared_run_preserves_large_cli_output() {
     let child = tokio::process::Command::new("head")

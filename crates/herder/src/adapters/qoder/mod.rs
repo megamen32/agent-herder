@@ -1,8 +1,7 @@
 //! Reads the selected Qoder profile's native projects/<project>/<id>.jsonl.
-use herder::{
-    application::scoped_stop::mcp_read::ScopedMessageReader,
-    domain::address::{InstanceRef, SessionAddress},
-};
+use herder::domain::address::{InstanceRef, SessionAddress};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use herder::application::scoped_stop::mcp_read::ScopedMessageReader;
 use serde_json::{Value, json};
 use std::{
     ffi::OsStr,
@@ -17,8 +16,10 @@ pub struct QoderReader {
     pub profile: PathBuf,
 }
 
-impl ScopedMessageReader for QoderReader {
-    fn read_messages(&mut self, address: &SessionAddress) -> Result<Value, ()> {
+impl QoderReader {
+    /// Archive parser for a preselected profile; the POSIX owner adapter's
+    /// scoped authorization remains in its separate trait implementation.
+    pub fn read_messages(&mut self, address: &SessionAddress) -> Result<Value, ()> {
         if address.instance != self.instance || address.native_session_id.is_empty() {
             return Err(());
         }
@@ -62,6 +63,13 @@ impl ScopedMessageReader for QoderReader {
         Ok(
             json!({"messages": messages, "partial":partial, "next_cursor": null, "backwards_cursor":null}),
         )
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl ScopedMessageReader for QoderReader {
+    fn read_messages(&mut self, address: &SessionAddress) -> Result<Value, ()> {
+        QoderReader::read_messages(self, address)
     }
 }
 

@@ -1,11 +1,8 @@
 #![allow(dead_code)]
-#[path = "../src/bin/herder_native_stdio/owner_extra_harnesses/ports.rs"]
-mod owner_extra_harnesses;
 use herder::{
-    application::scoped_stop::mcp_read::ScopedMessageReader,
+    adapters::qoder::QoderReader,
     domain::address::{InstanceRef, NodeRef, SessionAddress},
 };
-use owner_extra_harnesses::qoder::QoderReader;
 use std::fs;
 
 #[test]
@@ -32,7 +29,17 @@ fn exact_profile_restart_and_partial_history() {
     assert_eq!(result["messages"][0]["id"], "marker");
     assert_eq!(result["partial"], true);
     assert_eq!(reader().read_messages(&address).unwrap(), result);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    assert_eq!(
+        herder::application::scoped_stop::mcp_read::ScopedMessageReader::read_messages(
+            &mut reader(), &address).unwrap(), result
+    );
     address.instance.instance_id = "other".into();
+    assert!(reader().read_messages(&address).is_err());
+    address.instance = instance.clone();
+    let duplicate = profile.join("projects/two");
+    fs::create_dir_all(&duplicate).unwrap();
+    fs::write(duplicate.join("session.jsonl"), b"fixture").unwrap();
     assert!(reader().read_messages(&address).is_err());
     fs::remove_dir_all(profile).unwrap();
 }

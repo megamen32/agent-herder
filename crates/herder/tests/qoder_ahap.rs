@@ -5,6 +5,7 @@ use std::{
     process::{Command, Stdio},
 };
 
+#[cfg(unix)]
 #[test]
 fn configured_qoder_prefix() {
     use herder::adapters::external_registry::{Backend, Registry};
@@ -86,7 +87,7 @@ fn qoder_stdio() {
         fs::write(dir.join(format!("{id}.jsonl")), format!("broken\n{user}\n{reply}")).unwrap();
     }
     fs::write(dir.join("bad.jsonl"), "broken").unwrap();
-    let cli = root.join("cli");
+    let cli = root.join(if cfg!(windows) { "cli.exe" } else { "cli" });
     let src = root.join("cli.rs");
     fs::write(
         &src,
@@ -102,8 +103,13 @@ fn qoder_stdio() {
     )
     .unwrap();
     assert!(Command::new("rustc").arg(src).arg("-o").arg(&cli).status().unwrap().success());
-    let mut child = Command::new(env!("CARGO_BIN_EXE_herder_qoder_ahap"))
-        .env_clear()
+    let mut command = Command::new(env!("CARGO_BIN_EXE_herder_qoder_ahap"));
+    command.env_clear();
+    #[cfg(windows)]
+    if let Some(systemroot) = std::env::var_os("SystemRoot") {
+        command.env("SystemRoot", systemroot);
+    }
+    let mut child = command
         .env("HOME", root)
         .env("QODER_DIR", root)
         .env("QODER_BIN", cli)
@@ -144,38 +150,57 @@ fn qoder_stdio() {
     assert_eq!(rpc!("resumeSession",{"id":"qs_test"})["ok"], true);
     assert_eq!(rpc!("sendMessage",{"id":"qs_test","options":{"message":"m","start":true}})["ok"], false);
     assert_eq!(rpc!("changeModel",{"id":"qs_test","model":"Ultimate"})["ok"], true);
-    assert_eq!(rpc!("sendMessage",{"id":"qs_test","options":{"message":"Continue","queue":false}})["ok"], true);
-    assert_eq!(
-        fs::read_to_string(root.join("args")).unwrap(),
-        "-p Continue --resume qs_test --output-format json --model Ultimate"
-    );
-    assert_eq!(rpc!("sendMessage",{"id":"qs_test","options":{"message":"fail"}})["ok"], false);
-    assert_eq!(rpc!("stopSession",{"id":"other"})["ok"], false);
-    assert_eq!(rpc!("sendMessage",{"id":"other","options":{"message":"wait","queue":true}})["ok"], true);
-    send(2, "sendMessage", json!({"id":"qs_test","options":{"message":"wait"}}));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let pid = |id| loop {
-        if let Ok(n) = fs::read_to_string(root.join(id))
-            && let Ok(pid) = n.parse::<i32>()
-        {
-            break pid;
-        }
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::yield_now()
-    };
-    let (a, b) = (pid("qs_test"), pid("other"));
-    send(3, "stopSession", json!({"id":"qs_test"}));
-    let mut replies = [read(), read()];
-    replies.sort_by_key(|r| r["id"].as_u64());
-    assert_eq!(replies[0]["result"]["ok"], false);
-    assert_eq!(replies[1]["result"]["ok"], true);
-    assert_eq!(unsafe { libc::kill(a, 0) }, -1);
-    assert_eq!(unsafe { libc::kill(b, 0) }, 0);
-    fs::remove_file(root.join("qs_test")).unwrap();
-    send(4, "sendMessage", json!({"id":"qs_test","options":{"message":"wait"}}));
-    let c = pid("qs_test");
-    drop(input);
-    assert!(child.wait().unwrap().success());
-    assert_eq!(unsafe { libc::kill(b, 0) }, -1);
-    assert_eq!(unsafe { libc::kill(c, 0) }, -1);
+    #[cfg(not(unix))]
+    {
+        // Local archive/config reads and the real fake CLI model/version
+        // calls above remain available. No uncontained session send or
+        // external PID stop is attempted on this platform.
+        assert_eq!(rpc!("getSession",{"id":"qs_test"})["status"], "unknown");
+        let refused = rpc!("sendMessage",{"id":"qs_test","options":{"message":"Continue","queue":false}});
+        assert_eq!(refused["ok"], false);
+        assert_eq!(refused["error"], "Qoder send requires verified native process containment");
+        assert!(!root.join("args").exists());
+        let stop = rpc!("stopSession",{"id":"other"});
+        assert_eq!(stop["ok"], false);
+        assert_eq!(stop["error"], "External Qoder process discovery unsupported platform");
+        drop(input);
+        assert!(child.wait().unwrap().success());
+    }
+    #[cfg(unix)]
+    {
+        assert_eq!(rpc!("sendMessage",{"id":"qs_test","options":{"message":"Continue","queue":false}})["ok"], true);
+        assert_eq!(
+            fs::read_to_string(root.join("args")).unwrap(),
+            "-p Continue --resume qs_test --output-format json --model Ultimate"
+        );
+        assert_eq!(rpc!("sendMessage",{"id":"qs_test","options":{"message":"fail"}})["ok"], false);
+        assert_eq!(rpc!("stopSession",{"id":"other"})["ok"], false);
+        assert_eq!(rpc!("sendMessage",{"id":"other","options":{"message":"wait","queue":true}})["ok"], true);
+        send(2, "sendMessage", json!({"id":"qs_test","options":{"message":"wait"}}));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let pid = |id| loop {
+            if let Ok(n) = fs::read_to_string(root.join(id))
+                && let Ok(pid) = n.parse::<i32>()
+            {
+                break pid;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now()
+        };
+        let (a, b) = (pid("qs_test"), pid("other"));
+        send(3, "stopSession", json!({"id":"qs_test"}));
+        let mut replies = [read(), read()];
+        replies.sort_by_key(|r| r["id"].as_u64());
+        assert_eq!(replies[0]["result"]["ok"], false);
+        assert_eq!(replies[1]["result"]["ok"], true);
+        assert_eq!(unsafe { libc::kill(a, 0) }, -1);
+        assert_eq!(unsafe { libc::kill(b, 0) }, 0);
+        fs::remove_file(root.join("qs_test")).unwrap();
+        send(4, "sendMessage", json!({"id":"qs_test","options":{"message":"wait"}}));
+        let c = pid("qs_test");
+        drop(input);
+        assert!(child.wait().unwrap().success());
+        assert_eq!(unsafe { libc::kill(b, 0) }, -1);
+        assert_eq!(unsafe { libc::kill(c, 0) }, -1);
+    }
 }

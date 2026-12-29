@@ -26,6 +26,29 @@ const FAILURE: Fault = Fault {
 };
 /// Requests to claude.ai at one time. More of them wait for their turn.
 const WEB_READS: usize = 8;
+// An external process table or uncontained native send is not a Windows
+// owner/process proof. Preserve the existing Unix CLI, while exposing portable
+// read/config calls and refusing unsupported Qoder effects on other platforms.
+const QODER_NATIVE_EFFECTS_SUPPORTED: bool = cfg!(unix);
+const QODER_EXTERNAL_UNAVAILABLE: &str = "External Qoder process discovery unsupported platform";
+const QODER_SEND_UNAVAILABLE: &str = "Qoder send requires verified native process containment";
+
+fn qoder_process_refusal(method: &str, owned: bool, supported: bool) -> Option<&'static str> {
+    if supported {
+        return None;
+    }
+    match method {
+        "sendMessage" => Some(QODER_SEND_UNAVAILABLE),
+        "stopSession" if !owned => Some(QODER_EXTERNAL_UNAVAILABLE),
+        _ => None,
+    }
+}
+
+fn mark_unobserved_qoder_status(row: &mut Value, running: bool, supported: bool) {
+    if !running && !supported {
+        row["status"] = json!("unknown");
+    }
+}
 struct State {
     claude: bool,
     root: PathBuf,
@@ -80,6 +103,9 @@ impl State {
                 } else {
                     project_session(&key, &text, &cwd, &time.to_rfc3339(), &self.host, running)
                 };
+                if !self.claude {
+                    mark_unobserved_qoder_status(&mut row, running, QODER_NATIVE_EFFECTS_SUPPORTED);
+                }
                 if let Some(m) = self.models.get(&key) {
                     row["model"] = json!(m)
                 }
@@ -99,6 +125,7 @@ pub(crate) async fn run(
 
 /// `qodercli` processes that `pgrep` sees, as session id to pid. A failing or missing `pgrep`
 /// yields no external processes (fail open: the owned-job view still applies).
+#[cfg(unix)]
 async fn external_running() -> HashMap<String, u32> {
     let search = Command::new("pgrep")
         .args(["-af", "qodercli"])
@@ -112,7 +139,15 @@ async fn external_running() -> HashMap<String, u32> {
     }
 }
 
+#[cfg(not(unix))]
+async fn external_running() -> HashMap<String, u32> {
+    // No native external process evidence. Session status is projected as
+    // unknown unless a real retained child handle is already owned.
+    HashMap::new()
+}
+
 /// SIGTERM to a `qodercli` pid that herder did not start, as TS `stopSession` does.
+#[cfg(unix)]
 fn terminate(pid: u32) -> Value {
     // SAFETY: plain libc kill(2) on a pid read from the process table; no memory is shared.
     let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
@@ -120,6 +155,11 @@ fn terminate(pid: u32) -> Value {
         return control(None);
     }
     control(Some(io::Error::last_os_error().to_string().as_str()))
+}
+
+#[cfg(not(unix))]
+fn terminate(_pid: u32) -> Value {
+    control(Some(QODER_EXTERNAL_UNAVAILABLE))
 }
 
 /// Runs one CLI call with a stdout cap; oversized or failing output is `FAILURE`.
@@ -311,6 +351,12 @@ async fn serve_cli(claude: bool) -> io::Result<()> {
                 .or(state.default_model.as_ref())
                 .cloned();
             let busy = state.jobs.contains_key(&key);
+            if !claude && method == "stopSession"
+                && let Some(reason) = qoder_process_refusal(method, busy, QODER_NATIVE_EFFECTS_SUPPORTED)
+            {
+                respond!(rpc, call, Ok(control(Some(reason))));
+                continue;
+            }
             let action = plan(
                 method,
                 &call.params,
@@ -350,6 +396,12 @@ async fn serve_cli(claude: bool) -> io::Result<()> {
                 }
                 Plan::Unavailable => Err(FAILURE),
                 Plan::Run(args, milliseconds, queued) => {
+                    if !claude
+                        && let Some(reason) = qoder_process_refusal(method, busy, QODER_NATIVE_EFFECTS_SUPPORTED)
+                    {
+                        respond!(rpc, call, Ok(control(Some(reason))));
+                        continue;
+                    }
                     let cwd = rows
                         .get(&key)
                         .and_then(|r| r.0["cwd"].as_str())
@@ -409,4 +461,31 @@ async fn serve_cli(claude: bool) -> io::Result<()> {
     state.jobs.clear();
     while tasks.next().await.is_some() {}
     result
+}
+
+#[cfg(test)]
+mod platform_tests {
+    use super::*;
+
+    #[test]
+    fn missing_external_proof_preserves_reads_and_refuses_uncontained_send() {
+        for method in ["init", "listModels", "listSessions", "getSession",
+                       "getSessionMessages", "changeModel", "resumeSession", "getTranscript"] {
+            assert_eq!(qoder_process_refusal(method, false, false), None);
+        }
+        assert_eq!(qoder_process_refusal("sendMessage", false, false), Some(QODER_SEND_UNAVAILABLE));
+        assert_eq!(qoder_process_refusal("sendMessage", false, true), None);
+        assert_eq!(qoder_process_refusal("stopSession", false, false), Some(QODER_EXTERNAL_UNAVAILABLE));
+        assert_eq!(qoder_process_refusal("stopSession", true, false), None);
+        assert_eq!(qoder_process_refusal("stopSession", false, true), None);
+        let mut archived = json!({"status":"stopped"});
+        mark_unobserved_qoder_status(&mut archived,false,false);
+        assert_eq!(archived["status"],"unknown");
+        let mut owned = json!({"status":"running"});
+        mark_unobserved_qoder_status(&mut owned,true,false);
+        assert_eq!(owned["status"],"running");
+        let mut unix = json!({"status":"stopped"});
+        mark_unobserved_qoder_status(&mut unix,false,true);
+        assert_eq!(unix["status"],"stopped");
+    }
 }
