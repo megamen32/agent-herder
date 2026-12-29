@@ -21,13 +21,17 @@ pub fn open(path: &Path) -> Result<ScopedAuthority, Box<dyn std::error::Error>> 
 
 /// Explicit opt-in only; an ordinary scoped profile never establishes caller identity.
 pub fn open_owner(path: &Path) -> Result<OpenedOwner, Box<dyn std::error::Error>> {
-    open_bound_owner(path, true)
+    open_bound_owner(path, true, true)
 }
 
 pub fn open_http_owner(path: &Path) -> Result<OpenedOwner, Box<dyn std::error::Error>> {
-    open_bound_owner(path, false)
+    open_bound_owner(path, false, true)
 }
-fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std::error::Error>> {
+/// The same checked owner profile without the startup workspace repair.
+pub fn open_read_owner(path: &Path) -> Result<OpenedOwner, Box<dyn std::error::Error>> {
+    open_bound_owner(path, false, false)
+}
+fn open_bound_owner(path: &Path, stdio: bool, restore_workspace: bool) -> Result<OpenedOwner, Box<dyn std::error::Error>> {
     let (authority, profile, raw) = open_profile(path)?;
     let mut owner = profile.owner.ok_or_else(invalid)?; owner.request_limit = herder::mcp::limits::resolve_limit(std::env::var("HERDER_OWNER_REQUEST_LIMIT").ok().as_deref(), owner.request_limit, 1, herder::mcp::transport::MAX_OWNER_REQUEST_LIMIT);
     // Local Codex supplies this process-scoped identity to its stdio children.
@@ -207,9 +211,13 @@ fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std
     }) {
         return Err(invalid().into());
     }
-    super::workspace::restore(&owner.instance, &owner.cwd);
+    if restore_workspace {
+        super::workspace::restore(&owner.instance, &owner.cwd);
+    }
     let fingerprint = super::fingerprint::fingerprint(&raw).ok();
-    Ok(OpenedOwner::new(authority, owner, profile.database, profile.gate, profile.generation).with_fingerprint(fingerprint))
+    let mut opened=OpenedOwner::new(authority, owner, profile.database, profile.gate, profile.generation).with_fingerprint(fingerprint);
+    opened.profile_path=Some(path.to_path_buf());
+    Ok(opened)
 }
 /// A protected profile grants only exact existing native identities in its
 /// pinned account. No wildcard, native draft alias, or cross-provider import.

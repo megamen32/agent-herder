@@ -140,6 +140,7 @@ mod tests {
                 generation: "qa".into(),
                 db: home.join("unused.db"),
                 gate: home.join("unused.gate"),
+                semantic_profile: None,
                 existing_sessions: vec![],
             };
             let who = ConnectionIdentity::new(

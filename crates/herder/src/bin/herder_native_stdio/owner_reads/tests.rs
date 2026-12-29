@@ -92,6 +92,7 @@ use super::*;
                 _temporary: temporary,
                 root,
                 policy: OwnerPolicy {
+                    semantic_profile: None,
                     existing_sessions: Vec::new(),
                     principal: PrincipalId("alice".into()),
                     harness: "opencode".into(),
