@@ -114,6 +114,10 @@ pub(super) fn render_notice(notice: &Notice) -> Option<Rendered> {
     }
 }
 
+fn should_edit_after_answer(answered: bool) -> bool {
+    answered
+}
+
 pub(super) fn resolve_callback(notice: &Notice, owner: i64, from: i64, data: &str) -> Callback {
     if owner != from || notice.state != NoticeState::Open {
         return Callback::Ignored;
@@ -279,14 +283,16 @@ pub(super) async fn handle_update(
     };
     match resolve_callback(&notice, settings.owner, from, data) {
         Callback::Answer { value } => {
-            let _ = store.answer(&notice.id)?;
+            let answered = store.answer(&notice.id)?;
             let _ = bot
                 .call(
                     "answerCallbackQuery",
-                    json!({"callback_query_id":query.get("id")}),
+                    json!({"callback_query_id":query.get("id"),"text":if answered { "Ответ принят" } else { "Уже отвечено в другом месте" }}),
                 )
                 .await;
-            let _ = bot.call("editMessageText", json!({"chat_id":settings.owner,"message_id":message["message_id"],"text":format!("Ответ: {value}"),"reply_markup":{"inline_keyboard":[]}})).await;
+            if should_edit_after_answer(answered) {
+                let _ = bot.call("editMessageText", json!({"chat_id":settings.owner,"message_id":message["message_id"],"text":format!("Ответ: {value}"),"reply_markup":{"inline_keyboard":[]}})).await;
+            }
         }
         Callback::Closed | Callback::Ignored => {
             let _ = bot.call("answerCallbackQuery", json!({"callback_query_id":query.get("id"),"text":"Уже отвечено в другом месте"})).await;
