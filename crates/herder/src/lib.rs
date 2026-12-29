@@ -240,8 +240,18 @@ pub mod domain {
     pub mod unobserved;
 }
 
+pub mod process_identity;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod process;
+/// Windows currently exposes only native read-only identity. There is no
+/// Windows execution, authority, stop or storage backend in this module.
+#[cfg(windows)]
+pub mod process {
+    pub use crate::process_identity::{
+        ProcessIdentity, ProcessObservation, capture_process,
+        observe_process as observe_process_for_node, read_process_resources, ProcessResourceSample,
+    };
+}
 
 pub mod deepseek_workflow;
 pub mod error;

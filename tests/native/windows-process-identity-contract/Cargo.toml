@@ -1,0 +1,16 @@
+[package]
+name = "herder-windows-process-identity-contract"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+path = "../../../crates/herder/src/process_identity.rs"
+
+[dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "=1.0.157"

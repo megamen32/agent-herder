@@ -230,6 +230,93 @@ pub(crate) fn observe_process(expected: &IdentityFields, local_node: &str) -> Id
     })
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct ProcessMemoryCountersEx {
+    size: u32,
+    page_fault_count: u32,
+    peak_working_set: usize,
+    working_set: usize,
+    quota_peak_paged_pool: usize,
+    quota_paged_pool: usize,
+    quota_peak_nonpaged_pool: usize,
+    quota_nonpaged_pool: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+    private_usage: usize,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn K32GetProcessMemoryInfo(process: Handle, counters: *mut ProcessMemoryCountersEx,
+        size: u32) -> i32;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ResourceCounters {
+    pub working_set_bytes: u64,
+    pub private_commit_bytes: u64,
+    pub user_cpu_100ns: u64,
+    pub kernel_cpu_100ns: u64,
+}
+
+fn filetime_value(value: super::FileTime) -> u64 {
+    (u64::from(value.high) << 32) | u64::from(value.low)
+}
+
+/// Query only a known, authenticated local identity, using the retained
+/// read-only process handle. No process enumeration, pathname heuristics,
+/// PROCESS_VM_READ or arbitrary PID resource access. No metric is emitted
+/// on identity mismatch, access failure or an exit during observation.
+pub(crate) fn read_resources(expected: &IdentityFields, local_node: &str) -> io::Result<ResourceCounters> {
+    if local_node.trim().is_empty() || expected.node_ref != local_node ||
+        expected.pid == 0 || expected.start_ticks == 0
+    {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "resource identity not local"));
+    }
+    let Some(saved_boot) = token_boot(&expected.boot_id) else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "unsupported resource identity"));
+    };
+    let boot = current_boot()?;
+    if saved_boot != boot {
+        return Err(io::Error::other("resource boot mismatch"));
+    }
+    let handle = ProcessHandle::open(expected.pid)?;
+    let identity = kernel_identity(&handle)?;
+    if &fields(local_node, boot, identity)? != expected ||
+        handle.observe(identity.birth)? != Observation::Alive
+    {
+        return Err(io::Error::other("resource process identity not live and exact"));
+    }
+
+    let mut memory = ProcessMemoryCountersEx::default();
+    let size = std::mem::size_of::<ProcessMemoryCountersEx>() as u32;
+    memory.size = size;
+    let ok = unsafe { K32GetProcessMemoryInfo(handle.handle.as_raw_handle(), &mut memory, size) };
+    if ok == 0 { return Err(io::Error::last_os_error()); }
+    if memory.size != size {
+        return Err(io::Error::other("resource counter structure size mismatch"));
+    }
+    let (mut creation, mut exit, mut kernel, mut user) = (
+        super::FileTime::default(), super::FileTime::default(),
+        super::FileTime::default(), super::FileTime::default()
+    );
+    let ok = unsafe { super::GetProcessTimes(handle.handle.as_raw_handle(),
+        &mut creation, &mut exit, &mut kernel, &mut user) };
+    if ok == 0 { return Err(io::Error::last_os_error()); }
+    if filetime_value(creation) != identity.birth.creation_filetime ||
+        observe_handle(handle.handle.as_raw_handle())? != Observation::Alive
+    {
+        return Err(io::Error::other("resource process changed or exited during sample"));
+    }
+    Ok(ResourceCounters {
+        working_set_bytes: memory.working_set as u64,
+        private_commit_bytes: memory.private_usage as u64,
+        user_cpu_100ns: filetime_value(user),
+        kernel_cpu_100ns: filetime_value(kernel),
+    })
+}
+
 /// A boot change is only positive evidence when both node and token format
 /// match and the current native query succeeds. No guessed wall-clock boot.
 pub(crate) fn boot_changed(expected_node: &str, local_node: &str, token: &str) -> bool {
@@ -309,6 +396,23 @@ mod tests {
             mutated[offset..offset+4].copy_from_slice(&wrong.to_le_bytes());
             assert!(parse_prefix(&mutated, birth).is_err());
         }
+    }
+
+    #[test]
+    fn exact_live_process_resource_counters_and_foreign_node_rejection() {
+        let own = capture_process(std::process::id(), "local-test-node").unwrap();
+        let a = read_resources(&own, "local-test-node").unwrap();
+        let b = read_resources(&own, "local-test-node").unwrap();
+        assert!(a.working_set_bytes > 0);
+        assert!(a.private_commit_bytes > 0);
+        assert!(b.user_cpu_100ns >= a.user_cpu_100ns);
+        assert!(b.kernel_cpu_100ns >= a.kernel_cpu_100ns);
+        assert!(matches!(read_resources(&own,"foreign-node"), Err(e) if
+            e.kind() == io::ErrorKind::PermissionDenied));
+        let mut wrong = own;
+        wrong.start_ticks ^= 1;
+        if wrong.start_ticks == 0 { wrong.start_ticks = 2; }
+        assert!(read_resources(&wrong, "local-test-node").is_err());
     }
 
     #[test]

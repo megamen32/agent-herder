@@ -191,3 +191,32 @@ native support must be established by the runner, not assumed:
 https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntqueryinformationprocess
 https://learn.microsoft.com/en-us/windows/win32/devnotes/process_telemetry_id_information_type
 https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetprocessstartkey
+
+## Stage A3: actual shared identity API
+
+The original serde ProcessIdentity and ProcessObservation definitions moved
+byte-for-byte into platform-neutral process_identity.rs. Unix process/types.rs
+re-exports them, keeping the old import and serialization paths. Linux/Mac
+capture and legacy observation implementations are untouched; an additive
+node-scoped observe_process_for_node delegates after matching the independent
+local node. Windows crate::process exposes only actual same-type read-only
+capture_process / observe_process_for_node (no node-less overload), plus
+resource reads of a known local ProcessIdentity.
+
+Windows uses the exact retained process handle to sample instantaneous
+working set and private commit via K32GetProcessMemoryInfo, and cumulative
+user/kernel CPU in 100 ns units via GetProcessTimes. Read-only limited-query
+rights only; no process listing, arbitrary PID resource access or memory
+read permission. The native identity is verified before sampling; birth and
+liveness are rechecked on that handle before returning any counters.
+These are per-process observations, never a proof of owned-tree emptiness.
+https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-getprocessmemoryinfo
+
+A small Windows-only Cargo witness compiles the production process_identity.rs
+directly and tests original serde serialization, exact actual Windows
+capture/observe mapping and resource sampling. Its source-pinned lock is the
+existing serde dependency closure and is to be validated by native Cargo:
+    cargo test --locked --manifest-path tests/native/windows-process-identity-contract/Cargo.toml
+
+No scoped-stop, worker, storage, execution, job termination or authority
+backend is activated for Windows by this change.

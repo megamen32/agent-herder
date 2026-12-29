@@ -25,6 +25,8 @@ pub mod worker_cli;
 
 pub use native_spawn::run as run_isolated_child;
 pub use platform::{capture_process, observe_process};
+// New portable node-scoped read-only entry point; the historical Unix API stays unchanged.
+pub use crate::process_identity::observe_process as observe_process_for_node;
 pub use remote_controller::{remote_source_evidence, remote_terminal_observed_at};
 pub use remote_deadline::run_deadline_watchdog;
 pub use remote_endpoint::remote_endpoint;

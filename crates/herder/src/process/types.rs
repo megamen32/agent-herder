@@ -153,23 +153,7 @@ impl ExecutionRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProcessIdentity {
-    pub node_ref: String,
-    pub boot_id: String,
-    pub pid: u32,
-    /// Kernel birth cookie, scoped to node and boot. Linux uses /proc starttime;
-    /// Darwin uses proc_uniqidentifierinfo.p_uniqueid, which survives exec.
-    pub start_ticks: u64,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProcessObservation {
-    Alive,
-    Gone,
-    Unknown,
-}
+pub use crate::process_identity::{ProcessIdentity, ProcessObservation};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
