@@ -17,6 +17,7 @@ const HANDS: &str = "herder-hands-";
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Start {
+    pub planner: bool,
     pub topic: String,
     pub id: String,
     pub me: String,
@@ -87,28 +88,42 @@ pub fn known_projects(store: &super::channel_store::ChannelStore, models: &Worke
 /// Items to start now, at most `parallel` in work: what is good for the owner first, then the longest chain.
 /// An item without a size, a folder or a place to run is left alone.
 pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<String>, channel: &Channel, topic: &str, models: &WorkerModels, parallel: usize, now_ms: i64, run: &str, follows_checks: bool, common: &[Lesson], slots: &mut Slots) -> Vec<Start> {
-    let of = |wanted| move |task: &&Task| standing(channel, task, now_ms) == wanted;
+    use super::channel::planner;
+    let enabled = models.projects.get(topic).and_then(|p| p.planner).or(models.planner).unwrap_or(true);
     // An item given to a member of the mail counts as well, asked or taken.
     let members: Vec<&String> = models.places.values().flat_map(|place| &place.members).collect();
     let ours = |task: &&Task| task.assignee.as_deref().is_some_and(|who| is_hands(who) || members.iter().any(|m| *m == who));
-    let working = |task: &&Task| matches!(standing(channel, task, now_ms), Standing::Held | Standing::Asked);
-    let busy = channel.tasks.values().filter(working).filter(ours).count();
+    let mut planning = false;
+    let mut busy = 0;
+    let mut free = Vec::new();
+    for (key, task) in &channel.tasks {
+        match standing(channel, task, now_ms) {
+            Standing::Branch if task.goal.state == GoalState::Active && ours(&task) => { planning = true; busy += 1; }
+            Standing::Held | Standing::Asked if ours(&task) => busy += 1,
+            Standing::Free => free.push((key, task, false)),
+            Standing::Decide if enabled && planner::ready(channel, topic, task, now_ms) => free.push((key, task, true)),
+            _ => (),
+        }
+    }
     let (chains, gains) = (chains(channel), gains(channel));
-    let mut free: Vec<(&String, &Task)> = channel.tasks.iter().filter(|(_, task)| of(Standing::Free)(task)).collect();
-    free.sort_by_key(|(key, _)| (gains.get(*key).copied(), Reverse(chains.get(*key).copied())));
+    free.sort_by_cached_key(|(key, _, _)| (gains.get(*key).copied(), Reverse(chains.get(*key).copied())));
     let fitting = lessons::fitting(topic, channel, common);
-    let start = |(_, task): (&String, &Task)| {
-        let names = worker_models::for_item(models, topic, task.size?);
-        let route = worker_models::project_route(models, topic, &names);
+    let start = |(_, task, planner): (&String, &Task, bool)| {
+        if planner && planning { return None; }
+        let names = worker_models::for_item(models, topic, if planner { Size::L } else { task.size? });
+        let mut route = worker_models::project_route(models, topic, &names);
+        if planner { route.retain(|place| place.members.is_empty()); }
         if route.is_empty() { return None; }
         let folder = resolve(models, topic, task)?;
         let route = slots.fitting(route)?;
         slots.take(&route);
+        planning |= planner;
         Some(Start {
+            planner,
             topic: topic.to_owned(),
             id: task.id.clone(),
             me: format!("{HANDS}{run}"),
-            prompt: prompt(channel, topic, task, follows_checks, &lessons::advice(topic, task, &fitting)),
+            prompt: if planner { planner::prompt(channel, topic, task, now_ms) } else { prompt(channel, topic, task, follows_checks, &lessons::advice(topic, task, &fitting)) },
             route,
             folder,
         })

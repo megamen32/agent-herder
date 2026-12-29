@@ -190,6 +190,18 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
     let mine = |task: &&Task| task.assignee.as_deref() == Some(line.goal.from.as_str());
     let task = channel.tasks.get(&line.id.trim().to_lowercase()).filter(mine);
     let Some((task, answer)) = task.zip(answer) else { return line };
+    if super::channel::tree::branch(channel, task) {
+        let mut goal = line.goal;
+        if task.goal.state == super::channel::GoalState::Active {
+            goal.state = Some(super::channel::GoalState::Open);
+            if task.needs_owner || task.due.as_deref().and_then(super::channel::parse_due).is_some_and(|due| due > now_ms) {
+                goal.note = task.goal.note.clone();
+            } else {
+                goal.note = Some(answer.result.clone());
+            }
+        }
+        return TaskLine { goal, assignee: Some(String::new()), ..line };
+    }
     let change = hand_out::change(task, answer);
     let trial = task.trial.as_ref().map(|trial| lessons::end(trial, hand_out::tried(answer, &change), answer.again, now_ms));
     let goal = GoalLine { state: Some(change.state), note: Some(change.note), ..line.goal };

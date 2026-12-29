@@ -5,6 +5,38 @@ const ROOT: &str = r#"{"type":"task","id":"g","level":"goal","from":"a","text":"
 "#;
 
 #[test]
+fn planner_claim_rechecks_the_topic_under_lock() {
+    use super::super::{Clock, decide_task};
+    let c = fold(&format!("{ROOT}{}", r#"{"type":"task","id":"other","text":"other","level":"direction","from":"herder-hands-first","state":"active"}"#));
+    let line = serde_json::from_str(r#"{"id":"g","from":"herder-hands-second","state":"active"}"#).unwrap();
+    let clock = Clock { now_ms: 0, at: "1970-01-01", new_id: "take" };
+    let claim = decide_task(&c, "p", line, &clock).unwrap();
+    assert_eq!(claim.held_by.as_deref(), Some("herder-hands-first"));
+    assert!(claim.line.is_none());
+}
+
+#[test]
+fn planner_changes_approach_after_three_flat_decisions() {
+    let mut file = ROOT.to_owned() + "{\"type\":\"task\",\"id\":\"g\",\"from\":\"a\",\"measure\":{\"now\":\"2\"}}\n";
+    for n in 1..=3 {
+        file += &format!("{{\"type\":\"task\",\"id\":\"g\",\"from\":\"a\",\"note\":\"choice {n}\"}}\n");
+        let c = fold(&file);
+        assert_eq!(super::super::planner::prompt(&c, "p", &c.tasks["g"], 0).contains("Three decisions"), n == 3);
+    }
+    let c = fold(&(file + r#"{"type":"task","id":"g","from":"a","measure":{"now":"3"}}"#));
+    assert!(c.unchanged.is_empty());
+}
+
+#[test]
+fn planner_leaves_future_children_and_active_branches_alone() {
+    for extra in [r#"{"type":"task","id":"x","parent":"g","text":"later","from":"a","due":"2026-02-01"}"#,
+                  r#"{"type":"task","id":"g","from":"herder-hands-1","state":"active"}"#] {
+        let c = fold(&format!("{ROOT}{extra}"));
+        assert_eq!(need(&c, &c.tasks["g"], parse_due("2026-01-10").unwrap()), Need::Moving);
+    }
+}
+
+#[test]
 fn decisions_follow_changes_below() {
     let assess = |file: &str, now| {
         let c = fold(file);

@@ -9,13 +9,13 @@ type Lists = Partial<Record<Size, Levels>>;
 function pack(groups: string[][]): Levels {
   return groups.filter(group => group.length).map(group => group.length === 1 ? group[0] : group);
 }
-type Project = { account?: string; sizes: Lists; folder?: string; handOut?: boolean; parallel?: number; without?: string[] };
+type Project = { account?: string; sizes: Lists; folder?: string; handOut?: boolean; planner?: boolean; parallel?: number; without?: string[] };
 // A place names an instance or members of the mail (Dots that take work by letter), never both.
 type Place = { instance?: string; model?: string; members?: string[] };
 type Models = {
   accounts?: Record<string, Record<string, string>>;
   accountParallel?: Record<string, number>;
-  sizes: Lists; off?: string[]; parallel?: number; archiveAfterMinutes?: number;
+  sizes: Lists; off?: string[]; parallel?: number; archiveAfterMinutes?: number; planner?: boolean;
   accountPlans?: Record<string, string>; planSizes?: Record<string, Record<string, number>>;
   projects: Record<string, Project>; places: Record<string, Place>;
   notes?: Record<string, string>;
@@ -225,6 +225,8 @@ export function Editor(props: Props) {
       <option value={0}>никогда</option><option value={60}>через 1 час</option>
       <option value={360}>через 6 часов</option><option value={1440}>через сутки</option>
     </select></label>
+    <label><input type="checkbox" role="switch" checked={models.planner !== false}
+      onChange={event => change({ ...models, planner: event.target.checked })} /> Пастух сам ведёт план</label>
     <h3>Проекты</h3>
     {Object.keys(all).map(name => {
       const project: Project = projects[name] ?? { sizes: {} };
@@ -236,6 +238,8 @@ export function Editor(props: Props) {
           <small>Открытых дел с размером: {found?.openSized ?? 0}</small>
           <label><input type="checkbox" role="switch" aria-label={`Раздавать дела: ${name}`}
             checked={project.handOut !== false} onChange={event => update({ handOut: event.target.checked })} /> Раздавать дела</label>
+          <label><input type="checkbox" role="switch" aria-label={`Пастух сам ведёт план: ${name}`}
+            checked={project.planner ?? models.planner ?? true} onChange={event => update({ planner: event.target.checked === (models.planner ?? true) ? undefined : event.target.checked })} /> Пастух сам ведёт план</label>
           {!ready && <small>Пока папка не указана, дела не раздаются.</small>}
         </div>
         <label style={{ display: "grid", minWidth: 0 }}>Аккаунт GPT

@@ -25,9 +25,9 @@ pub fn annotate(channel: &Channel, task: &Task, now_ms: i64, value: &mut Value) 
 /// The items of a topic once `task` is changed: the tree reads nothing else,
 /// and an answer must describe the item as it is now.
 pub fn after(channel: &Channel, task: &Task) -> Channel {
-    let mut tasks = channel.tasks.clone();
-    tasks.insert(super::channel::task_key(&task.id), task.clone());
-    Channel { tasks, members: channel.members.clone(), ..Channel::default() }
+    let mut next = Channel { tasks: channel.tasks.clone(), children: channel.children.clone(), members: channel.members.clone(), ..Channel::default() };
+    tree::record(&mut next, super::channel::task_key(&task.id), task.clone());
+    next
 }
 
 /// The hint of `goal_set`: what the tree says first, then the rest.

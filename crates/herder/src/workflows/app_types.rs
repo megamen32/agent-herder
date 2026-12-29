@@ -73,7 +73,11 @@ pub(crate) fn child_title(workflow: &str, phase: Option<&str>, prompt: &str) -> 
         .filter(|phase| !phase.trim().is_empty())
         .map(strip_ids)
         .unwrap_or_else(|| {
-            strip_ids(prompt.lines().next().unwrap_or_default())
+            let first = prompt.lines().next().unwrap_or_default();
+            if first.contains(": you decide the next step ") && let Some((topic, id)) = super::archive_policy::item(prompt) {
+                return strip_ids(&format!("План: {topic}/{id}"));
+            }
+            strip_ids(first)
                 .split(|c: char| !c.is_alphanumeric())
                 .filter(|word| !word.is_empty())
                 .collect::<Vec<_>>()
