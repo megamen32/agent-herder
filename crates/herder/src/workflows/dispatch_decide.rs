@@ -1,4 +1,6 @@
 use super::StepResult;
+use workflows_core::journal::{Journal, unconfirmed_external_effect};
+use workflows_core::model::PendingCall;
 use serde_json::Value;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -39,6 +41,22 @@ pub(super) fn timer_due(kind: &str, args: &Value, now: u64) -> u64 {
 
 pub(super) fn guarded(kind: &str) -> bool {
     matches!(kind, "http" | "browser" | "state.set" | "state.delete")
+}
+
+/// Calls whose interrupted result is safe to obtain again. Keep this allowlist
+/// narrow: every other external call still requires receipt reconciliation.
+pub(super) fn replayable_read(kind: &str, args: &Value) -> bool {
+    match kind {
+        "git" => matches!(args["op"].as_str(), Some("pull" | "branches" | "diff")),
+        "herder" => matches!(args["tool"].as_str(), Some("goal_list" | "workflow_status")),
+        _ => false,
+    }
+}
+
+pub(super) fn replayable_interrupted_reads(journal: &Journal, pending: &[PendingCall]) -> Vec<String> {
+    pending.iter().filter(|call| replayable_read(&call.kind, &call.args)
+        && journal.get(&call.key).is_some_and(unconfirmed_external_effect))
+        .map(|call| call.key.clone()).collect()
 }
 
 pub(super) fn checkpoint(kind: &str, stable: bool, before: usize, after: usize) -> bool {
@@ -134,6 +152,37 @@ mod tests {
         ] {
             assert_eq!(guarded(kind), expected);
         }
+    }
+
+    #[test]
+    fn only_known_read_calls_can_replay_after_an_interrupted_receipt() {
+        for (kind, args, expected) in [
+            ("git", json!({"op":"pull"}), true),
+            ("git", json!({"op":"branches"}), true),
+            ("git", json!({"op":"diff"}), true),
+            ("git", json!({"op":"push"}), false),
+            ("herder", json!({"tool":"goal_list"}), true),
+            ("herder", json!({"tool":"workflow_status"}), true),
+            ("herder", json!({"tool":"goal_set"}), false),
+            ("mcp", json!({"tool":"goal_list"}), false),
+            ("deliver", json!({}), false),
+        ] {
+            assert_eq!(replayable_read(kind, &args), expected, "{kind} {args}");
+        }
+    }
+
+    #[test]
+    fn restart_reopens_only_the_interrupted_read_in_the_saved_pending_calls() {
+        use workflows_core::journal::JournalValue;
+        let pending = [
+            PendingCall { key: "pull".into(), kind: "git".into(), args: json!({"op":"pull"}), issued_rev: 0 },
+            PendingCall { key: "set".into(), kind: "herder".into(), args: json!({"tool":"goal_set"}), issued_rev: 0 },
+        ];
+        let journal = [
+            ("pull".into(), JournalValue::Err { ok: false, error: workflows_core::journal::UNCONFIRMED_EXTERNAL_EFFECT.into(), rev: 0, issued_rev: 0 }),
+            ("set".into(), JournalValue::Err { ok: false, error: workflows_core::journal::UNCONFIRMED_EXTERNAL_EFFECT.into(), rev: 0, issued_rev: 0 }),
+        ].into_iter().collect();
+        assert_eq!(replayable_interrupted_reads(&journal, &pending), ["pull"]);
     }
 
     #[test]
