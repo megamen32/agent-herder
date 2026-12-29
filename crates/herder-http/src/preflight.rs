@@ -194,7 +194,7 @@ async fn inspect(peer: &Peer) -> (bool, Vec<Listing>) {
 }
 
 /// The peers of this process's own owners, built from one reading of them.
-fn local_peers(readers: Vec<Reader>) -> Vec<Peer> {
+pub(crate) fn local_peers(readers: Vec<Reader>) -> Vec<Peer> {
     readers
         .into_iter()
         .map(|(host, instance, harness, server)| Peer {

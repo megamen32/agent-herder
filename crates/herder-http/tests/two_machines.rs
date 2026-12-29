@@ -58,6 +58,7 @@ impl Machine {
             .tempdir_in(std::env::var_os("HOME").unwrap())
             .unwrap();
         let dir = root.path();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
         let (db, gate) = authority(dir);
         let adapter = include_str!("fixtures/adapter.py")
             .replace("http-session", &format!("{name}-session"))
@@ -71,7 +72,8 @@ impl Machine {
         // Real machines run several instances; the spare one never has a chat.
         let spare = dir.join("spare");
         fs::create_dir(&spare).unwrap();
-        fs::write(spare.join("adapter.py"), include_str!("fixtures/adapter.py").replace("result = [session]", "result = []")).unwrap();
+        fs::set_permissions(&spare, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(spare.join("adapter.py"), include_str!("fixtures/adapter.py").replace("http-session", &format!("spare-{name}-session")).replace("result = [session]", "result = slow(\"list-delay\", [session] if messages else [])")).unwrap();
         let (spare_db, spare_gate) = authority(&spare);
         for (instance, home, db, gate) in [
             (format!("chat-{name}"), dir, db, gate),
@@ -220,6 +222,45 @@ async fn linked_pair_with(prepare: impl Fn(&Machine)) -> (Machine, Machine) {
     a.create_session().await;
     b.create_session().await;
     (a, b)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosts_are_ready_and_sessions_from_both_local_instances_are_openable() {
+    let (a, b) = linked_pair().await;
+    for machine in [&a, &b] {
+        let created = machine.tool("session_create", json!({"instance_ref":format!("spare-{}", machine.name),"request_key":"second","prompt":"hello second","on_complete":"none"})).await;
+        assert!(!created.is_null());
+    }
+    let (status, hosts) = a.get("/api/fleet/hosts").await;
+    assert_eq!(status, 200, "{hosts}");
+    assert_eq!(hosts["hosts"].as_array().unwrap().len(), 2, "{hosts}");
+    assert!(hosts["hosts"].as_array().unwrap().iter().all(|host| host["state"] == "ready"), "{hosts}");
+    let (status, sessions) = a.get("/api/fleet/sessions?scope=all").await;
+    assert_eq!(status, 200, "{sessions}");
+    let (_, inventory) = a.get("/api/fleet/inventory?limit=100").await;
+    let started = Instant::now();
+    let sessions = loop {
+        let (status, page) = a.get("/api/fleet/sessions?scope=all").await;
+        assert_eq!(status, 200, "{page}");
+        let has_both = [&a, &b].iter().all(|machine| {
+            page["sessions"].as_array().unwrap().iter().any(|row| {
+                row["address"]["hostId"] == machine.name
+                    && row["address"]["nativeSessionId"] == format!("spare-{}-session", machine.name)
+            })
+        });
+        if has_both {
+            break page;
+        }
+        assert!(started.elapsed() < Duration::from_secs(12), "{page} {inventory}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    for machine in [&a, &b] {
+        assert!(sessions["sessions"].as_array().unwrap().iter().any(|row| row["address"]["hostId"] == machine.name && row["address"]["nativeSessionId"] == format!("spare-{}-session", machine.name)), "{sessions} {inventory}");
+        let url = format!("/api/fleet/session?hostId={}&harness=chatgpt&sessionId=spare-{}-session", machine.name, machine.name);
+        let (status, details) = a.get(&url).await;
+        assert_eq!(status, 200, "{details}");
+        assert_eq!(details["details"]["session"]["hostId"], machine.name, "{details}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

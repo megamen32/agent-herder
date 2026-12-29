@@ -2,6 +2,12 @@
 
 use super::*;
 
+/// An unfinished listing with nothing more to ask for. A further page is no gap, and
+/// neither are chats of the harness that were never registered with herder.
+fn is_gap(page: &Value) -> bool {
+    page["complete"] != true && page["next_cursor"].is_null()
+}
+
 pub(super) async fn directory(
     State(fleet): State<Arc<Fleet>>,
     Query(query): Query<Params>,
@@ -63,6 +69,7 @@ pub(super) async fn directory(
         live: bool,
         reason: Option<&'static str>,
         create: Vec<String>,
+        unavailable: Vec<String>,
         sessions: BTreeMap<(String, String), Value>,
         partial: bool,
     }
@@ -75,6 +82,7 @@ pub(super) async fn directory(
             Ok(v) => v,
             Err(reason) => {
                 host.reason = Some(reason);
+                host.unavailable.push(peer.instance.clone());
                 host.partial = true;
                 continue;
             }
@@ -95,6 +103,7 @@ pub(super) async fn directory(
                 Ok(v) => v,
                 Err(reason) => {
                     host.reason = Some(reason);
+                    host.unavailable.push(peer.instance.clone());
                     host.partial = true;
                     continue;
                 }
@@ -104,7 +113,7 @@ pub(super) async fn directory(
                 host.partial = true;
                 continue;
             };
-            host.partial |= value["complete"] != true || value["native_coverage_complete"] == false;
+            host.partial |= is_gap(&value);
             for row in rows {
                 if let Some((id, session)) =
                     project_session(&peer.host, &peer.instance, &peer.harness, row)
@@ -131,11 +140,14 @@ pub(super) async fn directory(
     let mut pages = Vec::new();
     let mut complete = true;
     for (id, host) in groups {
-        complete &= !host.partial;
-        let mut row = json!({"hostId":id,"label":id,"state":if !host.live{"unavailable"}else if host.create.is_empty(){"metadata_only"}else{"ready"},
+        complete &= host.live;
+        let mut row = json!({"hostId":id,"label":id,"state":if !host.live{"unavailable"}else{"ready"},
             "createHarnesses":host.create,"fetchedAt":host.live.then_some(now),"expiresAt":host.live.then_some(now+60000),"generation":null});
         if let Some(reason) = host.reason {
             row["reason"] = json!(reason);
+        }
+        if !host.unavailable.is_empty() {
+            row["unavailableInstances"] = json!(host.unavailable);
         }
         hosts.push(row);
         if inventory {
@@ -157,4 +169,18 @@ pub(super) async fn directory(
     } else {
         json!({"hosts":hosts,"complete":complete,"scopeKey":scope,"defaultHostId":fleet.local_host,"sessionReadSupported":true})
     }))
+}
+
+#[cfg(test)]
+#[test]
+fn only_an_unfinished_listing_without_a_next_page_is_a_gap() {
+    for (page, gap) in [
+        (json!({"complete":true,"next_cursor":null}), false),
+        (json!({"complete":true,"native_coverage_complete":false}), false),
+        (json!({"complete":false,"next_cursor":"more"}), false),
+        (json!({"complete":false,"next_cursor":null}), true),
+        (json!({}), true),
+    ] {
+        assert_eq!(is_gap(&page), gap, "{page}");
+    }
 }

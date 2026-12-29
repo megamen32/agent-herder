@@ -427,6 +427,7 @@ async fn serve_http<S: ServerHandler + 'static>(
         principal,
         sender,
         peers,
+        local_peers: Some({ let readers = readers.clone(); Arc::new(move || preflight::local_peers(readers())) }),
     });
     #[cfg(unix)]
     let wake_owners = herder_http::mailbox::Owners::new((&node, &fleet.profile, &harness, server.clone()), readers.clone());
@@ -595,6 +596,7 @@ async fn serve_http<S: ServerHandler + 'static>(
     if let Some(store) = mailbox {
         herder::application::limit_resets::spawn(store.clone());
         herder::application::lease_turn::spawn(store.clone());
+        herder_http::telegram_mirror::spawn(wake_owners.clone());
         herder_http::mailbox::spawn_waker(store, wake_owners);
     }
     herder::qlog!("herder-http: listening on {address}");
