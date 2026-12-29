@@ -147,7 +147,7 @@ try{
       await verified();
       const expectedScope=['known-scope-change','different-local-host'].includes(mode)?'scope-fixture-2':'scope-fixture-1';
       await page.getByText('Cold '+expectedScope,{exact:true}).first().waitFor();
-      await page.locator('.history-loading-banner').waitFor({state:'hidden'});
+      await page.locator('.message-column[aria-busy="true"]').waitFor({state:'hidden'});
       if(mode==='same-local')for(const deadline=Date.now()+10000;(!transcripts.length||!targets.length||!autostarts.length)&&Date.now()<deadline;)await page.waitForTimeout(25);
       const cached=async scopeKey=>page.evaluate(async key=>{
         const db=await new Promise((resolve,reject)=>{const request=indexedDB.open('agent-herder-session-views',1);request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});

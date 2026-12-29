@@ -48,14 +48,13 @@ for (const [width,harness] of [[1363,'chatgpt'],[390,'opencode'],[1363,'codex']]
     await page.goto(origin+'/#/session/'+encodeURIComponent(key));
     const message = page.locator('form.composer textarea').first();
     await message.waitFor({timeout:8000});
-    const link = page.locator('.composer-goal-link').getByRole('link',{name:/Незавершённая работа/});
-    await link.waitFor();
-    assert.equal(await link.getAttribute('href'),'/?page=unfinished');
+    assert.equal(await page.locator('.composer-goal-link').count(),0);
     assert.equal(await page.getByRole('region',{name:'Цель автопилота'}).count(),0);
     assert.equal(await page.getByRole('textbox',{name:'Текст цели'}).count(),0);
     await message.fill('Несохранённое сообщение');
     await page.getByRole('button',{name:'Добавить',exact:true}).click();
     const menuLink = page.getByRole('menuitem',{name:/Незавершённая работа/});
+    await menuLink.waitFor();
     assert.equal(await menuLink.getAttribute('href'),'/?page=unfinished');
     assert.equal(await page.getByRole('menuitem',{name:/^Цель/}).count(),supported?1:0);
     const [unfinished] = await Promise.all([page.waitForEvent('popup'),menuLink.click()]);

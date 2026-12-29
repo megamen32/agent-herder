@@ -101,7 +101,7 @@ h1 { font-size: var(--text-xl); } h2 { font-size: var(--text-lg); }
 
 .header-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 5px; white-space: nowrap; }
 .mobile-back { display: none; color: var(--accent); background: transparent; font-size: var(--text-sm); white-space: nowrap; }
-.chat-scroll { min-height: 0; flex: 1; overflow-y: auto; overscroll-behavior-y: contain; -webkit-overflow-scrolling: touch; touch-action: pan-y; }
+.chat-scroll { min-height: 0; flex: 1; overflow-y: auto; overscroll-behavior-y: contain; -webkit-overflow-scrolling: touch; touch-action: auto; }
 .chat-menu { position: absolute; top: calc(var(--header-h) + 2px); right: var(--space-4); z-index: 5; display: grid; gap: 9px; min-width: 150px; max-width: calc(100vw - 24px); max-height: calc(100dvh - var(--header-h) - 12px); overflow-y: auto; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface-2); box-shadow: 0 12px 28px var(--shadow-menu); }
 .chat-menu label { display: flex; align-items: center; gap: var(--space-2); color: var(--text); font-size: var(--text-sm); }
 .chat-menu input { accent-color: var(--accent); }
@@ -163,7 +163,6 @@ h1 { font-size: var(--text-xl); } h2 { font-size: var(--text-lg); }
 .composer { position: relative; width: 100%; margin: 0; display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--space-2); padding: 10px 11px; border: 1px solid var(--border-2); border-radius: var(--radius-l); background: color-mix(in srgb, var(--surface-2) 94%, transparent); box-shadow: 0 12px 35px var(--shadow-menu); }
 .composer textarea { min-height: 28px; max-height: 160px; flex: 1; resize: none; border: 0; background: transparent; color: var(--text); font-size: var(--text-md); line-height: 1.5; } .composer textarea::placeholder { color: var(--muted); }
 .composer-plus { width: 28px; height: 28px; border-radius: var(--radius-s); background: transparent; color: var(--muted); font-size: 20px; } .composer-plus:hover { background: var(--surface-hover); }
-.composer-readonly { min-width: 0; flex: 1; display: grid; gap: 2px; padding: 2px 3px; } .composer-readonly strong { font-size: var(--text-sm); font-weight: 600; } .composer-readonly span { overflow: hidden; color: var(--muted); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
 .remote-chat-pane .composer { grid-template-columns: auto minmax(0, 1fr) auto auto auto; grid-template-areas: "text text text text text" "plus model tier voice send"; }
 .send-button { display: grid; place-items: center; width: 36px; height: 36px; flex: 0 0 auto; border: 1px solid var(--border-2); border-radius: var(--radius-m); background: var(--surface-2); color: var(--muted); font-weight: 700; }
 .send-button:not(:disabled) { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
@@ -323,8 +322,6 @@ details.activity-group .message-activity-rows { padding: 4px 10px; }
 .session-skeleton b, .session-skeleton i { display: block; height: 9px; border-radius: 5px; background: linear-gradient(90deg, var(--surface-3) 20%, var(--border) 45%, var(--surface-3) 70%); background-size: 220% 100%; animation: loading-shimmer 1.45s linear infinite; }
 .session-skeleton b { width: 74%; height: 11px; }.session-skeleton i:nth-child(2){width:42%}.session-skeleton i:nth-child(3){width:88%}
 @keyframes loading-shimmer { from { background-position: 180% 0; } to { background-position: -40% 0; } }
-.session-loading-chat { min-height: 42vh; display: grid; place-items: center; align-content: center; gap: 9px; color: var(--muted); text-align: center; }
-.session-loading-chat strong { color: var(--text); font-size: var(--text-md); font-weight: 500; }.session-loading-chat small { max-width: 360px; font-size: var(--text-xs); line-height: 1.5; }
 .session-loading-orbit { position: relative; width: 34px; height: 34px; margin-bottom: 5px; animation: loading-spin 1.3s linear infinite; }
 .session-loading-orbit span { position: absolute; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }.session-loading-orbit span:nth-child(1){left:14px;top:0}.session-loading-orbit span:nth-child(2){right:1px;bottom:5px;opacity:.65}.session-loading-orbit span:nth-child(3){left:1px;bottom:5px;opacity:.35}
 @keyframes loading-spin { to { transform: rotate(360deg); } }

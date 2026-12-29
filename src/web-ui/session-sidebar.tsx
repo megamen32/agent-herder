@@ -170,9 +170,10 @@ export function EmptyChatActions({ onCreate, onShowAll, filtered }: { onCreate: 
 }
 
 /** A chat that did not open: one message, what to do, the raw answer only under «Подробности». */
-export function ChatOpenProblem({error}: {error: string}) {
+export function ChatOpenProblem({error, onRetry}: {error: string; onRetry?: () => void}) {
   const text = sessionDetailsErrorText(error);
   return <div className="chat-open-problem notice wait" role="alert"><strong>{text?.reason}</strong><span>{text?.hint}</span>
+    {onRetry && <button type="button" className="btn" onClick={onRetry}>Повторить</button>}
     <details><summary>Подробности</summary><code>{error}</code></details></div>;
 }
 

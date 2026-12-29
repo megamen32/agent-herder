@@ -18,3 +18,39 @@
     grid-column: 3; grid-row: 1; min-width: 0; min-height: 0;
   }
 }
+.chat-placeholder, .chat-notice {
+  width: min(70ch, 100%); margin: 1rem auto; color: var(--muted);
+  font-size: var(--text-sm); line-height: 1.5;
+}
+.chat-notice { text-align: center; }
+.chat-notice button { min-height: 44px; }
+.chat-placeholder i { display: block; width: 92%; height: .8rem; margin: .8rem 0; border-radius: var(--radius-m); background: var(--surface-3); }
+.chat-placeholder i:first-child { width: 45%; margin: 0 0 2rem auto; }
+.chat-placeholder i:nth-child(3) { width: 78%; }
+.chat-placeholder i:last-child { width: 55%; }
+.chat-pane .chat-scroll .message { width: min(70ch, 100%); margin-inline: auto; overflow-wrap: anywhere; }
+.chat-pane .chat-scroll .message.user { width: fit-content; margin-right: 0; }
+.message .message-meta { font-size: var(--text-sm); }
+.message:not(:hover,:focus-within) .message-meta time { display: none; }
+.chat-pane .message .service-note-head { color: var(--muted); font-size: var(--text-sm); cursor: pointer; }
+.chat-pane .message .service-note-head::before { content: '›'; }
+.chat-pane .message :is(details[open],.service-note-open) > .service-note-head::before { transform: rotate(90deg); }
+.chat-pane .message .service-note-body { max-height: 40vh; overflow: auto; }
+.chat-pane .message .markdown-content :is(td,th) { padding: .4rem .8rem .4rem 0; border-bottom: 1px solid var(--border); text-align: left; }
+.message .markdown-content table { display: block; max-width: 100%; overflow-x: auto; overflow-wrap: normal; }
+.message .markdown-content pre { white-space: pre; overflow-x: auto; }
+.chat-pane .message .activity-group, .chat-pane .message .service-note {
+  border: 0; background: transparent; padding: 0; color: var(--muted); font-size: var(--text-sm);
+}
+.chat-pane .native-permission-strip, .chat-pane .activity-waiting {
+  width: min(70ch, 96%); margin: 0 auto; padding: .75rem; background: var(--surface-2);
+  border-inline-start: 3px solid var(--status-waiting); border-radius: var(--radius-m);
+}
+.chat-pane .native-permission-strip { max-height: 35vh; overflow: auto; }
+@media (max-width: 900px) {
+  .chat-pane .native-permission-strip button, .chat-pane .message :is(.service-note-head,.activity-group > summary) { min-height: 44px; align-items: center; }
+}
+.chat-pane .activity-waiting { color: var(--text); overflow-wrap: anywhere; }
+.chat-pane .scroll-latest { width: 44px; height: 44px; bottom: calc(100% + .5rem); }
+.chat-pane > .scroll-latest { bottom: 155px; }
+.chat-pane .activity-slot:empty { display: none; }
