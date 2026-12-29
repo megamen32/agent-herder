@@ -236,15 +236,12 @@ fn an_answer_that_needed_no_tool_is_accepted_at_once() {
     assert!(site.world.lock().unwrap().levels.is_empty(), "no message and no new chat");
 }
 
-/// Quiet chats do not go on for ever: the last one opens after an hour, and then the person is asked, once. The task stands in
-/// its 23rd quiet chat; the way there is in `new_chat` (the waits and the limits) and in the first test here.
+/// Quiet chats do not go on for ever: after most of a day the person is asked, once.
 #[test]
 fn a_task_no_chat_ever_calls_for_asks_a_person_in_the_end() {
     let site = Site::new(|_, _| false);
-    let task = format!("Продолжение задачи в новом чате, перенос 23, всего 23.\n\n{TASK}");
-    let outcome = run(&site, &task, &verdict("new_chat", "Первый шаг: прогони тесты."), (1..=200).step_by(5));
+    let outcome = run(&site, TASK, &verdict("new_chat", "Первый шаг: прогони тесты."), (1..=48 * 60).step_by(5));
     assert_eq!(outcome.told.len(), 1, "{:?}", outcome.told);
     assert!(outcome.told[0].contains("после 24 новых чатов"), "{:?}", outcome.told);
-    assert_eq!((site.chats(), outcome.stops.last().unwrap()), (2, &None), "the last chat waits for the person's word");
-    assert!(outcome.opened_at[1] - outcome.opened_at[0] >= 60 && site.openings()[1].contains(TASK), "{:?}", outcome.opened_at);
+    assert_eq!((site.chats(), outcome.stops.last().unwrap()), (25, &None), "the last chat waits for the person's word");
 }
