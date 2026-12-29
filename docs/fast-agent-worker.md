@@ -4,7 +4,7 @@ Install the pinned CLI under the account running the worker:
 
 ```sh
 uv venv --python 3.13 "$HOME/fast-agent-venv"
-uv pip install --python "$HOME/fast-agent-venv/bin/python" fast-agent-mcp==0.11.8
+uv pip install --python "$HOME/fast-agent-venv/bin/python" --prerelease=allow fast-agent-mcp==0.11.8 'httpx<1'
 install -d -m 700 "$HOME/.fast-agent"
 ```
 
@@ -33,6 +33,6 @@ For a different home, set `FAST_AGENT_HOME` on the job-cost reader as well. Use 
 }}
 ```
 
-`session_create` selects the model (default: Astra low). `deliver_message` returns admission; follow status and messages for completion. The detached helper writes receipts and usage under `herder-workers/<Herder ID>` and resumes only the verified native session under `sessions/<FastAgent ID>`. Reuse the input ID to check admission. If the outcome is unknown, inspect history before issuing a fresh instruction. Quota failures allow hand-out fallback.
+`session_create` selects the model (default: Astra low). `deliver_message` returns admission; follow status and messages for completion. The detached helper writes receipts and usage under `herder-workers/<Herder ID>` and resumes only the verified native session under `sessions/<FastAgent ID>`. Reuse the input ID to check admission. After a helper interruption, Herder waits for the recorded CLI to exit. A cut first turn fails without replay because the native ID is unconfirmed. Later turns can continue once under the same receipt and native ID. If the outcome is unknown, inspect history before issuing a fresh instruction. Quota failures allow hand-out fallback.
 
 **Undo:** remove the places, let active turns finish or stop them, then unregister `fast-agent-local`. Keep both directories for recovery. For older native histories, select `kind: fast-agent-archive` on a separate read-only profile with `FAST_AGENT_HOME` pointing at the old home.

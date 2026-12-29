@@ -13,6 +13,17 @@ pub fn serve() -> io::Result<()> {
         home: "FAST_AGENT_HOME",
         default_model: "responses.gpt-6.3-astra?reasoning=low",
         punctuation: b"._-:?=&/+",
+        resume_error: |row| {
+            if !row["nativeId"].is_string() {
+                Some(
+                    "Interrupted before FastAgent confirmed a native session; task was not replayed",
+                )
+            } else if row["process"].is_null() {
+                Some("FastAgent process identity unavailable; cannot safely resume")
+            } else {
+                None
+            }
+        },
         execute,
     })
 }
@@ -166,14 +177,14 @@ fn execute(dir: &Path, row: &mut Value, stop: &Path) -> io::Result<Outcome> {
     let cwd = row["info"]["cwd"].as_str().unwrap();
     let spec = row["info"]["model"].as_str().unwrap();
     let previous = row["nativeId"].as_str();
-    let text = &row["messages"].as_array().unwrap().last().unwrap()["text"];
+    let text = prompt(row);
     // Non-JSON prompt files are templates with role and resource delimiters.
     let prompt = tempfile::Builder::new().suffix(".json").tempfile_in(dir)?;
     serde_json::to_writer(
         prompt.as_file(),
         &json!({"messages":[{"role":"user","content":{"type":"text","text":text}}]}),
     )?;
-    let trajectory = dir.join(format!("trajectory-{}.json", row["turn"].as_str().unwrap()));
+    let trajectory = dir.join(format!("trajectory-{}.json", uuid()?));
     let mut stdout = tempfile::tempfile_in(dir)?;
     let mut stderr = tempfile::tempfile_in(dir)?;
     let mut cmd = Command::new(env::var_os("FAST_AGENT_BIN").unwrap());
@@ -197,12 +208,13 @@ fn execute(dir: &Path, row: &mut Value, stop: &Path) -> io::Result<Outcome> {
     if let Some(id) = previous {
         cmd.args(["--resume", id]);
     }
-    let child = cmd
+    let mut child = cmd
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?)
         .spawn()?;
+    record_process(dir, row, &mut child)?;
     let status = supervise(child, stop)?;
     stdout.rewind()?;
     let mut answer = String::new();

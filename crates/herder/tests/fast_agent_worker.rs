@@ -54,7 +54,7 @@ fn durable_fast_agent() {
     let root = tmp.path();
     let cli = root.join("fast-agent");
     fs::write(&cli,r#"#!/usr/bin/python3
-import sys,json,pathlib,time
+import sys,json,pathlib,time,os,signal
 args=sys.argv
 def arg(k): return args[args.index(k)+1]
 assert args[1]=='go' and '-x' in args and '--quiet' in args
@@ -64,6 +64,20 @@ p=pathlib.Path(arg('--prompt-file'))
 assert p.stat().st_mode & 0o077 == 0
 msg=json.loads(p.read_text())['messages'][0]['content']['text']
 with open('calls','a') as f: print(msg[:8],file=f)
+if msg in ('firstcut','latercut'):
+ assert ('--resume' in args)==(msg=='latercut')
+ if msg=='latercut': assert arg('--resume')=='native-one'
+ for _ in range(500):
+  if json.loads((p.parent/'session').read_text()).get('process'): break
+  time.sleep(.01)
+ else: sys.exit('missing process')
+ parent=os.getppid();assert parent>1
+ os.kill(parent,signal.SIGKILL)
+ (home/msg).touch()
+ for _ in range(500):
+  if (home/(msg+'.exit')).exists(): break
+  time.sleep(.01)
+ sys.exit(1)
 if msg in ('one','two'):
  assert '--resume' not in args
  sid='native-'+msg
@@ -87,7 +101,8 @@ print('ok')
     let mut rpc = runner(root);
     let create = json!({"options":{"cwd":root,"name":"test","model":"responses.gpt-6.3-astra?reasoning=low"}});
     let a = rpc("createSession", create.clone())["id"].clone();
-    let b = rpc("createSession", create)["id"].clone();
+    let b = rpc("createSession", create.clone())["id"].clone();
+    let cut = rpc("createSession", create)["id"].clone();
     let send = |id: &Value, msg: &str| json!({"id":id,"options":{"inputId":&msg[..msg.len().min(8)],"message":msg}});
     let receipt = rpc("sendMessage", send(&a, "one"));
     assert_eq!(receipt["ok"], true);
@@ -101,6 +116,8 @@ print('ok')
         (&a, "", "idle"),
         (&b, "", "idle"),
         (&b, "second", "idle"),
+        (&cut, "firstcut", "failed"),
+        (&a, "latercut", "idle"),
         (&a, long.as_str(), "idle"),
         (&a, "limit", "failed"),
         (&a, "crash", "failed"),
@@ -115,6 +132,17 @@ print('ok')
         if msg == "hold" {
             rpc("stopSession", key.clone());
         }
+        if msg.ends_with("cut") {
+            for _ in 0..500 {
+                if root.join(msg).exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(root.join(msg).exists());
+            assert_eq!(rpc("getSession", key.clone())["status"], "running");
+            fs::write(root.join(format!("{msg}.exit")), "").unwrap();
+        }
         let mut row = Value::Null;
         for _ in 0..500 {
             row = rpc("getSession", key.clone());
@@ -124,6 +152,9 @@ print('ok')
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(row["status"], status, "{row}");
+        if msg == "firstcut" {
+            assert!(row["failure"].as_str().unwrap().contains("native session"));
+        }
         if msg == "mismatch" {
             assert_ne!(rpc("sendMessage", send(id, msg))["admitted"], true);
         }
@@ -143,6 +174,14 @@ print('ok')
             .count(),
         1
     );
+    let calls = fs::read_to_string(root.join("calls")).unwrap();
+    for prompt in ["firstcut", "latercut", "Your tur"] {
+        assert_eq!(
+            calls.lines().filter(|line| *line == prompt).count(),
+            1,
+            "{calls}"
+        );
+    }
     let usage = fs::read_to_string(
         root.join("herder-workers")
             .join(a.as_str().unwrap())

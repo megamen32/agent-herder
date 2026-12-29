@@ -83,6 +83,7 @@ pub(in crate::adapters) fn serve() -> io::Result<()> {
         home: "CLAUDE_CONFIG_DIR",
         default_model: "sonnet",
         punctuation: b"._-:",
+        resume_error: |_| None,
         execute,
     })
 }
@@ -133,7 +134,7 @@ fn execute(dir: &Path, row: &mut Value, stop: &Path) -> io::Result<Outcome> {
             info["model"].as_str().unwrap(),
             "--permission-mode",
             &mode,
-            if messages.len() == 1 {
+            if messages.len() == 1 && row["resumed"] != true {
                 "--session-id"
             } else {
                 "--resume"
@@ -153,6 +154,7 @@ fn execute(dir: &Path, row: &mut Value, stop: &Path) -> io::Result<Outcome> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
+    record_process(dir, row, &mut child)?;
     let stdout = child.stdout.take().unwrap();
     let session = id.to_owned();
     let usage = dir.join("usage.jsonl");
@@ -190,10 +192,7 @@ fn execute(dir: &Path, row: &mut Value, stop: &Path) -> io::Result<Outcome> {
         outcome
     });
     let mut input = child.stdin.take().unwrap();
-    let prompt = messages.last().unwrap()["text"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let prompt = prompt(row).to_owned();
     thread::spawn(move || {
         let _ = input.write_all(prompt.as_bytes());
     });

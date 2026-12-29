@@ -24,7 +24,9 @@ pub fn runner_args(args: &[String], harness: &str) -> bool {
             .any(|pair| pair[0] == "--harness" && pair[1] == harness)
 }
 use std::time::Duration;
+type ResumeError = fn(&Value) -> Option<&'static str>;
 struct Driver {
+    resume_error: ResumeError,
     harness: &'static str,
     home: &'static str,
     default_model: &'static str,
@@ -75,8 +77,79 @@ fn create_dir_with(dir: &Path, write: impl FnOnce(&Path) -> io::Result<()>) -> i
     })
 }
 
-fn reconcile(dir: &Path, _guard: &File) -> io::Result<Value> {
+#[derive(Debug, PartialEq)]
+enum Recovery {
+    Wait,
+    Stop,
+    Resume,
+    Fail,
+}
+
+fn recovery(stopped: bool, gone: bool, resumed: bool) -> Recovery {
+    match (stopped, gone, resumed) {
+        (true, _, _) => Recovery::Stop,
+        (_, false, _) => Recovery::Wait,
+        (_, _, true) => Recovery::Fail,
+        _ => Recovery::Resume,
+    }
+}
+
+#[test]
+fn recovery_requires_a_dead_worker_and_one_unused_attempt() {
+    for (stop, gone, tried, expected) in [
+        (true, true, false, Recovery::Stop),
+        (true, true, true, Recovery::Stop),
+        (false, false, false, Recovery::Wait),
+        (false, false, true, Recovery::Wait),
+        (false, true, false, Recovery::Resume),
+        (false, true, true, Recovery::Fail),
+    ] {
+        assert_eq!(recovery(stop, gone, tried), expected);
+    }
+}
+
+fn reconcile(dir: &Path, guard: &File, resume_error: ResumeError) -> io::Result<Value> {
     let mut row = read(dir)?;
+    if row["info"]["status"] == "running"
+        && row["turn"].is_string()
+        && row["info"]["nativeLastTurn"]["turnId"] == row["turn"]
+        && row["info"]["nativeLastTurn"]["status"] == "running"
+    {
+        let stopped = dir
+            .join(format!("stop-{}", row["turn"].as_str().unwrap()))
+            .try_exists()?;
+        let gone = row["process"].is_null()
+            || crate::process::observe_process(&serde_json::from_value(row["process"].clone())?)
+                == crate::process::ProcessObservation::Gone;
+        let status = match (
+            recovery(stopped, gone, row["resumed"] == true),
+            resume_error(&row),
+        ) {
+            (Recovery::Wait, _) => return Ok(row),
+            (Recovery::Stop, _) => "stopped",
+            (Recovery::Fail, _) => "failed",
+            (Recovery::Resume, Some(reason)) => {
+                row["info"]["failure"] = json!(reason);
+                "failed"
+            }
+            (Recovery::Resume, None) => {
+                // Keep the original prompt and receipt so the pending ask owns the reply.
+                row["resumed"] = json!(true);
+                atomic(&dir.join("session"), &row)?;
+                if env::current_exe()
+                    .and_then(|exe| launch(exe, row["info"]["id"].as_str().unwrap(), guard))
+                    .is_ok()
+                {
+                    return Ok(row);
+                }
+                "failed"
+            }
+        };
+        row["info"]["status"] = json!(status);
+        row["info"]["nativeLastTurn"]["status"] =
+            json!(if stopped { "interrupted" } else { "failed" });
+        atomic(&dir.join("session"), &row)?;
+    }
     if row["info"]["status"] == "running" {
         row["info"]["status"] = json!("unknown");
         row["info"]["nativeLastTurn"] = Value::Null;
@@ -96,12 +169,12 @@ fn mark_unknown(row: &mut Value) {
     }
 }
 
-fn snapshot(dir: &Path) -> io::Result<Value> {
+fn snapshot(dir: &Path, driver: &Driver) -> io::Result<Value> {
     let mut row = read(dir)?;
     if row["info"]["status"] == "running" {
         let guard = lock(dir)?;
         if guard.try_lock().is_ok() {
-            row = reconcile(dir, &guard)?;
+            row = reconcile(dir, &guard, driver.resume_error)?;
         }
     }
     Ok(row)
@@ -203,7 +276,7 @@ fn invoke(root: &Path, call: &Call, driver: &Driver) -> io::Result<Value> {
             for entry in fs::read_dir(root)? {
                 let entry = entry?;
                 if valid_id(&entry.file_name().to_string_lossy()) {
-                    let Ok(row) = snapshot(&entry.path()) else {
+                    let Ok(row) = snapshot(&entry.path(), driver) else {
                         continue;
                     };
                     if opts["cwd"].is_null() || row["info"]["cwd"] == opts["cwd"] {
@@ -220,7 +293,11 @@ fn invoke(root: &Path, call: &Call, driver: &Driver) -> io::Result<Value> {
         return Ok(Value::Null);
     }
     let dir = root.join(id);
-    let mut row = snapshot(&dir)?;
+    let mut row = if call.method() == "stopSession" {
+        read(&dir)?
+    } else {
+        snapshot(&dir, driver)?
+    };
     match call.method() {
         "getSession" => Ok(row["info"].take()),
         "getCoordinationActiveTurnId" if row["info"]["status"] == "running" => {
@@ -240,7 +317,7 @@ fn invoke(root: &Path, call: &Call, driver: &Driver) -> io::Result<Value> {
             )?;
             Ok(json!({"ok":true}))
         }
-        "sendMessage" => send_with(&dir, id, opts, env::current_exe),
+        "sendMessage" => send_with(&dir, id, opts, driver.resume_error, env::current_exe),
         _ => Ok(json!({"ok":false,"error":"No running turn"})),
     }
 }
@@ -249,12 +326,13 @@ fn send_with(
     dir: &Path,
     id: &str,
     opts: &Value,
+    resume_error: ResumeError,
     executable: impl FnOnce() -> io::Result<PathBuf>,
 ) -> io::Result<Value> {
     let guard = lock(dir)?;
     let acquired = guard.try_lock().is_ok();
     let mut row = if acquired {
-        reconcile(dir, &guard)?
+        reconcile(dir, &guard, resume_error)?
     } else {
         read(dir)?
     };
@@ -300,11 +378,24 @@ fn send_with(
     }));
     row["info"]["nativeLastTurn"] = json!({"turnId":mid,"status":"running"});
     row["turn"] = mid.clone();
+    row["resumed"] = json!(false);
+    row["process"] = Value::Null;
     row["info"]["status"] = json!("running");
     row["info"]["event"] = Value::Null;
     row["info"]["lastActivity"] = json!(at);
+    let exe = executable()?;
+    let path = dir.join("session");
+    atomic(&path, &row)?;
+    if let Err(error) = launch(exe, id, &guard) {
+        atomic(&path, &original)?;
+        return Err(error);
+    }
+    Ok(receipt(&mid))
+}
+
+fn launch(exe: PathBuf, id: &str, guard: &File) -> io::Result<()> {
     // The helper inherits the locked file on stdin. No pipes to the runner survive exec.
-    let mut cmd = Command::new(executable()?);
+    let mut cmd = Command::new(exe);
     crate::child_env::strip_owner_credentials(&mut cmd);
     cmd.args(env::args_os().skip(1))
         .env(TASK, id)
@@ -312,19 +403,11 @@ fn send_with(
         .stdin(guard.try_clone()?)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let path = dir.join("session");
-    atomic(&path, &row)?;
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            atomic(&path, &original)?;
-            return Err(error);
-        }
-    };
+    let mut child = cmd.spawn()?;
     thread::spawn(move || {
         let _ = child.wait();
     });
-    Ok(receipt(&mid))
+    Ok(())
 }
 
 #[test]
@@ -341,6 +424,7 @@ fn failed_writes_and_launches_leave_no_admission() {
                 &dir,
                 "test",
                 &json!({"message":"test","inputId":"once"}),
+                |_| None,
                 || Ok(dir.join("missing"))
             )
             .is_err()
@@ -368,6 +452,29 @@ enum Outcome {
     Failed(String),
     Stopped,
 }
+fn prompt(row: &Value) -> &str {
+    if row["resumed"] == true {
+        "Your turn was cut off by a Herder restart. Continue where you left off."
+    } else {
+        row["messages"].as_array().unwrap().last().unwrap()["text"]
+            .as_str()
+            .unwrap()
+    }
+}
+
+fn record_process(dir: &Path, row: &Value, child: &mut std::process::Child) -> io::Result<()> {
+    let mut running = row.clone();
+    crate::process::capture_process(child.id(), "local")
+        .and_then(|process| {
+            running["process"] = json!(process);
+            atomic(&dir.join("session"), &running)
+        })
+        .inspect_err(|_| {
+            let _ = child.kill();
+            let _ = child.wait();
+        })
+}
+
 fn supervise(mut child: std::process::Child, stop: &Path) -> io::Result<std::process::ExitStatus> {
     while !stop.exists() && !crate::process::child_exited_without_reap(child.id())? {
         thread::sleep(Duration::from_millis(50));
@@ -401,6 +508,7 @@ fn run(dir: &Path, driver: &Driver) -> io::Result<()> {
             row["info"]["event"] = json!("completed");
             "idle"
         }
+        Outcome::Unknown | Outcome::Quota(_) if row["resumed"] == true => "failed",
         Outcome::Quota(reset) => {
             row["info"]["failure"] =
                 json!(json!({"message":"quota exhausted","resetsAt":reset}).to_string());
