@@ -196,7 +196,12 @@ export default async function main() {
   });
   // Consume the saved nightly verdict; never start a chat or repeat its steps.
   await probe('nightly', 'herder workflow_runs nightly-live-path', async (faults) => {
-    const [last] = await runs({name:'nightly-live-path',limit:1});
+    // The cron night runs on one instance and manual trials on others: the newest pass of any of them counts.
+    const instances = parsed(await herder('discover_instances', {})).instances ?? [];
+    const candidates: any[] = [];
+    for (const i of instances)
+      for (const r of await runs({instance_ref:i.instance_ref,name:'nightly-live-path',limit:1}).catch(() => [])) candidates.push(r);
+    const [last] = candidates.sort((a,b) => b.updated_at_ms - a.updated_at_ms);
     const check = last?.result?.check;
     metrics.nightlyOK = Number(last?.updated_at_ms >= since && check?.kind === 'ok');
     if (!metrics.nightlyOK) faults.nightly = `nightly-live-path: 0 fresh passes; ${check?.step ?? last?.state ?? 'missing'} ${check?.code ?? ''}`;
