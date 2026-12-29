@@ -23,7 +23,7 @@ pub struct Awaited {
     /// The id of the `@run` message the chat answered before the send: a page that shows the send has a newer one.
     #[serde(default)]
     pub replaces: Option<String>,
-    /// When it was sent, in Unix seconds.
+    /// When it was sent, or when its page was last to be loaded again, in Unix seconds.
     pub at_s: u64,
     #[serde(default)]
     pub reloads: u32,
@@ -49,7 +49,11 @@ pub fn shows(messages: &[Message<'_>], awaited: &Awaited) -> bool {
         return true;
     }
     match (&awaited.message, &awaited.replaces) {
-        (_, Some(old)) => users.rev().find(|m| asked(m.text).is_some()).is_some_and(|ask| ask.id != old.as_str()),
+        (message, Some(old)) => {
+            // Another ask is newer only when the replaced one stands before it; a page without that one may be older still.
+            let known = message.is_none() || users.clone().any(|m| m.id == old.as_str());
+            known && users.rev().find(|m| asked(m.text).is_some()).is_some_and(|ask| ask.id != old.as_str())
+        }
         (Some(_), None) => false,
         (None, None) => true,
     }
@@ -59,6 +63,12 @@ pub fn shows(messages: &[Message<'_>], awaited: &Awaited) -> bool {
 /// then the message stays awaited: a page loaded again meanwhile may be older than the one before it.
 pub fn settled(messages: &[Message<'_>], awaited: &Awaited) -> bool {
     shows(messages, awaited) && messages.last().is_some_and(|m| m.author == Author::Assistant && m.finished)
+}
+
+/// Pure: what is awaited after a try to load the page again at `now_s`. Only a page that really was `loaded` counts; the next
+/// try is due a whole wait after this one, however late this one came.
+pub fn reloaded(awaited: &Awaited, loaded: bool, now_s: u64) -> Awaited {
+    Awaited { at_s: now_s, reloads: awaited.reloads + u32::from(loaded), ..awaited.clone() }
 }
 
 /// Pure: `messages` are no older than a page that ended with the message `last`, and tell more than to wait.
@@ -71,7 +81,7 @@ pub fn page(messages: &[Message<'_>], awaited: Option<&Awaited>, within_s: u64, 
     let Some(awaited) = awaited else { return Page::Shows };
     if shows(messages, awaited) {
         Page::Shows
-    } else if now_s < awaited.at_s.saturating_add(within_s.saturating_mul(u64::from(awaited.reloads) + 1)) {
+    } else if now_s < awaited.at_s.saturating_add(within_s) {
         Page::Old
     } else if awaited.reloads < RELOADS {
         Page::Reload
@@ -112,17 +122,27 @@ mod tests {
             ("an old page right after the send", &old, Some(awaited(Some("u3"), None, 0)), at + 2, Page::Old),
             ("an old page, a while later", &old, Some(awaited(Some("u3"), None, 0)), at + within - 1, Page::Old),
             ("an old page for too long", &old, Some(awaited(Some("u3"), None, 0)), at + within, Page::Reload),
-            ("old after one reload, not yet due", &old, Some(awaited(Some("u3"), None, 1)), at + within + 1, Page::Old),
-            ("old after one reload", &old, Some(awaited(Some("u3"), None, 1)), at + 2 * within, Page::Reload),
-            ("old after every reload", &old, Some(awaited(Some("u3"), None, RELOADS)), at + 3 * within, Page::GiveUp),
+            ("old after one reload, not yet due", &old, Some(awaited(Some("u3"), None, 1)), at + within - 1, Page::Old),
+            ("old after one reload", &old, Some(awaited(Some("u3"), None, 1)), at + within, Page::Reload),
+            ("old after every reload", &old, Some(awaited(Some("u3"), None, RELOADS)), at + within, Page::GiveUp),
             ("no id: a newer ask than the one it replaces", &new, Some(awaited(None, Some("u1"), 0)), at + 2, Page::Shows),
             ("no id: the replaced ask is still the last", &old, Some(awaited(None, Some("u1"), 0)), at + 2, Page::Old),
             ("no id: a short page without any ask", &short_old, Some(awaited(None, Some("u1"), 0)), at + 2, Page::Old),
             ("an unknown id, but a newer ask", &new, Some(awaited(Some("x"), Some("u1"), 0)), at + 2, Page::Shows),
+            ("an id, and a page from before even the replaced ask", &old, Some(awaited(Some("u9"), Some("u5"), 0)), at + 2, Page::Old),
             ("nothing to look for", &old, Some(awaited(None, None, 0)), at + 2, Page::Shows),
             ("the id names an answer, not a sent message", &new, Some(awaited(Some("a3"), None, 0)), at + 2, Page::Old),
         ] {
             assert_eq!(page(page_of, waits.as_ref(), within, now), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn table_only_a_loaded_page_counts_and_a_late_try_does_not_shorten_the_next_wait() {
+        for (loaded, reloads) in [(true, 2), (false, 1)] {
+            let next = reloaded(&awaited(Some("u3"), Some("u1"), 1), loaded, 90_000);
+            assert_eq!(next, Awaited { at_s: 90_000, ..awaited(Some("u3"), Some("u1"), reloads) }, "loaded={loaded}");
+            assert_eq!(page(&[], Some(&next), 120, 90_119), Page::Old, "loaded={loaded}");
         }
     }
 

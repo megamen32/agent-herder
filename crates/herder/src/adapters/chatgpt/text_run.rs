@@ -167,6 +167,9 @@ impl Ledger {
 
     pub(crate) fn expire(&mut self, now: u64) {
         self.working.retain(|_, (_, at)| !Self::expired(*at, now));
+        // A chat that is no longer worked on waits for no message either.
+        let working = &self.working;
+        self.sent.retain(|chat, _| working.contains_key(chat));
     }
 
     /// Pure: forgets what no longer matters: sends older than an hour.
@@ -258,8 +261,10 @@ mod tests {
         for (now, kept) in [(9, true), (86_409, true), (86_410, false), (100_000, false)] {
             let mut ledger = Ledger::default();
             ledger.working.insert("chat".into(), ("session".into(), 10));
+            ledger.sent.insert("chat".into(), serde_json::from_str(r#"{"at_s":10}"#).unwrap());
             ledger.expire(now);
             assert_eq!(ledger.working.contains_key("chat"), kept, "{now}");
+            assert_eq!(ledger.sent.contains_key("chat"), kept, "{now}: nothing is awaited in a chat nobody works on");
         }
     }
 

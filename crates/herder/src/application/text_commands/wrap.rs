@@ -50,9 +50,9 @@ cd -- {folder} 2>"$d/$k.err" || {{ : >"$d/$k.out"; echo 97 >"$d/$k.exit"; report
 exec 3>&2 2>/dev/null; set -m
 (
 {script}
-) >"$d/$k.out" 2>"$d/$k.err" </dev/null & p=$!
+) >"$d/$k.out" 2>"$d/$k.err" </dev/null 3>&- & p=$!
 ( sleep "$l"; : >"$d/$k.lock/stopped"; kill -TERM -- -$p; i=0
-while kill -0 -- -$p && [ $i -lt {KILL_AFTER} ]; do sleep 1; i=$((i+1)); done; kill -KILL -- -$p ) </dev/null >/dev/null 2>&1 & w=$!
+while kill -0 -- -$p && [ $i -lt {KILL_AFTER} ]; do sleep 1; i=$((i+1)); done; kill -KILL -- -$p ) </dev/null >/dev/null 2>&1 3>&- & w=$!
 set +m; wait $p; c=$?
 if [ -e "$d/$k.lock/stopped" ]; then wait $w; c=124; [ $((l % 60)) -eq 0 ] && t="$((l / 60)) minutes" || t="$l seconds"
 printf '{STOPPED}\n' "$t" >>"$d/$k.err"; else kill -- -$w; fi
@@ -136,6 +136,13 @@ mod tests {
     }
 
     #[test]
+    fn table_a_limit_goes_in_front_and_leaves_the_script_as_it_is() {
+        for (text, limit, expected) in [("a", 5, "herder_limit_s=5\na"), ("a\nb 'c'\n", 60, "herder_limit_s=60\na\nb 'c'\n")] {
+            assert_eq!(limited(text, limit), expected);
+        }
+    }
+
+    #[test]
     fn table_a_block_over_its_limit_is_stopped_with_its_group_and_read_again_never_run_again() {
         let home = tempfile::tempdir().unwrap();
         let work = home.path().join("work");
@@ -152,6 +159,7 @@ mod tests {
         let hang = "echo ran >>runs.txt; echo partial; sleep 300 & echo $! >child.txt; trap '' TERM; sleep 300";
         for (block, key, limit, exit, out, line, most_s) in [
             ("echo fast; exit 3", "fast", None, 3, "fast", None, 3),
+            ("sleep 60 & echo left", "left behind", None, 0, "left", None, 3),
             ("echo partial; sleep 300", "plain", Some(1), 124, "partial", Some("after 1 seconds:"), 4),
             (hang, "deaf", Some(1), 124, "partial", Some("after 1 seconds:"), 9),
         ] {

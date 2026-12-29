@@ -64,7 +64,7 @@ your message with exactly one block:\n\n```run\n<bash, one or several commands>\
 as your message ends, and its output is the next message you get. Do not use your own tools or apps for this work: the \
 block is the only way that works here. Never guess an output; stop after the block. Print at most about 200 lines at a \
 time (sed -n, tail).\nA block is stopped after {minutes} minutes: narrow a command, put a long wait in shorter pieces.\nThe AGENTS.md \
-of the project is in {folder} itself: do not search above that folder.\nWhen the whole task is done, end with a line that \
+of the project is in {folder} or at the root of its git repository: do not search outside that repository.\nWhen the whole task is done, end with a line that \
 begins with DONE: and the proof, without a block.",
         minutes = super::wrap::LIMIT_S / 60,
     )
@@ -137,7 +137,7 @@ mod tests {
         let text = instruction(&Target { host: "h".into(), folder: "/w/p".into() });
         for line in [
             "A block is stopped after 20 minutes: narrow a command, put a long wait in shorter pieces.",
-            "The AGENTS.md of the project is in /w/p itself: do not search above that folder.",
+            "The AGENTS.md of the project is in /w/p or at the root of its git repository: do not search outside that repository.",
         ] {
             assert!(text.lines().any(|l| l == line), "{line:?} is a line of its own: {text}");
         }

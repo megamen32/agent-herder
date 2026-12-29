@@ -155,7 +155,7 @@ def hanging_block(world, rpc, hang):
     check(wait_for(lambda: len(texts(rpc, session)) >= 4, 30), "the chat shows the output and the last answer")
     rows = texts(rpc, session)
     check("\nA block is stopped after 20 minutes: narrow a command, put a long wait in shorter pieces.\n" in rows[0]
-          and f"\nThe AGENTS.md of the project is in {hang} itself: do not search above that folder.\n" in rows[0],
+          and f"\nThe AGENTS.md of the project is in {hang} or at the root of its git repository: do not search outside that repository.\n" in rows[0],
           f"the instruction tells the limit and where AGENTS.md is: {rows[0][:900]}")
     check(rows[2].startswith("[Output of your block]\nexit 124\n") and "partial-output" in rows[2]
           and "herder stopped the block after 12 seconds: narrow the command, or put a long wait in shorter pieces." in rows[2],

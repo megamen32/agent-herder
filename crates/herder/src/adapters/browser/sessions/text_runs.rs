@@ -4,6 +4,7 @@
 //! shared pure module from the chat alone, and each block is kept by the id of its answer in a ledger on disk, so a
 //! restarted runner neither runs a block again nor loses a result it had not sent.
 
+use super::reread::{self, Reread};
 use super::*;
 use crate::adapters::chatgpt::text_run::{self, Ledger, Reply, Settings};
 use crate::application::text_commands::{
@@ -336,11 +337,13 @@ impl Sessions {
             Page::Old => return None,
             Page::Reload => {
                 let shown = |rows: &Value| sent::shows(&messages(rows), &awaited);
-                let found = super::super::page::settling(super::reread::reread(config, remote, session, turn::READ_LIMIT, shown)).await;
+                let found = super::super::page::settling(reread::reread(config, remote, session, turn::READ_LIMIT, shown)).await;
+                let loaded = !matches!(found, Reread::NotLoaded);
+                let found = found.shown();
                 if found.is_none() && let Some(kept) = ledger.sent.get_mut(remote) {
-                    kept.reloads += 1;
+                    *kept = sent::reloaded(kept, loaded, now_s());
                     crate::adapters::chatgpt::diag_emit(&format!(
-                        "text commands: chat {remote}: the sent message is not on its page, even loaded again ({}/{})", kept.reloads, sent::RELOADS));
+                        "text commands: chat {remote}: the sent message is not on its page (loaded again {}/{})", kept.reloads, sent::RELOADS));
                     save_working(path, &ledger);
                     return None;
                 }
@@ -435,15 +438,20 @@ impl Sessions {
             let rows = messages(rows);
             sent::moved_on(&rows, &on, &turn::next(&rows, ask.as_ref()))
         };
-        let found = super::super::page::settling(super::reread::reread(config, remote, session, turn::READ_LIMIT, moved)).await;
+        let found = super::super::page::settling(reread::reread(config, remote, session, turn::READ_LIMIT, moved)).await;
         let Some(run) = self.text_runs.get_mut(remote) else { return };
         match found {
-            Some(rows) => {
+            Reread::Shown(rows) => {
                 run.waiting = None;
                 crate::adapters::chatgpt::diag_emit(&format!("text commands: chat {remote}: loaded again after a long wait; the turn goes on"));
                 Box::pin(self.advance_text_run(config, settings, path, remote, session, &rows)).await;
             }
-            None => {
+            Reread::NotLoaded => {
+                if let Some((_, since, _)) = run.waiting.as_mut() {
+                    *since = Instant::now();
+                }
+            }
+            Reread::Old => {
                 if let Some((_, since, reloads)) = run.waiting.as_mut() {
                     *since = Instant::now();
                     *reloads += 1;
