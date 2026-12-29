@@ -96,6 +96,7 @@ class Installer(unittest.TestCase):
             self.assertEqual(running(), "v0.3.0")
             self.assertEqual((home / "current/web-static/index.html").read_text(), "v0.3.0")
             self.assertFalse((home / "current/bin/SHA256SUMS").exists())
+            self.assertTrue((home / "current/start-local.py").is_file())
             self.assertIn("already installed", install())
 
             install("--channel", "dev")

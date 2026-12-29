@@ -11,6 +11,10 @@ use serde_json::json;
 /// How every notice begins.
 pub const OPENING: &str = "Mail in herder (пастух), topic ";
 
+pub fn is_letter(text: &str) -> bool {
+    text.starts_with(OPENING)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
     pub text: String,

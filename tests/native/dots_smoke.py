@@ -60,10 +60,12 @@ def run(bins, output, locale="en"):
             protected = home / "bezbrowser"
             protected.mkdir(mode=0o700)
             config = write_bezbrowser_config(protected, setup, case / "bezbrowser-audit.jsonl", hold=0)
-            rpc = JsonLines([bins["herder-browser"], "--harness", "chatgpt", "--node", NODE, "--instance", INSTANCE],
+            def start():
+                return JsonLines([bins["herder-browser"], "--harness", "chatgpt", "--node", NODE, "--instance", INSTANCE],
                             {**private_env(home), "AHAP_BROWSER_TRANSPORT": "bezbrowser",
                              "AHAP_BROWSER_ACCOUNT_SCOPE": setup["env"]["AHAP_BROWSER_ACCOUNT_SCOPE"],
                              "AHAP_BEZBROWSER_CONFIG": str(config)}, home)
+            rpc = start()
             stack.callback(rpc.close)
             exact(rpc.call("initialize", {"harness": "chatgpt", "ahapVersion": "0.1"})["harness"], "chatgpt", "harness")
             rpc.call("init")
@@ -170,6 +172,34 @@ def run(bins, output, locale="en"):
             snapshot = fixture.call("snapshot")
             exact(snapshot["dots"]["taskSends"], [TASK_TEXT], "messages the task received")
             exact(snapshot["dots"]["sends"], [TEXT, "Dot fixture after read", TEXT + " 2"], "messages the room received")
+            record["phase"] = "open a reply chain from a room post"
+            options = {"name":"Replies", "cwd":str(home), "parent":session, "prompt":"Chain root", "requestKey":"start-chain"}
+            child = rpc.call("createSession", {"options":options})
+            exact(child.get("parentThreadId"), session, "reply chain parent")
+            chain = child["id"]
+            expected = [("user", "Chain root"), ("assistant", "Dot heard: Chain root")]
+            room = texts(rpc.call("getSessionMessages", {"id":session,"limit":20}))
+            record["phase"] = f"unrendered root; child answer leaked: {expected[-1] in room}"
+            for _ in range(5):  # the site may show a new chain only at a later look
+                look = rpc.frame("getSessionMessages", {"id":chain,"limit":20})
+                if look.get("result"):
+                    break
+                time.sleep(0.2)
+            exact(texts(look.get("result") or []), expected, "isolated chain")
+            check(expected[-1] not in room and expected[0] in room, "room must exclude child answers")
+            check(("assistant", "Dot heard: " + TEXT + " 2") in room, "other chains stay in room")
+            sent = rpc.call("sendMessage", {"id":chain,"options":{"queue":True,"activeTurnOnly":False,"message":"Follow up","inputId":"follow"}})
+            check(sent.get("ok") is True, f"chain send: {sent}")
+            exact(fixture.call("snapshot")["dots"]["editor"].strip(), DRAFT, "chain preserved room draft")
+            rpc.close()
+            rpc = start()
+            stack.callback(rpc.close)
+            rpc.call("initialize", {"harness":"chatgpt","ahapVersion":"0.1"})
+            rpc.call("init")
+            exact(rpc.call("getSession", {"id":chain})["parentThreadId"], session, "persisted parent")
+            exact(rpc.call("createSession", {"options":options})["id"], chain, "idempotent restart")
+            exact(texts(rpc.call("getSessionMessages", {"id":chain,"limit":20})), expected + [("user","Follow up"),("assistant","Dot heard: Follow up")], "chain after restart")
+            exact(fixture.call("snapshot")["dots"]["sends"], snapshot["dots"]["sends"] + ["Chain root"], "only root in room composer")
             record["phase"] = "send a synthetic file into the Dot room"
             def attachment_send(name, caption, key):
                 attachment = {"name": name, "mime_type": "text/plain", "data_base64": "aGVsbG8="}
@@ -178,7 +208,7 @@ def run(bins, output, locale="en"):
             delivered = attachment_send("fixture.txt", "Dot fixture attachment", "dot-smoke-file")
             check(delivered.get("ok") is True and delivered.get("nativeInputMessageId"), f"the Dot attachment was not confirmed: {delivered}")
             snapshot = fixture.call("snapshot")
-            exact(snapshot["dots"]["sends"], [TEXT, "Dot fixture after read", TEXT + " 2", "Dot fixture attachment"], "one additional message")
+            exact(snapshot["dots"]["sends"], [TEXT, "Dot fixture after read", TEXT + " 2", "Chain root", "Dot fixture attachment"], "one additional message")
             exact(snapshot["dots"]["sentFiles"][-1], [{"name": "fixture.txt", "ready": True, "text": "hello"}],
                   "the file arrived once, after its upload completed")
             exact(snapshot["dots"]["savedAttachmentCounts"][-1], 1, "one persisted attachment")

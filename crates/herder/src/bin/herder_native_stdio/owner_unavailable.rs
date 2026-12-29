@@ -342,7 +342,7 @@ pub(super) fn build_with_reason(
         refuse,
         reason: reason.clone(),
     });
-    let app = super::owner_coordination::mount(app, registry, &instance.node.0, authority.caller_session());
+    let app = super::owner_coordination::mount(app, None, registry, &instance.node.0, authority.caller_session());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
         .with_request_limit(opened.owner.request_limit)
         .with_owner_label(instance.instance_id.clone())

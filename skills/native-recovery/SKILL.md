@@ -1,16 +1,16 @@
 ---
 name: native-recovery
-description: Ремонт Rust-автовозобновления Agent Herder, когда существующий чат Codex, OpenCode или браузерного адаптера после сбоя приходится продолжать вручную.
+description: Repair Agent Herder's Rust auto-resume when an existing Codex, OpenCode or browser adapter chat has to be continued by hand after a failure (автовозобновление, «чат не продолжился сам»).
 ---
 
-# Техническое продолжение чата
+# Technical continuation of a chat
 
-Начни с указанного пользователем чата и последнего незавершённого хода. Сохрани статус работающего owner, последний нативный input/turn и уже существующую квитанцию. Для старой задачи сначала прочитай её рабочую ветку и последний результат стенда. Различай native trigger `goal` (источник уже начатого Codex turn) и Goal-state Herder: первый может идентифицировать turn для recovery, второй управляет новой работой в autopilot и не является recovery gate. Повторяй проверку, если изменился код, артефакт, входное событие или найден конкретный дефект в самой проверке.
+Start with the chat the user named and its last unfinished turn. Keep the status of the working owner, the last native input/turn and the receipt that already exists. For an old task, first read its working branch and the last result of the test stand. Tell the native trigger `goal` (the source of a Codex turn already begun) from Herder's Goal state: the first can identify a turn for recovery, the second drives new work in autopilot and is not a recovery gate. Repeat a check only if the code, artifact or input event changed, or a concrete defect was found in the check itself.
 
-На один такой дефект ориентир владельца — 30 минут. За первые пять минут локализуй границу, где пропал повтор. Затем воспроизведи один случай на фиктивной модели, исправь эту границу и повтори тот же тест. Оставшееся время используй для сборки, штатного выпуска или проверки конкретного препятствия. По истечении ориентира сообщи достигнутый результат и действие, которое меняет ситуацию.
+The owner's guideline for one such defect is 30 minutes. In the first five, locate the boundary where the retry was lost. Then reproduce one case on the fake model, fix that boundary and repeat the same test. Use the rest for the build, the regular release or checking a concrete obstacle. When the time is up, report the result reached and the action that changes the situation.
 
-1. Поток идёт через Rust `SessionRecovery`. Проверяй исходный чат, модель и провайдера, число принятых вводов и квитанцию. Целями и выбором следующей задачи занимается автопилот. Явный HumanStop сохраняется до снятия владельцем. Транспортное прерывание и неизвестная причина технической ошибки означают незавершённую работу. Недоступную квитанцию сверяй по существующей попытке. Резерв допустим после доказанного сбоя повтора при поддержке адаптера, разрешении проекта и доступной квоте.
-2. Используй fixture-команды из `.github/workflows/fleet-session.yml`; они требуют Linux, bubblewrap, loopback-only network namespaces, pinned Codex/OpenCode и Rust binaries. Codex:
+1. The flow goes through Rust `SessionRecovery`. Check the original chat, model and provider, the number of accepted inputs and the receipt. Goals and the choice of the next task belong to autopilot. An explicit HumanStop stays until the owner lifts it. A transport interruption or an unknown cause of a technical error means unfinished work. Reconcile an unavailable receipt against the existing attempt. A fallback is allowed after a proven failure of the retry, if the adapter supports it, the project allows it and quota is available.
+2. Use the fixture commands from `.github/workflows/fleet-session.yml`; they need Linux, bubblewrap, loopback-only network namespaces, pinned Codex/OpenCode and Rust binaries. Codex:
 
    ```sh
    python3 -uB tests/native/codex_recovery_stand.py --codex "$codex_bin" --owner "$owner_bin" --same-route-429
@@ -25,8 +25,8 @@ description: Ремонт Rust-автовозобновления Agent Herder, 
      --opencode "$opencode_bin" --core "$owner_bin" --schema-dir "$PWD/crates/herder/src/store"
    ```
 
-   Первый запуск Codex покрывает same-route 429, второй — fallback и restart. `launch.py` создаёт loopback-only network namespace и отдельные bubblewrap sandbox для fake HTTP model и клиента. Сам OpenCode stand внутри клиентского sandbox создаёт project, профиль owner, HTTP fixture и записи сценариев. Не запускай stand напрямую, если нужна CI-эквивалентная изоляция. Оба пути сверяют native IDs/receipts и защищённые чаты. Fake provider не расходует внешнюю квоту.
-3. Для ChatGPT через bezbrowser используй существующий fixture с disposable Chrome:
+   The first Codex run covers same-route 429, the second fallback and restart. `launch.py` creates a loopback-only network namespace and separate bubblewrap sandboxes for the fake HTTP model and the client. The OpenCode stand itself, inside the client sandbox, creates the project, owner profile, HTTP fixture and scenario records. Don't run the stand directly if you need CI-equivalent isolation. Both paths compare native IDs/receipts and protected chats. The fake provider spends no external quota.
+3. For ChatGPT through bezbrowser use the existing fixture with a disposable Chrome:
 
    ```sh
    python3 -uB tests/native/browser_adapter_smoke.py --bin-dir "$bin_dir" --bezbrowser \
@@ -35,11 +35,11 @@ description: Ремонт Rust-автовозобновления Agent Herder, 
      --recovery success --output "$output_dir/recovery"
    ```
 
-   В CI сценарии `failed-retry`, `lost-receipt`, `lost-ack` и `stale` проверяют число отправок при повторном сбое, потере ответа и новом вводе. Сценарий `zai-refusal` передаёт неподтверждённую пару ID и ожидает ноль кликов. ChatGPT использует bezbrowser, Z.ai — расширение; оба стенда запускают изолированный Chrome. Для рабочего профиля укажи отдельную квитанцию установленного процесса.
-4. На выпуск возьми один проверенный SHA. Подготовленный план передай команде `herder-recovery-rollout --plan <plan>`. Убедись, что план выбирает центрального владельца и этот SHA, держит аренду и сохраняет прежний селектор для отката. При уже начатой операции работай с её квитанциями. При потерянном ACK сопоставь именно эту операцию с запущенным процессом. При отсутствии исторического доказательства назови недостающее поле и продолжи независимую часть работы.
-5. В отчёте укажи, где воспроизводится результат. Для выпуска нужны установленный SHA и чтение через штатного потребителя. Для боевого 429 дождись естественного события и сверь исходный ход, один новый ход, прежний чат и маршрут. Ручная отправка «Продолжай» меняет чат и лишает наблюдение доказательной силы.
+   In CI the scenarios `failed-retry`, `lost-receipt`, `lost-ack` and `stale` check the number of sends on a repeated failure, a lost answer and a new input. The scenario `zai-refusal` passes an unconfirmed pair of IDs and expects zero clicks. ChatGPT uses bezbrowser, Z.ai the extension; both stands start an isolated Chrome. For a live profile give a separate receipt of the installed process.
+4. For a release take one verified SHA. Pass the prepared plan to `herder-recovery-rollout --plan <plan>`. Make sure that the plan picks the central owner and this SHA, holds the lease and keeps the previous selector for rollback. If an operation has already begun, work with its receipts. If the ACK was lost, match exactly that operation with the running process. If historical proof is missing, name the missing field and go on with the independent part of the work.
+5. In the report say where the result can be reproduced. A release needs the installed SHA and a read through the regular consumer. For a live 429 wait for a natural event and compare the original turn, the one new turn, the previous chat and the route. Sending «Продолжай» by hand changes the chat and makes the observation worthless as proof.
 
-Спецификации в репозитории Agent Herder находятся в `docs/system/recovery.md`, `docs/system/browser-extension.md` и `docs/system/releases.md`.
+The specifications are in the Agent Herder repository: `docs/system/recovery.md`, `docs/system/browser-extension.md` and `docs/system/releases.md`.
 
 ## Durable waits
 

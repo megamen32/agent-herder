@@ -374,9 +374,10 @@ async fn save_reports_compiler_diagnostics_and_accepts_eager_args() {
                     catalog::Request::Workflow(catalog::Workflow::Save {
                         instance_ref: None,
                         name,
-                        source,
+                        source: Some(source),
                         triggers: None,
                         expected_revision: None,
+                        keep_days: None,
                     }),
                 )
                 .await

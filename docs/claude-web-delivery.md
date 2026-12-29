@@ -1,5 +1,35 @@
 # Delivering to claude.ai cloud sessions
 
+## Open a successor chat (adapter only)
+
+With web profiles configured, the Claude adapter advertises AHAP `createSession`.
+Example parameters:
+
+```json
+{"options":{"name":"Continue work","cwd":"/","sourceSessionId":"session_ABC","prompt":"Continue the investigation."}}
+```
+
+`name` and `cwd` satisfy the common AHAP contract. The CLI chooses the title.
+Only the profile that reads the source row runs the command. Configure
+`HERDER_CLAUDE_WEB_FOLDERS` on the adapter as a JSON map from lowercase GitHub
+repository to absolute checkout root, e.g. `{"team/app":"/srv/checkouts/app"}`.
+Use dedicated checkouts with no concurrent writers. The source must have one
+repository, matching `origin`, a clean tree and a branch whose remote tip equals
+HEAD. The source model is required. No caller-supplied folder or model overrides it.
+
+The delivery CLI runs once with `-p --cloud --output-format json --model MODEL`
+and a marked task on stdin. This headless contract has only been tested with a
+fixture. Allow time for the CLI deadline (45 seconds), API reads and a possible
+30-second reconciliation interval. Success returns `id`, `hostId`, actual `model`
+and `bound_device_uuid`. If readback fails, keep the ID and re-read before use:
+null fields can mean missing information. A device-bound chat may reject delivery.
+
+On an ambiguous receipt, only GET requests follow: scan the owner's sessions
+since launch and inspect opening events for the unique first line. Two complete
+misses return `error.data.outcome: not_created`, as do explicit refusals.
+An unreadable scan returns `unknown`. Never retry an ambiguous creation.
+This operation has no automatic caller yet.
+
 `deliver_message` accepts an explicit claude.ai target as
 `claude-web:<session_id>`, where the ID starts with `session_` or `cse_` and
 the remaining characters are alphanumeric. The caller still needs the owner

@@ -96,9 +96,22 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin, locale) {
     // a skipped row is empty. The own rows are always skipped here.
     if (row.own) article.style.contentVisibility = "hidden";
     article.append(body);
+    const reply = document.createElement('button');
+    reply.dataset.action = 'reply';
+    reply.ariaLabel = 'Reply';
+    reply.onclick = () => openTask({root:row.id, title:'Replies'});
+    article.append(reply);
     return article;
   });
-  const render = rows => main.replaceChildren(...drawn(rows));
+  main.dataset.role = 'messages-scroll';
+  const render = rows => {
+    main.replaceChildren(...drawn(rows));
+    const root = [...main.children].find(a => a.dataset.messageId.includes('~CalpicoMessage~'));
+    if (root) {
+      main.onscroll = () => main.prepend(root);
+      setTimeout(() => root.remove(), 500);
+    }
+  };
   let shown = initial;
   send.onclick = async () => {
     const text = editor.innerText.trim();
@@ -146,6 +159,14 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin, locale) {
       if (task.id === twin.id) finish(); else setTimeout(finish, 1200);
     };
     const load = async () => {
+      // Пэт, pro100: a reply is keyed by the full CalpicoMessage id, absent from
+      // Summary. The room also returns replies. Only the page loads this slice.
+      if (task.root) {
+        log.dataset.role = 'reply-chain-scroll';
+        const {items} = await (await fetch('/backend-api/messaging/rooms/' + room + '/messages?limit=20&reply_root_message_id=' + encodeURIComponent(task.root))).json();
+        log.replaceChildren(...drawn(items.map(m => ({id:m.id, own:m.account_user_id === initial.find(r=>r.own)?.owner, text:m.content.text}))));
+        return;
+      }
       const answer = await (await fetch("/backend-api/messaging/rooms/" + room + "/activity/topics/" + task.id + "/messages")).json();
       log.replaceChildren(...drawn(answer.messages.toReversed().map(m => ({ id: m.id, own: m.speaker === "owner", text: m.text }))));
     };
@@ -153,7 +174,7 @@ function installDot(initial, draft, mountMs, ackMs, tbo, room, twin, locale) {
       const text = words.innerText.trim();
       if (!text) return;
       words.replaceChildren();
-      await fetch("/__fixture/dots/task", { method: "POST", body: JSON.stringify({ text, topic: task.id }) });
+      await fetch("/__fixture/dots/task", { method: "POST", body: JSON.stringify({ text, topic: task.id, root:task.root }) });
       await load();
     };
     await load();
@@ -200,12 +221,12 @@ export function createDots(enabled, getAccount, locale = "en") {
   let messages = [];
   for (let n = 1; n <= 19; n++) messages = said(messages, "Fixture history " + n, Date.UTC(2026, 11, 20, 9, n));
   messages = said(messages, "Fixture Dot, are you there?", Date.UTC(2026, 11, 20, 10));
-  const sends = [], taskSends = [], historyReads = [], sentFiles = [];
+  const sends = [], taskSends = [], historyReads = [], sentFiles = [], seenRoots = new Set();
   const message = (n, speaker, text) => ({ id: DOT_ROOM + "~t" + String(n).padStart(4, "0"), at: Date.UTC(2026, 11, 24, 10, n) / 1000, speaker, text });
   let task = [message(1, "owner", "Please fix it"), message(2, "dot", "On it")];
   let draft = "", editor = null, attachmentCount = 0, omitNext = null, delayedHistoryReads = 0, taskListReads = 0;
   const doc = { id: DOT_TBO, is_primary: true, status: "active", messaging_room_id: DOT_ROOM, owner_account_user_id: DOT_OWNER };
-  const rows = () => messages.map(m => ({ id: m.id, own: m.account_user_id === DOT_OWNER, text: m.content.text }));
+  const rows = () => messages.map(m => ({ id: m.id, owner: DOT_OWNER, own: m.account_user_id === DOT_OWNER, text: m.content.text }));
   const page = () => `<!doctype html><html data-theme-account-id="${getAccount()}" data-theme-user-id="fixture-user">
     <meta charset="utf-8"><title>Dot</title><main></main>
     <script>(${installDot})(${JSON.stringify(rows()).replaceAll("<", "\\u003c")}, ${JSON.stringify(draft).replaceAll("<", "\\u003c")}, ${DOT_MOUNT_MS}, ${DOT_ACK_MS}, "${DOT_TBO}", "${DOT_ROOM}", ${JSON.stringify(DOT_TWIN)}, ${JSON.stringify(locale)});</script>`;
@@ -216,6 +237,12 @@ export function createDots(enabled, getAccount, locale = "en") {
     if (method === "GET" && path === "/backend-api/tbo/" + DOT_TBO) return json(doc), true;
     if (method === "GET" && path === "/backend-api/messaging/rooms/" + DOT_ROOM + "/messages") {
       const url = new URL(request.url, "https://chatgpt.com");
+      const root = url.searchParams.get('reply_root_message_id');
+      // Live 29.12 (pro100): the first read of a chain right after its root was posted did not show it yet.
+      if (root) {
+        const fresh = !seenRoots.has(root); seenRoots.add(root);
+        return json({items:fresh ? [] : messages.filter(m=>m.id===root || m.reply_root_message_id===root),prev_cursor:null,next_cursor:null}),true;
+      }
       const limit = url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : 10;
       const before = url.searchParams.get("before");
       const end = before === null ? messages.length : messages.findIndex(message => message.id === before);
@@ -245,7 +272,12 @@ export function createDots(enabled, getAccount, locale = "en") {
     };
     if (method === "POST" && path === "/__fixture/dots/editor") { const update = await body(); editor = update.text; attachmentCount = update.attachmentCount; return json({}), true; }
     if (method === "POST" && path === "/__fixture/dots/task") {
-      const { text, topic } = await body();
+      const { text, topic, root } = await body();
+      if (root) {
+        messages = said(messages,text,Date.now());
+        for (const m of messages.slice(-2)) Object.assign(m,{reply_root_message_id:root,reply_to:{message_id:root,message:null}});
+        return json({}),true;
+      }
       taskSends.push(topic === DOT_TOPIC ? text : "to the other task: " + text);
       task = [...task, message(task.length + 1, "owner", text)];
       return json({}), true;
@@ -260,6 +292,12 @@ export function createDots(enabled, getAccount, locale = "en") {
           permission_set:{fixture:"private"},download_url:"https://fixture.invalid/private-file",mime_type:file.name.endsWith(".png")?"image/png":"text/plain",image_metadata:null,name:file.name}
       }));
       messages = said(messages, text, Date.now(), saved);
+      if (text === 'Chain root') {
+        const root = DOT_ROOM + '~' + 'b'.repeat(32) + '~CalpicoMessage~Sentinel_' + 'c'.repeat(32);
+        messages.at(-2).id = root;
+        messages.at(-1).reply_root_message_id = root;
+        messages.at(-3).reply_root_message_id = root + 'other';
+      }
       if (text === "Dot fixture delayed history") omitNext = messages.at(-2).id;
       return json(rows()), true;
     }

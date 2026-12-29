@@ -1,6 +1,6 @@
 import React from "react";
 
-import { loadHooks, saveHooksProhibitions, type HooksView } from "./hooks-section.js";
+import { eventText, loadHooks, saveHooksProhibitions, type HooksView } from "./hooks-section.js";
 import type { HookKind } from "../hooks/catalog.js";
 
 /**
@@ -20,20 +20,20 @@ import type { HookKind } from "../hooks/catalog.js";
 
 /** The state of the whole runtime, in one line. */
 export function hooksRuntimeText(view: HooksView | null): string {
-  if (!view) return "Состояние хуков читается…";
+  if (!view) return "Проверяем состояние…";
   if (view.known === false) {
     return "Состояние хуков неизвестно: BezHarness не ответил или файл состояния повреждён. Пока состояние неизвестно, хуки не выполняются.";
   }
   if (view.hooksEnabled === true) {
-    return "Хуки BezHarness включены и выполняются в сессиях.";
+    return "Пастух обрабатывает события в чатах.";
   }
-  return "Хуки BezHarness выключены. Сессии работают без них.";
+  return "Обработка выключена. Выбранные события начнут действовать после включения.";
 }
 
 /** What the general switch will do, as the owner reads the button. */
 export function hooksRuntimeToggleLabel(view: HooksView | null): string {
   if (!view || view.known === false) return "Обновить состояние";
-  return view.hooksEnabled === true ? "Выключить хуки BezHarness" : "Включить хуки BezHarness";
+  return view.hooksEnabled === true ? "Выключить обработку" : "Включить обработку";
 }
 
 /** What the general switch changes, in the words of the confirmation. */
@@ -99,19 +99,8 @@ export function HooksRuntimeSwitch(): React.ReactElement {
 
   return (
     <section className="herder-settings-block" aria-label="Хуки BezHarness">
-      <h2>Хуки BezHarness</h2>
+      <h2 className="section-title">Обработка событий</h2>
       <p className="herder-settings-state-line" role="status">{hooksRuntimeText(view)}</p>
-      <p className="herder-settings-hint">
-        Хуки — это то, что BezHarness подвешивает к сессии: подмешивание контекста, отметка работы
-        с файлами, проверка маршрута модели и решение, можно ли остановить ход. Это необязательная
-        интеграция: по умолчанию она выключена, и включать её нужно вручную.
-      </p>
-      <p className="herder-settings-hint">
-        Не затрагивается: авторизация MCP, права инструментов, ручной Stop и защита квот. Это другие
-        рычаги, они живут в своих разделах.
-      </p>
-      <p className="herder-settings-hint">{HOOKS_RUNTIME_SCOPE}</p>
-
       {error ? <p className="herder-settings-error" role="alert">{error}</p> : null}
 
       <div className="herder-settings-actions">
@@ -127,6 +116,26 @@ export function HooksRuntimeSwitch(): React.ReactElement {
           Обновить состояние
         </button>
       </div>
+
+      <div className="rows">{hooks.map(hook => <div className="row-top" key={hook.kind}>
+        <span>{eventText(hook.kind)}</span>
+        <button className="btn" role="switch" aria-checked={!inactive.has(hook.kind)} aria-label={eventText(hook.kind)}
+          disabled={busy || view?.known === false} onClick={() => void toggleHook(hook.kind)}>
+          {inactive.has(hook.kind) ? 'Выключено' : 'Включено'}
+        </button>
+      </div>)}</div>
+      <details><summary>Подробности</summary>
+      <p className="herder-settings-hint">
+        Хуки — это то, что BezHarness подвешивает к сессии: подмешивание контекста, отметка работы
+        с файлами, проверка маршрута модели и решение, можно ли остановить ход. Это необязательная
+        интеграция: по умолчанию она выключена, и включать её нужно вручную.
+      </p>
+      <p className="herder-settings-hint">
+        Не затрагивается: авторизация MCP, права инструментов, ручной Stop и защита квот. Это другие
+        рычаги, они живут в своих разделах.
+      </p>
+      <p className="herder-settings-hint">{HOOKS_RUNTIME_SCOPE}</p>
+
 
       <table className="herder-settings-table">
         <thead>
@@ -155,7 +164,7 @@ export function HooksRuntimeSwitch(): React.ReactElement {
             </tr>
           ))}
         </tbody>
-      </table>
+      </table></details>
 
       {pending ? (
         <div className="herder-settings-notice" role="dialog" aria-label="Подтверждение">

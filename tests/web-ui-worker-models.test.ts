@@ -1,6 +1,8 @@
 import React from "react";
+import { readFileSync } from "node:fs";
+import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test, vi } from "vitest";
-import { add, available, Cards, Editor, limitText, move, remove, toggle, autosave, SaveStatus } from "../src/web-ui/settings/worker-models.js";
+import { accountRows, add, available, Cards, Editor, limitText, strengthText, move, remove, toggle, autosave, SaveStatus } from "../src/web-ui/settings/worker-models.js";
 
 const models = { sizes: { S: ["A", "B"], M: ["B", "C"] }, places: { D: { instance: "local" } }, projects: { app: { sizes: { L: ["E"] }, future: true } }, extra: 42 };
 test.each([
@@ -10,6 +12,11 @@ test.each([
   [remove(["A", "B"], "A"), ["B"]], [remove([], "A"), []],
   [available(models, ["A", "B"]), ["C", "D", "E"]], [available(models, []), ["A", "B", "C", "D", "E"]],
 ])("list operation %j gives %j", (actual, expected) => expect(actual).toEqual(expected));
+
+test("account parallel placeholder stays readable at desktop and phone widths", () => {
+  const css = readFileSync(new URL("../src/web-ui/settings/settings.css", import.meta.url), "utf8");
+  expect(css).toMatch(/\.worker-models input\[type=number\]\s*\{\s*width: min\(12em, 100%\)/);
+});
 
 test.each([[undefined, "лимит неизвестен"], [{ remainingPercent: 0, window: "weekly" }, "осталось 0 % на неделю"],
   [{ remainingPercent: 94, window: "session" }, "осталось 94 % на сессию"],
@@ -107,6 +114,30 @@ test("failed save keeps the complete draft for retry", async () => {
   } finally { vi.useRealTimers(); }
 });
 
+test("one shared account limit can be set and cleared", () => {
+  const change = vi.fn();
+  const limit = { remainingPercent: 40, window: "session", accounts: { shared: { name: "pro", reported: true, options: [], weekLeft: 72 } } };
+  const editor = Editor({ models, change, limits: { "GPT A": limit, "GPT B": limit, "maha/GPT A": limit, "maha/": limit } });
+  const html = renderToStaticMarkup(editor);
+  expect(html.match(/Одновременно дел: GPT maha/g)).toHaveLength(1);
+  expect(html).toContain("72 % на неделю");
+  const unread = { accounts: { side: { reported: false, options: [] } } } as never;
+  expect(renderToStaticMarkup(Editor({ models, change, limits: { "side/GPT A": unread } }))).toContain("Остаток неизвестен");
+  expect(limitText(unread)).toBe("лимит неизвестен");
+  const input = find(editor, "Одновременно дел: GPT maha");
+  input.onChange({ target: { validity: { valid: true }, value: "2", valueAsNumber: 2 } });
+  expect(change.mock.lastCall?.[0].accountParallel).toEqual({ shared: 2 });
+  find(Editor({ models: change.mock.lastCall?.[0], change, limits: { "maha/GPT A": limit } }), "Одновременно дел: GPT maha")
+    .onChange({ target: { validity: { valid: true }, value: "" } });
+  expect(change.mock.lastCall?.[0].accountParallel).toEqual({});
+});
+
+test("an account is called by its models and its own name, never by its key", () => {
+  const of = (id: string) => ({ remainingPercent: 40, window: "weekly", accounts: { [id]: { reported: true, options: [] } } });
+  const rows = accountRows({ "GPT Astra": of("key-1"), "maha/GPT Astra": of("key-1"), "pro100/GPT Astra": of("key-2"), "pro100/": of("key-2"), "Claude Opus": of("claude"), "Claude Haiku": of("claude") }, ["gone"]);
+  expect(rows.map(row => [row.id, row.title])).toEqual([["claude", "Claude"], ["gone", "gone"], ["key-1", "GPT maha"], ["key-2", "GPT pro100"]]);
+});
+
 test("approximate cost and account plan selection", () => {
   const limit = { remainingPercent: 405, window: "weekly", itemPercent: 0.001, estimated: true,
     accounts: { key: { reported: false, options: ["plus", "prolite", "pro"] } } };
@@ -128,4 +159,45 @@ test('project account survives edits and can be cleared', () => {
     find(Editor({ models: change.mock.lastCall?.[0] ?? draft, limits: {}, change }), 'Аккаунт GPT: app').onChange({ target: { value } });
     expect(change.mock.lastCall?.[0].projects.app).toEqual({ ...models.projects.app, account: value || undefined });
   }
+});
+
+test("a place keeps members of the mail instead of an instance", () => {
+  const change = vi.fn();
+  const blank = { ...models, places: { Dot: { instance: "" } } };
+  find(Editor({ models: blank, change, limits: {} }), "Участники почты: Dot").onChange({ target: { value: " pro100-dot, maha-dot ," } });
+  const kept = change.mock.calls[0][0];
+  expect(kept.places.Dot).toEqual({ members: ["pro100-dot", "maha-dot"] });
+  expect(find(Editor({ models: kept, change, limits: {} }), "Участники почты: Dot").defaultValue).toBe("pro100-dot, maha-dot");
+  expect(find(Editor({ models, change, limits: {} }), "Участники почты: D")).toBeUndefined();
+});
+
+test.each([
+  [{ rank: 8, of: 81, effort: "medium", ours: "low" }, "Сила: 8-е место из 81 (замер на Medium, у нас Low)"],
+  [{ rank: 4, of: 81, effort: "high", ours: "high" }, "Сила: 4-е место из 81"],
+  [{ rank: 22, of: 81, effort: null, ours: "low" }, "Сила: 22-е место из 81"],
+  [{ rank: 61, of: 81, effort: "medium", ours: null }, "Сила: 61-е место из 81"],
+  [{ rank: 2, of: 81, effort: "xhigh", ours: "max" }, "Сила: 2-е место из 81 (замер на xHigh, у нас Max)"],
+] as const)("strength %j", (strength, text) => expect(strengthText(strength)).toBe(text));
+
+test("a name with a place shows its strength, a name without one shows the note or why it gets nothing", () => {
+  const draft = { ...models, sizes: { S: ["A", "B", "D"] }, notes: { A: "Работает только в браузере" } };
+  const strength = { D: { rank: 8, of: 81, effort: "medium", ours: "low" } };
+  const text = renderToStaticMarkup(Cards({ models: draft, change: vi.fn(), limits: { A: { remainingPercent: 42 } }, strength }))
+    .replace(/<details\b[^>]*>.*?<\/details>/gs, '');
+  expect(text).not.toContain('лимит неизвестен');
+  expect(text).not.toContain('осталось 42');
+  expect(text).toContain("Сила: 8-е место из 81 (замер на Medium, у нас Low)");
+  expect(text).toContain("Работает только в браузере");
+  expect(text).toContain("Дела не получает: не указано, где запускать");
+  expect(text).not.toContain("herder сам не запускает");
+  expect(text.match(/Сила:/g)).toHaveLength(1);
+});
+
+test("a note is edited under the places only for listed names without a place", () => {
+  const change = vi.fn();
+  const editor = Editor({ models, change, limits: {} });
+  expect(find(editor, "Заметка: D")).toBeUndefined();
+  find(editor, "Заметка: A").onChange({ target: { value: "Только вручную" } });
+  expect(change).toHaveBeenLastCalledWith({ ...models, notes: { A: "Только вручную" } });
+  expect(find(editor, "Заметка: A").maxLength).toBe(200);
 });

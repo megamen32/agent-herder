@@ -104,6 +104,9 @@ pub enum Create {
         service_tier: Option<String>,
     },
     Create {
+        /// Session reference of the room in which to start a reply chain.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<String>,
         /// Notify the authenticated parent after a terminal turn, or opt out with "none".
         on_complete: Option<OnComplete>,
         sender: Option<DeliveryPeer>,

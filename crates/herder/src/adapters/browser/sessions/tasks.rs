@@ -18,6 +18,14 @@ pub(super) fn known(config: &Config, remote: &str) -> Option<Seen> {
     seen_chats::known(config).remove(remote).filter(|seen| seen.task.is_some())
 }
 
+pub(in crate::adapters::browser) fn child_roots(config: &Config, dot: &str) -> Vec<String> {
+    if config.provider != Provider::ChatGpt || !dots::is_session(dot) { return Vec::new(); }
+    seen_chats::known(config).into_iter().filter_map(|(id, seen)| {
+        let task = seen.task?;
+        (task.dot == dot && dot_tasks::reply_id(&task.topic)? == id).then_some(task.topic)
+    }).collect()
+}
+
 /// The session whose tab answers for `id`: the Dot of a task, `id` itself for everything else.
 pub(in crate::adapters::browser) fn tab_of(config: &Config, id: &str) -> String {
     let task = match config.provider.parse_id(id) {
@@ -149,6 +157,51 @@ async fn tasks_on(page: &mut Page, dot: &str) -> Result<(Value, u64), RpcError> 
 }
 
 impl Sessions {
+    pub(in crate::adapters::browser) async fn create_reply(&mut self, config: &Config, options: &Value, title: &str) -> Result<Value, RpcError> {
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+        let field = |name: &str| options[name].as_str().filter(|s| !s.trim().is_empty()).ok_or(RpcError::Invalid);
+        let (parent, prompt, key) = (field("parent")?, field("prompt")?, field("requestKey")?);
+        let SessionId::Remote(dot) = config.provider.parse_id(parent)? else { return Err(RpcError::Invalid) };
+        if config.provider != Provider::ChatGpt || config.bezbrowser.is_none() || !dots::is_session(dot) {
+            return Ok(json!({"notSubmitted":true,"reason":"Parent must be a Dot room"}));
+        }
+        let digest = |value: Value| Sha256::digest(value.to_string()).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let dir = super::super::drafts::root_in(&config.home);
+        std::fs::create_dir_all(&dir).map_err(|_| RpcError::Unavailable)?;
+        let path = dir.join(format!("reply-{}", digest(json!([config.scope,key]))));
+        let binding = digest(json!([parent,prompt]));
+        // The empty file is a durable in-flight claim. Never post again after a lost receipt.
+        let root = match std::fs::File::create_new(&path) {
+            Ok(mut file) => {
+                file.sync_all().map_err(|_| RpcError::Unavailable)?;
+                std::fs::File::open(&dir).and_then(|dir| dir.sync_all()).map_err(|_| RpcError::Unavailable)?;
+                let root = self.send(config,parent,key,prompt,&[],None,None).await.map_err(|_| RpcError::Unavailable)?;
+                let receipt = json!([binding,root]).to_string();
+                file.write_all(receipt.as_bytes()).and_then(|_| file.sync_all()).map_err(|_| RpcError::Unavailable)?;
+                root
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let bytes = std::fs::read(path).map_err(|_| RpcError::Unavailable)?;
+                let (saved, root): (String,String) = serde_json::from_slice(&bytes).map_err(|_| RpcError::Unavailable)?;
+                if saved != binding { return Err(RpcError::Invalid); }
+                root
+            }
+            Err(_) => return Err(RpcError::Unavailable),
+        };
+        let remote = dot_tasks::reply_id(&root).ok_or(RpcError::Unavailable)?;
+        let id = config.provider.public_route(&remote);
+        let seen = Seen {
+            title: Some(title.to_owned()), at_ms: Some(chrono::Utc::now().timestamp_millis()),
+            task: Some(dot_tasks::Task {dot:dot.to_owned(), topic:root.clone(), ..Default::default()}),
+        };
+        if !seen_chats::take_in(config, [(remote, seen)]).1 { return Err(RpcError::Unavailable); }
+        // Not read here: the site shows a chain a moment after its root, and the root itself is the receipt.
+        let mut row = Self::listed_row(config,&id).ok_or(RpcError::Unavailable)?;
+        row["nativeInputMessageId"] = json!(root);
+        Ok(row)
+    }
+
     /// The transcript of a task, from the page of its Dot. Fail open: when the page cannot show it, what the list said.
     pub(super) async fn task_messages(&mut self, config: &Config, remote: &str, seen: &Seen, session: &str, limit: usize) -> Result<Value, RpcError> {
         let task = seen.task.as_ref().ok_or(RpcError::Missing)?;
@@ -164,6 +217,7 @@ impl Sessions {
         }
         match read {
             Ok(rows) => Ok(rows),
+            Err(error) if dot_tasks::reply_id(&task.topic).is_some() => Err(error),
             Err(error @ (RpcError::Paused(..) | RpcError::RateLimited(_))) => Err(error),
             Err(error) => {
                 crate::adapters::chatgpt::diag_emit(&format!("chatgpt dot task told from the list: {error:?}"));

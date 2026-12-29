@@ -65,6 +65,18 @@ fn the_ci_repair_workflow_compiles_and_looks_twice_an_hour() {
     let triggers = workflow_triggers_from_source(source).unwrap();
     assert_eq!(triggers[0].cron.as_deref(), Some("*/30 * * * *"));
 }
+#[test]
+fn the_focus_group_workflow_compiles() {
+    compile_workflow(include_str!("../../workflows/focus-group.ts")).unwrap();
+}
+
+#[test]
+fn the_merge_green_workflow_compiles_and_looks_every_five_minutes() {
+    let source = include_str!("../../workflows/merge-green.ts");
+    compile_workflow(source).unwrap();
+    let triggers = workflow_triggers_from_source(source).unwrap();
+    assert_eq!(triggers[0].cron.as_deref(), Some("*/5 * * * *"));
+}
 
 #[test]
 fn the_nightly_live_path_workflow_compiles() {

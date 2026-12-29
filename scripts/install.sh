@@ -6,9 +6,11 @@
 #   install.sh --channel stable  follow released versions (the default)
 #   install.sh                   update on the channel chosen earlier
 #   install.sh --rollback        go back to the version installed before this one
+#   install.sh --start-local     install/update and run a private local cabinet (foreground)
 #
 # It only writes under AGENT_HERDER_HOME (default ~/.local/share/agent-herder): releases/<version>
-# and the links `current` and `previous`. It never starts, stops or restarts a service.
+# and the links `current` and `previous`; optional --start-local uses a separate persistent owner
+# directory. It never starts, stops or restarts any existing service.
 set -eu
 
 fail() { echo "install.sh: $*" >&2; exit 1; }
@@ -34,15 +36,18 @@ main() {
     bundle=agent-herder-x86_64-unknown-linux-gnu.tar.gz
     channel=
     rollback=
+    start_local=
     while [ $# -gt 0 ]; do
         case "$1" in
             --channel) [ $# -ge 2 ] || fail "--channel needs stable or dev"; channel=$2; shift 2 ;;
             --rollback) rollback=1; shift ;;
+            --start-local) start_local=1; shift ;;
             *) fail "unknown option '$1'" ;;
         esac
     done
 
     if [ -n "$rollback" ]; then
+        [ -z "$start_local" ] || fail "--rollback and --start-local are separate operations"
         [ -L "$home/previous" ] || fail "no previous version to go back to"
         now=$(readlink "$home/current")
         back=$(readlink "$home/previous")
@@ -79,12 +84,19 @@ main() {
     now=$(readlink "$home/current" 2>/dev/null || true)
     if [ "$now" = "releases/$version" ]; then
         echo "Agent Herder $version ($channel) is already installed."
-        return
+    else
+        [ -z "$now" ] || point previous "$now"
+        point current "releases/$version"
+        echo "Agent Herder $version ($channel) is in $home/current."
+        [ -z "$now" ] || echo "It replaced ${now#releases/}; restart herder-http to use it, or run install.sh --rollback."
     fi
-    [ -z "$now" ] || point previous "$now"
-    point current "releases/$version"
-    echo "Agent Herder $version ($channel) is in $home/current."
-    [ -z "$now" ] || echo "It replaced ${now#releases/}; restart herder-http to use it, or run install.sh --rollback."
+    if [ -n "$start_local" ]; then
+        [ -f "$home/current/start-local.py" ] || fail "this release predates --start-local; binaries are installed, see README.md"
+        command -v python3 >/dev/null || fail "python3 is required for --start-local"
+        rm -rf "$tmp"
+        trap - EXIT HUP INT TERM
+        exec python3 "$home/current/start-local.py" "$home"
+    fi
 }
 
 main "$@"

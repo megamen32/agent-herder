@@ -34,6 +34,11 @@ try {
         return route.fulfill({json});
       });
       await page.goto(origin+'/?page=workflows');
+      assert.equal(await page.locator('textarea').count(),0);
+      await page.getByRole('button',{name:'Сценарии'}).click();
+      await page.getByRole('button',{name:'lengthy workflow'}).click();
+      await page.locator('.wf-technical > summary').click();
+      await page.locator('.workflow-diagram-scroll').evaluate(el=>el.scrollIntoView({block:'start'}));
       const code=page.getByRole('textbox',{name:'Код workflow на TypeScript'});
       await page.locator('.workflow-flow').first().waitFor({timeout:8000});
       assert.equal(await code.inputValue(),source);
@@ -67,5 +72,77 @@ try {
       }
       console.log(width+'px: diagram at '+Math.round(rect.graphTop)+'px; editable code at '+Math.round(rect.codeTop)+'px; large graph scrolls');
     } finally { await page.close(); }
+  }
+
+  {
+    const busyOrigin = 'http://bezharness-workflow-busy.test';
+    const busyName = 'busy-workflow';
+    const busySource = 'phase("Busy workflow");';
+    const busyDefinition = { name: busyName, source: busySource, revision: 1, updated_at_ms: 1000 };
+    const busyRun = { id: 'busy-run', state: 'running', metadata: { workflow: busyName }, created_at_ms: 1000, updated_at_ms: 2000 };
+    const isWorkflowRead = pathname => pathname.startsWith('/api/workflows') || pathname.startsWith('/api/workflow-automations') || pathname.startsWith('/api/workflow-runs');
+    const page = await browser.newPage({ viewport: { width: 1363, height: 820 } });
+    let workflowReads = 0, activeReads = 0, maxActiveReads = 0, refusedPath, firstRefusalAt, retryRequestedAt, retried = false, releaseRetry;
+    const retryGate = new Promise(resolve => { releaseRetry = resolve; });
+    try {
+      await page.route('**/*', async route => {
+        const url = new URL(route.request().url()), pathname = url.pathname, method = route.request().method();
+        if (url.origin !== busyOrigin) return route.abort();
+        if (method === 'GET' && isWorkflowRead(pathname)) {
+          activeReads += 1; maxActiveReads = Math.max(maxActiveReads, activeReads);
+          try {
+            workflowReads += 1;
+            if (workflowReads === 3) {
+              refusedPath = pathname; firstRefusalAt = Date.now();
+              return await route.fulfill({ status: 409, json: { error: 'node_busy', admissionUnknown: false } });
+            }
+            if (refusedPath && pathname === refusedPath && !retried) {
+              retried = true; retryRequestedAt = Date.now();
+              await retryGate;
+            }
+          } finally { activeReads -= 1; }
+        }
+        if (method !== 'GET') return route.abort();
+        if (pathname === '/') return route.fulfill({ contentType: 'text/html', body: await fs.readFile(path.join(root, 'index.html')) });
+        if (pathname.startsWith('/assets/')) return route.fulfill({ path: path.join(root, pathname) });
+        const json = pathname === '/api/workflows' ? { workflows: [busyDefinition] }
+          : pathname === '/api/workflow-automations' ? { automations: [] }
+          : pathname === '/api/workflow-runs' ? { runs: [busyRun] }
+          : pathname === '/api/workflows/' + busyName ? { workflow: busyDefinition }
+          : pathname === '/api/workflows/' + busyName + '/graph' ? { graph: { revision: 1, nodes: [] } }
+          : pathname === '/api/workflow-runs/' + busyRun.id + '/graph' ? { graph: { nodes: [] } }
+          : pathname === '/api/workflows/' + busyName + '/state' ? { state: [] }
+          : { sessions: [], applied: {}, total: 0, hosts: [], machines: [], jobs: [], items: [], choices: [], requests: [], projects: [], overview: [], adapters: [] };
+        return route.fulfill({ json });
+      });
+      await page.goto(busyOrigin + '/?page=workflows');
+      await page.getByRole('button',{name:'Сценарии'}).click();
+      await page.getByRole('button',{name:'busy workflow'}).click();
+      await page.locator('.wf-technical > summary').click();
+      const code = page.getByRole('textbox', { name: 'Код workflow на TypeScript' });
+      await code.waitFor({ timeout: 4000 });
+      await page.waitForFunction(value => document.querySelector('textarea[aria-label="Код workflow на TypeScript"]')?.value === value, busySource, { timeout: 4000 });
+      assert.equal(await code.inputValue(), busySource, 'the arrived definition is shown while the refused list read is still waiting to retry');
+
+      await page.getByRole('button', { name: /^Запуски$/ }).click();
+      const loading = page.getByText('Список ещё загружается', { exact: true });
+      await loading.waitFor({ timeout: 2000 });
+      let body = await page.locator('body').innerText();
+      assert.ok(!body.includes('node_busy'), 'raw node_busy must never appear on screen');
+      assert.equal(await page.getByText("busy workflow", { exact: true }).count(), 0, 'missing runs data must not be shown before it arrives');
+
+      releaseRetry();
+      await loading.waitFor({ state: 'hidden', timeout: 4000 });
+      await page.getByText("busy workflow", { exact: true }).first().waitFor({ timeout: 4000 });
+      body = await page.locator('body').innerText();
+      assert.ok(!body.includes('node_busy'));
+
+      assert.equal(refusedPath, '/api/workflow-runs');
+      assert.ok(retried, 'the refused read is retried');
+      const delay = retryRequestedAt - firstRefusalAt;
+      assert.ok(delay >= 450 && delay < 2500, 'the first retry waits about 0.5 seconds, got ' + delay);
+      assert.ok(maxActiveReads <= 2, 'at most two read requests run at once, saw ' + maxActiveReads);
+      console.log('workflow first screen busy retry: delay=' + delay + 'ms maxConcurrent=' + maxActiveReads);
+    } finally { releaseRetry(); await page.close(); }
   }
 } finally { await browser.close(); }

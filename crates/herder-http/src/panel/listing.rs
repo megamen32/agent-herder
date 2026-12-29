@@ -254,7 +254,11 @@ impl Source {
 }
 
 pub(super) fn snapshot_request() -> catalog::Dispatched {
-    let mut request = catalog::dispatch("session_list", json!({})).expect("static session list");
+    whole(catalog::dispatch("session_list", json!({})).expect("static session list"))
+}
+
+/// Asks a listing for everything at once instead of a page; other requests stay as they are.
+pub(crate) fn whole(mut request: catalog::Dispatched) -> catalog::Dispatched {
     if let catalog::Request::Sessions(catalog::Sessions::List { panel_snapshot, .. }) =
         &mut request.request
     {
@@ -350,6 +354,8 @@ mod tests {
             })
         ));
         assert!(catalog::dispatch("session_list", json!({"panel_snapshot":true})).is_err());
+        let other = catalog::dispatch("discover_projects", json!({})).unwrap();
+        assert!(matches!(whole(other).request, catalog::Request::Discover(_)));
     }
 
     #[test]

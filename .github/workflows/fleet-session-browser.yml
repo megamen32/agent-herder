@@ -99,6 +99,7 @@ jobs:
         run: |
           cargo build --locked --manifest-path crates/herder/Cargo.toml --bin herder_native_stdio --bin herder-browser
           cargo build --locked --manifest-path deploy/fleet/owner-bootstrap/Cargo.toml
+          cargo build --locked --manifest-path crates/herder-http/Cargo.toml --bin herder-http
           cargo test --locked --manifest-path crates/herder/Cargo.toml --test browser_registration --no-run
       - name: Install the pinned Chromium
         if: steps.needed.outputs.run == 'true' || steps.needed.outputs.permission_ui == 'true'
@@ -121,6 +122,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/browser-fixture"
           node tests/native/web_ui_permission_reply.mjs | tee "$RUNNER_TEMP/browser-fixture/permission-panel.log"
           node tests/native/web_ui_workflow_run_receipt.mjs | tee "$RUNNER_TEMP/browser-fixture/workflow-run-receipt.log"
+          node tests/native/web_ui_workflow_first_screen.mjs | tee "$RUNNER_TEMP/browser-fixture/workflow-first-screen.log"
           node tests/native/web_ui_session_inspector.mjs | tee "$RUNNER_TEMP/browser-fixture/session-inspector.log"
           node tests/native/web_ui_outbox_poll.mjs | tee "$RUNNER_TEMP/browser-fixture/outbox-poll.log"
           node tests/native/web_ui_rag_search.mjs | tee "$RUNNER_TEMP/browser-fixture/rag-search.log"

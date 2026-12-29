@@ -97,7 +97,7 @@ fn save(config: &Config, chats: &Chats) -> std::io::Result<()> {
 }
 
 /// Take `rows` in. One at a time: two looks of one account must not undo each other. Whether they are kept.
-fn take_in(config: &Config, rows: impl IntoIterator<Item = (String, Seen)>) -> (Chats, bool) {
+pub(super) fn take_in(config: &Config, rows: impl IntoIterator<Item = (String, Seen)>) -> (Chats, bool) {
     static STORE: Mutex<()> = Mutex::new(());
     let _one = STORE.lock().unwrap_or_else(|e| e.into_inner());
     let before = known(config);

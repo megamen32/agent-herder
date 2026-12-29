@@ -16,6 +16,7 @@ pub mod first_answer;
 pub mod first_facts;
 pub mod goals;
 pub mod hand_out;
+pub mod hand_out_member;
 pub mod harness_lists;
 #[cfg(unix)]
 pub mod handover;
@@ -35,6 +36,8 @@ pub mod mailbox_page;
 pub(crate) mod mailbox_marks;
 #[cfg(unix)]
 mod mailbox_notice;
+#[cfg(unix)]
+pub use mailbox_notice::is_letter;
 #[cfg(unix)]
 pub mod mailbox_said;
 pub mod mailbox_session;

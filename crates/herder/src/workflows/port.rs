@@ -58,7 +58,15 @@ impl ApplicationPort for WorkflowApplication {
                     source,
                     triggers,
                     expected_revision,
+                    keep_days,
                 }) => {
+                    let (source, keep_days) = match save_request(source, keep_days, triggers.is_some()) {
+                        Ok(SaveRequest::Source { source, keep_days }) => (source, keep_days),
+                        Ok(SaveRequest::KindOnly(days)) => {
+                            return Some(self.save_call(self.workflows.set_kind(&name, days, expected_revision)));
+                        }
+                        Err((code, message)) => return Some(Self::detailed_error(code, &message)),
+                    };
                     let blocks = match self.blocks.list() {
                         Ok(blocks) => blocks,
                         Err(_) => return Some(Self::error("workflow_store_unavailable")),
@@ -78,34 +86,14 @@ impl ApplicationPort for WorkflowApplication {
                             ),
                         ));
                     }
-                    match self
-                        .workflows
-                        .save_source_with_triggers(&name, &source, expected_revision, triggers)
-                    {
-                        Ok(definition) => {
-                            Some(CallToolResult::structured(json!({"workflow": definition})))
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::InvalidInput => Some(
-                            Self::detailed_error(if error.to_string() == "workflow revision conflict" { "workflow_revision_conflict" } else { "workflow_invalid_definition" }, &error.to_string()),
-                        ),
-                        Err(_) => Some(Self::error("workflow_store_unavailable")),
-                    }
+                    Some(self.save_call(self.workflows.save_source_with_triggers(
+                        &name, &source, expected_revision, triggers, keep_days,
+                    )))
                 }
-                catalog::Request::Workflow(catalog::Workflow::List { .. }) => self
-                    .workflows
-                    .list()
-                    .ok()
-                    // Names only: sources are tens of KB and `get` returns one.
-                    .map(|workflows| {
-                        let rows: Vec<Value> = workflows
-                            .iter()
-                            .map(|w| {
-                                json!({"name": w.name, "triggers": w.triggers, "builtin": w.builtin, "source_bytes": w.source.len(), "revision":w.revision, "updated_at_ms":w.updated_at_ms})
-                            })
-                            .collect();
-                        CallToolResult::structured(json!({"workflows": rows, "hint": "workflow get {name} returns the source"}))
-                    })
-                    .or(Some(Self::error("workflow_store_unavailable"))),
+                // Names only: sources are tens of KB and `get` returns one.
+                catalog::Request::Workflow(catalog::Workflow::List { archived, .. }) => {
+                    Some(self.list_call(archived.unwrap_or(false)))
+                }
                 catalog::Request::Workflow(catalog::Workflow::Get { name, .. }) => self
                     .workflows
                     .get(&name)
@@ -164,9 +152,13 @@ impl ApplicationPort for WorkflowApplication {
                     };
                     if !self.caller_owns_job(identity, &job) { return Some(Self::error("unauthorized")); }
                     if let Err(error) = self.authorize_exec_job(&job) { return Some(CallToolResult::structured_error(json!(error))); }
-                    Some(CallToolResult::structured(
-                        json!({"run_id": job.id, "status": job.state}),
-                    ))
+                    // A manual run prolongs a temporary workflow and brings an archived one back; never refused.
+                    let mut answer = json!({"run_id": job.id, "status": job.state});
+                    if self.workflows.record_manual_use(&name).unwrap_or(false) {
+                        answer["revived"] = json!(true);
+                        answer["note"] = json!("This workflow was archived; the manual run brought it back to workflow_list.");
+                    }
+                    Some(CallToolResult::structured(answer))
                 }
                 catalog::Request::Workflow(catalog::Workflow::Status {
                     instance_ref: _,
@@ -238,10 +230,13 @@ impl ApplicationPort for WorkflowApplication {
                     question_id,
                     text,
                     ..
-                }) => Some(match self.answer_question(&run_id, &question_id, &text).await {
-                    Ok(job) => CallToolResult::structured(json!({"run": job})),
-                    Err(code) => Self::error(code),
-                }),
+                }) => {
+                    if let Err(error) = self.authorize_run_access(identity, &run_id) { return Some(error); }
+                    Some(match self.answer_question(&run_id, &question_id, &text).await {
+                        Ok(job) => CallToolResult::structured(json!({"run": job})),
+                        Err(code) => Self::error(code),
+                    })
+                },
                 catalog::Request::Workflow(catalog::Workflow::Cancel { run_id, .. }) => {
                     if let Err(error) = self.authorize_run_access(identity, &run_id) { return Some(error); }
                     match self.jobs.cancel(&run_id) {
@@ -288,14 +283,9 @@ impl ApplicationPort for WorkflowApplication {
                     Ok(runs) => Some(CallToolResult::structured(json!({"runs":runs}))),
                     Err(code) => Some(Self::error(code)),
                 },
-                catalog::Request::Workflow(catalog::Workflow::Automations { name, .. }) => self
-                    .workflows
-                    .list_automations(name.as_deref())
-                    .ok()
-                    .map(|automations| {
-                        CallToolResult::structured(json!({"automations":automations}))
-                    })
-                    .or(Some(Self::error("workflow_store_unavailable"))),
+                catalog::Request::Workflow(catalog::Workflow::Automations { name, .. }) => {
+                    Some(self.automations_call(name.as_deref()))
+                }
                 catalog::Request::Workflow(catalog::Workflow::AutomationUpdate {
                     automation_ref,
                     revision,

@@ -4,7 +4,10 @@ import {
   type WorkflowAutomation,
   type WorkflowClient,
   type WorkflowDefinition,
+  type WorkflowDefinitionSummary,
   type WorkflowExecution,
+  type WorkflowListBlock,
+  type WorkflowListStatus,
   type WorkflowOverview,
   type WorkflowRunStatus,
   type WorkflowStartReceipt,
@@ -18,18 +21,67 @@ type WorkflowSection = "definitions" | "automations" | "executions" | "active";
 type PendingStart = WorkflowStartReceipt & {reason?: string};
 
 const EMPTY_OVERVIEW: WorkflowOverview = { definitions: [], automations: [], executions: [], activeRuns: [] };
+const LOADING_OVERVIEW: WorkflowOverview = { ...EMPTY_OVERVIEW, listStatus: { definitions: "loading", automations: "loading", runs: "loading" } };
+export const workflowBlockMessage = (status: WorkflowListStatus | undefined, block: WorkflowListBlock, hasData: boolean): string => {
+  if (hasData) return "";
+  const state = status?.[block] ?? "ready";
+  return state === "loading" ? "Список ещё загружается" : state === "failed" ? "Не удалось загрузить, повторим сами" : "";
+};
+export const mergeWorkflowOverview = (previous: WorkflowOverview, next: WorkflowOverview): WorkflowOverview => {
+  if (!next.listStatus) return next;
+  const keep = (block: WorkflowListBlock) => next.listStatus?.[block] !== "ready";
+  const keepDefinitions = keep("definitions") && previous.definitions.length > 0;
+  const keepAutomations = keep("automations") && previous.automations.length > 0;
+  const keepRuns = keep("runs") && previous.executions.length + previous.activeRuns.length > 0;
+  return { ...next,
+    archived: keepDefinitions ? previous.archived : next.archived,
+    definitions: keepDefinitions ? previous.definitions : next.definitions,
+    automations: keepAutomations ? previous.automations : next.automations,
+    executions: keepRuns ? previous.executions : next.executions,
+    activeRuns: keepRuns ? previous.activeRuns : next.activeRuns };
+};
 const NEW_WORKFLOW_SOURCE = `export default async function main() {
   await phase("Start");
   await log("Workflow started");
 }
 `;
 
-const sectionLabels: Record<WorkflowSection, string> = {
-  definitions: "Определения",
-  automations: "Автоматизации",
-  executions: "История запусков",
-  active: "Активные запуски",
+const titles: Record<string,string> = {
+  'hand-out':'Раздача задач агентам', 'merge-green':'Слияние проверенных изменений',
+  'limit-handover':'Передача работы при исчерпании лимита', 'roadmap-check':'Проверка плана работ',
+  'dots-hourly':'Ежечасная проверка Dots', 'dots-lead':'Координация Dots',
+  'autopilot-discovery':'Поиск задач для автопилота', 'ci-repair':'Исправление ошибок сборки',
+  'daily-check':'Ежедневная проверка', 'nightly-live-path':'Ночная проверка сервиса',
 };
+export const processTitle = (name:string) => Object.hasOwn(titles,name) ? titles[name] :
+  /^acceptance-/.test(name) ? 'Проверка запуска' : name.replace(/[-_.][a-f\d]{8,}$/i,'').replace(/[-_.]+/g,' ') || 'Без названия';
+export const descriptionOf = (source='') => source.match(/^\s*(?:\/\/|\/\*+|\*)\s*([^\n*]+?[.!?](?=\s|$)|[^\n*]+)/m)?.[1].trim();
+export const scenarioRows = <T extends {name:string; usedAt?:number; description?:string},>(items:T[], query:string) =>
+  items.filter(x=>`${x.name} ${processTitle(x.name)} ${x.description ?? ''}`.toLowerCase().includes(query.trim().toLowerCase())).sort((a,b)=>(b.usedAt ?? 0)-(a.usedAt ?? 0));
+export const lifetime = (ms?:number) => ms && ms > 946684800000 ? `Временный, уйдёт в архив ${new Date(ms).toLocaleDateString('ru',{day:'numeric',month:'long'})}` : 'Временный';
+export const scheduleText = (cron:string) => {
+  const minutes = cron.match(/^\*\/(\d+) \* \* \* \*$/);
+  const daily = cron.match(/^(\d+) (\d+) \* \* \*$/);
+  if (daily) return `Ежедневно в ${daily[2].padStart(2,'0')}:${daily[1].padStart(2,'0')} UTC`;
+  const hourly = cron.match(/^(\d+) \* \* \* \*$/);
+  if (hourly && hourly[1]!=='0') return `Каждый час в ${hourly[1]} мин`;
+  if (minutes) return `Каждые ${minutes[1]} мин`;
+  return cron === '* * * * *' ? 'Каждую минуту' : cron === '0 * * * *' ? 'Каждый час' : 'По расписанию';
+};
+const triggerText = ({trigger}:WorkflowAutomation) => trigger.kind==='cron' ? scheduleText(trigger.label) : trigger.kind==='resource' ? 'При изменении ресурса' : 'По внешнему сигналу';
+export const runReason = (error?:string) => {
+  if (/trusted policy/.test(error ?? '')) return 'Команда отклонена: проверьте параметры запуска';
+  if (/owner exited/.test(error ?? '')) return 'Исполнитель завершил работу раньше времени';
+  if (/timeout|timed out/i.test(error ?? '')) return 'Время ожидания истекло';
+  return error && /^[А-Яа-яЁё ,.!?]+$/.test(error) ? error : 'Не удалось завершить процесс';
+};
+const operations = new Map(Object.entries({
+  'agent.ask':'Вопрос агенту', herder:'Обращение к пастуху', agent:'Работа агента', wait:'Ожидание ответа',
+  sleep:'Пауза', trigger:'Запуск', phase:'Этап', branch:'Выбор пути', retry:'Повтор', receipt:'Получение результата', code:'Выполнение команды',
+}));
+export const stepTitle = (label:string, kind?:string) => operations.get(label) ?? (
+  /^[А-Яа-яЁё][А-Яа-яЁё \d,.!?-]*$/.test(label) || /^[A-Z][a-z]+ [A-Za-z ]+$/.test(label)
+    ? label : operations.get(kind ?? '') ?? 'Выполнение действия');
 
 const statusLabel: Record<WorkflowRunStatus, string> = {
   queued: "В очереди",
@@ -45,7 +97,7 @@ const statusLabel: Record<WorkflowRunStatus, string> = {
 const formatDate = (value?: string): string => {
   if (!value) return "—";
   const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? new Date(parsed).toLocaleString() : value;
+  return Number.isFinite(parsed) ? new Date(parsed).toLocaleString('ru',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'}) : value;
 };
 
 const duration = (execution?: WorkflowExecution): string => {
@@ -151,8 +203,8 @@ function StepOutline({ title, steps, actual, runStatus, compact = false }: { tit
 export function WorkflowInspection({ definition, execution, onRetry, includeDeclared = true }: { definition?: WorkflowDefinition; execution?: WorkflowExecution; onRetry?: () => void; includeDeclared?: boolean }) {
   const declared = declaredSteps(definition);
   return <aside className="workflow-inspection" aria-label="Инспекция workflow">
-    <header><div><span className="eyebrow">INSPECTION</span><h3>Граф только для чтения</h3></div>{execution && <span className={`workflow-status workflow-status-${execution.status}`}>{statusLabel[execution.status]}</span>}</header>
-    <p className="workflow-inspection-note">Граф строится из известных операций TypeScript и фактической трассы. Неизвестный код остаётся обычным шагом кода; менять workflow здесь нельзя.</p>
+    <header><div><h3>Граф только для чтения</h3></div>{execution && <span className={`workflow-status workflow-status-${execution.status}`}>{statusLabel[execution.status]}</span>}</header>
+    <p className="workflow-inspection-note">Граф строится из известных операций TypeScript и фактической трассы. Неизвестный код остаётся обычным шагом кода; менять сценарий здесь нельзя.</p>
     {(definition?.graphError || execution?.inspectionErrors?.graph || execution?.inspectionErrors?.state || execution?.inspectionErrors?.list) && onRetry && <button type="button" onClick={onRetry}>Повторить инспекцию</button>}
     {includeDeclared && (definition?.graphError ? <p role="alert">Не удалось загрузить граф: {definition.graphError}</p> : <StepOutline title="Объявленный поток" steps={declared} actual={false} />)}
     {execution?.inspectionLoading ? <p role="status">Загружаю инспекцию…</p>
@@ -163,7 +215,7 @@ export function WorkflowInspection({ definition, execution, onRetry, includeDecl
       : <StepOutline title="Трасса запуска" steps={execution?.steps ?? []} actual runStatus={execution?.status} />}
     {execution?.error && <div className="workflow-run-error" role="alert">{execution.error}</div>}
     <section className="workflow-state" aria-label="Состояние workflow только для чтения">
-      <div className="workflow-step-heading"><h4>Durable state</h4><small>Текущее состояние workflow, секреты скрыты</small></div>
+      <div className="workflow-step-heading"><h4>Сохранённые данные</h4><small>Текущее состояние процесса, секреты скрыты</small></div>
       {execution?.inspectionErrors?.state
         ? <p role="alert">Не удалось загрузить состояние: {execution.inspectionErrors.state}</p>
         : !execution?.state.length
@@ -202,13 +254,28 @@ function projectedCancelOverview(overview:WorkflowOverview,facts:ReadonlyMap<str
   const rows=[...overview.activeRuns,...overview.executions].map(run=>projectWorkflowCancel(run,facts));
   return {...overview,activeRuns:rows.filter(run=>ACTIVE_RUN.includes(run.status)),executions:rows.filter(run=>!ACTIVE_RUN.includes(run.status))};
 }
+const runGroups = (overview:WorkflowOverview) => {
+  const waiting = (x:WorkflowExecution) => x.status==='waiting' && x.pendingStep!=='sleep';
+  const failure = (x:WorkflowExecution) => Number(['failed','interrupted'].includes(x.status));
+  return [
+    ['Сейчас идут', overview.activeRuns.filter(x=>!waiting(x))],
+    ['Ждут ответа', overview.activeRuns.filter(waiting)],
+    ['Последние завершённые', [...overview.executions].sort((a,b)=>failure(b)-failure(a))],
+  ] as const;
+};
 function ExecutionRow({ execution, selected, onSelect, cancelFact, onCancel }: { execution: WorkflowExecution; selected: boolean; onSelect: () => void; cancelFact?:CancelFact; onCancel?:()=>void }) {
-  return <div><button type="button" className={`workflow-run-row ${selected ? "selected" : ""}`} aria-pressed={selected} onClick={onSelect}>
-    <span className={`workflow-run-dot workflow-run-dot-${execution.status}`} aria-hidden="true" />
-    <span><strong>{execution.workflowName}</strong><small>{execution.trigger} · {formatDate(execution.startedAt)}</small></span>
-    <span><b>{statusLabel[execution.status]}</b><small>{duration(execution)}</small></span>
+  const current = execution.steps.find(x=>['running','waiting'].includes(x.status));
+  const step = execution.pendingStep || current?.label;
+  const failed = ['failed','interrupted'].includes(execution.status);
+  return <div className="wf-run"><button type="button" className={`workflow-run-row ${selected ? 'selected':''}`} aria-pressed={selected} onClick={onSelect}>
+    <span><strong>{processTitle(execution.workflowName)}</strong>
+      {failed && <span className="wf-reason">{runReason(execution.error)}</span>}
+      <span className="row-sub">{ACTIVE_RUN.includes(execution.status) ? 'С ' : ''}{formatDate(execution.startedAt)}{execution.finishedAt && ` · ${duration(execution)}`}
+      {step && ` · ${stepTitle(step,current?.kind)}`}</span></span>
+    <span className={`state ${failed ? 'bad':execution.status==='completed'?'ok':'wait'}`}>{statusLabel[execution.status]}</span>
   </button>{onCancel && cancellableWorkflowRun(execution) && <button type="button" className="danger-button" aria-label={`Остановить запуск ${execution.workflowName} (${execution.id})`} disabled={cancelFact?.kind==="pending"||cancelFact?.kind==="accepted"} onClick={onCancel}>Остановить</button>}
-    {cancelFact?.message && <p role="alert">{cancelFact.message}</p>}</div>;
+    {cancelFact?.message && <div role="alert">{cancelFact.kind==='refused'?'Сервер отклонил отмену':cancelFact.message.split(':')[0]}
+      <details><summary>Подробности</summary>{cancelFact.message}</details></div>}</div>;
 }
 
 function ResourceTriggerFacts({ automation }: { automation: WorkflowAutomation }) {
@@ -234,7 +301,7 @@ export interface WorkflowWorkspaceProps {
   busy?: boolean;
   operationError?: string;
   writeRefreshWarning?: string;
-  pendingStart?: PendingStart;
+  pendingStart?: PendingStart; pendingNames?: ReadonlyMap<string, PendingStart>;
   onRetryStart?: () => void;
   onSectionChange?: (section: WorkflowSection) => void;
   onSelectDefinition?: (name: string) => void;
@@ -245,7 +312,10 @@ export interface WorkflowWorkspaceProps {
   onSave?: () => void;
   onRetryInspection?: () => void;
   onDelete?: () => void;
-  onRun?: () => void;
+  onRun?: (name?:string) => void;
+  archive?: WorkflowDefinitionSummary[];
+  onArchive?: () => void;
+  onKeep?: (item:WorkflowDefinitionSummary) => void;
   onToggleAutomation?: (automation: WorkflowAutomation) => void;
   onEnableAutomationSchedule?: (automation: WorkflowAutomation) => void;
   onSelectExecution?: (execution: WorkflowExecution) => void;
@@ -255,13 +325,13 @@ export interface WorkflowWorkspaceProps {
 export function WorkflowWorkspace({
   overview,
   definition,
-  initialSection = "definitions",
+  initialSection = "active",
   selectedExecution,
   draftName,
   draftSource,
   creating = false,
   busy = false,
-  operationError, writeRefreshWarning, pendingStart, onRetryStart,
+  operationError, writeRefreshWarning, pendingStart, pendingNames, onRetryStart,
   onSectionChange,
   onSelectDefinition,
   onReloadDefinition,
@@ -271,7 +341,7 @@ export function WorkflowWorkspace({
   onSave,
   onRetryInspection,
   onDelete,
-  onRun,
+  onRun, archive, onArchive, onKeep,
   onToggleAutomation,
   onEnableAutomationSchedule,
   onSelectExecution, cancelFacts, onCancelExecution,
@@ -279,30 +349,78 @@ export function WorkflowWorkspace({
   const [localSection, setLocalSection] = React.useState<WorkflowSection>(initialSection);
   const [localExecution, setLocalExecution] = React.useState<WorkflowExecution | undefined>(selectedExecution ?? overview.activeRuns[0] ?? overview.executions[0]);
   React.useEffect(() => { if (selectedExecution) setLocalExecution(selectedExecution); }, [selectedExecution]);
-  const section = localSection;
-  const chooseSection = (next: WorkflowSection) => { setLocalSection(next); onSectionChange?.(next); };
-  const chooseExecution = (execution: WorkflowExecution) => { setLocalExecution(execution); onSelectExecution?.(execution); };
+  const section = localSection === 'executions' ? 'active' : localSection;
+  const [query,setQuery] = React.useState('');
+  const [opened,setOpened] = React.useState(!!definition || creating);
+  const [runOpen,setRunOpen] = React.useState(!!selectedExecution?.inspectionErrors && initialSection!=="definitions");
+  const detail = React.useRef<HTMLElement>(null);
+  React.useEffect(()=>{ if (runOpen || opened) detail.current?.scrollIntoView({block:'nearest'}); },[runOpen,opened,definition?.name]);
+  const chooseSection = (next: WorkflowSection) => { setRunOpen(false); setLocalSection(next); onSectionChange?.(next); };
+  const chooseExecution = (execution: WorkflowExecution) => { setRunOpen(true); setLocalExecution(execution); onSelectExecution?.(execution); };
   const inspectedExecution = localExecution ?? overview.activeRuns[0] ?? overview.executions[0];
   const source = draftSource ?? definition?.source ?? "";
   const name = draftName ?? definition?.name ?? "";
   const definitionRun = definition && inspectedExecution?.workflowName === definition.name ? inspectedExecution : undefined;
+  const definitionsNotice = workflowBlockMessage(overview.listStatus, "definitions", overview.definitions.length > 0);
+  const automationsNotice = workflowBlockMessage(overview.listStatus, "automations", overview.automations.length > 0);
+  const runsNotice = workflowBlockMessage(overview.listStatus, "runs", overview.executions.length + overview.activeRuns.length > 0);
+  const noticeRole = (block: WorkflowListBlock) => overview.listStatus?.[block] === "failed" ? "alert" : "status";
 
-  return <div className={`workflow-page ${section === "definitions" ? "workflow-page-code" : ""}`}>
-    <header className="workflow-hero" hidden={section === "definitions"}>
-      <div><p>TypeScript — единственный редактор. Запуски, триггеры и трасса отделены от исходного кода.</p></div>
-      <div className="workflow-summary" aria-label="Сводка рабочих процессов">
-        <span><b>{overview.definitions.length}</b> определений</span>
-        <span><b>{overview.automations.filter((item) => item.enabled).length}</b> автоматизаций включено</span>
-        <span><b>{overview.activeRuns.length}</b> активных запусков</span>
-      </div>
-    </header>
+  const runs = [...overview.activeRuns,...overview.executions];
+  const visible = scenarioRows(overview.definitions,query);
+  const showScenario = opened && (definition || creating);
+  const rows = (items:WorkflowExecution[]) => <div className="rows">{items.map(execution =>
+    <ExecutionRow key={execution.id} execution={execution} selected={runOpen && inspectedExecution?.id===execution.id}
+      onSelect={()=>chooseExecution(execution)} cancelFact={cancelFacts?.get(execution.id)} onCancel={onCancelExecution && (()=>onCancelExecution(execution))} />)}</div>;
+  const groups = runGroups(overview);
+  const scenarios = (items:WorkflowDefinitionSummary[], archived=false) => <div className="rows">{items.map(item=>{
+    const last = overview.executions.find(x=>x.workflowName===item.name);
+    const triggers = overview.automations.filter(a=>a.workflowName===item.name && a.enabled && !a.archived);
+    const description = item.description?.split(/(?<=[.!?])\s/)[0] ?? descriptionOf(definition?.name===item.name ? definition.source : undefined);
+    return <div className="row-top" key={item.name}><div>
+      {archived ? <strong>{processTitle(item.name)}</strong> : <button className="wf-link" disabled={busy} onClick={()=>{setOpened(true);onSelectDefinition?.(item.name)}}>{processTitle(item.name)}</button>}
+      {description && <div>{description}</div>}
+      <div className="row-sub">{triggers.map(triggerText).join(' · ') || (automationsNotice || 'Вручную')} · {last ? statusLabel[last.status] : 'Нет результата'}</div>
+      {!archived && item.kind==='temporary' && <div className="row-sub">{lifetime(item.expires)} <button className="wf-link" disabled={busy} onClick={()=>onKeep?.(item)}>Оставить насовсем</button></div>}
+    </div>{archived ? <button className="btn" title="Вернуть насовсем" disabled={busy} onClick={()=>onKeep?.(item)}>Вернуть</button> :
+      <button className="btn" disabled={busy || pendingNames?.has(item.name)} onClick={()=>onRun?.(item.name)}>Запустить</button>}</div>;
+  })}</div>;
+  return <div className="workflow-page">
+    <nav className="tabs" aria-label="Разделы процессов">{([['active','Запуски'],['definitions','Сценарии'],['automations','Запускаются сами']] as const).map(([id,label])=>
+      <button type="button" key={id} aria-current={section===id?'page':undefined} onClick={()=>chooseSection(id)}>{label}</button>)}</nav>
+    {operationError && <div className="workflow-operation-error" role="alert">Не удалось выполнить действие. <details><summary>Подробности</summary>{operationError}</details></div>}
+    {writeRefreshWarning && <div className="workflow-operation-error" role="alert">{writeRefreshWarning.split(":")[0]}<details><summary>Подробности</summary>{writeRefreshWarning}</details></div>}
+    {pendingStart && <div className="workflow-operation-error" role={pendingStart.reason ? 'alert' : 'status'}>
+      Запуск принят: {statusLabel[pendingStart.status]} (при принятии), {pendingStart.reason ? 'сведения не загрузились' : 'загружаю сведения…'}
+      {pendingStart.reason && <button type="button" disabled={busy} onClick={onRetryStart}>Повторить чтение запуска</button>}
+      <details><summary>Подробности</summary>{pendingStart.run_id} {pendingStart.reason}</details>
+    </div>}
 
-    <nav className="workflow-tabs" aria-label="Разделы workflows">{(Object.keys(sectionLabels) as WorkflowSection[]).map((id) => <button type="button" aria-current={section === id ? "page" : "false"} key={id} onClick={() => chooseSection(id)}>{sectionLabels[id]}<span>{id === "definitions" ? overview.definitions.length : id === "automations" ? overview.automations.length : id === "executions" ? overview.executions.length : overview.activeRuns.length}</span></button>)}</nav>
-    {operationError && <div className="workflow-operation-error" role="alert">{operationError}</div>}
-    {writeRefreshWarning && <div className="workflow-operation-error" role="alert">{writeRefreshWarning}</div>}
-    {pendingStart && <div className="workflow-operation-error" role={pendingStart.reason ? "alert" : "status"}>Запуск принят: {pendingStart.run_id} · {statusLabel[pendingStart.status]} (при принятии), {pendingStart.reason ? `сведения не загрузились: ${pendingStart.reason}` : "загружаю сведения…"}{pendingStart.reason && <button type="button" disabled={busy} onClick={onRetryStart}>Повторить чтение запуска</button>}</div>}
-
-    {section === "definitions" && <div className="workflow-definition-layout">
+    {runOpen && inspectedExecution && <section ref={detail} className="card wf-detail">
+      <button className="btn" onClick={()=>setRunOpen(false)}>← Назад</button>
+      <h3 className="section-title">{processTitle(inspectedExecution.workflowName)} · {statusLabel[inspectedExecution.status]}</h3>
+      <p>{formatDate(inspectedExecution.startedAt)} · {duration(inspectedExecution)}</p>
+      {inspectedExecution.error && <p className="wf-reason">{runReason(inspectedExecution.error)}</p>}
+      {inspectedExecution.inspectionLoading && <p role="status">Загружаю шаги…</p>}
+      <ol>{inspectedExecution.steps.map(step=><li key={step.id}>{stepTitle(step.label,step.kind)} · {FLOW_STATUS_TEXT[step.status]} {step.session && <a href={step.session.url}>Открыть чат</a>}</li>)}</ol>
+      <details><summary>Подробности</summary>{inspectedExecution.workflowName} · {inspectedExecution.id}<WorkflowInspection definition={definition?.name===inspectedExecution.workflowName?definition:undefined} execution={inspectedExecution} onRetry={onRetryInspection}/></details>
+    </section>}
+    <div className={runOpen?'wf-list wf-behind':'wf-list'}>
+    {section==='definitions' && !showScenario ? <section className="card">
+      <div className="row-top"><input className="field" type="search" placeholder="Найти сценарий" aria-label="Найти сценарий" value={query} onChange={e=>setQuery(e.target.value)}/>
+      <button className="btn" disabled={busy} onClick={()=>{setOpened(true);onCreate?.()}}>Создать</button></div>
+      {definitionsNotice && <p role={noticeRole('definitions')}>{definitionsNotice}</p>}
+      {!visible.length && !definitionsNotice && <p className="empty">Сценариев не найдено</p>}
+      {scenarios(visible)}
+      <details onToggle={e=>{if(e.currentTarget.open && overview.archived) onArchive?.()}}><summary>Архив · {overview.archived ?? 0}</summary>
+        {!overview.archived ? 'Архив пуст' : archive ? scenarios(scenarioRows(archive,query),true) : operationError ? 'Закройте архив и откройте снова' : 'Загружаю…'}</details>
+    </section> : section==='definitions' ? <section ref={runOpen ? undefined : detail} className="card">
+      <button className="btn" onClick={()=>setOpened(false)}>← Все сценарии</button>
+      <h3 className="section-title">{creating?'Новый сценарий':processTitle(name)}</h3>
+      {definition && <><button className="btn" disabled={busy || !!pendingStart} onClick={()=>onRun?.()}>Запустить</button>
+      <p>{descriptionOf(definition.source)}</p>
+      <h4>Шаги</h4>{declaredSteps(definition).length ? <ol>{declaredSteps(definition).map(step=><li key={step.id}>{stepTitle(step.label,step.kind)}</li>)}</ol> : <p>Нет сведений о шагах</p>}</>}
+      <details className="wf-technical" open={creating || undefined}><summary>Подробности</summary>
       <div className="workflow-definition-toolbar">
         <label className="workflow-definition-picker"><span>Сценарий</span>
           <select aria-label="Сценарий" value={creating ? "" : definition?.name ?? ""} disabled={busy || !overview.definitions.length} onChange={(event) => onSelectDefinition?.(event.target.value)}>
@@ -312,47 +430,43 @@ export function WorkflowWorkspace({
         </label>
         <button type="button" className="quiet-button" disabled={busy} onClick={onCreate}>Создать</button>
       </div>
-      <section className="workflow-diagram workflow-inspection" aria-label="Схема workflow">
+      {definitionsNotice && <p className="workflow-inspection-note" role={noticeRole("definitions")}>{definitionsNotice}</p>}
+      <div className="wf-tools"><section className="workflow-diagram workflow-inspection" aria-label="Схема workflow">
         <header><h3>Схема</h3></header>
         {definition?.graphError ? <div className="workflow-step-group"><p role="alert">Не удалось загрузить граф: {definition.graphError}</p>{onRetryInspection && <button type="button" className="quiet-button" disabled={busy} onClick={onRetryInspection}>Повторить</button>}</div>
           : definition ? <StepOutline title="Объявленный поток" steps={declaredSteps(definition)} actual={false} compact />
-          : <p className="workflow-inspection-note">{creating ? "Схема появится после сохранения сценария." : "Выберите или создайте сценарий."}</p>}
+          : <p className="workflow-inspection-note">{creating ? "Схема появится после сохранения сценария." : definitionsNotice || "Выберите или создайте сценарий."}</p>}
       </section>
       <section className="workflow-editor" aria-label="Редактор TypeScript workflow">
         <div className="workflow-panel-heading"><h3>Код TypeScript</h3>{definition && !creating && <small>Ревизия {definition.revision}</small>}</div>
         {creating && <label className="workflow-name-field">Имя<input value={name} disabled={busy} onChange={(event) => onDraftNameChange?.(event.target.value)} placeholder="review-release" /></label>}
         <label className="workflow-code-field"><span>Код workflow</span><textarea spellCheck={false} aria-label="Код workflow на TypeScript" value={source} disabled={(!definition && !creating) || busy} onChange={(event) => onDraftSourceChange?.(event.target.value)} /></label>
         {definition?.graphRevisionConflict && onReloadDefinition && <button type="button" disabled={busy} onClick={onReloadDefinition}>Перечитать определение, не сбрасывая черновик</button>}
-        <div className="workflow-editor-actions"><button type="button" className="primary-button" disabled={busy || (!definition && !creating) || !name.trim() || !source.trim()} onClick={onSave}>{busy ? "Сохраняю…" : "Сохранить"}</button><button type="button" className="quiet-button" disabled={busy || creating || !definition || !!pendingStart} onClick={onRun}>Запустить вручную</button><button type="button" className="danger-button" disabled={busy || creating || !definition} onClick={onDelete}>Удалить</button></div>
+        <div className="workflow-editor-actions"><button type="button" className="primary-button" disabled={busy || (!definition && !creating) || !name.trim() || !source.trim()} onClick={onSave}>{busy ? "Сохраняю…" : "Сохранить"}</button><button type="button" className="quiet-button" disabled={busy || creating || !definition || !!pendingStart} onClick={()=>onRun?.()}>Запустить вручную</button><button type="button" className="danger-button" disabled={busy || creating || !definition} onClick={onDelete}>Удалить</button></div>
       </section>
-      {definitionRun && <details className="workflow-run-extras"><summary>Трасса и состояние запуска</summary><WorkflowInspection execution={definitionRun} onRetry={onRetryInspection} includeDeclared={false} /></details>}
-    </div>}
-
-    {section === "automations" && <section className="workflow-section-panel" aria-label="Автоматизации триггеров">
-      <div className="workflow-section-heading"><div><span className="eyebrow">TRIGGER AUTOMATIONS</span><h3>Автоматизации</h3></div><p>Триггеры объявляются в TypeScript. Здесь можно только включить или выключить сохранённую автоматизацию.</p></div>
-      {overview.automations.length === 0 ? <div className="workflow-empty"><strong>Автоматизаций нет</strong><span>Они появятся после сохранения определения с триггером.</span></div> : <div className="workflow-automation-grid">{overview.automations.map((automation) => <article className={`workflow-automation ${automation.enabled ? "enabled" : "disabled"}`} key={automation.id}>
-        <header><div><span>{automation.trigger.kind === "resource" ? "Ресурс" : automation.trigger.kind}</span><h4>{automation.trigger.kind === "resource" ? `Ресурс · ${automation.trigger.label}` : automation.trigger.label}</h4></div><button type="button" role="switch" aria-checked={automation.enabled} aria-label={`${automation.enabled ? "Выключить" : "Включить"} ${automation.workflowName}`} disabled={busy} onClick={() => onToggleAutomation?.(automation)}><span /></button></header>
-        <p><strong>{automation.workflowName}</strong><span>{automation.enabled ? "Включена" : "Выключена"} · ревизия {automation.revision}</span></p>
-        <ResourceTriggerFacts automation={automation} />
-        {automation.diagnostic && <p role="alert">{automation.diagnostic}</p>}
-        {automationUpdate(automation, "enableSchedule") && <button type="button" disabled={busy} onClick={() => onEnableAutomationSchedule?.(automation)}>Включить расписание</button>}
-        <footer><span>Обновлено {formatDate(automation.updatedAt)}</span>{automation.nextRunAt && <span>Следующий запуск {formatDate(automation.nextRunAt)}</span>}</footer>
-      </article>)}</div>}
-    </section>}
-
-    {section === "executions" && <div className="workflow-runs-layout">
-      <section className="workflow-run-list" aria-label="История запусков"><div className="workflow-section-heading"><div><span className="eyebrow">EXECUTIONS / HISTORY</span><h3>История запусков</h3></div><p>Конкретные выполнения с фактической трассой, квитанциями и ошибками.</p></div>
-        {overview.executions.length === 0 ? <div className="workflow-empty"><strong>История пуста</strong><span>Запустите определение вручную или включите триггер.</span></div> : overview.executions.map((execution) => <ExecutionRow execution={execution} selected={inspectedExecution?.id === execution.id} onSelect={() => chooseExecution(execution)} cancelFact={cancelFacts?.get(execution.id)} onCancel={onCancelExecution && (()=>onCancelExecution(execution))} key={execution.id} />)}
-      </section><WorkflowInspection definition={definition?.name === inspectedExecution?.workflowName ? definition : undefined} execution={inspectedExecution} onRetry={onRetryInspection} />
-    </div>}
-
-    {section === "active" && Array.from(cancelFacts?.values() ?? []).map(fact => fact.kind === "accepted" && fact.message && !ACTIVE_RUN.includes(fact.receipt.status) &&
-      <p className="workflow-operation-error" key={fact.receipt.id} role={fact.message ? "alert" : "status"}>Запуск «{fact.receipt.workflowName}» ({fact.receipt.id}): {statusLabel[fact.receipt.status]}{fact.message && `. ${fact.message}`}</p>)}
-    {section === "active" && <div className="workflow-runs-layout">
-      <section className="workflow-run-list" aria-label="Активные запуски"><div className="workflow-section-heading"><div><span className="eyebrow">ACTIVE RUNS</span><h3>Активные запуски</h3></div><p>Сейчас выполняются или ждут внешнего события.</p></div>
-        {overview.activeRuns.length === 0 ? <div className="workflow-empty"><strong>Активных запусков нет</strong><span>Завершённые запуски остаются в истории.</span></div> : overview.activeRuns.map((execution) => <ExecutionRow execution={execution} selected={inspectedExecution?.id === execution.id} onSelect={() => chooseExecution(execution)} cancelFact={cancelFacts?.get(execution.id)} onCancel={onCancelExecution && (()=>onCancelExecution(execution))} key={execution.id} />)}
-      </section><WorkflowInspection definition={definition?.name === inspectedExecution?.workflowName ? definition : undefined} execution={inspectedExecution} onRetry={onRetryInspection} />
-    </div>}
+      </div>{definitionRun && <details className="workflow-run-extras"><summary>Трасса и состояние запуска</summary><WorkflowInspection execution={definitionRun} onRetry={onRetryInspection} includeDeclared={false} /></details>}
+      </details>
+      {definition && <><h4>Запуски</h4>{rows(runs.filter(x=>x.workflowName===name))}</>}
+    </section> : section==='automations' ? <section className="card">
+      {automationsNotice ? <p role={noticeRole('automations')}>{automationsNotice}</p> : !overview.automations.length && <p className="empty">Автоматизаций нет</p>}
+      <div className="rows">{overview.automations.map(automation=><article key={automation.id}>
+        <div className="row-top"><strong>{processTitle(automation.workflowName)}</strong>
+          <button className="btn" role="switch" aria-checked={automation.enabled} aria-label={`${automation.enabled ? 'Выключить':'Включить'} ${automation.workflowName}`} disabled={busy} onClick={()=>onToggleAutomation?.(automation)}>{automation.enabled?'Включено':'Выключено'}</button></div>
+        <div className="row-sub">{triggerText(automation)}{automation.archived ? ' · В архиве, запуск приостановлен' : automation.enabled && automation.nextRunAt && ` · Следующий запуск ${formatDate(automation.nextRunAt)}`}</div>
+        {automation.diagnostic && <p role="alert">Не удалось настроить запуск</p>}
+        {automationUpdate(automation, 'enableSchedule') && <button className="btn" disabled={busy} onClick={()=>onEnableAutomationSchedule?.(automation)}>Включить расписание</button>}
+        <details><summary>Подробности</summary>{automation.workflowName} · {automation.trigger.kind==='resource'?'Ресурс':automation.trigger.kind} · {automation.trigger.label} · ревизия {automation.revision} · Обновлено {formatDate(automation.updatedAt)}
+          <ResourceTriggerFacts automation={automation}/>{automation.diagnostic}</details>
+      </article>)}</div>
+    </section> : <>
+      {runsNotice && <p role={noticeRole('runs')}>{runsNotice}</p>}
+      {Array.from(cancelFacts?.values() ?? []).map(fact=> fact.kind==='accepted' && fact.message && !ACTIVE_RUN.includes(fact.receipt.status) &&
+        <div className="workflow-operation-error" key={fact.receipt.id} role="alert">{processTitle(fact.receipt.workflowName)}: {statusLabel[fact.receipt.status]}. Не удалось обновить список
+          <details><summary>Подробности</summary>{fact.receipt.id} · {fact.message}</details></div>)}
+      {!runsNotice && groups.map(([label,items],i)=><section className="card" key={label} aria-label={['Активные запуски','Ждут ответа','История запусков'][i]}>
+        <h3 className="section-title">{label} · {items.length}</h3>{rows(items)}
+      </section>)}
+    </>}</div>
   </div>;
 }
 
@@ -382,12 +496,11 @@ export function projectWorkflowWrite(current: WorkflowOverview, receipt: Workflo
 
 const defaultClient = createWorkflowClient();
 export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowClient }) {
-  const [overview, setOverview] = React.useState<WorkflowOverview>(EMPTY_OVERVIEW);
+  const [overview, setOverview] = React.useState<WorkflowOverview>(LOADING_OVERVIEW);
   const [definition, setDefinition] = React.useState<WorkflowDefinition>();
   const [draftName, setDraftName] = React.useState("");
   const [draftSource, setDraftSource] = React.useState("");
   const [creating, setCreating] = React.useState(false);
-  const [loading, setLoading] = React.useState(true);
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
   const [operationError, setOperationError] = React.useState("");
@@ -397,8 +510,16 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
   const cancelRef=React.useRef(new Map<string,CancelFact>());
   const [cancelFacts,setCancelFacts]=React.useState<ReadonlyMap<string,CancelFact>>(cancelRef.current);
   const recordCancel=(id:string,fact:CancelFact)=>{cancelRef.current=new Map(cancelRef.current).set(id,fact);setCancelFacts(cancelRef.current);};
-  const readOverview=async(id?:string)=>{const observed=cancelRef.current,next=await client.list(id);return {next,publish:()=>{const settled=settleWorkflowCancels(cancelRef.current,observed,next);if(settled!==cancelRef.current){cancelRef.current=new Map(settled);setCancelFacts(cancelRef.current);}setOverview(next);}};};
+  const publishRead=(observed:ReadonlyMap<string,CancelFact>,next:WorkflowOverview)=>({next,publish:()=>{const settled=settleWorkflowCancels(cancelRef.current,observed,next);if(settled!==cancelRef.current){cancelRef.current=new Map(settled);setCancelFacts(cancelRef.current);}setOverview(current=>mergeWorkflowOverview(current,next));}});
+  const readOverview=async(id?:string,onPartial?:(overview:WorkflowOverview)=>void,allowPartial=false)=>{
+    const observed=cancelRef.current;
+    const finish=(next:WorkflowOverview)=>{const messages=Object.values(next.listErrors??{});if(!allowPartial&&messages.length)throw new Error(messages[0]);return publishRead(observed,next);};
+    if(onPartial)return finish(await client.list(id,onPartial));
+    const next=await client.list(id);
+    return finish(next);
+  };
   const selectionVersion = React.useRef(0);
+  const loadRequest = React.useRef(0);
   const graphRequest = React.useRef(0);
   const executionRequest = React.useRef(0);
   const runAttempt = React.useRef<{ name: string; key: string } | undefined>(undefined);
@@ -432,22 +553,18 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
     setDefinition(next); setDraftName(next.name); if (!keepDraft) setDraftSource(next.source); setCreating(false);
   }, [client]);
   const load = React.useCallback(async () => {
-    const version = selectionVersion.current;
-    setLoading(true); setError("");
+    const request = ++loadRequest.current;
+    setError("");
     try {
-      const {next,publish} = await readOverview();
+      const {next,publish} = await readOverview(undefined, (partial) => {
+        if (request !== loadRequest.current) return;
+        setOverview(current => mergeWorkflowOverview(current, partial));
+      }, true);
+      if (request !== loadRequest.current) return;
       publish();
       setSelectedExecution((current) => [...next.activeRuns, ...next.executions].find((run) => run.id === current?.id) ?? next.activeRuns[0] ?? next.executions[0]);
-      const selectedName = definition?.name && next.definitions.some((item) => item.name === definition.name) ? definition.name : next.definitions[0]?.name;
-      if (version === selectionVersion.current) {
-        if (selectedName) {
-          try { await openDefinition(selectedName); }
-          catch (cause) { setDefinition(undefined); setOperationError(cause instanceof Error ? cause.message : "Не удалось открыть workflow"); }
-        } else { setDefinition(undefined); setDraftName(""); setDraftSource(""); }
-      }
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Не удалось загрузить workflows"); }
-    finally { setLoading(false); }
-  }, [client, definition?.name, openDefinition]);
+  }, [client]);
   React.useEffect(() => { void load(); }, []);
   React.useEffect(() => {
     if (selectedExecution?.inspectionLoading) return;
@@ -502,7 +619,7 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
     await refreshConfirmedWrite("Сценарий сохранён");
   });
   const remove = () => {
-    if (!definition || !window.confirm(`Удалить workflow «${definition.name}»?`)) return;
+    if (!definition || !window.confirm(`Удалить сценарий «${definition.name}»?`)) return;
     const version = selectionVersion.current;
     void operate(async () => {
       const removed = await client.deleteDefinition(definition.name, definition.revision);
@@ -527,9 +644,12 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
     if (current.get(name)?.run_id !== receipt.run_id) return current;
     return new Map(current).set(name, { ...receipt, reason: cause instanceof Error ? cause.message || "Не удалось загрузить запуск" : "Не удалось загрузить запуск" });
   });
-  const run = () => {
-    if (!definition || acceptedStarts.has(definition.name)) return;
-    const name = definition.name, attempt = runAttempt.current?.name === name ? runAttempt.current : { name, key: crypto.randomUUID() };
+  const [archive,setArchive] = React.useState<WorkflowDefinitionSummary[]>();
+  const [startedName,setStartedName] = React.useState<string>();
+  const run = (name=definition?.name) => {
+    if (!name || acceptedStarts.has(name)) return;
+    setStartedName(name);
+    const attempt = runAttempt.current?.name === name ? runAttempt.current : { name, key: crypto.randomUUID() };
     runAttempt.current = attempt;
     void operate(async () => {
       let receipt: WorkflowStartReceipt | undefined;
@@ -541,7 +661,7 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
     });
   };
   const retryStart = () => {
-    const name = definition?.name, receipt = name ? acceptedStarts.get(name) : undefined;
+    const name = startedName, receipt = name ? acceptedStarts.get(name) : undefined;
     if (!name || !receipt || busy) return;
     void operate(async () => { try { await readAcceptedStart(name, receipt); } catch (cause) { startFailure(name, receipt, cause); } });
   };
@@ -597,15 +717,21 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
     const dirty = creating
       ? draftName.trim() !== "" || draftSource !== NEW_WORKFLOW_SOURCE
       : definition !== undefined && draftSource !== definition.source;
-    return !dirty || window.confirm("В коде workflow есть несохранённые изменения. Отбросить их?");
+    return !dirty || window.confirm("В коде сценария есть несохранённые изменения. Отбросить их?");
   };
 
-  if (loading) return <div className="workflow-page-state" role="status"><span className="workflow-loading-dot" />Загружаю рабочие процессы…</div>;
   if (error) return <div className="workflow-page-state workflow-page-error" role="alert"><strong>Не удалось открыть рабочие процессы</strong><span>{error}</span><button type="button" className="quiet-button" onClick={() => void load()}>Повторить</button></div>;
-  return <WorkflowWorkspace overview={projectedCancelOverview(overview,cancelFacts)} definition={definition} selectedExecution={selectedExecution && projectWorkflowCancel(selectedExecution,cancelFacts)} cancelFacts={cancelFacts} onCancelExecution={execution=>void cancelExecution(execution)} draftName={draftName} draftSource={draftSource} creating={creating} busy={busy} operationError={operationError} writeRefreshWarning={writeRefreshWarning} pendingStart={definition && acceptedStarts.get(definition.name)} onRetryStart={retryStart}
+  return <WorkflowWorkspace overview={projectedCancelOverview(overview,cancelFacts)} definition={definition} selectedExecution={selectedExecution && projectWorkflowCancel(selectedExecution,cancelFacts)} cancelFacts={cancelFacts} onCancelExecution={execution=>void cancelExecution(execution)} draftName={draftName} draftSource={draftSource} creating={creating} busy={busy} operationError={operationError} writeRefreshWarning={writeRefreshWarning} archive={archive} onArchive={()=>void operate(async()=>setArchive(await client.archive?.()))}
+    onKeep={item=>void operate(async()=>{
+      if (!client.keep) return;
+      await client.keep(item);
+      setArchive(current=>current?.filter(x=>x.name!==item.name));
+      await refreshConfirmedWrite('Сценарий сохранён');
+    })} pendingNames={acceptedStarts} pendingStart={startedName ? acceptedStarts.get(startedName) : undefined} onRetryStart={retryStart}
     onSelectDefinition={(name) => {
-      if (!name || name === definition?.name || !canLeaveDraft()) return;
-      void operate(() => openDefinition(name));
+      if (name === definition?.name) { setStartedName(name); return; }
+      if (!name || !canLeaveDraft()) return;
+      setStartedName(name); void operate(() => openDefinition(name));
     }}
     onReloadDefinition={() => { if (definition) void operate(() => openDefinition(definition.name, true)); }}
     onDraftNameChange={setDraftName} onDraftSourceChange={setDraftSource}

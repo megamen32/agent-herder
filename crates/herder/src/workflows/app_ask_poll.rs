@@ -261,9 +261,8 @@ impl WorkflowApplication {
         dispatch: &Value,
     ) {
         let Some(host) = self.host.as_ref() else { return; };
-        let observed_prompt = super::ask_accepted::reconcile::observed_prompt(dispatch).map(str::to_owned);
         let observed_only = super::ask_accepted::reconcile::observation_present(dispatch);
-        if observed_only && observed_prompt.is_none() {
+        if observed_only && super::ask_accepted::reconcile::observed_prompt(dispatch).is_none() {
             self.fail_ask_with_retry(id, source, journal, call,
                 "observed delivery evidence is no longer valid; not sent again", false, Some(dispatch));
             return;
@@ -276,10 +275,36 @@ impl WorkflowApplication {
             }
             return;
         };
+        self.poll_remote_through(port, id, source, journal, call, dispatch);
+    }
+
+    /// `poll_remote` with the port that reaches the child.
+    pub(super) fn poll_remote_through(
+        &self,
+        port: &Arc<dyn ApplicationPort>,
+        id: &str,
+        source: &str,
+        journal: &Journal,
+        call: &PendingCall,
+        dispatch: &Value,
+    ) {
+        let Some(host) = self.host.as_ref() else { return; };
+        let observed_prompt = super::ask_accepted::reconcile::observed_prompt(dispatch).map(str::to_owned);
+        let observed_only = super::ask_accepted::reconcile::observation_present(dispatch);
         let Some(session_ref) = dispatch["session_ref"].as_str().map(str::to_owned) else {
             return;
         };
+        if dispatch["read_retry_at"].as_u64().is_some_and(|next| next > unix_ms()) {
+            return;
+        }
         let inflight_key = format!("poll:{id}:{}", call.key);
+        let pace = {
+            let paces = self.remote_paces.lock().expect("workflow poll paces are not poisoned");
+            RemotePace::of(paces.get(&inflight_key).map(|(_, pace)| pace), &session_ref, dispatch["turn_id"].as_str())
+        };
+        if !observed_only && !pace.is_due(unix_ms()) {
+            return;
+        }
         if !self.claim_ask_task(&inflight_key, id) {
             return;
         }
@@ -310,13 +335,13 @@ impl WorkflowApplication {
                 || WORKFLOW_TURN_CURSOR.into(),
                 |turn| format!("{WORKFLOW_TURN_CURSOR}:{turn}"),
             );
-            let messages = if observed_only {
-                read(catalog::Request::Session(catalog::Session::Messages {
+            let (messages, cursor_refused) = if observed_only {
+                (read(catalog::Request::Session(catalog::Session::Messages {
                     session_ref:session_ref.clone(),cursor:None,
                     last: None,
-                })).await
+                })).await, false)
             } else {
-                read_remote_workflow_messages(&read, &session_ref, cursor).await
+                read_remote_workflow_messages(&read, &session_ref, cursor, !pace.cursor_refused).await
             };
             let evidence_current = !observed_only || super::ask_accepted::reconcile::reconcile(
                 &dispatch["ask_delivery_baseline"], &messages, unix_ms()
@@ -389,10 +414,22 @@ impl WorkflowApplication {
                     observed.outcome = Ok(None);
                 }
             }
+            if !observed_only {
+                let now = unix_ms();
+                let pace = pace.after(observed.activity.as_deref(), cursor_refused, observed.read_error.is_some(), now);
+                keep_pace(&mut application.remote_paces.lock().expect("workflow poll paces are not poisoned"), &inflight_key, pace, now);
+            }
             application
                 .apply_ask_observation(&id, &source, &journal, &call, &dispatch, observed, turn, host)
                 .await;
             application.finish_host_operation(&inflight_key);
         });
+    }
+
+    #[cfg(test)]
+    pub(super) fn end_remote_pauses(&self) {
+        for (_, pace) in self.remote_paces.lock().unwrap().values_mut() {
+            *pace = std::mem::take(pace).after(None, false, true, 0);
+        }
     }
 }
