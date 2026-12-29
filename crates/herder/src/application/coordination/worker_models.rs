@@ -4,6 +4,7 @@
 //! here refuses an item.
 
 use super::channel::{Size, topic_for_workspace};
+use crate::domain::limit_period::{SESSION_SECONDS, WEEK_SECONDS, behind, length_seconds};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -224,19 +225,36 @@ pub fn project_route(models: &WorkerModels, topic: &str, names: &[String]) -> Ve
 
 /// Sort only a working copy. Saving settings must retain the owner's tie order.
 pub fn ranked(mut models: WorkerModels, limits: &serde_json::Value, now: i64) -> WorkerModels {
+    const RESERVE_PERCENT: f64 = 70.;
     let sort = |sizes: &mut Lists, alias: Option<&str>| {
         let limit_for = |name: &String| {
-            let Some(model) = models.places.get(name).and_then(|p| p.model.as_deref()) else { return (-1.0, None) };
+            let Some(model) = models.places.get(name).and_then(|p| p.model.as_deref()) else { return (0_u8, f64::NEG_INFINITY, None) };
             let limit = &limits[account_model(&models.accounts, alias, model)];
-            let Some(left) = limit["remainingPercent"].as_f64() else { return (-1.0, None) };
-            if left <= 0.0 { return (-2.0, None); }
-            let (left, size, reset) = match limit["weekLeft"].as_f64() {
-                Some(week) => (week, limit["weekSize"].as_f64().unwrap_or(1.0), &limit["weekReset"]),
-                None => (left, limit["windowSize"].as_f64().unwrap_or(1.0), &limit["resetAt"]),
+            let Some(left) = limit["remainingPercent"].as_f64() else { return (1, 0., None) };
+            if left <= 0.0 { return (0, 0., None); }
+            let (left, size, reset, period) = match limit["weekLeft"].as_f64() {
+                Some(week) => (
+                    week,
+                    limit["weekSize"].as_f64().unwrap_or(1.0),
+                    &limit["weekReset"],
+                    limit["weekPeriodSeconds"].as_u64(),
+                ),
+                None => (
+                    left,
+                    limit["windowSize"].as_f64().unwrap_or(1.0),
+                    &limit["resetAt"],
+                    limit["periodSeconds"].as_u64(),
+                ),
             };
-            let Some(reset) = reset.as_i64().filter(|r| *r > now) else { return (-1.0, None) };
+            let left = left / size.max(f64::MIN_POSITIVE);
+            if left <= 0.0 { return (0, 0., None); }
+            let Some(reset) = reset.as_i64() else { return (1, 0., None) };
+            let period = length_seconds(limit["window"].as_str().unwrap_or_default(), period)
+                .or_else(|| limit["window"].is_null().then_some(WEEK_SECONDS));
+            let Some(behind) = behind(100. - left, Some(reset), period, now) else { return (1, 0., None) };
             let share = limit["baseItemPercent"].as_f64().or_else(|| limit["itemPercent"].as_f64());
-            (left / size.max(f64::MIN_POSITIVE) * 3600.0 / (reset - now) as f64, share)
+            let reserve = period == Some(SESSION_SECONDS) && left < RESERVE_PERCENT;
+            (if reserve { 2 } else { 3 }, behind, share)
         };
         for level in sizes.values_mut().flatten() {
             if let Level::Together(group) = level {
@@ -246,10 +264,12 @@ pub fn ranked(mut models: WorkerModels, limits: &serde_json::Value, now: i64) ->
                 }).collect();
                 let use_shares = !measured.is_empty() && measured.iter().all(|(_, share)| share.is_some_and(|v| v > 0.0));
                 group.sort_by(|a, b| {
-                    let (rank_a, share_a) = limit_for(a);
-                    let (rank_b, share_b) = limit_for(b);
-                    let score = |rank: f64, share: Option<f64>| if use_shares { rank / share.unwrap_or(1.0) } else { rank };
-                    score(rank_b, share_b).total_cmp(&score(rank_a, share_a))
+                    let (bucket_a, rank_a, share_a) = limit_for(a);
+                    let (bucket_b, rank_b, share_b) = limit_for(b);
+                    let score = |rank: f64, share: Option<f64>| {
+                        if use_shares && rank > 0.0 { rank / share.unwrap_or(1.0) } else { rank }
+                    };
+                    bucket_b.cmp(&bucket_a).then_with(|| score(rank_b, share_b).total_cmp(&score(rank_a, share_a)))
                 });
             }
         }
@@ -386,9 +406,9 @@ mod tests {
             (json!({}), ["a","b","c","d"]),
             (json!({"a":{"remainingPercent":50,"resetAt":1,"weekLeft":60,"weekReset":100},"b":{"remainingPercent":70,"resetAt":100}}), ["b","a","c","d"]),
             (json!({"a":{"remainingPercent":0,"resetAt":1,"weekLeft":90,"weekReset":100},"b":{"remainingPercent":1,"resetAt":100}}), ["b","c","d","a"]),
-            (json!({"a":{"window":"session","remainingPercent":10,"resetAt":2},"b":{"remainingPercent":8,"resetAt":1}}), ["b","a","c","d"]),
+            (json!({"a":{"window":"session","remainingPercent":10,"resetAt":2},"b":{"remainingPercent":8,"resetAt":1}}), ["a","b","c","d"]),
             (json!({"a":{"remainingPercent":1,"resetAt":10},"b":{"remainingPercent":2,"resetAt":10}}), ["b","a","c","d"]),
-            (json!({"a":{"remainingPercent":1,"resetAt":10},"b":{"remainingPercent":1,"resetAt":5}}), ["b","a","c","d"]),
+            (json!({"a":{"remainingPercent":1,"resetAt":10},"b":{"remainingPercent":1,"resetAt":5}}), ["a","b","c","d"]),
             (json!({"a":{"remainingPercent":2,"resetAt":10},"b":{"remainingPercent":1,"resetAt":10,"itemPercent":0.1}}), ["a","b","c","d"]),
             (json!({"a":{"remainingPercent":0},"d":{"remainingPercent":1,"resetAt":5}}), ["d","b","c","a"]),
         ] {
@@ -398,10 +418,36 @@ mod tests {
     }
 
     #[test]
-    fn mixed_share_levels_use_plain_week_fraction_and_per_window_rate() {
+    fn hand_out_prefers_reserve_and_weekly_time_before_unknown_or_used_up() {
+        let set = models(json!({"sizes":{"M":[["used","unknown","stale","reserve","weekly","tie-a","tie-b"]]},"places":{
+            "used":{"instance":"i","model":"used"},
+            "unknown":{"instance":"i","model":"unknown"},
+            "stale":{"instance":"i","model":"stale"},
+            "reserve":{"instance":"i","model":"reserve"},
+            "weekly":{"instance":"i","model":"weekly"},
+            "tie-a":{"instance":"i","model":"tie-a"},
+            "tie-b":{"instance":"i","model":"tie-b"}}}));
+        let now = 1_000_000;
+        let limits = json!({
+            "used":{"remainingPercent":0,"resetAt":now + 3600,"periodSeconds":18000},
+            "stale":{"remainingPercent":50,"resetAt":now - 1,"periodSeconds":18000},
+            "reserve":{"remainingPercent":69,"resetAt":now + 18000,"periodSeconds":18000},
+            "weekly":{"remainingPercent":70,"weekLeft":70,"weekSize":1,"weekReset":now + 86400,"weekPeriodSeconds":604800},
+            "tie-a":{"remainingPercent":50,"resetAt":now + 18000,"periodSeconds":18000},
+            "tie-b":{"remainingPercent":50,"resetAt":now + 18000,"periodSeconds":18000}
+        });
+        let ranked = ranked(set, &limits, now);
+        assert_eq!(
+            for_item(&ranked, "p", Size::M),
+            ["weekly", "tie-a", "tie-b", "reserve", "unknown", "stale", "used"]
+        );
+    }
+
+    #[test]
+    fn mixed_share_levels_use_weekly_time_mark() {
         let set = models(json!({"sizes":{"M":[["GPT","Claude"]]},"places":{
             "GPT":{"instance":"i","model":"gpt"},"Claude":{"instance":"i","model":"claude"}}}));
-        for (claude_left, order) in [(69.0, ["Claude", "GPT"]), (5.0, ["GPT", "Claude"])] {
+        for (claude_left, order) in [(69.0, ["GPT", "Claude"]), (5.0, ["GPT", "Claude"])] {
             let limits = json!({
                 "gpt":{"remainingPercent":81,"weekLeft":81 * 20,"weekSize":20,"weekReset":90 * 3600,"baseItemPercent":0.0016},
                 "claude":{"remainingPercent":claude_left,"weekLeft":claude_left,"weekSize":1,"weekReset":41 * 3600}
