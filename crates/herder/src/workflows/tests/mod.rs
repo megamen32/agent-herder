@@ -15,6 +15,7 @@ mod admission_and_cron;
 mod cron_state_receipts;
 mod immediate_effects;
 mod handover;
+mod handover_branch;
 mod daily_check;
 mod release_sync;
 mod remote_poll_writes;

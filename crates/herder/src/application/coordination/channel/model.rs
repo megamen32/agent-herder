@@ -242,6 +242,10 @@ pub struct Channel {
     pub goals: BTreeMap<String, Goal>,
     /// The shared to-do items by `task_key`.
     pub tasks: BTreeMap<String, Task>,
+    #[serde(skip)]
+    pub children: BTreeMap<String, BTreeSet<String>>,
+    #[serde(skip)]
+    pub unchanged: BTreeMap<String, u32>,
     /// Project memory by record id.
     pub memory: BTreeMap<String, Memory>,
     /// Roles and aliases by normal name.

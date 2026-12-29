@@ -216,7 +216,11 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
             if delivery && !id.trim().is_empty() {
                 chat.runtime.own_ids.insert(id.clone());
             }
+            if let (Effect::SendCorrection { text, .. }, Some(run)) = (&intent.effect, chat.runtime.run.as_ref()) {
+                chat.ask = text_runs::corrected(chat.ask.take(), text, id, &run.cursor);
+            }
         }
+        let snapshot = &*text_runs::restore(chat, snapshot);
         // A read that is not accepted keeps the fresh marker, never its boundary: the boundary would become an
         // established cursor, and the next read would lose the fresh rule (`baseline::unaccepted`).
         let fresh = baseline::fresh_read(chat.cursor.as_deref(), entry_cursor.as_deref());

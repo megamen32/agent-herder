@@ -66,6 +66,12 @@ fn the_ci_repair_workflow_compiles_and_looks_twice_an_hour() {
     assert_eq!(triggers[0].cron.as_deref(), Some("*/30 * * * *"));
 }
 #[test]
+fn the_bezbrowser_chat_workflow_compiles_and_starts_every_ten_minutes() {
+    let source = include_str!("../../workflows/bezbrowser-chat.ts");
+    compile_workflow(source).unwrap();
+    assert_eq!(workflow_triggers_from_source(source).unwrap()[0].cron.as_deref(), Some("*/10 * * * *"));
+}
+#[test]
 fn the_focus_group_workflow_compiles() {
     compile_workflow(include_str!("../../workflows/focus-group.ts")).unwrap();
 }
@@ -84,6 +90,14 @@ fn the_np_repair_workflow_compiles_and_asks_every_minute() {
     compile_workflow(source).unwrap();
     let triggers = workflow_triggers_from_source(source).unwrap();
     assert_eq!(triggers[0].cron.as_deref(), Some("* * * * *"));
+}
+
+#[test]
+fn the_worktree_sweep_workflow_compiles_and_looks_every_hour() {
+    let source = include_str!("../../workflows/worktree-sweep.ts");
+    compile_workflow(source).unwrap();
+    let triggers = workflow_triggers_from_source(source).unwrap();
+    assert_eq!(triggers[0].cron.as_deref(), Some("25 * * * *"));
 }
 
 #[test]

@@ -57,7 +57,8 @@ function firstWords(text: string, limit = 48): string {
 
 /** The name a person sees: never a path, an id or nothing. */
 export function chatListTitle(session: {id: string; title?: string; lastMessage?: string; meta?: Record<string, unknown>}): string {
-  const title = (session.title ?? "").trim();
+  // A comment for machines is no title, and of a file before the words its name is enough.
+  const title = (session.title ?? "").replace(/<!--.*?-->/gs, "").trim().replace(/^(?:~|\.)?\/\S*\/([^\s/]+)(?=\s+\S)/, "$1");
   if (!machineLike(title, session.id)) return title;
   const goal = typeof session.meta?.activityGoal === "string" ? session.meta.activityGoal : "";
   const task = [goal, session.lastMessage ?? ""].map(text => text.trim()).find(text => text && !machineLike(text, session.id));
@@ -89,6 +90,7 @@ export function chatFilterSummary(input: {settings: SessionListSettings; searchQ
     settings.project ? `проект ${settings.project.replace(/\/+$/, "").split("/").pop()}` : "",
     query ? `«${query}»` : "",
     input.quickStatus === "waiting" ? "Ждут" : input.quickStatus === "working" ? "Работают" : "",
+    settings.startedBy === "agents" ? "чаты агентов" : "",
     settings.showAll ? "" : "без завершённых",
     settings.sort !== "activity" ? SORT_WORDS[settings.sort] ?? "" : "",
   ].filter(Boolean);

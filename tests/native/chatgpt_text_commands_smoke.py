@@ -92,7 +92,24 @@ def run(stack, bins, root):
     exact(wait_for(lambda: status(again, session) == "idle", 30), True, "the turn ends after the restart")
     exact(len(world.rows("send")), 6, "two more sends: the slow ask and its output")
     exact(world.rows("unexpected"), [], "herder makes no request of its own")
-    return {"turns": 3}
+
+    # A reloaded page shows only its last ten messages. Seven blocks push the ask out, and the runner stops in between.
+    seven = root / "seven"
+    seven.mkdir()
+    world.flag("short-window")
+    world.flag("seven-rounds")
+    session = ask(again, "seven", seven, "Сделай семь раундов.")
+    check(wait_for(lambda: len(lines(seven / "runs.txt")) >= 6, 120), f"six blocks ran: {lines(seven / 'runs.txt')}")
+    again.close()
+    third = RpcProcess(bins["herder_native_stdio"], profile, env)
+    stack.callback(third.close)
+    third.preflight()
+    check(wait_for(lambda: world.rows("send")[-1]["reply"].startswith("DONE: семь"), 120),
+          f"the turn goes on to its end without the ask on the page: {world.rows('send')[-1]}")
+    exact(wait_for(lambda: status(third, session) == "idle", 30), True, "the end of the short page ends the turn")
+    exact(lines(seven / "runs.txt"), ["ran"] * 7, "every block ran once")
+    exact(len(world.rows("send")), 14, "the ask and seven outputs")
+    return {"turns": 4}
 
 
 if __name__ == "__main__":

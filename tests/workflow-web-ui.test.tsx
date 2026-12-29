@@ -43,7 +43,7 @@ it('explains runs and orders searchable scenarios by manual use', () => {
   expect(scenarioRows([{name:'hand-out'}], 'задач')).toHaveLength(1);
 });
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   createWorkflowClient,
   workflowReadRetryDelay,
@@ -548,4 +548,23 @@ describe("workflow cancellation receipts", () => {
     expect(settleWorkflowCancels(unknown,unknown,{...read,executions:[{...terminal,updatedAtMs:999}]})).toBe(unknown);
     expect(settleWorkflowCancels(unknown,unknown,read).get(current.id)).toMatchObject({kind:"accepted",receipt:terminal});
   });
+});
+
+it("shows the newest runs before the slow lists of unfinished ones, and a refresh drops nothing", async () => {
+  const run = (id: string, state: string) => ({ id, state, created_at_ms: 1, updated_at_ms: 1, metadata: {} });
+  const newest = Array.from({ length: 100 }, (_, n) => run(`new-${n}`, "completed"));
+  let release = () => {}; const slow = new Promise<void>(done => { release = done; });
+  const client = createWorkflowClient((async (path: string) => {
+    if (path.includes("state=")) await slow;
+    return Response.json({ workflows: [], automations: [], state: [], graph: { nodes: [] },
+      runs: path.includes("state=waiting") ? [run("old", "waiting")] : path.includes("state=") ? [] : newest });
+  }) as typeof fetch);
+  const counts = () => { const seen: string[] = []; return { seen, note: (o: { listStatus?: { runs: string }; executions: unknown[]; activeRuns: unknown[] }) => { if (o.listStatus?.runs === "ready") seen.push(`${o.executions.length}+${o.activeRuns.length}`); } }; };
+  const first = counts(), second = counts();
+  const loading = client.list(undefined, first.note);
+  await vi.waitFor(() => expect(first.seen).toContain("100+0"));
+  release(); await loading;
+  expect(first.seen.at(-1)).toBe("100+1");
+  await client.list(undefined, second.note);
+  expect(new Set(second.seen)).toEqual(new Set(["100+1"]));
 });

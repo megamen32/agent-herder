@@ -2,7 +2,7 @@
 //! the run of a block through herder's GPT Admin connection, and the ledger of blocks on disk. The decisions are pure and
 //! live in the shared module; here are only the edges.
 
-use crate::application::text_commands::{ask::Target, ledger::Record, pace::Pace, wrap};
+use crate::application::text_commands::{ask::Target, ledger::Record, pace::Pace, turn::RememberedAsk, wrap};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -135,6 +135,8 @@ pub(crate) struct Ledger {
     /// Remote chat -> (session id, last useful read or initial send in Unix seconds).
     #[serde(default)]
     pub working: BTreeMap<String, (String, u64)>,
+    #[serde(default)]
+    pub asks: BTreeMap<String, RememberedAsk>,
     pub blocks: BTreeMap<String, Record>,
     /// The ids of answers that were reminded.
     #[serde(default)]

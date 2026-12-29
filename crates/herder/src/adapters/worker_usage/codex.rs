@@ -17,7 +17,7 @@ struct Cursor {
     sums: BTreeMap<i64, BTreeMap<String, Tokens>>,
 }
 
-pub(super) fn delta(info: &Value) -> Tokens {
+pub(crate) fn delta(info: &Value) -> Tokens {
     let usage = &info["last_token_usage"];
     let n = |key: &str| usage[key].as_f64().unwrap_or_default();
     let read = n("cached_input_tokens");
