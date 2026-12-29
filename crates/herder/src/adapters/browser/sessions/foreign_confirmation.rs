@@ -112,7 +112,7 @@ fn confirmation_transport_table() {
     }
 }
 
-struct Producer {
+pub(crate) struct Producer {
     endpoint: Url,
     token: String,
     project: String,
@@ -123,7 +123,7 @@ impl Producer {
     fn load(config: &Config, key: &str) -> Option<Self> {
         Self::for_target(&config.home, &config.identity.node_id, "chatgpt", key)
     }
-    fn for_target(home: &Path, node: &str, harness: &str, key: &str) -> Option<Self> {
+    pub(crate) fn for_target(home: &Path, node: &str, harness: &str, key: &str) -> Option<Self> {
         let mut path = home.join(
             std::env::var_os("ASK_HUMAN_ENV_FILE")
                 .unwrap_or_else(|| ".config/ask-human/env".into()),
@@ -192,38 +192,21 @@ impl Producer {
     }
 }
 
-pub(crate) fn notify_deepseek(node: &str, chat: &str, reason: &str, since: u64) {
-    use crate::application::coordination::{channel_store::ChannelStore, mailbox};
-    let action = if reason == "captcha" { "пройдите капчу" } else { "войдите в аккаунт" };
-    let tab = if chat.is_empty() { "новый чат".to_owned() } else { format!("https://chat.deepseek.com/a/chat/s/{chat}") };
-    let message = format!("DeepSeek приостановлен ({tab}). Откройте вкладку DeepSeek в первом профиле Chrome на server-100 и {action}. Работа продолжится автоматически.");
-    if let (Some(store), Ok(ctx)) = (ChannelStore::from_env(), mailbox::Context::now("deepseek".into())) {
-        let letter = json!({"topic":"agent-herder","me":"deepseek","to":["coordinator"],"tag":"important","text":message});
-        if mailbox::call(&store, "mailbox_post", letter, &ctx).is_err() {
-            crate::adapters::chatgpt::diag_emit("deepseek coordinator letter unavailable");
-        }
-    }
-    let Some(home) = std::env::home_dir() else { return };
-    let key = format!("deepseek::{chat}");
-    let Some(producer) = Producer::for_target(&home, node, "deepseek", &key) else {
-        crate::adapters::chatgpt::diag_emit("deepseek human request producer unavailable");
-        return;
-    };
-    let id = format!("deepseek-{reason}-{since}");
+impl Producer {
+    pub(crate) async fn send_wait(self, home: &Path, harness: &str, key: &str, id: &str, message: &str) -> bool {
+    let producer = self;
     let mut body = json!({"schema":"ask_human.request.v1","request_id":id,"project":producer.project,
         "recipient":producer.recipient,"mode":"choice","kind":"user","message":message,
         "choices":[{"label":"Готово","value":"done"},{"label":"Позже","value":"later"}],
-        "native_target":{"harness":"deepseek","session_id":key,"cwd":home},
+        "native_target":{"harness":harness,"session_id":key,"cwd":home},
         "expires_at":(chrono::Utc::now()+chrono::Duration::hours(24)).to_rfc3339()});
     if !producer.actors.is_empty() { body["allowed_actors"] = json!(producer.actors); }
-    tokio::spawn(async move {
         let builder = Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(8));
         let builder = if producer.endpoint.scheme() == "http" { builder.no_proxy() } else { builder };
-        if let Ok(client) = builder.build() && !client.post(producer.endpoint).bearer_auth(producer.token)
-            .header("idempotency-key", id).json(&body).send().await.is_ok_and(|response| response.status().is_success()) {
-            crate::adapters::chatgpt::diag_emit("deepseek human request delivery unconfirmed");
-        }
-    });
+        let Ok(client) = builder.build() else { return false };
+        client.post(producer.endpoint).bearer_auth(producer.token)
+            .header("idempotency-key", id).json(&body).send().await.is_ok_and(|response| response.status().is_success())
+    }
 }
 
 pub(super) async fn ask(

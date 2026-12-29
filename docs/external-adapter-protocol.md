@@ -199,6 +199,16 @@ not a generic HarnessAdapter tool.
 
 ## Methods (HarnessAdapter)
 
+An adapter advertising `capabilities.accountSync: true` also answers the supervisor's
+`accountSync({limits?: {minute, hour}}) → {hostId, wait}` after `initialize`, before
+`init`, and during other calls. This idempotent exchange applies the current limits
+in memory and reports the account pause without opening a tab. The core repeats it
+every second so saved settings and challenges reach an unattended runner.
+An owner wait on this response or a session's `meta.wait` has `reason` (`captcha`
+or `sign_in`), `since` (epoch milliseconds), `until: null` and optionally `chat`.
+`noticeReady: false` suppresses a transient redraw. The core owns both notifications,
+keyed by instance, reason and since. An account pause alone does not change activity.
+
 `initialize({ahapVersion:"0.1",harness}) → {harness,name?,capabilities:{methods:string[],…}}`
 and `shutdown({}) → null` are mandatory connection messages, once per process,
 owned by the supervisor, not callable adapter tools. `init` runs once before use.

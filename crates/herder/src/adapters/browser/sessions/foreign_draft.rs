@@ -6,7 +6,7 @@ use crate::adapters::browser::{
 use std::cell::Cell;
 #[path = "foreign_confirmation.rs"]
 mod confirmation;
-pub(crate) use confirmation::notify_deepseek;
+pub(crate) use confirmation::Producer;
 use confirmation::{Answer, Question};
 
 pub(super) const RESTORE_BUDGET: Duration = Duration::from_secs(8);

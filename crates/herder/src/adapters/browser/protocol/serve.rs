@@ -43,6 +43,7 @@ impl Dispatcher for Runner {
         self.config.clone()
     }
     async fn answer_while_busy(config: &Config, method: &str, params: &Value) -> Option<Result<Value, RpcError>> {
+        if method == "accountSync" { return Some(account_sync(config, params)); }
         if let Some(answer) = super::methods::local_draft_history(config, method, params) { return Some(Ok(answer)); }
         // A chat that a tab of this profile already shows is read from that tab at once (no claim of the anchor, no write
         // lock): only a chat nobody shows waits for the call in flight, and is refused after the grace.
@@ -395,7 +396,7 @@ async fn run_call<D: Dispatcher>(
                 frame = next_frame(input, line), if !*eof => match frame? {
                     Frame::Eof => *eof = true,
                     Frame::Reply(reply) => write_response(output, &Value::Null, reply).await?,
-                    Frame::Call(other) => match if late && allow_busy_reads { answer_busy::<D>(&busy, &other).await } else { None } {
+                    Frame::Call(other) => match if (late || other.method == "accountSync") && allow_busy_reads { answer_busy::<D>(&busy, &other).await } else { None } {
                         Some(answer) => respond_while(output, &other.id, answer, &call, &other, started).await?,
                         None if duplicate_read(queue, &other) => respond_while(output, &other.id, Err(RpcError::Busy), &call, &other, started).await?,
                         None => queue.push_back(other),

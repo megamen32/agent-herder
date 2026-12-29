@@ -37,7 +37,7 @@ mod ring_turn;
 mod seen_chats;
 #[cfg(unix)]
 mod sessions;
-pub(crate) use sessions::notify_deepseek;
+pub(crate) use sessions::Producer;
 #[cfg(test)]
 pub(crate) mod schema_check;
 #[cfg(unix)]

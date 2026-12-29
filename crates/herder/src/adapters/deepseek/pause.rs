@@ -43,9 +43,8 @@ fn load(account: &str, name: &str) -> Option<Value> {
     serde_json::from_slice(&fs::read(pace::path(account).ok()?.with_extension(name)).ok()?).ok()
 }
 
-fn notice_due(ended: &Value, reason: &str, notified: bool, now: u64) -> bool {
-    !notified
-        && ended[reason]
+fn notice_due(ended: &Value, reason: &str, now: u64) -> bool {
+    ended[reason]
             .as_u64()
             .is_none_or(|at| now.saturating_sub(at) >= 15_000)
 }
@@ -103,33 +102,29 @@ impl DeepSeekReader {
                 .is_some_and(|wait| wait["target"] == self.identity().target_id)
     }
 
-    fn claim_notice(
+    fn record_owner(
         &self,
         path: &std::path::Path,
         reason: &str,
         now: u64,
-    ) -> io::Result<Option<(String, u64)>> {
+    ) -> io::Result<()> {
         let _lock = owner_lock(path)?;
         let active = load(&self.account_scope, "owner");
         let mut wait = match active {
-            Some(wait) if wait["reason"] != reason || wait["notified"] != false => return Ok(None),
+            Some(wait) if wait["reason"] != reason || wait["noticeReady"] == true => return Ok(()),
             Some(wait) => wait,
             None => {
-                json!({"reason":reason,"since":now,"until":null,"chat":self.route,"target":self.identity().target_id})
+                json!({"reason":reason,"since":now,"until":null,"chat":self.route,"target":self.identity().target_id,
+                    "pendingWork":self.pending_route().is_some() || self.retry.is_some()})
             }
         };
         let ended = load(&self.account_scope, "ended").unwrap_or_default();
-        let due = notice_due(&ended, reason, wait["notified"] == true, now);
-        if wait["notified"] != due {
-            wait["notified"] = json!(due);
+        let due = notice_due(&ended, reason, now);
+        if wait["noticeReady"] != due {
+            wait["noticeReady"] = json!(due);
             pace::save(path, &wait)?;
         }
-        Ok(due.then(|| {
-            (
-                wait["chat"].as_str().unwrap_or_default().to_owned(),
-                wait["since"].as_u64().unwrap_or(now),
-            )
-        }))
+        Ok(())
     }
 
     fn end_owner(&self, path: &std::path::Path, owner: &Value, now: u64) -> io::Result<()> {
@@ -137,7 +132,7 @@ impl DeepSeekReader {
         if load(&self.account_scope, "owner").as_ref() != Some(owner) {
             return Ok(());
         }
-        if owner["notified"] != false {
+        if owner["noticeReady"] != false {
             let mut ended = load(&self.account_scope, "ended").unwrap_or_else(|| json!({}));
             ended[owner["reason"].as_str().ok_or(io::ErrorKind::InvalidData)?] = json!(now);
             pace::save(&path.with_extension("ended"), &ended)?;
@@ -243,17 +238,7 @@ impl DeepSeekReader {
             return self.return_after_login(&screen).await;
         }
         if let Step::Owner(reason) = step {
-            if let Some((chat, since)) = self
-                .claim_notice(&path, reason, now)
-                .map_err(|_| Error::InvalidResponse)?
-            {
-                crate::adapters::browser::notify_deepseek(
-                    &self.identity().node_id,
-                    &chat,
-                    reason,
-                    since,
-                );
-            }
+            self.record_owner(&path, reason, now).map_err(|_| Error::InvalidResponse)?;
             return Ok(false);
         }
         if let Some(owner) = owner {
@@ -335,23 +320,21 @@ impl DeepSeekReader {
 fn notice_grace_is_per_event_and_does_not_extend_on_a_stale_redraw() {
     for reason in ["captcha", "sign_in"] {
         let ended = json!({(reason):100_000});
-        for (now, notified, expected) in [
-            (100_250, false, false),
-            (114_999, false, false),
-            (115_000, false, true),
-            (115_001, true, false),
-            (200_000, false, true),
+        for (now, expected) in [
+            (100_250, false),
+            (114_999, false),
+            (115_000, true),
+            (200_000, true),
         ] {
-            assert_eq!(notice_due(&ended, reason, notified, now), expected);
+            assert_eq!(notice_due(&ended, reason, now), expected);
         }
     }
     assert!(notice_due(
         &json!({"captcha":100_000}),
         "sign_in",
-        false,
         100_250
     ));
-    assert!(notice_due(&Value::Null, "captcha", false, 0));
+    assert!(notice_due(&Value::Null, "captcha", 0));
 }
 
 #[test]
