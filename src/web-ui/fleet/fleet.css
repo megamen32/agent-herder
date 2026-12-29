@@ -20,3 +20,28 @@
 .fleet-machine-actions{display:grid;justify-items:start;gap:8px;min-width:0}
 .fleet-machine-actions small{color:var(--muted)}
 .fleet-quick-nav button[aria-pressed=true]{border-color:var(--accent,#61c5af);color:var(--accent,#61c5af)}
+
+.fleet-machine-card{padding:16px 0}
+.fleet-card-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
+.fleet-card-heading h3{margin:0;font-size:18px;font-weight:550}
+.fleet-card-heading>span{color:var(--muted);font-size:var(--text-xs)}
+.fleet-machine-card .fleet-hosts{display:grid;grid-template-columns:1fr;gap:8px}
+.fleet-machine-card .fleet-machine-option{display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-rows:auto auto;align-items:center;column-gap:16px;row-gap:4px;width:100%;min-width:0;padding:14px 16px;border:1px solid var(--border);border-radius:12px;background:var(--surface-2);color:var(--text);font:inherit;text-align:left;cursor:pointer}
+.fleet-machine-card .fleet-machine-option:hover,.fleet-machine-card .fleet-machine-option:focus-visible{border-color:var(--accent)}
+.fleet-machine-card .fleet-machine-option.selected{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.fleet-machine-card .fleet-machine-option:disabled{cursor:default;opacity:.65}
+.fleet-machine-card .fleet-machine-option strong{grid-column:1;min-width:0;font-size:15px;font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fleet-machine-card .fleet-machine-option .machine-status{grid-column:2;grid-row:1;white-space:nowrap}
+.fleet-machine-card .fleet-machine-option small{grid-column:1 / -1;color:var(--muted);font-size:var(--text-xs);line-height:1.4}
+.machine-status{display:inline-flex;align-items:center;gap:6px}
+.machine-status i{width:8px;height:8px;border-radius:50%;background:var(--status-waiting);display:inline-block;flex:0 0 auto}
+.machine-status.ready{color:var(--status-done)}
+.machine-status.ready i{background:var(--status-done)}
+.fleet-cabinet .fleet-machine-actions{display:flex;justify-content:flex-end}
+.fleet-cabinet .fleet-machine-actions button{background:var(--send-bg);color:var(--send-fg);font-weight:550}
+.fleet-session-list .fleet-card-heading{margin-bottom:4px}
+.fleet-session-row{display:grid!important;gap:5px;width:100%;min-height:58px;padding:11px 12px!important;border:0!important;border-bottom:1px solid var(--border)!important;border-radius:0!important;background:transparent!important;text-align:left;text-decoration:none!important}
+.fleet-session-row:hover,.fleet-session-row:focus-visible{background:var(--surface-2)!important}
+.fleet-session-row strong{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:550}
+.fleet-session-meta{min-width:0;color:var(--muted);font-size:var(--text-xs);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@media(max-width:600px){.fleet-card-heading{align-items:flex-start;flex-direction:column;gap:4px}.fleet-machine-card .fleet-machine-option{padding:13px 12px}.fleet-machine-card .fleet-machine-option .machine-status{grid-column:1 / -1;grid-row:2}.fleet-machine-card .fleet-machine-option small{grid-row:3}.fleet-session-meta{white-space:normal}}

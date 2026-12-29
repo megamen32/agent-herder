@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {machineName,machineStatus,machineReason} from '../src/web-ui/fleet/machine-labels.js';
+import {machineName,machineStatus,machineReason,machineChatCounts,sessionWhen} from '../src/web-ui/fleet/machine-labels.js';
 import type {FleetHost} from '../src/mesh/fleet-contract.js';
 const host=(patch:Partial<FleetHost>={}):FleetHost=>({hostId:'MacBook-Pro-User.local',label:'MacBook-Pro-User.local',state:'unavailable',fetchedAt:null,expiresAt:null,generation:null,createHarnesses:[],...patch});
 // Fast unit expected <1s/max3s: agent outage must not claim the computer is off or expose raw diagnostic payloads.
@@ -26,4 +26,14 @@ describe('machine selection explanations',()=>{
   expect(machineStatus(host({state:'ready',createHarnesses:[]}))).toBe('Доступна');
   expect(machineReason(host({state:'ready',unavailableInstances:['deepseek-maha-srv']}))).toContain('Не отвечают агенты: deepseek-maha-srv');
 });
+});
+
+describe('machine cabinet summaries',()=>{
+ it('counts chats and confirmed work by machine',()=>{
+  expect(machineChatCounts([{hostId:'A',working:true},{hostId:'a',working:false},{hostId:'B',working:true}], 'a')).toEqual({chats:2,working:1});
+ });
+ it('formats recent chat time without exposing an ISO timestamp',()=>{
+  expect(sessionWhen('2026-12-29T08:00:00Z',Date.parse('2026-12-29T08:05:00Z'))).toBe('5 мин. назад');
+  expect(sessionWhen('not-a-date',Date.parse('2026-12-29T08:05:00Z'))).toBe('');
+ });
 });

@@ -14,7 +14,8 @@ describe('Fleet cabinet navigation (fast unit; expected 1s/max 10s; no native se
   expect(header).not.toContain('Проверить связь');
   expect(header).not.toContain('К сессиям');
   expect(header).not.toContain('Переходы по кабинету');
-  for(const host of ['roomhacker-server-100','server-44','roomhacker-server-88','mac-mini-2012.lan','MacBook-Pro-User.local'])expect(html).toContain(`value="${host}"`);
+  for(const label of ['Сервер 100','Сервер 44','Сервер 88','Mac mini · 2012','MacBook Pro · M1'])expect(html).toContain(label);
+  expect(html).toContain('aria-selected=\"true\"');
   expect(html).toContain('Получаю список машин');
   expect(html).not.toContain('aria-label="Список сессий"');
   expect(html).not.toContain('aria-label="Новая сессия"');

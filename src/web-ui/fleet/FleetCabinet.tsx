@@ -7,7 +7,7 @@ import type {MeshAddress,MeshSession} from '../../mesh/protocol.js';
 export interface InventorySession extends MeshSession {parentAddress?:MeshAddress}
 export interface SessionInventoryPage {hostId:string;sessions:InventorySession[];nextCursor:string|null;observedAt:string|null;warming:boolean;partial:boolean;total:number;/** True when this page was served from the durable cache while one fresh read runs in the background. */stale?:boolean}
 import {fleetSessionLink} from './session-link.js';
-import {machineName,machineStatus,machineReason} from './machine-labels.js';
+import {machineName,machineStatus,machineReason,machineChatCounts,sessionWhen} from './machine-labels.js';
 import {fleetSessionStatus} from './session-labels.js';
 import {failedSessionSnapshot,type FleetSessionSnapshot} from './session-snapshot.js';
 import {activeActivityIndex,activeGoal,type ActiveActivityRow} from '../active-activity.js';
@@ -31,15 +31,16 @@ export function FleetCabinet({creationMode=false,defaultHostId,onSelectedHostCha
  const [hosts,setHosts]=useState<FleetHost[]>(fleetCatalog),[hostId,setHostId]=useState(defaultHostId??'');
  const [silent,setSilent]=useState('');
  const [sessionSnapshot,setSessionSnapshot]=useState<FleetSessionSnapshot<FleetSession>|null>(null);
- const sessions=sessionSnapshot?.hostId===hostId?sessionSnapshot.sessions:[];
- const partial=sessionSnapshot?.hostId===hostId&&(!sessionSnapshot.complete||sessionSnapshot.stale);
+ const allSessions=sessionSnapshot?.hostId===''?sessionSnapshot.sessions:[];
+ const sessions=hostId?allSessions.filter(s=>s.address.hostId.toLowerCase()===hostId.toLowerCase()):allSessions;
+ const partial=sessionSnapshot?.hostId===''&&(!sessionSnapshot.complete||sessionSnapshot.stale);
  const [loaded,setLoaded]=useState(false),[loading,setLoading]=useState(true),[error,setError]=useState(''),[hostsPollError,setHostsPollError]=useState(''),[hostsAuthRequired,setHostsAuthRequired]=useState(false),[hostsComplete,setHostsComplete]=useState<boolean|undefined>(undefined),[refresh,setRefresh]=useState(0);
  const [harness,setHarness]=useState<FleetHarness>('codex'),[name,setName]=useState(''),[cwd,setCwd]=useState(''),[model,setModel]=useState('');
  const [action,setAction]=useState<'history'|'create'>('history');
  const requestedFocus=useRef<'history'|'create'|null>(null);
  const [serviceTier,setServiceTier]=useState<'normal'|'fast'>('normal');
  const [clock,setClock]=useState(Date.now());
- const [sending,setSending]=useState(false),[receipt,setReceipt]=useState<FleetCreateReceipt|null>(null);
+ const [sending,setSending]=useState(false),[receipt,setReceipt]=useState<FleetCreateReceipt|null>(null),[loadingMore,setLoadingMore]=useState(false),[showingAll,setShowingAll]=useState(false);
  const [directRead,setDirectRead]=useState(false),[view,setView]=useState<{address:MeshAddress;title:string;cwd?:string;model?:string;historyUnavailable?:boolean;messages:{text?:string;role?:string;kind?:string}[]}|null>(null),[reading,setReading]=useState(false);
  const viewRequest=useRef<AbortController|null>(null);
  const viewElement=useRef<HTMLElement|null>(null);
@@ -85,7 +86,7 @@ export function FleetCabinet({creationMode=false,defaultHostId,onSelectedHostCha
   document.addEventListener('visibilitychange',onVisibility);
   return()=>{window.clearInterval(timer);document.removeEventListener('visibilitychange',onVisibility);active?.abort();};
  },[client,creationMode,loaded]);
- useEffect(()=>{if(!loaded)return;const abort=new AbortController();client.sessions(hostId||undefined,abort.signal).then(r=>{if(abort.signal.aborted)return;setSilent(silentAgents(r.hosts??[]));setSessionSnapshot({hostId,sessions:r.sessions,complete:r.complete&&!r.limited,limited:r.limited,stale:false,hasPrevious:true});}).catch(()=>{if(!abort.signal.aborted){setSessionSnapshot(previous=>failedSessionSnapshot(previous,hostId));setError('Не удалось прочитать сессии этой машины');}});return()=>abort.abort();},[client,hostId,loaded,refresh]);
+ useEffect(()=>{if(!loaded)return;const abort=new AbortController();client.sessions(undefined,abort.signal).then(r=>{if(abort.signal.aborted)return;setSilent(silentAgents(r.hosts??[]));setSessionSnapshot({hostId:'',sessions:r.sessions,complete:r.complete&&!r.limited,limited:r.limited,stale:false,hasPrevious:true});}).catch(()=>{if(!abort.signal.aborted){setSessionSnapshot(previous=>failedSessionSnapshot(previous,''));setError('Не удалось прочитать сессии этой машины');}});return()=>abort.abort();},[client,hostId,loaded,refresh]);
  const noHostSnapshot=!loaded&&(hostsAuthRequired||Boolean(error));
  const authMissingWithoutSnapshot=hostsAuthRequired&&noHostSnapshot;
  const visibleHosts=noHostSnapshot?[]:hosts;
@@ -109,10 +110,18 @@ export function FleetCabinet({creationMode=false,defaultHostId,onSelectedHostCha
   if(target){requestedFocus.current=null;target.focus();}
  },[historyVisible,createVisible]);
  const pickHost=(id:string)=>{
-  requestedFocus.current=null;setAction('history');setHostId(id);onSelectedHostChange?.(id);
+  requestedFocus.current=null;setAction('history');setShowingAll(false);setHostId(id);onSelectedHostChange?.(id);
   if(receipt?.state!=='unknown')setReceipt(null);
  };
  useEffect(()=>{if(!allowed.includes(harness)&&allowed.length)setHarness(allowed[0]!);},[selected]);
+ const loadMore=async()=>{
+  if(!client.inventory||loadingMore)return;
+  setLoadingMore(true);setError('');
+  try{const response=await client.inventory({},undefined,hostId||undefined);const rows=response.pages.flatMap(page=>page.sessions);setSessionSnapshot({hostId:'',sessions:rows,complete:response.pages.every(page=>!page.partial),limited:false,stale:false,hasPrevious:true});setShowingAll(true);}
+  catch{setError('Не удалось показать остальные чаты');}
+  finally{setLoadingMore(false);}
+ };
+ const machineRows=visibleHosts.map(host=>{const counts=machineChatCounts(allSessions.map(session=>({hostId:session.address.hostId,working:Boolean(activity.get(`${session.address.hostId.toLowerCase()}|${session.address.harness}|${session.address.nativeSessionId}`))})),host.hostId);return {host,counts};});
  const submit=async(event:FormEvent)=>{
   event.preventDefault();if(ownMutation.current||receipt?.state==='unknown'||!canCreate)return;
   const inputId=crypto.randomUUID();const request={hostId,harness,name,cwd,...(model.trim()?{model:model.trim()}:{}),...(harness==='codex'?{serviceTier}:{}),inputId};
@@ -124,22 +133,17 @@ export function FleetCabinet({creationMode=false,defaultHostId,onSelectedHostCha
   finally{ownMutation.current=false;setSending(false);}
  };
  return <section className={`fleet-cabinet${creationMode?' fleet-cabinet-creating':''}`} aria-label="Машины и сессии">
-  <header><div><h2>{creationMode?'Новая сессия':'Машины'}</h2><p>{creationMode?'Проверьте выбранную машину и заполните параметры нового чата.':'Состояние обновляется автоматически. Выберите машину.'}</p></div><div className="fleet-header-actions"><button type="button" className="quiet-button" disabled={loading} onClick={()=>setRefresh(r=>r+1)}>{loading?'Обновляю…':'Обновить'}</button></div></header>
+  <header><div>{creationMode&&<><h2>Новая сессия</h2><p>Проверьте выбранную машину и заполните параметры нового чата.</p></>}</div><div className="fleet-header-actions"><button type="button" className="quiet-button" disabled={loading} onClick={()=>setRefresh(r=>r+1)}>{loading?'Обновляю…':'Обновить'}</button></div></header>
   {loading&&<div className="fleet-cabinet-loading" role="status" aria-live="polite"><div className="session-loading-orbit"><span /><span /><span /></div><strong>Получаю список машин</strong><small>Последнее известное состояние подгрузится мгновенно; свежие данные машина подтверждает в фоне.</small></div>}
   {creationMode&&selected&&<p className="fleet-creation-target"><strong>{machineName(selected)} · {machineStatus(selected)}</strong><small>{machineReason(selected)}</small></p>}
-  <details className="fleet-machine-choice" open={!creationMode||!selected} hidden={noHostSnapshot}><summary>{creationMode?"Изменить машину":"Выбор машины"}</summary><fieldset className="fleet-machine-picker"><legend>Машина</legend><div className="fleet-hosts"><label className={`fleet-machine-option ${!hostId?'selected':''}`}><input type="radio" name="fleet-machine" value="" checked={!hostId} disabled={loading||sending} onChange={()=>pickHost('')}/><span><strong>Все машины</strong><small>Общий список сессий</small></span></label>{visibleHosts.map(h=><label key={h.hostId} className={`fleet-machine-option ${hostId===h.hostId?'selected':''}`}><input type="radio" name="fleet-machine" value={h.hostId} checked={hostId===h.hostId} disabled={loading||sending} onChange={()=>pickHost(h.hostId)}/><span><strong>{machineName(h)}</strong><span className={`machine-status ${h.state}`}>{machineStatus(h)}</span><small>{machineReason(h)}</small></span></label>)}</div></fieldset></details>
+  {!creationMode&&<section className="fleet-machine-card card" aria-labelledby="fleet-machines-title"><div className="fleet-card-heading"><h3 id="fleet-machines-title">Выбор машины</h3><span>Нажмите на строку, чтобы выбрать</span></div><div className="fleet-hosts" role="listbox" aria-label="Машины"><button type="button" className={`fleet-machine-option ${!hostId?'selected':''}`} aria-selected={!hostId} onClick={()=>pickHost('')} disabled={loading||sending}><strong>Все машины</strong><span className="machine-status"><i aria-hidden="true" />Общий список</span><small>{allSessions.length} чатов</small></button>{machineRows.map(({host,counts})=><button type="button" key={host.hostId} className={`fleet-machine-option ${hostId===host.hostId?'selected':''}`} aria-selected={hostId===host.hostId} onClick={()=>pickHost(host.hostId)} disabled={loading||sending}><strong>{machineName(host)}</strong><span className={`machine-status ${host.state}`}><i aria-hidden="true" />{machineStatus(host)}</span>{counts&&<small>{counts.chats} чатов · {counts.working} работают</small>}</button>)}</div></section>}
+  {creationMode&&<details className="fleet-machine-choice" open={!selected}><summary>Изменить машину</summary><fieldset className="fleet-machine-picker"><legend>Машина</legend><div className="fleet-hosts">{visibleHosts.map(h=><label key={h.hostId} className={`fleet-machine-option ${hostId===h.hostId?'selected':''}`}><input type="radio" name="fleet-machine" value={h.hostId} checked={hostId===h.hostId} disabled={loading||sending} onChange={()=>pickHost(h.hostId)}/><span><strong>{machineName(h)}</strong><span className={`machine-status ${h.state}`}>{machineStatus(h)}</span><small>{machineReason(h)}</small></span></label>)}</div></fieldset></details>}
   {!creationMode&&selected?.uiUrl&&<a className="fleet-native-link" href={selected.uiUrl}>Открыть отдельный кабинет · {machineName(selected)} ↗</a>}
-  {error&&<p role="alert">{error}</p>}{hostsPollError&&<p role="alert">{hostsPollError} Показано последнее полученное состояние.</p>}{!loading&&hostsComplete===false&&<p role="status">Не все машины ответили. Кабинет проверяет связь каждые 30 секунд.</p>}{!creationMode&&sessionSnapshot?.hostId===hostId&&sessionSnapshot.stale&&sessionSnapshot.hasPrevious&&<p role="status">Показан последний успешно полученный список; обновить его пока не удалось.</p>}{!creationMode&&sessionSnapshot?.hostId===hostId&&sessionSnapshot.limited&&!sessionSnapshot.stale&&<p role="status">Показаны последние 12 сессий.</p>}{!creationMode&&silent&&sessionSnapshot?.hostId===hostId&&!sessionSnapshot.stale&&<p role="status">Не отдали список чатов: {silent}. Остальные чаты показаны.</p>}{!creationMode&&partial&&!silent&&!sessionSnapshot?.stale&&!sessionSnapshot?.limited&&<p>Список сессий загружен не полностью.</p>}
-  {loaded&&!creationMode&&<div className="fleet-machine-actions" role="group" aria-label="Действия для машины">
-   <strong>{selected?machineName(selected):'Все машины'}</strong>
-   <div className="fleet-quick-nav">
-    <button type="button" aria-pressed={historyVisible} onClick={()=>focusView('history')}>История сессий</button>
-    <button type="button" aria-pressed={createVisible} disabled={!createAvailable} onClick={()=>focusView('create')}>Новая сессия</button>
-   </div>
-   {!createAvailable&&<small>{!selected?'Для новой сессии выберите одну машину.':loading?'Проверяю доступность создания.':'На этой машине создание пока недоступно.'}</small>}
-  </div>}
+  {error&&<p role="alert">{error}</p>}{hostsPollError&&<p role="alert">{hostsPollError} Показано последнее полученное состояние.</p>}{!loading&&hostsComplete===false&&<p role="status">Не все машины ответили. Кабинет проверяет связь каждые 30 секунд.</p>}{!creationMode&&sessionSnapshot?.hostId===''&&sessionSnapshot.stale&&sessionSnapshot.hasPrevious&&<p role="status">Показан последний успешно полученный список; обновить его пока не удалось.</p>}{!creationMode&&silent&&sessionSnapshot?.hostId===''&&!sessionSnapshot.stale&&<p role="status">Не отдали список чатов: {silent}. Остальные чаты показаны.</p>}{!creationMode&&partial&&!silent&&!sessionSnapshot?.stale&&!sessionSnapshot?.limited&&<p>Список сессий загружен не полностью.</p>}
+  {loaded&&!creationMode&&selected&&createAvailable&&<div className="fleet-machine-actions"><button type="button" onClick={()=>focusView('create')}>Новый чат</button></div>}
   {loaded&&creationMode&&!createAvailable&&!loading&&<p role="status">{selected?'На этой машине создание пока недоступно.':'Для новой сессии выберите одну машину.'}</p>}
-  {historyVisible&&<section ref={sessionsElement} tabIndex={-1} className="fleet-session-list" aria-label="Список сессий"><h3>История сессий</h3>{sessionSnapshot?.hostId!==hostId?<p role="status">Загружаю историю…</p>:!sessions.length&&<p role="status">Сессий пока нет.</p>}<ul className="fleet-sessions">{sessions.map(s=>{const host=visibleHosts.find(h=>h.hostId===s.address.hostId);const link=host&&fleetSessionLink(host,s.address);const working=activity.get(`${s.address.hostId.toLowerCase()}|${s.address.harness}|${s.address.nativeSessionId}`);const goal=working?activeGoal(working):'';return <li key={s.key}><strong>{s.title||s.address.nativeSessionId}</strong><span>{host?.label??s.address.hostId} · {s.address.harness} · {working?'Выполняет задачу':fleetSessionStatus(s.status)}</span>{goal&&<small>Цель: {goal}</small>}<span>Текущий проект: {s.project.currentCwd??'не подтверждён'}</span>{s.project.launchCwd&&<small>Каталог запуска: {s.project.launchCwd}</small>}{directRead?<button type="button" onClick={()=>inspect(s.address)}>Открыть сессию</button>:onSelectSession?<button type="button" onClick={()=>onSelectSession(s)}>Открыть сессию</button>:link&&<a href={link}>Открыть сессию</a>}</li>;})}</ul></section>}
+  {historyVisible&&<section ref={sessionsElement} tabIndex={-1} className="fleet-session-list" aria-label="Последние чаты"><div className="fleet-card-heading"><h3>Последние чаты</h3>{sessionSnapshot?.limited&&!showingAll&&<button type="button" className="quiet-button" onClick={loadMore} disabled={loadingMore}>{loadingMore?'Загружаю…':'Показать ещё'}</button>}</div>{sessionSnapshot?.hostId!==''?<p role="status">Загружаю историю…</p>:!sessions.length&&<p role="status">Чатов пока нет.</p>}<ul className="fleet-sessions">{sessions.map(s=>{const host=visibleHosts.find(h=>h.hostId===s.address.hostId);const link=host&&fleetSessionLink(host,s.address);const working=activity.get(`${s.address.hostId.toLowerCase()}|${s.address.harness}|${s.address.nativeSessionId}`);const status=working?'Выполняет задачу':['running','idle','needs_input','stopped','error'].includes(s.status)?fleetSessionStatus(s.status):'';const meta=[s.address.harness,host?.label??s.address.hostId,status,sessionWhen(s.lastActivity)].filter(Boolean).join(' · ');const body=<><strong>{s.title||s.address.nativeSessionId}</strong><span className="fleet-session-meta">{meta}</span></>;const action=directRead? <button type="button" className="fleet-session-row" onClick={()=>inspect(s.address)}>{body}</button> : onSelectSession ? <button type="button" className="fleet-session-row" onClick={()=>onSelectSession(s)}>{body}</button> : link ? <a className="fleet-session-row" href={link}>{body}</a> : <div className="fleet-session-row">{body}</div>;return <li key={s.key}>{action}</li>;})}</ul></section>}
+
   {historyVisible&&reading&&<p role="status">Читаю сессию выбранной машины…</p>}
   {(historyVisible||creationMode)&&view&&<article ref={viewElement} tabIndex={-1} className="fleet-session-view" aria-label="Сессия выбранной машины"><h3>{view.title}</h3><p>{hosts.find(h=>h.hostId===view.address.hostId)?.label??view.address.hostId} · {view.address.harness} · {view.model}</p><p>{view.cwd}</p>{view.historyUnavailable?<p>История этой нативной сессии пока недоступна. Сессия подтверждена; сообщения не отправлялись повторно.</p>:view.messages.length?view.messages.map((m,i)=><div key={i}><strong>{m.role==='user'?'Вы':m.role==='assistant'?'Агент':'Сообщение'}</strong><pre>{m.text??''}</pre></div>):<p>Сессия пока пустая.</p>}<button type="button" onClick={()=>setView(null)}>Закрыть просмотр</button></article>}
   {createVisible&&<form aria-label="Новая сессия" onSubmit={submit}>{!creationMode&&<><h3>Новая сессия</h3><p>{selected?`На машине: ${machineName(selected)}`:'Для создания выберите одну машину выше.'}</p></>}
