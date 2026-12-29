@@ -1,16 +1,54 @@
 #!/usr/bin/env python3
-"""Ask Claude many small questions without tools, one answer file each.
+"""Ask a model many small questions without tools, one answer file each.
 
 usage: ask.py JOBS.jsonl OUT_DIR [PARALLEL]
 A job is {"id", "model", "effort", "system", "prompt"}. An answer that is
-already there is not asked again, so an interrupted run just goes on.
+already there is not asked again, so an interrupted run just goes on. GPT models are asked
+through the gateway of OpenCode's own configuration, all others through `claude -p`.
 """
-import collections, concurrent.futures, json, os, re, subprocess, sys, threading, time
+import collections, concurrent.futures, json, os, re, subprocess, sys, threading, time, urllib.error, urllib.request
 
 
 def command(job):
     return ['claude', '-p', '--model', job['model'], '--effort', job.get('effort') or 'medium', '--system-prompt', job['system'],
             '--tools', '', '--strict-mcp-config', '--setting-sources', '', '--disable-slash-commands', '--no-session-persistence', '--output-format', 'json']
+
+
+def provider(config, name='opencodex'):
+    """Address and key of the gateway in the text of opencode.jsonc."""
+    part = config[config.index(f'"{name}"'):]
+    return tuple(re.search(rf'"{key}"\s*:\s*"([^"]+)"', part)[1] for key in ('baseURL', 'apiKey'))
+
+
+def gateway_body(job):
+    return {'model': job['model'], 'instructions': job['system'], 'input': [{'role': 'user', 'content': [{'type': 'input_text', 'text': job['prompt']}]}],
+            'reasoning': {'effort': job.get('effort') or 'medium'}, 'store': False, 'stream': True}
+
+
+def gateway_answer(lines):
+    """The finished answer in a stream of events, in the shape `claude -p` gives."""
+    text, model, usage, error = [], None, {}, None
+    for line in lines:
+        if not line.startswith('data: {'): continue
+        event = json.loads(line[6:]); kind = event.get('type')
+        if kind == 'response.output_text.delta': text.append(event['delta'])
+        if kind == 'response.completed': model, usage = event['response'].get('model'), event['response'].get('usage')
+        if kind in ('response.failed', 'error'): error = json.dumps(event)[:300]
+    return {'is_error': bool(error) or model is None, 'result': error or ''.join(text), 'modelUsage': {model: usage} if model else {}}
+
+
+def through_gateway(job):
+    url, key = provider(open(os.path.expanduser('~/.config/opencode/opencode.jsonc')).read())
+    request = urllib.request.Request(url + '/responses', json.dumps(gateway_body(job)).encode(), {'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json', 'User-Agent': 'traz'})
+    try:
+        with urllib.request.urlopen(request, timeout=600) as answer: return gateway_answer(line.decode('utf-8', 'replace') for line in answer)
+    except urllib.error.HTTPError as error: return {'is_error': True, 'api_error_status': error.code, 'result': error.read().decode('utf-8', 'replace')[:300]}
+    except OSError as error: return {'is_error': True, 'result': repr(error)}
+
+
+def through_claude(job, empty):
+    done = subprocess.run(command(job), input=job['prompt'], capture_output=True, text=True, timeout=900, cwd=empty)
+    return json.loads(done.stdout)
 
 
 def parsed(text):
@@ -39,8 +77,7 @@ def ask(job, out, stop, empty):
     for attempt in range(3):
         if stop.is_set(): return 'stopped'
         try:
-            done = subprocess.run(command(job), input=job['prompt'], capture_output=True, text=True, timeout=900, cwd=empty)
-            answer = json.loads(done.stdout)
+            answer = through_gateway(job) if job['model'].startswith('gpt') else through_claude(job, empty)
         except (subprocess.TimeoutExpired, ValueError): answer = {'is_error': True, 'result': 'no answer'}
         if limited(answer): stop.set(); return 'limit'
         result = record(job, answer)

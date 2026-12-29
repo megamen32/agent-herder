@@ -107,5 +107,14 @@ class Traz(unittest.TestCase):
         jobs = theory.by_itself(rows, {'s1': record}, {'retell.s1-0.haiku': {'value': {'handover': 'STATE', 'tried': ['x']}}}, ['haiku', 'opus'])
         self.assertEqual([j['id'] for j in jobs], ['try.s1-0.haiku.self']); self.assertIn('STATE', jobs[0]['prompt']); self.assertNotIn('[3] AGENT', jobs[0]['prompt'])
 
+    def test_the_gateway_is_read_from_the_configuration(self):
+        config = '{"a": {"options": {"baseURL": "no"}}, "opencodex": {"options": {"baseURL": "https://g/v1", "apiKey": "k1"}}}'
+        self.assertEqual(ask.provider(config), ('https://g/v1', 'k1'))
+
+    def test_a_stream_becomes_one_answer(self):
+        lines = ['event: x', 'data: {"type": "response.output_text.delta", "delta": "{\\"a\\""}', 'data: {"type": "response.output_text.delta", "delta": ": 1}"}', 'data: {"type": "response.completed", "response": {"model": "gpt-6-luna", "usage": {"n": 1}}}']
+        self.assertEqual(ask.gateway_answer(lines), {'is_error': False, 'result': '{"a": 1}', 'modelUsage': {'gpt-6-luna': {'n': 1}}})
+        self.assertTrue(ask.gateway_answer(lines[:3])['is_error'])
+
 
 if __name__ == '__main__': unittest.main()
