@@ -35,6 +35,10 @@ The planner gets the path up to the goal, the measure, what closed since the las
 
 Its answer becomes the note of the branch, which stays open unless the planner closed it, put it off or asked the owner. That note is the decision, so the same state never starts a second planner.
 
+## On the board
+
+The progress board shows a section «План» above «Сейчас в работе» when the project has a branch: the goal, its directions folded, inside them items and subitems. Each branch says its title, its measure as «было → сейчас → цель», one status (движется, решается следующий шаг, ждёт вас, отложено до …, цель достигнута), «в работе, в очереди, готово» and the last decision. Never a percentage of closed items. «Сказать своё» passes the owner's word to a branch: `goal_set` with `say`, accepted only with `me: "owner"` and only on a branch. The branch then needs a decision at once, and its lead gets the words marked as the owner's.
+
 ## Put-off work
 
 Put off means open, with a reason in `note` and what brings it back: a date (`due`), another item (`after`), or a condition in words (`until`, for example "when there are more limits"). A condition in words is checked by the planner of the branch on `due`, or after 7 days: it starts the work, puts it off again with a fresh reason, or asks the owner if only the owner can know.

@@ -19,6 +19,7 @@ mod goal;
 mod memory;
 mod model;
 mod owner_ask;
+mod owner_say;
 mod parse;
 mod plan;
 pub mod session;

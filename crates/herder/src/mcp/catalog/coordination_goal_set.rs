@@ -41,6 +41,10 @@ pub(super) struct GoalSet {
     /// Shared item: the owner's own answer to its question, never your guess.
     /// It becomes the note and wakes whoever asked.
     choice: Option<OwnerChoice>,
+    /// Branch of the plan: the owner's own word to it from the progress board,
+    /// with `me: "owner"` only. The branch then needs a decision at once and its
+    /// lead is told. Agents never pass it: an owner's answer to a question is choice.
+    say: Option<String>,
     /// Shared item to do later, e.g. `2026-12-25T09:00:00+03:00` or a date. At
     /// that time herder asks you first; without an answer within an hour any
     /// agent of the project may take it. Empty string: no time.

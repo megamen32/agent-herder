@@ -51,6 +51,9 @@ pub struct TaskLine {
     /// The owner's answer. It is written as the note, never as itself.
     #[serde(skip)]
     pub choice: Option<Choice>,
+    /// The owner's own word to a branch; see owner_say.rs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_said: Option<String>,
     /// Not before this time: until then nobody is asked to do it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
@@ -96,6 +99,9 @@ pub struct Task {
     /// What the owner is asked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub question: Option<OwnerAsk>,
+    /// The owner's own word to a branch, until somebody decides on it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_said: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -180,6 +186,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     let from = line.goal.from.clone();
     let asked = line.goal.state;
     let followers = follow::followers(current, &line);
+    let owner_said = super::owner_say::next(current, &line);
     if let Some(task) = current.filter(|_| follow::only_follows(&line)) {
         return Some(Task { followers, ..task.clone() });
     }
@@ -239,6 +246,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         trial: line.trial.or_else(|| current.and_then(|task| task.trial.clone())),
         needs_owner,
         question: owner_ask::question(current, line.question, needs_owner),
+        owner_said,
         goal,
     })
 }
@@ -355,6 +363,7 @@ pub fn decide_task(
     line.id = line.id.trim().into();
     check_task_line(&line)?;
     let current = channel.tasks.get(&task_key(&line.id));
+    let line = super::owner_say::said(channel, current, line)?;
     let late = owner_ask::too_late(current, &line);
     // A follower's call changes nothing else, but one that asks or answers does.
     let mut line = if line.question.is_some() || line.choice.is_some() {
@@ -463,7 +472,8 @@ pub fn decide_task(
         write(vec![to], Tag::Important, &text, &format!("{}-{n}", clock.new_id))
     });
     let starts: Vec<String> = starts.collect();
-    let owner = owner_ask::mail(channel, topic, (current, &next), &from, &told, clock.now_ms);
+    let owner = owner_ask::mail(channel, topic, (current, &next), &from, &told, clock.now_ms)
+        .or_else(|| super::owner_say::mail(topic, current, &next));
     let owner = owner.and_then(|(to, text)| write(to, Tag::Important, &text, &format!("{}-owner", clock.new_id)));
     let news = news.and_then(|(to, text)| write(to, Tag::Important, &text, &format!("{}-news", clock.new_id)));
     // The worker is at it already; this can wait until its chat is awake.
