@@ -506,6 +506,7 @@ pub fn build_with_registry(
     let app =
         super::super::owner_coordination::mount(app, Some(workflow_jobs), registry, &instance.node.0, authority.caller_session());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
+        .with_question_adapter((harness==herder::adapters::claude::HARNESS).then_some(herder::application::scoped_stop::mcp_task_server::QuestionAdapter::Claude))
         .with_request_limit(opened.owner.request_limit)
         .with_owner_label(instance.instance_id.clone())
         .with_create_policy(policy.clone())

@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import main, { apart, banned, look, on, over, repairStep, repairText, requested, serious, taken, useless, type Pull, type Thread } from "../crates/herder/workflows/merge-green.js";
+import main, { apart, banned, keyOf, look, on, over, readyNow, repairStep, repairText, requested, serious, taken, useless, type Pull, type Thread } from "../crates/herder/workflows/merge-green.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -32,7 +32,7 @@ test.each([
   ["only the review bot is content", { checks: [{ ...green, app: "status" }] }, "no checks"],
   ["GitHub does not know about conflicts yet", { mergeable: "UNKNOWN" }, "GitHub is still counting"],
   ["a required check is missing", { merge: "BLOCKED" }, "blocked by the branch rules"],
-  ["reviewers get ten minutes", { checkedMs: time - 60000 }, "settling"],
+  ["reviewers get a few minutes", { checkedMs: time - 60000 }, "settling"],
 ] as [string, Partial<Pull>, string][])("%s", (_, over, said) => {
   expect(look({ ...pull, ...over }, [], ["megamen32/Off"], time)).toBe(said);
 });
@@ -80,9 +80,10 @@ test("the worker learns the reason and the limits", () => {
   expect(repairText(pull, "It conflicts with main.")).toMatch(/pull\/9\nIt conflicts with main\.[\s\S]*never merge/);
 });
 
-function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: item app/page", update = "Updating pull request branch.", tasks = [] as any[], refuse = "", files = { ours: [] as string[], theirs: [] as string[] } as any } = {}) {
+function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: item app/page", update = "Updating pull request branch.", tasks = [] as any[], refuse = "", files = { ours: [] as string[], theirs: [] as string[] } as any, seen = true } = {}) {
   let hiccups = 1; // GitHub answers a heavy list with an error page now and then
   const saved = new Map<string, any>(), calls: string[][] = [], sets: any[] = [];
+  if (seen) saved.set("seen", Object.fromEntries(pulls.map(p => [keyOf(p), p.head]))); // the look before found them ready too
   vi.stubGlobal("now", async () => time);
   vi.stubGlobal("state", { get: async (k: string) => saved.get(k) ?? null, set: async (k: string, v: any) => saved.set(k, v) });
   vi.stubGlobal("retry", async (times: number, act: () => Promise<any>) => {
@@ -226,5 +227,38 @@ test("a switched-off repository is left alone, the saved list replaces the defau
   expect(calls).toEqual([]);
   saved.set("off", []);
   await main();
+  await main(); // it takes two looks
   expect(calls[0][0]).toBe("/merge");
 });
+
+test("a PR is touched only when two looks in a row find the same head ready", async () => {
+  const { calls, saved } = world([pull], { seen: false });
+  expect((await main()).waiting).toEqual({ "ready, one more look": ["megamen32/App#9"] });
+  expect(calls).toEqual([]);
+  expect(saved.get("seen")).toEqual({ "megamen32/App#9": "abc" });
+  expect((await main()).told).toEqual({ "megamen32/App#9": "merged" });
+});
+
+// While a job is run again GitHub drops its old check for some seconds: #1716 looked green without its cancelled one.
+test("a failed check that is missing for one look does not make the PR ready", async () => {
+  const list = [{ ...pull, updatedMs: time - 1000, checks: [green, red] }];
+  const { calls, saved } = world(list, { seen: false });
+  await main();
+  list[0] = pull;
+  await main();
+  list[0] = { ...pull, checks: [green, { ...green, state: "QUEUED" }] };
+  await main();
+  expect(calls).toEqual([]);
+  expect(saved.get("seen")).toEqual({});
+});
+
+test.each([
+  ["a ready one with its head", [pull], [], time, { "megamen32/App#9": "abc" }],
+  ["a pushed commit gives a new head", [{ ...pull, head: "def" }], [], time, { "megamen32/App#9": "def" }],
+  ["the same number in two repositories", [pull, { ...pull, repo: "megamen32/Other" }], [], time, { "megamen32/App#9": "abc", "megamen32/Other#9": "abc" }],
+  ["a repository that is off", [pull], ["megamen32/App"], time, {}],
+  ["checks still running", [{ ...pull, checks: [{ ...green, state: "QUEUED" }] }], [], time, {}],
+  ["red", [broken], [], time, {}],
+  ["changed a second ago", [{ ...pull, updatedMs: time }], [], time + 1000, {}],
+  ["none", [], [], time, {}],
+])("readyNow: %s", (_, pulls, off, now, found) => expect(readyNow(pulls, off, now)).toEqual(found));

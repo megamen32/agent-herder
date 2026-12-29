@@ -9,7 +9,7 @@ use super::goal::GoalState;
 use super::model::Channel;
 use super::plan::Gain;
 use super::task::{Task, task_key};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// Nothing below a branch changed for so long: somebody has to look at it.
 pub const QUIET_MS: i64 = 24 * 60 * 60 * 1000;

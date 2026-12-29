@@ -1,4 +1,5 @@
 use super::*;
+use crate::adapters::claude::own_limit;
 use std::os::unix::process::ExitStatusExt;
 pub(super) mod owned;
 use std::{
@@ -75,17 +76,18 @@ fn publish(line: &str) -> io::Result<()> {
 }
 
 #[derive(Default, Debug, PartialEq)]
-enum Outcome {
+pub(in crate::adapters) enum Outcome {
     #[default]
     Unknown,
     Answer(String),
     Quota(Option<i64>),
+    Failed(String),
     Stopped,
     /// Killed from outside before a result: the runner resumes the turn once.
     Cut,
 }
 
-fn ended(result: Outcome, status: std::process::ExitStatus) -> Outcome {
+pub(in crate::adapters) fn ended(result: Outcome, status: std::process::ExitStatus) -> Outcome {
     outcome(result, status.code(), status.signal())
 }
 
@@ -157,13 +159,55 @@ fn observe_frame(line: &str, v: &Value, session: &str, usage: &Path) {
     }
 }
 
-fn execute(dir: &Path, row: &Value, mode: &str, owner: Option<super::super::owner_ipc::ChildChannel>) -> io::Result<Outcome> {
+/// The words the CLI gets: the message, or a nudge when the turn was cut.
+pub(in crate::adapters) fn prompt(row: &Value) -> &str {
+    if row["resumed"] == true {
+        "Your turn was cut off by a Herder restart. Continue where you left off."
+    } else {
+        row["messages"].as_array().unwrap().last().unwrap()["text"].as_str().unwrap()
+    }
+}
+
+/// Record the CLI before giving it work: the helper can die first.
+pub(in crate::adapters) fn record_process(dir: &Path, row: &Value, child: &mut std::process::Child) -> io::Result<()> {
+    let mut running = row.clone();
+    let observed=crate::process::capture_process(child.id(),"local").and_then(|identity|{
+        running["process"]=json!(identity);
+        atomic(&dir.join("session"),&running)
+    });
+    if observed.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    observed
+}
+
+/// Wait for the end or a stop, then take the CLI's whole process group down.
+pub(in crate::adapters) fn supervise(child: &mut std::process::Child, stop: &Path) -> io::Result<std::process::ExitStatus> {
+    while !stop.exists() && !crate::process::child_exited_without_reap(child.id())? {
+        thread::sleep(Duration::from_millis(50));
+    }
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
+    child.wait()
+}
+
+pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<super::super::owner_ipc::ChildChannel>) -> io::Result<Outcome> {
     let info = &row["info"];
     let id = info["id"].as_str().unwrap();
     let messages = row["messages"].as_array().unwrap();
     let stop = dir.join(format!("stop-{}", row["turn"].as_str().unwrap()));
     if stop.exists() {
         return Ok(Outcome::Stopped);
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    // Work that has begun goes on; a new turn is refused as the provider would do it.
+    let held = own_limit::read(now_ms).filter(|_| row["resumed"] != true).and_then(|own| {
+        own_limit::reached(own, &own_limit::of_plan(&cached_plan(None)?), now_ms)
+    });
+    if let Some((_, _, reset)) = held {
+        return Ok(Outcome::Quota(Some(reset / 1000)));
     }
     let mut command = Command::new(env::var_os("CLAUDE_BIN").unwrap_or_else(|| "claude".into()));
     crate::child_env::strip_owner_credentials(&mut command);
@@ -216,25 +260,11 @@ fn execute(dir: &Path, row: &Value, mode: &str, owner: Option<super::super::owne
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    // Record the CLI before giving it work: the helper can die first.
-    let mut running = row.clone();
-    let observed=crate::process::capture_process(child.id(),"local").and_then(|identity|{
-        running["process"]=json!(identity);
-        atomic(&dir.join("session"),&running)
-    });
-    if let Err(error) = observed {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error);
-    }
+    record_process(dir, row, &mut child)?;
     let stdout = child.stdout.take().unwrap();
     let session = id.to_owned();
     let usage = dir.join("usage.jsonl");
-    let prompt = if row["resumed"] == true {
-        "Your turn was cut off by a Herder restart. Continue where you left off."
-    } else {
-        messages.last().unwrap()["text"].as_str().unwrap()
-    }.to_owned();
+    let prompt = prompt(row).to_owned();
     if let Some(owner) = owner {
         return owned::drive(child, stdout, owner, prompt, &session, &usage, &stop);
     }
@@ -256,13 +286,7 @@ fn execute(dir: &Path, row: &Value, mode: &str, owner: Option<super::super::owne
     thread::spawn(move || {
         let _ = input.write_all(prompt.as_bytes());
     });
-    while !stop.exists() && !crate::process::child_exited_without_reap(child.id())? {
-        thread::sleep(Duration::from_millis(50));
-    }
-    unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
-    }
-    let status = child.wait()?;
+    let status = supervise(&mut child, &stop)?;
     // A detached descendant may still hold the pipe after a crash.
     let deadline = std::time::Instant::now() + Duration::from_secs(1);
     while !reader.is_finished() && !stop.exists() {
@@ -278,12 +302,13 @@ fn execute(dir: &Path, row: &Value, mode: &str, owner: Option<super::super::owne
     Ok(ended(result, status))
 }
 
-pub(super) fn run(dir: &Path, mode: &str, owner: Option<super::super::owner_ipc::ChildChannel>) -> io::Result<()> {
+type Execute = fn(&Path, &mut Value, &str, Option<super::super::owner_ipc::ChildChannel>) -> io::Result<Outcome>;
+pub(super) fn run(execute: Execute, dir: &Path, mode: &str, owner: Option<super::super::owner_ipc::ChildChannel>) -> io::Result<()> {
     let mut row = read(dir)?;
     if row["info"]["status"] != "running" {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let outcome = execute(dir, &row, mode, owner).unwrap_or_default();
+    let outcome = execute(dir, &mut row, mode, owner).unwrap_or_default();
     if outcome == Outcome::Cut {
         // The session stays running with a dead process: recovery takes it from here.
         return Ok(());
@@ -296,10 +321,14 @@ pub(super) fn run(dir: &Path, mode: &str, owner: Option<super::super::owner_ipc:
             row["info"]["event"] = json!("completed");
             "idle"
         }
-        Outcome::Unknown | Outcome::Quota(_) if row["resumed"] == true => "failed",
+        Outcome::Unknown if row["resumed"] == true => "failed",
         Outcome::Quota(reset) => {
             row["info"]["failure"] =
                 json!(json!({"message":"quota exhausted","resetsAt":reset}).to_string());
+            "failed"
+        }
+        Outcome::Failed(text) => {
+            row["info"]["failure"] = json!(text);
             "failed"
         }
         Outcome::Unknown => {

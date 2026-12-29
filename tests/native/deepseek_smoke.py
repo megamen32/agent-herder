@@ -215,7 +215,20 @@ def run(stack, bins, root):
         exact(len(world.rows('send')), sent, 'no send during owner wait')
         world.flag(flag, on=False)
         if flag == 'login':
-            world.ask({'sign_in_elsewhere': True})
+            world.flag('unanswered-extra')
+            for attempt in range(20):
+                probe = world.ask({'open': 'https://chat.deepseek.com/fixture-probe'})
+                world.page(probe, "localStorage.removeItem('__appKit_userInfo')")
+                world.ask({'close': probe})
+                exact(world.ask({'sign_in_elsewhere': True}), True, f'sign-in elsewhere attempt {attempt + 1}')
+                signed_in = world.ask({'open': 'https://chat.deepseek.com/fixture-probe'})
+                exact(
+                    world.page(signed_in, 'localStorage.getItem("__appKit_userInfo")'),
+                    '{"value":"fixture-user","__version":"0"}',
+                    f'sign-in value visible in a second page attempt {attempt + 1}',
+                )
+                world.ask({'close': signed_in})
+            world.flag('unanswered-extra', on=False)
         world.flag('slow', on=False)
         exact(wait_for(lambda: texts(rpc, paused)[-1:] == ['Нашёл: server-100.'], 40), True, 'owner cleared page')
         exact(len(notices), n, 'owner request was not repeated')

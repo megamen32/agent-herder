@@ -375,9 +375,10 @@ const bridge = net(socket => {
 createInterface({ input: process.stdin }).on("line", async l => { const m = JSON.parse(l);
   if (other && m.sign_in_elsewhere) {
     const page = await context.newPage();
-    await page.goto(`https://${HOST}/`);
+    await page.goto(`https://${HOST}/`, { waitUntil: "commit" });
+    await page.waitForFunction(() => localStorage.getItem("__appKit_userInfo"));
     await page.close();
-    return console.log('true');
+    return console.log(JSON.stringify(true));
   }
   if (m.socket_end) return console.log(JSON.stringify(socketEnd(m.socket_end.chat, m.socket_end.answer, m.socket_end.previous === true)));
   if (m.open) { const t = await addTab(await context.newPage()); await t.page.goto(m.open); return console.log(JSON.stringify(t.id)); } // a tab somebody else opened

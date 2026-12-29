@@ -1,6 +1,6 @@
 //! Browser RPC runner: per-connection state and method dispatch.
 
-use super::super::{BrowserSubmitError, Config, Provider, RecoveryInput, sessions::{CloseProgress, Sessions, tasks}};
+use super::super::{BrowserSubmitError, Config, drafts::SendState, Provider, RecoveryInput, sessions::{CloseProgress, Sessions, tasks}};
 use super::capabilities::*;
 use super::options::*;
 use super::*;
@@ -150,6 +150,13 @@ impl Runner {
         }
         if !self.ready {
             return Err(RpcError::Protocol);
+        }
+        if method == "getMessageAdmission" {
+            return super::admission::lookup(config, params);
+        }
+        // A send of an input the journal holds is answered before any tab: it is never clicked twice.
+        if method == "sendMessage" && let Some(answer) = super::admission::journaled(config, params) {
+            return Ok(answer);
         }
         if method == "getSession" && params.pointer("/options/attachmentDeliveryOnly") == Some(&Value::Bool(true)) {
             return super::super::sessions::attachment_metadata(config, session_id(params)?);
@@ -358,6 +365,7 @@ impl Runner {
                 }
                 let mut result =
                     json!({"inputId":key,"sessionId":id,"harness":config.provider.name()});
+                let journal = super::admission::Journal::start(config, id, key, text, &files);
                 let admission = match sessions
                     .send(
                         config,
@@ -371,6 +379,7 @@ impl Runner {
                     .await
                 {
                     Ok(native) => {
+                        journal.settle(config, SendState::Accepted, Some(&native));
                         sessions.keep_accepted(id, key, &native);
                         result["nativeInputMessageId"] = Value::String(native);
                         result["ok"] = Value::Bool(true);
@@ -380,6 +389,7 @@ impl Runner {
                     Err(
                         error @ (BrowserSubmitError::BeforeSend | BrowserSubmitError::Refused(_)),
                     ) => {
+                        journal.settle(config, SendState::NotSubmitted, None);
                         if config.has_session_waits() {
                             let chat = Sessions::cached_route(config, id).unwrap_or_default();
                             if let Some((code, ms)) = config.retry_delay(&chat) {

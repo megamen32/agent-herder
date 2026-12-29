@@ -89,6 +89,7 @@ pub struct Task {
     pub lead: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub measure: Option<super::measure::Measure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub area: Option<String>,

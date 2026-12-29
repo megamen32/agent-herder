@@ -28,7 +28,7 @@ mod rag;
 mod readiness;
 mod transcript;
 mod workflows;
-mod human_questions;
+pub(crate) mod human_questions;
 mod human_question_push;
 pub use human_question_push::routes as question_push_routes;
 pub(crate) mod human_question_mcp;
@@ -116,6 +116,10 @@ impl Panel {
         // cwd, title); the panel reads absent fields, never null strings.
         native.retain(|_, value| !value.is_null());
         native.insert("id".into(), json!(id));
+        // Who started it is herder's answer, not the harness's: keep it beside the native fields.
+        if let Some(started) = row.get("startedBy").filter(|v| v.is_object()) {
+            native.insert("startedBy".into(), started.clone());
+        }
         native.insert("harness".into(), json!(harness));
         native.insert("hostId".into(), json!(host));
         if let Some(parent) = parent_key(row, harness) {
@@ -208,6 +212,13 @@ fn source_row_drops_nulls_of_a_registered_only_row() {
     for key in ["model", "cwd", "native"] {
         assert!(session.get(key).is_none(), "{key} should be absent: {session}");
     }
+}
+
+#[test]
+fn source_row_keeps_who_started_the_session() {
+    let row = json!({"id":"s1","native":{"id":"s1","title":"t"},"startedBy":{"by":"agent","reason":"workflow"}});
+    let session = Panel::source_row(&row, "opencode", "h1").unwrap();
+    assert_eq!(session["startedBy"], json!({"by":"agent","reason":"workflow"}));
 }
 
 #[test]

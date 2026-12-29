@@ -116,11 +116,13 @@ test("failed save keeps the complete draft for retry", async () => {
 
 test("one shared account limit can be set and cleared", () => {
   const change = vi.fn();
-  const limit = { remainingPercent: 40, window: "session", accounts: { shared: { name: "pro", reported: true, options: [], weekLeft: 72 } } };
+  const weekMark = { usedPercent: 28, passedPercent: 93, tone: "neutral", caption: "Сейчас: 7-й день из 7", aria: "Прошло 93 % недели. Сейчас: 7-й день из 7" } as const;
+  const limit = { remainingPercent: 40, window: "session", accounts: { shared: { name: "pro", reported: true, options: [], weekLeft: 72, weekMark } } };
   const editor = Editor({ models, change, limits: { "GPT A": limit, "GPT B": limit, "maha/GPT A": limit, "maha/": limit } });
   const html = renderToStaticMarkup(editor);
   expect(html.match(/Одновременно дел: GPT maha/g)).toHaveLength(1);
-  expect(html).toContain("72 % на неделю");
+  expect(html).toContain("использовано 28 %");
+  expect(html).toContain('aria-label="Прошло 93 % недели. Сейчас: 7-й день из 7"');
   const unread = { accounts: { side: { reported: false, options: [] } } } as never;
   expect(renderToStaticMarkup(Editor({ models, change, limits: { "side/GPT A": unread } }))).toContain("Остаток неизвестен");
   expect(limitText(unread)).toBe("лимит неизвестен");
