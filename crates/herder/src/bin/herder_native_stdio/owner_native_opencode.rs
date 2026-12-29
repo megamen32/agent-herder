@@ -125,9 +125,19 @@ pub async fn build_with_startup_retry(
     let started = std::time::Instant::now();
     let mut failures = 0u32;
     loop {
-        let error = match build(opened.clone(), registry.clone()).await {
-            Ok(binding) => return Ok(binding),
-            Err(error) => error,
+        let remaining = herder::adapters::opencode::start_retry::STARTUP_BUDGET
+            .saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(Box::new(
+                herder::adapters::opencode::connection::OpenCodeConnectionError::Transport,
+            ));
+        }
+        let error = match tokio::time::timeout(remaining, build(opened.clone(), registry.clone())).await {
+            Ok(Ok(binding)) => return Ok(binding),
+            Ok(Err(error)) => error,
+            Err(_) => Box::new(
+                herder::adapters::opencode::connection::OpenCodeConnectionError::Transport,
+            ),
         };
         failures = failures.saturating_add(1);
         let pause = start_failure(error.as_ref())
