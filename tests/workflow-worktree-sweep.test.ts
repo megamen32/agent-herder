@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
@@ -68,7 +68,7 @@ test("the item says where the work is, and that a secret kept it from GitHub", (
 
 // One real path: git and the tool in a folder of its own, herder and the model are stand-ins.
 function world() {
-  const home = mkdtempSync(join(tmpdir(), "worktree-sweep-")), repo = join(home, "code", "app"), at = (name: string) => join(home, "w", name);
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "worktree-sweep-"))), repo = join(home, "code", "app"), at = (name: string) => join(home, "w", name);
   const env = { ...process.env, HOME: home, GIT_CONFIG_GLOBAL: join(home, ".gitconfig"), GIT_CONFIG_NOSYSTEM: "1" };
   const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   writeFileSync(join(home, ".gitconfig"), "[user]\nname=t\nemail=t@t\n[init]\ndefaultBranch=main\n");
@@ -186,6 +186,23 @@ test("a run that breaks off after the folder went still tells of the work", { ti
     expect(works.map(work => work.path).sort()).toEqual([cut, half]);
     expect([said.removed, said.stays, w.saved.get("batch").rows, existsSync(half)]).toEqual([[cut], { [half]: "failed: broke off" }, [], true]);
     for (const work of works) expect(w.git(w.repo, "ls-tree", "-r", "--name-only", work.commit).split("\n")).toEqual([".gitignore", "a.txt", "f.txt", "gone.txt"]);
+  } finally { w.end(); }
+});
+
+test("a worktree moved to another disk behind a link goes too, a sparse one is saved, and their work is told", { timeout: 60000 }, async () => {
+  const w = world();
+  try {
+    const linked = w.add("linked"), real = join(w.home, "disk", "linked"), sparse = w.add("sparse");
+    writeFileSync(join(linked, "l.txt"), "l\n");
+    mkdirSync(join(w.home, "disk")); renameSync(linked, real); symlinkSync(real, linked);
+    w.git(sparse, "sparse-checkout", "set", "--no-cone", "/a.txt"); writeFileSync(join(sparse, "s.txt"), "s\n");
+    w.age(join(w.home, "w")); w.age(join(w.home, "disk"));
+    w.say(() => { throw Error("no limits"); });
+    const said = await main() as any;
+    expect([said.stays, said.removed.sort()]).toEqual([{}, [linked, sparse]]);
+    expect([linked, real, sparse].map(path => existsSync(path))).toEqual([false, false, false]);
+    expect(w.saved.get("works").map((work: Work) => work.branch).sort()).toEqual(["linked", "sparse"]);
+    expect(w.git(w.repo, "ls-tree", "-r", "--name-only", said.saved[sparse]).split("\n")).toEqual([".gitignore", "a.txt", "gone.txt", "s.txt"]);
   } finally { w.end(); }
 });
 

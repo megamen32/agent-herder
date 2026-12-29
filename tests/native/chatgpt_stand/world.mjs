@@ -383,6 +383,7 @@ const bridge = net(socket => {
   }); });
 });
 createInterface({ input: process.stdin }).on("line", async l => { const m = JSON.parse(l);
+  try {
   if (other && m.sign_in_elsewhere) {
     const page = await context.newPage();
     await page.goto(`https://${HOST}/`, { waitUntil: "commit" });
@@ -394,10 +395,13 @@ createInterface({ input: process.stdin }).on("line", async l => { const m = JSON
   if (m.open) { const t = await addTab(await context.newPage()); await t.page.goto(m.open); return console.log(JSON.stringify(t.id)); } // a tab somebody else opened
   if (m.lease_over) { const own = scripts.get(`herder-chatgpt-network-${m.lease_over}`); own.scope.leaseId = "over"; tabs.get(m.lease_over).lease = null; return console.log("true"); }
   if (m.close_chat) { const own = [...tabs.values()].filter(t => t.page.url().endsWith("/c/" + m.close_chat)); for (const t of own) await t.page.close(); return console.log(own.length); }
-  if (m.only) { for (const t of [...tabs.values()]) if (!m.only.some(id => t.page.url().endsWith("/c/" + id))) await t.page.close(); return console.log("true"); }
+  if (m.only) { for (const t of [...tabs.values()]) if (!m.only.some(id => t.page.url().endsWith("/c/" + id))) await t.page.close().catch(() => {}); return console.log("true"); }
   if (m.fill) { while (tabs.size < m.fill) { const t = await addTab(await context.newPage()); await t.page.goto("https://${HOST}/c/" + randomUUID()); } return console.log(tabs.size); }
   if (m.close) { await tabs.get(m.close).page.close(); return console.log("true"); }
-  const t = tabs.get(m.tab); console.log(JSON.stringify((await t.page.evaluate(m.js).catch(e => String(e))) ?? null)); });
+  const t = tabs.get(m.tab); console.log(JSON.stringify((await t.page.evaluate(m.js).catch(e => String(e))) ?? null)); }
+  // A command naming a tab that is gone must not kill the world: it died once and the next
+  // ask read its closed stdout as `Expecting value` (run 52434229236).
+  catch (e) { log("ask-failed", { m, e: String(e?.stack ?? e) }); console.log(JSON.stringify({ error: String(e?.message ?? e) })); } });
 const sock = join(dir, "bridge.sock"); rmSync(sock, { force: true });
 await new Promise(r => bridge.listen(sock, r));
 const home = await addTab(await context.newPage()); await home.page.goto(`https://${HOST}/`);

@@ -26,7 +26,7 @@ import "./codex-theme.css";
 import "./interface-polish.css";
 import "./projects-screen.css";
 import { HumanQuestionInbox } from "./human-question-inbox.js";
-import { CodexNavigation, PageFrame, SECTIONS, phoneMenuSections, pageFromSearch, screensOf, sectionOfPage, type HerderPage } from "./codex-navigation.js";
+import { CodexNavigation, PageFrame, SECTIONS, phoneMenuSections, pageFromSearch, readProblem, screensOf, sectionOfPage, type HerderPage } from "./codex-navigation.js";
 import { LogsConsole } from "./logs-console.js";
 import "./chat-empty.css";
 import {useFleetDirectory} from './fleet/use-directory.js';
@@ -539,8 +539,8 @@ function App() {
       setLoading(answer.warming && !rows.length);
       setSessionsTimingMs(performance.now()-initialSessionsStartedRef.current);
       return !answer.warming;
-    } catch {
-      if(question.current===key && requestNumber.current===id)setChatError("Не удалось обновить список чатов.");
+    } catch(error) {
+      if(question.current===key && requestNumber.current===id){setChatError(`Не удалось обновить список чатов. ${readProblem(error)}`.trim());setLoading(false);}
       return false;
     } finally {if(requestNumber.current===id){pendingKey.current=undefined;setSessionsRefreshing(false);}}
   },[]);

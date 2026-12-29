@@ -418,3 +418,27 @@ fn unavailable_native_list_keeps_only_authorized_registry_rows_and_typed_reason(
         }));
         assert_eq!(result["session_ref"], "owned");
     }
+
+
+#[test]
+fn canonical_semantic_corpus_matches_word_visibility_and_fresh_revocation() {
+    let f=Fixture::new(); // synthetic opencode owner and genuine creation proof
+    f.create("alice","own",&f.policy.instance,"native-own");
+    f.create("bob","hidden",&f.policy.instance,"native-hidden");
+    let other=InstanceRef{node:f.policy.instance.node.clone(),instance_id:"other-instance".into()};
+    f.create("alice","other-instance",&other,"native-other");
+    let same=|| {
+        let lexical=registered_corpus_with_limit(&identity("alice"),&f.policy,&f.policy.instance,REGISTRY_LIMIT,None).unwrap();
+        let db=read_store(&f.policy).unwrap();
+        let (semantic,truncated)=herder::rag::scope::registered_visible(&db,&f.policy.principal.0,&f.policy.instance,&f.policy.generation,&f.policy.harness,REGISTRY_LIMIT).unwrap();
+        assert_eq!(lexical.sessions,semantic);
+        assert_eq!(lexical.truncated,truncated);
+        semantic
+    };
+    assert_eq!(same().iter().map(|(r,_)|r.0.as_str()).collect::<Vec<_>>(),["own"]);
+    // Change only the disposable fixture's durable admission proof, as an
+    // adverse revocation after a vector request was already in flight.
+    Writer::open_file(&f.policy.db).unwrap().connection()
+        .execute("UPDATE intents SET state='rejected' WHERE intent_id='own'",[]).unwrap();
+    assert!(same().is_empty());
+}
