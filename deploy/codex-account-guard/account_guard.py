@@ -1,45 +1,73 @@
 #!/usr/bin/env python3
-"""Codex hook: refuse a prompt in a project that must not use this account.
+"""Codex hook: refuse a prompt in a project that does not take this account.
 
-Codex is signed in to the GPT account `maha`. The owner (2026-12-29) wants some
-projects to run on `pro100` only, and that account lives in OpenCodex, which
-OpenCode uses. The list is in `projects.json` next to this file.
+herder refuses such sessions itself; this covers Codex started without it. The
+setting is the same `worker-models.json` (`accountPlaces`, `onlyAccounts`), read
+from herder's folder, else from a copy beside this file on a machine without
+herder. The rules are those of `worker_models/allowed.rs`.
 
-`blocked` decides, `main` does the I/O. In doubt the prompt passes.
+`refused` decides, `main` does the I/O. In doubt the prompt passes.
 """
 import json
+import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 
+def topic(name):
+    return re.sub(r"[^a-z0-9_.]+", "-", name.lower()).strip("-.")[:64]
+
+
 def repo_name(url):
-    """The last part of a git remote, without `.git`, in lower case."""
-    name = url.strip().rstrip("/").replace(":", "/").rsplit("/", 1)[-1]
-    return name.removesuffix(".git").lower()
+    """The last part of a git remote, without `.git`."""
+    return url.strip().rstrip("/").replace(":", "/").rsplit("/", 1)[-1].removesuffix(".git")
 
 
 def inside(path, folder):
     return path == folder or path.startswith(folder.rstrip("/") + "/")
 
 
-def blocked(rules, cwd, remote):
-    """The label of the forbidden project this folder belongs to, or None."""
-    repo = repo_name(remote)
-    for label, rule in rules["projects"].items():
-        repos = [name.lower() for name in rule.get("repos", [])]
-        if (repo and repo in repos) or any(inside(cwd, f) for f in rule.get("folders", [])):
-            return label
+def account_of(models, place):
+    """The account of an instance such as `codex-local`, or None."""
+    places = models.get("accountPlaces", {}).items()
+    return next((account for account, known in places if place in known), None)
+
+
+def permits(allowed, account):
+    service = account.split("/")[0]
+    return account in allowed or all(name.split("/")[0] != service for name in allowed)
+
+
+def refused(models, place, cwd, remote):
+    """(project, account, allowed accounts) if the prompt must not run, or None."""
+    account = account_of(models, place)
+    if account is None:
+        return None
+    names = {topic(part) for part in [*cwd.split("/"), repo_name(remote)]} - {""}
+    for name, project in models.get("projects", {}).items():
+        only, folder = project.get("onlyAccounts", []), project.get("folder")
+        own = {topic(part) for part in [name, *project.get("parts", [])]}
+        if not permits(only, account) and (names & own or (folder and inside(cwd, folder))):
+            return name, account, [item for item in only if item.split("/")[0] == account.split("/")[0]]
     return None
 
 
-def refusal(label):
+def refusal(project, account, allowed):
+    allowed = ", ".join(allowed)
     return (
-        f"Проект «{label}» работает только с аккаунтом pro100, а Codex вошёл в маху. "
-        "Запустите эту задачу в OpenCode: там модели GPT идут через pro100. "
-        "(Codex is signed in to maha, this project may use pro100 only: run it in OpenCode, "
-        "model opencodex/gpt-6.3-astra.)"
+        f"Проект «{project}» работает только с аккаунтом {allowed}, а здесь {account}. "
+        "Запустите эту задачу там, где работает разрешённый аккаунт, например в OpenCode. "
+        f"(account_not_allowed: this project takes only {allowed}, Codex is signed in to {account}. "
+        "Run it where an allowed account works, e.g. in OpenCode.)"
     )
+
+
+def settings():
+    folder = os.environ.get("AGENT_HERDER_CHANNEL_DIR") or Path.home() / ".local/state/agent-herder/channels"
+    live = Path(folder) / "worker-models.json"
+    return live if live.is_file() else Path(__file__).with_name("worker-models.json")
 
 
 def remote_of(cwd):
@@ -52,14 +80,14 @@ def remote_of(cwd):
 
 def main():
     try:
-        rules = json.loads(Path(__file__).with_name("projects.json").read_text())
+        models = json.loads(settings().read_text())
         cwd = str(Path(json.load(sys.stdin)["cwd"]).resolve())
-        label = blocked(rules, cwd, remote_of(cwd))
+        found = refused(models, "codex-local", cwd, remote_of(cwd))
     except Exception as error:  # noqa: BLE001  fail open: a broken guard must not stop Codex
         print(f"account guard skipped: {error}", file=sys.stderr)
         return 0
-    if label:
-        print(json.dumps({"decision": "block", "reason": refusal(label)}, ensure_ascii=False))
+    if found:
+        print(json.dumps({"decision": "block", "reason": refusal(*found)}, ensure_ascii=False))
     return 0
 
 
