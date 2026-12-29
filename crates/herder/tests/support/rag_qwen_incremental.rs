@@ -1,24 +1,9 @@
 use super::*;
 
 #[test]
-fn growing_rollout_indexes_new_message_and_recovers_lost_ack_without_duplicate_write() {
-    exercise_incremental(None);
-}
-#[test]
-fn legacy_pending_zero_effect_recovers_exact_missing_points() {
-    exercise_incremental(Some((0,false)));
-}
-#[test]
-fn legacy_pending_partial_effect_recovers_only_missing_points() {
-    exercise_incremental(Some((1,false)));
-}
-#[test]
-fn legacy_completed_partial_effect_cannot_be_adopted() {
-    exercise_incremental(Some((1,true)));
-}
-fn exercise_incremental(legacy_mode:Option<(usize,bool)>) {
+fn actual_sqlite_reader_reconciles_growth_edit_delete_and_lost_ack_by_exact_message_id() {
     use std::{collections::BTreeMap, sync::{Arc, Mutex, atomic::{AtomicBool,AtomicUsize,Ordering}},thread::JoinHandle};
-    let f=Fixture::new("codex");
+    let f=Fixture::new("opencode");
     let qdrant=TcpListener::bind("127.0.0.1:0").unwrap();
     let embeddings=TcpListener::bind("127.0.0.1:0").unwrap();
     qdrant.set_nonblocking(true).unwrap();
@@ -31,12 +16,13 @@ fn exercise_incremental(legacy_mode:Option<(usize,bool)>) {
     let _stop=Stop(done.clone());
     let store=Arc::new(Mutex::new(BTreeMap::<String,Value>::new()));
     let writes=Arc::new(AtomicUsize::new(0));
+    let deletes=Arc::new(AtomicUsize::new(0));
+    let lose_delete=Arc::new(AtomicBool::new(false));
     let embedded=Arc::new(AtomicUsize::new(0));
     let lose=Arc::new(AtomicBool::new(false));
     let drop_before_effect=Arc::new(AtomicBool::new(false));
-    let partial_effect_limit=Arc::new(AtomicUsize::new(usize::MAX));
     let qthread:JoinHandle<()> = {
-        let (done,store,writes,lose,drop_before_effect,partial_effect_limit)=(done.clone(),store.clone(),writes.clone(),lose.clone(),drop_before_effect.clone(),partial_effect_limit.clone());
+        let (done,store,writes,lose,drop_before_effect,deletes,lose_delete)=(done.clone(),store.clone(),writes.clone(),lose.clone(),drop_before_effect.clone(),deletes.clone(),lose_delete.clone());
         thread::spawn(move || {
             while !done.load(Ordering::SeqCst) {
                 let mut stream=match qdrant.accept(){
@@ -59,9 +45,12 @@ fn exercise_incremental(legacy_mode:Option<(usize,bool)>) {
                 } else if line==format!("PUT /collections/{COLLECTION}/points?wait=true HTTP/1.1") {
                     if drop_before_effect.swap(false,Ordering::SeqCst) {continue;}
                     let mut data=store.lock().unwrap();
-                    let limit=partial_effect_limit.swap(usize::MAX,Ordering::SeqCst);
-                    for row in body["points"].as_array().unwrap().iter().take(limit) {
-                        assert!(data.insert(row["id"].as_str().unwrap().into(),row.clone()).is_none(),"duplicate write");
+                    for row in body["points"].as_array().unwrap() {
+                        if let Some(old)=data.insert(row["id"].as_str().unwrap().into(),row.clone()) {
+                            assert_ne!(old,row.clone(),"duplicate write of unchanged point");
+                            assert_eq!(old["payload"]["message_id"],row["payload"]["message_id"],"replacement crossed message identity");
+                            assert_eq!(old["payload"]["owner_scope"],row["payload"]["owner_scope"]);
+                        }
                         writes.fetch_add(1,Ordering::SeqCst);
                     }
                     if !lose.swap(false,Ordering::SeqCst) {
@@ -69,6 +58,17 @@ fn exercise_incremental(legacy_mode:Option<(usize,bool)>) {
                     }
                     // Dropping response after accept simulates provider-side
                     // effect with a lost ACK, not an injected fake success.
+                } else if line==format!("POST /collections/{COLLECTION}/points/delete?wait=true HTTP/1.1") {
+                    assert!(body.get("filter").is_none(),"broad deletion forbidden");
+                    let mut data=store.lock().unwrap();
+                    for id in body["points"].as_array().unwrap() {
+                        assert_ne!(id,"foreign-point");
+                        assert!(data.remove(id.as_str().unwrap()).is_some(),"duplicate deletion");
+                        deletes.fetch_add(1,Ordering::SeqCst);
+                    }
+                    if !lose_delete.swap(false,Ordering::SeqCst) {
+                        respond(&mut stream,"200 OK",json!({"status":"ok","result":{"status":"completed"}}));
+                    }
                 } else {panic!("unexpected {line}");}
             }
         })
@@ -98,87 +98,74 @@ fn exercise_incremental(legacy_mode:Option<(usize,bool)>) {
         assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
         child_json(&out)["indexed"].as_u64().unwrap()
     };
-    let append=|text:&str,ts:&str| {
-        let mut file=OpenOptions::new().append(true).open(&f.source).unwrap();
-        writeln!(file,"{}",json!({"type":"response_item","timestamp":ts,"payload":{"type":"message","role":"assistant","content":[{"text":text}]}})).unwrap();
-    };
-    if let Some((persisted,complete_marker))=legacy_mode {
-        append("A second synthetic message for a legacy marker.","2026-01-01T00:01:00Z");
-        partial_effect_limit.store(persisted,Ordering::SeqCst);
-        lose.store(true,Ordering::SeqCst);
-        assert_failure(run(),"upsert outcome unknown");
-        assert_eq!(writes.load(Ordering::SeqCst),persisted);
-        // Replace only our synthetic V2 pending fixture with the old format.
-        // Old and new initial-round fingerprint algorithms are the same:
-        // identical full point payload (before source_fingerprint), model/dim.
-        let dir=f.profile.parent().unwrap().join("rag-qwen1024-v1.receipts");
-        let checkpoint=fs::read_dir(&dir).unwrap().map(|e|e.unwrap().path())
-            .find(|p|p.file_name().unwrap().to_string_lossy().ends_with(".v2.json")).unwrap();
-        let state:Value=serde_json::from_slice(&fs::read(&checkpoint).unwrap()).unwrap();
-        assert_eq!(state["pending"]["entries"].as_array().unwrap().len(),2);
-        let fingerprint=state["pending"]["fingerprint"].as_str().unwrap();
-        let key=checkpoint.file_name().unwrap().to_str().unwrap().strip_suffix(".v2.json").unwrap();
-        let mut marker=format!("{}\n",json!({"state":"pending","source_fingerprint":fingerprint,"points":2}));
-        if complete_marker {marker.push_str(&format!("{}\n",json!({"state":"completed","points":2})));}
-        let legacy=dir.join(format!("{key}.jsonl"));
-        private(&legacy,&marker);
-        fs::remove_file(&checkpoint).unwrap();
-        let existing=store.lock().unwrap().clone();
-        if complete_marker {
-            assert_failure(run(),"reconciliation required");
-            assert_eq!(writes.load(Ordering::SeqCst),persisted);
-            assert_eq!(embedded.load(Ordering::SeqCst),2);
-            assert!(!checkpoint.exists(),"completed inconsistent claim was adopted");
-        } else {
-            assert_eq!(indexed(run()),(2-persisted) as u64);
-            assert_eq!(indexed(run()),0);
-            assert_eq!(writes.load(Ordering::SeqCst),2);
-            assert_eq!(embedded.load(Ordering::SeqCst),4-persisted);
-            let actual=store.lock().unwrap();
-            assert_eq!(actual.len(),2);
-            for (id,row) in existing {assert_eq!(actual.get(&id),Some(&row));}
-            assert!(checkpoint.exists());
-        }
-        assert_eq!(fs::read_to_string(&legacy).unwrap(),marker);
-        done.store(true,Ordering::SeqCst);
-        qthread.join().unwrap();
-        ethread.join().unwrap();
-        return;
-    }
     assert_eq!(indexed(run()),1);
-    let initial=store.lock().unwrap().clone();
+    let (initial_id,initial)={
+        let data=store.lock().unwrap();
+        let (id,row)=data.iter().next().unwrap();
+        (id.clone(),row.clone())
+    };
+    let mut foreign=initial.clone();
+    foreign["id"]=json!("foreign-point");
+    foreign["payload"]["owner_scope"]=json!("foreign-owner");
+    foreign["payload"]["source_scope"]=json!("foreign-source");
+    store.lock().unwrap().insert("foreign-point".into(),foreign.clone());
     assert_eq!(indexed(run()),0);
     assert_eq!(writes.load(Ordering::SeqCst),1);
-    assert_eq!(embedded.load(Ordering::SeqCst),1);
-    const GROWTH:&str="A newly appended synthetic message uniquely searchable.";
-    append(GROWTH,"2026-01-01T00:01:00Z");
+    let db=rusqlite::Connection::open(&f.source).unwrap();
+    const GROWTH:&str="New synthetic message added by the genuine SQLite reader.";
+    db.execute("INSERT INTO message VALUES('m2',?1,'{\"role\":\"assistant\"}',2,2)",[NATIVE]).unwrap();
+    db.execute("INSERT INTO part VALUES('p2',?1,'m2',?2,2)",rusqlite::params![NATIVE,json!({"type":"text","text":GROWTH}).to_string()]).unwrap();
     assert_eq!(indexed(run()),1);
+    assert_eq!(indexed(run()),0);
+    let growth_id={
+        let data=store.lock().unwrap();
+        assert_eq!(data.get(&initial_id),Some(&initial));
+        data.iter().find(|(_,v)|v["payload"]["message_id"]=="m2").unwrap().0.clone()
+    };
+    const EDIT:&str="Edited synthetic original text now replaces the same point.";
+    db.execute("UPDATE part SET data=?1 WHERE id='p'",[json!({"type":"text","text":EDIT}).to_string()]).unwrap();
+    assert_eq!(indexed(run()),1);
+    assert_eq!(indexed(run()),0);
     {
         let data=store.lock().unwrap();
-        assert_eq!(data.len(),2);
-        for (id,row) in &initial {assert_eq!(data.get(id),Some(row));}
-        assert!(data.values().any(|r|r["payload"]["text"]==GROWTH));
+        assert_eq!(data[&initial_id]["payload"]["text"],EDIT);
+        assert_eq!(data[&growth_id]["payload"]["text"],GROWTH);
+        assert_eq!(data["foreign-point"],foreign);
     }
-    const LOST:&str="A third synthetic message written before a lost response.";
-    append(LOST,"2026-01-01T00:02:00Z");
-    lose.store(true,Ordering::SeqCst);
-    assert_failure(run(),"upsert outcome unknown");
-    assert_eq!(writes.load(Ordering::SeqCst),3);
-    assert_eq!(indexed(run()),0); // recipient readback resolves pending
+    db.execute("DELETE FROM part WHERE id='p2'",[]).unwrap();
+    db.execute("DELETE FROM message WHERE id='m2'",[]).unwrap();
+    assert_eq!(indexed(run()),1);
     assert_eq!(indexed(run()),0);
-    assert_eq!(writes.load(Ordering::SeqCst),3);
-    assert_eq!(embedded.load(Ordering::SeqCst),3);
-    assert!(store.lock().unwrap().values().any(|r|r["payload"]["text"]==LOST));
-    const MISSING:&str="A fourth synthetic message whose first PUT never took effect.";
-    append(MISSING,"2026-01-01T00:03:00Z");
+    assert!(!store.lock().unwrap().contains_key(&growth_id));
+    assert_eq!(deletes.load(Ordering::SeqCst),1);
+    // Recipient applies exact deletion then drops ACK. Fresh complete empty
+    // SQLite snapshot and exact absence resolve the pending state.
+    db.execute("DELETE FROM part WHERE id='p'",[]).unwrap();
+    db.execute("DELETE FROM message WHERE id='m'",[]).unwrap();
+    lose_delete.store(true,Ordering::SeqCst);
+    assert_failure(run(),"delete outcome unknown");
+    assert_eq!(indexed(run()),0);
+    assert_eq!(indexed(run()),0);
+    assert_eq!(deletes.load(Ordering::SeqCst),2);
+    assert_eq!(store.lock().unwrap().len(),1);
+    assert_eq!(store.lock().unwrap()["foreign-point"],foreign);
+    // Missing effect and lost upsert ACK: exact absence permits only the
+    // same point ID on retry, never another full source write.
+    db.execute("INSERT INTO message VALUES('m3',?1,'{\"role\":\"user\"}',3,3)",[NATIVE]).unwrap();
+    db.execute("INSERT INTO part VALUES('p3',?1,'m3',?2,3)",rusqlite::params![NATIVE,json!({"type":"text","text":"Synthetic missing point retry witness."}).to_string()]).unwrap();
     drop_before_effect.store(true,Ordering::SeqCst);
     assert_failure(run(),"upsert outcome unknown");
-    assert_eq!(writes.load(Ordering::SeqCst),3);
-    assert_eq!(indexed(run()),1); // exact missing ID + count, not blind whole-session retry
-    assert_eq!(indexed(run()),0);
+    assert_eq!(indexed(run()),1);
+    // No checkpoint cannot adopt any existing source point even if the
+    // recipient's hash matches the current source.
+    let dir=f.profile.parent().unwrap().join("rag-qwen1024-v1.checkpoints");
+    let checkpoint=fs::read_dir(&dir).unwrap().map(|e|e.unwrap().path()).find(|p|p.file_name().unwrap().to_string_lossy().ends_with(".checkpoint.json")).unwrap();
+    fs::remove_file(checkpoint).unwrap(); // synthetic fixture only
+    let before=store.lock().unwrap().clone();
+    assert_failure(run(),"reconciliation required");
+    assert_eq!(*store.lock().unwrap(),before);
     assert_eq!(writes.load(Ordering::SeqCst),4);
     assert_eq!(embedded.load(Ordering::SeqCst),5);
-    assert!(store.lock().unwrap().values().any(|r|r["payload"]["text"]==MISSING));
     done.store(true,Ordering::SeqCst);
     qthread.join().unwrap();
     ethread.join().unwrap();
