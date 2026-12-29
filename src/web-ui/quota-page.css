@@ -1,7 +1,18 @@
-.qp-subscriptions { margin-block: var(--space-3); }
-.qp-subscription { display: grid; gap: var(--space-2); padding-block: var(--space-2); border-top: 1px solid var(--border); }
 .qp-details { margin-block: var(--space-2); }
-.qp-details > summary, .cost-section > button, .cost-section summary { min-height: 44px; cursor: pointer; }
+.qp-details > summary, .cost-section summary { min-height: 44px; cursor: pointer; }
 .cost-section { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
-.cost-section > button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
-.qp-meter small { color: var(--muted); }
+.cost-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); margin-block: var(--space-2); }
+/* Limit bars: the fill is what was used, the thin line how much of the period has passed. */
+.limit-board { display: grid; gap: var(--space-3); }
+.limit-headline { margin: 0; font-size: var(--text-md); color: var(--text); }
+.limit-sub { display: grid; gap: var(--space-3); padding-top: var(--space-3); border-top: 1px solid var(--border); }
+.limit-bar { display: grid; gap: var(--space-1); min-width: 0; }
+.limit-bar-head { display: flex; justify-content: space-between; gap: var(--space-3); font-size: var(--text-sm); color: var(--text-2); }
+.limit-bar-head b { color: var(--text); font-weight: 600; white-space: nowrap; }
+.limit-bar-track { position: relative; height: 10px; margin-block: 3px; background: var(--surface-3); border-radius: 5px; }
+.limit-bar-fill { height: 100%; border-radius: 5px; background: var(--status-idle); }
+.tone-amber .limit-bar-fill { background: var(--status-waiting); }
+.tone-red .limit-bar-fill { background: var(--status-error); }
+.limit-bar-mark { position: absolute; top: -4px; bottom: -4px; width: 2px; margin-left: -1px; border-radius: 1px; background: var(--text); }
+.limit-bar-caption { justify-self: start; white-space: nowrap; font-size: var(--text-xs); color: var(--text-2); }
+.limit-bar-reset { font-size: var(--text-xs); color: var(--muted); }

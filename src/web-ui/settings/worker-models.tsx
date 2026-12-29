@@ -1,4 +1,5 @@
 import React from "react";
+import { LimitBar, type LimitMark } from "../quota-panel.js";
 
 const endpoint = "/api/settings/worker-models";
 const titles = { S: "Рутина", M: "Понятная работа", L: "Сложная работа" };
@@ -20,7 +21,7 @@ type Models = {
   projects: Record<string, Project>; places: Record<string, Place>;
   notes?: Record<string, string>;
 };
-type Account = { name?: string; reported: boolean; options: string[]; weekLeft?: number };
+type Account = { name?: string; reported: boolean; options: string[]; weekLeft?: number; weekReset?: number; weekMark?: LimitMark };
 type Limit = { remainingPercent: number; window: string; resetAt?: number; itemPercent?: number; estimated?: boolean; weekEstimated?: boolean; accounts?: Record<string, Account> };
 type Strength = { rank: number; of: number; effort?: string | null; ours?: string | null };
 type KnownProjects = Record<string, { folder?: string | null; openSized: number }>;
@@ -221,7 +222,9 @@ export function Editor(props: Props) {
         return <div key={id} className="worker-line">
           <strong>{title}</strong>
           {plan && <span>Тариф: {plan}</span>}
-          <span>{account?.weekLeft != null ? `Осталось ${Math.round(account.weekLeft)} % на неделю` : "Остаток неизвестен"}</span>
+          {account?.weekLeft != null
+            ? <LimitBar window={{ ...(account.weekMark ?? { usedPercent: 100 - account.weekLeft }), name: "Неделя", resetAt: account.weekReset }} />
+            : <span>Остаток неизвестен</span>}
           <label>Одновременно дел <input type="number" min="1" step="1" placeholder="Без ограничения"
             aria-label={`Одновременно дел: ${title}`} defaultValue={models.accountParallel?.[id] ?? ""}
             onChange={event => {
