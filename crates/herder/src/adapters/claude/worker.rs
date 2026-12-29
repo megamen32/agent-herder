@@ -17,18 +17,38 @@ mod recovery;
 use recovery::{mark_unknown, reconcile, snapshot};
 use super::owner_ipc::SpawnFailure;
 pub(in crate::adapters) use turn::cached_plan;
+pub(in crate::adapters) use turn::{Outcome, ended, prompt, record_process, supervise};
 type ResumeError = fn(&Value) -> Option<&'static str>;
-#[derive(Clone, Copy)]
-pub(super) struct Driver { pub harness:&'static str, pub home:&'static str, pub default_model:&'static str, pub punctuation:&'static [u8], pub resume_error:ResumeError, pub run:fn(&Path,&str,Option<super::owner_ipc::ChildChannel>)->io::Result<()> }
+/// What differs between the command line workers that share this runner.
+pub(in crate::adapters) struct Driver {
+    pub harness: &'static str,
+    /// Variable that names the CLI's home; the sessions live below it.
+    pub home: &'static str,
+    pub default_model: &'static str,
+    /// Characters of a model name besides letters and digits.
+    pub punctuation: &'static [u8],
+    /// Why a cut turn must not be resumed, if so.
+    pub resume_error: ResumeError,
+    /// Run one turn: session folder, its row, permission mode, question channel.
+    pub execute: fn(&Path, &mut Value, &str, Option<super::owner_ipc::ChildChannel>) -> io::Result<Outcome>,
+}
+const CLAUDE: Driver = Driver {
+    harness: "claude",
+    home: "CLAUDE_CONFIG_DIR",
+    default_model: "sonnet",
+    punctuation: b"._-:",
+    resume_error: |_| None,
+    execute: turn::execute,
+};
 
 const MODE: &str = "CLAUDE_WORKER_PERMISSION_MODE";
-const TASK: &str = "HERDER_CLAUDE_TURN";
-fn uuid() -> io::Result<String> {
+pub(in crate::adapters) const TASK: &str = "HERDER_CLAUDE_TURN";
+pub(in crate::adapters) fn uuid() -> io::Result<String> {
     Ok(fs::read_to_string("/proc/sys/kernel/random/uuid")?
         .trim()
         .to_owned())
 }
-fn now() -> String {
+pub(in crate::adapters) fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 fn valid_id(id: &str) -> bool {
@@ -66,15 +86,32 @@ fn create_dir_with(dir: &Path, write: impl FnOnce(&Path) -> io::Result<()>) -> i
 }
 
 pub(super) fn serve() -> io::Result<()> {
-    let mode=env::var(MODE).map_err(|_|io::ErrorKind::InvalidInput)?;
-    if !matches!(mode.as_str(),"dontAsk"|"acceptEdits"){return Err(io::ErrorKind::InvalidInput.into());}
-    serve_driver(Driver{harness:"claude",home:"CLAUDE_CONFIG_DIR",default_model:"sonnet",punctuation:b"._-:",resume_error: |_|None,run:turn::run},&mode)
+    use super::owner_binding::{OwnerLaunchBinding,OWNER_BINDING_ENV};
+    let metadata=env::var(OWNER_BINDING_ENV).ok();
+    let launch_args=env::args().skip(1).collect::<Vec<_>>();
+    let question_owner=match OwnerLaunchBinding::from_launch(metadata.as_deref(),&launch_args){
+        Ok(binding)=>binding,
+        Err(_)=>{
+            // A mismatch disables metadata propagation, not ordinary
+            // worker execution. No fallback owner identity is invented.
+            crate::adapters::chatgpt::diag_emit("Claude question owner binding unavailable");
+            None
+        }
+    };
+    let mode = env::var(MODE).map_err(|_| io::ErrorKind::InvalidInput)?;
+    if !matches!(mode.as_str(), "dontAsk" | "acceptEdits") {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    serve_driver(&CLAUDE,&mode,question_owner)
 }
-pub(super) fn serve_driver(driver:Driver,mode:&str)->io::Result<()> {
-    let root=env::var_os(driver.home).map(PathBuf::from).filter(|p|p.is_absolute()&&p.is_dir()).ok_or(io::ErrorKind::InvalidInput)?.join("herder-workers");
-    let metadata=env::var(super::owner_binding::OWNER_BINDING_ENV).ok(); let args=env::args().skip(1).collect::<Vec<_>>();
-    let owner=super::owner_binding::OwnerLaunchBinding::from_launch(metadata.as_deref(),&args).ok().flatten();
-    serve_bound(&driver,root,mode,owner,io::stdout().lock())
+
+pub(in crate::adapters) fn serve_driver(driver:&Driver,mode:&str,question_owner:Option<super::owner_binding::OwnerLaunchBinding>)->io::Result<()>{
+    let root = env::var_os(driver.home)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .ok_or(io::ErrorKind::InvalidInput)?
+        .join("herder-workers");
+    serve_bound(driver,root,mode,question_owner,io::stdout().lock())
 }
 
 fn serve_bound(driver:&Driver,root:PathBuf,mode:&str,question_owner:Option<super::owner_binding::OwnerLaunchBinding>,output:impl Write)->io::Result<()>{
@@ -99,13 +136,13 @@ fn serve_bound(driver:&Driver,root:PathBuf,mode:&str,question_owner:Option<super
             super::private_questions::CAPABILITY,super::private_questions::PRIVATE_CAPABILITY]);
         return private_stdio::serve(&profile,launch,output,|call,registry| {
             invoke(driver,&root,call,Some(launch),registry).map_err(|_|Fault{
-                code:-32000,message:"Claude worker state unavailable",data:None})
+                code:-32000,message:"Worker state unavailable",data:None})
         });
     }
     profile=profile.with_launcher_caps(&["quotaFallback","statusFromSession","modelAtCreate"]);
     stdio::serve(&profile,io::stdin().lock(),output,|call|{
         invoke(driver,&root,call,None,None).map_err(|_|Fault{
-            code:-32000,message:"Claude worker state unavailable",data:None})
+            code:-32000,message:"Worker state unavailable",data:None})
     })
 }
 
@@ -129,7 +166,7 @@ fn run_detached(driver:&Driver,dir:&Path,id:&str,mode:&str,question_owner:Option
         if !row["questionOwner"].is_null(){return Err(io::ErrorKind::PermissionDenied.into());}
         None
     };
-    (driver.run)(dir,mode,owner)
+    turn::run(driver.execute, dir, mode, owner)
 }
 
 fn invoke(driver:&Driver,root: &Path, call: &Call,question_owner:Option<&super::owner_binding::OwnerLaunchBinding>,registry:Option<&registry::Registry>) -> io::Result<Value> {
@@ -339,6 +376,7 @@ fn failed_writes_and_launches_leave_no_admission() {
     for _ in 0..2 {
         assert!(
             send_with(
+                &CLAUDE,
                 &dir,
                 "test",
                 &json!({"message":"test","inputId":"once"}),
@@ -388,7 +426,7 @@ pathlib.Path(__file__).with_name("observed").write_text(os.environ.get("{}", "mi
     install_verified_owner_metadata(&mut metadata,Some(&verified),&instance,true).unwrap();
     let launch_args=["--harness","claude","--node","fixture-host","--instance","fixture-instance"].map(str::to_owned);
     let binding=OwnerLaunchBinding::from_launch(Some(&metadata[0].1),&launch_args).unwrap().unwrap();
-    send_with(&dir,"fixture",&json!({"message":"fixture","inputId":"fixture"}),
+    send_with(&CLAUDE,&dir,"fixture",&json!({"message":"fixture","inputId":"fixture"}),
         ||Ok(exe.clone()),Some(&binding),None).unwrap();
     // The existing inherited ownership lock is our completion witness, not a
     // time sleep or a guess based on an output file appearing.
@@ -408,7 +446,7 @@ fn owned_spawn_fixture_child() {
     let raw=env::var(super::owner_binding::OWNER_BINDING_ENV).unwrap();
     let args=["--harness","claude","--node","fixture-host","--instance","fixture-instance"].map(str::to_owned);
     let binding=super::owner_binding::OwnerLaunchBinding::from_launch(Some(&raw),&args).unwrap().unwrap();
-    run_detached(&Driver{harness:"claude",home:"CLAUDE_CONFIG_DIR",default_model:"sonnet",punctuation:b"._-:",resume_error: |_|None,run:turn::run},Path::new(&dir),&id,"dontAsk",Some(&binding)).unwrap();
+    run_detached(&CLAUDE,Path::new(&dir),&id,"dontAsk",Some(&binding)).unwrap();
 }
 
 #[cfg(target_os = "linux")]
@@ -453,7 +491,7 @@ os.execv({},[{},"--exact","adapters::claude::worker::owned_spawn_fixture_child",
     let changes=Arc::new(AtomicUsize::new(0));
     let observed=Arc::clone(&changes);
     let registry=registry::Registry::new(Arc::new(move||{observed.fetch_add(1,Ordering::Relaxed);}));
-    let ack=send_with(&dir,&id,&json!({"message":"fixture prompt","inputId":"fixture-input"}),
+    let ack=send_with(&CLAUDE,&dir,&id,&json!({"message":"fixture prompt","inputId":"fixture-input"}),
         ||Ok(wrapper.clone()),Some(&binding),Some(&registry)).unwrap();
     assert_eq!(ack["admitted"],true);
     let turn=ack["nativeInputMessageId"].as_str().unwrap();
@@ -495,7 +533,7 @@ fn owned_ahap_fixture_child(){
     let args=["--harness","claude","--node","fixture-host","--instance","fixture-instance"].map(str::to_owned);
     let binding=super::owner_binding::OwnerLaunchBinding::from_launch(Some(&raw),&args).unwrap().unwrap();
     if env::var_os(TASK).is_some(){
-        serve_bound(&Driver{harness:"claude",home:"CLAUDE_CONFIG_DIR",default_model:"sonnet",punctuation:b"._-:",resume_error: |_|None,run:turn::run},PathBuf::from(root).join("herder-workers"),"dontAsk",Some(binding),io::sink()).unwrap();
+        serve_bound(&CLAUDE,PathBuf::from(root).join("herder-workers"),"dontAsk",Some(binding),io::sink()).unwrap();
     }else{
         // Fixture wrapper transfers protocol stdout to FD 3; libtest writes
         // human progress to stderr, never to the actual AHAP frame stream.
@@ -503,7 +541,7 @@ fn owned_ahap_fixture_child(){
         let flags=unsafe{libc::fcntl(3,libc::F_GETFD)};
         assert!(flags>=0&&unsafe{libc::fcntl(3,libc::F_SETFD,flags|libc::FD_CLOEXEC)}>=0);
         let output=unsafe{File::from_raw_fd(3)};
-        let _=serve_bound(&Driver{harness:"claude",home:"CLAUDE_CONFIG_DIR",default_model:"sonnet",punctuation:b"._-:",resume_error: |_|None,run:turn::run},PathBuf::from(root).join("herder-workers"),"dontAsk",Some(binding),output);
+        let _=serve_bound(&CLAUDE,PathBuf::from(root).join("herder-workers"),"dontAsk",Some(binding),output);
     }
 }
 

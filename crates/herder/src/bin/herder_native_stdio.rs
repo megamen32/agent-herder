@@ -23,8 +23,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(flag) if flag == "--harness" => {
             let rest: Vec<_> = std::iter::once(flag).chain(args).collect();
             let text: Vec<String> = rest.iter().map(|a| a.to_string_lossy().into_owned()).collect();
-            if herder::adapters::claude::worker_args(&text, "fast-agent") {
-                return Ok(herder::adapters::claude::serve_fast_agent()?);
+            if herder::adapters::fast_agent_worker::runner_args(&text) {
+                return Ok(herder::adapters::fast_agent_worker::serve()?);
             }
             if herder::adapters::claude::runner_args(&text) {
                 return Ok(herder::adapters::claude::serve().await?);

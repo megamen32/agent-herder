@@ -352,11 +352,9 @@ fn open_profile(path: &Path) -> Result<(ScopedAuthority, Profile, String), Box<d
 
 /// Every configured key is one the selected harness documents.
 pub(super) fn validate_adapter_env(owner: &OwnerProfile) -> io::Result<()> {
-    if owner.kind == "fast-agent" {
-        for key in ["FAST_AGENT_HOME", "FAST_AGENT_BIN"] {
-            if !owner.ahap_env.get(key).is_some_and(|v| Path::new(v).is_absolute()) {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("expected absolute {key}")));
-            }
+    for key in herder::adapters::profiles::profile(&owner.kind).runner_paths {
+        if !owner.ahap_env.get(*key).is_some_and(|v| Path::new(v).is_absolute()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("expected absolute {key}")));
         }
     }
     for (key, value) in &owner.ahap_env {

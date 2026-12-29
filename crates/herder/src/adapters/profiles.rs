@@ -61,6 +61,8 @@ pub struct AdapterProfile {
     pub self_registering: bool,
     /// The shipped Rust runner serves this harness without a separate script.
     pub native_runner: bool,
+    /// Absolute paths its runner needs; it takes no other variable.
+    pub runner_paths: &'static [&'static str],
     /// The Rust runner writes under a lease that the owner claims at start.
     pub lease_writer: Option<LeaseWriter>,
     pub thread_binding: bool,
@@ -167,6 +169,7 @@ pub fn profile(name: &str) -> AdapterProfile {
             registration: true,
             self_registering: true,
             native_runner: true,
+            runner_paths: &["FAST_AGENT_HOME", "FAST_AGENT_BIN"],
             model_at_create: true,
             reference: true,
             ..P::default()

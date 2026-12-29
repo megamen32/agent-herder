@@ -78,6 +78,11 @@ if msg in ('firstcut','latercut'):
   if (home/(msg+'.exit')).exists(): break
   time.sleep(.01)
  sys.exit(1)
+if msg=='termcut':
+ for _ in range(500):
+  if json.loads((p.parent/'session').read_text()).get('process'): break
+  time.sleep(.01)
+ os.kill(os.getpid(),signal.SIGTERM)
 if msg in ('one','two'):
  assert '--resume' not in args
  sid='native-'+msg
@@ -118,6 +123,7 @@ print('ok')
         (&b, "second", "idle"),
         (&cut, "firstcut", "failed"),
         (&a, "latercut", "idle"),
+        (&a, "termcut", "idle"),
         (&a, long.as_str(), "idle"),
         (&a, "limit", "failed"),
         (&a, "crash", "failed"),
@@ -132,7 +138,7 @@ print('ok')
         if msg == "hold" {
             rpc("stopSession", key.clone());
         }
-        if msg.ends_with("cut") {
+        if matches!(msg, "firstcut" | "latercut") {
             for _ in 0..500 {
                 if root.join(msg).exists() {
                     break;
@@ -175,10 +181,10 @@ print('ok')
         1
     );
     let calls = fs::read_to_string(root.join("calls")).unwrap();
-    for prompt in ["firstcut", "latercut", "Your tur"] {
+    for (prompt, count) in [("firstcut", 1), ("latercut", 1), ("termcut", 1), ("Your tur", 2)] {
         assert_eq!(
             calls.lines().filter(|line| *line == prompt).count(),
-            1,
+            count,
             "{calls}"
         );
     }

@@ -27,7 +27,7 @@ pub(super) fn allowed_adapter_env(kind: &str, name: &str) -> bool {
                 | "AHAP_ZCODE_TRANSPORT"
                 | "AHAP_ZCODE_CREATE_MODEL"
         ),
-        _ if kind == "fast-agent" => matches!(name, "FAST_AGENT_HOME" | "FAST_AGENT_BIN"),
+        p if !p.runner_paths.is_empty() => p.runner_paths.contains(&name),
         p if p.native_runner => matches!(
             name,
             "ENABLE_CLAUDE_SDK"

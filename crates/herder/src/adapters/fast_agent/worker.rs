@@ -1,19 +1,33 @@
-use super::*;
-use std::io::{Read, Seek, SeekFrom};
+//! FastAgent as a coding worker: the shared durable runner starts one `go` per turn.
+use crate::adapters::claude::worker::{
+    Driver, Outcome, TASK, ended, now, prompt, record_process, serve_driver, supervise, uuid,
+};
+use serde_json::{Value, json};
+use std::{
+    env,
+    fs::{self, File},
+    io::{self, Read, Seek, SeekFrom, Write},
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
 
 pub const HARNESS: &str = "fast-agent";
+
+pub fn runner_args(args: &[String]) -> bool {
+    crate::adapters::claude::worker_args(args, HARNESS)
+}
 
 pub fn serve() -> io::Result<()> {
     let bin = PathBuf::from(env::var_os("FAST_AGENT_BIN").ok_or(io::ErrorKind::InvalidInput)?);
     if !bin.is_absolute() || !bin.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    super::serve_driver(Driver {
+    let driver = Driver {
         harness: HARNESS,
         home: "FAST_AGENT_HOME",
         default_model: "responses.gpt-6.3-astra?reasoning=low",
         punctuation: b"._-:?=&/+",
-        questions: false,
         resume_error: |row| {
             if !row["nativeId"].is_string() {
                 Some(
@@ -26,7 +40,8 @@ pub fn serve() -> io::Result<()> {
             }
         },
         execute,
-    })
+    };
+    serve_driver(&driver, "", None)
 }
 
 fn native_id(trace: &Value, previous: Option<&str>) -> Option<String> {
@@ -176,10 +191,13 @@ fn load(path: &Path) -> io::Result<Value> {
 fn execute(
     dir: &Path,
     row: &mut Value,
-    stop: &Path,
     _mode: &str,
-    _owner: Option<super::owner_ipc::ChildChannel>,
+    _owner: Option<crate::adapters::claude::owner_ipc::ChildChannel>,
 ) -> io::Result<Outcome> {
+    let stop = dir.join(format!("stop-{}", row["turn"].as_str().unwrap()));
+    if stop.exists() {
+        return Ok(Outcome::Stopped);
+    }
     let home = PathBuf::from(env::var_os("FAST_AGENT_HOME").unwrap());
     let cwd = row["info"]["cwd"].as_str().unwrap();
     let spec = row["info"]["model"].as_str().unwrap();
@@ -222,7 +240,7 @@ fn execute(
         .stderr(stderr.try_clone()?)
         .spawn()?;
     record_process(dir, row, &mut child)?;
-    let status = supervise(child, stop)?;
+    let status = supervise(&mut child, &stop)?;
     stdout.rewind()?;
     let mut answer = String::new();
     stdout.read_to_string(&mut answer)?;
@@ -245,6 +263,12 @@ fn execute(
             }
         }
         row["nativeId"] = json!(id);
+    }
+    if stop.exists() {
+        return Ok(Outcome::Stopped);
+    }
+    if ended(Outcome::Unknown, status) == Outcome::Cut {
+        return Ok(Outcome::Cut);
     }
     if !status.success() || answer.trim().is_empty() {
         let start = stderr.metadata()?.len().saturating_sub(8192);
