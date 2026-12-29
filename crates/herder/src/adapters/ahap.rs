@@ -8,6 +8,7 @@ mod env;
 mod farewell;
 mod live;
 mod read_failure;
+mod question_events;
 mod replace;
 mod replace_decide;
 #[cfg(test)]
@@ -175,6 +176,7 @@ fn frames(
     tx: mpsc::SyncSender<Result<Value, FrameError>>,
     side: std::sync::Arc<Side>,
     eof: Arc<AtomicBool>,
+    owned_question_events: Arc<AtomicBool>,
 ) {
     let mut r = BufReader::new(out);
     loop {
@@ -196,7 +198,8 @@ fn frames(
         }
         let parsed = serde_json::from_slice::<Value>(&line).map_err(|_| FrameError::Protocol);
         if let Ok(frame) = &parsed { notices.observe(&frame["result"]); }
-        if parsed.as_ref().is_ok_and(|frame| side.routes(frame)) {
+        if parsed.as_ref().is_ok_and(|frame|
+            question_events::consume(frame,&owned_question_events) || side.routes(frame)) {
             continue;
         }
         if tx.send(parsed).is_err() {
@@ -337,12 +340,12 @@ fn rpc(
 }
 impl AhapClient {
     pub fn open(config: AhapConfig) -> Result<Self, AhapError> {
-        Self::open_inner(config, false, None, None)
+        Self::open_inner(config, false, None, None,false)
     }
     /// Verify AHAP metadata immediately, but defer account initialization to
     /// the first supported operation. Intended for browser owner composition.
     pub fn open_lazy_init(config: AhapConfig) -> Result<Self, AhapError> {
-        Self::open_inner(config, true, None, None)
+        Self::open_inner(config, true, None, None,false)
     }
     /// Bound startup independently of normal RPCs. Lazy account initialization
     /// remains part of the first operation's ordinary timeout.
@@ -364,13 +367,35 @@ impl AhapClient {
         if startup_timeout.is_zero() {
             return Err(AhapError::InvalidConfig);
         }
-        Self::open_inner(config, lazy_init, Some(startup_timeout), held)
+        Self::open_inner(config, lazy_init, Some(startup_timeout), held,false)
+    }
+
+    /// The authenticated native owner composition alone supplies a verified
+    /// principal and exact instance. Mere AHAP capability or ambient metadata
+    /// never activates the owner question watch on a generic runner.
+    pub fn open_owned_claude_question_runner(
+        config:AhapConfig,startup_timeout:Duration,held:Option<std::fs::File>,
+        principal:&crate::auth::identity::VerifiedPrincipal,instance:&crate::domain::address::InstanceRef,
+    )->Result<Self,AhapError>{
+        use crate::adapters::claude::owner_binding::{OwnerLaunchBinding,OWNER_BINDING_ENV};
+        let metadata=config.env.iter().filter(|(key,_)|key==OWNER_BINDING_ENV).collect::<Vec<_>>();
+        let binding=OwnerLaunchBinding::from_launch(
+            metadata.first().map(|(_,value)|value.as_str()),&config.args
+        ).map_err(|_|AhapError::InvalidConfig)?;
+        if startup_timeout.is_zero()||config.harness!="claude"||config.instance_id!=instance.instance_id
+            ||metadata.len()!=1||!binding.is_some_and(|binding|binding.matches_verified(principal,instance))
+            ||!matches!(config.executable.file_name().and_then(|name|name.to_str()),
+                Some("herder_claude_ahap"|"herder_native_stdio")){
+            return Err(AhapError::InvalidConfig);
+        }
+        Self::open_inner(config,false,Some(startup_timeout),held,true)
     }
     fn open_inner(
         config: AhapConfig,
         lazy_init: bool,
         startup_timeout: Option<Duration>,
         held: Option<std::fs::File>,
+        allow_owner_question_events:bool,
     ) -> Result<Self, AhapError> {
         if config.instance_id.is_empty()
             || config.harness.is_empty()
@@ -422,11 +447,18 @@ impl AhapClient {
         let pump_side = side.clone();
         let eof = Arc::new(AtomicBool::new(false));
         let pump_eof = eof.clone();
+        let event_gate=Arc::new(AtomicBool::new(false));
+        let pump_events=event_gate.clone();
         farewell::remember(&config.instance_id, &side, &eof);
         let notices = account::Observer::new(&config);
         thread::spawn(move || {
-            frames(out, notices, tx, pump_side.clone(), pump_eof);
+            frames(out, notices, tx, pump_side.clone(), pump_eof,pump_events.clone());
             pump_side.output_ended();
+            if pump_events.swap(false,Ordering::AcqRel){
+                // The exact subscribed runner ended; its outstanding question
+                // projection must be refreshed, not left as a live form.
+                crate::mcp::catalog_watch::question_changed();
+            }
         });
         thread::spawn(move || writer::writes(input, write_rx));
         let mut state = State {
@@ -492,7 +524,22 @@ impl AhapClient {
             })?;
         }
         state.init_pending = lazy_init && methods.contains("init");
+        if allow_owner_question_events && !lazy_init && methods.contains("subscribeEvents")
+            && init["capabilities"][question_events::CAPABILITY]==true {
+            // Arm before the subscribe request so a valid event immediately
+            // following its acknowledgment cannot race the reader.
+            event_gate.store(true,Ordering::Release);
+            if let Err(cause)=rpc(&mut state,"subscribeEvents",json!({}),
+                deadline.saturating_duration_since(Instant::now()),&config.harness) {
+                event_gate.store(false,Ordering::Release);
+                if !state.usable {
+                    return Err(AhapError::Initialization{phase:"question-subscribe",cause:Box::new(cause)});
+                }
+                crate::qlog!("Owned Claude question event subscription unavailable");
+            }
+        }
         let live = Live {
+            allow_owner_question_events,
             concurrent_reads: init.pointer("/capabilities/concurrentReads")
                 == Some(&Value::Bool(true)),
             capabilities: Arc::new(init["capabilities"].clone()),

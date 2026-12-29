@@ -45,6 +45,11 @@ impl OwnerLaunchBinding{
         }
         Ok(Some(value))
     }
+    /// Recheck against the actual protected owner context; metadata alone
+    /// does not grant event admission or access to the owner resource.
+    pub fn matches_verified(&self,principal:&VerifiedPrincipal,instance:&InstanceRef)->bool{
+        self.principal==principal.id.0&&&self.instance==instance
+    }
     /// Carry only the already-validated metadata to the trusted detached
     /// worker. There is intentionally no method returning VerifiedPrincipal.
     pub fn forward_to_detached(&self,command:&mut Command)->Result<(),&'static str>{

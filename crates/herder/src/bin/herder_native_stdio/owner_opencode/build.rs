@@ -114,7 +114,7 @@ fn open_adapter_shared_for_owner(
     env.extend(owner.ahap_env.clone());
     // Only the known built-in Claude CLI worker has the owned detached
     // process path. Do not send this metadata to an arbitrary AHAP script.
-    let native_question_worker = harness=="claude" && owner.ahap_script.is_none()
+    let native_question_worker = harness==herder::adapters::claude::HARNESS && owner.ahap_script.is_none()
         && matches!(owner.ahap_env.get("ENABLE_CLAUDE_SDK").map(String::as_str),Some("0"|"false"|"no"))
         && matches!(owner.ahap_env.get("CLAUDE_WORKER_PERMISSION_MODE").map(String::as_str),Some("dontAsk"|"acceptEdits"))
         && matches!(owner.executable.file_name().and_then(|name|name.to_str()),
@@ -162,12 +162,11 @@ fn open_adapter_shared_for_owner(
     };
     // The MCP controller gives Close -> Start ten seconds in total. Reserve
     // three seconds for core/compat startup after bounded owner handshakes.
-    let client = AhapClient::open_bounded_startup_holding(
-        config,
-        local.browser,
-        Duration::from_secs(7),
-        writer_lock,
-    )
+    let client = if let Some(principal)=question_owner.filter(|_|native_question_worker){
+        AhapClient::open_owned_claude_question_runner(config,Duration::from_secs(7),writer_lock,principal,instance)
+    }else{
+        AhapClient::open_bounded_startup_holding(config,local.browser,Duration::from_secs(7),writer_lock)
+    }
         .map_err(|error| -> Box<dyn std::error::Error> {
             Box::new(super::super::owner_unavailable::AdapterStartupUnavailable(
                 format!("AHAP {harness} startup failed: {error:?}"),
