@@ -1,5 +1,8 @@
 use super::native::{message, transcript};
 mod create;
+pub(super) mod questions;
+#[cfg(test)]
+mod question_tests;
 pub(crate) use create::has_routines;
 pub(super) mod limit;
 use super::times::{ended, said_at, time_coverage, timed};
@@ -43,6 +46,7 @@ pub(super) fn children(rows: &[Value], parent: &str, now: &str) -> BTreeMap<Stri
 
 #[derive(Clone)]
 pub(super) struct Web {
+    pause: Option<questions::Pause>,
     client: Client,
     token: String,
     pub(super) api: String,
@@ -62,7 +66,7 @@ impl Web {
     #[cfg(test)]
     pub(super) fn at(api: String) -> Self {
         let client = Client::builder().no_proxy().build().unwrap();
-        Self { client, token: "fixture".into(), api, rooms: None, patience: PATIENCE }
+        Self { pause: Default::default(), client, token: "fixture".into(), api, rooms: None, patience: PATIENCE }
     }
 
     pub(super) async fn fetch(&self, path: &str, query: &[(&str, &str)], interrupt: bool) -> Result<Value, Fault> {
@@ -71,6 +75,9 @@ impl Web {
 
     pub(super) async fn fetch_checked(&self, path: &str, query: &[(&str, &str)], interrupt: bool) -> Result<Value, super::link::Failure> {
         use super::link::Failure;
+        if let Some(left) = self.pause.as_ref().and_then(|p| *p.lock().unwrap()).and_then(|t| t.checked_duration_since(std::time::Instant::now())) {
+            return Err(Failure::Wait(left.as_secs()+1));
+        }
         let url = format!("{}{path}", self.api);
         let req = if interrupt {
             self.client.post(url).json(&json!({}))
@@ -89,8 +96,14 @@ impl Web {
                 401 => Failure::Expired,
                 402 | 403 => Failure::Refused,
                 404 => Failure::Missing,
-                429 => Failure::Wait(response.headers().get("retry-after")
-                    .and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(30)),
+                429 => {
+                    let seconds = response.headers().get("retry-after")
+                        .and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(30);
+                    if let Some(pause) = &self.pause {
+                        *pause.lock().unwrap() = std::time::Instant::now().checked_add(Duration::from_secs(seconds.max(1)));
+                    }
+                    Failure::Wait(seconds)
+                },
                 _ => Failure::Unavailable,
             });
         }
@@ -338,7 +351,7 @@ async fn existing_login(api: &str, dir: &Path) -> Result<Web, Fault> {
     let token = auth["claudeAiOauth"]["accessToken"].as_str().filter(|s| !s.is_empty()).ok_or(ERROR)?.to_owned();
     let client =
         Client::builder().redirect(Policy::none()).retry(reqwest::retry::never()).build().map_err(|_| ERROR)?;
-    Ok(Web { client, token, api: api.into(), rooms: super::channels::memory(), patience: PATIENCE })
+    Ok(Web { pause: Default::default(), client, token, api: api.into(), rooms: super::channels::memory(), patience: PATIENCE })
 }
 
 async fn bounded<T>(task: impl std::future::Future<Output = Result<T, Fault>>) -> Result<T, Fault> {
@@ -433,9 +446,7 @@ async fn web_interrupt_posts_once_to_the_selected_session() {
     server.join().unwrap();
 }
 
-// The owner list is synchronous and can itself run inside a Tokio runtime.
-// Keep this bounded read on its own thread, sharing the page budget across jobs.
-pub(crate) fn cost_pages() -> impl FnMut(&str, Option<&str>) -> Option<Value> {
+fn account_dirs() -> Vec<PathBuf> {
     let mut dirs = web_dirs(
         std::env::var("HERDER_CLAUDE_WEB_CONFIG_DIRS").ok().as_deref(),
         std::env::var("HERDER_CLAUDE_WEB_CONFIG_DIR").ok().as_deref(),
@@ -444,6 +455,13 @@ pub(crate) fn cost_pages() -> impl FnMut(&str, Option<&str>) -> Option<Value> {
         dirs = [".claude-web", ".claude-rc2", ".claude-rc", ".claude-web2"].map(|d|home.join(d))
             .into_iter().filter(|p|p.join(".credentials.json").is_file()).collect();
     }
+    dirs
+}
+
+// The owner list is synchronous and can itself run inside a Tokio runtime.
+// Keep this bounded read on its own thread, sharing the page budget across jobs.
+pub(crate) fn cost_pages() -> impl FnMut(&str, Option<&str>) -> Option<Value> {
+    let dirs = account_dirs();
     let mut budget = 4;
     move |id, after| {
         if !web_id(id) || budget == 0 || dirs.is_empty() { return None; }

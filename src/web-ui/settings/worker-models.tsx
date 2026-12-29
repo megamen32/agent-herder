@@ -1,5 +1,5 @@
 import React from "react";
-import { LimitBar, type LimitMark } from "../quota-panel.js";
+import { humanModelName, LimitBar, type LimitMark } from "../quota-panel.js";
 
 const endpoint = "/api/settings/worker-models";
 const titles = { S: "Рутина", M: "Понятная работа", L: "Сложная работа" };
@@ -67,6 +67,13 @@ const placeless = "Дела не получает: не указано, где �
 /** True when a model has no place to run and no note that explains why. */
 export function needsPlace(models: Pick<Models, "places" | "notes">, name: string): boolean {
   return !Object.hasOwn(models.places, name) && !models.notes?.[name];
+}
+
+/** What a list calls a model: its short name with the version that its place runs, «GPT Sol» is «GPT-6.2 Sol». A name of the owner's own stays. */
+export function versionedName(models: Pick<Models, "places">, name: string): string {
+  const full = humanModelName(models.places[name]?.model ?? "");
+  const words = (text: string) => text.toLowerCase().split(/[\s-]+/);
+  return words(name).every(word => words(full).includes(word)) ? full : name;
 }
 
 /** Open the field where the place of a model is named, after it is drawn. */
@@ -155,7 +162,7 @@ export function Cards({ models, limits, strength = {}, change, project }: Props 
             const target = rows.findIndex(row => event.clientY < row.getBoundingClientRect().bottom);
             reorder(index, target < 0 ? rows.length - 1 : target);
           }}>⠿</button>
-        <span>{index + 1}. {name}
+        <span>{index + 1}. {versionedName(models, name)}
           {Object.hasOwn(models.places, name) ? <>
             {limit && Number.isFinite(limit.remainingPercent) && <small>{limitText(limit)}</small>}
             {strength[name] && <small>{strengthText(strength[name])}</small>}
@@ -175,7 +182,7 @@ export function Cards({ models, limits, strength = {}, change, project }: Props 
       <select aria-label={`Добавить модель: ${titles[size]}`} value="" disabled={!choices.length}
         onChange={event => update([...levels, event.target.value])}>
         <option value="" disabled>Добавить модель</option>
-        {choices.map(name => <option key={name}>{name}</option>)}
+        {choices.map(name => <option key={name} value={name}>{versionedName(models, name)}</option>)}
       </select>
     </div>;
   })}</div>;
@@ -321,7 +328,7 @@ export function Editor(props: Props) {
       onBlur={event => { event.target.value = String(models.parallel ?? 5); }} /></label>
     <details><summary>Где запускать</summary>
       {Object.entries(places).map(([name, place]) => <div key={name} className="worker-line">
-        <strong>{name}</strong>
+        <strong>{versionedName(models, name)}</strong>
         {!place.members?.length && (["instance", "model"] as const).map(field => <label key={field}>{field === "instance" ? "Экземпляр" : "Модель"}
           <input id={field === "instance" ? `worker-place-${name}` : undefined} value={place[field] ?? ""} onChange={event => change({ ...models, places: {
             ...places, [name]: { ...place, [field]: event.target.value },
