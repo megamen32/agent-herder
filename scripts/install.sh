@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install or update Agent Herder from a release channel. Linux x86_64.
+# Install or update Agent Herder from a release channel. Linux x86_64 and macOS arm64/Intel.
 #
 #   curl -fsSL https://github.com/megamen32/agent-herder/releases/latest/download/install.sh | sh
 #   install.sh --channel dev     follow main: every build that passed the full CI
@@ -27,12 +27,22 @@ channel_url() {
 # The link is replaced by rename, so `current` always points to a complete version.
 point() {
     ln -s "$2" "$home/.$1.$$"
-    mv -T "$home/.$1.$$" "$home/$1"
+    if [ -n "$mac_target" ]; then
+        python3 -c 'import os,sys; os.replace(sys.argv[1],sys.argv[2])' "$home/.$1.$$" "$home/$1"
+    else
+        mv -T "$home/.$1.$$" "$home/$1"
+    fi
 }
 
 main() {
     base=${AGENT_HERDER_RELEASES_URL:-https://github.com/megamen32/agent-herder/releases}
     home=${AGENT_HERDER_HOME:-$HOME/.local/share/agent-herder}
+    system="$(uname -s)-$(uname -m)"
+    mac_target=
+    case "$system" in
+      Darwin-arm64) mac_target=aarch64-apple-darwin ;;
+      Darwin-x86_64) mac_target=x86_64-apple-darwin ;;
+    esac
     bundle=agent-herder-x86_64-unknown-linux-gnu.tar.gz
     channel=
     rollback=
@@ -46,6 +56,9 @@ main() {
         esac
     done
 
+    if [ -n "$mac_target" ]; then
+        command -v python3 >/dev/null || fail "python3 is required for macOS installation"
+    fi
     if [ -n "$rollback" ]; then
         [ -z "$start_local" ] || fail "--rollback and --start-local are separate operations"
         [ -L "$home/previous" ] || fail "no previous version to go back to"
@@ -57,8 +70,10 @@ main() {
         return
     fi
 
-    [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] ||
-        fail "ready builds exist for Linux x86_64 only; build from source: README.md"
+    case "$system" in
+      Linux-x86_64|Darwin-arm64|Darwin-x86_64) ;;
+      *) fail "ready builds exist for Linux x86_64 and macOS arm64/Intel; build from source: README.md" ;;
+    esac
     if [ -z "$channel" ]; then
         channel=stable
         [ ! -f "$home/channel" ] || channel=$(cat "$home/channel")
@@ -69,16 +84,40 @@ main() {
     tmp=$(mktemp -d "$home/.download.XXXXXX")
     trap 'rm -rf "$tmp"' EXIT
     trap 'exit 1' HUP INT TERM
+    if [ -n "$mac_target" ]; then
+        curl -fsSL --retry 3 -o "$tmp/SOURCE_SHA" "$url/SOURCE_SHA" ||
+            fail "cannot download the release source identity; installed version is unchanged"
+        source_sha=$(cat "$tmp/SOURCE_SHA")
+        case "$source_sha" in ''|*[!0-9a-f]*) fail "bad release source identity" ;; esac
+        [ "${#source_sha}" = 40 ] || fail "bad release source identity"
+        bundle=agent-herder-$mac_target-$source_sha.tar.gz
+    fi
     for file in "$bundle" "$bundle.sha256"; do
         curl -fsSL --retry 3 -o "$tmp/$file" "$url/$file" ||
             fail "cannot download $url/$file; the installed version is unchanged"
     done
-    (cd "$tmp" && sha256sum -c --quiet "$bundle.sha256") ||
-        fail "checksum mismatch (a new build may be uploading, try again in a minute); the installed version is unchanged"
+    if command -v sha256sum >/dev/null; then
+        (cd "$tmp" && sha256sum -c --quiet "$bundle.sha256") || fail "checksum mismatch; the installed version is unchanged"
+    else
+        (cd "$tmp" && shasum -a 256 -c "$bundle.sha256" >/dev/null) || fail "checksum mismatch; the installed version is unchanged"
+    fi
     tar -xzf "$tmp/$bundle" -C "$tmp"
     version=$(cat "$tmp/agent-herder/VERSION")
     case "$version" in ''|.*|*[!A-Za-z0-9._-]*) fail "bad version '$version' in the bundle" ;; esac
 
+    if [ -n "$mac_target" ]; then
+        [ "$(cat "$tmp/agent-herder/SOURCE_SHA")" = "$source_sha" ] &&
+            [ "$(cat "$tmp/agent-herder/TARGET")" = "$mac_target" ] ||
+            fail "macOS bundle source/target mismatch; installed version is unchanged"
+        curl -fsSL --retry 3 -o "$tmp/SOURCE_SHA.after" "$url/SOURCE_SHA" &&
+            cmp -s "$tmp/SOURCE_SHA" "$tmp/SOURCE_SHA.after" ||
+            fail "release advanced during download; installed version is unchanged"
+        if [ -d "$home/releases/$version" ]; then
+            [ "$(cat "$home/releases/$version/SOURCE_SHA")" = "$source_sha" ] &&
+                [ "$(cat "$home/releases/$version/TARGET")" = "$mac_target" ] ||
+                fail "existing version has different source/target; installed version is unchanged"
+        fi
+    fi
     [ -d "$home/releases/$version" ] || mv "$tmp/agent-herder" "$home/releases/$version"
     echo "$channel" > "$home/channel"
     now=$(readlink "$home/current" 2>/dev/null || true)
