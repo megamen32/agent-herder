@@ -85,10 +85,12 @@ impl Dispatcher for Runner {
         Runner::tab_ask(self, id).await
     }
     fn restless(&self) -> bool {
-        !self.closing.active() && self.sessions.as_ref().is_some_and(|sessions| sessions.tools_run() || sessions.text_runs_wait())
+        !self.closing.active() && self.sessions.as_ref().map_or(self.reopen.is_some(), |sessions| sessions.tools_run() || sessions.text_runs_wait())
     }
     async fn tick(&mut self) {
-        if !self.closing.active() && let Some(sessions) = &mut self.sessions {
+        if self.closing.active() { return; }
+        if self.sessions.is_none() { self.reopen_kept().await; }
+        if let Some(sessions) = &mut self.sessions {
             sessions.press_tools().await;
             sessions.step_text_runs(&self.config).await;
         }
@@ -467,7 +469,7 @@ pub(in crate::adapters::browser) async fn serve(
     input: impl AsyncBufRead + Unpin,
     output: impl AsyncWrite + Unpin,
 ) -> io::Result<()> {
-    let mut runner = Runner { config, initialized: false, ready: false, sessions: None, closing: Default::default() };
+    let mut runner = Runner { config, initialized: false, ready: false, sessions: None, reopen: None, closing: Default::default() };
     serve_with(&mut runner, input, output, GRACE).await
 }
 
