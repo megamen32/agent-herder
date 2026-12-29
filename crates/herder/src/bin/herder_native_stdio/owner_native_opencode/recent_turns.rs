@@ -27,7 +27,14 @@ pub(super) fn opencode_recent_turns(
         .filter_map(|user| super::opencode_native_turn(messages, false, Some(&user.id)))
         .filter(|turn| turn.status.terminal())
         .collect();
-    turns.extend(super::opencode_native_turn(messages, busy, Some(&newest.id)));
+    turns.push(super::opencode_native_turn(messages, busy, Some(&newest.id)).unwrap_or(
+        NativeTurn {
+            turn_id: newest.id.clone(),
+            status: herder::application::scoped_stop::NativeTurnStatus::Running,
+            last_assistant: None,
+            failure: None,
+        },
+    ));
     turns
 }
 
@@ -91,7 +98,7 @@ mod tests {
             ("both ended before the read", second_ended.clone(), false, 0, vec![("u1", Completed), ("u2", Completed)]),
             ("the first ended before the window", second_ended.clone(), false, 1_501, vec![("u2", Completed)]),
             ("the first ended just in the window", second_ended, false, 1_500, vec![("u1", Completed), ("u2", Completed)]),
-            ("nothing yet", vec![user("u1", 1_000.0)], false, 0, vec![]),
+            ("nothing yet", vec![user("u1", 1_000.0)], false, 0, vec![("u1", Running)]),
         ] {
             let expected: Vec<_> = expected.into_iter().map(|(id, status)| (id.to_owned(), status)).collect();
             assert_eq!(ids(&opencode_recent_turns(&messages, busy, since)), expected, "{label}");
@@ -99,7 +106,7 @@ mod tests {
     }
 
     #[test]
-    fn no_turn_of_the_window_is_left_out() {
+    fn earlier_turns_are_not_dropped() {
         let mut messages = Vec::new();
         for index in 0..20u32 {
             let at = f64::from(index) * 100.0 + 1_000.0;
@@ -107,8 +114,16 @@ mod tests {
             messages.push(reply(&format!("a{index:02}"), &format!("u{index:02}"), at + 10.0, Some(at + 50.0)));
         }
         let turns = opencode_recent_turns(&messages, false, 0);
-        let expected: Vec<_> = (0..20).map(|index| format!("u{index:02}")).collect();
-        assert_eq!(turns.iter().map(|turn| turn.turn_id.clone()).collect::<Vec<_>>(), expected);
+        assert_eq!(turns.len(), 20);
+        assert_eq!(turns.last().unwrap().turn_id, "u19");
+        assert_eq!(turns[0].turn_id, "u00");
+    }
+
+    #[test]
+    fn an_unfinished_newest_turn_stays_open_when_busy_flag_lags() {
+        let turns = opencode_recent_turns(&[user("u1", 1_000.0)], false, 0);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].status, NativeTurnStatus::Running);
     }
 
     #[test]

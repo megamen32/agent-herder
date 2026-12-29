@@ -60,6 +60,8 @@ pub(super) struct ScanState {
     streak: HashMap<usize, u8>,
     /// Children an end-of-turn event named, with the follow-up reads made.
     follow: HashMap<RegistrationKey, u8>,
+    /// Event generation for each registration; stale reads must not settle a newer event.
+    event_generation: HashMap<RegistrationKey, u64>,
 }
 #[cfg(test)]
 impl ScanState {
@@ -78,6 +80,7 @@ struct Work {
     explicit: std::sync::Arc<HashSet<(String,String)>>,
     /// Read for an end-of-turn event or its follow-up.
     event: bool,
+    event_generation: Option<u64>,
 }
 
 #[derive(Default)]
@@ -198,6 +201,7 @@ fn plan_observed(
     if !matches!(kind,ScanKind::Reactive(_)) {
         reconcile_seen(&mut state.seen,&current);
         state.follow.retain(|key,_|current.contains(key));
+        state.event_generation.retain(|key,_|current.contains(key));
     }
     let mut rows=Vec::new();
     let mut work=HashMap::new();
@@ -210,8 +214,13 @@ fn plan_observed(
             if cyclic(&child.target,&edges[&key.principal]) { continue; }
             let stamp=stamp.filter(|_|owner.controlled);
             let included=scan_includes(kind,&owner.instance,owner.event_feed,owner.callback_inputs,&child.target.native_session_id);
-            if included && matches!(kind,ScanKind::Reactive(_)) { state.follow.entry(key.clone()).or_insert(0); }
+            if included && matches!(kind,ScanKind::Reactive(_)) {
+                state.follow.entry(key.clone()).or_insert(0);
+                let generation = state.event_generation.entry(key.clone()).or_insert(0);
+                *generation = generation.saturating_add(1);
+            }
             let event=state.follow.contains_key(&key);
+            let event_generation = event.then(|| state.event_generation.get(&key).copied()).flatten();
             let facts=schedule::Facts {
                 included:included && (!matches!(kind,ScanKind::InputPolling)||child.completion.is_some()),
                 queued:queued.contains(&key),
@@ -226,7 +235,6 @@ fn plan_observed(
                 readiness,new_send:read_backoff::sent_after(backoff,sent)||event,
             };
             let Some(choice)=schedule::choose(facts) else {
-                state.follow.remove(&key);
                 continue;
             };
             let event=event&&choice.native;
@@ -235,6 +243,7 @@ fn plan_observed(
             work.insert(key.clone(),Work {
                 owner:owner.index,previous:state.seen.get(&key).copied(),key,child,
                 native:choice.native,stamp,explicit:explicit.clone(),event,
+                event_generation,
             });
         }
     }
@@ -294,13 +303,20 @@ fn execute_work(child_owner: &BoundOwner, work: Work) -> WorkResult {
             result.open = observation.as_ref().is_ok_and(|observed| observed.open);
             if profiles::profile(&child_owner.harness).callback_inputs {
                 read_backoff::settle_callback_input(&key, now());
-            } else if turn_end::books_reads(read_backoff::polled(child_owner),event_feed,controlled) {
+            } else if turn_end::books_reads(read_backoff::polled(child_owner),event_feed,controlled)
+                || (event_feed && controlled && observation.is_err())
+            {
                 let recorded:Vec<bool> = observation.as_ref().map(|observed| {
                     let db = read_store(policy).ok();
                     observed.turns.iter().map(|turn| db.as_ref().is_some_and(|db|
                         callback_recorded_in(db,&reference,&turn.turn_id))).collect()
                 }).unwrap_or_default();
-                read_backoff::settle(&key,read_backoff::read_kind(observation.is_ok(),completion.is_some(),&recorded),now());
+                let read = if event_feed && controlled && observation.is_err() {
+                    read_backoff::Read::Failed
+                } else {
+                    read_backoff::read_kind(observation.is_ok(),completion.is_some(),&recorded)
+                };
+                read_backoff::settle(&key,read,now());
             }
             result.stamp = stamp.map(|stamp| match &observation {
                 Ok(observed) => callback_stamp(previous,stamp,observed.index_enrichment),
@@ -383,21 +399,21 @@ fn execute_work(child_owner: &BoundOwner, work: Work) -> WorkResult {
 
 /// Records one finished observation: its stamp, a local retry, and the
 /// follow-up of an end-of-turn event whose read still saw the turn open.
-fn record_result(state: &mut ScanState, key: &RegistrationKey, event: bool, result: WorkResult) {
+fn record_result(state: &mut ScanState, key: &RegistrationKey, event: bool, event_generation: Option<u64>, result: WorkResult) {
     if let Some(stamp) = result.stamp { state.seen.insert(key.clone(),stamp); }
+    let current_generation = state.event_generation.get(key).copied();
+    if event && event_generation != current_generation {
+        if result.retry && !state.pending.contains(key) { state.pending.push_back(key.clone()); }
+        return;
+    }
+    let current_event = event;
     let attempts = state.follow.get(key).copied().unwrap_or(0);
-    let follow = turn_end::follow_after(event, result.open, attempts);
+    let follow = turn_end::follow_after(current_event, result.open, attempts);
     match follow {
         Some(attempts) => { state.follow.insert(key.clone(),attempts); }
         None => { state.follow.remove(key); }
     }
     if (result.retry || follow.is_some()) && !state.pending.contains(key) { state.pending.push_back(key.clone()); }
-}
-
-#[cfg(test)]
-fn finish_work(state: &mut ScanState, owner: usize, key: RegistrationKey, event: bool, result: WorkResult) {
-    record_result(state,&key,event,result);
-    state.busy.remove(&owner);
 }
 
 /// A panic or shutdown in an observation cannot leave an owner permanently
@@ -407,10 +423,11 @@ struct Permit {
     owner: usize,
     key: RegistrationKey,
     event: bool,
+    event_generation: Option<u64>,
 }
 impl Permit {
     fn finish(&self,result:WorkResult) {
-        if let Ok(mut state) = self.state.lock() { record_result(&mut state,&self.key,self.event,result); }
+        if let Ok(mut state) = self.state.lock() { record_result(&mut state,&self.key,self.event,self.event_generation,result); }
     }
 }
 impl Drop for Permit {
@@ -428,7 +445,7 @@ pub(super) fn dispatch_plan(
 ) {
     for work in plan.work {
         let bindings = bindings.clone();
-        let permit = Permit {state:state.clone(),owner:work.owner,key:work.key.clone(),event:work.event};
+        let permit = Permit {state:state.clone(),owner:work.owner,key:work.key.clone(),event:work.event,event_generation:work.event_generation};
         tokio::task::spawn_blocking(move || {
             let started = std::time::Instant::now();
             let result = execute_work(&bindings[work.owner],work);
@@ -460,10 +477,11 @@ pub(super) fn scan_state(bindings:&[std::sync::Arc<BoundOwner>], state:&mut Scan
     let plan = plan_scan(bindings,state,kind);
     let mut reads=0;
     for work in plan.work {
-        let (owner,key,event)=(work.owner,work.key.clone(),work.event);
+        let (owner,key,event,event_generation)=(work.owner,work.key.clone(),work.event,work.event_generation);
         let result=execute_work(&bindings[owner],work);
         reads+=result.reads;
-        finish_work(state,owner,key,event,result);
+        record_result(state,&key,event,event_generation,result);
+        state.busy.remove(&owner);
     }
     (plan.registered,reads)
 }

@@ -212,6 +212,40 @@ impl OpenCodeSessionReader {
         self.workflow_messages_through(address, None).await
     }
 
+    /// Fetch all pages that can contain a turn completed in the recovery window.
+    /// Unlike `workflow_messages_through`, this cannot stop at the newest user:
+    /// an older turn may finish after a newer user message was sent.
+    pub async fn workflow_recent_turn_messages(
+        &self,
+        address: &SessionAddress,
+        since_ms: u64,
+    ) -> Result<OpenCodeSessionMessages, ReadError> {
+        let request_id = "herder-recent-turn-messages";
+        let mut history = self.message_page(address, request_id, "?order=desc").await?;
+        let since = since_ms as f64;
+        let mut seen = std::collections::HashSet::new();
+        let mut url = self.connection.endpoint().clone();
+        loop {
+            let has_recent_message = history.messages.iter().any(|message| {
+                message.created >= since || message.completed.is_some_and(|completed| completed >= since)
+            });
+            if !has_recent_message {
+                break;
+            }
+            let Some(cursor) = history.next.take() else { break; };
+            if !seen.insert(cursor.clone()) {
+                return Err(ReadError("OpenCode message history repeated a cursor".into()));
+            }
+            url.set_query(None);
+            url.query_pairs_mut().append_pair("cursor", &cursor);
+            let query = format!("?{}", url.query().unwrap_or_default());
+            let page = self.message_page(address, request_id.clone(), &query).await?;
+            history.messages.extend(page.messages);
+            history.next = page.next;
+        }
+        Ok(history)
+    }
+
     /// Fetch enough history to include one exact enrolled user message.
     pub async fn workflow_messages_through(
         &self,
