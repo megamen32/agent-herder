@@ -1,3 +1,4 @@
+use herder::application::account_names::{self, Names, identify, of_instance};
 use super::{Error, Panel, actions::labels};
 use axum::{
     Extension, Json,
@@ -113,6 +114,17 @@ fn with_choices(rows: &mut [Value], choices: &HashMap<String, By>) {
         if let Some(answer) = choices.get(&label_key(row)).copied().and_then(chosen) {
             row["startedBy"] = json!(answer);
         }
+    }
+}
+
+/// Pure: whose account a chat runs on, where its instance tells it.
+fn with_accounts(rows: &mut [Value], known: &[(String, i64)], names: &Names) {
+    for row in rows {
+        let Some(name) = row["instanceId"].as_str().and_then(|i| of_instance(i, known)) else { continue };
+        // The names in the proxy's settings are those of GPT accounts.
+        let whose = identify(names, "codex", &Value::Null, Some(name));
+        row["account"] = json!(whose.name());
+        row["accountId"] = json!(whose.id);
     }
 }
 
@@ -289,6 +301,8 @@ pub(super) async fn list(
         None => HashMap::new(),
     };
     with_choices(&mut rows, &choices);
+    let (known, names) = tokio::task::spawn_blocking(account_names::known).await.unwrap_or_default();
+    with_accounts(&mut rows, &known, &names);
     let mut result = page(&rows, &params, &panel.host, now);
     result["warming"] = json!(listing.warming);
     result["partial"] = json!(!listing.degraded.is_empty());
@@ -330,6 +344,15 @@ mod tests {
             r["lastActivity"] = json!(ms);
         }
         r
+    }
+    #[test]
+    fn a_chat_names_the_account_it_runs_on() {
+        let mut rows = vec![json!({"instanceId":"chatgpt-maha-srv"}), json!({"instanceId":"chatgpt-pro100-srv"}), json!({"instanceId":"opencode"}), json!({})];
+        let known = [("maha".to_owned(), 0), ("pro100".to_owned(), 0)];
+        let names = Names { aliases: [("codex:maha".to_owned(), "Маха".to_owned())].into(), ..Names::default() };
+        with_accounts(&mut rows, &known, &names);
+        let seen: Vec<_> = rows.iter().map(|r| (r["account"].as_str(), r["accountId"].as_str())).collect();
+        assert_eq!(seen, [(Some("Маха"), Some("codex:maha")), (Some("pro100"), Some("codex:pro100")), (None, None), (None, None)]);
     }
     #[test]
     fn a_choice_by_hand_wins_and_the_filter_splits_mine_from_agents() {

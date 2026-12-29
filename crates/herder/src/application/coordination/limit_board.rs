@@ -1,6 +1,7 @@
 //! Every subscription for the page «Лимиты»: names a person understands, one
 //! bar per window with the mark of time passed, and one line on top. Pure:
 //! the plan readings, the cached limits and `now` are arguments.
+use crate::application::account_names::{Account, Names, identify};
 use crate::domain::limit_period::{AHEAD_POINTS, mark, period_genitive, same_week, window_length, WEEK_SECONDS};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -119,14 +120,34 @@ fn closed(row: &Value) -> bool {
     matches!(row["error_class"].as_str(), Some("auth" | "insufficient_balance"))
 }
 
-/// One entry per account (or per provider when no account is listed).
-pub fn subscriptions(
+/// The account's name in the settings of the proxy. Only GPT accounts are told
+/// apart so, by the moment their week ends.
+pub fn known_name<'a>(provider: &str, row: &Value, names: &'a [(String, i64)]) -> Option<&'a str> {
+    let reset = row["windows"].as_array()?.iter().filter_map(|w| w["reset_at"].as_i64()).max()?;
+    (title(provider) == Some("ChatGPT")).then(|| same_week(reset, names.iter().map(|(n, end)| (n.as_str(), *end)))).flatten()
+}
+
+/// Why the bars of an account are missing, for its owner.
+fn reason(row: &Value) -> &'static str {
+    match row["error_class"].as_str().unwrap_or_default() {
+        "auth" => "Ключ больше не подходит",
+        "insufficient_balance" => "Деньги на счёте кончились",
+        "no_active_plan" => "На этом ключе нет подписки",
+        "timeout" | "provider_unreachable" | "provider_http_error" => "Провайдер сейчас не ответил",
+        _ => "Остаток неизвестен",
+    }
+}
+
+/// One entry per account (or per provider when no account is listed), with
+/// whose it is. The entry is for the page and tells no e-mail.
+fn entries(
     plans: &Value,
     limits: &Value,
     account_plans: &BTreeMap<String, String>,
     names: &[(String, i64)],
+    own: &Names,
     now: i64,
-) -> Vec<Value> {
+) -> Vec<(Value, Account)> {
     let known = plan_names(limits);
     let mut out = Vec::new();
     for plan in plans.as_array().into_iter().flatten() {
@@ -146,17 +167,46 @@ pub fn subscriptions(
                 .cloned()
                 .or_else(|| row["plan_type"].as_str().map(str::to_lowercase))
                 .or_else(|| (rows.len() == 1).then(|| plan["plan_type"].as_str().map(str::to_lowercase)).flatten());
-            if bars.is_empty() && name.is_none() && closed(row) {
+            // A key that does not work and has no name says nothing to anybody.
+            let useless = closed(row) || (row["error_class"] == "no_active_plan" && rows.iter().any(measured));
+            if bars.is_empty() && name.is_none() && row["name"].is_null() && useless {
                 continue;
             }
-            // Only GPT accounts are told apart by the moment their week ends.
-            let week = bars.iter().find(|b| b["periodSeconds"] == WEEK_SECONDS).and_then(|b| b["resetAt"].as_i64());
-            let account = week.filter(|_| title == "ChatGPT").and_then(|reset| same_week(reset, names.iter().map(|(n, end)| (n.as_str(), *end))));
-            out.push(json!({"id":format!("{provider}-{}", out.len() + 1),"title":title,
-                "account":account,"plan":name,"known":!bars.is_empty(),"windows":bars}));
+            let whose = identify(own, provider, row, known_name(provider, row, names));
+            let mut entry = json!({"id":format!("{provider}-{}", out.len() + 1),"title":title,"accountId":whose.id,
+                "account":whose.name(),"plan":name,"known":!bars.is_empty(),"windows":bars});
+            if bars.is_empty() {
+                entry["reason"] = json!(reason(row));
+            }
+            out.push((entry, whose));
         }
     }
     out
+}
+
+/// The measured rates under the names the bars have.
+pub fn named_rates(mut rates: Value, subs: &Value) -> Value {
+    for rate in rates.as_array_mut().into_iter().flatten() {
+        if let Some(sub) = subs.as_array().into_iter().flatten().find(|s| s["accountId"] == rate["accountId"]) {
+            rate["title"] = json!(who(sub));
+        }
+    }
+    rates
+}
+
+#[test]
+fn rates_carry_the_name_of_their_bars() {
+    let subs = json!([{"title":"GLM","accountId":"glm:key-1","account":"Главный"}]);
+    let rates = named_rates(json!([{"title":"GLM","accountId":"glm:key-1"},{"title":"Claude","accountId":"claude:claude"}]), &subs);
+    assert_eq!((&rates[0]["title"], &rates[1]["title"]), (&json!("GLM · Главный"), &json!("Claude")));
+}
+
+/// The accounts for their owner alone: with the e-mail.
+pub fn accounts(plans: &Value, names: &[(String, i64)], own: &Names, now: i64) -> Vec<Value> {
+    entries(plans, &Value::Null, &BTreeMap::new(), names, own, now)
+        .into_iter()
+        .map(|(entry, a)| json!({"id":a.id,"title":entry["title"],"name":a.own,"alias":a.alias,"email":a.email}))
+        .collect()
 }
 
 fn who(sub: &Value) -> String {
@@ -201,8 +251,8 @@ pub fn headline(subs: &[Value]) -> String {
 }
 
 /// The answer of the page: every subscription and the line on top.
-pub fn board(plans: &Value, limits: &Value, account_plans: &BTreeMap<String, String>, names: &[(String, i64)], now: i64) -> Value {
-    let subs = subscriptions(plans, limits, account_plans, names, now);
+pub fn board(plans: &Value, limits: &Value, account_plans: &BTreeMap<String, String>, names: &[(String, i64)], own: &Names, now: i64) -> Value {
+    let subs: Vec<Value> = entries(plans, limits, account_plans, names, own, now).into_iter().map(|(entry, _)| entry).collect();
     json!({"headline":headline(&subs),"subscriptions":subs})
 }
 

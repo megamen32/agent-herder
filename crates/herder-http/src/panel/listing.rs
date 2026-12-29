@@ -53,6 +53,14 @@ fn cached_rows(error: &str, age: Duration, cache_on_failure: bool) -> bool {
     cache_on_failure && transient(error) && age <= MAX_STALE
 }
 
+/// Which owner a row came from: with it the list knows the account of a chat.
+fn from_instance(mut rows: Rows, instance: &str) -> Rows {
+    for row in rows.iter_mut().filter(|row| row.is_object()) {
+        row["instanceId"] = json!(instance);
+    }
+    rows
+}
+
 fn merge<'a>(
     sources: impl IntoIterator<Item = (Observation<'a>, bool, bool)>,
     now: Instant,
@@ -68,6 +76,7 @@ fn merge<'a>(
         let instance = observation.instance;
         match observation.read {
             Ok(rows) => {
+                let rows = from_instance(rows, instance);
                 if partial {
                     list.degraded
                         .push(json!({"instance":instance,"error":"partial","cached":false}));
@@ -92,7 +101,7 @@ fn merge<'a>(
                     None => json!({"instance":instance,"error":error,"cached":false}),
                 });
                 if let Some((_, rows)) = fallback {
-                    list.rows.extend(rows);
+                    list.rows.extend(from_instance(rows, instance));
                 }
             }
         }
@@ -402,7 +411,7 @@ mod tests {
             ],
             Instant::now(),
         );
-        assert_eq!(result.rows, [other]);
+        assert_eq!(result.rows, from_instance(vec![other], "first"));
         assert_eq!(result.degraded[0]["error"], "ambiguous_instance");
     }
 
@@ -487,7 +496,7 @@ mod tests {
             ],
             now,
         );
-        assert_eq!(list.rows, [json!({"id":"fresh"}), json!({"id":"old"})]);
+        assert_eq!(list.rows, [json!({"id":"fresh","instanceId":"a"}), json!({"id":"old","instanceId":"b"})]);
         assert_eq!(
             list.degraded,
             [

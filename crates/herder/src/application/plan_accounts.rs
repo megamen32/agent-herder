@@ -1,8 +1,8 @@
 //! Coding-plan quota windows that the local OmniRoute router already keeps per
 //! account. The provider's own quota endpoint answers only for the one key
 //! herder holds; OmniRoute polls every connected account, so its snapshots are
-//! the fact for the pool. Keys, names and e-mails never leave this module:
-//! accounts are published by an opaque `backend_id` only.
+//! the fact for the pool. Keys never leave this module, e-mails only into
+//! `account_names`: accounts are published by an opaque `backend_id`.
 use super::router_quota::{backend_id, path};
 use chrono::DateTime;
 use rusqlite::{Connection, OpenFlags};
@@ -314,6 +314,20 @@ fn load(db: &Connection, provider: &str) -> rusqlite::Result<(Vec<Account>, Vec<
     Ok((accounts, snapshots))
 }
 
+/// The router names a connection by its e-mail, in one column or the other.
+fn mails(db: &Connection, provider: &str) -> rusqlite::Result<super::account_names::Found> {
+    db.prepare("SELECT id, coalesce(email, ''), coalesce(name, '') FROM provider_connections WHERE provider=?1 AND is_active=1")?
+        .query_map([provider], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+        .filter_map(|row| {
+            row.map(|(id, email, name)| {
+                let mail = [email, name].iter().find_map(|text| super::account_names::email(text))?;
+                Some((format!("{provider}:{}", backend_id("omni", &id)), mail))
+            })
+            .transpose()
+        })
+        .collect()
+}
+
 /// Effectful edge: read the router store read-only and summarize. An absent or
 /// unreadable store yields `None`; it is not a fact about the provider.
 pub async fn read(provider: &'static str) -> Option<Value> {
@@ -329,6 +343,7 @@ pub async fn read(provider: &'static str) -> Option<Value> {
         let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
         db.busy_timeout(Duration::from_millis(150)).ok()?;
         let (accounts, snapshots) = load(&db, provider).ok()?;
+        super::account_names::remember(&format!("{provider}/router"), mails(&db, provider).unwrap_or_default());
         summarize(provider, &accounts, &snapshots, now)
     })
     .await

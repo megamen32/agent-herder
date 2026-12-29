@@ -12,6 +12,7 @@ import {sessionDetailsErrorText} from './session-error-text.js';
 import type {ViewCacheSettings} from './fleet/view-cache.js';
 import {dotDisplayActivity, dotDisplayLabel} from './fleet/RemoteSessionView.js';
 import {SessionWorkTarget, type WorkTargetHost} from './session-work-target.js';
+import {accountMail, useAccountNames} from './quota-panel.js';
 import {cleanSessionTitle, statusLabel, statusClass, formatLoadTiming} from './session-activity-panel.js';
 import type {PanelLayout} from './ui-layout.js';
 import type {MeshAddress} from '../mesh/protocol.js';
@@ -118,7 +119,8 @@ export function SessionSidebarRow({session, title, selected, pinned, canPin, sta
   const machine = machineName(session.hostId, session.hostLabel);
   // Время в строке: три сессии с одинаковым названием без времени неразличимы.
   const when = relativeTimeRu(session.lastActivity);
-  const subtitle = `${context.harness} · ${machine}${when ? ` · ${when}` : ''}`;
+  const accounts = useAccountNames(), mail = accountMail(accounts, session.accountId);
+  const subtitle = `${context.harness}${session.account ? ` · ${session.account}` : ''} · ${machine}${when ? ` · ${when}` : ''}`;
   const state = chatRowState({statusClass: displayClass, status: displayedStatus, needsPermission: session.needsPermission === true});
   const show = () => {
     if (!window.matchMedia('(hover: hover) and (min-width: 901px)').matches) return;
@@ -154,7 +156,7 @@ export function SessionSidebarRow({session, title, selected, pinned, canPin, sta
     </button>
     {anchor && createPortal(<div ref={tooltip} id={id} role="tooltip" className="session-context-tooltip" style={position}>
       <strong>{title}</strong><dl>
-        <dt>Среда</dt><dd>{context.harness}</dd><dt>Машина</dt><dd>{machine}</dd>
+        <dt>Среда</dt><dd>{context.harness}</dd>{session.account && <><dt>Аккаунт</dt><dd>{session.account}{mail ? <><br/>{mail}</> : null}</dd></>}<dt>Машина</dt><dd>{machine}</dd>
         {context.currentCwd ? <><dt>Папка</dt><dd>{context.currentCwd}</dd></> : <><dt>Папка</dt><dd>Не подтверждена</dd></>}
         {context.launchCwd && context.launchCwd !== context.currentCwd && <><dt>Папка запуска</dt><dd>{context.launchCwd}</dd></>}
         <dt>Модель</dt><dd>{context.model}</dd><dt>Состояние</dt><dd>{context.status}</dd><dt>Обновлено</dt><dd>{context.updated}</dd>
@@ -193,7 +195,7 @@ export function ChatWelcome({entries, total, filtered, onCreate, onShowAll, onOp
         const state = chatRowState({statusClass: statusClass(session.status), status: session.status, needsPermission: session.needsPermission === true});
         return <li key={draftKey(keyOf(session), session.hostId)}><button type="button" className="chat-welcome-open" onClick={() => onOpen(keyOf(session), session)}>
           <span className="row-top"><strong>{name}</strong>{state && <span className={`state ${state.tone}`}>{state.word}</span>}</span>
-          <span className="row-sub">{[harnessLabel(session.harness), machineName(session.hostId, session.hostLabel), relativeTimeRu(session.lastActivity)].filter(Boolean).join(" · ")}</span>
+          <span className="row-sub">{[harnessLabel(session.harness), session.account, machineName(session.hostId, session.hostLabel), relativeTimeRu(session.lastActivity)].filter(Boolean).join(" · ")}</span>
         </button></li>;
       })}</ul></section>}
   </div>;
@@ -325,9 +327,9 @@ function ActiveChatHeading({session, loading, onAgent}: {session: SessionListSes
   const name = chatListTitle({...session, title: cleanSessionTitle(session.title) || session.title});
   const word = dotDisplayLabel(session) ?? statusLabel(session.status);
   const tone = chatRowState({statusClass: statusClass(dotDisplayActivity(session) ?? session.status), status: session.status, needsPermission: session.needsPermission === true})?.tone;
-  const machine = machineName(session.hostId, session.hostLabel);
+  const machine = machineName(session.hostId, session.hostLabel), mail = accountMail(useAccountNames(), session.accountId);
   return <><h2 title={`${name}\n${chatHeadLine({state: word, agent: session.harness, machine})}`}>{name}{loading && <span className="inline-loading-dot chat-loading-dot" role="status" aria-label="Загружаю чат" />}</h2>
-    <small className="chat-session-state"><span className={tone ? `state ${tone}` : "chat-state-word"}>{word}</span><span aria-hidden="true"> · </span><button type="button" className="chat-harness-link" title={`Показать только чаты среды ${harnessLabel(session.harness)}`} onClick={onAgent}>{harnessLabel(session.harness)}</button><span aria-hidden="true"> · </span><span>{machine}</span></small></>;
+    <small className="chat-session-state"><span className={tone ? `state ${tone}` : "chat-state-word"}>{word}</span><span aria-hidden="true"> · </span><button type="button" className="chat-harness-link" title={`Показать только чаты среды ${harnessLabel(session.harness)}`} onClick={onAgent}>{harnessLabel(session.harness)}</button>{session.account && <><span aria-hidden="true"> · </span><span title={mail}>{session.account}</span></>}<span aria-hidden="true"> · </span><span>{machine}</span></small></>;
 }
 
 export function ChatHeader({data}: {data: ChatHeaderData}) {

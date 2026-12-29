@@ -2,6 +2,7 @@
 //! (`<herder state>/limit-readings/*.json`, format in docs/limit-readings.md).
 //! Each fresh file adds account rows to the plan of its provider; a broken or
 //! stale file is as if there were no file.
+use crate::application::account_names;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -62,6 +63,14 @@ fn account(a: &Value, file_ms: i64, now_ms: i64) -> Option<Value> {
         "used_percent": head["used_percent"], "reset_at": head["reset_at"],
         "limit_reached": windows.iter().any(|w| w["limit_reached"] == true), "allowed": null,
         "windows": windows}))
+}
+
+/// Pure: the e-mails a file names, for the owner's page only.
+fn mails(file: &Value) -> account_names::Found {
+    let provider = file["provider"].as_str().unwrap_or_default();
+    file["accounts"].as_array().into_iter().flatten().take(32)
+        .filter_map(|a| Some((format!("{provider}:file-{}", a["id"].as_str().filter(|id| valid_id(id))?), account_names::email(a["email"].as_str()?)?)))
+        .collect()
 }
 
 /// Pure: the provider and account rows one file adds, or why it adds nothing.
@@ -148,7 +157,7 @@ pub fn dir() -> Option<PathBuf> {
 }
 
 /// At most sixteen regular `.json` files of 16 KB; nothing else is opened.
-pub fn read(dir: &Path, now_ms: i64) -> Vec<(String, Outcome)> {
+pub fn read(dir: &Path, now_ms: i64, found: &mut account_names::Found) -> Vec<(String, Outcome)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -166,7 +175,10 @@ pub fn read(dir: &Path, now_ms: i64) -> Vec<(String, Outcome)> {
             let outcome = super::opencodex_live_quota::read_small(&path, MAX_BYTES)
                 .ok_or("unreadable_or_too_big")
                 .and_then(|text| serde_json::from_str::<Value>(&text).map_err(|_| "broken"))
-                .and_then(|file| accounts(&file, now_ms));
+                .and_then(|file| {
+                    found.extend(mails(&file));
+                    accounts(&file, now_ms)
+                });
             (name, outcome)
         })
         .collect()
@@ -176,7 +188,9 @@ pub fn read(dir: &Path, now_ms: i64) -> Vec<(String, Outcome)> {
 pub fn apply(plans: &mut [Value]) {
     let Some(dir) = dir() else { return };
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let outcomes = read(&dir, now_ms);
+    let mut found = account_names::Found::new();
+    let outcomes = read(&dir, now_ms, &mut found);
+    account_names::remember("files", found);
     static SEEN: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
     let current: BTreeMap<String, String> = outcomes
         .iter()

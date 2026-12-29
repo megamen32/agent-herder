@@ -8,13 +8,10 @@ use crate::{
     adapters::worker_usage as inputs,
     application::{
         account_use,
-        coordination::limit_board::title,
+        coordination::limit_board::{known_name, title},
         limit_history::{self, Reading, Spent, Step, StoredFit, steps},
     },
-    domain::{
-        limit_fit::{self, Fit, Level, ModelRate, Tokens},
-        limit_period::same_week,
-    },
+    domain::limit_fit::{self, Fit, Level, ModelRate, Tokens},
 };
 use serde_json::{Value, json};
 use std::{
@@ -78,8 +75,7 @@ fn rows(plans: &Value, names: &[(String, i64)]) -> Vec<Row> {
         let own: Vec<&Value> = plan["accounts"].as_array().into_iter().flatten().filter(measured).collect();
         let own = if own.is_empty() { Some(plan).filter(measured).into_iter().collect() } else { own };
         out.extend(own.into_iter().map(|row| {
-            let reset = row["windows"].as_array().into_iter().flatten().filter_map(|w| w["reset_at"].as_i64()).max();
-            let name = reset.filter(|_| title(provider) == Some("ChatGPT")).and_then(|r| same_week(r, names.iter().map(|(n, end)| (n.as_str(), *end))));
+            let name = known_name(provider, row, names);
             Row { provider: provider.to_owned(), id: row["backend_id"].as_str().unwrap_or(provider).to_owned(), name: name.map(str::to_owned) }
         }));
     }
@@ -308,6 +304,7 @@ pub fn build_at(path: &Path, home: &Path, plans: &Value, prices: &Value, now_ms:
             (Some(title), None) => title.to_owned(),
             (None, _) => row.provider.clone(),
         });
+        shown["accountId"] = json!(row.name.as_ref().map_or_else(|| row.account(), |name| format!("{}:{name}", row.provider)));
         shown["timeline"] = fit.result["timeline"].clone();
         out.rates.extend(facts(&fit, &row));
         out.accounts.push(shown);

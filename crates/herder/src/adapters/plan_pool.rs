@@ -3,6 +3,7 @@
 //! published under opaque `backend_id`s, decisions are pure functions, the
 //! network happens only in `read`.
 use super::quota_providers::{READ_BUDGET, endpoint, fetch, client, read_provider};
+use crate::application::account_names;
 use crate::application::interface_quota::bounded_with;
 use crate::application::plan_credentials::{self, Credential};
 use serde_json::{Value, json};
@@ -27,7 +28,7 @@ pub fn account_row(cred: &Credential, reading: &Value) -> Value {
         "state": reading["state"], "error_class": reading["error_class"],
         "used_percent": reading["used_percent"], "reset_at": reading["reset_at"],
         "limit_reached": reading["limit_reached"], "allowed": reading["allowed"],
-        "windows": reading["windows"], "plan_type": reading["plan_type"],
+        "windows": reading["windows"], "plan_type": reading["plan_type"], "name": cred.label,
     })
 }
 
@@ -181,9 +182,10 @@ pub async fn read(provider: &'static str, home: Option<&std::path::Path>) -> Val
     // Adapter identity dispatch stays at the adapter edge; plan_credentials
     // only assembles what the stores answered.
     let creds = match provider {
-        "glm" => plan_credentials::collect_glm(
-            plan_credentials::herder_glm_key(),
-            plan_credentials::omniroute_entries("glm").await,
+        "glm" | "minimax" => plan_credentials::collect_keys(
+            super::quota_providers::own_key(provider),
+            &super::opencode_auth::accounts(provider, super::quota_providers::credential_file),
+            plan_credentials::omniroute_entries(provider).await,
         ),
         "codex" => {
             let (omni, ocx) = tokio::join!(
@@ -198,6 +200,8 @@ pub async fn read(provider: &'static str, home: Option<&std::path::Path>) -> Val
         }
         _ => Vec::new(),
     };
+    let mails = creds.iter().filter_map(|c| Some((format!("{provider}:{}", c.backend_id), c.email.clone()?)));
+    account_names::remember(&format!("{provider}/direct"), mails.collect());
     let extras: Vec<Credential> = creds.iter().filter(|c| !c.primary).cloned().collect();
     let mut rows: Vec<Value> = Vec::new();
     if let Some(cred) = creds.iter().find(|c| c.primary) {
@@ -235,6 +239,8 @@ mod tests {
             token: format!("tok-{id}"),
             account: None,
             primary,
+            label: None,
+            email: Some("private@mail.example".into()),
         }
     }
 
@@ -250,7 +256,7 @@ mod tests {
         let cred = cred("a", true);
         let row = account_row(&cred, &reported("a", 10., false));
         let dump = serde_json::to_string(&row).unwrap();
-        assert!(!dump.contains("tok-a"));
+        assert!(!dump.contains("tok-a") && !dump.contains('@'));
         assert_eq!(row["backend_id"], "a");
         assert_eq!(row["used_percent"], 10.);
         let failed = account_row(&cred, &json!({"state": "unknown", "error_class": "auth"}));

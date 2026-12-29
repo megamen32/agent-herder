@@ -41,8 +41,13 @@
 .limit-peek small { color: var(--muted); font-size: var(--text-xs); }
 .limit-peek-sub { display: grid; gap: 2px; min-width: 0; }
 .limit-peek-sub strong { font-size: var(--text-sm); overflow-wrap: anywhere; }
+.limit-peek-name { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 var(--space-2); min-width: 0; }
+.limit-peek-name small { overflow-wrap: anywhere; }
 .limit-peek-row { display: grid; grid-template-columns: 62px minmax(40px, 1fr) 44px 132px; align-items: center; gap: var(--space-2); color: var(--text-2); }
 .limit-peek-row .limit-bar-track { height: 6px; }
 .limit-peek-row b { color: var(--text); text-align: right; white-space: nowrap; }
 .limit-peek-row small { white-space: nowrap; }
 @media (max-width: 900px) { .limit-ring { width: 44px; height: 44px; } }
+.account-owner, .account-owner form { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); font-size: var(--text-sm); }
+.account-owner > span { overflow-wrap: anywhere; }
+.account-owner input { width: 200px; max-width: 100%; min-height: 36px; box-sizing: border-box; padding: 6px 10px; border: 1px solid var(--border-2); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text); font: inherit; }

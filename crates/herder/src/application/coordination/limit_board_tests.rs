@@ -26,6 +26,10 @@ fn limits() -> Value {
            "opencodex/gpt-6-luna":{"accounts":{"key-main":{"name":"pro"},"key-side":{"name":null}}}})
 }
 
+fn subscriptions(plans: &Value, limits: &Value, account_plans: &BTreeMap<String, String>, names: &[(String, i64)], now: i64) -> Vec<Value> {
+    entries(plans, limits, account_plans, names, &Names::default(), now).into_iter().map(|(entry, _)| entry).collect()
+}
+
 /// The owner's names, a week apart from the reading and some seconds off.
 fn named() -> Vec<(String, i64)> {
     vec![("maha".into(), NOW + DAY - 604_800 + 3), ("pro100".into(), NOW + DAY + 151)]
@@ -45,8 +49,7 @@ fn every_subscription_by_a_name_a_person_understands() {
         ("ChatGPT", None, false),
         ("Claude", None, true),
     ]);
-    let text = serde_json::to_string(&subs).unwrap();
-    assert!(!text.contains("key-"), "no backend ids on the page: {text}");
+    assert_eq!((subs[1]["accountId"].as_str(), subs[2]["reason"].as_str()), (Some("codex:maha"), Some("Провайдер сейчас не ответил")));
     let minimax = &subs[0]["windows"];
     assert_eq!(minimax[0]["name"], "Окно 5 ч");
     assert_eq!(minimax[1]["name"], "Неделя");
@@ -116,4 +119,21 @@ fn a_failed_look_keeps_the_last_reading_for_an_hour() {
     // A look that succeeds wins.
     let new = read(NOW, NOW + 2 * DAY);
     assert_eq!(with_last_known(new.clone(), &read(NOW - 180, NOW + DAY), NOW), new);
+}
+
+#[test]
+fn every_named_key_is_listed_and_only_its_owner_sees_the_mail() {
+    let plans = json!([{"provider":"glm","accounts":[
+        {"backend_id":"key-1","name":"big","plan_type":"max","windows":[{"window":"CREDIT_LIMIT","used_percent":7,"reset_at":NOW + DAY}]},
+        {"backend_id":"key-2","name":"small","error_class":"auth","windows":[]},
+        {"backend_id":"key-3","error_class":"no_active_plan","windows":[]}]}]);
+    let own = Names {
+        emails: BTreeMap::from([("glm/direct".into(), BTreeMap::from([("glm:key-1".into(), "me@mail.example".into())]))]),
+        aliases: BTreeMap::from([("glm:key-1".into(), "Главный".into())]),
+    };
+    let page = board(&plans, &Value::Null, &BTreeMap::new(), &[], &own, NOW);
+    let rows: Vec<_> = page["subscriptions"].as_array().unwrap().iter().map(|s| (s["account"].as_str(), s["reason"].as_str())).collect();
+    assert_eq!(rows, [(Some("Главный"), None), (Some("small"), Some("Ключ больше не подходит"))]);
+    assert!(!page.to_string().contains('@'));
+    assert_eq!(accounts(&plans, &[], &own, NOW)[0], json!({"id":"glm:key-1","title":"GLM","name":"big","alias":"Главный","email":"me@mail.example"}));
 }

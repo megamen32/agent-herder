@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod capacity_integration;
+mod account_names;
 mod active;
 mod autopilot;
 mod autostart;
@@ -533,7 +534,7 @@ fn routes_with_store(panel:Panel,workflow_sso:Option<Arc<crate::oauth::OAuthServ
     } else {
         readiness
     };
-    let questions = human_questions::routes();
+    let questions = human_questions::routes().merge(account_names::routes());
     let questions = if let Some(oauth)=workflow_sso.clone() {
         questions.route_layer(middleware::from_fn_with_state(oauth,human_question_owner))
     } else { questions };

@@ -79,7 +79,7 @@ async function getJson<T>(path: string): Promise<T> {
 /** One bar's facts, decided in crates/herder/src/domain/limit_period.rs (mark). */
 export type LimitMark = { usedPercent: number; passedPercent?: number | null; tone?: "neutral" | "amber" | "red"; caption?: string | null; aria?: string | null };
 export type LimitWindow = LimitMark & { name: string; resetAt?: number | null };
-export type Subscription = { id: string; title: string; account?: string | null; plan?: string | null; known: boolean; windows: LimitWindow[] };
+export type Subscription = { id: string; title: string; account?: string | null; accountId?: string; reason?: string; plan?: string | null; known: boolean; windows: LimitWindow[] };
 type Band = { low: number; high: number };
 type ModelRate = {
   model: string; level: "good" | "rough" | "none"; estimated: boolean; accuracy: string; steps: number;
@@ -205,17 +205,17 @@ export function peekPlace(anchor: Box, size: Size, view: Size, side: "right" | "
   return { left: inside(anchor.left, size.width, view.width), top: above >= 12 ? above : inside(anchor.bottom + 8, size.height, view.height) };
 }
 
-export function LimitPeekBody({ board, now = new Date() }: { board?: LimitBoard | null; now?: Date }) {
+export function LimitPeekBody({ board, accounts = [], now = new Date() }: { board?: LimitBoard | null; accounts?: readonly AccountName[]; now?: Date }) {
   if (board === undefined) return <p role="status">Читаю лимиты…</p>;
   if (!board) return <p>Лимиты сейчас не прочитать.</p>;
   return <>{board.subscriptions.map(sub => <div className="limit-peek-sub" key={sub.id}>
-    <strong>{subscriptionName(sub)}</strong>
+    <div className="limit-peek-name"><strong>{subscriptionName(sub)}</strong><small>{accountMail(accounts, sub.accountId)}</small></div>
     {sub.windows.length ? sub.windows.map(w => <div className={`limit-peek-row tone-${w.tone ?? "neutral"}`} key={w.name}>
       <span>{w.name}</span>
       <div className="limit-bar-track"><div className="limit-bar-fill" style={{ width: `${share(w.usedPercent)}%` }} />{w.passedPercent != null && <span className="limit-bar-mark" style={{ left: `${share(w.passedPercent)}%` }} />}</div>
       <b>{Math.round(w.usedPercent)} %</b>
       <small>{w.resetAt ? peekReset(w.resetAt, now) : ""}</small>
-    </div>) : <small>Остаток неизвестен</small>}
+    </div>) : <small>{sub.reason ?? "Остаток неизвестен"}</small>}
   </div>)}
   <small className="limit-peek-legend">Черта на полоске: сколько времени уже прошло.</small></>;
 }
@@ -242,9 +242,54 @@ function useLimitBoard() {
   return React.useSyncExternalStore(tell => { boardStore.tell.add(tell); return () => boardStore.tell.delete(tell); }, () => boardStore.board, () => undefined);
 }
 
+/** Whose account, as crates/herder-http/src/panel/account_names.rs tells its owner; nobody else gets an answer. */
+export type AccountName = { id: string; title: string; name?: string | null; alias?: string | null; email?: string | null };
+const nameStore: { accounts: readonly AccountName[]; at: number; tell: Set<() => void> } = { accounts: [], at: 0, tell: new Set() };
+function readNames(again = false) {
+  if (!again && Date.now() - nameStore.at < 180_000) return;
+  nameStore.at = Date.now();
+  void getJson<{ accounts?: AccountName[] }>("/api/account-names").then(data => {
+    if (!Array.isArray(data?.accounts)) return;
+    nameStore.accounts = data.accounts;
+    nameStore.tell.forEach(tell => tell());
+  }, () => { /* The names of the board stay. */ });
+}
+export function useAccountNames(): readonly AccountName[] {
+  React.useEffect(() => { readNames(); }, []);
+  return React.useSyncExternalStore(tell => { nameStore.tell.add(tell); return () => nameStore.tell.delete(tell); }, () => nameStore.accounts, () => nameStore.accounts);
+}
+export const accountMail = (accounts: readonly AccountName[], id?: string): string | undefined => accounts.find(account => account.id === id)?.email || undefined;
+
+/** E-mail of an account and the owner's own name for it. */
+export function AccountOwner({ account, onSaved }: { account?: AccountName; onSaved: () => void }) {
+  const [draft, setDraft] = React.useState<string>();
+  const [error, setError] = React.useState("");
+  if (!account) return null;
+  const save = async (event: React.FormEvent) => {
+    event.preventDefault();
+    try {
+      const response = await fetch("/api/account-names", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: account.id, alias: draft ?? "" }) });
+      if (!response.ok) throw new Error((await response.json().catch(() => undefined))?.error);
+      setDraft(undefined); setError(""); readNames(true); onSaved();
+    } catch (problem) {
+      const text = problem instanceof Error ? problem.message : "";
+      setError(/[а-яё]/i.test(text) ? text : "Имя не сохранилось. Попробуйте ещё раз.");
+    }
+  };
+  return <div className="account-owner">
+    <span className="qp-muted">{account.email ?? "Почта неизвестна"}</span>
+    {draft === undefined ? <button type="button" className="quiet-button" onClick={() => setDraft(account.alias ?? "")}>{account.alias ? "Переименовать" : "Назвать"}</button>
+      : <form onSubmit={event => void save(event)}>
+        <input autoFocus value={draft} maxLength={40} placeholder={account.name ?? "Своё имя"} aria-label={`Своё имя аккаунта ${account.title}`} onChange={event => setDraft(event.target.value)} onKeyDown={event => { if (event.key === "Escape") setDraft(undefined); }} />
+        <button type="submit" className="btn">Сохранить</button><button type="button" className="quiet-button" onClick={() => setDraft(undefined)}>Отмена</button>
+      </form>}
+    {error && <span role="alert">{error}</span>}
+  </div>;
+}
+
 /** Every limit at once while the pointer or the keyboard is on `children`; no click needed. A tap opens and closes it. */
 export function LimitPeek({ side, tap = false, children }: { side: "right" | "top"; tap?: boolean; children: React.ReactNode }) {
-  const board = useLimitBoard();
+  const board = useLimitBoard(), accounts = useAccountNames();
   const anchor = React.useRef<HTMLSpanElement>(null), panel = React.useRef<HTMLDivElement>(null), closing = React.useRef(0);
   const [open, setOpen] = React.useState(false);
   const [place, setPlace] = React.useState<{ left: number; top: number }>();
@@ -271,7 +316,7 @@ export function LimitPeek({ side, tap = false, children }: { side: "right" | "to
     onFocus={event => { if (event.target.matches(":focus-visible")) show(); }} onBlur={hide}
     onClick={event => { if (tap && !panel.current?.contains(event.target as Node)) { if (open && (event.nativeEvent as PointerEvent).pointerType !== "mouse") setOpen(false); else show(); } }}>
     {children}
-    {open && createPortal(<div ref={panel} className="limit-peek" role="group" aria-label="Лимиты подписок" style={place ?? { left: 0, top: 0, visibility: "hidden" }}><LimitPeekBody board={board} /></div>, document.body)}
+    {open && createPortal(<div ref={panel} className="limit-peek" role="group" aria-label="Лимиты подписок" style={place ?? { left: 0, top: 0, visibility: "hidden" }}><LimitPeekBody board={board} accounts={accounts} /></div>, document.body)}
   </span>;
 }
 
@@ -287,6 +332,8 @@ export function LimitRing({ model }: { model?: string }) {
 
 export function SubscriptionLimits({ request }: { request: <T>(path: string) => Promise<T> }) {
   const [board, setBoard] = React.useState<LimitBoard | null>();
+  const [saved, setSaved] = React.useState(0);
+  const accounts = useAccountNames();
   React.useEffect(() => {
     let active = true;
     const load = () => request<LimitBoard>("/api/settings/worker-models/subscriptions")
@@ -296,7 +343,7 @@ export function SubscriptionLimits({ request }: { request: <T>(path: string) => 
     // The server reads the plans at most every 3 minutes.
     const timer = setInterval(() => { void load(); }, 180_000);
     return () => { active = false; clearInterval(timer); };
-  }, [request]);
+  }, [request, saved]);
   return <section className="card limit-board">
     <h2 className="section-title">Подписки</h2>
     {board === undefined ? <p role="status">Читаю лимиты подписок…</p>
@@ -305,7 +352,8 @@ export function SubscriptionLimits({ request }: { request: <T>(path: string) => 
         <p className="limit-headline">{board.headline}</p>
         {board.subscriptions.map(s => <div className="limit-sub" key={s.id}>
           <div className="row-top"><strong>{subscriptionName(s)}</strong>{s.plan && <span className="qp-muted">Тариф: {s.plan}</span>}</div>
-          {s.known && s.windows.length ? s.windows.map(w => <LimitBar key={w.name} window={w} />) : <span className="qp-muted">Остаток неизвестен</span>}
+          <AccountOwner account={accounts.find(account => account.id === s.accountId)} onSaved={() => setSaved(count => count + 1)} />
+          {s.known && s.windows.length ? s.windows.map(w => <LimitBar key={w.name} window={w} />) : <span className="qp-muted">{s.reason ?? "Остаток неизвестен"}</span>}
         </div>)}
         <ModelLimitSection accounts={board.modelRates} />
       </>}

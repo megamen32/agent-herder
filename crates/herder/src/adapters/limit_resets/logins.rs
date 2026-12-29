@@ -282,8 +282,7 @@ mod tests {
         let entry = |token: &str, account: &str| Entry {
             id: "x".into(),
             token: Some(token.into()),
-            account: Some(account.into()),
-        };
+            account: Some(account.into()), ..Entry::default() };
         let codex = codex_logins(Some(entry("a", "one")), vec![entry("b", "one"), entry("c", "two")]);
         assert_eq!(codex.len(), 2);
         assert!(codex[0].label.contains("Codex CLI") && codex[1].label.contains("OpenCodex"));

@@ -13,6 +13,14 @@ Some subscriptions are served by a machine whose API herder cannot read. A small
 4. An account herder reads directly in the same pass wins when plan and `reset_at` (within 10 minutes) match, so no account appears twice.
 5. The plan's headline (`used_percent`, `windows`, `pool`) stays as read; only `accounts` grows.
 
+An account may carry `"email"`: herder keeps it for the owner's page and shows it nowhere else.
+
+## Names and e-mails
+
+`<state>/account-names.json` (0600, `application/account_names.rs`) holds whose account is whose: `emails` by source (sign-in tokens of Codex and OpenCodex, OpenCode's labels, OmniRoute's connections, these files), replaced whole at each reading, and `aliases`, the owner's own names by account id (`codex:maha`, `glm:key-…`). One name everywhere: the chat list, «Лимиты», the panel on hover and `discover_model_quotas`: the owner's own, else the one of the proxy or of OpenCode. E-mails are told only by `GET /api/account-names`, behind the owner's own sign-in; `PUT {id, alias}` renames, an empty alias removes the name.
+
+GLM and MiniMax are read with every key in OpenCode's table `credential`; the one in use comes first. A named key that cannot be read stays on the page with the reason.
+
 ## Requests of a proxy
 
 `limit-readings/requests/*.jsonl` holds copies of a proxy's request log, one line per request, appended by the same kind of job. A proxy that serves several accounts is the only one that knows which account answered; herder matches its lines with the requests the harnesses recorded (same token counts, at most 15 minutes apart) and so learns the session.

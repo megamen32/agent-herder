@@ -1,7 +1,7 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it } from "vitest";
-import { LimitPeekBody, peekPlace, peekReset, ringLimit, type LimitBoard, type Subscription } from "../src/web-ui/quota-panel.js";
+import { AccountOwner, LimitPeekBody, peekPlace, peekReset, ringLimit, type LimitBoard, type Subscription } from "../src/web-ui/quota-panel.js";
 
 const sub = (title: string, account: string | null, ...used: number[]): Subscription => ({
   id: `${title}${account}`, title, account, known: used.length > 0,
@@ -34,5 +34,13 @@ it("names every account with its windows, and says when one is unknown", () => {
   const board: LimitBoard = { headline: "ChatGPT · pro100 опережает время", subscriptions: subs };
   const html = renderToStaticMarkup(<LimitPeekBody board={board} now={new Date(2026, 11, 30, 1, 0)} />).replace(/<!-- -->/g, "");
   for (const text of ["ChatGPT · maha", "ChatGPT · pro100", "Claude", "GLM", "65 %", "сброс", "Остаток неизвестен"]) expect(html).toContain(text);
+  const owned = renderToStaticMarkup(<LimitPeekBody board={{ ...board, subscriptions: [{ ...subs[3], accountId: "glm:1", account: "Мой", reason: "Ключ больше не подходит" }] }} accounts={[{ id: "glm:1", title: "GLM", email: "me@mail.example" }]} />).replace(/<!-- -->/g, "");
+  for (const text of ["GLM · Мой", "me@mail.example", "Ключ больше не подходит"]) expect(owned).toContain(text);
   expect(renderToStaticMarkup(<LimitPeekBody board={null} />)).toContain("не прочитать");
+});
+
+it("the owner sees the mail and can name the account, others see nothing", () => {
+  const html = renderToStaticMarkup(<AccountOwner account={{ id: "glm:1", title: "GLM", email: "me@mail.example" }} onSaved={() => {}} />);
+  expect(html).toContain("me@mail.example"); expect(html).toContain("Назвать");
+  expect(renderToStaticMarkup(<AccountOwner onSaved={() => {}} />)).toBe("");
 });
