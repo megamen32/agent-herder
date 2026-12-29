@@ -220,7 +220,6 @@ mod tests {
             (r#"failure {"cause":"auth"}"#, AskError::Permanent),
         ] { assert_eq!(classify(error), expected, "{error}"); }
     }
-    }
 
     #[test]
     fn missing_session_markers_are_case_insensitive() {
