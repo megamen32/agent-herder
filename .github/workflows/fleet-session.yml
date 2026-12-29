@@ -307,7 +307,7 @@ jobs:
               # The watchdog and auto-continue scenarios live in an integration target that no other job runs.
               cargo test --locked --manifest-path "$m" --test canonical_waits --test claude_worker
               cargo test --locked --manifest-path "$m" --test zcode_owner_first_message running_app_session_overrides_completed_index_and_accepts_one_queue_input
-              cargo test --locked --manifest-path "$m" --test process_diagnostics --test workflow_native_exec --test project_release_bridge
+              cargo test --locked --manifest-path "$m" --test process_diagnostics --test workflow_native_exec --test project_release_bridge --test rag_qwen_migration
               cargo build --locked --manifest-path crates/herder-compat/Cargo.toml --bin herder-compat
               HERDER_COMPAT_BINARY="$CARGO_TARGET_DIR/debug/herder-compat" \
                 cargo test --locked --manifest-path "$m" --test launcher_scoped_profile -- --ignored --exact \

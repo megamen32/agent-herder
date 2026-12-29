@@ -1,6 +1,7 @@
 import * as React from "react";
 import { HumanQuestionPush } from "./human-question-push.js";
 import { claudeWebLink, commonFields, oneTapField, pendingQuestions, questionText, type HumanQuestion } from "./human-question-inbox-model.mjs";
+import { readProblem } from "./codex-navigation.js";
 import { sessionAddress } from "./session-sidebar.js";
 import "./human-question-inbox.css";
 
@@ -106,7 +107,7 @@ export function HumanQuestionInbox({request}: {request: Request}) {
       if (!Array.isArray(result.questions)) throw Error("Сервер не вернул список вопросов.");
       const clean = pendingQuestions(result.questions);
       setRows(clean);
-      setPartial(result.partial || clean.length !== result.questions.length ? "Не все источники ответили. "+(result.failed_sources??[]).join(", ") : "");
+      setPartial(result.partial || clean.length !== result.questions.length ? ["Не все источники сейчас ответили. Показаны подтверждённые вопросы.",(result.failed_sources??[]).join(", ")].filter(Boolean).join(" ") : "");
       setError("");
     } catch (e) {
       if (id === seq.current) setError(e instanceof Error ? e.message : "Не удалось получить вопросы.");
@@ -125,9 +126,9 @@ export function HumanQuestionInbox({request}: {request: Request}) {
   React.useEffect(()=>{if(selected) document.getElementById("question-"+selected)?.scrollIntoView({block:"center"});},[selected,loading]);
   return <div className="question-inbox">
     <HumanQuestionPush request={request} />
-    <div className="question-inbox-head"><strong>{loading ? "Загрузка…" : `Ожидают решения: ${rows.length}`}</strong>
+    <div className="question-inbox-head"><strong>{loading ? "Загрузка…" : error && !rows.length ? "Вопросы не загрузились" : `Ожидают решения: ${rows.length}`}</strong>
       <button type="button" className="quiet-button" onClick={()=>void refresh()}>Обновить</button></div>
-    {error && <p role="alert">Список не подтверждён: {error}. Показанные вопросы могут быть устаревшими.</p>}
+    {error && <p role="alert">{["Не удалось обновить вопросы.",readProblem(error)].filter(Boolean).join(" ")}{rows.length>0 && " Ниже то, что пришло раньше."}</p>}
     {partial && <p role="status">{partial}</p>}
     {!loading && !error && !rows.length && !partial && <p>Нет ожидающих вопросов.</p>}
     {Object.entries(results).filter(([id])=>!rows.some(q=>q.id===id)).map(([id,r])=>
