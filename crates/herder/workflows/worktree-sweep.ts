@@ -9,6 +9,7 @@ export const on = { cron: "25 * * * *" };
 const hour = 3600000, day = 24 * hour;
 const quietDays = 3;            // the measure the owner agreed to on 26.12
 const perRun = 40;              // looked at in one run: the disk is shared
+const perCall = 10;
 const runFor = 25 * 60000;
 const roomForExtras = 20 * 1048576; // files outside git up to this size go into the saved state
 
@@ -174,11 +175,10 @@ def users():
     for name in [HOME + "/*", HOME + "/.local/*/*", HOME + "/bin/*", HOME + "/apps/*", "/usr/local/bin/*", "/opt/*"]:
         said += [os.path.realpath(path) for path in glob.glob(name) if os.path.islink(path)]
     if os.path.exists("/usr/bin/docker"):
-        ids = run(["docker", "ps", "-aq"]).split()
-        if ids:
-            said.append(run(["docker", "inspect", "-f", "{{range .Mounts}}{{.Source}} {{end}}{{json .Config.Labels}}", *ids], must=False))
+        # Not docker inspect: it hangs on one stuck container.
+        said.append(run(["docker", "ps", "-a", "--no-trunc", "--format", "{{.Mounts}} {{.Labels}}"], timeout=60).replace(",", "\n"))
     if os.path.exists("/usr/local/bin/kubectl"):
-        said.append(run(["/usr/local/bin/kubectl", "get", "pods,pv", "-A", "-o", "jsonpath={..hostPath.path}"]).replace(" ", "\n"))
+        said.append(run(["/usr/local/bin/kubectl", "get", "pods,pv", "-A", "-o", "jsonpath={..hostPath.path}"], timeout=60).replace(" ", "\n"))
     return "\n".join(said)
 
 def user_of(path, said):
@@ -310,7 +310,15 @@ def landed(common, head, commit):
         git(common, "diff", "--name-only", "--no-renames", "-z", main, commit, "--", *[":(literal)" + one for one in files]))
 
 def drop(want):
-    row = want["row"]
+    said, done = users(), []
+    for one in want["rows"]:
+        try:
+            done.append(drop_one(one["row"], one["save"], want, said))
+        except Exception as error:
+            done.append(dict(done=False, why="failed: " + str(error)[:200]))
+    return dict(done=done)
+
+def drop_one(row, keep, want, said):
     path, common = row["path"], row["common"]
     now = next((one for one in listed(common) if one["path"] == path), None)
     if not now:
@@ -320,9 +328,9 @@ def drop(want):
     if not row["gone"]:
         if run(["find", path, "-xdev", "!", "-user", str(os.getuid()), "-print", "-quit"], must=False):
             return dict(done=False, why="files of another user")
-        if user_of(path, users()):
+        if user_of(path, said):
             return dict(done=False, why="in use")
-    ref, commit = save(row, want["stamp"]) if want["save"] else ("", row["head"])
+    ref, commit = save(row, want["stamp"]) if keep else ("", row["head"])
     work = None
     if commit.strip("0") and (ref or row["unpushed"]) and not landed(common, row["head"], commit):
         work = dict(ref=ref or "refs/heads/" + row["branch"], commit=commit, common=common, folder=os.path.dirname(common),
@@ -356,18 +364,28 @@ export default async function main(args: { preview?: boolean; repos?: string[]; 
   const removed: string[] = [], saved: { [path: string]: string } = {}, stays: { [path: string]: string } = {}, plan: { [path: string]: string } = {};
   let queue: Work[] = args?.preview ? [] : await state.get("works") ?? [];
   const keep = (path: string, why: string) => { stays[path] = why; kept[path] = { until: lookAgain(why, start), why }; };
+  const go: { row: Row; save: boolean }[] = [];
   for (const row of seen.rows) {
     const { act, why } = decide(row);
-    if (args?.preview) { plan[row.path] = `${act}: ${why}`; continue; }
-    if (act === "keep") { keep(row.path, why); continue; }
-    if (await now() - start > runFor) break;
+    if (args?.preview) plan[row.path] = `${act}: ${why}`;
+    else if (act === "keep") keep(row.path, why);
+    else go.push({ row, save: act === "save" });
+  }
+  // A few at a time: what one call did is written down before the next.
+  for (let n = 0; n < go.length && await now() - start < runFor; n += perCall) {
+    const rows = go.slice(n, n + perCall);
+    let results: { done: boolean; why: string; ref?: string; work?: Work }[];
     try {
-      const said = await python("drop", { row, save: act === "save", quietH, stamp: String(Math.floor(start / 1000)) });
-      if (!said.done) { keep(row.path, said.why); continue; }
-      removed.push(row.path);
-      if (said.ref) saved[row.path] = said.ref;
-      if (said.work) { queue.push(said.work); await state.set("works", queue); }
-    } catch (error) { keep(row.path, `failed: ${message(error)}`); }
+      results = (await python("drop", { rows, quietH, stamp: String(Math.floor(start / 1000)) })).done;
+    } catch (error) { rows.forEach(({ row }) => keep(row.path, `failed: ${message(error)}`)); continue; }
+    results.forEach((said, i) => {
+      const path = rows[i].row.path;
+      if (!said.done) { keep(path, said.why); return; }
+      removed.push(path);
+      if (said.ref) saved[path] = said.ref;
+      if (said.work) queue.push(said.work);
+    });
+    await state.set("works", queue);
   }
   if (!args?.preview) await state.set("kept", kept);
   const { repositories, all, quiet, broken } = seen;
