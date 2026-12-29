@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs, io,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -135,14 +135,20 @@ async fn start(api: &'static str, dirs: Vec<PathBuf>, id: &str, root: &Path) -> 
     }
 }
 
+fn owner_observed(home: Option<u32>, process: Option<u32>) -> bool {
+    matches!((home, process), (Some(home), Some(process)) if home == process)
+}
+
 pub(in crate::adapters::claude) async fn run(
     api: &'static str,
     dirs: Vec<PathBuf>,
     id: &str,
 ) -> Value {
     let home = Path::new("/home/roomhacker");
-    if fs::metadata(home).ok().map(|m| m.uid()) != fs::metadata("/proc/self").ok().map(|m| m.uid())
-    {
+    if !owner_observed(
+        fs::metadata(home).ok().map(|m| m.uid()),
+        fs::metadata("/proc/self").ok().map(|m| m.uid()),
+    ) {
         return json!({"code":"claude_export_requires_roomhacker"});
     }
     start(api, dirs, id, &home.join("claude-export"))
@@ -184,4 +190,13 @@ async fn link_resume_replays_only_completed_pages_for_this_account() {
         .await
         .is_err()
     );
+}
+
+#[test]
+fn missing_owner_observations_are_not_authority() {
+    assert!(owner_observed(Some(1001), Some(1001)));
+    assert!(!owner_observed(Some(1001), Some(1002)));
+    assert!(!owner_observed(None, None));
+    assert!(!owner_observed(Some(1001), None));
+    assert!(!owner_observed(None, Some(1001)));
 }

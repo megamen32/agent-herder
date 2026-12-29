@@ -1,10 +1,12 @@
 use super::link::*;
 use serde_json::json;
+#[cfg(target_os = "linux")]
 use std::fs;
 
 const CHANNEL: &str = "chan_01PPPPPPPPPPPPPPPPPPPPPP";
 const THREAD: &str = "cmsg_01PPPPPPPPPPPPPPPPPPPPPPA";
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn project_link_writes_every_page_and_resolved_thread_after_backoff() {
     let dir = tempfile::tempdir().unwrap();
@@ -89,6 +91,7 @@ fn link_contract_and_targets() {
     );
     assert!(parse("https://claude.ai.example/code/session_1").is_none());
 }
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn account_errors_are_actionable_and_empty_is_not_success() {
     let dir = tempfile::tempdir().unwrap();
@@ -113,6 +116,7 @@ async fn account_errors_are_actionable_and_empty_is_not_success() {
     assert!(result.to_string().contains("no plan"));
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn session_events_reach_the_oldest_numeric_cursor_and_preserve_full_text() {
     use std::os::unix::fs::PermissionsExt;
@@ -143,6 +147,7 @@ async fn session_events_reach_the_oldest_numeric_cursor_and_preserve_full_text()
     assert!(text.find(&long).unwrap() < text.find("newest").unwrap());
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn duet_discovers_threads_on_old_pages_and_reports_unread_replies() {
     let tmp = tempfile::tempdir().unwrap();
@@ -170,6 +175,7 @@ async fn duet_discovers_threads_on_old_pages_and_reports_unread_replies() {
     assert!(index.contains(THREAD) && index.contains("access refused"));
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn link_project_includes_unlisted_timeline_branches_once() {
     let tmp = tempfile::tempdir().unwrap();
@@ -193,6 +199,7 @@ async fn link_project_includes_unlisted_timeline_branches_once() {
     assert_eq!(receipt["messages"], 3);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn link_retries_transient_errors_and_reopens_once_after_expiry() {
     let tmp = tempfile::tempdir().unwrap();
@@ -217,6 +224,7 @@ async fn link_retries_transient_errors_and_reopens_once_after_expiry() {
     assert_eq!(n, 5)
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn link_transient_exhaustion_preserves_saved_pages() {
     let tmp = tempfile::tempdir().unwrap();
@@ -235,6 +243,7 @@ async fn link_transient_exhaustion_preserves_saved_pages() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn link_existing_owner_directory_is_private() {
     use std::os::unix::fs::PermissionsExt;

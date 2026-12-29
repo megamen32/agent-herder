@@ -5,10 +5,8 @@ use super::{
     web::web_id,
 };
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, HashSet},
-    path::Path,
-};
+use std::collections::{BTreeMap, HashSet};
+#[cfg(target_os = "linux")]
 mod files;
 const CHANNELS: &str = "../code/channels";
 
@@ -216,11 +214,26 @@ fn finish(chat: &mut Chat, id: &str) {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(super) async fn export<F: Future<Output = Page>>(
-    root: &Path,
+    root: &std::path::Path,
     id: &str,
     accounts: &[&str],
     read: &mut impl FnMut(usize, String) -> F,
+) -> std::io::Result<Value> {
+    export_with(id, accounts, read, |title, account, chats, issues| {
+        files::write(root, title, account, chats, issues)
+    })
+    .await
+}
+
+// Account selection and all pagination remain the same on every platform;
+// the output capability is supplied by the trusted local export runner.
+async fn export_with<F: Future<Output = Page>>(
+    id: &str,
+    accounts: &[&str],
+    read: &mut impl FnMut(usize, String) -> F,
+    mut write: impl FnMut(&str, &str, &[Chat], &[String]) -> std::io::Result<Value>,
 ) -> std::io::Result<Value> {
     let channel = matches!(channels::address(id), Some(Address::Channel(_)));
     let mut tried = vec![];
@@ -317,7 +330,7 @@ pub(super) async fn export<F: Future<Output = Page>>(
             }
             chats.push(chat);
         }
-        let mut receipt = files::write(root, &title, account, &chats, &issues)?;
+        let mut receipt = write(&title, account, &chats, &issues)?;
         if interrupted {
             receipt["resumable"] = json!(true);
         }
@@ -330,5 +343,69 @@ pub(super) async fn export<F: Future<Output = Page>>(
     }
     Ok(json!({"code":"claude_export_unreadable","tried":tried,"resumable":resume}))
 }
+#[cfg(target_os = "linux")]
 mod runner;
+#[cfg(target_os = "linux")]
 pub(super) use runner::run;
+
+// The existing exporter is tied to a Linux owner account and uses private
+// resumable files containing unredacted transcripts. An unsupported host
+// must not authenticate or fetch those transcripts without a verified store.
+#[cfg(not(target_os = "linux"))]
+pub(super) async fn run(_: &'static str, _: Vec<std::path::PathBuf>, id: &str) -> Value {
+    if !web_id(id) && channels::address(id).is_none() {
+        return json!({"code":"invalid_claude_link"});
+    }
+    json!({
+        "code":"claude_export_platform_unavailable",
+        "message":"Local link export requires the configured Linux owner and private export store"
+    })
+}
+
+#[cfg(test)]
+mod portable_export_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn portable_collector_preserves_the_account_and_every_page() {
+        let mut calls = Vec::new();
+        let mut writes = 0;
+        let receipt = export_with("session_A", &["expired", "owner"], &mut |i, url| {
+            calls.push((i, url.clone()));
+            std::future::ready(match (i, url.as_str()) {
+                (0, _) => Err(Failure::Refused),
+                (1, "session_A") => Ok(json!({"id":"session_A","title":"Example"})),
+                (1, "../code/sessions/cse_A/events?limit=100&sort_order=desc") =>
+                    Ok(json!({"next_cursor":"older","data":[{"payload":{"type":"user","message":{"content":"second"}}}]})),
+                (1, "../code/sessions/cse_A/events?limit=100&sort_order=desc&cursor=older") =>
+                    Ok(json!({"data":[{"payload":{"type":"user","message":{"content":"first"}}}]})),
+                _ => panic!("unexpected synthetic read")
+            })
+        }, |title, account, chats, issues| {
+            writes += 1;
+            assert_eq!((title, account), ("Example", "owner"));
+            assert_eq!(chats.len(), 1);
+            assert_eq!(chats[0].rows.len(), 2);
+            assert_eq!(chats[0].messages.len(), 2);
+            assert_eq!(chats[0].messages[0]["text"], "first");
+            assert_eq!(chats[0].messages[1]["text"], "second");
+            assert!(issues.is_empty());
+            Ok(json!({"messages":2,"chats":1}))
+        }).await.unwrap();
+        assert_eq!(receipt["messages"], 2);
+        assert_eq!(writes, 1);
+        assert_eq!(calls.len(), 4);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn unavailable_export_never_authenticates_or_reads_credentials() {
+        // The unreachable endpoint and nonexistent account directory are
+        // deliberately synthetic. The capability denial precedes all I/O.
+        let result = run("https://example.invalid", vec!["nonexistent".into()], "session_A").await;
+        assert_eq!(result["code"], "claude_export_platform_unavailable");
+        assert!(result.get("directory").is_none());
+        assert!(result.get("messages").is_none());
+        assert_eq!(run("https://example.invalid", vec![], "../bad").await["code"], "invalid_claude_link");
+    }
+}
