@@ -1,5 +1,5 @@
 //! Central owner inbox. Ordinary requests stay in their protected Notice
-//! resolution protocol; only an existing workflow question accepts text here.
+//! resolution protocol; workflow and typed Codex input use exact native routes.
 use super::{Error, Panel, error};
 use axum::{Json, Router, extract::State, http::StatusCode, routing::{get, post}};
 use serde::Deserialize;
@@ -33,8 +33,11 @@ pub(super) async fn pending(panel: &Panel) -> Result<Value, Error> {
     let ordinary = futures_util::future::join_all(sources.iter().map(|source| async move {
         source.server.panel_human_requests(source.instance.clone(),source.host.clone(),source.harness.clone()).await
     }));
+    let codex = futures_util::future::join_all(sources.iter().filter(|source|source.harness=="codex").map(|source| async move {
+        source.server.panel_codex_questions(source.instance.clone(),source.host.clone(),source.harness.clone()).await
+    }));
     let workflows = panel.call("workflow_runs",json!({"state":"waiting","limit":500}));
-    let (ordinary,workflows) = tokio::join!(ordinary,workflows);
+    let (ordinary,workflows,codex) = tokio::join!(ordinary,workflows,codex);
     let mut partial = false;
     let mut items = BTreeMap::new();
     let mut insert = |row:Value| {
@@ -69,7 +72,64 @@ pub(super) async fn pending(panel: &Panel) -> Result<Value, Error> {
             insert(item);
         }
     }
+    for result in codex {
+        let Some(data)=result.filter(|r|r.is_error!=Some(true)).and_then(|r|r.structured_content) else {partial=true;continue;};
+        if data["partial"]==true {partial=true;}
+        let Some(rows)=data["questions"].as_array() else {partial=true;continue;};
+        for row in rows {
+            if let Some(item)=codex_row(row) {insert(item);} else {partial=true;}
+        }
+    }
     Ok(json!({"questions":items.into_values().collect::<Vec<_>>(),"partial":partial}))
+}
+
+fn codex_row(row:&Value)->Option<Value> {
+    let id=row["id"].as_str().filter(|id|valid_codex_id(id))?;
+    let kind=row["kind"].as_str()?;
+    let secret=kind=="secret";
+    if !matches!(kind,"user"|"secret") || row["source"]!="codex" || row["status"]!="pending"
+        || row["read_only"].as_bool()!=Some(secret) || row["session"]["harness"]!="codex" {return None;}
+    let host=row["session"]["hostId"].as_str()?;
+    let native=row["session"]["nativeSessionId"].as_str()?;
+    let mut item=json!({"id":id,"kind":kind,"source":"codex","status":"pending","read_only":secret,
+        "session":{"hostId":host,"harness":"codex","nativeSessionId":native}});
+    if !secret {
+        let fields=row["fields"].as_array()?;
+        if fields.is_empty() || fields.len()>32 {return None;}
+        let fields=fields.iter().map(|f|Some(json!({"id":f["id"].as_str()?,"question":f["question"].as_str()?,
+            "options":f["options"].as_array()?.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?,
+            "allow_free_text":f["allow_free_text"].as_bool()?}))).collect::<Option<Vec<_>>>()?;
+        item["fields"]=json!(fields);
+    }
+    Some(item)
+}
+fn valid_codex_id(id:&str)->bool {
+    id.strip_prefix("codex:").is_some_and(|v|v.len()==64&&v.bytes().all(|b|b.is_ascii_hexdigit()))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields,rename_all="camelCase")]
+struct CodexSession {host_id:String,harness:String,native_session_id:String}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodexAnswer {id:String,session:CodexSession,answers:BTreeMap<String,String>}
+async fn codex_answer(State(panel):State<Panel>,Json(answer):Json<CodexAnswer>)->Result<(StatusCode,Json<Value>),Error> {
+    let CodexAnswer{id,session:CodexSession{host_id,harness,native_session_id},answers}=answer;
+    if !valid_codex_id(&id)||harness!="codex"||host_id.is_empty()||native_session_id.is_empty()||answers.is_empty()||answers.len()>32
+        || answers.iter().any(|(key,value)|key.is_empty()||key.len()>256||value.trim().is_empty()||value.len()>4096) {
+        return Err(error(StatusCode::BAD_REQUEST,"invalid_codex_question_answer"));
+    }
+    let (panel,mapping)=panel.target(&harness,Some(&host_id),&native_session_id).await?;
+    let (Some(session_ref),Some(instance_ref))=(mapping["session_ref"].as_str(),mapping["owner"]["instance_ref"].as_str()) else {
+        return Err(error(StatusCode::NOT_FOUND,"unknown session"));
+    };
+    let result=panel.server.now().panel_codex_answer(instance_ref.into(),host_id,harness,session_ref.into(),native_session_id,id,answers).await;
+    let Some(result)=result else {return Ok((StatusCode::ACCEPTED,Json(json!({"ok":false,"status":"submitted_unconfirmed"}))));};
+    let data=result.structured_content.unwrap_or_default();
+    if result.is_error==Some(true) {
+        return Err(error(StatusCode::CONFLICT,data["code"].as_str().unwrap_or("codex_question_unavailable")));
+    }
+    if data["status"]=="resolved" {Ok((StatusCode::OK,Json(json!({"ok":true,"status":"resolved"}))))}
+    else {Ok((StatusCode::ACCEPTED,Json(json!({"ok":false,"status":"submitted_unconfirmed"}))))}
 }
 
 #[derive(Deserialize)]
@@ -92,12 +152,23 @@ async fn answer(State(panel):State<Panel>,Json(answer):Json<Answer>) -> Result<J
     Ok(Json(json!({"ok":true})))
 }
 pub(super) fn routes()->Router<Panel> {
-    Router::new().route("/api/human-questions",get(read)).route("/api/human-questions/answer",post(answer))
+    Router::new().route("/api/human-questions",get(read)).route("/api/human-questions/answer",post(answer)).route("/api/human-questions/codex-answer",post(codex_answer))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn codex_secret_projection_never_forwards_fields_or_raw_prompt() {
+        let id=format!("codex:{}","a".repeat(64));
+        let row=json!({"id":id,"kind":"secret","source":"codex","status":"pending","read_only":true,
+            "session":{"hostId":"h","harness":"codex","nativeSessionId":"n"},"question":"private",
+            "fields":[{"id":"secret","question":"DO_NOT_EXPOSE"}]});
+        let item=codex_row(&row).unwrap();
+        assert!(item.get("fields").is_none());
+        assert!(item.get("question").is_none());
+        assert!(!item.to_string().contains("DO_NOT_EXPOSE"));
+    }
     #[test]
     fn only_typed_waiting_questions_appear_and_answer_cannot_target_another_source() {
         let rows=workflow_rows(&json!({"runs":[

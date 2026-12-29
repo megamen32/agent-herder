@@ -73,12 +73,13 @@ async fn handle(
         }
         return Ok(json!({"questions":questions,"partial":partial}));
     }
+    if matches!(&op, HumanRequest::CodexListForPanel{..}|HumanRequest::CodexAnswerForPanel{..}) { return Err("unsupported"); }
     let session = SessionRef(match &op {
         HumanRequest::Create { session_ref, .. }
         | HumanRequest::Get { session_ref, .. }
         | HumanRequest::Resolve { session_ref, .. }
         | HumanRequest::ResolveInteractive { session_ref, .. } => session_ref.clone(),
-        HumanRequest::ListForPanel { .. } => unreachable!(),
+        HumanRequest::ListForPanel { .. } | HumanRequest::CodexListForPanel{..} | HumanRequest::CodexAnswerForPanel{..} => unreachable!(),
     });
     let grant = policy
         .session_read_grant(&principal.id, &policy.instance, &session)
@@ -113,7 +114,7 @@ async fn handle(
     let path = policy.db.with_extension("human-requests.sqlite");
     let store = Store::open(&path)?;
     let (id, reference) = match op {
-        HumanRequest::ListForPanel { .. } => unreachable!(),
+        HumanRequest::ListForPanel { .. } | HumanRequest::CodexListForPanel{..} | HumanRequest::CodexAnswerForPanel{..} => unreachable!(),
         HumanRequest::Create {
             request_key,
             question,
