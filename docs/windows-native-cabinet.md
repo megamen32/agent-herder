@@ -193,3 +193,34 @@ adds separate witness steps for the portable delivery lock, native no-replace
 publication, native file snapshot and pure display excerpt. Browser/RAG
 authority gates are compiled/tested with the future whole-crate port, not
 claimed proven by these isolated witnesses. No release artifact is produced.
+
+### Existing current-user root acquisition
+
+The shared read-only primitive now has a candidate
+`PrivateDir::open_existing_profile_root(&[&OsStr])`. It obtains the path from
+GetUserProfileDirectoryW on the same process token whose exact TokenUser SID
+is verified, not environment variables or an arbitrary absolute override.
+Only a local fixed drive and normal components are supported; a normalized
+volume GUID root check refuses a SUBST to a subdirectory. Prefix and profile
+components are opened relative to the preceding handle with no-follow-final
+and same-volume/type checks. Prefix ACLs permit ordinary read/traverse and
+create rights but not untrusted delete-child, write-attributes or security
+mutation; owner is restricted to current SID/System/Admin for the system
+prefix, and exact current SID for the profile and user-level intermediate
+directories. Final selected application root still requires a protected
+owner/SYSTEM-only DACL. Inherit-only ACEs do not apply to the current object;
+each next component is separately checked. Complex ACLs fail closed.
+
+This deliberately refuses unsupported profile layouts and ACLs. No fallback
+to a caller-supplied path, no elevation, no permission repair or root creation.
+The already existing anchor is read-only. Protected creation, write/lock,
+atomic publication and durability still require their own checked primitives.
+Native tests have not run yet; the new tests cover synthetic OS-path and
+foreign-owner/write ACE negatives and an actual temporary NTFS junction
+inside the native nested fixture. No real user profile is modified.
+
+Primary additional API contracts:
+- [GetUserProfileDirectoryW token-bound profile](https://learn.microsoft.com/en-us/windows/win32/api/userenv/nf-userenv-getuserprofiledirectoryw)
+- [GetDriveTypeW fixed local volume](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getdrivetypew)
+- [GetFinalPathNameByHandleW normalized volume root](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew)
+- [Windows file and directory rights](https://learn.microsoft.com/en-us/windows/win32/fileio/file-access-rights-constants)

@@ -1,0 +1,202 @@
+//! Intended-root acquisition from the Windows profile API, not HOME or
+//! USERPROFILE. This lane only opens existing directories. No creation,
+//! permission changes, elevation, or arbitrary absolute root override.
+use super::*;
+use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::{Component, PathBuf, Prefix}};
+const ADMIN_SID: &[u8] = &[1,2,0,0,0,0,0,5,32,0,0,0,32,2,0,0];
+const GENERIC_READ_EXECUTE: u32 = 0xA0000000;
+const FILE_READ_EXECUTE: u32 = FILE_GENERIC_READ | 0x001200A0;
+// Ancestors may admit ordinary create-file/create-directory rights, but not
+// deletion of children, mutation of ACL, rename, or foreign write attributes.
+const PREFIX_READ_CREATE: u32 = GENERIC_READ_EXECUTE | FILE_READ_EXECUTE | 2 | 4;
+const SHARE_ALL: u32 = 7;
+
+#[link(name = "userenv")]
+unsafe extern "system" {
+    fn GetUserProfileDirectoryW(token: Ptr, path: *mut u16, size: *mut u32) -> i32;
+}
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetDriveTypeW(root: *const u16) -> u32;
+    fn GetFinalPathNameByHandleW(file: Ptr, path: *mut u16, size: u32, flags: u32) -> u32;
+}
+
+fn profile_path(token: &OwnedHandle) -> io::Result<PathBuf> {
+    let mut count = 0;
+    unsafe { GetUserProfileDirectoryW(token.as_raw_handle(), null_mut(), &mut count); }
+    if count < 4 || count > 32768 { return Err(rejected()); }
+    let mut buf = vec![0u16; count as usize];
+    if unsafe { GetUserProfileDirectoryW(token.as_raw_handle(), buf.as_mut_ptr(), &mut count) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let end = buf.iter().position(|v| *v == 0).ok_or_else(rejected)?;
+    if end == 0 { return Err(rejected()); }
+    Ok(PathBuf::from(OsString::from_wide(&buf[..end])))
+}
+
+fn valid_profile_component(leaf: &OsStr) -> bool {
+    let Some(name) = leaf.to_str() else { return false };
+    if name.is_empty() || name.ends_with('.') || name.ends_with(' ') ||
+        name.chars().any(|c| c < ' ' || matches!(c,'<'|'>'|':'|'"'|'/'|'\\'|'|'|'?'|'*'))
+    { return false; }
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_uppercase();
+    !stem.is_empty() && !matches!(stem.as_str(),"CON"|"PRN"|"AUX"|"NUL") &&
+        !(stem.len() == 4 && (stem.starts_with("COM")||stem.starts_with("LPT"))
+          && stem.as_bytes()[3].is_ascii_digit())
+}
+
+fn split_profile_path(path: &Path) -> io::Result<(PathBuf, Vec<OsString>)> {
+    // Refuse UNC, volume aliases, drive-relative and hidden normalization.
+    // OS profile names may legitimately contain spaces and Unicode.
+    let text = path.to_str().ok_or_else(rejected)?;
+    let bytes = text.as_bytes();
+    if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || bytes[1..3] != *b":\\" ||
+        text.contains('/') || text[3..].split('\\').any(|p| !valid_profile_component(OsStr::new(p)))
+    { return Err(rejected()); }
+    let mut parts = path.components();
+    let drive = match parts.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(letter) => letter, _ => return Err(rejected())
+        }, _ => return Err(rejected())
+    };
+    if parts.next() != Some(Component::RootDir) { return Err(rejected()); }
+    let mut rest = Vec::new();
+    for part in parts {
+        match part {
+            Component::Normal(name) if valid_profile_component(name) => rest.push(name.to_owned()),
+            _ => return Err(rejected()),
+        }
+    }
+    if rest.is_empty() { return Err(rejected()); }
+    Ok((PathBuf::from(format!("{}:\\", drive as char)), rest))
+}
+
+// Profile ancestors are not secret directories. Permit only plain allow and
+// deny ACEs; an unknown or complex ACE fails closed. Inherit-only grants do
+// not apply to this object, and each next component is independently checked.
+// Privileged SYSTEM/admin are trusted as on Unix root. The final App root
+// still requires the separate stricter protected owner-only policy.
+fn ancestor_acl(control: u16, acl: &[u8], actual: &[u8], expected: &[u8], prefix: bool) -> bool {
+    if actual != expected && (!prefix || (actual != SYSTEM_SID && actual != ADMIN_SID)) {
+        return false;
+    }
+    if control & DACL_PRESENT == 0 || acl.len() < 8 || acl[0] != 2 ||
+        u16le(&acl[2..]) as usize != acl.len() { return false; }
+    let mut offset = 8;
+    for _ in 0..u16le(&acl[4..]) {
+        let Some(ace) = acl.get(offset..) else { return false };
+        if ace.len() < 16 || !matches!(ace[0],0|1) || ace[1] & !0x1f != 0 { return false; }
+        let size = u16le(&ace[2..]) as usize;
+        let Some(ace) = ace.get(..size) else { return false };
+        if ace.len()<16 { return false; }
+        let sid = &ace[8..];
+        if sid[0]!=1 || sid.len()!=8+4*usize::from(sid[1]) { return false; }
+        if ace[0] == 0 && ace[1] & 8 == 0 && sid != expected && sid != SYSTEM_SID && sid != ADMIN_SID {
+            let mask = u32::from_le_bytes(ace[4..8].try_into().unwrap());
+            let permitted = if prefix { PREFIX_READ_CREATE } else { GENERIC_READ_EXECUTE | FILE_READ_EXECUTE };
+            if mask & !permitted != 0 { return false; }
+        }
+        offset += size;
+    }
+    true
+}
+
+fn directory_identity(file: &File) -> io::Result<FileIdentity> {
+    if unsafe { GetFileType(file.as_raw_handle()) } != 1
+        || file.metadata()?.file_attributes() & (REPARSE | DIRECTORY) != DIRECTORY
+    { return Err(rejected()); }
+    let info: StandardInfo = unsafe { query_info(file, 1) }?;
+    if info.directory == 0 || info.delete_pending != 0 { return Err(rejected()); }
+    let id: NativeFileId = unsafe { query_info(file,18) }?;
+    Ok(FileIdentity { volume_serial:id.volume_serial, file_id:id.file_id, links:info.links })
+}
+
+fn volume_root(root: &Path) -> io::Result<File> {
+    let name: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
+    if unsafe { GetDriveTypeW(name.as_ptr()) } != 3 { return Err(rejected()); } // DRIVE_FIXED
+    let file = OpenOptions::new().access_mode(FILE_GENERIC_READ | 0x20).share_mode(SHARE_ALL)
+        .custom_flags(OPEN_REPARSE_POINT | 0x02000000).open(root)?;
+    directory_identity(&file)?;
+    // VOLUME_NAME_GUID=1, normalized path. A SUBST to a subdirectory cannot
+    // masquerade as the root of a fixed volume.
+    let mut buf=vec![0u16;256];
+    let len=unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(),buf.as_mut_ptr(),buf.len() as u32,1) } as usize;
+    if len==0 || len>=buf.len() { return Err(rejected()); }
+    let path=String::from_utf16(&buf[..len]).map_err(|_|rejected())?;
+    let Some(guid)=path.strip_prefix(r"\\?\Volume{").and_then(|v|v.strip_suffix("}\\")) else { return Err(rejected()) };
+    if guid.len()!=36 || !guid.bytes().all(|v|v.is_ascii_hexdigit()||v==b'-') { return Err(rejected()); }
+    Ok(file)
+}
+
+impl PrivateDir {
+    /// Acquire an existing intended owner storage root relative to the OS
+    /// profile of the same process token whose user SID is checked. Product
+    /// code must select the expected relative components, not user input from
+    /// an unauthenticated request. Nothing is created or repaired.
+    pub(crate) fn open_existing_profile_root(relative_components: &[&OsStr]) -> io::Result<Self> {
+        if relative_components.is_empty() ||
+            relative_components.iter().any(|v|!v.to_str().is_some_and(valid_leaf_name)) {
+            return Err(rejected());
+        }
+        let token=process_token()?;
+        let owner=token_user(&token)?;
+        let (root,profile)=split_profile_path(&profile_path(&token)?)?;
+        let mut current=volume_root(&root)?;
+        let volume=directory_identity(&current)?.volume_serial;
+        check_descriptor(&current,|control,acl,actual|ancestor_acl(control,acl,actual,&owner,true))?;
+        // Directory handles, not recomposed absolute paths. Prefix volumes
+        // may be shared; their DACL cannot grant untrusted delete/rename/ACL
+        // writes. The profile itself must have the current owner's exact SID.
+        for (i,name) in profile.iter().enumerate() {
+            let last=i+1==profile.len();
+            let next=relative_read_component(&current,name,true,SHARE_ALL)?;
+            if directory_identity(&next)?.volume_serial!=volume { return Err(rejected()); }
+            check_descriptor(&next,|control,acl,actual|ancestor_acl(control,acl,actual,&owner,!last))?;
+            current=next;
+        }
+        for (i,name) in relative_components.iter().enumerate() {
+            let last=i+1==relative_components.len();
+            let next=relative_read_component(&current,name,true,if last { SHARE_READ } else { SHARE_ALL })?;
+            let identity=directory_identity(&next)?;
+            if identity.volume_serial!=volume { return Err(rejected()); }
+            if last {
+                verify_descriptor(&next,&owner,PrivateFilePolicy::OwnerPrivate)?;
+                return Ok(Self{file:next,identity,owner});
+            }
+            check_descriptor(&next,|control,acl,actual|ancestor_acl(control,acl,actual,&owner,false))?;
+            current=next;
+        }
+        Err(rejected())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const WORLD: &[u8] = &[1,1,0,0,0,0,0,1,0,0,0,0];
+    #[test]
+    fn os_profile_path_accepts_only_absolute_local_drive() {
+        assert!(split_profile_path(Path::new(r"C:\Users\sample user")).is_ok());
+        for path in [r"C:Users\test",r"C:\Users\..\test",r"C:\Users\.\test",
+            r"\\server\Users\test",r"\\?\C:\Users\test",r"C:\Users\a:stream",
+            r"C:\Users\a. ",r"C:\Users\CON",r"C:/Users/test"] {
+            assert!(split_profile_path(Path::new(path)).is_err(),"{path}");
+        }
+    }
+    fn acl(sid:&[u8],mask:u32,flags:u8)->Vec<u8>{
+        let size=8+sid.len();
+        let mut out=vec![2,0,(8+size) as u8,0,1,0,0,0,0,flags,size as u8,0];
+        out.extend_from_slice(&mask.to_le_bytes());out.extend_from_slice(sid);out
+    }
+    #[test]
+    fn foreign_mutation_and_wrong_owner_rejected() {
+        assert!(ancestor_acl(DACL_PRESENT,&acl(WORLD,FILE_GENERIC_READ,0),SYSTEM_SID,SYSTEM_SID,true));
+        assert!(ancestor_acl(DACL_PRESENT,&acl(WORLD,4,0),SYSTEM_SID,SYSTEM_SID,true));
+        assert!(!ancestor_acl(DACL_PRESENT,&acl(WORLD,4,0),SYSTEM_SID,SYSTEM_SID,false));
+        for mask in [0x40,0x10000,0x40000,0x80000,0x10000000] {
+            assert!(!ancestor_acl(DACL_PRESENT,&acl(WORLD,mask,0),SYSTEM_SID,SYSTEM_SID,true));
+        }
+        assert!(!ancestor_acl(DACL_PRESENT,&acl(WORLD,FILE_GENERIC_READ,0),WORLD,SYSTEM_SID,true));
+        assert!(!ancestor_acl(DACL_PRESENT,&acl(ADMIN_SID,FILE_GENERIC_READ,0),ADMIN_SID,SYSTEM_SID,false));
+    }
+}

@@ -5,6 +5,9 @@
 //! No production caller is wired until native fixture and anchor proof pass.
 #![cfg(windows)]
 
+#[path = "windows_private_fs/profile.rs"]
+mod profile;
+
 use std::{
     ffi::{c_void, OsStr},
     fs::{File, OpenOptions},
@@ -100,13 +103,20 @@ unsafe fn sid_bytes(sid: Ptr) -> io::Result<Vec<u8>> {
     Ok(unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), len) }.to_vec())
 }
 
-fn current_user() -> io::Result<Vec<u8>> {
+fn process_token() -> io::Result<OwnedHandle> {
     let mut raw = null_mut();
     // TOKEN_QUERY (0x8), TokenUser (1). GetCurrentProcess is a pseudo-handle.
     if unsafe { OpenProcessToken(GetCurrentProcess(), 8, &mut raw) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
+fn current_user() -> io::Result<Vec<u8>> {
+    token_user(&process_token()?)
+}
+
+fn token_user(token: &OwnedHandle) -> io::Result<Vec<u8>> {
     let mut required = 0;
     unsafe { GetTokenInformation(token.as_raw_handle(), 1, null_mut(), 0, &mut required); }
     if required < std::mem::size_of::<Ptr>() as u32 || required > 4096 {
@@ -170,6 +180,10 @@ fn private_acl_with_policy(control: u16, acl: &[u8], owner: &[u8], expected: &[u
 }
 
 fn verify_descriptor(file: &File, expected: &[u8], policy: PrivateFilePolicy) -> io::Result<()> {
+    check_descriptor(file, |control, acl, owner| private_acl_with_policy(control, acl, owner, expected, policy))
+}
+
+fn check_descriptor(file: &File, accepts: impl FnOnce(u16, &[u8], &[u8]) -> bool) -> io::Result<()> {
     let (mut owner, mut dacl, mut descriptor) = (null_mut(), null_mut(), null_mut());
     // SE_FILE_OBJECT=1, OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION=5.
     let result = unsafe {
@@ -192,7 +206,7 @@ fn verify_descriptor(file: &File, expected: &[u8], policy: PrivateFilePolicy) ->
     let size = u16le(&header[2..]) as usize;
     if size < 8 { return Err(rejected()); }
     let acl = unsafe { std::slice::from_raw_parts(dacl.cast::<u8>(), size) };
-    if !private_acl_with_policy(control, acl, &owner, expected, policy) {
+    if !accepts(control, acl, &owner) {
         return Err(rejected());
     }
     Ok(())
@@ -279,7 +293,13 @@ fn verify_object(file: &File, owner: &[u8], directory: bool, policy: PrivateFile
 
 fn relative_read(parent: &File, leaf: &OsStr, directory: bool) -> io::Result<File> {
     let leaf = leaf.to_str().filter(|name| valid_leaf_name(name)).ok_or_else(rejected)?;
-    let mut name: Vec<u16> = OsStr::new(leaf).encode_wide().collect();
+    relative_read_component(parent, OsStr::new(leaf), directory, SHARE_READ)
+}
+
+// Called only after the leaf has been validated by the fixed bootstrap or
+// OS-profile component policy. Never accepts an absolute or multi-part path.
+fn relative_read_component(parent: &File, leaf: &OsStr, directory: bool, sharing: u32) -> io::Result<File> {
+    let mut name: Vec<u16> = leaf.encode_wide().collect();
     let len = name.len().checked_mul(2).and_then(|n| u16::try_from(n).ok()).ok_or_else(rejected)?;
     let mut unicode = UnicodeString { length: len, max_length: len, buffer: name.as_mut_ptr() };
     let mut object = ObjectAttributes { length: std::mem::size_of::<ObjectAttributes>() as u32,
@@ -292,7 +312,7 @@ fn relative_read(parent: &File, leaf: &OsStr, directory: bool) -> io::Result<Fil
     // No create, truncate, write, permission grant, or path reconstruction.
     let access = FILE_GENERIC_READ | if directory { 0x20 } else { 0 }; // FILE_TRAVERSE
     let result = unsafe { NtCreateFile(&mut raw, access, &mut object, &mut status,
-        null_mut(), 0, SHARE_READ, 1, 0x20 | OPEN_REPARSE_POINT, null_mut(), 0) };
+        null_mut(), 0, sharing, 1, 0x20 | OPEN_REPARSE_POINT, null_mut(), 0) };
     // NtCreateFile is synchronous here; do not treat STATUS_PENDING or an
     // informational return as a completed handle.
     if result != 0 || raw.is_null() || raw as isize == -1 {
@@ -500,6 +520,24 @@ mod tests {
         assert!(child.open_dir(OsStr::new("record.json")).is_err());
         assert!(child.open_file(OsStr::new("record.json"),PrivateFilePolicy::OwnerReadOnly).is_err());
         drop((a,b,child,anchor));
+
+        // An actual NTFS junction is a reparse point even when it targets
+        // another directory owned by the same user within this fixture.
+        let junction = root.join("redirect");
+        let cmd = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32").join("cmd.exe");
+        let created = std::process::Command::new(cmd).args(["/D","/C","mklink","/J"])
+            .arg(&junction).arg(&nested).status().unwrap();
+        assert!(created.success(), "native junction fixture unavailable");
+        let root_handle = OpenOptions::new().access_mode(FILE_GENERIC_READ | 0x20)
+            .share_mode(SHARE_READ).custom_flags(OPEN_REPARSE_POINT | 0x02000000)
+            .open(&root).unwrap();
+        let anchor = PrivateDir::from_preverified_anchor(root_handle).unwrap();
+        let rejected_junction = anchor.open_dir(OsStr::new("redirect")).is_err();
+        drop(anchor);
+        std::fs::remove_dir(&junction).unwrap(); // remove the junction, not its target
+        assert!(rejected_junction, "no-follow relative open accepted a junction");
+        assert!(nested.is_dir());
 
         // Two names for the same file are not accepted as a private leaf.
         let alias = nested.join("alias.json");
