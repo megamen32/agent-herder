@@ -21,9 +21,9 @@ enum Step<'a> {
     Forget,
 }
 
-/// Pure: without a leader an open form stays with the person, as does one that
-/// was handled before and one of a child on another machine.
-fn step<'a>(dispatch: &Value, open: Option<&'a NativeQuestion>, activity: Option<&str>, leader: bool) -> Step<'a> {
+/// Pure: opted-in local forms go to the leader or directly to the human.
+/// A handled form or a child on another machine stays in its native UI.
+fn step<'a>(dispatch: &Value, open: Option<&'a NativeQuestion>, activity: Option<&str>) -> Step<'a> {
     let parked = &dispatch["question"];
     if parked["form"].is_object() {
         // A read that failed shows no form either; only a turn that moved on proves it.
@@ -32,8 +32,7 @@ fn step<'a>(dispatch: &Value, open: Option<&'a NativeQuestion>, activity: Option
     }
     match open {
         Some(open)
-            if leader
-                && dispatch["questions"] == true
+            if dispatch["questions"] == true
                 && dispatch["remote"] != true
                 && !parked.is_object()
                 && dispatch["form_seen"] != open.form_id.as_str() =>
@@ -45,13 +44,12 @@ fn step<'a>(dispatch: &Value, open: Option<&'a NativeQuestion>, activity: Option
 }
 
 impl WorkflowApplication {
-    /// Whether this poll handed an open form to the leader and is done with it.
+    /// Whether this poll handed an open form to a leader or human and is done with it.
     pub(super) fn follow_form(&self, id: &str, call: &PendingCall, dispatch: &Value, observed: &AskObservation) -> bool {
         // The snapshot of this poll may be older than the parked question.
         let job = self.jobs.get(id).ok().flatten();
         let now = job.as_ref().and_then(|job| job.result.as_ref()).map_or(dispatch, |result| &result["dispatch"][&call.key]);
-        let leader = job.as_ref().and_then(|job| job.metadata.as_ref()).is_some_and(|metadata| leader_config(metadata).is_some());
-        match step(now, observed.native_question.as_ref(), observed.activity.as_deref(), leader) {
+        match step(now, observed.native_question.as_ref(), observed.activity.as_deref()) {
             Step::Nothing => false,
             Step::Park(open) => {
                 let form = json!({"id": open.form_id, "field": open.field_key, "activity": observed.activity});
@@ -128,21 +126,20 @@ mod tests {
         };
         let fresh = json!({"questions": true});
         let parked = json!({"questions": true, "question": {"form": {"id": "f1", "activity": "a"}}});
-        for (dispatch, form, activity, leader, expected) in [
-            (&fresh, Some(&open), "a", true, Step::Park(&open)),
-            (&fresh, Some(&open), "a", false, Step::Nothing),
-            (&fresh, None, "a", true, Step::Nothing),
-            (&json!({"questions": false}), Some(&open), "a", true, Step::Nothing),
-            (&json!({"questions": true, "remote": true}), Some(&open), "a", true, Step::Nothing),
-            (&json!({"questions": true, "form_seen": "f1"}), Some(&open), "a", true, Step::Nothing),
-            (&json!({"questions": true, "form_seen": "f0"}), Some(&open), "a", true, Step::Park(&open)),
-            (&json!({"questions": true, "question": {"id": "q1"}}), Some(&open), "a", true, Step::Nothing),
-            (&parked, Some(&open), "a", true, Step::Nothing),
-            (&parked, None, "a", true, Step::Nothing),
-            (&parked, None, "b", true, Step::Forget),
+        for (dispatch, form, activity, expected) in [
+            (&fresh, Some(&open), "a", Step::Park(&open)),
+            (&fresh, None, "a", Step::Nothing),
+            (&json!({"questions": false}), Some(&open), "a", Step::Nothing),
+            (&json!({"questions": true, "remote": true}), Some(&open), "a", Step::Nothing),
+            (&json!({"questions": true, "form_seen": "f1"}), Some(&open), "a", Step::Nothing),
+            (&json!({"questions": true, "form_seen": "f0"}), Some(&open), "a", Step::Park(&open)),
+            (&json!({"questions": true, "question": {"id": "q1"}}), Some(&open), "a", Step::Nothing),
+            (&parked, Some(&open), "a", Step::Nothing),
+            (&parked, None, "a", Step::Nothing),
+            (&parked, None, "b", Step::Forget),
         ] {
-            assert_eq!(step(dispatch, form, Some(activity), leader), expected, "{dispatch}");
+            assert_eq!(step(dispatch, form, Some(activity)), expected, "{dispatch}");
         }
-        assert_eq!(step(&parked, None, None, true), Step::Nothing, "a failed read proves nothing");
+        assert_eq!(step(&parked, None, None), Step::Nothing, "a failed read proves nothing");
     }
 }

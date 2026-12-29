@@ -48,18 +48,33 @@ impl Web {
         let mut limit = observation(&page, now);
         if limit["status"] == "unknown" { limit["warning"] = json!("No usable Claude limit observation"); }
         row["meta"]["limit"] = limit;
+        use crate::application::coordination::{channel_store::ChannelStore, mailbox_choice::live, mailbox_cold};
+        let section = mailbox_cold::settings().unwrap_or_default();
+        let cfg = &section["hand_over"];
+        let store = ChannelStore::from_env().filter(|_| web_id(id) && matches!(cfg["share"].as_u64(), Some(1..=100)));
+        let session = format!("claude-web:{id}");
+        let mut seen = json!({});
         if let Some(events) = page.get_mut("data").and_then(Value::as_array_mut) {
             row["meta"]["turnTimes"] = json!(events.iter().take(100)
                 .filter(|e| matches!(e["payload"]["type"].as_str(), Some("result" | "assistant")))
                 .map(|e| &e["created_at"]).collect::<Vec<_>>());
-            let Some(tokens) = context_tokens(events) else { return Ok(row) };
+            let Some(tokens) = context_tokens(events) else {
+                if let Some(store) = store { let _ = live::remember(&store, cfg, &session, &seen); }
+                return Ok(row);
+            };
             row["meta"]["contextTokens"] = json!(tokens);
             if let Some(last) = events.iter().find(|e| e["payload"]["type"] == "assistant") {
                 if !row["model"].is_string() { row["model"] = last["payload"]["message"]["model"].clone(); }
             }
             events.reverse();
-            row["meta"]["cutChars"] = json!(cut(events).chars().count());
+            let summary = cut(events);
+            row["meta"]["cutChars"] = json!(summary.chars().count());
+            if store.is_some() {
+                seen = json!({"status":row["status"],"model":row["model"],"lastActivityAt":row["lastActivity"],
+                    "meta":{"contextTokens":tokens,"cut":summary}});
+            }
         }
+        if let Some(store) = store { let _ = live::remember(&store, cfg, &session, &seen); }
         Ok(row)
     }
 }

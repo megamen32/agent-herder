@@ -165,7 +165,9 @@ async fn serve_cli(claude: bool) -> io::Result<()> {
         env::var("HERDER_CLAUDE_WEB_CONFIG_DIRS").ok().as_deref(),
         env::var("HERDER_CLAUDE_WEB_CONFIG_DIR").ok().as_deref(),
     );
-    let methods = method_names(claude, !web.is_empty());
+    let routines = claude && crate::adapters::claude::has_routines(&web);
+    let mut methods = method_names(claude, !web.is_empty());
+    if !routines { methods.retain(|method| *method != "createSession"); }
     let (harness, dir, bin_key, executable) = if claude {
         ("claude", "CLAUDE_CONFIG_DIR", "CLAUDE_BIN", "claude")
     } else {
@@ -173,7 +175,9 @@ async fn serve_cli(claude: bool) -> io::Result<()> {
     };
     let profile = Profile::new(harness, &methods)
         .unwrap()
-        .with_launcher_caps(if claude {
+        .with_launcher_caps(if routines {
+            &["quotaFallback", "concurrentReads", "statusFromSession", "createFromSession"]
+        } else if claude {
             &["quotaFallback", "concurrentReads", "statusFromSession"]
         } else {
             &["noSessionConvert", "quotaFallback"]
