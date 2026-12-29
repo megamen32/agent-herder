@@ -17,14 +17,6 @@ fn text(value: &Value) -> Option<&str> {
     value.as_str().filter(|text| !text.is_empty())
 }
 
-/// The organization required by Claude's API, from either credential location.
-pub(crate) fn organization(credentials: &Value) -> Option<&str> {
-    [&credentials["organizationUuid"], &credentials["claudeAiOauth"]["organizationUuid"]]
-        .into_iter()
-        .find_map(Value::as_str)
-        .filter(|org| !org.is_empty() && org.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
-}
-
 /// A positive time in ms, or nothing (`0` and absent mean "not known").
 fn moment(value: &Value) -> Option<i64> {
     value.as_i64().filter(|at| *at > 0)
@@ -37,15 +29,9 @@ fn moment(value: &Value) -> Option<i64> {
 /// the refresh token does: the CLI writes it as `refreshTokenExpiresAt` at the
 /// sign-in and never moves it on a renewal.
 pub fn standing(credentials: Option<&Value>, now_ms: i64) -> Standing {
-    let Some(credentials) = credentials else {
+    let Some(oauth) = credentials.map(|value| &value["claudeAiOauth"]).filter(|oauth| oauth.is_object()) else {
         return Standing::NeedsSignIn { ended_by_time: false };
     };
-    let Some(oauth) = Some(&credentials["claudeAiOauth"]).filter(|oauth| oauth.is_object()) else {
-        return Standing::NeedsSignIn { ended_by_time: false };
-    };
-    if organization(credentials).is_none() {
-        return Standing::NeedsSignIn { ended_by_time: false };
-    }
     let ended_by_time = oauth["loginEnded"] == "time_limit";
     if text(&oauth["refreshToken"]).is_some() {
         let until = moment(&oauth["refreshTokenExpiresAt"]);
@@ -204,7 +190,7 @@ mod tests {
     const NOW: i64 = 2_000_000;
 
     fn oauth(fields: Value) -> Value {
-        json!({ "organizationUuid": "abc", "claudeAiOauth": fields })
+        json!({ "claudeAiOauth": fields })
     }
 
     #[test]
@@ -255,14 +241,6 @@ mod tests {
         let fresh = Standing::NeedsSignIn { ended_by_time: false };
         assert_eq!(standing(None, NOW), fresh);
         assert_eq!(standing(Some(&json!({"mcpOAuth":{}})), NOW), fresh);
-    }
-
-    #[test]
-    fn a_token_without_a_valid_organization_needs_a_sign_in() {
-        let missing = json!({"claudeAiOauth": {"accessToken": "a"}});
-        let invalid = json!({"organizationUuid": "not an id", "claudeAiOauth": {"accessToken": "a"}});
-        assert_eq!(standing(Some(&missing), NOW), Standing::NeedsSignIn { ended_by_time: false });
-        assert_eq!(standing(Some(&invalid), NOW), Standing::NeedsSignIn { ended_by_time: false });
     }
 
     #[test]
