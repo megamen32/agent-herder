@@ -66,7 +66,7 @@ fn points(
     let mut ids = BTreeSet::new();
     let mut message_ids = BTreeSet::new();
     for message in messages {
-        if !matches!(message.role.as_str(), "user" | "assistant") {
+        if !matches!(message.role.as_str(), "user" | "assistant" | "legacy") {
             continue;
         }
         if message.id.is_empty() || !message_ids.insert(message.id.clone()) { return Err("RAG source too large or ambiguous"); }

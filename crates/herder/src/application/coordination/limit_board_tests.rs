@@ -12,7 +12,7 @@ fn plans() -> Value {
             {"window":"weekly","used_percent":44,"reset_at":NOW + 3 * DAY,"model":"a"},
             {"window":"weekly","used_percent":51,"reset_at":NOW + 3 * DAY,"model":"b"}]},
         {"provider":"codex","accounts":[
-            {"backend_id":"key-main","plan_type":"pro","windows":[
+            {"backend_id":"key-main","plan_type":"pro","reset_at":NOW + DAY,"windows":[
                 {"window":"secondary_window","limit_window_seconds":604800,"used_percent":20,"reset_at":NOW + DAY},
                 {"window":"primary_window","limit_window_seconds":18000,"used_percent":5,"reset_at":NOW + 3600}]},
             {"backend_id":"key-side","state":"unknown","error_class":"timeout","windows":[]}]},
@@ -22,13 +22,18 @@ fn plans() -> Value {
 }
 
 fn limits() -> Value {
-    json!({"maha/GPT Luna":{"accounts":{"key-main":{"name":"pro"}}},
-           "GPT Luna":{"accounts":{"key-main":{"name":"pro"},"key-side":{"name":null}}}})
+    json!({"zai-coding-plan/glm-5.4":{"accounts":{"key-closed":{"name":null}}},
+           "opencodex/gpt-6-luna":{"accounts":{"key-main":{"name":"pro"},"key-side":{"name":null}}}})
+}
+
+/// The owner's names, a week apart from the reading and some seconds off.
+fn named() -> Vec<(String, i64)> {
+    vec![("maha".into(), NOW + DAY - 604_800 + 3), ("pro100".into(), NOW + DAY + 151)]
 }
 
 #[test]
 fn every_subscription_by_a_name_a_person_understands() {
-    let subs = subscriptions(&plans(), &limits(), &BTreeMap::new(), NOW);
+    let subs = subscriptions(&plans(), &limits(), &BTreeMap::new(), &named(), NOW);
     let rows: Vec<_> = subs
         .iter()
         .map(|s| (s["title"].as_str().unwrap(), s["account"].as_str(), s["known"].as_bool().unwrap()))
@@ -56,9 +61,11 @@ fn every_subscription_by_a_name_a_person_understands() {
 
 #[test]
 fn a_closed_account_with_a_plan_stays_listed() {
-    let subs = subscriptions(&plans(), &limits(), &BTreeMap::from([("key-closed".into(), "max".into())]), NOW);
+    let subs = subscriptions(&plans(), &limits(), &BTreeMap::from([("key-closed".into(), "max".into())]), &named(), NOW);
     assert_eq!(subs[0]["title"], "GLM");
     assert_eq!(subs[0]["plan"], "max");
+    // The route of a model is no name of an account.
+    assert!(subs[0]["account"].is_null());
     assert_eq!(subs[0]["known"], false);
 }
 
@@ -86,4 +93,27 @@ fn accounts_on_the_settings_page_carry_their_weekly_mark() {
     assert_eq!(limit["accounts"]["a"]["weekMark"]["passedPercent"], 92.9);
     assert_eq!(limit["accounts"]["a"]["weekMark"]["usedPercent"], 50.);
     assert!(limit["accounts"]["b"]["weekMark"].is_null());
+}
+
+#[test]
+fn a_failed_look_keeps_the_last_reading_for_an_hour() {
+    let read = |at: i64, reset: i64| json!([{"provider":"minimax","state":"reported",
+        "accounts":[{"backend_id":"omni-1","windows":[{"window":"weekly","used_percent":4,"reset_at":reset}]}],
+        "windows":[{"window":"weekly","used_percent":4,"reset_at":reset}],"observed_ms":at * 1000}]);
+    let failed = json!([{"provider":"minimax","error_class":"auth","windows":[],"accounts":[]}]);
+    // A look that fails keeps what the look before it saw, again and again.
+    let old = read(NOW - 180, NOW + DAY);
+    let kept = with_last_known(failed.clone(), &old, NOW);
+    assert_eq!(kept, old);
+    assert_eq!(with_last_known(failed.clone(), &kept, NOW + 3000), old);
+    for (old, why) in [
+        (read(NOW - 3700, NOW + DAY), "too long ago"),
+        (read(NOW - 180, NOW - 1), "a new period has begun"),
+        (json!(null), "nothing was seen before"),
+    ] {
+        assert_eq!(with_last_known(failed.clone(), &old, NOW), failed, "{why}");
+    }
+    // A look that succeeds wins.
+    let new = read(NOW, NOW + 2 * DAY);
+    assert_eq!(with_last_known(new.clone(), &read(NOW - 180, NOW + DAY), NOW), new);
 }

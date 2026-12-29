@@ -115,16 +115,13 @@ async function followChecks(answer: any, prompt: string, run: (text: string) => 
 
 type Part = { members: string[] } | { models: any[] };
 
-// The route in parts: a place of members of the mail alone, the models next to each other together.
+// The route in parts: a place of members of the mail alone, all models from the first one on together, so that a
+// model out of quota is followed by the next model and does not wait days for its reset.
 export function parts(route: any[]): Part[] {
-  const out: Part[] = [];
-  for (const place of route) {
-    const last = out[out.length - 1];
-    if (place.members) out.push({ members: place.members });
-    else if (last && "models" in last) last.models.push(place);
-    else out.push({ models: [place] });
-  }
-  return out;
+  const first = route.findIndex(place => !place.members);
+  const before = first < 0 ? route : route.slice(0, first);
+  const models = route.slice(before.length).filter(place => !place.members);
+  return [...before.map(place => ({ members: place.members })), ...(models.length ? [{ models }] : [])];
 }
 
 // `args` may shorten the member limits and the look interval (tests); herder keeps the usual ones.

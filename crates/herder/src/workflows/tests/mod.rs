@@ -17,6 +17,7 @@ mod immediate_effects;
 mod handover;
 mod handover_branch;
 mod daily_check;
+mod hand_out_route;
 mod release_sync;
 mod remote_poll_writes;
 mod nightly_live_path;

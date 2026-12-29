@@ -169,6 +169,8 @@ async fn friends_only_reach_the_connected_child() {
     let log = calls.lock().unwrap();
     assert_eq!(log.len(), 3);
     assert_eq!(log[0]["parent"], "session:a");
+    let first = log[0]["prompt"].as_str().unwrap();
+    assert!(first.contains("«Клуб»") && first.contains("вложенным ответом"), "{first}");
     assert_eq!(log[0]["request_key"], log[1]["request_key"]);
     assert_eq!(log[2]["session_ref"], "session:child");
     assert_eq!(log[2]["message"], "Лев: привет");
