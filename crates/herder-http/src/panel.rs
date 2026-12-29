@@ -561,6 +561,37 @@ mod workflow_access_tests {
     }
 
     #[tokio::test]
+    async fn semantic_and_exact_search_share_the_owner_session_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Arc::new(crate::oauth::OAuthService::new(
+            dir.path().join("oauth.json"),
+            "https://agent.example".into(),
+            "https://agent.example/mcp".into(),
+        ));
+        let panel = Panel {
+            sources: fixed_sources(vec![]),
+            server: Primary::live(|| panic!("unadmitted search reached the owner")),
+            harness: "fixture".into(),
+            host: "fixture-node".into(),
+        };
+        let app = routes_with_store(panel, Some(service), true, false, attachments::Directory(None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for path in ["/api/rag/search", "/api/rag/search/stream"] {
+            for mode in ["exact", "semantic", "hybrid"] {
+                let response = client.post(format!("{base}{path}"))
+                    .json(&json!({"query":"fixture","mode":mode})).send().await.unwrap();
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path} {mode}");
+            }
+        }
+        let response = client.get(format!("{base}/api/rag/settings")).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn workflow_owner_gate_rejects_anonymous_reads_and_mutations() {
         let directory = tempfile::tempdir().unwrap();
         let service = Arc::new(crate::oauth::OAuthService::new(
