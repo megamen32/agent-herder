@@ -75,6 +75,7 @@ pub mod adapters {
         pub mod isolated_worker;
         pub mod read;
     }
+    pub mod harness_files;
     pub mod opencode {
         pub mod connection;
         pub mod control;

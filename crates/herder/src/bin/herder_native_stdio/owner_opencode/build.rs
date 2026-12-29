@@ -273,6 +273,9 @@ pub fn build_with_registry(
     let zcode_store = local.task_index.then(|| {
         super::super::owner_zcode::Store::new(opened.owner.code_home.clone(), instance.clone())
     });
+    let extension_files = local
+        .task_index
+        .then(|| herder::adapters::harness_files::FileHarness::zcode(opened.owner.code_home.clone()));
     let registration_probe = RegistrationProbe {
         adapter: adapter.clone(),
         zcode_store: zcode_store.clone(),
@@ -487,6 +490,7 @@ pub fn build_with_registry(
         models: super::super::owner_policy::models::Reader::new(model_source),
         native_queue,
         zcode_store,
+        extension_files,
         registration_probe,
         authority: authority.clone(),
         instance: instance.clone(),
