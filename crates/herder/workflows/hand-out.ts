@@ -36,7 +36,7 @@ const finish = (base: string, note: string, outcome = "done"): Move => ({ move: 
 // worker's repair. followChecks below only runs the returned action.
 export function advance(f: Follower, seen: Seen): Move {
   if (seen.kind === "woke") {
-    if (seen.nowMs >= f.deadlineMs) return finish(f.base, "checks were not followed: 90 minutes elapsed");
+    if (seen.nowMs >= f.deadlineMs) return finish(f.base, "checks were not followed: 90 minutes elapsed", "not_done");
     return { move: "read", next: f };
   }
   if (seen.kind === "repaired") {
@@ -45,7 +45,7 @@ export function advance(f: Follower, seen: Seen): Move {
   }
   if ("error" in seen) {
     const errors = f.errors + 1;
-    if (errors === 3) return finish(f.base, `checks were not followed: ${seen.error}`);
+    if (errors === 3) return finish(f.base, `checks were not followed: ${seen.error}`, "not_done");
     return { move: "sleep", next: { ...f, errors, delayMs: interval } };
   }
   const { state, checks } = seen.pull;
