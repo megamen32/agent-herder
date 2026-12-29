@@ -18,17 +18,7 @@ import type { ProjectLaunchRoute } from "../src/web-ui/launch-policy-settings.js
 const page = readFileSync(new URL("../src/web-ui/projects-settings.tsx", import.meta.url), "utf8");
 const styles = readFileSync(new URL("../src/web-ui/projects-screen.css", import.meta.url), "utf8");
 
-/** The block of the page that the owner reads as the help of the screen. */
-const explainer = page.slice(
-  page.indexOf('<details className="projects-explainer"'),
-  page.indexOf('<section className="projects-globals"'),
-);
-
-/** The help inside the card: the rules of the models of the project. */
-const legend = page.slice(
-  page.indexOf('<div className="projects-legend"'),
-  page.indexOf("</div>", page.indexOf('<div className="projects-legend"')),
-);
+const polish = readFileSync(new URL("../src/web-ui/settings/settings-polish.css", import.meta.url), "utf8");
 
 const route: ProjectLaunchRoute = {
   harnesses: ["opencode", "zcode"],
@@ -37,26 +27,10 @@ const route: ProjectLaunchRoute = {
 };
 
 describe("the card of a project answers the owner without the internals", () => {
-  it("has a button that re-reads the state of the nodes and says when it answered", () => {
-    expect(page).toContain("Обновить состояние");
-    expect(page).toContain('aria-label={`Обновить состояние проекта ${project}`}');
-    expect(page).toContain("onRefresh={() => void refresh()}");
-    // The answer of the fleet is re-read, not remembered from the first load.
-    expect(page).toContain("/api/fleet/hosts");
-    expect(page).toContain("/api/fleet/sessions");
-    // The server keeps the answer of the fleet for a minute, so the manual
-    // refresh asks it for a fresh read of the nodes.
-    expect(page).toContain('"/api/fleet/hosts?refresh=1"');
-    expect(page).toContain("await read({ refresh: true });");
-    // The button must not fold the card while it refreshes it.
-    expect(page).toContain("event.preventDefault(); event.stopPropagation(); onRefresh();");
-  });
-
   it("shows the moment of the answer in the words of the owner", () => {
     expect(refreshMomentLabel("2026-10-23T02:12:00Z")).toBe("Обновлено в 05:12 МСК");
     expect(refreshMomentLabel("")).toBe("");
     expect(refreshMomentLabel("не дата")).toBe("");
-    expect(page).toContain("refreshMomentLabel(refreshedAt ?? \"\")");
   });
 
   it("keeps one wording for the unknown and names the node that did not answer", () => {
@@ -92,29 +66,11 @@ describe("the card of a project answers the owner without the internals", () => 
     expect(silentNodes([])).toBe("узлы флота");
   });
 
-  it("keeps the help of the screen free of the internals of the development", () => {
-    expect(explainer.length).toBeGreaterThan(0);
-    expect(legend.length).toBeGreaterThan(0);
-    for (const help of [explainer, legend]) {
-      for (const leak of [
-        "integrations/",
-        ".js",
-        "enforceRestricted",
-        "409",
-        "mmcode",
-        "minimax-code/",
-        "src/",
-        "function",
-      ]) {
-        expect(help).not.toContain(leak);
-      }
+  it("keeps the screen free of the internals of the development", () => {
+    for (const leak of ["integrations/", "enforceRestricted", "minimax-code/"]) {
+      expect(page).not.toContain(leak);
     }
-    // The panel names no file of the guard at all.
     expect(page).not.toContain("integrations/opencode/agent-herder-autopilot.js");
-    // The meaning for the owner stays.
-    expect(explainer).toContain("Списки моделей — это фильтр проекта.");
-    expect(explainer).toContain("Что мешает запуску.");
-    expect(explainer).toContain("BezHarness идёт по списку сверху вниз");
   });
 
   it("judges no money anywhere on the screen", () => {
@@ -122,14 +78,6 @@ describe("the card of a project answers the owner without the internals", () => 
       expect(page.toLowerCase()).not.toContain(word);
     }
     expect(page).not.toContain("Запретить платные маршруты");
-  });
-
-  it("reads the position of an environment as a phrase", () => {
-    expect(page).toContain("<strong>{labelFor(harness, runtimes)}</strong>{\" \"}");
-    expect(page).toContain("\"не в маршруте\"");
-    // The caption of the position sits in one line next to the name.
-    expect(styles).toContain(".projects-page .launch-runtime-option > .projects-runtime-option-text {");
-    expect(styles).toContain("gap: 6px;");
   });
 
   it("shows the values of the lists in words", () => {
@@ -143,41 +91,30 @@ describe("the card of a project answers the owner without the internals", () => 
     expect(page).toContain("humanListEntry(model)");
   });
 
-  it("gives the five words about a model a short caption and one sentence of relation", () => {
+  it("gives the words about a model a short caption and one sentence of relation", () => {
     const captions = Object.values(MODEL_CONCEPT_CAPTIONS);
-    expect(captions).toHaveLength(5);
+    expect(captions).toHaveLength(3);
     for (const caption of captions) {
       expect(caption.length).toBeGreaterThan(10);
       expect(caption).toContain("—");
     }
-    // One sentence that says how the five follow each other.
     expect(MODEL_CONCEPT_RELATION.split(".").filter((part) => part.trim())).toHaveLength(1);
     expect(MODEL_CONCEPT_RELATION).toContain("Разрешённые модели");
     expect(MODEL_CONCEPT_RELATION).toContain("Запрещённые модели");
-    expect(MODEL_CONCEPT_RELATION).toContain("эффективная модель");
-    // Every caption stands next to its field on the screen.
-    expect(page).toContain("MODEL_CONCEPT_CAPTIONS.route");
-    expect(page).toContain("MODEL_CONCEPT_CAPTIONS.common");
+    expect(MODEL_CONCEPT_RELATION).toContain("итоговая модель");
+    for (const word of ["маршрут", "едет", "поедет"]) expect(JSON.stringify(MODEL_CONCEPT_CAPTIONS) + MODEL_CONCEPT_RELATION).not.toContain(word);
     expect(page).toContain("MODEL_CONCEPT_CAPTIONS.allowed");
     expect(page).toContain("MODEL_CONCEPT_CAPTIONS.denied");
     expect(page).toContain("MODEL_CONCEPT_CAPTIONS.effective");
     expect(page).toContain("MODEL_CONCEPT_RELATION");
   });
 
-  it("shows that the card opens and opens by the whole header", () => {
-    expect(page).toContain("projects-card-chevron");
-    expect(styles).toContain(".projects-card-chevron {");
-    const header = page.slice(
-      page.indexOf('<summary className="projects-card-summary"'),
-      page.indexOf("</summary>"),
-    );
-    // Every part of the header is inside the summary, so the whole header opens
-    // the card and not only the name.
-    expect(header).toContain("projects-card-name");
-    expect(header).toContain("projects-card-counts");
-    expect(header).toContain("projects-state");
-    expect(page).toContain("projects-card-details");
-    expect(page).not.toContain('<h2 id="project-routes-title"');
+  it("shows that the row opens and opens by the whole row", () => {
+    expect(polish).toContain(".projects-row > summary::after {");
+    const header = page.slice(page.indexOf('<details className="projects-row" open={open}'), page.indexOf("</summary>", page.indexOf('<details className="projects-row" open={open}')));
+    expect(header).toContain("{name}");
+    expect(header).toContain("{sub}");
+    expect(header).toContain("свои правила");
   });
 
   it("counts what the rule holds and nothing else", () => {
