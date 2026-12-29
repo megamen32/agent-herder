@@ -2,6 +2,7 @@
 //! windows and spent tokens. Prompts, titles and contents are never read
 //! into the result.
 use super::{Observation, Spent, Tokens, minute};
+use crate::application::account_use::{Name, Proxied, Session};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -77,6 +78,53 @@ pub struct CodexFile {
     pub total: Option<u64>,
     #[serde(default)]
     pub reset_at: Option<i64>,
+    #[serde(default)]
+    pub session: String,
+}
+
+/// The session a rollout begins with. A fork repeats older ones below it.
+pub fn codex_session(state: &mut CodexFile, row: &Value) -> Option<(String, Session)> {
+    let meta = &row["payload"];
+    let id = meta["id"].as_str().filter(|_| row["type"] == "session_meta" && state.session.is_empty())?;
+    state.session = id.to_owned();
+    let parent = meta.pointer("/source/subagent/thread_spawn/parent_thread_id").and_then(Value::as_str);
+    Some((id.to_owned(), session(parent, &meta["cwd"])))
+}
+
+fn session(parent: Option<&str>, directory: &Value) -> Session {
+    Session { parent: parent.map(str::to_owned), directory: directory.as_str().unwrap_or_default().to_owned(), title: String::new() }
+}
+
+/// The session of a Claude Code line.
+pub fn claude_session(row: &Value) -> Option<(String, Session)> {
+    Some((row["sessionId"].as_str()?.to_owned(), session(None, &row["cwd"])))
+}
+
+/// A line of a proxy log copy (docs/limit-readings.md): a request, or the
+/// name of an account.
+#[derive(Debug, PartialEq)]
+pub enum ProxyLine {
+    Request(Proxied),
+    Name(Name),
+}
+
+pub fn proxy_line(row: &Value, since_ms: i64) -> Option<ProxyLine> {
+    let text = |key: &str| row[key].as_str().unwrap_or_default().to_owned();
+    let account = Some(text("account")).filter(|a| !a.is_empty())?;
+    if let Some(reset_at) = row["reset_at"].as_i64() {
+        return Some(ProxyLine::Name(Name { name: account, label: text("label"), reset_at }));
+    }
+    let at_ms = row["at_ms"].as_i64().filter(|at| *at >= since_ms)?;
+    let count = |i: usize| row["tokens"][i].as_f64().unwrap_or_default();
+    Some(ProxyLine::Request(Proxied {
+        account,
+        client: text("client"),
+        conversation: text("conversation"),
+        model: text("model"),
+        at_ms,
+        tokens: whole([count(0), count(1), count(2), count(3)]),
+        refused: text("refused"),
+    }))
 }
 
 /// The Codex account of a week: one CLI home can switch accounts, and the

@@ -1,7 +1,8 @@
 //! Edge: the SQLite file `limit-history.sqlite` (mode 600, WAL). One pass
 //! writes its rows and cursors in one transaction; WAL with normal sync
 //! waits for the disk only when the journal moves into the file.
-use super::{Reading, Spent, Step, steps};
+use super::{Reading, Spent, Step, Tokens, steps};
+use crate::application::account_use::{Facts, Name, Proxied, Request, Session};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     collections::BTreeMap,
@@ -43,6 +44,37 @@ CREATE TABLE IF NOT EXISTS cursor(
 CREATE TABLE IF NOT EXISTS opencode_seen(
     id TEXT PRIMARY KEY,
     created_ms INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS request(
+    source TEXT NOT NULL,
+    session TEXT NOT NULL,
+    account TEXT NOT NULL,
+    model TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    input INTEGER NOT NULL,
+    output INTEGER NOT NULL,
+    cache_read INTEGER NOT NULL,
+    cache_write INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS request_at ON request(at_ms);
+CREATE TABLE IF NOT EXISTS proxied(
+    account TEXT NOT NULL,
+    client TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    model TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    input INTEGER NOT NULL,
+    output INTEGER NOT NULL,
+    cache_read INTEGER NOT NULL,
+    cache_write INTEGER NOT NULL,
+    refused TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS proxied_at ON proxied(at_ms);
+CREATE TABLE IF NOT EXISTS session(
+    id TEXT PRIMARY KEY,
+    parent TEXT,
+    directory TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS account_name(
+    name TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    reset_at INTEGER NOT NULL) WITHOUT ROWID;
 ";
 
 /// `$AGENT_HERDER_LIMIT_HISTORY_FILE`, else beside `channels/` in the state folder.
@@ -130,6 +162,11 @@ pub(super) struct Batch {
     pub seen: Vec<(String, i64)>,
     pub seen_before: Option<i64>,
     pub hourly_before: i64,
+    pub requests: Vec<Request>,
+    pub proxied: Vec<Proxied>,
+    pub sessions: BTreeMap<String, Session>,
+    pub names: Vec<Name>,
+    pub requests_before: i64,
 }
 
 pub(super) fn commit(db: &mut Connection, batch: Batch) -> rusqlite::Result<()> {
@@ -171,6 +208,27 @@ pub(super) fn commit(db: &mut Connection, batch: Batch) -> rusqlite::Result<()> 
         for (id, created) in &batch.seen {
             seen.execute(params![id, created])?;
         }
+        let mut request = tx.prepare_cached("INSERT INTO request VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")?;
+        for r in &batch.requests {
+            let [a, b, c, d] = r.tokens.map(|x| x as i64);
+            request.execute(params![r.source, r.session, r.account, r.model, r.at_ms, a, b, c, d])?;
+        }
+        let mut proxied = tx.prepare_cached("INSERT INTO proxied VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)")?;
+        for p in &batch.proxied {
+            let [a, b, c, d] = p.tokens.map(|x| x as i64);
+            proxied.execute(params![p.account, p.client, p.conversation, p.model, p.at_ms, a, b, c, d, p.refused])?;
+        }
+        let mut session = tx.prepare_cached("INSERT OR IGNORE INTO session VALUES(?1, ?2, ?3)")?;
+        for (id, s) in &batch.sessions {
+            session.execute(params![id, s.parent, s.directory])?;
+        }
+        let mut name = tx.prepare_cached("INSERT OR REPLACE INTO account_name VALUES(?1, ?2, ?3)")?;
+        for n in &batch.names {
+            name.execute(params![n.name, n.label, n.reset_at])?;
+        }
+    }
+    for table in ["request", "proxied"] {
+        tx.execute(&format!("DELETE FROM {table} WHERE at_ms < ?1"), [batch.requests_before])?;
     }
     if let Some(edge) = batch.seen_before {
         tx.execute("DELETE FROM opencode_seen WHERE created_ms < ?1", [edge])?;
@@ -226,4 +284,57 @@ pub fn steps_for(path: &Path, account: &str, from_ms: i64, links: &BTreeMap<Stri
         }
     }
     Ok(steps::steps(&readings, &spent, from_ms))
+}
+
+fn read_only(path: &Path) -> rusqlite::Result<Connection> {
+    Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+}
+
+fn tokens(r: &rusqlite::Row) -> rusqlite::Result<Tokens> {
+    Ok([
+        r.get::<_, i64>("input")? as u64,
+        r.get::<_, i64>("output")? as u64,
+        r.get::<_, i64>("cache_read")? as u64,
+        r.get::<_, i64>("cache_write")? as u64,
+    ])
+}
+
+/// Read: the latest reading of every account window.
+pub(crate) fn last_readings_at(path: &Path) -> rusqlite::Result<Vec<Reading>> {
+    Ok(last_readings(&read_only(path)?)?.into_iter().map(|(_, r)| r).collect())
+}
+
+/// Read: the single requests since `from_ms`, what proxies say about them,
+/// the known sessions (without titles) and account names.
+pub(crate) fn account_facts(path: &Path, from_ms: i64) -> rusqlite::Result<Facts> {
+    let db = read_only(path)?;
+    let requests = db
+        .prepare("SELECT * FROM request WHERE at_ms>=?1")?
+        .query_map([from_ms], |r| {
+            Ok(Request { source: r.get("source")?, session: r.get("session")?, account: r.get("account")?, model: r.get("model")?, at_ms: r.get("at_ms")?, tokens: tokens(r)? })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let proxied = db
+        .prepare("SELECT * FROM proxied WHERE at_ms>=?1")?
+        .query_map([from_ms], |r| {
+            Ok(Proxied {
+                account: r.get("account")?,
+                client: r.get("client")?,
+                conversation: r.get("conversation")?,
+                model: r.get("model")?,
+                at_ms: r.get("at_ms")?,
+                tokens: tokens(r)?,
+                refused: r.get("refused")?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let sessions = db
+        .prepare("SELECT id, parent, directory FROM session")?
+        .query_map([], |r| Ok((r.get(0)?, Session { parent: r.get(1)?, directory: r.get(2)?, title: String::new() })))?
+        .collect::<rusqlite::Result<_>>()?;
+    let names = db
+        .prepare("SELECT name, label, reset_at FROM account_name")?
+        .query_map([], |r| Ok(Name { name: r.get(0)?, label: r.get(1)?, reset_at: r.get(2)? }))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Facts { requests, proxied, names, sessions })
 }

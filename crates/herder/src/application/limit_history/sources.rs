@@ -15,11 +15,17 @@ pub struct Sources {
     pub claude: Vec<(String, PathBuf)>,
     /// `~/.local/share/opencode/opencode.db`.
     pub opencode: Option<PathBuf>,
+    /// Copies of proxy logs, `<herder state>/limit-readings/requests`.
+    pub proxy: Option<PathBuf>,
 }
 
 impl Sources {
     pub fn under(home: &Path) -> Self {
-        let mut out = Self { opencode: Some(home.join(".local/share/opencode/opencode.db")), ..Self::default() };
+        let mut out = Self {
+            opencode: Some(home.join(".local/share/opencode/opencode.db")),
+            proxy: Some(home.join(".local/state/agent-herder/limit-readings/requests")),
+            ..Self::default()
+        };
         let mut names: Vec<String> = fs::read_dir(home)
             .into_iter()
             .flatten()

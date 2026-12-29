@@ -174,6 +174,7 @@ pub mod application {
     pub mod launcher_observation;
     pub mod launcher_plan;
     pub mod launcher_quota;
+    pub mod account_use;
     pub mod limit_history;
     pub mod limit_resets;
     pub mod launcher_read;

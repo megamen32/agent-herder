@@ -9,6 +9,9 @@
 //! (the SQLite file), `sources` (new bytes and rows only), `pass` (one pass
 //! under a file lock, all rows and cursors in one transaction).
 //!
+//! For `account_use` single requests are kept too, with the session they
+//! belong to, its folder and what the log of a proxy says about them.
+//!
 //! Nothing private is kept: no prompts, titles, e-mail addresses or sign-in
 //! tokens; accounts are the opaque backend ids of the plan readers, the
 //! reset moment of a Codex week (`codex@<reset_at>`), the OpenCode route
@@ -27,11 +30,14 @@ pub mod weeks;
 pub use pass::{Pass, pass, run_once, spawn};
 pub use sources::Sources;
 pub use store::{path, steps_for};
+pub(crate) use store::{account_facts, last_readings_at};
 
 /// How far back the first pass looks.
 pub const BACKFILL_MS: i64 = 14 * 86_400_000;
 /// Spent rows stay by the minute this long, then by the hour.
 pub const MINUTES_KEPT_MS: i64 = 60 * 86_400_000;
+/// Single requests stay this long.
+pub const REQUESTS_KEPT_MS: i64 = 15 * 86_400_000;
 
 /// One look at one window of one account.
 #[derive(Clone, Debug, PartialEq)]
