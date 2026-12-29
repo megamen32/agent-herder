@@ -96,3 +96,33 @@ Current blockers are native process/ownership, private-storage and IPC
 implementation. They must be removed before broadening cfg or enabling the
 Windows release channel. A Linux cross-check by itself cannot establish Windows
 DACL or console/pipe behavior; WSL is not native Windows acceptance.
+
+### First checked leaf primitive
+
+`crates/herder-http/src/windows_private_leaf.rs` is standalone Windows source,
+not wired into HTTP/bootstrap yet. It opens an existing fixed ASCII leaf under
+a *preverified* parent with no-follow-final and read-only sharing, checks the
+opened disk object's attributes, obtains the process TokenUser SID and actual
+handle security descriptor, and accepts only a protected explicit DACL with
+plain non-inherited allow ACEs for that owner/SYSTEM. It never grants permissions
+or repairs an existing file. The same returned handle is the checked object.
+This deliberately rejects otherwise legitimate complex ACLs until supported
+and proved. It does not resolve ancestor/junction races, secure creation,
+atomic replacement or privileged pre-existing handles. No production trust
+boundary has been switched.
+
+Native witness command on the next approved Windows portability candidate:
+`rustc --edition 2024 --test crates/herder-http/src/windows_private_leaf.rs -o <temp.exe>`,
+then run the executable. Synthetic ACL fixtures reject foreign, inherited,
+malformed and complex ACEs and stream/device-like names. One Windows-only test
+creates a uniquely named *empty* disposable file with an owner-only explicit
+DACL at creation, checks the actual file handle, and removes only that fixture.
+It does not change an existing user file, profile or directory ACL.
+No native execution was available at authoring time.
+
+Primary API contracts:
+- [CreateFileW flags and access/sharing](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew)
+- [GetSecurityInfo handle descriptor and LocalFree ownership](https://learn.microsoft.com/en-us/windows/win32/api/aclapi/nf-aclapi-getsecurityinfo)
+- [GetTokenInformation TokenUser](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-gettokeninformation)
+- [Security descriptor control](https://learn.microsoft.com/en-us/windows/win32/secauthz/security-descriptor-control)
+- [ACCESS_ALLOWED_ACE layout](https://learn.microsoft.com/en-us/windows/desktop/api/Winnt/ns-winnt-access_allowed_ace)
