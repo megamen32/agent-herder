@@ -217,11 +217,11 @@ def run(stack, bins, root):
         if flag == 'login':
             world.flag('unanswered-extra')
             for attempt in range(20):
-                probe = world.ask({'open': 'https://chat.deepseek.com/favicon.ico'})
+                probe = world.ask({'open': 'https://chat.deepseek.com/fixture-probe'})
                 world.page(probe, "localStorage.removeItem('__appKit_userInfo')")
                 world.ask({'close': probe})
                 exact(world.ask({'sign_in_elsewhere': True}), True, f'sign-in elsewhere attempt {attempt + 1}')
-                signed_in = world.ask({'open': 'https://chat.deepseek.com/favicon.ico'})
+                signed_in = world.ask({'open': 'https://chat.deepseek.com/fixture-probe'})
                 exact(
                     world.page(signed_in, 'localStorage.getItem("__appKit_userInfo")'),
                     '{"value":"fixture-user","__version":"0"}',

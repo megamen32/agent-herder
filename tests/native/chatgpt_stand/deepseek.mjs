@@ -129,6 +129,7 @@ export async function serve(q, s, { flag, log }) {
   if (q.method === "GET" && (p === "/" || p.startsWith("/a/chat/s/"))) { log("document", { p }); return s.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(render()); }
   if (p === '/fixture-state') return json({captcha:flag('captcha'), login:flag('login')});
   if (p === '/fixture-unanswered.js') { s.writeHead(200, { "content-type": "application/javascript" }); return; }
+  if (p === '/fixture-probe') return s.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end('\<!doctype html><title>probe</title>');
   if (p === "/bridge-call") { const chunks = []; for await (const chunk of q) chunks.push(chunk); log("call", JSON.parse(Buffer.concat(chunks))); return json({}); }
   if (p === "/favicon.ico") return s.writeHead(204).end();
   if (p === "/api/v0/chat_session/create") { const id = randomUUID(); chats.set(id, []); return json(envelope({ chat_session: { id } })); }
