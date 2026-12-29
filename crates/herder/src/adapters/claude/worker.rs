@@ -361,6 +361,99 @@ fn failed_writes_and_launches_leave_no_admission() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn forked_child_lock_copy_does_not_report_worker_not_idle() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("worker");
+    let original = json!({"info":{"status":"idle"},"messages":[]});
+    create_dir_with(&dir, |path| atomic(path, &original)).unwrap();
+    // A child forked by this process between fork and exec keeps a copy of
+    // the locked lock-file description, so the next send's try_lock fails
+    // while the row is idle. Hand a locked copy to a real child to hold the
+    // window open: the send must wait it out, never answer "Worker not idle".
+    let guard = lock(&dir).unwrap();
+    guard.lock().unwrap();
+    let mut child = Command::new("sleep")
+        .arg("0.4")
+        .stdin(Stdio::from(guard.try_clone().unwrap()))
+        .spawn()
+        .unwrap();
+    drop(guard);
+    assert!(
+        send_with(
+            &dir,
+            "test",
+            &json!({"message":"test","inputId":"once"}),
+            || Ok(dir.join("missing")),
+            None,
+            None,
+        )
+        .is_err()
+    );
+    assert_eq!(read(&dir).unwrap(), original);
+    child.wait().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stress_forked_children_race_the_worker_lock() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let (hit, race) = mpsc::channel::<String>();
+    let forkers: Vec<_> = (0..8)
+        .map(|_| {
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                for _ in 0..3000 {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    // Children exec slowly (interpreter startup), widening
+                    // the fork-to-exec window in which they hold inherited
+                    // lock-file descriptions.
+                    if let Ok(mut child) =
+                        Command::new("/usr/bin/python3").arg("-S").arg("-c").arg("pass").spawn()
+                    {
+                        let _ = child.wait();
+                    }
+                }
+            })
+        })
+        .collect();
+    for round in 0..150u32 {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("worker");
+        let original = json!({"info":{"status":"idle"},"messages":[]});
+        create_dir_with(&dir, |path| atomic(path, &original)).unwrap();
+        for _ in 0..2 {
+            if let Ok(answer) = send_with(
+                &dir,
+                "test",
+                &json!({"message":"test","inputId":"once"}),
+                || Ok(dir.join("missing")),
+                None,
+                None,
+            ) {
+                stop.store(true, Ordering::Relaxed);
+                let _ = hit.send(format!("round {round}: {answer}"));
+            }
+        }
+        assert_eq!(read(&dir).unwrap(), original);
+    }
+    stop.store(true, Ordering::Relaxed);
+    for forker in forkers {
+        forker.join().unwrap();
+    }
+    if let Ok(race_hit) = race.try_recv() {
+        panic!("fork window reproduced the flake: {race_hit}");
+    }
+}
+
 #[test]
 fn session_paths() {
     for (s, ok) in [
