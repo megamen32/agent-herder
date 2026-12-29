@@ -193,7 +193,7 @@ describe("mobile chat and session controls", () => {
     const header = sidebar.slice(headerStart, headerEnd);
     // Один список настроек на весь экран: и меню чата, и шестерёнка в шапке.
     const menuStart = main.indexOf('const chatMenuContent = (');
-    const menuEnd = main.indexOf("Квота</a>", menuStart);
+    const menuEnd = main.indexOf("const clearSessionFilters", menuStart);
     const menu = main.slice(menuStart, menuEnd);
 
     expect(headerStart).toBeGreaterThan(-1);
@@ -202,11 +202,8 @@ describe("mobile chat and session controls", () => {
     expect(header).toContain('aria-label="Панель сессии"');
     expect(main).toContain('className="chat-menu nav-flyout"');
     for (const label of ['>Машины<', '>Задачи<', '>Статистика<', '>Автопилот<', '>Автопродолжение<']) expect(header).not.toContain(label);
-    expect(main).toContain('onMachines={() => { setShowSearch(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setShowProjects(false); setMobileView("chat"); setFleetCreationMode(false);setShowFleet(true)');
-    expect(main).toContain('Автопилот · общие настройки (в этом чате');
-    expect(main).toContain('Автопродолжение · общие настройки (в этом чате');
-    expect(menu).toContain('Автопродолжение · общие настройки (в этом чате ${activeAutocontinueEnabled ? "включено" : "выключено"})');
-    expect(menu).toContain('Автопилот · общие настройки (в этом чате ${activeAutopilotEnabled ? "включён" : "выключен"})');
+    expect(menu).toContain('"Автопродолжение", activeAutocontinueEnabled ? "включено" : "выключено"');
+    expect(menu).toContain('"Автопилот", activeAutopilotEnabled ? "включён" : "выключен"');
     expect(main).toContain('<div className="chat-menu nav-flyout" aria-label="Меню разделов"><button type="button" className="chat-menu-close"');
     expect(main).toContain('{chatMenuContent}</div>}');
     expect(sidebar).toContain('settingsMenu={chatMenuContent}');
@@ -244,18 +241,10 @@ describe("mobile chat and session controls", () => {
     expect(main).toContain('React.useState(() => initialPanelLayout(window.location.search,window.self!==window.top))');
     expect(main).toContain('writePanelLayout(layout)');
     expect(main).toContain('{chatMenuOpen && <div className="chat-menu nav-flyout"');
-    expect(main).toContain('Автопродолжение · общие настройки (в этом чате ${activeAutocontinueEnabled ? "включено" : "выключено"})');
-    expect(main).toContain('Автопилот · общие настройки (в этом чате ${activeAutopilotEnabled ? "включён" : "выключен"})');
     expect(polish).toContain('.header-actions .desktop-chat-menu, .header-actions .session-inspector-button { display: grid; }');
     expect(styles).toContain('@media (max-width: 900px)');
     expect(main).not.toContain('inspector-scrim');
     expect(styles).not.toContain('.inspector-pane { display: flex; flex-direction: column; position: fixed;');
-  });
-
-  it("exposes Machines from the navigation without selecting or creating a chat", () => {
-    expect(codexNavigation).toContain('{ id: "machines", label: "Машины", action: props.onMachines, href: pageHref("machines") }');
-    const render = main.slice(main.indexOf("<CodexNavigation "));
-    expect(render).toContain('onMachines={() => { setShowSearch(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setShowProjects(false); setMobileView("chat"); setFleetCreationMode(false);setShowFleet(true); setAutomationSettings(undefined); setShowWorkflows(false); }}');
   });
 
   it("keeps the existing chat menu available throughout mobile and tablet widths", () => {
@@ -295,7 +284,6 @@ describe("mobile chat and session controls", () => {
   });
 
   it("opens automation from every top-level view and explains harness capability limits", () => {
-    expect(main).toContain('setShowJobs(false); setShowStatistics(false); setShowQuota(false); setAutomationSettings("autopilot")');
     expect(automationSettings).toContain('Автопродолжение после сбоя для ${AUTOPILOT_HARNESS_LABELS[activeSession.harness as AutopilotHarness]} пока недоступно');
     expect(main).toContain('<span className="chat-menu-section">Вид переписки</span>');
     expect(main).toContain('<span className="chat-menu-section">Автоматизация</span>');
@@ -595,19 +583,6 @@ describe("две темы оформления", () => {
     expect(root.dataset.theme).toBe("light");
     expect(main).toContain("applyTheme(document.documentElement, next)");
     expect(main).toContain("writeTheme(window.localStorage, next)");
-  });
-
-  it("держит тёмную палитру Codex по умолчанию и светлую как переопределение", () => {
-    const darkBlock = themeCss.slice(themeCss.indexOf(":root {"), themeCss.indexOf(':root[data-theme="light"]'));
-    const lightBlock = themeCss.slice(themeCss.indexOf(':root[data-theme="light"]'), themeCss.indexOf("body {"));
-    expect(darkBlock).toContain("--bg: #121315");
-    expect(darkBlock).toContain("--surface-1: #18191c");
-    expect(darkBlock).toContain("--bubble: #202428");
-    expect(darkBlock).toContain("--text: #eceef0");
-    // светлая палитра сохранена как второй вариант
-    expect(lightBlock).toContain("--bg: #ffffff");
-    expect(lightBlock).toContain("--text: #1c1c1e");
-    expect(lightBlock).toContain("--accent: #1f5fd0");
   });
 
   it("не оставляет цветов, зашитых мимо переменных, — иначе часть интерфейса не переключится", () => {

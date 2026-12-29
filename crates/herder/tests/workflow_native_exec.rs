@@ -107,9 +107,10 @@ impl Fixture {
                 catalog::Request::Workflow(catalog::Workflow::Save {
                     instance_ref: None,
                     name: name.into(),
-                    source: source.into(),
+                    source: Some(source.into()),
                     triggers: None,
                     expected_revision: None,
+                    keep_days: None,
                 }),
             )
             .await

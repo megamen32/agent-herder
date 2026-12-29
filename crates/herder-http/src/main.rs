@@ -395,25 +395,10 @@ async fn serve_http<S: ServerHandler + 'static>(
             .with_allowed_origins([origin.clone()]),
     );
     let home = std::env::home_dir().ok_or("owner home directory unavailable")?;
-    let native = server.clone();
-    let mut peers = vec![Arc::new(fleet_api::Peer {
-        host: node.clone(),
-        instance: instance.clone(),
-        harness: harness.clone(),
-
-        call: Box::new(move |name, args| {
-            let native = native.clone();
-            Box::pin(async move {
-                let request =
-                    herder::mcp::catalog::dispatch(name, args).map_err(|_| "invalid_request")?;
-                let result = native.panel_call(request).await.ok_or("unsupported")?;
-                if result.is_error == Some(true) && name != "session_create" {
-                    return Err("fleet_owner_refused");
-                }
-                result.structured_content.ok_or("fleet_invalid_response")
-            })
-        }),
-    })];
+    let mut peers = vec![Arc::new(preflight::cabinet_peer(
+        (node.clone(), instance.clone(), harness.clone()),
+        server.clone(),
+    ))];
     for peer in peer_profiles {
         peers.push(Arc::new(fleet_api::Peer::configured(peer)));
     }
@@ -427,6 +412,7 @@ async fn serve_http<S: ServerHandler + 'static>(
         principal,
         sender,
         peers,
+        local_peers: Some({ let readers = readers.clone(); Arc::new(move || preflight::cabinet_peers(readers())) }),
     });
     #[cfg(unix)]
     let wake_owners = herder_http::mailbox::Owners::new((&node, &fleet.profile, &harness, server.clone()), readers.clone());
@@ -447,6 +433,7 @@ async fn serve_http<S: ServerHandler + 'static>(
         host: node.clone(),
     };
     let mut routes = Router::new()
+        .merge(panel::progress_routes(service.clone(), workflow_sso.clone()))
         .nest_service("/mcp", service)
         .merge(preflight::routes(fleet.clone(), readers, production))
         .merge(fleet_api::cabinet(fleet))
@@ -594,6 +581,7 @@ async fn serve_http<S: ServerHandler + 'static>(
     if let Some(store) = mailbox {
         herder::application::limit_resets::spawn(store.clone());
         herder::application::lease_turn::spawn(store.clone());
+        herder_http::telegram_mirror::spawn(wake_owners.clone());
         herder_http::mailbox::spawn_waker(store, wake_owners);
     }
     herder::qlog!("herder-http: listening on {address}");

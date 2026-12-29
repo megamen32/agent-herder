@@ -131,13 +131,7 @@ impl Peer {
         }
     }
     pub async fn call(&self, name: &'static str, args: Value) -> Result<Value, &'static str> {
-        let result = (self.call)(name, args.clone()).await;
-        if result == Err(herder::application::fleet::LEGACY_TOOL_REQUIRED)
-            && let Some((legacy, legacy_args)) = herder::mcp::catalog::flat_to_legacy(name, args)
-        {
-            return (self.call)(legacy, legacy_args).await;
-        }
-        result
+        (self.call)(name, args).await
     }
     pub(super) async fn read(&self, name: &'static str, args: Value) -> Result<Value, &'static str> {
         tokio::time::timeout(super::read_deadline::of(name), self.call(name, args))

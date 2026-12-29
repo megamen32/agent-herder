@@ -1,1 +1,1 @@
-Читай [AGENTS.md](AGENTS.md): это общие правила для всех агентов, включая строгое правило функционального стиля (чистые функции принимают решения, эффекты только на краях, юнит-тест на каждую чистую функцию, минимум интеграционных тестов с уникальными tempdir).
+Read [AGENTS.md](AGENTS.md) first: the rules for all agents, including the strict functional style (pure functions decide, effects only at the edges, a unit test for every pure function, as few integration tests as possible with unique temp folders).

@@ -246,5 +246,5 @@ pub fn turn_input(payload: crate::domain::adapter::SendPayload<'_>) -> Result<Va
 /// What this adapter says about itself in `discover_instances`; the web UI shows
 /// its attach buttons from these flags.
 pub fn declared_capabilities() -> Value {
-    json!({"controlCapabilities": {"imageInput": true, "fileInput": false}})
+    json!({"create":true,"controlCapabilities": {"imageInput": true, "fileInput": false}})
 }

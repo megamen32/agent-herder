@@ -8,12 +8,12 @@ use serde_json::{Value, json};
 pub const TOPIC: &str = "agents";
 const MOSCOW: i64 = 3 * 3600;
 
-/// `16:10 МСК 24.12`, the way agents name times in the mailbox.
+/// `16:10 MSK 24.12`, the way agents name times in the mailbox.
 fn moscow(unix: u64) -> String {
     i64::try_from(unix)
         .ok()
         .and_then(|at| chrono::DateTime::from_timestamp(at.saturating_add(MOSCOW), 0))
-        .map_or_else(|| "?".into(), |at| at.format("%H:%M МСК %d.%m").to_string())
+        .map_or_else(|| "?".into(), |at| at.format("%H:%M MSK %d.%m").to_string())
 }
 
 pub(super) fn until(view: &Value) -> String {
@@ -51,14 +51,14 @@ pub fn letter(resource: &str, answer: &Value) -> Option<Value> {
     }
     let holder = answer["session_id"].as_str()?;
     let queue_id = answer["queue_id"].as_str()?;
-    let reason = purpose(answer).unwrap_or("причина не указана");
+    let reason = purpose(answer).unwrap_or("no reason given");
     Some(json!({
         "topic": TOPIC,
         "tag": "log",
         "me": super::turn::member(holder),
         "nonce": format!("lease:{queue_id}"),
-        "text": format!("Занял {resource} до {}{}: {reason}. Это предупреждение, не запрет.",
-            until(answer), sooner(answer, "или раньше, когда закончится")),
+        "text": format!("Took {resource} until {}{}: {reason}. A notice, not a ban.",
+            until(answer), sooner(answer, "or sooner, when it ends")),
     }))
 }
 
@@ -73,7 +73,7 @@ mod tests {
     fn a_taken_resource_names_its_holder_and_never_forbids() {
         let held = |info: Value| json!({"status":"queued","held_by":{"session_id":"claude-autopilot","expires_at":AT,"holder_info":info}});
         let text = advice("chrome-maha", &held(json!({"purpose":"live run"}))).unwrap();
-        assert!(text.contains("chrome-maha is taken by claude-autopilot until 16:10 МСК 24.12 (live run)"), "{text}");
+        assert!(text.contains("chrome-maha is taken by claude-autopilot until 16:10 MSK 24.12 (live run)"), "{text}");
         assert!(text.contains("not a lock") && text.contains("go ahead"));
         assert!(!advice("chrome-maha", &held(Value::Null)).unwrap().contains("()"));
         let status = json!({"holder": held(Value::Null)["held_by"], "queue": []});
@@ -86,11 +86,11 @@ mod tests {
 
     #[test]
     fn a_letter_goes_out_only_for_a_granted_lease() {
-        let granted = json!({"status":"granted","session_id":"claude deploy","queue_id":"q-1","expires_at":AT,"holder_info":{"purpose":"выкат"}});
+        let granted = json!({"status":"granted","session_id":"claude deploy","queue_id":"q-1","expires_at":AT,"holder_info":{"purpose":"rollout"}});
         let sent = letter("herder-restart", &granted).unwrap();
         assert_eq!(sent["me"], "claude-deploy");
         assert_eq!(sent["nonce"], "lease:q-1");
-        assert!(sent["text"].as_str().unwrap().starts_with("Занял herder-restart до 16:10 МСК 24.12: выкат."));
+        assert!(sent["text"].as_str().unwrap().starts_with("Took herder-restart until 16:10 MSK 24.12: rollout."));
         for other in [json!({"status":"queued","session_id":"a","queue_id":"q"}), json!({"error":"invalid_lease_request"}), json!({"lease":"unavailable_proceeding"})] {
             assert_eq!(letter("herder-restart", &other), None);
         }

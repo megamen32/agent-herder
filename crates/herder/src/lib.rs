@@ -146,6 +146,8 @@ pub mod application {
     pub(crate) mod browser_mcp;
     pub mod cadence;
     pub mod log_queue;
+    #[cfg(unix)]
+    pub mod session_mirror;
     pub mod read_census;
     pub mod claude_project_export;
     pub mod claude_web_parent;
@@ -209,6 +211,7 @@ pub mod application {
     pub mod settings;
     pub mod target;
     pub mod target_gate;
+    pub mod text_commands;
     pub mod workspace;
 }
 pub mod auth {

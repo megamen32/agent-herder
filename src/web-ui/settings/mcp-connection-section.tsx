@@ -98,13 +98,16 @@ export function McpConnectionSection(): React.ReactElement {
   };
   const config = issued && connection ? JSON.stringify({ mcpServers: { "agent-herder": { url: connection.url, headers: { Authorization: `Bearer ${issued.token}` } } } }, null, 2) : "";
 
-  return <section className="herder-settings-block" aria-label="Подключение MCP">
-    <h2>Подключение MCP</h2>
-    <p>Подключите BezHarness к вашему агенту или MCP-клиенту по HTTP. Токен даёт права владельца на просмотр и управление сессиями.</p>
+  const address = edge ? `${window.location.origin}/mcp` : connection?.url;
+  return <section className="card" aria-label="Подключение MCP">
+    <p>Вставьте адрес в настройки MCP вашего агента. {edge ? 'Агент откроет страницу входа владельца.' : 'Токен даёт права владельца на просмотр чатов и управление ими.'}</p>
+    {address && <div className="row-top">
+      <label className="field"><span>Адрес MCP</span><input aria-label="Адрес MCP" readOnly value={address} /></label>
+      <button className="btn" type="button" onClick={() => void copy(address, "Адрес MCP скопирован.")}>Скопировать адрес</button>
+    </div>}
     {connection && <>
-      <label className="herder-settings-field"><span>Адрес MCP</span><input className="herder-settings-input" aria-label="Адрес MCP" readOnly value={connection.url} /></label>
-      <div className="herder-settings-actions"><button className="herder-settings-button" type="button" onClick={() => void copy(connection.url, "Адрес MCP скопирован.")}>Скопировать адрес</button></div>
       {connection.enabled === false && <p role="status">HTTP MCP на этом узле не включён. Выдача токенов недоступна.</p>}
+      <details><summary>Подробности</summary>
       <form onSubmit={event => void issue(event)}>
         <label className="herder-settings-field"><span>Название подключения</span><input className="herder-settings-input" aria-label="Название MCP-подключения" value={name} maxLength={64} onChange={event => setName(event.target.value)} /></label>
         <button className="primary-button" type="submit" disabled={busy || unknownIssue || !name.trim() || connection.enabled === false}>{busy ? "Обрабатываю…" : "Создать токен"}</button>
@@ -124,8 +127,8 @@ export function McpConnectionSection(): React.ReactElement {
         {record.revokedAt ? "Отозван" : <button type="button" className="quiet-button" disabled={busy} aria-label={`Отозвать токен ${record.name}`} onClick={() => void revoke(record)}>Отозвать</button>}
       </li>)}</ul>}
       <small>Отзыв запрещает новые запросы; уже отправленные команды сессиям не отменяются.</small>
+      </details>
     </>}
-    {edge && <p role="status">MCP на этом адресе подключается через OAuth: клиент сам откроет вход владельца по адресу MCP. Отдельные токены здесь не выдаются.</p>}
     {notice && <p role="status">{notice}</p>}
     {error && <p className="autopilot-error" role="alert">{error}</p>}
     {!edge && <div className="herder-settings-actions"><button type="button" className="herder-settings-button" disabled={busy} onClick={async () => {

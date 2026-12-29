@@ -16,9 +16,11 @@ pub(super) struct Store {
 impl Store {
     pub fn open(cache: &Path) -> io::Result<Self> {
         let path = cache.join(FILE);
+        private(&path)?;
         let db = connect(&path).or_else(|_| {
             // Our own copy of what the harnesses keep: a broken one is counted anew.
             fs::remove_file(&path)?;
+            private(&path)?;
             connect(&path).map_err(io::Error::other)
         })?;
         Ok(Self { db, waiting: 0 })
@@ -62,6 +64,17 @@ impl Store {
         let _ = self.commit();
         let _ = self.db.execute("DELETE FROM session WHERE last_ms IS NULL OR last_ms<?1", [oldest_ms]);
     }
+}
+
+/// The names of the files agents worked on are for the owner of the account only.
+/// The journal files of SQLite take the mode of the database.
+fn private(path: &Path) -> io::Result<()> {
+    let file = fs::File::options().create(true).append(true).open(path)?;
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    #[cfg(not(unix))]
+    drop(file);
+    Ok(())
 }
 
 fn connect(path: &Path) -> rusqlite::Result<Connection> {

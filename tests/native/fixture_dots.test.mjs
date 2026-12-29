@@ -93,6 +93,20 @@ test("Dot history uses the observed before query and preserves only validation e
 });
 
 
+test("a reply slice is bound to the room and full root even without the root row", async () => {
+  const rust = await readFile(new URL("../../crates/herder/src/adapters/chatgpt/native/dots_page.rs", import.meta.url), "utf8");
+  const operation = new Function("window", "return " + rust.slice(rust.indexOf('r#"') + 3, rust.lastIndexOf('"#')))({});
+  const root = DOT_ROOM + '~' + 'a'.repeat(32) + '~CalpicoMessage~Sentinel_' + 'b'.repeat(32);
+  const opts = {op:'dotRead', scope:'reply-slice', tbo:DOT_TBO, replyRoot:root};
+  const context = {sameAccount:async()=>true, fail:reason=>{throw Error(reason)}, get:async path => {
+    if (path === '/backend-api/tbo/' + DOT_TBO) return {id:DOT_TBO, messaging_room_id:DOT_ROOM};
+    assert.equal(path, `/backend-api/messaging/rooms/${DOT_ROOM}/messages?limit=20&reply_root_message_id=${encodeURIComponent(root)}`);
+    return {items:[{id:'unrelated'}, {id:'other',reply_root_message_id:root+'x'}, {id:'answer',reply_root_message_id:root}]};
+  }};
+  assert.deepEqual((await operation(opts,context)).page.items.map(m=>m.id), ['answer']);
+  await assert.rejects(operation({...opts,replyRoot:'another~'+root},context), /identity/);
+});
+
 test("the fake HTTP room supplies two ascending pages with null cursor fields", async () => {
   const dots = createDots(true, () => "synthetic-account");
   const server = createServer(async (request,response) => {

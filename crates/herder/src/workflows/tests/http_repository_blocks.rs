@@ -163,7 +163,7 @@ fn repository_replaces_definitions_atomically_and_reopens() {
         triggers: None,
         revision: 0,
         updated_at_ms: 0,
-        builtin: false,
+        builtin: false, keep_days: None, used_at_ms: None,
     };
     let definition = repository.save(definition).unwrap();
     assert_eq!(repository.get("pong").unwrap(), Some(definition.clone()));
@@ -187,7 +187,7 @@ fn repository_rejects_javascript_parse_errors_before_persisting() {
         triggers: None,
         revision: 0,
         updated_at_ms: 0,
-        builtin: false,
+        builtin: false, keep_days: None, used_at_ms: None,
     });
     assert!(result.is_err());
     assert!(
@@ -214,7 +214,7 @@ fn workflow_save_serializes_independent_repository_handles() {
                     triggers: None,
                     revision: 0,
                     updated_at_ms: 0,
-                    builtin: false,
+                    builtin: false, keep_days: None, used_at_ms: None,
                 });
                 saved.send(result).unwrap();
             });

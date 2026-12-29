@@ -1,6 +1,9 @@
 use super::super::{MISSING_ANSWER, stop_receipt};
 use super::*;
 
+#[path = "text_run_tests.rs"]
+mod text_run_tests;
+
 #[test]
 fn autopilot_leader_expiry_at_progress_boundary() {
     let h = history();

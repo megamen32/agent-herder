@@ -81,7 +81,7 @@ impl PageConnection {
         }
     }
 
-    pub(in crate::adapters::browser) async fn list_targets(
+    pub(crate) async fn list_targets(
         &mut self,
     ) -> Result<Vec<CdpTargetInfo>, CdpError> {
         match self {

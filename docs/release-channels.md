@@ -32,6 +32,16 @@ git fetch origin && git tag v0.3.0 origin/main && git push origin v0.3.0
 
 Готовые сборки есть для Linux x86_64 (glibc 2.35 и новее).
 
+Пока нет первого стабильного тега, используйте опубликованный канал dev (тот же проверенный архив из CI, без сборки на вашей машине):
+
+```sh
+curl -fsSL https://github.com/megamen32/agent-herder/releases/download/dev/install.sh | sh -s -- --channel dev
+```
+
+В версиях с поддержкой `--start-local` добавьте этот флаг к той же команде, если на личной машине установлены Python 3 и Codex CLI. Она запускает новый локальный кабинет только на 127.0.0.1:18787 (можно задать `AGENT_HERDER_LOCAL_PORT`), проверяет /health и оставляет процесс на переднем плане. Состояние хранится в `AGENT_HERDER_HOME/local`, вне каталогов releases. Первый вход в Codex выполняется самим владельцем по напечатанной команде. Не включайте такой локальный режим на многопользовательских машинах: локальные процессы имеют доступ владельца.
+
+После публикации стабильного тега:
+
 ```sh
 curl -fsSL https://github.com/megamen32/agent-herder/releases/latest/download/install.sh | sh
 ```

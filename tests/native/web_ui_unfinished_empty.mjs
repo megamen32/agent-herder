@@ -20,11 +20,15 @@ try {
         if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path.join(root,url.pathname)});
         if(method!=='GET'){writes.push([method,url.pathname]);return route.abort();}
         if(url.pathname==='/api/unfinished'){reads.push(url.pathname);return route.fulfill({json:{items,degraded,readAtMs:1}});}
-        if(url.pathname==='/api/shared-tasks')return route.fulfill({json:{tasks:[],failed:[]}});
+        if(url.pathname==='/api/progress'){const asked=url.searchParams.get('tool');return route.fulfill({json:{isError:false,structuredContent:asked==='goal_list'?{tasks:[{topic:'t',id:'synthetic-item',text:'Goal: x',state:'open',size:'S'}],topics:['t']}:{runs:[]}}});}
         return route.abort();
       });
       await page.goto(origin+'/?page=unfinished');
-      await page.getByRole('heading',{name:'Начато, но не закончено'}).waitFor();
+      // The board stands inside the ordinary screen: the navigation stays and the board answers.
+      await page.getByRole('navigation',{name:'Основная навигация'}).waitFor();
+      await page.frameLocator('iframe[title="Общий список дел"]').getByText('0 дел в работе, 1 в очереди').waitFor();
+      assert.deepEqual(reads,[]);
+      await page.getByText('Начатые и брошенные сессии').click();
       await page.getByRole('group',{name:'Харнесс'}).waitFor();
       if(items.length){await page.getByRole('link',{name:'Synthetic retained task'}).waitFor();await page.getByRole('button',{name:/Codex/}).click();}
       observed.push({label,absolute:await page.getByText('Незаконченной работы не нашлось.',{exact:true}).count(),qualified:await page.getByText('В прочитанных данных незаконченной работы не нашлось.',{exact:true}).count(),degraded:await page.locator('.unfinished-degraded').count(),row:await page.getByRole('link',{name:'Synthetic retained task'}).count(),reads,writes});

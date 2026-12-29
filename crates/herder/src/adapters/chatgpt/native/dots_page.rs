@@ -21,6 +21,15 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
     return memo.list.data;
   }
   if (!validTbo(request.tbo)) fail('invalid');
+  const replies = async (room, root) => {
+    if (!root.startsWith(room + '~')) fail('identity');
+    const path = '/backend-api/messaging/rooms/' + room + '/messages?limit=20&reply_root_message_id=' + encodeURIComponent(root);
+    window[Symbol.for('agent-herder.chatgpt.read-cache')]?.entries.delete(path);
+    const page = await get(path);
+    if (!await sameAccount()) fail('account');
+    if (!Array.isArray(page?.items)) fail('invalid');
+    return {...page, items:page.items.filter(m => m?.id === root || m?.reply_root_message_id === root)};
+  };
   if (request.op === 'dotRead') {
     let doc = memo.docs.get(request.tbo);
     // Older page-script memos did not keep the document's own native id.
@@ -46,10 +55,10 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
       return {file};
     }) : null;
     if (!request.history) {
-      const page = await get(path);
+      const page = request.replyRoot ? await replies(doc.messaging_room_id, request.replyRoot) : await get(path);
       if (!await sameAccount()) fail('account');
       const items = Array.isArray(page?.items) ? page.items.map(item => ({
-        id: item?.id, account_user_id: item?.account_user_id, content: {text: item?.content?.text,
+        id: item?.id, reply_root_message_id: item?.reply_root_message_id, account_user_id: item?.account_user_id, content: {text: item?.content?.text,
           ...(item?.deleted_at == null && object(item?.content) && Object.hasOwn(item.content, 'attachments') ?
             {attachments: attachmentMetadata(item.content.attachments)} : {})},
         created_at: item?.created_at, deleted_at: item?.deleted_at ?? null,
@@ -73,6 +82,7 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
       if (!object(item)) return null;
       const row = {id: scalar(item.id), deleted_at: scalar(item.deleted_at ?? null)};
       if (row.deleted_at !== null) return row; // never export deleted content
+      row.reply_root_message_id = scalar(item.reply_root_message_id);
       row.account_user_id = scalar(item.account_user_id);
       row.created_at = scalar(item.created_at);
       row.content = null;
@@ -99,9 +109,16 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
   const closer = () => labelled('Close replies', 'Закрыть ветку ответов', 'Закрыть ответы')[0];
   // Told by what it holds, not by the name of its close button: that differs between languages, and a task that is not
   // seen open would take a message meant for the room.
-  const opened = () => Array.from(document.querySelectorAll('[role="dialog"][aria-label]'))
+  const chain = () => document.querySelectorAll('[data-role="reply-chain-scroll"]')[0];
+  const rootOf = log => log?.querySelector('article[data-message-id]')?.dataset.messageId;
+  const opened = () => chain()?.closest('[role="dialog"]') || Array.from(document.querySelectorAll('[role="dialog"][aria-label]'))
     .find(dialog => dialog.querySelector('article.message-row, [contenteditable="true"][role="textbox"]'));
-  const wanted = element => { const task = opened(); return request.task ? !!task?.contains(element) : !task?.contains(element); };
+  const wanted = element => {
+    if (request.root) return !!closer() && rootOf(chain()) === request.root &&
+      (element.matches('article') ? chain().contains(element) : chain().closest('[role="dialog"]')?.contains(element));
+    const task = opened();
+    return request.task ? !!task?.contains(element) : !task && !closer();
+  };
   // One operation ends well before the 20 s its caller waits for it (what it opened is closed after that).
   const last = performance.now() + 14000;
   const until = async (test, ms, end = Math.min(performance.now() + ms, last)) => {
@@ -122,6 +139,36 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
   const editors = () => Array.from(document.querySelectorAll('[contenteditable="true"][role="textbox"]')).filter(visible).filter(wanted);
   const sends = () => Array.from(document.querySelectorAll('button[aria-label="Send"],button[aria-label="Отправить"]')).filter(visible).filter(wanted);
   if (request.op === 'dotTaskClose') return {closed: await closeTask()};
+  if (request.op === 'dotTasks' && request.topic?.includes('~CalpicoMessage~')) {
+    if (!await closeTask()) return {task:null};
+    const root = request.topic;
+    const articles = () => Array.from(document.querySelectorAll('article[data-message-id]'));
+    const direct = () => articles().find(row => row.dataset.messageId === root)?.querySelector('button[data-action="reply"]');
+    let button = direct();
+    if (!button) {
+      // Пэт: later replies have an Open activity button; scrolling to the top loads another before page.
+      const scroll = await until(() => document.querySelector('[data-role="messages-scroll"]'), 3000);
+      if (!scroll) return {task:null};
+      const room = memo.docs.get(request.tbo)?.messaging_room_id ?? (await get('/backend-api/tbo/' + request.tbo))?.messaging_room_id;
+      const ids = new Set((await replies(room, root)).items.map(m => m.id));
+      const find = () => direct() || articles().find(row => ids.has(row.dataset.messageId) && row.querySelector('button.reply-chain-reference'))?.querySelector('button.reply-chain-reference');
+      const end = Math.min(last - 3000, performance.now() + 7000);
+      while (!(button = find()) && performance.now() < end) {
+        const first = articles()[0]?.dataset.messageId;
+        scroll.scrollTop = 0;
+        scroll.dispatchEvent(new Event('scroll'));
+        if (!await until(() => find() || articles()[0]?.dataset.messageId !== first, 0, Math.min(end, performance.now()+2000))) break;
+      }
+    }
+    if (!button) return {task:null};
+    button.click();
+    request.task = true;
+    request.root = root;
+    const ready = await until(() => editors().length === 1 && rows()[0]?.id === root, 5000);
+    const task = ready ? {rows:rows()} : null;
+    if (!ready || !request.keep) await closeTask();
+    return {task};
+  }
   if (request.op === 'dotTasks') {
     // The page loads the tasks itself when its Summary panel opens, and a task's transcript when the task is opened
     // there: open them, look at the answers it gets, and close them again. No request of ours.

@@ -8,6 +8,7 @@ use axum::{
 use herder::adapters::activity_statistics::{Places, Progress, Report, empty, refresh, snapshot};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
@@ -26,13 +27,14 @@ struct Statistics {
     run: Arc<Mutex<Run>>,
 }
 
-/// One count at a time: a pass counts all periods.
-#[derive(Clone, Default)]
+/// One count at a time, the shortest period first: a week takes seconds, a quarter may take many minutes.
+#[derive(Default)]
 struct Run {
-    running: bool,
+    /// The periods to count, the one being counted included.
+    waiting: BTreeSet<u32>,
     progress: Option<Progress>,
-    /// When the last count failed and why.
-    failed: Option<(i64, String)>,
+    /// When the last count of a period failed and why.
+    failed: BTreeMap<u32, (i64, String)>,
 }
 
 #[derive(Deserialize)]
@@ -53,11 +55,11 @@ struct Answer {
     refresh_error: Option<String>,
 }
 
-/// Pure: whether this request starts a count.
-fn starts(run: &Run, asked: bool, counted_ms: Option<i64>, now_ms: i64) -> bool {
+/// Pure: whether this request asks for a new count of the period.
+fn starts(run: &Run, days: u32, asked: bool, counted_ms: Option<i64>, now_ms: i64) -> bool {
     let stale = counted_ms.is_none_or(|at| now_ms - at >= FRESH_MS);
-    let rested = run.failed.as_ref().is_none_or(|(at, _)| now_ms - at >= RETRY_MS);
-    !run.running && (asked || (stale && rested))
+    let rested = run.failed.get(&days).is_none_or(|(at, _)| now_ms - at >= RETRY_MS);
+    !run.waiting.contains(&days) && (asked || (stale && rested))
 }
 
 fn lock(run: &Mutex<Run>) -> MutexGuard<'_, Run> {
@@ -77,31 +79,41 @@ async fn stats(State(own): State<Statistics>, Query(window): Query<Window>) -> J
         .and_then(|report| chrono::DateTime::parse_from_rfc3339(&report.generated_at).ok())
         .map(|at| at.timestamp_millis());
     let now_ms = now_ms();
-    let run = {
-        let mut run = lock(&own.run);
-        if starts(&run, window.refresh.as_deref() == Some("1"), counted_ms, now_ms) {
-            *run = Run { running: true, ..Run::default() };
-            tokio::spawn(count(own.clone(), days, now_ms));
+    let mut run = lock(&own.run);
+    if starts(&run, days, window.refresh.as_deref() == Some("1"), counted_ms, now_ms) {
+        run.failed.remove(&days);
+        if run.waiting.is_empty() {
+            tokio::spawn(count(own.clone()));
         }
-        run.clone()
-    };
+        run.waiting.insert(days);
+    }
+    let refreshing = run.waiting.contains(&days);
     Json(Answer {
         report: counted.unwrap_or_else(|| empty(days, now_ms)),
-        refreshing: run.running,
-        progress: run.progress,
-        refresh_error: run.failed.map(|(_, why)| why),
+        refreshing,
+        progress: run.progress.filter(|_| refreshing),
+        refresh_error: run.failed.get(&days).map(|(_, why)| why.clone()),
     })
 }
 
-async fn count(own: Statistics, days: u32, now: i64) {
-    let (places, run) = (own.places.clone(), own.run.clone());
-    let done = tokio::task::spawn_blocking(move || refresh(&places, days, now, &|progress| lock(&run).progress = Some(progress))).await;
-    let failed = match done {
-        Ok(Ok(())) => None,
-        Ok(Err(why)) => Some(why.to_string()),
-        Err(_) => Some("расчёт прервался".to_owned()),
-    };
-    *lock(&own.run) = Run { failed: failed.map(|why| (now_ms(), why)), ..Run::default() };
+async fn count(own: Statistics) {
+    loop {
+        let Some(days) = lock(&own.run).waiting.first().copied() else { return };
+        let (places, run) = (own.places.clone(), own.run.clone());
+        let done = tokio::task::spawn_blocking(move || refresh(&places, days, now_ms(), &|progress| lock(&run).progress = Some(progress))).await;
+        let failed = match done {
+            Ok(Ok(())) => None,
+            Ok(Err(why)) => Some(why.to_string()),
+            Err(_) => Some("расчёт прервался".to_owned()),
+        };
+        let mut run = lock(&own.run);
+        run.progress = None;
+        run.failed.extend(failed.map(|why| (days, (now_ms(), why))));
+        run.waiting.remove(&days);
+        if run.waiting.is_empty() {
+            return;
+        }
+    }
 }
 
 pub(super) fn router(home: PathBuf) -> Router {

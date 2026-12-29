@@ -1,9 +1,52 @@
 import { readFileSync } from "node:fs";
 import React from "react";
+import { processTitle, runReason, scenarioRows, scheduleText, lifetime, stepTitle, descriptionOf } from '../src/web-ui/workflow-screen.js';
+it('opens the archive on demand and restores permanently at the listed revision', async () => {
+  const calls: string[] = [];
+  const client = createWorkflowClient(async(path,init)=>{
+    calls.push(`${init?.method ?? 'GET'} ${path}`);
+    if (init?.method==='PATCH') expect(JSON.parse(String(init.body))).toEqual({keepDays:0,expectedRevision:7});
+    return Response.json({workflows:[{name:'review',revision:7,kind:'temporary',expires_at_ms:1,used_at_ms:3,updated_at_ms:1}],archived:1,automations:[],runs:[]});
+  });
+  const list = await client.list();
+  expect(list.archived).toBe(1);
+  expect(calls).not.toContain('GET /api/workflows?archived=true');
+  const archive = await client.archive!();
+  expect(archive[0]).toMatchObject({kind:'temporary',expires:1,usedAt:3});
+  const html = renderToStaticMarkup(<WorkflowWorkspace initialSection="definitions" overview={list} archive={archive}/>);
+  expect(html).toContain('<details><summary>Архив · 1');
+  expect(html).toContain('Оставить насовсем');
+  expect(html).toContain('Вернуть');
+  expect(html).not.toContain('1970');
+  await client.keep!(archive[0]);
+  expect(calls.slice(-2)).toEqual(['GET /api/workflows?archived=true','PATCH /api/workflows/review']);
+});
+it('shows a pending pause as work, questions separately and failures before successes', async () => {
+  const runs = ['waiting','waiting','completed','failed'].map((state,i)=>({state,id:String(i),created_at_ms:1000,updated_at_ms:2000,metadata:{workflow:`item${i}`,pending:[{kind:i?'agent.ask':'sleep'}]}}));
+  const client = createWorkflowClient(async()=>Response.json({workflows:[],automations:[],runs,graph:{nodes:[]},state:[]}));
+  const html = renderToStaticMarkup(<WorkflowWorkspace overview={await client.list()}/>);
+  expect(html.indexOf('Пауза')).toBeGreaterThan(0);
+  expect(html.indexOf('Пауза')).toBeLessThan(html.indexOf('Ждут ответа'));
+  expect(html.indexOf('Вопрос агенту')).toBeGreaterThan(html.indexOf('Ждут ответа'));
+  expect(html.indexOf('item3')).toBeLessThan(html.indexOf('item2'));
+});
+it('explains runs and orders searchable scenarios by manual use', () => {
+  expect(processTitle('acceptance-064860f9')).toBe('Проверка запуска');
+  expect(runReason('Error: native execution arguments exceed or violate trusted policy')).toContain('параметры');
+  expect(scheduleText('*/20 * * * *')).toBe('Каждые 20 мин');
+  expect(stepTitle('agent.ask')).toBe('Вопрос агенту');
+  expect(stepTitle('service_call_22', 'agent')).toBe('Работа агента');
+  expect(stepTitle('Review changes', 'phase')).toBe('Review changes');
+  expect(descriptionOf('// Первое. Второе.')).toBe('Первое.');
+  expect(lifetime(1)).toBe('Временный');
+  expect(scenarioRows([{name:'other'}, {name:'merge-green',usedAt:2},{name:'hand-out',usedAt:3}], '').map(x=>x.name)).toEqual(['hand-out','merge-green','other']);
+  expect(scenarioRows([{name:'hand-out'}], 'задач')).toHaveLength(1);
+});
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import {
   createWorkflowClient,
+  workflowReadRetryDelay,
   type WorkflowDefinition,
   type WorkflowOverview,
 } from "../src/web-ui/workflow-api.js";
@@ -12,7 +55,7 @@ import { sessionKeyFromHash } from "../src/web-ui/session-list.js";
 import {
   WorkflowInspection,
   WorkflowWorkspace,
-  cancellableWorkflowRun, projectWorkflowCancel, settleWorkflowCancels,
+  cancellableWorkflowRun, mergeWorkflowOverview, projectWorkflowCancel, settleWorkflowCancels, workflowBlockMessage,
 } from "../src/web-ui/workflow-screen.js";
 
 const definition: WorkflowDefinition = {
@@ -86,6 +129,37 @@ const overview: WorkflowOverview = {
   }],
 };
 
+describe("workflow busy read retry", () => {
+  it("decides the retry delay only for node_busy and stops after three tries", () => {
+    const busy = Object.assign(new Error("Сервер занят"), { code: "node_busy" });
+    expect([0, 1, 2, 3, -1].map((attempt) => workflowReadRetryDelay(busy, attempt))).toEqual([500, 1000, 2000, undefined, undefined]);
+    expect(workflowReadRetryDelay(new Error("other"), 0)).toBeUndefined();
+    expect(workflowReadRetryDelay(undefined, 0)).toBeUndefined();
+  });
+  it("never repeats a write refused as node_busy", async () => {
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls++;
+      return new Response(JSON.stringify({ error: "node_busy", admissionUnknown: false }), { status: 409 });
+    };
+    await expect(createWorkflowClient(fetchImpl).run("review", {}, "attempt-key")).rejects.toThrow("Сервер занят");
+    expect(calls).toBe(1);
+  });
+  it("shows loading and final failure only for the missing block", () => {
+    expect(workflowBlockMessage({ definitions: "loading" }, "definitions", false)).toBe("Список ещё загружается");
+    expect(workflowBlockMessage({ definitions: "failed" }, "definitions", false)).toBe("Не удалось загрузить, повторим сами");
+    expect(workflowBlockMessage({ definitions: "failed" }, "definitions", true)).toBe("");
+    expect(workflowBlockMessage({ definitions: "ready" }, "definitions", false)).toBe("");
+    expect(workflowBlockMessage(undefined, "runs", false)).toBe("");
+    const partial = { definitions: [], automations: [], executions: [], activeRuns: [], listStatus: { definitions: "failed" as const } };
+    const previous = { ...overview, listStatus: { definitions: "ready" as const } };
+    expect(mergeWorkflowOverview(previous, partial).definitions).toEqual(overview.definitions);
+    const markup = renderToStaticMarkup(<WorkflowWorkspace overview={{ ...overview, automations: [], listStatus: { definitions: "ready", automations: "failed", runs: "ready" } }} initialSection="automations" />);
+    expect(markup).toContain("Не удалось загрузить, повторим сами");
+    expect(markup).not.toContain("Автоматизаций нет");
+  });
+});
+
 describe("workflow API contract", () => {
   it.each([".", ".."])("keeps overview and graph when the selected workflow %s has no REST state path", async (name) => {
     const calls: string[] = [];
@@ -125,10 +199,10 @@ describe("workflow API contract", () => {
 
   it("exposes workflow sections as native navigation buttons, not incomplete tabs", () => {
     const markup = renderToStaticMarkup(<WorkflowWorkspace overview={overview} initialSection="definitions" />);
-    expect(markup).toContain('<nav class="workflow-tabs" aria-label="Разделы workflows">');
+    expect(markup).toContain('<nav class="tabs" aria-label="Разделы процессов">');
     expect(markup).not.toContain('role="tab');
     expect(markup).toContain('aria-current="page"');
-    expect(markup.match(/<button type="button" aria-current=/g)).toHaveLength(4);
+    expect(markup.split("</nav>")[0].match(/<button type="button"/g)).toHaveLength(3);
   });
   it.each(["executions", "active"] as const)("offers inspection retry on %s", (section) => {
     const execution = { ...overview.activeRuns[0], inspectionErrors: { graph: "graph unavailable" } };
@@ -168,8 +242,8 @@ describe("workflow API contract", () => {
     expect(renderToStaticMarkup(<WorkflowWorkspace overview={result} />)).not.toContain("undefined");
   });
   it("disables saving an orphaned draft after deletion", () => {
-    const markup = renderToStaticMarkup(<WorkflowWorkspace overview={overview} draftName="deleted" draftSource="old" />);
-    expect(markup).toMatch(/<button[^>]*disabled=""[^>]*>Сохранить/);
+    const markup = renderToStaticMarkup(<WorkflowWorkspace overview={overview} initialSection="definitions" draftName="deleted" draftSource="old" />);
+    expect(markup).not.toContain(">Сохранить</button>");
   });
   it.each(["graph", "state"])("keeps overview and the other inspection data when %s fails", async (failed) => {
     const fetchImpl: typeof fetch = async (input) => {
@@ -367,10 +441,10 @@ describe("workflow code and inspection", () => {
 
   it("keeps TypeScript as the only editor and separates definitions, automations, executions, and active runs", () => {
     const html = renderToStaticMarkup(<WorkflowWorkspace overview={overview} definition={definition} />);
-    expect(html).toContain("TypeScript — единственный редактор");
-    expect(html).toContain('aria-label="Код workflow на TypeScript"');
-    expect(html).toContain("Определения");
-    expect(html).toContain("Автоматизации");
+    expect(html).not.toContain("TypeScript — единственный редактор");
+    expect(html).not.toContain('aria-label="Код workflow на TypeScript"');
+    expect(html).toContain("Сценарии");
+    expect(html).toContain("Запускаются сами");
     expect(html).toContain("История запусков");
     expect(html).toContain("Активные запуски");
     expect(html).not.toContain("contenteditable");
@@ -416,7 +490,6 @@ describe("workflow code and inspection", () => {
     const source = readFileSync(new URL("../src/web-ui/workflow-screen.tsx", import.meta.url), "utf8");
     const css = readFileSync(new URL("../src/web-ui/workflow-screen.css", import.meta.url), "utf8");
     const main = readFileSync(new URL("../src/web-ui/main.tsx", import.meta.url), "utf8");
-    const navigation = readFileSync(new URL("../src/web-ui/codex-navigation.tsx", import.meta.url), "utf8");
     expect(source).toContain('role="status"');
     expect(source).toContain('role="alert"');
     expect(source).toContain('readOverview(selectedExecution?.id)');
@@ -425,30 +498,23 @@ describe("workflow code and inspection", () => {
     expect(source).toContain('await client.getDefinition(saved.name)');
     expect(source).toContain('selectionVersion.current += 1');
     expect(source).toContain('setDraftName(""); setDraftSource("")');
-    expect(readFileSync(new URL('../src/web-ui/workspace.css', import.meta.url), 'utf8')).toContain('.nav-item-chat,.nav-item-new,.nav-item-search,.nav-item-jobs,.nav-item-workflows,.nav-item-menu');
     const refresh = source.slice(source.indexOf('const timer = window.setInterval'), source.indexOf('const operate ='));
     expect(refresh).not.toContain('setDraftSource');
     expect(refresh).not.toContain('setDefinition');
-    expect(renderToStaticMarkup(<WorkflowWorkspace overview={{ ...overview, definitions: [] }} />)).toContain("Нет сохранённых сценариев");
+    expect(renderToStaticMarkup(<WorkflowWorkspace overview={{ ...overview, definitions: [] }} initialSection="definitions" />)).toContain("Сценариев не найдено");
     expect(css).toContain("@media (max-width: 720px)");
     expect(css).toContain("grid-template-columns: 1fr");
     expect(css).toContain(":focus-visible");
     expect(css).toContain("prefers-reduced-motion: reduce");
-    expect(main).toContain("{showWorkflows && <WorkflowScreen />}");
-    expect(navigation).toContain('label: "Рабочие процессы"');
-    const workspaceCss = readFileSync(new URL("../src/web-ui/workspace.css", import.meta.url), "utf8");
-    const mobile = workspaceCss.slice(workspaceCss.lastIndexOf("@media(max-width:900px)"));
-    const domOrder = ["jobs", "workflows", "menu"].sort((a, b) =>
-      navigation.indexOf('id: "' + a + '"') - navigation.indexOf('id: "' + b + '"'));
-    const order = (id: string) => Number(mobile.match(new RegExp("\\.nav-item-" + id + "\\s*\\{[^}]*order:\\s*(\\d+)"))?.[1] ?? 0);
-    expect([...domOrder].sort((a, b) => order(a) - order(b))).toEqual(domOrder);
   });
 });
 
 describe("workflow first-screen layout", () => {
   it("uses a compact picker and puts the declared diagram ahead of code and run details", () => {
-    const html = renderToStaticMarkup(<WorkflowWorkspace overview={overview} definition={definition} selectedExecution={overview.executions[0]} />);
+    const html = renderToStaticMarkup(<WorkflowWorkspace overview={overview} definition={definition} initialSection="definitions" selectedExecution={overview.executions[0]} />);
     expect(html).toContain('<select');
+    expect(html.indexOf('<summary>Подробности')).toBeGreaterThan(html.indexOf('Шаги'));
+    expect(html.indexOf('<select')).toBeGreaterThan(html.indexOf('<summary>Подробности'));
     expect(html.indexOf('aria-label="Схема workflow"')).toBeGreaterThan(0);
     expect(html.indexOf('aria-label="Схема workflow"')).toBeLessThan(html.indexOf('aria-label="Код workflow на TypeScript"'));
     expect(html.indexOf('Трасса и состояние запуска')).toBeGreaterThan(html.indexOf('aria-label="Код workflow на TypeScript"'));

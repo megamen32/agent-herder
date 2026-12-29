@@ -1,3 +1,4 @@
+import { PageFrame } from "../codex-navigation.js";
 import React from "react";
 
 import { ProjectsSettings } from "../projects-settings.js";
@@ -20,7 +21,7 @@ import { HooksSection } from "../hooks-section.js";
 import { HooksRuntimeSwitch } from "../hooks-runtime-switch.js";
 import { ConnectionsSection } from "./connections-section.js";
 import { McpConnectionSection } from "./mcp-connection-section.js";
-import { IndexingSection } from "./indexing-section.js";
+import { DeepSeekPace, IndexingSection } from "./indexing-section.js";
 import { RuntimeSection } from "./runtime-section.js";
 import { LessonsSection, WorkerModelsSection } from "./worker-models.js";
 import { HarnessRuntimeSection } from "./harness-runtime-section.js";
@@ -93,65 +94,39 @@ export function SettingsScreen({
   onOpenLaunchSettings: () => void;
   onOpenAutomationSettings: (section: "autopilot" | "autocontinue" | "launch-policy") => void;
 }): React.ReactElement {
+  const [connecting, setConnecting] = React.useState(false);
+  React.useEffect(() => { if (tab !== "settings") setConnecting(false); }, [tab]);
+  const current = connecting && tab === "settings" ? "connection" : tab;
   return (
-    <section className="herder-settings-page" aria-label="Настройки herder">
-      <header className="herder-settings-header">
-        <div>
-          <h1>{tab === "projects" ? "Проекты" : tab === "hooks" ? "Хуки" : tab === "harnesses" ? "Харнессы" : "Настройки BezHarness"}</h1>
-          <p>{tab === "projects" ? "Среды, разрешённые модели и маршруты запуска для каждого проекта." : tab === "hooks" ? "Подключение событий агентских сред к BezHarness." : tab === "harnesses" ? "Настройки каждого харнесса: запросы к сайтам (пуллинг), опрос диалогов ChatGPT, прогрев истории и хуки." : "Настройки BezHarness: значения, применение, журнал изменений и откат."}</p>
-        </div>
-        <div className="herder-settings-tabs" role="tablist" aria-label="Разделы настроек">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "settings"}
-            className={tab === "settings" ? "herder-settings-tab herder-settings-tab-active" : "herder-settings-tab"}
-            onClick={() => onTabChange("settings")}
-          >
-            Настройки
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "harnesses"}
-            className={tab === "harnesses" ? "herder-settings-tab herder-settings-tab-active" : "herder-settings-tab"}
-            onClick={() => onTabChange("harnesses")}
-          >
-            Харнессы
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "projects"}
-            className={tab === "projects" ? "herder-settings-tab herder-settings-tab-active" : "herder-settings-tab"}
-            onClick={() => onTabChange("projects")}
-          >
-            Модели проекта
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "hooks"}
-            className={tab === "hooks" ? "herder-settings-tab herder-settings-tab-active" : "herder-settings-tab"}
-            onClick={() => onTabChange("hooks")}
-          >
-            Хуки
-          </button>
-        </div>
-      </header>
+    <PageFrame section={tab === "projects" ? "projects" : "settings"}>
+    <section className="herder-settings-page" aria-label="Настройки">
+      <div className="tabs" role="tablist" aria-label="Разделы настроек">
+        {([['settings', 'Раздача дел'], ['harnesses', 'Среды'], ['hooks', 'События'], ['connection', 'Подключение'], ['projects', 'Модели проекта']] as const).map(([key, label]) =>
+          <button key={key} type="button" role="tab" aria-selected={current === key} onClick={() => {
+            setConnecting(key === 'connection');
+            onTabChange(key === 'connection' ? 'settings' : key);
+          }}>{label}</button>)}
+      </div>
       <div className="herder-settings-panel" role="tabpanel">
-        {tab === "harnesses" && <HarnessRuntimeSection />}
-        {tab === "settings" && <McpConnectionSection />}
-        {tab === "settings" && <><WorkerModelsSection /><LessonsSection /></>}
-        {tab === "settings" && <IndexingSection />}
-        {tab === "settings" && <section aria-label="Автоматизация" className="settings-automation-links"><h2>Автоматизация</h2><p>Управление автопилотом, продолжением работы и запуском новых сессий. Каждая группа настроек — отдельная страница со своей ссылкой.</p><ul className="settings-link-list"><li><a href="?page=autopilot">Автопилот <small>?page=autopilot</small></a></li><li><a href="?page=autocontinue">Автопродолжение <small>?page=autocontinue</small></a></li><li><a href="?page=launch-policy">Запуск сессий <small>?page=launch-policy</small></a></li></ul></section>}
-        {tab === "settings"
-          ? <HerderSettings onOpenLaunchSettings={onOpenLaunchSettings} />
-          : tab === "projects"
-            ? <ProjectsSettings onOpenLaunchSettings={onOpenLaunchSettings} />
-            : <HooksSection />}
+        {current === 'harnesses' && <HarnessRuntimeSection />}
+        {current === 'connection' && <McpConnectionSection />}
+        {current === 'hooks' && <><HooksRuntimeSwitch /><HooksSection /></>}
+        {current === 'projects' && <ProjectsSettings onOpenLaunchSettings={onOpenLaunchSettings} />}
+        {current === 'settings' && <>
+          <WorkerModelsSection />
+          <div className="herder-settings-actions">
+            <a className="btn" href="?page=autopilot">Автопилот</a>
+            <a className="btn" href="?page=autocontinue">Автопродолжение</a>
+            <a className="btn" href="?page=launch-policy">Запуск чатов</a>
+          </div>
+          <details className="card"><summary>Подробности</summary>
+            <LessonsSection /><DeepSeekPace /><IndexingSection />
+            <HerderSettings onOpenLaunchSettings={onOpenLaunchSettings} />
+          </details>
+        </>}
       </div>
     </section>
+    </PageFrame>
   );
 }
 
@@ -276,9 +251,6 @@ export function HerderSettings({ onOpenLaunchSettings }: { onOpenLaunchSettings:
   if (!view) {
     return (
       <div className="herder-settings-content">
-        {/* The general switch of the hooks comes first: it decides whether the
-            herder gets in the way of the work at all. */}
-        <HooksRuntimeSwitch />
         <div className="herder-settings-block">
           {error ? <p className="herder-settings-error" role="alert">{error}</p> : <p className="herder-settings-hint">Читаю настройки…</p>}
         </div>
@@ -288,9 +260,6 @@ export function HerderSettings({ onOpenLaunchSettings }: { onOpenLaunchSettings:
 
   return (
     <div className="herder-settings-content">
-      {/* The general switch of the hooks comes first: it decides whether the
-          herder gets in the way of the work at all. */}
-      <HooksRuntimeSwitch />
       {error ? <p className="herder-settings-error" role="alert">{error}</p> : null}
       {difference ? <p className="herder-settings-notice" role="status">Разница: {difference}</p> : null}
       {notice ? <p className="herder-settings-notice" role="status">{notice}</p> : null}

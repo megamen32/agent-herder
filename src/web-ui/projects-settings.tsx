@@ -39,24 +39,10 @@ import {
   type ModelVerdict,
 } from "./model-status.js";
 import { machineName } from "./fleet/machine-labels.js";
-import { ProjectModelPriorities } from "./project-model-priorities.js";
-
+import { ProjectModelPriorities, chatCountLabel, projectHasOwnRules, projectParallelValue, resetProjectRules, updateProjectParallel, useProjectParallelSettings, type CommonProjectRules } from "./project-model-priorities.js";
+export { chatCountLabel, projectHasOwnRules, projectParallelValue, resetProjectRules, updateProjectParallel, type CommonProjectRules } from "./project-model-priorities.js";
 export { BLOCKED_MODEL_ACTION, hasRestrictedProviderToken } from "./model-status.js";
 export { RESTRICTED_PROJECT_ROOTS } from "./model-status.js";
-
-/**
- * The Projects screen of the panel.
- *
- * The screen shows one collapsed row per project: the human name of the
- * project, the machine it runs on, how many environments and models it has and
- * when it changed last. Everything else lives inside the row, so the list of
- * the projects is readable at a glance instead of a wall of open cards.
- *
- * The facts of the machine and of the freshness come from the fleet of the
- * panel itself: `/api/fleet/hosts` names the machines and `/api/fleet/sessions`
- * says where the sessions of the project run and when they were last active.
- */
-
 /**
  * Merge the edited project routes into a newer document.
  *
@@ -73,7 +59,6 @@ export function mergeProjectRoutes({ base, fresh, draft, kept }: PolicyMergeCont
   const merged: Record<string, ProjectLaunchRoute> = { ...freshRoutes };
   const nextKept: Record<string, ProjectLaunchRoute | undefined> = {};
   const conflicts: string[] = [];
-
   const keys = new Set([...Object.keys(baseRoutes), ...Object.keys(draftRoutes)]);
   for (const key of keys) {
     const baseValue = baseRoutes[key];
@@ -117,22 +102,16 @@ export function mergeProjectRoutes({ base, fresh, draft, kept }: PolicyMergeCont
   }
   return { merged: { ...fresh, projectRoutes: merged }, conflicts, kept: nextKept };
 }
-
 /* ---------- Данные флота: машина и свежесть проекта ---------- */
-
 /** One machine of the fleet as the panel knows it. */
 export type FleetHostFact = { hostId: string; label: string; state: string; reason?: string };
-
 /** One session of the fleet, reduced to the facts a project row needs. */
 export type FleetSessionFact = { hostId: string; launchCwd: string; lastActivity: string; model: string };
-
 /** The state of one machine for one project: did it answer, does it run it. */
 export type ProjectNodeState = { hostId: string; label: string; answered: boolean; applies: boolean };
-
 /** How the state of a project is shown: an icon and a word, never a colour alone. */
 export type ProjectStateTone = "done" | "partial" | "unknown" | "idle";
 export type ProjectStateView = { icon: string; label: string; detail: string; tone: ProjectStateTone };
-
 /** One project of the list with everything the row needs. */
 export type ProjectEntry = {
   project: string;
@@ -144,33 +123,28 @@ export type ProjectEntry = {
   lastActivity: string;
   environmentCount: number;
   modelCount: number;
+  chatCount: number;
   nodeStates: ProjectNodeState[];
 };
-
 /** The order of the list of the projects. */
 export type ProjectSort = "recent" | "machine" | "name";
-
 /** The switcher of the order of the list, as the operator sees it. */
 export const PROJECT_SORT_LABELS: ReadonlyArray<readonly [ProjectSort, string]> = [
   ["recent", "Недавние"],
   ["machine", "По машине"],
   ["name", "По имени"],
 ];
-
 /**
  * The closed projects of the rule of the owner live in the module of the
  * models of the panel, so the panel and the server name the same projects.
  * The guard of the OpenCode integration is the source of truth there, and the
  * panel never touches the guard itself.
  */
-
 /* ---------- Общие мелочи: путь, склонение, время ---------- */
-
 /** The path without its trailing slash. */
 export function normalizePath(value: string): string {
   return value.trim().replace(/\/+$/, "");
 }
-
 /** True when the working directory lies inside the project folder. */
 export function pathInsideProject(project: string, cwd: string): boolean {
   const left = normalizePath(project);
@@ -178,7 +152,6 @@ export function pathInsideProject(project: string, cwd: string): boolean {
   if (!left || !right) return false;
   return right === left || right.startsWith(`${left}/`);
 }
-
 /** The Russian plural of a count: 1 среда, 2 среды, 5 сред. */
 export function plural(count: number, one: string, few: string, many: string): string {
   const mod10 = count % 10;
@@ -187,13 +160,11 @@ export function plural(count: number, one: string, few: string, many: string): s
   if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return few;
   return many;
 }
-
 /** The moment of the last change as a number, so the rows can be sorted. */
 export function activityValue(iso: string): number {
   const time = Date.parse(iso);
   return Number.isFinite(time) ? time : 0;
 }
-
 /** The last change in words: «5 минут назад». */
 export function relativeTime(iso: string, now: number = Date.now()): string {
   const time = Date.parse(iso);
@@ -211,16 +182,13 @@ export function relativeTime(iso: string, now: number = Date.now()): string {
   const years = Math.floor(months / 12);
   return `${years} ${plural(years, "год", "года", "лет")} назад`;
 }
-
 /** The same moment in full, for the tooltip of the row. */
 export function absoluteTime(iso: string): string {
   const time = Date.parse(iso);
   if (!Number.isFinite(time)) return "";
   return new Date(time).toLocaleString("ru-RU");
 }
-
 /* ---------- Имя проекта, поиск, порядок, группировка ---------- */
-
 /** The human name of the project: the first card identifier, else the folder name. */
 export function projectName(project: string, route: ProjectLaunchRoute): string {
   const alias = (route.aliases ?? []).map((item) => item.trim()).filter(Boolean)[0];
@@ -228,7 +196,6 @@ export function projectName(project: string, route: ProjectLaunchRoute): string 
   const segments = normalizePath(project).split("/").filter(Boolean);
   return segments[segments.length - 1] ?? project;
 }
-
 /** The search over the projects: the name, the path and the machine. */
 export function filterProjectEntries(entries: ProjectEntry[], query: string): ProjectEntry[] {
   const needle = query.trim().toLowerCase();
@@ -240,7 +207,6 @@ export function filterProjectEntries(entries: ProjectEntry[], query: string): Pr
     || entry.hostId.toLowerCase().includes(needle)
     || entry.hostLabel.toLowerCase().includes(needle));
 }
-
 /** The order of the list: by the last change, or by the name. */
 export function sortProjectEntries(entries: ProjectEntry[], sort: ProjectSort): ProjectEntry[] {
   const copy = [...entries];
@@ -251,7 +217,6 @@ export function sortProjectEntries(entries: ProjectEntry[], sort: ProjectSort): 
     activityValue(right.lastActivity) - activityValue(left.lastActivity)
     || left.name.localeCompare(right.name, "ru"));
 }
-
 /** The projects grouped by the machine they run on. */
 export function groupProjectEntriesByMachine(entries: ProjectEntry[]): Array<{ hostId: string; label: string; entries: ProjectEntry[] }> {
   const groups = new Map<string, { hostId: string; label: string; entries: ProjectEntry[] }>();
@@ -268,9 +233,7 @@ export function groupProjectEntriesByMachine(entries: ProjectEntry[]): Array<{ h
       - Math.max(...left.entries.map((entry) => activityValue(entry.lastActivity)))
     || left.label.localeCompare(right.label, "ru"));
 }
-
 /* ---------- Список известных папок: мусор убран ---------- */
-
 /** The parts of a path that never belong to a real project of the operator. */
 const JUNK_PATH_PARTS = new Set([
   ".cache", ".codex", ".npm", ".local", ".config", ".cargo", ".rustup", ".bun", ".yarn",
@@ -278,7 +241,6 @@ const JUNK_PATH_PARTS = new Set([
   ".tmp", ".worktrees", "worktrees", "worktree", "tmp", "temp", "Library", ".Trash",
   ".mavis", ".agents", ".claude", ".codex-worktrees",
 ]);
-
 /** True when the path is a real project folder and not a scratch copy of one. */
 export function isRealProjectPath(path: string): boolean {
   const normalized = normalizePath(path);
@@ -289,14 +251,11 @@ export function isRealProjectPath(path: string): boolean {
   if (/^\.lhc-|\.lhc-|\.herder-|snapshot|scratch/i.test(last)) return false;
   return true;
 }
-
 /** The known project folders without the junk of the scratch copies. */
 export function filterKnownProjectPaths(paths: string[]): string[] {
   return paths.filter((path) => isRealProjectPath(path));
 }
-
 /* ---------- Модель: имя, маршрут, проверка ---------- */
-
 const MODEL_PROVIDER_NAMES: Record<string, string> = {
   omniroute: "OmniRoute",
   minimax: "MiniMax",
@@ -731,6 +690,7 @@ export function buildProjectEntries(
       lastActivity: facts[0]?.lastActivity ?? "",
       environmentCount: counts.environments,
       modelCount: counts.modelRules,
+      chatCount: facts.length,
       nodeStates,
     };
   });
@@ -855,6 +815,9 @@ function ProjectModelList({
       {models.length === 0
         ? <li className="projects-model-empty">{allowed ? "Пустой список разрешённых — без ограничений." : "Пустой список запрещённых — запретов нет."}</li>
         : models.map((model) => <li className={`projects-model-item${allowed ? "" : " projects-model-item-denied"}`} key={model}>
+          <input className="projects-rule-switch" type="checkbox" role="switch" checked
+            aria-label="Включить правило модели"
+            disabled={disabled} onChange={() => remove(model)} />
           <span className="projects-model-entry">
             <span className="projects-model-entry-name">{humanListEntry(model)}</span>
             <code className="projects-model-entry-id">{model}</code>
@@ -930,6 +893,7 @@ export function ProjectModelPolicyEditor({
 }: {
   project: string;
   route: ProjectLaunchRoute;
+  commonRoute: CommonProjectRules;
   policy: LaunchPolicy;
   runtimes: LaunchRuntimeOption[];
   modelOptions: Record<string, string[]>;
@@ -1100,6 +1064,12 @@ export function ProjectRoutesEditor({
   refreshedAt,
   disabled,
   onChange,
+  onParallelChange,
+  parallel,
+  parallelSaving,
+  hasOwnParallel,
+  commonRoute,
+  onReset,
   onRemove,
 }: {
   project: string;
@@ -1124,6 +1094,12 @@ export function ProjectRoutesEditor({
   refreshedAt?: string;
   disabled?: boolean;
   onChange: (next: ProjectLaunchRoute) => void;
+  onParallelChange: (parallel?: number) => void;
+  parallel: number;
+  parallelSaving?: boolean;
+  hasOwnParallel?: boolean;
+  commonRoute: CommonProjectRules;
+  onReset: () => void;
   onRemove: () => void;
 }) {
   const [menuOpen, setMenuOpen] = React.useState(false);
@@ -1137,6 +1113,7 @@ export function ProjectRoutesEditor({
   // The counter of the card comes from the rule of the project and from
   // nothing else, so it says the truth and does not jump between two loads.
   const counts = projectRuleCounts(route);
+  const hasOwnRules = projectHasOwnRules(route, commonRoute) || Boolean(hasOwnParallel);
   const machine = entry?.hostLabel
     || (fleet?.hosts === "loading" ? "обновляю…" : "Машина неизвестна");
   const freshness = entry?.lastActivity
@@ -1170,7 +1147,6 @@ export function ProjectRoutesEditor({
       <time className="projects-card-time" dateTime={entry?.lastActivity || undefined} title={absoluteTime(entry?.lastActivity ?? "")}>
         {freshness}
       </time>
-      <code className="projects-card-path">{project}</code>
     </summary>
     <div className="projects-card-tools">
       <button type="button" className="projects-card-menu-button" aria-label={`Действия с маршрутом проекта ${project}`}
@@ -1181,6 +1157,19 @@ export function ProjectRoutesEditor({
       </div>}
     </div>
     {open && <div className="projects-card-body">
+      <details className="projects-card-details">
+        <summary>Подробности</summary>
+        <code>{project}</code>
+        {aliases.length > 0 && <span>Карточки: {aliases.join(", ")}</span>}
+        <label>Одновременно дел<input aria-label={"Одновременно дел: " + project} type="number" min="1" step="1" defaultValue={parallel}
+          disabled={disabled || parallelSaving} onBlur={event => {
+            const value = event.currentTarget.valueAsNumber;
+            if (Number.isInteger(value) && value >= 1 && value !== parallel) onParallelChange(value);
+            event.currentTarget.value = String(value >= 1 ? value : parallel);
+          }} /></label>
+      </details>
+      {hasOwnRules && <button type="button" className="quiet-button projects-reset-button"
+        disabled={disabled} onClick={onReset}>Вернуть общие правила</button>}
       {state && <p className={`projects-state-line projects-state-${state.tone}`}>
         <span aria-hidden="true">{state.icon}</span>
         <strong>{state.label}:</strong> {state.detail}
@@ -1191,6 +1180,9 @@ export function ProjectRoutesEditor({
           ? <p className="projects-help" role="status">В маршруте нет ни одной среды. Добавьте хотя бы одну, иначе маршрут не сохранится.</p>
           : <ol className="projects-order" aria-label={`Порядок сред для проекта ${project}`}>
             {route.harnesses.map((harness, index) => <li className="projects-order-item" key={harness}>
+              <input className="projects-rule-switch" type="checkbox" role="switch" checked
+                aria-label="Включить среду проекта"
+                disabled={disabled} onChange={() => onChange(removeProjectRouteHarness(route, harness))} />
               <span className="projects-order-name">
                 <strong>{index + 1}. {labelFor(harness, runtimes)}</strong>
                 <small aria-hidden="true">{route.models?.[harness] ?? policy.models[harness] ?? "модель не задана"}</small>
@@ -1246,7 +1238,7 @@ export function ProjectRoutesEditor({
           <small className="projects-help">Через запятую. Карточка приходит с таким идентификатором, а не с путём к папке.</small>
         </div>
       </fieldset>
-      <ProjectModelPolicyEditor project={project} route={route} policy={policy} runtimes={runtimes}
+      <ProjectModelPolicyEditor project={project} route={route} commonRoute={commonRoute} policy={policy} runtimes={runtimes}
         modelOptions={modelOptions} checks={checks} leafVerdicts={leafVerdicts} disabled={disabled} onChange={onChange} />
     </div>}
   </details>;
@@ -1368,6 +1360,7 @@ export function ProjectsSettings({ onOpenLaunchSettings }: { onOpenLaunchSetting
   const [openCards, setOpenCards] = React.useState<Record<string, boolean>>({});
   const [scrollTo, setScrollTo] = React.useState<string | null>(null);
   const { hosts, sessions, hostsState, sessionsState, refreshedAt, refreshing, refresh } = useFleetFacts();
+  const workerParallel = useProjectParallelSettings();
 
   const routes = Object.entries(policy.projectRoutes ?? {});
   const entries = buildProjectEntries(routes, hosts, sessions);
@@ -1439,6 +1432,12 @@ export function ProjectsSettings({ onOpenLaunchSettings }: { onOpenLaunchSetting
     draft.edit({ ...policy, projectRoutes: next }, "projectRoutes");
   };
 
+  const commonRoute: CommonProjectRules = {
+    harnesses: available,
+    models: policy.models,
+    fallbackModels: policy.fallbackModels,
+  };
+
   const renderProject = (entry: ProjectEntry) => {
     const { project, route } = entry;
     const projectVerdicts = leafVerdicts[project];
@@ -1467,6 +1466,7 @@ export function ProjectsSettings({ onOpenLaunchSettings }: { onOpenLaunchSetting
       <ProjectRoutesEditor
         project={project}
         route={route}
+        commonRoute={commonRoute}
         policy={policy}
         runtimes={runtimes}
         modelOptions={modelOptions}
@@ -1482,6 +1482,14 @@ export function ProjectsSettings({ onOpenLaunchSettings }: { onOpenLaunchSetting
         refreshedAt={refreshedAt}
         disabled={saving || Boolean(loadError)}
         onChange={(next) => setRoutes({ ...(policy.projectRoutes ?? {}), [project]: next })}
+        parallel={workerParallel.parallel(project)}
+        parallelSaving={workerParallel.saving}
+        hasOwnParallel={workerParallel.hasOwn(project)}
+        onParallelChange={(value) => workerParallel.update(project, value)}
+        onReset={() => {
+          setRoutes({ ...(policy.projectRoutes ?? {}), [project]: resetProjectRules(route, commonRoute) });
+          workerParallel.reset(project);
+        }}
         onRemove={() => {
           const next = { ...(policy.projectRoutes ?? {}) };
           delete next[project];
@@ -1490,17 +1498,9 @@ export function ProjectsSettings({ onOpenLaunchSettings }: { onOpenLaunchSetting
     </div>;
   };
 
-  return <section className="projects-page" aria-labelledby="project-routes-title">
-    <header className="projects-heading">
-      <div>
-        <h2 id="project-routes-title">Маршруты запуска</h2>
-        <p>Здесь задаётся маршрут каждого проекта: в какой среде BezHarness запустит работу, какая модель у этой среды и по каким идентификаторам приходят карточки. Страница меняет только маршруты проектов в политике запуска BezHarness.</p>
-      </div>
-      {onOpenLaunchSettings && <button type="button" className="quiet-button projects-heading-action" aria-label="Открыть общие настройки запуска" onClick={onOpenLaunchSettings}>Общие настройки запуска</button>}
-    </header>
-
-    <details className="projects-explainer" open>
-      <summary>Справка: что делают списки моделей и почему модель могут заблокировать</summary>
+  return <section className="projects-page" aria-label="Проекты">
+    <details className="projects-explainer">
+      <summary>Как работают свои правила проекта</summary>
       <div className="projects-explainer-body">
         <p><strong>Списки моделей — это фильтр проекта.</strong> «Разрешённые модели» — что проект может запускать, «Запрещённые модели» — что не может никогда. Запрет всегда сильнее разрешения.</p>
         <p><strong>Что мешает запуску.</strong> Модель может не подтверждаться средой, может быть запрещена списками проекта, а у закрытых проектов (TelegramAuto, video_watching) маршрут дополнительно проверяет сервер: он смотрит провайдера за маршрутом и отвечает, разрешён маршрут или нет. Пока сервер не ответил, панель не обещает, что запуск пройдёт.</p>

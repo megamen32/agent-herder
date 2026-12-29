@@ -97,9 +97,13 @@ pub fn room_id(tbo: &Value) -> Option<&str> {
 /// `account_user_id` of the person: their rows are `user`, the Dot's rows are `assistant`. Deleted
 /// rows and rows without readable text or file metadata or id are skipped; unknown shapes never fail the read.
 pub fn messages(page: &Value, own: &str) -> Vec<NormalizedMessage> {
+    room_messages(page, own, &[])
+}
+
+pub(crate) fn room_messages(page: &Value, own: &str, roots: &[String]) -> Vec<NormalizedMessage> {
     let Some(items) = page["items"].as_array() else { return Vec::new() };
     let mut seen = std::collections::HashSet::new();
-    items.iter().filter_map(|item| message_row(item, own))
+    items.iter().filter(|item| !roots.iter().any(|root| item["reply_root_message_id"] == *root)).filter_map(|item| message_row(item, own))
         .filter(|row| seen.insert(row.id.clone())).collect()
 }
 
