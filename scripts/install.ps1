@@ -250,6 +250,7 @@ function Read-Current([string]$InstallRoot) {
     $dir=Join-Path (Join-Path $InstallRoot 'releases') $state.version
     Assert-NoReparse $dir
     $actual=Read-BundleIdentity $dir $state.channel $state.source_sha
+    if ($actual.version -cne $state.version) { throw 'Installed VERSION does not match the current release pointer.' }
     return $state
 }
 function Write-Current([string]$InstallRoot,$State) {
@@ -295,7 +296,9 @@ function Restore-Previous([string]$InstallRoot) {
     $previous=$current.previous
     Assert-Version $previous.version $previous.source_sha $previous.channel
     $path=Join-Path (Join-Path $InstallRoot 'releases') $previous.version
-    Assert-PrivateDir $path; [void](Read-BundleIdentity $path $previous.channel $previous.source_sha)
+    Assert-PrivateDir $path
+    $actual=Read-BundleIdentity $path $previous.channel $previous.source_sha
+    if ($actual.version -cne $previous.version) { throw 'Installed VERSION does not match the previous release pointer.' }
     Assert-BundleFiles $path $false
     Write-Current $InstallRoot @{version=$previous.version;source_sha=$previous.source_sha;channel=$previous.channel;
         previous=@{version=$current.version;source_sha=$current.source_sha;channel=$current.channel}}

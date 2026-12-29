@@ -61,8 +61,23 @@ try {
     Check ((Read-Current $root).version -eq 'v0.3.0') 'stable install failed'
     Check ((Install-Test $first 'stable') -eq $stable) 'idempotent install failed'
     $dev=New-TestBundle (Join-Path $root 'fixture-dev') 'dev-20261229.1000-bbbbbbbb' $b
-    [void](Install-Test $dev 'dev' $true $b)
+    $devRelease=Install-Test $dev 'dev' $true $b
     Check ((Read-Current $root).channel -eq 'dev') 'channel not kept'
+    # A different valid VERSION is not an exact release, even when the source
+    # SHA and channel still match. Neither current read nor rollback may accept it.
+    $pointer=Join-Path $root 'current.json'
+    $pointerHash=(Get-FileHash -LiteralPath $pointer).Hash
+    $devVersion=Join-Path $devRelease 'VERSION'
+    $devVersionText=[IO.File]::ReadAllText($devVersion)
+    [IO.File]::WriteAllText($devVersion,'dev-20261229.1001-bbbbbbbb')
+    try { Expect-Failure {Read-Current $root} 'Wrong current VERSION with same SOURCE_SHA accepted' }
+    finally { [IO.File]::WriteAllText($devVersion,$devVersionText) }
+    $stableVersion=Join-Path $stable 'VERSION'
+    $stableVersionText=[IO.File]::ReadAllText($stableVersion)
+    [IO.File]::WriteAllText($stableVersion,'v0.3.1')
+    try { Expect-Failure {Restore-Previous $root} 'Wrong rollback VERSION with same SOURCE_SHA accepted' }
+    finally { [IO.File]::WriteAllText($stableVersion,$stableVersionText) }
+    Check ((Get-FileHash -LiteralPath $pointer).Hash -eq $pointerHash) 'Wrong VERSION changed release pointer'
     Check ((Restore-Previous $root) -eq $stable) 'rollback failed'
     Check ((Read-Current $root).version -eq 'v0.3.0') 'rollback did not restore pointer'
     $badArch=New-TestBundle (Join-Path $root 'fixture-wrong-arch') 'v0.3.1' $a -WrongArch
