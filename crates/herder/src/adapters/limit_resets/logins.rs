@@ -2,7 +2,7 @@
 //! Claude CLI renews its own token; the one of MiniMax Code is renewed here.
 use super::{Provider, listed, minimax_login, omniroute::{self, Router}, send};
 use crate::{
-    adapters::quota_providers::credential_file,
+    adapters::{claude::signin::decide::organization, quota_providers::credential_file},
     application::{
         limit_resets::Failure,
         plan_credentials::{self, Entry},
@@ -80,7 +80,7 @@ fn json_file(path: &Path) -> Option<Value> {
 /// not known right now; Claude Code renews it by itself at its next start, and
 /// herder never renews it, since two holders of one refresh token end the sign-in.
 fn claude_access(credentials: &Value, dir: &Path, now: i64) -> Result<Access, Failure> {
-    use crate::adapters::claude::signin::{Standing, decide::{access_ran_out, organization, standing}};
+    use crate::adapters::claude::signin::{Standing, decide::{access_ran_out, standing}};
     match standing(Some(credentials), now) {
         Standing::NeedsSignIn { ended_by_time: true } => return Err(Failure::new("login_expired")),
         Standing::NeedsSignIn { ended_by_time: false } => return Err(Failure::new("login_required")),
