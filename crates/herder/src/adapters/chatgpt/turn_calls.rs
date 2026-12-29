@@ -10,6 +10,7 @@ pub struct Seen {
     /// The turn has thoughts: a reasoning model keeps its calls there.
     pub hidden: Option<bool>,
     /// The site's own word at the end of the stream (`tool_invoked`).
+    #[serde(alias = "tool_invoked")]
     pub invoked: Option<bool>,
 }
 

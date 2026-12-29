@@ -87,7 +87,8 @@ The goal is kept: its run begins with the first answer in that session. A turn a
   the run pauses and asks. A chat that came up without its first message gets it in place. If the
   new chat or its first message is never confirmed, the thread gets a report that says so. A session of another
   harness starts the task anew in place.
-- ChatGPT may see its app and still call nothing (26.12.2026: about 4 of 14 new chats called at once). When the settings name the
+- ChatGPT may see its app and still call nothing (26.12.2026: about 4 of 14 new chats called at once). The browser stream's
+  `server_ste_metadata.metadata.tool_invoked` is used when the answer event has no call field. When the settings name the
   app (`mention`) and a finished turn had no tool call at all (a look at the list of its own tools, `functions.exec`, is not one), the executor is told at once, without the leader, to call it now, up
   to 4 turns in a row; the next such turn goes to the leader. A read that does not know, as with a reasoning model that
   hides its calls, changes nothing.
