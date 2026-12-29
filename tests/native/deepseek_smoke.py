@@ -39,6 +39,11 @@ def notice_sink(stack, home, env):
     attempts = []
 
     class Sink(BaseHTTPRequestHandler):
+        # A client that dies mid-POST must not hold the single-threaded server forever:
+        # the fixture once hung past its own receipt on exactly that (and CI run
+        # 52425192685 failed its notice wait on a POST that never completed).
+        timeout = 30
+
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             if self.path != '/v1/human-requests' or self.headers.get('Authorization') != 'Bearer fixture' or body['project'] != 'fixture':
