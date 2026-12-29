@@ -205,7 +205,7 @@ fn autopilot_admission_rejects_changed_definition() {
 }
 
 fn msg(id: &str, role: Role, text: &str) -> NormalizedMessage {
-    NormalizedMessage {
+    NormalizedMessage { question: None,
         id: id.into(),
         role,
         text: text.into(),

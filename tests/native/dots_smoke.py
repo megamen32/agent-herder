@@ -262,6 +262,38 @@ def run(bins, output, locale="en"):
             check(unknown.get("admissionUnknown") is True, f"uncleared chip means unknown, not confirmed: {unknown}")
             snapshot = fixture.call("snapshot")
             exact(snapshot["dots"]["sends"].count("Dot fixture unknown"), 1, "no retry after unclear click")
+            record["phase"] = "a Dot's own question picker"
+            first = fixture.call("dotAsk", {"question": "Fixture picker: which colour?", "options": ["Blue", "Green"]})
+            second = fixture.call("dotAsk", {"question": "Fixture picker: ship today?", "options": [{"label": "Yes"}, {"label": "Later"}]})
+            def pickers():
+                rows = {row["id"]: row for row in rpc.call("getSessionMessages", {"id": session, "limit": 20})}
+                return rows, rows.get(first, {}).get("question"), rows.get(second, {}).get("question")
+            def settled(ready, seconds=30):
+                # A room read reuses the page's own answer for 15 s (no own requests): a change shows on a later read.
+                deadline = time.monotonic() + seconds
+                while True:
+                    got = pickers()
+                    if ready(got) or time.monotonic() > deadline:
+                        return got
+                    time.sleep(1)
+            _, one, two = pickers()
+            exact(one, {"question": "Fixture picker: which colour?", "options": ["Blue", "Green"], "open": True}, "the first picker with its options")
+            exact(two, {"question": "Fixture picker: ship today?", "options": ["Yes", "Later"], "open": True}, "the second picker with its options")
+            pressed = fixture.call("dotPress", {"messageId": first, "index": 1})
+            rows, one, two = settled(lambda got: got[1] is not None and got[1].get("open") is False)
+            exact(one, {"question": "Fixture picker: which colour?", "options": ["Blue", "Green"], "open": False, "chosen": 1}, "the pressed picker is closed")
+            exact(two and two["open"], True, "the other picker stays open")
+            check(pressed not in rows, "the pressed option is no message of its own")
+            record["phase"] = "a picker of unknown shape"
+            odd = fixture.call("dotAskRaw", {"content": {"user_message": {"ask_question": {"prompt": "Fixture picker: odd shape?", "choices": [{"title": "One"}], "secret_note": "never shown"}}}})
+            bare = fixture.call("dotAskRaw", {"content": {"ask_question": "Fixture picker: a bare string"}})
+            rows, _, _ = settled(lambda got: odd in got[0] and bare in got[0])
+            exact(rows.get(odd, {}).get("question"), {"question": "Fixture picker: odd shape?", "options": [], "open": True, "unknown": True,
+                "unknown_fields": ["choices", "prompt", "secret_note"]}, "an unknown shape stays a read-only question with its text")
+            exact(rows.get(odd, {}).get("text"), "Fixture picker: odd shape?", "its text is the Dot's message")
+            exact((rows.get(bare, {}).get("question") or {}).get("unknown"), True, "a bare string is an unknown shape too")
+            check("never shown" not in json.dumps(rows), "only field names leave the page, never other values")
+            snapshot = fixture.call("snapshot")
             exact(snapshot["unexpected"], [], "unexpected browser requests")
             record.update(status="PASS", phase="complete")
         except Exception as error:

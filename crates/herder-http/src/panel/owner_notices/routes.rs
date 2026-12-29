@@ -1,0 +1,161 @@
+//! HTTP of the owner notices, inside the owner-only cabinet router:
+//! the page «Вопросы» (both kinds), the settings, «Не моя», a chosen way to
+//! continue a finished session, and the summary from another thread.
+use super::{super::{error, Error, Panel}, lock, views, Notices};
+use axum::{extract::State, http::StatusCode, routing::{get, post}, Json, Router};
+use herder::application::owner_notices::{
+    finished::Extra,
+    model::{Choice, Settings},
+    page,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub(crate) struct Notified {
+    pub panel: Panel,
+    pub notices: Option<Arc<Notices>>,
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+fn unavailable() -> Error {
+    error(StatusCode::SERVICE_UNAVAILABLE, "owner_notices_unavailable")
+}
+fn notices(state: &Notified) -> Result<Arc<Notices>, Error> {
+    state.notices.clone().ok_or_else(unavailable)
+}
+
+/// Both kinds for the page: open questions, «Закончили» of the last 24
+/// hours with their options and a link into the session, «Другие сессии».
+async fn read(State(state): State<Notified>) -> Result<Json<Value>, Error> {
+    let notices = notices(&state)?;
+    let data = lock(&notices.store).data().clone();
+    let page = page(&data.notices, now());
+    let with_target = |list: &[herder::application::owner_notices::Notice]| -> Vec<Value> {
+        list.iter()
+            .map(|n| {
+                let mut v = json!(n);
+                if let Some((host, harness, id)) = views::session_target(&n.session) {
+                    v["target"] = json!({"hostId":host,"harness":harness,"sessionId":id});
+                }
+                v
+            })
+            .collect()
+    };
+    Ok(Json(json!({
+        "questions": with_target(&page.questions),
+        "finished": with_target(&page.finished),
+        "other": with_target(&page.other),
+        "settings": notices.settings(),
+    })))
+}
+
+async fn settings_get(State(state): State<Notified>) -> Result<Json<Settings>, Error> {
+    Ok(Json(notices(&state)?.settings()))
+}
+
+async fn settings_set(State(state): State<Notified>, Json(settings): Json<Settings>) -> Result<Json<Settings>, Error> {
+    let notices = notices(&state)?;
+    if settings.agent_minutes > 7 * 24 * 60 || settings.quiet_minutes > 24 * 60 || settings.finished_without.len() > 64
+        || settings.extra_wait_seconds > 3600
+    {
+        return Err(error(StatusCode::BAD_REQUEST, "invalid_owner_notice_settings"));
+    }
+    notices.save_settings(&settings).map_err(|_| unavailable())?;
+    Ok(Json(settings))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ById {
+    id: String,
+}
+
+/// «Не моя»: the session of this notice is silent for good. The page also
+/// stores the choice on the session (the same as the session list's).
+async fn silence(State(state): State<Notified>, Json(body): Json<ById>) -> Result<Json<Value>, Error> {
+    let notices = notices(&state)?;
+    let mut store = lock(&notices.store);
+    let session = store
+        .notice(&body.id)
+        .map(|n| n.session.clone())
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown_notice"))?;
+    store.silence(&session).map_err(|_| unavailable())?;
+    Ok(Json(json!({"ok":true})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Choose {
+    id: String,
+    index: usize,
+}
+
+/// The owner chose a way to continue: delivered once into that session as
+/// the owner's message. The request key is stable, so a repeat after an
+/// unknown outcome is the same delivery, never a second message.
+async fn choose(State(state): State<Notified>, Json(body): Json<Choose>) -> Result<Json<Value>, Error> {
+    let notices = notices(&state)?;
+    let (choice, session): (Choice, String) = {
+        let mut store = lock(&notices.store);
+        let notice = store.notice(&body.id).cloned().ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown_notice"))?;
+        match store.choose(&body.id, body.index).map_err(|_| unavailable())? {
+            Some(choice) => (choice, notice.session),
+            // Chosen before: the same choice again repeats the same delivery.
+            None if notice.chosen == Some(body.index) => (notice.options[body.index].clone(), notice.session),
+            None => return Ok(Json(json!({"ok":false,"status":"already_closed"}))),
+        }
+    };
+    let (host, harness, id) = views::session_target(&session).ok_or_else(|| error(StatusCode::CONFLICT, "no_session"))?;
+    let (panel, target) = state.panel.target(&harness, Some(host.as_str()), &id).await?;
+    let args = json!({
+        "session_ref": target["session_ref"],
+        "message": choice.text,
+        "request_key": format!("{}:{}", body.id, body.index),
+        "mode": "queue",
+    });
+    let result = panel.call("deliver_message", args).await?;
+    Ok(Json(json!({"ok":true,"status":"answered","receipt":result})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ExtraBody {
+    host_id: String,
+    harness: String,
+    session_id: String,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    options: Vec<Choice>,
+}
+
+/// From the thread «Подсказывать, как продолжить сессию»: replaces the line
+/// of the next end notice of that session and adds the options.
+async fn extra(State(state): State<Notified>, Json(body): Json<ExtraBody>) -> Result<Json<Value>, Error> {
+    let notices = notices(&state)?;
+    if body.options.len() > 8 || body.summary.as_ref().is_some_and(|s| s.len() > 4096)
+        || body.options.iter().any(|o| o.label.len() > 200 || o.text.len() > 8192)
+    {
+        return Err(error(StatusCode::BAD_REQUEST, "invalid_extra"));
+    }
+    let token = views::session_token(&body.host_id, &body.harness, &body.session_id);
+    notices.set_extra(token, Extra { summary: body.summary, options: body.options });
+    Ok(Json(json!({"ok":true})))
+}
+
+pub(crate) fn routes(state: Notified) -> Router {
+    Router::new()
+        .route("/api/owner-notices", get(read))
+        .route("/api/owner-notices/settings", get(settings_get).post(settings_set))
+        .route("/api/owner-notices/silence", post(silence))
+        .route("/api/owner-notices/choose", post(choose))
+        .route("/api/owner-notices/extra", post(extra))
+        .with_state(state)
+}

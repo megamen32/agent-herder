@@ -188,7 +188,7 @@ mod tests {
     use serde_json::json;
 
     fn msg(id: &str, create_time: Option<f64>) -> NormalizedMessage {
-        NormalizedMessage {
+        NormalizedMessage { question: None,
             id: id.into(),
             role: Role::User,
             text: id.into(),

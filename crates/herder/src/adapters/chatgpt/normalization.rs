@@ -282,7 +282,7 @@ fn project_message(message: &Message) -> Option<NormalizedMessage> {
     if text.is_empty() && attachments.is_empty() {
         return None;
     }
-    Some(NormalizedMessage {
+    Some(NormalizedMessage { question: None,
         id: id.to_owned(),
         role,
         text,

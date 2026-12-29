@@ -3,7 +3,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use std::path::Path;
 
-pub struct Store(Connection);
+/// The flag says the table already has the owner's own answer column (an old
+/// file opened read-only for the panel may not).
+pub struct Store(Connection, bool);
+
+mod owner;
+pub use owner::retry_pause;
 
 impl Store {
     pub(crate) fn resumed_for_key(&self,scope:&Scope,key:&str)->Result<bool>{
@@ -22,7 +27,8 @@ impl Store {
     pub fn open_for_panel(path: &Path) -> Result<Option<Self>> {
         match std::fs::metadata(path) {
             Ok(_) => Connection::open_with_flags(path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map(|db|Some(Self(db))).map_err(|_|"human_request_store_unavailable"),
+                .map_err(|_|"human_request_store_unavailable")
+                .map(|db|{let owner=owner::has_owner_column(&db);Some(Self(db,owner))}),
             Err(error) if error.kind()==std::io::ErrorKind::NotFound => Ok(None),
             Err(_) => Err("human_request_store_unavailable"),
         }
@@ -73,7 +79,8 @@ impl Store {
                 request_id TEXT PRIMARY KEY, wait_id TEXT NOT NULL, timed_out INTEGER NOT NULL DEFAULT 0)",
         )
         .map_err(|_| "human_request_store_unavailable")?;
-        Ok(Self(db))
+        owner::migrate(&db)?;
+        Ok(Self(db, true))
     }
 
     pub fn create(&self, scope: &Scope, key: &str, question: &Question) -> Result<Record> {
@@ -144,12 +151,13 @@ impl Store {
 
     pub fn get(&self, scope: &Scope, id: &str) -> Result<Record> {
         let namespace = serde_json::to_string(scope).map_err(|_| "invalid_scope")?;
-        let (body, resolution, receipt, expired): (String, Option<String>, Option<String>,bool) = self
+        let column = if self.1 { "owner_answer" } else { "NULL" };
+        let (body, resolution, receipt, expired, owner_answer): (String, Option<String>, Option<String>,bool,Option<String>) = self
             .0
             .query_row(
-                "SELECT question,resolution,receipt,EXISTS(SELECT 1 FROM request_waits WHERE request_id=id AND timed_out=1) FROM requests WHERE scope=?1 AND id=?2",
+                &format!("SELECT question,resolution,receipt,EXISTS(SELECT 1 FROM request_waits WHERE request_id=id AND timed_out=1),{column} FROM requests WHERE scope=?1 AND id=?2"),
                 params![namespace, id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()
             .map_err(|_| "store_unavailable")?
@@ -168,6 +176,7 @@ impl Store {
             }
             .into(),
             resolution_ref: resolution,
+            owner_answer,
             receipt: receipt
                 .map(|s| serde_json::from_str(&s))
                 .transpose()
@@ -312,6 +321,7 @@ mod tests {
             kind: Kind::User,
             question: "Нажать кнопку?".into(),
             incident_ref: None,
+            choices: Default::default(),
         };
 
         let path = temp("open");
@@ -359,6 +369,7 @@ mod tests {
             kind: Kind::User,
             question: "Continue?".into(),
             incident_ref: Some("test-incident".into()),
+            choices: Default::default(),
         };
         let store = Store::open(&path).unwrap();
         let id = store.create(&scope, "key", &question).unwrap().request_id;
@@ -441,7 +452,7 @@ mod panel_tests {
         let store=Store::open(&path).unwrap();
         let scope=Scope{principal:"owner".into(),generation:"g".into(),instance:"local".into(),
             session_ref:"session".into(),native_session_id:"native".into()};
-        let q=Question{kind:Kind::User,question:"Which?".into(),incident_ref:None};
+        let q=Question{kind:Kind::User,question:"Which?".into(),incident_ref:None,choices:Default::default()};
         let first=store.create(&scope,"one",&q).unwrap();
         let answer=store.create(&scope,"answered",&q).unwrap();
         let expired=store.create(&scope,"expired",&q).unwrap();

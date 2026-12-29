@@ -118,6 +118,10 @@ pub async fn notice_answer(
     if record.question.kind != super::Kind::User {
         return Err("protected_answer_channel");
     }
+    // Only the owner's own column, never a reference an agent sent.
+    if let Some(text) = record.owner_answer.as_deref() {
+        return Ok(Some(text.to_owned()));
+    }
     let Some(reference) = record.resolution_ref.as_deref() else {
         return Ok(None);
     };

@@ -24,6 +24,9 @@ pub(super) fn goal(task: &Value) -> Option<Value> {
 
 // Project only display values. Native option values and routing keys stay server-side.
 pub(super) fn project(row: &mut Value) {
+    if !row["asked_at"].is_string() && row["created_at"].is_string() {
+        row["asked_at"] = row["created_at"].clone();
+    }
     if !row["title"].is_string() {
         row["title"] = row["session"]["nativeSessionId"]
             .as_str()
@@ -126,7 +129,10 @@ pub(super) async fn reply(
     State(panel): State<Panel>,
     Json(input): Json<Reply>,
 ) -> Result<Json<Value>, Error> {
-    let status = super::answer(&panel, &input.id, input.answers).await?;
+    let status = super::answer(&panel, &input.id, input.answers).await;
+    // Answered or not, the next look reads afresh.
+    super::shared::forget();
+    let status = status?;
     Ok(Json(json!({"ok":status=="answered","status":status})))
 }
 
@@ -142,7 +148,7 @@ pub(crate) async fn answer(
     // Serialize competing phone/web replies through the fresh source read.
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = LOCK.lock().await;
-    let data = snapshot(panel).await?;
+    let data = snapshot(panel, std::time::Duration::from_secs(super::SOURCE_SECONDS)).await?;
     let Some(row) = data["questions"]
         .as_array()
         .unwrap()
@@ -190,6 +196,25 @@ pub(crate) async fn answer(
             let Some(reader)=sources.iter().find(|s|s.host==target.host_id&&row["_instance"]==s.instance.as_str()).and_then(|s|s.server.panel_forms()) else{return Ok("unconfirmed")};
             return Ok(match reader.reply_owner_form(&target.native_session_id,row["_form"].as_str().ok_or_else(invalid)?,body).await{
                 Some(204)=>"answered",Some(404|409)=>"already_closed",_=>"unconfirmed"
+            });
+        }
+        Some("human_request")=>{
+            let Some((field,values))=answers.iter().next().filter(|_|answers.len()==1) else {return Err(invalid())};
+            if field!="answer" || values.is_empty() || values.len()>6 || values.iter().any(|v|!bounded(v,4096)) {return Err(invalid());}
+            let target=session()?;
+            let local=id.rsplit_once(':').map(|(_,request)|request).filter(|r|!r.is_empty()).ok_or_else(invalid)?;
+            let (panel,mapping)=panel.target(&target.harness,Some(&target.host_id),&target.native_session_id).await
+                .map_err(|_|error(StatusCode::CONFLICT,"human_request_unavailable"))?;
+            let (Some(session_ref),Some(instance_ref))=(mapping["session_ref"].as_str(),mapping["owner"]["instance_ref"].as_str()) else {return Ok("unconfirmed")};
+            if id!=format!("human_request:{instance_ref}:{local}") {return Err(invalid());}
+            let Some(result)=panel.server.now().panel_human_answer(instance_ref.into(),target.host_id,target.harness,session_ref.into(),
+                target.native_session_id,local.into(),values.clone()).await else {return Ok("unconfirmed")};
+            let data=result.structured_content.unwrap_or_default();
+            return Ok(match (result.is_error==Some(true),data["status"].as_str()) {
+                (false,Some("resolved"))=>"answered",
+                (false,Some("already_closed"))=>"already_closed",
+                (true,_) if matches!(data["code"].as_str(),Some("empty_answer"|"single_choice"|"duplicate_answer"|"unknown_option"))=>return Err(invalid()),
+                _=>"unconfirmed",
             });
         }
         Some("goal")=>{

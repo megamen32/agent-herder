@@ -1,7 +1,6 @@
 //! Optional standard Web Push for the owner question inbox.
-//! No public send API, no question text in push payloads, and no credentials
-//! created by a request. The only sender polls the exact owner pending list.
-use super::{Error, Panel, error, human_question_owner, human_questions};
+//! Only the owner can manage subscriptions or request a trial.
+use super::{Error, Panel, error, human_question_owner, human_questions, owner_notices::{self, Notices, routes::Notified}};
 use axum::{Json, Router, extract::State, http::StatusCode, middleware, routing::{get,post}};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, params};
@@ -15,9 +14,20 @@ const MAX_BATCH: usize = 8;
 const RETRY_SECONDS: i64 = 60;
 const HISTORY_SECONDS: i64 = 30*24*60*60;
 
+mod message;
+mod decide;
+mod relay;
+mod channel;
+use message::{push_message,valid_question};
+use decide::{Decision,Memory,Read,decide,silent};
+/// Safety net above the per-source limit inside the snapshot.
+const LOOK_SECONDS: u64 = 30;
+
 #[derive(Clone,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Subscription {
+    #[serde(default)]
+    name:String,
     endpoint:String,
     #[serde(rename="expirationTime")]
     expiration_time:Option<f64>,
@@ -43,7 +53,7 @@ fn allowed_endpoint(endpoint:&str)->bool {
     // loopback/RFC1918 destinations or user-supplied proxy.
     let Some(host)=url.host_str() else{return false;};
     matches!(host,"fcm.googleapis.com"|"updates.push.services.mozilla.com"|"web.push.apple.com") ||
-        host.ends_with(".push.apple.com")
+        host.ends_with(".push.apple.com") || host.ends_with(".notify.windows.com")
 }
 
 fn subscription_keys(sub:&Subscription)->Option<(PublicKey,[u8;16])> {
@@ -55,33 +65,55 @@ fn subscription_keys(sub:&Subscription)->Option<(PublicKey,[u8;16])> {
     let auth=URL_SAFE_NO_PAD.decode(&sub.keys.auth).ok()?.try_into().ok()?;
     Some((public,auth))
 }
-fn valid_question(id:&str)->bool {
-    !id.is_empty() && id.len()<=256 && id.bytes().all(|b|b.is_ascii_alphanumeric()||b"._:-".contains(&b))
-}
+#[cfg(test)]
 fn pending_ids(value:&Value)->Vec<String>{
     let mut ids:Vec<_>=value["questions"].as_array().into_iter().flatten()
         .filter(|row|row["status"]=="pending" && matches!(row["kind"].as_str(),Some("user"|"secret")))
         .filter_map(|row|row["id"].as_str().filter(|id|valid_question(id)).map(str::to_owned)).collect();
     ids.sort();ids.dedup();ids
 }
+fn topic(id:&str)->String {
+    use std::hash::{Hash,Hasher};
+    let mut hasher=std::collections::hash_map::DefaultHasher::new();id.hash(&mut hasher);
+    URL_SAFE_NO_PAD.encode(hasher.finish().to_be_bytes())
+}
 
 #[derive(Debug,PartialEq,Eq)]
 enum Save { Saved, Limit, ForeignEndpoint }
-struct Store(Connection);
+/// The bool is on when subscriptions are passed on to Notice Place.
+struct Store(Connection,bool);
 impl Store {
     fn new(db:Connection)->rusqlite::Result<Self>{
         db.execute_batch("PRAGMA foreign_keys=ON;
           CREATE TABLE IF NOT EXISTS question_push_subscriptions(
             owner TEXT NOT NULL, endpoint TEXT NOT NULL, key_id TEXT NOT NULL,
             p256dh TEXT NOT NULL, auth TEXT NOT NULL, PRIMARY KEY(owner,endpoint), UNIQUE(endpoint));
+          CREATE TABLE IF NOT EXISTS question_push_names(endpoint TEXT PRIMARY KEY REFERENCES question_push_subscriptions(endpoint) ON DELETE CASCADE,name TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS question_push_trials(owner TEXT PRIMARY KEY,attempt INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS question_push_delivery(
             owner TEXT NOT NULL, endpoint TEXT NOT NULL, question_id TEXT NOT NULL,
             accepted INTEGER NOT NULL DEFAULT 0, last_attempt INTEGER NOT NULL,
             PRIMARY KEY(owner,endpoint,question_id),
-            FOREIGN KEY(owner,endpoint) REFERENCES question_push_subscriptions(owner,endpoint) ON DELETE CASCADE);")?;
-        Ok(Self(db))
+            FOREIGN KEY(owner,endpoint) REFERENCES question_push_subscriptions(owner,endpoint) ON DELETE CASCADE);
+          CREATE TABLE IF NOT EXISTS question_push_since(endpoint TEXT PRIMARY KEY REFERENCES question_push_subscriptions(endpoint) ON DELETE CASCADE,since INTEGER NOT NULL);
+          CREATE TABLE IF NOT EXISTS question_push_seen(owner TEXT NOT NULL,question_id TEXT NOT NULL,first_seen INTEGER NOT NULL,PRIMARY KEY(owner,question_id));
+          CREATE TABLE IF NOT EXISTS question_push_baseline(owner TEXT NOT NULL,source TEXT NOT NULL,taken INTEGER NOT NULL,PRIMARY KEY(owner,source));
+          CREATE TABLE IF NOT EXISTS question_push_failing(owner TEXT NOT NULL,source TEXT NOT NULL,since INTEGER NOT NULL,PRIMARY KEY(owner,source));")?;
+        db.execute_batch(relay::SCHEMA)?;
+        Ok(Self(db,false))
     }
-    fn save(&mut self,owner:&str,key_id:&str,sub:&Subscription)->rusqlite::Result<Save>{
+    fn relaying(self,on:bool)->Self{Self(self.0,on)}
+    /// Pass on every current device, as at start or when the setting appears.
+    fn relay_all(&self,owner:&str,key_id:&str)->rusqlite::Result<()>{
+        if !self.1{return Ok(());}
+        let tx=self.0.unchecked_transaction()?;
+        for sub in self.subscriptions(owner,key_id)?{
+            relay::enqueue(&tx,&sub.endpoint,"POST",&relay::post_body(&sub.name,&sub.endpoint,None,&sub.keys.p256dh,&sub.keys.auth))?;
+        }
+        tx.commit()
+    }
+    fn save(&mut self,owner:&str,key_id:&str,sub:&Subscription,time:i64)->rusqlite::Result<Save>{
+        let relaying=self.1;
         let tx=self.0.transaction()?;
         let foreign:i64=tx.query_row("SELECT COUNT(*) FROM question_push_subscriptions WHERE endpoint=?1 AND owner!=?2",params![sub.endpoint,owner],|r|r.get(0))?;
         if foreign!=0{return Ok(Save::ForeignEndpoint);}
@@ -93,24 +125,101 @@ impl Store {
             params![owner,sub.endpoint,key_id,sub.keys.p256dh,sub.keys.auth])?;
         tx.execute("INSERT OR IGNORE INTO question_push_subscriptions(owner,endpoint,key_id,p256dh,auth) VALUES(?1,?2,?3,?4,?5)",
             params![owner,sub.endpoint,key_id,sub.keys.p256dh,sub.keys.auth])?;
+        tx.execute("INSERT OR REPLACE INTO question_push_names VALUES(?1,?2)",params![sub.endpoint,sub.name])?;
+        // A device only hears questions first seen after it subscribed.
+        tx.execute("INSERT OR IGNORE INTO question_push_since VALUES(?1,?2)",params![sub.endpoint,time])?;
+        if relaying{
+            relay::enqueue(&tx,&sub.endpoint,"POST",&relay::post_body(&sub.name,&sub.endpoint,sub.expiration_time,&sub.keys.p256dh,&sub.keys.auth))?;
+        }
         tx.commit()?;Ok(Save::Saved)
     }
     fn remove(&self,owner:&str,endpoint:&str)->rusqlite::Result<()>{
-        self.0.execute("DELETE FROM question_push_subscriptions WHERE owner=?1 AND endpoint=?2",params![owner,endpoint])?;Ok(())
+        let tx=self.0.unchecked_transaction()?;
+        let removed=tx.execute("DELETE FROM question_push_subscriptions WHERE owner=?1 AND endpoint=?2",params![owner,endpoint])?;
+        if removed>0 && self.1{relay::enqueue(&tx,endpoint,"DELETE",&relay::delete_body(endpoint))?;}
+        tx.commit()
     }
     fn subscriptions(&self,owner:&str,key_id:&str)->rusqlite::Result<Vec<Subscription>>{
-        let mut stmt=self.0.prepare("SELECT endpoint,p256dh,auth FROM question_push_subscriptions WHERE owner=?1 AND key_id=?2 ORDER BY endpoint LIMIT ?3")?;
+        let mut stmt=self.0.prepare("SELECT endpoint,p256dh,auth,coalesce(nullif(name,''),'Браузер') FROM question_push_subscriptions LEFT JOIN question_push_names USING(endpoint) WHERE owner=?1 AND key_id=?2 ORDER BY endpoint LIMIT ?3")?;
         let rows=stmt.query_map(params![owner,key_id,MAX_DEVICES],|r|Ok(Subscription{
-            endpoint:r.get(0)?,keys:Keys{p256dh:r.get(1)?,auth:r.get(2)?},expiration_time:None}))?;
+            name:r.get(3)?,endpoint:r.get(0)?,keys:Keys{p256dh:r.get(1)?,auth:r.get(2)?},expiration_time:None}))?;
         rows.collect()
     }
     fn claim(&self,owner:&str,endpoint:&str,id:&str,time:i64)->rusqlite::Result<bool>{
         // Atomic per-device per-question claim. Ambiguous network results may
         // retry after a minute; the service worker tag collapses duplicates.
-        let n=self.0.execute("INSERT INTO question_push_delivery(owner,endpoint,question_id,last_attempt) VALUES(?1,?2,?3,?4)
+        // Only a question first seen after the device subscribed is due.
+        let n=self.0.execute("INSERT INTO question_push_delivery(owner,endpoint,question_id,last_attempt)
+          SELECT ?1,?2,?3,?4 FROM question_push_seen s
+          JOIN question_push_subscriptions u ON u.owner=s.owner AND u.endpoint=?2
+          LEFT JOIN question_push_since t ON t.endpoint=u.endpoint
+          WHERE s.owner=?1 AND s.question_id=?3 AND s.first_seen>coalesce(t.since,0)
           ON CONFLICT(owner,endpoint,question_id) DO UPDATE SET last_attempt=excluded.last_attempt
           WHERE accepted=0 AND last_attempt<=?5",params![owner,endpoint,id,time,time.saturating_sub(RETRY_SECONDS)])?;
         Ok(n==1)
+    }
+    /// Record the first sighting of each pending question. `time` 0 marks a
+    /// question already waiting when its source took the baseline: never rings.
+    #[cfg(test)]
+    fn observe(&self,owner:&str,ids:&[String],time:i64)->rusqlite::Result<()>{
+        for id in ids{
+            self.0.execute("INSERT OR IGNORE INTO question_push_seen VALUES(?1,?2,?3)",params![owner,id,time])?;
+        }
+        Ok(())
+    }
+    /// First sighting of each question (0: waited before anyone listened).
+    fn seen(&self,owner:&str)->rusqlite::Result<std::collections::BTreeMap<String,i64>>{
+        let mut stmt=self.0.prepare("SELECT question_id,first_seen FROM question_push_seen WHERE owner=?1")?;
+        let rows=stmt.query_map(params![owner],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        rows.collect()
+    }
+    /// When the device subscribed.
+    fn since(&self,endpoint:&str)->rusqlite::Result<Option<i64>>{
+        use rusqlite::OptionalExtension;
+        self.0.query_row("SELECT since FROM question_push_since WHERE endpoint=?1",params![endpoint],|r|r.get(0)).optional()
+    }
+    /// A try of this question on this device is not accepted yet: due later.
+    fn waiting(&self,owner:&str,endpoint:&str,id:&str)->rusqlite::Result<bool>{
+        let n:i64=self.0.query_row("SELECT COUNT(*) FROM question_push_delivery WHERE owner=?1 AND endpoint=?2 AND question_id=?3 AND accepted=0",
+            params![owner,endpoint,id],|r|r.get(0))?;
+        Ok(n>0)
+    }
+    fn failing(&self,owner:&str)->rusqlite::Result<std::collections::BTreeMap<String,i64>>{
+        let mut stmt=self.0.prepare("SELECT source,since FROM question_push_failing WHERE owner=?1")?;
+        let rows=stmt.query_map(params![owner],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        rows.collect()
+    }
+    fn memory(&self,owner:&str)->rusqlite::Result<Memory>{
+        let mut stmt=self.0.prepare("SELECT source FROM question_push_baseline WHERE owner=?1")?;
+        let baselines=stmt.query_map(params![owner],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(Memory{baselines,failing:self.failing(owner)?})
+    }
+    /// Baselines are kept across restarts: taken once per source, never again
+    /// while a device stays subscribed.
+    fn apply(&self,owner:&str,decision:&Decision,time:i64)->rusqlite::Result<()>{
+        let tx=self.0.unchecked_transaction()?;
+        for source in &decision.baselines{
+            tx.execute("INSERT OR IGNORE INTO question_push_baseline VALUES(?1,?2,?3)",params![owner,source,time])?;
+        }
+        for (id,first_seen) in &decision.sightings{
+            tx.execute("INSERT OR IGNORE INTO question_push_seen VALUES(?1,?2,?3)",params![owner,id,first_seen])?;
+        }
+        tx.execute("DELETE FROM question_push_failing WHERE owner=?1",params![owner])?;
+        for (source,since) in &decision.failing{
+            tx.execute("INSERT INTO question_push_failing VALUES(?1,?2,?3)",params![owner,source,since])?;
+        }
+        tx.commit()
+    }
+    /// The last device left: the next first device takes fresh baselines, so
+    /// questions asked while nobody listened never ring on it.
+    fn reset(&self,owner:&str)->rusqlite::Result<()>{
+        self.0.execute("DELETE FROM question_push_baseline WHERE owner=?1",params![owner])?;
+        self.0.execute("DELETE FROM question_push_failing WHERE owner=?1",params![owner])?;Ok(())
+    }
+    /// One look: decide from the read and the stored memory, then store it.
+    fn record(&self,owner:&str,read:&Read,time:i64)->rusqlite::Result<()>{
+        let decision=decide(read,&self.memory(owner)?,time);
+        self.apply(owner,&decision,time)
     }
     fn accepted(&self,owner:&str,endpoint:&str,id:&str)->rusqlite::Result<()>{
         self.0.execute("UPDATE question_push_delivery SET accepted=1 WHERE owner=?1 AND endpoint=?2 AND question_id=?3",
@@ -131,6 +240,11 @@ impl Store {
         for (endpoint,id) in rows {if !active.contains(&id){
             self.0.execute("DELETE FROM question_push_delivery WHERE owner=?1 AND endpoint=?2 AND question_id=?3",params![owner,endpoint,id])?;
         }}
+        let mut stmt=self.0.prepare("SELECT question_id FROM question_push_seen WHERE owner=?1 AND first_seen<?2 LIMIT 100")?;
+        let seen:Vec<String>=stmt.query_map(params![owner,time.saturating_sub(HISTORY_SECONDS)],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        for id in seen {if !active.contains(&id){
+            self.0.execute("DELETE FROM question_push_seen WHERE owner=?1 AND question_id=?2",params![owner,id])?;
+        }}
         Ok(())
     }
 }
@@ -144,13 +258,47 @@ struct Push {
     subject:String,
     store:Mutex<Store>,
     http:reqwest::Client,
+    /// Tests only: a fake push service takes every request, path kept.
+    #[cfg(test)]
+    service:Option<String>,
+}
+/// The sources of one look: every row's origin, all sources asked, the failed.
+fn read_of(value:&Value,notices:&[(String,Value)])->Read{
+    let names=|key:&str|->std::collections::BTreeSet<String>{value[key].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()};
+    let rows=value["questions"].as_array().into_iter().flatten()
+        .filter_map(|row|Some((row["id"].as_str()?.to_owned(),row["origin"].as_str()?.to_owned())))
+        .filter(|(id,_)|notices.iter().any(|(n,_)|n==id)).collect();
+    Read{rows,sources:names("sources"),failed:names("failed_sources")}
 }
 fn configured() -> Option<(PathBuf,String)> {
     let dir=PathBuf::from(std::env::var_os("AGENT_HERDER_WEB_PUSH_DIR")?);
-    let subject=std::env::var("AGENT_HERDER_WEB_PUSH_SUBJECT").ok()?;
+    let subject=std::env::var("AGENT_HERDER_WEB_PUSH_SUBJECT").unwrap_or_else(|_|"mailto:postmaster@bezrabotnyi.com".into());
     if subject.len()>256 || !subject.starts_with("mailto:") || subject.chars().any(char::is_control) || subject.len()<=7{return None;}
     Some((dir,subject))
 }
+fn details_enabled()->bool {
+    !matches!(std::env::var("AGENT_HERDER_WEB_PUSH_DETAILS").as_deref(),Ok("0"|"false"|"off"))
+}
+#[cfg(unix)]
+fn load_or_create_key(dir:&Path)->Option<ES256KeyPair>{
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path=dir.join("vapid.key");
+    if !path.exists(){
+        let encoded=URL_SAFE_NO_PAD.encode(ES256KeyPair::generate().to_bytes());
+        match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path){
+            Ok(mut file)=>{file.write_all(encoded.as_bytes()).ok()?;file.sync_all().ok()?;}
+            Err(error) if error.kind()==std::io::ErrorKind::AlreadyExists=>(),
+            Err(_)=>return None,
+        }
+    }
+    if !private_file(&path)||path.metadata().ok()?.len()>128{return None;}
+    let raw=URL_SAFE_NO_PAD.decode(fs::read_to_string(path).ok()?.trim()).ok()?;
+    if raw.len()!=32{return None;}
+    ES256KeyPair::from_bytes(&raw).ok()
+}
+#[cfg(not(unix))]
+fn load_or_create_key(_: &Path)->Option<ES256KeyPair>{None}
 #[cfg(unix)]
 fn protected(dir:&Path)->bool{
     use std::os::unix::fs::MetadataExt;
@@ -174,13 +322,9 @@ fn private_file(path:&Path)->bool{
 fn private_file(_: &Path)->bool{false}
 
 impl Push {
-    fn open(owner:String,dir:PathBuf,subject:String)->Option<Self>{
+    fn open(owner:String,dir:PathBuf,subject:String,relaying:bool)->Option<Self>{
         if owner.is_empty() || !protected(&dir){return None;}
-        let keyfile=dir.join("vapid.key");
-        if !private_file(&keyfile)||keyfile.metadata().ok()?.len()>128{return None;}
-        let raw=URL_SAFE_NO_PAD.decode(fs::read_to_string(keyfile).ok()?.trim()).ok()?;
-        if raw.len()!=32{return None;}
-        let key=ES256KeyPair::from_bytes(&raw).ok()?;
+        let key=load_or_create_key(&dir)?;
         let public_key=URL_SAFE_NO_PAD.encode(key.public_key().public_key().to_bytes_uncompressed());
         let database=dir.join("subscriptions.sqlite");
         if !database.exists(){
@@ -192,23 +336,35 @@ impl Push {
         }
         if !private_file(&database){return None;}
         let db=Connection::open(database).ok()?;
-        let store=Store::new(db).ok()?;
+        let store=Store::new(db).ok()?.relaying(relaying);
+        // Nothing is lost if this fails: the next start passes them on again.
+        let _=store.relay_all(&owner,&public_key);
         let http=reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy()
             .connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(8)).build().ok()?;
-        Some(Self{owner,key,public_key,subject,store:Mutex::new(store),http})
+        Some(Self{owner,key,public_key,subject,store:Mutex::new(store),http,#[cfg(test)] service:None})
     }
-    fn build(&self,sub:&Subscription,id:&str)->Option<axum::http::Request<Vec<u8>>>{
+    fn build(&self,sub:&Subscription,id:&str,payload:&Value)->Option<axum::http::Request<Vec<u8>>>{
         if !valid_question(id){return None;}
         let(public,auth)=subscription_keys(sub)?;
         // The maintained library handles RFC8291/8188 encryption and VAPID.
-        // Payload is strictly the opaque question locator, never private text.
-        WebPushBuilder::new(sub.endpoint.parse().ok()?,public,auth)
-            .with_valid_duration(Duration::from_secs(300))
-            .with_vapid(&self.key,&self.subject).build(json!({"id":id}).to_string().into_bytes()).ok()
+        // The payload is encrypted by RFC8291 before leaving this process.
+        let mut request=WebPushBuilder::new(sub.endpoint.parse().ok()?,public,auth)
+            .with_valid_duration(Duration::from_secs(86_400))
+            .with_vapid(&self.key,&self.subject).build(payload.to_string().into_bytes()).ok()?;
+        request.headers_mut().insert("urgency",axum::http::HeaderValue::from_static("high"));
+        request.headers_mut().insert("topic",topic(id).parse().ok()?);
+        Some(request)
     }
-    async fn deliver(&self,sub:&Subscription,id:&str) {
-        let Some(request)=self.build(sub,id)else{return;};
-        let Ok(request)=reqwest::Request::try_from(request)else{return;};
+    async fn deliver(&self,sub:&Subscription,id:&str,payload:&Value)->bool {
+        let Some(request)=self.build(sub,id,payload)else{return false;};
+        #[cfg(test)]
+        let mut request=request;
+        #[cfg(test)]
+        if let Some(base)=&self.service{
+            let Ok(uri)=format!("{base}{}",request.uri().path()).parse() else{return false;};
+            *request.uri_mut()=uri;
+        }
+        let Ok(request)=reqwest::Request::try_from(request)else{return false;};
         let response=self.http.execute(request).await;
         // Never log a capability URL or response body. Permanent expiration
         // removes only the exact owner endpoint; transient results stay due.
@@ -223,21 +379,57 @@ impl Push {
                 }
 
             }
+            return response.status().is_success();
+        }
+        false
+    }
+    /// Pass due subscription changes on to Notice Place, one at a time.
+    async fn relay(&self,http:&reqwest::Client,target:&relay::Target){
+        let Some(jobs)=self.store.lock().ok().and_then(|store|relay::due(&store.0,now()).ok())else{return;};
+        for job in jobs{
+            let ok=relay::send(http,target,&job).await;
+            if let Ok(store)=self.store.lock(){let _=relay::record(&store.0,&job,ok,now());}
         }
     }
-    async fn tick(&self,panel:&Panel){
+    async fn tick(&self,panel:&Panel,owner:Option<&Notices>){
         let Some(subs)=self.store.lock().ok().and_then(|store|store.subscriptions(&self.owner,&self.public_key).ok())else{return;};
-        if subs.is_empty(){return;}
-        let Ok(Ok(value))=tokio::time::timeout(Duration::from_secs(10),human_questions::pending(panel)).await else{return;};
-        let ids=pending_ids(&value);
+        if subs.is_empty(){
+            if let Ok(store)=self.store.lock(){let _=store.reset(&self.owner);}
+            if let Some(n)=owner{owner_notices::look_only(panel,n).await;}
+            return;
+        }
+        // Each source has its own limit inside the snapshot; a slow one is
+        // reported failed and the others' rows still arrive.
+        let Ok(Ok(value))=tokio::time::timeout(Duration::from_secs(LOOK_SECONDS),human_questions::pending(panel)).await else{return;};
+        let rows=value["questions"].as_array().cloned().unwrap_or_default();
+        let notices:Vec<_>=rows.iter().filter(|row|row["status"]=="pending")
+            .filter_map(|row|push_message(row,details_enabled())).collect();
+        let ids:Vec<_>=notices.iter().map(|(id,_)|id.clone()).collect();
         let time=now();
-        if value["partial"]!=true {if let Ok(store)=self.store.lock(){let _=store.prune(&self.owner,time,&ids);}}
+        let read=read_of(&value,&notices);
+        if let Ok(store)=self.store.lock(){
+            let _=store.record(&self.owner,&read,time);
+            // Forget only from a complete look: a failing source's questions
+            // are absent, not gone.
+            if read.failed.is_empty(){let _=store.prune(&self.owner,time,&ids);}
+        }
+        // The notice source decides what rings and when; this channel sends.
+        if let Some(n)=owner{
+            let seen=self.store.lock().ok().and_then(|store|store.seen(&self.owner).ok()).unwrap_or_default();
+            let sessions=n.rows(panel,&value,now()).await;
+            n.look(&value,&sessions,&|id|seen.get(id).copied(),now());
+            n.complete_texts(panel).await;
+            let inbox:std::collections::BTreeMap<String,Value>=notices.into_iter().collect();
+            channel::deliver(self,n,&subs,&inbox,now()).await;
+            return;
+        }
         let mut sent=0;
         for id in &ids{
+            let Some((_,payload))=notices.iter().find(|(candidate,_)|candidate==id) else {continue;};
             for sub in &subs{
                 if sent>=MAX_BATCH{return;}
                 let claimed=self.store.lock().ok().and_then(|store|store.claim(&self.owner,&sub.endpoint,id,now()).ok()).unwrap_or(false);
-                if claimed{sent+=1;self.deliver(sub,id).await;}
+                if claimed{sent+=1;self.deliver(sub,id,payload).await;}
             }
         }
     }
@@ -246,100 +438,87 @@ impl Push {
 type PushState=Option<Arc<Push>>;
 fn unavailable()->Error{error(StatusCode::SERVICE_UNAVAILABLE,"web_push_unavailable")}
 async fn config(State(push):State<PushState>)->Json<Value>{
-    Json(push.map(|p|json!({"available":true,"applicationServerKey":p.public_key})).unwrap_or_else(||json!({"available":false})))
+    Json(push.and_then(|p|{
+        let subs=p.store.lock().ok()?.subscriptions(&p.owner,&p.public_key).ok()?;
+        let devices:Vec<_>=subs.iter().map(|s|json!({"name":s.name,"id":topic(&s.endpoint)})).collect();
+        let failing=p.store.lock().ok()?.failing(&p.owner).ok()?;
+        let failed:Vec<_>=silent(&failing,now()).into_iter().map(|(source,since)|json!({"source":source,"since":since})).collect();
+        Some(json!({"available":true,"applicationServerKey":p.public_key,"devices":devices,"failed_sources":failed}))
+    }).unwrap_or_else(||json!({"available":false})))
+}
+async fn trial(State(push):State<PushState>,Json(value):Json<Remove>)->Result<Json<Value>,Error>{
+    let push=push.ok_or_else(unavailable)?;
+    let sub={
+        let store=push.store.lock().map_err(|_|unavailable())?;
+        let sub=store.subscriptions(&push.owner,&push.public_key).map_err(|_|unavailable())?.into_iter()
+            .find(|s|s.endpoint==value.endpoint).ok_or_else(||error(StatusCode::NOT_FOUND,"unknown_device"))?;
+        if store.0.execute("INSERT INTO question_push_trials VALUES(?1,?2) ON CONFLICT(owner) DO UPDATE SET attempt=?2 WHERE attempt<=?2-10",params![push.owner,now()]).map_err(|_|unavailable())?==0{
+            return Err(error(StatusCode::TOO_MANY_REQUESTS,"trial_rate_limit"));
+        }
+        sub
+    };
+    let payload=json!({"web_push":8030,"kind":"trial","notification":{"title":"Пастух","body":"Пробное уведомление","navigate":"/?page=questions"}});
+    if !push.deliver(&sub,"trial",&payload).await{return Err(unavailable());}
+    Ok(Json(json!({"ok":true})))
 }
 async fn subscribe(State(push):State<PushState>,Json(sub):Json<Subscription>)->Result<Json<Value>,Error>{
     let push=push.ok_or_else(unavailable)?;
-    if subscription_keys(&sub).is_none(){return Err(error(StatusCode::BAD_REQUEST,"invalid_web_push_subscription"));}
+    if sub.name.len()>256 || subscription_keys(&sub).is_none(){return Err(error(StatusCode::BAD_REQUEST,"invalid_web_push_subscription"));}
     let mut store=push.store.lock().map_err(|_|unavailable())?;
-    match store.save(&push.owner,&push.public_key,&sub).map_err(|_|unavailable())?{
+    match store.save(&push.owner,&push.public_key,&sub,now()).map_err(|_|unavailable())?{
         Save::Saved=>(),
         Save::Limit=>return Err(error(StatusCode::CONFLICT,"web_push_device_limit")),
         Save::ForeignEndpoint=>return Err(error(StatusCode::CONFLICT,"web_push_endpoint_owned_elsewhere")),
     }
-    Ok(Json(json!({"ok":true})))
+    Ok(Json(json!({"ok":true,"id":topic(&sub.endpoint)})))
 }
 async fn unsubscribe(State(push):State<PushState>,Json(value):Json<Remove>)->Result<Json<Value>,Error>{
     let push=push.ok_or_else(unavailable)?;
-    if !allowed_endpoint(&value.endpoint){return Err(error(StatusCode::BAD_REQUEST,"invalid_web_push_subscription"));}
-    push.store.lock().map_err(|_|unavailable())?.remove(&push.owner,&value.endpoint).map_err(|_|unavailable())?;
+    let store=push.store.lock().map_err(|_|unavailable())?;
+    for sub in store.subscriptions(&push.owner,&push.public_key).map_err(|_|unavailable())?{
+        if sub.endpoint==value.endpoint || topic(&sub.endpoint)==value.endpoint{store.remove(&push.owner,&sub.endpoint).map_err(|_|unavailable())?;}
+    }
     Ok(Json(json!({"ok":true})))
 }
 
 /// Attach inside the existing protected cabinet router. OAuth also uses the
 /// exact owner SSO gate, never the delegated read-only observer exception.
 pub fn routes(panel:Panel,sso:Option<Arc<crate::oauth::OAuthService>>,owner:String)->Router{
-    let push=configured().and_then(|(dir,subject)|Push::open(owner,dir,subject)).map(Arc::new);
-    if let Some(worker)=push.clone(){
+    let notice_place=relay::configured();
+    let push=configured().and_then(|(dir,subject)|Push::open(owner,dir,subject,notice_place.is_some())).map(Arc::new);
+    let notices=owner_notices::configured_dir().and_then(|dir|Notices::open(dir,now()).ok()).map(Arc::new);
+    let notified=Notified{panel:panel.clone(),notices:notices.clone()};
+    if push.is_some() || notices.is_some(){
+        human_questions::shared::turn_on();
+        let (worker,notices)=(push.clone(),notices.clone());
         tokio::spawn(async move{
             let mut tick=tokio::time::interval(Duration::from_secs(20));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop{tick.tick().await;worker.tick(&panel).await;}
+            loop{
+                tick.tick().await;
+                match (&worker,&notices){
+                    (Some(worker),notices)=>worker.tick(&panel,notices.as_deref()).await,
+                    (None,Some(notices))=>owner_notices::look_only(&panel,notices).await,
+                    (None,None)=>(),
+                }
+            }
+        });
+    }
+    if let (Some(worker),Some(target),Some(http))=(push.clone(),notice_place,relay::client()){
+        tokio::spawn(async move{
+            let mut tick=tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop{tick.tick().await;worker.relay(&http,&target).await;}
         });
     }
     let routes=Router::new().route("/api/human-questions/push",get(config))
-        .route("/api/human-questions/push/subscriptions",post(subscribe).delete(unsubscribe)).with_state(push);
+        .route("/api/human-questions/push/trial",post(trial))
+        .route("/api/human-questions/push/subscriptions",post(subscribe).delete(unsubscribe)).with_state(push)
+        .merge(owner_notices::routes::routes(notified));
     match sso{Some(oauth)=>routes.route_layer(middleware::from_fn_with_state(oauth,human_question_owner)),None=>routes}
 }
 
 #[cfg(test)]
-mod tests{
-    use super::*;
-    fn fixture(endpoint:&str)->Subscription{
-        // Public RFC-format test keys; no real browser subscription or network.
-        let private=web_push_native::p256::SecretKey::from_slice(&[2_u8;32]).unwrap();
-        use web_push_native::p256::elliptic_curve::sec1::ToSec1Point;
-        Subscription{endpoint:endpoint.into(),expiration_time:None,keys:Keys{
-            p256dh:URL_SAFE_NO_PAD.encode(private.public_key().to_sec1_point(false).as_bytes()),
-            auth:URL_SAFE_NO_PAD.encode([7_u8;16])}}
-    }
-    #[test]
-    fn only_vendor_https_endpoints_and_valid_browser_keys_are_accepted(){
-        for endpoint in ["https://fcm.googleapis.com/fcm/send/fixture","https://updates.push.services.mozilla.com/wpush/v2/fixture","https://web.push.apple.com/fixture"]{
-            assert!(subscription_keys(&fixture(endpoint)).is_some());
-        }
-        for endpoint in ["http://fcm.googleapis.com/fcm/send/fixture","https://127.0.0.1/fixture","https://fcm.googleapis.com.evil.example/token",
-            "https://fcm.googleapis.com@evil.example/token","https://fcm.googleapis.com:444/token","https://web.push.apple.com/token#fragment"]{
-            assert!(!allowed_endpoint(endpoint));
-        }
-        let mut bad=fixture("https://fcm.googleapis.com/fcm/send/fixture");bad.keys.auth="invalid".into();
-        assert!(subscription_keys(&bad).is_none());
-    }
-    #[test]
-    fn durable_owner_binding_and_dedup_never_grants_foreign_device(){
-        let mut store=Store::new(Connection::open_in_memory().unwrap()).unwrap();
-        let sub=fixture("https://fcm.googleapis.com/fcm/send/fixture");
-        assert_eq!(store.save("alice","key",&sub).unwrap(),Save::Saved);
-        assert_eq!(store.save("bob","key",&sub).unwrap(),Save::ForeignEndpoint);
-        assert!(store.subscriptions("bob","key").unwrap().is_empty());
-        store.remove("bob",&sub.endpoint).unwrap();
-        assert_eq!(store.subscriptions("alice","key").unwrap().len(),1);
-        assert!(store.claim("alice",&sub.endpoint,"workflow:r:q",1000).unwrap());
-        assert!(!store.claim("alice",&sub.endpoint,"workflow:r:q",1010).unwrap());
-        assert!(store.claim("alice",&sub.endpoint,"workflow:r:q",1060).unwrap());
-        store.accepted("alice",&sub.endpoint,"workflow:r:q").unwrap();
-        assert!(!store.claim("alice",&sub.endpoint,"workflow:r:q",5000).unwrap());
-        assert_eq!(store.save("alice","key",&sub).unwrap(),Save::Saved);
-        assert!(!store.claim("alice",&sub.endpoint,"workflow:r:q",6000).unwrap());
-        store.remove("alice",&sub.endpoint).unwrap();
-        assert_eq!(store.save("bob","key",&sub).unwrap(),Save::Saved);
-    }
-    #[test]
-    fn encrypted_request_contains_no_plain_question_and_no_network(){
-        let sub=fixture("https://fcm.googleapis.com/fcm/send/fixture");
-        let key=ES256KeyPair::from_bytes(&[1_u8;32]).unwrap();
-        let public_key=URL_SAFE_NO_PAD.encode(key.public_key().public_key().to_bytes_uncompressed());
-        let push=Push{owner:"owner".into(),key,public_key,subject:"mailto:fixture@example.invalid".into(),
-            store:Mutex::new(Store::new(Connection::open_in_memory().unwrap()).unwrap()),http:reqwest::Client::new()};
-        let request=push.build(&sub,"workflow:r:q").unwrap();
-        assert_eq!(request.uri().to_string(),sub.endpoint);
-        assert_eq!(request.headers()["content-encoding"],"aes128gcm");
-        assert!(request.headers()["authorization"].to_str().unwrap().starts_with("vapid "));
-        assert!(!request.body().windows(b"workflow:r:q".len()).any(|x|x==b"workflow:r:q"));
-        assert!(push.build(&sub,"https://evil.example/").is_none());
-        let ids=pending_ids(&json!({"questions":[{"id":"workflow:r:q","status":"pending","kind":"user","question":"private"},
-          {"id":"human_request:i:q","status":"pending","kind":"secret","question":"secret"},
-          {"id":"workflow:r:old","status":"resolved","kind":"user"},{"id":"https://evil.example/","status":"pending","kind":"user"}]}));
-        assert_eq!(ids,vec!["human_request:i:q","workflow:r:q"]);
-    }
-}
+mod tests;
+#[cfg(test)]
+mod notice_tests;
