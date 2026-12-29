@@ -110,10 +110,12 @@ pub(super) fn read_private_activation(path: &Path) -> Result<Vec<u8>, &'static s
 
 impl IndexScope {
     pub fn configured() -> Result<Self, &'static str> {
+        paths::require_supported()?;
         let path = env::var_os("AGENT_HERDER_RAG_SCOPE_FILE").ok_or("RAG scope required")?;
         Self::read(PathBuf::from(path))
     }
     fn read(path: PathBuf) -> Result<Self, &'static str> {
+        paths::require_supported()?;
         let file = paths::private_manifest(&path).map_err(|_| "RAG scope unavailable")?;
         let mut raw = String::new();
         file.take(1_048_577)

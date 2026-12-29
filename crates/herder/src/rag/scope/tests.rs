@@ -1,13 +1,22 @@
 use super::*;
 use serde_json::json;
 
+fn synthetic(relative: &str) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(r"C:\synthetic").join(relative)
+    } else {
+        PathBuf::from("/synthetic").join(relative)
+    }
+}
 fn record() -> serde_json::Value {
-    json!({"harness":"codex","source":"/synthetic/owner/file.jsonl","project":"/synthetic/allowed",
-        "owner_profile":"/synthetic/protected/profile.json","principal":"owner","address":{"instance":{"node":"node","instance_id":"instance"},"native_session_id":"native"},
-        "session_ref":"registered-ref","file":"/synthetic/owner/file.jsonl","device":1,"inode":2})
+    let source = synthetic("owner").join("file.jsonl");
+    json!({"harness":"codex","source":source,"project":synthetic("allowed"),
+        "owner_profile":synthetic("protected").join("profile.json"),"principal":"owner",
+        "address":{"instance":{"node":"node","instance_id":"instance"},"native_session_id":"native"},
+        "session_ref":"registered-ref","file":source,"device":1,"inode":2})
 }
 fn manifest(record: serde_json::Value) -> String {
-    json!({"version":2,"denied_roots":["/synthetic/blocked"],"allowed":[record]}).to_string()
+    json!({"version":2,"denied_roots":[synthetic("blocked")],"allowed":[record]}).to_string()
 }
 #[test]
 fn legacy_manifest_and_incomplete_identity_fail_closed() {
@@ -43,21 +52,21 @@ fn capabilities_not_harness_literal_select_exact_source_identity() {
 }
 #[test]
 fn deny_roots_exclude_source_and_project_and_owner_scope_is_distinct() {
-    let denied = [PathBuf::from("/synthetic/blocked")];
+    let denied = [synthetic("blocked")];
     assert!(excluded(
         &denied,
-        Path::new("/synthetic/blocked/file"),
-        Path::new("/synthetic/allowed")
+        &synthetic("blocked").join("file"),
+        &synthetic("allowed")
     ));
     assert!(excluded(
         &denied,
-        Path::new("/synthetic/file"),
-        Path::new("/synthetic/blocked/project")
+        &synthetic("file"),
+        &synthetic("blocked").join("project")
     ));
     assert!(!excluded(
         &denied,
-        Path::new("/synthetic/file"),
-        Path::new("/synthetic/allowed")
+        &synthetic("file"),
+        &synthetic("allowed")
     ));
     let instance = InstanceRef {
         node: crate::domain::address::NodeRef("node".into()),
@@ -71,4 +80,18 @@ fn deny_roots_exclude_source_and_project_and_owner_scope_is_distinct() {
         owner_scope("owner-a", &instance, "generation", "fixture"),
         owner_scope("owner-a", &instance, "new-generation", "fixture")
     );
+}
+
+#[cfg(not(unix))]
+#[test]
+fn unsupported_scope_rejects_before_manifest_source_or_activation_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("fixture-manifest.json");
+    assert!(matches!(IndexScope::configured(), Err("RAG scope unsupported platform")));
+    assert!(matches!(IndexScope::read(path.clone()), Err("RAG scope unsupported platform")));
+    std::fs::write(&path, b"fixture content must not be opened").unwrap();
+    assert!(matches!(IndexScope::read(path.clone()), Err("RAG scope unsupported platform")));
+    assert!(matches!(read_private_activation(&path), Err("RAG scope unsupported platform")));
+    assert!(matches!(paths::open_source(&path, 1, 2), Err("RAG scope unsupported platform")));
+    assert_eq!(std::fs::read(&path).unwrap(), b"fixture content must not be opened");
 }
