@@ -119,21 +119,28 @@ impl WaitAutomationApplication {
                     continue;
                 }
                 let source = self.registry.for_proof(identity, proof, false)?;
-                match source.turn(proof).await {
+                let turn = if proof
+                    .native_turn
+                    .as_ref()
+                    .is_some_and(|t| t.status.terminal())
+                {
+                    source.current_turn(proof).await
+                } else {
+                    source.turn(proof).await
+                };
+                match turn {
                     Ok(Some(turn))
-                        if proof
-                            .native_turn
-                            .as_ref()
-                            .is_some_and(|p| p.turn_id == turn.turn_id) =>
+                        if wait_sources::completion_turn_matches(
+                            proof.native_turn.as_ref(),
+                            &turn,
+                        ) =>
                     {
-                        if turn.status.terminal() {
-                            state
-                                .completed_dependencies
-                                .insert(proof.session_ref.clone(), turn);
-                        }
+                        state
+                            .completed_dependencies
+                            .insert(proof.session_ref.clone(), turn);
                     }
                     Ok(_) => {
-                        detail = Some("original native turn completion remains unproven".into())
+                        detail = Some("waiting for the registered turn to complete".into())
                     }
                     Err(code) => detail = Some(code.into()),
                 }
