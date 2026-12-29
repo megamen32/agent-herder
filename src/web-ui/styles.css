@@ -20,13 +20,9 @@ button { color: inherit; border: 0; cursor: pointer; }
 .sessions-pane, .inspector-pane { min-width: 0; min-height: 0; background: var(--surface-1); border-color: var(--border); }
 .sessions-pane { display: flex; flex-direction: column; border-right: 1px solid var(--border); }
 .sessions-heading, .chat-header, .inspector-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); }
-.sessions-heading { padding: 22px 18px 18px; border-bottom: 1px solid var(--border); }
-.sessions-heading-actions { display: flex; align-items: center; gap: var(--space-1); }
 .selected-icon { color: var(--accent); background: var(--accent-soft); }
 
 /* ---------- 4. Панель сессий ---------- */
-.session-search { padding: 10px var(--space-3); border-bottom: 1px solid var(--border); background: var(--surface-2); }
-.session-search input { width: 100%; padding: 8px 9px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text); font-size: var(--text-md); }
 .session-settings { display: grid; gap: var(--space-2); padding: var(--space-3) var(--space-3) 13px; border-bottom: 1px solid var(--border); background: var(--surface-2); }
 .session-settings label { display: grid; gap: var(--space-1); color: var(--muted); font-size: var(--text-xs); }
 .session-settings select { width: 100%; min-width: 0; padding: 7px 8px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text); font-size: var(--text-sm); text-transform: none; letter-spacing: normal; }
@@ -60,7 +56,6 @@ h1 { font-size: var(--text-xl); } h2 { font-size: var(--text-lg); }
 .status-label.status-error { color: var(--status-error); }
 
 .session-copy { min-width: 0; flex: 1; } .session-copy small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.session-copy strong { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-size: var(--text-md); font-weight: 500; line-height: 1.35; white-space: normal; overflow-wrap: anywhere; }
 .session-copy small { margin-top: 3px; color: var(--muted); font-size: var(--text-xs); } .session-copy .session-preview { color: var(--text-2); }
 .session-row time { color: var(--muted); font-size: var(--text-xs); white-space: nowrap; }
 
@@ -244,8 +239,6 @@ h1 { font-size: var(--text-xl); } h2 { font-size: var(--text-lg); }
 .switch-control span { display: block; width: 20px; height: 20px; border-radius: 50%; background: var(--text); transition: transform .15s ease; }
 .switch-control.enabled { background: var(--accent); } .switch-control.enabled span { transform: translateX(18px); } .switch-control:disabled { opacity: .55; cursor: wait; }
 /* ===== UI overhaul: airplane, kill-switch, harness link, grouping ===== */
-.session-autopilot-icon { flex: 0 0 11px; width: 11px; height: 11px; margin: 0 4px 0 0; color: var(--accent); opacity: .85; }
-.session-autopilot-icon[aria-hidden="true"] { pointer-events: none; }
 
 /* Chat header: harness label is a small link-style button. */
 .chat-harness-link { display: inline; padding: 0 2px; border: 0; background: transparent; color: var(--text-2); font: inherit; font-size: inherit; cursor: pointer; text-decoration: underline; text-decoration-style: dotted; text-underline-offset: 2px; }
@@ -599,10 +592,6 @@ details.activity-group .message-activity-rows { padding: 4px 10px; }
 .fleet-overlay-panel { width: min(1100px, 100%); max-height: calc(100dvh - 40px); overflow: auto; background: var(--background, #171717); color: inherit; border: 1px solid var(--border, #444); border-radius: 14px; padding: 18px; }
 .fleet-overlay-close { float: right; position: sticky; top: 0; z-index: 1; }
 @media (max-width: 600px) { .fleet-overlay { padding: 8px; } .fleet-overlay-panel { max-height: calc(100dvh - 16px); padding: 12px; } }
-.session-cache-settings { margin: 8px 14px; font-size: var(--text-xs); }
-.session-cache-settings label { display: flex; justify-content: space-between; gap: 8px; margin-top: 10px; }
-.session-cache-settings small { display: block; line-height: 1.5; margin: 10px 0; }
-.directory-status { display: block; padding: 8px 14px; color: var(--text-secondary); }
 .remote-session-pane { grid-column: 3 / -1; overflow: auto; min-width: 0; padding: 24px; }
 .remote-session-pane pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .remote-session-pane article { margin: 20px 0; }

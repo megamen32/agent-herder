@@ -1,6 +1,5 @@
 .empty-chat-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: .5rem; padding: 1rem 0 0; }
 .empty-chat-mobile-actions { display: none; }
-.chat-filter-summary .session-period-chip { margin-inline-end: .3rem; }
 @media (max-width: 900px) {
   .mobile-sessions-active .empty-chat-mobile-actions { display: block; padding: 0 .75rem .75rem; }
 }

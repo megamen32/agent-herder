@@ -378,9 +378,7 @@ export function SessionWorkTarget({ session, hosts, localHostId, onApplied, expa
       </button>
       <button type="button" className="work-target-summary" aria-expanded={expanded} onClick={() => onExpandedChange?.(!expanded)}
         title={expanded ? "Свернуть рабочую машину" : "Развернуть рабочую машину"}>
-        <span className="work-target-label">Рабочая машина</span>
-        <strong>{machineLabel(current.hostId, workTargetHostLabel(hosts, current.hostId))}</strong>
-        <code title={current.cwd || "каталог не задан"}>{current.cwd || "каталог не задан"}</code>
+        <span className="work-target-label">Машина и папка</span>
       </button>
       <div className="work-target-bar-actions">
         <button type="button" className="icon-button work-target-settings" aria-label="Настройки" title="Настройки панели"
@@ -401,11 +399,9 @@ export function SessionWorkTarget({ session, hosts, localHostId, onApplied, expa
     </div>
     {expanded && <div className="work-target-details">
       <div className="work-target-current">
-        <span className="eyebrow">РАБОЧАЯ МАШИНА</span>
         <strong>{machineLabel(current.hostId, workTargetHostLabel(hosts, current.hostId))}</strong>
-        <code title={current.hostId}>{current.hostId || "машина не подтверждена"}</code>
-        <small>Каталог: <code title={current.cwd}>{current.cwd || "не задан"}</code></small>
-        <p className="work-target-hint">Рабочий каталог агента на этой машине. Папка проекта сессии — «Папка» в панели сессии; это другая величина.</p>
+        <small>Папка агента: <code title={current.cwd}>{current.cwd || "не задана"}</code></small>
+        <p className="work-target-hint">Здесь можно перенести чат на другую машину или в другую папку.</p>
       </div>
       <div className="work-target-form">
         <label>Машина
@@ -415,15 +411,15 @@ export function SessionWorkTarget({ session, hosts, localHostId, onApplied, expa
             setCustom(false);
             setHostId(value);
           }}>
-            {knownHosts.map((host) => <option key={host.hostId} value={host.hostId}>{host.label} · {host.hostId}</option>)}
+            {knownHosts.map((host) => <option key={host.hostId} value={host.hostId}>{host.label}</option>)}
             <option value={CUSTOM_HOST}>Другая машина…</option>
           </select>
         </label>
-        {custom && <label>Машина (hostId)
+        {custom && <label>Имя машины
           <input aria-label="Идентификатор рабочей машины" value={customHostId} placeholder="например, server-44"
             onChange={(event) => setCustomHostId(event.target.value)} />
         </label>}
-        <label>Рабочий каталог агента
+        <label>Папка агента
           <input aria-label="Рабочий каталог" value={cwd} onChange={(event) => setCwd(event.target.value)} />
         </label>
         <button type="button" className="quiet-button" disabled={pending} onClick={() => void apply()}>
