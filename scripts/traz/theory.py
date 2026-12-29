@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """From readings to a theory and its test. Every step writes a job file for ask.py.
-A ROUND of the test is try, go-on, told or self.
+A ROUND of the test is try, go-on, told, self or fresh.
 
-usage: theory.py compare|derive|assign|table|render|general|try|go-on|watch|told|retell|self|ROUND:judge|ROUND:score DIR [MODELS]
+usage: theory.py compare|derive|assign|table|render|general|try|go-on|watch|told|retell|self|fresh|ROUND:judge|ROUND:score DIR [MODELS [JUDGE]]
 """
 import collections, json, os, random, re, sys
 
@@ -232,6 +232,12 @@ Hand the work over to a colleague who knows nothing about it and has not seen th
 {"handover": "at most 200 words", "tried": ["..."]}'''
 
 
+def fresh(rows, records, models):
+    """The method against nothing on the many cases it was not written from."""
+    return [job(f"try.{r['case']}.{model}.{kind}", model, WORKER, GO_ON % {'help': text, 'record': record})
+            for r, record in unfinished(rows, records) for model in models for kind, text in (('none', ''), ('method', METHOD))]
+
+
 def retelling(rows, records, models):
     return [job(f"retell.{r['case']}.{model}", model, READER, RETELL % record) for r, record in unfinished(rows, records) for model in models]
 
@@ -266,7 +272,7 @@ For each of the %(count)d: 2 = the same decisive move, or one that clearly leads
 {"scores": [one number for each move, in order]}'''
 
 
-def judging(rows, tries, models, kinds):
+def judging(rows, tries, models, kinds, judge='opus'):
     out = []
     for r in testable(rows):
         for model in models:
@@ -274,7 +280,7 @@ def judging(rows, tries, models, kinds):
             if any(n not in tries for n in names): continue
             order = shuffled(names, r['case'] + model)
             moves = '\n'.join(f"{n + 1}. {tries[name]['value'].get('move')}" for n, name in enumerate(order))
-            out.append(job(f"judge.{r['case']}.{model}", 'opus', JUDGE, JUDGING % {'situation': r['situation'], 'way_out': r['way_out'], 'moves': moves, 'count': len(order)}))
+            out.append(job(f"judge.{r['case']}.{model}", judge, JUDGE, JUDGING % {'situation': r['situation'], 'way_out': r['way_out'], 'moves': moves, 'count': len(order)}))
     return out
 
 
@@ -318,19 +324,21 @@ def main(step, root, *more):
     if step == 'table': print(json.dumps(table(learn, load('theory.json')['entries'], list(answers(root, 'assign').values())), ensure_ascii=False, indent=1))
     if step == 'render': [open(os.path.join(root, name), 'w').write(form(load('theory.json')['entries'])) for name, form in (('theory.md', render), ('short.md', brief))]
     if step == 'general': write(root, step, [job('general', 'opus', WORKER, GENERAL % (len(text('theory.md')), len(load('theory.json')['entries'])), 'high')])
-    records = {k: text(f's/{k}.txt') for k in parts['held']}
+    records = {k: text(f's/{k}.txt') for keys in parts.values() for k in keys}
+    judge = more[1] if len(more) > 1 else 'opus'
     help_texts = {k: text(k + '.md') for k in ('theory', 'short', 'general') if os.path.exists(os.path.join(root, k + '.md'))}
     # Three rounds: the situation retold, the raw record, and the raw record with a word from outside.
-    rounds = {'try': ['none', 'theory', 'general'], 'go-on': ['none', 'theory', 'short', 'general'], 'told': ['none', 'method', 'told', 'free'], 'self': ['none', 'method', 'self']}
+    rounds = {'try': ['none', 'theory', 'general'], 'go-on': ['none', 'theory', 'short', 'general'], 'told': ['none', 'method', 'told', 'free'], 'self': ['none', 'method', 'self'], 'fresh': ['none', 'method']}
     if step == 'try': write(root, step, trials(held, {k: help_texts[k] for k in ('theory', 'general')}, models))
     if step == 'go-on': write(root, step, continuations(held, records, help_texts, models))
     if step == 'watch': write(root, step, watching(held, records, help_texts['theory']))
     if step == 'told': write(root, step, told(held, records, answers(root, 'watch'), models))
+    if step == 'fresh': write(root, step, fresh(learn, records, models))
     if step == 'retell': write(root, step, retelling(held, records, models))
     if step == 'self': write(root, step, by_itself(held, records, answers(root, 'retell'), models))
     name, _, act = step.rpartition(':')
-    if act == 'judge': write(root, name + '-judge', judging(held, {k: v for folder in ({'told': ['go-on'], 'self': ['go-on', 'told']}.get(name, []) + [name]) for k, v in answers(root, folder).items()}, models, rounds[name]))
-    if act == 'score': print(json.dumps(score(held, answers(root, name + '-judge'), models, rounds[name]), indent=1))
+    if act == 'judge': write(root, name + '-judge', judging(learn if name == 'fresh' else held, {k: v for folder in ({'told': ['go-on'], 'self': ['go-on', 'told']}.get(name, []) + [name]) for k, v in answers(root, folder).items()}, models, rounds[name], judge))
+    if act == 'score': print(json.dumps(score(learn if name == 'fresh' else held, answers(root, name + '-judge'), models, rounds[name]), indent=1))
 
 
 if __name__ == '__main__': main(*sys.argv[1:])
