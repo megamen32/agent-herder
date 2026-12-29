@@ -24,10 +24,15 @@ fn typed(id: NativeId) -> FileIdentity {
 /// HANDLE (sqlite.org/c3ref/c_fcntl_begin_atomic_write.html). Duplicate it only
 /// while the same connection lives; do not close SQLite's original handle.
 fn sqlite_read_handle(connection: &Connection) -> Result<File> {
+    sqlite_file_handle(connection, true)
+}
+
+fn sqlite_file_handle(connection: &Connection, read_only: bool) -> Result<File> {
     let mut raw: *mut c_void = std::ptr::null_mut();
+    let expected_mode = if read_only { 1 } else { 0 };
     let code = unsafe {
         let db = connection.handle();
-        if ffi::sqlite3_db_readonly(db,c"main".as_ptr()) != 1 {
+        if ffi::sqlite3_db_readonly(db,c"main".as_ptr()) != expected_mode {
             return Err(rusqlite::Error::InvalidQuery);
         }
         ffi::sqlite3_file_control(db,c"main".as_ptr(),ffi::SQLITE_FCNTL_WIN32_GET_HANDLE,
@@ -182,20 +187,40 @@ struct BootstrapSeed {
     profile_seed: std::path::PathBuf,
 }
 
-fn verify_bootstrap_at(root: &PrivateDir, protected: &std::path::Path)
-    -> std::result::Result<(), Box<dyn std::error::Error>>
+fn existing_bootstrap_lock(root: &PrivateDir) -> io::Result<PrivateStoreLock<'_>> {
+    let name = |s: &'static str| OsStr::new(s);
+    // No creation or fallback when incomplete.
+    let existing = root.open_file(name("bootstrap.lock"), PrivateFilePolicy::OwnerPrivate)?;
+    let identity = existing.identity;
+    drop(existing);
+    root.try_lock_existing(name("bootstrap.lock"), identity)
+}
+
+/// Sidecar recovery is not yet a verified native writer contract. Refuse any
+/// existing rollback journal, WAL or shared memory, including an untrusted
+/// reparse/ACL, before asking SQLite to read or write the protected file.
+fn require_no_sqlite_sidecars(authority: &PrivateDir) -> io::Result<()> {
+    for name in ["state.db-journal", "state.db-wal", "state.db-shm"] {
+        match authority.open_file(OsStr::new(name), PrivateFilePolicy::OwnerPrivate) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidData,
+                "existing or unverified SQLite sidecar requires native recovery")),
+        }
+    }
+    Ok(())
+}
+
+fn read_verified_bootstrap<'guard, 'root>(
+    root: &PrivateDir,
+    protected: &std::path::Path,
+    root_lock: &'guard PrivateStoreLock<'root>,
+) -> std::result::Result<(RetainedAuthority<'guard, 'root>, PrivateFile, Connection),
+                          Box<dyn std::error::Error>>
 {
     use std::io::Read;
     let name = |s: &'static str| OsStr::new(s);
     let policy = PrivateFilePolicy::OwnerPrivate;
     let fail = || io::Error::new(io::ErrorKind::PermissionDenied, "native bootstrap authority mismatch");
-
-    // This lock already exists on a completed bootstrap. Never create a lock
-    // or repair a missing authority while checking the readiness boundary.
-    let existing = root.open_file(name("bootstrap.lock"), policy)?;
-    let root_lock_id = existing.identity;
-    drop(existing);
-    let root_lock = root.try_lock_existing(name("bootstrap.lock"), root_lock_id)?;
 
     // Read the fixed, protected completion marker only, retaining its handle.
     // Its generation is not authority until the directory binding, database
@@ -218,13 +243,26 @@ fn verify_bootstrap_at(root: &PrivateDir, protected: &std::path::Path)
     }
 
     let native = RetainedAuthority::from_marked_root(
-        &root_lock, &seed.generation, &seed.generation)?;
+        root_lock, &seed.generation, &seed.generation)?;
     if native.authority.identity() != candidate.identity() {
         return Err(fail().into());
     }
+    require_no_sqlite_sidecars(&native.authority)?;
     let reader = Connection::open_with_flags(
         authority_path.join("state.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     if !native.read_matching(&reader)? { return Err(fail().into()); }
+
+    Ok((native, seed_file, reader))
+}
+
+fn verify_bootstrap_at(root: &PrivateDir, protected: &std::path::Path)
+    -> std::result::Result<(), Box<dyn std::error::Error>>
+{
+    let name = |s: &'static str| OsStr::new(s);
+    let policy = PrivateFilePolicy::OwnerPrivate;
+    let fail = || io::Error::new(io::ErrorKind::PermissionDenied, "native bootstrap authority mismatch");
+    let root_lock = existing_bootstrap_lock(root)?;
+    let (native, seed_file, reader) = read_verified_bootstrap(root, protected, &root_lock)?;
 
     // Preserve the proven database handle. Close the read gate handle so the
     // same gate can be acquired with exclusive locking. The exact persisted
@@ -254,6 +292,132 @@ fn verify_bootstrap_at(root: &PrivateDir, protected: &std::path::Path)
         return Err(fail().into());
     }
     Ok(())
+}
+
+/// One candidate writer using the ordinary store Writer and intent decision.
+/// Drop the connection first, then its duplicate and named pin, and only
+/// then the gate. No pooled/generic v6 open nor runtime owner grant is added.
+struct RetainedV6Writer<'root> {
+    writer: super::Writer,
+    actual: File,
+    database: PrivateFile,
+    gate: PrivateStoreLock<'root>,
+    authority: &'root PrivateDir,
+    expected: AuthorityBinding,
+}
+
+fn verify_write_handle(
+    authority: &PrivateDir,
+    gate: &PrivateStoreLock<'_>,
+    database: &PrivateFile,
+    actual: &File,
+    connection: &Connection,
+    expected: &AuthorityBinding,
+) -> Result<()> {
+    let reject = |_| rusqlite::Error::InvalidQuery;
+    let policy = PrivateFilePolicy::OwnerPrivate;
+    let current = sqlite_file_handle(connection, false)?;
+    let named = gate.pin_existing_sqlite(OsStr::new("state.db"), database.identity)
+        .map_err(reject)?;
+    if typed(gate.lock_identity()) != expected.gate
+        || typed(database.identity) != expected.database
+        || named.identity != database.identity
+        || authority.verify_open_file(&database.file, policy).map_err(reject)? != database.identity
+        || authority.verify_open_file(actual, policy).map_err(reject)? != database.identity
+        || authority.verify_open_file(&current, policy).map_err(reject)? != database.identity {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(())
+}
+
+fn verify_write_schema(connection: &Connection, expected: &AuthorityBinding) -> Result<()> {
+    let journal: String = connection.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+    let synchronous: i32 = connection.pragma_query_value(None, "synchronous", |r| r.get(0))?;
+    if journal != "delete" || synchronous < 2 || read_validated_v6(connection)?.as_ref() != Some(expected) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(())
+}
+
+impl<'root> RetainedV6Writer<'root> {
+    /// No SQLite query or writer-version function is installed before its
+    /// actual writable VFS handle is compared against the pinned native
+    /// identity. The path is constructed from the protected root by the
+    /// caller. Neither a v5 nor malformed v6 store is opened as a Writer.
+    fn open(authority: &'root PrivateDir, gate: PrivateStoreLock<'root>,
+        database_id: NativeId, expected: AuthorityBinding, path: &std::path::Path,
+    ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+        if typed(gate.lock_identity()) != expected.gate || typed(database_id) != expected.database {
+            return Err(rusqlite::Error::InvalidQuery.into());
+        }
+        require_no_sqlite_sidecars(authority)?;
+        let database = gate.pin_existing_sqlite(OsStr::new("state.db"), database_id)?;
+        let connection = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let actual = sqlite_file_handle(&connection, false)?;
+        verify_write_handle(authority, &gate, &database, &actual, &connection, &expected)?;
+        // Schema and generation are checked while the exact gate is retained.
+        // Do not turn on a SQLite writer version for an unverified document.
+        {
+            let transaction = connection.unchecked_transaction()?;
+            verify_write_schema(&transaction, &expected)?;
+        }
+        let connection = super::Writer::configure(connection, 6)?;
+        let writer = super::Writer { connection: connection.into() };
+        Ok(Self { writer, actual, database, gate, authority, expected })
+    }
+
+    /// Same transactional preparation used by Writer::prepare_intent.
+    /// This candidate deliberately admits only this local store proof, not
+    /// native dispatch, a public write API, or an application authority.
+    fn prepare_intent(&mut self, intent: &super::intents::NewIntent<'_>)
+        -> Result<super::intents::PrepareResult>
+    {
+        let Self { writer, actual, database, gate, authority, expected } = self;
+        let transaction = writer.connection_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let verify = |connection: &Connection| -> Result<()> {
+            verify_write_handle(authority, gate, database, actual, connection, expected)?;
+            verify_write_schema(connection, expected)?;
+            let version: i32 = connection.query_row("SELECT herder_writer_version()", [], |r| r.get(0))?;
+            let foreign_keys: i32 = connection.pragma_query_value(None, "foreign_keys", |r| r.get(0))?;
+            if version != 6 || foreign_keys != 1 { return Err(rusqlite::Error::InvalidQuery); }
+            Ok(())
+        };
+        verify(&transaction)?;
+        let result = super::intents::prepare_in_transaction(&transaction, intent)?;
+        verify(&transaction)?;
+        if matches!(&result, super::intents::PrepareResult::Created { .. }) {
+            transaction.commit()?;
+        }
+        // No fallible reread after commit that would present a committed
+        // intent as a refused operation.
+        Ok(result)
+    }
+}
+
+/// Private candidate admission from the exact same bootstrap read boundary.
+/// A passed generation string, a copied DB, and a newly-created gate are not
+/// authority. The root lock outlives the native writer and never escapes.
+fn with_native_writer_at<T>(root: &PrivateDir, protected: &std::path::Path,
+    use_writer: impl FnOnce(&mut RetainedV6Writer<'_>) -> Result<T>,
+) -> std::result::Result<T, Box<dyn std::error::Error>> {
+    let root_lock = existing_bootstrap_lock(root)?;
+    let (native, seed_file, reader) = read_verified_bootstrap(root, protected, &root_lock)?;
+    let RetainedAuthority { authority, gate, database, expected, .. } = native;
+    let (gate_id, database_id) = (gate.identity, database.identity);
+    drop(gate);
+    let gate_lock = authority.try_lock_existing(OsStr::new("gate"), gate_id)?;
+    // Transition from the original read-only witness (which denies sharing
+    // with a writer) to the root-relative write-compatible pin under the
+    // same exact gate. Compare against the already proven Windows identity.
+    drop(reader);
+    drop(database);
+    let mut writer = RetainedV6Writer::open(&authority, gate_lock, database_id,
+        expected, &protected.join("authority/state.db"))?;
+    if writer.gate.open_root_file(OsStr::new("seed.json"))?.identity != seed_file.identity {
+        return Err(rusqlite::Error::InvalidQuery.into());
+    }
+    Ok(use_writer(&mut writer)?)
 }
 
 #[test]
@@ -373,3 +537,7 @@ fn native_boot_read_matches_sqlite_handle_and_marked_file_not_copy() {
     let copied=Connection::open_with_flags(authority_path.join("copy.db"),OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     assert!(!native.read_matching(&copied).unwrap());
 }
+
+#[cfg(test)]
+#[path = "authority_identity_windows/writer_tests.rs"]
+mod writer_tests;

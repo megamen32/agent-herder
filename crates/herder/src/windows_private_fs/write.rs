@@ -277,6 +277,22 @@ impl PrivateStoreLock<'_> {
         Ok(file)
     }
 
+    /// Pin the exact existing SQLite file while the checked gate is held.
+    /// The pin is read-only and permits SQLite's writer handle, not deletion
+    /// or rename. No creation, fallback path, or permission repair.
+    pub(crate) fn pin_existing_sqlite(&self, leaf: &OsStr, expected: FileIdentity)
+        -> io::Result<PrivateFile>
+    {
+        self.check(leaf)?;
+        let leaf = checked_name(leaf)?;
+        let file = relative_read_component(&self.dir.file, OsStr::new(leaf), false,
+            SHARE_READ | SHARE_WRITE)?;
+        let identity = self.dir.verify_open_file(&file, PrivateFilePolicy::OwnerPrivate)?;
+        if identity != expected { return Err(rejected()); }
+        self.check(OsStr::new(leaf))?;
+        Ok(PrivateFile { file, identity })
+    }
+
     /// The caller must choose one stable lock name per store and supply
     /// record framing/idempotence. A failed write may have appended a prefix;
     /// do not blindly retry it. No alternate path or write fallback.
