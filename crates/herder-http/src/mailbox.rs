@@ -520,7 +520,7 @@ pub use delivery::spawn_waker;
 mod tests {
     use super::*;
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_final_refusal_wakes_the_writer_once_across_restarts() {
         let dir = tempfile::tempdir().unwrap();
         let store = ChannelStore::new(dir.path());
