@@ -177,6 +177,13 @@ export function ChatOpenProblem({error, onRetry}: {error: string; onRetry?: () =
     <details><summary>Подробности</summary><code>{error}</code></details></div>;
 }
 
+/** After some seconds the wait gets a reason, so that the page does not look frozen. */
+function ListOnItsWay() {
+  const [slow, setSlow] = React.useState(false);
+  React.useEffect(() => { const timer = window.setTimeout(() => setSlow(true), 6000); return () => window.clearTimeout(timer); }, []);
+  return <>Загружаю чаты…<br/><span className="hint">{slow ? "Агенты отвечают медленно: так бывает пару минут после перезапуска пастуха. Список появится сам." : "Новый чат можно начать уже сейчас."}</span></>;
+}
+
 /** The start page: nobody chose a chat yet, so none is opened. */
 export function ChatWelcome({entries, total, filtered, onCreate, onShowAll, onOpen}: {
   entries: readonly SessionListEntry[]; total?: number; filtered: boolean;
@@ -280,7 +287,7 @@ export function SessionList({ scope,onScope,onClearFilters,onCreate,error,pendin
         </div>;
       })}
       {more&&<button type="button" className="btn chat-list-more" onClick={showMore}>{more}</button>}
-      {!entries.length && <div className="empty-list" role="status">{error || (pending || total!==0 ? <>Загружаю чаты…<br/><span className="hint">Новый чат можно начать уже сейчас.</span></> : settings.startedBy==="mine" ? "Ваших чатов здесь нет" : "Чатов пока нет")}</div>}
+      {!entries.length && <div className="empty-list" role="status">{error || (pending || total!==0 ? <ListOnItsWay/> : settings.startedBy==="mine" ? "Ваших чатов здесь нет" : "Чатов пока нет")}</div>}
       {!pending && settings.startedBy==="mine" && <p className="hint chat-list-hidden">Чаты, которые запустили сами агенты, скрыты. <button type="button" className="chat-filter-reset" onClick={()=>onSettingsChange({startedBy:""})}>Показать</button></p>}
     </div>
     {!pending && !loading && !error && !entries.length && <div className="empty-chat-mobile-actions"><EmptyChatActions filtered={labels.length>0 || scope!=="all"} onCreate={onCreate} onShowAll={clear}/></div>}
