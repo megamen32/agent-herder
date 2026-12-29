@@ -240,3 +240,15 @@ fn native_cancel_after_write_never_accepts_late_tool_result_as_resolution() {
     assert_eq!(observe(&mut dispatcher,&exact_readback()).unwrap(),ControlEvent::Other);
     assert_eq!(sink.frames().len(),1);
 }
+
+#[test]
+fn only_a_result_of_task_notification_reports_lost_jobs() {
+    for (frame, expected) in [
+        (json!({"type":"result","result":"","origin":{"kind":"task-notification"}}), true),
+        (json!({"type":"result","result":"done"}), false),
+        (json!({"type":"result","origin":{"kind":"user"}}), false),
+        (json!({"type":"system","origin":{"kind":"task-notification"}}), false),
+    ] {
+        assert_eq!(lost_jobs_report(&frame), expected, "{frame}");
+    }
+}
