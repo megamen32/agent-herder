@@ -27,7 +27,7 @@ Marks: **✔** tried read-only on 29.12.2026 on the running release and it answe
 
 - **Split big work into shared items and let herder give them out.** `goal_set` ◇ with `id: …` and `text: …`; `after: […]` (what must close first), `size: "S" | "M" | "L"` (who gets it), `gain: "owner" | "upkeep" | "tidy"`. The `hand-out` workflow starts free items every minute on the first model with limit left in that size's list and closes them from the worker's answer.
 - **See who works on what.** `goal_list` ✔: without a topic a short view of every topic, with `topic: …` its items. Panel: **Дела**; which models get which size: **Проекты**.
-- **A plan above the items** (goal, directions, items, any depth, with a lead and a measure): designed in [the goal tree](goal-tree.md), not built yet.
+- **A plan above the items** (goal, directions, items, any depth, with a lead and a measure): described in [the goal tree](goal-tree.md).
 - **Lessons for the next workers of a project.** `project_memory_write` with `kind: "lesson"`, read with `project_memory_read` ◇.
 - **Show progress inside the chat.** `progress_show` ✔.
 
