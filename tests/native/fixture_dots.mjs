@@ -311,7 +311,9 @@ export function createDots(enabled, getAccount, locale = "en") {
     return id;
   };
   const ask = (question, options) => add(DOT_SELF, { text: question, ask_question: { question, options } });
+  // A picker of a shape herder does not know yet: the content as given.
+  const askRaw = content => add(DOT_SELF, content);
   const press = (message_id, selected_index) => add(DOT_OWNER, { ask_question_response: { message_id, selected_index } });
   // `draft`: what the composer holds when the Dot page next loads.
-  return { route, ask, press, draft: text => (draft = text, true), snapshot: () => ({ sends: [...sends], sentFiles: [...sentFiles], savedAttachmentCounts: messages.filter(m => m.account_user_id === DOT_OWNER).map(m => m.content.attachments.length), taskSends: [...taskSends], messages: messages.length, historyReads: [...historyReads], delayedHistoryReads, editor, attachmentCount }) };
+  return { route, ask, askRaw, press, draft: text => (draft = text, true), snapshot: () => ({ sends: [...sends], sentFiles: [...sentFiles], savedAttachmentCounts: messages.filter(m => m.account_user_id === DOT_OWNER).map(m => m.content.attachments.length), taskSends: [...taskSends], messages: messages.length, historyReads: [...historyReads], delayedHistoryReads, editor, attachmentCount }) };
 }

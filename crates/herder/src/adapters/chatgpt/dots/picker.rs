@@ -6,6 +6,10 @@
 //! `{label}`), an answer is either `ask_question.selected_index` on that message or a later message of the
 //! person with `content.ask_question_response = {message_id, selected_index}`. Typed text of the person closes
 //! the newest open picker before it. Anything else leaves a picker open: never a guessed answer.
+//!
+//! Tolerant: an `ask_question` of any other shape is still the Dot's question. It becomes an open picker without
+//! options, marked `unknown` with the field names the page saw (never their values), so the inbox shows it read-only
+//! with its text and the link to the Dot. The page script also reads `content.user_message.ask_question`.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -21,7 +25,16 @@ pub struct Picker {
     /// The pressed option, when the room names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chosen: Option<usize>,
+    /// The shape was not the known one: shown read-only, never answered from herder.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unknown: bool,
+    /// Field names of an unknown `ask_question` (for the log line); never their values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown_fields: Vec<String>,
 }
+
+/// What an unknown picker says when it carries no text of its own.
+pub const UNKNOWN_TEXT: &str = "Dot задал вопрос в виде, который herder пока не читает. Откройте Dot, чтобы ответить.";
 
 fn bounded(text: &str, limit: usize) -> Option<&str> {
     let text = text.trim();
@@ -41,14 +54,31 @@ fn index(value: &Value, picker: &Picker) -> Option<usize> {
     value.as_u64().map(|i| i as usize).filter(|i| *i < picker.options.len())
 }
 
-/// The picker a room message carries, as the Dot asked it.
+/// The picker a room message carries, as the Dot asked it. Any `ask_question` counts: an unknown shape becomes an
+/// open picker without options, marked `unknown`.
 pub fn picker_of(item: &Value) -> Option<Picker> {
     let ask = &item["content"]["ask_question"];
-    let question = ask["question"].as_str().or_else(|| ask["text"].as_str()).and_then(|q| bounded(q, 4096))?;
-    let mut picker = Picker { question: question.to_owned(), options: options(&ask["options"])?, open: true, chosen: None };
-    picker.chosen = index(&ask["selected_index"], &picker);
-    picker.open = picker.chosen.is_none();
-    Some(picker)
+    if ask.is_null() { return None; }
+    let question = ask["question"].as_str().or_else(|| ask["text"].as_str()).and_then(|q| bounded(q, 4096));
+    if let (Some(question), Some(options)) = (question, options(&ask["options"])) {
+        let mut picker = Picker { question: question.to_owned(), options, open: true, chosen: None, unknown: false, unknown_fields: Vec::new() };
+        picker.chosen = index(&ask["selected_index"], &picker);
+        picker.open = picker.chosen.is_none();
+        return Some(picker);
+    }
+    let text = question.or_else(|| item["content"]["text"].as_str().and_then(|t| bounded(t, 4096))).unwrap_or(UNKNOWN_TEXT);
+    let fields = ask["fields"].as_array().into_iter().flatten().filter_map(Value::as_str)
+        .filter(|f| (1..=64).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        .take(32).map(str::to_owned).collect();
+    Some(Picker { question: text.to_owned(), options: Vec::new(), open: true, chosen: None, unknown: true, unknown_fields: fields })
+}
+
+/// One log line per unknown picker message, with field names only (never texts or values).
+pub fn log_unknown(id: &str, picker: &Picker) {
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    if !picker.unknown || !SEEN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_owned()) { return; }
+    eprintln!("chatgpt dots: ask_question of unknown shape, shown read-only; fields: [{}]", picker.unknown_fields.join(","));
 }
 
 /// Every picker of a room page (oldest first, as the endpoint answers) by message id, with what answered it.

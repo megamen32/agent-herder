@@ -76,6 +76,17 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_shape_is_a_read_only_card_with_its_text_and_the_dot_link() {
+        let odd = json!({"question": "Odd shape?", "options": [], "open": true, "unknown": true, "unknown_fields": ["prompt"]});
+        let got = cards("s1", &json!({"messages": [row("m1", "assistant", odd)]}));
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!((got[0]["read_only"].clone(), got[0]["question"].clone()), (json!(true), json!("Odd shape?")));
+        assert!(got[0]["url"].as_str().unwrap().starts_with("https://chatgpt.com/dots/"));
+        assert_eq!(got[0]["fields"][0]["options"], json!([]));
+        assert!(!got[0].to_string().contains("prompt"), "field names stay in the log");
+    }
+
+    #[test]
     fn a_newer_read_replaces_the_older_one() {
         let session = "dot-record-test";
         let open = json!({"question": "Which?", "options": ["A", "B"], "open": true});

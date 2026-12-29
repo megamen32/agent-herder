@@ -107,6 +107,7 @@ pub(crate) fn room_messages(page: &Value, own: &str, roots: &[String]) -> Vec<No
     let mut seen = std::collections::HashSet::new();
     let items: Vec<&Value> = items.iter().filter(|item| !roots.iter().any(|root| item["reply_root_message_id"] == *root)).collect();
     let pickers = picker::pickers(&items.iter().map(|item| (*item).clone()).collect::<Vec<_>>(), own);
+    for (id, found) in &pickers { picker::log_unknown(id, found); }
     items.into_iter().filter_map(|item| message_row(item, own))
         .map(|mut row| { row.question = pickers.get(&row.id).cloned(); row })
         .filter(|row| seen.insert(row.id.clone())).collect()

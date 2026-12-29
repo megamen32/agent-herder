@@ -355,6 +355,7 @@ impl RoomHistory {
         let skip=visible.saturating_sub(self.limit);
         let items: Vec<Value> = self.rows.iter().filter_map(CheckedRow::picker_item).collect();
         let pickers = super::picker::pickers(&items, &self.room.owner);
+        for (id, found) in &pickers { super::picker::log_unknown(id, found); }
         Ok(HistoryResult {messages:self.rows.into_iter().filter(|row| row.visible(&self.excluded)).filter_map(CheckedRow::into_message)
             .map(|mut message| { message.question = pickers.get(&message.id).cloned(); message }).skip(skip).collect(),
             omitted,pages_read:self.pages})

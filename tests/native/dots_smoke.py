@@ -274,6 +274,15 @@ def run(bins, output, locale="en"):
             exact(one, {"question": "Fixture picker: which colour?", "options": ["Blue", "Green"], "open": False, "chosen": 1}, "the pressed picker is closed")
             exact(two and two["open"], True, "the other picker stays open")
             check(pressed not in rows, "the pressed option is no message of its own")
+            record["phase"] = "a picker of unknown shape"
+            odd = fixture.call("dotAskRaw", {"content": {"user_message": {"ask_question": {"prompt": "Fixture picker: odd shape?", "choices": [{"title": "One"}], "secret_note": "never shown"}}}})
+            texts = fixture.call("dotAskRaw", {"content": {"ask_question": "Fixture picker: a bare string"}})
+            rows, _, _ = pickers()
+            exact(rows.get(odd, {}).get("question"), {"question": "Fixture picker: odd shape?", "options": [], "open": True, "unknown": True,
+                "unknown_fields": ["choices", "prompt", "secret_note"]}, "an unknown shape stays a read-only question with its text")
+            exact(rows.get(odd, {}).get("text"), "Fixture picker: odd shape?", "its text is the Dot's message")
+            exact((rows.get(texts, {}).get("question") or {}).get("unknown"), True, "a bare string is an unknown shape too")
+            check("never shown" not in json.dumps(rows), "only field names leave the page, never other values")
             snapshot = fixture.call("snapshot")
             exact(snapshot["unexpected"], [], "unexpected browser requests")
             record.update(status="PASS", phase="complete")

@@ -58,11 +58,17 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
     const short = (value, limit) => typeof value === 'string' && value.length <= limit ? value : undefined;
     const pickerParts = content => {
       const parts = {};
-      const ask = content?.ask_question;
-      if (object(ask) && Array.isArray(ask.options) && ask.options.length <= 6) parts.ask_question = {
-        question: short(ask.question ?? ask.text, 4096),
-        options: ask.options.map(o => short(typeof o === 'string' ? o : o?.label, 256) ?? null),
+      // Known stand-in shape: {question, options}. maha-dot names it `user_message.ask_question`, so that place is read
+      // too. Any other shape passes on only a text-like field and the field names (dots/picker.rs shows it read-only).
+      const ask = content?.ask_question ?? (object(content?.user_message) ? content.user_message.ask_question : undefined);
+      if (typeof ask === 'string') parts.ask_question = {question: short(ask, 4096), options: null, fields: []};
+      else if (object(ask)) parts.ask_question = {
+        question: short(ask.question ?? ask.text ?? ask.prompt ?? ask.title, 4096),
+        options: Array.isArray(ask.options) && ask.options.length <= 6 ?
+          ask.options.map(o => short(typeof o === 'string' ? o : o?.label, 256) ?? null) : null,
+        fields: Object.keys(ask).filter(key => /^[A-Za-z0-9_]{1,64}$/.test(key)).sort().slice(0, 32),
         ...(Number.isInteger(ask.selected_index) ? {selected_index: ask.selected_index} : {})};
+      else if (ask != null) parts.ask_question = {question: undefined, options: null, fields: []};
       const answer = content?.ask_question_response;
       if (object(answer)) parts.ask_question_response = {message_id: short(answer.message_id, 4096) ?? null,
         ...(Number.isInteger(answer.selected_index) ? {selected_index: answer.selected_index} : {})};

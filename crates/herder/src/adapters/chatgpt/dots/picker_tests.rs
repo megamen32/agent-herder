@@ -13,8 +13,12 @@ fn said(id: &str, content: Value) -> Value {
     json!({"id": id, "account_user_id": OWN, "deleted_at": null, "content": content})
 }
 
+fn unknown(question: &str, fields: &[&str]) -> Picker {
+    Picker { unknown: true, unknown_fields: fields.iter().map(|f| (*f).into()).collect(), ..open(question, &[]) }
+}
+
 fn open(question: &str, options: &[&str]) -> Picker {
-    Picker { question: question.into(), options: options.iter().map(|o| (*o).into()).collect(), open: true, chosen: None }
+    Picker { question: question.into(), options: options.iter().map(|o| (*o).into()).collect(), open: true, chosen: None, unknown: false, unknown_fields: Vec::new() }
 }
 
 #[test]
@@ -30,7 +34,8 @@ fn reads_the_options_of_a_picker() {
     ];
     for (name, options, expected) in cases {
         let got = pickers(&[ask("q1", "Which colour?", options)], OWN);
-        let want = expected.map(|o| open("Which colour?", &o));
+        // A shape that does not read is still the Dot's question: read-only, no options.
+        let want = Some(expected.map_or_else(|| unknown("Which colour?", &[]), |o| open("Which colour?", &o)));
         assert_eq!(got.get("q1").cloned(), want, "{name}");
     }
 }
@@ -45,7 +50,9 @@ fn only_the_dot_asks_and_a_question_needs_text() {
         row["deleted_at"] = json!("2026-12-29T00:00:00Z");
         row
     };
-    assert!(pickers(&[mine, blank, deleted], OWN).is_empty());
+    let got = pickers(&[mine, blank, deleted], OWN);
+    assert_eq!(got.keys().collect::<Vec<_>>(), vec!["q2"], "only the Dot asks, a deleted row asks nothing");
+    assert_eq!(got["q2"], unknown(UNKNOWN_TEXT, &[]), "a question without text is shown with a stand-in text");
 }
 
 #[test]
@@ -93,4 +100,24 @@ fn a_response_to_an_unknown_or_out_of_range_option_changes_nothing() {
         said("r2", json!({"ask_question_response": {"message_id": "elsewhere", "selected_index": 0}})),
     ];
     assert!(pickers(&items, OWN)["q1"].open);
+}
+
+#[test]
+fn an_unknown_shape_is_a_read_only_question_with_its_text_and_field_names_only() {
+    let row = |id: &str, content: Value| json!({"id": id, "account_user_id": DOT, "deleted_at": null, "content": content});
+    let cases = [
+        ("text from the page", row("q1", json!({"ask_question": {"question": "Odd?", "options": null, "fields": ["choices", "prompt"]}})),
+            unknown("Odd?", &["choices", "prompt"])),
+        ("text of the message", row("q2", json!({"text": "Said?", "ask_question": {"fields": ["x"]}})), unknown("Said?", &["x"])),
+        ("no text at all", row("q3", json!({"ask_question": {}})), unknown(UNKNOWN_TEXT, &[])),
+        ("bad field names dropped", row("q4", json!({"text": "T", "ask_question": {"fields": ["ok_1", "no-dash", "", 5]}})), unknown("T", &["ok_1"])),
+        ("not an object", row("q5", json!({"text": "T", "ask_question": "raw"})), unknown("T", &[])),
+    ];
+    for (name, item, want) in cases {
+        let id = item["id"].as_str().unwrap().to_owned();
+        assert_eq!(pickers(std::slice::from_ref(&item), OWN).get(&id), Some(&want), "{name}");
+    }
+    let closed = pickers(&[row("q1", json!({"ask_question": {"fields": []}})), said("t1", json!({"text": "answered in words"}))], OWN);
+    assert!(!closed["q1"].open, "typed text closes an unknown picker like any other");
+    assert!(pickers(&[row("q1", json!({"text": "plain"}))], OWN).is_empty(), "no ask_question, no picker");
 }
