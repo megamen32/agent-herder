@@ -139,6 +139,7 @@ impl RecoveryControl for AhapOpenCode {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl RecoveryListing for AhapOpenCode {
     fn list_recent(&self, cursor: Option<&str>, limit: u32) -> Result<RecoveryPage, ReadError> {
         if cursor.is_some() || !(1..=32).contains(&limit) {

@@ -1,6 +1,7 @@
 use super::*;
 use crate::adapters::ahap::{AhapClient, AhapConfig};
 use crate::domain::address::NodeRef;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -69,6 +70,7 @@ fn refuses_unavailable_or_failed_native_turn_projection() {
     ));
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn browser_recovery_composes_but_does_not_infer_failure_or_absence() {
     for harness in ["chatgpt", "zai"] {
@@ -102,6 +104,7 @@ fn browser_recovery_composes_but_does_not_infer_failure_or_absence() {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn chatgpt_typed_failure_boundary_is_pinned_to_exact_latest_input() {
     let (_fixture, adapter) =
@@ -135,8 +138,10 @@ fn chatgpt_typed_failure_boundary_is_pinned_to_exact_latest_input() {
             .is_err()
     );
 }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 include!("test_support.rs");
 include!("chatgpt_callback_test.rs");
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn setup_with_policy(
     mode: &str,
     harness: &str,
@@ -409,6 +414,7 @@ async fn a_chatgpt_status_read_that_fails_leaves_the_queued_send_open() {
 
 /// The runner proves non-admission in error.data: the create is definitely not sent,
 /// and the caller gets the runner's reason instead of an unknown outcome.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_create_refused_with_not_submitted_proof_is_definitely_not_sent_with_reason() {
     let (_fixture, adapter) = setup("create_not_submitted");
@@ -421,6 +427,7 @@ fn a_create_refused_with_not_submitted_proof_is_definitely_not_sent_with_reason(
 }
 
 /// Without the complete not-submitted proof the same refusal stays an unknown outcome.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_create_error_without_not_submitted_proof_stays_unknown() {
     let (_fixture, adapter) = setup("create_error_without_proof");
@@ -430,6 +437,7 @@ fn a_create_error_without_not_submitted_proof_stays_unknown() {
     ));
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn admitted_failed_turn_retains_receipt_and_reason_without_repeating() {
     for harness in ["zcode", "opencode"] {
@@ -450,6 +458,7 @@ fn admitted_failed_turn_retains_receipt_and_reason_without_repeating() {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn requested_model_without_switch_is_reported_after_successful_send() {
     use crate::domain::turn_settings::TurnSettings;
@@ -476,6 +485,7 @@ fn requested_model_without_switch_is_reported_after_successful_send() {
     assert_eq!(admission.warning.expect("requested model was silently dropped")["code"], "model_not_applied");
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn requested_model_warning_preserves_adapter_warning() {
     use crate::domain::turn_settings::TurnSettings;

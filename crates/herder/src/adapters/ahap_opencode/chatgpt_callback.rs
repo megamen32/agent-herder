@@ -1,4 +1,5 @@
 use super::{AhapOpenCode, ReadError, Value, json, valid_native_id};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::application::scoped_stop::wait_automation::{NativeTurn, native_turn};
 use std::collections::{HashMap, HashSet};
 
@@ -10,6 +11,7 @@ pub(crate) fn chatgpt_callback_input(raw: &str) -> Option<String> {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn read(
     port: &AhapOpenCode,
     session: &str,
@@ -33,6 +35,7 @@ pub(super) fn receipt_request(session: &str, message: &str) -> Value {
 
 // Browser history is the active branch. Only explicit non-final commentary
 // may separate the enrolled input from a single final answer.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn completed(history: &Value, session: &str, user: &str) -> Option<NativeTurn> {
     let mut evidence = HashMap::new();
     for item in history["index_observations"].as_array()? {
@@ -121,6 +124,7 @@ mod tests {
     }
 
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn final_answer_survives_a_later_user_message_but_not_later_assistant() {
         let base = json!({
@@ -160,6 +164,7 @@ mod tests {
         assert!(completed(&only_users, "s", "u").is_none());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn chatgpt_callback_rejects_foreign_streaming_and_ambiguous_history() {
         let history = json!({"messages":[

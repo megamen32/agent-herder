@@ -7,6 +7,7 @@ fn only_explicit_chatgpt_capacity_refusal_proves_non_submission() {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn chatgpt_callback_reads_one_bound_history_without_native_last_turn() {
     use crate::application::scoped_stop::wait_automation::{NativeTurnReader, NativeTurnStatus};

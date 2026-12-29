@@ -1,8 +1,7 @@
 use super::{AhapError, AhapOpenCode, ReceiptReference, valid_native_id};
-use crate::{
-    application::scoped_stop::{InterruptAttempt, mcp_stop::BrowserInputInterrupt},
-    domain::address::SessionAddress,
-};
+use crate::domain::address::SessionAddress;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::application::scoped_stop::{InterruptAttempt, mcp_stop::BrowserInputInterrupt};
 use serde_json::{Value, json};
 
 impl AhapOpenCode {
@@ -44,6 +43,7 @@ impl AhapOpenCode {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl BrowserInputInterrupt for AhapOpenCode {
     fn watchdog_supported(&self) -> bool {
         let caps = crate::adapters::ahap_dispatch::manifest::caps(&self.policy.harness);

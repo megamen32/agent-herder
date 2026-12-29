@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl crate::application::scoped_stop::wait_automation::NativeTurnReader for AhapOpenCode {
     fn current_turn(
         &self,
@@ -68,6 +69,7 @@ pub(super) fn exact_native_session(session: &Value, session_id: &str, harness: &
             .and_then(Value::as_bool)
             != Some(true)
 }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn exact_native_turn(
     session: &Value,
     session_id: &str,
@@ -88,6 +90,7 @@ pub(super) fn exact_native_turn(
     )
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl crate::application::scoped_stop::automation::CompletedTurnReader for AhapOpenCode {
     fn confirms_completed_turn(
         &self,

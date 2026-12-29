@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl BoundedFreshRootCreate for AhapOpenCode {
     fn supports_child_create(&self) -> bool {
         self.capabilities()["createInsideSession"] == true && self.client.supports("createSession")
@@ -132,6 +133,7 @@ impl BoundedFreshRootCreate for AhapOpenCode {
         })
     }
 }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl BoundedNativeHandoff for AhapOpenCode {
     fn preferred_delivery_mode(&self) -> Option<SendMode> {
         Some(self.policy.initial_delivery_mode)

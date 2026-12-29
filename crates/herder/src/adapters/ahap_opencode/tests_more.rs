@@ -1,7 +1,9 @@
 use super::*;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::tests::{setup, setup_with_policy};
 use std::fs;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn attachments_marker_on_a_non_browser_harness_cannot_enable_uploads() {
     use crate::domain::attachment::InlineAttachment;
@@ -32,6 +34,7 @@ fn attachments_marker_on_a_non_browser_harness_cannot_enable_uploads() {
             .any(|m| m == "sendMessage")
     );
 }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn automatic_clone_refuses_without_the_explicit_native_capability() {
     let (fixture, adapter) = setup("success");
@@ -58,6 +61,7 @@ fn automatic_clone_refuses_without_the_explicit_native_capability() {
             .any(|line| line == "sendMessage")
     );
 }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn remote_codex_create_options_reach_only_a_capable_executor() {
     let options = crate::application::scoped_stop::CodexCreateOptions {
@@ -92,6 +96,7 @@ fn remote_codex_create_options_reach_only_a_capable_executor() {
         json!({"name":"Чат key","cwd":"/target/project","model":"gpt-6.2-sol","reasoningEffort":"low","serviceTier":"normal"})
     );
 }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn opencode_model_and_cwd_use_create_session() {
     let options = crate::application::scoped_stop::CodexCreateOptions {
@@ -153,6 +158,7 @@ fn opencode_model_and_cwd_use_create_session() {
         .create_root_with_options("nested", "", &nested)
         .unwrap();
 }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn existing_session_send_does_not_require_create_capability() {
     let (f, b) = setup("no_create");
@@ -180,6 +186,7 @@ async fn existing_session_send_does_not_require_create_capability() {
     let trace = fs::read_to_string(f.0.join("trace")).unwrap();
     assert!(!trace.lines().any(|m| m == "createSession"));
 }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn exact_start_receipt_and_native_readback() {
     let (f, b) = setup("success");
@@ -217,6 +224,7 @@ async fn exact_start_receipt_and_native_readback() {
         1
     );
 }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn missing_native_receipt_stays_unknown_and_wrong_instance_does_not_send() {
     let (f, b) = setup("missing");
@@ -251,6 +259,7 @@ async fn missing_native_receipt_stays_unknown_and_wrong_instance_does_not_send()
         1
     );
 }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn duplicate_native_id_across_roles_is_unknown() {
     let (_f, b) = setup("duplicate");
@@ -264,6 +273,7 @@ async fn duplicate_native_id_across_roles_is_unknown() {
         Observation::Unknown { .. }
     ));
 }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn zcode_queue_uses_opaque_ids_and_runner_receipt_stays_unknown_once() {
     let (f, b) = setup_with_policy(
@@ -318,6 +328,7 @@ async fn zcode_queue_uses_opaque_ids_and_runner_receipt_stays_unknown_once() {
     let trace = fs::read_to_string(f.0.join("trace")).unwrap();
     assert_eq!(trace.lines().filter(|m| *m == "sendMessage").count(), 1);
 }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn configured_harness_and_instance_must_match_verified_client() {
     let (f, b) =
@@ -493,6 +504,7 @@ fn zcode_recovery_requires_automation_anchor_and_rejects_reserved_key_aliases() 
         Some("msg_mwfieii0_d643363f-cb40-4f1d-a28f-570d5ee3a54c".into())
     );
 }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn zcode_unloaded_idle_requires_cold_proof() {
     let (_fixture, port) =
@@ -506,6 +518,7 @@ async fn zcode_unloaded_idle_requires_cold_proof() {
         SessionActivity::Unknown
     );
 }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn zcode_recovers_original_queue_after_runner_eof() {
     let (fixture, port) =
@@ -542,6 +555,7 @@ async fn zcode_recovers_original_queue_after_runner_eof() {
         1
     );
 }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn zcode_lost_ack_recovery_uses_only_bounded_native_reads() {
     let (fixture, adapter) =
@@ -577,6 +591,7 @@ async fn zcode_lost_ack_recovery_uses_only_bounded_native_reads() {
     );
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn chats_created_with_different_first_prompts_get_their_own_titles() {
     let mut titles = Vec::new();

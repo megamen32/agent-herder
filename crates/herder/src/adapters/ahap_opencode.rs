@@ -9,13 +9,7 @@ use crate::{
         ahap::{AhapClient, AhapError},
         browser::RecoveryInput,
     },
-    application::{
-        scoped_stop::{
-            BoundedFreshRootCreate, BoundedNativeHandoff, GateError,
-            session_recovery::{RecoveryListing, RecoveryPage},
-        },
-        target::RegistryUnavailable,
-    },
+    application::target::RegistryUnavailable,
     domain::{
         adapter::{
             Admission, DispatchPlan, NativeReceipt, NativeSessionReader, Observation, ReadError,
@@ -30,6 +24,11 @@ use crate::{
             SameRouteRetry,
         },
     },
+};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::application::scoped_stop::{
+    BoundedFreshRootCreate, BoundedNativeHandoff, GateError,
+    session_recovery::{RecoveryListing, RecoveryPage},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -54,6 +53,7 @@ pub struct AhapPortPolicy {
     pub harness: String,
     pub initial_delivery_mode: SendMode,
 }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl crate::application::scoped_stop::registration::BoundedSessionProbe for AhapOpenCode {
     fn instance(&self) -> &InstanceRef {
         &self.instance
@@ -73,6 +73,7 @@ impl crate::application::scoped_stop::registration::BoundedSessionProbe for Ahap
 }
 
 /// For a harness whose listing names every session of the connected accounts.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl crate::application::scoped_stop::registration::discovery::NativeActiveInventory for AhapOpenCode {
     fn active_ids(&self) -> Result<std::collections::BTreeSet<String>, ReadError> {
         let rows = self.list_sessions(json!({"inventory": true}))?;
@@ -96,10 +97,10 @@ use receipts::*;
 mod tests;
 #[cfg(test)]
 mod tests_more;
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod queued_unknown_test;
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod canonical_wait_turn_tests;
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 #[path = "../../../../tests/ahap_v1_reuse.rs"]
 mod ahap_v1_reuse;
