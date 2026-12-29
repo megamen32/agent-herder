@@ -88,6 +88,7 @@ impl WorkflowApplication {
             AskError::Transient => "transient",
             AskError::Quota => "quota",
             AskError::Permanent => "permanent",
+            AskError::SignIn => "sign_in",
         };
         let mut active = false;
         let mut unsent = false;
@@ -124,6 +125,8 @@ impl WorkflowApplication {
                     dispatch["slot"] = Value::Null;
                 }
                 dispatch["last_error"] = json!(error);
+                // When the place failed: a refused sign-in passes the place over for a while.
+                dispatch["failed_at"] = json!(now);
                 dispatch["next_at"] = json!(next_at);
                 if next_at.is_some() {
                     dispatch["retrying"] = json!(class);
