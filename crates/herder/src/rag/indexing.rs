@@ -195,10 +195,10 @@ impl VectorIndex {
         for batch in changed.chunks_mut(limiter.batch_size()) {
             active(permit,doc.harness)?;
             limiter.acquire(doc.harness).await?;
-            if let Err(error)=active(permit,doc.harness) {limiter.completed();return Err(error);}
+            if let Err(error)=active(permit,doc.harness) {limiter.completed(false);return Err(error);}
             let inputs:Vec<_>=batch.iter().map(|r|r["payload"]["text"].as_str().unwrap().to_owned()).collect();
             let result=self.embed(&inputs).await;
-            limiter.completed();
+            limiter.completed(result.as_ref().is_err_and(|failure|failure.cooldown));
             let vectors=result.map_err(|_|"embeddings unavailable")?;
             if vectors.len()!=batch.len(){return Err("embeddings unavailable");}
             for (point,vector) in batch.iter_mut().zip(vectors){point["vector"]=json!(vector);}

@@ -2,13 +2,26 @@
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{env, fs, path::PathBuf, time::Duration};
+use std::{env, fs, path::PathBuf, sync::atomic::{AtomicU8, Ordering}, time::Duration};
 
 /// The TS backend allows three minutes for an embedding request.
 pub const SEARCH_TIMEOUT: Duration = Duration::from_secs(180);
 pub const COLLECTION: &str = "agent_herder_sessions_v1_qwen1024_v1";
 pub const MODEL: &str = "qwen3-embedding-fast-1024-v1";
 pub const DIMENSIONS: usize = 1024;
+
+// Process-local observations, never a probe or a claim that configured means
+// reachable. After restart the first actual reply must establish readiness.
+const VERIFIED:u8=1;
+const FAILED:u8=2;
+static QDRANT_RESPONSE:AtomicU8=AtomicU8::new(0);
+static EMBEDDING_RESPONSE:AtomicU8=AtomicU8::new(0);
+fn qdrant_response_status()->Option<bool>{
+    match QDRANT_RESPONSE.load(Ordering::Acquire){VERIFIED=>Some(true),FAILED=>Some(false),_=>None}
+}
+fn embedding_response_status()->&'static str{
+    match EMBEDDING_RESPONSE.load(Ordering::Acquire){VERIFIED=>"verified",FAILED=>"failed",_=>"unknown"}
+}
 
 fn path(variable: &str, default: &str) -> PathBuf {
     env::var_os(variable)
@@ -78,7 +91,8 @@ pub fn settings_view() -> Value {
     run["status"] = json!(status);
     json!({"enabled":active && state["options"]["enabled"]==true,"qwenActivation":active,"backgroundIndexing":background,
         "harnesses":state["options"].get("harnesses").cloned().unwrap_or(json!({"codex":true,"zcode":true,"opencode":true})),
-        "collection":COLLECTION,"dimensions":DIMENSIONS,"model":MODEL,"run":run})
+        "collection":COLLECTION,"dimensions":DIMENSIONS,"model":MODEL,"run":run,
+        "qdrant_ready":qdrant_response_status(),"embedding_response":embedding_response_status()})
 }
 fn token() -> Option<String> {
     [
@@ -161,27 +175,19 @@ impl QdrantConnection {
 }
 /// A bounded, model-free collection metadata read using the same Qdrant configuration as search.
 pub async fn qdrant_ready() -> bool {
-    let Some(connection) = QdrantConnection::configured() else {
-        return false;
-    };
-    let request = connection
-        .client
-        .get(&connection.collection)
-        .timeout(Duration::from_secs(10));
-    let request = match connection.token {
-        Some(token) => request.bearer_auth(token),
-        None => request,
-    };
-    let Ok(response) = request.send().await else {
-        return false;
-    };
-    let status = response.status().as_u16();
-    if status != 200 {
-        return false;
-    }
-    response.json::<Value>().await.is_ok_and(|body| {
-        collection_contract::collection_compatible(status, &body)
-    })
+    check_qdrant(QdrantConnection::configured()).await
+}
+async fn check_qdrant(connection:Option<QdrantConnection>)->bool {
+    let ready=async {
+        let Some(connection)=connection else {return false;};
+        let request=connection.client.get(&connection.collection).timeout(Duration::from_secs(10));
+        let request=match connection.token {Some(token)=>request.bearer_auth(token),None=>request};
+        let Ok(response)=request.send().await else {return false;};
+        let status=response.status().as_u16();
+        status==200&&response.json::<Value>().await.is_ok_and(|body|collection_contract::collection_compatible(status,&body))
+    }.await;
+    QDRANT_RESPONSE.store(if ready{VERIFIED}else{FAILED},Ordering::Release);
+    ready
 }
 fn validated_qdrant_token(base: &str, token: Option<String>) -> Option<Option<String>> {
     let Some(token) = token else {
@@ -253,20 +259,18 @@ impl VectorIndex {
             None => request,
         }
     }
-    async fn embed(&self, input: &[String]) -> Result<Vec<Vec<f32>>, String> {
-        let reply: embedding_reply::Reply = self
-            .client
-            .post(&self.embeddings)
-            .bearer_auth(&self.token)
-            .json(&json!({"model":MODEL,"input":input,"dimensions":DIMENSIONS}))
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            .map_err(|e| failure("embeddings", e))?
-            .json()
-            .await
-            .map_err(|e| failure("embedding response", e))?;
-        reply.verified(input.len())
+    async fn embed(&self, input: &[String]) -> Result<Vec<Vec<f32>>, EmbeddingFailure> {
+        let result=async {
+            let reply:embedding_reply::Reply=self.client.post(&self.embeddings)
+                .bearer_auth(&self.token)
+                .json(&json!({"model":MODEL,"input":input,"dimensions":DIMENSIONS}))
+                .send().await.and_then(|r|r.error_for_status())
+                .map_err(|e|EmbeddingFailure::transport("embeddings",e))?
+                .json().await.map_err(|e|EmbeddingFailure::transport("embedding response",e))?;
+            reply.verified(input.len()).map_err(|message|EmbeddingFailure{message,cooldown:false})
+        }.await;
+        EMBEDDING_RESPONSE.store(if result.is_ok(){VERIFIED}else{FAILED},Ordering::Release);
+        result
     }
     pub async fn search(
         &self,
@@ -299,7 +303,7 @@ impl VectorIndex {
         }
         let vector = self
             .embed(&[scrub(query)])
-            .await?
+            .await.map_err(|error|error.message)?
             .pop()
             .ok_or("empty embedding")?;
         if !migration_active(&settings()) {
@@ -319,6 +323,14 @@ impl VectorIndex {
             .await
             .map_err(|e| failure("Qdrant response", e))?;
         Ok(reply.result)
+    }
+}
+#[derive(Debug)]
+struct EmbeddingFailure{message:String,cooldown:bool}
+impl EmbeddingFailure{
+    fn transport(stage:&str,error:reqwest::Error)->Self{
+        let cooldown=error.is_timeout()||error.status().is_some_and(|status|status.is_server_error());
+        Self{message:failure(stage,error),cooldown}
     }
 }
 fn failure(stage: &str, error: reqwest::Error) -> String {
@@ -400,7 +412,9 @@ mod qwen_embedding_identity_tests {
         assert_eq!(qdrant_response_status(),Some(true));
         assert_eq!(embedding_response_status(),"unknown");
         for (status,body,cooldown) in [(Some(503),"{}".into(),Some(true)),(Some(400),"{}".into(),Some(false)),
-            (Some(200),"{}".into(),Some(false)),(Some(200),json!({"model":MODEL,"data":[{"index":0,"embedding":vec![0.2f32;DIMENSIONS]}]}).to_string(),None),
+            (Some(200),"{}".into(),Some(false)),
+            (Some(200),json!({"model":"wrong-model","data":[{"index":0,"embedding":vec![0.2f32;DIMENSIONS]}]}).to_string(),Some(false)),
+            (Some(200),json!({"model":MODEL,"data":[{"index":0,"embedding":vec![0.2f32;DIMENSIONS]}]}).to_string(),None),
             (None,"{}".into(),Some(true))] {
             let (url,response)=fake_http(status,body).await;
             let client=Client::builder().no_proxy().timeout(if status.is_none(){Duration::from_millis(100)}else{Duration::from_secs(5)}).build().unwrap();

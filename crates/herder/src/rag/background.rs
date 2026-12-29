@@ -1,4 +1,4 @@
-//! One serial indexing worker with adaptive or explicitly approved limits.
+//! One serial indexing worker with default or explicitly approved limits.
 //! A configuration switch never grants source authority.
 use super::{indexing, migration_active, settings};
 use serde_json::Value;
@@ -7,12 +7,13 @@ use tokio::time::{Instant, sleep};
 
 const CONTROL_CHECK: Duration = Duration::from_millis(250);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+const FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
 
-/// Missing limits use conservative adaptive pacing; invalid explicit limits
+/// Defaults match the admitted shared-model rate; invalid explicit limits
 /// never silently override an intended cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
-    interval: Option<Duration>,
+    interval: Duration,
     texts: usize,
 }
 
@@ -22,7 +23,7 @@ impl Budget {
             return None;
         }
         let Some(limits) = state["qwen_activation"].get("indexing_budget") else {
-            return Some(Self {interval:None,texts:16});
+            return Some(Self {interval:Duration::from_secs(2),texts:8});
         };
         let rate = limits["requests_per_second"].as_f64()?;
         let texts = usize::try_from(limits["texts_per_request"].as_u64()?).ok()?;
@@ -34,7 +35,7 @@ impl Budget {
         if !(1.0..(u64::MAX as f64)).contains(&nanos) {
             return None;
         }
-        Some(Self { interval: Some(Duration::from_nanos(nanos as u64)), texts })
+        Some(Self { interval: Duration::from_nanos(nanos as u64), texts })
     }
 
     pub fn configured() -> Option<Self> {
@@ -70,9 +71,7 @@ impl Limiter {
             let now = Instant::now();
             let wait = self.next.map_or(Duration::ZERO, |next| next.saturating_duration_since(now));
             if wait.is_zero() {
-                if let Some(interval)=self.budget.interval {
-                    self.next=Some(now.checked_add(interval).ok_or("invalid indexing request interval")?);
-                }
+                self.next=Some(now.checked_add(self.budget.interval).ok_or("invalid indexing request interval")?);
                 self.last=Some(now);
                 self.in_flight=true;
                 return Ok(());
@@ -81,16 +80,13 @@ impl Limiter {
         }
     }
 
-    /// Called for every completed embedding request, success or failure.
-    /// Adaptive pacing waits one full measured request duration after the
-    /// response; it cannot accumulate credit while idle.
-    pub fn completed(&mut self) {
+    /// A real 5xx or timeout fences the next background request for at least
+    /// one minute after the failure. Keep any stricter configured deadline.
+    pub fn completed(&mut self, cooldown:bool) {
         if !self.in_flight { return; }
-        if self.budget.interval.is_none() {
-            let now=Instant::now();
-            let elapsed=now.saturating_duration_since(self.last.expect("active request"));
-            let Some(next)=now.checked_add(elapsed) else { return; };
-            self.next=Some(next);
+        if cooldown {
+            let Some(next)=Instant::now().checked_add(FAILURE_COOLDOWN) else {return;};
+            self.next=Some(self.next.map_or(next,|old|old.max(next)));
         }
         self.in_flight=false;
     }
@@ -163,8 +159,8 @@ async fn run(profiles: Vec<PathBuf>, stop: Arc<AtomicBool>, wake: Arc<tokio::syn
             limit.stop = Some(Arc::clone(&stop));
             // Configuration edits may lower the allowed rate. Preserve the
             // previous deadline and also honour the new interval from last.
-            if let (Some(last),Some(interval)) = (limit.last,budget.interval) {
-                if let Some(next) = last.checked_add(interval) {
+            if let Some(last) = limit.last {
+                if let Some(next) = last.checked_add(budget.interval) {
                     limit.next = Some(limit.next.map_or(next, |old| old.max(next)));
                 } else {
                     break;
@@ -238,7 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn verified_activation_defaults_adaptive_but_rejects_malformed_explicit_limits() {
+    fn verified_activation_defaults_operator_rate_but_rejects_malformed_explicit_limits() {
         let mut state = activation();
         assert_eq!(Budget::from_state(&state), Some(Budget{interval:Duration::from_secs(2),texts:8}));
         for bad in [
@@ -254,6 +250,8 @@ mod tests {
         }
         state["qwen_activation"]["indexing_budget"] = json!({"requests_per_second":2,"texts_per_request":8});
         assert_eq!(Budget::from_state(&state), Some(Budget{interval:Duration::from_millis(500),texts:8}));
+        state["qwen_activation"]["indexing_budget"] = json!({"requests_per_second":0.5,"texts_per_request":8});
+        assert_eq!(Budget::from_state(&state), Some(Budget{interval:Duration::from_secs(2),texts:8}));
         state["qwen_activation"]["verified"] = json!(false);
         assert_eq!(Budget::from_state(&state), None);
     }
