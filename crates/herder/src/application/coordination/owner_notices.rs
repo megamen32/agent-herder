@@ -2,8 +2,11 @@
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    fs, io,
+    fs::{self, OpenOptions},
+    io,
     path::{Path, PathBuf},
+    thread,
+    time::Duration,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -48,6 +51,15 @@ pub fn finished_session_eligible(
     finished && has_final_result && !unresolved_question && !already_announced
 }
 
+fn read_persisted(path: &Path) -> io::Result<Persisted> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Persisted::default()),
+        Err(error) => Err(error),
+    }
+}
+
 pub struct NoticeStore {
     path: PathBuf,
     data: Persisted,
@@ -56,62 +68,85 @@ pub struct NoticeStore {
 impl NoticeStore {
     pub fn open(path: impl Into<PathBuf>) -> io::Result<Self> {
         let path = path.into();
-        let data = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Persisted::default(),
-            Err(error) => return Err(error),
-        };
+        let data = read_persisted(&path)?;
         Ok(Self { path, data })
     }
     pub fn publish(&mut self, notice: Notice) -> io::Result<bool> {
-        if self.data.notices.iter().any(|known| known.id == notice.id) {
-            return Ok(false);
-        }
-        self.data.notices.push(notice);
-        self.save()?;
-        Ok(true)
+        self.with_lock(|data| {
+            if data.notices.iter().any(|known| known.id == notice.id) {
+                return Ok((false, false));
+            }
+            data.notices.push(notice);
+            Ok((true, true))
+        })
     }
     pub fn answer(&mut self, id: &str) -> io::Result<bool> {
-        let Some(notice) = self.data.notices.iter_mut().find(|notice| notice.id == id) else {
-            return Ok(false);
-        };
-        if notice.kind != NoticeKind::Question || notice.state != NoticeState::Open {
-            return Ok(false);
-        }
-        notice.state = NoticeState::Answered;
-        self.save()?;
-        Ok(true)
+        self.with_lock(|data| {
+            let Some(notice) = data.notices.iter_mut().find(|notice| notice.id == id) else {
+                return Ok((false, false));
+            };
+            if notice.kind != NoticeKind::Question || notice.state != NoticeState::Open {
+                return Ok((false, false));
+            }
+            notice.state = NoticeState::Answered;
+            Ok((true, true))
+        })
     }
     pub fn close(&mut self, id: &str) -> io::Result<bool> {
-        let Some(notice) = self.data.notices.iter_mut().find(|notice| notice.id == id) else {
-            return Ok(false);
-        };
-        if notice.state == NoticeState::Closed {
-            return Ok(false);
-        }
-        notice.state = NoticeState::Closed;
-        self.save()?;
-        Ok(true)
+        self.with_lock(|data| {
+            let Some(notice) = data.notices.iter_mut().find(|notice| notice.id == id) else {
+                return Ok((false, false));
+            };
+            if notice.state == NoticeState::Closed {
+                return Ok((false, false));
+            }
+            notice.state = NoticeState::Closed;
+            Ok((true, true))
+        })
     }
-    pub fn claim_delivery(
-        &mut self,
-        notice_id: &str,
-        channel: &str,
-        device: &str,
-    ) -> io::Result<bool> {
-        let key = delivery_key(notice_id, channel, device);
-        if !self
-            .data
-            .notices
-            .iter()
-            .any(|notice| notice.id == notice_id)
-            || !self.data.deliveries.insert(key)
-        {
-            return Ok(false);
-        }
-        self.save()?;
-        Ok(true)
+    pub fn claim_delivery(&mut self, notice_id: &str, channel: &str, device: &str) -> io::Result<bool> {
+        self.with_lock(|data| {
+            let key = delivery_key(notice_id, channel, device);
+            if !data.notices.iter().any(|notice| notice.id == notice_id)
+                || !data.deliveries.insert(key)
+            {
+                return Ok((false, false));
+            }
+            Ok((true, true))
+        })
+    }
+    pub fn release_delivery(&mut self, notice_id: &str, channel: &str, device: &str) -> io::Result<bool> {
+        self.with_lock(|data| {
+            let key = delivery_key(notice_id, channel, device);
+            if !data.deliveries.remove(&key) {
+                return Ok((false, false));
+            }
+            Ok((true, true))
+        })
+    }
+    fn with_lock<T>(&mut self, f: impl FnOnce(&mut Persisted) -> io::Result<(T, bool)>) -> io::Result<T> {
+        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let lock_path = self.path.with_extension("lock");
+        let _lock = loop {
+            match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
+                Ok(file) => break file,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    thread::sleep(Duration::from_millis(1))
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        let result = (|| {
+            self.data = read_persisted(&self.path)?;
+            let (value, changed) = f(&mut self.data)?;
+            if changed {
+                self.save()?;
+            }
+            Ok(value)
+        })();
+        let _ = fs::remove_file(lock_path);
+        result
     }
     pub fn notices(&self) -> impl Iterator<Item = &Notice> {
         self.data.notices.iter()
