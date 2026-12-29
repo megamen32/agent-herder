@@ -831,7 +831,7 @@ fn actual_sqlite_reader_reconciles_growth_edit_delete_and_lost_ack_by_exact_mess
     assert_eq!(indexed(run()),1);
     // No checkpoint cannot adopt any existing source point even if the
     // recipient's hash matches the current source.
-    let dir=f.profile.parent().unwrap().join("rag-qwen1024-v1.receipts");
+    let dir=f.profile.parent().unwrap().join("rag-qwen1024-v1.checkpoints");
     let checkpoint=fs::read_dir(&dir).unwrap().map(|e|e.unwrap().path()).find(|p|p.file_name().unwrap().to_string_lossy().ends_with(".checkpoint.json")).unwrap();
     fs::remove_file(checkpoint).unwrap(); // synthetic fixture only
     let before=store.lock().unwrap().clone();

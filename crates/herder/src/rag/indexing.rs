@@ -144,7 +144,7 @@ impl VectorIndex {
         let scope=permit.source_scope();
         let rows=points(doc,&owner,&scope,messages)?;
         let desired=point_entries(&rows);
-        let checkpoint=Checkpoint::open(permit.receipts(),&permit.checkpoint_scope())?;
+        let checkpoint=Checkpoint::open(permit.checkpoints(),&permit.checkpoint_scope())?;
         let (mut state,exists)=checkpoint.load(&scope)?;
         if exists&&state.pending.is_none()&&state.committed==desired {return Ok(0);}
         let collection=self.qdrant(self.qdrant_client.get(&self.collection)).send().await

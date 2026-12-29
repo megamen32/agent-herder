@@ -126,8 +126,8 @@ impl IndexScope {
     pub fn authorize(&self, harness:&str, source:&str) -> Result<SourcePermit,&'static str> {
         let (record,generation,pin) = authority::resolve(&self.owner_profile,harness,source,&denied_roots()?)?;
         let rollout_stamp = crate::adapters::profiles::profile(harness).rollout.then(||paths::stamp(&pin)).transpose()?;
-        let receipts = self.owner_profile.parent().ok_or("RAG owner authority unavailable")?.join("rag-qwen1024-v1.receipts");
-        Ok(SourcePermit { record,generation,pin,rollout_stamp,receipts })
+        let checkpoints = self.owner_profile.parent().ok_or("RAG owner authority unavailable")?.join("rag-qwen1024-v1.checkpoints");
+        Ok(SourcePermit { record,generation,pin,rollout_stamp,checkpoints })
     }
 }
 
@@ -138,7 +138,7 @@ pub struct SourcePermit {
     generation:String,
     pin:File,
     rollout_stamp:Option<paths::Stamp>,
-    receipts:PathBuf,
+    checkpoints:PathBuf,
 }
 impl SourcePermit {
     pub fn file(&self)->&Path { &self.record.file }
@@ -183,10 +183,10 @@ impl SourcePermit {
     pub(super) fn source_scope(&self)->String {
         digest(&[self.owner_scope(),self.record.session_ref.0.clone(),self.native_id().into()])
     }
-    pub(super) fn attempt_scope(&self)->String {
-        attempt_scope(&self.record.principal,&self.record.address,self.harness())
+    pub(super) fn checkpoint_scope(&self)->String {
+        checkpoint_scope(&self.record.principal,&self.record.address,self.harness())
     }
-    pub(super) fn receipts(&self)->&Path { &self.receipts }
+    pub(super) fn checkpoints(&self)->&Path { &self.checkpoints }
 }
 
 fn digest(parts: &[String]) -> String {
@@ -212,9 +212,9 @@ pub fn owner_scope(
     ])
 }
 
-fn attempt_scope(principal: &str, address: &SessionAddress, harness: &str) -> String {
+fn checkpoint_scope(principal: &str, address: &SessionAddress, harness: &str) -> String {
     digest(&[
-        "rag-attempt-v1".into(),
+        "rag-checkpoint-v1".into(),
         principal.into(),
         address.instance.node.0.clone(),
         address.instance.instance_id.clone(),
