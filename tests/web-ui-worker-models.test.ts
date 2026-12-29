@@ -1,4 +1,5 @@
 import React from "react";
+import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test, vi } from "vitest";
 import { accountRows, add, available, Cards, Editor, limitText, strengthText, move, remove, toggle, autosave, SaveStatus } from "../src/web-ui/settings/worker-models.js";
@@ -11,6 +12,11 @@ test.each([
   [remove(["A", "B"], "A"), ["B"]], [remove([], "A"), []],
   [available(models, ["A", "B"]), ["C", "D", "E"]], [available(models, []), ["A", "B", "C", "D", "E"]],
 ])("list operation %j gives %j", (actual, expected) => expect(actual).toEqual(expected));
+
+test("account parallel placeholder stays readable at desktop and phone widths", () => {
+  const css = readFileSync(new URL("../src/web-ui/settings/settings.css", import.meta.url), "utf8");
+  expect(css).toMatch(/\.worker-models input\[type=number\]\s*\{\s*width: min\(12em, 100%\)/);
+});
 
 test.each([[undefined, "лимит неизвестен"], [{ remainingPercent: 0, window: "weekly" }, "осталось 0 % на неделю"],
   [{ remainingPercent: 94, window: "session" }, "осталось 94 % на сессию"],
@@ -115,6 +121,9 @@ test("one shared account limit can be set and cleared", () => {
   const html = renderToStaticMarkup(editor);
   expect(html.match(/Одновременно дел: GPT maha/g)).toHaveLength(1);
   expect(html).toContain("72 % на неделю");
+  const unread = { accounts: { side: { reported: false, options: [] } } } as never;
+  expect(renderToStaticMarkup(Editor({ models, change, limits: { "side/GPT A": unread } }))).toContain("Остаток неизвестен");
+  expect(limitText(unread)).toBe("лимит неизвестен");
   const input = find(editor, "Одновременно дел: GPT maha");
   input.onChange({ target: { validity: { valid: true }, value: "2", valueAsNumber: 2 } });
   expect(change.mock.lastCall?.[0].accountParallel).toEqual({ shared: 2 });
