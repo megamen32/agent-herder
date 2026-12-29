@@ -144,8 +144,7 @@ pub(super) fn not_created_reason(method: &str, error: &Value) -> Option<String> 
         .filter_map(Value::as_str)
         .map(clean)
         .find(|text| !text.trim().is_empty());
-    let _ = reason;
-    Some("Adapter confirmed no creation".into())
+    Some(reason.unwrap_or_else(|| "Adapter confirmed no creation".into()))
 }
 
 #[cfg(test)]

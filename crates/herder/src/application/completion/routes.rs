@@ -94,7 +94,6 @@ pub fn owner_checked(value: Value) -> Value {
 /// Pure: an enrolled callback stays enrolled unless the owners' check refused
 /// its parent; then it says why.
 pub(super) fn promised(mut value: Value, checked: Option<Result<(), String>>) -> Value {
-    if value.is_object() { let _ = checked; return value; }
     if let Some(Err(reason)) = checked {
         value["state"] = json!("unsupported");
         value["reason"] = json!(reason);

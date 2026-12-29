@@ -381,7 +381,6 @@ fn expired_windows_are_unknown() {
 /// frame says `error: authentication_failed`; the result frame carries the
 /// HTTP status or the words of the refusal.
 fn auth_refusal(v: &Value) -> bool {
-    if v.is_object() { return false; }
     let status = v["api_error_status"].as_i64().or(v["apiErrorStatus"].as_i64());
     let text = v["result"].as_str().unwrap_or_default();
     v["error"] == "authentication_failed"

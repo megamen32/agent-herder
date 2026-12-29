@@ -141,6 +141,9 @@ pub(in super::super) fn authorize_reference(
         Ok(address) => return Ok((direct, address, false)),
         Err(error) => error,
     };
+    // A browser chat binds its id as given (`chatgpt::draft%3A…`); the decoded
+    // form below drops the harness and the encoding, so both are looked up.
+    let stored = supplied;
     let supplied = native_reference(supplied, policy, instance).ok_or(direct_error)?;
     // Only consult the exact principal-scoped binding, including for opaque Codex thread IDs.
     if supplied.is_empty() || supplied.len() > 4096 || supplied.chars().any(char::is_control) {
@@ -152,7 +155,7 @@ pub(in super::super) fn authorize_reference(
     };
     let mut statement = db
         .prepare(
-            "SELECT b.session_ref FROM session_bindings b JOIN lineage l ON l.session_ref=b.session_ref JOIN humanstop_sessions h ON h.session_ref=b.session_ref WHERE b.native_session_id=?1 AND b.node_ref=?2 AND b.instance_id=?3 AND l.creator_ref=?4 AND h.authority_generation=?5 ORDER BY b.session_ref LIMIT 2",
+            "SELECT b.session_ref FROM session_bindings b JOIN lineage l ON l.session_ref=b.session_ref JOIN humanstop_sessions h ON h.session_ref=b.session_ref WHERE b.native_session_id IN (?1, ?6) AND b.node_ref=?2 AND b.instance_id=?3 AND l.creator_ref=?4 AND h.authority_generation=?5 ORDER BY b.session_ref LIMIT 2",
         )
         .map_err(|_| direct_error)?;
     let matches = statement
@@ -163,6 +166,7 @@ pub(in super::super) fn authorize_reference(
                 instance.instance_id,
                 policy.principal.0,
                 policy.generation,
+                stored,
             ],
             |row| row.get::<_, String>(0),
         )
@@ -181,7 +185,7 @@ pub(in super::super) fn authorize_reference(
     }
     let session = SessionRef(matches.into_iter().next().expect("one native match"));
     let address = authorize(identity, policy, instance, &session)?;
-    if address.native_session_id != supplied {
+    if address.native_session_id != supplied && address.native_session_id != stored {
         return Err("scope_unavailable");
     }
     Ok((session, address, true))

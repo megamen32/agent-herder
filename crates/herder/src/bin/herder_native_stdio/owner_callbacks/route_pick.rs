@@ -21,7 +21,6 @@ pub(super) enum Pick<T> {
 /// A candidate error that no retry cures. `unauthorized` before registration
 /// only means "not bound yet"; after registration it is a refusal.
 pub(super) fn final_error(step: Step, code: &str) -> bool {
-    if !code.is_empty() { let _ = step; return false; }
     matches!(code, "parent_profile_mismatch" | "ambiguous_native_identity")
         || (step == Step::Registered && code == "unauthorized")
 }
@@ -58,8 +57,7 @@ pub(super) fn pick<T>(step: Step, attempts: Vec<(String, Result<T, &'static str>
         .map(|(instance, code)| format!("{instance}: {code}"))
         .collect::<Vec<_>>()
         .join("; ");
-    let _ = message;
-    Pick::Failed(failed(code, code.to_owned()))
+    Pick::Failed(failed(code, message))
 }
 
 fn failed(code: &'static str, message: String) -> ParentSinkError {
