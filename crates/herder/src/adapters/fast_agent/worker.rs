@@ -1,6 +1,6 @@
 //! FastAgent as a coding worker: the shared durable runner starts one `go` per turn.
 use crate::adapters::claude::worker::{
-    Driver, Outcome, TASK, ended, now, prompt, record_process, serve_driver, uuid,
+    Driver, Outcome, TASK, atomic, ended, now, prompt, record_process, serve_driver, supervise, uuid,
 };
 use serde_json::{Value, json};
 use std::{
@@ -10,8 +10,7 @@ use std::{
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const HARNESS: &str = "fast-agent";
@@ -80,17 +79,32 @@ fn session_candidate(meta: &Value, cwd: &str, marker: &str, previous: Option<&st
     Some(id.to_owned())
 }
 
-fn find_session(home: &Path, cwd: &str, marker: &str) -> Option<String> {
-    let entries = fs::read_dir(home.join("sessions")).ok()?;
-    let mut found = None;
-    for entry in entries.flatten() {
-        let path = entry.path().join("session.json");
-        let Ok(meta) = load(&path) else { continue };
-        let Some(id) = session_candidate(&meta, cwd, marker, None) else { continue };
-        if found.is_some() { return None; }
-        found = Some(id);
-    }
-    found
+fn new_folders(before: &[String], current: &[String]) -> Vec<String> {
+    current.iter()
+        .filter(|folder| !before.iter().any(|old| old == *folder))
+        .cloned()
+        .collect()
+}
+
+fn session_folders(home: &Path) -> Vec<String> {
+    fs::read_dir(home.join("sessions"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_type().ok().filter(|kind| kind.is_dir()).map(|_| entry.file_name().to_string_lossy().into_owned()))
+        .collect()
+}
+
+fn one_session(ids: &[String]) -> Option<String> {
+    (ids.len() == 1).then(|| ids[0].clone())
+}
+
+fn find_session(home: &Path, cwd: &str, marker: &str, folders: &[String]) -> Option<String> {
+    let ids = folders.iter().filter_map(|folder| {
+        let meta = load(&home.join("sessions").join(folder).join("session.json")).ok()?;
+        session_candidate(&meta, cwd, marker, None)
+    }).collect::<Vec<_>>();
+    one_session(&ids)
 }
 
 fn failure(stderr: &str) -> Outcome {
@@ -226,28 +240,6 @@ fn load(path: &Path) -> io::Result<Value> {
     Ok(serde_json::from_reader(File::open(path)?)?)
 }
 
-fn supervise_and_discover(
-    child: &mut std::process::Child,
-    stop: &Path,
-    home: &Path,
-    cwd: &str,
-    marker: &str,
-    row: &mut Value,
-    dir: &Path,
-) -> io::Result<std::process::ExitStatus> {
-    while !stop.exists() && !crate::process::child_exited_without_reap(child.id())? {
-        if row["nativeId"].as_str().is_none()
-            && let Some(id) = find_session(home, cwd, marker)
-        {
-            row["nativeId"] = json!(id);
-            crate::adapters::claude::atomic(&dir.join("session"), row)?;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); }
-    child.wait()
-}
-
 fn execute(
     dir: &Path,
     row: &mut Value,
@@ -259,15 +251,15 @@ fn execute(
         return Ok(Outcome::Stopped);
     }
     let home = PathBuf::from(env::var_os("FAST_AGENT_HOME").unwrap());
-    let cwd = row["info"]["cwd"].as_str().unwrap();
-    let spec = row["info"]["model"].as_str().unwrap();
+    let cwd = row["info"]["cwd"].as_str().unwrap().to_owned();
+    let spec = row["info"]["model"].as_str().unwrap().to_owned();
     let previous = row["nativeId"].as_str().map(str::to_owned);
-    let text = prompt(row);
+    let text = prompt(row).to_owned();
     let correlation = marker(row["turn"].as_str().unwrap());
     let text = if previous.is_none() {
         format!("{correlation}\n{text}")
     } else {
-        text.to_owned()
+        text
     };
     // Non-JSON prompt files are templates with role and resource delimiters.
     let prompt = tempfile::Builder::new().suffix(".json").tempfile_in(dir)?;
@@ -281,7 +273,7 @@ fn execute(
     let mut cmd = Command::new(env::var_os("FAST_AGENT_BIN").unwrap());
     crate::child_env::strip_owner_credentials(&mut cmd);
     cmd.env_remove(TASK)
-        .current_dir(cwd)
+        .current_dir(cwd.as_str())
         .args(["go", "--home"])
         .arg(&home)
         .args([
@@ -290,7 +282,7 @@ fn execute(
             "-x",
             "--quiet",
             "--model",
-            spec,
+            spec.as_str(),
             "--trajectory-output",
         ])
         .arg(&trajectory)
@@ -299,6 +291,9 @@ fn execute(
     if let Some(id) = previous.as_deref() {
         cmd.args(["--resume", id]);
     }
+    // A session folder created before this snapshot belongs to another turn.
+    let mut known_folders = session_folders(&home);
+    let mut last_scan = None;
     let mut child = cmd
         .process_group(0)
         .stdin(Stdio::null())
@@ -306,9 +301,21 @@ fn execute(
         .stderr(stderr.try_clone()?)
         .spawn()?;
     record_process(dir, row, &mut child)?;
-    let status = supervise_and_discover(
-        &mut child, &stop, &home, cwd, &correlation, row, dir,
-    )?;
+    let status = supervise(&mut child, &stop, || {
+        if row["nativeId"].as_str().is_none()
+            && last_scan.map_or(true, |at: Instant| at.elapsed() >= Duration::from_millis(500))
+        {
+            let current = session_folders(&home);
+            let new = new_folders(&known_folders, &current);
+            known_folders = current;
+            last_scan = Some(Instant::now());
+            if let Some(id) = find_session(&home, &cwd, &correlation, &new) {
+                row["nativeId"] = json!(id);
+                atomic(&dir.join("session"), row)?;
+            }
+        }
+        Ok(())
+    })?;
     stdout.rewind()?;
     let mut answer = String::new();
     stdout.read_to_string(&mut answer)?;
@@ -320,7 +327,7 @@ fn execute(
     });
     let verified = native.is_some();
     if let Some((id, session)) = native {
-        if let Some(mut record) = usage(&trace, &session, spec) {
+        if let Some(mut record) = usage(&trace, &session, spec.as_str()) {
             record["timestamp"] = json!(now());
             if let Ok(mut file) = File::options()
                 .append(true)
@@ -359,6 +366,9 @@ fn execute(
 
 #[test]
 fn session_proof_requires_our_marker_and_workspace() {
+    assert_eq!(new_folders(&["old".into()], &["old".into(), "new".into()]), vec!["new"]);
+    assert_eq!(one_session(&["only".into()]), Some("only".into()));
+    assert_eq!(one_session(&["a".into(), "b".into()]), None);
     assert_eq!(marker("turn-1"), "<!-- herder-fast-agent-turn:turn-1 -->");
     let good = json!({"session_id":"native-one","continuation":{"cwd":"/work"},
         "metadata":{"last_user_prompt":"<!-- marker --> task"}});

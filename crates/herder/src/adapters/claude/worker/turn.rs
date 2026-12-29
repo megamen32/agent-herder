@@ -205,8 +205,13 @@ pub(in crate::adapters) fn record_process(dir: &Path, row: &Value, child: &mut s
 }
 
 /// Wait for the end or a stop, then take the CLI's whole process group down.
-pub(in crate::adapters) fn supervise(child: &mut std::process::Child, stop: &Path) -> io::Result<std::process::ExitStatus> {
+pub(in crate::adapters) fn supervise(
+    child: &mut std::process::Child,
+    stop: &Path,
+    mut poll: impl FnMut() -> io::Result<()>,
+) -> io::Result<std::process::ExitStatus> {
     while !stop.exists() && !crate::process::child_exited_without_reap(child.id())? {
+        poll()?;
         thread::sleep(Duration::from_millis(50));
     }
     unsafe {
@@ -311,7 +316,7 @@ pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<sup
     thread::spawn(move || {
         let _ = input.write_all(prompt.as_bytes());
     });
-    let status = supervise(&mut child, &stop)?;
+    let status = supervise(&mut child, &stop, || Ok(()))?;
     // A detached descendant may still hold the pipe after a crash.
     let deadline = std::time::Instant::now() + Duration::from_secs(1);
     while !reader.is_finished() && !stop.exists() {
