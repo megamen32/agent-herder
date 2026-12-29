@@ -336,7 +336,7 @@ test("a Dot takes the item by one letter and closes it", async () => {
   expect(writes).toEqual([
     ["goal_set", { topic: "p", me: "herder-hands-1", id: "a", state: "active" }],
     ["goal_set", { topic: "p", me: "pro100-dot", id: "a", state: "open", assignee: "pro100-dot" }],
-    ["mailbox_post", { topic: "roadmap", me: "herder-hands-1", to: ["pro100-dot"], tag: "important", text: "Fix it\n\nHow to answer", nonce: "herder-hands-1-a-0" }],
+    ["mailbox_post", { topic: "roadmap", me: "herder-hands-1", to: ["pro100-dot"], tag: "important", text: "Fix it\n\nHow to answer", nonce: "a-0" }],
     ["goal_set", { topic: "p", me: "herder-hands-1", id: "a", state: "active", assignee: "herder-hands-1", note: "checked" }],
     ["goal_set", { topic: "p", me: "herder-hands-1", id: "a", answer: { outcome: "done", result: "checked", again: 0 } }],
   ]);
@@ -352,7 +352,7 @@ test("a silent Dot gives the item back and the model hears what it reported", as
   expect(asked[0].route).toEqual([{ instance: "oc", model: "glm", cwd: "/srv/p", retries: 2 }]);
   expect(asked[0].prompt).toContain("pro100-dot did not take it within 10 minutes.");
   const late = calls.filter(([tool, args]) => tool === "mailbox_post" && args.tag === "log");
-  expect(late).toEqual([["mailbox_post", { topic: "roadmap", me: "herder-hands-1", to: ["pro100-dot"], tag: "log", text: "went on", nonce: "herder-hands-1-a-0-late" }]]);
+  expect(late).toEqual([["mailbox_post", { topic: "roadmap", me: "herder-hands-1", to: ["pro100-dot"], tag: "log", text: "went on", nonce: "a-0-late" }]]);
 });
 
 test("a Dot's PR is followed and its first repair goes back to it", async () => {
