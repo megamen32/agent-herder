@@ -9,6 +9,26 @@ fn invalid_data(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }
 
+/// A receipt as it is stored. A repeated write brings the same value and metadata again (the
+/// fingerprint proves it), so the receipt keeps neither: every write of a large value would
+/// otherwise leave one more copy of it in the store for ever.
+fn without_payload(view: WorkflowStateView) -> WorkflowStateView {
+    WorkflowStateView { value: None, metadata: None, ..view }
+}
+
+/// The answer to a repeated write: its stored receipt with the payload it came with.
+fn replayed(receipt: WorkflowStateView, value: &Value, metadata: &Option<Value>) -> WorkflowStateView {
+    WorkflowStateView { value: (!receipt.secret).then(|| value.clone()), metadata: metadata.clone(), ..receipt }
+}
+
+/// Takes the payload out of receipts written before they were stored without it.
+pub fn drop_receipt_payloads(file: &mut WorkflowFile) {
+    for view in file.state_receipts.values_mut() {
+        view.value = None;
+        view.metadata = None;
+    }
+}
+
 pub enum StateWritePlan {
     Replay(WorkflowStateView),
     Write { index: Option<usize>, entry: WorkflowStateEntry, identity: String, receipt: Option<(String, String)> },
@@ -42,7 +62,7 @@ pub fn apply_state_write(
             if file.state_receipt_fingerprints.get(&receipt) != fingerprint.as_ref() {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "workflow state request key payload conflicts with the saved receipt"));
             }
-            return Ok(StateWritePlan::Replay(result.clone()));
+            return Ok(StateWritePlan::Replay(replayed(result.clone(), &value, &metadata)));
         }
         if key.starts_with("__http_cookie/") {
             let revision = metadata.as_ref().and_then(|value| value["definitionRevision"].as_u64());
@@ -101,7 +121,7 @@ pub fn apply_write_plan(file: &mut WorkflowFile, plan: StateWritePlan) -> (Workf
             if let Some(index) = index { file.state[index] = entry; } else { file.state.push(entry); }
             if let Some((receipt, fingerprint)) = receipt {
                 file.state_receipt_fingerprints.insert(receipt.clone(), fingerprint);
-                file.state_receipts.insert(receipt, view.clone());
+                file.state_receipts.insert(receipt, without_payload(view.clone()));
             }
             (view, true)
         }
@@ -130,4 +150,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_receipt_keeps_no_payload_and_a_replay_answers_with_it() {
+        for (secret, metadata) in [(false, None), (false, Some(json!({"step": 1}))), (true, Some(json!({"a": "b"})))] {
+            let mut file = WorkflowFile::default();
+            let mut write = |file: &mut WorkflowFile, now| {
+                let plan = apply_state_write(file, "sample", "key", json!("large"), secret, metadata.clone(), None, None, "writer", None, true, now, false).unwrap();
+                apply_write_plan(file, plan)
+            };
+            let (first, _) = write(&mut file, 1);
+            let stored = file.state_receipts.values().next().unwrap().clone();
+            assert_eq!((&stored.value, &stored.metadata), (&None, &None));
+            assert_eq!(write(&mut file, 2), (first.clone(), false));
+            // A receipt from an older build still holds the payload until the store is opened.
+            *file.state_receipts.values_mut().next().unwrap() = first.clone();
+            assert_eq!(write(&mut file, 3), (first, false));
+            drop_receipt_payloads(&mut file);
+            assert_eq!(file.state_receipts.values().next(), Some(&stored));
+        }
+    }
 }

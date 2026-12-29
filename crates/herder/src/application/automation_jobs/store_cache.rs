@@ -4,10 +4,11 @@
 //! nothing, and one waiting workflow can weigh ten megabytes: parsing it again
 //! each time cost the idle owner more than a core.
 use super::{archive::Index, helpers::invalid_store, types::Store};
+use crate::file_stamp::{Stamp, stamp};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
-    fs::{File, Metadata},
+    fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError, Weak},
@@ -33,34 +34,6 @@ pub(super) fn shared(path: &Path) -> Arc<Shared> {
     let shared = Arc::<Shared>::default();
     open.insert(path.to_owned(), Arc::downgrade(&shared));
     shared
-}
-
-/// Which bytes a file holds. Writers replace the file, so its number changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Stamp {
-    device: u64,
-    inode: u64,
-    length: u64,
-    modified_ns: i128,
-}
-
-/// `None` where files have no such number: then nothing is kept.
-fn stamp(metadata: &Metadata) -> Option<Stamp> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some(Stamp {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            length: metadata.len(),
-            modified_ns: i128::from(metadata.mtime()) * 1_000_000_000 + i128::from(metadata.mtime_nsec()),
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        None
-    }
 }
 
 /// A field that holds `null` is an absent one when it comes back from the file.

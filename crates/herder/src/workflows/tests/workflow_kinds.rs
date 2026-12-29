@@ -133,7 +133,7 @@ async fn permanent_and_old_definitions_stay_listed_and_keep_firing() {
     assert_eq!(cron.keep_days, Some(0), "a new workflow with a trigger is permanent");
     app.workflows.save_source("old-script", "async function main() {}", Some(0)).unwrap();
     // Definitions saved by an older herder carry no kind.
-    let mut file = app.workflows.read().unwrap();
+    let mut file = app.workflows.read_to_change().unwrap();
     for workflow in file.workflows.iter_mut().filter(|workflow| workflow.name.starts_with("old-")) {
         workflow.keep_days = None;
         workflow.updated_at_ms = 1;
