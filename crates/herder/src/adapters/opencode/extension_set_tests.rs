@@ -203,6 +203,7 @@ fn only_an_instance_of_this_machine_is_edited() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn files_follow_the_decisions() {
     let root = tempfile::tempdir().unwrap();

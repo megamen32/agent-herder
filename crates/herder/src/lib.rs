@@ -212,6 +212,7 @@ pub mod application {
     pub mod resource;
     pub mod router_quota;
     pub mod gate_error;
+    pub mod interrupt_contract;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod scoped_stop;
     pub mod session_children;

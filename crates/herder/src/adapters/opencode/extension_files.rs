@@ -3,9 +3,13 @@
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{self, Write},
-    os::unix::fs::{DirBuilderExt, symlink},
+    io,
     path::{Path, PathBuf},
+};
+#[cfg(unix)]
+use std::{
+    io::Write,
+    os::unix::fs::{DirBuilderExt, symlink},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -37,6 +41,7 @@ impl Files {
         }
     }
 
+    #[cfg(unix)]
     fn keep(&self, name: &str, text: &str) -> io::Result<()> {
         self.backup_folder()?;
         let mut copy = tempfile::NamedTempFile::new_in(&self.backups)?;
@@ -45,11 +50,13 @@ impl Files {
         Ok(())
     }
 
+    #[cfg(unix)]
     fn backup_folder(&self) -> io::Result<()> {
         fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.backups)
     }
 
     /// Replaces `previous` with `text`. Refuses when someone edited the file meanwhile.
+    #[cfg(unix)]
     pub fn write(&self, path: &Path, previous: Option<&str>, text: &str) -> io::Result<()> {
         // A linked config stays a link: its target is rewritten.
         let path = match previous {
@@ -83,6 +90,7 @@ impl Files {
     }
 
     /// Takes a skill folder away from the harness and keeps it whole among the backups.
+    #[cfg(unix)]
     pub fn put_away(&self, folder: &Path) -> io::Result<()> {
         self.backup_folder()?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
@@ -96,8 +104,21 @@ impl Files {
             done => done,
         }
     }
+
+    #[cfg(not(unix))]
+    pub fn write(&self, _: &Path, _: Option<&str>, _: &str) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported,
+            "private extension backup and replacement are unavailable on this platform"))
+    }
+
+    #[cfg(not(unix))]
+    pub fn put_away(&self, _: &Path) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported,
+            "private extension backup and directory move are unavailable on this platform"))
+    }
 }
 
+#[cfg(unix)]
 fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     fs::create_dir(to)?;
     for entry in fs::read_dir(from)? {
@@ -114,7 +135,7 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
@@ -157,5 +178,29 @@ mod tests {
         let kept: Vec<_> = fs::read_dir(&files.backups).unwrap().map(|row| row.unwrap().path()).collect();
         assert_eq!(fs::metadata(&files.backups).unwrap().permissions().mode() & 0o777, 0o700);
         assert!(kept.iter().any(|path| fs::read_to_string(path.join("SKILL.md")).is_ok_and(|text| text == "text")));
+    }
+}
+
+#[cfg(all(test, not(unix)))]
+mod unavailable_tests {
+    use super::*;
+
+    #[test]
+    fn config_reads_work_without_mutating_an_unverified_backup_store() {
+        let fixture = tempfile::tempdir().unwrap();
+        let files = Files::new(fixture.path().to_str().unwrap());
+        let config = fixture.path().join("config.json");
+        let folder = fixture.path().join("skill");
+        fs::write(&config, "original").unwrap();
+        fs::create_dir(&folder).unwrap();
+        assert_eq!(files.read(&config).unwrap().as_deref(), Some("original"));
+        assert_eq!(files.read(&fixture.path().join("absent")).unwrap(), None);
+        assert_eq!(files.write(&config, Some("original"), "changed").unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert_eq!(files.write(&fixture.path().join("new"), None, "changed").unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert_eq!(files.put_away(&folder).unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert_eq!(fs::read_to_string(&config).unwrap(), "original");
+        assert!(folder.is_dir());
+        assert!(!files.backups.exists());
+        assert!(!fixture.path().join("new").exists());
     }
 }

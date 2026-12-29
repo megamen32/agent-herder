@@ -3,7 +3,7 @@ use super::{
     read::{OpenCodeSessionReader, OpenCodeSessionTime},
 };
 use crate::{
-    application::scoped_stop::{InterruptAttempt, mcp_stop::BrowserInputInterrupt},
+    application::interrupt_contract::{InterruptAttempt, BrowserInputInterrupt},
     domain::address::SessionAddress,
 };
 use serde_json::{Value, json};

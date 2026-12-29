@@ -243,6 +243,7 @@ fn set_skill(change: &ExtensionChange, folder: &str, found: Option<&str>, files:
 }
 
 /// An error means that nothing was changed.
+#[cfg(unix)]
 pub async fn apply(peer: &OpenCodeConnection, change: &ExtensionChange) -> Result<ExtensionReceipt, &'static str> {
     let started = Instant::now();
     // Whoever calls the adapter, a name never leads out of the skills folder.
@@ -310,3 +311,12 @@ pub async fn apply(peer: &OpenCodeConnection, change: &ExtensionChange) -> Resul
 #[cfg(test)]
 #[path = "extension_set_tests.rs"]
 mod tests;
+
+#[cfg(not(unix))]
+pub async fn apply(peer: &OpenCodeConnection, change: &ExtensionChange) -> Result<ExtensionReceipt, &'static str> {
+    plan_change(&ExtensionCaps::declared(&local_extensions("opencode")), change)?;
+    if !same_host(peer.endpoint()) {
+        return Err("harness_files_not_on_this_host");
+    }
+    Err("private_extension_store_unavailable")
+}

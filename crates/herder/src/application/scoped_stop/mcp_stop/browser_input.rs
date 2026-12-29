@@ -9,30 +9,7 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::json;
 
-/// An instance-bound browser port. The receipt codec belongs to the adapter.
-pub trait BrowserInputInterrupt: Send + Sync {
-    fn watchdog_supported(&self) -> bool {
-        false
-    }
-    fn watchdog_observe(&self, _address: &SessionAddress) -> Option<serde_json::Value> {
-        None
-    }
-    /// The pending GenUI handoff of the last assistant turn, read from a tab
-    /// that already shows the chat: `{id, status, handoff}`.
-    fn handoff_observe(&self, _address: &SessionAddress) -> Option<serde_json::Value> {
-        None
-    }
-    /// Click one exact pending handoff button: `{id, key, clicked, confirmed}`.
-    fn handoff_click(&self, _address: &SessionAddress, _key: &str) -> Option<serde_json::Value> {
-        None
-    }
-    fn handoff_click_supported(&self) -> bool {
-        false
-    }
-    fn input_message_id(&self, stored_native_id: &str) -> Option<String>;
-    fn interrupt_input(&self, address: &SessionAddress, input_message_id: &str)
-    -> InterruptAttempt;
-}
+pub use crate::application::interrupt_contract::BrowserInputInterrupt;
 
 pub(super) enum BrowserStop {
     Recorded(InterruptDisposition),

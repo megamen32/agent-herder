@@ -106,22 +106,7 @@ pub trait BoundedNativeHandoff {
     }
 }
 
-/// An exact, bounded interrupt for the known native turn. Failure, including a
-/// timeout or lost reply, is UNKNOWN and never confirms cancellation.
-pub trait BoundedNativeInterrupt {
-    fn interrupt_exact(
-        &self,
-        target: &crate::domain::address::SessionAddress,
-        native_turn_id: &str,
-    ) -> InterruptAttempt;
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum InterruptAttempt {
-    Interrupted,
-    DefinitelyNotSent,
-    OutcomeUnknown,
-}
+pub use crate::application::interrupt_contract::{BoundedNativeInterrupt, InterruptAttempt};
 
 impl BoundedNativeInterrupt for crate::adapters::codex::control::CodexControl {
     fn interrupt_exact(

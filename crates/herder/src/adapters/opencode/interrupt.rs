@@ -7,7 +7,7 @@
 
 use super::control::{InterruptOutcome, OpenCodeSessionControl};
 use crate::{
-    application::scoped_stop::{BoundedNativeInterrupt, InterruptAttempt},
+    application::interrupt_contract::{BoundedNativeInterrupt, InterruptAttempt},
     domain::address::SessionAddress,
 };
 use serde_json::Value;
