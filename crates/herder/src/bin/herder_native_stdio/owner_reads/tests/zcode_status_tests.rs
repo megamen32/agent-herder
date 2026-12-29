@@ -9,7 +9,7 @@ use super::*;
         let record = json!({"item":{"child":"owned","parent":"callback-parent:opencode:node:ses_parent","event_id":"turn-1",
             "request_key":key,"payload":{"message":"[Herder] Child owned finished this turn: completed"}},
             "created_at":1,"attempts":1,"ready_at":1,"finished":true,"receipt":{"outcome":"confirmed","native_receipt_id":"msg_1"}});
-        rusqlite::Connection::open(&f.policy.db).unwrap().execute(
+        Writer::open_file(&f.policy.db).unwrap().connection().execute(
             "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at) VALUES ('completion-outbox-v1',?1,?2,1,'now')",
             rusqlite::params![key, record.to_string()],
         ).unwrap();
