@@ -1,4 +1,4 @@
-//! Opt-in Claude Code runner. Each turn owns its lock across runner replacement.
+//! Durable CLI workers. Each turn owns its lock across runner replacement.
 use crate::adapters::ahap_dispatch::{Call, Fault, Profile, stdio};
 use serde_json::{Value, json};
 use std::{
@@ -10,11 +10,29 @@ use std::{
     process::{Command, Stdio},
     thread,
 };
-mod turn;
-pub(in crate::adapters) use turn::cached_plan;
+mod claude;
+mod fast_agent;
+pub(super) use claude::{cached_plan, serve as serve_claude};
+pub use fast_agent::{HARNESS as FAST_AGENT, serve as serve_fast_agent};
+pub fn runner_args(args: &[String], harness: &str) -> bool {
+    args.len() == 6
+        && args
+            .chunks(2)
+            .all(|pair| matches!(pair[0].as_str(), "--harness" | "--node" | "--instance"))
+        && args
+            .chunks(2)
+            .any(|pair| pair[0] == "--harness" && pair[1] == harness)
+}
+use std::time::Duration;
+struct Driver {
+    harness: &'static str,
+    home: &'static str,
+    default_model: &'static str,
+    punctuation: &'static [u8],
+    execute: fn(&Path, &mut Value, &Path) -> io::Result<Outcome>,
+}
 
-const MODE: &str = "CLAUDE_WORKER_PERMISSION_MODE";
-const TASK: &str = "HERDER_CLAUDE_TURN";
+const TASK: &str = "HERDER_WORKER_TURN";
 fn uuid() -> io::Result<String> {
     Ok(fs::read_to_string("/proc/sys/kernel/random/uuid")?
         .trim()
@@ -89,28 +107,24 @@ fn snapshot(dir: &Path) -> io::Result<Value> {
     Ok(row)
 }
 
-pub(super) fn serve() -> io::Result<()> {
-    let root = env::var_os("CLAUDE_CONFIG_DIR")
+fn serve(driver: Driver) -> io::Result<()> {
+    let root = env::var_os(driver.home)
         .map(PathBuf::from)
         .filter(|p| p.is_absolute() && p.is_dir())
         .ok_or(io::ErrorKind::InvalidInput)?
         .join("herder-workers");
-    let mode = env::var(MODE).map_err(|_| io::ErrorKind::InvalidInput)?;
-    if !matches!(mode.as_str(), "dontAsk" | "acceptEdits") {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
     if let Ok(id) = env::var(TASK) {
         if !valid_id(&id) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        return turn::run(&root.join(id), &mode);
+        return run(&root.join(id), &driver);
     }
     fs::DirBuilder::new()
         .mode(0o700)
         .recursive(true)
         .create(&root)?;
     let profile = Profile::new(
-        "claude",
+        driver.harness,
         &[
             "init",
             "createSession",
@@ -127,33 +141,58 @@ pub(super) fn serve() -> io::Result<()> {
     .with_launcher_caps(&["quotaFallback", "statusFromSession", "modelAtCreate"])
     .with_delivery_modes(&["queue"]);
     stdio::serve(&profile, io::stdin().lock(), io::stdout().lock(), |call| {
-        invoke(&root, call).map_err(|_| Fault {
+        invoke(&root, call, &driver).map_err(|_| Fault {
             code: -32000,
-            message: "Claude worker state unavailable",
+            message: "Worker state unavailable",
             data: None,
         })
     })
 }
 
-fn invoke(root: &Path, call: &Call) -> io::Result<Value> {
+pub(in crate::adapters) fn transcript(messages: &[Value]) -> Value {
+    json!(
+        messages
+            .iter()
+            .map(|m| {
+                let role = if m["role"] == "user" {
+                    "User"
+                } else {
+                    "Assistant"
+                };
+                format!(
+                    "{role}: {}",
+                    m["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(2000)
+                        .collect::<String>()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    )
+}
+
+fn invoke(root: &Path, call: &Call, driver: &Driver) -> io::Result<Value> {
     let opts = call.params.options.as_ref().unwrap_or(&Value::Null);
     let id = call.params.id.as_deref().unwrap_or_default();
     match call.method() {
         "init" => return Ok(Value::Null),
         "createSession" => {
-            let model = opts["model"].as_str().unwrap_or("sonnet");
+            let model = opts["model"].as_str().unwrap_or(driver.default_model);
             if model.is_empty()
                 || model.starts_with('-')
                 || !model
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-:".contains(&b))
+                    .all(|b| b.is_ascii_alphanumeric() || driver.punctuation.contains(&b))
                 || !Path::new(opts["cwd"].as_str().unwrap_or_default()).is_dir()
             {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
             let id = uuid()?;
             let dir = root.join(&id);
-            let info = json!({"id":id,"harness":"claude","hostId":env::var("HERDER_HOST_ID").unwrap_or_else(|_|"local".into()),"title":opts["name"],"cwd":opts["cwd"],"model":model,"status":"idle","needsPermission":false,"lastActivity":now()});
+            let info = json!({"id":id,"harness":driver.harness,"hostId":env::var("HERDER_HOST_ID").unwrap_or_else(|_|"local".into()),"title":opts["name"],"cwd":opts["cwd"],"model":model,"status":"idle","needsPermission":false,"lastActivity":now()});
             create_dir_with(&dir, |path| {
                 atomic(path, &json!({"info":info,"messages":[]}))
             })?;
@@ -188,9 +227,7 @@ fn invoke(root: &Path, call: &Call) -> io::Result<Value> {
             Ok(row["turn"].take())
         }
         "getCoordinationActiveTurnId" => Ok(Value::Null),
-        "getTranscript" => Ok(super::native::transcript(
-            row["messages"].as_array().unwrap(),
-        )),
+        "getTranscript" => Ok(transcript(row["messages"].as_array().unwrap())),
         "getSessionMessages" => {
             let list = row["messages"].as_array_mut().unwrap();
             let n = call.params.limit.unwrap_or(u32::MAX) as usize;
@@ -221,7 +258,8 @@ fn send_with(
     } else {
         read(dir)?
     };
-    let receipt = |mid: &Value| json!({"ok":true,"admitted":true,"nativeInputMessageId":mid,"sessionId":id,"harness":"claude"});
+    let harness = row["info"]["harness"].clone();
+    let receipt = |mid: &Value| json!({"ok":true,"admitted":true,"nativeInputMessageId":mid,"sessionId":id,"harness":harness});
     if opts["inputId"].is_string()
         && let Some(previous) = row["messages"]
             .as_array()
@@ -320,4 +358,70 @@ fn session_paths() {
     ] {
         assert_eq!(valid_id(s), ok);
     }
+}
+#[derive(Default, Debug, PartialEq)]
+enum Outcome {
+    #[default]
+    Unknown,
+    Answer(String),
+    Quota(Option<i64>),
+    Failed(String),
+    Stopped,
+}
+fn supervise(mut child: std::process::Child, stop: &Path) -> io::Result<std::process::ExitStatus> {
+    while !stop.exists() && !crate::process::child_exited_without_reap(child.id())? {
+        thread::sleep(Duration::from_millis(50));
+    }
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
+    child.wait()
+}
+fn run(dir: &Path, driver: &Driver) -> io::Result<()> {
+    let mut row = read(dir)?;
+    if row["info"]["status"] != "running" {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let stop = dir.join(format!("stop-{}", row["turn"].as_str().unwrap()));
+    let result = if stop.exists() {
+        Outcome::Stopped
+    } else {
+        (driver.execute)(dir, &mut row, &stop).unwrap_or_default()
+    };
+    let outcome = if stop.exists() {
+        Outcome::Stopped
+    } else {
+        result
+    };
+    let at = now();
+    let status = match outcome {
+        Outcome::Answer(text) => {
+            let message = json!({"id":uuid()?,"sessionId":row["info"]["id"],"role":"assistant","text":text,"timestamp":at,"endTurn":true,"completionStatus":"finished_successfully"});
+            row["messages"].as_array_mut().unwrap().push(message);
+            row["info"]["event"] = json!("completed");
+            "idle"
+        }
+        Outcome::Quota(reset) => {
+            row["info"]["failure"] =
+                json!(json!({"message":"quota exhausted","resetsAt":reset}).to_string());
+            "failed"
+        }
+        Outcome::Failed(text) => {
+            row["info"]["failure"] = json!(text);
+            "failed"
+        }
+        Outcome::Unknown => {
+            mark_unknown(&mut row);
+            "unknown"
+        }
+        Outcome::Stopped => "stopped",
+    };
+    row["info"]["lastActivity"] = json!(at);
+    row["info"]["nativeLastTurn"]["status"] = json!(match status {
+        "idle" => "completed",
+        "stopped" => "interrupted",
+        other => other,
+    });
+    row["info"]["status"] = json!(status);
+    atomic(&dir.join("session"), &row)
 }

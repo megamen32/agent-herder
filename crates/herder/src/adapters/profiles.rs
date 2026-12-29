@@ -164,6 +164,15 @@ pub fn profile(name: &str) -> AdapterProfile {
         },
         "fast-agent" => P {
             session_keys: true,
+            registration: true,
+            self_registering: true,
+            native_runner: true,
+            model_at_create: true,
+            reference: true,
+            ..P::default()
+        },
+        "fast-agent-archive" => P {
+            session_keys: true,
             extra_registration: true,
             reader: Reader::Yaml,
             reference: true,
@@ -264,7 +273,7 @@ fn admission_is_negotiated_for_the_bound_transport() {
 fn offline_sources_and_reader_aliases() {
     for (name, reader) in [
         ("qoder", Reader::Archive),
-        ("fast-agent", Reader::Yaml),
+        ("fast-agent-archive", Reader::Yaml),
         ("minimax", Reader::Store),
         ("minimax-code", Reader::Store),
         ("hermes", Reader::Mcp),

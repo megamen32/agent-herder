@@ -72,15 +72,20 @@ fn publish(line: &str) -> io::Result<()> {
     Ok(())
 }
 
-#[derive(Default, Debug, PartialEq)]
-enum Outcome {
-    #[default]
-    Unknown,
-    Answer(String),
-    Quota(Option<i64>),
-    Stopped,
+const MODE: &str = "CLAUDE_WORKER_PERMISSION_MODE";
+pub(in crate::adapters) fn serve() -> io::Result<()> {
+    let mode = env::var(MODE).map_err(|_| io::ErrorKind::InvalidInput)?;
+    if !matches!(mode.as_str(), "dontAsk" | "acceptEdits") {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    super::serve(Driver {
+        harness: "claude",
+        home: "CLAUDE_CONFIG_DIR",
+        default_model: "sonnet",
+        punctuation: b"._-:",
+        execute,
+    })
 }
-
 fn event(previous: Outcome, v: &Value, id: &str) -> Outcome {
     if v["session_id"].as_str().is_some_and(|s| s != id) || matches!(previous, Outcome::Quota(_)) {
         return previous;
@@ -98,14 +103,11 @@ fn event(previous: Outcome, v: &Value, id: &str) -> Outcome {
     }
 }
 
-fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
+fn execute(dir: &Path, row: &mut Value, stop: &Path) -> io::Result<Outcome> {
     let info = &row["info"];
     let id = info["id"].as_str().unwrap();
     let messages = row["messages"].as_array().unwrap();
-    let stop = dir.join(format!("stop-{}", row["turn"].as_str().unwrap()));
-    if stop.exists() {
-        return Ok(Outcome::Stopped);
-    }
+    let mode = env::var(MODE).map_err(|_| io::ErrorKind::InvalidInput)?;
     let mut command = Command::new(env::var_os("CLAUDE_BIN").unwrap_or_else(|| "claude".into()));
     crate::child_env::strip_owner_credentials(&mut command);
     for key in [
@@ -130,7 +132,7 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
             "--model",
             info["model"].as_str().unwrap(),
             "--permission-mode",
-            mode,
+            &mode,
             if messages.len() == 1 {
                 "--session-id"
             } else {
@@ -171,7 +173,9 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
                 let mut models = v["modelUsage"].clone();
                 for (_, u) in models.as_object_mut().into_iter().flatten() {
                     if let Some(fields) = u.as_object_mut() {
-                        fields.retain(|k,v| v.is_number() && (k.ends_with("Tokens") || k == "costUSD"));
+                        fields.retain(|k, v| {
+                            v.is_number() && (k.ends_with("Tokens") || k == "costUSD")
+                        });
                     }
                 }
                 let record = json!({"timestamp":now(),"type":v["type"],"message":{"model":m["model"],"id":m["id"]},
@@ -193,13 +197,7 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
     thread::spawn(move || {
         let _ = input.write_all(prompt.as_bytes());
     });
-    while !stop.exists() && !crate::process::child_exited_without_reap(child.id())? {
-        thread::sleep(Duration::from_millis(50));
-    }
-    unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
-    }
-    let status = child.wait()?;
+    let status = supervise(child, stop)?;
     // A detached descendant may still hold the pipe after a crash.
     let deadline = std::time::Instant::now() + Duration::from_secs(1);
     while !reader.is_finished() && !stop.exists() {
@@ -217,41 +215,6 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
     } else {
         Outcome::Unknown
     })
-}
-
-pub(super) fn run(dir: &Path, mode: &str) -> io::Result<()> {
-    let mut row = read(dir)?;
-    if row["info"]["status"] != "running" {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let outcome = execute(dir, &row, mode).unwrap_or_default();
-    let at = now();
-    let status = match outcome {
-        Outcome::Answer(text) => {
-            let message = json!({"id":uuid()?,"sessionId":row["info"]["id"],"role":"assistant","text":text,"timestamp":at,"endTurn":true,"completionStatus":"finished_successfully"});
-            row["messages"].as_array_mut().unwrap().push(message);
-            row["info"]["event"] = json!("completed");
-            "idle"
-        }
-        Outcome::Quota(reset) => {
-            row["info"]["failure"] =
-                json!(json!({"message":"quota exhausted","resetsAt":reset}).to_string());
-            "failed"
-        }
-        Outcome::Unknown => {
-            mark_unknown(&mut row);
-            "unknown"
-        }
-        Outcome::Stopped => "stopped",
-    };
-    row["info"]["lastActivity"] = json!(at);
-    row["info"]["nativeLastTurn"]["status"] = json!(match status {
-        "idle" => "completed",
-        "stopped" => "interrupted",
-        other => other,
-    });
-    row["info"]["status"] = json!(status);
-    atomic(&dir.join("session"), &row)
 }
 
 #[test]

@@ -27,6 +27,7 @@ pub(super) fn allowed_adapter_env(kind: &str, name: &str) -> bool {
                 | "AHAP_ZCODE_TRANSPORT"
                 | "AHAP_ZCODE_CREATE_MODEL"
         ),
+        _ if kind == herder::adapters::worker::FAST_AGENT => matches!(name, "FAST_AGENT_HOME" | "FAST_AGENT_BIN"),
         p if p.native_runner => matches!(
             name,
             "ENABLE_CLAUDE_SDK"
