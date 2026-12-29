@@ -10,7 +10,7 @@ Requested by the owner, 29.12.2026: a top-level plan with tasks under it, subtas
 |---|---|
 | `parent` | Id of the item it serves, in the same topic. Any depth. An empty string takes it out. An unknown id or a circle holds nothing; `hint` names the mistake. |
 | `level` | `goal` (what the owner wants) or `direction` (a way there). Absent: ordinary work. |
-| `lead` | Who answers for the node for good. `assignee` stays whoever works on it right now. |
+| `lead` | Who answers for the node for good: a member or a role such as `coordinator@agent-herder`, so a new coordinator inherits the plan. `assignee` stays whoever works on it right now. |
 | `measure` | `{what, start, now, target}`, short texts. `now` is a real reading, not the number of closed items. |
 
 An item is a **branch** when it has a `level` or an item under it. A branch is never handed out as work.
@@ -41,3 +41,8 @@ Its answer becomes the note of the branch, which stays open. That note is the de
 - Open items below a cancelled branch are not handed out. Opening the branch again brings them back.
 - An item without `gain` takes that of the nearest branch above it.
 - A worker's prompt says in one line per level what its item is for.
+
+## What the owner says
+
+- «Веди план через пастуха»: open the project's tree, or create it from the owner's words, and lead it.
+- «Работай через пастуха»: file items for one small goal, under the direction they serve if there is a tree. Said to the lead of a tree without a small goal, it means the plan.
