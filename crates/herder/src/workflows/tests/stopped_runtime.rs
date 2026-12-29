@@ -25,3 +25,31 @@ fn a_run_cut_by_the_stop_of_herder_continues_after_the_start() {
     });
     assert_eq!((after.state, after.result, after.error), (JobState::Completed, Some(json!(42)), None));
 }
+
+#[tokio::test]
+async fn a_followed_pr_read_interrupted_by_restart_is_retried_and_finishes() {
+    let directory = tempfile::tempdir().unwrap();
+    let child = Arc::new(FakeChild(Arc::new(AtomicUsize::new(0))));
+    let app = hosted(directory.path(), child.clone());
+    let source = "async function main() { async function followChecks() { try { await herder('goal_list', {}); } catch {} } await followChecks(); return 42; }";
+    let (run, compiled) = immediate_fixture(&app, "follow-checks-restart", source);
+    let StepResult::Suspended(pending) = run_step(&compiled, &Journal::new(), &Value::Null) else {
+        panic!("followChecks must suspend on its read")
+    };
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].kind, "herder");
+    assert_eq!(pending[0].args["tool"], "goal_list");
+    let journal = Journal::from([(
+        pending[0].key.clone(),
+        JournalValue::Err { ok: false, error: UNCONFIRMED_EXTERNAL_EFFECT.into(), rev: 1, issued_rev: 0 },
+    )]);
+    app.jobs.update(&run.id, |job| {
+        job.result = Some(json!({"source":compiled,"journal":journal,"pending":pending,"dispatch":{}}));
+    }).unwrap();
+    drop(app);
+
+    let restarted = hosted(directory.path(), child);
+    let finished = terminal_with_ticks(&restarted, &run.id).await;
+    assert_eq!((finished.state, finished.result.as_ref().and_then(|result| result["result"].as_i64()), finished.error),
+        (JobState::Completed, Some(42), None));
+}
