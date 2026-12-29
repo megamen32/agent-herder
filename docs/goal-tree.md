@@ -33,7 +33,7 @@ The planner gets the path up to the goal, the measure, what closed since the las
 4. asks the owner (`question`) only what the owner alone can decide;
 5. or puts the branch off with `due` and says why.
 
-Its answer becomes the note of the branch, which stays open. That note is the decision, so the same state never starts a second planner.
+Its answer becomes the note of the branch, which stays open unless the planner closed it, put it off or asked the owner. That note is the decision, so the same state never starts a second planner.
 
 ## Put-off work
 
