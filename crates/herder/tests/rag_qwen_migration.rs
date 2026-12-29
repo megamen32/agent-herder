@@ -493,8 +493,7 @@ fn run(harness: &str, case: ReplyCase) {
         respond(&mut stream,"200 OK",json!({"status":"ok","result":{"count":0}}));
         drop(stream);
         if invalid {return qdrant;}
-        // Source re-read and private pending receipt precede this second
-        // recipient verification; no write if vector identities changed.
+        // Source re-read precedes recipient verification; no write if identities changed.
         let mut stream=qdrant.accept().unwrap().0;
         let (line,_)=request(&mut stream);
         assert_eq!(line,format!("POST /collections/{COLLECTION}/points?consistency=all HTTP/1.1"));

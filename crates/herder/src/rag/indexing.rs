@@ -2,7 +2,7 @@
 use super::*;
 use sha2::{Digest, Sha256};
 use index_receipt::{Checkpoint, Points, valid_intermediate};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 pub struct Document<'a> {
     pub harness: &'a str,
@@ -118,6 +118,11 @@ fn source_count_filter(doc:&Document<'_>,owner:&str,scope:&str)->Value {
 fn known_ids(a:&Points,b:&Points,c:&Points)->BTreeSet<String> {
     a.keys().chain(b.keys()).chain(c.keys()).cloned().collect()
 }
+fn batch_ids(old:&Points,target:&Points)->Option<(BTreeSet<String>,bool)> {
+    let ids:BTreeSet<_>=old.keys().chain(target.keys()).filter(|id|old.get(*id)!=target.get(*id)).cloned().collect();
+    let delete=!target.contains_key(ids.first()?);
+    (ids.len()<=16&&ids.iter().all(|id|target.contains_key(id)!=delete)).then_some((ids,delete))
+}
 /// Recipient projection retains only exact ID/payload hashes; no transcript
 /// content, broad delete filter or inferred identity enters the receipt.
 fn readback_points(ids:&[String],body:&Value)->Result<Points,&'static str> {
@@ -155,19 +160,23 @@ impl VectorIndex {
         let ids=known_ids(&state.committed,state.pending.as_ref().unwrap_or(&state.committed),&desired);
         let observed=self.readback(permit,doc,&ids).await?;
         if self.source_count(doc,&owner,&scope).await?!=observed.len() {return Err(RECONCILE);}
-        if let Some(target)=state.pending.take() {
-            if !valid_intermediate(&state.committed,&target,&observed) {return Err(RECONCILE);}
-            if observed==target {
-                // Exact recipient receipt after a dropped ACK; advance before
-                // planning further edits. Never rewrite an already-applied ID.
-                state.committed=target;
+        let mut target=desired.clone();
+        if let Some(pending)=state.pending.take() {
+            let (affected,_)=batch_ids(&state.committed,&pending).ok_or(RECONCILE)?;
+            if !valid_intermediate(&state.committed,&pending,&observed) {return Err(RECONCILE);}
+            if observed==pending {
+                // Exact recipient receipt after a dropped ACK. Finalize only
+                // this batch before planning the latest source revision.
+                state.committed=pending;
                 active(permit,doc.harness)?;
                 checkpoint.save(&state)?;
             } else {
-                // An unresolved earlier write must not overwrite a newer
-                // edit/deletion. Only the exact same target can be retried.
-                if target!=desired {return Err(RECONCILE);}
-                state.pending=Some(target);
+                // A newer edit outside the uncertain batch cannot prevent
+                // its recovery. An affected ID whose intended value changed
+                // remains fenced until exact old effect readback.
+                if affected.iter().any(|id|pending.get(id)!=desired.get(id)) {return Err(RECONCILE);}
+                target=pending.clone();
+                state.pending=Some(pending);
             }
         } else if observed!=state.committed {
             // New collection starts empty. No legacy marker adoption and no
@@ -180,9 +189,9 @@ impl VectorIndex {
         }
         let mut changed:Vec<_>=rows.into_iter().filter(|row| {
             let id=row["id"].as_str().unwrap();
-            observed.get(id)!=desired.get(id)
+            target.get(id).is_some_and(|hash|observed.get(id)!=Some(hash))
         }).collect();
-        let deleted:Vec<_>=observed.keys().filter(|id|!desired.contains_key(*id)).cloned().collect();
+        let deleted:Vec<_>=observed.keys().filter(|id|!target.contains_key(*id)).cloned().collect();
         for batch in changed.chunks_mut(limiter.batch_size()) {
             active(permit,doc.harness)?;
             limiter.acquire(doc.harness).await?;
@@ -204,41 +213,61 @@ impl VectorIndex {
             return Err("RAG source changed during read");
         }
         active(permit,doc.harness)?;
-        if state.pending.is_none(){
-            state.pending=Some(desired.clone());
-            checkpoint.save(&state)?;
-        }
         if self.readback(permit,doc,&ids).await?!=observed || self.source_count(doc,&owner,&scope).await?!=observed.len(){
             return Err(RECONCILE);
         }
-        for batch in changed.chunks(16) {
-            active(permit,doc.harness)?;
-            let response=self.qdrant(self.qdrant_client.put(format!("{}/points?wait=true",self.collection)))
-                .json(&json!({"points":batch})).send().await.map_err(|_|"upsert outcome unknown; reconciliation required")?;
-            let status=response.status().as_u16();
-            if !index_receipt::completed_response(status,&response.json::<Value>().await.map_err(|_|"upsert outcome unknown; reconciliation required")?) {
-                return Err("upsert outcome unknown; reconciliation required");
+        for (i,batch) in changed.chunks(16).enumerate() {
+            let mut after=state.pending.clone().unwrap_or_else(||state.committed.clone());
+            for row in batch {
+                let id=row["id"].as_str().unwrap();
+                after.insert(id.to_owned(),target[id].clone());
             }
+            let final_ids=(deleted.is_empty()&&i+1==changed.len().div_ceil(16)).then_some(&ids);
+            self.write_batch(permit,doc,&checkpoint,&mut state,after,json!({"points":batch}),false,final_ids).await?;
         }
-        for batch in deleted.chunks(16) {
-            active(permit,doc.harness)?;
+        for (i,batch) in deleted.chunks(16).enumerate() {
             let exact: BTreeSet<_>=batch.iter().cloned().collect();
             let expected:Points=batch.iter().map(|id|(id.clone(),observed[id].clone())).collect();
             if self.readback(permit,doc,&exact).await?!=expected {return Err(RECONCILE);}
-            // Source-owned exact IDs only, never a broad source filter.
-            let response=self.qdrant(self.qdrant_client.post(format!("{}/points/delete?wait=true",self.collection)))
-                .json(&json!({"points":batch})).send().await.map_err(|_|"delete outcome unknown; reconciliation required")?;
-            let status=response.status().as_u16();
-            if !index_receipt::completed_response(status,&response.json::<Value>().await.map_err(|_|"delete outcome unknown; reconciliation required")?) {
-                return Err("delete outcome unknown; reconciliation required");
-            }
+            let mut after=state.pending.clone().unwrap_or_else(||state.committed.clone());
+            for id in batch {after.remove(id);}
+            let final_ids=(i+1==deleted.len().div_ceil(16)).then_some(&ids);
+            self.write_batch(permit,doc,&checkpoint,&mut state,after,json!({"points":batch}),true,final_ids).await?;
         }
-        if self.readback(permit,doc,&ids).await?!=desired||self.source_count(doc,&owner,&scope).await?!=desired.len(){return Err(RECONCILE);}
-        active(permit,doc.harness)?;
-        state.committed=desired;
-        state.pending=None;
-        checkpoint.save(&state)?;
+        if state.committed!=target||state.pending.is_some(){return Err(RECONCILE);}
         Ok(changed.len()+deleted.len())
+    }
+
+    /// A single exact batch receipt, not an entire source intent. Known
+    /// completed prefixes remain durable even if later source messages change.
+    async fn write_batch(&self,permit:&scope::SourcePermit,doc:&Document<'_>,checkpoint:&Checkpoint,
+        state:&mut index_receipt::State,after:Points,body:Value,delete:bool,final_ids:Option<&BTreeSet<String>>)->Result<(),&'static str>{
+        let (affected,is_delete)=batch_ids(&state.committed,&after).ok_or(RECONCILE)?;
+        if is_delete!=delete||state.pending.as_ref().is_some_and(|pending|pending!=&after){return Err(RECONCILE);}
+        active(permit,doc.harness)?;
+        state.pending=Some(after.clone());
+        checkpoint.save(state)?;
+        active(permit,doc.harness)?;
+        let (request,unknown)=if delete {
+            (self.qdrant(self.qdrant_client.post(format!("{}/points/delete?wait=true",self.collection))),"delete outcome unknown; reconciliation required")
+        } else {
+            (self.qdrant(self.qdrant_client.put(format!("{}/points?wait=true",self.collection))),"upsert outcome unknown; reconciliation required")
+        };
+        let response=request.json(&body).send().await.map_err(|_|unknown)?;
+        let status=response.status().as_u16();
+        if !index_receipt::completed_response(status,&response.json::<Value>().await.map_err(|_|unknown)?) {
+            return Err(unknown);
+        }
+        let verify=final_ids.unwrap_or(&affected);
+        let expected:Points=verify.iter().filter_map(|id|after.get(id).map(|hash|(id.clone(),hash.clone()))).collect();
+        if self.readback(permit,doc,verify).await?!=expected||
+            self.source_count(doc,&permit.owner_scope(),&permit.source_scope()).await?!=after.len(){return Err(RECONCILE);}
+        active(permit,doc.harness)?;
+        state.committed=after;
+        state.pending=None;
+        // The acknowledged batch remains durably pending until the next
+        // pre-send checkpoint (or final save); a crash reconciles it exactly.
+        if final_ids.is_some(){checkpoint.save(state)}else{Ok(())}
     }
 
     async fn source_count(&self,doc:&Document<'_>,owner:&str,scope:&str)->Result<usize,&'static str> {

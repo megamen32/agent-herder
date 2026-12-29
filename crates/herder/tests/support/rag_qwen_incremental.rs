@@ -117,9 +117,14 @@ fn actual_sqlite_reader_reconciles_growth_edit_delete_and_lost_ack_by_exact_mess
     assert_eq!(indexed(run()),0);
     assert_eq!(writes.load(Ordering::SeqCst),1);
     let db=rusqlite::Connection::open(&f.source).unwrap();
+    let insert=|i:i32,role:&str,text:&str| {
+        let msg=format!("m{i}");
+        db.execute("INSERT INTO message VALUES(?1,?2,?3,?4,?4)",rusqlite::params![msg,NATIVE,json!({"role":role}).to_string(),i]).unwrap();
+        db.execute("INSERT INTO part VALUES(?1,?2,?3,?4,?5)",rusqlite::params![format!("p{i}"),NATIVE,msg,json!({"type":"text","text":text}).to_string(),i]).unwrap();
+    };
+    let edit=|part:&str,text:&str| db.execute("UPDATE part SET data=?1 WHERE id=?2",rusqlite::params![json!({"type":"text","text":text}).to_string(),part]).unwrap();
     const GROWTH:&str="New synthetic message added by the genuine SQLite reader.";
-    db.execute("INSERT INTO message VALUES('m2',?1,'{\"role\":\"assistant\"}',2,2)",[NATIVE]).unwrap();
-    db.execute("INSERT INTO part VALUES('p2',?1,'m2',?2,2)",rusqlite::params![NATIVE,json!({"type":"text","text":GROWTH}).to_string()]).unwrap();
+    insert(2,"assistant",GROWTH);
     assert_eq!(indexed(run()),1);
     assert_eq!(indexed(run()),0);
     let growth_id={
@@ -128,7 +133,7 @@ fn actual_sqlite_reader_reconciles_growth_edit_delete_and_lost_ack_by_exact_mess
         data.iter().find(|(_,v)|v["payload"]["message_id"]=="m2").unwrap().0.clone()
     };
     const EDIT:&str="Edited synthetic original text now replaces the same point.";
-    db.execute("UPDATE part SET data=?1 WHERE id='p'",[json!({"type":"text","text":EDIT}).to_string()]).unwrap();
+    edit("p",EDIT);
     assert_eq!(indexed(run()),1);
     assert_eq!(indexed(run()),0);
     {
@@ -156,8 +161,7 @@ fn actual_sqlite_reader_reconciles_growth_edit_delete_and_lost_ack_by_exact_mess
     assert_eq!(store.lock().unwrap()["foreign-point"],foreign);
     // Missing effect and lost upsert ACK: exact absence permits only the
     // same point ID on retry, never another full source write.
-    db.execute("INSERT INTO message VALUES('m3',?1,'{\"role\":\"user\"}',3,3)",[NATIVE]).unwrap();
-    db.execute("INSERT INTO part VALUES('p3',?1,'m3',?2,3)",rusqlite::params![NATIVE,json!({"type":"text","text":"Synthetic missing point retry witness."}).to_string()]).unwrap();
+    insert(3,"user","Synthetic missing point retry witness.");
     drop_before_effect.store(true,Ordering::SeqCst);
     assert_failure(run(),"upsert outcome unknown");
     assert_eq!(indexed(run()),1);
@@ -166,16 +170,12 @@ fn actual_sqlite_reader_reconciles_growth_edit_delete_and_lost_ack_by_exact_mess
 
     // First 16-point batch is acknowledged; the next batch is unresolved.
     // An unrelated newer edit must not make the old pending batch unrecoverable.
-    for i in 4..=20 {
-        let msg=format!("m{i}");
-        db.execute("INSERT INTO message VALUES(?1,?2,'{\"role\":\"user\"}',?3,?3)",rusqlite::params![msg,NATIVE,i]).unwrap();
-        db.execute("INSERT INTO part VALUES(?1,?2,?3,?4,?5)",rusqlite::params![format!("p{i}"),NATIVE,msg,json!({"type":"text","text":format!("Synthetic native growth message {i} with enough text.")}).to_string(),i]).unwrap();
-    }
+    for i in 4..=20 {insert(i,"user",&format!("Synthetic native growth message {i} with enough text."));}
     drop_at.store(20,Ordering::SeqCst);
     assert_failure(run(),"upsert outcome unknown");
     assert_eq!(writes.load(Ordering::SeqCst),20);
     assert_eq!(delayed.lock().unwrap().as_ref().unwrap()["points"].as_array().unwrap().len(),1);
-    db.execute("UPDATE part SET data=?1 WHERE id='p3'",[json!({"type":"text","text":"Unrelated native message now edited while last growth batch is pending."}).to_string()]).unwrap();
+    edit("p3","Unrelated native message now edited while last growth batch is pending.");
     assert_eq!(indexed(run()),1); // finish only the old missing batch
     assert_eq!(indexed(run()),1); // now apply the unrelated edit
     assert_eq!(indexed(run()),0);
@@ -184,12 +184,14 @@ fn actual_sqlite_reader_reconciles_growth_edit_delete_and_lost_ack_by_exact_mess
     // request. If that old request later becomes visible, the next round resolves
     // its exact receipt and replaces the same ID with current source text.
     drop_before_effect.store(true,Ordering::SeqCst);
-    db.execute("UPDATE part SET data=?1 WHERE id='p20'",[json!({"type":"text","text":"Synthetic prior revision whose upsert response was lost."}).to_string()]).unwrap();
+    edit("p20","Synthetic prior revision whose upsert response was lost.");
     assert_failure(run(),"upsert outcome unknown");
-    db.execute("UPDATE part SET data=?1 WHERE id='p20'",[json!({"type":"text","text":"Latest synthetic revision after the previous outcome became unknown."}).to_string()]).unwrap();
+    edit("p20","Latest synthetic revision after the previous outcome became unknown.");
     let before=store.lock().unwrap().clone();
+    let embeds=embedded.load(Ordering::SeqCst);
     assert_failure(run(),"reconciliation required");
     assert_eq!(*store.lock().unwrap(),before);
+    assert_eq!(embedded.load(Ordering::SeqCst),embeds);
     let late=delayed.lock().unwrap().take().unwrap()["points"][0].clone();
     let late_id=late["id"].as_str().unwrap().to_owned();
     store.lock().unwrap().insert(late_id.clone(),late);

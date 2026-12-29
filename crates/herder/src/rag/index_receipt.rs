@@ -31,11 +31,13 @@ pub(super) struct State {
     version: u8,
     pub scope: String,
     pub committed: Points,
+    // Version 4 records only one homogeneous <=16-ID mutation batch's
+    // exact post-state. Older full-source pending receipts are not adopted.
     pub pending: Option<Points>,
 }
 impl State {
     pub fn new(scope: &str) -> Self {
-        Self { version: 3, scope: scope.into(), committed: Points::new(), pending: None }
+        Self { version: 4, scope: scope.into(), committed: Points::new(), pending: None }
     }
 }
 
@@ -98,7 +100,7 @@ impl Checkpoint {
     pub fn load(&self, scope: &str) -> Result<(State,bool), &'static str> {
         let Some(bytes) = read_private(&self.path)? else {return Ok((State::new(scope),false));};
         let state: State = serde_json::from_slice(&bytes).map_err(|_| RECEIPT_ERROR)?;
-        if state.version != 3 || state.scope != scope {return Err(RECONCILE);}
+        if state.version != 4 || state.scope != scope {return Err(RECONCILE);}
         Ok((state,true))
     }
     pub fn save(&self, state: &State) -> Result<(), &'static str> {
@@ -136,7 +138,7 @@ mod tests {
         let (mut state,exists)=lock.load("scope").unwrap();
         assert!(!exists);
         state.committed=Points::from([("a".into(),"old".into()),("b".into(),"same".into())]);
-        state.pending=Some(Points::from([("a".into(),"edited".into()),("c".into(),"new".into())]));
+        state.pending=Some(Points::from([("a".into(),"edited".into()),("b".into(),"same".into()),("c".into(),"new".into())]));
         lock.save(&state).unwrap();
         assert!(Checkpoint::open(&dir,&key).is_err());
         drop(lock);
@@ -150,5 +152,9 @@ mod tests {
         assert!(!valid_intermediate(&state.committed,&target,&Points::from([("a".into(),"foreign".into())])));
         assert!(!valid_intermediate(&state.committed,&target,&Points::new()));
         assert!(!valid_intermediate(&state.committed,&target,&Points::from([("a".into(),"old".into()),("unknown".into(),"x".into())])));
+        let mut old_format=State::new("scope");
+        old_format.version=3;
+        lock.save(&old_format).unwrap();
+        assert!(lock.load("scope").is_err(),"full-source v3 receipt cannot be adopted as one batch");
     }
 }
