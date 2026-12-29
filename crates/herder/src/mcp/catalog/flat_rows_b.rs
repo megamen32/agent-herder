@@ -145,7 +145,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "human_request_create",
         tool: "human_request",
         action: Some("create"),
-        description: "Create a durable request for a human answer.",
+        description: "Create a durable request for a human answer. Need the owner's choice: ask with this tool in plain Russian, with options (up to six, the advised one first). A worker of a hand-out asks its lead, not the owner.",
         read_only: false,
     },
     Flat {

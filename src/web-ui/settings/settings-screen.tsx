@@ -17,6 +17,7 @@ import {
   type SettingsView,
 } from "./settings-client.js";
 import { StopControl } from "./stop-control.js";
+import { OwnerNoticesSection } from "./owner-notices-section.js";
 import { HooksSection } from "../hooks-section.js";
 import { HooksRuntimeSwitch } from "../hooks-runtime-switch.js";
 import { ConnectionsSection } from "./connections-section.js";
@@ -439,6 +440,8 @@ export function HerderSettings({ onOpenLaunchSettings }: { onOpenLaunchSettings:
       <StopControl />
 
       <CommonSettingsSection delivery={delivery} />
+
+      <OwnerNoticesSection />
 
       <FleetConfirmation />
 

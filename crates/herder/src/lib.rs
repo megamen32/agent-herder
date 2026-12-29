@@ -202,6 +202,7 @@ pub mod application {
     pub mod lease_announce;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod lease_turn;
+    pub mod owner_notices;
     pub mod process_resources;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod project_release_bridge;

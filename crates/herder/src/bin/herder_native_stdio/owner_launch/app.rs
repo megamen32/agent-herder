@@ -37,7 +37,7 @@ impl ApplicationPort for OwnerApp {
                     Err(code)=>rmcp::model::CallToolResult::structured_error(serde_json::json!({"code":code})),
                 });
             }
-            if let catalog::Request::HumanRequest(op @ (catalog::HumanRequest::Get { .. } | catalog::HumanRequest::ListForPanel { .. })) = request
+            if let catalog::Request::HumanRequest(op @ (catalog::HumanRequest::Get { .. } | catalog::HumanRequest::ListForPanel { .. } | catalog::HumanRequest::DeliverKeptForPanel { .. } | catalog::HumanRequest::AnswerForPanel { .. })) = request
             {
                 return Some(
                     super::super::owner_opencode::human_request::call(

@@ -32,6 +32,7 @@ pub(crate) mod human_questions;
 mod human_question_push;
 pub use human_question_push::routes as question_push_routes;
 pub(crate) mod human_question_mcp;
+pub(crate) mod owner_notices;
 
 use axum::{
     Json, Router,

@@ -200,7 +200,11 @@ impl Source {
         if reply.is_error == Some(true) {
             return Err(failure(&value));
         }
-        Ok(project(&value, &self.harness, &self.host))
+        let (mut rows, partial, warming) = project(&value, &self.harness, &self.host);
+        for row in rows.iter_mut().flatten() {
+            row["instance"] = json!(self.instance);
+        }
+        Ok((rows, partial, warming))
     }
 
     // Both endpoints share one admitted refresh. A late success warms the next request.

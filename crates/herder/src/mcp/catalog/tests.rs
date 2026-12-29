@@ -154,5 +154,22 @@ fn human_question_panel_listing_is_not_a_public_mcp_action() {
     assert!(dispatch("human_request",value.clone()).is_err());
     assert!(dispatch("human_request_codex_answer_for_panel",value).is_err());
     assert!(!legacy_schema("human_request").unwrap().to_string().contains("codex_answer_for_panel"));
+    let owner=json!({"action":"answer_for_panel","instance_ref":"i","host_id":"h","harness":"chatgpt","session_ref":"s","native_session_id":"n","id":"q","answers":["Да"]});
+    assert!(serde_json::from_value::<HumanRequest>(owner.clone()).is_err());
+    assert!(dispatch("human_request",owner).is_err());
+    assert!(!legacy_schema("human_request").unwrap().to_string().contains("answer_for_panel"));
+}
 
+#[test]
+fn a_question_may_offer_options_and_leave_out_its_own_session() {
+    let plain=json!({"action":"create","question":"Продолжить?","request_key":"k"});
+    assert!(matches!(serde_json::from_value::<HumanRequest>(plain).unwrap(),
+        HumanRequest::Create{session_ref:None,options:None,multi:None,allow_free_text:None,..}));
+    let offered=json!({"action":"create","session_ref":"s","question":"Какой цвет?","request_key":"k",
+        "options":["Синий",{"label":"Красный","description":"ярче"}],"multi":false,"allow_free_text":false});
+    let HumanRequest::Create{options:Some(options),allow_free_text:Some(false),..}=serde_json::from_value::<HumanRequest>(offered).unwrap()
+        else {panic!("options are kept")};
+    assert_eq!(options.len(),2);
+    let schema=legacy_schema("human_request").unwrap().to_string();
+    assert!(schema.contains("allow_free_text")&&schema.contains("options"));
 }

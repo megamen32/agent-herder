@@ -589,7 +589,7 @@ try {
         account = accountName + "-other";
         if (useBezbrowser) for (const tab of context.pages()) await tab.evaluate(id=>document.documentElement.dataset.themeAccountId=id, account);
         result = true; break;
-      case "holdNext": holdNext = true; result = true; break; case "dotDraft": result = dots.draft(params.text); break;
+      case "holdNext": holdNext = true; result = true; break; case "dotDraft": result = dots.draft(params.text); break; case "dotAsk": result = dots.ask(params.question, params.options); break; case "dotPress": result = dots.press(params.messageId, params.index); break; case "dotAskRaw": result = dots.askRaw(params.content); break;
       case "failNext": failNext = true; result = true; break;
       case "supersedeOnInput": supersedeOnInput = params.id; result = true; break;
       case "failedTurn": {

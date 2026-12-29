@@ -5,6 +5,9 @@ src/web-ui/settings/worker-models.tsx
 # Owner identity, native question routing, persistence and delivery remain in Rust.
 src/web-ui/human-question-inbox.tsx
 src/web-ui/human-question-push.tsx
+# Owner notices on that page and in the settings; the deciding stays in Rust.
+src/web-ui/owner-notices-inbox.tsx
+src/web-ui/settings/owner-notices-section.tsx
 *.lock
 *lock.json
 *lock.yaml
