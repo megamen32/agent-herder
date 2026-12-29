@@ -119,6 +119,12 @@ pub(super) fn stamp(file: &File) -> Result<Stamp, &'static str> {
     ))
 }
 
+/// Pinned database identity, not shared database/WAL revision.
+pub(super) fn file_identity(file:&File)->Result<(u64,u64),&'static str> {
+    let meta=file.metadata().map_err(|_|"RAG source identity mismatch")?;
+    Ok((meta.dev(),meta.ino()))
+}
+
 pub(super) fn open_source(path: &Path) -> Result<File, &'static str> {
     let file = nofollow(path)?;
     verify_source(path, &file)?;

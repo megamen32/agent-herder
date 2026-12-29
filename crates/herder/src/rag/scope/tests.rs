@@ -90,3 +90,54 @@ fn rollout_fingerprint_metadata_detects_append_edit_and_replacement() {
     let replacement=File::open(&path).unwrap();
     assert_ne!(shortened,paths::stamp(&replacement).unwrap().fingerprint().unwrap());
 }
+
+#[test]
+fn sqlite_batch_provider_revision_changes_only_the_updated_session() {
+    use crate::domain::address::NodeRef;
+    use rusqlite::Connection;
+    let temporary=tempfile::NamedTempFile::new().unwrap();
+    let db=Connection::open(temporary.path()).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL;
+        CREATE TABLE session(id TEXT PRIMARY KEY,time_updated INTEGER,directory TEXT,metadata TEXT);
+        CREATE TABLE part(id TEXT PRIMARY KEY,session_id TEXT,time_updated INTEGER,data TEXT);
+        INSERT INTO session VALUES('a',1767225600000,'/synthetic/a','not read'),('b',1767225600000,'/synthetic/b','not read'),('denied',1767225600000,'/synthetic/denied','not read');
+        INSERT INTO part VALUES('p','a',1767225600000,'fictional-old');").unwrap();
+    let ids=std::collections::BTreeSet::from(["a".to_owned(),"b".to_owned()]);
+    let record=|id:&str|Record{harness:"opencode".into(),source:id.into(),project:PathBuf::from(format!("/synthetic/{id}")),
+        owner_profile:PathBuf::from("/synthetic/owner.json"),principal:"fixture".into(),
+        address:SessionAddress{instance:InstanceRef{node:NodeRef("node".into()),instance_id:"instance".into()},native_session_id:id.into()},
+        session_ref:SessionRef(id.into()),file:temporary.path().to_path_buf()};
+    let pin=temporary.reopen().unwrap();
+    let observation=||{
+        let rows=authority::sqlite_metadata_rows(&db,&ids,None).unwrap();
+        assert_eq!(rows.len(),2);assert!(!rows.contains_key("denied"));
+        ["a","b"].map(|id|{
+            let revision=rows[id].as_ref().unwrap().1;
+            let exact=authority::sqlite_metadata_rows(&db,&ids,Some(id)).unwrap();
+            assert_eq!(exact[id],rows[id]);
+            sqlite_witness(&record(id),"generation",&pin,revision).unwrap().unwrap()
+        })
+    };
+    let before=observation();
+    assert_eq!(before,observation());
+    // Provider-owned writes advance the session revision in the transaction;
+    // unrelated sessions in the same database/WAL retain their own witness.
+    db.execute_batch("BEGIN;UPDATE part SET data='fictional-edited',time_updated=1767225601000 WHERE id='p';UPDATE session SET time_updated=1767225601000 WHERE id='a';COMMIT;").unwrap();
+    let edited=observation();assert_ne!(edited[0],before[0]);assert_eq!(edited[1],before[1]);
+    db.execute_batch("BEGIN;DELETE FROM part WHERE id='p';UPDATE session SET time_updated=1767225602000 WHERE id='a';COMMIT;").unwrap();
+    let deleted=observation();assert_ne!(edited[0],deleted[0]);assert_eq!(edited[1],deleted[1]);
+    db.execute("UPDATE session SET time_updated=NULL WHERE id='a'",[]).unwrap();
+    let fallback=authority::sqlite_metadata_rows(&db,&ids,None).unwrap();
+    assert_eq!(fallback["a"].as_ref().unwrap().1,None);
+    assert!(sqlite_witness(&record("a"),"generation",&pin,None).unwrap().is_none());
+}
+
+#[test]
+fn sqlite_legacy_metadata_has_no_revision_and_duplicate_ids_do_not_match() {
+    let db=rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE session(id TEXT,directory TEXT);INSERT INTO session VALUES('a','/synthetic/a'),('b','/synthetic/b'),('b','/synthetic/other');").unwrap();
+    let ids=std::collections::BTreeSet::from(["a".to_owned(),"b".to_owned()]);
+    let found=authority::sqlite_metadata_rows(&db,&ids,None).unwrap();
+    assert_eq!(found["a"],Some(("/synthetic/a".into(),None)));
+    assert_eq!(found["b"],None);
+}

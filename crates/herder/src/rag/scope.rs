@@ -15,6 +15,16 @@ pub(super) struct IndexSource {
     pub source: String,
 }
 
+/// Metadata-only observation for deciding whether a fresh permit is needed.
+/// It cannot authorize any body read, indexing effect or search visibility.
+pub(super) struct DiscoveredSource {
+    pub(super) source:IndexSource,
+    pub(super) fingerprint:Option<super::source::SourceFingerprint>,
+    pub(super) checkpoint_scope:String,
+    pub(super) source_scope:String,
+    pub(super) checkpoints:PathBuf,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Record {
     harness: String,
@@ -113,6 +123,10 @@ impl IndexScope {
         authority::sources(&self.owner_profile,&denied_roots()?)
     }
 
+    pub(super) fn discovered_sources(&self)->Result<Vec<DiscoveredSource>,&'static str> {
+        authority::discovered_sources(&self.owner_profile,&denied_roots()?)
+    }
+
     pub fn authorize(&self, harness:&str, source:&str) -> Result<SourcePermit,&'static str> {
         let (record,generation,pin) = authority::resolve(&self.owner_profile,harness,source,&denied_roots()?)?;
         let rollout_stamp = crate::adapters::profiles::profile(harness).rollout.then(||paths::stamp(&pin)).transpose()?;
@@ -166,30 +180,58 @@ impl SourcePermit {
         Ok(())
     }
     pub(super) fn recheck(&self)->Result<(),&'static str> { self.recheck_file() }
-    /// An exact live permit is still required even to decide not to read a
-    /// transcript. Legacy SQLite session/message clocks do not cover every
-    /// part edit/deletion; no metadata-only version is proved there.
-    pub(super) fn rollout_fingerprint(&self)->Result<Option<(String,i64)>,&'static str> {
+    /// Recheck full authority before returning a witness for an actual read.
+    pub(super) fn metadata_fingerprint(&self)->Result<Option<super::source::SourceFingerprint>,&'static str> {
         self.recheck_file()?;
-        let Some(expected)=self.rollout_stamp else { return Ok(None); };
-        let actual=paths::stamp(&self.pin)?;
-        if actual!=expected { return Err("RAG source changed during read"); }
-        let (mut fields,changed)=actual.fingerprint()?;
-        fields.extend(["rag-source-rollout-v1".into(), self.source_scope(),
-            self.record.file.to_str().ok_or("RAG source identity mismatch")?.into(),
-            self.record.project.to_str().ok_or("RAG source identity mismatch")?.into()]);
-        Ok(Some((digest(&fields),changed)))
+        if let Some(expected)=self.rollout_stamp {
+            let actual=paths::stamp(&self.pin)?;
+            if actual!=expected { return Err("RAG source changed during read"); }
+            return rollout_witness(&self.record,&self.generation,actual).map(Some);
+        }
+        let revision=authority::sqlite_revision(&self.record,&self.pin)?;
+        sqlite_witness(&self.record,&self.generation,&self.pin,revision)
     }
     pub(super) fn owner_scope(&self)->String {
         owner_scope(&self.record.principal,&self.record.address.instance,&self.generation,self.harness())
     }
     pub(super) fn source_scope(&self)->String {
-        digest(&[self.owner_scope(),self.record.session_ref.0.clone(),self.native_id().into()])
+        record_source_scope(&self.record,&self.generation)
     }
     pub(super) fn checkpoint_scope(&self)->String {
         checkpoint_scope(&self.record.principal,&self.record.address,self.harness())
     }
     pub(super) fn checkpoints(&self)->&Path { &self.checkpoints }
+}
+
+fn record_source_scope(record:&Record,generation:&str)->String {
+    digest(&[owner_scope(&record.principal,&record.address.instance,generation,&record.harness),
+        record.session_ref.0.clone(),record.address.native_session_id.clone()])
+}
+fn witness(record:&Record,generation:&str,mut fields:Vec<String>,changed:i64)->Result<super::source::SourceFingerprint,&'static str> {
+    fields.extend([record_source_scope(record,generation),
+        record.file.to_str().ok_or("RAG source identity mismatch")?.into(),
+        record.project.to_str().ok_or("RAG source identity mismatch")?.into()]);
+    Ok(super::source::SourceFingerprint{digest:digest(&fields),last_changed_ms:changed})
+}
+fn rollout_witness(record:&Record,generation:&str,stamp:paths::Stamp)->Result<super::source::SourceFingerprint,&'static str> {
+    let (mut fields,changed)=stamp.fingerprint()?;
+    fields.push("rag-source-rollout-v1".into());
+    witness(record,generation,fields,changed)
+}
+fn sqlite_witness(record:&Record,generation:&str,pin:&File,revision:Option<i64>)->Result<Option<super::source::SourceFingerprint>,&'static str> {
+    let Some(changed)=revision else {return Ok(None);};
+    let (dev,ino)=paths::file_identity(pin)?;
+    // The provider owns session.time_updated and advances it for transcript
+    // mutations. Direct edits outside that provider contract are not a revision.
+    witness(record,generation,vec!["rag-source-sqlite-v1".into(),dev.to_string(),ino.to_string(),changed.to_string()],changed).map(Some)
+}
+fn discovered(record:Record,generation:&str,fingerprint:Option<super::source::SourceFingerprint>)->Result<DiscoveredSource,&'static str> {
+    Ok(DiscoveredSource{
+        source:IndexSource{harness:record.harness.clone(),source:record.source.clone()},
+        fingerprint, checkpoint_scope:checkpoint_scope(&record.principal,&record.address,&record.harness),
+        source_scope:record_source_scope(&record,generation),
+        checkpoints:record.owner_profile.parent().ok_or("RAG owner authority unavailable")?.join("rag-qwen1024-v1.checkpoints"),
+    })
 }
 
 fn digest(parts: &[String]) -> String {

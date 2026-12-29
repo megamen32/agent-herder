@@ -29,17 +29,14 @@ pub struct SourceFingerprint {
 }
 
 /// A cheap harness capability check only; this does not authorize a source.
-/// The sweep may decline unsupported native schemas before opening them.
 pub(super) fn fingerprint_supported(harness:&str)->bool {
-    super::scope::supports_native(harness) && profile(harness).rollout
+    super::scope::supports_native(harness)
 }
 
-/// No message or part data is read here. Legacy SQLite has no verified
-/// per-session revision covering every edit/deletion: refuse to guess from
-/// session.time_updated or from shared database/WAL modification times.
+/// No transcript body is read here. Native SQLite session.time_updated is
+/// the provider-maintained revision; legacy/unusable revisions return None.
 pub(super) fn fingerprint(permit:&SourcePermit)->Result<Option<SourceFingerprint>,Error> {
-    Ok(permit.rollout_fingerprint()?.map(|(digest,last_changed_ms)|
-        SourceFingerprint{digest,last_changed_ms}))
+    Ok(permit.metadata_fingerprint()?)
 }
 
 /// Read one current, authorized source. The harness is bound to the permit,

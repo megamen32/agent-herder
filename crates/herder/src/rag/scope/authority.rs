@@ -1,5 +1,5 @@
 //! Canonical word-search candidates and exact current registration proof.
-use super::{Record,IndexSource,REGISTRY_LIMIT,supports_native,excluded,paths,valid_id};
+use super::{Record,IndexSource,DiscoveredSource,REGISTRY_LIMIT,supports_native,excluded,paths,valid_id,discovered,rollout_witness,sqlite_witness};
 use crate::{
     adapters::profiles::profile,
     application::{scoped_stop::registration,target::SessionRegistry},
@@ -7,7 +7,7 @@ use crate::{
     local_owner::scoped_profile,
 };
 use rusqlite::{Connection,OpenFlags,params};
-use std::{fs::File,path::{Path,PathBuf}};
+use std::{collections::{BTreeMap,BTreeSet},fs::File,path::{Path,PathBuf}};
 
 /// Shared with the lexical corpus: exact same newest candidate bound, before
 /// the existing membership proof and request-specific filters.
@@ -78,6 +78,113 @@ pub(super) fn sources(path:&Path,denied:&[PathBuf])->Result<Vec<IndexSource>,&'s
     Ok(result)
 }
 
+/// One current bounded registration snapshot per owner. Only changed sources
+/// will later acquire a new full SourcePermit; these observations grant no
+/// content or effect authority. Preserve the exact candidate order and reject
+/// contradictory or duplicate native identities as resolve() does.
+pub(super) fn discovered_sources(path:&Path,denied:&[PathBuf])->Result<Vec<DiscoveredSource>,&'static str>{
+    let owner=opened(path,denied)?;
+    let harness=&owner.owner.kind;
+    if !supports_native(harness) || !super::super::indexing::enabled(harness) { return Ok(Vec::new()); }
+    let store=owner.authority.read_snapshot().map_err(|_|"scope_unavailable")?;
+    let db=store.connection();
+    db.execute_batch("BEGIN").map_err(|_|"scope_unavailable")?;
+    let (visible,_)=registered_visible(db,&owner.owner.principal,&instance(&owner),&owner.generation,harness,REGISTRY_LIMIT)?;
+    let mut seen=BTreeSet::new();
+    let mut rejected=BTreeSet::new();
+    let mut selected=Vec::new();
+    let caps=profile(harness);
+    for (session,address) in visible {
+        let native=&address.native_session_id;
+        if !valid_id(native) || (caps.rollout && Path::new(native).is_absolute()) || !workspace_allowed(db,&session,denied)? {continue;}
+        if !seen.insert(native.clone()) || store.resolve(&session).map_err(|_|"scope_unavailable")?.as_ref()!=Some(&address) {
+            rejected.insert(native.clone());continue;
+        }
+        selected.push((session,address));
+    }
+    selected.retain(|(_,address)|!rejected.contains(&address.native_session_id));
+    drop(store);
+    let record=|session_ref:SessionRef,address:SessionAddress,file:PathBuf,project:PathBuf|Record{
+        harness:harness.clone(),source:address.native_session_id.clone(),project,owner_profile:path.into(),
+        principal:owner.owner.principal.clone(),address,session_ref,file,
+    };
+    let mut result=Vec::new();
+    if caps.rollout {
+        for (session,address) in selected {
+            let Ok((file,project,pin))=source_metadata(&owner,&address,denied) else {continue;};
+            let record=record(session,address,file,project);
+            let Ok(stamp)=paths::stamp(&pin) else {continue;};
+            let Ok(fingerprint)=rollout_witness(&record,&owner.generation,stamp) else {continue;};
+            result.push(discovered(record,&owner.generation,Some(fingerprint))?);
+        }
+    }else if let Some((_,relative))=caps.sqlite {
+        if selected.is_empty() {return Ok(result);}
+        let home=&owner.owner.code_home;
+        if excluded(denied,home,home) {return Err("RAG scope denied");}
+        paths::canonical_dir(home)?;
+        let file=home.join(relative);
+        if excluded(denied,&file,&file) {return Err("RAG scope denied");}
+        let pin=paths::open_source(&file)?;
+        let native=sqlite_connection(&file)?;
+        let allowed=selected.iter().map(|(_,address)|address.native_session_id.clone()).collect();
+        // Deliberately scan only session metadata once per authorized DB, not
+        // message/part/content or other session columns. Unselected row data
+        // is never decoded into a discovery record.
+        let mut metadata=sqlite_metadata_rows(&native,&allowed,None)?;
+        paths::verify_source(&file,&pin)?;
+        for (session,address) in selected {
+            let Some(Some((directory,revision)))=metadata.remove(&address.native_session_id) else {continue;};
+            let project=PathBuf::from(directory);
+            if excluded(denied,&file,&project) || paths::canonical_dir(&project).is_err() {continue;}
+            let record=record(session,address,file.clone(),project);
+            let fingerprint=sqlite_witness(&record,&owner.generation,&pin,revision)?;
+            result.push(discovered(record,&owner.generation,fingerprint)?);
+        }
+    }
+    Ok(result)
+}
+
+fn sqlite_connection(file:&Path)->Result<Connection,&'static str>{
+    Connection::open_with_flags(file,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(|_|"RAG source metadata unavailable")
+}
+
+type SqliteMetadata=BTreeMap<String,Option<(String,Option<i64>)>>;
+/// The fallback projection supports old schemas without time_updated. NULL,
+/// noninteger or unusable revisions are returned as None for daily handling.
+/// Exact lookup is reserved for an actual fresh source permit; discovery uses
+/// one query for all authorized native IDs in the pinned SQLite database.
+pub(super) fn sqlite_metadata_rows(db:&Connection,allowed:&BTreeSet<String>,exact:Option<&str>)->Result<SqliteMetadata,&'static str>{
+    let suffix=if exact.is_some(){" WHERE id=?1"}else{""};
+    let revision=format!("SELECT id,time_updated,directory FROM session{suffix}");
+    let legacy=format!("SELECT id,NULL,directory FROM session{suffix}");
+    let mut stmt=db.prepare(&revision).or_else(|_|db.prepare(&legacy)).map_err(|_|"RAG source metadata unavailable")?;
+    let mut rows=match exact {Some(id)=>stmt.query([id]),None=>stmt.query([])}.map_err(|_|"RAG source metadata unavailable")?;
+    let mut result=BTreeMap::new();
+    while let Some(row)=rows.next().map_err(|_|"RAG source metadata unavailable")? {
+        let id:String=row.get(0).map_err(|_|"RAG source identity mismatch")?;
+        if !allowed.contains(&id) {continue;}
+        let directory:String=row.get(2).map_err(|_|"RAG source identity mismatch")?;
+        let timestamp=match row.get_ref(1).map_err(|_|"RAG source metadata unavailable")? {
+            rusqlite::types::ValueRef::Integer(value) if value>0 && chrono::DateTime::from_timestamp_millis(value).is_some()=>Some(value),
+            _=>None,
+        };
+        if result.insert(id.clone(),Some((directory,timestamp))).is_some(){result.insert(id,None);}
+    }
+    Ok(result)
+}
+
+pub(super) fn sqlite_revision(record:&Record,pin:&File)->Result<Option<i64>,&'static str>{
+    let native=&record.address.native_session_id;
+    paths::verify_source(&record.file,pin)?;
+    let db=sqlite_connection(&record.file)?;
+    let allowed=BTreeSet::from([native.clone()]);
+    let mut rows=sqlite_metadata_rows(&db,&allowed,Some(native))?;
+    paths::verify_source(&record.file,pin)?;
+    let Some(Some((directory,revision)))=rows.remove(native) else {return Err("RAG source identity mismatch");};
+    if Path::new(&directory)!=record.project {return Err("RAG source identity mismatch");}
+    Ok(revision)
+}
+
 fn source_metadata(owner:&scoped_profile::OpenedOwner,address:&SessionAddress,denied:&[PathBuf])
     ->Result<(PathBuf,PathBuf,File),&'static str>
 {
@@ -109,7 +216,7 @@ pub(super) fn source_metadata_at(home:&Path,harness:&str,address:&SessionAddress
         let file=home.join(relative);
         if excluded(denied,&file,&file) { return Err("RAG scope denied"); }
         let pin=paths::open_source(&file)?;
-        let connection=Connection::open_with_flags(&file,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(|_|"RAG source metadata unavailable")?;
+        let connection=sqlite_connection(&file)?;
         let cwd:String=connection.query_row("SELECT directory FROM session WHERE id=?1",[native],|r|r.get(0)).map_err(|_|"RAG source identity mismatch")?;
         paths::verify_source(&file,&pin)?;
         let project=PathBuf::from(cwd);
