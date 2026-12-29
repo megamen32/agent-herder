@@ -1,5 +1,7 @@
 use super::{AhapError, State};
-use crate::{adapters::ahap_contract::may_retry, domain::adapter::ReadError};
+use crate::domain::adapter::ReadError;
+#[cfg(unix)]
+use crate::adapters::ahap_contract::may_retry;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -27,21 +29,44 @@ pub(super) fn safe_read(method: &str) -> bool {
     matches!(method, "getSessionMessages" | "listSessions")
 }
 
+/// Unix must not reap the leader before group cleanup. Windows already owns
+/// the exact process handle; nonblocking try_wait observes that process, not
+/// a newly opened PID, and makes no assertion about its descendants.
+fn child_exited_before_poison(child: &mut std::process::Child) -> bool {
+    #[cfg(unix)]
+    {
+        crate::process::child_exited_without_reap(child.id()).unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        matches!(child.try_wait(), Ok(Some(_)))
+    }
+}
+
 impl State {
     fn rpc_timeout_state(&mut self, method: &str) -> (AhapError, bool) {
-        // Look before the kill, and without reaping: the unreaped leader keeps its number from reuse until `poison` is done.
-        let exited_before_poison =
-            crate::process::child_exited_without_reap(self.child.id()).unwrap_or(false);
+        let exited_before_poison = child_exited_before_poison(&mut self.child);
         #[cfg(test)]
         {
             self.timeout_exited_before_poison = Some(exited_before_poison);
         }
         self.poison();
-        let exited = matches!(self.child.try_wait(), Ok(Some(_)));
-        self.timeout_reaped = exited && !matches!(method, "initialize" | "init");
-        // A read submits nothing, so a write that waited behind it may go to a new runner. After a write that ran out of
-        // time the outcome is unknown and only a read may start one.
-        self.write_restart_safe = exited && may_retry(method);
+        #[cfg(unix)]
+        {
+            let exited = matches!(self.child.try_wait(), Ok(Some(_)));
+            self.timeout_reaped = exited && !matches!(method, "initialize" | "init");
+            // A read submits nothing, so a write that waited behind it may go to a new runner. After a write that ran out of
+            // time the outcome is unknown and only a read may start one.
+            self.write_restart_safe = exited && may_retry(method);
+        }
+        #[cfg(not(unix))]
+        {
+            // A retained process handle proves only this child exited. Until
+            // the owned JobObject supervisor is connected, it cannot certify
+            // the whole runner ended or admit a replacement after timeout.
+            self.timeout_reaped = false;
+            self.write_restart_safe = false;
+        }
         let error = if safe_read(method) {
             AhapError::Read(ReadFailure::RpcTimeout)
         } else {
@@ -244,6 +269,23 @@ fn the_subject_names_the_instance_and_the_chat_and_nothing_else() {
 #[cfg(test)]
 mod timeout_tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn retained_child_exit_is_observed_without_pid_lookup() {
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/D","/C","exit","0"]).spawn().unwrap();
+        let start = std::time::Instant::now();
+        while !child_exited_before_poison(&mut child) {
+            if start.elapsed() > Duration::from_secs(5) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("fixture child did not exit");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(child.try_wait().unwrap().is_some());
+    }
+
     #[test]
     fn timeout_line_reports_pre_poison_exit_and_elapsed_time() {
         assert_eq!(

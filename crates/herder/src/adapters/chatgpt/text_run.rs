@@ -161,6 +161,9 @@ pub(crate) fn load(path: &Path) -> Ledger {
 }
 
 /// Written whole and renamed into place, so a crash leaves the old ledger or the new one.
+/// The sole caller is the Unix owner browser sessions module. Remote reply
+/// parsing and task reads remain portable; no unverified Windows ledger writer.
+#[cfg(unix)]
 pub(crate) fn save(path: &Path, ledger: &Ledger) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let dir = path.parent().ok_or_else(|| std::io::Error::other("no folder"))?;
@@ -221,6 +224,7 @@ mod tests {
         assert_eq!(ledger.reminded, ["b"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_ledger_survives_a_restart() {
         let dir = std::env::temp_dir().join(format!("text-run-{}", std::process::id()));
