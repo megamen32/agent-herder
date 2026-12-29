@@ -33,6 +33,14 @@ def check_turn(rows, folder, task, name):
     check(rows[3].endswith("DONE: блок выполнен"), f"{name}: the answer without a block: {rows[3]}")
 
 
+def finished(world, folder, before):
+    sends = world.rows("send")[before:]
+    return (lines(folder / "runs.txt") == ["ran"] and len(sends) == 2
+            and sends[0]["chat"] == sends[1]["chat"] and sends[1]["text"].startswith("[Output of your block]")
+            and sends[1]["reply"].endswith("DONE: блок выполнен")
+            and sends[1]["answer"] in lines(world.dir / "block-answers"))
+
+
 def run(stack, bins, root):
     world = World(root)
     stack.callback(world.close)
@@ -47,13 +55,26 @@ def run(stack, bins, root):
 
     work = root / "work"
     work.mkdir()
-    task = "Скажи, где ты."
+    task = "Скажи медленно, где ты."
     session = ask(rpc, "plain", work, task)
+    exact(wait_for(lambda: lines(work / "began.txt"), 60), ["begun"], "the first block began")
+    exact(status(rpc, session), "running", "a turn that ended with a block works")
     exact(wait_for(lambda: len(texts(rpc, session)) >= 4, 60), True, f"the turn goes on by itself: {texts(rpc, session)}")
     exact(wait_for(lambda: status(rpc, session) == "idle", 30), True, "the answer without a block ends the turn")
     check_turn(texts(rpc, session), work, task, "plain")
     exact(lines(work / "runs.txt"), ["ran"], "the block ran once, in its folder")
     exact(len(world.rows("send")), 2, "the ask and the output: nothing more is sent")
+
+    lost = root / "lost"
+    lost.mkdir()
+    task = "Сделай медленно."
+    session = ask(rpc, "lost", lost, task)
+    exact(wait_for(lambda: lines(lost / "began.txt"), 60), ["begun"], "the block began before tab loss")
+    world.ask({"only": []})
+    exact(wait_for(lambda: finished(world, lost, 2), 90), True, "the runner sends after tab loss without a read")
+    check_turn(texts(rpc, session), lost, task, "after tab loss")
+    exact((lines(lost / "began.txt"), lines(lost / "runs.txt")), (["begun"], ["ran"]), "ran once after tab loss")
+    exact(len(world.rows("send")), 4, "one output after tab loss")
 
     # The runner stops while the block runs; the new one reads what the host kept and sends it.
     slow = root / "slow"
@@ -61,18 +82,17 @@ def run(stack, bins, root):
     task = "Сделай медленно."
     session = ask(rpc, "slow", slow, task)
     exact(wait_for(lambda: lines(slow / "began.txt"), 60), ["begun"], "the slow block began")
-    exact(status(rpc, session), "running", "a turn that ended with a block works")
     rpc.close()
     again = RpcProcess(bins["herder_native_stdio"], profile, env)
     stack.callback(again.close)
     again.preflight()
-    exact(wait_for(lambda: len(texts(again, session)) >= 4, 90), True, f"the new runner sends the output: {texts(again, session)}")
+    exact(wait_for(lambda: finished(world, slow, 4), 90), True, "the new runner sends the output without a read")
     check_turn(texts(again, session), slow, task, "after a restart")
     exact((lines(slow / "began.txt"), lines(slow / "runs.txt")), (["begun"], ["ran"]), "the block still ran once")
     exact(wait_for(lambda: status(again, session) == "idle", 30), True, "the turn ends after the restart")
-    exact(len(world.rows("send")), 4, "two more sends: the slow ask and its output")
+    exact(len(world.rows("send")), 6, "two more sends: the slow ask and its output")
     exact(world.rows("unexpected"), [], "herder makes no request of its own")
-    return {"turns": 2}
+    return {"turns": 3}
 
 
 if __name__ == "__main__":

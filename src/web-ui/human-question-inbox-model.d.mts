@@ -10,6 +10,7 @@ export type HumanQuestion = {
   question_id?: string;
   options?: string[];
   fields?: (CodexField | ClaudeField | CommonField)[];
+
   session?: {hostId: string; harness: string; nativeSessionId: string};
 };
 export type CommonField={id:string;question:string;description?:string;options:{label:string;description?:string}[];multi:boolean;allow_free_text:boolean;required?:boolean;when?:{key:string;op:"eq"|"neq";value:string}[]};
