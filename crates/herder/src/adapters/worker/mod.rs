@@ -481,10 +481,8 @@ fn ended(result: Outcome, status: std::process::ExitStatus) -> Outcome {
 /// Pure: what a finished CLI means. `signal` is the one that ended it, `code` its own exit code; a CLI that handles
 /// SIGTERM exits with 128 + signal instead.
 fn outcome(result: Outcome, code: Option<i32>, signal: Option<i32>) -> Outcome {
-    let killed = signal.is_some()
-        || code.is_some_and(|code| {
-            [libc::SIGHUP, libc::SIGINT, libc::SIGKILL, libc::SIGTERM].contains(&(code - 128))
-        });
+    let killed = [libc::SIGHUP, libc::SIGINT, libc::SIGKILL, libc::SIGTERM].map(Some);
+    let killed = killed.contains(&signal.or(code.map(|code| code - 128)));
     match result {
         Outcome::Unknown | Outcome::Failed(_) if killed => Outcome::Cut,
         Outcome::Answer(_) if code != Some(0) && !killed => Outcome::Unknown,
@@ -503,6 +501,8 @@ fn a_killed_cli_is_cut_and_a_crashed_one_unknown() {
         (Outcome::Unknown, Some(2), None, Outcome::Unknown),
         (Outcome::Unknown, Some(143), None, Outcome::Cut),
         (Outcome::Unknown, None, Some(9), Outcome::Cut),
+        (Outcome::Unknown, None, Some(libc::SIGSEGV), Outcome::Unknown),
+        (Outcome::Unknown, Some(139), None, Outcome::Unknown),
         (Outcome::Failed("x".into()), None, Some(15), Outcome::Cut),
         (Outcome::Failed("x".into()), Some(1), None, Outcome::Failed("x".into())),
         (Outcome::Quota(None), Some(143), None, Outcome::Quota(None)),
