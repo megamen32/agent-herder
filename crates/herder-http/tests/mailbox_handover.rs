@@ -277,6 +277,16 @@ async fn a_fresh_chat_gets_the_old_one_as_it_is_now() {
 
 #[test]
 fn handover_batches_old_letters_once_and_keeps_today_separate() {
+    batches(25, 1);
+}
+
+/// A nonce holds 128 bytes and a letter 16 KiB, whatever the backlog.
+#[test]
+fn a_long_backlog_is_handed_over_whole() {
+    batches(250, 3);
+}
+
+fn batches(old_letters: u64, reports: usize) {
     use chrono::{DateTime, Duration, SecondsFormat, Utc};
     use herder::application::coordination::{
         channel::{Finished, Wake},
@@ -296,7 +306,7 @@ fn handover_batches_old_letters_once_and_keeps_today_separate() {
         json!({"type":"join","from":"old","session":"session:old"}),
         json!({"type":"join","from":"lead","session":"session:lead"}),
     ];
-    for seq in 0..25 {
+    for seq in 0..old_letters {
         raw.push(json!({"from":format!("writer-{seq}"),"to":["old"],"tag":"important","text":format!("old-{seq}"),"at":old}));
     }
     raw.push(
@@ -351,18 +361,13 @@ fn handover_batches_old_letters_once_and_keeps_today_separate() {
         .iter()
         .filter(|post| post.via.as_deref() == Some(handover::VIA))
         .collect::<Vec<_>>();
-    assert_eq!(handed.len(), 2, "{first}");
-    assert_eq!(
-        handed[0].tag.as_ref().map(|tag| tag.name()),
-        Some("report")
-    );
-    assert!(
-        handed[0].text.contains("\n#1 ")
-            && handed[0].text.contains("\n#25 ")
-            && !handed[0].text.contains("#26 ")
-            && handed[0].text.contains("mailbox_read")
-    );
-    assert_eq!(handed[1].text, "old has finished its work and sleeps, so this letter comes to you, who lead it now. Answer writer-today yourself, or do what it asks. Only if nobody but old can know it, ask old: a question to it with replyTo set to this letter wakes it. Letter #26:\ntoday");
+    assert_eq!(handed.len(), reports + 1, "{first}");
+    let (batched, today) = handed.split_at(reports);
+    assert!(batched.iter().all(|post| post.tag.as_ref().map(|tag| tag.name()) == Some("report") && post.text.contains("mailbox_read")));
+    let named = |seq: u64| batched.iter().filter(|post| post.text.contains(&format!("\n#{seq} "))).count();
+    assert!((1..=old_letters).all(|seq| named(seq) == 1));
+    assert_eq!(named(old_letters + 1), 0);
+    assert_eq!(today[0].text, format!("old has finished its work and sleeps, so this letter comes to you, who lead it now. Answer writer-today yourself, or do what it asks. Only if nobody but old can know it, ask old: a question to it with replyTo set to this letter wakes it. Letter #{}:\ntoday", old_letters + 1));
 
     assert!(handover::send(&store, "t", &wake, &ctx).unwrap());
     assert_eq!(fs::read_to_string(&path).unwrap(), first);

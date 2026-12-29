@@ -25,24 +25,19 @@ fn nonce(seq: u64, me: &str) -> String {
     format!("lead-{seq}-{me}")
 }
 
-fn batch_nonce(seqs: &[u64], me: &str) -> String {
-    let seqs = seqs.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
-    format!("lead-batch-{seqs}-{me}")
+/// So many old letters fit into one report whatever its writers are called.
+const ROWS: usize = 100;
+
+fn row(seq: u64) -> String {
+    format!("#{seq} ")
 }
 
-fn batch_covers(nonce: &str, me: &str, seq: u64) -> bool {
-    let Some(numbers) = nonce.strip_prefix("lead-batch-").and_then(|value| value.strip_suffix(&format!("-{me}"))) else {
-        return false;
-    };
-    numbers.split(',').any(|number| number.parse::<u64>().ok() == Some(seq))
-}
-
-/// Whether a lead got this letter to `me`, either alone or in an old-letter batch.
+/// Whether a lead got this letter to `me`, either alone or as a row of a report.
 pub fn handed(channel: &Channel, me: &str, seq: u64) -> bool {
-    let nonce = nonce(seq, me);
-    channel.posts.iter().any(|post| {
-        post.via.as_deref() == Some(VIA)
-            && (post.nonce.as_ref() == Some(&nonce) || post.nonce.as_deref().is_some_and(|nonce| batch_covers(nonce, me, seq)))
+    let (alone, row) = (nonce(seq, me), row(seq));
+    channel.posts.iter().filter(|post| post.via.as_deref() == Some(VIA)).any(|post| {
+        let reported = || post.from == me && post.tag == Some(Tag::Report) && post.text.lines().any(|line| line.starts_with(&row));
+        post.nonce.as_ref() == Some(&alone) || reported()
     })
 }
 
@@ -93,7 +88,7 @@ asks. Only if nobody but {me} can know it, ask {me}: a question to it with reply
 }
 
 fn old_text(me: &str, posts: &[&Post]) -> String {
-    let rows = posts.iter().map(|post| format!("#{} {} {}", post.seq, post.from, post.at.as_deref().unwrap_or("unknown date"))).collect::<Vec<_>>().join("\n");
+    let rows = posts.iter().map(|post| format!("{}{} {}", row(post.seq), post.from, post.at.as_deref().unwrap_or("unknown date"))).collect::<Vec<_>>().join("\n");
     format!("{me} has finished its work and sleeps. {} letters to it are older than a day; most were probably settled. Read one with mailbox_read {{cursor: seq-1}} if it concerns you (tag report):\n{rows}", posts.len())
 }
 
@@ -116,23 +111,23 @@ pub fn hand_over(channel: &Channel, wake: &Wake, ctx: &Context) -> (Vec<String>,
         old_groups.entry(to).or_default().push(post);
     }
     let mut lines = Vec::new();
-    for (to, posts) in old_groups {
-        let seqs = posts.iter().map(|post| post.seq).collect::<Vec<_>>();
-        let batch_nonce = batch_nonce(&seqs, &wake.member);
+    let reports = old_groups.iter().flat_map(|(to, posts)| posts.chunks(ROWS).map(move |posts| (to, posts)));
+    for (to, posts) in reports {
+        let first = posts[0].seq;
         let input = PostInput {
             from: &wake.member,
-            text: &old_text(&wake.member, &posts),
+            text: &old_text(&wake.member, posts),
             kind: Kind::Message,
             tag: Some(Tag::Report),
-            to: vec![to],
+            to: vec![to.clone()],
             reply_to: None,
             paths: vec![],
             ttl_ms: None,
-            nonce: Some(&batch_nonce),
+            nonce: Some(&format!("lead-from-{first}-{}", wake.member)),
             via: Some(VIA),
             verified: false,
         };
-        match decide_post(channel, input, ctx.now_ms, &ctx.at, &format!("{}-batch-{}", ctx.new_id, seqs[0])) {
+        match decide_post(channel, input, ctx.now_ms, &ctx.at, &format!("{}-batch-{}", ctx.new_id, first)) {
             Ok(PostDecision::Append { line, .. }) => lines.push(line),
             Ok(PostDecision::Duplicate(_)) => {}
             Err(_) => all = false,
