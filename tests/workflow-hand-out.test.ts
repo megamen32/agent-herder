@@ -10,13 +10,17 @@ const bad = { ...empty, checks: { ...empty.checks, failed: [{ name: "build", det
 const good = { ...empty, checks: { ...empty.checks, passed: 1 } };
 const neutral = { ...empty, checks: { ...empty.checks, passed: 0, failed: [], pending: [] } };
 const failure = "build: https://example.org/build";
-const base = { deadlineMs: 5400000, delayMs: 300000, errors: 0, repairs: 0, base: `pushed\n${pr}\n` };
+const day = 24 * 3600000;
+const base = { deadlineMs: day, delayMs: 300000, errors: 0, repairs: 0, base: `pushed\n${pr}\n` };
 test.each([
   [{}, { kind: "woke", nowMs: 600000 }, { move: "read", next: base }],
-  [{}, { kind: "woke", nowMs: 5400000 }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nchecks were not followed: 90 minutes elapsed` }],
+  [{}, { kind: "woke", nowMs: 5400000 }, { move: "read", next: base }],
+  [{}, { kind: "woke", nowMs: day }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nthe checks never finished: still pending after 24 hours` }],
   [{}, { kind: "read", error: "not found" }, { move: "sleep", next: { ...base, errors: 1, delayMs: 180000 } }],
   [{ errors: 2 }, { kind: "read", error: "HTTP 403" }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nchecks were not followed: HTTP 403` }],
-  [{}, { kind: "read", pull: empty }, { move: "sleep", next: { ...base, delayMs: 180000 } }],
+  [{}, { kind: "read", pull: empty }, { move: "sleep", next: { ...base, delayMs: 600000 } }],
+  [{ delayMs: 2400000 }, { kind: "read", pull: empty }, { move: "sleep", next: { ...base, delayMs: 3600000 } }],
+  [{ delayMs: 3600000 }, { kind: "read", pull: empty }, { move: "sleep", next: { ...base, delayMs: 3600000 } }],
   [{}, { kind: "read", pull: { ...bad, state: "MERGED" } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nall checks green` }],
   [{}, { kind: "read", pull: { ...empty, state: "CLOSED" } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nthe PR was closed` }],
   [{}, { kind: "read", pull: bad }, { move: "repair", note: failure, next: base }],
@@ -25,7 +29,7 @@ test.each([
   [{}, { kind: "read", pull: { ...empty, conflict: null, base: "main" } }, { move: "sleep", next: { ...base, delayMs: 180000 } }],
   [{ repairs: 2 }, { kind: "read", pull: { ...empty, conflict: true, base: "main" } }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nPR conflicts with main` }],
   [{}, { kind: "read", pull: { ...neutral, conflict: true, base: "main" } }, { move: "repair", note: "The PR conflicts with main: merge origin/main into the branch, keep both sides, push", next: base }],
-  [{}, { kind: "read", pull: neutral }, { move: "sleep", next: { ...base, delayMs: 180000 } }],
+  [{}, { kind: "read", pull: neutral }, { move: "sleep", next: { ...base, delayMs: 600000 } }],
   [{}, { kind: "read", pull: { ...neutral, checks: { ...neutral.checks, passed: 1 } } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nall checks green` }],
   [{ repairs: 2 }, { kind: "read", pull: bad }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nFailed checks:\n${failure}` }],
   [{}, { kind: "repaired", outcome: "not_done", result: "tests fail" }, { move: "finish", outcome: "not_done", result: "tests fail" }],
@@ -45,13 +49,13 @@ async function follow(looks: unknown[], answers = [done]) {
   vi.stubGlobal("sleep", sleep);
   vi.stubGlobal("git", git);
   const { sets, asked } = await run(["a"], answers);
-  return { answer: sets[1].answer, asked, sleep, git };
+  return { answer: sets[sets.length - 1].answer, asked, sleep, git, sets };
 }
 
 test("two looks use one worker and one pull read each", async () => {
   const { answer, asked, git, sleep } = await follow([empty, good]);
   expect(asked).toHaveLength(1);
-  expect(sleep.mock.calls).toEqual([[300000], [180000]]);
+  expect(sleep.mock.calls).toEqual([[300000], [600000]]);
   expect(git).toHaveBeenCalledTimes(2);
   expect(git).toHaveBeenCalledWith({ op: "pull", url: pr });
   expect(answer).toMatchObject({ outcome: "done", result: expect.stringContaining("all checks green") });
@@ -86,10 +90,36 @@ test("three consecutive read failures leave the item done", async () => {
   expect(answer).toMatchObject({ outcome: "done", result: expect.stringContaining("checks were not followed: HTTP 403") });
 });
 
-test("pending checks time out after 90 minutes", async () => {
-  const { answer, sleep } = await follow(Array(30).fill({ state: "OPEN", checks: { ...bad.checks, pending: ["lint"] } }));
-  expect(sleep.mock.calls.reduce((sum, [ms]) => sum + ms, 0)).toBe(5400000);
-  expect(answer.result).toContain("checks were not followed: 90 minutes");
+const queued = { ...empty, checks: { ...empty.checks, pending: ["lint"] } };
+
+test("queued checks keep the item in work for up to 24 hours, read less and less often, then say they never finished", async () => {
+  const { answer, sleep, git, asked, sets } = await follow(Array(60).fill(queued));
+  const waits = sleep.mock.calls.map(([ms]) => ms);
+  expect(waits.reduce((sum, ms) => sum + ms, 0)).toBe(day);
+  for (let n = 1; n < waits.length - 1; n++) expect(waits[n]).toBeGreaterThanOrEqual(waits[n - 1]);
+  expect(Math.max(...waits)).toBe(3600000);
+  expect(git.mock.calls.length).toBeLessThan(30);
+  // One answer of the worker and no other ask: herder sees an answered ask, so the item takes no place.
+  expect(asked).toHaveLength(1);
+  expect(sets).toHaveLength(2);
+  expect(answer.outcome).toBe("not_done");
+  expect(answer.result).toContain("the checks never finished: still pending after 24 hours");
+  expect(answer.result).not.toContain("90 minutes");
+});
+
+test("after hours of queued checks a red check sends the item back to repair", async () => {
+  const { answer, asked, sleep } = await follow([...Array(8).fill(queued), bad, good], [done, done]);
+  expect(sleep.mock.calls.slice(0, 9).reduce((sum, [ms]) => sum + ms, 0)).toBeGreaterThan(5400000);
+  expect(asked).toHaveLength(2);
+  expect(asked[1].prompt).toContain(failure);
+  expect(answer).toMatchObject({ outcome: "done", result: expect.stringContaining("all checks green") });
+});
+
+test("after hours of queued checks a merge finishes the item done", async () => {
+  const { answer, asked, sleep } = await follow([...Array(8).fill(queued), { ...queued, state: "MERGED" }]);
+  expect(sleep.mock.calls.reduce((sum, [ms]) => sum + ms, 0)).toBeGreaterThan(5400000);
+  expect(asked).toHaveLength(1);
+  expect(answer).toMatchObject({ outcome: "done", result: expect.stringContaining("all checks green") });
 });
 
 test("without a PR the original answer passes straight through", async () => {

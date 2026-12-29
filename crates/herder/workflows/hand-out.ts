@@ -15,6 +15,9 @@ const SCHEMA = {
 };
 
 const interval = 3 * 60000;
+// Queued checks are waited for up to a day, read twice as seldom each time, at least once an hour.
+const longestWait = 24 * 3600000;
+const rarest = 3600000;
 
 type Follower = { deadlineMs: number; delayMs: number; errors: number; repairs: number; base: string };
 
@@ -36,7 +39,7 @@ const finish = (base: string, note: string, outcome = "done"): Move => ({ move: 
 // worker's repair. followChecks below only runs the returned action.
 export function advance(f: Follower, seen: Seen): Move {
   if (seen.kind === "woke") {
-    if (seen.nowMs >= f.deadlineMs) return finish(f.base, "checks were not followed: 90 minutes elapsed");
+    if (seen.nowMs >= f.deadlineMs) return finish(f.base, "the checks never finished: still pending after 24 hours", "not_done");
     return { move: "read", next: f };
   }
   if (seen.kind === "repaired") {
@@ -58,7 +61,7 @@ export function advance(f: Follower, seen: Seen): Move {
   }
   if (seen.pull.conflict == null) return { move: "sleep", next: { ...f, errors: 0, delayMs: interval } };
   if (checks.pending.length || (!checks.passed && !checks.failed.length)) {
-    return { move: "sleep", next: { ...f, errors: 0, delayMs: interval } };
+    return { move: "sleep", next: { ...f, errors: 0, delayMs: Math.min(Math.max(f.delayMs, interval) * 2, rarest) } };
   }
   if (!checks.failed.length) return finish(f.base, "all checks green");
   const decision = checks.failed.map(check => `${check.name}: ${check.detailsUrl || "no link"}`).join("\n");
@@ -80,7 +83,7 @@ async function followChecks(answer: any, prompt: string, run: (text: string) => 
   const pr = answer.pr;
   const minute = 60000;
   const started = await now();
-  let follower: Follower = { deadlineMs: started + 90 * minute, delayMs: 5 * minute, errors: 0, repairs: 0, base: `${answer.result}\n${pr}\n` };
+  let follower: Follower = { deadlineMs: started + longestWait, delayMs: 5 * minute, errors: 0, repairs: 0, base: `${answer.result}\n${pr}\n` };
   for (;;) {
     const remaining = follower.deadlineMs - await now();
     if (remaining > 0) await sleep(Math.min(follower.delayMs, remaining));
