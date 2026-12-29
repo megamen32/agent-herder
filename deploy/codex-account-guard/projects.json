@@ -13,7 +13,7 @@
       "folders": ["/home/roomhacker/PycharmProjects/TelegramAuto", "/home/roomhacker/agents-projects/atv"]
     },
     "autogram": {
-      "repos": ["AutoFindClient"],
+      "repos": ["AutoFindClient", "AutoFindClient-private"],
       "folders": ["/home/roomhacker/agents-projects/auto-gram"]
     }
   }
