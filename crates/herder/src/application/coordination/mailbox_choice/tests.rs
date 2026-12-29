@@ -68,3 +68,17 @@ fn keeps_owner_across_summaries_and_only_visible_blocks() {
     }
     assert_eq!(cut(&[user(&"ю".repeat(4000))]).matches('ю').count(), 3000);
 }
+
+#[test]
+fn a_cut_keeps_the_owner_and_the_newest_words_that_fit() {
+    let user = |text: String| json!({"payload":{"type":"user","message":{"content":text}}});
+    let mut events = vec![user(r#"<cited author="user">the oldest wish</cited>"#.into())];
+    assert!(wants_more(&cut(&events)));
+    events.extend((0..100).map(|n| user(format!("letter {n} {}", "я".repeat(2000)))));
+    let text = cut(&events);
+    assert!(text.starts_with("OWNER:\nthe oldest wish\n") && text.contains("letter 99 "));
+    assert!(!text.contains("letter 1 ") && text.chars().count() <= CUT_CHARS, "{}", text.chars().count());
+    assert!(!wants_more(&text));
+    let summary = cut(&[user("This session is being continued from before".into())]);
+    assert!(!wants_more(&summary), "older events are already summed up");
+}

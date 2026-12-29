@@ -360,3 +360,24 @@ fn reads_hammering_during_the_swap_are_never_refused() {
     assert!(failures.is_empty(), "{} reads refused, first: {:?}", failures.len(), failures.first());
     assert!(dir.saw("new listSessions"));
 }
+
+/// A runner has a HOME of its own (`code_home`), so it finds herder's mail and settings only when told where they are.
+#[test]
+fn a_runner_with_its_own_home_reads_the_mail_and_settings_of_herder() {
+    use crate::{application::coordination::channel_store::ChannelStore, workflows::autopilot::settings};
+    let dir = Dir::new();
+    let script = runner("a", &[]).replace(
+        "trace('start '",
+        "for k in ('AGENT_HERDER_CHANNEL_DIR','AGENT_HERDER_RUNTIME_SETTINGS_PATH'):trace(k+'='+os.environ.get(k,''))\ntrace('start '",
+    );
+    let (exe, file) = dir.runner("a", &script);
+    drop(open(&dir, &exe, &file, Duration::from_secs(10), false));
+    let mail = ChannelStore::from_env().unwrap();
+    let document = settings::document_path().unwrap();
+    for line in [
+        format!("a AGENT_HERDER_CHANNEL_DIR={}", mail.root().display()),
+        format!("a AGENT_HERDER_RUNTIME_SETTINGS_PATH={}", document.display()),
+    ] {
+        assert!(dir.saw(&line), "{line} not in {:?}", dir.trace());
+    }
+}

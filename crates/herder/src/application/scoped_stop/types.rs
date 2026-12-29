@@ -51,6 +51,11 @@ pub trait BoundedNativeHandoff {
     /// A model-only request may be admitted without model switching.
     fn accepts_model_request(&self) -> bool { self.model_switch() }
 
+    /// Where this session works, as far as the adapter can tell.
+    fn session_place(&self, _: &crate::domain::address::SessionAddress) -> SessionPlace {
+        SessionPlace::default()
+    }
+
     /// The mode this adapter prefers when the caller did not name a supported
     /// one. Trusted composition, never an MCP argument.
     fn preferred_delivery_mode(&self) -> Option<crate::domain::adapter::SendMode> {
@@ -191,6 +196,10 @@ impl CodexCreateOptions {
 /// implement this synchronous bounded seam. UNKNOWN must never be retried.
 pub trait BoundedFreshRootCreate {
     fn supports_child_create(&self) -> bool { false }
+    /// Where a session that gets a child works.
+    fn parent_place(&self, _: &crate::domain::address::SessionAddress) -> SessionPlace {
+        SessionPlace::default()
+    }
     fn create_child(&self, _parent: &str, _key: &str, _prompt: &str) -> Result<crate::domain::adapter::NativeReceipt, SubmitError> {
         Err(SubmitError::DefinitelyNotSent { reason: "Adapter does not support creation inside a session".into() })
     }

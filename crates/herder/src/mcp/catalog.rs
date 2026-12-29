@@ -36,6 +36,8 @@ mod process_workflow;
 mod automation_resources;
 #[path = "catalog/coordination.rs"]
 mod coordination;
+#[path = "catalog/goal_tree.rs"]
+mod goal_tree;
 pub use delivery::*;
 pub use flat::*;
 use flat_rows_a::*;
@@ -48,6 +50,7 @@ pub use session_requests::*;
 pub use process_workflow::*;
 pub use automation_resources::*;
 use coordination::*;
+use goal_tree::*;
 
 
 schema_as!(ResourceRef => String);

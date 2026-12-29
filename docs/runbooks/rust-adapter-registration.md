@@ -52,25 +52,25 @@
 | hermes | `herder_hermes_ahap` | `HERMES_AHAP_STATE` (путь); `HERMES_AHAP_MODE`, `AGENT_RESUME_HERMES_ENDPOINT` (по умолчанию `http://127.0.0.1:18791`), `AGENT_RESUME_HERMES_TOKEN`, `HERDER_HOST_ID` | Токен — только через окружение сервиса, не в репозитории. |
 | qoder | `herder_qoder_ahap` | `HOME` или `<DIR>` каталога сессий; `QODER_MODEL` (опционально); `HERDER_HOST_ID` (опционально) | Точные имена `dir`/`bin_key` зависят от режима (`qoder_port/runtime.rs`); не проверено на стенде. |
 | minimax-code | `herder_ahap_minimax` | `MINIMAX_DATA_DIR` (или `MAVIS_DATA_DIR`, или `$HOME/.minimax`); `MINIMAX_CODE_CONTROL_MANIFEST`, `MINIMAX_CODE_RUNTIME_DB` (опционально); `HERDER_HOST_ID` | Бинарь — read-порт (`minimax_code/read/port.rs`). Отправка сообщений у него не заявлена (см. `adapter_profile.rs` тесты). |
-| fast-agent | `herder_fast_agent_ahap` | `FAST_AGENT_HOME` (обязательна, абсолютный существующий каталог); `FAST_AGENT_BIN` и `HERDER_FAST_AGENT_RUNTIME=1` (только для управляющего режима); `HERDER_HOST_ID` | Без `HERDER_FAST_AGENT_RUNTIME=1` бинарь работает в режиме чтения. |
+| fast-agent | `herder_native_stdio --harness fast-agent --node N --instance I` | `FAST_AGENT_HOME` и `FAST_AGENT_BIN` (обязательны, абсолютные пути) | В реестр не вносить: запускается профилем владельца. Установка и отмена: [fast-agent-worker.md](../fast-agent-worker.md). Старые истории только для чтения: `kind` `fast-agent-archive`. |
 | acp | `herder_acp_ahap` | `HOST_ID` (опционально); `ACP_HUMAN_DB` и `ACP_HUMAN_SCOPES` (вместе, для permissions) | Без обеих переменных permissions не работают. |
 
-Пример записи для fast-agent (заглушки):
+Пример записи для qoder (заглушки):
 
 ```json
 [
   {
-    "harness": "fast-agent",
-    "command": "/ABS/PATH/TO/herder_fast_agent_ahap",
+    "harness": "qoder",
+    "command": "/ABS/PATH/TO/herder_qoder_ahap",
     "env": {
-      "FAST_AGENT_HOME": "/ABS/PATH/TO/fast-agent-home",
+      "QODER_DIR": "/ABS/PATH/TO/qoder-home",
       "HERDER_HOST_ID": "<host-id>"
     }
   }
 ]
 ```
 
-Rust AHAP-бинарь есть у всех харнессов таблицы (`herder_zcode_ahap`, `herder_claude_ahap`, `herder_codex_cli_ahap`, `herder_ahap_opencode`, `herder_hermes_ahap`, `herder_qoder_ahap`, `herder_ahap_minimax`, `herder_fast_agent_ahap`, `herder_acp_ahap`; Codex — через `herder_codex_cli_ahap`). Ни один бинарь в этой работе не собирался и не запускался; сведения взяты из `serve()` и чтения окружения в коде (**не проверено на стенде**).
+Rust AHAP-бинарь есть у всех харнессов таблицы (`herder_zcode_ahap`, `herder_claude_ahap`, `herder_codex_cli_ahap`, `herder_ahap_opencode`, `herder_hermes_ahap`, `herder_qoder_ahap`, `herder_ahap_minimax`, `herder_acp_ahap`; Codex — через `herder_codex_cli_ahap`). Ни один бинарь в этой работе не собирался и не запускался; сведения взяты из `serve()` и чтения окружения в коде (**не проверено на стенде**).
 
 ### Переключение ZCode с TS-раннера на Rust
 
