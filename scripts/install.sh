@@ -64,6 +64,13 @@ main() {
         [ -L "$home/previous" ] || fail "no previous version to go back to"
         now=$(readlink "$home/current")
         back=$(readlink "$home/previous")
+        # A retained symlink is not a retained release. Refuse a cleaned or
+        # incomplete previous version before changing either link.
+        case "$back" in releases/*) version=${back#releases/} ;; *) fail "invalid previous version; installed version is unchanged" ;; esac
+        case "$version" in ''|.*|*[!A-Za-z0-9._-]*) fail "invalid previous version; installed version is unchanged" ;; esac
+        [ -d "$home/$back" ] && [ -f "$home/$back/VERSION" ] &&
+            [ "$(cat "$home/$back/VERSION")" = "$version" ] ||
+            fail "previous version is missing or incomplete; installed version is unchanged"
         point current "$back"
         point previous "$now"
         echo "Agent Herder: back to ${back#releases/}. Restart herder-http to use it."
