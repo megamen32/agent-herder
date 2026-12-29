@@ -44,6 +44,7 @@ test.each([
   [{ repairs: 2 }, { kind: "read", pull: bad }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nFailed checks:\n${failure}` }],
   [{}, { kind: "repaired", outcome: "not_done", result: "tests fail" }, { move: "finish", outcome: "not_done", result: "tests fail" }],
   [{}, { kind: "repaired", outcome: "done", result: "again" }, { move: "sleep", next: { ...base, repairs: 1, delayMs: 180000 } }],
+  [{}, { kind: "repaired", outcome: "done", result: "again", nowMs: day }, { move: "sleep", next: { ...base, repairs: 1, delayMs: 180000, last: true } }],
 ] as [Partial<typeof base>, any, any][])("what the follower decides %#", (over, seen, expected) => {
   expect(advance({ ...base, ...over }, seen)).toEqual(expected);
 });

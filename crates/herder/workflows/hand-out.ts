@@ -32,7 +32,7 @@ type Seen =
   | { kind: "woke"; nowMs: number }
   | { kind: "read"; pull: GitPull }
   | { kind: "read"; error: string }
-  | { kind: "repaired"; outcome: string; result: string };
+  | { kind: "repaired"; outcome: string; result: string; nowMs?: number };
 
 type Move =
   | { move: "read"; next: Follower }
@@ -51,7 +51,7 @@ export function advance(f: Follower, seen: Seen): Move {
   }
   if (seen.kind === "repaired") {
     if (seen.outcome !== "done") return { move: "finish", outcome: seen.outcome, result: seen.result };
-    return { move: "sleep", next: { ...f, repairs: f.repairs + 1, delayMs: interval } };
+    return { move: "sleep", next: { ...f, repairs: f.repairs + 1, delayMs: interval, ...(seen.nowMs !== undefined && seen.nowMs >= f.deadlineMs ? { last: true } : {}) } };
   }
   if ("error" in seen) {
     if (f.last) return finish(f.base, neverFinished, "not_done");
@@ -103,7 +103,7 @@ async function followChecks(answer: any, prompt: string, run: (text: string) => 
       if (move.move === "finish") return { outcome: move.outcome, result: move.result };
       if (move.move === "repair") {
         const said = await run(`${prompt}\n\n${pr}\n${move.note.startsWith("The PR conflicts with ") ? "PR conflict:" : "Failed checks:"}\n${move.note}\nFix it on the same branch of the same PR, push, answer again.`);
-        move = advance(move.next, { kind: "repaired", outcome: said.outcome, result: said.result });
+        move = advance(move.next, { kind: "repaired", outcome: said.outcome, result: said.result, nowMs: await now() });
       } else {
         let seen: Seen;
         try {
