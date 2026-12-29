@@ -158,6 +158,9 @@ jobs:
           if ($code -ne 0) { exit $code }
           if (($proof -join "`n") -notmatch 'native_boot_read_matches_sqlite_handle_and_marked_file_not_copy \.\.\. ok') { throw "Expected native test did not run" }
           if (($proof -join "`n") -notmatch 'native_fresh_bootstrap_publishes_exact_v6_only_once \.\.\. ok') { throw "Expected native bootstrap test did not run" }
+          foreach ($name in @('native_v6_writer_retains_gate_and_prepares_real_intent_atomically','native_v6_writer_refuses_foreign_actual_handle_and_canonical_v5','native_v6_writer_refuses_tampered_schema_and_existing_sidecar')) {
+            if (($proof -join "`n") -notmatch ([regex]::Escape($name)+' \.\.\. ok')) { throw "Expected native writer test did not run: $name" }
+          }
       - name: Native ChannelStore nonce and reply receipt proof
         if: ${{ always() && !cancelled() && steps.cabinet_compile.outcome == 'success' }}
         shell: pwsh
@@ -175,8 +178,19 @@ jobs:
           if ($code -ne 0) { exit $code }
           if (($proof -join "`n") -notmatch 'test result: ok\. 2 passed') { throw "Expected native test did not run" }
 
+      - name: Portable production HTTP entrypoint and admission contract
+        if: ${{ always() && !cancelled() && steps.cabinet_compile.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $env:CARGO_TARGET_DIR=(Join-Path $pwd 'crates\herder-http\target')
+          foreach ($filter in @('startup::tests','entry_guard::tests')) {
+            cargo test --locked --target x86_64-pc-windows-msvc --manifest-path crates/herder-http/Cargo.toml --lib $filter -- --test-threads=1 | Tee-Object -Variable proof
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (($proof -join "`n") -notmatch 'test result: ok\. 3 passed') { throw "Expected portable HTTP boundary tests did not run: $filter" }
+          }
+
       - name: Build actual Windows executables and prove native startup admission
-        if: ${{ success() && steps.cabinet_compile.outcome == 'success' }}
+        if: ${{ always() && !cancelled() && steps.cabinet_compile.outcome == 'success' }}
         shell: pwsh
         run: |
           $env:CARGO_TARGET_DIR=(Join-Path $pwd 'crates\herder-http\target')
