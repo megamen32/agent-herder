@@ -64,15 +64,16 @@ where
     }
 }
 
-pub(super) fn pause(store: &Store, chat: i64, paused: bool) -> io::Result<()> {
+/// `gone`: which places the news is about, a whole chat or one deleted topic.
+pub(super) fn pause(store: &Store, gone: impl Fn(Place) -> bool, paused: bool) -> io::Result<()> {
     store.save(|st| {
         let mut changed = false;
-        for g in st.groups.iter_mut().filter(|g| g.place.chat == chat) {
+        for g in st.groups.iter_mut().filter(|g| gone(g.place)) {
             changed |= g.paused != paused;
             g.paused = paused;
         }
         if changed && paused {
-            herder::qlog!("telegram mirror: group {chat} unavailable, delivery paused");
+            herder::qlog!("telegram mirror: a group is unavailable, delivery paused");
         }
     })?;
     store.wake.notify_waiters();
@@ -117,6 +118,16 @@ pub(super) fn body(t: &Topic, m: &Value) -> String {
         .join("\n")
 }
 
+/// A word to the owner. It may be lost: the command itself is done.
+async fn say(bot: &Bot, p: Place, text: &str) {
+    let _ = bot.send(p, text).await;
+}
+
+/// The child session a `session_create` answer names, if it names one.
+fn created(answer: &Value) -> Option<&str> {
+    answer["create"]["session_ref"].as_str().or(answer["session_ref"].as_str()).filter(|id| !id.is_empty())
+}
+
 async fn connect<F, R>(bot: &Bot, store: &Store, s: &Settings, call: &F, q: &Value) -> io::Result<()>
 where
     F: Fn(&'static str, Value) -> R,
@@ -135,17 +146,16 @@ where
     else {
         return Ok(());
     };
-    let Some(parent) = q["data"]
+    let Some((choice, parent)) = q["data"]
         .as_str()
         .and_then(|v| v.strip_prefix("mirror:"))
         .and_then(|v| v.parse::<usize>().ok())
-        .and_then(|i| menu.parents.get(i))
+        .and_then(|i| Some((i, menu.parents.get(i)?)))
     else {
         return Ok(());
     };
-    if !s.sessions.iter().any(|x| x.session_ref == *parent)
-        || st.groups.iter().any(|g| g.place == p)
-    {
+    let Some(chosen) = s.sessions.iter().find(|x| x.session_ref == *parent) else { return Ok(()) };
+    if st.groups.iter().any(|g| g.place == p) {
         return Ok(());
     }
     let title = m["chat"]["title"].as_str().unwrap_or_default();
@@ -153,18 +163,15 @@ where
     let prompt = format!(
         "Это группа Telegram «{title}». Здесь пишут друзья владельца. Каждая строка начинается с имени автора. Не рассказывай здесь ничего личного о владельце."
     );
-    let args = json!({"parent":parent,"prompt":prompt,"on_complete":"none","request_key":format!("telegram-group-{}-{}-{}",st.bot,p.chat,menu.message)});
-    let Ok(v) = call("session_create", args).await else {
+    let args = json!({"parent":parent,"prompt":prompt,"on_complete":"none","request_key":format!("telegram-group-{}-{}-{}-{choice}",st.bot,p.chat,menu.message)});
+    let answer = timeout(Duration::from_secs(180), call("session_create", args)).await;
+    let answer = answer.ok().and_then(Result::ok).unwrap_or_default();
+    let Some(child) = created(&answer) else {
+        herder::qlog!("telegram mirror: a group got no session: {}", answer["diagnostic"]["code"]);
+        say(bot, p, "Не получилось подключить группу. Нажмите кнопку ещё раз или напишите /connect.").await;
         return Ok(());
     };
-    let Some(child) = v["create"]["session_ref"]
-        .as_str()
-        .or(v["session_ref"].as_str())
-    else {
-        return Ok(());
-    };
-    if child.is_empty()
-        || s.sessions.iter().any(|x| x.session_ref == child)
+    if s.sessions.iter().any(|x| x.session_ref == child)
         || st.topics.iter().any(|t| t.session_ref == child)
     {
         return Ok(());
@@ -184,7 +191,9 @@ where
             last: Some(String::new()),
             ..Default::default()
         });
-    })
+    })?;
+    say(bot, p, &format!("Группа подключена: {}. Пишите /ask и вопрос, упоминайте бота или отвечайте на его сообщения.", chosen.title)).await;
+    Ok(())
 }
 
 pub(super) async fn handle<F, R>(
@@ -207,7 +216,7 @@ where
     let member = &u["my_chat_member"];
     if let Some(p) = place(member) {
         if let Some(status) = member["new_chat_member"]["status"].as_str() {
-            pause(store, p.chat, matches!(status, "kicked" | "left"))?;
+            pause(store, |v| v.chat == p.chat, matches!(status, "kicked" | "left"))?;
         }
         return Ok(None);
     }
@@ -221,6 +230,8 @@ where
             for t in st.topics.iter_mut().filter(|t| t.place.chat == p.chat) {
                 t.place.chat = chat;
                 t.reply_to = None;
+                // The new chat counts its messages anew.
+                t.pairs.iter_mut().for_each(|pair| pair.telegram = 0);
             }
             st.menus.retain(|v| v.place.chat != p.chat);
         })?;
@@ -229,7 +240,7 @@ where
     let st = store.get();
     let bot_id = st.bot.parse::<i64>().unwrap_or_default();
     if m["left_chat_member"]["id"] == bot_id {
-        pause(store, p.chat, true)?;
+        pause(store, |v| v.chat == p.chat, true)?;
         return Ok(None);
     }
     let field = if m["text"].is_string() {
@@ -270,7 +281,8 @@ where
     }
     if cmd == "/connect" {
         if group.is_some() {
-            pause(store, p.chat, false)?;
+            pause(store, |v| v == p, false)?;
+            say(bot, p, "Группа уже подключена. Отключить: /disconnect").await;
             return Ok(None);
         }
         let buttons: Vec<_> = s
@@ -303,6 +315,7 @@ where
                 st.pending.retain(|v| v.session != g.child);
             }
         })?;
+        say(bot, p, "Группа отключена.").await;
         return Ok(None);
     }
     let Some(g) = group.filter(|g| active(g, s)) else {
@@ -314,6 +327,7 @@ where
                 v.all = cmd == "/all";
             }
         })?;
+        say(bot, p, if cmd == "/all" { "Теперь передаю все сообщения группы." } else { "Теперь передаю только обращения к боту." }).await;
         return Ok(None);
     }
     let mention = text
