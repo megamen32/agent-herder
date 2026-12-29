@@ -1,4 +1,9 @@
 const stable = id => typeof id === "string" && /^[A-Za-z0-9._:-]{1,256}$/.test(id);
+export function claudeWebLink(q) {
+  if (q.source === 'claude' && q.read_only === true && q.kind === 'user' &&
+      typeof q.url === 'string' && /^https:\/\/claude\.ai\/code\/(cse_[a-zA-Z0-9]+|project\/chan_[a-zA-Z0-9]+\?thread=cmsg_[a-zA-Z0-9]+)$/.test(q.url) &&
+      commonFields({...q,read_only:false}).length) return q.url;
+}
 
 export function pendingQuestions(rows) {
   if (!Array.isArray(rows)) return [];
@@ -6,7 +11,7 @@ export function pendingQuestions(rows) {
   for (const q of rows) if (q && stable(q.id)) count.set(q.id, (count.get(q.id) ?? 0) + 1);
   return rows.filter(q => q && stable(q.id) && count.get(q.id) === 1 &&
     q.status === "pending" && (q.source === "workflow" || q.source === "human_request" || q.source === "codex" || (q.source === "claude" && claudeFields(q).length>0) ||
-      (["opencode","goal","claude"].includes(q.source) && commonFields(q).length>0)) &&
+      claudeWebLink(q) || (["opencode","goal","claude"].includes(q.source) && commonFields(q).length>0)) &&
     (q.kind === "user" || q.kind === "secret") && typeof q.read_only === "boolean");
 }
 export function commonFields(q) {
