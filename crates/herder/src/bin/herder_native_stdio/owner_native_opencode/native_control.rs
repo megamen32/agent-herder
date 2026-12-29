@@ -35,6 +35,12 @@ pub(super) fn thread_block_on<T: Send>(future: impl Future<Output = T> + Send) -
 }
 
 impl BoundedNativeHandoff for NativeControl {
+    fn session_place(&self, address: &SessionAddress) -> herder::application::scoped_stop::SessionPlace {
+        let reader = OpenCodeSessionReader::new(self.control.connection().clone());
+        thread_block_on(reader.get_session(address, "herder-session-place"))
+            .map(|session| herder::application::scoped_stop::SessionPlace { folder: Some(session.directory), model: session.model })
+            .unwrap_or_default()
+    }
     fn submit_bounded(
         &self,
         plan: herder::domain::adapter::DispatchPlan,

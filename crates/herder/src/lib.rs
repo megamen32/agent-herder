@@ -54,7 +54,9 @@ pub mod adapters {
     pub mod cdp;
     pub mod claude;
     pub mod fast_agent;
-    pub mod fast_agent_port;
+    #[cfg(unix)]
+    #[path = "fast_agent/worker.rs"]
+    pub mod fast_agent_worker;
     pub mod profiles;
     pub mod qoder;
     pub mod minimax_code {
@@ -160,6 +162,7 @@ pub mod application {
     pub mod delivery_keys;
     pub mod found_keys;
     pub mod found_keys_hook;
+    pub mod next_steps;
     pub mod fleet;
     pub mod harness_hook;
     pub mod human_request;
@@ -175,6 +178,8 @@ pub mod application {
     pub mod launcher_observation;
     pub mod launcher_plan;
     pub mod launcher_quota;
+    pub mod account_use;
+    pub mod limit_history;
     pub mod limit_resets;
     pub mod launcher_read;
     pub mod launcher_registry;
@@ -211,6 +216,7 @@ pub mod application {
     pub mod scoped_stop;
     pub mod session_children;
     pub mod settings;
+    pub mod started_by;
     pub mod target;
     pub mod target_gate;
     pub mod text_commands;
@@ -231,6 +237,8 @@ pub mod domain {
     pub mod extensions;
     pub mod harness_caps;
     pub mod lease_holder;
+    pub mod limit_fit;
+    pub mod limit_period;
     pub mod recovery;
     pub mod resource;
     pub mod stall_watchdog;
