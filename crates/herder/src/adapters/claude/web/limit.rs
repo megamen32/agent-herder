@@ -2,8 +2,9 @@ use super::*;
 use crate::adapters::{claude::{channels::address, own_limit::{self, OwnLimit}}, limit_resets::claude_reset_ms};
 use crate::application::coordination::{channel_store::ChannelStore, mailbox_choice::{cut, live, wants_more}, mailbox_cold};
 
-/// Pages of a thousand events behind the newest hundred: about 2 s each.
-const BACK_PAGES: usize = 3;
+/// Pages behind the newest hundred events, under a second each. A thousand events at once pass the 4 MiB that
+/// one answer may have.
+const BACK_PAGES: usize = 10;
 
 #[test]
 fn newest_usage_only() {
@@ -62,7 +63,7 @@ impl Web {
             };
             let words = cut(&events.iter().rev().cloned().collect::<Vec<_>>());
             if !wants_more(&words) || started.elapsed() > self.patience { return; }
-            let query = [("limit", "1000"), ("sort_order", "desc"), ("cursor", next.as_str())];
+            let query = [("limit", "300"), ("sort_order", "desc"), ("cursor", next.as_str())];
             let Ok(mut older) = self.fetch(path, &query, false).await else { return };
             let Some(rows) = older.get_mut("data").and_then(Value::as_array_mut).map(std::mem::take) else { return };
             if let Some(events) = page["data"].as_array_mut() { events.extend(rows); }
@@ -157,7 +158,10 @@ async fn only_a_cold_chat_is_read_back_for_its_cut() {
         let head: Vec<_> = BufReader::new(&stream).lines().map(Result::unwrap).take_while(|line| !line.is_empty()).collect();
         let said = |text: &str| json!({"payload":{"type":"assistant","message":{"model":"claude-opus-5-6","content":text,
             "usage":{"input_tokens":1,"cache_creation_input_tokens":1,"cache_read_input_tokens":299998}}}});
-        let body = if head[0].contains("cursor=older") { json!({"data":[said("the plan")]}) }
+        // An event weighs about 5 kB there, nearly all of it what the tools gave back.
+        let limit: usize = head[0].split("limit=").nth(1).map_or(0, |rest| rest.split(['&', ' ']).next().unwrap().parse().unwrap());
+        let tools = json!({"payload":{"type":"user","message":{"content":[{"type":"tool_result","content":"x".repeat(limit * 5000)}]}}});
+        let body = if head[0].contains("cursor=older") { json!({"data":[tools, said("the plan")]}) }
             else if head[0].contains("/events") { json!({"data":[said("the last word")],"next_cursor":"older"}) }
             else { json!({"id":"session_ABC","connection_status":"disconnected","last_event_at":"2026-12-29T06:00:00Z",
                 "updated_at":"2026-12-29T06:00:00Z","created_at":"2026-12-29T01:00:00Z"}) }.to_string();
