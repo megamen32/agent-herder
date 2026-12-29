@@ -55,6 +55,9 @@ export type SettingsTab = "settings" | "harnesses" | "projects" | "hooks";
  * частично», «Узел недоступен» — and the application is one line. The two say
  * different things, so the screen never repeats one of them twice.
  */
+/** The short guide, kept true by a catalogue test (docs/guide.ru.md). */
+export const GUIDE_URL = "https://github.com/megamen32/agent-herder/blob/main/docs/guide.ru.md";
+
 export function applicationText(confirmed: { state: string; applyMode: string; requiresRestart: boolean }): string {
   if (confirmed.state === "Применено") return "работает сейчас";
   if (confirmed.applyMode === "после перезапуска") return "применится после перезапуска";
@@ -119,6 +122,7 @@ export function SettingsScreen({
             <a className="btn" href="?page=autopilot">Автопилот</a>
             <a className="btn" href="?page=autocontinue">Автопродолжение</a>
             <a className="btn" href="?page=launch-policy">Запуск чатов</a>
+            <a className="btn" href={GUIDE_URL} target="_blank" rel="noopener noreferrer">Что умеет пастух</a>
           </div>
           <details className="card"><summary>Подробности</summary>
             <LessonsSection /><DeepSeekPace /><IndexingSection />
