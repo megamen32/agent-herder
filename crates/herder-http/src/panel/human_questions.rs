@@ -489,7 +489,9 @@ mod claude_http_tests {
                         Some(CallToolResult::structured(json!({"runs":[]}))),
                     catalog::Request::HumanRequest(catalog::HumanRequest::ClaudeListForPanel{instance_ref,host_id,harness})=>{
                         assert_eq!((instance_ref.as_str(),host_id.as_str(),harness.as_str()),("fixture-instance","fixture-host","claude"));
-                        if self.slow.load(Ordering::SeqCst) {std::future::pending::<()>().await;}
+                        // A timer, not `pending()`: a read runs on its own thread, which
+                        // the end of the test can stop only at a timer.
+                        if self.slow.load(Ordering::SeqCst) {tokio::time::sleep(std::time::Duration::from_secs(600)).await;}
                         let closed=self.closed.lock().unwrap();
                         let mut cards=Vec::new();
                         if self.foreign.load(Ordering::SeqCst) {cards.push(card(&question_id('f'),"foreign-host"));}

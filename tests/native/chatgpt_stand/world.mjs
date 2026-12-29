@@ -370,7 +370,7 @@ const bridge = net(socket => {
   const out = m => socket.write(JSON.stringify(m) + "\n");
   let queue = Promise.resolve();
   socket.on("error", () => {});
-  createInterface({ input: socket }).on("line", line => { queue = queue.then(async () => {
+  createInterface({ input: socket }).on("error", () => {}).on("line", line => { queue = queue.then(async () => {
     const m = JSON.parse(line); if (m.hello) { client = m.hello + "#" + conn; return; }
     if (m.id === undefined) return;
     if (m.method === "initialize") return out({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: m.params?.protocolVersion ?? "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "bezbrowser", version: MODE } } });
