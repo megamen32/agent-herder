@@ -27,6 +27,7 @@ ol .now{color:var(--ink);font-weight:600}ol .now::after{background:var(--hot);bo
 ol li:last-child::before{display:none}
 .warn{color:var(--bad);font-weight:600}a{color:inherit}
 .ask{font-weight:600;font-size:17px;overflow-wrap:anywhere}.answers,form{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}form input{flex:1 1 180px;font:inherit;min-height:44px;padding:0 12px;border:1px solid var(--line);border-radius:6px;background:transparent;color:var(--ink)}
+.said{margin:-4px 0 8px}
 .chip{font-size:14px;padding:1px 8px;border:1px solid var(--line);border-radius:999px;color:var(--dim);overflow-wrap:anywhere}.chip.s0{color:var(--hot);border-color:var(--hot);font-weight:600}.chip.s1{color:var(--ink);font-weight:600}
 .facts{display:block;font-size:14px;color:var(--dim);overflow-wrap:anywhere}.facts>span{display:block}
 .kids{margin-top:8px;border:0;border-left:3px solid var(--line);border-radius:0;background:transparent}.kids>li{padding:6px 0 6px 12px;border-top:0}
@@ -43,7 +44,7 @@ ol li:last-child::before{display:none}
 <script>
 /* pure:start — данные на входе, вид на выходе; без сети, часов и DOM */
 const HANDS = "herder-hands-";
-const STEPS = ["Взято", "Пишет код", "Проверки PR", "Готово"];
+const STEPS = ["Взято", "Пишет код", "Проверки", "Готово"];
 const arr = x => Array.isArray(x) ? x : [];
 const firstLine = text => String(text || "").split("\n").find(l => l.trim())?.replace(/^(Goal|Цель):\s*/i, "").trim().slice(0, 220) || "";
 const askOf = p => {
@@ -262,10 +263,10 @@ const track = r => {
   STEPS.forEach((s, i) => { const li = el("li", i < r.step ? "past" : i === r.step ? "now" : "", s); if (i === r.step) li.setAttribute("aria-current", "step"); ol.append(li); });
   return ol;
 };
-const section = (box, title, rows, draw) => {
+const section = (box, title, rows, draw, said) => {
   if (!rows.length) return;
   const ul = el("ul"); rows.forEach(r => ul.append(draw(r)));
-  box.append(el("h2", "", title), ul);
+  box.append(el("h2", "", title)); if (said) box.append(el("p", "dim said", said)); box.append(ul);
 };
 /* Ответ владельца: кнопки и своё слово. */
 const forms = new Map();
@@ -385,7 +386,7 @@ function draw() {
       if (r.pr) li.append(link(r.pr));
     }
     return li;
-  });
+  }, "Агенты доводят эти дела сами, от вас ничего не нужно.");
   section(box, "Застряло", v.stuck, r => { const li = line(r, r.topic + " · " + r.age); li.append(el("p", "warn", r.why)); if (r.note) li.append(el("p", "what", r.note)); return li; });
   const waiting = r => { const li = line(r, r.topic); li.append(el("p", "dim", r.why)); return li; };
   folded(box, "В очереди", v.queue, waiting);

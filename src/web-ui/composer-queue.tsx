@@ -14,8 +14,8 @@ import type {HarnessCapabilities,SessionMessageView} from '../types/index.js';
 import './composer-queue.css';
 import {createFleetClient} from './fleet/client.js';
 import {machineName} from './session-sidebar.js';
+import {filterKnownProjectPaths} from './projects-settings.js';
 import type {FleetHost, FleetHarness} from '../mesh/fleet-contract.js';
-import type {InventorySession} from './fleet/FleetCabinet.js';
 
 export interface UploadedImage { id: string; fileName: string; mimeType: string; bytes: number; url: string; kind?: "image" | "file" }
 
@@ -389,7 +389,18 @@ export const availableHosts = (hosts:FleetHost[],now:number) => hosts.filter(h=>
 export const creationHost = (hosts:FleetHost[],{picked,saved,fallback}:{picked?:string;saved?:string;fallback?:string}) =>
   [picked,saved,fallback].map(id=>hosts.find(h=>h.hostId===id)).find(Boolean) ?? hosts[0];
 export const creationSummary = (host:FleetHost,agent:FleetHarness,cwd:string) =>
-  `${agentNames[agent]} · ${machineName(host.hostId,host.label)} · ${projectName(cwd)||'Выберите проект'}`;
+  `${agentNames[agent]} · ${machineName(host.hostId,host.label)} · ${projectName(cwd)||'проект не выбран'}`;
+type ChatFolder = {cwd?:string|null; hostId?:string|null};
+/** Real project folders of one machine, the one worked in last first. A chat without a machine belongs to the local one. */
+export const recentProjects = (chats:readonly ChatFolder[],hostId:string,localHostId:string) =>
+  [...new Set(filterKnownProjectPaths(chats.filter(chat=>(chat.hostId||localHostId)===hostId).map(chat=>(chat.cwd??'').replace(/(.)\/+$/,'$1'))))];
+/** Why «Начать» is grey, in words that say what to do. Nothing while it can be pressed. */
+export function whyNotStart(state:{loading:boolean;host:boolean;cwd:string;task:string;busy:boolean;locked:boolean}):string|undefined {
+  if(state.busy || state.locked) return undefined;
+  if(!state.host) return state.loading ? 'Ищу свободного агента…' : undefined;
+  if(!state.cwd.startsWith('/')) return 'Выберите проект: это папка, в которой агент будет работать.';
+  return state.task.trim() ? undefined : 'Напишите, что нужно сделать.';
+}
 export function creationPreset(agents:FleetHarness[], projects:string[], saved?:Partial<CreationDraft>) {
   return {harness: agents.find(id=>id===saved?.harness) ?? agents[0],
     cwd: projects.find(path=>path===saved?.cwd) ?? projects[0] ?? ''};
@@ -418,36 +429,32 @@ export function useCreateSession(api:CreationApi) {
   const [error,setError]=React.useState('');
   const [locked,setLocked]=React.useState(false);
   const gate=React.useRef(false), generation=React.useRef(0), edited=React.useRef(false);
-  const inventory=React.useRef<InventorySession[]>([]), local=React.useRef('');
+  const chats=React.useRef<readonly ChatFolder[]>([]), local=React.useRef('');
   const chooseAgent=(id:FleetHarness, saved?:Choice)=>{
     setAgent(id); setModels([]); setModel(''); setTier(saved?.harness===id && saved.serviceTier==='fast'?'fast':'normal');
   };
   const chooseHost=(target:FleetHost, saved?:Choice, folder?:string)=>{
-    const paths=Array.from(new Set(inventory.current.filter(row=>row.address.hostId===target.hostId)
-      .map(row=>row.project.launchCwd || row.project.currentCwd).filter((p):p is string=>!!p?.startsWith('/'))));
+    const paths=recentProjects(chats.current,target.hostId,local.current);
     if(saved?.cwd?.startsWith('/') && !paths.includes(saved.cwd)) paths.push(saved.cwd);
     const preset=creationPreset(target.createHarnesses,paths,saved ?? {cwd:folder});
     setHost(target); setProjects(paths); setCwd(preset.cwd); setQuery(undefined); setDirs([]);
     if(preset.harness) chooseAgent(preset.harness,saved);
   };
-  const prepare=async(rows:InventorySession[],preferred?:string,folder?:string)=>{
+  const prepare=async(rows:readonly ChatFolder[],preferred?:string,folder?:string)=>{
     if(locked || gate.current) return;
     const run=++generation.current;
     edited.current=false;
-    setError(''); setHost(undefined); setHosts([]); setAgent(undefined); inventory.current=rows;
+    setError(''); setHost(undefined); setHosts([]); setAgent(undefined); chats.current=rows;
     try {
-      const info=await fleet.hosts(AbortSignal.timeout(10000),true);
+      const [info,page]=await Promise.all([fleet.hosts(AbortSignal.timeout(10000),true),
+        api<{sessions:ChatFolder[]}>('/api/fleet/chats?scope=all&limit=500',{signal:AbortSignal.timeout(10000)}).catch(()=>undefined)]);
       if(run!==generation.current)return;
       local.current=info.defaultHostId;
       const available=availableHosts(info.hosts,Date.now());
       const saved=lastChoice();
       const target=creationHost(available,{picked:preferred,saved:saved?.hostId,fallback:info.defaultHostId});
       if(!target){setError('Сейчас нет доступных агентов. Откройте форму позже.');return;}
-      if(!rows.length){
-        const page=await fleet.inventory?.(undefined,AbortSignal.timeout(10000),target.hostId).catch(()=>undefined);
-        if(run!==generation.current)return;
-        inventory.current=page?.pages.flatMap(p=>p.sessions)??[];
-      }
+      chats.current=[...rows,...page?.sessions??[]];
       setHosts(available); chooseHost(target,saved?.hostId===target.hostId?saved:undefined,folder);
     } catch {if(run===generation.current)setError('Не удалось загрузить машины. Откройте форму ещё раз.');}
   };
@@ -502,28 +509,36 @@ export function useCreateSession(api:CreationApi) {
       } finally {setBusy(false);}
     });
   };
-  return {showCreateSession,setShowCreateSession,prepare,createNewSession,task,setTask,host,hosts,chooseHost,agent,chooseAgent,
+  const reason=whyNotStart({loading:!error,host:!!(host&&agent),cwd,task,busy,locked});
+  return {reason,showCreateSession,setShowCreateSession,prepare,createNewSession,task,setTask,host,hosts,chooseHost,agent,chooseAgent,
     cwd,query,setQuery,setCwd,pick,suggestions,models,model,setModel,tier,setTier,busy,error,canStart,locked,setLocked,edited};
 }
 
 function NewChat({creation:c}:{creation:ReturnType<typeof useCreateSession>}) {
-  const [expanded,toggle]=React.useState(false);
+  const [opened,toggle]=React.useState(false);
   const {host,agent,cwd}=c;
+  // Without a project nothing can start, so its field is never hidden then.
+  const missing=!!host && !cwd.startsWith('/') && c.query===undefined;
+  React.useEffect(()=>{if(missing)toggle(true);},[missing]);
+  const expanded=opened||missing;
+  const openProjects=()=>{if(c.query===undefined)c.setQuery('');};
   return <div className="composer-create-panel">
     <textarea className="composer-create-task" autoFocus aria-label="Что нужно сделать?" placeholder="Что нужно сделать?" value={c.task} readOnly={c.busy} onChange={e=>c.setTask(e.target.value)}/>
     <div className="composer-create-actions"><button type="submit" className="btn main composer-create-submit" disabled={!c.canStart}>{c.busy?'Начинаю…':'Начать'}</button>
-      <button type="button" className="btn" disabled={c.busy} onClick={()=>{c.setLocked(false);c.setShowCreateSession(false);}}>Отмена</button></div>
+      <button type="button" className="btn" disabled={c.busy} onClick={()=>{c.setLocked(false);c.setShowCreateSession(false);}}>Отмена</button>
+      {c.reason && <span className="composer-create-reason" role="status">{c.reason}</span>}</div>
     {c.error && <div className="notice bad" role="alert">{c.error}</div>}
-    {host && agent && <><div className="hint">{creationSummary(host,agent,cwd)} · <button type="button" className="quiet-button" aria-expanded={expanded} onClick={()=>toggle(!expanded)}>{expanded?'Свернуть':'Изменить'}</button></div>
+    {host && agent && <><div className="hint">{creationSummary(host,agent,cwd)} <button type="button" className="quiet-button" aria-expanded={expanded} onClick={()=>toggle(!expanded)}>{expanded?'Скрыть настройки':'Изменить'}</button></div>
     {expanded && <fieldset className="composer-create-row" disabled={c.busy||c.locked} onChange={()=>{c.edited.current=true;}}>
+      <div className="cwd-picker" onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget))c.setQuery(undefined);}}>
+        <label className="field">Проект<input value={c.query??projectName(cwd)} placeholder="Название или путь" autoComplete="off" onFocus={openProjects} onClick={openProjects} onChange={e=>{const value=e.target.value;c.setQuery(value);c.setCwd(value.startsWith('/')?value:'');}}/></label>
+        {(!c.suggestions.length || !cwd) && <div className="hint">{cwd || 'Папка, в которой агент будет работать.'}</div>}
+        {!!c.suggestions.length && <div className="cwd-suggestions">{c.suggestions.map(p=><button type="button" className="btn" key={p.path} onClick={()=>c.pick(p.path)}><span>{p.name}</span><span className="hint">{p.path}</span></button>)}</div>}
+        {c.query!==undefined && !c.suggestions.length && !cwd && <div className="hint" role="status">{c.query ? 'Такого проекта нет в списке. Впишите полный путь к папке, он начинается с «/».' : 'Проектов на этой машине пока нет. Впишите полный путь к папке, он начинается с «/».'}</div>}
+      </div>
       <label className="field">Агент<select value={agent} onChange={e=>c.chooseAgent(e.target.value as FleetHarness)}>{host.createHarnesses.map(id=><option key={id} value={id}>{agentNames[id]}</option>)}</select></label>
       <label className="field">Машина<select value={host.hostId} onChange={e=>c.chooseHost(c.hosts[e.target.selectedIndex]!)}>{c.hosts.map(h=><option key={h.hostId} value={h.hostId}>{machineName(h.hostId,h.label)}</option>)}</select></label>
-      <div className="cwd-picker" onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget))c.setQuery(undefined);}}>
-        <label className="field">Проект<input value={c.query??projectName(cwd)} placeholder="Название или путь" autoComplete="off" onClick={()=>{if(c.query===undefined)c.setQuery('');}} onChange={e=>{const value=e.target.value;c.setQuery(value);c.setCwd(value.startsWith('/')?value:'');}}/></label>
-        <div className="hint">{cwd}</div>
-        {!!c.suggestions.length && <div className="cwd-suggestions">{c.suggestions.map(p=><button type="button" className="btn" key={p.path} onClick={()=>c.pick(p.path)}><span>{p.name}</span><span className="hint">{p.path}</span></button>)}</div>}
-      </div>
-      <label className="field">Модель{c.models.length?<select value={c.model} onChange={e=>c.setModel(e.target.value)}><option value="">обычная модель агента</option>{c.models.map(m=><option key={m}>{m}</option>)}</select>:<input placeholder="обычная модель агента" value={c.model} onChange={e=>c.setModel(e.target.value)}/>}</label>
+      <label className="field">Модель{c.models.length?<select value={c.model} onChange={e=>c.setModel(e.target.value)}><option value="">Выберет сам агент</option>{c.models.map(m=><option key={m}>{m}</option>)}</select>:<input placeholder="Выберет сам агент" value={c.model} onChange={e=>c.setModel(e.target.value)}/>}</label>
       {agent==='codex' && <label className="field">Режим Codex<select value={c.tier} onChange={e=>c.setTier(e.target.value as Choice['serviceTier'])}><option value="normal">Normal</option><option value="fast">Fast</option></select></label>}
     </fieldset>}</>}
   </div>;
