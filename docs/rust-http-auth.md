@@ -123,7 +123,7 @@ Inventory from `src/web-ui/main.tsx`, panel components, settings clients and `fl
 | L | fleet/{hosts,inventory,sessions,session,control,create}, session-target remote routing, jobs[/:id[/cancel]], scheduled-tasks[/:kind/:id]. |
 | M | adapters, models, model-launch-verdict, fs/dirs, harness-runtime, statistics/activity, logs, resources/s21-lease, state-separation. |
 | L | autopilot/{overview,policy,sessions/:h/:id,sessions/:h/:id/choice-status}, automation/launch-policy, session-autostart[/{harnesses/:h,sessions/:h/:id}]. |
-| M | quota-lens/{codex,forecast,status,timeline,keys,rows,summary}, codex-quota-guard, hooks, hooks/prohibitions. |
+| M | quota-lens/{codex,status,keys,rows,summary,fastagent}, codex-quota-guard, hooks, hooks/prohibitions. |
 | L | settings (including audit, rollback, common/{opt-in,sync,restore}, background-indexing, connections/{check,revoke}, fleet-confirmation and automation/{disarm,stop-current}), mcp-connection, rag/{index,search/stream,settings}. |
 | M | Browser authorization-code login with PKCE, state, callback, protected session cookie and logout. Use local or forward-auth mode for the interactive panel today. |
 
