@@ -116,11 +116,13 @@ test("failed save keeps the complete draft for retry", async () => {
 
 test("one shared account limit can be set and cleared", () => {
   const change = vi.fn();
-  const limit = { remainingPercent: 40, window: "session", accounts: { shared: { name: "pro", reported: true, options: [], weekLeft: 72 } } };
+  const weekMark = { usedPercent: 28, passedPercent: 93, tone: "neutral", caption: "Сейчас: 7-й день из 7", aria: "Прошло 93 % недели. Сейчас: 7-й день из 7" } as const;
+  const limit = { remainingPercent: 40, window: "session", accounts: { shared: { name: "pro", reported: true, options: [], weekLeft: 72, weekMark } } };
   const editor = Editor({ models, change, limits: { "GPT A": limit, "GPT B": limit, "maha/GPT A": limit, "maha/": limit } });
   const html = renderToStaticMarkup(editor);
   expect(html.match(/Одновременно дел: GPT maha/g)).toHaveLength(1);
-  expect(html).toContain("72 % на неделю");
+  expect(html).toContain("использовано 28 %");
+  expect(html).toContain('aria-label="Прошло 93 % недели. Сейчас: 7-й день из 7"');
   const unread = { accounts: { side: { reported: false, options: [] } } } as never;
   expect(renderToStaticMarkup(Editor({ models, change, limits: { "side/GPT A": unread } }))).toContain("Остаток неизвестен");
   expect(limitText(unread)).toBe("лимит неизвестен");
@@ -200,4 +202,16 @@ test("a note is edited under the places only for listed names without a place", 
   find(editor, "Заметка: A").onChange({ target: { value: "Только вручную" } });
   expect(change).toHaveBeenLastCalledWith({ ...models, notes: { A: "Только вручную" } });
   expect(find(editor, "Заметка: A").maxLength).toBe(200);
+});
+
+test("a project names the only accounts it takes", () => {
+  const change = vi.fn();
+  const draft = { ...models, accountPlaces: { "gpt/one": ["codex"], "gpt/two": ["oc"] }, projects: { app: { sizes: {}, onlyAccounts: ["gpt/one"] } } };
+  const page = Editor({ models: draft, change, limits: {} });
+  find(page, "Только GPT two: app").onChange();
+  expect(change.mock.calls[0][0].projects.app.onlyAccounts).toEqual(["gpt/one", "gpt/two"]);
+  find(page, "Входит в проект: app").onChange({ target: { value: "a, ,b" } });
+  expect(change.mock.calls[1][0].projects.app.parts).toEqual(["a", "b"]);
+  expect(renderToStaticMarkup(page)).toContain("Только аккаунты: GPT one");
+  expect(renderToStaticMarkup(Editor({ models, change, limits: {} }))).not.toContain("Аккаунты: любые");
 });
