@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
-import main, { decide, itemText, lookAgain, nextBatch, nextLetter, question, slug, sort, tool, waiting, type Judged, type Row, type Work } from "../crates/herder/workflows/worktree-sweep.js";
+import main, { decide, itemText, lookAgain, nextBatch, nextLetter, question, slug, sort, tool, topicOf, waiting, type Judged, type Row, type Work } from "../crates/herder/workflows/worktree-sweep.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -103,6 +103,15 @@ function world() {
   });
   return { home, repo, at, git, add, age, saved, items, asked, say: (next: typeof answer) => { answer = next; }, end: () => rmSync(home, { recursive: true, force: true }) };
 }
+
+test.each([
+  ["/h/ServersAdministartion", "ServersAdministartion", "serversadministartion"],
+  ["/h/p/agent-herder-deploy-484", "agent-herder", "agent-herder"],
+  ["/h/p/omniroute-zcode", "OmniRoute", "omniroute"],
+  ["/h/apps/vpn-panel", "vpn-panel-private", "vpn-panel"],
+  ["/h/bezvpn.zxdE1c/repo", "vpn-panel-private", "vpn-panel-private"],
+  ["/h/p/lhc check", "", "lhc-check"],
+])("the item of %s goes to its project", (folder, repo, topic) => expect(topicOf({ folder, repo })).toBe(topic));
 
 test("a long answer is shortened to whole rows, so one run never blocks the next", () => {
   const pure = `${tool.slice(0, tool.lastIndexOf("want = "))}\nprint(json.dumps([len(fitting(["x" * 98] * 9, room)) for room in (99, 250, 5000)]))`;
