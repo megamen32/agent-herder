@@ -6,6 +6,7 @@ use herder::{
 
 fn policy() -> OwnerPolicy {
     OwnerPolicy {
+        semantic_profile: None,
         existing_sessions: Vec::new(),
         principal: PrincipalId("local-owner".into()),
         harness: "custom".into(),

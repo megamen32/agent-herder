@@ -225,3 +225,18 @@ test('actual emitted reload permits the idle repeat fixture hidden Stop, but not
   timers[1]();
   assert.equal(loads,1,'a newly visible Stop cancels the scheduled effect');
 });
+
+test('a chat back from the archive is loaded again only without a box, a stream or another chat', () => {
+  for (const [path, box, streams, expected] of [
+    ['/c/a', null, 0, 1],
+    ['/c/b', null, 0, 0],
+    ['/c/a', {}, 0, 0],
+    ['/c/a', null, 1, 0],
+  ]) {
+    let loads=0;
+    const context={document:{querySelector:()=>box},__bezbrowserChatgptNetworkStreams:streams,
+      setTimeout:f=>f(),location:{pathname:path,reload:()=>loads++}};
+    runInNewContext(emitted('boxless_reload_js'),context)('a');
+    assert.equal(loads,expected,`${path} ${streams}`);
+  }
+});

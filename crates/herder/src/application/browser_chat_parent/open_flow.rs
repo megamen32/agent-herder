@@ -70,14 +70,12 @@ pub(super) fn open_own_tab(
         )
         .map_err(|error| (remembered, error))?;
     let decision = dedicated_tab(&tabs, route, remembered);
-    let chosen = match decision {
-        TabDecision::UseTab(id) | TabDecision::ReclaimTab(id) => Some(id),
-        TabDecision::Ambiguous(ids) => {
+    let (chosen, ambiguous) = tab_to_claim(&decision);
+    if ambiguous {
+        if let TabDecision::Ambiguous(ids) = &decision {
             crate::qlog!("herder: multiple owned browser chat tabs {ids:?}; using lowest id");
-            pick_ambiguous(&ids)
         }
-        TabDecision::CreateTab => None,
-    };
+    }
     if let Some(tab_id) = chosen {
         let owner = tab_owner(route);
         let mut args = json!({"browserId": route.browser_id, "tabId": tab_id,
@@ -137,7 +135,7 @@ pub(super) fn wait_for_composer(
     pause: &impl Fn(Duration),
 ) -> Result<(), ParentSinkError> {
     for _ in 0..FRESH_TAB_POLLS {
-        if probe(mcp, lease, selector)? != Composer::Missing {
+        if composer_is_available(probe(mcp, lease, selector)?) {
             return Ok(());
         }
         pause(FRESH_TAB_POLL_INTERVAL);
@@ -161,7 +159,7 @@ pub(super) fn attempt(
             clear["text"] = json!("");
             clear["clear"] = json!(true);
             mcp.call("browser_type", clear).map_err(before_send)?;
-            if probe(mcp, lease, selector).map_err(before_send)? != Composer::Empty {
+            if !send_is_confirmed(probe(mcp, lease, selector).map_err(before_send)?) {
                 return Err(before_send(ParentSinkError::unknown(
                     "browser_chat_composer_busy",
                 )));
@@ -204,7 +202,7 @@ pub(super) fn send(
 ) -> Result<(), ParentSinkError> {
     press(mcp, lease, selector, &keystrokes(message))?;
     for _ in 0..SENT_POLLS {
-        if probe(mcp, lease, selector)? == Composer::Empty {
+        if send_is_confirmed(probe(mcp, lease, selector)?) {
             return Ok(());
         }
         pause(SENT_POLL_INTERVAL);

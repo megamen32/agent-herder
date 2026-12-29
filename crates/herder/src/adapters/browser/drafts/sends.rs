@@ -1,0 +1,176 @@
+//! The sends of one account to its chats, kept across restarts: one small file per (chat, input) in the account's draft
+//! directory, written before the click and again once the chat gave its receipt. A lost answer is looked up here, and the
+//! same input is never clicked twice.
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(in super::super) enum SendState {
+    /// The click may have happened; nobody knows yet.
+    Sending,
+    Accepted,
+    /// Proven: nothing reached the chat.
+    NotSubmitted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(in super::super) struct SendRecord {
+    pub(in super::super) session: String,
+    pub(in super::super) input: String,
+    /// The hash of the text and the files, never the text.
+    pub(in super::super) payload: String,
+    pub(in super::super) state: SendState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in super::super) message: Option<String>,
+}
+
+/// What a send of an input does, given what the journal holds for it.
+#[derive(Debug, PartialEq, Eq)]
+pub(in super::super) enum Resend {
+    /// Nothing of it reached the chat: send.
+    Fresh,
+    /// It is in the chat already: answer its receipt, send nothing.
+    Repeat(String),
+    /// The input was used for another text: refuse, send nothing.
+    Conflict,
+    /// An earlier click of it has no known outcome: say so, send nothing.
+    Unknown,
+}
+
+/// Pure: whether a send of `payload` under an input may click.
+pub(in super::super) fn before_send(prior: Option<&SendRecord>, payload: &str) -> Resend {
+    match prior {
+        None => Resend::Fresh,
+        Some(record) if record.state == SendState::NotSubmitted => Resend::Fresh,
+        Some(record) if record.payload != payload => Resend::Conflict,
+        Some(SendRecord { state: SendState::Accepted, message: Some(message), .. }) => Resend::Repeat(message.clone()),
+        Some(_) => Resend::Unknown,
+    }
+}
+
+/// Pure: the admission of an input, as `getMessageAdmission` answers it.
+pub(in super::super) fn admission(harness: &str, session: &str, input: &str, record: Option<&SendRecord>) -> serde_json::Value {
+    use serde_json::json;
+    match record {
+        None | Some(SendRecord { state: SendState::NotSubmitted, .. }) => json!({"state":"not_found"}),
+        Some(SendRecord { state: SendState::Accepted, message: Some(message), .. }) => json!({"state":"admitted",
+            "receipt":{"ok":true,"admitted":true,"admission":"accepted","inputId":input,"sessionId":session,
+                "harness":harness,"nativeInputMessageId":message}}),
+        Some(_) => json!({"state":"unknown","pending":true}),
+    }
+}
+
+/// Pure: the hash of what a send carries.
+pub(in super::super) fn payload_hash(text: &str, files: &[(&str, &str, &str)]) -> String {
+    let mut hash = Sha256::new();
+    let mut field = |part: &str| {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    };
+    field(text);
+    for (name, mime, data) in files {
+        field(name);
+        field(mime);
+        field(data);
+    }
+    hex(&hash.finalize())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn send_file(session: &str, input: &str) -> String {
+    let mut hash = Sha256::new();
+    for part in [session, input] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    format!("{}.json", hex(&hash.finalize()))
+}
+
+impl DraftStore {
+    fn sends(&self, create: bool) -> io::Result<(PathBuf, File, File)> {
+        let (_, account, guard) = self.directory(create)?;
+        let path = account.join("sends");
+        let dir = owned_directory(&path, create, 0o077)?;
+        Ok((path, dir, guard))
+    }
+
+    /// The journal row of one input; none when it was never sent from here.
+    pub(in super::super) fn sent(&self, session: &str, input: &str) -> io::Result<Option<SendRecord>> {
+        let (path, _, guard) = match self.sends(false) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        guard.lock_shared()?;
+        let bytes = match read_owned(&path.join(send_file(session, input))) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        let record: SendRecord = serde_json::from_slice(&bytes).map_err(|_| invalid_record())?;
+        if record.session != session || record.input != input {
+            return Err(invalid_record());
+        }
+        Ok(Some(record))
+    }
+
+    pub(in super::super) fn note_send(&self, record: &SendRecord) -> io::Result<()> {
+        let (path, dir, guard) = self.sends(true)?;
+        guard.lock()?;
+        let bytes = serde_json::to_vec(record).map_err(io::Error::other)?;
+        write_atomic(&path, &dir, &path.join(send_file(&record.session, &record.input)), &bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(state: SendState, payload: &str, message: Option<&str>) -> SendRecord {
+        SendRecord { session: "c".into(), input: "i".into(), payload: payload.into(), state, message: message.map(Into::into) }
+    }
+
+    #[test]
+    fn only_a_send_that_never_reached_the_chat_clicks() {
+        use SendState::*;
+        for (prior, payload, expected) in [
+            (None, "p", Resend::Fresh),
+            (Some(record(NotSubmitted, "q", None)), "p", Resend::Fresh),
+            (Some(record(Accepted, "p", Some("m"))), "p", Resend::Repeat("m".into())),
+            (Some(record(Accepted, "q", Some("m"))), "p", Resend::Conflict),
+            (Some(record(Sending, "p", None)), "p", Resend::Unknown),
+            (Some(record(Sending, "q", None)), "p", Resend::Conflict),
+        ] {
+            assert_eq!(before_send(prior.as_ref(), payload), expected, "{prior:?}");
+        }
+    }
+
+    #[test]
+    fn the_admission_says_admitted_only_with_a_receipt() {
+        use SendState::*;
+        for (prior, state) in [
+            (None, "not_found"),
+            (Some(record(NotSubmitted, "p", None)), "not_found"),
+            (Some(record(Sending, "p", None)), "unknown"),
+            (Some(record(Accepted, "p", Some("m"))), "admitted"),
+        ] {
+            assert_eq!(admission("chatgpt", "c", "i", prior.as_ref())["state"], state, "{prior:?}");
+        }
+        let admitted = admission("chatgpt", "c", "i", Some(&record(Accepted, "p", Some("m"))));
+        assert_eq!(admitted["receipt"]["nativeInputMessageId"], "m");
+    }
+
+    #[test]
+    fn the_journal_keeps_a_row_per_chat_and_input_across_stores() {
+        let home = tempfile::tempdir().unwrap();
+        let store = || DraftStore::new(home.path(), "chatgpt", &"a".repeat(64), "e", "n", "i", "c");
+        assert_eq!(store().sent("c", "i").unwrap(), None);
+        store().note_send(&record(SendState::Sending, "p", None)).unwrap();
+        store().note_send(&record(SendState::Accepted, "p", Some("m"))).unwrap();
+        assert_eq!(store().sent("c", "i").unwrap(), Some(record(SendState::Accepted, "p", Some("m"))));
+        assert_eq!(store().sent("c", "other").unwrap(), None);
+        assert!(store().list().unwrap().is_empty(), "the journal is no draft");
+    }
+}

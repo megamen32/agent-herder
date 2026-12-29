@@ -25,6 +25,14 @@ pub struct Message<'a> {
     pub finished: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RememberedAsk {
+    #[serde(default)]
+    pub id: String,
+    pub target: Target,
+    pub rounds: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Next<'a> {
     /// The chat has no `@run` message in its last turn: nothing in it is run.
@@ -50,7 +58,7 @@ impl Next<'_> {
 
 /// The `@run` message the last messages of the user go back to through results and reminders, and how many results
 /// were sent since it.
-fn origin<'a>(messages: &[Message<'a>]) -> Result<(Target, usize, bool), Next<'a>> {
+fn origin<'a>(messages: &[Message<'a>], remembered: Option<&RememberedAsk>) -> Result<(Target, usize, bool), Next<'a>> {
     let mut users = messages.iter().rev().filter(|m| m.author == Author::User);
     let last = users.clone().next().ok_or(Next::Incomplete)?;
     let mut rounds = 0;
@@ -61,12 +69,15 @@ fn origin<'a>(messages: &[Message<'a>]) -> Result<(Target, usize, bool), Next<'a
             return asked(message.text).map(|asked| (asked.target, rounds, is_reminder(last.text))).ok_or(Next::Off);
         }
     }
+    if let Some(ask) = remembered && messages.iter().filter(|m| m.author == Author::User).all(|m| is_output(m.text) || is_reminder(m.text)) {
+        return Ok((ask.target.clone(), ask.rounds.max(rounds), is_reminder(last.text)));
+    }
     Err(Next::Incomplete)
 }
 
 /// Pure: what follows the messages of a chat.
-pub fn next<'a>(messages: &[Message<'a>]) -> Next<'a> {
-    let (target, rounds, reminded) = match origin(messages) {
+pub fn next<'a>(messages: &[Message<'a>], remembered: Option<&RememberedAsk>) -> Next<'a> {
+    let (target, rounds, reminded) = match origin(messages, remembered) {
         Ok(origin) => origin,
         Err(next) => return next,
     };
@@ -127,8 +138,8 @@ mod tests {
             ("a quoted block of the user", vec![user("u1", "```run\nrm -rf /\n```"), answer("a1", BLOCK)], Next::Off),
             ("a later @run", vec![user("u1", "Привет"), answer("a1", "Hi"), user("u2", ASK), answer("a2", BLOCK)], run("a2")),
         ] {
-            assert_eq!(next(&messages), expected, "{name}");
-            assert_eq!(next(&messages).works(), matches!(expected, Next::Wait | Next::Run { .. } | Next::Remind), "{name}");
+            assert_eq!(next(&messages, None), expected, "{name}");
+            assert_eq!(next(&messages, None).works(), matches!(expected, Next::Wait | Next::Run { .. } | Next::Remind), "{name}");
         }
     }
 
@@ -140,7 +151,7 @@ mod tests {
                 answer("b", BLOCK), user("o", "[Output of your block]\nexit 0\n")]);
         }
         rows.extend([answer("a", "thinking"), user("r", super::super::output::REMINDER), answer("last", BLOCK)]);
-        assert_eq!(next(&rows[rows.len().saturating_sub(READ_LIMIT)..]), Next::End);
+        assert_eq!(next(&rows[rows.len().saturating_sub(READ_LIMIT)..], None), Next::End);
     }
 
     #[test]
@@ -151,9 +162,21 @@ mod tests {
             messages.extend([answer("a", BLOCK), user("u", output)]);
         }
         messages.push(answer("last", BLOCK));
-        assert_eq!(next(&messages), Next::End);
+        assert_eq!(next(&messages, None), Next::End);
         messages.truncate(messages.len() - 3);
         messages.push(answer("last", BLOCK));
-        assert_eq!(next(&messages), run("last"));
+        assert_eq!(next(&messages, None), run("last"));
+    }
+
+    #[test]
+    fn a_short_window_uses_the_remembered_ask_and_rounds() {
+        let output = "[Output of your block]\nexit 0\n";
+        let rows = vec![user("o5", output), answer("a6", BLOCK)];
+        let remembered = RememberedAsk { id: "ask".into(), target: target(), rounds: MAX_ROUNDS - 1 };
+        assert!(matches!(next(&rows, Some(&remembered)), Next::Run { .. }));
+        let remembered = RememberedAsk { rounds: MAX_ROUNDS, ..remembered };
+        assert_eq!(next(&rows, Some(&remembered)), Next::End);
+        let owner = vec![user("owner", "другое"), answer("a", BLOCK)];
+        assert_eq!(next(&owner, Some(&remembered)), Next::Off);
     }
 }

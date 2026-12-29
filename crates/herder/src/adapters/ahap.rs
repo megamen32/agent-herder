@@ -381,15 +381,14 @@ impl AhapClient {
         config:AhapConfig,startup_timeout:Duration,held:Option<std::fs::File>,
         principal:&crate::auth::identity::VerifiedPrincipal,instance:&crate::domain::address::InstanceRef,
     )->Result<Self,AhapError>{
-        use crate::adapters::claude::owner_binding::{OwnerLaunchBinding,OWNER_BINDING_ENV};
+        use crate::adapters::claude::owner_binding::{native_worker,OwnerLaunchBinding,OWNER_BINDING_ENV};
         let metadata=config.env.iter().filter(|(key,_)|key==OWNER_BINDING_ENV).collect::<Vec<_>>();
         let binding=OwnerLaunchBinding::from_launch(
             metadata.first().map(|(_,value)|value.as_str()),&config.args
         ).map_err(|_|AhapError::InvalidConfig)?;
         if startup_timeout.is_zero()||config.harness!="claude"||config.instance_id!=instance.instance_id
             ||metadata.len()!=1||!binding.is_some_and(|binding|binding.matches_verified(principal,instance))
-            ||!matches!(config.executable.file_name().and_then(|name|name.to_str()),
-                Some("herder_claude_ahap"|"herder_native_stdio")){
+            ||!native_worker(&config.executable){
             return Err(AhapError::InvalidConfig);
         }
         Self::open_inner(config,false,Some(startup_timeout),held,true)

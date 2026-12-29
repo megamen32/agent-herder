@@ -19,7 +19,7 @@ fn internal_operation(request: &catalog::Request) -> &'static str {
         Request::Export(_) => "session_export",
         Request::Discover(Discover::Projects { .. }) => "discover_projects",
         Request::Discover(Discover::Models { .. }) => "discover_models",
-        Request::Discover(Discover::ModelQuotas {}) => "discover_model_quotas",
+        Request::Discover(Discover::ModelQuotas { .. }) => "discover_model_quotas",
         Request::Discover(Discover::Nodes {}) => "discover_nodes",
         Request::Discover(Discover::Instances { .. }) => "discover_instances",
         Request::Discover(Discover::Extensions { .. }) => "discover_extensions",

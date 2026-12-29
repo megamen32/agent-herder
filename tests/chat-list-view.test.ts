@@ -39,6 +39,15 @@ describe('chat list: what the page says', () => {
     expect(chatFilterSummary({settings: {...settings, hostId: '', harness: '', cwd: '', showAll: false, sort: 'title'}, searchQuery: ' отчёт ', quickStatus: 'waiting', hosts: []}))
       .toEqual(['«отчёт»', 'Ждут', 'без завершённых', 'по названию']);
     expect(chatFilterSummary({settings: {...settings, hostId: '', harness: '', cwd: ''}, searchQuery: '', quickStatus: 'all', hosts: []})).toEqual([]);
+    const own = {...settings, hostId: '', harness: '', cwd: ''};
+    const summary = (startedBy: string) => chatFilterSummary({settings: {...own, startedBy}, searchQuery: '', quickStatus: 'all', hosts: []});
+    expect([summary('mine'), summary('agents'), summary('')]).toEqual([[], ['чаты агентов'], []]);
+  });
+
+  it('names a chat by its words, not by the folder or the comment before them', () => {
+    expect(chatListTitle({id: 'a', title: '/home/me/export/index.md содержит переписку'})).toBe('index.md содержит переписку');
+    expect(chatListTitle({id: 'a', title: '/home/me/export/index.md', lastMessage: 'Разобрать переписку'})).toBe('Разобрать переписку');
+    expect(chatListTitle({id: 'a', title: '<!-- reply 1 -->', lastMessage: 'Почини вход'})).toBe('Почини вход');
   });
 
   it('says how many chats are left behind «Показать ещё»', () => {
