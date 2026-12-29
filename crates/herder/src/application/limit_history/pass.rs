@@ -54,7 +54,11 @@ pub fn spawn(state_dir: PathBuf) {
 pub fn run_once(state_dir: &Path, plans: &Value) -> io::Result<Pass> {
     let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| io::Error::other("no HOME"))?;
     let now = chrono::Utc::now().timestamp_millis();
-    pass(&store::path(state_dir), &Sources::under(&home), plans, None, now)
+    let mut sources = Sources::under(&home);
+    if let Some(moved) = std::env::var_os("OPENCODE_DB_PATH").filter(|p| !p.is_empty()) {
+        sources.opencode = Some(PathBuf::from(moved));
+    }
+    pass(&store::path(state_dir), &sources, plans, None, now)
 }
 
 fn lock(db: &Path) -> io::Result<Option<std::fs::File>> {
