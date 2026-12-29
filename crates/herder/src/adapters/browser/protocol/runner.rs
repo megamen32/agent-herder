@@ -399,7 +399,7 @@ impl Runner {
                         if config.has_session_waits() {
                             let chat = Sessions::cached_route(config, id).unwrap_or_default();
                             if let Some((code, ms)) = config.retry_delay(&chat) {
-                                return Err(RpcError::Paused(code, ms));
+                                return Err(RpcError::NotSubmitted(code, ms));
                             }
                         }
                         result["reason"] = json!(error.refusal_reason());

@@ -104,12 +104,25 @@ pub(super) fn reserve(account: &str) -> io::Result<Option<u64>> {
     Ok(wait)
 }
 
+pub(crate) fn current_until(account: &str) -> io::Result<Option<u64>> {
+    let path = path(account)?;
+    let limits = LIVE.read().map_err(|_| io::Error::other("pace settings lock poisoned"))?.unwrap_or_default();
+    let times: Vec<u64> = match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    let now = now();
+    Ok(until(&times, now, limits))
+}
+
 #[test]
 fn rolling_windows_and_lowered_limits() {
     for (times, minute, hour, expected) in [
         (vec![], 4, 40, None),
         (vec![40000], 1, 40, None),
         (vec![40001, 70000, 80000], 2, 40, Some(130000)),
+        (vec![40001, 70000, 80000], 4, 40, None),
         (vec![1, 2, 90000], 1, 2, Some(3600002)),
     ] {
         let limits = Limits {

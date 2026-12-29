@@ -89,8 +89,18 @@ fn wait_file(chat: &str) -> String {
     }
 }
 
+/// A pace wait follows the limits in force now: a raised limit or an elapsed window ends it, never the stored `until`.
+fn live_pace(mut wait: Value, until: Option<u64>) -> Option<Value> {
+    if wait["reason"] == "pace" {
+        wait["until"] = json!(until?);
+    }
+    Some(wait)
+}
+
 pub(crate) fn status(account: &str, chat: &str) -> Option<Value> {
-    let mut wait = load(account, "owner").or_else(|| load(account, &wait_file(chat)))?;
+    let wait = load(account, "owner").or_else(|| load(account, &wait_file(chat)))?;
+    let until = if wait["reason"] == "pace" { pace::current_until(account).ok().flatten() } else { None };
+    let mut wait = live_pace(wait, until)?;
     if wait.as_object_mut()?.remove("target").is_some() {
         wait["readsPaused"] = json!(true);
     }
@@ -133,7 +143,9 @@ impl DeepSeekReader {
     fn record(&self, reason: &str, since: u64, until: Option<u64>) -> io::Result<()> {
         let name = wait_file(&self.route);
         let path = pace::path(&self.account_scope)?.with_extension(&name);
-        let wait = json!({"reason":reason,"since":since,"until":until,"chat":self.route,"failed":until.is_none()});
+        // A send that was refused before the press leaves no work behind: the chat then does not run.
+        let work = self.pending_route().is_some() || self.retry.is_some();
+        let wait = json!({"reason":reason,"since":since,"until":until,"chat":self.route,"failed":until.is_none(),"pendingWork":work});
         if load(&self.account_scope, &name).as_ref() != Some(&wait) {
             pace::save(&path, &wait)?;
         }
@@ -219,7 +231,16 @@ impl DeepSeekReader {
         let attempts = retry.map_or(0, |r| r.attempts);
         let last = retry.map_or(now, |r| r.last);
         let since = retry.map_or(now, |r| r.since);
-        let step = decide(&screen, attempts, last, now);
+        let reason = screen["reason"].as_str().unwrap_or("refused");
+        let step = if reason == "pace" {
+            match pace::current_until(&self.account_scope) {
+                Ok(Some(until)) => Step::Wait(until),
+                Ok(None) => Step::Retry,
+                Err(_) => decide(&screen, attempts, last, now),
+            }
+        } else {
+            decide(&screen, attempts, last, now)
+        };
         let path = pace::path(&self.account_scope)
             .map_err(|_| Error::InvalidResponse)?
             .with_extension("owner");
@@ -260,7 +281,6 @@ impl DeepSeekReader {
             }
             self.returning = None;
         }
-        let reason = screen["reason"].as_str().unwrap_or("refused");
         match step {
             Step::Clear => {
                 if self.retry.take().is_some() {
@@ -358,4 +378,13 @@ fn precedence_and_retry_deadlines() {
     ] {
         assert_eq!(decide(&screen, attempts, 0, now), expected);
     }
+}
+
+#[test]
+fn a_pace_wait_follows_the_limits_in_force_now() {
+    let stored = json!({"reason":"pace","since":1,"until":3_432_071,"chat":"c"});
+    assert_eq!(live_pace(stored.clone(), None), None);
+    assert_eq!(live_pace(stored, Some(5_000)).unwrap()["until"], 5_000);
+    let owner = json!({"reason":"captcha","until":null});
+    assert_eq!(live_pace(owner.clone(), None), Some(owner));
 }

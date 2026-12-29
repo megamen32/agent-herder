@@ -90,8 +90,9 @@ const NOT_SUBMITTED_FALLBACK: &str = "AHAP reported the request not submitted";
 /// Keys of the generic not-submitted proof. A key outside this set is an
 /// extension that may contradict non-admission (for example a guard's own
 /// fields), so such an error fails closed to unknown until it is reviewed.
-const NOT_SUBMITTED_KEYS: [&str; 5] =
-    ["outcome", "notSubmitted", "admitted", "retryable", "reason"];
+/// `retryAfterMs` is the runner's own wait before a retry can be admitted; it must be a whole number.
+const NOT_SUBMITTED_KEYS: [&str; 6] =
+    ["outcome", "notSubmitted", "admitted", "retryable", "reason", "retryAfterMs"];
 
 /// The runner's own proof, in `error.data`, that an RPC was admitted nowhere:
 /// outcome, notSubmitted and admitted must match exactly, `retryable` must be
@@ -110,10 +111,12 @@ pub(super) fn not_submitted_reason(error: &Value) -> Option<String> {
         && data.get("admitted").and_then(Value::as_bool) == Some(false)
         && data
             .get("retryable")
-            .is_none_or(|v| v.as_bool() == Some(false));
+            .is_none_or(|v| v.as_bool() == Some(false))
+        && data.get("retryAfterMs").is_none_or(Value::is_u64);
     if !proven {
         return None;
     }
+    let retry = data.get("retryAfterMs").and_then(Value::as_u64);
     let reason: String = data
         .get("reason")
         .and_then(Value::as_str)
@@ -122,10 +125,15 @@ pub(super) fn not_submitted_reason(error: &Value) -> Option<String> {
         .filter(|c| !c.is_control())
         .take(NOT_SUBMITTED_REASON_MAX)
         .collect();
-    Some(if reason.trim().is_empty() {
+    let reason = if reason.trim().is_empty() {
         NOT_SUBMITTED_FALLBACK.to_owned()
     } else {
         reason
+    };
+    // The stable code stays first; the caller learns when a new attempt can go out.
+    Some(match retry {
+        Some(ms) => format!("{reason}; retry after {ms} ms"),
+        None => reason,
     })
 }
 
@@ -182,6 +190,18 @@ mod tests {
             (
                 error(
                     json!({"outcome": "not_submitted", "notSubmitted": true, "admitted": false, "code": "codex_quota_guard"}),
+                ),
+                None,
+            ),
+            (
+                error(
+                    json!({"outcome": "not_submitted", "notSubmitted": true, "admitted": false, "reason": "deepseek_pace", "retryAfterMs": 3_432_071}),
+                ),
+                Some("deepseek_pace; retry after 3432071 ms"),
+            ),
+            (
+                error(
+                    json!({"outcome": "not_submitted", "notSubmitted": true, "admitted": false, "reason": "deepseek_pace", "retryAfterMs": "soon"}),
                 ),
                 None,
             ),
