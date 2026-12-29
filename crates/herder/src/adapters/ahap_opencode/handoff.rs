@@ -1,7 +1,7 @@
 use super::*;
 impl BoundedFreshRootCreate for AhapOpenCode {
     fn supports_child_create(&self) -> bool {
-        (self.capabilities()["createInsideSession"] == true || self.instance.instance_id == "claude-web")
+        (self.capabilities()["createInsideSession"] == true || self.capabilities()["createFromSession"] == true)
             && self.client.supports("createSession")
     }
 
@@ -11,16 +11,16 @@ impl BoundedFreshRootCreate for AhapOpenCode {
         }
         let mut options = json!({"parent":parent,"requestKey":key,"prompt":prompt,"cwd":self.cwd,
             "name":crate::domain::session_title::session_title(None, Some(prompt), key)});
-        let web = self.instance.instance_id == "claude-web";
-        if web { options["sourceSessionId"] = json!(parent); }
+        let from_session = self.capabilities()["createFromSession"] == true;
+        if from_session { options["sourceSessionId"] = json!(parent); }
         let row = self.client.call("createSession", json!({"options":options})).map_err(transport_failure)?;
         if row["notSubmitted"] == true {
             return Err(SubmitError::DefinitelyNotSent { reason:row["reason"].as_str().unwrap_or("Parent rejected").into() });
         }
         let unknown = || SubmitError::OutcomeUnknown {receipt:None, reason:"Missing child creation receipt".into()};
         let id = row["id"].as_str().filter(|id| valid_native_id(id) && *id != parent).ok_or_else(unknown)?;
-        if web && row["hostId"] == "claude-web" && id.starts_with("session_") {
-            // The CLI creates and submits in one call. Its session id is the receipt.
+        if from_session {
+            // This capability creates and submits in one call. The session id is the receipt.
             return Ok(crate::domain::adapter::NativeReceipt {
                 target: SessionAddress {instance:self.instance.clone(), native_session_id:id.into()},
                 native_id:id.into(),

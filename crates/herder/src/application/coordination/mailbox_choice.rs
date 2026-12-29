@@ -33,6 +33,10 @@ fn prices(section: &Value, model: &str) -> Option<(f64, f64)> {
     (write > 0. && read >= 0.).then_some((write, read))
 }
 
+fn base(section: &Value) -> u64 {
+    section["fresh_base_tokens"].as_u64().unwrap_or(40_000)
+}
+
 /// `cooling` is the model's threshold in milliseconds; None disables cooling.
 pub fn choice(
     context_tokens: Option<u64>,
@@ -40,15 +44,17 @@ pub fn choice(
     cooling: Option<i64>,
     cut_chars: usize,
     prices: Option<(f64, f64)>,
+    base_tokens: u64,
 ) -> Estimate {
     let cold = idle_ms.zip(cooling).is_some_and(|(idle, threshold)| idle >= threshold);
     let old = context_tokens
         .zip(prices)
         .and_then(|(n, (write, read))| idle_ms.map(|_| n as f64 * if cold { write } else { read } / 1e6));
-    let new = prices.map(|(write, _)| (75000. + cut_chars as f64 / 2.9 + 6000.) * write / 1e6);
+    let fixed = base_tokens as u128 + 6000;
+    let new = prices.map(|(write, _)| (fixed as f64 + cut_chars as f64 / 2.9) * write / 1e6);
     // Both cold options pay the same write rate. Compare before rounding dollars.
     let cheaper = prices.is_some_and(|(write, _)| write > 0.)
-        && context_tokens.is_some_and(|n| (81000_u128 * 29 + cut_chars as u128 * 10) * 5 < n as u128 * 29 * 3);
+        && context_tokens.is_some_and(|n| (fixed * 29 + cut_chars as u128 * 10) * 5 < n as u128 * 29 * 3);
     Estimate {
         action: if cold && cheaper { HandOver } else { Wake },
         old,
@@ -85,6 +91,7 @@ pub fn journal(topic: &str, member: &str, status: &Value, started_ms: i64) -> St
         threshold,
         chars.unwrap_or_default() as usize,
         prices(&section, model),
+        base(&section),
     );
     let action = if chars.is_some() { estimate.action } else { Wake };
     let show = |v: Option<f64>| v.map_or_else(|| "unknown".to_string(), |n| n.to_string());

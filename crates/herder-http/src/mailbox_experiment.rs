@@ -1,6 +1,6 @@
 use super::*;
 use herder::application::coordination::{
-    channel::{key_hash, Outcome},
+    channel::{Outcome, key_hash},
     first_answer,
     mailbox_choice::live::{self, Arm},
 };
@@ -9,11 +9,19 @@ use std::{fs, io, os::unix::fs::DirBuilderExt, path::Path};
 
 // Reuse the status check that already decides whether first_answer can try.
 pub(super) fn refresh(store: &ChannelStore, session: &str, status: Option<&Value>) {
-    if !session.starts_with("claude-web:session_") {
+    let section = mailbox_cold::settings().unwrap_or_default();
+    let cfg = &section["hand_over"];
+    if cfg["share"].as_u64().unwrap_or_default() == 0 {
         return;
     }
     let path = store.root().join(".observations").join(key_hash(session));
-    let Ok(bytes) = fs::read(&path) else { return };
+    // A status refresh must not extend the lifetime of the original cut.
+    let Ok(observed) = fs::metadata(&path).and_then(|m| m.modified()) else {
+        return;
+    };
+    let Some(bytes) = live::recent(&path) else {
+        return;
+    };
     let Ok(mut row) = serde_json::from_slice::<Value>(&bytes) else {
         return;
     };
@@ -24,7 +32,7 @@ pub(super) fn refresh(store: &ChannelStore, session: &str, status: Option<&Value
     for field in ["status", "status_authoritative", "lastActivityAt"] {
         row[field] = status[field].clone();
     }
-    let _ = remember(store, session, &row);
+    let _ = live::write_observation(store, cfg, session, &row, observed);
 }
 
 type Create = Arc<dyn Fn(String, String, String) -> BoxFuture<'static, Value> + Send + Sync>;
@@ -48,15 +56,9 @@ pub(super) fn production(owners: Arc<Owners>) -> Trial {
             let owners = owners.clone();
             Box::pin(async move {
                 let refused = json!({"outcome":"not_created"});
-                let Ok(parent) = owners.resolve(&session, Use::Read).await else {
-                    return refused;
-                };
-                let args = json!({"instance_ref":"claude-web","parent":parent,"request_key":key,
+                let args = json!({"parent":session,"request_key":key,
                     "prompt":prompt,"on_complete":"none"});
-                owners
-                    .on("claude-web", "session_create", args)
-                    .await
-                    .unwrap_or(refused)
+                owners.create_child(args).await.unwrap_or(refused)
             })
         }),
     }
@@ -67,7 +69,7 @@ fn alert(store: &ChannelStore, due: &TopicWake, key: &str) {
         return;
     };
     let notice = json!({"topic":"agent-herder","me":"herder","to":["agent-herder-chats"],
-        "tag":"important","nonce":key,"text":format!("Claude Web creation unknown for {} in {} through #{}. Check the creation receipt before any delivery. Neither chat will be retried.",due.wake.member,due.topic,due.wake.up_to)});
+        "tag":"important","nonce":key,"text":format!("Session creation unknown for {} in {} through #{}. Check the creation receipt before any delivery. Neither chat will be retried.",due.wake.member,due.topic,due.wake.up_to)});
     if mailbox::call(store, "mailbox_post", notice, &ctx).is_err() {
         herder::qlog!("mailbox handover alert failed key={key}");
     }
@@ -107,9 +109,6 @@ impl Trial {
         refusals: usize,
     ) -> Option<bool> {
         let session = args["session_ref"].as_str()?;
-        if !session.starts_with("claude-web:session_") {
-            return None;
-        }
         let wake = &due.wake;
         let key = format!("fresh-{}", mailbox_wake::request_key(due, 0));
         let dir = store.root().join(".hand-over");
@@ -136,8 +135,7 @@ impl Trial {
         {
             return None;
         }
-        let row: Value = fs::read(store.root().join(".observations").join(key_hash(session)))
-            .ok()
+        let row: Value = live::recent(&store.root().join(".observations").join(key_hash(session)))
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         let price = live::estimate(&section, &row, now);
@@ -162,7 +160,15 @@ impl Trial {
         let mut result = "old";
         if arm == Arm::Fresh {
             let details = wake.letters.iter().map(|p| json!({"number":p.seq,"id":p.id,"nonce":p.nonce,"from":p.from,"text":p.text})).collect::<Vec<_>>();
-            let prompt = format!("Act for {} in mailbox topic {}. Use your own distinct mailbox name {key}; do not rebind the original member. Check current state first: this cut may be stale. Answer each sender by mailbox_post with replyTo set to its letter number. Only if the cut lacks information, send one question letter (tag question) to {}. Finish with a separate report letter (tag report, no replyTo) to {} saying what you did.\nCut:\n{}\nLetters:\n{}",wake.member,due.topic,wake.member,wake.member,row["meta"]["cut"].as_str().unwrap_or_default(),json!(details));
+            let prompt = format!(
+                "Act for {} in mailbox topic {}. Use your own distinct mailbox name {key}; do not rebind the original member. Check current state first: this cut may be stale. Answer each sender by mailbox_post with replyTo set to its letter number. Only if the cut lacks information, send one question letter (tag question) to {}. Finish with a separate report letter (tag report, no replyTo) to {} saying what you did.\nLetters:\n{}\nCut:\n{}",
+                wake.member,
+                due.topic,
+                wake.member,
+                wake.member,
+                json!(details),
+                row["meta"]["cut"].as_str().unwrap_or_default()
+            );
             let reply = (self.create)(session.into(), key.clone(), prompt).await;
             fresh = reply["create"]["session_ref"]
                 .as_str()

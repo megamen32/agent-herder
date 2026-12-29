@@ -4,10 +4,10 @@ use herder::application::coordination::{
     mailbox_wake,
 };
 use herder_http::mailbox::{
-    experiment::{remember, Trial},
     Waker,
+    experiment::{Trial, remember},
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
 #[tokio::test(flavor = "multi_thread")]
@@ -47,13 +47,32 @@ async fn fake_claude_gets_one_copy() {
             .pop()
             .unwrap();
         let baseline = mailbox_wake::delivery(&store, &due, 0, &context).unwrap().0;
+        let cache = store.root().join(".observations");
         remember(
             &store,
+            &json!({"share":100,"members":["a"]}),
+            session,
+            &json!({"cut":"secret"}),
+        )
+        .unwrap();
+        assert!(!cache.exists());
+        if share != 0 {
+            std::fs::create_dir(&cache).unwrap();
+            std::fs::File::create(cache.join("expired"))
+                .unwrap()
+                .set_modified(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap();
+        }
+        remember(
+            &store,
+            &json!({"share":share,"members":["b"]}),
             session,
             &json!({"status":"idle","model":"opus-5-6","lastActivityAt":context.now_ms-7200000,
             "meta":{"contextTokens":300000,"cut":"private summary"}}),
         )
         .unwrap();
+        assert_eq!(store.root().join(".observations").exists(), share != 0);
+        assert!(!cache.join("expired").exists());
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let trace = attempts.clone();
         let mut waker = Waker::default().experiment(Trial {
@@ -93,6 +112,7 @@ async fn fake_claude_gets_one_copy() {
         let prompts = attempts.lock().unwrap();
         assert_eq!(prompts.len(), fresh);
         for prompt in prompts.iter() {
+            assert!(prompt.find("example-nonce").unwrap() < prompt.find("private summary").unwrap());
             assert!(
                 prompt.contains("private summary")
                     && prompt.contains("private task")
@@ -143,7 +163,7 @@ async fn one_daily_slot_across_topics_and_restarts() {
         if last == 0 {
             row["lastActivityAt"] = Value::Null;
         }
-        remember(&store, session, &row).unwrap();
+        remember(&store, &json!({"share":100,"members":"*"}), session, &row).unwrap();
         let fresh = trace.clone();
         let mut waker = Waker::default().experiment(Trial {
             settings: Arc::new(|| json!({"hand_over":{"members":["b"],"share":100,"per_day":1}})),

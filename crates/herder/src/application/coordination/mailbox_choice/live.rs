@@ -54,17 +54,77 @@ pub fn estimate(section: &Value, row: &Value, now: i64) -> Estimate {
         mailbox_cold::parse(section).0.after_ms(model),
         cut.chars().count(),
         prices(section, model),
+        base(section),
     )
 }
 
-/// The web adapter and mail worker share the private channel root. Never expose
-/// transcript text through session_status or the topic log.
-pub fn remember(store: &ChannelStore, session: &str, row: &Value) -> io::Result<()> {
+fn expired(path: &std::path::Path) -> bool {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age.as_secs() >= 7 * 86400)
+}
+
+pub fn recent(path: &std::path::Path) -> Option<Vec<u8>> {
+    if expired(path) {
+        return None;
+    }
+    fs::read(path).ok()
+}
+
+fn allowed(store: &ChannelStore, members: &Value, session: &str) -> io::Result<bool> {
+    use crate::application::coordination::mailbox_session::canonical;
+    if members != "*" && !members.is_array() {
+        return Ok(false);
+    }
+    for topic in store.topics()? {
+        let Some(path) = store.topic_path(&topic) else {
+            continue;
+        };
+        if store.read(&path)?.members.iter().any(|(name, member)| {
+            (members == "*"
+                || members
+                    .as_array()
+                    .is_some_and(|names| names.iter().any(|n| n == name)))
+                && member
+                    .session
+                    .as_deref()
+                    .is_some_and(|s| canonical(s) == session)
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Only opted-in mailbox members may leave transcript text on disk.
+pub fn remember(store: &ChannelStore, cfg: &Value, session: &str, row: &Value) -> io::Result<()> {
+    write_observation(store, cfg, session, row, std::time::SystemTime::now())
+}
+
+pub fn write_observation(
+    store: &ChannelStore,
+    cfg: &Value,
+    session: &str,
+    row: &Value,
+    observed: std::time::SystemTime,
+) -> io::Result<()> {
+    if !matches!(cfg["share"].as_u64(), Some(1..=100)) || !allowed(store, &cfg["members"], session)?
+    {
+        return Ok(());
+    }
     let dir = store.root().join(".observations");
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&dir)?;
+    for entry in fs::read_dir(&dir)? {
+        let path = entry?.path();
+        if expired(&path) {
+            let _ = fs::remove_file(path);
+        }
+    }
     let path = dir.join(key_hash(session));
     let temp = path.with_extension(format!("{}.tmp", std::process::id()));
     let mut file = fs::OpenOptions::new()
@@ -73,6 +133,7 @@ pub fn remember(store: &ChannelStore, session: &str, row: &Value) -> io::Result<
         .mode(0o600)
         .open(&temp)?;
     file.write_all(row.to_string().as_bytes())?;
+    file.set_modified(observed)?;
     fs::rename(temp, path)
 }
 

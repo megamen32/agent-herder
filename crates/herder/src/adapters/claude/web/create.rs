@@ -1,35 +1,90 @@
 use super::*;
-use contract::Receipt;
-use std::process::Stdio;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    process::Command,
-    time::timeout,
-};
-mod contract;
+use std::os::unix::fs::PermissionsExt;
+use tokio::{io::AsyncReadExt, time::timeout};
 #[cfg(test)]
 mod tests;
 
-struct Config {
-    cli: PathBuf,
-    folders: BTreeMap<String, PathBuf>,
-    timeout: Duration,
-    delay: Duration,
+#[derive(serde::Deserialize)]
+struct Task {
+    fire_url: String,
+    token_file: PathBuf,
+    config_dir: PathBuf,
+    repositories: Vec<String>,
 }
 
-pub(super) async fn request(api: &str, dirs: &[PathBuf], options: &Value) -> Result<Value, Fault> {
-    let config = Config {
-        cli: crate::application::claude_web_parent::ClaudeCliCloudSessionSender::default()
-            .executable
-            .into(),
-        folders: serde_json::from_str(
-            &std::env::var("HERDER_CLAUDE_WEB_FOLDERS").unwrap_or_default(),
-        )
-        .unwrap_or_default(),
-        timeout: Duration::from_secs(45),
-        delay: Duration::from_secs(30),
-    };
-    run(api, dirs, options, &config).await
+fn tasks(dirs: &[PathBuf]) -> Vec<Task> {
+    let raw = std::env::var("HERDER_CLAUDE_WEB_ROUTINES").unwrap_or_default();
+    let mut tasks = serde_json::from_str::<Vec<Task>>(&raw).unwrap_or_default();
+    tasks.retain(|task| {
+        dirs.contains(&task.config_dir)
+            && task.token_file.is_absolute()
+            && !task.repositories.is_empty()
+            && task
+                .fire_url
+                .strip_prefix("https://api.anthropic.com/v1/claude_code/routines/trig_")
+                .and_then(|s| s.strip_suffix("/fire"))
+                .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+    });
+    tasks
+}
+
+pub(crate) fn has_routines(dirs: &[PathBuf]) -> bool {
+    !tasks(dirs).is_empty()
+}
+
+fn repo(url: &str) -> Option<String> {
+    let slug = [
+        "https://github.com/",
+        "git@github.com:",
+        "ssh://git@github.com/",
+    ]
+    .iter()
+    .find_map(|prefix| url.strip_prefix(prefix))
+    .unwrap_or(url)
+    .trim_end_matches('/');
+    let slug = slug.strip_suffix(".git").unwrap_or(slug);
+    let (owner, name) = slug.split_once('/')?;
+    [owner, name]
+        .iter()
+        .all(|s| {
+            !matches!(*s, "" | "." | "..")
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+        .then(|| slug.to_ascii_lowercase())
+}
+
+fn select(tasks: &[Task], dir: &Path, row: &Value) -> Option<(usize, Vec<String>)> {
+    let sources = row["session_context"]["sources"]
+        .as_array()?
+        .iter()
+        .map(|s| {
+            repo(
+                s["url"]
+                    .as_str()
+                    .or(s["repository"].as_str())
+                    .or(s.as_str())?,
+            )
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let first = sources.first()?;
+    let mut fallback = None;
+    for (index, task) in tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.config_dir == dir)
+    {
+        let has = |s: &String| task.repositories.iter().any(|r| r.eq_ignore_ascii_case(s));
+        if !has(first) {
+            continue;
+        }
+        let missing: Vec<_> = sources.iter().filter(|s| !has(s)).cloned().collect();
+        if missing.is_empty() {
+            return Some((index, missing));
+        }
+        fallback.get_or_insert((index, missing));
+    }
+    fallback
 }
 
 fn refused(message: &'static str) -> Fault {
@@ -46,117 +101,24 @@ fn unknown() -> Fault {
     }
 }
 
-fn command(bin: &Path) -> Command {
-    let mut cmd = Command::new(bin);
-    crate::child_env::strip_owner_credentials(cmd.as_std_mut());
-    for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("ANTHROPIC_") {
-            cmd.env_remove(key);
-        }
+fn payload(marker: &str, missing: &[String], prompt: &str) -> Result<String, Fault> {
+    let mut text = format!("{marker}\n");
+    if !missing.is_empty() {
+        text.push_str(&format!("Missing repositories: {}\n", missing.join(", ")));
     }
-    cmd.kill_on_drop(true).stdin(Stdio::null());
-    cmd
-}
-
-async fn git(folder: &Path, args: &[&str]) -> Result<String, Fault> {
-    let out = command(Path::new("git"))
-        .current_dir(folder)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args(args)
-        .output()
-        .await
-        .map_err(|_| refused("Cannot run git in mapped checkout"))?;
-    if !out.status.success() {
-        return Err(refused("Cannot verify checkout, origin or remote branch"));
+    let (brief, cut) = prompt.split_once("\nCut:\n").unwrap_or((prompt, ""));
+    text.push_str(brief);
+    let remaining = 65536usize
+        .checked_sub(text.chars().count())
+        .ok_or_else(|| refused("Task exceeds routine text limit"))?;
+    if !cut.is_empty() && remaining > 6 {
+        text.push_str("\nCut:\n");
+        text.extend(
+            cut.chars()
+                .skip(cut.chars().count().saturating_sub(remaining - 6)),
+        );
     }
-    String::from_utf8(out.stdout)
-        .map(|s| s.trim_end().to_owned())
-        .map_err(|_| refused("Invalid git output"))
-}
-
-async fn verify(folder: &Path, repo: &str) -> Result<(), Fault> {
-    if !folder.is_absolute()
-        || !folder.join(".git").exists()
-        || !git(folder, &["rev-parse", "--show-prefix"])
-            .await?
-            .is_empty()
-    {
-        return Err(refused("Mapped folder must be an absolute checkout root"));
-    }
-    let remote = git(folder, &["remote", "get-url", "origin"]).await?;
-    if !remote.contains(':') || contract::repo(&remote).as_deref() != Some(repo) {
-        return Err(refused("Checkout origin differs from source repository"));
-    }
-    let branch = git(folder, &["symbolic-ref", "HEAD"]).await?;
-    let head = git(folder, &["rev-parse", "HEAD"]).await?;
-    if !branch.starts_with("refs/heads/")
-        || git(folder, &["ls-remote", "--heads", "origin", &branch]).await?
-            != format!("{head}\t{branch}")
-    {
-        return Err(refused("Checkout branch must be published at HEAD"));
-    }
-    if !git(
-        folder,
-        &[
-            "status",
-            "--porcelain",
-            "--untracked-files=all",
-            "--ignore-submodules=none",
-        ],
-    )
-    .await?
-    .is_empty()
-    {
-        return Err(refused("Checkout has local changes"));
-    }
-    Ok(())
-}
-
-async fn launch(
-    config: &Config,
-    dir: &Path,
-    folder: &Path,
-    model: &str,
-    input: &str,
-) -> Result<Receipt, Fault> {
-    let mut child = command(&config.cli)
-        .args(contract::args(model))
-        .current_dir(folder)
-        .env("CLAUDE_CONFIG_DIR", dir)
-        .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
-        .process_group(0)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|_| refused("Cannot start Claude CLI"))?;
-    let pid = child.id().unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
-    let (mut out, mut err) = (String::new(), String::new());
-    let write = async move {
-        let _ = stdin.write_all(input.as_bytes()).await;
-    };
-    let io = async {
-        tokio::join!(
-            write,
-            stdout.read_to_string(&mut out),
-            stderr.read_to_string(&mut err),
-            child.wait()
-        )
-    };
-    match timeout(config.timeout, io).await {
-        Ok((_, Ok(_), Ok(_), Ok(_))) => Ok(contract::receipt(&out, &err)),
-        _ => {
-            // Helpers can keep inherited pipes open past the parent deadline.
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-            }
-            let _ = child.wait().await;
-            Ok(Receipt::Unknown)
-        }
-    }
+    Ok(text)
 }
 
 async fn find(web: &Web, start: i64, marker: &str) -> Result<Option<String>, Fault> {
@@ -175,14 +137,12 @@ async fn find(web: &Web, start: i64, marker: &str) -> Result<Option<String>, Fau
         let page = web
             .fetch(&path, &[("limit", "100"), ("sort_order", "asc")], false)
             .await?;
-        let events = page["data"].as_array().ok_or(ERROR)?;
-        if events
+        if page["data"]
+            .as_array()
+            .ok_or(ERROR)?
             .iter()
             .filter_map(|event| message(event["payload"].clone(), id, 0))
-            .any(|m| {
-                m["role"] == "user"
-                    && m["text"].as_str().and_then(|s| s.lines().next()) == Some(marker)
-            })
+            .any(|m| m["role"] == "user" && m["text"].as_str().is_some_and(|s| s.contains(marker)))
         {
             return Ok(Some(id.into()));
         }
@@ -190,11 +150,70 @@ async fn find(web: &Web, start: i64, marker: &str) -> Result<Option<String>, Fau
     Ok(None)
 }
 
+async fn fire(owner: &Web, task: &Task, text: &str) -> Result<Option<String>, Fault> {
+    let invalid = || refused("Routine token unavailable");
+    let mut file = tokio::fs::File::open(&task.token_file)
+        .await
+        .map_err(|_| invalid())?;
+    let meta = file.metadata().await.map_err(|_| invalid())?;
+    if !meta.is_file() || meta.permissions().mode() & 0o777 != 0o600 {
+        return Err(invalid());
+    }
+    let mut token = String::new();
+    file.read_to_string(&mut token)
+        .await
+        .map_err(|_| invalid())?;
+    if token.trim().is_empty() {
+        return Err(invalid());
+    }
+    // The owner client disables both redirects and retries. Never replay this POST.
+    let response = owner
+        .client
+        .post(&task.fire_url)
+        .bearer_auth(token.trim())
+        .header("anthropic-version", "2026-10-21")
+        .json(&json!({"text":text}))
+        .timeout(ACCOUNT)
+        .send()
+        .await;
+    let Ok(response) = response else {
+        return Ok(None);
+    };
+    match response.status().as_u16() {
+        400 | 401 | 403 | 404 | 429 => Err(refused("Routine refused creation")),
+        200 => {
+            let row = response.json::<Value>().await.unwrap_or_default();
+            Ok(row["claude_code_session_id"]
+                .as_str()
+                .map(|s| {
+                    s.strip_prefix("cse_")
+                        .map_or_else(|| s.to_owned(), |suffix| format!("session_{suffix}"))
+                })
+                .filter(|s| web_id(s)))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub(super) async fn request(api: &str, dirs: &[PathBuf], options: &Value) -> Result<Value, Fault> {
+    let tasks = tasks(dirs);
+    if tasks.is_empty() {
+        return Err(refused("No routines configured"));
+    }
+    timeout(
+        Duration::from_secs(210),
+        run(api, dirs, options, &tasks, Duration::from_secs(30)),
+    )
+    .await
+    .unwrap_or_else(|_| Err(unknown()))
+}
+
 async fn run(
     api: &str,
     dirs: &[PathBuf],
     options: &Value,
-    config: &Config,
+    tasks: &[Task],
+    delay: Duration,
 ) -> Result<Value, Fault> {
     let old = options["sourceSessionId"]
         .as_str()
@@ -214,52 +233,36 @@ async fn run(
         else {
             continue;
         };
-        // Reuse the ownership lookup: the source may have resumed since the mail observation.
-        if options["parent"].is_string() && row["connection_status"] == "connected" {
+        if row["connection_status"] == "connected" {
             return Err(refused("Source session is running"));
         }
-        let repo = contract::source(&row)
-            .ok_or_else(|| refused("Expected exactly one GitHub repository source"))?;
-        let folder = config
-            .folders
-            .get(&repo)
-            .ok_or_else(|| refused("No checkout mapped for source repository"))?;
-        let model = contract::model(&row)
-            .filter(|m| !m.starts_with('-') && !m.contains('\0'))
-            .ok_or_else(|| refused("Missing or invalid source model"))?;
-        timeout(ACCOUNT, verify(folder, &repo))
-            .await
-            .map_err(|_| refused("Checkout verification timed out"))??;
+        let (index, missing) =
+            select(tasks, dir, &row).ok_or_else(|| refused("No matching routine"))?;
         let mut nonce = [0u8; 16];
         tokio::fs::File::open("/dev/urandom")
             .await
-            .map_err(|_| refused("Cannot generate creation marker"))?
+            .map_err(|_| refused("Cannot generate marker"))?
             .read_exact(&mut nonce)
             .await
-            .map_err(|_| refused("Cannot generate creation marker"))?;
+            .map_err(|_| refused("Cannot generate marker"))?;
         let marker = format!("[herder-create:{:032x}]", u128::from_le_bytes(nonce));
+        let text = payload(&marker, &missing, prompt)?;
         let start = chrono::Utc::now().timestamp();
-        let id = match launch(config, dir, folder, model, &format!("{marker}\n{prompt}")).await? {
-            Receipt::Created(id) => id,
-            Receipt::Refused => return Err(refused("Claude CLI refused cloud creation")),
-            Receipt::Unknown => {
-                let scan = || bounded(find(&owner, start, &marker));
-                if let Some(id) = scan().await.map_err(|_| unknown())? {
-                    id
-                } else {
-                    tokio::time::sleep(config.delay).await;
-                    scan()
-                        .await
-                        .map_err(|_| unknown())?
-                        .ok_or_else(|| refused("Creation marker absent in two complete scans"))?
-                }
+        let id = if let Some(id) = fire(&owner, &tasks[index], &text).await? {
+            id
+        } else {
+            let scan = || bounded(find(&owner, start, &marker));
+            if let Some(id) = scan().await.map_err(|_| unknown())? {
+                id
+            } else {
+                tokio::time::sleep(delay).await;
+                scan()
+                    .await
+                    .map_err(|_| unknown())?
+                    .ok_or_else(|| refused("Creation marker absent in two complete scans"))?
             }
         };
-        // Even when the CLI ignored options, the new row is authoritative.
-        let actual = bounded(owner.get(&id)).await.unwrap_or_default();
-        return Ok(
-            json!({"id":id,"hostId":"claude-web","model":contract::model(&actual),"bound_device_uuid":actual["bound_device_uuid"]}),
-        );
+        return Ok(json!({"id":id,"hostId":"claude-web","missingRepositories":missing}));
     }
     Err(refused(
         "No configured profile could read the source session",

@@ -1,184 +1,147 @@
 use super::*;
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     os::unix::fs::PermissionsExt,
 };
 
+fn task(dir: &Path, repos: &[&str]) -> Task {
+    Task {
+        config_dir: dir.into(),
+        token_file: dir.join("token"),
+        fire_url: String::new(),
+        repositories: repos.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
 #[test]
-fn decisions() {
-    for (raw, expected) in [
-        (
-            r#"{"ok":true,"session_id":"session_A"}"#,
-            Receipt::Created("session_A".into()),
-        ),
-        (
-            "With --print, --cloud sends the prompt to an existing cloud session",
-            Receipt::Refused,
-        ),
-        (r#"{"ok":true,"session_id":"../bad"}"#, Receipt::Unknown),
-        ("broken", Receipt::Unknown),
+fn owner_and_repository_coverage() {
+    let dir = Path::new("/owner");
+    let tasks = [
+        task(Path::new("/other"), &["a/b", "c/d"]),
+        task(dir, &["a/b"]),
+        task(dir, &["c/d", "a/b"]),
+    ];
+    for (sources, expected) in [
+        (vec![], None),
+        (vec!["x/y"], None),
+        (vec!["a/b", "c/d"], Some((2, vec![]))),
+        (vec!["a/b", "x/y"], Some((1, vec!["x/y".to_string()]))),
     ] {
-        assert_eq!(contract::receipt(raw, ""), expected);
+        let row = json!({"session_context":{"sources":sources}});
+        assert_eq!(select(&tasks, dir, &row), expected);
     }
-    for (sources, valid) in [
-        (json!([]), false),
-        (json!([{}, {}]), false),
-        (json!([{"url":"https://github.com/team/app.git"}]), true),
-    ] {
-        assert_eq!(
-            contract::source(&json!({"session_context":{"sources":sources}})).is_some(),
-            valid
-        );
-    }
-    assert_eq!(
-        contract::repo("git@github.com:team/app.git"),
-        contract::repo("https://github.com/team/app")
-    );
+    let text = payload(
+        "marker",
+        &[],
+        &format!("letters\nCut:\n{}end", "я".repeat(65536)),
+    )
+    .unwrap();
+    assert_eq!(text.chars().count(), 65536);
+    assert!(text.starts_with("marker\nletters") && text.ends_with("end"));
+    assert!(payload("marker", &[], &"x".repeat(65536)).is_err());
 }
 
 #[tokio::test]
-async fn one_creation_on_owner_only() {
+async fn routine_posts_once_then_only_reads() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    let folder = root.join("checkout");
-    fs::create_dir(&folder).unwrap();
-    let git = |args: &[&str]| {
-        assert!(std::process::Command::new("git")
-            .args(args)
-            .current_dir(&folder)
-            .output()
-            .unwrap()
-            .status
-            .success())
-    };
-    git(&["init", "-b", "main"]);
-    git(&[
-        "-c",
-        "user.name=test",
-        "-c",
-        "user.email=a@b",
-        "commit",
-        "--allow-empty",
-        "-m",
-        "start",
-    ]);
-    let url = format!("file://{}", folder.display());
-    git(&["remote", "add", "origin", &url]);
-    let dirs = [root.join("other"), root.join("owner")];
-    for (dir, token) in dirs.iter().zip(["other", "owner"]) {
-        fs::create_dir(dir).unwrap();
-        fs::write(
-            dir.join(".credentials.json"),
-            json!({"claudeAiOauth":{"accessToken":token}}).to_string(),
-        )
-        .unwrap();
-    }
-    let cli = root.join("claude");
-    let log = dirs[1].join("log");
-    let config = Config {
-        cli: cli.clone(),
-        folders: BTreeMap::from([(url.clone(), folder.clone())]),
-        timeout: Duration::from_millis(400),
-        delay: Duration::ZERO,
-    };
-    for (case, requests, outcome) in [
-        ("dirty", 2, "not_created"),
-        ("created", 3, "created"),
-        ("refused", 2, "not_created"),
-        ("found", 5, "created"),
-        ("absent", 4, "not_created"),
-        ("unreadable", 3, "unknown"),
-        ("bad", 3, "unknown"),
+    let dir = tmp.path();
+    fs::write(
+        dir.join(".credentials.json"),
+        json!({"claudeAiOauth":{"accessToken":"owner"}}).to_string(),
+    )
+    .unwrap();
+    let mut task = task(dir, &["team/app"]);
+    fs::write(&task.token_file, "fixture\n").unwrap();
+    fs::set_permissions(&task.token_file, fs::Permissions::from_mode(0o600)).unwrap();
+    for (status, id, count, outcome) in [
+        (200, "cse_New", 2, "created"),
+        (200, "session_New", 2, "created"),
+        (400, "", 2, "not_created"),
+        (401, "", 2, "not_created"),
+        (403, "", 2, "not_created"),
+        (404, "", 2, "not_created"),
+        (429, "", 2, "not_created"),
+        (500, "found", 4, "created"),
+        (200, "", 4, "not_created"),
+        (503, "unknown", 3, "unknown"),
     ] {
-        let dirty = folder.join("dirty");
-        if case == "dirty" {
-            fs::write(&dirty, "secret").unwrap();
-        }
-        let action = match case {
-            "created" => r#"echo '{"ok":true,"session_id":"session_New","not_applied":["model"]}'"#,
-            "refused" => "echo 'With --print, --cloud sends the prompt to an existing cloud session' >&2; exit 1",
-            "bad" => "echo broken",
-            _ => "sleep 10",
-        };
-        fs::write(&cli,format!("#!/bin/sh\necho \"$PWD $*\" >>\"$CLAUDE_CONFIG_DIR/log\"\ncat >>\"$CLAUDE_CONFIG_DIR/log\"\n{action}\n")).unwrap();
-        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
         let socket = crate::test_ports::loopback_listener();
-        let api = format!("http://{}/v1/sessions/", socket.local_addr().unwrap());
-        let path = log.clone();
-        let source = url.clone();
+        let base = format!("http://{}", socket.local_addr().unwrap());
+        task.fire_url = format!("{base}/fire");
         let server = std::thread::spawn(move || {
-            for (i, stream) in socket.incoming().take(requests).enumerate() {
+            let mut text = String::new();
+            for (i, stream) in socket.incoming().take(count).enumerate() {
                 let mut stream = stream.unwrap();
-                let headers: Vec<_> = BufReader::new(&stream)
+                let mut reader = BufReader::new(&stream);
+                let headers: Vec<_> = reader
+                    .by_ref()
                     .lines()
                     .map(Result::unwrap)
                     .take_while(|s| !s.is_empty())
+                    .map(|s| s.to_lowercase())
                     .collect();
-                let token = if i == 0 { "other" } else { "owner" };
-                assert!(headers
-                    .iter()
-                    .any(|h| h.eq_ignore_ascii_case(&format!("authorization: Bearer {token}"))));
-                assert!(headers[0].starts_with("GET "));
-                let body = match headers[0].split_whitespace().nth(1).unwrap() {
-                    "/v1/sessions/session_Old" if i==0 => json!({}),
-                    "/v1/sessions/session_Old" => json!({"id":"session_Old","session_context":{"model":"opus","sources":[{"url":source}]}}),
-                    "/v1/sessions/session_New" => json!({"id":"session_New","configured_model":"sonnet","bound_device_uuid":"device"}),
-                    "/v1/sessions/?limit=100" => match case {
-                        "absent" => json!({"data":[],"has_more":false}),
-                        "found" => json!({"data":[{"id":"session_New","created_at":chrono::Utc::now().to_rfc3339()}],"has_more":false}),
-                        _ => json!({}),
-                    },
-                    p if p.starts_with("/v1/code/sessions/cse_New/events?") => {
-                        let text = fs::read_to_string(&path).unwrap();
-                        json!({"data":[{"payload":{"type":"user","message":{"role":"user","content":text.lines().skip(1).collect::<Vec<_>>().join("\n")}}}]})
-                    },
-                    p => panic!("{p}"),
-                }.to_string();
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-                .unwrap();
+                let (code, body) = if i == 1 {
+                    assert!(headers[0].starts_with("post /fire "));
+                    assert!(headers.contains(&"authorization: bearer fixture".into()));
+                    assert!(headers.contains(&"anthropic-version: 2026-10-21".into()));
+                    let mut bytes = vec![
+                        0;
+                        headers
+                            .iter()
+                            .find_map(|s| s.strip_prefix("content-length: "))
+                            .unwrap()
+                            .parse()
+                            .unwrap()
+                    ];
+                    reader.read_exact(&mut bytes).unwrap();
+                    text = serde_json::from_slice::<Value>(&bytes).unwrap()["text"]
+                        .as_str()
+                        .unwrap()
+                        .into();
+                    assert!(text.contains("team/missing") && text.contains("letters"));
+                    (
+                        status,
+                        json!({"type":"routine_fire","claude_code_session_id":id,"claude_code_session_url":format!("https://claude.ai/code/{id}")}),
+                    )
+                } else {
+                    assert!(
+                        headers[0].starts_with("get ")
+                            && headers.contains(&"authorization: bearer owner".into())
+                    );
+                    (
+                        200,
+                        match i {
+                            0 => {
+                                json!({"id":"session_Old","session_context":{"sources":[{"url":"https://github.com/team/app.git"},"team/missing"]}})
+                            }
+                            2 if id == "unknown" => json!({}),
+                            2 if id == "found" => {
+                                json!({"data":[{"id":"session_New","connection_status":"connected","session_context":{"sources":[]},"created_at":chrono::Utc::now().to_rfc3339()}],"has_more":false})
+                            }
+                            3 if id == "found" => {
+                                json!({"data":[{"payload":{"type":"user","client_platform":"fire_routine","message":{"role":"user","content":format!("saved prompt\n<routine-fire-payload>\nThe following was supplied by the caller\n{text}")}}}]})
+                            }
+                            _ => json!({"data":[],"has_more":false}),
+                        },
+                    )
+                };
+                write!(stream,"HTTP/1.1 {code} Answer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.to_string().len()).unwrap();
             }
         });
-        let answer = run(
-            &api,
-            &dirs,
-            &json!({"sourceSessionId":"session_Old","prompt":"task"}),
-            &config,
+        let result = run(
+            &format!("{base}/v1/sessions/"),
+            &[dir.into()],
+            &json!({"sourceSessionId":"session_Old","prompt":"letters"}),
+            std::slice::from_ref(&task),
+            Duration::ZERO,
         )
         .await;
         if outcome == "created" {
-            let row = answer.unwrap();
-            assert_eq!(row["id"], "session_New");
-            assert_eq!(row["model"], "sonnet");
-            assert_eq!(row["bound_device_uuid"], "device");
+            assert_eq!(result.unwrap()["id"], "session_New");
         } else {
-            assert_eq!(
-                answer.unwrap_err().data.unwrap()["outcome"],
-                outcome,
-                "{case}"
-            );
+            assert_eq!(result.unwrap_err().data.unwrap()["outcome"], outcome);
         }
         server.join().unwrap();
-        assert!(!dirs[0].join("log").exists());
-        if case == "dirty" {
-            assert!(!log.exists());
-            fs::remove_file(dirty).unwrap();
-            continue;
-        }
-        let text = fs::read_to_string(&log).unwrap();
-        assert_eq!(text.lines().count(), 3, "{text}");
-        assert_eq!(
-            text.lines().next().unwrap(),
-            format!(
-                "{} -p --cloud --output-format json --model opus",
-                folder.display()
-            )
-        );
-        assert!(text.ends_with("\ntask"));
-        fs::remove_file(&log).unwrap();
     }
 }
