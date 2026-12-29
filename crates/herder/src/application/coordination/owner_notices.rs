@@ -107,7 +107,10 @@ impl NoticeStore {
     pub fn claim_delivery(&mut self, notice_id: &str, channel: &str, device: &str) -> io::Result<bool> {
         self.with_lock(|data| {
             let key = delivery_key(notice_id, channel, device);
-            if !data.notices.iter().any(|notice| notice.id == notice_id)
+            if !data
+                .notices
+                .iter()
+                .any(|notice| notice.id == notice_id && notice.state == NoticeState::Open)
                 || !data.deliveries.insert(key)
             {
                 return Ok((false, false));
