@@ -43,6 +43,7 @@ impl Dispatcher for Runner {
         self.config.clone()
     }
     async fn answer_while_busy(config: &Config, method: &str, params: &Value) -> Option<Result<Value, RpcError>> {
+        if method == "accountSync" { return Some(account_sync(config, params)); }
         if let Some(answer) = super::methods::local_draft_history(config, method, params) { return Some(Ok(answer)); }
         // A chat that a tab of this profile already shows is read from that tab at once (no claim of the anchor, no write
         // lock): only a chat nobody shows waits for the call in flight, and is refused after the grace.
@@ -84,12 +85,17 @@ impl Dispatcher for Runner {
         Runner::tab_ask(self, id).await
     }
     fn restless(&self) -> bool {
-        !self.closing.active() && self.sessions.as_ref().is_some_and(|sessions| sessions.tools_run() || sessions.text_runs_wait())
+        !self.closing.active() && self.sessions.as_ref().map_or(self.reopen.is_some(), |sessions| sessions.tools_run() || sessions.text_runs_wait())
     }
     async fn tick(&mut self) {
-        if !self.closing.active() && let Some(sessions) = &mut self.sessions {
+        if self.closing.active() { return; }
+        if self.sessions.is_none() { Box::pin(self.reopen_kept()).await; }
+        if let Some(sessions) = &mut self.sessions {
             sessions.press_tools().await;
-            sessions.step_text_runs(&self.config).await;
+            let result = Box::pin(sessions.step_text_runs(&self.config)).await;
+            if let Err(error) = result {
+                let _ = Box::pin(self.recover_anchor(error)).await;
+            }
         }
     }
     async fn finish(&mut self) -> io::Result<()> {
@@ -398,7 +404,7 @@ async fn run_call<D: Dispatcher>(
                 frame = next_frame(input, line), if !*eof => match frame? {
                     Frame::Eof => *eof = true,
                     Frame::Reply(reply) => write_response(output, &Value::Null, reply).await?,
-                    Frame::Call(other) => match if late && allow_busy_reads { answer_busy::<D>(&busy, &other).await } else { None } {
+                    Frame::Call(other) => match if (late || other.method == "accountSync") && allow_busy_reads { answer_busy::<D>(&busy, &other).await } else { None } {
                         Some(answer) => respond_while(output, &other.id, answer, &call, &other, started).await?,
                         None if duplicate_read(queue, &other) => respond_while(output, &other.id, Err(RpcError::Busy), &call, &other, started).await?,
                         None => queue.push_back(other),
@@ -466,7 +472,7 @@ pub(in crate::adapters::browser) async fn serve(
     input: impl AsyncBufRead + Unpin,
     output: impl AsyncWrite + Unpin,
 ) -> io::Result<()> {
-    let mut runner = Runner { config, initialized: false, ready: false, sessions: None, closing: Default::default() };
+    let mut runner = Runner { config, initialized: false, ready: false, sessions: None, reopen: None, closing: Default::default() };
     serve_with(&mut runner, input, output, GRACE).await
 }
 

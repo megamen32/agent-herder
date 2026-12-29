@@ -104,3 +104,18 @@ mod canonical_wait_turn_tests;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 #[path = "../../../../tests/ahap_v1_reuse.rs"]
 mod ahap_v1_reuse;
+
+
+// Only the scoped owner application uses these typed private methods. The
+// underlying client rechecks its verified native-runner launch.
+#[cfg(unix)]
+impl AhapOpenCode {
+    pub fn owned_claude_questions(&self,principal:&crate::auth::identity::VerifiedPrincipal)->Result<Value,AhapError>{
+        self.client.owned_claude_questions(principal,&self.instance)
+    }
+    pub fn owned_claude_question_answer(&self,principal:&crate::auth::identity::VerifiedPrincipal,address:&crate::domain::address::SessionAddress,
+        id:&str,answers:std::collections::BTreeMap<String,Vec<String>>)->Result<bool,AhapError>{
+        if self.instance!=address.instance{return Err(AhapError::Unsupported);}
+        self.client.owned_claude_question_answer(principal,address,id,answers)
+    }
+}

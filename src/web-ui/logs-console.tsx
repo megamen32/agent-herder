@@ -1,5 +1,6 @@
 import * as React from "react";
 import "./logs-console.css";
+import { plural } from "./projects-settings.js";
 
 // Pure model of the logs console: turns raw journal rows into readable events,
 // infers levels (herder-http writes everything to stderr, so the journal marks
@@ -264,6 +265,88 @@ export function summarizePatterns(events: readonly LogEvent[], muted: ReadonlySe
   return [...groups.values()].sort((a, b) => b.count - a.count);
 }
 
+export function warningSummary(events: readonly LogEvent[]): string {
+  const warnings = events.filter((event) => event.level === "warn");
+  const count = warnings.reduce((total, event) => total + event.count, 0);
+  if (!count) return "";
+  const top = summarizePatterns(warnings, new Set())[0];
+  const line = top ? plainLogLine({ component: top.component, text: top.sample }) : undefined;
+  const total = `${count} ${plural(count, "предупреждение", "предупреждения", "предупреждений")}`;
+  return line?.what && line.what !== "служебная запись" ? `${total}, больше всего: ${line.what}` : total;
+}
+
+export function humanLogText(text: string): string {
+  return text.replaceAll("_", " ").replace(/^(?:start|end)\s*·\s*/i, "").replace(/\s*·\s*(?:error|failed)$/i, "").replace(/\bsession messages\b/gi, "сообщения чатов").replace(/\bsession status\b/gi, "статус чата").replace(/\bcompleted\b/gi, "завершено").trim();
+}
+
+function humanComponent(component: string): string {
+  return component === "owner admission" ? "Пастух" : humanLogText(component);
+}
+
+const OWNER_METHODS: Record<string, string> = {
+  stop: "остановка чата", "goal set": "запись цели", "goal list": "список целей", "session list": "список чатов", "deliver message": "доставка сообщения",
+  "mailbox read": "чтение почты", "mailbox post": "отправка письма", create: "создание чата", "search sessions": "поиск чатов", session: "чтение чата", "resource status": "состояние ресурса",
+};
+const LINE_RULES: ReadonlyArray<readonly [RegExp, (match: RegExpExecArray) => readonly [who: string, what: string]]> = [
+  [/^parent callback scan\|/, () => ["Пастух", "проверяет ответы дочерних чатов"]],
+  [/^parent callback read\|/, () => ["Пастух", "читает ответ дочернего чата"]],
+  [/^parent callback event\|/, () => ["Пастух", "получил событие от дочернего чата"]],
+  [/^stall watchdog\|0 targets/, () => ["Сторож зависаний", "проверять нечего"]],
+  [/^stall watchdog\|(\d+) targets/, (m) => ["Сторож зависаний", `проверяет чатов: ${m[1]}`]],
+  [/^stall watchdog\|scope busy/, () => ["Сторож зависаний", "занят, повторит позже"]],
+  [/^auth trace\|auth accepted/, () => ["Вход", "доступ подтверждён"]],
+  [/^env\|authority\b/, () => ["Пастух", "замер времени служебных операций"]],
+  [/^env\|chatgpt bridge/, () => ["Пастух", "связь с ChatGPT"]],
+  [/^env\|mailbox wake held/, () => ["Почта", "пробуждение чата отложено"]],
+  [/^env\|mailbox wake choice/, () => ["Почта", "выбирает, кого разбудить"]],
+  [/^env\|mailbox caller names no session/, () => ["Почта", "письмо без указания чата"]],
+  [/^env\|archive sweep/, () => ["Пастух", "уборка архива"]],
+  [/^env\|browser chat config/, () => ["Браузерный чат", "ответы выключены: нет настройки"]],
+  [/^reads\|(\d+) session reads in a minute/, (m) => ["Пастух", `${m[1]} ${plural(Number(m[1]), "чтение", "чтения", "чтений")} чатов за минуту`]],
+  [/^ahap\|remote read error/, () => ["Другая машина", "ошибка чтения"]],
+];
+const LATIN_WORD = /[A-Za-z]{3,}/;
+
+/** Who wrote a line and what it says, in plain Russian; unknown internal words become «служебная запись» (the raw line stays in the details). */
+export function plainLogLine(event: Pick<LogEvent, "component" | "text">): { who: string; what: string } {
+  const key = `${event.component}|${event.text}`;
+  for (const [pattern, words] of LINE_RULES) {
+    const match = pattern.exec(key);
+    if (match) { const [who, what] = words(match); return { who, what }; }
+  }
+  const [head = "", ...tail] = humanLogText(event.text).split(" · ");
+  const text = [OWNER_METHODS[head] ?? head, ...tail].filter(Boolean).join(" · ");
+  const component = humanComponent(event.component);
+  const who = LATIN_WORD.test(component) ? "Пастух" : component;
+  return { who, what: LATIN_WORD.test(text) || (!text && who !== component) ? "служебная запись" : text };
+}
+
+export type FoldedEvent = LogEvent & { members: LogEvent[]; label: { who: string; what: string } };
+const FINISHED = / · завершено$/;
+/** Neighbouring lines that read the same (the start and the end of one request too) become one line with a count and the time span. */
+export function foldNeighbours(events: readonly LogEvent[]): FoldedEvent[] {
+  const folded: FoldedEvent[] = [], keys: string[] = [];
+  for (const event of events) {
+    const line = plainLogLine(event), what = line.what.replace(FINISHED, ""), key = `${event.level}|${line.who}|${what}`;
+    const last = folded.length - 1;
+    if (last >= 0 && keys[last] === key) folded[last] = { ...folded[last], count: folded[last].count + event.count, lastTime: event.lastTime, members: [...folded[last].members, event], label: { who: line.who, what } };
+    else { folded.push({ ...event, members: [event], label: line }); keys.push(key); }
+  }
+  return folded;
+}
+
+export type LevelChoice = "important" | "normal" | "all" | LogLevel | "custom";
+const LEVEL_CHOICES: Record<"important" | "normal" | "all", readonly LogLevel[]> = { important: ["error", "warn"], normal: ["error", "warn", "info"], all: LOG_LEVELS };
+/** «Важное» is errors and warnings only; «Важное и обычное» adds info. */
+export function levelsForChoice(choice: LevelChoice): Set<LogLevel> {
+  return new Set(choice === "custom" ? LEVEL_CHOICES.important : choice in LEVEL_CHOICES ? LEVEL_CHOICES[choice as keyof typeof LEVEL_CHOICES] : [choice as LogLevel]);
+}
+export function levelChoice(levels: ReadonlySet<LogLevel>): LevelChoice {
+  const same = (list: readonly LogLevel[]) => list.length === levels.size && list.every(level => levels.has(level));
+  const named = (Object.keys(LEVEL_CHOICES) as Array<keyof typeof LEVEL_CHOICES>).find(name => same(LEVEL_CHOICES[name]));
+  return named ?? (levels.size === 1 ? [...levels][0] : "custom");
+}
+
 const HIDDEN_CHIP_KEYS = new Set([...TEXT_KEYS, ...LEVEL_KEYS, ...COMPONENT_KEYS, "time", "ts", "timestamp", "request_id", "started_at_ms"]);
 
 /** Fields worth showing inline; the rest stay in the expanded record. */
@@ -353,24 +436,25 @@ function toggle<T>(set: ReadonlySet<T>, value: T): Set<T> {
 }
 
 const LogEventRow = React.memo(function LogEventRow({ event, onSession, onMute, onPattern }: {
-  event: LogEvent; onSession: (session: string) => void; onMute: (template: string) => void; onPattern: (template: string) => void;
+  event: FoldedEvent; onSession: (session: string) => void; onMute: (template: string) => void; onPattern: (template: string) => void;
 }) {
+  const line = event.label;
+  const span = event.count > 1 && formatLogTime(event.lastTime) !== formatLogTime(event.time) ? `${formatLogTime(event.time)}–${formatLogTime(event.lastTime)}` : formatLogTime(event.time);
   return (
     <details className={`log-row log-row-${event.level}`}>
       <summary>
-        <time dateTime={event.time} title={event.time}>{formatLogTime(event.time)}</time>
-        <span className={levelClass(event.level)}>{event.level}</span>
-        <span className="log-component" title={event.component}>{event.component}</span>
+        <time dateTime={event.time} title={event.time}>{span}</time>
+        <span className={levelClass(event.level)}>{LEVEL_LABELS[event.level]}</span>
+        <span className="log-component" title={line.who}>{line.who}</span>
         <span className="log-message">
-          {event.text && <span className="log-text">{event.text}</span>}
-          {chipFields(event).map(([key, value]) => (
-            <span className="log-field" key={key}><span className="log-field-key">{key}</span>={value}</span>
-          ))}
+          {line.what && <span className="log-text">{line.what}</span>}
         </span>
         <span className="log-count">{event.count > 1 ? `×${event.count}` : ""}</span>
       </summary>
       <div className="log-detail">
-        <pre className="log-raw">{event.raw}</pre>
+        {event.members.length > 1
+          ? <pre className="log-raw">{event.members.slice(-100).map((member) => `${formatLogTime(member.time)}  ${member.raw}`).join("\n")}</pre>
+          : <pre className="log-raw">{event.raw}</pre>}
         {event.fields.length > 0 && (
           <dl className="log-fields">{event.fields.map(([key, value]) => <React.Fragment key={key}><dt>{key}</dt><dd>{value}</dd></React.Fragment>)}</dl>
         )}
@@ -395,7 +479,7 @@ export function LogsConsole(): React.ReactElement {
   const [since, setSince] = React.useState("15 min ago");
   const [view, setView] = React.useState<"feed" | "summary">("feed");
   const [limit, setLimit] = React.useState(PAGE);
-  const [filter, setFilter] = React.useState<LogFilter>(() => ({ levels: new Set<LogLevel>(["error", "warn", "info"]), component: "", session: "", template: "", text: "", muted: readMuted() }));
+  const [filter, setFilter] = React.useState<LogFilter>(() => ({ levels: levelsForChoice("important"), component: "", session: "", template: "", text: "", muted: readMuted() }));
   const cursorRef = React.useRef<string | null>(null);
   const bodyRef = React.useRef<HTMLDivElement | null>(null);
   const stickRef = React.useRef(true);
@@ -448,8 +532,11 @@ export function LogsConsole(): React.ReactElement {
   const filtered = React.useMemo(() => filterEvents(events, filter), [events, filter]);
   const facets = React.useMemo(() => logFacets(events, filter), [events, filter]);
   const patterns = React.useMemo(() => (view === "summary" ? summarizePatterns(events.filter((e) => matchesFilter(e, { ...filter, template: "", muted: new Set() })), filter.muted) : []), [events, filter, view]);
-  const { visible, hidden } = tailWindow(filtered, limit);
+  const priority = [...filtered].sort((a, b) => SEVERITY[a.level] - SEVERITY[b.level] || a.time.localeCompare(b.time));
+  const { visible, hidden } = tailWindow(priority, limit);
+  const lines = foldNeighbours(visible);
   const mutedCount = React.useMemo(() => events.filter((e) => filter.muted.has(e.template)).length, [events, filter.muted]);
+  const warnings = React.useMemo(() => warningSummary(events), [events]);
 
   React.useEffect(() => {
     if (view === "feed" && stickRef.current && bodyRef.current) bodyRef.current.scrollTop = bodyRef.current.scrollHeight;
@@ -465,28 +552,30 @@ export function LogsConsole(): React.ReactElement {
   };
 
   return (
-    <section className="logs-console" aria-label="Логи herder">
-      <header className="logs-console-header">
-        <div>
-          <h1>Логи</h1>
-          <p>Журнал службы agent-herder, дозагрузка раз в 4 секунды. Уровень определяется по тексту: служба пишет всё как INFO.</p>
-        </div>
+    <section className="logs-console" aria-label="Журнал">
         <div className="logs-console-controls">
-          <label>Период<select value={since} onChange={(e) => setSince(e.target.value)}>{SINCE_OPTIONS.map((o) => <option key={o.label} value={o.value}>{o.label}</option>)}</select></label>
-          <label>Первая загрузка<select value={lineCount} onChange={(e) => setLineCount(Number(e.target.value))}>{LINE_OPTIONS.map((n) => <option key={n} value={n}>{n} строк</option>)}</select></label>
-          <label>Компонент<select value={filter.component} onChange={(e) => update({ component: e.target.value })}>
+          <label className="field log-search">Поиск<input type="search" placeholder="Найти в журнале" value={filter.text} onChange={(e) => update({ text: e.target.value })} /></label>
+          <label className="field">Уровень<select value={levelChoice(filter.levels)} onChange={(e) => update({ levels: levelsForChoice(e.target.value as LevelChoice) })}><option value="important">Важное</option><option value="normal">Важное и обычное</option><option value="all">Все уровни</option>{levelChoice(filter.levels) === "custom" && <option value="custom" disabled>Выбрано вручную</option>}{LOG_LEVELS.map((level) => <option key={level} value={level}>{LEVEL_LABELS[level]}</option>)}</select></label>
+          <label className="field">Период<select value={since} onChange={(e) => setSince(e.target.value)}>{SINCE_OPTIONS.map((o) => <option key={o.label} value={o.value}>{o.label}</option>)}</select></label>
+          <button className="btn" aria-pressed={paused} onClick={() => setPaused((p) => !p)}>{paused ? "Продолжить" : "Пауза"}</button>
+        </div>
+        <details className="log-extra-filters"><summary>Фильтры</summary><div className="logs-console-controls">
+          <label className="field">Компонент<select value={filter.component} onChange={(e) => update({ component: e.target.value })}>
             <option value="">все</option>
             {facets.components.map((f) => <option key={f.value} value={f.value}>{f.value} ({f.count})</option>)}
           </select></label>
-          <label>Сессия / владелец<select value={filter.session} onChange={(e) => update({ session: e.target.value })}>
+          <label className="field">Чат<select value={filter.session} onChange={(e) => update({ session: e.target.value })}>
             <option value="">все</option>
             {facets.sessions.slice(0, 200).map((f) => <option key={f.value} value={f.value}>{f.value} ({f.count})</option>)}
           </select></label>
-          <label>Поиск<input type="search" placeholder="429, chatgpt, failed…" value={filter.text} onChange={(e) => update({ text: e.target.value })} /></label>
-          <button className="quiet-button" aria-pressed={paused} onClick={() => setPaused((p) => !p)}>{paused ? "Продолжить" : "Пауза"}</button>
-          <button className="quiet-button" disabled={loading} onClick={() => void fetchLogs(false)}>{loading ? "…" : "Обновить"}</button>
-        </div>
-      </header>
+          <label className="field">Первая загрузка<select value={lineCount} onChange={(e) => setLineCount(Number(e.target.value))}>{LINE_OPTIONS.map((n) => <option key={n} value={n}>{n} строк</option>)}</select></label>
+          <button className="btn" disabled={loading} onClick={() => void fetchLogs(false)}>{loading ? "Обновляю…" : "Обновить"}</button>
+        </div></details>
+        {warnings && <p className="notice wait log-warning-summary">{warnings}</p>}
+      <div className="tabs" role="tablist" aria-label="Вид журнала">
+        <button role="tab" aria-selected={view === "feed"} onClick={() => setView("feed")}>Лента</button>
+        <button role="tab" aria-selected={view === "summary"} onClick={() => setView("summary")}>Сводка повторов</button>
+      </div>
       <div className="logs-console-bar">
         <div className="log-level-chips" role="group" aria-label="Уровни">
           {LOG_LEVELS.map((level) => (
@@ -494,10 +583,6 @@ export function LogsConsole(): React.ReactElement {
               {LEVEL_LABELS[level]} <b>{facets.levels[level]}</b>
             </button>
           ))}
-        </div>
-        <div className="log-view-tabs" role="tablist">
-          <button role="tab" aria-selected={view === "feed"} onClick={() => setView("feed")}>Лента</button>
-          <button role="tab" aria-selected={view === "summary"} onClick={() => setView("summary")}>Сводка повторов</button>
         </div>
         {(filter.component || filter.session || filter.template) && (
           <button className="quiet-button" onClick={() => update({ component: "", session: "", template: "" })}>Сбросить фильтры ✕</button>
@@ -508,8 +593,8 @@ export function LogsConsole(): React.ReactElement {
       {view === "feed" ? (
         <div className="logs-console-body" ref={bodyRef} role="log" tabIndex={0} onScroll={onScroll}>
           {hidden > 0 && <button className="quiet-button log-more" onClick={() => setLimit((n) => n + PAGE * 2)}>Показать ещё {Math.min(hidden, PAGE * 2)} ранних (скрыто {hidden})</button>}
-          {visible.length === 0 && !loading && <div className="log-empty">Нет записей под эти фильтры.</div>}
-          {visible.map((event) => <LogEventRow key={event.id} event={event} onSession={onSession} onMute={onMute} onPattern={onPattern} />)}
+          {visible.length === 0 && !loading && <div className="log-empty">{levelChoice(filter.levels) === "important" ? "Ошибок и предупреждений нет. Остальные записи — в уровне «Все уровни»." : "Нет записей под эти фильтры."}</div>}
+          {lines.map((event) => <LogEventRow key={event.id} event={event} onSession={onSession} onMute={onMute} onPattern={onPattern} />)}
         </div>
       ) : (
         <div className="logs-console-body logs-summary">
@@ -519,9 +604,9 @@ export function LogsConsole(): React.ReactElement {
               {patterns.slice(0, 200).map((p) => (
                 <tr key={p.template} className={p.muted ? "log-pattern-muted" : undefined}>
                   <td className="log-count">{p.count}</td>
-                  <td><span className={levelClass(p.level)}>{p.level}</span></td>
-                  <td className="log-component">{p.component}</td>
-                  <td className="log-pattern-sample" title={p.sample}>{p.sample}</td>
+                  <td><span className={levelClass(p.level)}>{LEVEL_LABELS[p.level]}</span></td>
+                  <td className="log-component">{plainLogLine({ component: p.component, text: p.sample }).who}</td>
+                  <td className="log-pattern-sample" title={p.sample}>{plainLogLine({ component: p.component, text: p.sample }).what || p.sample}</td>
                   <td>{formatLogTime(p.lastTime)}</td>
                   <td className="log-pattern-actions">
                     <button className="quiet-button" onClick={() => onPattern(p.template)}>Показать</button>
@@ -536,7 +621,7 @@ export function LogsConsole(): React.ReactElement {
       <footer className="logs-console-footer">
         <span>Показано {visible.length} из {filtered.length} (в памяти {events.length})</span>
         <span>Обновлено: {at ? formatLogTime(at) : "—"}</span>
-        <span>{paused ? "пауза" : "live"}</span>
+        <span>{paused ? "На паузе" : "Обновляется само"}</span>
       </footer>
     </section>
   );

@@ -54,7 +54,10 @@ impl AhapClient {
         state.timeout_reaped = false;
         // The runner in place now: a swap may have changed it since this client was opened.
         let live = self.live();
-        let replacement = Self::open_bounded_startup(live.config.clone(), false, deadline.saturating_duration_since(Instant::now()))?;
+        let remaining=deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero(){return Err(AhapError::InvalidConfig);}
+        let replacement = Self::open_inner(live.config.clone(),false,Some(remaining),None,
+            live.allow_owner_question_events)?;
         if *replacement.capabilities() != *live.capabilities { return Err(AhapError::Protocol); }
         *state = replacement.state.into_inner().map_err(|_| AhapError::Unavailable)?.ok_or(AhapError::Unavailable)?;
         self.publish(Live { side: state.side.clone(), listed: Arc::default(), ..(*live).clone() });
@@ -95,6 +98,9 @@ impl AhapClient {
             // Creation gets its own actual RPC budget; ordinary methods
             // still share the original queue/preflight/RPC deadline.
             let timeout = budget.rpc_timeout(deadline.saturating_duration_since(Instant::now()));
+            let timeout = if method == "createSession" && self.capabilities()["createFromSession"] == true {
+                timeout.max(Duration::from_secs(240))
+            } else { timeout };
             // A bounded public inventory uses its side ID, even when the
             // connection was idle. A late list must not poison the runner or
             // frame the next operation as its own answer.

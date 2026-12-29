@@ -22,7 +22,19 @@ fn pins_and_prices_follow_model_id() {
         plans
     );
     settings.account_plans = serde_json::from_value(json!({"one":"pro","two":"prolite"})).unwrap();
-    for (id, expected) in [("night", "primary"), ("side", "other")] {
+    let refused = json!({"provider":"codex","accounts":[
+        {"plan_type":"Pro","backend_id":"primary","windows":[{"window":"weekly","used_percent":2}]},
+        {"backend_id":"other","error_class":"auth","windows":[]}]});
+    let plain = json!({"provider":"codex","plan_type":"Pro","windows":[{"window":"weekly","used_percent":2}]});
+    for plans in [&refused, &plain] {
+        for (id, alias, readable) in [("night", "one", true), ("side", "two", false)] {
+            let selected = routes.reachable(plans, &format!("opencodex/{id}"), &BTreeMap::new(), &settings);
+            assert_eq!(selected["accounts"].as_array().unwrap().len(), 1, "{selected}");
+            assert_eq!(selected["accounts"][0]["backend_id"], alias, "{selected}");
+            assert_eq!(selected["accounts"][0]["windows"].is_array(), readable, "{selected}");
+        }
+    }
+    for (id, expected) in [("night", "one"), ("side", "two")] {
         let key = format!("opencodex/{id}");
         assert_eq!(routes.resolve(&key).1, "opencodex/gpt-6.3-astra");
         let selected = routes.reachable(&plans, &key, &BTreeMap::new(), &settings);
@@ -87,6 +99,11 @@ pub(crate) struct Routes {
 }
 
 impl Routes {
+    #[cfg(test)]
+    pub(crate) fn with_config(config: Value) -> Self {
+        Self { config, ..Default::default() }
+    }
+
     pub(crate) fn read() -> Self {
         let config = ["opencode.jsonc", "opencode.json"]
             .into_iter()
@@ -162,45 +179,46 @@ impl Routes {
             .split("-herder-")
             .next()
             .unwrap_or_default();
-        let target = settings
+        let pinned = settings
             .accounts
             .iter()
             .find(|(_, map)| !prefix.is_empty() && map.get(base) == Some(&prefix))
-            .and_then(|(alias, _)| settings.account_plans.get(alias))
-            .map(String::as_str)
-            .filter(|name| !name.is_empty());
+            .and_then(|(alias, _)| Some((alias, settings.account_plans.get(alias)?.as_str())))
+            .filter(|(_, plan)| !plan.is_empty());
         let mut result = plan.clone();
-        if let Some(target) = target
-            && plan["accounts"].as_array().is_none_or(Vec::is_empty)
-            && plan["plan_type"]
-                .as_str()
-                .and_then(|n| tier(provider, n))
-                .is_some_and(|v| v != target)
-        {
-            return Value::Null;
+        if let Some((alias, target)) = pinned {
+            let is_target = |row: &&Value| {
+                let id = row["backend_id"].as_str().unwrap_or_default();
+                row["plan_type"]
+                    .as_str()
+                    .and_then(|n| tier(provider, n))
+                    .or_else(|| reported.get(id).cloned())
+                    .as_deref()
+                    == Some(target)
+            };
+            let accounts = plan["accounts"].as_array().filter(|rows| !rows.is_empty());
+            let found = accounts.map_or(Some(plan).filter(is_target), |rows| rows.iter().find(is_target));
+            // The owner's name of the account stays, whether its limits can be read or not.
+            // Do not fall back to the primary account when a pinned read failed.
+            let mut row = found.cloned().unwrap_or_else(|| json!({}));
+            row["plan_type"] = json!(found.map(|_| target));
+            row["backend_id"] = json!(alias);
+            result["windows"] = Value::Null;
+            result["pool"] = Value::Null;
+            result["accounts"] = json!([row]);
+            return result;
         }
         let Some(accounts) = plan["accounts"].as_array().filter(|rows| !rows.is_empty()) else {
             return result;
         };
         let selected = accounts.iter().find(|a| {
             let id = a["backend_id"].as_str().unwrap_or_default();
-            if let Some(target) = target {
-                return a["plan_type"]
-                    .as_str()
-                    .and_then(|n| tier(provider, n))
-                    .or_else(|| reported.get(id).cloned())
-                    .as_deref()
-                    == Some(target);
-            }
             self.direct.get(provider).is_some_and(|v| v == id)
         });
         if let Some(account) = selected {
-            // Do not fall back to the primary account when a pinned read failed.
             result["windows"] = Value::Null;
             result["pool"] = Value::Null;
             result["accounts"] = json!([account]);
-        } else if target.is_some() {
-            return Value::Null;
         } else if self.direct.contains_key(provider)
             && plan["windows"].as_array().is_some_and(|a| !a.is_empty())
         {

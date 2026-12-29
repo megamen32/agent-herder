@@ -8,7 +8,7 @@ default-run = "herder-http"
 [workspace]
 
 [dependencies]
-rustix = { version = "1", features = ["fs", "net"] }
+rustix = { version = "1", features = ["fs", "net", "process"] }
 regex = "1"
 herder = { path = "../herder" }
 rmcp = { version = "=3.9.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
@@ -24,6 +24,7 @@ jsonwebtoken = { version = "9.3", default-features = false }
 ipnet = "2"
 tower-http = { version = "0.6", features = ["fs"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+web-push-native = { version = "=0.6.0", default-features = false, features = ["vapid"] }
 sha2 = "0.11"
 uuid = { version = "1.29", features = ["v4"] }
 

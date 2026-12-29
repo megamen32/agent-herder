@@ -356,28 +356,86 @@ export function useStatistics(api: StatisticsApi, showStatistics: boolean) {
   return {statistics, statisticsLoading, statisticsError, statisticsDays, loadStatistics, changeStatisticsDays};
 }
 
-const formatStatDuration = (seconds: number) => {
+const commaRu = (value: number, digits: number) => value.toLocaleString("ru-RU", { maximumFractionDigits: digits });
+export const statNumberRu = (value: number) => new Intl.NumberFormat("ru-RU", { notation: value >= 10_000 ? "compact" : "standard", maximumFractionDigits: 1 }).format(value);
+export const statPercentRu = (value: number) => `${commaRu(value, 1)}\u00a0%`;
+export function statDurationRu(seconds: number): string {
   if (!Number.isFinite(seconds)) return "—";
-  if (seconds < 60) return `${seconds < 10 ? seconds.toFixed(1) : Math.round(seconds)} с`;
-  if (seconds < 3600) return `${(seconds / 60).toFixed(seconds < 600 ? 1 : 0)} мин`;
-  return `${(seconds / 3600).toFixed(1)} ч`;
-};
-const formatStatCount = (value: number) => new Intl.NumberFormat(undefined, { notation: value >= 10_000 ? "compact" : "standard", maximumFractionDigits: 1 }).format(value);
-const formatPercent = (value: number) => `${value.toFixed(value >= 10 ? 0 : 1)}%`;
+  if (seconds < 60) return `${commaRu(seconds, seconds < 10 ? 1 : 0)}\u00a0с`;
+  if (seconds < 3600) return `${commaRu(seconds / 60, seconds < 600 ? 1 : 0)}\u00a0мин`;
+  const hours = seconds / 3600;
+  if (hours < 48) return `${commaRu(hours, hours < 10 ? 1 : 0)}\u00a0ч`;
+  const days = Math.round(hours / 24);
+  return `${days}\u00a0${pluralRu(days, "день", "дня", "дней")}`;
+}
+export function chatsPerDayRu(sessions: number, days: number): string {
+  if (!(days > 0)) return "0";
+  const perDay = sessions / days;
+  return perDay >= 10 ? statNumberRu(Math.round(perDay)) : commaRu(perDay, 1);
+}
+const MONTHS_RU = ["янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"];
+export function dayLabelRu(day: string): string {
+  const [, month, date] = day.split("-").map(Number);
+  return `${date} ${MONTHS_RU[month - 1] ?? ""}`.trim();
+}
+/** Which days of the chart get a label: as many as fit, counted back from the last day. */
+export function dayTicks(count: number, fit: number): number[] {
+  const step = Math.max(1, Math.ceil(count / Math.max(1, fit)));
+  return Array.from({ length: count }, (_, index) => index).filter((index) => (count - 1 - index) % step === 0);
+}
+const MODEL_BRANDS: Record<string, string> = { gpt: "GPT", glm: "GLM", minimax: "MiniMax", deepseek: "DeepSeek", grok: "Grok", claude: "Claude", mimo: "MiMo", gemini: "Gemini", qwen: "Qwen", kimi: "Kimi" };
+const capital = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
+/** One human name per model, as the settings page writes it: «GPT Terra», «GLM 5.4», «MiniMax M4». */
+export function humanModelName(raw: string): string {
+  const base = (raw.split("/").pop() || raw).toLowerCase().replace(/^(free|opencode)-/, "").replace(/-(free|worker|native-api)$/, "");
+  const words = base.split("-").filter(Boolean);
+  if (["haiku", "sonnet", "opus"].includes(base)) return `Claude ${capital(base)}`;
+  if (words[0] === "gpt" && words.length > 2) return ["GPT", ...words.slice(2).map(capital)].join(" ");
+  if (words[0] === "deepseek") return ["DeepSeek", ...words.slice(1).filter((word) => !/^v\d/.test(word)).map(capital)].join(" ");
+  return words.map((word) => MODEL_BRANDS[word] ?? (/^[a-z]\d/.test(word) ? word.toUpperCase() : capital(word))).join(" ") || raw;
+}
+export function modelTotals(models: Array<{ name: string; count: number }>): Array<{ name: string; count: number }> {
+  const totals = models.reduce((sum, item) => sum.set(humanModelName(item.name), (sum.get(humanModelName(item.name)) || 0) + item.count), new Map<string, number>());
+  return [...totals].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count);
+}
 const coverageFor = (distribution: DistributionSummary, seconds: number) => distribution.coverage.find((item) => item.seconds === seconds)?.percent || 0;
+
+function DailyChart({ days }: { days: Array<{ day: string; count: number }> }) {
+  const ref = React.useRef<HTMLDivElement>(null);
+  const [width, setWidth] = React.useState(0);
+  React.useEffect(() => {
+    const element = ref.current;
+    if (!element || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width));
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  const count = days.length;
+  const max = Math.max(1, ...days.map((item) => item.count));
+  const ticks = dayTicks(count, width ? Math.floor(width / 88) : 4);
+  return <div className="daily-chart" ref={ref}>
+    <div className="daily-bars" role="img" aria-label="Количество чатов по дням" style={{ gridTemplateColumns: `repeat(${count}, minmax(0, 1fr))`, columnGap: count > 45 ? 1 : count > 14 ? 3 : 8 }}>
+      {days.map((item) => <span key={item.day} title={`${dayLabelRu(item.day)}: ${statNumberRu(item.count)}`} style={{ height: `${Math.max(2, item.count / max * 100)}%` }} />)}
+    </div>
+    <div className="daily-axis" aria-hidden="true">{ticks.map((index) => {
+      const at = (index + 0.5) / count * 100;
+      return <b key={index} style={at > 92 ? { right: 0 } : at < 8 ? { left: 0 } : { left: `${at}%`, transform: "translateX(-50%)" }}>{dayLabelRu(days[index].day)}</b>;
+    })}</div>
+  </div>;
+}
 
 export function StatisticsView({ statistics, loading, error, days, onDays, onRefresh }: {
   statistics?: AgentActivityStatistics; loading: boolean; error?: string; days: number; onDays: (days: number) => void; onRefresh: () => void;
 }) {
   const [harness, setHarness] = React.useState("all");
   const harnessName = (name: string) => (({ codex: "Codex", opencode: "OpenCode", zcode: "ZCode" } as Record<string, string>)[name] || name);
-  const ranges = <div className="statistics-range" role="group" aria-label="Период статистики">{[7, 30, 90].map((value) => <button className={days === value ? "active" : ""} aria-pressed={days === value} key={value} onClick={() => onDays(value)}>{value} дн.</button>)}</div>;
+  const ranges = <div className="tabs" role="group" aria-label="Период статистики">{[7, 30, 90].map((value) => <button aria-pressed={days === value} key={value} onClick={() => onDays(value)}>{value} дней</button>)}</div>;
   if (!statistics || (statistics.refreshing && statistics.sample.sessionFiles === 0)) return <div className="statistics-loading">
-    {ranges}{loading && <div className="session-loading-orbit"><span /><span /><span /></div>}
-    <strong>{loading ? "Подготавливаю статистику агентов…" : "Статистика недоступна"}</strong>
-    <small>{error || statistics?.refreshError || "Первый расчёт идёт в фоне. Повторные открытия используют кеш неизменившихся историй Codex, OpenCode и ZCode."}</small>
-    {statistics?.progress && <small role="status">{harnessName(statistics.progress.harness)}: {statistics.progress.total > 1 ? `${formatStatCount(statistics.progress.processed)} из ${formatStatCount(statistics.progress.total)} сессий` : "читаю источник…"}</small>}
-    {!loading && <button className="quiet-button" onClick={onRefresh}>Повторить</button>}
+    <div className="statistics-bar">{ranges}</div>{loading && <div className="session-loading-orbit"><span /><span /><span /></div>}
+    <strong>{loading ? "Собираю статистику…" : "Статистика пока недоступна"}</strong>
+    <small>{error || statistics?.refreshError || "Первый расчёт ещё не завершён."}</small>
+    {statistics?.progress && <small role="status">{harnessName(statistics.progress.harness)}: {statistics.progress.total > 1 ? `${statNumberRu(statistics.progress.processed)} из ${statNumberRu(statistics.progress.total)} чатов` : "читаю источник…"}</small>}
+    {!loading && <button className="btn" onClick={onRefresh}>Обновить</button>}
   </div>;
   const sources = statistics.byHarness || [];
   const selected = harness === "all" ? undefined : sources.find((item) => item.harness === harness);
@@ -387,78 +445,51 @@ export function StatisticsView({ statistics, loading, error, days, onDays, onRef
   const p = data.sameFileRevisits.percentilesSec;
   const ap = data.activityGaps.percentilesSec;
   const deep = data.deep;
-  const totalSessions = sources.reduce((sum, item) => sum + item.deep.sessions, 0);
-  const topHarnessMax = Math.max(1, ...sources.map((item) => item.deep.sessions));
-  const topModelMax = Math.max(1, ...deep.models.slice(0, 8).map((item) => item.count));
-  const dayMax = Math.max(1, ...(deep.sessionsByDay || []).map((item) => item.count));
-  const leaseSec = ap.p95 > 0 ? Math.max(60, Math.min(180, Math.ceil(ap.p95 / 15) * 15)) : 60;
+  const byDay = deep.sessionsByDay || [];
+  const busiest = byDay.reduce<{ day: string; count: number } | undefined>((top, item) => !top || item.count > top.count ? item : top, undefined);
+  const models = modelTotals(deep.models);
+  const shown = models.slice(0, 8);
+  const rest = models.slice(8);
+  const topModelMax = Math.max(1, ...shown.map((item) => item.count));
+  const known = deep.durationSec.count > 0;
   const counted = new Date(statistics.generatedAt).toLocaleString("ru-RU", { day: "numeric", month: "long", hour: "2-digit", minute: "2-digit" });
-  return <div className="statistics-scroll"><div className="statistics-page">
-    <div className="statistics-hero">
-      <div><span className="eyebrow">АКТИВНОСТЬ АГЕНТОВ</span><h2>Статистика</h2><p>Общие показатели по сохранённым сессиям Codex, OpenCode и ZCode. Выберите среду, чтобы увидеть её вклад и покрытие данных.</p><small>Посчитано {counted}</small></div>
-      <div className="statistics-controls">{ranges}<button className="quiet-button" disabled={loading} onClick={onRefresh}>{loading ? `Обновляю ${days} дн.…` : "Обновить"}</button></div>
-     </div>
-     <div className="statistics-controls" style={{ marginBottom: 14 }}><div className="statistics-range" role="group" aria-label="Среда статистики"><button className={harness === "all" ? "active" : ""} aria-pressed={harness === "all"} onClick={() => setHarness("all")}>Все среды</button>{sources.map((item) => <button key={item.harness} className={harness === item.harness ? "active" : ""} aria-pressed={harness === item.harness} onClick={() => setHarness(item.harness)}>{harnessName(item.harness)}</button>)}</div></div>
-     {(error || statistics.refreshError) && <div className="statistics-warning">Обновить не удалось: {error || statistics.refreshError}. Показан расчёт от {counted}.</div>}
-     {loading && <div className="history-loading-banner" role="status"><span className="inline-loading-dot" /> Обновляю данные за {days} дней. Пока показан последний расчёт за {statistics.windowDays} дней.{statistics.progress && ` ${harnessName(statistics.progress.harness)}: ${formatStatCount(statistics.progress.processed)} из ${formatStatCount(statistics.progress.total)}.`}</div>}
-     {sources.filter((item) => item.source.state !== "ready").map((item) => <div className="statistics-warning" key={item.harness}>{harnessName(item.harness)}: {item.source.state === "partial" ? "данные доступны частично" : "источник недоступен"}{item.source.reason ? `. ${item.source.reason}` : ""}</div>)}
-    <div className="statistics-cards">
-      <article><span>Выборка сессий</span><strong>{formatStatCount(deep.sessions)}</strong><small>{formatStatCount(data.sample.sessionsWithPatches)} с изменениями файлов · {statistics.windowDays} дн.</small></article>
-      <article><span>События записи</span><strong>{formatStatCount(data.sample.pathWriteEvents)}</strong><small>{formatStatCount(data.sample.patchCalls)} серий изменений</small></article>
-      <article><span>Возвраты к тому же файлу</span><strong>{formatStatCount(data.sameFileRevisits.count)}</strong><small>медиана {formatStatDuration(p.p50)} · p95 {formatStatDuration(p.p95)}</small></article>
-      <article className="recommendation"><span>Рекомендуемый таймаут неактивности</span><strong>{data.activityGaps.count ? `~${formatStatDuration(leaseSec)}` : "Нет данных"}</strong><small>p95 активности инструментов {formatStatDuration(ap.p95)} · настройка не меняется автоматически</small></article>
+  return <>
+    <div className="statistics-bar">
+      {ranges}
+      <div className="tabs" role="group" aria-label="Среда статистики"><button aria-pressed={harness === "all"} onClick={() => setHarness("all")}>Все среды</button>{sources.map((item) => <button key={item.harness} aria-pressed={harness === item.harness} onClick={() => setHarness(item.harness)}>{harnessName(item.harness)}</button>)}</div>
+      <button className="btn" disabled={loading} onClick={onRefresh}>{loading ? "Обновляю…" : "Обновить"}</button>
     </div>
-
-    <div className="statistics-grid landscape-grid">
-      <section className="statistics-panel">
-        <div className="statistics-panel-head"><div><span className="eyebrow">СМЕСЬ АГЕНТОВ</span><h3>Вклад каждой среды</h3></div><small>{formatStatCount(totalSessions)} сессий в сохранённых источниках</small></div>
-        <div className="ranked-bars">{sources.map((item) => <div className="ranked-row" key={item.harness}><b>{harnessName(item.harness)}</b><div><span style={{ width: `${item.deep.sessions / topHarnessMax * 100}%` }} /></div><em>{formatStatCount(item.deep.sessions)} · {formatPercent(totalSessions ? item.deep.sessions / totalSessions * 100 : 0)}</em></div>)}</div>
-      </section>
-      <section className="statistics-panel">
-        <div className="statistics-panel-head"><div><span className="eyebrow">ПОПУЛЯРНЫЕ МОДЕЛИ</span><h3>Самые используемые модели</h3></div><small>известны для {formatPercent(deep.modelCoveragePercent)} сессий выбранной среды</small></div>
-        <div className="ranked-bars model-bars">{deep.models.slice(0, 8).map((item) => <div className="ranked-row" key={item.name}><b title={item.name}>{item.name}</b><div><span style={{ width: `${item.count / topModelMax * 100}%` }} /></div><em>{formatStatCount(item.count)}</em></div>)}</div>
-      </section>
+    {(error || statistics.refreshError) && <div className="notice bad">Обновить не удалось: {error || statistics.refreshError}. Показан расчёт от {counted}.</div>}
+    {loading && <div className="notice wait" role="status">Обновляю данные за {days} дней. Пока показан последний расчёт за {statistics.windowDays} дней.{statistics.progress && ` ${harnessName(statistics.progress.harness)}: ${statNumberRu(statistics.progress.processed)} из ${statNumberRu(statistics.progress.total)}.`}</div>}
+    <div className="tiles statistics-tiles">
+      <article className="tile"><span>Чаты</span><strong>{statNumberRu(deep.sessions)}</strong></article>
+      <article className="tile"><span>Чатов в день</span><strong>{chatsPerDayRu(deep.sessions, statistics.windowDays)}</strong></article>
+      <article className="tile"><span>Изменения файлов</span><strong>{statNumberRu(data.sample.pathWriteEvents)}</strong></article>
+      <article className="tile"><span>Обычно работают</span><strong>{known ? statDurationRu(deep.durationSec.median) : "Нет данных"}</strong>{known && <small>самые долгие — {statDurationRu(deep.durationSec.p95)}</small>}</article>
     </div>
-
-    <div className="statistics-cards session-metric-cards">
-      <article><span>Длительность сессии</span><strong>{deep.durationSec.count ? formatStatDuration(deep.durationSec.median) : "Нет данных"}</strong><small>медиана · среднее {formatStatDuration(deep.durationSec.mean)} · p95 {formatStatDuration(deep.durationSec.p95)}</small></article>
-      <article><span>Токены за сессию</span><strong>{deep.tokens.count ? formatStatCount(deep.tokens.median) : "Нет данных"}</strong><small>за всю сессию · среднее {formatStatCount(deep.tokens.mean)} · p95 {formatStatCount(deep.tokens.p95)}</small></article>
-      <article><span>Покрытие токенами</span><strong>{formatPercent(deep.tokenCoveragePercent)}</strong><small>{formatStatCount(deep.tokens.count)} из {formatStatCount(deep.sessions)} сессий; неизвестные значения исключены</small></article>
-      <article><span>Покрытие длительностью</span><strong>{formatPercent(deep.durationCoveragePercent)}</strong><small>{formatStatCount(deep.durationSec.count)} сессий с известным временем начала и окончания</small></article>
-    </div>
-
-    <section className="statistics-panel">
-      <div className="statistics-panel-head"><div><span className="eyebrow">ОБЪЁМ СЕССИЙ</span><h3>Сессии по дням последней активности</h3></div><small>{selected ? harnessName(selected.harness) : "Все среды"} · {statistics.windowDays} дн.</small></div>
-      <div className="daily-chart">{deep.sessionsByDay.map((item) => <div className="daily-column" key={item.day} title={`${item.day}: ${item.count} сессий`}><span style={{ height: `${Math.max(3, item.count / dayMax * 100)}%` }} /><b>{item.day.slice(5)}</b></div>)}</div>
-    </section>
-
-    <section className="statistics-panel">
-      <div className="statistics-panel-head"><div><span className="eyebrow">ПОКРЫТИЕ ТАЙМАУТА</span><h3>Что реально покрывают разные таймауты</h3></div><small>Разрыв активности = следующее действие инструмента. Возврат к файлу = следующая запись в тот же путь.</small></div>
+    {byDay.length > 0 && <section className="card statistics-chart-card">
+      <h2 className="section-title">Чаты по дням{busiest && <small>больше всего — {statNumberRu(busiest.count)}, {dayLabelRu(busiest.day)}</small>}</h2>
+      <DailyChart days={byDay} />
+    </section>}
+    {shown.length > 0 && <section className="card statistics-models">
+      <h2 className="section-title">Модели</h2>
+      <div className="ranked-bars model-bars">{shown.map((item) => <div className="ranked-row" key={item.name}><b title={item.name}>{item.name}</b><div><span style={{ width: `${item.count / topModelMax * 100}%` }} /></div><em>{statNumberRu(item.count)}</em></div>)}</div>
+      {rest.length > 0 && <p className="hint">И ещё {rest.length} {pluralRu(rest.length, "модель", "модели", "моделей")}: {statNumberRu(rest.reduce((sum, item) => sum + item.count, 0))} {pluralRu(rest.reduce((sum, item) => sum + item.count, 0), "чат", "чата", "чатов")}.</p>}
+    </section>}
+    <details className="card statistics-details"><summary>Подробности</summary>
+      <p>Длительность известна для {statPercentRu(deep.durationCoveragePercent)} чатов. {statistics.source.caveatRu}</p>
+      <p>Источник не сообщает, завершился ли чат успешно, и не содержит названий проектов. Поэтому эти показатели не выводятся.</p>
+      {sources.filter((item) => item.source.state !== "ready").map((item) => <p key={item.harness}>{harnessName(item.harness)}: {item.source.state === "partial" ? "данные доступны частично" : "источник недоступен"}{item.source.reason ? `. ${item.source.reason}` : ""}</p>)}
       <div className="coverage-legend"><span><i className="activity" />Следующая активность агента</span><span><i className="revisit" />Возврат к тому же файлу</span></div>
-      <div className="coverage-chart">{thresholds.map((seconds) => { const activity = coverageFor(data.activityGaps, seconds); const revisit = coverageFor(data.sameFileRevisits, seconds); return <div className="coverage-row" key={seconds}><b>{formatStatDuration(seconds)}</b><div className="coverage-bars"><div className="coverage-bar activity" style={{ width: `${activity}%` }}><span>{activity.toFixed(1)}%</span></div><div className="coverage-bar revisit" style={{ width: `${revisit}%` }}><span>{revisit.toFixed(1)}%</span></div></div></div>; })}</div>
-      <p className="statistics-explainer">Короткий таймаут может быть корректен, даже если агенты часто возвращаются к тому же файлу гораздо позже: резервации должны жить на сигналах активности сессии, а не только на повторных записях в этот файл.</p>
-    </section>
-
-    <div className="statistics-grid">
-      <section className="statistics-panel">
-        <div className="statistics-panel-head"><div><span className="eyebrow">ТОТ ЖЕ ФАЙЛ</span><h3>Распределение возвратов к записи</h3></div><small>{formatStatCount(data.sameFileRevisits.count)} интервалов</small></div>
-        <div className="histogram">{data.sameFileRevisits.histogram.map((item) => <div className="histogram-column" key={item.label}><div className="histogram-value">{item.percent.toFixed(1)}%</div><div className="histogram-track"><span style={{ height: `${Math.max(3, item.percent / maxHistogram * 100)}%` }} /></div><b>{item.label}</b></div>)}</div>
-      </section>
-      <section className="statistics-panel">
-        <div className="statistics-panel-head"><div><span className="eyebrow">ПЕРЦЕНТИЛИ</span><h3>Насколько длинными бывают паузы</h3></div></div>
-        <div className="percentile-table"><div className="percentile-head"><span>Перцентиль</span><span>Любая активность</span><span>Тот же файл</span></div>{(["p50","p75","p90","p95","p99"] as const).map((key) => <div className="percentile-row" key={key}><b>{key.toUpperCase()}</b><span>{formatStatDuration(ap[key])}</span><span>{formatStatDuration(p[key])}</span></div>)}</div>
-      </section>
-    </div>
-
-    <section className="statistics-panel statistics-method">
-      <div><span className="eyebrow">МЕТОДИКА</span><h3>Что именно измеряется</h3></div>
-      <p>{statistics.source.caveatRu}</p>
-      <p>Сводка рассчитана по доступным сохранённым источникам на этом сервере. Данные других сред и отсутствующие истории не считаются нулевым расходом.</p>
-      <div className="method-facts"><span><b>{formatStatCount(data.sample.toolCalls)}</b> вызовов инструментов</span><span><b>{formatStatCount(data.activityGaps.count)}</b> интервалов активности</span><span><b>{formatStatCount(data.sample.repeatedFileSeries)}</b> многократно правленных файлов</span><span><b>{counted}</b> сформировано</span></div>
-    </section>
-  </div></div>;
+      <div className="coverage-chart">{thresholds.map((seconds) => { const activity = coverageFor(data.activityGaps, seconds); const revisit = coverageFor(data.sameFileRevisits, seconds); return <div className="coverage-row" key={seconds}><b>{statDurationRu(seconds)}</b><div className="coverage-bars"><div className="coverage-bar activity" style={{ width: `${activity}%` }}><span>{statPercentRu(activity)}</span></div><div className="coverage-bar revisit" style={{ width: `${revisit}%` }}><span>{statPercentRu(revisit)}</span></div></div></div>; })}</div>
+      <h3>Возвраты к тому же файлу</h3>
+      <div className="histogram">{data.sameFileRevisits.histogram.map((item) => <div className="histogram-column" key={item.label} title={`${item.label}: ${statPercentRu(item.percent)}`}><div className="histogram-value">{statPercentRu(item.percent)}</div><div className="histogram-track"><span style={{ height: `${Math.max(3, item.percent / maxHistogram * 100)}%` }} /></div><b>{item.label}</b></div>)}</div>
+      <p>Обычно агент возвращается к тому же файлу через {statDurationRu(p.p50)}; долгие перерывы — {statDurationRu(p.p95)}.</p>
+      <div className="percentile-table">{(["p50","p75","p90","p95","p99"] as const).map((key) => <div className="percentile-row" key={key}><b>{key.toUpperCase()}</b><span>Активность: {statDurationRu(ap[key])}</span><span>Файл: {statDurationRu(p[key])}</span></div>)}</div>
+      <p>{statNumberRu(data.sample.toolCalls)} действий инструментов. Посчитано {counted}.</p>
+    </details>
+  </>;
 }
-
 
 type Amount = { calls: number; subagentCalls: number; apiUsd: number; unpriced: boolean };
 type Branch = { session: string; parent?: string; models: Record<string, Amount> };

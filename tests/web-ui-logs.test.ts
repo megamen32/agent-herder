@@ -5,6 +5,7 @@ import {
   chipFields, filterEvents, formatLogTime, inferLevel, levelClass, lineToRow, logFacets, mergeEvents, messageTemplate,
   normalizeComponent, parseKeyValues, parseMessage, splitOutcome, readLogWindow, responseRows, sessionRefs, summarizePatterns, tailWindow, toEvent,
   LogsConsole, type LogFilter, type LogLevel, type LogRow,
+  humanLogText, warningSummary,
 } from "../src/web-ui/logs-console.js";
 
 const base: LogRow = { time: "2026-12-15T22:35:00+00:00", last_time: "2026-12-15T22:35:00+00:00", level: "info", priority: 6, pid: 7, target: "herder-http", unit: "agent-herder.service", message: "", count: 1 };
@@ -162,6 +163,14 @@ describe("filters, facets and summary", () => {
   it("windows the tail of a long list", () => {
     expect(tailWindow([1, 2, 3, 4], 2)).toEqual({ visible: [3, 4], hidden: 2 });
     expect(tailWindow([1], 5)).toEqual({ visible: [1], hidden: 0 });
+  });
+  it("summarizes warning volume and the most common warning in plain Russian", () => {
+    expect(warningSummary(events)).toBe("1 предупреждение");
+    expect(warningSummary([])).toBe("");
+  });
+  it("makes common event names readable without exposing their field payload", () => {
+    expect(humanLogText("end · session_messages · error")).toBe("сообщения чатов");
+    expect(humanLogText("session_status · completed")).toBe("статус чата · завершено");
   });
 });
 

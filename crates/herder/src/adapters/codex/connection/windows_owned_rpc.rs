@@ -81,6 +81,7 @@ impl CodexConnection {
         Ok(Self {
             instance_id:"owned-rpc-fixture".into(),code_home,child,
             outgoing:Some(outgoing),incoming,next_request_id:1,notifications:Vec::new(),
+            user_input: user_input::Inbox::new(),
         })
     }
 }

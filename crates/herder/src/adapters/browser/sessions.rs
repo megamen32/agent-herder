@@ -11,7 +11,7 @@ mod anchor_pause;
 pub(super) mod reread;
 mod observed;
 mod foreign_draft;
-pub(crate) use foreign_draft::notify_deepseek_notice;
+pub(crate) use foreign_draft::{notify_deepseek_notice, Producer};
 pub(super) mod completed;
 mod normalize;
 mod reservation; pub(in crate::adapters::browser) mod handoff;
@@ -145,6 +145,21 @@ fn writer_owns_route(writer_route: Option<&str>, remote: &str) -> bool {
     writer_route == Some(remote)
 }
 
+fn waiting_for_work(wait: &Value, remote: Option<&str>) -> bool {
+    wait["readsPaused"] != true || (wait["pendingWork"] == true && remote.is_some_and(|chat| wait["chat"] == chat))
+}
+
+#[test]
+fn only_the_chat_with_work_runs_during_an_account_pause() {
+    let mut wait = json!({"readsPaused":true,"chat":"active","pendingWork":true});
+    assert!(waiting_for_work(&wait, Some("active")));
+    assert!(!waiting_for_work(&wait, Some("finished")));
+    assert!(!waiting_for_work(&wait, None));
+    wait["pendingWork"] = json!(false);
+    assert!(!waiting_for_work(&wait, Some("active")));
+    assert!(waiting_for_work(&json!({"reason":"pace"}), Some("active")));
+}
+
 fn session(
     config: &Config,
     id: &str,
@@ -155,7 +170,7 @@ fn session(
     let wait = config.session_wait(remote.unwrap_or_default());
     let status = match activity {
         _ if wait.as_ref().is_some_and(|w| w["failed"] == true) => "failed",
-        _ if wait.is_some() => "running",
+        _ if wait.as_ref().is_some_and(|w| waiting_for_work(w, remote)) => "running",
         BrowserActivity::Idle => "idle",
         BrowserActivity::Busy => "running",
         BrowserActivity::Unknown => "unknown",

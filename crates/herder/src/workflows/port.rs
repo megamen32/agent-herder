@@ -230,10 +230,13 @@ impl ApplicationPort for WorkflowApplication {
                     question_id,
                     text,
                     ..
-                }) => Some(match self.answer_question(&run_id, &question_id, &text).await {
-                    Ok(job) => CallToolResult::structured(json!({"run": job})),
-                    Err(code) => Self::error(code),
-                }),
+                }) => {
+                    if let Err(error) = self.authorize_run_access(identity, &run_id) { return Some(error); }
+                    Some(match self.answer_question(&run_id, &question_id, &text).await {
+                        Ok(job) => CallToolResult::structured(json!({"run": job})),
+                        Err(code) => Self::error(code),
+                    })
+                },
                 catalog::Request::Workflow(catalog::Workflow::Cancel { run_id, .. }) => {
                     if let Err(error) = self.authorize_run_access(identity, &run_id) { return Some(error); }
                     match self.jobs.cancel(&run_id) {

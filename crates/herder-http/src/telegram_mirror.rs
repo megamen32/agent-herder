@@ -1,5 +1,6 @@
 //! One independent loop per topic; the poller only writes the durable inbox.
 mod api;
+mod groups;
 use crate::mailbox::Owners;
 use api::{Bot, NO_TOPIC};
 use herder::application::{coordination::channel::OUTCOME_UNKNOWN, session_mirror::*};
@@ -66,6 +67,10 @@ fn load(root: &Path) -> io::Result<Option<(Settings, String)>> {
 
 #[derive(Default, Serialize, Deserialize, Clone)]
 struct State {
+    #[serde(default)]
+    groups: Vec<groups::Group>,
+    #[serde(default)]
+    menus: Vec<groups::Menu>,
     bot: String,
     owner: i64,
     offset: i64,
@@ -111,6 +116,7 @@ impl Store {
     }
     fn update(&self, t: &Topic) -> io::Result<()> {
         self.save(|s| {
+            if !t.place.private && !s.topics.iter().any(|v| v.session_ref == t.session_ref && v.place == t.place) { return; }
             s.topics.retain(|x| x.session_ref != t.session_ref);
             s.topics.push(t.clone());
         })
@@ -133,6 +139,8 @@ pub fn spawn(owners: Owners) {
             async move {
                 if tool == "deliver_message" {
                     owners.deliver(args).await
+                } else if tool == "session_create" {
+                    owners.create_child(args).await
                 } else {
                     owners
                         .read(
@@ -214,19 +222,21 @@ where
                 .sessions
                 .iter()
                 .map(|x| worker(&bot, &store, settings, x, &call));
-            tokio::select! {v=poll(&bot,&store,settings)=>v,v=futures_util::future::try_join_all(jobs)=>v.map(drop)}
+            tokio::select! {v=poll(&bot,&store,settings,&call)=>v,v=groups::workers(&bot,&store,settings,&call)=>v,v=futures_util::future::try_join_all(jobs)=>v.map(drop)}
         };
         tokio::select! {new=watch=>active=new,_=work=>{herder::qlog!("telegram mirror: worker stopped");sleep(Duration::from_secs(5)).await;}}
     }
 }
 
-async fn poll(bot: &Bot, store: &Store, s: &Settings) -> io::Result<()> {
+async fn poll<F,R>(bot: &Bot, store: &Store, s: &Settings, call:&F) -> io::Result<()>
+where F:Fn(&'static str,Value)->R,R:Future<Output=Result<Value,String>> {
+    let mut username = None;
     loop {
         let offset = store.get().received;
         let Ok(updates) = bot
             .call(
                 "getUpdates",
-                json!({"offset":offset,"timeout":50,"allowed_updates":["message"]}),
+                json!({"offset":offset,"timeout":50,"allowed_updates":["message","callback_query","my_chat_member"]}),
             )
             .await
         else {
@@ -247,7 +257,9 @@ async fn poll(bot: &Bot, store: &Store, s: &Settings) -> io::Result<()> {
                 private: m["chat"]["type"] == "private",
             };
             let mut pending = None;
-            if allowed(place, m["from"]["id"].as_i64().unwrap_or_default(), s.owner)
+            if !place.private {
+                pending = groups::handle(bot,store,s,call,u,&mut username).await?;
+            } else if allowed(place, m, s.owner, Access::Closed)
                 && m["message_id"].is_i64()
                 && m["forum_topic_created"].is_null()
             {
@@ -310,7 +322,9 @@ where
 {
     let key = &x.session_ref;
     let mut t = match store.topic(key) {
-        Some(t) => t,
+        Some(t) if t.place.private == s.sessions.contains(x) => t,
+        Some(_) => return Ok(()),
+        None if !s.sessions.contains(x) => return Ok(()),
         None => {
             let place = open_topic(bot, s, x).await;
             let t = Topic { session_ref: key.clone(), place, ..Default::default() };
@@ -327,7 +341,7 @@ where
         {
             let m = &p.message;
             let id = m["message_id"].as_i64().unwrap();
-            let body = message(&t, m);
+            let body = if t.place.private {message(&t,m)} else {groups::body(&t,m)};
             let outcome = if p.started {
                 Err(OUTCOME_UNKNOWN.to_owned())
             } else {
@@ -384,7 +398,7 @@ where
             store.save(|st| {
                 st.pending.retain(|item| item.id != p.id);
                 st.offset = st.pending.first().map_or(st.received, |p| p.id);
-                if let Some(topic) = st.topics.iter_mut().find(|v| v.session_ref == *key) {
+                if let Some(topic) = st.topics.iter_mut().find(|v| v.session_ref == *key && v.place == t.place) {
                     *topic = t.clone();
                 }
             })?;
@@ -411,14 +425,29 @@ where
                 };
                 before = newest(page);
                 for (id, text) in rows {
+                    if !t.place.private && let Some(row) = page["messages"].as_array().and_then(|a| a.iter().find(|r| r["id"] == id && r["role"] == "user")) {
+                        recognise(&mut t,&id,row["text"].as_str().unwrap_or_default());
+                        // A skipped mail letter between a question and its answer changes nothing.
+                        if !text.is_empty() || t.pairs.iter().any(|p| p.native.as_ref() == Some(&id)) {
+                            t.reply_to = t.pairs.iter().find(|p| p.native.as_ref() == Some(&id)).map(|p| p.telegram).filter(|id| *id > 0);
+                        }
+                        t.last=Some(id);
+                        store.update(&t)?;
+                        continue;
+                    }
                     if text.is_empty() {
                         let row = page["messages"].as_array().and_then(|a| a.iter().find(|r| r["id"] == id));
                         if let Some(text) = row.and_then(|row| row["text"].as_str()) {
                             recognise(&mut t, &id, text);
                         }
                     } else {
-                        let ids = match bot.send(t.place, &text).await {
+                        let ids = match bot.reply(t.place, &text,t.reply_to).await {
                             Ok(ids) => ids,
+                            Err(code @ (403 | NO_TOPIC)) if !t.place.private => {
+                                let here = t.place;
+                                groups::pause(store, |p| p == here || (code == 403 && p.chat == here.chat), true)?;
+                                return Ok(());
+                            }
                             Err(NO_TOPIC) => {
                                 t.place = open_topic(bot, s, x).await;
                                 store.update(&t)?;

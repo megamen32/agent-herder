@@ -31,6 +31,7 @@ mod status;
 mod submit;
 pub use submit::{declared_capabilities, turn_input};
 mod threads;
+mod user_input;
 mod types;
 
 #[path = "settings.rs"]

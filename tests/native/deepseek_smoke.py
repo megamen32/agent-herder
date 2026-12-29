@@ -7,6 +7,7 @@ button of the page, which is the BezHands bridge's. Nothing told that an answer 
 import json
 import sys
 import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
 
@@ -14,6 +15,7 @@ from ahap_opencode_stand import RpcProcess, rpc_tool
 from bezbrowser_smoke import mutate, tool, transcript
 from browser_adapter_smoke import check, exact, owner_task
 from chatgpt_draft_smoke import main
+from chatgpt_chain_stand import Herder, FakeOpenCode, ThreadingHTTPServer
 from stand import World, base_env, bridge_config, owner_profiles, wait_for
 
 INSTANCE = "deepseek-maha-srv"
@@ -32,17 +34,21 @@ def status(rpc, session):
     return tool(rpc, "session_status", session_ref=session).get("status")
 
 
-def start(bins, home, world, config, env):
-    profile = owner_profiles(bins, home, world, config, env, harness="deepseek", instance=INSTANCE)["deepseek"]
-    return profile, RpcProcess(bins["herder_native_stdio"], profile, env)
-
-
-def notice_sink(stack, home):
+def notice_sink(stack, home, env):
     received = []
+    attempts = []
 
     class Sink(BaseHTTPRequestHandler):
         def do_POST(self):
-            received.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            if self.path != '/v1/human-requests' or self.headers.get('Authorization') != 'Bearer fixture' or body['project'] != 'fixture':
+                self.send_error(400)
+                return
+            attempts.append((body['request_id'], time.monotonic()))
+            if len(attempts) == 2:
+                self.send_error(503)
+                return
+            received.append(body)
             self.send_response(200)
             self.end_headers()
 
@@ -50,12 +56,12 @@ def notice_sink(stack, home):
     stack.callback(server.server_close)
     Thread(target=server.serve_forever, daemon=True).start()
     stack.callback(server.shutdown)
-    config = home / '.config/ask-human/env'
+    config = home / '.config/agent-herder/herder.env'
     config.parent.mkdir(parents=True, exist_ok=True)
-    config.write_text(f'ASK_HUMAN_URL=http://127.0.0.1:{server.server_port}/v1/human-requests\n'
-                      'NOTIFY_CENTER_PROJECT=fixture\nNOTIFY_CENTER_TOKEN=fixture\n')
+    config.write_text(f'NOTIFY_CENTER_EVENT_URL=http://127.0.0.1:{server.server_port}/v1/events\n')
+    env.update(ASK_HUMAN_ENV_FILE=str(config), NOTIFY_CENTER_PROJECT='fixture', NOTIFY_CENTER_TOKEN='fixture')
     config.chmod(0o600)
-    return received
+    return received, attempts
 
 
 def run(stack, bins, root):
@@ -64,11 +70,34 @@ def run(stack, bins, root):
     home = root / "home"
     home.mkdir(mode=0o700)
     env = base_env(home)
-    notices = notice_sink(stack, home)
-    limits = home / '.local/state/agent-herder/deepseek-pace.json'
-    limits.parent.mkdir(parents=True, exist_ok=True)
-    limits.write_text(json.dumps(dict(minute=40, hour=100)))
-    profile, rpc = start(bins, home, world, bridge_config(root, world), env)
+    notices, attempts = notice_sink(stack, home, env)
+    runner = root / 'runner'
+    runner.mkdir(mode=0o700)
+    config = bridge_config(root, world)
+    # The settings server and stdio owner share only the core HOME, with independent databases.
+    fake = ThreadingHTTPServer(('127.0.0.1', 0), FakeOpenCode)
+    fake.daemon_threads = True
+    stack.callback(fake.server_close)
+    Thread(target=fake.serve_forever, daemon=True).start()
+    stack.callback(fake.shutdown)
+    profiles = owner_profiles(bins, home, world, config, env, f'http://127.0.0.1:{fake.server_port}')
+    http = Herder(bins['herder_native_stdio'].with_name('herder-http'), {'opencode': profiles['opencode']}, env, home, root / 'http.log')
+    stack.callback(http.close)
+    def save(minute):
+        limits = dict(minute=minute, hour=100)
+        origin = f'http://{http.address}'
+        req = urllib.request.Request(f'{origin}/api/settings/deepseek-pace', json.dumps(limits).encode(),
+                                     {'Content-Type': 'application/json', 'Origin': origin}, method='PUT')
+        with urllib.request.urlopen(req, timeout=10) as response:
+            exact(json.load(response), limits, 'saved pace')
+    state = '.local/state/agent-herder'
+    mailbox = 'channels/topics/agent-herder.jsonl'
+    def letters(count):
+        exact(len((home / state / mailbox).read_text().splitlines()), count, 'one core letter per pause')
+        check(not (runner / state / mailbox).exists(), 'runner never posts mail')
+    save(40)
+    profile = owner_profiles(bins, runner, world, config, env, harness='deepseek', instance=INSTANCE)['deepseek']
+    rpc = RpcProcess(bins['herder_native_stdio'], profile, env)
     stack.callback(rpc.close)
     # Live 25.12 after a reboot: herder started while Chrome was still closed and DeepSeek never came back.
     world.flag("offline")
@@ -155,14 +184,31 @@ def run(stack, bins, root):
         paused = mutate(rpc, 'session_create', {'instance_ref': INSTANCE, 'request_key': flag,
             'prompt': '@mcp Проверка паузы'})['create']['session_ref']
         sent = len(world.rows('send'))
+        topic = home / state / mailbox
+        if n == 1:
+            topic.mkdir(parents=True)  # a directory where the mailbox needs a file
         world.flag(flag)
-        exact(wait_for(lambda: len(notices) == n, 20), True, 'one owner request')
+        exact(wait_for(lambda: len(notices) == n, 55), True, 'one owner request even with mailbox down')
+        if n == 1:
+            topic.rmdir()
+            exact(wait_for(lambda: topic.is_file() and bool(topic.read_text()), 45), True, 'mailbox recovers independently')
+        else:
+            exact(len(attempts), 3, 'only the failed request retried')
+            exact(attempts[1][0], attempts[2][0], 'stable request key')
+            check(attempts[2][1] - attempts[1][1] >= 29.9, 'no hot retry')
+        message = notices[-1]['message']
+        check('DeepSeek приостановлен' in message and 'https://chat.deepseek.com' in message and 'Chrome на stand' in message, message)
+        check(('капчу' if n == 1 else 'войдите') in message, message)
+        letters(n)
+        exact(status(rpc, session), 'idle', 'finished sibling keeps its status')
+        exact(status(rpc, paused), 'running', 'paused work is still running')
         started = time.monotonic()
         tool(rpc, 'session_list', instance_ref=INSTANCE)
         tool(rpc, 'session_messages', session_ref=session)
         check(time.monotonic() - started < 5, 'sibling reads remain available')
         for method in ('session_status', 'session_messages'):
             wait = tool(rpc, method, session_ref=paused)['wait']
+            check(wait['url'] in message and wait['hostId'] == 'stand', f'{method}: {wait} vs {message}')
             exact(wait['reason'], 'captcha' if flag == 'captcha' else 'sign_in', 'owner wait reason')
             check(wait['since'] > 0 and wait['until'] is None, 'until owner clears the page')
         exact(wait_for(lambda: len(world.rows('call')) > 2+n, 8), False, 'no press during owner wait')
@@ -178,32 +224,38 @@ def run(stack, bins, root):
     many = mutate(rpc, 'session_create', {'instance_ref': INSTANCE, 'request_key': 'many',
         'prompt': '@mcp Пятнадцать'})['create']['session_ref']
     world.flag('slow', on=False)
-    limits.write_text(json.dumps(dict(minute=1, hour=100)))
-    exact(wait_for(lambda: any('pace' in p.read_text() for p in limits.parent.glob('deepseek-*.wait')), 25), True, 'lower limit takes effect')
+    save(1)
+    exact(wait_for(lambda: any('pace' in p.read_text() for p in (runner / state).glob('deepseek-*.wait')), 25), True, 'lower limit takes effect')
     world.flag('rate-four')
-    limits.write_text(json.dumps(dict(minute=4, hour=100)))
+    save(4)
     exact(wait_for(lambda: texts(rpc, many)[-1:] == ['Нашёл: server-100.'], 320), True, 'paced answer')
     exact(len(world.rows('call')), 20, 'fifteen calls')
     exact(world.rows('over-rate'), [], 'no rate refusals')
 
     world.flag('rate-four', on=False)
-    limits.write_text(json.dumps(dict(minute=40, hour=100)))
+    save(40)
     world.flag('slow')
     mutate(rpc, 'session_create', {'instance_ref': INSTANCE, 'request_key': 'restart-pause',
         'prompt': '@mcp Пауза перед перезапуском'})
     world.flag('captcha')
     exact(wait_for(lambda: len(notices) == 3, 20), True, 'captcha before restart')
+    exact(len({notice['request_id'] for notice in notices}), 3, 'each distinct wait has its own request')
+    letters(3)
     rpc.close()
     world.ask({'only': [0]})
     again = RpcProcess(bins["herder_native_stdio"], profile, env)
     stack.callback(again.close)
     again.preflight()
+    tool(again, 'session_list', instance_ref=INSTANCE)
+    exact(wait_for(lambda: len(notices) > 3, 3), False, 'restart while still paused')
+    letters(3)
     world.flag('captcha', on=False)
     world.flag('slow', on=False)
     resumed = mutate(again, 'session_create', {'instance_ref': INSTANCE, 'request_key': 'after-pause',
         'prompt': 'Продолжай.'})['create']['session_ref']
     exact(wait_for(lambda: texts(again, resumed)[-1:] == ['Ответ: Продолжай.'], 30), True, 'new tab recovered')
     exact(len(notices), 3, 'restart did not repeat the notice')
+    letters(3)
     exact(wait_for(lambda: texts(again, session)[:len(asked)] == asked, 30), True, "the chat is read after a restart")
     exact(world.rows("unexpected"), [], "herder makes no request of its own")
     return {"turns": 4}

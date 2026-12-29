@@ -39,7 +39,7 @@ import {
   type ModelVerdict,
 } from "./model-status.js";
 import { machineName } from "./fleet/machine-labels.js";
-import { ProjectModelPriorities, chatCountLabel, projectHasOwnRules, projectParallelValue, resetProjectRules, updateProjectParallel, useProjectParallelSettings, type CommonProjectRules } from "./project-model-priorities.js";
+import { ProjectModelPriorities, commonRulesText, projectRowSub, projectRows, projectsLoadNotice, type ChatFolderFact, chatCountLabel, projectHasOwnRules, projectParallelValue, resetProjectRules, updateProjectParallel, useProjectParallelSettings, type CommonProjectRules } from "./project-model-priorities.js";
 export { chatCountLabel, projectHasOwnRules, projectParallelValue, resetProjectRules, updateProjectParallel, type CommonProjectRules } from "./project-model-priorities.js";
 export { BLOCKED_MODEL_ACTION, hasRestrictedProviderToken } from "./model-status.js";
 export { RESTRICTED_PROJECT_ROOTS } from "./model-status.js";
@@ -519,8 +519,8 @@ function nodeShortName(node: ProjectNodeState): string {
  * project (worktrees, caches, temporary worktrees) are not project folders, so
  * they are not offered.
  */
-export function useKnownProjectPaths() {
-  const [paths, setPaths] = React.useState<string[]>([]);
+export function useKnownProjectPaths(): ChatFolderFact[] {
+  const [chats, setChats] = React.useState<ChatFolderFact[]>([]);
   React.useEffect(() => {
     let cancelled = false;
     void (async () => {
@@ -529,21 +529,18 @@ export function useKnownProjectPaths() {
         // always asks for a bounded part of it.
         const response = await fetch("/api/sessions?quick=1&limit=100");
         if (!response.ok) throw new Error("sessions unavailable");
-        const result = await response.json() as { sessions?: Array<{ cwd?: string }> };
+        const result = await response.json() as { sessions?: Array<{ cwd?: string; lastActivityAt?: string | number }> };
         if (cancelled) return;
-        const directories = (result.sessions ?? [])
-          .map((session) => session.cwd)
-          .filter((cwd): cwd is string => typeof cwd === "string" && cwd.trim().length > 0)
-          .map((cwd) => cwd.trim().replace(/\/+$/, ""));
-        const real = filterKnownProjectPaths([...new Set(directories)]);
-        setPaths(real.sort((left, right) => left.localeCompare(right)));
+        setChats((result.sessions ?? [])
+          .filter((session) => typeof session.cwd === "string" && isRealProjectPath(session.cwd))
+          .map((session) => ({ cwd: normalizePath(session.cwd as string), lastActivity: typeof session.lastActivityAt === "number" ? new Date(session.lastActivityAt).toISOString() : session.lastActivityAt ?? "" })));
       } catch {
-        if (!cancelled) setPaths([]);
+        if (!cancelled) setChats([]);
       }
     })();
     return () => { cancelled = true; };
   }, []);
-  return paths;
+  return chats;
 }
 
 /**
@@ -870,15 +867,13 @@ function ProjectModelList({
  * captions are short on purpose: they sit next to the field they name.
  */
 export const MODEL_CONCEPT_CAPTIONS = {
-  route: "Модель маршрута — что велено этой среде",
-  common: "Общая модель среды — что едет, если проект не задал свою",
   allowed: "Разрешённые модели — что проект может запускать",
   denied: "Запрещённые модели — что проект не может запускать никогда",
-  effective: "Эффективная модель — что поедет на самом деле",
+  effective: "Итоговая модель — что заработает на самом деле",
 } as const;
 
 /** How the five words about a model follow each other, in one sentence. */
-export const MODEL_CONCEPT_RELATION = "Модель маршрута (или общая модель среды, если её нет) проходит через списки «Разрешённые модели» и «Запрещённые модели» — и то, что осталось, едет как эффективная модель.";
+export const MODEL_CONCEPT_RELATION = "Модель проекта (или общая модель среды, если своей нет) проходит через списки «Разрешённые модели» и «Запрещённые модели» — то, что осталось, и есть итоговая модель.";
 
 export function ProjectModelPolicyEditor({
   project,
@@ -931,16 +926,8 @@ export function ProjectModelPolicyEditor({
   };
 
   return <fieldset className="projects-fieldset" id={`projects-models-${project}`} disabled={disabled}>
-    <legend>Модели проекта</legend>
-    <div className="projects-legend" aria-label="Как читать правила моделей">
-      <p className="projects-legend-relation"><strong>Как связаны эти пять слов о модели.</strong> {MODEL_CONCEPT_RELATION}</p>
-      <p><strong>«Разрешённые модели»</strong> — фильтр проекта: какие модели проект вообще может запускать. Пустой список — без ограничений. Шаблон с «*» в конце, например <code>minimax-*</code>, разрешает всё с таким началом; <code>*</code> разрешает всё.</p>
-      <p><strong>«Запрещённые модели»</strong> — что проект не может запускать никогда. Запрет сильнее разрешения.</p>
-      <p><strong>Откуда берётся модель.</strong> Сначала модель маршрута проекта, иначе общая модель среды для этой среды.</p>
-      <p><strong>Доступность модели — свойство среды.</strong> Панель показывает, подтверждает ли среда этот id, и больше ничего о нём не выдумывает.</p>
-      <p><strong>Одно и то же бывает двумя написаниями.</strong> Модель может называться маршрутом и полным id каталога — это одна и та же модель. Пишите маршрут: его понимают политика и BezHarness.</p>
-      <p><strong>Как убрать блок.</strong> В карточке блока написано, что заблокировано и почему. Нажмите «Поставить рабочую модель» — панель запишет id, который среда подтверждает.</p>
-    </div>
+    <legend>Списки моделей</legend>
+    <p className="hint">{MODEL_CONCEPT_RELATION}</p>
     <ProjectModelList project={project} route={route} field="allowedModels" title="Разрешённые модели"
       caption={MODEL_CONCEPT_CAPTIONS.allowed}
       hint="Что может запускаться в проекте. Пустой список разрешённых — без ограничений: работает общая модель среды. Шаблон «*» разрешает всё, например minimax-*."
@@ -951,11 +938,11 @@ export function ProjectModelPolicyEditor({
       suggestions={suggestions} knownIds={knownIds} statusOf={statusOf} disabled={disabled} onChange={onChange} />
     <ProjectModelPriorities project={project} route={route} policy={policy} catalog={catalog}
       disabled={disabled} onChange={onChange} />
-    {conflicts.length > 0 && <p className="autopilot-error" role="alert">{`Модель «${conflicts[0]}» указана и как разрешённая, и как запрещённая. Уберите её из одного из списков, иначе политика не сохранится.`}</p>}
+    {conflicts.length > 0 && <p className="autopilot-error" role="alert">{`Модель «${conflicts[0]}» указана и как разрешённая, и как запрещённая. Уберите её из одного из списков, иначе правила не сохранятся.`}</p>}
     <div className="projects-field">
-      <span className="projects-field-label">Эффективная модель по средам маршрута</span>
+      <span className="projects-field-label">Итоговая модель по средам</span>
       <p className="projects-concept-caption">{MODEL_CONCEPT_CAPTIONS.effective}</p>
-      <ul className="projects-model-list" aria-label={`Эффективная модель по средам маршрута проекта ${project}`}>
+      <ul className="projects-model-list" aria-label={`Итоговая модель по средам проекта ${project}`}>
         {route.harnesses.map((harness) => {
           const effective = route.models?.[harness] ?? policy.models[harness] ?? "";
           const leaf = effective ? leafVerdicts?.[effective] : undefined;
@@ -1026,9 +1013,9 @@ export function ProjectModelPolicyEditor({
               <button type="button" aria-label={`Добавить выбранную модель ${effective} в разрешённые для проекта ${project}`}
                 disabled={disabled} onClick={() => {
                   onChange(updateProjectRouteModelList(route, "allowedModels", effective));
-                  setAllowSelectedNotice(`В разрешённые модели проекта добавлен точный id ${effective}. Выбранный маршрут не изменён.`);
+                  setAllowSelectedNotice(`В разрешённые модели проекта добавлен точный id ${effective}. Выбранная модель не изменена.`);
                 }}>Разрешить выбранную модель</button>
-              <small>Это меняет только список разрешённых моделей проекта. Неподтверждённый маршрут по-прежнему требует отдельной проверки.</small>
+              <small>Это меняет только список разрешённых моделей проекта. Неподтверждённая модель по-прежнему требует отдельной проверки.</small>
             </span>}
             {working && working !== effective && (!restricted || leafVerdicts !== undefined) && <span className="projects-model-actions">
               <button type="button" aria-label={`Поставить рабочую модель ${working} для среды ${labelFor(harness, runtimes)} в проекте ${project}`}
@@ -1036,7 +1023,7 @@ export function ProjectModelPolicyEditor({
             </span>}
           </li>;
         })}
-        {route.harnesses.length === 0 && <li className="projects-model-empty" aria-hidden="true">В маршруте нет ни одной среды.</li>}
+        {route.harnesses.length === 0 && <li className="projects-model-empty" aria-hidden="true">Не включено ни одной среды.</li>}
       </ul>
       {allowSelectedNotice && <p className="projects-model-notice" role="status">{allowSelectedNotice}</p>}
     </div>
@@ -1045,201 +1032,119 @@ export function ProjectModelPolicyEditor({
 
 /* ---------- Карточка проекта ---------- */
 
-/** One project route: the ordered harnesses, the model of each and the card ids. */
+/** One project: a row that opens its environments, models and limit. */
 export function ProjectRoutesEditor({
   project,
+  name,
+  sub,
+  own,
+  hasRule,
   route,
   policy,
   runtimes,
   modelOptions,
+  available,
   checks,
   leafVerdicts,
-  entry,
-  state,
-  fleet,
+  blocked,
   open,
   onOpenChange,
-  onRefresh,
-  refreshing,
-  refreshedAt,
   disabled,
   onChange,
   onParallelChange,
   parallel,
   parallelSaving,
-  hasOwnParallel,
   commonRoute,
   onReset,
   onRemove,
 }: {
   project: string;
+  name: string;
+  /** The muted line: chats and the last activity. */
+  sub: string;
+  /** True when the project differs from the common rules. */
+  own: boolean;
+  /** True when the project has a saved rule of its own. */
+  hasRule: boolean;
   route: ProjectLaunchRoute;
   policy: LaunchPolicy;
   runtimes: LaunchRuntimeOption[];
   modelOptions: Record<string, string[]>;
+  /** The environments the common rules allow. */
+  available: string[];
   checks?: ModelRouteCheck[];
-  /** The verdict of the server about the routes of this project. */
   leafVerdicts?: Record<string, LeafVerdictEntry>;
-  entry?: ProjectEntry;
-  state?: ProjectStateView;
-  /** How fresh the knowledge of the fleet is, for the cells that wait for it. */
-  fleet?: FleetRowState;
+  blocked?: React.ReactNode;
   open: boolean;
   onOpenChange: (next: boolean) => void;
-  /** Re-read the state of the nodes and answer with the moment of the answer. */
-  onRefresh: () => void;
-  /** True while the panel is asking the nodes right now. */
-  refreshing?: boolean;
-  /** The moment of the last answer of the fleet. */
-  refreshedAt?: string;
   disabled?: boolean;
   onChange: (next: ProjectLaunchRoute) => void;
   onParallelChange: (parallel?: number) => void;
   parallel: number;
   parallelSaving?: boolean;
-  hasOwnParallel?: boolean;
   commonRoute: CommonProjectRules;
   onReset: () => void;
   onRemove: () => void;
 }) {
-  const [menuOpen, setMenuOpen] = React.useState(false);
-  const allowed = policy.allowedHarnesses;
-  const available = allowed.length > 0
-    ? allowed
-    : [...new Set([...runtimes.map(({ id }) => id), ...route.harnesses])];
-  const addable = available.filter((harness) => !route.harnesses.includes(harness));
-  const name = entry?.name ?? projectName(project, route);
-  const aliases = entry?.aliases ?? (route.aliases ?? []).filter(Boolean);
-  // The counter of the card comes from the rule of the project and from
-  // nothing else, so it says the truth and does not jump between two loads.
-  const counts = projectRuleCounts(route);
-  const hasOwnRules = projectHasOwnRules(route, commonRoute) || Boolean(hasOwnParallel);
-  const machine = entry?.hostLabel
-    || (fleet?.hosts === "loading" ? "обновляю…" : "Машина неизвестна");
-  const freshness = entry?.lastActivity
-    ? relativeTime(entry.lastActivity)
-    : fleet?.sessions === "loading" ? "обновляю…" : "время неизвестно";
-  const moment = refreshMomentLabel(refreshedAt ?? "");
-  return <details className="projects-card" open={open} onToggle={(event) => onOpenChange(event.currentTarget.open)}>
-    <summary className="projects-card-summary" title="Нажмите на шапку, чтобы раскрыть или свернуть карточку">
-      <span className="projects-card-chevron" aria-hidden="true">{open ? "▾" : "▸"}</span>
-      <span className="projects-card-name">{name}</span>
-      {aliases.slice(1).map((alias) => <span className="projects-alias-chip" key={alias}>{alias}</span>)}
-      <span className={`projects-machine-chip${entry?.hostId ? "" : " projects-machine-chip-unknown"}`}>
-        <span aria-hidden="true">▣</span> {machine}
-      </span>
-      <span className="projects-card-counts"
-        title="Счётчик из правила проекта: столько сред в маршруте и столько записей в списках «Разрешённые модели» и «Запрещённые модели».">
-        {projectCountsLabel(counts)}
-      </span>
-      {state && <span className={`projects-state projects-state-${state.tone}`}>
-        <span aria-hidden="true">{state.icon}</span> {state.label}
-      </span>}
-      <span className="projects-card-refresh">
-        <button type="button" className="quiet-button projects-refresh-button"
-          aria-label={`Обновить состояние проекта ${project}`}
-          disabled={Boolean(refreshing)}
-          onClick={(event) => { event.preventDefault(); event.stopPropagation(); onRefresh(); }}>
-          {refreshing ? "Обновляю…" : "Обновить состояние"}
-        </button>
-        {moment && <small className="projects-card-refreshed" role="status">{moment}</small>}
-      </span>
-      <time className="projects-card-time" dateTime={entry?.lastActivity || undefined} title={absoluteTime(entry?.lastActivity ?? "")}>
-        {freshness}
-      </time>
+  const environments = [...route.harnesses, ...available.filter((harness) => !route.harnesses.includes(harness))];
+  return <details className="projects-row" open={open} onToggle={(event) => onOpenChange(event.currentTarget.open)}>
+    <summary>
+      <span className="projects-row-text"><strong>{name}</strong><span className="row-sub">{sub}</span></span>
+      {own && <span className="projects-own">свои правила</span>}
     </summary>
-    <div className="projects-card-tools">
-      <button type="button" className="projects-card-menu-button" aria-label={`Действия с маршрутом проекта ${project}`}
-        aria-expanded={menuOpen} onClick={() => setMenuOpen((value) => !value)}>⋯</button>
-      {menuOpen && <div className="projects-card-menu" role="menu">
-        <button type="button" role="menuitem" disabled={disabled}
-          onClick={() => { setMenuOpen(false); onRemove(); }}>Удалить маршрут</button>
-      </div>}
-    </div>
-    {open && <div className="projects-card-body">
-      <details className="projects-card-details">
-        <summary>Подробности</summary>
-        <code>{project}</code>
-        {aliases.length > 0 && <span>Карточки: {aliases.join(", ")}</span>}
-        <label>Одновременно дел<input aria-label={"Одновременно дел: " + project} type="number" min="1" step="1" defaultValue={parallel}
-          disabled={disabled || parallelSaving} onBlur={event => {
+    {open && <div className="projects-row-body">
+      {blocked}
+      <fieldset className="projects-group" disabled={disabled} aria-label={`Среды проекта ${name}`}>
+        {environments.map((harness) => {
+          const on = route.harnesses.includes(harness);
+          const index = route.harnesses.indexOf(harness);
+          const label = labelFor(harness, runtimes);
+          return <div className="projects-env" key={harness}>
+            <label className="projects-env-name">
+              <input type="checkbox" role="switch" className="switch" checked={on} aria-label={`${label} в проекте ${name}`}
+                onChange={() => onChange(on ? removeProjectRouteHarness(route, harness) : { ...route, harnesses: [...route.harnesses, harness] })} />
+              <strong>{label}</strong>
+            </label>
+            {on && <input id={routeInputId(project, harness)} type="text" maxLength={256} list={`${routeInputId(project, harness)}-models`}
+              value={route.models?.[harness] ?? ""} placeholder={policy.models[harness] ? `как в общих правилах: ${policy.models[harness]}` : "Укажите модель"}
+              aria-label={`Модель ${label} для проекта ${name}`}
+              onChange={(event) => onChange(updateProjectRouteModel(route, harness, event.target.value))} />}
+            <datalist id={`${routeInputId(project, harness)}-models`}>{(modelOptions[harness] ?? []).map((model) => <option value={model} key={model}>{modelRouteTitle(model)}</option>)}</datalist>
+            {on && route.harnesses.length > 1 && <span className="projects-env-order">
+              <button type="button" aria-label={`${label} раньше`} disabled={index === 0}
+                onClick={() => onChange(moveProjectRouteHarness(route, harness, -1))}>↑</button>
+              <button type="button" aria-label={`${label} позже`} disabled={index === route.harnesses.length - 1}
+                onClick={() => onChange(moveProjectRouteHarness(route, harness, 1))}>↓</button>
+            </span>}
+          </div>;
+        })}
+        {route.harnesses.length === 0 && <p className="hint" role="status">Включите хотя бы одну среду, иначе изменения не сохранятся.</p>}
+      </fieldset>
+      <label className="field projects-parallel">Сколько дел одновременно
+        <input aria-label={`Сколько дел одновременно: ${name}`} type="number" min="1" step="1" defaultValue={parallel}
+          disabled={disabled || parallelSaving} onBlur={(event) => {
             const value = event.currentTarget.valueAsNumber;
             if (Number.isInteger(value) && value >= 1 && value !== parallel) onParallelChange(value);
             event.currentTarget.value = String(value >= 1 ? value : parallel);
-          }} /></label>
-      </details>
-      {hasOwnRules && <button type="button" className="quiet-button projects-reset-button"
-        disabled={disabled} onClick={onReset}>Вернуть общие правила</button>}
-      {state && <p className={`projects-state-line projects-state-${state.tone}`}>
-        <span aria-hidden="true">{state.icon}</span>
-        <strong>{state.label}:</strong> {state.detail}
-      </p>}
-      <fieldset className="projects-fieldset" disabled={disabled}>
-        <legend>Порядок сред</legend>
-        {route.harnesses.length === 0
-          ? <p className="projects-help" role="status">В маршруте нет ни одной среды. Добавьте хотя бы одну, иначе маршрут не сохранится.</p>
-          : <ol className="projects-order" aria-label={`Порядок сред для проекта ${project}`}>
-            {route.harnesses.map((harness, index) => <li className="projects-order-item" key={harness}>
-              <input className="projects-rule-switch" type="checkbox" role="switch" checked
-                aria-label="Включить среду проекта"
-                disabled={disabled} onChange={() => onChange(removeProjectRouteHarness(route, harness))} />
-              <span className="projects-order-name">
-                <strong>{index + 1}. {labelFor(harness, runtimes)}</strong>
-                <small aria-hidden="true">{route.models?.[harness] ?? policy.models[harness] ?? "модель не задана"}</small>
-              </span>
-              <span className="projects-order-actions">
-                <button type="button" aria-label={`Поднять ${labelFor(harness, runtimes)} выше в маршруте ${project}`} disabled={index === 0}
-                  onClick={() => onChange(moveProjectRouteHarness(route, harness, -1))}>↑</button>
-                <button type="button" aria-label={`Опустить ${labelFor(harness, runtimes)} ниже в маршруте ${project}`} disabled={index === route.harnesses.length - 1}
-                  onClick={() => onChange(moveProjectRouteHarness(route, harness, 1))}>↓</button>
-                <button type="button" aria-label={`Убрать ${labelFor(harness, runtimes)} из маршрута ${project}`}
-                  onClick={() => onChange(removeProjectRouteHarness(route, harness))}>Убрать</button>
-              </span>
-            </li>)}
-          </ol>}
-        <div className="projects-field">
-          <label htmlFor={`projects-add-harness-${project}`}>Добавить среду в маршрут</label>
-          <select id={`projects-add-harness-${project}`} value="" aria-label={`Добавить среду в маршрут проекта ${project}`}
-            onChange={(event) => {
-              const harness = event.target.value;
-              if (!harness) return;
-              onChange({ ...route, harnesses: [...route.harnesses, harness] });
-            }}>
-            <option value="">Выберите среду</option>
-            {addable.map((harness) => <option value={harness} key={harness}>{labelFor(harness, runtimes)}</option>)}
-          </select>
-          <small className="projects-help">В маршрут можно добавить только среду из общего списка разрешённых.</small>
-        </div>
-      </fieldset>
-      <fieldset className="projects-fieldset" disabled={disabled}>
-        <legend>Модель маршрута</legend>
-        <p className="projects-concept-caption">{MODEL_CONCEPT_CAPTIONS.route}</p>
-        <p className="projects-help">Укажите модель, которую BezHarness отдаст этой среде для этого проекта. Например, <code>omniroute/minimax-combo-m3.1</code> для OpenCode. Пустое поле берёт общую модель среды.</p>
-        {route.harnesses.map((harness) => <div className="projects-field" key={`${project}-${harness}`}>
-          <label htmlFor={routeInputId(project, harness)}>Модель · {labelFor(harness, runtimes)}</label>
-          <input id={routeInputId(project, harness)} type="text" maxLength={256} list={routeInputId(project, harness)}
-            value={route.models?.[harness] ?? ""} placeholder={policy.models[harness] ?? "Укажите модель"}
-            aria-label={`Модель маршрута для ${project} и среды ${labelFor(harness, runtimes)}`}
-            onChange={(event) => onChange(updateProjectRouteModel(route, harness, event.target.value))} />
-          <datalist id={routeInputId(project, harness)}>{(modelOptions[harness] ?? []).map((model) => <option value={model} key={model}>{modelRouteTitle(model)}</option>)}</datalist>
-          <small className="projects-help">Пустое поле использует общую модель среды {labelFor(harness, runtimes)}: {policy.models[harness] || "не задана"}.</small>
-        </div>)}
-      </fieldset>
-      <fieldset className="projects-fieldset" disabled={disabled}>
-        <legend>Идентификаторы карточек</legend>
-        <div className="projects-field">
-          <label htmlFor={`projects-aliases-${project}`}>Идентификаторы карточек · {project}</label>
-          <input id={`projects-aliases-${project}`} type="text" value={(route.aliases ?? []).join(", ")} placeholder="tg-commentator, autotelegramviews"
-            aria-label={`Идентификаторы карточек проекта ${project}`}
+          }} />
+      </label>
+      {own && <button type="button" className="btn projects-reset" disabled={disabled} onClick={onReset}>Вернуть общие правила</button>}
+      <details className="projects-more">
+        <summary>Подробности</summary>
+        <p className="hint">Папка: <code>{project}</code></p>
+        <label className="field">Другие имена проекта
+          <input type="text" value={(route.aliases ?? []).join(", ")} placeholder="tg-commentator, autotelegramviews"
+            aria-label={`Другие имена проекта ${name}`} disabled={disabled}
             onChange={(event) => {
               const aliases = event.target.value.split(",").map((alias) => alias.trim()).filter(Boolean);
               onChange(aliases.length > 0 ? { ...route, aliases } : { ...route, aliases: undefined });
             }} />
-          <small className="projects-help">Через запятую. Карточка приходит с таким идентификатором, а не с путём к папке.</small>
-        </div>
-      </fieldset>
-      <ProjectModelPolicyEditor project={project} route={route} commonRoute={commonRoute} policy={policy} runtimes={runtimes}
-        modelOptions={modelOptions} checks={checks} leafVerdicts={leafVerdicts} disabled={disabled} onChange={onChange} />
+          <span className="hint">Через запятую. Так дело может назвать проект вместо папки.</span>
+        </label>
+        <ProjectModelPolicyEditor project={project} route={route} commonRoute={commonRoute} policy={policy} runtimes={runtimes}
+          modelOptions={modelOptions} checks={checks} leafVerdicts={leafVerdicts} disabled={disabled} onChange={onChange} />
+        {hasRule && <button type="button" className="btn danger" disabled={disabled} onClick={onRemove}>Удалить свои правила</button>}
+      </details>
     </div>}
   </details>;
 }
@@ -1280,19 +1185,19 @@ export function BlockedModelNotice({
       : verdict.kind === "notAllowed"
         ? `Модель ${check.model} не разрешена в проекте — запуск на ней не пройдёт`
         : verdict.kind === "unverified"
-            ? `Сервер пока не подтвердил маршрут ${check.model}`
+            ? `Сервер пока не подтвердил модель ${check.model}`
             : verdict.kind === "refused"
-              ? `Маршрут ${check.model} отклонён правилом владельца — запуск не пройдёт`
+              ? `Модель ${check.model} закрыта правилом владельца — запуск не пройдёт`
               : `Модель ${check.model} среда не подтверждает — запуск на ней не пройдёт`;
   const working = check.working ?? "";
   return <div className="projects-blocked" role="alert">
     <p className="projects-blocked-title"><span aria-hidden="true">⛔</span> {title}</p>
-    <p className="projects-blocked-note">Панель сверяет модель маршрута со списком моделей среды и со списками проекта, а маршрут закрытого проекта — ещё и с сервером: сервер знает провайдера за маршрутом и решает, отзовёт ли защита среды запуск. Это проверка до запуска, а не запись о случившемся отказе.</p>
+    <p className="projects-blocked-note">Пастух сверяет модель со списком моделей среды и со списками проекта, а у закрытого проекта ещё спрашивает сервер. Это проверка до запуска, а не запись о случившемся отказе.</p>
     <dl className="projects-blocked-facts">
       <div><dt>Модель</dt><dd><code>{check.model}</code><small>{modelRouteTitle(check.model)}</small></dd></div>
       <div><dt>Проект</dt><dd>{project}</dd></div>
       <div><dt>Причина</dt><dd>{check.reason}</dd></div>
-      <div><dt>Что делать</dt><dd>{verdict.kind === "unverified" ? "Модель уже прошла проверку списка разрешений проекта. Сервер не смог определить полный состав маршрута. Разрешение модели повторно не требуется: нужна проверка соединения и состава комбо. Выбранная модель не изменена." : check.action || "Откройте Модели проекта и проверьте выбранную модель."}</dd></div>
+      <div><dt>Что делать</dt><dd>{verdict.kind === "unverified" ? "Модель уже прошла проверку списка разрешений проекта. Сервер не смог определить, кто стоит за моделью. Разрешение модели повторно не требуется: нужна проверка соединения и состава комбо. Выбранная модель не изменена." : check.action || "Откройте списки моделей и проверьте выбранную модель."}</dd></div>
     </dl>
     <div className="projects-blocked-actions">
       {verdict.kind === "notAllowed" && <button type="button" className="primary-button"
@@ -1301,16 +1206,16 @@ export function BlockedModelNotice({
       {working && <button type="button" className="quiet-button"
         aria-label={`Поставить рабочую модель ${working} в проекте ${project}`}
         onClick={() => onSetModel(working)}>Выбрать другую модель</button>}
-      <button type="button" className="quiet-button" onClick={onOpenModels}>Открыть Модели проекта</button>
+      <button type="button" className="quiet-button" onClick={onOpenModels}>Открыть списки моделей</button>
       <button type="button" className="quiet-button" aria-expanded={routeOpen}
-        onClick={() => setRouteOpen((value) => !value)}>Показать подтверждённый маршрут</button>
+        onClick={() => setRouteOpen((value) => !value)}>Показать подтверждённые модели</button>
     </div>
-    {verdict.kind === "notAllowed" && <p className="projects-blocked-hint">Кнопка добавит точный id <code>{check.model}</code> в форму разрешённых моделей проекта. Затем сохраните изменения. Выбранный маршрут не изменится; проверка среды остаётся отдельным условием.</p>}
+    {verdict.kind === "notAllowed" && <p className="projects-blocked-hint">Кнопка добавит точный id <code>{check.model}</code> в форму разрешённых моделей проекта. Затем сохраните изменения. Выбранная модель не изменится; проверка среды остаётся отдельным условием.</p>}
     {working && <p className="projects-blocked-hint">Альтернативная подтверждённая модель: <code>{working}</code>. Её выбор изменит модель в форме проекта; изменение применяется после сохранения.</p>}
     {routeOpen && <div className="projects-blocked-route">
       <p>Среда подтверждает эти модели:</p>
       {confirmed.length === 0
-        ? <p className="projects-help">Список моделей среды пуст — среда не подтвердила ни одного маршрута.</p>
+        ? <p className="projects-help">Список моделей среды пуст — среда не подтвердила ни одной модели.</p>
         : <ul>{confirmed.map((model) => {
           const leaf = leafVerdicts?.[model];
           // A closed project is decided by the server: without its answer the
@@ -1348,296 +1253,165 @@ export function ProjectsSettings({ onOpenLaunchSettings }: { onOpenLaunchSetting
   const { runtimes, modelOptions } = useRuntimeModels();
   const policy = draft.policy;
   const loading = draft.phase === "loading";
-  const needsSetup = draft.phase === "absent";
   const loadError = draft.loadError;
   const saving = draft.saving;
-  const saved = draft.saved;
-  const saveError = draft.saveError;
   const [newProject, setNewProject] = React.useState("");
-  const [newProjectHarnesses, setNewProjectHarnesses] = React.useState<string[]>([]);
+  const [adding, setAdding] = React.useState(false);
   const [query, setQuery] = React.useState("");
-  const [sort, setSort] = React.useState<ProjectSort>("recent");
   const [openCards, setOpenCards] = React.useState<Record<string, boolean>>({});
   const [scrollTo, setScrollTo] = React.useState<string | null>(null);
-  const { hosts, sessions, hostsState, sessionsState, refreshedAt, refreshing, refresh } = useFleetFacts();
   const workerParallel = useProjectParallelSettings();
+  const chats = useKnownProjectPaths();
 
   const routes = Object.entries(policy.projectRoutes ?? {});
-  const entries = buildProjectEntries(routes, hosts, sessions);
-  const visible = sortProjectEntries(filterProjectEntries(entries, query), sort);
-  const groups = groupProjectEntriesByMachine(visible);
-  const harnesses = [...new Set(routes.flatMap(([, route]) => route.harnesses))];
+  const allowed = policy.allowedHarnesses;
+  const available = allowed.length > 0 ? allowed : runtimes.map(({ id }) => id);
+  const rows = projectRows({
+    ruleFolders: routes.map(([project]) => project),
+    lists: workerParallel.lists,
+    chats,
+    aliases: Object.fromEntries(routes.map(([project, route]) => [normalizePath(project), route.aliases ?? []])),
+  });
+  const needle = query.trim().toLowerCase();
+  const visible = needle ? rows.filter((row) => `${row.name} ${row.project}`.toLowerCase().includes(needle)) : rows;
+  const harnesses = [...new Set([...available, ...routes.flatMap(([, route]) => route.harnesses)])];
   const confirmed = useHarnessModelCatalog(harnesses);
-  // The routes of the closed projects are decided by the server: the panel asks
-  // it about every route it shows and writes the answer, never a guess of its
-  // own. A project that is not closed has no such rule, so it is not asked.
+  // The closed projects are decided by the server: the panel asks it about
+  // every rule it shows and writes the answer, never a guess of its own.
   const verdictRequests = routes.flatMap(([project, route]): LeafVerdictRequest[] => {
-    if (!isRestrictedProject(project)) return [];
-    if (!route.harnesses.includes("opencode")) return [];
-    const list = confirmed.opencode ?? [];
+    if (!isRestrictedProject(project) || !route.harnesses.includes("opencode")) return [];
     const current = (route.models?.opencode ?? policy.models.opencode ?? "").trim();
-    const modelIds = modelCandidates("opencode", { policyModels: policy.models, confirmed: list, current });
+    const modelIds = modelCandidates("opencode", { policyModels: policy.models, confirmed: confirmed.opencode ?? [], current });
     return modelIds.length > 0 ? [{ project, harness: "opencode", modelIds }] : [];
   });
   const { verdicts: leafVerdicts } = useModelLaunchVerdicts(verdictRequests);
-  const allowed = policy.allowedHarnesses;
-  const available = allowed.length > 0 ? allowed : runtimes.map(({ id }) => id);
-  const knownPaths = useKnownProjectPaths();
-  // The common models of the environments: what rides when the project names
-  // no model of its own.
-  const globalModelRows = [...new Set([...Object.keys(policy.models ?? {}), ...harnesses])]
-    .map((harness) => {
-      const model = policy.models[harness] ?? "";
-      const answer = confirmed[harness];
-      const list = answer ?? [];
-      const verdict = modelVerdict({
-        harness,
-        model,
-        confirmed: list,
-        workingModel: workingModelId(harness, { policyModels: policy.models, confirmed: list }),
-      });
-      return {
-        harness,
-        label: labelFor(harness, runtimes),
-        model: model || "не задана",
-        status: answer === undefined
-          ? "проверяем…"
-          : verdict.label,
-        tone: answer === undefined ? "unknown" as const : verdict.tone,
-      };
-    });
-  const routesValid = routes.every(([project, route]) =>
+  const valid = routes.every(([project, route]) =>
     project.startsWith("/") && route.harnesses.length > 0
     && route.harnesses.every((harness) => allowed.length === 0 || allowed.includes(harness))
     && route.harnesses.every((harness) => {
       const model = route.models?.[harness] ?? policy.models[harness];
       return Boolean(model?.trim()) && model.length <= 256;
     })
-    // A model that is allowed and denied at the same time is ambiguous and
-    // must not reach the saved policy.
+    // A model that is allowed and denied at the same time is ambiguous.
     && conflictingModelEntries(route.allowedModels, route.deniedModels).length === 0
     && (route.allowedModels ?? []).every((model) => model.trim().length > 0 && model.length <= 256)
     && (route.deniedModels ?? []).every((model) => model.trim().length > 0 && model.length <= 256));
-  const valid = routesValid;
   const unsaved = draft.dirty.length > 0;
 
   React.useEffect(() => {
     if (!scrollTo) return;
-    const node = document.getElementById(`projects-models-${scrollTo}`);
-    node?.scrollIntoView({ behavior: "smooth", block: "center" });
+    document.getElementById(`projects-models-${scrollTo}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
     setScrollTo(null);
   }, [scrollTo, openCards]);
 
-  const setRoutes = (next: Record<string, ProjectLaunchRoute>) => {
-    draft.edit({ ...policy, projectRoutes: next }, "projectRoutes");
+  const routeOf = (project: string): ProjectLaunchRoute | undefined =>
+    routes.find(([key]) => normalizePath(key) === project)?.[1];
+  const keyOf = (project: string) => routes.find(([key]) => normalizePath(key) === project)?.[0] ?? project;
+  const setRoute = (project: string, next: ProjectLaunchRoute | undefined) => {
+    const all = { ...(policy.projectRoutes ?? {}) };
+    if (next) all[keyOf(project)] = next;
+    else delete all[keyOf(project)];
+    draft.edit({ ...policy, projectRoutes: all }, "projectRoutes");
   };
-
-  const commonRoute: CommonProjectRules = {
-    harnesses: available,
-    models: policy.models,
-    fallbackModels: policy.fallbackModels,
-  };
-
-  const renderProject = (entry: ProjectEntry) => {
-    const { project, route } = entry;
-    const projectVerdicts = leafVerdicts[project];
-    const checks = checkProjectModelRoutes(project, route, policy, confirmed, projectVerdicts);
-    const blocked = checks.find((check) => check.state === "blocked");
-    const state = projectApplicationState(entry.nodeStates);
-    return <div className="projects-item" key={project}>
-      {blocked && <BlockedModelNotice project={project} check={blocked} confirmed={confirmed[blocked.harness] ?? []}
-        leafVerdicts={projectVerdicts}
-        onSetModel={(model) => {
-          const harness = blocked.harness;
-          const next = setRouteModel(route, harness, model);
-          setRoutes({ ...(policy.projectRoutes ?? {}), [project]: next });
-          setOpenCards((current) => ({ ...current, [project]: true }));
-        }}
-        onAllowModel={() => {
-          const next = updateProjectRouteModelList(route, "allowedModels", blocked.model);
-          setRoutes({ ...(policy.projectRoutes ?? {}), [project]: next });
-          setOpenCards((current) => ({ ...current, [project]: true }));
-          setScrollTo(project);
-        }}
-        onOpenModels={() => {
-          setOpenCards((current) => ({ ...current, [project]: true }));
-          setScrollTo(project);
-        }} />}
-      <ProjectRoutesEditor
-        project={project}
-        route={route}
-        commonRoute={commonRoute}
-        policy={policy}
-        runtimes={runtimes}
-        modelOptions={modelOptions}
-        checks={checks}
-        leafVerdicts={projectVerdicts}
-        entry={entry}
-        state={state}
-        fleet={{ hosts: hostsState, sessions: sessionsState }}
-        open={Boolean(openCards[project])}
-        onOpenChange={(next) => setOpenCards((current) => ({ ...current, [project]: next }))}
-        onRefresh={() => void refresh()}
-        refreshing={refreshing}
-        refreshedAt={refreshedAt}
-        disabled={saving || Boolean(loadError)}
-        onChange={(next) => setRoutes({ ...(policy.projectRoutes ?? {}), [project]: next })}
-        parallel={workerParallel.parallel(project)}
-        parallelSaving={workerParallel.saving}
-        hasOwnParallel={workerParallel.hasOwn(project)}
-        onParallelChange={(value) => workerParallel.update(project, value)}
-        onReset={() => {
-          setRoutes({ ...(policy.projectRoutes ?? {}), [project]: resetProjectRules(route, commonRoute) });
-          workerParallel.reset(project);
-        }}
-        onRemove={() => {
-          const next = { ...(policy.projectRoutes ?? {}) };
-          delete next[project];
-          setRoutes(next);
-        }} />
-    </div>;
-  };
+  const commonRoute: CommonProjectRules = { harnesses: available, models: policy.models, fallbackModels: policy.fallbackModels };
+  const editable = !saving && !loadError && !loading;
+  const openRow = (project: string) => setOpenCards((current) => ({ ...current, [project]: true }));
 
   return <section className="projects-page" aria-label="Проекты">
-    <details className="projects-explainer">
-      <summary>Как работают свои правила проекта</summary>
-      <div className="projects-explainer-body">
-        <p><strong>Списки моделей — это фильтр проекта.</strong> «Разрешённые модели» — что проект может запускать, «Запрещённые модели» — что не может никогда. Запрет всегда сильнее разрешения.</p>
-        <p><strong>Что мешает запуску.</strong> Модель может не подтверждаться средой, может быть запрещена списками проекта, а у закрытых проектов (TelegramAuto, video_watching) маршрут дополнительно проверяет сервер: он смотрит провайдера за маршрутом и отвечает, разрешён маршрут или нет. Пока сервер не ответил, панель не обещает, что запуск пройдёт.</p>
-        <p><strong>Что именно проверяет панель.</strong> Три проверяемых факта: подтверждает ли среда этот id, закрыт ли провайдер правилом владельца и разрешена ли модель списками проекта. Ничего догадываться или обещать панель не станет.</p>
-        <p><strong>Порядок сред.</strong> BezHarness идёт по списку сверху вниз и переключается на следующую среду только после отказа, когда запуск точно не состоялся. Проекты без маршрута работают как раньше.</p>
-      </div>
-    </details>
-
-    <section className="projects-globals" aria-label="Общие настройки запуска">
-      <div>
-        <span className="eyebrow">РАЗРЕШЁННЫЕ СРЕДЫ</span>
-        <p className="projects-globals-value">{allowed.length > 0 ? allowed.map((harness) => labelFor(harness, runtimes)).join(", ") : "Ни одна среда не разрешена"}</p>
-        <small className="projects-help">В маршрут проекта попадают только эти среды. Список меняется в общих настройках запуска.</small>
-      </div>
-      <div>
-        <span className="eyebrow">МОДЕЛЬ ДЛЯ АНАЛИЗА ИНЦИДЕНТОВ</span>
-        <p className="projects-globals-value">{incidentModelRoute(policy) || "Не задана"}</p>
-        <small className="projects-help">Модель инцидентов задаётся в политике BezHarness и меняется в общих настройках запуска.</small>
-      </div>
-      <div>
-        <span className="eyebrow">ОБЩИЕ МОДЕЛИ СРЕДЫ</span>
-        <p className="projects-concept-caption">{MODEL_CONCEPT_CAPTIONS.common}</p>
-        <ul className="projects-globals-models" aria-label="Общие модели среды">
-          {globalModelRows.map((row) => <li key={row.harness}>
-            <strong>{row.label}</strong>
-            <span className="projects-globals-model">{`общие модели среды: по умолчанию едет ${row.model}`}</span>
-            <span className={`projects-status projects-status-${row.tone}`}>{row.status}</span>
-          </li>)}
-          {globalModelRows.length === 0 && <li className="projects-model-empty">У сред нет общих моделей.</li>}
-        </ul>
-        <small className="projects-help">Если проект ничего не задал, поедет общая модель среды. Меняется в общих настройках запуска.</small>
-        {onOpenLaunchSettings && <button type="button" className="quiet-button" aria-label="Открыть общие настройки запуска: общие модели среды"
-          onClick={onOpenLaunchSettings}>Открыть настройки запуска</button>}
-      </div>
-    </section>
-    {loading ? <p className="settings-loading" role="status">Загружаем маршруты проектов…</p> : <>
-      {needsSetup && <p className="launch-policy-notice" role="status">Настройки запуска ещё не сохранены. Сохраните маршрут проекта, чтобы он начал применяться.</p>}
-      {draft.phase === "invalid" && <p className="autopilot-error" role="alert">Политика запуска повреждена, поэтому сохранить маршруты из формы нельзя: {loadError}. Файл политики на сервере нужно исправить вручную.</p>}
-      {draft.phase === "error" && <p className="autopilot-error" role="alert">Не удалось загрузить настройки запуска: {loadError}. Обновите страницу и повторите.</p>}
-      {(hostsState === "failed" || sessionsState === "failed") && <p className="projects-help" role="status">Машины флота сейчас недоступны: у проектов нет метки машины и времени последнего изменения.</p>}      <div className="projects-toolbar">
-        <div className="projects-field projects-search">
-          <label htmlFor="projects-search">Поиск по проектам</label>
-          <input id="projects-search" type="search" value={query} placeholder="Поиск по названию, пути или машине"
-            aria-label="Поиск по названию, пути или машине" onChange={(event) => setQuery(event.target.value)} />
-        </div>
-        <div className="projects-field projects-sort">
-          <span className="projects-field-label" id="projects-sort-label">Порядок</span>
-          <div className="projects-sort-switch" role="group" aria-labelledby="projects-sort-label">
-            {PROJECT_SORT_LABELS.map(([value, label]) => <button type="button" key={value}
-              className={sort === value ? "active" : ""} aria-pressed={sort === value}
-              onClick={() => setSort(value)}>{label}</button>)}
+    {loadError && <p className="notice bad" role="alert">{draft.phase === "invalid"
+      ? `Файл с правилами проектов повреждён, поэтому их пока нельзя менять: ${loadError.replace(/[.\s]+$/, "")}.`
+      : projectsLoadNotice(loadError)}</p>}
+    <input className="projects-search" type="search" value={query} placeholder="Найти проект"
+      aria-label="Найти проект по названию или папке" onChange={(event) => setQuery(event.target.value)} />
+    <ul className="rows projects-rows">
+      <li>
+        <details className="projects-row">
+          <summary>
+            <span className="projects-row-text"><strong>Общие правила</strong>
+              <span className="row-sub">{commonRulesText(available.map((harness) => labelFor(harness, runtimes)), workerParallel.common)}</span></span>
+          </summary>
+          <div className="projects-row-body">
+            <p className="hint">Действуют в каждом проекте, где не заданы свои.</p>
+            {available.map((harness) => <p className="projects-common-model" key={harness}>
+              <strong>{labelFor(harness, runtimes)}</strong> <span className="row-sub">модель: {policy.models[harness] || "не задана"}</span>
+            </p>)}
+            <p className="row-sub">Разбор сбоев: {incidentModelRoute(policy) || "модель не задана"}</p>
+            {onOpenLaunchSettings && <button type="button" className="btn" onClick={onOpenLaunchSettings}>Изменить общие правила</button>}
           </div>
-        </div>
+        </details>
+      </li>
+      {visible.map((row) => {
+        const saved = routeOf(row.project);
+        const route = saved ?? { harnesses: [...available] };
+        const parallelKey = row.lists[0] ?? row.project;
+        const own = (saved ? projectHasOwnRules(saved, commonRoute) : false) || workerParallel.hasOwn(parallelKey);
+        const projectVerdicts = leafVerdicts[keyOf(row.project)];
+        const checks = saved ? checkProjectModelRoutes(row.project, saved, policy, confirmed, projectVerdicts) : [];
+        const blocked = checks.find((check) => check.state === "blocked");
+        return <li key={row.project}>
+          <ProjectRoutesEditor
+            project={row.project}
+            name={row.name}
+            sub={projectRowSub(row.chatCount, row.lastActivity ? relativeTime(row.lastActivity) : "")}
+            own={own}
+            hasRule={Boolean(saved)}
+            route={route}
+            commonRoute={commonRoute}
+            policy={policy}
+            runtimes={runtimes}
+            modelOptions={modelOptions}
+            available={available}
+            checks={checks}
+            leafVerdicts={projectVerdicts}
+            blocked={blocked && <BlockedModelNotice project={row.project} check={blocked} confirmed={confirmed[blocked.harness] ?? []}
+              leafVerdicts={projectVerdicts}
+              onSetModel={(model) => setRoute(row.project, setRouteModel(route, blocked.harness, model))}
+              onAllowModel={() => { setRoute(row.project, updateProjectRouteModelList(route, "allowedModels", blocked.model)); setScrollTo(row.project); }}
+              onOpenModels={() => setScrollTo(row.project)} />}
+            open={Boolean(openCards[row.project])}
+            onOpenChange={(next) => setOpenCards((current) => ({ ...current, [row.project]: next }))}
+            disabled={!editable}
+            onChange={(next) => setRoute(row.project, next)}
+            parallel={workerParallel.parallel(parallelKey)}
+            parallelSaving={workerParallel.saving}
+            onParallelChange={(value) => workerParallel.update(parallelKey, value)}
+            onReset={() => { if (saved) setRoute(row.project, resetProjectRules(saved, commonRoute)); workerParallel.reset(parallelKey); }}
+            onRemove={() => setRoute(row.project, undefined)} />
+        </li>;
+      })}
+      {visible.length === 0 && <li className="row-sub">{rows.length === 0 ? "Пастух пока не видел ни одного проекта." : "Ничего не найдено: проверьте название или папку."}</li>}
+    </ul>
+    {adding ? <div className="card projects-add">
+      <label className="field">Папка проекта
+        <input type="text" value={newProject} placeholder="/home/user/project" list="projects-known-folders"
+          aria-label="Папка нового проекта" disabled={!editable} onChange={(event) => setNewProject(event.target.value)} />
+        <datalist id="projects-known-folders">{[...new Set(chats.map((chat) => chat.cwd))].sort().map((path) => <option value={path} key={path} />)}</datalist>
+        <span className="hint">Полный путь к папке на машине.</span>
+      </label>
+      <div className="projects-add-actions">
+        <button type="button" className="btn" disabled={!editable || !normalizeProjectKey(newProject).startsWith("/")}
+          onClick={() => {
+            const key = normalizeProjectKey(newProject);
+            if (!key.startsWith("/")) return;
+            setRoute(normalizePath(key), { harnesses: [...available] });
+            openRow(normalizePath(key));
+            setNewProject("");
+            setAdding(false);
+          }}>Добавить</button>
+        <button type="button" className="btn" onClick={() => setAdding(false)}>Отмена</button>
       </div>
-      <div className="projects-list">
-        {routes.length === 0
-          ? <p className="projects-empty">Маршруты проектов не настроены. Для всех проектов используется основная среда. Добавьте первый проект ниже.</p>
-          : visible.length === 0
-            ? <p className="projects-empty">Ничего не найдено: проверьте название, путь или машину.</p>
-            : sort === "machine"
-              ? groups.map((group) => <section className="projects-machine-group" key={group.hostId || "unknown"}>
-                <h2 className="projects-machine-group-title">
-                  {group.label}
-                  <small>{group.entries.length} {plural(group.entries.length, "проект", "проекта", "проектов")}</small>
-                </h2>
-                {group.entries.map(renderProject)}
-              </section>)
-              : visible.map(renderProject)}
-      </div>
-      <section className="projects-card projects-card-new" aria-label="Новый проект">
-        <h2 className="projects-card-title">Новый проект</h2>
-        <fieldset className="projects-fieldset" disabled={saving || Boolean(loadError)}>
-          <legend>Путь и среды</legend>
-          <div className="projects-field">
-            <label htmlFor="projects-new-path">Абсолютный путь проекта</label>
-            <input id="projects-new-path" type="text" value={newProject} placeholder="/home/user/project"
-              aria-label="Абсолютный путь проекта для маршрута" onChange={(event) => setNewProject(event.target.value)} />
-            <small className="projects-help">Папка проекта на этой машине. Регистр и завершающий слеш не важны.</small>
-          </div>
-          <div className="projects-field">
-            <label htmlFor="projects-new-known">Известные проекты</label>
-            <select id="projects-new-known" value="" aria-label="Выбрать известный проект из списка живых сессий"
-              onChange={(event) => {
-                if (!event.target.value) return;
-                setNewProject(event.target.value);
-              }}>
-              <option value="">Выберите папку проекта</option>
-              {knownPaths.map((path) => <option value={path} key={path}>{path}</option>)}
-            </select>
-            <small className="projects-help">Папки живых сессий на этой машине. Можно и ввести путь руками.</small>
-          </div>
-          <div className="projects-field">
-            <span className="projects-field-label">Среды маршрута</span>
-            <div className="launch-runtime-list">{available.map((harness) => {
-              const selected = newProjectHarnesses.includes(harness);
-              return <label className="launch-runtime-option" key={`add-${harness}`}>
-                <span className="projects-runtime-option-text">
-                  <strong>{labelFor(harness, runtimes)}</strong>{" "}
-                  <small aria-hidden="true">{selected ? `позиция ${newProjectHarnesses.indexOf(harness) + 1}` : "не в маршруте"}</small>
-                </span>
-                <input type="checkbox" checked={selected} aria-label={`Добавить ${labelFor(harness, runtimes)} в маршрут нового проекта`} onChange={(event) => {
-                  setNewProjectHarnesses((current) => event.target.checked
-                    ? [...current, harness].slice(-4)
-                    : current.filter((item) => item !== harness));
-                }} />
-              </label>;
-            })}</div>
-            {available.length === 0 && <p className="projects-help" role="status">Нет сред, которые можно добавить в маршрут. Сначала разрешите среду в общих настройках запуска.</p>}
-          </div>
-          <button type="button" className="primary-button" aria-label="Добавить маршрут проекта"
-            disabled={!normalizeProjectKey(newProject).startsWith("/") || newProjectHarnesses.length === 0}
-            onClick={() => {
-              const key = normalizeProjectKey(newProject);
-              if (!key.startsWith("/") || newProjectHarnesses.length === 0) return;
-              setRoutes({ ...(policy.projectRoutes ?? {}), [key]: { harnesses: [...newProjectHarnesses] } });
-              setNewProject("");
-              setNewProjectHarnesses([]);
-            }}>Добавить проект</button>
-        </fieldset>
-      </section>
-      {draft.conflict && draft.conflicts.length === 0 && <p className="autopilot-error" role="alert">Политика запуска изменилась в другой вкладке. Ваши правки сохранены в форме и не отправлены.
-        <button type="button" className="quiet-button" aria-label="Обновить маршруты и применить правки заново" disabled={saving} onClick={() => void draft.resolveConflict()}>Обновить и применить заново</button>
-      </p>}
-      {draft.conflicts.length > 0 && <p className="autopilot-error" role="alert">{`Проект${draft.conflicts.length > 1 ? "ы" : ""} ${draft.conflicts.join(", ")} изменились в другой вкладке. Ваша версия оставлена в форме, но не сохранена: перезагрузите страницу или измените проект заново.`}
-        <button type="button" className="quiet-button" aria-label="Перезагрузить маршруты и отбросить правки" disabled={saving} onClick={() => void draft.reload()}>Перезагрузить и отбросить правки</button>
-      </p>}
-      {saveError && <p className="autopilot-error" role="alert">{`Не сохранено: ${explainModelListError(saveError)}`}</p>}
-      {!valid && <p className="projects-help" role="alert">Маршрут задан некорректно: проверьте путь проекта, среды и модели. Пока это не исправлено, политика запуска не сохранится.</p>}
-      <div className="settings-save-row projects-save-row">
-        <span role="status">
-          {unsaved
-            ? <span className="projects-dirty"><span aria-hidden="true">●</span> Есть несохранённые изменения</span>
-            : saved ? <span className="settings-saved">Маршруты сохранены</span> : "Изменения применятся к новым сессиям этого проекта."}
-        </span>
-        <button type="button" className="primary-button" aria-label="Сохранить маршруты проектов"
-          disabled={!valid || saving || loading || Boolean(loadError)} onClick={() => void draft.save()}>{saving ? "Сохраняем…" : "Сохранить"}</button>
-      </div>
-    </>}
+    </div> : <button type="button" className="btn projects-add-open" onClick={() => setAdding(true)}>Добавить проект</button>}
+    {draft.conflict && draft.conflicts.length === 0 && <p className="notice bad" role="alert">Правила изменились в другой вкладке. Ваши правки остались в форме и не отправлены.{" "}
+      <button type="button" className="btn" disabled={saving} onClick={() => void draft.resolveConflict()}>Обновить и применить заново</button>
+    </p>}
+    {draft.conflicts.length > 0 && <p className="notice bad" role="alert">{`Проект${draft.conflicts.length > 1 ? "ы" : ""} ${draft.conflicts.join(", ")} изменились в другой вкладке. Ваша версия осталась в форме, но не сохранена.`}{" "}
+      <button type="button" className="btn" disabled={saving} onClick={() => void draft.reload()}>Перезагрузить и отбросить правки</button>
+    </p>}
+    {draft.saveError && <p className="notice bad" role="alert">{`Не сохранено: ${explainModelListError(draft.saveError)}`}</p>}
+    {unsaved && !valid && <p className="notice wait" role="alert">Проверьте среды и модели: у каждого проекта должна быть включена среда с моделью.</p>}
+    {(unsaved || draft.saved) && <div className="projects-save">
+      <span role="status">{unsaved ? "Есть несохранённые изменения. Они применятся к новым чатам." : "Сохранено"}</span>
+      {unsaved && <button type="button" className="btn main" disabled={!valid || !editable} onClick={() => void draft.save()}>{saving ? "Сохраняем…" : "Сохранить"}</button>}
+    </div>}
   </section>;
 }

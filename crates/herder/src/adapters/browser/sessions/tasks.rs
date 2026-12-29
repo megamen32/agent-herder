@@ -195,10 +195,12 @@ impl Sessions {
             title: Some(title.to_owned()), at_ms: Some(chrono::Utc::now().timestamp_millis()),
             task: Some(dot_tasks::Task {dot:dot.to_owned(), topic:root.clone(), ..Default::default()}),
         };
-        if !seen_chats::take_in(config, [(remote.clone(), seen.clone())]).1 { return Err(RpcError::Unavailable); }
-        self.task_messages(config,&remote,&seen,&id,20).await?;
+        if !seen_chats::take_in(config, [(remote, seen)]).1 { return Err(RpcError::Unavailable); }
+        // Not read here: the site shows a chain a moment after its root, and the root itself is the receipt.
         let mut row = Self::listed_row(config,&id).ok_or(RpcError::Unavailable)?;
         row["nativeInputMessageId"] = json!(root);
+        // The caller knows the room by the id it asked with, which may lack the provider's prefix.
+        row["parentThreadId"] = json!(parent);
         Ok(row)
     }
 

@@ -62,6 +62,16 @@ pub trait NativeTurnReader: Send + Sync + 'static {
         &self,
         target: &SessionAddress,
     ) -> std::result::Result<Option<NativeTurn>, ReadError>;
+    /// First observed successor of a completed baseline. Readers with ordered
+    /// history override this to recover the exact successor across polling gaps.
+    fn next_turn(
+        &self,
+        target: &SessionAddress,
+        baseline: &str,
+    ) -> std::result::Result<Option<NativeTurn>, ReadError> {
+        self.current_turn(target)
+            .map(|turn| turn.filter(|t| t.turn_id != baseline))
+    }
     fn observed_turn(
         &self,
         target: &SessionAddress,
@@ -388,12 +398,20 @@ impl DependencySource {
         Ok(())
     }
     pub(super) async fn turn(self: &Arc<Self>, proof: &SessionProof) -> Result<Option<NativeTurn>> {
+        self.read_turn(proof, None).await
+    }
+
+    pub(super) async fn read_turn(
+        self: &Arc<Self>, proof: &SessionProof, successor: Option<&str>,
+    ) -> Result<Option<NativeTurn>> {
         let source = self.clone();
         let address = proof.owner.address();
         let captured = proof.native_turn.as_ref().map(|t| t.turn_id.clone());
-        tokio::task::spawn_blocking(move || match captured {
-            Some(turn) => source.reader.observed_turn(&address, &turn),
-            None => source.reader.current_turn(&address),
+        let successor = successor.map(str::to_owned);
+        tokio::task::spawn_blocking(move || match (captured, successor) {
+            (_, Some(baseline)) => source.reader.next_turn(&address, &baseline),
+            (Some(turn), None) => source.reader.observed_turn(&address, &turn),
+            (None, None) => source.reader.current_turn(&address),
         })
         .await
         .map_err(|_| "completion_source_unavailable")?
@@ -456,6 +474,44 @@ pub(super) fn stop_epochs(
     }
     Ok(rows)
 }
+pub(super) fn completion_turn_matches(
+    baseline: Option<&NativeTurn>,
+    observed: &NativeTurn,
+) -> bool {
+    match baseline {
+        Some(previous) if previous.status.terminal() => {
+            previous.turn_id != observed.turn_id && observed.status.terminal()
+        }
+        Some(previous) => previous.turn_id == observed.turn_id && observed.status.terminal(),
+        None => observed.status.terminal(),
+    }
+}
+
+#[cfg(test)]
+mod completion_turn_tests {
+    use super::*;
+
+    #[test]
+    fn a_finished_registration_turn_is_only_a_baseline_for_the_next_turn() {
+        let old = native_turn("old", "completed").unwrap();
+        let same = native_turn("old", "completed").unwrap();
+        let next_running = native_turn("next", "running").unwrap();
+        let next_done = native_turn("next", "completed").unwrap();
+        assert!(!completion_turn_matches(Some(&old), &same));
+        assert!(!completion_turn_matches(Some(&old), &next_running));
+        assert!(completion_turn_matches(Some(&old), &next_done));
+    }
+
+    #[test]
+    fn a_running_registration_turn_waits_for_its_own_completion() {
+        let current = native_turn("current", "running").unwrap();
+        let same_done = native_turn("current", "completed").unwrap();
+        let next_done = native_turn("next", "completed").unwrap();
+        assert!(completion_turn_matches(Some(&current), &same_done));
+        assert!(!completion_turn_matches(Some(&current), &next_done));
+    }
+}
+
 pub(super) fn valid_id(value: &str) -> bool {
     !value.is_empty() && value.len() <= 4096 && !value.chars().any(char::is_control)
 }

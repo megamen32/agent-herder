@@ -3,7 +3,6 @@
 use super::*;
 use reqwest::{Client, Url};
 use std::{
-    collections::HashMap,
     io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
@@ -71,15 +70,6 @@ fn private_file(path: &Path, strict: bool) -> Option<String> {
     Some(text)
 }
 
-fn parse_env(text: &str) -> HashMap<String, String> {
-    text.lines()
-        .filter_map(|line| {
-            let (k, v) = line.trim().trim_start_matches("export ").split_once('=')?;
-            Some((k.trim().into(), v.trim().trim_matches(['\'', '"']).into()))
-        })
-        .collect()
-}
-
 // A bearer token may cross the network only in HTTPS. Preserve the existing
 // local Notice relay over HTTP, but do not route that request via a proxy.
 fn transport_allowed(endpoint: &Url) -> bool {
@@ -112,7 +102,7 @@ fn confirmation_transport_table() {
     }
 }
 
-struct Producer {
+pub(crate) struct Producer {
     endpoint: Url,
     token: String,
     project: String,
@@ -123,7 +113,7 @@ impl Producer {
     fn load(config: &Config, key: &str) -> Option<Self> {
         Self::for_target(&config.home, &config.identity.node_id, "chatgpt", key)
     }
-    fn for_target(home: &Path, node: &str, harness: &str, key: &str) -> Option<Self> {
+    pub(crate) fn for_target(home: &Path, node: &str, harness: &str, key: &str) -> Option<Self> {
         let mut path = home.join(
             std::env::var_os("ASK_HUMAN_ENV_FILE")
                 .unwrap_or_else(|| ".config/ask-human/env".into()),
@@ -153,11 +143,10 @@ impl Producer {
                 }
             }
         }
-        let env = parse_env(&private_file(&path, bound)?);
-        let get = |k: &str| env.get(k).filter(|s| !s.is_empty()).cloned();
-        let endpoint =
-            Url::parse(&get("ASK_HUMAN_URL").or_else(|| get("NOTIFY_CENTER_HUMAN_REQUEST_URL"))?)
-                .ok()?;
+        use crate::application::human_request::{provider_endpoint, provider_reader};
+        let file = private_file(&path, bound)?;
+        let get = provider_reader(&file, !bound);
+        let endpoint = Url::parse(&provider_endpoint(&get)?).ok()?;
         if !endpoint
             .path()
             .trim_end_matches('/')
@@ -190,6 +179,20 @@ impl Producer {
             actors,
         })
     }
+
+    pub(crate) async fn send_wait(self, home: &Path, harness: &str, key: &str, id: &str, message: &str) -> bool {
+        let mut body = json!({"schema":"ask_human.request.v1","request_id":id,"project":self.project,
+            "recipient":self.recipient,"mode":"choice","kind":"user","message":message,
+            "choices":[{"label":"Готово","value":"done"},{"label":"Позже","value":"later"}],
+            "native_target":{"harness":harness,"session_id":key,"cwd":home},
+            "expires_at":(chrono::Utc::now()+chrono::Duration::hours(24)).to_rfc3339()});
+        if !self.actors.is_empty() { body["allowed_actors"] = json!(self.actors); }
+        let builder = Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(8));
+        let builder = if self.endpoint.scheme() == "http" { builder.no_proxy() } else { builder };
+        let Ok(client) = builder.build() else { return false };
+        client.post(self.endpoint).bearer_auth(self.token)
+            .header("idempotency-key", id).json(&body).send().await.is_ok_and(|response| response.status().is_success())
+    }
 }
 
 pub(crate) fn notify_deepseek_notice(node: &str, chat: &str, reason: &str, since: u64, message: String) {
@@ -200,17 +203,9 @@ pub(crate) fn notify_deepseek_notice(node: &str, chat: &str, reason: &str, since
         return;
     };
     let id = format!("deepseek-{reason}-{since}");
-    let mut body = json!({"schema":"ask_human.request.v1","request_id":id,"project":producer.project,
-        "recipient":producer.recipient,"mode":"choice","kind":"user","message":message,
-        "choices":[{"label":"Готово","value":"done"},{"label":"Позже","value":"later"}],
-        "native_target":{"harness":"deepseek","session_id":key,"cwd":home},
-        "expires_at":(chrono::Utc::now()+chrono::Duration::hours(24)).to_rfc3339()});
-    if !producer.actors.is_empty() { body["allowed_actors"] = json!(producer.actors); }
+    // Reuse the upstream exact target-bound producer and receipt handling.
     tokio::spawn(async move {
-        let builder = Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(8));
-        let builder = if producer.endpoint.scheme() == "http" { builder.no_proxy() } else { builder };
-        if let Ok(client) = builder.build() && !client.post(producer.endpoint).bearer_auth(producer.token)
-            .header("idempotency-key", id).json(&body).send().await.is_ok_and(|response| response.status().is_success()) {
+        if !producer.send_wait(&home, "deepseek", &key, &id, &message).await {
             crate::adapters::chatgpt::diag_emit("deepseek human request delivery unconfirmed");
         }
     });
@@ -314,4 +309,86 @@ fn canonical_choice_table() {
         fact[field] = value;
         assert_eq!(answer(&fact, "q", "draft:key", "/work"), expected);
     }
+}
+
+#[test]
+fn bound_producer_never_falls_through() {
+    // Environment belongs to the isolated test process, never the parallel
+    // parent tests. No provider is contacted; only synthetic files are read.
+    const FIXTURE_DIR: &str = "HERDER_TEST_BOUND_PRODUCER_DIR";
+    const WITNESS: &str = "bound producer fixture completed";
+    if let Some(root) = std::env::var_os(FIXTURE_DIR) {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::path::PathBuf::from(root);
+        let private = |path: &Path, text: &str| {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true).create(true).truncate(true).mode(0o600)
+                .open(path).unwrap();
+            file.set_permissions(std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+        };
+        let profile = |name: &str, actors: &str| format!(
+            "ASK_HUMAN_URL=https://{name}.example/v1/human-requests\n\
+             NOTIFY_CENTER_TOKEN=fixture-{name}\nNOTIFY_CENTER_PROJECT={name}\n\
+             NOTIFY_CENTER_RECIPIENT={name}-recipient\nASK_HUMAN_ALLOWED_ACTORS={actors}\n"
+        );
+        let bound = root.join("bound.env");
+        let default = root.join("default.env");
+        let foreign = root.join("foreign.env");
+        private(&bound, &profile("bound", "bound-actor"));
+        private(&default, &profile("default", "default-actor"));
+        private(&foreign, &profile("foreign", "foreign-actor"));
+        let binding = |node: &str, harness: &str, path: &Path| json!({
+            "target":{"hostId":node,"harness":harness,"sessionId":"deepseek::synthetic"},
+            "askHumanEnvFile":path
+        });
+        let foreign_host = binding("foreign-node", "deepseek", &foreign);
+        let foreign_harness = binding("owner-node", "chatgpt", &foreign);
+        let exact = binding("owner-node", "deepseek", &bound);
+        let bindings = |rows: Vec<Value>| private(&root.join("bindings.json"),
+            &json!({"version":1,"bindings":rows}).to_string());
+        let load = || Producer::for_target(&root, "owner-node", "deepseek", "deepseek::synthetic");
+
+        // Ensure the default is valid, not a false-negative fallback test.
+        bindings(vec![foreign_host.clone(), foreign_harness.clone()]);
+        assert_eq!(load().unwrap().project, "default");
+        bindings(vec![foreign_host.clone(), exact.clone(), foreign_harness.clone()]);
+        let selected = load().expect("valid exact owner binding");
+        assert_eq!(selected.project, "bound");
+        assert_eq!(selected.recipient, "bound-recipient");
+        assert_eq!(selected.actors, vec!["bound-actor"]);
+        assert_eq!(selected.token, "fixture-bound");
+        assert_eq!(selected.endpoint.host_str(), Some("bound.example"));
+
+        // A matching binding with a missing file must not load the default,
+        // another target's valid file, or inherited provider configuration.
+        bindings(vec![foreign_host.clone(), binding("owner-node", "deepseek", &root.join("missing.env"))]);
+        assert!(load().is_none());
+        bindings(vec![exact.clone(), exact.clone(), foreign_host.clone()]);
+        assert!(load().is_none());
+        bindings(vec![foreign_host, exact]);
+        for actors in ["", "*"] {
+            private(&bound, &profile("bound", actors));
+            assert!(load().is_none());
+        }
+        private(&bound, &profile("bound", "bound-actor").replace("NOTIFY_CENTER_TOKEN=fixture-bound\n", ""));
+        assert!(load().is_none(), "bound producer may not inherit missing token");
+        println!("{WITNESS}");
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let module = module_path!().split_once("::").unwrap().1;
+    let test = format!("{module}::bound_producer_never_falls_through");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &test, "--nocapture"])
+        .env_clear()
+        .env(FIXTURE_DIR, root.path())
+        .env("ASK_HUMAN_ENV_FILE", root.path().join("default.env"))
+        .env("AGENT_HERDER_NOTICE_PRODUCER_BINDINGS_FILE", root.path().join("bindings.json"))
+        .env("NOTIFY_CENTER_TOKEN", "fixture-inherited-token")
+        .output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains(WITNESS),
+        "isolated producer fixture did not complete: {stdout}\n{}", String::from_utf8_lossy(&output.stderr));
 }

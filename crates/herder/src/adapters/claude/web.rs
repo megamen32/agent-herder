@@ -1,4 +1,27 @@
 use super::native::{message, transcript};
+#[cfg(unix)]
+mod create;
+// Routines require a private 0600 token file. Windows has no proven equivalent
+// at this boundary: never advertise or execute this creation path there.
+#[cfg(not(unix))]
+mod create {
+    use super::*;
+
+    pub(crate) fn has_routines(_dirs: &[PathBuf]) -> bool {
+        false
+    }
+
+    pub(super) async fn request(_api: &str, _dirs: &[PathBuf], _options: &Value) -> Result<Value, Fault> {
+        Err(ERROR)
+    }
+
+    #[tokio::test]
+    async fn routines_require_proven_private_token_permissions() {
+        assert!(!has_routines(&[PathBuf::from("fixture")]));
+        assert!(request("unused", &[], &Value::Null).await.is_err());
+    }
+}
+pub(crate) use create::has_routines;
 pub(super) mod limit;
 use super::times::{ended, said_at, time_coverage, timed};
 use crate::{
@@ -368,6 +391,9 @@ pub(in crate::adapters) async fn request(
 }
 
 async fn across(api: &str, dirs: &[PathBuf], call: &Call) -> Result<Value, Fault> {
+    if call.method() == "createSession" {
+        return create::request(api, dirs, call.params.options.as_ref().ok_or(ERROR)?).await;
+    }
     if call.method() == "listHistory" {
         let webs = futures_util::future::join_all(dirs.iter().map(|dir| bounded(web(api, dir)))).await;
         let webs: Vec<_> = webs.into_iter().flatten().collect();

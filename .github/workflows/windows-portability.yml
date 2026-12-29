@@ -177,6 +177,13 @@ jobs:
           $code = $LASTEXITCODE
           if ($code -ne 0) { exit $code }
           if (($proof -join "`n") -notmatch 'test result: ok\. 2 passed') { throw "Expected native test did not run" }
+          cargo test --locked --target x86_64-pc-windows-msvc --manifest-path crates/herder/Cargo.toml --features owned-stdio-proof --lib adapters::codex::connection::user_input::tests -- --test-threads=1 | Tee-Object -Variable proof
+          $code = $LASTEXITCODE
+          if ($code -ne 0) { exit $code }
+          if (($proof -join "`n") -notmatch 'test result: ok\. 2 passed') { throw "Expected Codex connection-epoch tests did not run" }
+          foreach ($name in @('windows_connection_epoch_is_native_and_distinct','exact_connection_epoch_and_native_resolution_invalidate_tokens')) {
+            if (($proof -join "`n") -notmatch ([regex]::Escape($name)+' \.\.\. ok')) { throw "Expected Codex question test did not run: $name" }
+          }
 
       - name: Portable production HTTP entrypoint and admission contract
         if: ${{ always() && !cancelled() && steps.cabinet_compile.outcome == 'success' }}

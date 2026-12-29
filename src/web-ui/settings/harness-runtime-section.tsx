@@ -57,8 +57,17 @@ export function environmentName({id, name}: Pick<HarnessRuntimeHarnessView, 'id'
 }
 
 export function environmentText(enabled: boolean, scannedAt?: number): string {
-  const state = enabled ? 'События включены' : 'События выключены';
+  const state = enabled ? 'События приходят' : 'События выключены';
   return scannedAt ? `${state} · Последняя проверка: ${new Date(scannedAt).toLocaleString('ru-RU')}` : state;
+}
+
+/** Whether an environment works, in a word and a coloured dot. */
+export function environmentState(harness: Pick<HarnessRuntimeHarnessView, 'hooksEnabled' | 'inventory'>): { tone: 'ok' | 'wait'; word: string; detail: string } {
+  return {
+    tone: harness.hooksEnabled ? 'ok' : 'wait',
+    word: harness.hooksEnabled ? 'Работает' : 'Не работает',
+    detail: environmentText(harness.hooksEnabled, harness.inventory?.scannedAt),
+  };
 }
 
 const BROWSER_HARNESSES = new Set(["chatgpt", "zai"]);
@@ -218,13 +227,13 @@ function harnessRequestLines(harness: HarnessRuntimeHarnessView): string[] {
 const overrideMark = (value: boolean | number | null): string => (value === null || value === undefined ? "" : " · переопределено");
 
 export function HarnessRuntimeSection(): React.ReactElement {
-  const [focus] = useHarnessFocus();
-  if (focus) return <HarnessDetail key={focus} harnessId={focus} />;
-  return <HarnessHub />;
+  const [focus, open] = useHarnessFocus();
+  if (focus) return <HarnessDetail key={focus} harnessId={focus} open={open} />;
+  return <HarnessHub open={open} />;
 }
 
 /** The table of every harness; every row opens the page of its harness. */
-function HarnessHub(): React.ReactElement {
+function HarnessHub({ open }: { open: (next: string | null) => void }): React.ReactElement {
   const { view, busy, error, notice, reload, apply } = useHarnessRuntimeView();
 
   const toggleMaster = async (): Promise<void> => {
@@ -256,17 +265,29 @@ function HarnessHub(): React.ReactElement {
       {error ? <p className="herder-settings-error" role="alert">{error}</p> : null}
       {notice ? <p className="herder-settings-notice" role="status">{notice}</p> : null}
 
-      <div className="card rows">
-        {view?.harnesses.map(harness => <div className="row-top environment" key={harness.id}>
-          <div><strong>{environmentName(harness)}</strong>
-            <div className="row-sub">{environmentText(harness.hooksEnabled, harness.inventory?.scannedAt)}</div>
-          </div>
-          <div className="herder-settings-actions">
-            <button className="btn" disabled={busy} onClick={() => void changeHarness(harness.id, 'hooksEnabled', !harness.hooksEnabled, 'Настройки событий изменены.')}>{harness.hooksEnabled ? 'Выключить события' : 'Включить события'}</button>
-            <a className="btn" href={harnessPageHref(harness.id)}>Подробности</a>
-          </div>
-        </div>)}
-      </div>
+      <ul className="rows environments">
+        {view?.harnesses.map(harness => {
+          const state = environmentState(harness);
+          const name = environmentName(harness);
+          return <li key={harness.id} className="environment-row">
+            <a className="environment-open" href={harnessPageHref(harness.id)} onClick={event => {
+              if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+              event.preventDefault();
+              open(harness.id);
+            }}>
+              <strong>{name}</strong>
+              <span className={`state ${state.tone}`}>{state.word}</span>
+              <span className="row-sub">{state.detail}</span>
+            </a>
+            <label className="switch-label">
+              <span>События</span>
+              <input type="checkbox" role="switch" className="switch" checked={harness.hooksEnabled} disabled={busy}
+                aria-label={`События: ${name}`}
+                onChange={() => void changeHarness(harness.id, 'hooksEnabled', !harness.hooksEnabled, harness.hooksEnabled ? `События ${name} выключены.` : `События ${name} включены.`)} />
+            </label>
+          </li>;
+        })}
+      </ul>
       <details><summary>Подробности</summary>
       <section className="herder-settings-block" aria-label="Запросы к сайтам">
         <h2>Запросы к сайтам (пуллинг)</h2>
@@ -409,9 +430,8 @@ function HarnessHub(): React.ReactElement {
 }
 
 /** The full settings page of one harness. */
-function HarnessDetail({ harnessId }: { harnessId: string }): React.ReactElement {
+function HarnessDetail({ harnessId, open }: { harnessId: string; open: (next: string | null) => void }): React.ReactElement {
   const { view, busy, error, notice, reload, apply } = useHarnessRuntimeView();
-  const [, open] = useHarnessFocus();
   const [prewarmDraft, setPrewarmDraft] = React.useState<string | null>(null);
 
   const harness = view?.harnesses.find((item) => item.id === harnessId);
@@ -438,7 +458,7 @@ function HarnessDetail({ harnessId }: { harnessId: string }): React.ReactElement
   if (view && !harness) {
     return (
       <div className="herder-settings-content">
-        <a className="quiet-button" href={harnessHubHref()} onClick={back}>← Все харнессы</a>
+        <a className="quiet-button" href={harnessHubHref()} onClick={back}>← Все среды</a>
         <p className="herder-settings-error">Харнесс «{harnessId}» не найден.</p>
       </div>
     );
@@ -449,7 +469,7 @@ function HarnessDetail({ harnessId }: { harnessId: string }): React.ReactElement
       {error ? <p className="herder-settings-error" role="alert">{error}</p> : null}
       {notice ? <p className="herder-settings-notice" role="status">{notice}</p> : null}
 
-      <p><a className="quiet-button" href={harnessHubHref()} onClick={back}>← Все харнессы</a></p>
+      <p><a className="quiet-button" href={harnessHubHref()} onClick={back}>← Все среды</a></p>
 
       <section className="herder-settings-block" aria-label="Харнесс">
         <h2>{harness?.name ?? harnessId}</h2>

@@ -117,6 +117,7 @@ pub type LimitRead = Arc<dyn Fn(String) -> BoxFuture<'static, Option<Value>> + S
 pub type Journal = Arc<dyn Fn(String) + Send + Sync>;
 
 enum Ended {
+    Handed(bool),
     Tried(Result<(), String>),
     /// Nothing was sent: this is no moment to wake the chat, and the letters
     /// can wait or their questions are answered.
@@ -140,6 +141,7 @@ pub struct Waker {
     tries: Option<Tries>,
     follows: Option<Follows>,
     observer: Option<(LimitRead, Journal)>,
+    trial: Option<experiment::Trial>,
     /// (topic, member) of letters that stay, and when to ask about them again.
     held: BTreeMap<(String, String), i64>,
     /// Sessions the owner has taken, and when to look again: no letter goes there.
@@ -225,6 +227,7 @@ impl Waker {
             let held = self.holds.as_ref().zip(waits.filter(|_| !finished)).map(|(holds, waits)| holds(session.clone(), waits));
             let taken = self.taken.as_ref().map(|taken| taken(session));
             let tried = tries.map(|tries| tries(due.clone()));
+            let trial = self.trial.clone().map(|trial| (trial, store.clone(), due.clone(), args.clone()));
             let sent = deliver(args);
             let task = self.tasks.spawn(async move {
                 if let Some(taken) = taken
@@ -244,6 +247,10 @@ impl Waker {
                     if stays {
                         return Ended::Held;
                     }
+                }
+                if let Some((trial, store, due, args)) = trial
+                    && let Some(created) = trial.run(&store, &due, &args, now_ms, refusals).await {
+                    return Ended::Handed(created);
                 }
                 Ended::Tried(sent.await)
             });
@@ -267,6 +274,12 @@ impl Waker {
         };
         let id = id(&due);
         let now_ms = Context::now("wake".into())?.now_ms;
+        if let Ended::Handed(created) = outcome {
+            self.pending.remove(&id);
+            let failed = (!created).then_some(OUTCOME_UNKNOWN);
+            let full: Vec<_> = due.wake.letters.iter().filter(|_| created).map(|p| p.seq).collect();
+            return mailbox_wake::record(store, &due, &full, failed, now_ms).map(|_| true);
+        }
         if matches!(outcome, Ended::Taken) {
             herder::qlog!("mailbox wake left topic={} member={} up_to={}: the owner has the chat", id.0, id.1, due.wake.up_to);
             self.kept.insert(due.wake.session, now_ms.saturating_add(take::RECHECK_MS));
@@ -469,6 +482,8 @@ const LOOK: Duration = Duration::from_secs(10);
 
 #[path = "mailbox_delivery.rs"]
 mod delivery;
+#[path = "mailbox_experiment.rs"]
+pub mod experiment;
 pub use delivery::spawn_waker;
 
 #[cfg(test)]

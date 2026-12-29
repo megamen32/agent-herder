@@ -1,0 +1,36 @@
+/* «Расписание»: две карточки, в каждой строки .rows; всё по левому краю заголовка страницы. */
+.jobs-page { display: grid; gap: 20px; }
+.scheduled-tasks-panel, .background-jobs-panel { display: grid; gap: 12px; }
+.jobs-page .section-title { margin: 0; }
+.jobs-card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.scheduled-history > summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; color: var(--text-2); font-weight: 600; }
+.scheduled-history > .rows { margin-bottom: 8px; }
+.scheduled-history > .btn { margin-top: 4px; }
+
+/* Строка задачи: имя и приглушённая строка слева, кнопка справа; нажатие открывает результат. */
+.jobs-page .rows > li { min-width: 0; }
+.job-line { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.oc-app .job-open { flex: 1; min-width: 0; display: grid; gap: 4px; padding: 0; border: 0; background: none; color: var(--text); text-align: left; cursor: pointer; }
+.job-open strong { font-size: var(--text-md); font-weight: 600; overflow-wrap: anywhere; }
+.job-open:hover strong { color: var(--accent); }
+.job-open .row-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.job-more { display: grid; gap: 8px; min-width: 0; padding-top: 6px; }
+.job-result { max-height: 320px; margin: 0; overflow: auto; padding: 10px 12px; border-radius: var(--radius-s); background: var(--surface-2); color: var(--text-2); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Тихая кнопка остановки: красная только под указателем. */
+.oc-app .btn.stop { flex: none; background: transparent; color: var(--text-2); }
+.oc-app .btn.stop:hover:not(:disabled) { border-color: color-mix(in srgb, var(--status-error) 55%, transparent); color: var(--status-error); }
+
+@media (max-width: 600px) {
+  .btn.stop { min-height: 44px; }
+}
+.scheduled-history > summary { list-style: none; gap: 8px; }
+.scheduled-history > summary::-webkit-details-marker { display: none; }
+.scheduled-history > summary::before { content: "›"; display: inline-block; width: 1ch; color: var(--muted); transition: transform .15s; }
+.scheduled-history[open] > summary::before { transform: rotate(90deg); }
+@media (max-width: 600px) {
+  .job-subject { display: block; font-weight: 500; }
+  .job-sep { display: none; }
+  .jobs-page .rows > li { padding: 12px 14px; }
+  .oc-app .btn.stop { padding: 8px 12px; }
+}

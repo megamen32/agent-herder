@@ -79,6 +79,7 @@ jobs:
           python3 -m unittest discover -s tests/native -p test_release_channel.py
           python3 -m unittest discover -s tests/native -p test_install_local.py
           python3 -m unittest discover -s tests/native -p test_release_reliability.py
+          python3 -m unittest discover -s tests/native -p test_harness_bench.py
           python3 -m unittest discover -s tests/native -p test_main_compiles_mail.py
           python3 -m unittest discover -s tests/native -p test_codex_recovery_goal_timing.py
           python3 -m unittest discover -s tests/native -p test_opencode_startup_diagnostic.py
@@ -89,3 +90,4 @@ jobs:
         run: |
           npx vitest run --root . --config vitest.config.ts tests/session-sidebar.test.tsx tests/session-detail-identity.test.ts
           node --test crates/herder/assets/chatgpt-network.test.mjs crates/herder/src/adapters/chatgpt/foreign-draft-policy.test.mjs crates/herder/src/adapters/chatgpt/handoff.test.mjs
+          node --test tests/human-question-inbox-model.test.mjs tests/human-question-service-worker.test.mjs tests/human-question-push-client.test.mjs

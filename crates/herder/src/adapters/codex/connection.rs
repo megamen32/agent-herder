@@ -42,6 +42,7 @@ mod windows_owned_rpc;
 type ConnectionChild = windows_owned_rpc::FixtureChild;
 #[cfg(not(all(windows,test,feature="owned-stdio-proof")))]
 type ConnectionChild = Child;
+mod user_input;
 #[cfg(test)]
 pub(super) mod test_fixture;
 #[cfg(all(test, unix))]
@@ -199,6 +200,7 @@ pub struct CodexConnection {
     incoming: Receiver<Result<Value, IncomingError>>,
     next_request_id: u64,
     notifications: Vec<Value>,
+    user_input: user_input::Inbox,
 }
 
 enum Outgoing {
@@ -292,6 +294,13 @@ fn classify_rpc_completion(
             return RpcDecision::Complete(Err(RpcError::Timeout { request_id }));
         }
     };
+    // Server-initiated methods have an independent request ID namespace.
+    // A genuine question with the same numeric id is not our RPC response.
+    if response.get("method").and_then(Value::as_str).is_some()
+        && response.get("result").is_none() && response.get("error").is_none()
+    {
+        return RpcDecision::Notification(response);
+    }
     if response.get("id") == Some(&json!(request_id)) {
         if let Some(error) = response.get("error") {
             return RpcDecision::Complete(Err(RpcError::Remote {

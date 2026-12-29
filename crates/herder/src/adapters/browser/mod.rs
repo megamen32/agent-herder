@@ -40,6 +40,8 @@ mod ring_turn;
 mod seen_chats;
 #[cfg(unix)]
 mod sessions;
+#[cfg(unix)]
+pub(crate) use sessions::Producer;
 mod deepseek_notice;
 pub(crate) use deepseek_notice::notify_deepseek;
 #[cfg(test)]
@@ -323,7 +325,13 @@ impl Config {
 
     fn session_wait(&self, chat: &str) -> Option<serde_json::Value> {
         if !self.has_session_waits() { return None; }
-        crate::adapters::deepseek::pause::status(&self.scope, chat)
+        let mut wait = crate::adapters::deepseek::pause::status(&self.scope, chat)?;
+        if wait["readsPaused"] == true {
+            // The account challenge may move between tabs during a redraw.
+            wait["url"] = serde_json::json!(self.provider.origin());
+            wait["hostId"] = serde_json::json!(self.identity.node_id);
+        }
+        Some(wait)
     }
 
     fn retry_delay(&self, chat: &str) -> Option<(&'static str, u64)> {

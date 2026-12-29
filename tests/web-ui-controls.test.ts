@@ -8,6 +8,7 @@ import {
   acquireCurrentVoiceStream,
   QueueProcessingActionOwner,
   attemptQueueProcessingResume,
+  queueProcessingVisible,
   queueProcessingCanResume,
   queueProcessingIntentCanClearOnReadback,
   queueProcessingIntentStorageKey,
@@ -70,7 +71,7 @@ describe("mobile chat and session controls", () => {
   });
 
   it("exposes the required mobile controls", () => {
-    expect(sidebar).toContain('aria-label="Поиск по сессиям"');
+    expect(sidebar).toContain('aria-label="Найти чат"');
     expect(main).toContain('aria-label="Меню разделов"');
     expect(main).toContain('aria-label="Прокрутить к последним"');
     expect(main).toContain("scrollToBottom");
@@ -199,7 +200,7 @@ describe("mobile chat and session controls", () => {
     expect(headerStart).toBeGreaterThan(-1);
     expect(menuStart).toBeGreaterThan(-1);
     expect(automationSettings).toContain('const AUTOCONTINUE_HARNESSES = new Set<string>(AUTOCONTINUE_HARNESS_IDS)');
-    expect(header).toContain('aria-label="Панель сессии"');
+    expect(header).toContain('aria-label="Панель чата"');
     expect(main).toContain('className="chat-menu nav-flyout"');
     for (const label of ['>Машины<', '>Задачи<', '>Статистика<', '>Автопилот<', '>Автопродолжение<']) expect(header).not.toContain(label);
     expect(menu).toContain('"Автопродолжение", activeAutocontinueEnabled ? "включено" : "выключено"');
@@ -250,8 +251,10 @@ describe("mobile chat and session controls", () => {
   it("keeps the existing chat menu available throughout mobile and tablet widths", () => {
     const tablet = polish.slice(polish.indexOf("@media (max-width: 900px)"), polish.indexOf("@media (max-width: 600px)"));
     expect(tablet).toMatch(/\.header-actions \.desktop-chat-menu\s*\{\s*display:\s*grid;/);
-    expect(tablet).toMatch(/\.sessions-heading \.sessions-machines-button\s*\{[^}]*display:\s*inline-flex;/);
-    expect(tablet).toContain('min-height: 44px');
+    const listCss = readFileSync(new URL("../src/web-ui/session-sidebar.css", import.meta.url), "utf8");
+    const listPhone = listCss.slice(listCss.indexOf("@media(max-width:900px)"));
+    expect(listPhone).toMatch(/\.chat-filter-toggle\s*\{\s*min-height:44px;/);
+    expect(listPhone).toMatch(/\.session-search input\s*\{\s*min-height:44px;/);
   });
 
   it("addresses focus-group ambiguity around scope, saving, and the active timeout", () => {
@@ -272,7 +275,7 @@ describe("mobile chat and session controls", () => {
   });
 
   it("keeps automation dialogs and long settings usable", () => {
-    expect(automationSettings).toContain('role="dialog" aria-modal="true" aria-label="Настройки автоматизации"');
+    expect(automationSettings).toContain('role="dialog" aria-modal="true" aria-label={title}');
     expect(main).toContain('const trapFocus = (event: KeyboardEvent) => {');
     expect(main).toContain('summary, [href]');
     expect(main).toContain('element.getClientRects().length > 0');
@@ -284,7 +287,7 @@ describe("mobile chat and session controls", () => {
   });
 
   it("opens automation from every top-level view and explains harness capability limits", () => {
-    expect(automationSettings).toContain('Автопродолжение после сбоя для ${AUTOPILOT_HARNESS_LABELS[activeSession.harness as AutopilotHarness]} пока недоступно');
+    expect(automationSettings).toContain('Для ${AUTOPILOT_HARNESS_LABELS[activeSession.harness as AutopilotHarness]} эта функция недоступна.');
     expect(main).toContain('<span className="chat-menu-section">Вид переписки</span>');
     expect(main).toContain('<span className="chat-menu-section">Автоматизация</span>');
     expect(main).toContain('<span className="chat-menu-section">Разделы</span>');
@@ -378,6 +381,13 @@ describe("mobile chat and session controls", () => {
 });
 
 describe("shared queue-processing control state machine",()=>{
+ it("stays out of the way while there is nothing to tell or to press",()=>{
+  expect(queueProcessingVisible({unresolved:false})).toBe(false);
+  expect(queueProcessingVisible({pendingCount:0,unresolved:false})).toBe(false);
+  expect(queueProcessingVisible({pendingCount:2,unresolved:false})).toBe(true);
+  expect(queueProcessingVisible({message:"Готово",unresolved:false})).toBe(true);
+  expect(queueProcessingVisible({unresolved:true})).toBe(true);
+ });
  it("has a shared compact control style for both composer surfaces",()=>{
   expect(composerControls).toContain("export function QueueProcessingControl");
   expect(styles).toContain(".queue-processing-control");

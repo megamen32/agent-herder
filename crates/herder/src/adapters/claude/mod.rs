@@ -5,6 +5,15 @@ mod channels;
 pub mod inventory;
 pub(crate) mod login;
 pub(super) mod native;
+pub mod native_questions;
+pub(crate) mod private_questions;
+#[path = "worker/native_stream.rs"]
+pub mod native_stream;
+#[cfg(unix)]
+#[path = "worker/owner_ipc.rs"]
+pub mod owner_ipc;
+#[path = "worker/owner_binding.rs"]
+pub mod owner_binding;
 mod quota_cache;
 mod span;
 mod times;
@@ -14,7 +23,7 @@ pub(super) mod worker;
 pub(in crate::adapters) use quota_cache::cached_plan;
 #[cfg(test)]
 pub(crate) use web::limit::observation as limit_observation;
-pub(crate) use web::{cost_pages, web_dirs};
+pub(crate) use web::{cost_pages, has_routines, web_dirs};
 // The SDK owns a persistent query, canUseTool callbacks and per-input replay
 // receipts. A spawned CLI child proves neither admission nor turn ownership.
 pub(crate) fn cli_selected(sdk: Option<&str>) -> bool {

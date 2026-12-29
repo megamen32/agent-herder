@@ -37,8 +37,7 @@ pub fn plan(chat: ChatRecord, observation: Observation<'_>, now_ms: u64) -> (Cha
 /// A correction made by this tick names the app of `voice`; the record keeps that text and the model it goes out on, so
 /// a repeat is the same message even when the settings changed in between.
 pub fn plan_with(chat: ChatRecord, observation: Observation<'_>, now_ms: u64, redeliver: bool, voice: Voice<'_>) -> (ChatRecord, Vec<Step>) {
-    let mut chat = hand(chat_level::remember(drop_exhausted(chat), voice.seen), voice.model);
-    chat.runtime.app = voice.mention.is_some();
+    let chat = hand(chat_level::remember(drop_exhausted(chat), voice.seen), voice.model);
     let known: HashSet<String> = chat.runtime.pending.iter().chain(&chat.runtime.callbacks).map(|intent| intent.key.clone()).collect();
     let owed: Vec<Step> = stop_receipt::owed_steps(&chat.runtime.pending)
         .into_iter()

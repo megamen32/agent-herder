@@ -16,7 +16,7 @@ fn journal_prices_activity_before_delivery() {
         let status = json!({"status":state,"model":"opus-5-6","lastActivityAt":activity,
             "meta":{"turnTimes":times,"contextTokens":300000,"cutChars":2900}});
         let line = journal("topic", "member", &status, start);
-        assert!(line.contains(&format!("choice={expected} new=0.656 ")), "{line}");
+        assert!(line.contains(&format!("choice={expected} new=0.376 ")), "{line}");
         assert!(line.ends_with(&format!("idle_minutes={minutes}")), "{line}");
     }
 }
@@ -32,10 +32,10 @@ fn cold_and_strictly_cheaper() {
         (Some(300000), None, rates, Wake),
         (Some(300000), Some(3600000), None, Wake),
     ] {
-        assert_eq!(choice(context, idle, Some(3600000), 0, price).action, expected);
+        assert_eq!(choice(context, idle, Some(3600000), 0, price, base(&json!({"fresh_base_tokens":75000}))).action, expected);
     }
-    let warm = choice(Some(300000), Some(1), Some(3600000), 2900, rates);
-    assert_eq!((warm.old, warm.new), (Some(0.06), Some(0.656)));
+    let warm = choice(Some(300000), Some(1), Some(3600000), 2900, rates, base(&json!({})));
+    assert_eq!((warm.old, warm.new), (Some(0.06), Some(0.376)));
     assert_eq!(
         prices(&json!({"prices":{"x":{"read":1,"write":2}}}), "X"),
         Some((2., 1.))
