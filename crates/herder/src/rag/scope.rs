@@ -166,6 +166,20 @@ impl SourcePermit {
         Ok(())
     }
     pub(super) fn recheck(&self)->Result<(),&'static str> { self.recheck_file() }
+    /// An exact live permit is still required even to decide not to read a
+    /// transcript. Legacy SQLite session/message clocks do not cover every
+    /// part edit/deletion; no metadata-only version is proved there.
+    pub(super) fn rollout_fingerprint(&self)->Result<Option<(String,i64)>,&'static str> {
+        self.recheck_file()?;
+        let Some(expected)=self.rollout_stamp else { return Ok(None); };
+        let actual=paths::stamp(&self.pin)?;
+        if actual!=expected { return Err("RAG source changed during read"); }
+        let (mut fields,changed)=actual.fingerprint()?;
+        fields.extend(["rag-source-rollout-v1".into(), self.source_scope(),
+            self.record.file.to_str().ok_or("RAG source identity mismatch")?.into(),
+            self.record.project.to_str().ok_or("RAG source identity mismatch")?.into()]);
+        Ok(Some((digest(&fields),changed)))
+    }
     pub(super) fn owner_scope(&self)->String {
         owner_scope(&self.record.principal,&self.record.address.instance,&self.generation,self.harness())
     }

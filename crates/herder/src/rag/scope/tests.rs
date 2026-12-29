@@ -57,3 +57,36 @@ fn moved_native_sqlite_project_revokes_old_vector_without_workspace() {
     // Optional exclusions do not alter owner authorization when unset.
     assert!(semantic_project_allowed(&registry,&session,&address,&owner,allowed.to_str().unwrap(),&json!({})));
 }
+
+#[test]
+fn rollout_fingerprint_metadata_detects_append_edit_and_replacement() {
+    use std::{fs::{self,File,FileTimes,OpenOptions},io::Write,time::Duration};
+    let temp=tempfile::tempdir().unwrap();
+    let path=temp.path().join("rollout.jsonl");
+    fs::write(&path,b"first fake line\n").unwrap();
+    let pin=File::open(&path).unwrap();
+    let initial=paths::stamp(&pin).unwrap().fingerprint().unwrap();
+    assert_eq!(initial,paths::stamp(&pin).unwrap().fingerprint().unwrap());
+    let prior_mtime=pin.metadata().unwrap().modified().unwrap();
+    // A same-size edit with restored mtime must still differ through ctime.
+    std::thread::sleep(Duration::from_millis(20));
+    let mut writer=OpenOptions::new().write(true).open(&path).unwrap();
+    writer.write_all(b"other fake line\n").unwrap();
+    writer.set_times(FileTimes::new().set_modified(prior_mtime)).unwrap();
+    let edited=paths::stamp(&pin).unwrap().fingerprint().unwrap();
+    assert_ne!(initial,edited);
+    assert_eq!(pin.metadata().unwrap().modified().unwrap(),prior_mtime);
+    drop(writer);
+    let mut writer=OpenOptions::new().append(true).open(&path).unwrap();
+    writer.write_all(b"append\n").unwrap();
+    assert_ne!(edited,paths::stamp(&pin).unwrap().fingerprint().unwrap());
+    writer.set_len(3).unwrap();
+    let shortened=paths::stamp(&pin).unwrap().fingerprint().unwrap();
+    assert_ne!(edited,shortened);
+    drop(writer);
+    let other=temp.path().join("new.jsonl");
+    fs::write(&other,b"new").unwrap();
+    fs::rename(other,&path).unwrap();
+    let replacement=File::open(&path).unwrap();
+    assert_ne!(shortened,paths::stamp(&replacement).unwrap().fingerprint().unwrap());
+}

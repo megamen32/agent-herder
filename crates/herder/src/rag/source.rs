@@ -20,6 +20,28 @@ pub struct Transcript {
     pub messages: Vec<Message>,
 }
 
+/// Opaque metadata witness for an unchanged native source, not authorization
+/// to read or mutate its transcript. The timestamp is used for a quiet period.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceFingerprint {
+    pub digest: String,
+    pub last_changed_ms: i64,
+}
+
+/// A cheap harness capability check only; this does not authorize a source.
+/// The sweep may decline unsupported native schemas before opening them.
+pub(super) fn fingerprint_supported(harness:&str)->bool {
+    super::scope::supports_native(harness) && profile(harness).rollout
+}
+
+/// No message or part data is read here. Legacy SQLite has no verified
+/// per-session revision covering every edit/deletion: refuse to guess from
+/// session.time_updated or from shared database/WAL modification times.
+pub(super) fn fingerprint(permit:&SourcePermit)->Result<Option<SourceFingerprint>,Error> {
+    Ok(permit.rollout_fingerprint()?.map(|(digest,last_changed_ms)|
+        SourceFingerprint{digest,last_changed_ms}))
+}
+
 /// Read one current, authorized source. The harness is bound to the permit,
 /// not chosen independently by the caller. Obtain a fresh permit per attempt.
 pub fn read(permit: &SourcePermit) -> Result<Transcript, Error> {
@@ -318,6 +340,40 @@ mod tests {
         assert!(codex_messages(body,&mut transcript,fallback).is_err());
         let bad=serde_json::json!({"type":"response_item","timestamp":"2026-01-01T00:00:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text"}]}});
         assert!(parsed_codex(&header,&[bad]).is_err());
+    }
+
+    #[test]
+    fn sqlite_indexed_timestamp_is_not_a_complete_transcript_revision() {
+        let mut connection=Connection::open_in_memory().unwrap();
+        connection.execute_batch("CREATE TABLE session(id TEXT PRIMARY KEY,title TEXT,directory TEXT,time_updated INT);
+            CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,data TEXT,time_created INT,time_updated INT);
+            CREATE INDEX message_session_updated ON message(session_id,time_updated);
+            CREATE TABLE part(id TEXT PRIMARY KEY,session_id TEXT,message_id TEXT,data TEXT,time_created INT);
+            CREATE INDEX part_session_message ON part(session_id,message_id);
+            INSERT INTO session VALUES('id','fixture','/synthetic/allowed',10);
+            INSERT INTO message VALUES('m','id','{\"role\":\"user\"}',1,10);
+            INSERT INTO part VALUES('p','id','m','{\"type\":\"text\",\"text\":\"old\"}',1);").unwrap();
+        let query="SELECT s.time_updated,(SELECT max(time_updated) FROM message WHERE session_id=s.id) FROM session s WHERE s.id=?1";
+        let plan=connection.prepare(&format!("EXPLAIN QUERY PLAN {query}")).unwrap()
+            .query_map(["id"],|r|r.get::<_,String>(3)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert!(plan.iter().any(|line|line.contains("SEARCH") && line.contains("message_session_updated")));
+        assert!(!plan.iter().any(|line|line.contains("SCAN")));
+        let version=|db:&Connection|db.query_row(query,["id"],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))).unwrap();
+        let old=version(&connection);
+        let tx=connection.transaction().unwrap();
+        let before=sqlite_snapshot(&tx,"id".into(),|_,_|Ok(())).unwrap();
+        tx.commit().unwrap();
+        connection.execute("UPDATE part SET data=?1 WHERE id='p'",[r#"{"type":"text","text":"new"}"#]).unwrap();
+        assert_eq!(old,version(&connection));
+        let tx=connection.transaction().unwrap();
+        let edited=sqlite_snapshot(&tx,"id".into(),|_,_|Ok(())).unwrap();
+        tx.commit().unwrap();
+        assert_ne!(before.messages[0].text,edited.messages[0].text);
+        connection.execute("DELETE FROM part WHERE id='p'",[]).unwrap();
+        assert_eq!(old,version(&connection));
+        let tx=connection.transaction().unwrap();
+        assert!(sqlite_snapshot(&tx,"id".into(),|_,_|Ok(())).unwrap().messages.is_empty());
     }
 
     #[test]
