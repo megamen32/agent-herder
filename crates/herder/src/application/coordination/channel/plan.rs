@@ -136,7 +136,7 @@ pub fn gains(channel: &Channel) -> BTreeMap<String, Gain> {
     let mut gains = BTreeMap::new();
     // The best first, so every item is settled the first time it is met.
     for gain in [Gain::Owner, Gain::Upkeep, Gain::Tidy] {
-        let own = channel.tasks.values().filter(|task| task.goal.state.open() && task.gain.unwrap_or_default() == gain);
+        let own = channel.tasks.values().filter(|task| task.goal.state.open() && super::tree::gain(channel, task) == gain);
         let mut next: Vec<&Task> = own.collect();
         while let Some(task) = next.pop() {
             let key = task_key(&task.id);

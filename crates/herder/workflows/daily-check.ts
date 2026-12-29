@@ -144,7 +144,7 @@ export default async function main() {
       if (ms > 5000) faults[name] = `${name}: ${ms} ms (>5000)`;
       if (name === 'goal_list') {
         tasks = result.tasks.filter((t:any) => !['done','cancelled'].includes(t.state));
-        const old = tasks!.filter(t => t.at <= iso(since));
+        const old = tasks!.filter(t => !['branch','decide','closed'].includes(t.standing) && t.at <= iso(since));
         waiting = old.filter(t => documentedWait(t,time));
         const stale = old.filter(t => !waiting.includes(t));
         metrics.stale = stale.length;

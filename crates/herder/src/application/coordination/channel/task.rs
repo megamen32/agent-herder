@@ -27,6 +27,14 @@ const MAX_QUOTED_BYTES: usize = 4096;
 #[serde(rename_all = "camelCase")]
 pub struct TaskLine {
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lead: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub measure: Option<super::measure::Measure>,
     /// The part of the work it belongs to; picks who is asked to take it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub area: Option<String>,
@@ -68,6 +76,14 @@ pub struct TaskLine {
 #[serde(rename_all = "camelCase")]
 pub struct Task {
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lead: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub measure: Option<super::measure::Measure>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub area: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -123,6 +139,15 @@ pub fn check_areas(areas: &[String]) -> Result<(), Code> {
 pub fn check_task_line(line: &TaskLine) -> Result<(), Code> {
     check_goal_line(&line.goal)?;
     validate_member(&line.id).map_err(|_| "invalid_task_id")?;
+    for name in [given(&line.parent), given(&line.lead)].into_iter().flatten() {
+        validate_member(name)?;
+    }
+    if given(&line.level).is_some_and(|v| !matches!(v, "goal" | "direction")) {
+        return Err("invalid_level");
+    }
+    if let Some(measure) = &line.measure {
+        measure.check()?;
+    }
     if let Some(assignee) = given(&line.assignee) {
         validate_member(assignee)?;
     }
@@ -190,6 +215,10 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     Some(Task {
         id: current.map_or(line.id, |task| task.id.clone()),
         area: kept(&line.area, current.and_then(|task| task.area.clone())),
+        parent: kept(&line.parent, current.and_then(|task| task.parent.clone())),
+        level: kept(&line.level, current.and_then(|task| task.level.clone())),
+        lead: kept(&line.lead, current.and_then(|task| task.lead.clone())),
+        measure: super::measure::next_measure(current, line.measure),
         assignee,
         due: kept(&line.due, current.and_then(|task| task.due.clone())),
         after: line.after.unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone())),
@@ -349,7 +378,8 @@ pub fn decide_task(
     let mut next = next_task(current, line.clone()).ok_or("task_not_found")?;
     // A closed item that is filed again is as new.
     let known = current.filter(|task| task.goal.state.open());
-    if known.is_none() && next.goal.state == GoalState::Open && next.assignee.is_none() && line.assignee.is_none() {
+    let ordinary = !super::tree::branch(channel, &next) && !super::tree::cancelled(channel, &next);
+    if ordinary && known.is_none() && next.goal.state == GoalState::Open && next.assignee.is_none() && line.assignee.is_none() {
         // Offered, not taken: the state stays open and anyone may start it.
         line.assignee = member_for(channel, next.area.as_deref());
         next.assignee = line.assignee.clone();
@@ -372,7 +402,7 @@ pub fn decide_task(
     let asked = next
         .assignee
         .clone()
-        .filter(|to| *to != from && next.goal.state.open())
+        .filter(|to| ordinary && *to != from && next.goal.state.open())
         // Its letter comes when it is due, or when the items before it are closed.
         .filter(|_| !matches!(standing(channel, &next, clock.now_ms), Standing::Later | Standing::After))
         .filter(|to| held || known.and_then(|task| task.assignee.as_ref()) != Some(to));

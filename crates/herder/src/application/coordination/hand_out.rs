@@ -131,6 +131,7 @@ fn prompt(channel: &Channel, topic: &str, task: &Task, follows_checks: bool, adv
     let parts = [
         Some(format!("{}: you do this one item of the shared list \"{topic}\".\n\n{}", task.id, task.goal.text)),
         part("Done when: ", task.goal.check.as_deref()),
+        super::channel::tree::purpose(channel, task),
         part("Results of the items before it:", Some(&left)),
         part("Said about this item earlier: ", task.goal.note.as_deref()),
         part("Learned from earlier items, where it fits this one:", Some(advice)),
@@ -203,6 +204,7 @@ pub fn is_hands(member: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod tree_tests { include!("hand_out_tree_tests.rs"); }
     use super::super::channel::fold;
     use super::*;
     use crate::workflows::child_title;
