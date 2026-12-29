@@ -55,6 +55,14 @@ test("join and split adjacent models", () => {
   expect(change.mock.calls[1][0]).toEqual(models);
 });
 
+test("only a list with equal models says what decides between them", () => {
+  const rule = "Из равных берётся та, чья подписка сильнее отстаёт по времени";
+  const page = (sizes: object) => renderToStaticMarkup(Cards({ models: { ...models, sizes }, change: vi.fn(), limits: {} }));
+  expect(page({ S: [["A", "B"]], M: ["C"] }).split(rule)).toHaveLength(2);
+  expect(page({ S: ["A", "B"], M: ["C"] })).not.toContain(rule);
+  expect(renderToStaticMarkup(Editor({ models, change: vi.fn(), limits: {} }))).not.toContain("больше запаса");
+});
+
 test("pointer drag, arrows, global switch and inherited project list", () => {
   const change = vi.fn();
   const cards = Cards({ models, change, limits: {}, project: "app" });

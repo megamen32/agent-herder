@@ -12,7 +12,7 @@ import {sessionDetailsErrorText} from './session-error-text.js';
 import type {ViewCacheSettings} from './fleet/view-cache.js';
 import {dotDisplayActivity, dotDisplayLabel} from './fleet/RemoteSessionView.js';
 import {SessionWorkTarget, type WorkTargetHost} from './session-work-target.js';
-import {accountMail, useAccountNames} from './quota-panel.js';
+import {accountMail, useAccountNames} from './codex-quota-settings.js';
 import {cleanSessionTitle, statusLabel, statusClass, formatLoadTiming} from './session-activity-panel.js';
 import type {PanelLayout} from './ui-layout.js';
 import type {MeshAddress} from '../mesh/protocol.js';

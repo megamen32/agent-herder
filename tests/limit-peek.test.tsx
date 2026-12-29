@@ -1,7 +1,8 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it } from "vitest";
-import { AccountOwner, LimitPeekBody, peekPlace, peekReset, ringLimit, type LimitBoard, type Subscription } from "../src/web-ui/quota-panel.js";
+import { AccountOwner } from "../src/web-ui/codex-quota-settings.js";
+import { LimitPeekBody, peekPlace, peekReset, ringLimit, type LimitBoard, type Subscription } from "../src/web-ui/quota-panel.js";
 
 const sub = (title: string, account: string | null, ...used: number[]): Subscription => ({
   id: `${title}${account}`, title, account, known: used.length > 0,
