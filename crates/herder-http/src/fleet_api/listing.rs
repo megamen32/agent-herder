@@ -2,11 +2,36 @@
 
 use super::*;
 
+/// An unfinished listing with nothing more to ask for. A further page is no gap, and
+/// neither are chats of the harness that were never registered with herder.
+fn is_gap(page: &Value) -> bool {
+    page["complete"] != true && page["next_cursor"].is_null()
+}
+
+/// What a request wants to know about the chats of each machine.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Chats {
+    None,
+    /// One page in id order, so a cursor can go on from it.
+    Page,
+    /// Only the latest ones, out of all of them.
+    Newest(usize),
+}
+
+/// The `limit` most recently active chats, the latest first.
+fn newest<K>(sessions: &BTreeMap<K, Value>, limit: usize) -> Vec<&Value> {
+    let mut rows: Vec<_> = sessions.values().collect();
+    rows.sort_by(|a, b| b["lastActivity"].as_str().cmp(&a["lastActivity"].as_str()));
+    rows.truncate(limit);
+    rows
+}
+
 pub(super) async fn directory(
     State(fleet): State<Arc<Fleet>>,
     Query(query): Query<Params>,
-    inventory: bool,
+    chats: Chats,
 ) -> Result<Json<Value>, ApiError> {
+    let inventory = chats != Chats::None;
     let limit = query
         .get("limit")
         .map(|v| v.parse::<usize>())
@@ -63,6 +88,7 @@ pub(super) async fn directory(
         live: bool,
         reason: Option<&'static str>,
         create: Vec<String>,
+        unavailable: Vec<String>,
         sessions: BTreeMap<(String, String), Value>,
         partial: bool,
     }
@@ -75,6 +101,7 @@ pub(super) async fn directory(
             Ok(v) => v,
             Err(reason) => {
                 host.reason = Some(reason);
+                host.unavailable.push(peer.instance.clone());
                 host.partial = true;
                 continue;
             }
@@ -95,6 +122,7 @@ pub(super) async fn directory(
                 Ok(v) => v,
                 Err(reason) => {
                     host.reason = Some(reason);
+                    host.unavailable.push(peer.instance.clone());
                     host.partial = true;
                     continue;
                 }
@@ -104,7 +132,7 @@ pub(super) async fn directory(
                 host.partial = true;
                 continue;
             };
-            host.partial |= value["complete"] != true || value["native_coverage_complete"] == false;
+            host.partial |= is_gap(&value);
             for row in rows {
                 if let Some((id, session)) =
                     project_session(&peer.host, &peer.instance, &peer.harness, row)
@@ -131,11 +159,14 @@ pub(super) async fn directory(
     let mut pages = Vec::new();
     let mut complete = true;
     for (id, host) in groups {
-        complete &= !host.partial;
-        let mut row = json!({"hostId":id,"label":id,"state":if !host.live{"unavailable"}else if host.create.is_empty(){"metadata_only"}else{"ready"},
+        complete &= host.live;
+        let mut row = json!({"hostId":id,"label":id,"state":if !host.live{"unavailable"}else{"ready"},
             "createHarnesses":host.create,"fetchedAt":host.live.then_some(now),"expiresAt":host.live.then_some(now+60000),"generation":null});
         if let Some(reason) = host.reason {
             row["reason"] = json!(reason);
+        }
+        if !host.unavailable.is_empty() {
+            row["unavailableInstances"] = json!(host.unavailable);
         }
         hosts.push(row);
         if inventory {
@@ -144,8 +175,12 @@ pub(super) async fn directory(
                 .and_then(|cs| cs.get(&id))
                 .map(String::as_str);
             pages.push(if host.live {
-                session_page(&id, &host.sessions, cursor, limit, &observed, host.partial)
-                    .map_err(invalid)?
+                match chats {
+                    Chats::Newest(count) => json!({"hostId":id,"sessions":newest(&host.sessions, count),
+                        "total":host.sessions.len(),"partial":host.partial}),
+                    _ => session_page(&id, &host.sessions, cursor, limit, &observed, host.partial)
+                        .map_err(invalid)?,
+                }
             } else {
                 unavailable_page(&id, host.reason.unwrap_or("fleet_unavailable"))
             });
@@ -157,4 +192,27 @@ pub(super) async fn directory(
     } else {
         json!({"hosts":hosts,"complete":complete,"scopeKey":scope,"defaultHostId":fleet.local_host,"sessionReadSupported":true})
     }))
+}
+
+#[cfg(test)]
+#[test]
+fn only_an_unfinished_listing_without_a_next_page_is_a_gap() {
+    for (page, gap) in [
+        (json!({"complete":true,"next_cursor":null}), false),
+        (json!({"complete":true,"native_coverage_complete":false}), false),
+        (json!({"complete":false,"next_cursor":"more"}), false),
+        (json!({"complete":false,"next_cursor":null}), true),
+        (json!({}), true),
+    ] {
+        assert_eq!(is_gap(&page), gap, "{page}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn newest_takes_the_latest_of_all_rows() {
+    let rows = BTreeMap::from([(1, json!({"lastActivity":"2025"})), (2, json!({})), (3, json!({"lastActivity":"2026"}))]);
+    let years = |count| newest(&rows, count).iter().map(|row| row["lastActivity"].as_str()).collect::<Vec<_>>();
+    assert_eq!(years(9), [Some("2026"), Some("2025"), None]);
+    assert_eq!(years(1), [Some("2026")]);
 }

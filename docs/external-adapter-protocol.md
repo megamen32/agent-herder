@@ -199,6 +199,20 @@ not a generic HarnessAdapter tool.
 
 ## Methods (HarnessAdapter)
 
+An adapter advertising `capabilities.accountSync: true` also answers the supervisor's
+`accountSync({limits?: {minute, hour}}) → {hostId, wait}` after `initialize`, before
+`init`, and during other calls. This idempotent exchange applies the current limits
+in memory and reports the account pause without opening a tab. The core repeats it
+every second so saved settings and challenges reach an unattended runner.
+An owner wait on this response or a session's `meta.wait` has `reason` (`captcha`
+or `sign_in`), `since` (epoch milliseconds), `until: null` and optionally `chat`.
+Browser adapters include the page `url` and `hostId` for the owner. The core uses
+the display `name` from `initialize` in the letter and the human request.
+`noticeReady: false` suppresses a transient redraw. The core owns both notifications,
+keyed by instance, reason and since. Each destination keeps its own receipt and
+retries while the wait persists after 30 seconds, 1 minute, 5 minutes and then
+every 15 minutes. An account pause alone does not change activity.
+
 `initialize({ahapVersion:"0.1",harness}) → {harness,name?,capabilities:{methods:string[],…}}`
 and `shutdown({}) → null` are mandatory connection messages, once per process,
 owned by the supervisor, not callable adapter tools. `init` runs once before use.
@@ -258,7 +272,7 @@ reread target state. A JSON-RPC ID is not a deduplication key.
 | `listExtensions` | options?:{kind?, cwd?} (kind is mcp or skill, cwd an absolute directory) | Extension[] | O | read |
 | `applyExtension` | options:{change, kind, name, project?, server?, content?, force?} (change is add, remove, enable or disable; server is a remote `{url, headers?}` or a local `{command, environment?, cwd?}`; content is SKILL.md) | ExtensionReceipt {outcome, changed, scope, status?, error?, source?, login?} | O | once |
 | `invalidateHistory` | id | null | O | once |
-| `createSession` | options:CreateSessionOptions | AgentSession | O | once |
+| `createSession` | options:CreateSessionOptions (including optional child creation below) | AgentSession | O | once |
 | `renameSession` | id, options:{title} | SessionRenameOutcome | O | once |
 | `sendMessage` | id, options:SendMessageOptions | SendMessageResult | R | once |
 | `sendActiveMessage` | id, options:ActiveOptions | ControlResult | O | once |
@@ -307,6 +321,23 @@ supported. It rejects internal delivery claims, attachments and human bypass
 fields. OpenCode automation must use the existing synthetic queue instead.
 Claude SDK's legacy `cancelTurn` additionally requires `inputMessageId` (UUID)
 and returns `{sessionId,inputMessageId,cancelled}`; it is not `stopTurn`.
+
+### Creating a chat inside a session
+
+`session_create.parent` is an optional writable `session_ref` on the selected
+instance. It is independent of `sender` and notification routing. Without
+`capabilities.createInsideSession: true` the host refuses with `effect: none`.
+For a text prompt the host resolves the parent and calls `createSession` once:
+
+```json
+{"options":{"name":"Replies","cwd":"/work","parent":"native-parent-id","prompt":"First message","requestKey":"stable-intent-key"}}
+```
+
+The adapter posts the prompt in the parent and opens its reply chain. Return
+the child `AgentSession` with `parentThreadId` equal to the native parent and
+`nativeInputMessageId` equal to the stored root message ID. The host skips the
+usual first `sendMessage`. Replaying the key must return the same child. A lost
+receipt after a possible post is unknown; never repost or fall back to the room.
 
 ## Events (notifications)
 

@@ -3,6 +3,7 @@
 // Save a copy under your own name to run it every minute.
 // Every topic participates unless handOut is false. Project parallel overrides the common limit.
 // Workers use the configured folder, the item cwd or a unique matching OpenChamber project.
+// A place of members of the mail (ChatGPT Dots) gets the item by one letter (hand_out_member.rs).
 export const on = { cron: "* * * * *" };
 
 const SCHEMA = {
@@ -103,7 +104,22 @@ async function followChecks(answer: any, prompt: string, run: (text: string) => 
   }
 }
 
-export default async function main() {
+type Part = { members: string[] } | { models: any[] };
+
+// The route in parts: a place of members of the mail alone, the models next to each other together.
+export function parts(route: any[]): Part[] {
+  const out: Part[] = [];
+  for (const place of route) {
+    const last = out[out.length - 1];
+    if (place.members) out.push({ members: place.members });
+    else if (last && "models" in last) last.models.push(place);
+    else out.push({ models: [place] });
+  }
+  return out;
+}
+
+// `args` may shorten the member limits and the look interval (tests); herder keeps the usual ones.
+export default async function main(args: { takeMs?: number; quietMs?: number; lookMs?: number } = {}) {
   const call = (tool: string, args: unknown): Promise<any> => retry(5, async (attempt) => {
     if (attempt > 1) await sleep(30000);
     return herder(tool, args as Record<string, unknown>);
@@ -112,22 +128,89 @@ export default async function main() {
     const item = { topic, me: start.me, id: start.id };
     const taken = await call("goal_set", { ...item, state: "active" });
     if (taken.heldBy) return { id: start.id, heldBy: taken.heldBy };
-    const route = start.route.map((place: any) => ({ ...place, cwd: start.folder, retries: 2 }));
-    const run = (prompt: string) => ask<any>(prompt, { route, schema: SCHEMA, maxMs: 6 * 3600000, questions: false });
+    let asked = 0;
+    const run = (prompt: string, places: any[]) => {
+      asked += 1;
+      const route = places.map((place: any) => ({ ...place, cwd: start.folder, retries: 2 }));
+      return ask<any>(prompt, { route, schema: SCHEMA, maxMs: 6 * 3600000, questions: false });
+    };
+    // A member of the mail gets the item and one letter; herder decides who and what its answers mean.
+    const give = async (members: string[], prompt: string): Promise<any> => {
+      const hand = { topic, id: start.id, members, prompt, folder: start.folder };
+      const rooms: Record<string, unknown> = {};
+      for (const seen of (await call("goal_list", { hand })).hand.seen) {
+        if (seen.why || !seen.session) continue;
+        try { rooms[seen.id] = await herder("session_messages", { session_ref: seen.session, last: 100 }); } catch (_) { /* an unread room holds nothing back */ }
+      }
+      const chosen = (await call("goal_list", { hand: { ...hand, rooms } })).hand;
+      if (!chosen.pick) return { back: true, note: `No member of ${members.join(", ")} was free: ${chosen.seen.map((s: any) => `${s.id} ${s.why}`).join("; ")}.` };
+      const member = chosen.pick.id;
+      asked += 1;
+      // Written in the member's name, so that herder sends no letter of its own: the one below is the only one.
+      await call("goal_set", { topic, me: member, id: start.id, state: "open", assignee: member });
+      const givenMs = await now();
+      const nonce = `${start.me}-${start.id}-${givenMs}`;
+      let reminded = false;
+      const sent = await call("mailbox_post", { topic: chosen.pick.topic, me: start.me, to: [member], tag: "important", text: chosen.letter, nonce });
+      const watch = { topic, id: start.id, member, givenMs, letterTopic: chosen.pick.topic, letterSeq: sent.post?.seq, takeMs: args.takeMs, quietMs: args.quietMs };
+      for (;;) {
+        await sleep(args.lookMs ?? 60000);
+        const seen = (await call("goal_list", { watch: { ...watch, reminded } })).watch;
+        if (seen.step === "remind") {
+          await call("mailbox_post", { topic: chosen.pick.topic, me: start.me, to: [member], tag: "important", text: seen.text, nonce: `${nonce}-remind` });
+          reminded = true;
+          continue;
+        }
+        if (seen.step === "wait") continue;
+        if (seen.step === "gone") return { gone: true };
+        await call("goal_set", { ...item, state: "active", assignee: start.me, note: seen.note });
+        if (seen.step === "done") return { outcome: "done", result: seen.note, pr: seen.pr, member };
+        await call("mailbox_post", { topic: chosen.pick.topic, me: start.me, to: [member], tag: "log", text: seen.late, nonce: `${nonce}-late` });
+        return { back: true, note: seen.note };
+      }
+    };
     let answer: any;
+    let prompt = start.prompt;
     try {
-      answer = await run(start.prompt);
-      if (answer.outcome !== "done") answer = await run(start.prompt + "\n\nThe previous try did not finish it: " + answer.result);
-      if (answer.outcome === "done" && answer.pr) answer = await followChecks(answer, start.prompt, run);
+      const all = parts(start.route);
+      for (let n = 0; n < all.length && !answer; n++) {
+        const part = all[n];
+        if ("members" in part) {
+          const said = await give(part.members, prompt);
+          if (said.gone) return { id: start.id, outcome: "gone" };
+          if (said.back) { prompt += `\n\nA member of the mail had this item before you: ${said.note}`; continue; }
+          answer = said;
+          // One repair goes to the same member by the same way, the next ones to the models after it.
+          const after = all.slice(n + 1).flatMap(rest => "models" in rest ? rest.models : []);
+          let repairs = 0;
+          const repair = async (text: string) => {
+            repairs += 1;
+            const again = repairs === 1 ? await give([said.member], text) : { back: true };
+            if (again.gone) throw new Error("the item was given to somebody else");
+            if (!again.back) return again;
+            if (!after.length) return { outcome: "not_done", result: again.note ?? "no place left for the repair" };
+            return run(text, after);
+          };
+          if (answer.pr) answer = await followChecks(answer, prompt, repair);
+        } else {
+          answer = await run(prompt, part.models);
+          if (answer.outcome !== "done") answer = await run(prompt + "\n\nThe previous try did not finish it: " + answer.result, part.models);
+          if (answer.outcome === "done" && answer.pr) answer = await followChecks(answer, prompt, text => run(text, part.models));
+        }
+      }
+      if (!answer) answer = { outcome: "not_done", result: prompt.slice(start.prompt.length).trim() };
     } catch (error) { answer = { outcome: "lost", result: String(error).slice(0, 600) }; }
-    await call("goal_set", { ...item, answer: { outcome: answer.outcome, result: answer.result } });
+    await call("goal_set", { ...item, answer: { outcome: answer.outcome, result: answer.result, again: Math.max(0, asked - 1) } });
     return { id: start.id, outcome: answer.outcome };
   };
   const list = await call("goal_list", { start: 100, followsChecks: true });
+  const started = Promise.all(list.start.map((start: any) => work(start.topic, start)));
   for (const item of list.held ?? []) {
-    const run = (await call("workflow_status", { run_id: item.run_id }))?.run;
-    const note = deadRunNote(item, run);
-    if (note) await call("goal_set", { topic: item.topic, id: item.id, me: item.me, state: "open", note });
+    try {
+      const run = (await herder("workflow_status", { run_id: item.run_id }))?.run;
+      const note = deadRunNote(item, run);
+      if (note) await call("goal_set", { topic: item.topic, id: item.id, me: item.me, state: "open", note });
+    } catch (_) { /* Unknown run state is not evidence that its item is abandoned. */ }
   }
-  return Promise.all(list.start.map((start: any) => work(start.topic, start)));
+  return started;
 }

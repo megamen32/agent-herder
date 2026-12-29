@@ -1,6 +1,10 @@
 use super::*;
 pub(super) mod file_format;
 mod repository;
+mod release_sync;
+#[cfg(test)]
+pub(super) use release_sync::release_source_hash;
+mod kinds;
 #[cfg(test)]
 #[path = "definition_tests.rs"]
 mod tests;

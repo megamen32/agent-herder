@@ -13,7 +13,7 @@ import { CodexQuotaSettings } from "./codex-quota-settings.js";
 import { JobCosts, QuotaPanel, StatisticsView, useStatistics } from "./quota-panel.js";
 import { JobsView, useJobs, type HerderJob } from "./scheduled-tasks.js";
 import { SettingsScreen } from "./settings/settings-screen.js";
-import { AppErrorBoundary, DetailsReadGate, detailsHostId, nextListSettings, sameLocalDetail, mergeLocalDetailTail, readCachedLocalDetails, retainLocalDetailTail, canAdoptLocalDetailScope, readAdoptedLocalPrefix, type SessionDetails } from "./session-metadata.js"; import { AutopilotChoiceStatus } from "./state-separation-rows.js";
+import { AppErrorBoundary, ProgressScreen, DetailsReadGate, detailsHostId, nextListSettings, sameLocalDetail, mergeLocalDetailTail, readCachedLocalDetails, retainLocalDetailTail, canAdoptLocalDetailScope, readAdoptedLocalPrefix, type SessionDetails } from "./session-metadata.js"; import { AutopilotChoiceStatus } from "./state-separation-rows.js";
 import { useServiceTierControl } from "./service-tier-control.js";
 import { parseComposerGoal, supportsComposerGoal, composerGoalDecision, prefillComposerGoal } from "./autopilot-goal-panel.js";
 import { NativePermissionStrip, decodeReadonlyPermissionMode } from "./native-permission.js";
@@ -21,13 +21,13 @@ import { ComposerStack, useCreateSession, splitKey, outboxStatusUrl, canEditQueu
 import {useHistoryUpdates,useHistoryScroll} from "./use-history-scroll.js";
 import { pausesDetailPolling, sessionDetailsErrorText } from "./session-error-text.js";
 import { AutomationSettingsDialog, useAutomationSettings, AUTOPILOT_HARNESS_LABELS, AUTOCONTINUE_HARNESSES, type AutopilotHarness } from "./harness-automation-settings.js";
-import "./styles.css";
+import "./tokens.css"; import "./styles.css"; import "./statistics-page.css"; import "./jobs-schedule.css";
 import "./codex-theme.css";
 import "./interface-polish.css";
-// The stylesheet of the Projects screen goes last so that the mobile
-// navigation and the collapsed rows of the projects win the cascade.
 import "./projects-screen.css";
-import { CodexNavigation, standalonePage, LOGS_PAGE_HREF, LOGS_NEW_TAB_LABEL } from "./codex-navigation.js";
+import { HumanQuestionInbox } from "./human-question-inbox.js";
+import { CodexNavigation, PageFrame, SECTIONS, phoneMenuSections, pageFromSearch, screensOf, sectionOfPage, type HerderPage } from "./codex-navigation.js";
+import { LogsConsole } from "./logs-console.js";
 import "./chat-empty.css";
 import {useFleetDirectory} from './fleet/use-directory.js';
 import {isFleetSessionLink,localSessionReadKey} from './session-list.js';
@@ -64,6 +64,7 @@ import type { HarnessCapabilities, SessionMessageView } from "../types/index.js"
 import "./workspace.css";
 import "./session-inspector.css";
 import "./composer-goal.css";
+import "./navigation.css"; import "./design.css";
 
 type SessionMessage = SessionMessageView;
 type CabinetAdapter = { id: string; active?: boolean; capabilities?: Partial<HarnessCapabilities> | null };
@@ -80,12 +81,10 @@ const api = async <T,>(path: string, init?: RequestInit): Promise<T> => {
 const keyOf = sessionKey;
 // deep link: #/session/<harness>:<id> — восстанавливает выбор сессии из URL
 const readSessionFromHash = () => sessionTurnLinkFromHash(window.location.hash)?.sessionKey;
-type HerderPage = "chat" | "statistics" | "search" | "machines" | "projects" | "settings" | "harnesses" | "hooks" | "jobs" | "workflows" | "autopilot" | "autocontinue" | "launch-policy" | "logs" | "quota";
 const GROUP_THINKING_TOOLS_STORAGE_KEY = "agent-herder.group-thinking-tools";
-const readPage = (): HerderPage => {
-  const page = new URLSearchParams(window.location.search).get("page");
-  return ["statistics","search","machines","projects","settings","harnesses","hooks","jobs","workflows","autopilot","autocontinue","launch-policy","logs","quota"].includes(page || "") ? page as HerderPage : "chat";
-};
+const readPage = (): HerderPage => pageFromSearch(window.location.search);
+/** Разделы про общую работу: одновременно открыт один. */
+type WorkSection = ReturnType<typeof screensOf>["work"];
 const readTurnFromHash = (): string | undefined => sessionTurnLinkFromHash(window.location.hash)?.turnId;
 const writeSessionToHash = (key?: string, hostId?: string) => {
   const target = key ? sessionAddress(key,hostId,selectedTurn(window.location.hash,key,hostId)) : `${window.location.pathname}${window.location.search}`;
@@ -348,7 +347,7 @@ function App() {
   const automationDialogRef = React.useRef<HTMLDivElement>(null);
   const [showStatistics, setShowStatistics] = React.useState(() => readPage() === "statistics");
   const [showJobs, setShowJobs] = React.useState(() => readPage() === "jobs");
-  const [showWorkflows, setShowWorkflows] = React.useState(() => readPage() === "workflows");
+  const [workSection, setWorkSection] = React.useState<WorkSection>(() => screensOf(readPage()).work);
   const [showQuota, setShowQuota] = React.useState(() => readPage() === "quota");
   const [showSearch, setShowSearch] = React.useState(() => readPage() === "search");
   const [showProjects, setShowProjects] = React.useState(() => ["projects","settings","harnesses","hooks"].includes(readPage()));
@@ -857,7 +856,7 @@ function App() {
     setCreateCwd(cwd);
     setCreateSessionError(undefined);
     setShowJobs(false);
-    setShowWorkflows(false);
+    setWorkSection(undefined);
     setCreateServiceTier("normal");
     setShowStatistics(false);
     setShowQuota(false);
@@ -881,7 +880,7 @@ function App() {
   });
 
   const {statistics, statisticsLoading, statisticsError, statisticsDays, loadStatistics, changeStatisticsDays} = useStatistics(api, showStatistics);
-  const page = showSearch ? "search" : showProjects ? settingsTab : showFleet ? "machines" : showWorkflows ? "workflows" : showJobs ? "jobs" : showStatistics ? "statistics" : showQuota ? "quota" : automationSettings || "chat";
+  const page = showSearch ? "search" : showProjects ? settingsTab : showFleet ? "machines" : workSection ? workSection : showJobs ? "jobs" : showStatistics ? "statistics" : showQuota ? "quota" : automationSettings || "chat";
   React.useEffect(()=>{
     if(!shouldRestoreSessionLink(page)){setRemoteSelection(undefined);return;}
     if(!linkedResolution)return;
@@ -901,29 +900,29 @@ function App() {
     pageRef.current = page;
     const url = new URL(window.location.href);
     if (page === "chat") url.searchParams.delete("page"); else url.searchParams.set("page", page);
+    if (page !== "questions") url.searchParams.delete("question");
     if (page !== "search") for (const key of ["q","harness","from","to","project"]) url.searchParams.delete(key);
     history.pushState(null, "", url);
   }, [page]);
   React.useEffect(() => {
     const followPage = () => {
-      const next = readPage(); pageRef.current = next;
-      setShowSearch(next === "search"); setShowFleet(next === "machines");
-      setShowJobs(next === "jobs"); setShowWorkflows(next === "workflows"); setShowStatistics(next === "statistics");
-      setShowProjects(["projects","settings","harnesses","hooks"].includes(next));
-      if (["projects","settings","harnesses","hooks"].includes(next)) setSettingsTab(next as "projects" | "settings" | "harnesses" | "hooks");
-      setAutomationSettings(["autocontinue","autopilot","launch-policy"].includes(next) ? next as "autocontinue" | "autopilot" | "launch-policy" : undefined);
-      setShowQuota(next === "quota"); setMobileView("chat");
+      const next = readPage(); pageRef.current = next; goToRef.current(next);
       if (next === "search") setAdvancedSearchQuery(new URLSearchParams(window.location.search).get("q") || undefined);
     };
     window.addEventListener("popstate", followPage);
     return () => window.removeEventListener("popstate", followPage);
   }, []);
-  const openStatistics = () => { setShowWorkflows(false); setShowStatistics(true); setChatMenuOpen(false); };
-  const openWorkflows = () => {
-    setShowWorkflows(true); setShowSearch(false); setShowFleet(false); setRemoteSelection(undefined);
-    setShowProjects(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setAutomationSettings(undefined);
-    setShowCreateSession(false); setMobileView("chat"); setChatMenuOpen(false);
+  /** Единственный переход между разделами: меню, шторка «Ещё» и кнопка «Назад» браузера. */
+  const goTo = (next: HerderPage) => {
+    const open = screensOf(next);
+    setShowSearch(open.search); setShowFleet(open.fleet); setFleetCreationMode(false);
+    setShowJobs(open.jobs); setWorkSection(open.work); setShowStatistics(open.statistics); setShowQuota(open.quota);
+    setShowProjects(open.settingsTab !== undefined); if (open.settingsTab) setSettingsTab(open.settingsTab);
+    setAutomationSettings(open.automation);
+    setShowCreateSession(false); setShowSessionSearch(false); setChatMenuOpen(false); setMobileView("chat");
+    if (next !== "chat") setRemoteSelection(undefined);
   };
+  const goToRef = React.useRef(goTo); goToRef.current = goTo;
 
   const runAction = async (action: "resume" | "stop" | "recover") => {
     if(!detailsVerified||cachedDetails)return;
@@ -1391,19 +1390,20 @@ function App() {
     ? (sessionAutostart?.enabled ?? false)
     : Boolean(runtimeSettingsDraft?.enabled);
 
-  // Каждому разделу — свой адрес (?page=<раздел>): ссылку можно открыть
-  // в новой вкладке или в отдельном окне, адресная строка всегда отражает экран.
-  const pageLink = (page: HerderPage): string => {
-    const url = new URL(window.location.href);
-    if (page === "chat") url.searchParams.delete("page"); else url.searchParams.set("page", page);
-    url.hash = "";
-    return `${url.pathname}${url.search}`;
-  };
+  const pageLink = (page: HerderPage): string => page === "chat" ? window.location.pathname : `${window.location.pathname}?page=${page}`;
   // Один список настроек на весь экран: и меню чата, и шестерёнка в шапке
   // открывают один и тот же набор настроек.
+  const menuLink = (page: HerderPage, label: string, note?: string) => <a className="quiet-button" key={page} href={pageLink(page)}
+    onClick={(event) => { if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); goTo(page); }}>{label}{note && <small>{note}</small>}</a>;
   const chatMenuContent = (
     <>
-      <span className="chat-menu-section">Автоматизация</span><a className="quiet-button" href={pageLink("autocontinue")} onClick={(event) => { if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); setShowWorkflows(false); setShowSearch(false); setShowFleet(false); setShowProjects(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setAutomationSettings("autocontinue"); setChatMenuOpen(false); }}>{`Автопродолжение · общие настройки (в этом чате ${activeAutocontinueEnabled ? "включено" : "выключено"})`}</a><a className="quiet-button" href={pageLink("autopilot")} onClick={(event) => { if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); setShowWorkflows(false); setShowSearch(false); setShowFleet(false); setShowProjects(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setAutomationSettings("autopilot"); setChatMenuOpen(false); }}>{`Автопилот · общие настройки (в этом чате ${activeAutopilotEnabled ? "включён" : "выключен"})`}</a><span className="chat-menu-section">Вид переписки</span><label><input type="checkbox" checked={showReasoning} onChange={(event) => setShowReasoning(event.target.checked)} /> Размышления</label><label><input type="checkbox" checked={showTools} onChange={(event) => setShowTools(event.target.checked)} /> Инструменты</label><label><input type="checkbox" checked={jsonRendering} onChange={(event) => setJsonRendering(event.target.checked)} /> JSON-ответы как JSON</label><label><input type="checkbox" checked={collapseLongMessages} onChange={(event) => setCollapseLongMessages(event.target.checked)} /> Сворачивать длинные сообщения</label><label><input type="checkbox" checked={groupThinkingTools} onChange={(event) => setGroupThinkingTools(event.target.checked)} /> Группировать размышления и инструменты</label><span className="chat-menu-section">Тема</span><div className="theme-choice" role="group" aria-label="Тема оформления"><button type="button" className={theme === "dark" ? "active" : ""} aria-pressed={theme === "dark"} onClick={() => selectTheme("dark")}>Тёмная</button><button type="button" className={theme === "light" ? "active" : ""} aria-pressed={theme === "light"} onClick={() => selectTheme("light")}>Светлая</button></div><span className="chat-menu-section">Отправка</span>{deliveryModeChoice}<span className="chat-menu-section">Разделы</span><button className="quiet-button" onClick={() => { setShowWorkflows(false); setShowSearch(false); setShowFleet(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setAutomationSettings(undefined); setShowProjects(true); setSettingsTab("settings"); setChatMenuOpen(false); }}>Настройки</button><button className="quiet-button" onClick={() => { setShowWorkflows(false); setShowSearch(false); setShowFleet(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setAutomationSettings(undefined); setShowProjects(true); setSettingsTab("projects"); setChatMenuOpen(false); }}>Проекты</button><button className="quiet-button" onClick={() => { setShowWorkflows(false); setShowSearch(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setShowProjects(false); setAutomationSettings(undefined); setFleetCreationMode(false);setShowFleet(true); setChatMenuOpen(false); }}>Машины</button><a className="quiet-button" href={pageLink("launch-policy")} onClick={(event) => { if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); setShowWorkflows(false); setShowSearch(false); setShowFleet(false); setShowProjects(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setAutomationSettings("launch-policy"); setChatMenuOpen(false); }}>Настройки запуска новых сессий</a><button className="quiet-button" onClick={() => { setShowWorkflows(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); openSessionInspector(); }}>Настройки текущей сессии</button><button className="quiet-button" onClick={() => { setShowWorkflows(false); setShowSearch(false); setShowFleet(false); setShowProjects(false); setShowQuota(false); setAutomationSettings(undefined); setShowJobs(true); setShowStatistics(false); setChatMenuOpen(false); }}>Запланированные задачи</button><button className="quiet-button" onClick={() => { setShowWorkflows(false); setShowSearch(false); setShowFleet(false); setShowProjects(false); setShowQuota(false); setAutomationSettings(undefined); setShowJobs(false); openStatistics(); }}>Статистика</button><a className="quiet-button" href={pageLink("quota")} onClick={(event) => { if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); setShowWorkflows(false); setShowSearch(false); setShowFleet(false); setShowProjects(false); setShowJobs(false); setShowStatistics(false); setAutomationSettings(undefined); setShowQuota(true); setChatMenuOpen(false); }}>Квота</a><a className="quiet-button" href={LOGS_PAGE_HREF} target="_blank" rel="noopener" aria-label={LOGS_NEW_TAB_LABEL}>Логи ↗</a>
+      <div className="menu-sections"><span className="chat-menu-section">Разделы</span>{phoneMenuSections().map(id => menuLink(id, SECTIONS[id].label))}</div>
+      <span className="chat-menu-section">Автоматизация</span>
+      {menuLink("autocontinue", "Автопродолжение", activeAutocontinueEnabled ? "включено" : "выключено")}
+      {menuLink("autopilot", "Автопилот", activeAutopilotEnabled ? "включён" : "выключен")}
+      {menuLink("launch-policy", "Запуск новых чатов")}
+      {activeKey && <button className="quiet-button" onClick={() => { goTo("chat"); openSessionInspector(); }}>Настройки этого чата</button>}
+      <span className="chat-menu-section">Вид переписки</span><label><input type="checkbox" checked={showReasoning} onChange={(event) => setShowReasoning(event.target.checked)} /> Размышления</label><label><input type="checkbox" checked={showTools} onChange={(event) => setShowTools(event.target.checked)} /> Инструменты</label><label><input type="checkbox" checked={jsonRendering} onChange={(event) => setJsonRendering(event.target.checked)} /> JSON-ответы как JSON</label><label><input type="checkbox" checked={collapseLongMessages} onChange={(event) => setCollapseLongMessages(event.target.checked)} /> Сворачивать длинные сообщения</label><label><input type="checkbox" checked={groupThinkingTools} onChange={(event) => setGroupThinkingTools(event.target.checked)} /> Группировать размышления и инструменты</label><span className="chat-menu-section">Тема</span><div className="theme-choice" role="group" aria-label="Тема оформления"><button type="button" className={theme === "dark" ? "active" : ""} aria-pressed={theme === "dark"} onClick={() => selectTheme("dark")}>Тёмная</button><button type="button" className={theme === "light" ? "active" : ""} aria-pressed={theme === "light"} onClick={() => selectTheme("light")}>Светлая</button></div><span className="chat-menu-section">Отправка</span>{deliveryModeChoice}
     </>
   );
 
@@ -1443,8 +1443,9 @@ function App() {
   const goalCommandUnavailable = !!goalCommandIssue && goalCommandIssue === (goalScope ?? activeKey) && parseComposerGoal(composer) !== null;
 
   const dedicatedSection = page !== "chat";
+  const sectionPage = dedicatedSection && !automationSettings;
   const showSessionList = (toggle = false) => {
-    setShowWorkflows(false);
+    setWorkSection(undefined);
     setLayoutField("chatListOpen", toggle && !dedicatedSection ? !layout.chatListOpen : true);
     setMobileView("sessions");
     setShowSearch(false);
@@ -1456,28 +1457,24 @@ function App() {
     setShowProjects(false);
   };
   const hasSessionFilters = scope !== "all" || listStatusFilter !== "all" || !listSettings.showAll || Boolean(sessionSearch || listSettings.hostId || listSettings.cwd || listSettings.project || listSettings.harness);
-  return <main className={`oc-app ${dedicatedSection || mobileView === "chat" ? "mobile-chat-active" : "mobile-sessions-active"} ${(!showInspector || !activeKey || showWorkflows || showStatistics || showJobs || showQuota || showSearch || showProjects || automationSettings || remoteSelection || showFleet || showCreateSession) ? "no-inspector" : ""} ${layout.chatListOpen && !dedicatedSection ? "" : "no-sessions"} ${dedicatedSection ? "section-only" : ""}`}>
-    <CodexNavigation chatsOpen={layout.chatListOpen}
-      onSettings={() => { setShowWorkflows(false); setShowSearch(false); setShowFleet(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setAutomationSettings(undefined); setSettingsTab("settings"); setShowProjects(true); setMobileView("chat"); }}
-      onMachines={() => { setShowSearch(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setShowProjects(false); setMobileView("chat"); setFleetCreationMode(false);setShowFleet(true); setAutomationSettings(undefined); setShowWorkflows(false); }}
-      onSearch={() => { setShowWorkflows(false); setShowFleet(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setAutomationSettings(undefined); setShowSessionSearch(false); setShowSearch(true); setShowProjects(false); setMobileView("chat"); }}
-      active={showWorkflows ? "workflows" : showSearch ? "search" : showProjects ? (settingsTab === "projects" ? "projects" : "settings") : showFleet ? "machines" : showJobs ? "jobs" : showStatistics ? "statistics" : "chat"}
-      onChat={() => showSessionList(true)}
-      onNew={() => { setShowWorkflows(false); setShowSearch(false); setShowFleet(false); setRemoteSelection(undefined); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setAutomationSettings(undefined); setShowProjects(false); void openCreateSession(); }}
-      onJobs={() => { setShowWorkflows(false); setShowSearch(false); setShowFleet(false); setRemoteSelection(undefined); setShowJobs(true); setShowStatistics(false); setShowQuota(false); setAutomationSettings(undefined); setShowProjects(false); }}
-      onWorkflows={openWorkflows}
-      onStatistics={() => { setShowSearch(false); setShowFleet(false); setRemoteSelection(undefined); setShowJobs(false); setShowQuota(false); setAutomationSettings(undefined); setShowProjects(false); openStatistics(); }}
-      onProjects={() => { setShowWorkflows(false); setShowSearch(false); setShowFleet(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setAutomationSettings(undefined); setSettingsTab("projects"); setShowProjects(true); setMobileView("chat"); }}
-      onMenu={() => setChatMenuOpen((value) => !value)} menuOpen={chatMenuOpen} />
+  return <main className={`oc-app ${dedicatedSection || mobileView === "chat" ? "mobile-chat-active" : "mobile-sessions-active"} ${(!showInspector || !activeKey || workSection || showStatistics || showJobs || showQuota || showSearch || showProjects || automationSettings || remoteSelection || showFleet || showCreateSession) ? "no-inspector" : ""} ${layout.chatListOpen && !dedicatedSection ? "" : "no-sessions"} ${dedicatedSection ? "section-only" : ""}`}>
+    <CodexNavigation active={sectionOfPage(page)} chatsOpen={layout.chatListOpen} menuOpen={chatMenuOpen}
+      onSection={(id) => id === "chat" ? showSessionList(true) : goTo(id)}
+      onNew={() => { goTo("chat"); void openCreateSession(); }}
+      onMenu={() => setChatMenuOpen((value) => !value)} />
     {chatMenuOpen && <div className="chat-menu nav-flyout" aria-label="Меню разделов"><button type="button" className="chat-menu-close" aria-label="Закрыть меню" title="Закрыть меню" onClick={() => setChatMenuOpen(false)}>×</button>{chatMenuContent}</div>}
     {!dedicatedSection && <SessionList activityRows={activity.error ? [] : activity.snapshot.confirmed} scope={scope} onScope={setScope} onClearFilters={clearSessionFilters} onCreate={openCreateSession} error={chatError} pending={!currentPage || currentPage.warming && !currentPage.total} pins={sessionPins.pins} pinScope={directory.scope} onPin={sessionPins.toggle} pinError={sessionPins.error} onAdvancedSearch={(query) => { setAdvancedSearchQuery(query || undefined); setShowSessionSearch(false); setShowSearch(true); setMobileView("chat"); }} cacheSettings={viewCacheSettings} onCacheSettings={changeCacheSettings} onCacheClear={()=>{void viewCache.clear();if(cachedDetails)setDetails(null);setCacheEpoch(n=>n+1);}} directoryStatus={directory.error || (currentPage?.partial?"Показаны сессии доступных машин.":"") ||(directory.pending?"Обновляются названия сессий…":directory.stale?"Показаны сохранённые сессии — обновляю список в фоне.":directory.partial?"Часть машин ещё не передала полный список.":"")} onLoadMore={directory.more&&!directory.pending?()=>void directory.load(true):undefined} entries={visibleSessionEntries} activeKey={remoteSelection?`mesh:${JSON.stringify([remoteSelection.hostId,remoteSelection.harness,remoteSelection.nativeSessionId])}`:activeKey} loading={loading} refreshing={sessionsRefreshing && !loading} settings={effectiveListSettings} settingsOpen={showSessionSettings} searchOpen={showSessionSearch} searchQuery={sessionSearch} options={listOptions} collapsedChildren={collapsedChildren} onSearchChange={setSessionSearch} onSettingsToggle={() => setShowSessionSettings((value) => !value)} onSettingsChange={(patch) => setListSettings((current) => ({ ...current, ...patch }))} onToggleChildren={(key) => setCollapsedChildren((current) => { const next = new Set(current); if (next.has(key)) next.delete(key); else next.add(key); return next; })} loadedCount={currentPage?.sessions.length??0} total={currentPage?.total} onLoadMoreSessions={currentPage?.nextCursor?()=>{void loadMoreSessions();}:undefined} quickCounts={quickFilterCounts} quickStatus={listStatusFilter} onQuickStatusChange={setListStatusFilter}
-      activeHost={remoteSelection?.hostId ?? draftHost} isSessionOnAutopilot={isSessionOnAutopilot} onSelect={(key, selected) => { setShowWorkflows(false); setShowProjects(false); setAutomationSettings(undefined); setShowSearch(false); setShowFleet(false); if(selected.remote&&selected.hostId){setRemoteSelection({hostId:selected.hostId,harness:selected.harness,nativeSessionId:selected.id});setMobileView("chat");return;}setRemoteSelection(undefined);shouldFollowRef.current = true; setShowScrollToLatest(false); setShowStatistics(false); setShowJobs(false); selectSession(key, selected.hostId); setMobileView("chat"); }} />}
+      activeHost={remoteSelection?.hostId ?? draftHost} isSessionOnAutopilot={isSessionOnAutopilot} onSelect={(key, selected) => { setWorkSection(undefined); setShowProjects(false); setAutomationSettings(undefined); setShowSearch(false); setShowFleet(false); if(selected.remote&&selected.hostId){setRemoteSelection({hostId:selected.hostId,harness:selected.harness,nativeSessionId:selected.id});setMobileView("chat");return;}setRemoteSelection(undefined);shouldFollowRef.current = true; setShowScrollToLatest(false); setShowStatistics(false); setShowJobs(false); selectSession(key, selected.hostId); setMobileView("chat"); }} />}
     {showProjects && <SettingsScreen onOpenAutomationSettings={(section) => { setShowProjects(false); setAutomationSettings(section); }} tab={settingsTab} onTabChange={setSettingsTab} onOpenLaunchSettings={() => { setShowProjects(false); setAutomationSettings("launch-policy"); }} />}
 {showSearch && <RagSearchView initialQuery={advancedSearchQuery} onInitialQueryApplied={consumeAdvancedSearchInitialQuery} onOpenSession={(harness, id) => { setShowSearch(false); setShowFleet(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); selectSession(`${harness}:${id}`); setMobileView("chat"); }} />}
-{showFleet && <div className="fleet-overlay" role="region" aria-label="Машины флота"><div className="fleet-overlay-panel"><button className="fleet-overlay-close quiet-button" aria-label="Закрыть машины флота" onClick={() => setShowFleet(false)}>Закрыть</button><FleetCabinet creationMode={fleetCreationMode} defaultHostId={selectedCreationHostId} onSelectedHostChange={setSelectedCreationHostId} activityRows={activity.snapshot.confirmed} /></div></div>}
+    {showFleet && <PageFrame section={fleetCreationMode ? undefined : "machines"} label="Машины флота"><FleetCabinet creationMode={fleetCreationMode} defaultHostId={selectedCreationHostId} onSelectedHostChange={setSelectedCreationHostId} activityRows={activity.snapshot.confirmed} /></PageFrame>}
     {remoteSelection&&directory.hosts.find(h=>h.hostId===remoteSelection.hostId)&&<RemoteSessionView key={JSON.stringify(remoteSelection)+cacheEpoch} renderMessage={message=>!hasVisibleMessage(message,showReasoning,showTools)?null:serviceNoteLabel(message)?<ServiceNote label={serviceNoteLabel(message)!} message={message}/>:<CollapsibleMessage message={message} showReasoning={showReasoning} showTools={showTools} jsonRendering={jsonRendering} collapseLongMessages={collapseLongMessages} groupThinkingTools={groupThinkingTools}/>} address={remoteSelection} host={directory.hosts.find(h=>h.hostId===remoteSelection.hostId)!} scope={directory.scope} cache={viewCache} onClose={()=>{setRemoteSelection(undefined);setMobileView("sessions");}}/>}
-    {!showProjects && !showSearch && !showFleet && <section className="chat-pane" {...detailAttributes} style={remoteSelection?{display:'none'}:undefined}>
-      {activeSession?.hostId && !activeSession.remote && activeSession.meta?.humanStopHeld !== true && !remoteSelection && !showCreateSession && !showWorkflows && !showJobs && !showStatistics && !showQuota &&
+    {workSection && <PageFrame section={workSection}>{workSection === "workflows" ? <WorkflowScreen /> : workSection === "logs" ? <LogsConsole /> : workSection === "questions" ? <HumanQuestionInbox request={api} /> : <ProgressScreen />}</PageFrame>}
+    {showJobs && <PageFrame section="jobs"><JobsView jobs={jobs} loading={jobsLoading} error={jobsError} cancelWarnings={cancelWarnings} cancellingJobIds={cancellingJobIds} onRefresh={() => void loadJobs()} onCancel={(jobId) => void cancelJob(jobId)} /></PageFrame>}
+    {showQuota && <PageFrame section="quota"><QuotaPanel /><JobCosts request={api} /><CodexQuotaSettings /></PageFrame>}
+    {showStatistics && <PageFrame section="statistics"><StatisticsView statistics={statistics} loading={statisticsLoading} error={statisticsError} days={statisticsDays} onDays={changeStatisticsDays} onRefresh={() => void loadStatistics(statisticsDays, true)} /></PageFrame>}
+    {!sectionPage && <section className="chat-pane" {...detailAttributes} style={remoteSelection?{display:'none'}:undefined}>
+      {activeSession?.hostId && !activeSession.remote && activeSession.meta?.humanStopHeld !== true && !remoteSelection && !showCreateSession &&
         detailAttributes["data-details-verified"]==="true" && detailAttributes["data-host-id"]===activeSession.hostId && detailAttributes["data-harness"]===activeSession.harness && detailAttributes["data-native-session-id"]===activeSession.id &&
         <AutopilotChoiceStatus key={JSON.stringify([activeSession.hostId,activeSession.harness,activeSession.id])} target={{hostId:activeSession.hostId,harness:activeSession.harness,sessionId:activeSession.id}}/>}
       {cachedDetails&&<p className="cached-view-notice" role="status">Сохранённая переписка. Обновляем сообщения с сайта; отправка станет доступна после проверки соединения.</p>}
@@ -1489,16 +1486,12 @@ function App() {
       {!detailsLoading && !cachedDetails && ["chatgpt", "zai"].includes(activeSession?.harness || "")
         && ["unavailable","unknown-draft"].includes(details?.history?.source||"")
         && <p className="cached-view-notice" role="status">{details?.history?.source==="unknown-draft"?"Сообщения этого чата неизвестны. Неизвестно, было ли отправлено первое сообщение.":<>История этого чата ещё не сохранена или сайт недоступен. <button type="button" onClick={()=>activeKey&&void loadDetails(activeKey)}>Обновить</button></>}</p>}
-      <ChatHeader data={{showCreateSession, showWorkflows, showJobs, showStatistics, showQuota, activeSession, showSessionList, loading, detailsLoading, detailsHydrating, setListSettings, setMobileView, setLayoutField, SHOW_DEBUG_TIMINGS, sessionsTimingMs, activeKey, latestTimingMs, hydrateTimingMs, remoteSelection, workTargetHosts, directory, layout, chatMenuContent, loadSessions, loadDetails, dedicatedSection, showInspector, setSessionSettingsReturn, setShowInspector}} />
-      {activeSession?.needsPermission && !remoteSelection && !showCreateSession && !showWorkflows && !showJobs && !showStatistics && !showQuota && <NativePermissionStrip key={JSON.stringify([activeSession.hostId,activeSession.harness,activeSession.id,activeSession.permissionDetails?.id])} session={activeSession} onRefresh={()=>{void loadSessions();if(activeKey)void loadDetails(activeKey,false);}}/>}
+      <ChatHeader data={{showCreateSession, activeSession, showSessionList, loading, detailsLoading, detailsHydrating, setListSettings, setMobileView, setLayoutField, SHOW_DEBUG_TIMINGS, sessionsTimingMs, activeKey, latestTimingMs, hydrateTimingMs, remoteSelection, workTargetHosts, directory, layout, chatMenuContent, loadSessions, loadDetails, dedicatedSection, showInspector, setSessionSettingsReturn, setShowInspector}} />
+      {activeSession?.needsPermission && !remoteSelection && !showCreateSession && <NativePermissionStrip key={JSON.stringify([activeSession.hostId,activeSession.harness,activeSession.id,activeSession.permissionDetails?.id])} session={activeSession} onRefresh={()=>{void loadSessions();if(activeKey)void loadDetails(activeKey,false);}}/>}
 
-      {showWorkflows && <WorkflowScreen />}
-      {showJobs && <JobsView jobs={jobs} loading={jobsLoading} error={jobsError} cancelWarnings={cancelWarnings} cancellingJobIds={cancellingJobIds} onRefresh={() => void loadJobs()} onCancel={(jobId) => void cancelJob(jobId)} />}
-      {showQuota && <><JobCosts request={api} /><CodexQuotaSettings /><QuotaPanel /></>}
-      {showStatistics && <StatisticsView statistics={statistics} loading={statisticsLoading} error={statisticsError} days={statisticsDays} onDays={changeStatisticsDays} onRefresh={() => void loadStatistics(statisticsDays, true)} />}
-      {!showWorkflows && !showStatistics && !showJobs && !showQuota && automationSettings && <AutomationSettingsDialog data={{automationSettings, automationDialogRef, setAutomationSettings, setShowProjects, sessionAutostart, autopilotSession, activeSession, activeHarnessSupportsAutocontinue, activeHarnessSupportsAutopilot, openSessionInspector, settings: {...automation, saveAutopilotPolicy, toggleGlobalContinuation, toggleContinuationHarness}}} />}
-      {!showWorkflows && !showStatistics && !showJobs && !showQuota && !!details?.children?.length && <details className="subagents-panel"><summary>Субагенты <span>{details.children.length}</span></summary><div className="subagents-list">{details.children.map((child) => <button className="subagent-row" key={keyOf(child)} onClick={() => { selectSession(keyOf(child)); setMobileView("chat"); }}><span className={`status-dot status-${statusClass(child.status)}`} /><span><strong>{child.title || child.id}</strong><small>{typeof child.meta?.agentRole === "string" ? child.meta.agentRole : statusLabel(child.status)} · {child.id}</small></span></button>)}</div></details>}
-      {!showCreateSession && !showWorkflows && !showStatistics && !showJobs && !showQuota && <div className="chat-scroll" ref={chatScrollRef} onScroll={handleChatScroll}
+      {automationSettings && <AutomationSettingsDialog data={{automationSettings, automationDialogRef, setAutomationSettings, setShowProjects, sessionAutostart, autopilotSession, activeSession, activeHarnessSupportsAutocontinue, activeHarnessSupportsAutopilot, openSessionInspector, settings: {...automation, saveAutopilotPolicy, toggleGlobalContinuation, toggleContinuationHarness}}} />}
+      {!!details?.children?.length && <details className="subagents-panel"><summary>Субагенты <span>{details.children.length}</span></summary><div className="subagents-list">{details.children.map((child) => <button className="subagent-row" key={keyOf(child)} onClick={() => { selectSession(keyOf(child)); setMobileView("chat"); }}><span className={`status-dot status-${statusClass(child.status)}`} /><span><strong>{child.title || child.id}</strong><small>{typeof child.meta?.agentRole === "string" ? child.meta.agentRole : statusLabel(child.status)} · {child.id}</small></span></button>)}</div></details>}
+      {!showCreateSession && <div className="chat-scroll" ref={chatScrollRef} onScroll={handleChatScroll}
         onWheel={event=>{if(event.deltaY<0&&event.currentTarget.scrollTop===0)readOlderLocalPage();}}>
         <div className="message-column" role="log" aria-live="polite" aria-relevant="additions text" aria-label="Переписка">
           {detailsLoading && !details && <div className="session-loading-chat" aria-live="polite"><div className="session-loading-orbit"><span /><span /><span /></div><strong>Загружаю свежие сообщения</strong><small>Начинаем с последних ходов; остальным BezHarness можно пользоваться дальше.</small></div>}
@@ -1534,7 +1527,7 @@ function App() {
           {currentLocalTranscript?.nextCursor&&currentLocalTranscript.order!=="latest"&&<button type="button" className="quiet-button" disabled={localTranscriptLoading} onClick={()=>void readLocalTranscript(currentLocalTranscript.nextCursor??undefined)}>Загрузить следующую страницу истории</button>}
         </div>
       </div>}
-      {!showCreateSession && !showWorkflows && !showStatistics && !showJobs && !showQuota && showScrollToLatest && <button className="scroll-latest" aria-label="Прокрутить к последним" onClick={scrollToBottom}>↓</button>}
+      {!showCreateSession && showScrollToLatest && <button className="scroll-latest" aria-label="Прокрутить к последним" onClick={scrollToBottom}>↓</button>}
       {!dedicatedSection && <ComposerStack data={{
         goalAllowed, goalCommandUnavailable, outbox, dismissOutboxEntry, checkOutboxEntry, currentLocalTranscript, detailsVerified,
         cachedDetails, details, activeKey, activeSession, sending, activeOutbox, scopedOutbox,
@@ -1549,10 +1542,10 @@ function App() {
         changeSessionModel, appendVoiceTranscript, stopError, stopSending, supportsSteer, canOfferSendMode, clickSendButton
       }} />}
     </section>}
-    {!dedicatedSection && activeKey && showInspector && !showCreateSession && !showWorkflows && !showStatistics && !showJobs && <SessionInspector data={{activeKey, activeSession, sessionSettingsReturn, closeSessionInspector, sessionAutostart, sessionAutostartSaving, sessionAutostartError, inheritSessionAutostart, toggleSessionAutostart, autopilotSession, autopilotSessionSaving, autopilotSessionError, autopilotPolicyDraft, inheritAutopilotSession, toggleAutopilotSession, permissionModeLoading, permissionModeRead, refreshPermissionModeState, sessionFacts, selectedModel, details, remoteSelection, detailAttributes, detailsVerified, cachedDetails, visualizationUrl, sending, runAction, detailsError}} />}
+    {!dedicatedSection && activeKey && showInspector && !showCreateSession && <SessionInspector data={{activeKey, activeSession, sessionSettingsReturn, closeSessionInspector, sessionAutostart, sessionAutostartSaving, sessionAutostartError, inheritSessionAutostart, toggleSessionAutostart, autopilotSession, autopilotSessionSaving, autopilotSessionError, autopilotPolicyDraft, inheritAutopilotSession, toggleAutopilotSession, permissionModeLoading, permissionModeRead, refreshPermissionModeState, sessionFacts, selectedModel, details, remoteSelection, detailAttributes, detailsVerified, cachedDetails, visualizationUrl, sending, runAction, detailsError}} />}
   </main>;
 }
 
 createRoot(document.getElementById("root")!).render(
-  <AppErrorBoundary>{standalonePage(window.location.search) ?? <App />}</AppErrorBoundary>,
+  <AppErrorBoundary><App /></AppErrorBoundary>,
 );

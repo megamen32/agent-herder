@@ -8,6 +8,7 @@ use herder::application::coordination::{
     first_answer::{self, FirstAnswer, Model, Next, next, open_questions, prompt, send},
     first_facts::{self, Facts},
     handover,
+    letter_judge,
     mailbox::Context,
     mailbox_cold::is_quiet,
     mailbox_wake::TopicWake,
@@ -46,7 +47,13 @@ pub async fn answered(store: ChannelStore, due: TopicWake, edges: Edges) -> bool
 }
 
 pub async fn handled(store: &ChannelStore, due: &TopicWake, first: Option<&FirstAnswer>, edges: &Edges) -> bool {
-    let asks = !due.wake.asks.is_empty();
+    let letters = due.wake.to_judge();
+    if let Some(first) = first.filter(|_| !letters.is_empty())
+        && all_can_wait(store, due, first, &letters, edges).await
+    {
+        return true;
+    }
+    let asks = letters.is_empty() && !due.wake.asks.is_empty();
     if let Some(first) = first.filter(|_| asks)
         && try_all(store, due, first, edges).await
     {
@@ -60,6 +67,29 @@ fn hand_over(store: &ChannelStore, due: &TopicWake) -> bool {
     let sent = Context::now("lead".into()).and_then(|ctx| handover::send(store, &due.topic, &due.wake, &ctx));
     herder::qlog!("mailbox hand over topic={} member={} up_to={} led={sent:?}", due.topic, due.wake.member, due.wake.up_to);
     sent.unwrap_or(false)
+}
+
+/// Whether none of the important letters has to be seen now. A model that is
+/// away, slow or unclear keeps none of them back.
+async fn all_can_wait(store: &ChannelStore, due: &TopicWake, first: &FirstAnswer, letters: &[&Post], edges: &Edges) -> bool {
+    let member = due.wake.member.as_str();
+    let Some(Ok(channel)) = store.topic_path(&due.topic).map(|path| store.read(&path)) else { return false };
+    let started = std::time::Instant::now();
+    for letter in letters {
+        let text = letter_judge::prompt(&channel, member, letter);
+        let left = letter_judge::PATIENCE.saturating_sub(started.elapsed());
+        let (by, said) = tokio::time::timeout(left, ask_any(first, &text, edges)).await.unwrap_or(("nobody", Err("no answer in time".into())));
+        let why = said.as_deref().ok().and_then(letter_judge::later);
+        let result = said.unwrap_or_else(|error| error);
+        let result: String = result.lines().next().unwrap_or_default().chars().take(200).collect();
+        herder::qlog!("mailbox judge topic={} letter={} member={member} by={by} ms={}: {result}", due.topic, letter.seq, started.elapsed().as_millis());
+        let Some(why) = why else { return false };
+        let kept = Context::now("judge".into()).and_then(|ctx| letter_judge::keep_back(store, &due.topic, member, (letter.seq, by), &why, &ctx));
+        if kept.is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Tries the questions of a wake one by one, as `next` decides.

@@ -61,6 +61,13 @@ pub fn next_read(
         && needed.iter().all(|id| collected.iter().any(|message| message["id"].as_str() == Some(id.as_str())));
     let oldest = collected.iter().filter_map(|message| session_source::message_time_ms(&message["created"])).reduce(f64::min);
     let before_baseline = oldest.is_some_and(|ms| ms < baseline_ms as f64);
+    // The oldest visible user row can still belong to a turn that began on the next page.
+    let missing_request = collected.iter().rev().find(|row| row["role"] == "user")
+        .and_then(|row| row["text"].as_str()).is_some_and(|text| {
+            use crate::application::text_commands::output;
+            output::is_output(text) || output::is_reminder(text)
+        });
+    if missing_request && pages_read < PAGE_LIMIT { return Some(cursor.to_owned()); }
     (pages_read < PAGE_LIMIT && !reached && !before_baseline).then(|| cursor.to_owned())
 }
 
@@ -110,6 +117,14 @@ mod tests {
 
     fn ids(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn read_past_a_cursor_inside_a_written_turn() {
+        let rows = [message("[Output of your block]", 5000.0), message("[Output of your block] older", 4000.0)];
+        let needed = ids(&["[Output of your block]"]);
+        assert_eq!(next_read(Some("older"), 1, &needed, &rows, 6000), Some("older".into()));
+        assert_eq!(next_read(Some("older"), PAGE_LIMIT, &needed, &rows, 6000), None);
     }
 
     #[test]

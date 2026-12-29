@@ -1,9 +1,11 @@
 import React from "react";
+import page from "../../crates/herder/src/mcp/transport/progress.html?raw";
 import "./app-crash.css";
+import "./unfinished-work.css";
+import "./progress-screen.css";
 import { relativeTimeRu, sessionKey as keyOf } from "./session-list.js";
 import { harnessLabel } from "./session-list-quick-filters.js";
 import { readPanelLayout, writePanelLayout } from "./ui-layout.js";
-import "./unfinished-work.css";
 import type { HerderSession } from "./session-activity-panel.js";
 import type { SessionMessageView } from "../types/index.js";
 import type { SessionViewCache } from "./fleet/view-cache.js";
@@ -340,7 +342,6 @@ export type UnfinishedAnswer = {
 
 export type UnfinishedFilter = { harness: string; project: string };
 
-export const UNFINISHED_PAGE_HREF = "/?page=unfinished";
 export const NO_PROJECT = "Без проекта";
 const PAGE_SIZE = 50;
 
@@ -440,108 +441,121 @@ export function UnfinishedList({ answer, filter, onFilter, limit, onMore }: {
   </>;
 }
 
-export function UnfinishedPage(): React.ReactElement {
+/** Читается, только когда его развернули: сервер обходит хранилища всех харнессов. */
+export function UnfinishedWork(): React.ReactElement {
   const [answer, setAnswer] = React.useState<UnfinishedAnswer>();
   const [failed, setFailed] = React.useState(false);
+  const [open, setOpen] = React.useState(false);
   const [filter, setFilter] = React.useState<UnfinishedFilter>({ harness: "", project: "" });
   const [limit, setLimit] = React.useState(PAGE_SIZE);
   const load = React.useCallback(() => {
     setFailed(false);
     readUnfinished().then(setAnswer, () => setFailed(true));
   }, []);
-  React.useEffect(load, [load]);
-  return <main className="unfinished-page">
-    <nav aria-label="Навигация"><a className="quiet-button" href="/">← Чаты</a></nav>
-    <SharedTasks />
-    <header><h1>Начато, но не закончено</h1><p>Цели и дела, которые остались открытыми. Сессии, которые работают сейчас, сюда не входят.</p></header>
+  React.useEffect(() => { if (open) load(); }, [open, load]);
+  return <details className="unfinished-work" onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <summary>Начатые и брошенные сессии</summary>
+    <p className="unfinished-lead">Цели и дела, которые остались открытыми. Сессии, которые работают сейчас, сюда не входят.</p>
     {failed && <p role="alert" className="unfinished-error">Список не загрузился. <button type="button" onClick={load}>Повторить</button></p>}
     {!answer && !failed && <p role="status">Собираю список…</p>}
     {answer && <UnfinishedList answer={answer} filter={filter} limit={limit} onMore={() => setLimit((value) => value + PAGE_SIZE)} onFilter={(next) => { setFilter(next); setLimit(PAGE_SIZE); }} />}
-  </main>;
+  </details>;
 }
 
-/** Общее дело темы: его кидают из любого чата, а агенты разбирают. */
-export type SharedTask = {
-  topic: string; id: string; text: string; state: string; at?: string; area?: string; assignee?: string;
-  note?: string; check?: string; needsOwner?: boolean; left: number;
-  due?: string; standing?: string; after?: string[];
+/**
+ * Общий список дел: та же доска, что `progress_show` открывает в чате (MCP Apps). Здесь
+ * пастух сам играет роль чата: отвечает доске, ходит за неё на сервер и даёт ей свои цвета.
+ */
+type Params = Record<string, unknown>;
+export type BoardMessage = { jsonrpc?: unknown; id?: number; method?: unknown; params?: Params };
+/** Что делать с сообщением доски. */
+export type BoardStep =
+  | { kind: "reply"; id: number; result: unknown }
+  | { kind: "refuse"; id: number; message: string }
+  | { kind: "call"; id: number; url: string; init: RequestInit }
+  | { kind: "open"; id: number; url: string }
+  | { kind: "height"; height: number }
+  | { kind: "none" };
+
+const PALETTE = { "--panel": "--surface-1", "--ink": "--text", "--dim": "--muted", "--line": "--border", "--hot": "--accent", "--bad": "--status-error" };
+
+/** Тема и цвета пастуха под именами доски. */
+export function boardContext(theme: string | undefined, colour: (name: string) => string) {
+  const variables = Object.fromEntries(Object.entries(PALETTE).map(([own, ours]) => [own, colour(ours).trim()]).filter(([, value]) => value));
+  return { theme: theme === "light" ? "light" : "dark", styles: { variables } };
+}
+
+/** Чтение идёт GET, ответ владельца POST: смотреть доску можно и без права отвечать. */
+export function boardRequest(name: unknown, args: Params): { url: string; init: RequestInit } {
+  const shared: RequestInit = { credentials: "same-origin", cache: "no-store" };
+  if (name === "goal_set") return { url: "/api/progress", init: { ...shared, method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(args) } };
+  return { url: `/api/progress?${new URLSearchParams({ tool: String(name), arguments: JSON.stringify(args) })}`, init: shared };
+}
+
+export function boardStep(message: BoardMessage, context: ReturnType<typeof boardContext>): BoardStep {
+  if (message?.jsonrpc !== "2.0") return { kind: "none" };
+  const { id, method, params = {} } = message;
+  if (method === "ui/notifications/size-changed") {
+    const height = Number(params.height);
+    return Number.isFinite(height) && height > 0 ? { kind: "height", height: Math.ceil(height) } : { kind: "none" };
+  }
+  if (id === undefined || typeof method !== "string") return { kind: "none" };
+  if (method === "ui/initialize") return { kind: "reply", id, result: {
+    protocolVersion: params.protocolVersion, hostInfo: { name: "agent-herder", version: "1.0.0" },
+    hostCapabilities: { serverTools: {}, openLinks: {} }, hostContext: context,
+  } };
+  if (method === "tools/call") return { kind: "call", id, ...boardRequest(params.name, (params.arguments ?? {}) as Params) };
+  if (method === "ui/open-link" && String(params.url).startsWith("https://")) return { kind: "open", id, url: String(params.url) };
+  return { kind: "refuse", id, message: "Method not found" };
+}
+
+export const failureText = (status: number): string => status === 401 || status === 403
+  ? "нужен вход владельца, обновите страницу и войдите" : `ошибка ${status}`;
+
+const readContext = () => {
+  const root = document.documentElement, styles = getComputedStyle(root);
+  return boardContext(root.dataset.theme, (name) => styles.getPropertyValue(name));
 };
-export type SharedTasksAnswer = { tasks: SharedTask[]; failed: string[] };
 
-export const GROUPS = ["Нужен ты", "Застряло", "Никто не взял", "Чинят", "Отложено", "Готово за неделю"] as const;
-export type Group = typeof GROUPS[number];
-
-/** Куда попадает дело; отменённые владельцу не показываем. */
-export function groupOf(task: SharedTask): Group | null {
-  if (task.state === "cancelled") return null;
-  if (task.state === "done") return "Готово за неделю";
-  if (task.needsOwner) return "Нужен ты";
-  if (task.state === "blocked") return "Застряло";
-  if (task.standing === "later" || task.standing === "after") return "Отложено";
-  return task.state === "open" ? "Никто не взял" : "Чинят";
-}
-
-export function groupTasks(tasks: readonly SharedTask[]): Array<{ group: Group; tasks: SharedTask[] }> {
-  return GROUPS.map((group) => ({ group, tasks: tasks.filter((task) => groupOf(task) === group) })).filter((entry) => entry.tasks.length > 0);
-}
-
-/** Предложенное дело ещё не взято: имя без оговорки обмануло бы. */
-export function whoText(task: SharedTask): string {
-  if (!task.assignee) return "Исполнителя нет";
-  if (task.standing === "later") return `Отложил ${task.assignee}`;
-  return task.state === "open" ? `Предложено ${task.assignee}` : task.assignee;
-}
-
-export async function readSharedTasks(request: typeof fetch = fetch): Promise<SharedTasksAnswer> {
-  const response = await request("/api/shared-tasks", { credentials: "same-origin", cache: "no-store", headers: { accept: "application/json" } });
-  if (!response.ok) throw new Error(`shared_tasks_${response.status}`);
-  return await response.json() as SharedTasksAnswer;
-}
-
-function TaskRow({ task }: { task: SharedTask }) {
-  return <li className="unfinished-row">
-    <div className="unfinished-row-head">
-      <strong className="shared-task-text">{task.text}</strong>
-      {task.at && <time dateTime={task.at} title={new Date(task.at).toLocaleString("ru-RU")}>{relativeTimeRu(task.at)}</time>}
-    </div>
-    <p className="unfinished-row-meta">
-      <span>{whoText(task)}</span>
-      {task.area && <span>{task.area}</span>}
-      <span>{task.topic}</span>
-      {task.due && task.state === "open" && <span>Не раньше <time dateTime={task.due}>{new Date(task.due).toLocaleString("ru-RU")}</time></span>}
-      {task.standing === "after" && <span>После: {task.after?.join(", ")}</span>}
-      {task.left > 0 && <span>Осталось пунктов: {task.left}</span>}
-    </p>
-    {task.note && <p className="shared-task-note">{task.note}</p>}
-  </li>;
-}
-
-export function SharedTasksList({ answer }: { answer: SharedTasksAnswer }) {
-  const groups = groupTasks(answer.tasks);
-  return <>
-    {answer.failed.length > 0 && <p className="unfinished-degraded" role="status">Не прочитать темы: {answer.failed.join(", ")}.</p>}
-    {groups.length === 0 && <p className="unfinished-empty">{answer.failed.length > 0 ? "В прочитанных темах дел нет." : "Дел нет."} Напиши в любом чате «закинь в roadmap: …».</p>}
-    {groups.map(({ group, tasks }) => <section key={group}>
-      <h2 className="shared-task-group">{group} <small>{tasks.length}</small></h2>
-      <ul className="unfinished-list">{tasks.map((task) => <TaskRow key={`${task.topic}/${task.id}`} task={task} />)}</ul>
-    </section>)}
-  </>;
-}
-
-export function SharedTasks(): React.ReactElement {
-  const [answer, setAnswer] = React.useState<SharedTasksAnswer>();
-  const [failed, setFailed] = React.useState(false);
-  const load = React.useCallback(() => {
-    setFailed(false);
-    readSharedTasks().then(setAnswer, () => setFailed(true));
+export function ProgressScreen(): React.ReactElement {
+  const frame = React.useRef<HTMLIFrameElement>(null);
+  const [height, setHeight] = React.useState(420);
+  const [theme, setTheme] = React.useState(() => document.documentElement.dataset.theme);
+  React.useEffect(() => {
+    const send = (message: object) => frame.current?.contentWindow?.postMessage({ jsonrpc: "2.0", ...message }, "*");
+    const refuse = (id: number, message: string) => send({ id, error: { code: -32000, message } });
+    const hear = async (event: MessageEvent) => {
+      if (!frame.current || event.source !== frame.current.contentWindow) return;
+      const step = boardStep(event.data as BoardMessage, readContext());
+      if (step.kind === "height") setHeight(step.height);
+      if (step.kind === "reply") send({ id: step.id, result: step.result });
+      if (step.kind === "refuse") refuse(step.id, step.message);
+      if (step.kind === "open") { window.open(step.url, "_blank", "noopener"); send({ id: step.id, result: {} }); }
+      if (step.kind !== "call") return;
+      try {
+        const response = await fetch(step.url, step.init);
+        if (response.ok) send({ id: step.id, result: await response.json() });
+        else refuse(step.id, failureText(response.status));
+      } catch {
+        refuse(step.id, "нет связи с пастухом");
+      }
+    };
+    const repaint = new MutationObserver(() => {
+      setTheme(document.documentElement.dataset.theme);
+      send({ method: "ui/notifications/host-context-changed", params: readContext() });
+    });
+    repaint.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    window.addEventListener("message", hear);
+    // Только теперь: доска здоровается сразу, и без слушателя её приветствие пропало бы.
+    if (frame.current) frame.current.srcdoc = page;
+    return () => { window.removeEventListener("message", hear); repaint.disconnect(); };
   }, []);
-  React.useEffect(load, [load]);
-  return <section className="shared-tasks" aria-label="Общий список дел">
-    <header><h1>Общий список дел</h1></header>
-    {failed && <p role="alert" className="unfinished-error">Список не загрузился. <button type="button" onClick={load}>Повторить</button></p>}
-    {answer && <SharedTasksList answer={answer} />}
-  </section>;
+  return <div className="progress-page">
+    <iframe ref={frame} title="Общий список дел" sandbox="allow-scripts" style={{ height, colorScheme: theme === "light" ? "light" : "dark" }} />
+    <UnfinishedWork />
+  </div>;
 }
+
 
 /** Events may arrive faster than a native history read. Keep that read current until it settles; only explicit
  * reloads or session changes supersede it. An event during the read asks for one more read; a timer poll does not. */

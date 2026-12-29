@@ -9,7 +9,8 @@ pub(crate) async fn read_remote_workflow_messages<F>(
     read: impl Fn(catalog::Request) -> F,
     session_ref: &str,
     cursor: String,
-) -> Value
+    cursor_supported: bool,
+) -> (Value, bool)
 where
     F: Future<Output = Value>,
 {
@@ -20,11 +21,14 @@ where
             last: None,
         })
     };
+    if !cursor_supported {
+        return (read(request(None)).await, false);
+    }
     let messages = read(request(Some(cursor))).await;
     if messages["code"] == "unsupported_cursor" {
-        read(request(None)).await
+        (read(request(None)).await, true)
     } else {
-        messages
+        (messages, false)
     }
 }
 

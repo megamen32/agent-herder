@@ -29,15 +29,15 @@ use std::{
     future::Future,
     pin::Pin,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 pub fn cabinet(fleet: Arc<Fleet>) -> Router {
     routes()
         .merge(
             Router::new()
-                .route("/api/fleet/hosts", get(|s, q| directory(s, q, false)))
-                .route("/api/fleet/inventory", get(|s, q| directory(s, q, true)))
+                .route("/api/fleet/hosts", get(|s, q| directory(s, q, Chats::None)))
+                .route("/api/fleet/inventory", get(|s, q| directory(s, q, Chats::Page)))
                 .route("/api/fleet/sessions", get(sessions))
                 .route("/api/fleet/create", axum::routing::post(create))
                 .route("/api/fleet/session", get(session_details))

@@ -2,6 +2,32 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn two_projects_share_one_subscription_across_models() {
+    let f = Fixture::new_in(&std::env::temp_dir());
+    let dir = f.root.join("channels");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("worker-models.json"), json!({
+        "accountParallel":{"shared":1,"other":1},
+        "sizes":{"S":["A","C"],"M":[["B","C"]]},
+        "places":{"A":{"instance":"fake","model":"p/a"},"B":{"instance":"fake","model":"p/b"},
+                  "C":{"instance":"fake","model":"q/c"}}
+    }).to_string()).unwrap();
+    fs::write(dir.join("worker-limits.json"), json!({"limits":{
+        "p/a":{"accounts":{"shared":{}}},"p/b":{"accounts":{"shared":{}}},"q/c":{"accounts":{"other":{}}}
+    }}).to_string()).unwrap();
+    let (_server, mut owner, _) = start_opencode_fixture(&f);
+    let mut call = |name: &str, args| call_opencode_fixture(&mut owner.0, name, args);
+    for (topic, size) in [("alpha", "S"), ("beta", "M")] {
+        call("goal_set", json!({"me":"lead","topic":topic,"cwd":f.root,"id":"one","text":"do it","size":size,"state":"open"}));
+    }
+    let list = call("goal_list", json!({"start":100}));
+    let starts = list["start"].as_array().unwrap();
+    assert_eq!(starts.len(), 2, "{list}");
+    assert!(matches!(starts[0]["route"][0]["model"].as_str(), Some("p/a" | "p/b")), "{list}");
+    assert_eq!(starts[1]["route"][0]["model"], "q/c", "{list}");
+}
+
+#[test]
 fn starting_a_local_item_lists_its_project_once_and_survives_settings_errors() {
     let f = Fixture::new();
     let worktree = f.root.join("linked");
@@ -72,6 +98,12 @@ fn the_hand_out_works_on_the_shared_list_itself() {
     assert_eq!(starts[0]["folder"], json!(f.root));
     assert_eq!(starts[0]["topic"], "plan");
     assert_eq!(starts[0]["route"], json!([{"instance":"no-such-instance","model":"none"}]));
+    for n in 0..5 {
+        call("project_memory_write", json!({"me":"lead","topic":"lessons","id":format!("l{n}"),"kind":"lesson",
+            "text":format!("rule {n}"),"source":"fixture"}));
+    }
+    let list = call("goal_list", json!({"start":100}));
+    let read = list["start"][0]["prompt"].as_str().unwrap().matches("- rule ").count();
     // The same source without its schedule, so that only this run takes the item.
     let source = include_str!("../../workflows/hand-out.ts");
     call("workflow_save", json!({"name":"hand-out","source":source,"triggers":[]}));
@@ -87,5 +119,92 @@ fn the_hand_out_works_on_the_shared_list_itself() {
     assert_eq!(run["result"], json!([{"id":"one","outcome":"lost"}]), "{run}");
     let list = call("goal_list", json!({"topic":"plan"}));
     let item = &list["tasks"][0];
+    assert!(item.get("trial").is_none(), "agents do not read it: {item}");
+    let file = fs::read_to_string(f.root.join("channels/topics/plan.jsonl")).unwrap();
+    let trials: Vec<serde_json::Value> = file.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["trial"].clone())
+        .filter(|trial| !trial.is_null()).collect();
+    assert_eq!(trials.len(), 2, "taken and answered: {file}");
+    let count = |half: &str| trials[0][half].as_array().unwrap().len();
+    assert_eq!((count("with"), count("with") + count("without")), (read, 5), "what the prompt said is written down");
+    assert!(trials[1].get("startedMs").is_none() && trials[1].get("finished").is_none(), "{file}");
     assert_eq!((&item["state"], &item["assignee"]), (&json!("blocked"), &json!("lead")), "{list}");
+}
+
+/// A route of one Dot (a member of the mail bound in "roadmap"), then a model
+/// place that does not exist. Short member limits come as named run args.
+fn with_a_dot(f: &Fixture) {
+    let models = json!({"sizes":{"S":["Dot","Nobody"]},
+        "places":{"Dot":{"members":["pro100-dot"]},"Nobody":{"instance":"no-such-instance","model":"none"}}});
+    fs::create_dir(f.root.join("channels")).unwrap();
+    fs::write(f.root.join("channels/worker-models.json"), models.to_string()).unwrap();
+}
+
+fn run_hand_out(call: &mut dyn FnMut(&str, serde_json::Value) -> serde_json::Value, args: serde_json::Value,
+    mut meanwhile: impl FnMut(&mut dyn FnMut(&str, serde_json::Value) -> serde_json::Value)) -> serde_json::Value {
+    let source = include_str!("../../workflows/hand-out.ts");
+    call("workflow_save", json!({"name":"hand-out","source":source,"triggers":[]}));
+    let started = call("workflow_run", json!({"name":"hand-out","args":args.to_string()}));
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let run = call("workflow_status", json!({"run_id":started["run_id"]}))["run"].clone();
+        if matches!(run["state"].as_str(), Some("completed" | "failed")) || Instant::now() > deadline {
+            return run;
+        }
+        meanwhile(&mut *call);
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn letters_to_the_dot(f: &Fixture, tag: &str) -> usize {
+    let file = fs::read_to_string(f.root.join("channels/topics/roadmap.jsonl")).unwrap();
+    file.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|row| row["to"] == json!(["pro100-dot"]) && row["tag"] == tag).count()
+}
+
+#[test]
+fn a_dot_gets_the_item_by_one_letter_and_closes_it() {
+    let f = Fixture::new_in(&std::env::temp_dir());
+    with_a_dot(&f);
+    let (_server, mut owner, _) = start_opencode_fixture(&f);
+    let mut call = |name: &str, args| call_opencode_fixture(&mut owner.0, name, args);
+    call("mailbox_join", json!({"topic":"roadmap","me":"pro100-dot","session":"session:pro100-dot"}));
+    call("goal_set", json!({"me":"lead","topic":"plan","cwd":f.root,"id":"one","text":"Fix hand_out.rs startable","size":"S","state":"open"}));
+    let mut said = 0;
+    let run = run_hand_out(&mut call, json!({"lookMs":100}), |call| {
+        let item = call("goal_list", json!({"topic":"plan"}))["tasks"][0].clone();
+        if item["assignee"] != "pro100-dot" || said == 2 { return; }
+        // The Dot does what the letter says: active, then done with the result.
+        let state = if said == 0 { json!({"state":"active"}) } else { json!({"state":"done","note":"checked by hand"}) };
+        let mut args = json!({"me":"pro100-dot","topic":"plan","id":"one"});
+        args.as_object_mut().unwrap().extend(state.as_object().unwrap().clone());
+        call("goal_set", args);
+        said += 1;
+    });
+    assert_eq!(run["result"], json!([{"id":"one","outcome":"done"}]), "{run}");
+    let item = call("goal_list", json!({"topic":"plan","all":true}))["tasks"][0].clone();
+    assert_eq!(item["state"], "done", "{item}");
+    assert!(item["note"].as_str().unwrap().contains("checked by hand"), "{item}");
+    assert_eq!(letters_to_the_dot(&f, "important"), 1, "exactly one letter, in the topic where the Dot is bound");
+}
+
+#[test]
+fn a_silent_dot_gives_the_item_to_the_next_place() {
+    let f = Fixture::new_in(&std::env::temp_dir());
+    with_a_dot(&f);
+    let (_server, mut owner, _) = start_opencode_fixture(&f);
+    let mut call = |name: &str, args| call_opencode_fixture(&mut owner.0, name, args);
+    call("mailbox_join", json!({"topic":"roadmap","me":"pro100-dot","session":"session:pro100-dot"}));
+    call("goal_set", json!({"me":"lead","topic":"plan","cwd":f.root,"id":"one","text":"Fix hand_out.rs startable","size":"S","state":"open"}));
+    let run = run_hand_out(&mut call, json!({"takeMs":300,"lookMs":100}), |_| {});
+    // The model place does not exist, so nobody answers there either.
+    assert_eq!(run["result"], json!([{"id":"one","outcome":"lost"}]), "{run}");
+    let file = fs::read_to_string(f.root.join("channels/topics/plan.jsonl")).unwrap();
+    let rows: Vec<serde_json::Value> = file.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let given = rows.iter().position(|row| row["assignee"] == "pro100-dot").expect(&file);
+    let back = rows.iter().position(|row| row["from"].as_str().is_some_and(|from| from.starts_with("herder-hands-"))
+        && row["note"].as_str().is_some_and(|note| note.contains("pro100-dot did not take it"))).expect(&file);
+    assert!(given < back, "{file}");
+    assert_eq!((letters_to_the_dot(&f, "important"), letters_to_the_dot(&f, "log")), (1, 1), "the request, then that it went on");
+    let item = call("goal_list", json!({"topic":"plan"}))["tasks"][0].clone();
+    assert_eq!((&item["state"], &item["assignee"]), (&json!("blocked"), &json!("lead")), "{item}");
 }

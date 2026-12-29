@@ -130,6 +130,12 @@ impl Sessions {
         limit: usize,
     ) -> Result<Value, RpcError> {
         let read = self.read_messages_for_remote(config, (remote, remote), session, limit).await;
+        if let Some(wait) = config.session_wait(remote) {
+            return read.map(|mut rows| {
+                if let Some(last) = rows.as_array_mut().and_then(|rows| rows.last_mut()) { last["wait"] = wait; }
+                rows
+            });
+        }
         if !matches!(read, Err(RpcError::RateLimited(_) | RpcError::Paused(..) | RpcError::Unavailable)) || config.provider != Provider::ChatGpt {
             return read;
         }
@@ -153,12 +159,13 @@ impl Sessions {
         self.take_up(config, remote).await;
         self.drop_closed_writer(remote).await;
         let writing = writer_owns_route(self.writer.as_ref().map(|(route, _)| route.as_str()), remote);
+        let roots = super::tasks::child_roots(config, place);
         let rows = if writing {
             self.writer
                 .as_mut()
                 .ok_or(RpcError::Unavailable)?
                 .1
-                .messages(place, session, limit)
+                .messages_except(place, session, limit, &roots)
                 .await?
         } else if self.shown_elsewhere(config, remote)?
             // Chrome can restore the same conversation under a new tab id.
@@ -167,17 +174,20 @@ impl Sessions {
             // The page cache belongs to the mounted conversation, not the owner's anchor.
             match mounted_page(config, remote).await.map_err(|e| { crate::adapters::chatgpt::diag_emit(&format!("chatgpt read step=mounted_page error={e:?}")); e })? {
                 Some(mut page) => {
-                    let result = page.messages(place, session, limit).await;
+                    let result = page.messages_except(place, session, limit, &roots).await;
                     page.release().await;
                     result?
                 }
                 None => read_in_opened_tab(config, remote, place, session, limit).await.map_err(|e| { crate::adapters::chatgpt::diag_emit(&format!("chatgpt read step=opened_tab error={e:?}")); e })?,
             }
         } else {
-            self.anchor.messages(place, session, limit).await.map_err(|e| super::read_step::anchor_failed(e))?
+            self.anchor.messages_except(place, session, limit, &roots).await.map_err(|e| super::read_step::anchor_failed(e))?
         };
+        // A turn that ended with a block is not over: its tab stays, and herder answers it (`text_runs`).
+        let works = self.note_text_run(config, remote, session, &rows);
         if config.provider == Provider::ChatGpt
             && config.bezbrowser.is_some()
+            && !works
             && let Some(answer) = final_answer(&rows)
             && let Ok(Some(target)) = self.saved_target(config, remote)
             && let Ok(memory) = tab_open::memory(config)
@@ -241,9 +251,10 @@ const WARM_POLL: std::time::Duration = std::time::Duration::from_millis(400);
 
 async fn read_in_opened_tab(config: &Config, remote: &str, place: &str, session: &str, limit: usize) -> Result<Value, RpcError> {
     let (chat, session) = (place.to_owned(), session.to_owned());
+    let roots = super::tasks::child_roots(config, place);
     with_opened_tab(config, remote, "messages", move |page: &mut Page| {
         Box::pin(async move {
-            let rows = page.messages(&chat, &session, limit).await;
+            let rows = page.messages_except(&chat, &session, limit, &roots).await;
             if rows.is_err() && let Page::ChatGpt(reader) = &mut *page {
                 // The RPC error hides the cause; look at the page cache once more (no request) for the diag line.
                 let cause = reader.snapshot_mode(&chat, true, true).await.err();

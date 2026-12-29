@@ -9,6 +9,8 @@ pub struct WorkflowApplication {
     pub(crate) host: Option<Arc<WorkflowHost>>,
     pub(crate) owns_legacy_jobs: bool,
     pub(crate) inflight: Arc<Mutex<BTreeMap<String, String>>>,
+    /// By poll key: when it was polled last and how soon again.
+    pub(crate) remote_paces: Arc<Mutex<BTreeMap<String, (u64, RemotePace)>>>,
     pub(crate) aborts: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
     pub(crate) slots: Arc<Mutex<ModelSlots>>,
     #[cfg(test)]

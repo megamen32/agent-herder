@@ -11,7 +11,10 @@ pub type Kept = Vec<(Vec<String>, Value)>;
 
 fn fits(path: &[String], value: &Value) -> bool {
     let file = path.iter().rev().fold(value.clone(), |inner, key| json!({ key: inner }));
-    serde_json::from_value::<WorkerModels>(file).is_ok()
+    // Both fields default during decoding, but a place still needs a destination.
+    serde_json::from_value::<WorkerModels>(file).is_ok_and(|models| {
+        models.places.values().all(|place| !place.instance.is_empty() || !place.members.is_empty())
+    })
 }
 
 fn sift(path: &[String], value: Value, kept: &mut Kept) -> Option<Value> {
@@ -22,7 +25,7 @@ fn sift(path: &[String], value: Value, kept: &mut Kept) -> Option<Value> {
         kept.push((path.to_vec(), value));
         return None;
     };
-    // An entry may need its neighbour (a place needs its instance), so go
+    // An entry may need its neighbour (a place needs its destination), so go
     // round until nothing more fits.
     let mut good = Map::new();
     let mut left = entries.clone();
@@ -97,8 +100,8 @@ mod tests {
                 vec!["projects.p.new", "projects.p.sizes.S"],
             ),
             (
-                json!({"places":{"a":{"account":"x","instance":"i","model":"m"},"b":{"model":"m"}}}),
-                json!({"places":{"a":{"instance":"i","model":"m"}}}),
+                json!({"places":{"a":{"account":"x","instance":"i","model":"m"},"b":{"model":"m"},"c":{"members":["dot"]}}}),
+                json!({"places":{"a":{"instance":"i","model":"m"},"c":{"members":["dot"]}}}),
                 vec!["places.a.account", "places.b"],
             ),
             (json!([1]), json!([1]), vec![]),

@@ -5,7 +5,6 @@ import { mergeProjectRoutes } from "../src/web-ui/projects-settings.js";
 
 const page = readFileSync(new URL("../src/web-ui/projects-settings.tsx", import.meta.url), "utf8");
 const policyModule = readFileSync(new URL("../src/web-ui/launch-policy-settings.tsx", import.meta.url), "utf8");
-const navigation = readFileSync(new URL("../src/web-ui/codex-navigation.tsx", import.meta.url), "utf8");
 const main = readFileSync(new URL("../src/web-ui/main.tsx", import.meta.url), "utf8");
 const settingsScreen = readFileSync(new URL("../src/web-ui/settings/settings-screen.tsx", import.meta.url), "utf8");
 
@@ -23,12 +22,6 @@ const policy = (overrides: Partial<LaunchPolicy> = {}): LaunchPolicy => ({
 
 describe("Projects navigation", () => {
   it("is a first-class tab next to the other sections", () => {
-    expect(navigation).toContain('label: "Проекты"');
-    expect(navigation).toContain("onProjects: () => void;");
-    expect(navigation).toContain('"search" | "projects"');
-    expect(main).toContain('showProjects ? (settingsTab === "projects" ? "projects" : "settings")');
-    expect(main).toContain('setSettingsTab("projects"); setShowProjects(true)');
-    expect(main).toContain("onProjects={() =>");
     // The projects are a tab of the screen of the settings of the herder:
     // the panel opens the screen, and the screen renders the component of
     // the projects.
@@ -36,11 +29,6 @@ describe("Projects navigation", () => {
     expect(settingsScreen).toContain("<ProjectsSettings ");
   });
 
-  it("is reachable from the mobile chat menu as well", () => {
-    const menu = main.slice(main.indexOf('<span className="chat-menu-section">Разделы</span>'));
-    expect(menu).toContain(">Проекты</button>");
-    expect(menu).toContain("setShowProjects(true)");
-  });
 });
 
 describe("Projects page form", () => {

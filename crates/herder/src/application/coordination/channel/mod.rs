@@ -18,11 +18,13 @@ mod follow;
 mod goal;
 mod memory;
 mod model;
+mod owner_ask;
 mod parse;
 mod plan;
 pub mod session;
 mod tag;
 mod task;
+mod trial;
 mod wake;
 
 pub use attend::{Finished, Work, coordinator, key as session_key};
@@ -31,7 +33,7 @@ pub use decide::{
     decide_delete, decide_edit, decide_join, decide_post, decide_read, events_after, key_hash,
     key_matches, topic_for_workspace, unread_for, validate_member, validate_topic, visible,
 };
-pub use deferred::{HOLD_MS, Standing, busy, due_lines, offers, quiet_for, standing};
+pub use deferred::{HOLD_MS, Standing, busy, due_lines, offers, parse_due, quiet_for, standing};
 pub use follow::follow_hint;
 pub use goal::{Goal, GoalLine, GoalState, Todo, TodoState, decide_goal};
 pub use memory::{Anchor, Bound, Memory, MemoryKind, MemoryLine, decide_memory};
@@ -42,6 +44,8 @@ pub use address::{AddressKind, AddressLine, RoleStatus, TERM_MS, decide_aliases,
 pub use tag::{TAGS, Tag};
 pub use plan::{Gain, Size, chains, gains, plan_hint};
 pub use task::{Clock, Task, TaskLine, decide_task};
+pub use trial::Trial;
+pub use owner_ask::{Choice, OwnerAsk, owner_hint};
 pub use parse::{Parsed, fold, line_id, parse_line, render_entry};
 pub use wake::{
     FULL_CHARS, OUTCOME_UNKNOWN, Pending, Step, Waits, Wake, after_delivery, calls_for, can_wait, due_wakes, may_try, tell_unreachable, wakes_for,

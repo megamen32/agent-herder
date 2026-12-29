@@ -49,6 +49,7 @@ impl WorkflowApplication {
             host: None,
             owns_legacy_jobs: true,
             inflight: Arc::new(Mutex::new(BTreeMap::new())),
+            remote_paces: Arc::default(),
             aborts: Arc::new(Mutex::new(BTreeMap::new())),
             slots: Arc::new(Mutex::new(ModelSlots::default())),
             #[cfg(test)]
@@ -68,6 +69,11 @@ impl WorkflowApplication {
             #[cfg(target_os = "linux")]
             isolated_repair: coderabbit::OwnerRepair::configured()?.map(Arc::new),
         })
+    }
+
+    /// Owner start: saved copies of the workflow files follow this release. Lines to print.
+    pub fn sync_release_workflows_at_startup(&self) -> Vec<String> {
+        self.workflows.sync_release_workflows()
     }
 
     pub fn with_host(mut self, host: WorkflowHost) -> Self {
@@ -171,6 +177,7 @@ impl WorkflowApplication {
             host: self.host.clone(),
             owns_legacy_jobs: self.owns_legacy_jobs,
             inflight: Arc::clone(&self.inflight),
+            remote_paces: Arc::clone(&self.remote_paces),
             aborts: Arc::clone(&self.aborts),
             slots: Arc::clone(&self.slots),
             #[cfg(test)]

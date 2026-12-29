@@ -58,6 +58,7 @@ impl Machine {
             .tempdir_in(std::env::var_os("HOME").unwrap())
             .unwrap();
         let dir = root.path();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
         let (db, gate) = authority(dir);
         let adapter = include_str!("fixtures/adapter.py")
             .replace("http-session", &format!("{name}-session"))
@@ -71,7 +72,8 @@ impl Machine {
         // Real machines run several instances; the spare one never has a chat.
         let spare = dir.join("spare");
         fs::create_dir(&spare).unwrap();
-        fs::write(spare.join("adapter.py"), include_str!("fixtures/adapter.py").replace("result = [session]", "result = []")).unwrap();
+        fs::set_permissions(&spare, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(spare.join("adapter.py"), include_str!("fixtures/adapter.py").replace("http-session", &format!("spare-{name}-session")).replace("result = [session]", "result = slow(\"list-delay\", [session] if messages else [])")).unwrap();
         let (spare_db, spare_gate) = authority(&spare);
         for (instance, home, db, gate) in [
             (format!("chat-{name}"), dir, db, gate),
@@ -220,6 +222,45 @@ async fn linked_pair_with(prepare: impl Fn(&Machine)) -> (Machine, Machine) {
     a.create_session().await;
     b.create_session().await;
     (a, b)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosts_are_ready_and_sessions_from_both_local_instances_are_openable() {
+    let (a, b) = linked_pair().await;
+    for machine in [&a, &b] {
+        let created = machine.tool("session_create", json!({"instance_ref":format!("spare-{}", machine.name),"request_key":"second","prompt":"hello second","on_complete":"none"})).await;
+        assert!(!created.is_null());
+    }
+    let (status, hosts) = a.get("/api/fleet/hosts").await;
+    assert_eq!(status, 200, "{hosts}");
+    assert_eq!(hosts["hosts"].as_array().unwrap().len(), 2, "{hosts}");
+    assert!(hosts["hosts"].as_array().unwrap().iter().all(|host| host["state"] == "ready"), "{hosts}");
+    let (status, sessions) = a.get("/api/fleet/sessions?scope=all").await;
+    assert_eq!(status, 200, "{sessions}");
+    let (_, inventory) = a.get("/api/fleet/inventory?limit=100").await;
+    let started = Instant::now();
+    let sessions = loop {
+        let (status, page) = a.get("/api/fleet/sessions?scope=all").await;
+        assert_eq!(status, 200, "{page}");
+        let has_both = [&a, &b].iter().all(|machine| {
+            page["sessions"].as_array().unwrap().iter().any(|row| {
+                row["address"]["hostId"] == machine.name
+                    && row["address"]["nativeSessionId"] == format!("spare-{}-session", machine.name)
+            })
+        });
+        if has_both {
+            break page;
+        }
+        assert!(started.elapsed() < Duration::from_secs(12), "{page} {inventory}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    for machine in [&a, &b] {
+        assert!(sessions["sessions"].as_array().unwrap().iter().any(|row| row["address"]["hostId"] == machine.name && row["address"]["nativeSessionId"] == format!("spare-{}-session", machine.name)), "{sessions} {inventory}");
+        let url = format!("/api/fleet/session?hostId={}&harness=chatgpt&sessionId=spare-{}-session", machine.name, machine.name);
+        let (status, details) = a.get(&url).await;
+        assert_eq!(status, 200, "{details}");
+        assert_eq!(details["details"]["session"]["hostId"], machine.name, "{details}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -400,4 +441,28 @@ async fn a_machine_with_a_mail_home_keeps_its_mail_there() {
     assert_eq!(sent["structuredContent"]["code"], "mail_home_unreachable", "{sent}");
     assert_eq!(sent["structuredContent"]["effect"], "none", "{sent}");
     assert!(!b.path(topic).exists(), "a post that failed writes nothing on B");
+}
+
+/// The progress board of the web UI goes through the same door as the window in a chat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_progress_board_reads_for_the_owner_and_passes_only_an_answer() {
+    let mut machine = Machine::new("machine-a");
+    machine.start(&sso().await, &"b".repeat(64), &[]);
+    let question = json!({"text":"Удалить?","options":["Да","Нет"]});
+    machine.tool("goal_set", json!({"topic":"t","me":"a","id":"i","text":"Goal: x","needsOwner":true,"question":question})).await;
+
+    let (status, list) = machine.get("/api/progress?tool=goal_list").await;
+    assert_eq!((status, &list["structuredContent"]["tasks"][0]["question"]["text"]), (200, &json!("Удалить?")), "{list}");
+    let (_, asked) = machine.call_tool("workflow_runs", json!({"state":"waiting"})).await;
+    let (_, runs) = machine.get("/api/progress?tool=workflow_runs&arguments=%7B%22state%22:%22waiting%22%7D").await;
+    assert_eq!(runs["structuredContent"], asked["structuredContent"]);
+    assert_eq!(machine.get("/api/progress?tool=goal_set").await.0, 400);
+
+    let (status, said) = machine.post("/api/progress", json!({"topic":"t","id":"i","choice":{"answer":"Нет","question":"Удалить?"}})).await;
+    assert_eq!((status, &said["isError"]), (200, &json!(false)), "{said}");
+    let (_, list) = machine.get("/api/progress?tool=goal_list").await;
+    assert_ne!(list["structuredContent"]["tasks"][0]["needsOwner"], true, "{list}");
+
+    let unsigned = reqwest::Client::new().get(format!("{}/api/progress?tool=goal_list", machine.url)).send().await.unwrap();
+    assert_eq!(unsigned.status(), 401);
 }

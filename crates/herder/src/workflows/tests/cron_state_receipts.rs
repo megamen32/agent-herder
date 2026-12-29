@@ -137,7 +137,7 @@ fn cron_explicit_triggers_survive_source_edits_and_restart() {
     let repo = WorkflowRepository::open(path.clone()).unwrap();
     let source = "export const on = {cron: '* * * * *'}; async function main() {}";
     let triggers = workflow_triggers_from_source(source);
-    let definition = repo.save_source_with_triggers("sample", source, Some(0), triggers.clone()).unwrap();
+    let definition = repo.save_source_with_triggers("sample", source, Some(0), triggers.clone(), None).unwrap();
     let before = repo.list_automations(Some("sample")).unwrap();
     drop(repo);
 
@@ -145,7 +145,7 @@ fn cron_explicit_triggers_survive_source_edits_and_restart() {
     let edited = repo.save_source("sample", "async function main() { return 42; }", Some(definition.revision)).unwrap();
     assert_eq!(edited.triggers, triggers);
     assert_eq!(repo.list_automations(Some("sample")).unwrap(), before);
-    let cleared = repo.save_source_with_triggers("sample", source, Some(edited.revision), Some(vec![])).unwrap();
+    let cleared = repo.save_source_with_triggers("sample", source, Some(edited.revision), Some(vec![]), None).unwrap();
     repo.save_source("sample", &format!("{source}\n// edit"), Some(cleared.revision)).unwrap();
     assert!(repo.list_automations(Some("sample")).unwrap().is_empty());
 }
@@ -173,7 +173,7 @@ async fn save_preserves_explicit_mcp_triggers() {
     let directory = tempfile::tempdir().unwrap();
     let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
     let trigger = catalog::WorkflowTrigger { cron: Some("0 9 * * *".into()), webhook: None, resource: None };
-    let response = app.call(&principal(), catalog::Request::Workflow(catalog::Workflow::Save { instance_ref: None, name: "explicit".into(), source: "async function main() {}".into(), triggers: Some(vec![trigger.clone()]), expected_revision: Some(0) })).await.unwrap();
+    let response = app.call(&principal(), catalog::Request::Workflow(catalog::Workflow::Save { instance_ref: None, name: "explicit".into(), source: Some("async function main() {}".into()), triggers: Some(vec![trigger.clone()]), expected_revision: Some(0), keep_days: None })).await.unwrap();
     assert_ne!(response.is_error, Some(true));
     assert_eq!(app.workflows.get("explicit").unwrap().unwrap().triggers, Some(vec![trigger]));
     assert_eq!(app.workflows.list_automations(Some("explicit")).unwrap().len(), 1);

@@ -147,6 +147,13 @@ impl ScopedAuthority {
                     )?),
                 )
             }
+            CreatePromptOutcome::Admitted { session, receipt, .. } if options.parent.is_some() => (
+                "completed", Some(session.0.clone()), None,
+                Some(result(json!({
+                    "create":{"effect":"confirmed","session_ref":session.0,"parent":options.parent},
+                    "prompt":{"effect":"confirmed","native_input_message_id":receipt.native_id}
+                }), false)?),
+            ),
             CreatePromptOutcome::Admitted { session, .. } => (
                 "working",
                 Some(session.0),

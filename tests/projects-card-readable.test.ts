@@ -176,7 +176,8 @@ describe("the card of a project answers the owner without the internals", () => 
     expect(header).toContain("projects-card-name");
     expect(header).toContain("projects-card-counts");
     expect(header).toContain("projects-state");
-    expect(header).toContain("projects-card-path");
+    expect(page).toContain("projects-card-details");
+    expect(page).not.toContain('<h2 id="project-routes-title"');
   });
 
   it("counts what the rule holds and nothing else", () => {

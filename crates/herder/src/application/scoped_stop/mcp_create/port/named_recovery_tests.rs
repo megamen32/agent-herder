@@ -8,6 +8,7 @@ fn named_recovery_table_classifies_outcomes_without_io() {
         (Ok(Ok(RecoveredCreate::Missing)), "create_outcome_unknown", ""),
         (
             Ok(Ok(RecoveredCreate::Created {
+                native_input: None,
                 task_id: "task".to_string(),
                 session: SessionRef("session-ref".to_string()),
                 address: SessionAddress {

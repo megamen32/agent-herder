@@ -151,6 +151,35 @@ fn file_round_trip_survives_hand_edits() {
 }
 
 #[test]
+fn mailbox_list_counts_members_without_their_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    for (me, role) in [("a", None), ("b", Some("coordinator")), ("c", None)] {
+        let mut args = json!({"topic":"t","me":me});
+        if let Some(role) = role {
+            args["role"] = json!(role);
+        }
+        call(&store, "mailbox_join", args, &ctx("j")).unwrap();
+    }
+    call(
+        &store,
+        "mailbox_post",
+        json!({"topic":"t","me":"a","text":"hello","to":["b"]}),
+        &ctx("m1"),
+    )
+    .unwrap();
+    let listed = call(&store, "mailbox_list", json!({"me":"b"}), &ctx("l")).unwrap();
+    let row = &listed["topics"][0];
+    assert_eq!(row["topic"], "t");
+    assert_eq!(row["members"], 3, "{row}");
+    assert!(row["members"].is_number(), "{row}");
+    assert_eq!(row["lastSeq"], 1);
+    assert!(row["lastAt"].is_string(), "{row}");
+    assert_eq!(row["unread"], 1);
+    assert_eq!(row["roles"]["coordinator"]["holder"], "b");
+}
+
+#[test]
 fn schema_valid_nulls_are_accepted() {
     let args = json!({"topic":"t","me":"a","text":"x","to":null,"replyTo":null,"nonce":null});
     assert!(decode::<PostArgs>(args).is_ok());
@@ -280,4 +309,17 @@ fn reading_is_short_and_a_writer_learns_who_sleeps() {
     assert!(long.to_string().len() < 50_000, "{}", long.to_string().len());
     let next = read(json!({"topic":"t","me":"d","limit":200}));
     assert_eq!(next["posts"][0]["seq"], long["cursor"].as_u64().unwrap() + 1);
+}
+
+/// The answer of the owner is a letter, and a letter needs a session to wake.
+#[test]
+fn whoever_asks_the_owner_can_be_woken_by_the_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let set = json!({"topic":"t","me":"new","id":"x","state":"active","text":"build","session":"session:new",
+        "question":{"text":"Удалить сборку?","options":["Да","Нет"]}});
+    let answer = call(&store, "goal_set", set, &ctx("m1")).unwrap();
+    assert_eq!(answer["task"]["question"]["by"], "new", "{answer}");
+    let channel = store.read(&store.topic_path("t").unwrap()).unwrap();
+    assert_eq!(channel.members["new"].session.as_deref(), Some("session:new"));
 }

@@ -34,7 +34,7 @@ def request(action: str, unit: str, *, pid: int, host: str, now: int, purpose: s
 
 def undo(unit: str, rollback: bool) -> str:
     """Pure: the line that the rollout leaves in the mail names the way back, so nobody writes it by hand."""
-    return "; вернуть: herder-rollout back" if resource_for(unit) == "herder-restart" and not rollback else ""
+    return "; undo: herder-rollout back" if resource_for(unit) == "herder-restart" and not rollback else ""
 
 
 def warning(unit: str, answer: object) -> str | None:
@@ -85,7 +85,7 @@ def planned(args) -> dict:
 def occupied(catalog: Path, args):
     """Hold the resource for the rollout, its checks and an automatic rollback."""
     binary = _binary(catalog, args.sha)
-    kind = "откат" if args.rollback else "выкат"
+    kind = "rollback" if args.rollback else "rollout"
     purpose = f"{kind} {args.unit} {args.previous_sha[:8]} → {args.sha[:8]}{undo(args.unit, args.rollback)}"
     _say(warning(args.unit, ask(binary, _body("acquire", args.unit, purpose))))
     try:

@@ -125,7 +125,7 @@ fn shipped_runner_serves_claude_with_several_accounts() {
     output.read_line(&mut line).unwrap();
     let response: Value = serde_json::from_str(&line).unwrap();
     let methods = response["result"]["capabilities"]["methods"].as_array().unwrap();
-    for method in ["getSession", "getSessionMessages", "listChildren", "cancelTurn"] {
+    for method in ["getSession", "getSessionMessages", "listChildren", "cancelTurn", "createSession"] {
         assert!(methods.contains(&json!(method)), "{method} missing: {response}");
     }
     drop(input);

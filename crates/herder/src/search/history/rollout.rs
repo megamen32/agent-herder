@@ -124,7 +124,7 @@ fn lines(thread: &Thread, window: Window, budget: &mut Budget) -> std::io::Resul
     Ok((entries, true))
 }
 
-fn open(file: &Path) -> std::io::Result<Box<dyn Read>> {
+pub(crate) fn open(file: &Path) -> std::io::Result<Box<dyn Read>> {
     let packed = |file: &Path| -> std::io::Result<Box<dyn Read>> {
         Ok(Box::new(ruzstd::decoding::StreamingDecoder::new(File::open(file)?).map_err(std::io::Error::other)?))
     };
