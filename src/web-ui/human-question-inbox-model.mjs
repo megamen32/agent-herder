@@ -5,8 +5,20 @@ export function pendingQuestions(rows) {
   const count = new Map();
   for (const q of rows) if (q && stable(q.id)) count.set(q.id, (count.get(q.id) ?? 0) + 1);
   return rows.filter(q => q && stable(q.id) && count.get(q.id) === 1 &&
-    q.status === "pending" && (q.source === "workflow" || q.source === "human_request" || q.source === "codex") &&
+    q.status === "pending" && (q.source === "workflow" || q.source === "human_request" || q.source === "codex" || (q.source === "claude" && claudeFields(q).length>0) ||
+      (["opencode","goal","claude"].includes(q.source) && commonFields(q).length>0)) &&
     (q.kind === "user" || q.kind === "secret") && typeof q.read_only === "boolean");
+}
+export function commonFields(q) {
+  if (q.kind!=="user" || q.read_only || !Array.isArray(q.fields)) return [];
+  const ids=new Set();
+  for (const f of q.fields) {
+    if (!f || !safeFieldId(f.id) || ids.has(f.id) || typeof f.question!=="string" ||
+        typeof f.multi!=="boolean" || typeof f.allow_free_text!=="boolean" || !Array.isArray(f.options) ||
+        f.options.some(o=>!o || typeof o.label!=="string" || !o.label.trim())) return [];
+    ids.add(f.id);
+  }
+  return q.fields;
 }
 export function questionText(q) {
   if (q.kind === "secret") return "Защищённый вопрос. Откройте исходную сессию.";
@@ -51,5 +63,45 @@ export function codexQuestionAnswer(q, answers) {
     answers:Object.fromEntries(fields.map(field=>[field.id,answers[field.id]]))};
 }
 export function codexResolution(result) {
+  return result?.ok===true && result.status==="resolved" ? "resolved" : "unconfirmed";
+}
+
+export function claudeFields(q) {
+  if (!q || q.source !== "claude" || q.kind !== "user" || q.status !== "pending" || q.read_only !== false ||
+      typeof q.id!=="string" || !/^claude:[a-f0-9]{64}$/.test(q.id) || !q.session || q.session.harness !== "claude" ||
+      !nonempty(q.session.hostId) || !nonempty(q.session.nativeSessionId) ||
+      !Array.isArray(q.fields) || !q.fields.length || q.fields.length>32) return [];
+  const seen=new Set();
+  for (const f of q.fields) {
+    if (!f || !safeFieldId(f.id) || seen.has(f.id) || typeof f.question!=="string" || !f.question.trim() ||
+        new TextEncoder().encode(f.question).length>16384 || f.allow_free_text!==false || typeof f.multi_select!=="boolean" ||
+        !Array.isArray(f.options) || !f.options.length || f.options.length>64 ||
+        f.options.some(o=>!nonempty(o,4096)||new TextEncoder().encode(o).length>4096) ||
+        new Set(f.options).size!==f.options.length) return [];
+    seen.add(f.id);
+  }
+  return q.fields;
+}
+export function claudeSelection(field, current, option, checked) {
+  if (!field.options.includes(option) || typeof checked!=="boolean") return current;
+  if (!field.multi_select) return checked?[option]:[];
+  const previous=Array.isArray(current)?current:[];
+  // Retain order of current native options, not DOM event order.
+  return field.options.filter(o=>o===option?checked:previous.includes(o));
+}
+export function claudeQuestionAnswer(q, answers) {
+  const fields=claudeFields(q);
+  if (!fields.length || !answers || typeof answers!=="object" || Array.isArray(answers) ||
+      Object.keys(answers).length!==fields.length) return null;
+  for (const f of fields) {
+    if (!Object.hasOwn(answers,f.id)) return null;
+    const values=answers[f.id];
+    if (!Array.isArray(values)||!values.length||(!f.multi_select&&values.length!==1)||
+        new Set(values).size!==values.length||values.some(v=>!f.options.includes(v))) return null;
+  }
+  return {id:q.id,session:{hostId:q.session.hostId,harness:"claude",nativeSessionId:q.session.nativeSessionId},
+    answers:Object.fromEntries(fields.map(f=>[f.id,f.options.filter(o=>answers[f.id].includes(o))]))};
+}
+export function claudeResolution(result) {
   return result?.ok===true && result.status==="resolved" ? "resolved" : "unconfirmed";
 }

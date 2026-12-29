@@ -32,39 +32,43 @@ describe("Projects navigation", () => {
 });
 
 describe("Projects page form", () => {
-  it("edits the harness order, the route model and the card identifiers", () => {
-    expect(page).toContain("Порядок сред");
-    expect(page).toContain("Модель маршрута");
-    expect(page).toContain("Идентификаторы карточек");
+  it("edits the environments, their order, the model and the other names of a project", () => {
+    expect(page).toContain('role="switch"');
+    expect(page).toContain("Другие имена проекта");
     expect(page).toContain("moveProjectRouteHarness");
     expect(page).toContain("removeProjectRouteHarness");
     expect(page).toContain("updateProjectRouteModel");
+    expect(page).toContain("Сколько дел одновременно");
   });
 
-  it("explains the allowed harnesses and how to set the model of a route", () => {
-    expect(page).toContain("РАЗРЕШЁННЫЕ СРЕДЫ");
-    expect(page).toContain("В маршрут проекта попадают только эти среды");
-    expect(page).toContain("omniroute/minimax-combo-m3.1");
-    expect(page).toContain("Пустое поле берёт общую модель среды");
+  it("starts with the search and the list, with the common rules as the first row", () => {
+    const body = page.slice(page.indexOf("export function ProjectsSettings("));
+    expect(body.indexOf("projects-search")).toBeLessThan(body.indexOf("Общие правила"));
+    expect(body.indexOf("Общие правила")).toBeLessThan(body.indexOf("<ProjectRoutesEditor"));
+    expect(body.indexOf("<ProjectRoutesEditor")).toBeLessThan(body.indexOf("Добавить проект"));
+    expect(page).toContain("как в общих правилах");
   });
 
-  it("shows the Herder incident model and points to launch settings", () => {
+  it("keeps capitals and internal words off the screen", () => {
+    for (const word of ["РАЗРЕШЁННЫЕ СРЕДЫ", "ОБЩИЕ МОДЕЛИ СРЕДЫ", "МОДЕЛЬ ДЛЯ АНАЛИЗА", "едет", "Маршруты проектов не настроены", "Абсолютный путь"]) {
+      expect(page).not.toContain(word);
+    }
+  });
+
+  it("shows the incident model and points to the common settings", () => {
     expect(page).toContain("incidentModelRoute(policy)");
-    expect(page).toContain("Модель инцидентов задаётся в политике BezHarness");
-    expect(page).not.toContain("Модель для анализа инцидентов выбирается в");
     expect(page).toContain("onOpenLaunchSettings");
+    expect(page).toContain("Изменить общие правила");
   });
 
   it("names every control for a screen reader", () => {
-    expect(page).toContain('aria-label="Абсолютный путь проекта для маршрута"');
-    expect(page).toContain("aria-label={`Модель маршрута для ${project} и среды ${labelFor(harness, runtimes)}`}");
-    expect(page).toContain("aria-label={`Идентификаторы карточек проекта ${project}`}");
-    expect(page).toContain("aria-label={`Поднять ${labelFor(harness, runtimes)} выше в маршруте ${project}`}");
-    expect(page).toContain("aria-label={`Опустить ${labelFor(harness, runtimes)} ниже в маршруте ${project}`}");
-    expect(page).toContain("aria-label={`Убрать ${labelFor(harness, runtimes)} из маршрута ${project}`}");
-    expect(page).toContain("aria-label={`Добавить среду в маршрут проекта ${project}`}");
-    expect(page).toContain('aria-label="Сохранить маршруты проектов"');
-    expect(page).toContain('aria-label="Добавить маршрут проекта"');
+    expect(page).toContain('aria-label="Папка нового проекта"');
+    expect(page).toContain("aria-label={`Модель ${label} для проекта ${name}`}");
+    expect(page).toContain("aria-label={`Другие имена проекта ${name}`}");
+    expect(page).toContain("aria-label={`${label} раньше`}");
+    expect(page).toContain("aria-label={`${label} позже`}");
+    expect(page).toContain("aria-label={`${label} в проекте ${name}`}");
+    expect(page).toContain('aria-label="Найти проект по названию или папке"');
   });
 });
 
@@ -73,9 +77,8 @@ describe("the model rules of the projects screen", () => {
     expect(page).not.toContain("Запрос модели заблокирован политикой проекта");
     expect(page).not.toContain("Это предсказание политики проекта");
     expect(page).not.toContain("не отменяют");
-    expect(page).toContain("Модель ");
     expect(page).toContain("среда не подтверждает — запуск на ней не пройдёт");
-    expect(page).toContain("Панель сверяет модель маршрута со списком моделей среды и со списками проекта");
+    expect(page).toContain("Пастух сверяет модель со списком моделей среды и со списками проекта");
   });
 
   it("offers the fix in one click", () => {
@@ -88,37 +91,26 @@ describe("the model rules of the projects screen", () => {
     expect(page).not.toContain("Платный маршрут");
     expect(page).not.toContain("платный план");
     expect(page).toContain("setRouteModel(route, harness, working)");
-    expect(page).toContain("setRouteModel(route, harness, model)");
+    expect(page).toContain("setRouteModel(route, blocked.harness, model)");
   });
 
   it("tells what the two lists of the project are", () => {
     expect(page).toContain("«Разрешённые модели»");
     expect(page).toContain("«Запрещённые модели»");
-    expect(page).toContain("фильтр проекта");
     expect(page).toContain("Запрет сильнее разрешения");
-    expect(page).toContain("Откуда берётся модель");
-    expect(page).toContain("Доступность модели — свойство среды");
-    expect(page).toContain("Как убрать блок");
   });
 
-  it("says that one model has two spellings and asks for the route", () => {
-    expect(page).toContain("omniroute/minimax-combo-m3.1");
-    // The help names no internal id of the catalog: only the way to write a route.
+  it("names no internal id of the catalog in the help", () => {
     expect(page).not.toContain("omniroute/minimax/MiniMax-M3.1-Flash");
-    expect(page).toContain("одна и та же модель");
-    expect(page).toContain("Пишите маршрут");
   });
 
-  it("shows the common models of the environments and where they are changed", () => {
-    expect(page).toContain("ОБЩИЕ МОДЕЛИ СРЕДЫ");
-    expect(page).toContain("общие модели среды: по умолчанию едет");
-    expect(page).toContain("Открыть настройки запуска");
+  it("says the common models of the environments in the row of the common rules", () => {
+    expect(page).toContain("модель: {policy.models[harness] || \"не задана\"}");
+    expect(page).toContain("commonRulesText(");
   });
 
-  it("says that a slow answer is coming instead of showing an empty cell", () => {
-    expect(page).toContain("обновляю…");
-    expect(page).toContain("Машина неизвестна");
-    expect(page).toContain("время неизвестно");
+  it("says plainly when a project had no chats yet", () => {
+    expect(page).toContain("projectRowSub(row.chatCount");
   });
 
   it("asks for a bounded part of the list of the sessions", () => {
@@ -319,7 +311,7 @@ describe("the project model policy merge", () => {
 
 describe("the project model policy form", () => {
   it("renders the allowed and the denied model blocks", () => {
-    expect(page).toContain("Модели проекта");
+    expect(page).toContain("Списки моделей");
     expect(page).toContain("Разрешённые модели");
     expect(page).toContain("Запрещённые модели");
     expect(page).toContain("Пустой список разрешённых");
@@ -332,7 +324,7 @@ describe("the project model policy form", () => {
   });
 
   it("shows the effective model of every harness of the route", () => {
-    expect(page).toContain("Эффективная модель по средам маршрута");
+    expect(page).toContain("Итоговая модель по средам");
     expect(page).toContain("routeModelViolation");
   });
 
@@ -343,7 +335,7 @@ describe("the project model policy form", () => {
 
   it("offers the known project paths next to the path field", () => {
     expect(page).toContain("useKnownProjectPaths");
-    expect(page).toContain("Выберите папку проекта");
+    expect(page).toContain("projects-known-folders");
     expect(page).toContain("/api/sessions?quick=1");
   });
 

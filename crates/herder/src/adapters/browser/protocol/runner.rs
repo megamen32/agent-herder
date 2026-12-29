@@ -1,6 +1,6 @@
 //! Browser RPC runner: per-connection state and method dispatch.
 
-use super::super::{BrowserSubmitError, Config, Provider, RecoveryInput, sessions::{CloseProgress, Sessions, tasks}};
+use super::super::{BrowserSubmitError, Config, drafts::SendState, Provider, RecoveryInput, sessions::{CloseProgress, Sessions, site_archive, tasks}};
 use super::capabilities::*;
 use super::options::*;
 use super::*;
@@ -13,7 +13,13 @@ pub(super) struct Runner {
     pub(super) initialized: bool,
     pub(super) ready: bool,
     pub(super) sessions: Option<Sessions>,
+    /// Next autonomous open and previous pause in seconds, only while a chat needs a browser.
+    pub(super) reopen: Option<(tokio::time::Instant, u64)>,
     pub(super) closing: CloseProgress,
+}
+
+fn reopen_pause(previous: u64) -> u64 {
+    previous.saturating_mul(2).clamp(30, 300)
 }
 
 /// Whether the runner holds one tab of its own for every call. ChatGPT's calls choose their tab themselves.
@@ -53,19 +59,51 @@ pub(super) fn account_sync(config: &Config, params: &Value) -> Result<Value, Rpc
 }
 
 impl Runner {
+    pub(super) fn resume_kept(&mut self) {
+        self.reopen = Sessions::kept_text_runs(&self.config).then(|| (tokio::time::Instant::now(), 0));
+    }
+
+    pub(super) async fn reopen_kept(&mut self) {
+        let Some((due, _)) = self.reopen else { return };
+        if tokio::time::Instant::now() < due { return; }
+        if !Sessions::kept_text_runs(&self.config) {
+            self.reopen = None;
+            return;
+        }
+        // hold_anchor schedules the next attempt on failure, including after a caller lost the tab.
+        let _ = Box::pin(self.hold_anchor()).await;
+    }
+
     /// Opens the runner's tab, or a new one when Chrome was restarted or somebody closed it.
     async fn hold_anchor(&mut self) -> Result<(), RpcError> {
         if let Some(sessions) = &mut self.sessions {
-            match sessions.verify_anchor(&self.config).await {
-                Ok(()) => return Ok(()),
-                Err(error) if may_come_back(&error) => (),
-                Err(error) => return Err(error),
-            }
+            let result = sessions.verify_anchor(&self.config).await;
+            return match result {
+                Ok(()) => Ok(()),
+                Err(error) => Box::pin(self.recover_anchor(error)).await,
+            };
         }
+        Box::pin(self.replace_anchor()).await
+    }
+
+    /// The caller already verified the anchor. Keep account and permission failures intact.
+    pub(super) async fn recover_anchor(&mut self, error: RpcError) -> Result<(), RpcError> {
+        if !may_come_back(&error) { return Err(error); }
+        Box::pin(self.replace_anchor()).await
+    }
+
+    async fn replace_anchor(&mut self) -> Result<(), RpcError> {
         if let Some(gone) = self.sessions.take() {
             gone.close().await;
+            self.resume_kept();
         }
-        self.sessions = Some(Sessions::open(&self.config).await?);
+        let opened = Sessions::open(&self.config).await;
+        if opened.is_err() && let Some((_, previous)) = self.reopen {
+            let pause = reopen_pause(previous);
+            self.reopen = Some((tokio::time::Instant::now() + std::time::Duration::from_secs(pause), pause));
+        }
+        self.sessions = Some(opened?);
+        self.reopen = None;
         Ok(())
     }
 
@@ -83,7 +121,9 @@ impl Runner {
                 return Err(RpcError::Protocol);
             }
             self.initialized = true;
-            return Ok(capabilities(config));
+            // Browser owners defer `init` until the first request, which may never come.
+            self.resume_kept();
+            return Ok(capabilities(&self.config));
         }
         if !self.initialized {
             return Err(RpcError::Protocol);
@@ -102,7 +142,7 @@ impl Runner {
             }
             // Through bezbrowser the browser may be closed now and open later: the first call that needs it opens the tab.
             // A failure here would end the runner, and its owner starts no other one.
-            if config.bezbrowser.is_none() {
+            if config.bezbrowser.is_none() && self.sessions.is_none() {
                 self.sessions = Some(Sessions::open(config).await?);
             }
             self.ready = true;
@@ -111,8 +151,18 @@ impl Runner {
         if !self.ready {
             return Err(RpcError::Protocol);
         }
+        if method == "getMessageAdmission" {
+            return super::admission::lookup(config, params);
+        }
+        // A send of an input the journal holds is answered before any tab: it is never clicked twice.
+        if method == "sendMessage" && let Some(answer) = super::admission::journaled(config, params) {
+            return Ok(answer);
+        }
         if method == "getSession" && params.pointer("/options/attachmentDeliveryOnly") == Some(&Value::Bool(true)) {
             return super::super::sessions::attachment_metadata(config, session_id(params)?);
+        }
+        if config.provider == Provider::ChatGpt && matches!(method, "archiveSession" | "unarchiveSession") {
+            return site_archive::want(config, session_id(params)?, method == "archiveSession");
         }
         if matches!(method, "listExtensions" | "applyExtension") {
             return super::super::extensions::dispatch(config, method, params).await;
@@ -134,7 +184,8 @@ impl Runner {
                 return Ok(json!({"messages":[],"index_observations":[],"wait":wait}));
             }
         }
-        if keeps_own_anchor(config.provider, config.bezbrowser.is_some()) {
+        if keeps_own_anchor(config.provider, config.bezbrowser.is_some())
+            || (method == "getSessionMessages" && self.sessions.as_ref().is_some_and(Sessions::text_runs_wait)) {
             if let Err(error) = self.hold_anchor().await {
                 if matches!(error, RpcError::Paused(..)) {
                     if method == "listSessions" {
@@ -189,6 +240,9 @@ impl Runner {
         }
         if method != "createSession" && method != "getSession" && tasks::refuses(config, session_id(params)?, method) {
             return Err(RpcError::Unsupported);
+        }
+        if method == "sendMessage" {
+            site_archive::before_send(config, self.sessions.as_mut(), session_id(params)?).await;
         }
         if self.sessions.is_none() && method != "createSession" {
             self.sessions = Some(
@@ -317,6 +371,7 @@ impl Runner {
                 }
                 let mut result =
                     json!({"inputId":key,"sessionId":id,"harness":config.provider.name()});
+                let journal = super::admission::Journal::start(config, id, key, text, &files);
                 let admission = match sessions
                     .send(
                         config,
@@ -330,6 +385,7 @@ impl Runner {
                     .await
                 {
                     Ok(native) => {
+                        journal.settle(config, SendState::Accepted, Some(&native));
                         sessions.keep_accepted(id, key, &native);
                         result["nativeInputMessageId"] = Value::String(native);
                         result["ok"] = Value::Bool(true);
@@ -339,6 +395,7 @@ impl Runner {
                     Err(
                         error @ (BrowserSubmitError::BeforeSend | BrowserSubmitError::Refused(_)),
                     ) => {
+                        journal.settle(config, SendState::NotSubmitted, None);
                         if config.has_session_waits() {
                             let chat = Sessions::cached_route(config, id).unwrap_or_default();
                             if let Some((code, ms)) = config.retry_delay(&chat) {
@@ -371,6 +428,13 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_reopen_pause_grows_and_stops_at_five_minutes() {
+        for (previous, next) in [(0, 30), (30, 60), (60, 120), (120, 240), (240, 300), (300, 300)] {
+            assert_eq!(reopen_pause(previous), next);
+        }
+    }
 
     #[test]
     fn table_who_holds_one_tab_for_every_call() {

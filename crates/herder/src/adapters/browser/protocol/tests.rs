@@ -445,6 +445,10 @@ async fn chats_the_page_listed_are_in_the_inventory_without_a_tab() {
     let row = &answers[3]["result"];
     assert_eq!((row["title"].as_str(), row["status"].as_str(), row["lastActivity"].as_str()), (Some("Разбор счетов"), Some("unknown"), Some("2026-12-24T10:00:00.000Z")), "{answers:?}");
     assert_eq!(row["meta"]["noOpenTab"], true);
+    // Herder did not create them: the account's own chat is a person's, so is the Dot.
+    let signs: Vec<_> = answers[2]["result"].as_array().unwrap().iter().map(|row| row["meta"]["startSign"].as_str()).collect();
+    assert_eq!(signs, [Some("client_chat"), Some("dot")], "{answers:?}");
+    assert_eq!(row["meta"]["startSign"], "client_chat");
     let calls = browser.0.lock().unwrap();
     assert!(calls.iter().all(|call| call == "browser_script_events:" || call == "browser_tabs:list"), "no tab, no request: {calls:?}");
 }
@@ -532,7 +536,7 @@ async fn a_send_overtakes_the_reads_that_wait_and_a_shutdown_does_not() {
 
 #[tokio::test]
 async fn exact_session_attachment_metadata_read_does_not_open_a_browser() {
-    let mut runner = Runner { config:config(Provider::ChatGpt), initialized:true, ready:true, sessions:None, closing:Default::default() };
+    let mut runner = Runner { config:config(Provider::ChatGpt), initialized:true, ready:true, sessions:None, reopen:None, closing:Default::default() };
     let id = "chatgpt::c0010000-0000-4000-8000-000000000001";
     let metadata = runner.dispatch_once("getSession", &json!({"id":id,"options":{"attachmentDeliveryOnly":true}})).await.unwrap();
     assert_eq!(metadata["id"], id);
@@ -568,7 +572,7 @@ async fn old_empty_and_missing_chatgpt_draft_history_needs_no_browser() {
         .join(format!("{}.json", old.id.strip_prefix("draft:").unwrap()));
     std::fs::File::open(file).unwrap().set_times(std::fs::FileTimes::new()
         .set_modified(SystemTime::now() - Duration::from_secs(25 * 3600))).unwrap();
-    let mut runner = Runner {config:cfg, initialized:true, ready:true, sessions:None, closing:Default::default()};
+    let mut runner = Runner {config:cfg, initialized:true, ready:true, sessions:None, reopen:None, closing:Default::default()};
     let missing = "draft:00000000-0000-4000-8000-000000000001";
     let mut answers = Vec::new();
     for id in [old.id.as_str(), missing] {

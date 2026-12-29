@@ -37,6 +37,9 @@ export function ragIndexNoticeRu(run: RagIndexRun | undefined): RagIndexNotice |
     if (indexed === 0) return { tone: "warning", text: "Индекс поиска пуст — ищите по списку сессий." };
     return { tone: "status", text: `Индекс готов · фрагментов: ${indexed}.` };
   }
+  if (run.status === "invalid_rate") {
+    return { tone: "warning", text: "Индексация приостановлена: некорректный лимит запросов." };
+  }
   if (run.status === "error") {
     return { tone: "warning", text: "Индексация остановилась — поиск по тексту и смыслу сейчас не работает. Ищите по списку сессий." };
   }

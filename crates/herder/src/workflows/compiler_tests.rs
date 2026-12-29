@@ -85,6 +85,14 @@ fn the_merge_green_workflow_compiles_and_looks_every_five_minutes() {
 }
 
 #[test]
+fn the_worktree_sweep_workflow_compiles_and_looks_every_hour() {
+    let source = include_str!("../../workflows/worktree-sweep.ts");
+    compile_workflow(source).unwrap();
+    let triggers = workflow_triggers_from_source(source).unwrap();
+    assert_eq!(triggers[0].cron.as_deref(), Some("25 * * * *"));
+}
+
+#[test]
 fn the_nightly_live_path_workflow_compiles() {
     compile_workflow(include_str!("../../workflows/nightly-live-path.ts")).unwrap();
 }

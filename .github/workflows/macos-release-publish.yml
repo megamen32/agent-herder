@@ -1,0 +1,46 @@
+name: Publish checked macOS release assets
+
+# This consumes existing tested artifacts, never starts a second Mac build.
+# A Linux release may finish before or after its targeted macOS checks.
+on:
+  workflow_run:
+    workflows: ['macOS checks', 'Dev channel', 'Release']
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Successful macOS checks run ID (no new native build)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-release-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.event != 'pull_request')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TRIGGER_WORKFLOW: ${{ github.event.workflow_run.name }}
+      TRIGGER_SHA: ${{ github.event.workflow_run.head_sha }}
+      TRIGGER_RUN: ${{ github.event.workflow_run.id }}
+      MANUAL_RUN: ${{ inputs.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: bash scripts/promote_macos_release.sh

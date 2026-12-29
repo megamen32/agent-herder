@@ -46,6 +46,12 @@ impl ScopedTaskServer {
         self.inner.same_application(&other.inner)
     }
 
+    /// Creation keys live in the registry, not in the native chat transcript.
+    pub fn first_answer_chat(&self, session: &str) -> rusqlite::Result<bool> {
+        rusqlite::Connection::open_with_flags(&self.authority.db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?
+            .query_row("SELECT EXISTS(SELECT 1 FROM intents WHERE request_key GLOB 'first-*' AND native_receipt IS NOT NULL AND json_valid(native_receipt) AND json_extract(native_receipt,'$.session_ref')=?1)", [session], |row| row.get(0))
+    }
+
     /// Same per-instance read grant as the multi-owner MCP router.
     pub fn knows_session(
         &self,
@@ -71,6 +77,8 @@ impl ScopedTaskServer {
         application: Arc<dyn ApplicationPort>,
     ) -> Self {
         Self {
+            forms: None,
+            question_adapter: None,
             inner: NativeServer::with_connection_identity(identity.clone(), application)
                 .with_owner_isolation(),
             identity,
@@ -78,6 +86,21 @@ impl ScopedTaskServer {
             authority,
             create_policy: None,
             reconciler: None,
+        }
+    }
+    pub fn with_question_adapter(mut self, adapter:Option<super::QuestionAdapter>)->Self {
+        self.question_adapter=adapter;
+        self
+    }
+    pub fn question_adapter(&self)->Option<super::QuestionAdapter>{self.question_adapter}
+    pub fn with_forms(mut self, reader:crate::adapters::opencode::read::OpenCodeSessionReader)->Self {
+        self.forms=Some(reader);
+        self
+    }
+    pub fn panel_forms(&self)->Option<&crate::adapters::opencode::read::OpenCodeSessionReader>{
+        match self.identity.caller() {
+            crate::auth::identity::Caller::Principal(_) => self.forms.as_ref(),
+            _=>None,
         }
     }
     pub async fn poll_codex_cloud(&self) {
@@ -314,6 +337,21 @@ impl ScopedTaskServer {
         session_ref:String,native_session_id:String,id:String,answers:std::collections::BTreeMap<String,String>)->Option<CallToolResult> {
         self.inner.call_application_entry(catalog::Dispatched {
             request:catalog::Request::HumanRequest(catalog::HumanRequest::CodexAnswerForPanel {instance_ref,host_id,harness,session_ref,native_session_id,id,answers}),
+            access:catalog::Access::Mutate,
+        }).await
+    }
+
+    pub async fn panel_claude_questions(&self,instance_ref:String,host_id:String,harness:String)->Option<CallToolResult>{
+        self.inner.call_application_entry(catalog::Dispatched{
+            request:catalog::Request::HumanRequest(catalog::HumanRequest::ClaudeListForPanel{instance_ref,host_id,harness}),
+            access:catalog::Access::Read,
+        }).await
+    }
+    pub async fn panel_claude_answer(&self,instance_ref:String,host_id:String,harness:String,session_ref:String,
+        native_session_id:String,id:String,answers:std::collections::BTreeMap<String,Vec<String>>)->Option<CallToolResult>{
+        self.inner.call_application_entry(catalog::Dispatched{
+            request:catalog::Request::HumanRequest(catalog::HumanRequest::ClaudeAnswerForPanel{
+                instance_ref,host_id,harness,session_ref,native_session_id,id,answers}),
             access:catalog::Access::Mutate,
         }).await
     }

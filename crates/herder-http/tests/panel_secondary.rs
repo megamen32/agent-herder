@@ -277,6 +277,8 @@ async fn the_job_list_costs_what_it_shows(client: &reqwest::Client, origin: &str
     }
 }
 
+#[path="fixtures/owner_questions.rs"]
+mod owner_questions;
 async fn api(
     State(mode): State<Arc<AtomicU8>>,
     uri: axum::http::Uri,
@@ -284,6 +286,7 @@ async fn api(
     use axum::http::StatusCode;
     let row = json!({"id":"ses_Live","projectID":"p","location":{"directory":"/work"},"time":{"created":1,"updated":2}});
     let body = match uri.path() {
+        "/api/form" | "/api/session/ses_Page49/form/frm_test/reply" => return owner_questions::form(&mode,&uri),
         "/openapi.json" => {
             json!({"openapi":"3.1.0","paths":{"/api/session":{"get":{},"post":{}},"/api/event":{"get":{}}}})
         }
@@ -298,6 +301,11 @@ async fn api(
                 for i in 1..51 {
                     let mut r = row.clone();
                     r["id"] = json!(format!("ses_Page{i}"));
+                    if mode.load(Ordering::SeqCst)>=3 && i>=48 {
+                        r["time"]["updated"]=json!(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64);
+                        r["title"]=json!("Ordinary chat");
+                        if i==49 {r["location"]["directory"]=json!("/second");}
+                    }
                     data.push(r);
                 }
                 json!({"data":data,"cursor":{}})
@@ -355,6 +363,10 @@ async fn secondary_and_transport() {
                     r
                 },
             ));
+    let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let first_endpoint = format!("http://{}", first.local_addr().unwrap());
+    let first_app=app.clone().route("/api/form",axum::routing::get(||async {axum::http::StatusCode::SERVICE_UNAVAILABLE}));
+    let primary = tokio::spawn(async move { axum::serve(first, first_app).await.unwrap() });
     let native = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let mut command = Command::new(env!("CARGO_BIN_EXE_herder-http"));
     command
@@ -383,6 +395,7 @@ async fn secondary_and_transport() {
     });
     command.args(["--listen", "127.0.0.1:0"]);
     for (host, id) in [("primary", "first"), ("secondary", "second")] {
+        let endpoint=if host=="primary"{&first_endpoint}else{&endpoint};
         let profile = root.join(format!("{id}.json"));
         let cfg = json!({"database":root.join("state.db"),"gate":root.join("gate"),"generation":"generation","owner":{"kind":"opencode","principal":"owner","node":host,"instance":id,"code_home":root,"cwd":root,"executable":fs::canonicalize("/usr/bin/python3").unwrap(),"ahap_base_url":endpoint}});
         fs::write(&profile, cfg.to_string()).unwrap();
@@ -474,6 +487,7 @@ async fn secondary_and_transport() {
         .unwrap();
     mode.store(2, Ordering::SeqCst);
     mail_finds_the_caller(&base.replace("/api/sessions", "/mcp"), &mut posts).await;
+    owner_questions::check(&client,&base,&mode,&mut posts).await;
     mode.store(1, Ordering::SeqCst);
     let denied = list().await;
     mode.store(0, Ordering::SeqCst);
@@ -482,6 +496,8 @@ async fn secondary_and_transport() {
     assert_eq!(refreshed["total"], 52);
     assert_ne!(warm["sessions"], refreshed["sessions"]);
     native.abort();
+    primary.abort();
+    let _ = primary.await;
     let _ = native.await;
     let stale = list().await;
     assert_eq!(opened["session"]["hostId"], "secondary");

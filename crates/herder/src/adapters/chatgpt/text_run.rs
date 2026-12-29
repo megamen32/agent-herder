@@ -2,7 +2,7 @@
 //! the run of a block through herder's GPT Admin connection, and the ledger of blocks on disk. The decisions are pure and
 //! live in the shared module; here are only the edges.
 
-use crate::application::text_commands::{ask::Target, ledger::Record, pace::Pace, wrap};
+use crate::application::text_commands::{ask::Target, ledger::Record, pace::Pace, turn::RememberedAsk, wrap};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -132,6 +132,11 @@ async fn run_locally(command: &Path, target: &Target, script: &str) -> Result<Re
 /// What the runner keeps for its chats over a restart: each block by the id of its answer, and when messages went.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Ledger {
+    /// Remote chat -> (session id, last useful read or initial send in Unix seconds).
+    #[serde(default)]
+    pub working: BTreeMap<String, (String, u64)>,
+    #[serde(default)]
+    pub asks: BTreeMap<String, RememberedAsk>,
     pub blocks: BTreeMap<String, Record>,
     /// The ids of answers that were reminded.
     #[serde(default)]
@@ -145,6 +150,14 @@ pub(crate) struct Ledger {
 }
 
 impl Ledger {
+    pub(crate) fn expired(read_s: u64, now: u64) -> bool {
+        now.saturating_sub(read_s) >= 86_400
+    }
+
+    pub(crate) fn expire(&mut self, now: u64) {
+        self.working.retain(|_, (_, at)| !Self::expired(*at, now));
+    }
+
     /// Pure: forgets what no longer matters: sends older than an hour.
     pub(crate) fn trimmed(mut self, now_s: u64) -> Self {
         self.sent_s.retain(|at| now_s < at + 3600);
@@ -219,6 +232,17 @@ mod tests {
         let ledger: Ledger = serde_json::from_str(old).unwrap();
         assert_eq!(ledger.blocks["a"], Record::Sent);
         assert_eq!(ledger.reminded, ["b"]);
+        assert!(ledger.working.is_empty());
+    }
+
+    #[test]
+    fn table_unread_chats_expire_after_a_day() {
+        for (now, kept) in [(9, true), (86_409, true), (86_410, false), (100_000, false)] {
+            let mut ledger = Ledger::default();
+            ledger.working.insert("chat".into(), ("session".into(), 10));
+            ledger.expire(now);
+            assert_eq!(ledger.working.contains_key("chat"), kept, "{now}");
+        }
     }
 
     #[test]
@@ -230,6 +254,7 @@ mod tests {
         assert_eq!(ledger, Ledger::default());
         ledger.blocks.insert("a1".into(), Record::Started { task: Some("t1".into()) });
         ledger.sent_s = vec![10, 5000];
+        ledger.working.insert("chat".into(), ("session".into(), 5000));
         save(&path, &ledger).unwrap();
         assert_eq!(load(&path), ledger);
         assert_eq!(load(&path).trimmed(5000).sent_s, vec![5000]);

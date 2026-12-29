@@ -26,6 +26,12 @@ impl ApplicationPort for App {
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
             if let catalog::Request::HumanRequest(op) = request {
+                if matches!(&op,catalog::HumanRequest::ClaudeListForPanel{..}|catalog::HumanRequest::ClaudeAnswerForPanel{..}){
+                    return Some(match self.claude_question(identity,op){
+                        Ok(value)=>rmcp::model::CallToolResult::structured(value),
+                        Err(code)=>rmcp::model::CallToolResult::structured_error(serde_json::json!({"code":code})),
+                    });
+                }
                 return Some(
                     human_request::call(
                         identity,
@@ -399,7 +405,7 @@ impl ApplicationPort for App {
                         catalog::Request::Session(catalog::Session::Archive { .. })
                     );
                     // The adapter's declared capabilities choose the effect: a
-                    // registry write never touches the remote chat.
+                    // registry write waits for nobody, the adapter follows by itself.
                     let reference = session_ref.clone();
                     let method = if archived {
                         "archiveSession"
@@ -411,6 +417,7 @@ impl ApplicationPort for App {
                             + 'a,
                     > = match registry_archive::route(&self.adapter.capabilities(), !archived) {
                         Route::Registry => Box::new(move |writer, id| {
+                            registry_archive::follow(self.adapter.clone(), method, id);
                             registry_archive::store(
                                 writer,
                                 &principal.id.0,

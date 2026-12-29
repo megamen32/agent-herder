@@ -66,6 +66,16 @@ export function advance(f: Follower, seen: Seen): Move {
   return { move: "repair", note: decision, next: { ...f, errors: 0 } };
 }
 
+type Held = { topic: string; id: string; me: string; run_id: string };
+export function deadRunNote(item: Held, run: any): string | undefined {
+  if (!item.me.startsWith("herder-hands-") || item.me !== `herder-hands-${item.run_id}`
+      || !["failed", "cancelled"].includes(run?.state)) return;
+  const error = run.error || run.result?.error || "no error recorded";
+  const text = typeof run.result === "string" ? run.result : JSON.stringify(run.result ?? "");
+  const pr = text.match(/https:\/\/github\.com\/[^\s)]+\/pull\/\d+/)?.[0];
+  return `Hand-out run ${item.run_id} ended ${run.state}: ${error}${pr ? `; PR ${pr}` : ""}`;
+}
+
 async function followChecks(answer: any, prompt: string, run: (text: string) => Promise<any>) {
   const pr = answer.pr;
   const minute = 60000;
@@ -184,15 +194,31 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
           if (answer.pr) answer = await followChecks(answer, prompt, repair);
         } else {
           answer = await run(prompt, part.models);
-          if (answer.outcome !== "done") answer = await run(prompt + "\n\nThe previous try did not finish it: " + answer.result, part.models);
+          if (!start.planner && answer.outcome !== "done") answer = await run(prompt + "\n\nThe previous try did not finish it: " + answer.result, part.models);
           if (answer.outcome === "done" && answer.pr) answer = await followChecks(answer, prompt, text => run(text, part.models));
         }
       }
       if (!answer) answer = { outcome: "not_done", result: prompt.slice(start.prompt.length).trim() };
-    } catch (error) { answer = { outcome: "lost", result: String(error).slice(0, 600) }; }
+    } catch (error) {
+      // Herder proved that nothing was sent (the node stayed busy): the item is open for the next run.
+      const busy = (error as any)?.unsent === true && (error as any)?.busy === true;
+      answer = { outcome: busy ? "unsent" : "lost", result: String(error).slice(0, 600) };
+    }
     await call("goal_set", { ...item, answer: { outcome: answer.outcome, result: answer.result, again: Math.max(0, asked - 1) } });
     return { id: start.id, outcome: answer.outcome };
   };
   const list = await call("goal_list", { start: 100, followsChecks: true });
-  return Promise.all(list.start.map((start: any) => work(start.topic, start)));
+  // A place whose sign-in was refused is passed over for an hour; its coordinator gets one letter (same nonce, one letter).
+  for (const letter of list.letters ?? []) {
+    try { await herder("mailbox_post", { ...letter, tag: "important" }); } catch (_) { /* the next run writes it */ }
+  }
+  const started = Promise.all(list.start.map((start: any) => work(start.topic, start)));
+  for (const item of list.held ?? []) {
+    try {
+      const run = (await herder("workflow_status", { run_id: item.run_id }))?.run;
+      const note = deadRunNote(item, run);
+      if (note) await call("goal_set", { topic: item.topic, id: item.id, me: item.me, state: "open", note });
+    } catch (_) { /* Unknown run state is not evidence that its item is abandoned. */ }
+  }
+  return started;
 }

@@ -3,7 +3,7 @@
 //! Handlers only read, call a herder tool, and
 //! shape the answer; the decisions live in `shape`.
 mod shape;
-mod labels;
+pub(super) mod labels;
 mod session_rename;
 #[cfg(test)]
 mod queue_resume_http_tests;

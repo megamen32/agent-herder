@@ -8,6 +8,7 @@ use super::{
     },
     shutdown::{retire, wait_until},
 };
+use crate::adapters::claude::owner_binding::{OWNER_BINDING_ENV, survives_swap};
 use serde_json::json;
 use std::{
     fmt,
@@ -103,9 +104,18 @@ impl AhapClient {
         let mut config = before.config.clone();
         config.executable = launch.executable;
         config.args = launch.args;
+        // The verified owner of this client goes on with the same native worker, as after a herder restart. Any other
+        // program or instance never gets the reserved owner metadata or the event gate.
+        let owned = survives_swap(
+            before.allow_owner_question_events, &config.env, &config.executable, &config.args,
+        );
+        if !owned {
+            config.env.retain(|(key, _)| key != OWNER_BINDING_ENV);
+        }
         let startup = STARTUP_BOUND.min(config.timeout);
-        // Step 1: a failure drops the new process here; the old runner is untouched.
-        let fresh = Self::open_bounded_startup(config, true, startup)
+        // Step 1: a failure drops the new process here; the old runner is untouched. An owned runner is initialised
+        // and armed for owner questions at once.
+        let fresh = Self::open_inner(config, !owned, Some(startup), None, owned)
             .map_err(|e| ReplaceError::Startup(startup_text(&e)))?;
         let fresh_live = fresh.live();
         // Step 2: the values herder read once when it built its owners must still hold.
@@ -125,7 +135,7 @@ impl AhapClient {
         let old_init_pending = s.init_pending;
         let old_has_init = old.methods.contains("init");
         let fresh_has_init = fresh_live.methods.contains("init");
-        let eager = eager_init(old_init_pending, old_has_init, fresh_has_init);
+        let eager = !owned && eager_init(old_init_pending, old_has_init, fresh_has_init);
         // Step 5: the old runner is retired before the new one gets any other call.
         let mut next = take_state(fresh)?;
         if needs_retire(s.usable) {
@@ -148,7 +158,7 @@ impl AhapClient {
                 return Err(self.roll_back(s, &old, &cause));
             }
         }
-        next.init_pending = new_init_pending(eager, fresh_has_init);
+        next.init_pending = !owned && new_init_pending(eager, fresh_has_init);
         // Step 7: the new state goes in place, and only then do its values become live.
         lease.state = Some(next);
         self.publish((*fresh_live).clone());
@@ -160,10 +170,11 @@ impl AhapClient {
     /// restarts it.
     fn roll_back(&self, slot: &mut State, old: &Live, cause: &AhapError) -> ReplaceError {
         let kind = cause_kind(cause);
-        let restored = Self::open_bounded_startup(
+        let restored = Self::open_inner(
             old.config.clone(),
-            true,
-            STARTUP_BOUND.min(old.config.timeout),
+            !old.allow_owner_question_events,
+            Some(STARTUP_BOUND.min(old.config.timeout)),
+            None,old.allow_owner_question_events,
         )
         .ok()
         .and_then(|back| take_state(back).ok());
