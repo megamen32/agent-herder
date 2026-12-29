@@ -81,9 +81,7 @@ class RpcProcess:
                 line, self.buffer = self.buffer.split(b"\n", 1)
                 if not line.strip():
                     continue
-                # A whole line is decoded here: decoding per os.read chunk once died on a
-                # Russian answer that a 65 536-byte read split in the middle of a letter.
-                response = json.loads(line)
+                response = json.loads(line)  # whole lines only: a read may split a letter
                 if response.get("id") is None:  # progress/task notifications
                     continue
                 if response.get("id") != request_id:

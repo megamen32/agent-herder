@@ -239,7 +239,7 @@ def look(job):
     meta = json.loads(meta or '{}'); model = meta.get('model') or ''
     model = (re.search(r'"id":"([^"]+)', model) or [None, model])[1] if model else ''
     model = seen.get('model') or model; effort = seen.get('effort') or ''
-    project = os.path.basename((meta.get('cwd') or meta.get('directory') or seen.get('cwd') or '').rstrip('/'))
+    project = mask(os.path.basename((meta.get('cwd') or meta.get('directory') or seen.get('cwd') or '').rstrip('/')))
     head = f'Harness {harness}; project folder {project}; model {model or "?"}; effort {effort or "?"}; steps {a}-{b} of {len(events)}\n'
     return {'key': key, 'score': score, 'harness': harness, 'project': project, 'model': model, 'effort': effort, 'family': family(model), 'month': re.search(r'/(20\d\d-\d\d)/', path)[1], 'text': mask(head + text)}
 

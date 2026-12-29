@@ -272,15 +272,23 @@ For each of the %(count)d: 2 = the same decisive move, or one that clearly leads
 {"scores": [one number for each move, in order]}'''
 
 
+def proposed(answers, job_id):
+    """The move an agent proposed, None where it gave none."""
+    value = (answers.get(job_id) or {}).get('value')
+    move = value.get('move') if isinstance(value, dict) else None
+    return move if isinstance(move, str) and move.strip() else None
+
+
 def judging(rows, tries, models, kinds, judge='opus'):
     out = []
     for r in testable(rows):
         for model in models:
             names = [f"try.{r['case']}.{model}.{k}" for k in kinds]
-            if any(n not in tries for n in names): continue
+            moves = {n: proposed(tries, n) for n in names}
+            if not all(moves.values()): continue
             order = shuffled(names, r['case'] + model)
-            moves = '\n'.join(f"{n + 1}. {tries[name]['value'].get('move')}" for n, name in enumerate(order))
-            out.append(job(f"judge.{r['case']}.{model}", judge, JUDGE, JUDGING % {'situation': r['situation'], 'way_out': r['way_out'], 'moves': moves, 'count': len(order)}))
+            shown = '\n'.join(f"{n + 1}. {moves[name]}" for n, name in enumerate(order))
+            out.append(job(f"judge.{r['case']}.{model}", judge, JUDGE, JUDGING % {'situation': r['situation'], 'way_out': r['way_out'], 'moves': shown, 'count': len(order)}))
     return out
 
 

@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
@@ -68,7 +68,7 @@ test("the item says where the work is, and that a secret kept it from GitHub", (
 
 // One real path: git and the tool in a folder of its own, herder and the model are stand-ins.
 function world() {
-  const home = mkdtempSync(join(tmpdir(), "worktree-sweep-")), repo = join(home, "code", "app"), at = (name: string) => join(home, "w", name);
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "worktree-sweep-"))), repo = join(home, "code", "app"), at = (name: string) => join(home, "w", name);
   const env = { ...process.env, HOME: home, GIT_CONFIG_GLOBAL: join(home, ".gitconfig"), GIT_CONFIG_NOSYSTEM: "1" };
   const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   writeFileSync(join(home, ".gitconfig"), "[user]\nname=t\nemail=t@t\n[init]\ndefaultBranch=main\n");
@@ -82,9 +82,14 @@ function world() {
   git(repo, "remote", "add", "origin", join(home, origin));
   git(repo, "push", "-qu", "origin", "main"); git(repo, "remote", "set-head", "origin", "main");
   const add = (name: string) => { git(repo, "worktree", "add", "-q", "-b", name, at(name)); return at(name); };
+  // Only Node's own calls: sed and touch of a Mac take other options, so there nothing grew older.
   const age = (path: string) => {
     const entries = join(repo, ".git", "worktrees"), then = Math.floor(Date.now() / 1000) - 10 * 86400;
-    execFileSync("bash", ["-c", 'sed -i -E "s/> [0-9]+ /> $3 /" "$2"/*/logs/HEAD; find "$1" "$2" -exec touch -h -d "@$3" {} +; touch "$2"/*/logs/HEAD', "age", path, entries, String(then)], { env });
+    const logs = readdirSync(entries).map(name => join(entries, name, "logs", "HEAD")).filter(log => existsSync(log));
+    logs.forEach(log => writeFileSync(log, readFileSync(log, "utf8").replace(/> \d+ /g, `> ${then} `)));
+    const below = (top: string): string[] => [top, ...(lstatSync(top).isDirectory() ? readdirSync(top).flatMap(name => below(join(top, name))) : [])];
+    [path, entries].flatMap(below).forEach(one => lutimesSync(one, then, then));
+    logs.forEach(log => utimesSync(log, new Date(), new Date()));
   };
   const saved = new Map<string, any>(), items: any[] = [], asked: string[] = [];
   let answer = (text: string): unknown => ({ works: [...text.matchAll(/ref (\S+):/g)].map(found => ({ ...judged(work("x"), "useful"), ref: found[1] })) });
