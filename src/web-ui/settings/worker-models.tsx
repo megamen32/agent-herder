@@ -63,6 +63,21 @@ export function strengthText({ rank, of, effort, ours }: Strength) {
 
 const placeless = "Дела не получает: не указано, где запускать";
 
+/** True when a model has no place to run and no note that explains why. */
+export function needsPlace(models: Pick<Models, "places" | "notes">, name: string): boolean {
+  return !Object.hasOwn(models.places, name) && !models.notes?.[name];
+}
+
+/** Open the field where the place of a model is named, after it is drawn. */
+function focusPlace(name: string) {
+  setTimeout(() => {
+    const input = document.getElementById(`worker-place-${name}`);
+    for (let node = input?.parentElement; node; node = node.parentElement) if (node instanceof HTMLDetailsElement) node.open = true;
+    input?.scrollIntoView({ block: "center" });
+    input?.focus();
+  });
+}
+
 export function Cards({ models, limits, strength = {}, change, project }: Props & { project?: string }) {
   const own: Project | undefined = project === undefined ? undefined : models.projects[project] ?? { sizes: {} };
   const off = models.off ?? [];
@@ -143,7 +158,9 @@ export function Cards({ models, limits, strength = {}, change, project }: Props 
           {Object.hasOwn(models.places, name) ? <>
             {limit && Number.isFinite(limit.remainingPercent) && <small>{limitText(limit)}</small>}
             {strength[name] && <small>{strengthText(strength[name])}</small>}
-          </> : <small>{models.notes?.[name] || placeless}</small>}
+          </> : needsPlace(models, name) ? <small>{placeless} <button type="button" className="worker-place-set"
+            onClick={() => { change({ ...models, places: { ...models.places, [name]: { instance: "" } } }); focusPlace(name); }}>Указать</button></small>
+            : <small>{models.notes?.[name]}</small>}
         </span>
         <input type="checkbox" role="switch" aria-label={`${name} во всех списках`} title="Во всех списках"
           checked={!off.includes(name)} onChange={() => change({ ...models, off: toggle(off, name) })} />
@@ -299,7 +316,7 @@ export function Editor(props: Props) {
       {Object.entries(places).map(([name, place]) => <div key={name} className="worker-line">
         <strong>{name}</strong>
         {!place.members?.length && (["instance", "model"] as const).map(field => <label key={field}>{field === "instance" ? "Экземпляр" : "Модель"}
-          <input value={place[field] ?? ""} onChange={event => change({ ...models, places: {
+          <input id={field === "instance" ? `worker-place-${name}` : undefined} value={place[field] ?? ""} onChange={event => change({ ...models, places: {
             ...places, [name]: { ...place, [field]: event.target.value },
           } })} />
         </label>)}
