@@ -1,7 +1,28 @@
-use super::{adapter, browser_backend, bindings::{allowed_adapter_env, validate_browser_binding, validate_codex_native_binding, validate_native_browser}, launch_decide, trust::{invalid, trusted_executable}, types::OwnerProfile, OpenedOwner, Reader, THREAD_OWNER};
-use herder::{application::{scoped_stop::{ScopedAuthority, session_recovery::RecoveryRunner}, target_gate::acquire_pinned_soon}, store::Writer};
+use super::{
+    adapter,
+    bindings::{
+        allowed_adapter_env, validate_browser_binding, validate_codex_native_binding,
+        validate_native_browser,
+    },
+    browser_backend, launch_decide,
+    trust::{invalid, trusted_executable},
+    types::OwnerProfile,
+    OpenedOwner, Reader, THREAD_OWNER,
+};
+use herder::{
+    application::{
+        scoped_stop::{session_recovery::RecoveryRunner, ScopedAuthority},
+        target_gate::acquire_pinned_soon,
+    },
+    store::Writer,
+};
 use serde::Deserialize;
-use std::{fs::OpenOptions, io, os::unix::fs::{MetadataExt, OpenOptionsExt}, path::{Path, PathBuf}};
+use std::{
+    fs::OpenOptions,
+    io,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,23 +52,31 @@ pub fn open_http_owner(path: &Path) -> Result<OpenedOwner, Box<dyn std::error::E
 pub fn open_read_owner(path: &Path) -> Result<OpenedOwner, Box<dyn std::error::Error>> {
     open_bound_owner(path, false, false)
 }
-fn open_bound_owner(path: &Path, stdio: bool, restore_workspace: bool) -> Result<OpenedOwner, Box<dyn std::error::Error>> {
+fn open_bound_owner(
+    path: &Path,
+    stdio: bool,
+    restore_workspace: bool,
+) -> Result<OpenedOwner, Box<dyn std::error::Error>> {
     let (authority, profile, raw) = open_profile(path)?;
     let mut owner = profile.owner.ok_or_else(invalid)?;
     let raw_limit = std::env::var("HERDER_OWNER_REQUEST_LIMIT").ok();
     owner.request_limit = launch_decide::request_limit(
-        raw_limit.as_deref(), owner.request_limit,
+        raw_limit.as_deref(),
+        owner.request_limit,
         herder::mcp::transport::MAX_OWNER_REQUEST_LIMIT,
     );
     // Local Codex supplies this process-scoped identity to its stdio children.
     // A shared server uses an explicit trusted profile instead.
-    let codex_thread_id = if stdio && owner.caller_session.is_none() {
-        std::env::var("CODEX_THREAD_ID").ok()
-    } else {
-        None
-    };
+    let codex_thread_id =
+        if launch_decide::should_read_codex_thread_id(stdio, owner.caller_session.is_some()) {
+            std::env::var("CODEX_THREAD_ID").ok()
+        } else {
+            None
+        };
     if let Some(id) = launch_decide::codex_thread_id(
-        stdio, owner.caller_session.is_some(), codex_thread_id.as_deref(),
+        stdio,
+        owner.caller_session.is_some(),
+        codex_thread_id.as_deref(),
     ) {
         owner.caller_session = Some(herder::mcp::catalog::DeliveryPeer {
             host_id: owner.node.clone(),
@@ -55,198 +84,229 @@ fn open_bound_owner(path: &Path, stdio: bool, restore_workspace: bool) -> Result
             native_session_id: id.to_owned(),
         });
     }
-    if owner
-        .callback_message_prefix
-        .as_ref()
-        .is_some_and(|prefix| prefix.chars().count() > 64 || prefix.chars().any(char::is_control))
-    {
+    if !launch_decide::callback_prefix_valid(owner.callback_message_prefix.as_deref()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "callback_message_prefix accepts at most 64 characters without control characters",
         )
         .into());
     }
-    if !browser_backend::matches_binding(&owner) || [&owner.principal, &owner.node, &owner.instance]
-        .iter()
-        .any(|s| s.is_empty() || s.len() > 4096 || s.chars().any(char::is_control))
-        || !owner.executable.is_absolute()
-        || !owner.code_home.is_absolute()
-        || !owner.cwd.is_absolute()
-    {
+    if !launch_decide::owner_identity_valid(
+        browser_backend::matches_binding(&owner),
+        &owner.principal,
+        &owner.node,
+        &owner.instance,
+        owner.executable.is_absolute(),
+        owner.code_home.is_absolute(),
+        owner.cwd.is_absolute(),
+    ) {
         return Err(invalid().into());
     }
     let caps = adapter(&owner.kind);
-    match caps.reader {
-        reader if reader != Reader::None => {
-            let external = reader == Reader::External;
-            if owner.ahap_base_url.is_some()
-                || (!external && owner.ahap_script.is_some())
-                || !owner
-                    .ahap_env
-                    .iter()
-                    .all(|(k, v)| match (reader, k.as_str()) {
-                        (Reader::Yaml, "FAST_AGENT_HOME") => Path::new(v).is_absolute(),
-                        (Reader::External, "AHAP_HARNESS") => !v.is_empty(),
-                        _ => false,
-                    })
-            {
+    let mode = launch_decide::launch_mode(
+        caps.reader,
+        caps.thread_binding,
+        caps.browser,
+        caps.http_binding,
+        caps.lease_writer.is_some(),
+        caps.native_runner,
+        caps.native_queue,
+        caps.web_inventory,
+        owner.ahap_script.is_some(),
+        owner.ahap_base_url.is_some(),
+        owner.ahap_env.is_empty(),
+    );
+    match mode {
+        launch_decide::LaunchMode::Reader => {
+            if !launch_decide::reader_profile_valid(
+                caps.reader,
+                owner.ahap_base_url.is_some(),
+                owner.ahap_script.is_some(),
+                &owner.ahap_env,
+            ) {
                 return Err(invalid().into());
             }
-            if external || matches!(reader, Reader::Acp | Reader::Mcp) {
+            if launch_decide::reader_requires_trusted_executable(caps.reader) {
                 trusted_executable(&owner.executable)?;
             }
             if let Some(script) = &owner.ahap_script {
                 trusted_executable(script)?;
             }
         }
-        _ if caps.thread_binding && owner.ahap_script.is_none()
-                && owner.ahap_base_url.is_none()
-                && owner.ahap_env.is_empty() => {}
-        _ if caps.browser && owner.ahap_script.is_none() => {
-            validate_native_browser(&owner)?
-        }
-        _ if caps.http_binding && owner.ahap_script.is_none() && owner.ahap_base_url.is_some() => {
+        launch_decide::LaunchMode::ThreadNative => {}
+        launch_decide::LaunchMode::BrowserNative => validate_native_browser(&owner)?,
+        launch_decide::LaunchMode::HttpNative => {
             trusted_executable(&owner.executable)?;
-            let url = reqwest::Url::parse(owner.ahap_base_url.as_deref().ok_or_else(invalid)?)?;
-            if !matches!(url.scheme(), "http" | "https")
-                || url.host_str().is_none()
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.query().is_some()
-                || url.fragment().is_some()
-            {
+            let raw = owner.ahap_base_url.as_deref().ok_or_else(invalid)?;
+            let url = reqwest::Url::parse(raw)?;
+            if !launch_decide::http_url_valid(&url) {
                 return Err(invalid().into());
             }
-            for (key, value) in &owner.ahap_env {
-                if !allowed_adapter_env(&owner.kind, key)
-                    || value.contains('\0')
-                    || value.len() > 8192
-                {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput,
-                        format!("unsupported adapter environment key {key}; use the documented keys for owner.kind, without process loader or identity overrides")).into());
-                }
+            if let Some(launch_decide::EnvIssue::Unsupported(key)) =
+                launch_decide::adapter_env_issue(&owner.kind, &owner.ahap_env, allowed_adapter_env)
+            {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                    format!("unsupported adapter environment key {key}; use the documented keys for owner.kind, without process loader or identity overrides")).into());
             }
         }
-        // A Rust runner executable with no script: the owner claims the writer lease for it.
-        _ if caps.lease_writer.is_some() && owner.ahap_script.is_none() && owner.ahap_base_url.is_none() => {
+        launch_decide::LaunchMode::LeaseNative | launch_decide::LaunchMode::NativeRunner => {
             trusted_executable(&owner.executable)?;
             validate_adapter_env(&owner)?;
         }
-        _ if caps.native_runner && owner.ahap_script.is_none() && owner.ahap_base_url.is_none() => {
+        launch_decide::LaunchMode::Scripted => {
             trusted_executable(&owner.executable)?;
-            validate_adapter_env(&owner)?;
-        }
-        _ if caps.http_binding || caps.thread_binding || caps.native_queue || caps.web_inventory || caps.browser => {
-            trusted_executable(&owner.executable)?;
-            if !owner.ahap_script.as_ref().is_some_and(|p| p.is_absolute()) {
+            if !launch_decide::script_path_valid(
+                owner.ahap_script.is_some(),
+                owner
+                    .ahap_script
+                    .as_ref()
+                    .is_some_and(|path| path.is_absolute()),
+            ) {
                 return Err(invalid().into());
             }
             trusted_executable(owner.ahap_script.as_ref().ok_or_else(invalid)?)?;
+            if !launch_decide::scripted_url_binding_valid(
+                caps.http_binding,
+                owner.ahap_base_url.is_some(),
+            ) {
+                if !caps.http_binding && owner.ahap_base_url.is_some() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                        "ahap_base_url belongs to opencode; configure the selected adapter through ahap_env").into());
+                }
+                return Err(invalid().into());
+            }
             if caps.http_binding {
-                let url = reqwest::Url::parse(owner.ahap_base_url.as_deref().ok_or_else(invalid)?)?;
-                if !matches!(url.scheme(), "http" | "https")
-                    || url.host_str().is_none()
-                    || !url.username().is_empty()
-                    || url.password().is_some()
-                    || url.query().is_some()
-                    || url.fragment().is_some()
-                {
+                let raw = owner.ahap_base_url.as_deref().ok_or_else(invalid)?;
+                let url = reqwest::Url::parse(raw)?;
+                if !launch_decide::http_url_valid(&url) {
                     return Err(invalid().into());
                 }
-            } else if owner.ahap_base_url.is_some() {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput,
-                    "ahap_base_url belongs to opencode; configure the selected adapter through ahap_env").into());
             }
-            for (key, value) in &owner.ahap_env {
-                if key == "AGENT_HERDER_WORKLOAD_ISOLATION" && value != "off" {
+            match launch_decide::scripted_env_issue(
+                &owner.kind,
+                &owner.ahap_env,
+                allowed_adapter_env,
+            ) {
+                Some(launch_decide::EnvIssue::WorkloadIsolation) => {
                     return Err(io::Error::new(io::ErrorKind::InvalidInput,
                         "AGENT_HERDER_WORKLOAD_ISOLATION only accepts the exact value \"off\" (direct-child launch without the isolation wrapper)").into());
                 }
-                if !allowed_adapter_env(&owner.kind, key)
-                    || value.contains('\0')
-                    || value.len() > 8192
-                {
+                Some(launch_decide::EnvIssue::Unsupported(key)) => {
                     return Err(io::Error::new(io::ErrorKind::InvalidInput,
                         format!("unsupported adapter environment key {key}; use the documented keys for owner.kind, without process loader or identity overrides")).into());
                 }
+                None => {}
             }
             if caps.browser {
                 validate_browser_binding(&owner.ahap_env)?;
             }
         }
-        _ => return Err(invalid().into()),
+        launch_decide::LaunchMode::Reject => return Err(invalid().into()),
     }
     validate_existing_sessions(&owner)?;
     validate_codex_native_binding(&owner)?;
-    if owner.codex_autopilot.as_ref().is_some_and(|pilot| {
-        !caps.thread_binding || !pilot.valid() || !owner.ahap_env.contains_key("AHAP_CODEX_SOCKET")
-    }) {
+    let autopilot_present = owner.codex_autopilot.is_some();
+    let autopilot_valid = owner
+        .codex_autopilot
+        .as_ref()
+        .is_none_or(|pilot| pilot.valid());
+    if !launch_decide::codex_autopilot_valid(
+        autopilot_present,
+        caps.thread_binding,
+        autopilot_valid,
+        owner.ahap_env.contains_key("AHAP_CODEX_SOCKET"),
+    ) {
         return Err(invalid().into());
     }
-    if owner.codex_recovery.as_ref().is_some_and(|recovery| {
-        !caps.thread_binding
-            || !recovery.valid()
-            || (owner.ahap_script.is_some() && !owner.ahap_env.contains_key("AHAP_CODEX_BIN"))
-            || (recovery.runner == RecoveryRunner::Service
-                && (!owner.has_native_codex_binding()
-                    || !owner
-                        .ahap_env
-                        .get("AHAP_CODEX_SOCKET")
-                        .is_some_and(|socket| Path::new(socket).is_absolute())))
-    }) {
+    let codex_recovery_present = owner.codex_recovery.is_some();
+    let codex_recovery_valid = owner
+        .codex_recovery
+        .as_ref()
+        .is_none_or(|recovery| recovery.valid());
+    let service_runner = owner
+        .codex_recovery
+        .as_ref()
+        .is_some_and(|recovery| recovery.runner == RecoveryRunner::Service);
+    if !launch_decide::codex_recovery_valid(
+        codex_recovery_present,
+        caps.thread_binding,
+        codex_recovery_valid,
+        owner.ahap_script.is_some(),
+        owner.ahap_env.contains_key("AHAP_CODEX_BIN"),
+        service_runner,
+        owner.has_native_codex_binding(),
+        owner
+            .ahap_env
+            .get("AHAP_CODEX_SOCKET")
+            .is_some_and(|socket| Path::new(socket).is_absolute()),
+    ) {
         return Err(invalid().into());
     }
-    if owner.opencode_recovery.as_ref().is_some_and(|recovery| {
-        !caps.http_binding
-            || owner.ahap_script.is_some()
-            || owner.ahap_base_url.is_none()
-            || !recovery.valid_for(&owner.kind)
-    }) {
+    let opencode_recovery_present = owner.opencode_recovery.is_some();
+    let opencode_recovery_valid = owner
+        .opencode_recovery
+        .as_ref()
+        .is_none_or(|recovery| recovery.valid_for(&owner.kind));
+    if !launch_decide::opencode_recovery_valid(
+        opencode_recovery_present,
+        caps.http_binding,
+        owner.ahap_script.is_some(),
+        owner.ahap_base_url.is_some(),
+        opencode_recovery_valid,
+    ) {
         return Err(invalid().into());
     }
-    if owner.browser_recovery.as_ref().is_some_and(|recovery| {
-        !caps.browser
-            || owner.ahap_script.is_some()
-            || !recovery.valid_for_browser()
-    }) {
+    let browser_recovery_present = owner.browser_recovery.is_some();
+    let browser_recovery_valid = owner
+        .browser_recovery
+        .as_ref()
+        .is_none_or(|recovery| recovery.valid_for_browser());
+    if !launch_decide::browser_recovery_valid(
+        browser_recovery_present,
+        caps.browser,
+        owner.ahap_script.is_some(),
+        browser_recovery_valid,
+    ) {
         return Err(invalid().into());
     }
     if restore_workspace {
         super::workspace::restore(&owner.instance, &owner.cwd);
     }
     let fingerprint = super::fingerprint::fingerprint(&raw).ok();
-    let mut opened=OpenedOwner::new(authority, owner, profile.database, profile.gate, profile.generation).with_fingerprint(fingerprint);
-    opened.profile_path=Some(path.to_path_buf());
+    let mut opened = OpenedOwner::new(
+        authority,
+        owner,
+        profile.database,
+        profile.gate,
+        profile.generation,
+    )
+    .with_fingerprint(fingerprint);
+    opened.profile_path = Some(path.to_path_buf());
     Ok(opened)
 }
 /// A protected profile grants only exact existing native identities in its
 /// pinned account. No wildcard, native draft alias, or cross-provider import.
 pub(super) fn validate_existing_sessions(owner: &OwnerProfile) -> io::Result<()> {
-    if owner.existing_sessions.is_empty() {
-        return Ok(());
+    if launch_decide::existing_sessions_valid(
+        adapter(&owner.kind).enroll,
+        &owner.existing_sessions,
+        owner
+            .ahap_env
+            .get("AHAP_BROWSER_ACCOUNT_SCOPE")
+            .map(String::as_str),
+        owner
+            .ahap_env
+            .get("AHAP_USERIO_ACCOUNT_SCOPE")
+            .map(String::as_str),
+    ) {
+        Ok(())
+    } else {
+        Err(invalid())
     }
-    if !adapter(&owner.kind).enroll || owner.existing_sessions.len() > 256 {
-        return Err(invalid());
-    }
-    let scope = owner
-        .ahap_env
-        .get("AHAP_BROWSER_ACCOUNT_SCOPE")
-        .or_else(|| owner.ahap_env.get("AHAP_USERIO_ACCOUNT_SCOPE"))
-        .ok_or_else(invalid)?;
-    let mut keys = std::collections::BTreeSet::new();
-    let mut natives = std::collections::BTreeSet::new();
-    for approval in &owner.existing_sessions {
-        if !approval.valid()
-            || &approval.account_scope != scope
-            || !keys.insert(&approval.request_key)
-            || !natives.insert(&approval.native_session_id)
-        {
-            return Err(invalid());
-        }
-    }
-    Ok(())
 }
-fn open_profile(path: &Path) -> Result<(ScopedAuthority, Profile, String), Box<dyn std::error::Error>> {
+fn open_profile(
+    path: &Path,
+) -> Result<(ScopedAuthority, Profile, String), Box<dyn std::error::Error>> {
     unsafe extern "C" {
         fn geteuid() -> u32;
     }
@@ -268,8 +328,13 @@ fn open_profile(path: &Path) -> Result<(ScopedAuthority, Profile, String), Box<d
     let dm = database.metadata()?;
     let database_parent = p.database.parent().ok_or_else(invalid)?.canonicalize()?;
     if !launch_decide::database_metadata_valid(
-        &canonical_parent, &database_parent, dm.is_file(), dm.uid(),
-        uid, dm.nlink(), dm.mode(),
+        &canonical_parent,
+        &database_parent,
+        dm.is_file(),
+        dm.uid(),
+        uid,
+        dm.nlink(),
+        dm.mode(),
     ) {
         return Err(invalid().into());
     }
@@ -284,9 +349,18 @@ fn open_profile(path: &Path) -> Result<(ScopedAuthority, Profile, String), Box<d
         let pinned = database.metadata()?;
         let named = std::fs::symlink_metadata(&p.database)?;
         Ok(launch_decide::database_identity_valid(
-            pinned.is_file(), named.is_file(),
-            pinned.dev(), pinned.ino(), named.dev(), named.ino(),
-            dm.dev(), dm.ino(), named.nlink(), named.uid(), uid, named.mode(),
+            pinned.is_file(),
+            named.is_file(),
+            pinned.dev(),
+            pinned.ino(),
+            named.dev(),
+            named.ino(),
+            dm.dev(),
+            dm.ino(),
+            named.nlink(),
+            named.uid(),
+            uid,
+            named.mode(),
         ))
     };
     if !same()? {
@@ -300,16 +374,22 @@ fn open_profile(path: &Path) -> Result<(ScopedAuthority, Profile, String), Box<d
     )?;
     let opened_metadata = std::fs::symlink_metadata(&opened_path)?;
     if !launch_decide::opened_database_identity_matches(
-        opened_metadata.dev(), opened_metadata.ino(), dm.dev(), dm.ino(),
+        opened_metadata.dev(),
+        opened_metadata.ino(),
+        dm.dev(),
+        dm.ino(),
     ) {
         return Err(invalid().into());
     }
     Writer::validate_scoped_schema(&db)?;
     let row: (String, i64, i64, i64, i64) = db.query_row("SELECT generation,gate_device,gate_inode,database_device,database_inode FROM humanstop_authority WHERE singleton=1", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
     if !launch_decide::authority_row_matches(
-        &row, &p.generation,
-        gm.dev().try_into()?, gm.ino().try_into()?,
-        dm.dev().try_into()?, dm.ino().try_into()?,
+        &row,
+        &p.generation,
+        gm.dev().try_into()?,
+        gm.ino().try_into()?,
+        dm.dev().try_into()?,
+        dm.ino().try_into()?,
     ) || !same()?
     {
         return Err(invalid().into());
@@ -333,7 +413,10 @@ fn open_profile(path: &Path) -> Result<(ScopedAuthority, Profile, String), Box<d
             Ok(raw) => {
                 let scopes: Vec<[String; 3]> = serde_json::from_str(&raw)?;
                 if launch_decide::migration_scope_matches(
-                    &scopes, &owner.node, &owner.instance, &p.generation,
+                    &scopes,
+                    &owner.node,
+                    &owner.instance,
+                    &p.generation,
                 ) {
                     authority = authority.without_required_migration_epoch();
                 }
@@ -347,16 +430,18 @@ fn open_profile(path: &Path) -> Result<(ScopedAuthority, Profile, String), Box<d
 
 /// Every configured key is one the selected harness documents.
 pub(super) fn validate_adapter_env(owner: &OwnerProfile) -> io::Result<()> {
-    for key in herder::adapters::profiles::profile(&owner.kind).runner_paths {
-        if !owner.ahap_env.get(*key).is_some_and(|v| Path::new(v).is_absolute()) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("expected absolute {key}")));
-        }
+    let runner_paths = herder::adapters::profiles::profile(&owner.kind).runner_paths;
+    if let Some(key) = launch_decide::missing_runner_path(runner_paths, &owner.ahap_env) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("expected absolute {key}"),
+        ));
     }
-    for (key, value) in &owner.ahap_env {
-        if !allowed_adapter_env(&owner.kind, key) || value.contains('\0') || value.len() > 8192 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput,
-                format!("unsupported adapter environment key {key}; use the documented keys for owner.kind, without process loader or identity overrides")));
-        }
+    if let Some(launch_decide::EnvIssue::Unsupported(key)) =
+        launch_decide::adapter_env_issue(&owner.kind, &owner.ahap_env, allowed_adapter_env)
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            format!("unsupported adapter environment key {key}; use the documented keys for owner.kind, without process loader or identity overrides")));
     }
     Ok(())
 }
