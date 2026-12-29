@@ -138,7 +138,7 @@ test("next pass reopens only a failed hand-out run and records its error and PR"
     { topic: "p", id: "live", me: "herder-hands-live-run", run_id: "live-run" },
     { topic: "p", id: "person", me: "owner", run_id: "someone" },
   ];
-  const { sets } = await run([], [], undefined, held, {
+  const { sets } = await run([], [], undefined, false, held, {
     "dead-run": { state: "failed", error: "workflow read broke", result: "https://github.com/team/project/pull/8" },
     "live-run": { state: "running" },
   });
