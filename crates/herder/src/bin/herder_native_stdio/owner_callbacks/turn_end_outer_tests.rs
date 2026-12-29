@@ -275,8 +275,14 @@ fn a_stop_reports_stopped_once_and_the_stopped_session_can_be_archived() {
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert!(sent[0].starts_with("u1 ") && sent[0].contains("finished this turn: stopped"), "{sent:?}");
     stand.assert_quiet();
+    // Archiving is a write on the session itself, not on its instance.
+    let session = Grant {
+        principal: stand.grant.principal.clone(),
+        resource: PrivateResource::Session(SessionRef(stand.reference.clone())),
+        action: Action::Write,
+    };
     let archived = stand.authority.archive_session(
-        &stand.owners[0].identity, std::slice::from_ref(&stand.grant), &SessionRef(stand.reference.clone()),
+        &stand.owners[0].identity, &[session], &SessionRef(stand.reference.clone()),
         &stand.owners[0].instance, "archive-stopped", |id| Ok(json!({"ok":true,"sessionId":id})),
     ).unwrap();
     assert_eq!(archived["effect"], "confirmed", "{archived}");
