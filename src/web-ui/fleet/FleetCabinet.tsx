@@ -5,9 +5,11 @@ import './fleet.css';
 import {FleetBrowserIntent,type FleetIntent} from './intent.js';
 import type {MeshAddress,MeshSession} from '../../mesh/protocol.js';
 export interface InventorySession extends MeshSession {parentAddress?:MeshAddress}
+export const machineChatCounts=(rows:readonly {hostId:string;working:boolean}[]|null,hostId:string):{chats:number;working:number}|null=>rows===null?null:rows.reduce((count,row)=>row.hostId.toLowerCase()===hostId.toLowerCase()?{chats:count.chats+1,working:count.working+Number(row.working)}:count,{chats:0,working:0});
+export const sessionWhen=(value:string,now=Date.now()):string=>{const timestamp=Date.parse(value);if(!Number.isFinite(timestamp))return '';const minutes=Math.max(0,Math.floor((now-timestamp)/60000));if(minutes<1)return 'Только что';if(minutes<60)return `${minutes} мин. назад`;const hours=Math.floor(minutes/60);if(hours<24)return `${hours} ч. назад`;const days=Math.floor(hours/24);return days<7?`${days} дн. назад`:new Date(timestamp).toLocaleDateString('ru-RU');};
 export interface SessionInventoryPage {hostId:string;sessions:InventorySession[];nextCursor:string|null;observedAt:string|null;warming:boolean;partial:boolean;total:number;/** True when this page was served from the durable cache while one fresh read runs in the background. */stale?:boolean}
 import {fleetSessionLink} from './session-link.js';
-import {machineName,machineStatus,machineReason,machineChatCounts,sessionWhen} from './machine-labels.js';
+import {machineName,machineStatus,machineReason} from './machine-labels.js';
 import {fleetSessionStatus} from './session-labels.js';
 import {failedSessionSnapshot,type FleetSessionSnapshot} from './session-snapshot.js';
 import {activeActivityIndex,activeGoal,type ActiveActivityRow} from '../active-activity.js';

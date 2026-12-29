@@ -1,5 +1,6 @@
 import {describe,it,expect} from 'vitest';
-import {machineName,machineStatus,machineReason,machineChatCounts,sessionWhen} from '../src/web-ui/fleet/machine-labels.js';
+import {machineName,machineStatus,machineReason} from '../src/web-ui/fleet/machine-labels.js';
+import {machineChatCounts,sessionWhen} from '../src/web-ui/fleet/FleetCabinet.js';
 import type {FleetHost} from '../src/mesh/fleet-contract.js';
 const host=(patch:Partial<FleetHost>={}):FleetHost=>({hostId:'MacBook-Pro-User.local',label:'MacBook-Pro-User.local',state:'unavailable',fetchedAt:null,expiresAt:null,generation:null,createHarnesses:[],...patch});
 // Fast unit expected <1s/max3s: agent outage must not claim the computer is off or expose raw diagnostic payloads.

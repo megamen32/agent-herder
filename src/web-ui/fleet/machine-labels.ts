@@ -1,18 +1,5 @@
 import type {FleetHost} from '../../mesh/fleet-contract.js';
 
-export const machineChatCounts = (rows:readonly {hostId:string;working:boolean}[]|null,hostId:string):{chats:number;working:number}|null => rows===null?null:rows.reduce((count,row)=>row.hostId.toLowerCase()===hostId.toLowerCase()?{chats:count.chats+1,working:count.working+Number(row.working)}:count,{chats:0,working:0});
-export const sessionWhen = (value:string,now=Date.now()):string => {
- const timestamp=Date.parse(value);
- if(!Number.isFinite(timestamp))return '';
- const minutes=Math.max(0,Math.floor((now-timestamp)/60000));
- if(minutes<1)return 'Только что';
- if(minutes<60)return `${minutes} мин. назад`;
- const hours=Math.floor(minutes/60);
- if(hours<24)return `${hours} ч. назад`;
- const days=Math.floor(hours/24);
- return days<7?`${days} дн. назад`:new Date(timestamp).toLocaleDateString('ru-RU');
-};
-
 export const machineName = (host: Pick<FleetHost,'hostId'|'label'>): string => ({
  'roomhacker-server-100':'Сервер 100',
  'server-44':'Сервер 44',
