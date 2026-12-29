@@ -273,14 +273,16 @@ pub(super) async fn handle_update(
     };
     match resolve_callback(&notice, settings.owner, from, data) {
         Callback::Answer { value } => {
-            let _ = store.answer(&notice.id)?;
-            let _ = bot
-                .call(
-                    "answerCallbackQuery",
-                    json!({"callback_query_id":query.get("id")}),
-                )
-                .await;
-            let _ = bot.call("editMessageText", json!({"chat_id":settings.owner,"message_id":message["message_id"],"text":format!("Ответ: {value}"),"reply_markup":{"inline_keyboard":[]}})).await;
+            let answered = store.answer(&notice.id)?;
+            let callback = if answered {
+                json!({"callback_query_id":query.get("id")})
+            } else {
+                json!({"callback_query_id":query.get("id"),"text":"Уже отвечено в другом месте"})
+            };
+            let _ = bot.call("answerCallbackQuery", callback).await;
+            if answered {
+                let _ = bot.call("editMessageText", json!({"chat_id":settings.owner,"message_id":message["message_id"],"text":format!("Ответ: {value}"),"reply_markup":{"inline_keyboard":[]}})).await;
+            }
         }
         Callback::Closed | Callback::Ignored => {
             let _ = bot.call("answerCallbackQuery", json!({"callback_query_id":query.get("id"),"text":"Уже отвечено в другом месте"})).await;
