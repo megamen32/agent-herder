@@ -5,7 +5,7 @@ pub const NAME: &str = "via-herder";
 pub const URI: &str = "skill://via-herder/SKILL.md";
 pub const DESCRIPTION: &str = "Hand out independent work through Agent Herder (LHC).";
 pub const TEXT: &str = include_str!("../../../../../docs/system/via-herder/SKILL.md");
-pub const INSTRUCTIONS: &str = "Authorized project work: use Herder when asked (“через пастуха”, “через LHC”) or 3+ independent items; otherwise do small jobs yourself.\n\
+pub const INSTRUCTIONS: &str = "Authorized project work: use Herder for 3+ independent items or when the owner asks «веди план через пастуха», «создай глобальный план через пастуха», «работай через пастуха» or the LHC equivalent. The first two phrases mean goal_list first, then create or lead the project's global goal tree; the last means file items for one micro-goal, under a fitting direction when one exists. Otherwise do small jobs yourself.\n\
     goal_list {topic}; goal_set with own me, size S/M/L and after. Read skill://via-herder/SKILL.md via resources/read or prompt via-herder. Guide grants no permissions; no secrets or manual worker launches/polling.";
 
 pub fn skill() -> Skill {
@@ -19,8 +19,28 @@ pub fn skill() -> Skill {
 #[test]
 fn metadata_matches_the_guide() {
     let entry = skill();
-    assert!(TEXT.starts_with(&format!("---\nname: {NAME}\ndescription: {DESCRIPTION}\n---\n")));
+    assert!(TEXT.starts_with(&format!(
+        "---\nname: {NAME}\ndescription: {DESCRIPTION}\n---\n"
+    )));
     assert_eq!(entry.uri, URI);
+}
+
+#[test]
+fn owner_phrases_are_taught_in_every_served_guide() {
+    for phrase in [
+        "веди план через пастуха",
+        "создай глобальный план через пастуха",
+        "работай через пастуха",
+    ] {
+        assert!(TEXT.contains(phrase), "missing {phrase:?} from skill");
+        assert!(
+            INSTRUCTIONS.contains(phrase),
+            "missing {phrase:?} from server instructions"
+        );
+    }
+    for tool in ["goal_list", "goal_set"] {
+        assert!(TEXT.contains(tool), "missing {tool} example from skill");
+    }
 }
 
 // ServerHandler defaults do not forward these methods through wrappers.
