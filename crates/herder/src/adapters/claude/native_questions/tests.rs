@@ -118,6 +118,21 @@ fn native_cancel_or_process_close_retires_question_without_emitting_answer() {
 }
 
 #[test]
+fn a_report_of_lost_jobs_keeps_questions_open_and_the_real_result_closes_them() {
+    let sink=Stream::default();
+    let mut dispatcher=QuestionDispatcher::new(scope(),sink.clone()).unwrap();
+    // Claude Code 2.1.333 resumed after a former turn left a background command.
+    let lost=json!({"type":"result","subtype":"success","is_error":false,"num_turns":0,"result":"",
+        "session_id":"native-session","modelUsage":{},"origin":{"kind":"task-notification"}});
+    assert_eq!(observe(&mut dispatcher,&lost).unwrap(),ControlEvent::Other);
+    let pending=question(&mut dispatcher);
+    let real=json!({"type":"result","subtype":"success","result":"done","session_id":"native-session"});
+    assert_eq!(observe(&mut dispatcher,&real).unwrap(),ControlEvent::Closed);
+    assert_eq!(observe(&mut dispatcher,&request()),Err(QuestionError::Closed));
+    assert_eq!(dispatcher.decline(&scope(),&pending.id),Err(QuestionError::Closed));
+}
+
+#[test]
 fn malformed_ambiguous_and_replayed_shape_is_never_an_actionable_answer() {
     for mutate in [
         ("duplicate",json!("Choose a format?")),
