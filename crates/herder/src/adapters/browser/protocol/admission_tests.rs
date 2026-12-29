@@ -75,8 +75,18 @@ fn send(input: &str, text: &str) -> Value {
     json!({"id":REMOTE,"options":{"inputId":input,"message":text}})
 }
 
-#[tokio::test]
-async fn a_send_whose_answer_was_lost_is_found_after_a_restart_and_never_sent_twice() {
+/// The runner's calls are deep in a debug build: the scenario runs on a thread with room for them.
+#[test]
+fn a_send_whose_answer_was_lost_is_found_after_a_restart_and_never_sent_twice() {
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(lost_answer()))
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn lost_answer() {
     let home = tempfile::tempdir().unwrap();
     let route = DraftStore::target_binding("chatgpt", &"a".repeat(64), "fixture", "node", "instance", &format!("conversation/{REMOTE}"));
     let browser = Arc::new(Chat { clicks: AtomicUsize::new(0), route: format!("chatgpt:{route}") });
