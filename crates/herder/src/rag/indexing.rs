@@ -66,7 +66,7 @@ fn points(
     let mut ids = BTreeSet::new();
     let mut message_ids = BTreeSet::new();
     for message in messages {
-        if !matches!(message.role.as_str(), "user" | "assistant") {
+        if !matches!(message.role.as_str(), "user" | "assistant" | "legacy") {
             continue;
         }
         if message.id.is_empty() || !message_ids.insert(message.id.clone()) { return Err("RAG source too large or ambiguous"); }
@@ -344,6 +344,7 @@ impl VectorIndex {
             self.write_batch(permit,doc,&checkpoint,&mut state,after,json!({"points":batch}),true,final_ids,prepared_at_ms.filter(|_|final_ids.is_some()&&target==desired).map(|time|(digest,time))).await?;
         }
         if state.committed!=target||state.pending.is_some(){return Err(RECONCILE);}
+        permit.recheck()?;
         Ok(changed.len()+deleted.len())
     }
 
