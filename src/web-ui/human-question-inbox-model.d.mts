@@ -1,7 +1,7 @@
 export type HumanQuestion = {
   id: string;
   source: "workflow" | "human_request" | "codex" | "claude" | "opencode" | "goal" | "chatgpt_dot";
-  /** A Dot's picker: the Dot page to answer on. */
+  /** A Dot's picker or a claude.ai chat: the page to answer on. */
   url?: string;
   title?: string;
   kind: "user" | "secret";
@@ -15,5 +15,6 @@ export type HumanQuestion = {
 export type CommonField={id:string;question:string;description?:string;options:{label:string;description?:string}[];multi:boolean;allow_free_text:boolean;required?:boolean;when?:{key:string;op:"eq"|"neq";value:string}[]|null};
 export function commonFields(q:HumanQuestion):CommonField[];
 export function oneTapField(q:HumanQuestion):CommonField|null;
+export function claudeWebLink(q:HumanQuestion):string|undefined;
 export function pendingQuestions(rows: unknown): HumanQuestion[];
 export function questionText(q: HumanQuestion): string;

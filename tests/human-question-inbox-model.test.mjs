@@ -6,6 +6,11 @@ const { questionText, pendingQuestions, commonFields, oneTapField } = model;
 const one=(over={})=>({id:'answer',question:'Pick',options:[{label:'Blue',description:'Ocean'},{label:'Red'}],allow_free_text:true,multi:false,...over});
 const card=(source,fields=[one()],over={})=>({source,id:source+':1',kind:'user',status:'pending',read_only:false,title:'T',fields,...over});
 
+test('Claude Web opens only a native chat and stays read-only',()=>{
+ const q={source:'claude',id:'claude-web:abc:a',kind:'user',status:'pending',read_only:true,url:'https://claude.ai/code/cse_ABC',question:'Colour?',fields:[{id:'q0',question:'Colour?',multi:false,allow_free_text:false,options:[{label:'Blue'}]}]};
+ assert.deepEqual(pendingQuestions([q]),[q]);
+ assert.deepEqual(pendingQuestions([{...q,url:'https://example.org/'}]),[]);
+});
 test('ordinary forms and shared items keep their option descriptions',()=>{
  const cards=['goal','opencode'].map(source=>card(source));
  assert.deepEqual(pendingQuestions(cards),cards);

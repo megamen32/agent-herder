@@ -1,6 +1,6 @@
 import * as React from "react";
 import { HumanQuestionPush } from "./human-question-push.js";
-import { commonFields, oneTapField, pendingQuestions, questionText, type HumanQuestion } from "./human-question-inbox-model.mjs";
+import { claudeWebLink, commonFields, oneTapField, pendingQuestions, questionText, type HumanQuestion } from "./human-question-inbox-model.mjs";
 import { sessionAddress } from "./session-sidebar.js";
 import "./human-question-inbox.css";
 
@@ -136,15 +136,18 @@ export function HumanQuestionInbox({request}: {request: Request}) {
       <p role="status">Уже отвечено или вопрос больше не ожидает решения. Остальные вопросы ниже.</p>}
     {[...rows].sort((a,b)=>Number(b.id===selected)-Number(a.id===selected)).map(q=>{
       const session=q.session;
-      const link=session?.hostId && session.harness && session.nativeSessionId
-        ? window.location.pathname+sessionAddress(session.harness+":"+session.nativeSessionId,session.hostId) : undefined;
+      const web=claudeWebLink(q);
+      const link=web ?? (session?.hostId && session.harness && session.nativeSessionId
+        ? window.location.pathname+sessionAddress(session.harness+":"+session.nativeSessionId,session.hostId) : undefined);
       return <article className={`question-card${selected===q.id?" question-selected":""}`} id={"question-"+q.id} key={q.id}>
         <div className="question-source">{names[q.source]}{session ? ` · ${session.hostId}` : ""}</div>
         {q.title && <h3>{q.title}</h3>}
         {link && <a className="quiet-button" href={link}>Открыть исходную сессию</a>}
-        {q.url && <a className="quiet-button" href={q.url} target="_blank" rel="noreferrer">Ответить в Dot</a>}
-        <QuestionForm q={q} request={request} refresh={refresh} disabled={!!error}
-          onResult={(id,text)=>setResults(old=>({...old,[id]:{title:q.title??"",text}}))}/>
+        {q.source==="chatgpt_dot" && q.url && <a className="quiet-button" href={q.url} target="_blank" rel="noreferrer">Ответить в Dot</a>}
+        {web ? commonFields({...q,read_only:false}).map(f=><div key={f.id}><p>{f.question}</p>
+          <ul>{f.options.map((o,i)=><li key={i}>{o.label}{o.description && ` — ${o.description}`}</li>)}</ul></div>)
+          : <QuestionForm q={q} request={request} refresh={refresh} disabled={!!error}
+            onResult={(id,text)=>setResults(old=>({...old,[id]:{title:q.title??"",text}}))}/>}
       </article>;
     })}
   </div>;

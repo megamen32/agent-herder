@@ -56,7 +56,11 @@ async fn snapshot(panel: &Panel, limit: std::time::Duration) -> Result<Value, Er
     }));
     let workflows = async {within(panel.call("workflow_runs",json!({"state":"waiting","limit":500})),limit).await.and_then(Result::ok)};
     let goals=async {within(panel.call("goal_list",json!({})),limit).await.and_then(Result::ok)};
-    let (ordinary,workflows,codex,claude,goals,forms) = tokio::join!(ordinary,workflows,codex,claude,goals,forms::list(&sources));
+    let web_registered=sources.iter().any(|s|s.harness=="claude" && (s.instance=="claude-web" || s.host=="claude-web"));
+    let web=async {
+        if web_registered {within(herder::adapters::claude::web_questions(),limit).await.unwrap_or((vec![],true))} else {(vec![],false)}
+    };
+    let (ordinary,workflows,codex,claude,goals,forms,(web_rows,web_failed)) = tokio::join!(ordinary,workflows,codex,claude,goals,forms::list(&sources),web);
     for source in sources.iter() { deliver_kept(source); }
     let mut failed=BTreeSet::<String>::new();
     let mut asked=BTreeSet::<String>::from(["workflow".to_owned(),"goal".to_owned()]);
@@ -69,6 +73,9 @@ async fn snapshot(panel: &Panel, limit: std::time::Duration) -> Result<Value, Er
             items.entry(id).or_insert(row);
         }
     };
+    if web_registered {asked.insert("claude-web".into());}
+    if web_failed {failed.insert("claude-web".into());}
+    for row in web_rows {insert(row,"claude-web");}
     match workflows {
         Some(value) => {
             if value["runs"].as_array().is_some_and(|rows| rows.len()>=500) { partial=true; }

@@ -3,6 +3,11 @@ const sources = ["workflow","human_request","codex","claude","opencode","goal"];
 const nonempty = (value, limit=512) => typeof value === "string" && value.trim() &&
   value.length <= limit && !/[\x00-\x1f\x7f]/.test(value);
 const safeFieldId = id => nonempty(id,256) && !["__proto__","constructor","prototype"].includes(id);
+export function claudeWebLink(q) {
+  if (q.source === 'claude' && q.read_only === true && q.kind === 'user' &&
+      typeof q.url === 'string' && /^https:\/\/claude\.ai\/code\/(cse_[a-zA-Z0-9]+|project\/chan_[a-zA-Z0-9]+\?thread=cmsg_[a-zA-Z0-9]+)$/.test(q.url) &&
+      commonFields({...q,read_only:false}).length) return q.url;
+}
 
 // Rows as GET /api/human-questions projects them. Answerable sources need valid fields.
 export function pendingQuestions(rows) {
@@ -11,7 +16,7 @@ export function pendingQuestions(rows) {
   for (const q of rows) if (q && stable(q.id)) count.set(q.id, (count.get(q.id) ?? 0) + 1);
   return rows.filter(q => q && stable(q.id) && count.get(q.id) === 1 &&
     q.status === "pending" && ((sources.includes(q.source) &&
-    (!["opencode","goal","claude"].includes(q.source) || commonFields(q).length>0)) || dotQuestion(q)) &&
+    (!["opencode","goal","claude"].includes(q.source) || commonFields(q).length>0)) || dotQuestion(q) || claudeWebLink(q)) &&
     (q.kind === "user" || q.kind === "secret") && typeof q.read_only === "boolean");
 }
 /** A Dot's own picker: read-only until pressing it is proven, answered on the Dot's page. */

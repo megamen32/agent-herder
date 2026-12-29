@@ -4,6 +4,10 @@ The authenticated cabinet has a Questions section at `/?page=questions&question=
 
 ## Shared owner inbox
 
+When the `claude-web` instance is registered, the owner inbox reads session and joined project thread lists with the existing Claude logins. It reads the latest 100 events only for waiting or changed sessions. The first idle listing establishes a baseline. A 429 pauses that account across inbox reads. `AskUserQuestion` closes on its matching tool result or control response. A `request_decision` result can just acknowledge publication: the thread's `open_decisions` determines whether to show the card.
+
+These cards are `read_only`; `url` opens the Claude session or exact project thread. The list/events login has no verified, authorized route for returning a live `control_response` with `updatedInput.answers` or submitting a decision. No reply is sent as ordinary chat text. The owner integration check should compare a real pending prompt and a real open decision with the fixtures in `web/question_tests.rs`; the nonempty decision index and live permission envelope remain assumptions.
+
 `GET /api/human-questions` returns `questions`, `partial` and `failed_sources`. A card has an opaque `id`, `source`, `title`, optional `session` and `asked_at`, `read_only`, and `fields`. Fields carry `id`, `question`, optional `description`, `options` (label and optional description), `multi` and `allow_free_text`. Protected prompts stay read-only. Legacy status, kind and workflow identifiers remain available.
 
 The Questions page posts `{"id":"…","answers":{"q0":["Blue"]}}` to `/api/human-questions/reply`. Use **labels**, including for single choices. Internal consumers such as Telegram use `panel::human_questions::answer(&panel, id, answers)` after authenticating the owner. It rereads the source, resolves the current target server-side and returns `answered`, `already_closed` or `unconfirmed`. Do not retry an unconfirmed answer automatically. This is the only answer route: the old `/answer`, `/codex-answer` and `/claude-answer` routes are gone.
