@@ -23,6 +23,8 @@ pub(crate) struct Settings {
     pub local_shell: Option<PathBuf>,
     /// How long a chat waits on the same last message before its tab is loaded again, in seconds (`stall`).
     pub stall_s: u64,
+    /// How long a block may run, in seconds, when not `wrap::LIMIT_S`: only the stand makes it short.
+    pub block_limit_s: Option<u64>,
 }
 
 /// Pure: the settings from the values of `AGENT_HERDER_TEXT_RUN_*`.
@@ -37,6 +39,7 @@ pub(crate) fn settings_from(lookup: impl Fn(&str) -> Option<String>) -> Settings
         },
         local_shell: lookup("AGENT_HERDER_TEXT_RUN_LOCAL_SHELL").map(PathBuf::from).filter(|path| path.is_absolute()),
         stall_s: number("AGENT_HERDER_TEXT_RUN_STALL_S").filter(|s: &u64| *s > 0).unwrap_or(crate::application::text_commands::stall::FIRST_S),
+        block_limit_s: number("AGENT_HERDER_TEXT_RUN_BLOCK_LIMIT_S").filter(|&s: &u64| s > 0),
     }
 }
 
@@ -95,6 +98,8 @@ return {{task_id:id,out:(w&&w.result)||null}};"
 /// Runs the script of a block on its host, or reads the task that runs it. A block the host already ran is only read: the
 /// script itself keeps it to one run (`wrap::script`).
 pub(crate) async fn run(settings: &Settings, target: &Target, script: &str, task: Option<&str>) -> Result<Reply, String> {
+    let limited = settings.block_limit_s.map(|limit_s| wrap::limited(script, limit_s));
+    let script = limited.as_deref().unwrap_or(script);
     if let Some(local) = &settings.local_shell {
         return run_locally(local, target, script).await;
     }
@@ -198,16 +203,21 @@ mod tests {
     #[test]
     fn table_the_settings_come_from_the_environment() {
         let values = |pairs: &'static [(&'static str, &'static str)]| move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).to_owned());
-        assert_eq!(settings_from(values(&[])), Settings { run_as_user: None, pace: Pace::default(), local_shell: None, stall_s: 60 });
+        assert_eq!(settings_from(values(&[])), Settings { run_as_user: None, pace: Pace::default(), local_shell: None, stall_s: 60, block_limit_s: None });
         let set = settings_from(values(&[
             ("AGENT_HERDER_TEXT_RUN_USER", "roomhacker"),
             ("AGENT_HERDER_TEXT_RUN_GAP_S", "7"),
             ("AGENT_HERDER_TEXT_RUN_PER_HOUR", "30"),
             ("AGENT_HERDER_TEXT_RUN_LOCAL_SHELL", "relative/shell"),
             ("AGENT_HERDER_TEXT_RUN_STALL_S", "5"),
+            ("AGENT_HERDER_TEXT_RUN_BLOCK_LIMIT_S", "3"),
         ]));
-        assert_eq!(set, Settings { run_as_user: Some("roomhacker".into()), pace: Pace { gap_s: 7, per_hour: 30 }, local_shell: None, stall_s: 5 });
+        let expected = Settings { run_as_user: Some("roomhacker".into()), pace: Pace { gap_s: 7, per_hour: 30 }, local_shell: None, stall_s: 5, block_limit_s: Some(3) };
+        assert_eq!(set, expected);
         assert_eq!(settings_from(values(&[("AGENT_HERDER_TEXT_RUN_STALL_S", "0")])).stall_s, 60, "no zero pause");
+        for zero in ["0", "x", ""] {
+            assert_eq!(settings_from(|name: &str| (name == "AGENT_HERDER_TEXT_RUN_BLOCK_LIMIT_S").then(|| zero.to_owned())).block_limit_s, None, "{zero:?}");
+        }
     }
 
     #[test]
@@ -226,7 +236,7 @@ mod tests {
 
     #[test]
     fn the_hub_code_starts_a_task_once_and_then_reads_it() {
-        let settings = Settings { run_as_user: Some("u".into()), pace: Pace::default(), local_shell: None, stall_s: 60 };
+        let settings = Settings { run_as_user: Some("u".into()), pace: Pace::default(), local_shell: None, stall_s: 60, block_limit_s: None };
         let target = Target { host: "server-100".into(), folder: "/w".into() };
         let start = hub_code(&settings, &target, "echo 'x'", None);
         assert!(start.contains(r#"mcp.tasks.start("shell:server-100",'shell_exec',{"cmd":"echo 'x'","run_as_user":"u","timeout":3600})"#), "{start}");

@@ -2,7 +2,9 @@
 """A chat that works through commands it writes. A message `@run <host>:<folder>` gets an answer that ends with one
 ```run block; herder runs it once, sends its output as the next message, and the answer without a block ends the turn.
 The same with the runner stopped while the block runs: the new runner reads the outcome and sends it, the block still ran
-once. A new `@run` message after the end is judged only by a page that shows it, however long the page stays old.
+once. A new `@run` message after the end is judged only by a page that shows it, however long the page stays old. A block
+that hangs is stopped by the wrapper at its limit (short here: AGENT_HERDER_TEXT_RUN_BLOCK_LIMIT_S) and its output so far
+comes back with exit 124.
 The host is a local shell of the stand (AGENT_HERDER_TEXT_RUN_LOCAL_SHELL); GPT Admin is not called.
 """
 import sys
@@ -48,7 +50,9 @@ def run(stack, bins, root):
     home = root / "home"
     home.mkdir(mode=0o700)
     env = {**base_env(home), "AGENT_HERDER_TEXT_RUN_LOCAL_SHELL": str(HERE / "chatgpt_stand" / "text_shell.py"),
-           "AGENT_HERDER_TEXT_RUN_GAP_S": "1", "AGENT_HERDER_TEXT_RUN_STALL_S": "5"}
+           "AGENT_HERDER_TEXT_RUN_GAP_S": "1", "AGENT_HERDER_TEXT_RUN_STALL_S": "5",
+           # One short limit for the whole stand, above the 8 s of the slow blocks.
+           "AGENT_HERDER_TEXT_RUN_BLOCK_LIMIT_S": "12"}
     profile = owner_profiles(bins, home, world, bridge_config(root, world), env)["chatgpt"]
     rpc = RpcProcess(bins["herder_native_stdio"], profile, env)
     stack.callback(rpc.close)
@@ -113,7 +117,8 @@ def run(stack, bins, root):
     world.flag("short-window", on=False)
     world.flag("seven-rounds", on=False)
     old_page(world, third, root / "again")
-    return {"turns": 6}
+    hanging_block(world, third, root / "hang")
+    return {"turns": 7}
 
 
 def old_page(world, rpc, folder):
@@ -138,6 +143,25 @@ def old_page(world, rpc, folder):
     exact(wait_for(lambda: status(rpc, session) == "idle", 90), True, "the second turn ends")
     exact(lines(folder / "runs.txt"), ["ran", "ran"], "each block ran once")
     exact(len(world.rows("send")), before + 2, "the new ask and its output")
+
+
+def hanging_block(world, rpc, hang):
+    """The wrapper stops the process group of the block at the limit; the model gets exit 124 and what came so far."""
+    before = len(world.rows("send"))
+    hang.mkdir()
+    session = ask(rpc, "hang", hang, "Зависни.")
+    check(wait_for(lambda: world.rows("send")[-1]["reply"].endswith("DONE: блок остановлен"), 60),
+          f"the hanging block is stopped and its output sent: {world.rows('send')[-1]}")
+    rows = texts(rpc, session)
+    check("\nA block is stopped after 20 minutes: narrow a command, put a long wait in shorter pieces.\n" in rows[0]
+          and f"\nThe AGENTS.md of the project is in {hang} itself: do not search above that folder.\n" in rows[0],
+          f"the instruction tells the limit and where AGENTS.md is: {rows[0][:900]}")
+    check(rows[2].startswith("[Output of your block]\nexit 124\n") and "partial-output" in rows[2]
+          and "herder stopped the block after 12 seconds: narrow the command, or put a long wait in shorter pieces." in rows[2],
+          f"exit 124, the output so far and the plain line: {rows[2]}")
+    exact((lines(hang / "began.txt"), lines(hang / "runs.txt")), (["begun"], []), "the block ran once and did not go on")
+    exact(wait_for(lambda: status(rpc, session) == "idle", 30), True, "the turn ends after the stopped block")
+    exact(len(world.rows("send")), before + 2, "the ask and the output of the stopped block")
 
 
 if __name__ == "__main__":

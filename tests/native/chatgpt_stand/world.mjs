@@ -43,10 +43,12 @@ const held = new Map(); // chat id -> {rows, left}: the old messages its data st
 function reply(text) {
   // A chat that works through commands it writes (`@run`): one block, and the end once its output has come.
   if (text.startsWith("[Output of your block]")) {
+    if (text.includes("\nexit 124\n")) return "Блок остановлен.\n\nDONE: блок остановлен";
     if (flag("seven-rounds")) { longRounds++; return longRounds >= 7 ? "DONE: семь раундов" : "Ещё один шаг.\n\n```run\necho text-commands-ok\necho ran >> runs.txt\n```"; }
     return text.includes("text-commands-ok") ? "Вывод пришёл.\n\nDONE: блок выполнен" : "Вывода нет.";
   }
   if (text.startsWith("@run ")) {
+    if (text.includes("Зависни")) return "Жду.\n\n```run\necho begun >> began.txt\necho partial-output\nsleep 120\necho ran >> runs.txt\n```";
     const slow = text.includes("медленно") ? "echo begun >> began.txt\nsleep 8\n" : "";
     return "Посмотрю, где я.\n\n```run\n" + slow + "echo text-commands-ok\npwd\necho ran >> runs.txt\n```";
   }
