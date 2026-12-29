@@ -382,7 +382,7 @@
 .worker-models li label { font-size: var(--text-xs); flex-wrap: nowrap; cursor: pointer; }
 .worker-models li span { overflow-wrap: anywhere; }
 
-.herder-settings-page > .tabs { margin-bottom: 16px; flex-wrap: wrap; row-gap: 0; }
+.herder-settings-page > .tabs { margin-bottom: 16px; }
 .herder-settings-panel { gap: 16px; overflow-wrap: anywhere; }
 .herder-settings-page :is(summary, button) { cursor: pointer; min-height: 44px; }
 .herder-settings-page summary { line-height: 44px; }
@@ -391,8 +391,6 @@
 .herder-settings-page details { min-width: 0; max-width: 100%; overflow-x: auto; }
 .worker-models li { gap: 8px; }
 .worker-models li:has(.worker-options[open]) { grid-template-columns: auto minmax(0, 1fr) auto 44px; }
-.herder-settings-page .environment { padding-inline: 14px; align-items: center; }
-.herder-settings-page .environment .herder-settings-actions { max-width: 100%; }
 .worker-models li .worker-options { grid-column: 4; }
 .worker-options summary { list-style: none; text-align: center; width: 44px; font-size: 20px; }
 .worker-models li .worker-options[open] { grid-column: 1 / -1; }

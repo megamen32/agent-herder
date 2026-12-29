@@ -26,6 +26,12 @@ impl ApplicationPort for App {
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
             if let catalog::Request::HumanRequest(op) = request {
+                if matches!(&op,catalog::HumanRequest::ClaudeListForPanel{..}|catalog::HumanRequest::ClaudeAnswerForPanel{..}){
+                    return Some(match self.claude_question(identity,op){
+                        Ok(value)=>rmcp::model::CallToolResult::structured(value),
+                        Err(code)=>rmcp::model::CallToolResult::structured_error(serde_json::json!({"code":code})),
+                    });
+                }
                 return Some(
                     human_request::call(
                         identity,
