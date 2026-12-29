@@ -307,9 +307,27 @@ fn an_account_stays_known_when_its_limits_cannot_be_read() {
     }
 }
 
+#[test]
+fn a_reading_carries_the_pools_five_hour_window() {
+    let plan = json!({"provider":"codex","accounts":[
+        {"backend_id":"a","windows":[{"window":"session","used_percent":80,"reset_at":900},{"window":"weekly","used_percent":10,"reset_at":5000}]},
+        {"backend_id":"b","windows":[{"window":"session","used_percent":60,"reset_at":700}]}]});
+    let (pooled, accounts) = pools(&plan, &WorkerModels::default(), &BTreeMap::new(), 0);
+    let limit = reading(&pooled, accounts);
+    assert_eq!((limit["sessionUsed"].as_f64(), limit["sessionReset"].as_i64()), (Some(70.), Some(700)), "{limit}");
+    let week_only = json!({"provider":"claude","windows":[{"window":"weekly","used_percent":10,"reset_at":5000}]});
+    let (pooled, accounts) = pools(&week_only, &WorkerModels::default(), &BTreeMap::new(), 0);
+    assert!(reading(&pooled, accounts)["sessionUsed"].is_null());
+}
+
 /// Without a measurement only the accounts are known; the ranking then reads the limit as unknown.
+/// The 5-hour window rides along: the hand-out keeps it for the owner's own chats.
 fn reading(pools: &BTreeMap<String, Pool>, accounts: Value) -> Value {
     let mut reading = tightest(pools).unwrap_or_else(|| json!({}));
+    if let Some(session) = pools.get("session") {
+        reading["sessionUsed"] = json!(100. - session.left / session.size.max(f64::MIN_POSITIVE));
+        reading["sessionReset"] = json!(session.resets.iter().min());
+    }
     reading["accounts"] = accounts;
     reading
 }
