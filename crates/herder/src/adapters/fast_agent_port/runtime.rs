@@ -1,10 +1,26 @@
 use super::*;
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::io::{Read, Seek, Write};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
+#[cfg(unix)]
 use std::process::{Child, Command, Stdio};
-use std::{sync::mpsc, thread, time::{Duration, Instant}};
+use std::{sync::mpsc, thread};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
+// The existing bounded native supervisor is Unix-specific: prlimit,
+// private temporary script, process group and no child-only cancellation.
+// A Windows read-only adapter must not advertise this execution capability.
+pub(super) const fn local_execution_supported()->bool{cfg!(unix)}
+#[cfg(not(unix))]
+pub(super) const LOCAL_EXECUTION_UNAVAILABLE:Fault=Fault{
+    code:-32000,message:"Fast Agent local execution unavailable: bounded native supervisor and private write scope unverified",data:None
+};
+
+#[cfg(unix)]
 const SCRIPT: &str = r#"import json,sys
 from pathlib import Path
 from fast_agent.session.session_manager import SessionManager
@@ -15,9 +31,11 @@ sid=getattr(s,'session_id',None) or s.info.name
 if hasattr(manager,'close'): manager.close()
 print(json.dumps({'id':sid}),flush=True)
 "#;
+#[cfg(any(unix,test))]
 fn interpreter(line: &str) -> Option<&str> {
     line.lines().next()?.strip_prefix("#!").filter(|p| p.starts_with('/') && !p.contains(char::is_whitespace))
 }
+#[cfg(any(unix,test))]
 fn allowed(o: &Value, keys: &str) -> bool {
     o.as_object().is_some_and(|m| m.keys().all(|k| keys.split_whitespace().any(|a| a == k)))
 }
@@ -25,6 +43,7 @@ pub(super) fn explanation(raw: &str) -> String {
     let safe = crate::application::provider_failure::describe(&json!(raw));
     safe["message"].as_str().filter(|s| !s.is_empty()).unwrap_or("Fast Agent delivery failed").into()
 }
+#[cfg(any(unix,test))]
 fn route(model: &str, recovery: bool) -> Vec<String> {
     let mut args = vec![];
     let direct = model.starts_with("anthropic.MiniMax-");
@@ -50,6 +69,7 @@ impl Drop for Job {
         }
     }
 }
+#[cfg(unix)]
 fn wait(mut child: Child, seconds: u64, cancel: mpsc::Receiver<()>) -> bool {
     let deadline = Instant::now() + Duration::from_secs(seconds);
     loop {
@@ -67,6 +87,7 @@ fn wait(mut child: Child, seconds: u64, cancel: mpsc::Receiver<()>) -> bool {
         }
     }
 }
+#[cfg(unix)]
 impl State {
     fn command(&self, program: &Path, cwd: &Path) -> io::Result<Command> {
         if self.jobs.len() >= 4 {
@@ -175,6 +196,15 @@ impl State {
             Ok(json!({"ok":finish()}))
         }
     }
+}
+
+#[cfg(not(unix))]
+impl State {
+    // Config-backed model list remains available. No unsupported native
+    // process is started even if a stale profile still supplies FAST_AGENT_BIN.
+    pub(super) fn presets(&self)->Option<Value>{None}
+    pub(super) fn create(&self,_:&Value)->Result<Value,Fault>{Err(LOCAL_EXECUTION_UNAVAILABLE)}
+    pub(super) fn send(&mut self,_:&str,_:&Value,_:&Value)->Result<Value,Fault>{Err(LOCAL_EXECUTION_UNAVAILABLE)}
 }
 
 #[test]

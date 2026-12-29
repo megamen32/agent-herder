@@ -1,5 +1,5 @@
 use super::ahap_dispatch::{Call, Fault, Profile, stdio};
-use super::fast_agent::{inventory, project_history};
+use super::fast_agent::{blocked_inventory_path, inventory, project_history};
 use crate::application::models::fast_agent_config;
 use serde_json::{Value, json};
 use std::{collections::HashMap, env, fs, io, path::{Path, PathBuf}};
@@ -9,7 +9,7 @@ use runtime::*;
 const FAILED: Fault = Fault { code: -32000, message: "Fast Agent unavailable", data: None };
 fn methods(enabled: bool) -> Vec<&'static str> {
     let mut names = vec!["init", "listSessions", "getSession", "getSessionMessages", "listModels", "readModelCatalog"];
-    if enabled {
+    if enabled && local_execution_supported() {
         names.extend(["createSession", "resumeSession", "sendMessage", "stopSession"])
     }
     names
@@ -89,12 +89,13 @@ fn session(s: &Value, dir: &Path, msgs: &[Value], host: &str, cwd: &Path, owned:
     row
 }
 impl State {
+    fn runtime_enabled(&self)->bool {local_execution_supported() && self.bin.is_some()}
     fn rows(&self, filter: Option<&str>) -> Result<Vec<(Value, Vec<Value>)>, Fault> {
         if !self.home.join("sessions").try_exists().map_err(|_| FAILED)? {
             return Ok(vec![]);
         }
         let (records, partial) = inventory(&self.home, filter).map_err(|_| FAILED)?;
-        if partial && self.bin.is_some() {
+        if partial && self.runtime_enabled() {
             return Err(FAILED);
         }
         let mut rows = vec![];
@@ -103,13 +104,13 @@ impl State {
             let mut messages = project_history(&id, &h).map_err(|_| FAILED)?;
             let path = dir.join("herder-execution.json");
             let receipt =
-                (!path.is_symlink()).then(|| fs::read(path).ok()).flatten().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or_default();
+                (!blocked_inventory_path(&path)).then(|| fs::read(path).ok()).flatten().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or_default();
             let active = self.jobs.contains_key(&id);
             let error = receipt["error"].as_str().filter(|_| !active).map(explanation);
             if let Some(text) = &error {
                 messages.push(json!({"id":format!("{id}:error"),"role":"assistant","text":text,"parts":[{"type":"text","text":text}]}))
             }
-            let row = session(&s, dir.strip_prefix(&self.home).unwrap(), &messages, &self.host, &self.cwd, self.bin.is_some(), active, error.as_deref());
+            let row = session(&s, dir.strip_prefix(&self.home).unwrap(), &messages, &self.host, &self.cwd, self.runtime_enabled(), active, error.as_deref());
             rows.push((row, messages));
         }
         Ok(rows)
@@ -121,6 +122,10 @@ impl State {
         let key = p.id.as_deref().unwrap_or_default();
         let id = key.strip_prefix("fast-agent:").unwrap_or(key);
         let method = call.method();
+        #[cfg(not(unix))]
+        if matches!(method,"createSession"|"resumeSession"|"sendMessage"|"stopSession") {
+            return Err(LOCAL_EXECUTION_UNAVAILABLE);
+        }
         match method {
             "init" => Ok(Value::Null),
             "listModels" | "readModelCatalog" => {
@@ -159,7 +164,7 @@ impl State {
 #[test]
 fn file_adapter() {
     assert!(!methods(false).contains(&"sendMessage"));
-    assert!(methods(true).contains(&"createSession"));
+    assert_eq!(methods(true).contains(&"createSession"),local_execution_supported());
     let config = json!({"default_model":"a","model_references":{"system":{"last_used":"x"},"dev":"a"}});
     assert_eq!(catalog(&Value::Null, &config, true), json!(["a"]));
     assert_eq!(catalog(&json!([{"key_status":"available","expanded":"b"}]), &config, false), json!({"source":"live","models":[{"id":"b"}]}));
@@ -174,7 +179,7 @@ fn file_adapter() {
 }
 pub fn serve() -> io::Result<()> {
     let home = PathBuf::from(env::var_os("FAST_AGENT_HOME").ok_or(io::ErrorKind::NotFound)?).canonicalize()?;
-    let enabled =
+    let enabled = local_execution_supported() &&
         env::var("HERDER_FAST_AGENT_RUNTIME").as_deref() == Ok("1") && env::var_os("HERDER_FAST_AGENT_OWN_HOME").as_deref() == Some(home.as_os_str());
     if enabled && home.join("sessions").is_symlink() {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -183,4 +188,52 @@ pub fn serve() -> io::Result<()> {
     let mut state = State { home, bin, host: env::var("HERDER_HOST_ID").unwrap_or("local".into()), cwd: env::current_dir()?, jobs: HashMap::new() };
     let profile = Profile::new("fast-agent", &methods(enabled)).unwrap().with_launcher_caps(&["noSessionConvert", "inventory", "quotaFallback"]);
     stdio::serve(&profile, io::stdin().lock(), io::stdout().lock(), |c| state.invoke(c))
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn native_windows_profile_keeps_real_reads_and_refuses_unsupported_mutations(){
+    let root=tempfile::tempdir().unwrap();
+    fs::write(root.path().join("fast-agent.yaml"),b"default_model: portable-fixture\n").unwrap();
+    let dir=root.path().join("sessions").join("native-fixture");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("session.json"),json!({"session_id":"native-fixture","execution":{"status":"completed"},
+        "metadata":{"extras":{"herderManaged":true},"title":"Fixture"},"continuation":{"cwd":root.path()}}).to_string()).unwrap();
+    fs::write(dir.join("history.json"),json!({"messages":[{"role":"assistant","content":"readable fixture"}]}).to_string()).unwrap();
+    // Even an accidentally retained bin path cannot make a Windows local
+    // CLI writable. No actual provider, credentials or process is used.
+    let mut state=State{home:root.path().to_owned(),cwd:root.path().to_owned(),host:"fixture".into(),
+        bin:Some(root.path().join("must-not-execute.exe")),jobs:HashMap::new()};
+    assert!(!state.runtime_enabled());
+    let profile=Profile::new("fast-agent",&methods(true)).unwrap();
+    let input=br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"harness":"fast-agent","ahapVersion":"0.1"}}
+{"jsonrpc":"2.0","id":2,"method":"init"}
+{"jsonrpc":"2.0","id":3,"method":"listSessions"}
+{"jsonrpc":"2.0","id":4,"method":"listModels"}
+{"jsonrpc":"2.0","id":5,"method":"getSessionMessages","params":{"id":"fast-agent:native-fixture"}}
+{"jsonrpc":"2.0","id":6,"method":"createSession","params":{"options":{"name":"never"}}}
+{"jsonrpc":"2.0","id":7,"method":"sendMessage","params":{"id":"native-fixture","options":{"message":"never"}}}
+{"jsonrpc":"2.0","id":8,"method":"stopSession","params":{"id":"native-fixture"}}
+"#;
+    let mut output=Vec::new();
+    stdio::serve(&profile,&input[..],&mut output,|call|state.invoke(call)).unwrap();
+    let frames:Vec<Value>=serde_json::Deserializer::from_slice(&output).into_iter().collect::<Result<_,_>>().unwrap();
+    assert_eq!(frames.len(),8);
+    let methods=frames[0]["result"]["capabilities"]["methods"].as_array().unwrap();
+    assert!(methods.contains(&json!("listSessions")));
+    for method in ["createSession","resumeSession","sendMessage","stopSession"]{assert!(!methods.contains(&json!(method)));}
+    assert_eq!(frames[2]["result"][0]["id"],"fast-agent:native-fixture");
+    assert_eq!(frames[2]["result"][0]["meta"]["readOnly"],true);
+    assert_eq!(frames[3]["result"],json!(["portable-fixture"]));
+    assert_eq!(frames[4]["result"][0]["text"],"readable fixture");
+    for frame in &frames[5..]{assert_eq!(frame["error"]["code"],-32601);}
+    assert!(state.jobs.is_empty());
+    assert!(!dir.join("herder-execution.json").exists());
+    assert_eq!(fs::read_dir(root.path().join("sessions")).unwrap().count(),1);
+    // Direct call guard must also reject a stale internal call, independent of
+    // the advertised method list/protocol gate.
+    let forged=Profile::new("fast-agent",&["createSession"]).unwrap();
+    let (_,call)=forged.dispatch(super::ahap_dispatch::Phase::Ready,br#"{"jsonrpc":"2.0","id":1,"method":"createSession","params":{"options":{"name":"never"}}}"#);
+    let super::ahap_dispatch::Action::Invoke(call)=call.unwrap() else {panic!("fixture call")};
+    let error=state.invoke(&call).unwrap_err();assert_eq!(error.message,LOCAL_EXECUTION_UNAVAILABLE.message);
 }

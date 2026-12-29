@@ -1,4 +1,5 @@
 //! Read a Fast Agent session from its explicitly selected native home.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use herder::{
     application::scoped_stop::mcp_read::ScopedMessageReader,
     domain::address::{InstanceRef, SessionAddress},
@@ -90,11 +91,13 @@ mod tests {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub struct FastAgentReader {
     pub instance: InstanceRef,
     pub home: PathBuf,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl ScopedMessageReader for FastAgentReader {
     fn read_messages(&mut self, address: &SessionAddress) -> Result<Value, ()> {
         if self.instance != address.instance || address.native_session_id.is_empty() {
@@ -110,11 +113,27 @@ impl ScopedMessageReader for FastAgentReader {
         Ok(json!({"messages":messages,"next_cursor":null,"backwards_cursor":null,"partial":partial}))
     }
 }
+/// Native inventory never deliberately traverses a symlink or a Windows
+/// junction/reparse point outside the explicitly selected Fast Agent home.
+/// This is a path observation, not an owner-ACL or race-free write proof.
+pub(crate) fn blocked_inventory_path(path:&std::path::Path)->bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT:u32=0x400;
+        match fs::symlink_metadata(path) {
+            Ok(meta)=>meta.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT!=0,
+            Err(error)=>error.kind()!=std::io::ErrorKind::NotFound,
+        }
+    }
+    #[cfg(not(windows))]
+    {path.is_symlink()}
+}
 type Records = std::collections::BTreeMap<String,Option<(PathBuf,Value,Value)>>;
 pub(crate) fn inventory(home: &std::path::Path, filter:Option<&str>) -> Result<(Records,bool),()> {
         let mut dirs = vec![home.join("sessions")];
         let mut rows = Records::new();
-        if dirs[0].is_symlink() {return Err(())}
+        if blocked_inventory_path(&dirs[0]) {return Err(())}
         let mut partial = false;
         while let Some(parent) = dirs.pop() {
             let entries = fs::read_dir(&parent).map_err(|_| ())?;
@@ -124,8 +143,10 @@ pub(crate) fn inventory(home: &std::path::Path, filter:Option<&str>) -> Result<(
                     continue;
                 }
                 let dir = entry.path();
+                #[cfg(windows)]
+                if blocked_inventory_path(&dir) {partial=true;continue;}
                 let path = dir.join("session.json");
-                if path.is_symlink() {partial=true;continue}
+                if blocked_inventory_path(&path) {partial=true;continue}
                 match fs::read(path) {
                     Ok(bytes) => {
                         let Ok(meta) = serde_json::from_slice::<Value>(&bytes) else {
@@ -156,6 +177,8 @@ fn history(dir:&std::path::Path)->Result<Value,()> {
                 && (name.starts_with("history_") || name=="history.json")
                 && name.ends_with(".json")
             {
+                #[cfg(windows)]
+                if blocked_inventory_path(&entry.path()) {return Err(());}
                 histories.push((
                     entry
                         .metadata()
