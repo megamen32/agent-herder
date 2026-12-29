@@ -40,7 +40,12 @@ pub fn next_pause(failure: StartFailure, failures: u32) -> Option<Duration> {
     Some(FIRST_PAUSE.saturating_mul(factor).min(MAX_PAUSE))
 }
 
-/// Pure: the pause during herder's own start, or None when the owner should come up as
+
+/// Pure: how much of the advertised startup budget remains for the current attempt.
+pub fn remaining_budget(elapsed: Duration) -> Duration {
+    STARTUP_BUDGET.saturating_sub(elapsed)
+}
+\n/// Pure: the pause during herder's own start, or None when the owner should come up as
 /// unavailable now and be tried again in the background. The start never waits past the budget.
 pub fn startup_pause(failure: StartFailure, failures: u32, elapsed: Duration) -> Option<Duration> {
     next_pause(failure, failures).filter(|pause| elapsed.saturating_add(*pause) <= STARTUP_BUDGET)
@@ -87,6 +92,14 @@ mod tests {
             assert_eq!(next_pause(StartFailure::Refused, failures), None);
             assert_eq!(startup_pause(StartFailure::Refused, failures, Duration::ZERO), None);
         }
+    }
+
+    #[test]
+    fn remaining_budget_never_exceeds_or_underflows() {
+        assert_eq!(remaining_budget(Duration::ZERO), STARTUP_BUDGET);
+        assert_eq!(remaining_budget(Duration::from_secs(1)), Duration::from_secs(1));
+        assert_eq!(remaining_budget(STARTUP_BUDGET), Duration::ZERO);
+        assert_eq!(remaining_budget(STARTUP_BUDGET + Duration::from_secs(1)), Duration::ZERO);
     }
 
     #[test]
