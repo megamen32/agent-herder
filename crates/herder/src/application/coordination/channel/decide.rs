@@ -20,13 +20,7 @@ pub struct Outcome<R> {
 
 /// Topic names map straight to file names, so they stay short and plain.
 pub fn validate_topic(name: &str) -> Result<&str, Code> {
-    let ok = !name.is_empty()
-        && name.len() <= 64
-        && !name.starts_with('.')
-        && name.bytes().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
-        });
-    if ok { Ok(name) } else { Err("invalid_topic") }
+    if super::super::channel_records::valid_topic(name) { Ok(name) } else { Err("invalid_topic") }
 }
 
 /// The default topic of a working folder: its last path component, made a

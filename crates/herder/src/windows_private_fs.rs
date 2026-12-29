@@ -10,7 +10,7 @@ mod profile;
 #[path = "windows_private_fs/write.rs"]
 mod write;
 pub(crate) use write::{
-    PrivateStoreLock, PublishOutcome, with_owner_private_security_attributes,
+    PrivateStoreLock, PublishOutcome, AppendOutcome, WindowsTopicRecords, with_owner_private_security_attributes,
     verify_owner_private_descriptor, verify_owner_private_pipe,
 };
 

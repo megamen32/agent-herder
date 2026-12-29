@@ -140,12 +140,9 @@ impl ChannelStore {
         let content = String::from_utf8_lossy(&bytes);
         let outcome = decide(&fold(&content));
         if let Some(line) = outcome.line {
-            if !content.is_empty() && !content.ends_with('\n') {
-                // A hand-written last line without a newline must not glue
-                // onto ours.
-                file.write_all(b"\n")?;
-            }
-            append(&mut file, &line)?;
+            // Preserve the separator for a hand-written last line without
+            // a newline, in the same append as the new JSONL record.
+            file.write_all(&super::channel_records::append_bytes(&content, &line))?;
         }
         Ok(outcome.result)
     }

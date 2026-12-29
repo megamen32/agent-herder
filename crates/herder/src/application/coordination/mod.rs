@@ -8,6 +8,7 @@ use std::{
 };
 
 pub mod channel;
+pub(crate) mod channel_records;
 #[cfg(unix)]
 pub mod channel_store;
 pub mod coordinator;

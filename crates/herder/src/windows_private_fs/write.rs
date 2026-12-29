@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 const FILE_GENERIC_WRITE: u32 = 0x00120116;
 const DELETE: u32 = 0x00010000;
 const SHARE_WRITE: u32 = 2;
+const FILE_OPEN: u32 = 1;
 const FILE_OPEN_IF: u32 = 3;
 const FILE_CREATE: u32 = 2;
 const FILE_OPENED: usize = 1;
@@ -137,7 +138,8 @@ fn open_write(dir:&PrivateDir,leaf:&OsStr,sharing:u32,disposition:u32,delete_rig
     }
     let file=unsafe{File::from_raw_handle(raw)};
     if !matches!(status.information,FILE_CREATED|FILE_OPENED)
-        || (disposition==FILE_CREATE && status.information!=FILE_CREATED) { return Err(rejected()); }
+        || (disposition==FILE_CREATE && status.information!=FILE_CREATED)
+        || (disposition==FILE_OPEN && status.information!=FILE_OPENED) { return Err(rejected()); }
     let identity=verify_object(&file,&dir.owner,false,PrivateFilePolicy::OwnerPrivate)?;
     if identity.volume_serial!=dir.identity.volume_serial { return Err(rejected()); }
     Ok(PrivateFile{file,identity})
@@ -236,6 +238,60 @@ impl PrivateStoreLock<'_> {
         Ok(child)
     }
 
+    /// Read/decide/append on the same checked native file handle, under the
+    /// sidecar lock. Existing handles deny competing write/delete opens. No
+    /// read followed by an unpinned reopen; no topic creation on a no-op.
+    fn transact_append<R>(&self, leaf: &OsStr, limit: usize,
+        mut decide: impl FnMut(&[u8]) -> (R, Option<Vec<u8>>))
+        -> io::Result<AppendOutcome<R>>
+    {
+        self.check(leaf)?;
+        let (mut target, before, result, record) = match open_write(
+            self.dir, leaf, SHARE_READ, FILE_OPEN, false
+        ) {
+            Ok(mut file) => {
+                let old = bounded_contents(&mut file.file, limit)?;
+                let (result, record) = decide(&old);
+                let Some(record) = record else { return Ok(AppendOutcome::Unchanged(result)); };
+                (file, old, result, record)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let (result, record) = decide(&[]);
+                let Some(record) = record else { return Ok(AppendOutcome::Unchanged(result)); };
+                if record.len() > limit { return Err(rejected()); }
+                // A racing create is a refusal before our append. Never replay
+                // the old decision against a different newly created file.
+                let file = open_write(self.dir, leaf, SHARE_READ, FILE_CREATE, false)?;
+                if file.file.metadata()?.len() != 0 { return Err(rejected()); }
+                (file, Vec::new(), result, record)
+            }
+            Err(error) => return Err(error),
+        };
+        let expected_len = before.len().checked_add(record.len()).filter(|len| *len <= limit)
+            .ok_or_else(rejected)?;
+        self.check(leaf)?;
+        if target.file.seek(SeekFrom::End(0))? != before.len() as u64 { return Err(rejected()); }
+        // Even an error from write_all can occur after part or all of the
+        // record is visible; prove the actual bytes instead of blindly replaying.
+        let write = target.file.write_all(&record);
+        let flush = target.file.sync_all();
+        let readback = (|| {
+            let actual = bounded_contents(&mut target.file, limit)?;
+            let identity = verify_object(&target.file, &self.dir.owner, false, PrivateFilePolicy::OwnerPrivate)?;
+            if !same_object(identity, target.identity) || actual.len() != expected_len ||
+                actual.get(..before.len()) != Some(before.as_slice()) ||
+                actual.get(before.len()..) != Some(record.as_slice())
+            { return Err(rejected()); }
+            self.check(leaf)
+        })();
+        match (write, flush, readback) {
+            (_, Ok(()), Ok(())) => Ok(AppendOutcome::AppendVerified(result)),
+            (write, flush, readback) => Ok(AppendOutcome::AppendUnconfirmed {
+                result, error: readback.err().or_else(|| flush.err()).or_else(|| write.err()).unwrap_or_else(rejected),
+            }),
+        }
+    }
+
     pub(crate) fn append_record(&self,leaf:&OsStr,record:&[u8])->io::Result<FileIdentity>{
         self.check(leaf)?;
         let mut target=open_write(self.dir,leaf,SHARE_READ,FILE_OPEN_IF,false)?;
@@ -269,6 +325,67 @@ impl PrivateStoreLock<'_> {
             Ok(actual) if same_object(source,actual.identity) => Ok(PublishOutcome::Verified(actual.identity)),
             Ok(_) => Ok(PublishOutcome::RenamedReadbackUnavailable{expected:source,error:rejected()}),
             Err(error) => Ok(PublishOutcome::RenamedReadbackUnavailable{expected:source,error}),
+        }
+    }
+}
+
+fn bounded_contents(file: &mut File, limit: usize) -> io::Result<Vec<u8>> {
+    let size = file.metadata()?.len();
+    let limit = u64::try_from(limit).map_err(|_| rejected())?;
+    if size > limit { return Err(rejected()); }
+    file.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    Read::by_ref(file).take(limit.checked_add(1).ok_or_else(rejected)?).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != size || file.metadata()?.len() != size { return Err(rejected()); }
+    Ok(bytes)
+}
+
+/// A post-write readback failure is not the same as refusal before append.
+/// Callers must not use the tentative result or retry the old decision blindly.
+pub(crate) enum AppendOutcome<R> {
+    Unchanged(R),
+    AppendVerified(R),
+    AppendUnconfirmed { result: R, error: io::Error },
+}
+
+#[path = "../application/coordination/channel_records.rs"]
+mod channel_records;
+const MAX_TOPIC_BYTES: usize = 16 * 1024 * 1024;
+
+/// ChannelStore's native record seam, for an installer-provisioned and marked
+/// root-relative topics directory only. The caller supplies the real pure fold
+/// and decision. No listing, secret creation, arbitrary path or authority API.
+pub(crate) struct WindowsTopicRecords<'a> {
+    root: &'a PrivateDir,
+    storage_id: &'a str,
+}
+impl<'a> WindowsTopicRecords<'a> {
+    pub(crate) fn new(root: &'a PrivateDir, storage_id: &'a str) -> Self {
+        Self { root, storage_id }
+    }
+    pub(crate) fn transact<R>(&self, topic: &str,
+        mut decide: impl FnMut(&str) -> (R, Option<String>))
+        -> io::Result<AppendOutcome<R>>
+    {
+        if !channel_records::valid_topic(topic) { return Err(rejected()); }
+        let record = format!("{topic}.jsonl");
+        let lock = format!("{topic}.lock");
+        // Hold the root verification lock throughout operation. No adoption of
+        // missing/mismatched marker, even for empty reads.
+        let root_guard = self.root.try_lock_store(OsStr::new("channels.lock"))?;
+        let topics = root_guard.open_marked_child(OsStr::new("topics"), OsStr::new("topics.json"), self.storage_id)?;
+        let topic_guard = topics.try_lock_store(OsStr::new(&lock))?;
+        topic_guard.transact_append(OsStr::new(&record), MAX_TOPIC_BYTES, |bytes| {
+            let content = String::from_utf8_lossy(bytes);
+            let (result, line) = decide(&content);
+            (result, line.map(|line| channel_records::append_bytes(&content, &line)))
+        })
+    }
+
+    pub(crate) fn read(&self, topic: &str) -> io::Result<String> {
+        match self.transact(topic, |content| (content.to_owned(), None))? {
+            AppendOutcome::Unchanged(content) => Ok(content),
+            _ => Err(rejected()),
         }
     }
 }
@@ -430,6 +547,51 @@ mod tests{
         create_private_directory(&root.0.join("delivery-bindings"));
         let dir=root.anchor();let guard=dir.try_lock_store(OsStr::new("store.lock")).unwrap();
         assert!(guard.open_marked_child(leaf,marker,"storage").is_err());
+    }
+
+    #[test]
+    fn native_topic_transaction_has_exact_append_readback_and_no_absent_write(){
+        let root=Fixture::new();
+        create_private_directory(&root.0.join("topics"));
+        let dir=root.anchor();
+        let store=WindowsTopicRecords::new(&dir,"channels-fixture");
+        assert!(store.read("example").is_err(), "unmarked child must not be adopted");
+        let guard=dir.try_lock_store(OsStr::new("channels.lock")).unwrap();
+        let child=dir.open_dir(OsStr::new("topics")).unwrap();
+        let binding=directory_binding(dir.identity(),child.identity(),"topics","channels-fixture").unwrap();
+        assert!(matches!(guard.publish_new(OsStr::new("marker-stage"),OsStr::new("topics.json"),
+            &serde_json::to_vec(&binding).unwrap()).unwrap(),PublishOutcome::Verified(_)));
+        assert!(store.read("example").is_err(), "stable root lock must contend");
+        drop(guard);
+        assert_eq!(store.read("example").unwrap(),"");
+        assert!(!root.0.join("topics").join("example.jsonl").exists());
+        let line=r#"{"kind":"goal","id":"one"}"#;
+        assert!(matches!(store.transact("example", |current| {
+            assert!(current.is_empty());
+            (7,Some(line.into()))
+        }).unwrap(),AppendOutcome::AppendVerified(7)));
+        assert_eq!(store.read("example").unwrap(),format!("{line}\n"));
+        assert!(matches!(store.transact("example", |current|{
+            assert!(current.contains(line));
+            (7,None)
+        }).unwrap(),AppendOutcome::Unchanged(7)));
+        assert_eq!(store.read("example").unwrap(),format!("{line}\n"));
+        let raw=child.try_lock_store(OsStr::new("raw.lock")).unwrap();
+        raw.append_record(OsStr::new("raw.jsonl"),b"old").unwrap();
+        drop(raw);
+        assert!(matches!(store.transact("raw", |current|{
+            assert_eq!(current,"old");
+            ((),Some("new".into()))
+        }).unwrap(),AppendOutcome::AppendVerified(())));
+        assert_eq!(store.read("raw").unwrap(),"old\nnew\n");
+        let bounded=child.try_lock_store(OsStr::new("bounded.lock")).unwrap();
+        assert!(bounded.transact_append(OsStr::new("too-large.jsonl"),3, |_| ((),Some(b"four".to_vec()))).is_err());
+        assert!(!root.0.join("topics").join("too-large.jsonl").exists());
+        assert!(bounded.transact_append(OsStr::new("raw.jsonl"),8, |_| ((),Some(b"x".to_vec()))).is_err());
+        drop(bounded);
+        assert_eq!(store.read("raw").unwrap(),"old\nnew\n");
+        assert!(store.transact("../escaped", |_|((),Some("bad".into()))).is_err());
+        assert!(WindowsTopicRecords::new(&dir,"wrong-storage").read("example").is_err());
     }
 
     #[test]
