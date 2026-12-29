@@ -3,7 +3,6 @@
 use super::*;
 use reqwest::{Client, Url};
 use std::{
-    collections::HashMap,
     io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
@@ -69,15 +68,6 @@ fn private_file(path: &Path, strict: bool) -> Option<String> {
     let mut text = String::new();
     file.take(128 * 1024).read_to_string(&mut text).ok()?;
     Some(text)
-}
-
-fn parse_env(text: &str) -> HashMap<String, String> {
-    text.lines()
-        .filter_map(|line| {
-            let (k, v) = line.trim().trim_start_matches("export ").split_once('=')?;
-            Some((k.trim().into(), v.trim().trim_matches(['\'', '"']).into()))
-        })
-        .collect()
 }
 
 // A bearer token may cross the network only in HTTPS. Preserve the existing
@@ -153,11 +143,10 @@ impl Producer {
                 }
             }
         }
-        let env = parse_env(&private_file(&path, bound)?);
-        let get = |k: &str| env.get(k).filter(|s| !s.is_empty()).cloned();
-        let endpoint =
-            Url::parse(&get("ASK_HUMAN_URL").or_else(|| get("NOTIFY_CENTER_HUMAN_REQUEST_URL"))?)
-                .ok()?;
+        use crate::application::human_request::{provider_endpoint, provider_reader};
+        let file = private_file(&path, bound)?;
+        let get = provider_reader(&file, !bound);
+        let endpoint = Url::parse(&provider_endpoint(&get)?).ok()?;
         if !endpoint
             .path()
             .trim_end_matches('/')

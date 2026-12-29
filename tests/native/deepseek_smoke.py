@@ -191,7 +191,7 @@ def run(stack, bins, root):
         exact(wait_for(lambda: len(notices) == n, 55), True, 'one owner request even with mailbox down')
         if n == 1:
             topic.rmdir()
-            exact(wait_for(topic.is_file, 45), True, 'mailbox recovers independently')
+            exact(wait_for(lambda: topic.is_file() and bool(topic.read_text()), 45), True, 'mailbox recovers independently')
         else:
             exact(len(attempts), 3, 'only the failed request retried')
             exact(attempts[1][0], attempts[2][0], 'stable request key')
@@ -208,6 +208,7 @@ def run(stack, bins, root):
         check(time.monotonic() - started < 5, 'sibling reads remain available')
         for method in ('session_status', 'session_messages'):
             wait = tool(rpc, method, session_ref=paused)['wait']
+            check(wait['url'] in message and wait['hostId'] == 'stand', 'notice identifies the paused page')
             exact(wait['reason'], 'captcha' if flag == 'captcha' else 'sign_in', 'owner wait reason')
             check(wait['since'] > 0 and wait['until'] is None, 'until owner clears the page')
         exact(wait_for(lambda: len(world.rows('call')) > 2+n, 8), False, 'no press during owner wait')

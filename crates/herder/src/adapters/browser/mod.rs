@@ -319,7 +319,17 @@ impl Config {
 
     fn session_wait(&self, chat: &str) -> Option<serde_json::Value> {
         if !self.has_session_waits() { return None; }
-        crate::adapters::deepseek::pause::status(&self.scope, chat)
+        let mut wait = crate::adapters::deepseek::pause::status(&self.scope, chat)?;
+        if wait["readsPaused"] == true {
+            let origin = self.provider.origin();
+            let url = match wait["chat"].as_str().filter(|id| !id.is_empty()) {
+                Some(id) => format!("{origin}{}", self.provider.route_path(id)),
+                None => origin.to_owned(),
+            };
+            wait["url"] = serde_json::json!(url);
+            wait["hostId"] = serde_json::json!(self.identity.node_id);
+        }
+        Some(wait)
     }
 
     fn retry_delay(&self, chat: &str) -> Option<(&'static str, u64)> {
