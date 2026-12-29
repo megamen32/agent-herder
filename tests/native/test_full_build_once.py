@@ -1,0 +1,25 @@
+"""A commit of main gets one full build: its own push. A manual run on main holds no machine."""
+import re
+from pathlib import Path
+
+WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/fleet-session.yml"
+NOT_BY_HAND_ON_MAIN = "(github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)"
+
+
+def jobs_without_guard(text: str) -> list:
+    """Pure: jobs that a manual run on main would start. PR-only jobs never start there."""
+    jobs = re.split(r"^  (?=[\w-]+:\n)", text.split("\njobs:\n", 1)[1], flags=re.M)[1:]
+    conditions = {job.split(":", 1)[0]: re.search(r"^    if: (.+)$", job, re.M) for job in jobs}
+    return [name for name, found in conditions.items()
+            if not found or not (NOT_BY_HAND_ON_MAIN in found[1]
+                                 or found[1].startswith("github.event_name == 'pull_request' &&"))]
+
+
+def test_rule():
+    text = "on: x\n\njobs:\n  a:\n    runs-on: u\n\n  b:\n    if: github.event_name != 'x'\n\n  c:\n    if: " \
+        + NOT_BY_HAND_ON_MAIN + "\n\n  d:\n    if: github.event_name == 'pull_request' && y\n"
+    assert jobs_without_guard(text) == ["a", "b"]
+
+
+def test_a_manual_run_on_main_starts_no_job():
+    assert jobs_without_guard(WORKFLOW.read_text()) == []
