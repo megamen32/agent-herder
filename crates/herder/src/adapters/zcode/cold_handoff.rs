@@ -41,6 +41,7 @@ pub struct Prepared {
     pub before: Preflight,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Prepared {
     pub async fn close(self) {
         self.subscription.close().await;
@@ -99,6 +100,7 @@ pub async fn prepare(
 
 /// Post-boundary proofs of `plan::settle_first` and `plan::settle_final`, with a fresh
 /// queue snapshot between them, in the order the TS path reads them.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn verify(
     handoff: &Handoff<'_>,
     session: &str,
