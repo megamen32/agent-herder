@@ -46,7 +46,12 @@ async fn snapshot(panel: &Panel) -> Result<Value, Error> {
     }));
     let workflows = panel.call("workflow_runs",json!({"state":"waiting","limit":500}));
     let goals=panel.call("goal_list",json!({"brief":false}));
-    let (ordinary,workflows,codex,claude,goals,forms) = tokio::join!(ordinary,workflows,codex,claude,goals,forms::list(&sources));
+    let web=async {
+        if sources.iter().any(|s|s.harness=="claude" && (s.instance=="claude-web" || s.host=="claude-web")) {
+            herder::adapters::claude::web_questions().await
+        } else {(vec![],false)}
+    };
+    let (ordinary,workflows,codex,claude,goals,forms,(web_rows,web_failed)) = tokio::join!(ordinary,workflows,codex,claude,goals,forms::list(&sources),web);
     let mut failed=BTreeSet::<String>::new();
     let mut covered=BTreeMap::new();
     let mut partial = false;
@@ -56,6 +61,8 @@ async fn snapshot(panel: &Panel) -> Result<Value, Error> {
             items.entry(id).or_insert(row);
         }
     };
+    if web_failed {failed.insert("claude-web".into());}
+    for row in web_rows {insert(row);}
     match workflows {
         Ok(value) => {
             if value["runs"].as_array().is_some_and(|rows| rows.len()>=500) { partial=true; }
