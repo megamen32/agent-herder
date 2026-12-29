@@ -48,6 +48,21 @@ export function ragIndexNoticeRu(run: RagIndexRun | undefined): RagIndexNotice |
 
 type RagSearchEvidence = { exact: boolean; semantic: boolean; complete: boolean; error?: string };
 const initialSearchEvidence: RagSearchEvidence = { exact: false, semantic: false, complete: false };
+export function highlightSearchText(text: string, query: string): { text: string; match: boolean }[] {
+  const terms = query.trim().split(/\s+/).filter(Boolean).sort((a, b) => b.length - a.length);
+  if (!terms.length) return [{ text, match: false }];
+  const pattern = new RegExp(terms.map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "ig");
+  const pieces: { text: string; match: boolean }[] = [];
+  let end = 0;
+  for (const match of text.matchAll(pattern)) {
+    const index = match.index ?? 0;
+    if (index > end) pieces.push({ text: text.slice(end, index), match: false });
+    pieces.push({ text: match[0], match: true });
+    end = index + match[0].length;
+  }
+  if (end < text.length) pieces.push({ text: text.slice(end), match: false });
+  return pieces.length ? pieces : [{ text, match: false }];
+}
 function ragResultLane(event: Record<string, unknown>): "exact" | "semantic" | undefined {
   return event.type === "results" && Array.isArray(event.results) && (event.source === "exact" || event.source === "semantic") ? event.source : undefined;
 }
@@ -117,18 +132,35 @@ export function RagSearchView({ initialQuery, onInitialQueryApplied, onOpenSessi
     event.preventDefault(); setBusy(true); setSearchStage("exact"); setTimings(undefined); setSearchEvidence(undefined); setExactResults([]); setSemanticResults([]); setError("");
     let evidence = initialSearchEvidence, streamStarted = false;
     try {
-      const response = await fetch("/api/rag/search/stream", {
+      const input = { query, harnesses: selected, from: from || undefined, to: to || undefined, project: project || undefined, limit: 20 };
+      const response = await fetch("/api/rag/search", {
         method: "POST",
-        headers: { "content-type": "application/json", accept: "text/event-stream" },
-        body: JSON.stringify({ query, harnesses: selected, from: from || undefined, to: to || undefined, project: project || undefined, limit: 20 }),
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ...input, mode: "exact" }),
       });
       if (!response.ok) {
         const value = await response.json().catch(() => ({}));
         throw new Error(value.error || `HTTP ${response.status}`);
       }
-      if (!response.body) throw new Error("Сервер не открыл поток результатов");
-      streamStarted = true; setSearchEvidence(evidence);
-      const reader = response.body.getReader();
+      const exact = await response.json();
+      const textHits = Array.isArray(exact.results) ? exact.results : [];
+      setExactResults(textHits);
+      evidence = { ...evidence, exact: true }; setSearchEvidence(evidence);
+      setTimings({ exactMs: exact.elapsedMs });
+      if (!settings?.enabled) { evidence = { ...evidence, complete: true }; setSearchEvidence(evidence); return; }
+      setSearchStage("semantic");
+      const semanticResponse = await fetch("/api/rag/search/stream", {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "text/event-stream" },
+        body: JSON.stringify({ ...input, mode: "semantic" }),
+      });
+      if (!semanticResponse.ok) {
+        const value = await semanticResponse.json().catch(() => ({}));
+        throw new Error(value.error || `HTTP ${semanticResponse.status}`);
+      }
+      if (!semanticResponse.body) throw new Error("Сервер не открыл поток результатов");
+      streamStarted = true;
+      const reader = semanticResponse.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
       const consume = (block: string) => {
@@ -166,43 +198,22 @@ export function RagSearchView({ initialQuery, onInitialQueryApplied, onOpenSessi
     } catch (reason) { const message = reason instanceof Error ? reason.message : "Поиск не выполнен"; setError(streamStarted ? ragSearchWarning(evidence, message) : message); }
     finally { setBusy(false); setSearchStage(null); }
   };
-  const renderHits = (hits: SearchHit[]) => hits.map((hit, index) => <article className="rag-result" key={`${hit.harness}:${hit.session_id}:${hit.message_id}:${index}`}><div className="rag-result-meta"><span>{labels[hit.harness] || hit.harness}</span><time>{hit.timestamp ? new Date(hit.timestamp).toLocaleDateString("ru-RU") : ""}</time></div><h3><button className="rag-result-open" onClick={() => onOpenSession?.(hit.harness, hit.session_id)}>{hit.title || hit.session_id} ↗</button></h3>{hit.directory && <small>{hit.directory}</small>}<p>{hit.text}</p></article>);
+  const renderHits = (hits: SearchHit[]) => hits.map((hit, index) => <article className="rag-result" key={`${hit.harness}:${hit.session_id}:${hit.message_id}:${index}`}><div className="rag-result-meta"><span>{labels[hit.harness] || hit.harness}</span><time>{hit.timestamp ? new Date(hit.timestamp).toLocaleString("ru-RU", { dateStyle: "short", timeStyle: "short" }) : ""}</time></div><h3><button className="rag-result-open" onClick={() => onOpenSession?.(hit.harness, hit.session_id)}>{hit.title || "Чат без названия"}</button></h3><p>{highlightSearchText(hit.text, query).map((part, partIndex) => part.match ? <mark key={partIndex}>{part.text}</mark> : part.text)}</p>{hit.directory && <small>Машина: {hit.directory.split(/[\\/]/).filter(Boolean).at(-1)}</small>}</article>);
   const exactPending = busy && searchStage === "exact" && !searchEvidence?.exact;
   const semanticPending = busy && searchStage !== null && !searchEvidence?.semantic;
-  const indexNotice = ragIndexNoticeRu(settings?.run);
 
-  return <section className="rag-search-page" aria-label="Расширенный поиск">
-    <header className="rag-search-heading"><div><span className="eyebrow">AGENT HERDER · QDRANT</span><h1>Поиск по сессиям</h1><p>Ищите по тексту и смыслу в разговорах Codex, ZCode и OpenCode.</p></div>
-    </header>
-    {indexNotice && <div className="rag-index-status" role="status">{indexNotice.text}</div>}
-    {settings?.run?.status === "error" && <div className="rag-index-error" role="alert" title={settings.run.error || ""}>Индексация остановилась — поиск по тексту и смыслу сейчас не работает. Ищите по списку сессий.</div>}
-    {!settings?.enabled ? <div className="rag-opt-in-card"><h2>Семантический поиск выключен</h2><p>Эта панель показывает состояние семантического поиска, сообщённое сервером. Включение, приостановка, ручное обновление и удаление индекса из неё недоступны. Фоновая индексация настраивается отдельно и не включает семантический поиск автоматически.</p></div> : <>
-      <form className="rag-search-form" onSubmit={(event) => void search(event)}>
-        <label className="rag-query-label">Что ищем?<input autoFocus value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Например: как мы восстанавливали подключение ZCode" /></label>
-        <div className="rag-filter-row"><fieldset><legend>Среды</legend>{(Object.keys(labels) as Harness[]).map((harness) => <label key={harness}><input type="checkbox" checked={selected.includes(harness)} onChange={() => toggleHarness(harness)} /> {labels[harness]}</label>)}</fieldset>
-          <label>С проекта<input value={project} onChange={(event) => setProject(event.target.value)} placeholder="Папка проекта" /></label>
-          <label>С даты<input type="date" value={from} onChange={(event) => setFrom(event.target.value)} /></label>
-          <label>По дату<input type="date" value={to} onChange={(event) => setTo(event.target.value)} /></label>
-          <button className="primary-button" disabled={busy || !query.trim()}>{busy ? searchStage === "semantic" ? "Ищем по смыслу…" : "Ищем в тексте…" : "Найти"}</button>
-        </div>
+  return <section className="rag-search-page" aria-label="Поиск">
+    <form className="rag-search-form" onSubmit={(event) => void search(event)}>
+        <div className="rag-query-row"><input aria-label="Поиск по чатам" autoFocus value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Найти слово или фразу в чатах…" /><button className="btn main" disabled={busy || !query.trim()}>{busy ? "Ищем…" : "Найти"}</button></div>
+        {settings && !settings.enabled && <p className="rag-semantic-muted">Поиск по смыслу выключен. Поиск по словам работает.</p>}
+        <details className="rag-filters"><summary>Фильтры</summary><div className="rag-filter-row"><fieldset><legend>Где искать</legend>{(Object.keys(labels) as Harness[]).map((harness) => <label key={harness}><input type="checkbox" checked={selected.includes(harness)} onChange={() => toggleHarness(harness)} /> {labels[harness]}</label>)}</fieldset>
+          <label className="field">Проект<input value={project} onChange={(event) => setProject(event.target.value)} placeholder="Любой проект" /></label>
+          <label className="field">С даты<input type="date" value={from} onChange={(event) => setFrom(event.target.value)} /></label>
+          <label className="field">По дату<input type="date" value={to} onChange={(event) => setTo(event.target.value)} /></label>
+        </div></details>
       </form>
-      {(busy || timings || searchEvidence) && <div className="rag-result-groups" aria-live="polite">
-        <section className="rag-result-group" aria-label="Точный поиск">
-          <button className="rag-result-fold" type="button" aria-expanded={exactExpanded} aria-controls="rag-exact-results" onClick={() => setExactExpanded((open) => !open)}><span>{exactExpanded ? "⌄" : "›"} Точный поиск · {exactResults.length}</span><small>{timings?.exactMs === undefined ? exactPending ? "Ищет…" : "—" : `${timings.exactMs} мс`}</small></button>
-          <div id="rag-exact-results" hidden={!exactExpanded} className="rag-results">
-            {exactPending ? <p className="rag-empty">Ищу совпадения в тексте…</p> : exactResults.length ? renderHits(exactResults) : searchEvidence?.exact ? <p className="rag-empty">Точных совпадений не найдено.</p> : null}
-          </div>
-        </section>
-        <section className="rag-result-group" aria-label="Семантический поиск">
-          <button className="rag-result-fold" type="button" aria-expanded={semanticExpanded} aria-controls="rag-semantic-results" onClick={() => setSemanticExpanded((open) => !open)}><span>{semanticExpanded ? "⌄" : "›"} Семантический RAG · {semanticResults.length}</span><small>{timings?.semanticMs === undefined ? semanticPending ? "Ищет…" : "—" : `${timings.semanticMs} мс`}</small></button>
-          <div id="rag-semantic-results" hidden={!semanticExpanded} className="rag-results">
-            {semanticPending ? <p className="rag-empty">{searchStage === "semantic" ? "Подбираю похожие по смыслу…" : "Начнётся после текстового поиска."}</p> : semanticResults.length ? renderHits(semanticResults) : searchEvidence?.semantic ? <p className="rag-empty">Семантических совпадений не найдено.</p> : null}
-          </div>
-        </section>
-      </div>}
-      {!timings && !busy && !searchEvidence && <p className="rag-empty">Введите запрос, чтобы отдельно найти совпадения в тексте и похожие темы.</p>}
-    </>}
+      {(busy || timings || searchEvidence) ? <div className="rag-results" aria-live="polite">{exactPending ? <p className="empty">Ищу совпадения в чатах…</p> : exactResults.length ? renderHits(exactResults) : searchEvidence?.exact ? <p className="empty">Ничего не найдено. Попробуйте другие слова.</p> : null}{semanticResults.length > 0 && <section><h2 className="section-title">Похожие по смыслу</h2>{renderHits(semanticResults)}</section>}</div> : <div className="rag-examples"><p>Попробуйте найти:</p>{["как исправили ошибку", "подключение ZCode", "последний запуск процесса"].map((example) => <button className="btn" key={example} onClick={() => setQuery(example)}>{example}</button>)}</div>}
     {error && <p className="rag-index-error" role="alert">{error}</p>}
-    <footer className="rag-search-footer">Векторная модель {settings?.model || "qwen3-embedding-fast-1024-v1"} · {settings?.dimensions || 1024} измерения · отдельная коллекция Qdrant.</footer>
+    {settings?.enabled && <details className="rag-search-footer"><summary>Подробности</summary><p>Поиск по смыслу включён.</p>{ragIndexNoticeRu(settings.run)?.text}{settings.run?.status === "error" && <p title={settings.run.error || ""}>Не удалось обновить поиск по смыслу. Поиск по словам работает.</p>}</details>}
   </section>;
 }
