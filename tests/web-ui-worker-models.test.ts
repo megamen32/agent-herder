@@ -108,6 +108,21 @@ test("failed save keeps the complete draft for retry", async () => {
   } finally { vi.useRealTimers(); }
 });
 
+test("one shared account limit can be set and cleared", () => {
+  const change = vi.fn();
+  const limit = { remainingPercent: 40, window: "session", accounts: { shared: { name: "pro", reported: true, options: [], weekLeft: 72 } } };
+  const editor = Editor({ models, change, limits: { A: limit, B: limit } });
+  const html = renderToStaticMarkup(editor);
+  expect(html.match(/Одновременно дел: shared/g)).toHaveLength(1);
+  expect(html).toContain("72 % на неделю");
+  const input = find(editor, "Одновременно дел: shared");
+  input.onChange({ target: { validity: { valid: true }, value: "2", valueAsNumber: 2 } });
+  expect(change.mock.lastCall?.[0].accountParallel).toEqual({ shared: 2 });
+  find(Editor({ models: change.mock.lastCall?.[0], change, limits: { A: limit } }), "Одновременно дел: shared")
+    .onChange({ target: { validity: { valid: true }, value: "" } });
+  expect(change.mock.lastCall?.[0].accountParallel).toEqual({});
+});
+
 test("approximate cost and account plan selection", () => {
   const limit = { remainingPercent: 405, window: "weekly", itemPercent: 0.001, estimated: true,
     accounts: { key: { reported: false, options: ["plus", "prolite", "pro"] } } };

@@ -157,19 +157,21 @@ fn task_json(channel: &Channel, topic: &str, task: &Task, now_ms: i64) -> Value 
 /// An open item with its size also says which models to give it to, where they
 /// can be started and in which folder.
 #[cfg(unix)]
-fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerModels, topic: &str, task: &Task) -> Value {
+fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerModels, topic: &str, task: &Task, slots: &hand_out::Slots) -> Value {
     if let Some(size) = task.size.filter(|_| task.goal.state.open()) {
         let names = worker_models::for_item(models, topic, size);
-        value["route"] = json!(worker_models::project_route(models, topic, &names));
+        let route = worker_models::project_route(models, topic, &names);
+        value["route"] = json!(route);
         value["models"] = json!(names);
         let folder = folders.find(models, topic, task.cwd.as_deref());
         value["folder"] = json!(folder);
         if value["standing"] == "free" {
             let enabled = models.projects.get(topic).is_none_or(|p| p.hand_out);
             let exists = folder.is_some_and(|path| std::path::Path::new(path).is_dir());
-            let routed = value["route"].as_array().is_some_and(|route| !route.is_empty());
-            if let Some(reason) = hand_out::reason(enabled, folder, exists, routed) {
+            if let Some(reason) = hand_out::reason(enabled, folder, exists, !route.is_empty()) {
                 value["notStarted"] = json!(reason);
+            } else if slots.first(&route).is_none() {
+                value["notStarted"] = json!("All accounts on this route are at their parallel limit. Waiting for a slot.");
             }
         }
     }
@@ -305,7 +307,8 @@ fn decode<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, Code> {
 }
 
 #[cfg(unix)]
-pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Result<Value, Code> {
+pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
+    jobs: Option<&crate::application::automation_jobs::JobRegistry>) -> Result<Value, Code> {
     let io = |_| "coordination_unavailable";
     match name {
         "goal_set" => {
@@ -383,7 +386,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     let _ = super::mailbox::bind_caller(store, &path, &me, &caller, true);
                 }
                 let task = if decided.task.size.is_some() && decided.task.goal.state.open() {
-                    with_models(&Default::default(), task, &worker_models::file::read(store).0, &topic, &decided.task)
+                    with_models(&Default::default(), task, &worker_models::file::read(store).0, &topic, &decided.task, &Default::default())
                 } else { task };
                 let hint = follow_hint(&decided.task).filter(|_| follows);
                 let wake = follows.then(|| store.read(&path).ok()).flatten().map(|channel| wake_json(&channel, &topic, &me));
@@ -445,9 +448,12 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     take_ms: watch.take_ms.unwrap_or(hand_out_member::TAKE_MS), quiet_ms: watch.quiet_ms.unwrap_or(hand_out_member::QUIET_MS) };
                 return Ok(json!({"watch": hand_out_member::step(channel.tasks.get(&key(&watch.id)), &letters, &given, ctx.now_ms)}));
             }
+            let (models, _) = worker_models::file::read(store);
+            let (models, limits) = if args.start.is_some() || !models.account_parallel.is_empty() {
+                super::worker_limits::for_start(store, models, ctx.now_ms / 1000)
+            } else { (models, Value::Null) };
+            let mut slots = hand_out::Slots::read(&models, limits, store, jobs, ctx.now_ms).map_err(io)?;
             if let Some(requested) = args.start {
-                let (models, _) = worker_models::file::read(store);
-                let models = super::worker_limits::for_start(store, models, ctx.now_ms / 1000);
                 let common = lessons::common(store);
                 let mut start = Vec::new();
                 for topic in &topics {
@@ -464,7 +470,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                             .filter(|path| std::path::Path::new(path).is_dir()).map(str::to_owned)
                     };
                     start.extend(hand_out::startable(resolve, &channel, topic, &models, parallel,
-                        ctx.now_ms, &ctx.new_id, args.follows_checks.unwrap_or(false), &common));
+                        ctx.now_ms, &ctx.new_id, args.follows_checks.unwrap_or(false), &common, &mut slots));
                 }
                 return Ok(json!({"start": start}));
             }
@@ -473,7 +479,6 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
             let mut tasks = Vec::new();
             let mut areas = Vec::new();
             let mut closed = 0;
-            let (models, _) = worker_models::file::read(store);
             for topic in &topics {
                 let path = store.topic_path(topic).ok_or("invalid_topic")?;
                 let channel = store.read(&path).map_err(io)?;
@@ -481,7 +486,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                 let items = shown_tasks(&channel, args.all);
                 closed += channel.goals.len() - shown.len() + channel.tasks.len() - items.len();
                 tasks.extend(items.into_iter().map(|task| {
-                    with_models(&folders, task_json(&channel, topic, task, ctx.now_ms), &models, topic, task)
+                    with_models(&folders, task_json(&channel, topic, task, ctx.now_ms), &models, topic, task, &slots)
                 }));
                 areas.extend(areas_json(topic, &channel));
                 goals.extend(shown.into_iter().map(|goal| goal_json(topic, goal)));

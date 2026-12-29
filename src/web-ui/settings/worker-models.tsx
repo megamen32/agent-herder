@@ -14,12 +14,14 @@ type Project = { account?: string; sizes: Lists; folder?: string; handOut?: bool
 type Place = { instance?: string; model?: string; members?: string[] };
 type Models = {
   accounts?: Record<string, Record<string, string>>;
+  accountParallel?: Record<string, number>;
   sizes: Lists; off?: string[]; parallel?: number; archiveAfterMinutes?: number;
   accountPlans?: Record<string, string>; planSizes?: Record<string, Record<string, number>>;
   projects: Record<string, Project>; places: Record<string, Place>;
   notes?: Record<string, string>;
 };
-type Limit = { remainingPercent: number; window: string; resetAt?: number; itemPercent?: number; estimated?: boolean; weekEstimated?: boolean; accounts?: Record<string, { name?: string; reported: boolean; options: string[] }> };
+type Account = { name?: string; reported: boolean; options: string[]; weekLeft?: number };
+type Limit = { remainingPercent: number; window: string; resetAt?: number; itemPercent?: number; estimated?: boolean; weekEstimated?: boolean; accounts?: Record<string, Account> };
 type Strength = { rank: number; of: number; effort?: string | null; ours?: string | null };
 type KnownProjects = Record<string, { folder?: string | null; openSized: number }>;
 type Props = { knownProjects?: KnownProjects; models: Models; limits: Record<string, Limit>; strength?: Record<string, Strength>; change: (next: Models) => void };
@@ -173,8 +175,34 @@ export function Editor(props: Props) {
   const { models, change, knownProjects = {} } = props;
   const { projects, places } = models;
   const all = { ...knownProjects, ...projects };
+  const accounts = new Map<string, Account | undefined>();
+  for (const limit of Object.values(props.limits)) {
+    for (const [id, account] of Object.entries(limit.accounts ?? {})) accounts.set(id, account);
+  }
+  for (const id of Object.keys(models.accountParallel ?? {})) if (!accounts.has(id)) accounts.set(id, undefined);
   return <>
     <Cards {...props} />
+    {accounts.size > 0 && <section className="card">
+      <h3>Аккаунты</h3>
+      {Array.from(accounts, ([id, account]) => {
+        const plan = account?.name || models.accountPlans?.[id];
+        return <div key={id} className="worker-line">
+          <strong>{id}</strong>
+          {plan && <span>Тариф: {plan}</span>}
+          {account?.weekLeft != null && <span>Осталось {Math.round(account.weekLeft)} % на неделю</span>}
+          <label>Одновременно дел <input type="number" min="1" step="1" placeholder="Без ограничения"
+            aria-label={`Одновременно дел: ${id}`} defaultValue={models.accountParallel?.[id] ?? ""}
+            onChange={event => {
+              const input = event.target;
+              if (!input.validity.valid) return;
+              const accountParallel = { ...models.accountParallel };
+              if (input.value) accountParallel[id] = input.valueAsNumber;
+              else delete accountParallel[id];
+              change({ ...models, accountParallel });
+            }} onBlur={event => { event.target.value = String(models.accountParallel?.[id] ?? ""); }} /></label>
+        </div>;
+      })}
+    </section>}
     <details className="card"><summary>Настройки проектов и архива</summary>
     <label>Убирать законченные чаты в архив: <select aria-label="Убирать законченные чаты в архив"
       value={models.archiveAfterMinutes ?? 0}

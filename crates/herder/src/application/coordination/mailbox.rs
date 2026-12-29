@@ -373,7 +373,13 @@ pub fn invite_key(store: &ChannelStore, ctx: &Context) -> Result<String, Code> {
 /// Runs one mailbox tool. A successful read, post or goal renews the caller's
 /// roles, best effort; a topic named by the call is the role's own topic.
 #[cfg(unix)]
-pub fn call(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context) -> Result<Value, Code> {
+pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Result<Value, Code> {
+    call_with_jobs(store, name, args, ctx, None)
+}
+
+#[cfg(unix)]
+pub fn call_with_jobs(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
+    jobs: Option<&crate::application::automation_jobs::JobRegistry>) -> Result<Value, Code> {
     let _ = mailbox_address::settle_topic(store, name, &mut args);
     let caller = args["me"].as_str().map(|me| super::mailbox_marks::without_code(me).trim().to_owned());
     let topic = args["topic"].as_str().map(str::to_owned);
@@ -551,7 +557,7 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context) ->
             let base = ctx.public_base.trim_end_matches('/');
             Ok(json!({"link": format!("{base}/mailbox/new?k={key}")}))
         }
-        "goal_set" | "goal_list" => super::goals::call(store, name, args, ctx),
+        "goal_set" | "goal_list" => super::goals::call(store, name, args, ctx, jobs),
         "project_memory_read" | "project_memory_write" => super::project_memory::call(store, name, args, ctx),
         _ => Err("unsupported"),
     }

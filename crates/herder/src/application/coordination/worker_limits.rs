@@ -213,6 +213,9 @@ fn pools(
             }
         }
         for (name, (used, w)) in windows {
+            if name == "weekly" {
+                accounts[id]["weekLeft"] = json!((100. - used).max(0.));
+            }
             let weight = settings
                 .plan_sizes
                 .get(&key)
@@ -364,35 +367,11 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
     result
 }
 
-pub(super) fn for_start(store: &ChannelStore, models: WorkerModels, now: i64) -> WorkerModels {
-    let root = store.root().to_owned();
-    let file = root.join(CACHE);
-    let cached = if inputs::fresh(&file, 900) {
-        inputs::load(&file)
-    } else {
-        Value::Null
-    };
-    let grouped = std::iter::once(&models.sizes)
-        .chain(models.projects.values().map(|p| &p.sizes))
-        .flat_map(|sizes| sizes.values())
-        .flatten()
-        .any(|level| matches!(level, super::worker_models::Level::Together(_)));
-    if grouped && !models.places.is_empty() && !inputs::fresh(&file, TTL) {
-        let draft = models.clone();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                snapshot(&root, &draft).await;
-            });
-        } else {
-            let _ = std::thread::Builder::new().spawn(move || {
-                if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    runtime.block_on(snapshot(&root, &draft));
-                }
-            });
-        }
-    }
-    ranked(models, &cached["limits"], now)
+pub(super) fn for_start(store: &ChannelStore, models: WorkerModels, now: i64) -> (WorkerModels, Value) {
+    let file = store.root().join(CACHE);
+    let mut cached = inputs::load(&file);
+    let limits = cached["limits"].take();
+    // Account identities outlive the quota measurements used to rank peers.
+    let models = if inputs::fresh(&file, 900) { ranked(models, &limits, now) } else { models };
+    (models, limits)
 }
