@@ -26,8 +26,8 @@ it("the reset fits in a word or two", () => {
 it("the panel stays on the screen", () => {
   const view = { width: 1000, height: 800 }, size = { width: 360, height: 400 };
   expect(peekPlace({ left: 10, top: 700, right: 200, bottom: 740 }, size, view, "right")).toEqual({ left: 208, top: 388 });
-  expect(peekPlace({ left: 900, top: 700, right: 930, bottom: 730 }, size, view, "top")).toEqual({ left: 570, top: 292 });
-  expect(peekPlace({ left: 20, top: 100, right: 50, bottom: 130 }, size, { width: 390, height: 800 }, "top")).toEqual({ left: 12, top: 138 });
+  expect(peekPlace({ left: 900, top: 700, right: 930, bottom: 730 }, size, view, "top")).toEqual({ left: 628, top: 292 });
+  expect(peekPlace({ left: 20, top: 100, right: 50, bottom: 130 }, size, { width: 390, height: 800 }, "top")).toEqual({ left: 18, top: 138 });
 });
 
 it("names every account with its windows, and says when one is unknown", () => {

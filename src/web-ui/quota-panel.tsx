@@ -202,7 +202,7 @@ export function peekPlace(anchor: Box, size: Size, view: Size, side: "right" | "
   const inside = (at: number, length: number, room: number) => Math.max(12, Math.min(at, room - length - 12));
   if (side === "right") return { left: inside(anchor.right + 8, size.width, view.width), top: inside(anchor.top, size.height, view.height) };
   const above = anchor.top - size.height - 8;
-  return { left: inside(anchor.right - size.width, size.width, view.width), top: above >= 12 ? above : inside(anchor.bottom + 8, size.height, view.height) };
+  return { left: inside(anchor.left, size.width, view.width), top: above >= 12 ? above : inside(anchor.bottom + 8, size.height, view.height) };
 }
 
 export function LimitPeekBody({ board, now = new Date() }: { board?: LimitBoard | null; now?: Date }) {
