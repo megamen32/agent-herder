@@ -1,24 +1,31 @@
-use super::{Place, WorkerModels};
+use super::{Place, Task, WorkerModels};
+use crate::workflows::JournalValue;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub(in crate::application::coordination) struct Slots {
     limits: Value,
     left: BTreeMap<String, usize>,
+    /// Topic and key of the items whose worker has answered: only the checks of the PR are awaited.
+    answered: BTreeSet<(String, String)>,
+}
+
+/// The last ask of an item in the live runs.
+#[derive(Debug, Default, PartialEq)]
+struct Ask<'a> {
+    at: u64,
+    model: Option<&'a str>,
+    answered: bool,
 }
 
 // A retry can leave several dispatches for the same item, even across models.
 fn current<'a>(
     runs: impl Iterator<Item = &'a Value>,
-) -> BTreeMap<(&'a str, &'a str), (u64, Option<&'a str>)> {
+) -> BTreeMap<(&'a str, &'a str), Ask<'a>> {
     let mut items = BTreeMap::new();
     for run in runs {
-        for row in run["dispatch"]
-            .as_object()
-            .into_iter()
-            .flat_map(|rows| rows.values())
-        {
+        for (key, row) in run["dispatch"].as_object().into_iter().flatten() {
             let item = &row["hand_out_item"];
             let (Some(topic), Some(id)) = (item[0].as_str(), item[1].as_str()) else {
                 continue;
@@ -27,13 +34,24 @@ fn current<'a>(
                 .as_u64()
                 .or_else(|| row["started_at"].as_u64())
                 .unwrap_or_default();
-            let entry = items.entry((topic, id)).or_insert((0, None));
-            if at >= entry.0 {
-                *entry = (at, row["model"].as_str());
+            let entry = items.entry((topic, id)).or_insert_with(Ask::default);
+            if at >= entry.at {
+                // A failed ask is not an answer: the run still decides who goes on.
+                let answered = serde_json::from_value::<JournalValue>(run["journal"][key].clone()).is_ok_and(|v| v.is_ok());
+                *entry = Ask { at, model: row["model"].as_str(), answered };
             }
         }
     }
     items
+}
+
+fn key(id: &str) -> String {
+    id.trim().to_lowercase()
+}
+
+fn answered(asks: &BTreeMap<(&str, &str), Ask>) -> BTreeSet<(String, String)> {
+    let done = asks.iter().filter(|(_, ask)| ask.answered);
+    done.map(|((topic, id), _)| ((*topic).to_owned(), key(id))).collect()
 }
 
 fn keys<'a>(limits: &'a Value, model: Option<&str>) -> impl Iterator<Item = &'a String> {
@@ -50,7 +68,17 @@ impl Slots {
             .iter()
             .map(|(id, n)| (id.clone(), n.get()))
             .collect();
-        Self { limits, left }
+        Self { limits, left, answered: BTreeSet::new() }
+    }
+
+    /// Whether an item in work only waits for the checks of its PR and so takes no place.
+    pub(super) fn only_waits(&self, topic: &str, task: &Task) -> bool {
+        self.answered.contains(&(topic.to_owned(), key(&task.id)))
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_runs<'a>(runs: impl Iterator<Item = &'a Value>) -> Self {
+        Self { answered: answered(&current(runs)), ..Self::default() }
     }
 
     #[cfg(unix)]
@@ -62,16 +90,26 @@ impl Slots {
         now: i64,
     ) -> std::io::Result<Self> {
         let mut slots = Self::new(models, limits);
-        let Some(jobs) = jobs.filter(|_| !slots.left.is_empty()) else {
+        let Some(jobs) = jobs else {
             return Ok(slots);
         };
-        let live = jobs.live()?;
+        let live = match jobs.live() {
+            Ok(live) => live,
+            // Without a number per account an unread run only means that its items count as at work.
+            Err(_) if slots.left.is_empty() => return Ok(slots),
+            Err(error) => return Err(error),
+        };
         let runs = live
             .iter()
             .filter(|job| job.kind == "workflow" && !job.state.terminal())
             .filter_map(|job| job.result.as_ref());
+        let asks = current(runs);
+        slots.answered = answered(&asks);
+        if slots.left.is_empty() {
+            return Ok(slots);
+        }
         let mut channels = BTreeMap::new();
-        for ((topic, id), (_, model)) in current(runs) {
+        for ((topic, id), ask) in asks.into_iter().filter(|(_, ask)| !ask.answered) {
             let Some(path) = store.topic_path(topic) else {
                 continue;
             };
@@ -81,14 +119,14 @@ impl Slots {
                     entry.insert(store.read(&path)?)
                 }
             };
-            if let Some(task) = channel.tasks.get(&id.trim().to_lowercase())
+            if let Some(task) = channel.tasks.get(&key(id))
                 && task.assignee.as_deref().is_some_and(super::is_hands)
                 && matches!(
                     super::standing(channel, task, now),
                     super::Standing::Held | super::Standing::Asked
                 )
             {
-                slots.charge(model);
+                slots.charge(ask.model);
             }
         }
         Ok(slots)
@@ -142,8 +180,8 @@ mod tests {
             "p/b":{"accounts":{"shared":{}}},"p-herder-side/a":{"accounts":{"second":{}}},
             "q/c":{"accounts":{"second":{}}}}),
         );
-        for (_, model) in current(std::iter::once(&run)).into_values() {
-            slots.charge(model);
+        for ask in current(std::iter::once(&run)).into_values() {
+            slots.charge(ask.model);
         }
         for (route, wanted) in [
             (vec!["p/a", "p/b"], None),
@@ -159,6 +197,28 @@ mod tests {
         }
         slots.take(&places(&["@dot", "q/c"]));
         assert_eq!(slots.fitting(places(&["@dot", "q/c"])), None);
+    }
+
+    #[test]
+    fn an_answered_ask_is_told_from_one_still_at_work() {
+        let ok = json!({"ok": true, "value": {"outcome": "done"}});
+        let failed = json!({"ok": false, "error": "quota"});
+        for (name, journal, second, wanted) in [
+            ("just asked", json!({}), false, false),
+            ("answered", json!({"one": ok}), false, true),
+            ("the ask failed", json!({"one": failed}), false, false),
+            ("a repair runs", json!({"one": ok}), true, false),
+            ("the repair is answered", json!({"one": ok, "two": ok}), true, true),
+        ] {
+            let mut run = json!({"journal": journal, "dispatch": {
+                "one": {"hand_out_item": ["a", "One"], "model": "p/a", "dispatched_at": 2, "awaiting_receipt": false}}});
+            if second {
+                run["dispatch"]["two"] = json!({"hand_out_item": ["a", "One"], "model": "p/a", "started_at": 5});
+            }
+            let asks = current(std::iter::once(&run));
+            assert_eq!(asks[&("a", "One")].answered, wanted, "{name}");
+            assert_eq!(answered(&asks).contains(&("a".into(), "one".into())), wanted, "{name}");
+        }
     }
 
     fn places(names: &[&str]) -> Vec<Place> {

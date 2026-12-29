@@ -112,7 +112,7 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
     let members: Vec<&String> = models.places.values().flat_map(|place| &place.members).collect();
     let ours = |task: &&Task| task.assignee.as_deref().is_some_and(|who| is_hands(who) || members.iter().any(|m| *m == who));
     let working = |task: &&Task| matches!(standing(channel, task, now_ms), Standing::Held | Standing::Asked);
-    let busy = channel.tasks.values().filter(working).filter(ours).count();
+    let busy = channel.tasks.values().filter(working).filter(ours).filter(|task| !slots.only_waits(topic, task)).count();
     let (chains, gains) = (chains(channel), gains(channel));
     let mut free: Vec<(&String, &Task)> = channel.tasks.iter().filter(|(_, task)| of(Standing::Free)(task)).collect();
     free.sort_by_key(|(key, _)| (gains.get(*key).copied(), Reverse(chains.get(*key).copied())));
@@ -324,6 +324,18 @@ mod tests {
         let busy = file + &item("run", r#","size":"S","state":"active","assignee":"herder-hands-r0""#);
         assert_eq!(ids(&busy, "p", 2), ["first"]);
         assert!(ids(&busy, "p", 1).is_empty());
+    }
+
+    #[test]
+    fn an_item_that_only_waits_for_its_checks_leaves_its_place_to_the_next() {
+        let file = item("next", r#","size":"S""#) + &item("run", r#","size":"S","state":"active","assignee":"herder-hands-r0""#);
+        let answer = json!({"ok": true, "value": {"outcome": "done"}});
+        for (journal, wanted) in [(json!({"ask": answer}), 1), (json!({}), 0)] {
+            let run = json!({"journal": journal, "dispatch": {"ask": {"hand_out_item": ["p", "run"], "dispatched_at": 1}}});
+            let mut slots = Slots::with_runs(std::iter::once(&run));
+            let starts = startable(configured, &fold(&file), "p", &models(), 1, 0, "r1", false, &[], &mut slots);
+            assert_eq!(starts.len(), wanted, "{run}");
+        }
     }
 
     #[test]
