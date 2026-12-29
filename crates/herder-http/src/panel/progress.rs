@@ -1,6 +1,7 @@
 //! `/api/progress`: the tool calls of the progress board for the signed-in owner. The board is
 //! the same page that chats open with `progress_show`, so its calls go through the same MCP
-//! service. Reading is a GET; the only thing it can change is the owner's answer to a question.
+//! service. Reading is a GET; it can change only the owner's answer to a question or the
+//! owner's own word to a branch of the plan, both written as `me: "owner"`.
 use super::{Error, error, workflow_owner};
 use axum::{
     Json, Router,
@@ -27,12 +28,15 @@ struct Read {
     arguments: String,
 }
 
-/// What the owner chose; the name of the one who answers is not taken from the page.
+/// What the owner chose or said; the name of the one who answers is not taken from the page.
 #[derive(Deserialize)]
 struct Answer {
     topic: String,
     id: String,
-    choice: Value,
+    #[serde(default)]
+    choice: Option<Value>,
+    #[serde(default)]
+    say: Option<String>,
 }
 
 /// The tool call of a read, if the board may make it.
@@ -42,8 +46,14 @@ fn read_call(read: &Read) -> Option<(String, Value)> {
     (known && arguments.is_object()).then(|| (read.tool.clone(), arguments))
 }
 
-fn answer_call(answer: Answer) -> (String, Value) {
-    ("goal_set".into(), json!({"topic":answer.topic,"me":"owner","id":answer.id,"choice":answer.choice}))
+/// Exactly one of the two; anything else the page sends is dropped.
+fn answer_call(answer: Answer) -> Option<(String, Value)> {
+    let said = match (answer.choice, answer.say) {
+        (Some(choice), None) => ("choice", choice),
+        (None, Some(say)) => ("say", Value::String(say)),
+        _ => return None,
+    };
+    Some(("goal_set".into(), json!({"topic":answer.topic,"me":"owner","id":answer.id,said.0:said.1})))
 }
 
 /// A refusal of the tool stays an answer: it names the owners to ask instead.
@@ -84,7 +94,10 @@ pub fn routes<S: ServerHandler + 'static>(
         let request = read_call(&read).ok_or_else(|| error(StatusCode::BAD_REQUEST, "progress_call_unknown"))?;
         call(mcp, headers, request).await
     })
-    .post(move |headers: HeaderMap, Json(answer): Json<Answer>| call(answering, headers, answer_call(answer)));
+    .post(move |headers: HeaderMap, Json(answer): Json<Answer>| async move {
+        let request = answer_call(answer).ok_or_else(|| error(StatusCode::BAD_REQUEST, "progress_answer_unknown"))?;
+        call(answering, headers, request).await
+    });
     let routes = Router::new().route("/api/progress", route);
     match sso {
         Some(oauth) => routes.route_layer(middleware::from_fn_with_state(oauth, workflow_owner)),
@@ -104,8 +117,17 @@ mod tests {
         for (tool, arguments) in [("goal_set", "{}"), ("session_stop", "{}"), ("goal_list", "[]"), ("goal_list", "{")] {
             assert_eq!(read(tool, arguments), None, "{tool} {arguments}");
         }
-        let answer = serde_json::from_value(json!({"topic":"t","id":"i","me":"x","state":"done","choice":{"answer":"Да"}})).unwrap();
-        assert_eq!(answer_call(answer).1, json!({"topic":"t","me":"owner","id":"i","choice":{"answer":"Да"}}));
+        let answer = |body: Value| answer_call(serde_json::from_value(body).unwrap()).map(|(_, arguments)| arguments);
+        assert_eq!(
+            answer(json!({"topic":"t","id":"i","me":"x","state":"done","choice":{"answer":"Да"}})),
+            Some(json!({"topic":"t","me":"owner","id":"i","choice":{"answer":"Да"}}))
+        );
+        assert_eq!(
+            answer(json!({"topic":"t","id":"g","me":"x","note":"mine","say":"Важнее"})),
+            Some(json!({"topic":"t","me":"owner","id":"g","say":"Важнее"}))
+        );
+        assert_eq!(answer(json!({"topic":"t","id":"g"})), None);
+        assert_eq!(answer(json!({"topic":"t","id":"g","say":"a","choice":{"answer":"b"}})), None);
     }
 
     #[test]
