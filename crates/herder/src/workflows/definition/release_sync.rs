@@ -25,6 +25,7 @@ const RELEASE_WORKFLOWS: &[(&str, &str)] = &[
     ("limit-handover", include_str!("../../../workflows/limit-handover.ts")),
     ("merge-green", include_str!("../../../workflows/merge-green.ts")),
     ("nightly-live-path", include_str!("../../../workflows/nightly-live-path.ts")),
+    ("np-repair", include_str!("../../../workflows/np-repair.ts")),
     ("worktree-sweep", include_str!("../../../workflows/worktree-sweep.ts")),
 ];
 

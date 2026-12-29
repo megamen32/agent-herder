@@ -75,19 +75,22 @@ fn parent_exit_waits_for_background_and_setsid_descendants() {
     #[cfg(target_os = "linux")]
     let request = f.request(
         "descendants",
-        "setsid /bin/sh -c 'sleep 0.5; printf complete > descendant' & exit 0",
+        "setsid /bin/sh -c 'n=0; while [ ! -e seen-live ] && [ $n -lt 400 ]; do sleep 0.05; n=$((n+1)); done; printf complete > descendant' & exit 0",
     );
     #[cfg(target_os = "macos")]
     let request = {
         let mut r = f.request("descendants", "true");
         r.argv = vec!["/usr/bin/python3".into(), "-c".into(),
-            "import os,time,pathlib; p=os.fork();\nif p==0:\n os.setsid(); time.sleep(.5); pathlib.Path('descendant').write_text('complete'); os._exit(0)\nos._exit(0)".into()];
+            "import os,time,pathlib; p=os.fork();\nif p==0:\n os.setsid(); end=time.monotonic()+20\n while not os.path.exists('seen-live') and time.monotonic()<end: time.sleep(.05)\n pathlib.Path('descendant').write_text('complete'); os._exit(0)\nos._exit(0)".into()];
         r
     };
     let r = f.start(request);
     let reference = r.record.execution_ref;
+    // The descendant stays until this test has seen it: a fixed sleep was over
+    // before the first look on a slow macOS runner.
     let live = f.until(&reference, |s| s.confirmed_live);
     assert!(live.record.receipt.is_none());
+    fs::write(f.root.join("seen-live"), "").unwrap();
     let finished = f.until(&reference, |s| s.record.receipt.is_some());
     assert_eq!(
         fs::read_to_string(f.root.join("descendant")).unwrap(),
