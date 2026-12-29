@@ -75,12 +75,16 @@ struct Fixture {
     profile: PathBuf,
     session_ref: Option<String>,
     harness: String,
+    native_id: String,
 }
 impl Fixture {
     fn new(harness: &str) -> Self {
         Self::with_registration(harness, true)
     }
     fn with_registration(harness: &str, register: bool) -> Self {
+        Self::with_native(harness,register,NATIVE)
+    }
+    fn with_native(harness:&str,register:bool,native:&str)->Self {
         // Trusted-launch profiles reject replaceable /tmp ancestors. This is a
         // fresh test-owned directory under the current HOME, not native data.
         let parent = fs::canonicalize(std::env::var_os("HOME").unwrap()).unwrap();
@@ -138,7 +142,7 @@ impl Fixture {
                     harness: harness.into(),
                 },
                 RegistrationRequest {
-                    native_session_id: NATIVE,
+                    native_session_id: native,
                     workspace: None,
                     request_key: "synthetic-registration",
                     now: "2026-01-01T00:00:00Z",
@@ -157,7 +161,7 @@ impl Fixture {
                 &source,
                 &format!(
                     "{}\n{}\n",
-                    json!({"type":"session_meta","payload":{"id":NATIVE,"title":"synthetic","cwd":project}}),
+                    json!({"type":"session_meta","payload":{"id":native,"title":"synthetic","cwd":project}}),
                     json!({"type":"response_item","timestamp":"2026-01-01T00:00:00Z","payload":{"type":"message","id":"m","role":"user","content":[{"text":TEXT}]}})
                 ),
             );
@@ -170,7 +174,7 @@ impl Fixture {
             metadata
                 .execute(
                     "INSERT INTO threads VALUES(?1,?2,?3)",
-                    rusqlite::params![NATIVE, source.to_str().unwrap(), project.to_str().unwrap()],
+                    rusqlite::params![native, source.to_str().unwrap(), project.to_str().unwrap()],
                 )
                 .unwrap();
         } else {
@@ -178,7 +182,7 @@ impl Fixture {
             conn.execute_batch("CREATE TABLE session(id TEXT,title TEXT,directory TEXT);CREATE TABLE message(id TEXT,session_id TEXT,data TEXT,time_created INT,time_updated INT);CREATE TABLE part(id TEXT,session_id TEXT,message_id TEXT,data TEXT,time_created INT);").unwrap();
             conn.execute(
                 "INSERT INTO session VALUES(?1,'synthetic',?2)",
-                rusqlite::params![NATIVE, project.to_str().unwrap()],
+                rusqlite::params![native, project.to_str().unwrap()],
             )
             .unwrap();
             conn.execute(
@@ -188,12 +192,12 @@ impl Fixture {
             .unwrap();
             conn.execute(
                 "INSERT INTO message VALUES('m',?1,'{\"role\":\"user\"}',1,1)",
-                [NATIVE],
+                [native],
             )
             .unwrap();
             conn.execute(
                 "INSERT INTO part VALUES('p',?1,'m',?2,1)",
-                rusqlite::params![NATIVE, json!({"type":"text","text":TEXT}).to_string()],
+                rusqlite::params![native, json!({"type":"text","text":TEXT}).to_string()],
             )
             .unwrap();
         }
@@ -214,6 +218,7 @@ impl Fixture {
             profile,
             session_ref,
             harness: harness.into(),
+            native_id: native.into(),
         }
     }
     fn cli_for(&self, profile: &Path, harness: &str, source: &str) -> Command {
@@ -242,7 +247,7 @@ impl Fixture {
         command
     }
     fn cli(&self) -> Command {
-        self.cli_for(&self.profile, &self.harness, NATIVE)
+        self.cli_for(&self.profile, &self.harness, &self.native_id)
     }
     fn revoke_registration_proof(&self) {
         let opened = scoped_profile::open_owner(&self.profile).unwrap();
@@ -267,6 +272,7 @@ fn synthetic_index_child() {
     if !matches!(std::env::var("RAG_SYNTHETIC_INDEX_CHILD").as_deref(), Ok("1")) {
         return;
     }
+    if std::env::var_os("RAG_SYNTHETIC_READER_COUNTS").is_some() { reader_counts::child(); }
     use herder::rag::{VectorIndex, background::{Budget, Limiter}, indexing, scope::IndexScope, source};
     let result = (|| -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         let home = PathBuf::from(std::env::var_os("HOME").ok_or("missing fixture HOME")?);
@@ -678,3 +684,6 @@ fn ambiguous_http_acknowledgment_and_count_never_replay() {
 
 #[path = "support/rag_qwen_incremental.rs"]
 mod incremental;
+
+#[path = "support/rag_qwen_reader_counts.rs"]
+mod reader_counts;
