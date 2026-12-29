@@ -1,4 +1,4 @@
-//! One authorized transcript reader for the RAG worker and operator CLI.
+//! One authorized transcript reader for the RAG worker and synthetic tests.
 //! Only a current opaque SourcePermit may select a native source. The reader
 //! validates metadata before body reads and preserves native message identity.
 use super::{indexing::Message, scope::SourcePermit};
@@ -35,19 +35,17 @@ pub fn read(permit: &SourcePermit) -> Result<Transcript, Error> {
     Ok(transcript)
 }
 
-fn codex(permit: &SourcePermit) -> Result<Transcript, Error> {
-    let file = permit.open_file()?;
-    let before = file.metadata()?;
-    let fallback = file
-        .metadata()?
-        .modified()?
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_millis() as i64;
-    // Do not read ahead into messages before the first metadata row is validated.
-    let mut initial = BufReader::with_capacity(1, file);
-    let mut header = String::new();
-    initial.read_line(&mut header)?;
-    let first: Value = serde_json::from_str(&header)?;
+/// Real native time when present. File mtime is a mutable observation, not
+/// the time of a message: using it as a fallback invalidates all earlier
+/// point fingerprints on a normal append.
+fn native_timestamp(value: &Value) -> Option<i64> {
+    value["timestamp"]
+        .as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|value| value.timestamp_millis())
+}
+
+fn codex_header(first: &Value) -> Result<(Transcript, Option<i64>), Error> {
     if first["type"] != "session_meta" {
         return Err("missing initial session metadata".into());
     }
@@ -62,15 +60,22 @@ fn codex(permit: &SourcePermit) -> Result<Transcript, Error> {
     {
         return Err("RAG source identity mismatch".into());
     }
-    permit.verify_metadata(id, cwd)?;
-    let mut t = Transcript {
+    // This metadata is part of immutable point identity. A later first user
+    // message must not rename already committed points. Public lexical titles
+    // are separate. Old checkpoints with the former fallback may therefore
+    // require reconciliation; never rewrite their proven payload.
+    let title = p["title"].as_str().filter(|title| !title.is_empty()).unwrap_or(id);
+    let fallback = native_timestamp(first).or_else(|| native_timestamp(p));
+    Ok((Transcript {
         id: id.into(),
-        title: p["title"].as_str().unwrap_or("").into(),
+        title: title.into(),
         cwd: cwd.into(),
         messages: vec![],
-    };
-    let mut body = BufReader::new(initial.into_inner());
-    for line in (&mut body).lines() {
+    }, fallback))
+}
+
+fn codex_messages(body: impl BufRead, t: &mut Transcript, fallback: Option<i64>) -> Result<(), Error> {
+    for line in body.lines() {
         let Ok(r) = serde_json::from_str::<Value>(&line?) else {
             continue;
         };
@@ -93,26 +98,31 @@ fn codex(permit: &SourcePermit) -> Result<Transcript, Error> {
             if text.is_empty() {
                 continue;
             }
-            if t.title.is_empty() && role == "user" {
-                t.title = super::scrub(&text)
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(88)
-                    .collect();
-            }
             t.messages.push(Message {
                 id: format!("line-{}", t.messages.len()),
                 role: role.into(),
                 text,
-                timestamp_ms: r["timestamp"]
-                    .as_str()
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .map_or(fallback, |v| v.timestamp_millis()),
+                timestamp_ms: native_timestamp(&r)
+                    .or(fallback)
+                    .ok_or("RAG source timestamp unavailable")?,
             });
         }
     }
+    Ok(())
+}
+
+fn codex(permit: &SourcePermit) -> Result<Transcript, Error> {
+    let file = permit.open_file()?;
+    let before = file.metadata()?;
+    // Do not read ahead into messages before the first metadata row is validated.
+    let mut initial = BufReader::with_capacity(1, file);
+    let mut header = String::new();
+    initial.read_line(&mut header)?;
+    let first: Value = serde_json::from_str(&header)?;
+    let (mut t, fallback) = codex_header(&first)?;
+    permit.verify_metadata(&t.id, &t.cwd)?;
+    let mut body = BufReader::new(initial.into_inner());
+    codex_messages(&mut body, &mut t, fallback)?;
     permit.recheck_file()?;
     let after = body.get_ref().metadata()?;
     if before.len() != after.len()
@@ -123,9 +133,6 @@ fn codex(permit: &SourcePermit) -> Result<Transcript, Error> {
     }
     if t.id.is_empty() {
         return Err("missing session metadata".into());
-    }
-    if t.title.is_empty() {
-        t.title = t.id.clone();
     }
     Ok(t)
 }
@@ -205,6 +212,53 @@ fn sqlite_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parsed_codex(header: &Value, rows: &[Value]) -> Result<Transcript, Error> {
+        let (mut transcript, fallback) = codex_header(header)?;
+        let body = rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        codex_messages(std::io::Cursor::new(body.as_bytes()), &mut transcript, fallback)?;
+        Ok(transcript)
+    }
+
+    #[test]
+    fn codex_append_keeps_old_timestamp_and_title_when_first_user_arrives() {
+        let first = serde_json::json!({"type":"session_meta","timestamp":"2026-01-01T00:00:00Z",
+            "payload":{"id":"fixture","cwd":"/synthetic/project"}});
+        let old = serde_json::json!({"type":"response_item","payload":{"type":"message",
+            "role":"assistant","content":[{"text":"Synthetic initial assistant message."}]}});
+        let appended = serde_json::json!({"type":"response_item","timestamp":"2026-01-01T00:01:00Z",
+            "payload":{"type":"message","role":"user","content":[{"text":"Later synthetic first user message."}]}});
+        let before = parsed_codex(&first, std::slice::from_ref(&old)).unwrap();
+        let after = parsed_codex(&first, &[old, appended]).unwrap();
+        assert_eq!((before.title.as_str(), after.title.as_str()), ("fixture", "fixture"));
+        let identity = |message: &Message| (message.id.clone(), message.role.clone(),
+            message.text.clone(), message.timestamp_ms);
+        assert_eq!(identity(&before.messages[0]), identity(&after.messages[0]));
+        assert_eq!(after.messages[0].id, "line-0");
+        assert_eq!(after.messages[0].timestamp_ms, 1767225600000);
+        assert_eq!(after.messages[1].id, "line-1");
+        assert_eq!(after.messages[1].timestamp_ms, 1767225660000);
+    }
+
+    #[test]
+    fn codex_preserves_valid_native_title_and_timestamp_without_header_time() {
+        let header = serde_json::json!({"type":"session_meta","payload":{"id":"fixture","title":"Native title",
+            "cwd":"/synthetic/project"}});
+        let row = serde_json::json!({"type":"response_item","timestamp":"2026-01-01T00:02:00Z",
+            "payload":{"type":"message","role":"user","content":[{"text":"Synthetic body"}]}});
+        let output = parsed_codex(&header, std::slice::from_ref(&row)).unwrap();
+        assert_eq!(output.title, "Native title");
+        assert_eq!(output.messages[0].timestamp_ms, 1767225720000);
+        let malformed = serde_json::json!({"type":"response_item","timestamp":"invalid",
+            "payload":{"type":"message","role":"assistant","content":[{"text":"Synthetic unknown time"}]}});
+        assert_eq!(parsed_codex(&header, &[row, malformed.clone()]).err().unwrap().to_string(),
+            "RAG source timestamp unavailable");
+        let header_payload_time = serde_json::json!({"type":"session_meta","timestamp":"invalid",
+            "payload":{"id":"fixture","title":"Native title","cwd":"/synthetic/project",
+                "timestamp":"2026-01-01T00:00:00Z"}});
+        assert_eq!(parsed_codex(&header_payload_time, &[malformed]).unwrap().messages[0].timestamp_ms,
+            1767225600000);
+    }
 
     #[test]
     fn sqlite_denial_precedes_any_message_query() {
