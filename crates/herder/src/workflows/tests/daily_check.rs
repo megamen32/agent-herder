@@ -25,7 +25,7 @@ fn morning(at: i64, tasks: &Value, refused: bool) -> (Value, Value, String) {
 fn morning_with_archive(at: i64, tasks: &Value, refused: bool, archive: &Value) -> (Value, Value, String) {
     let source = compile_workflow(include_str!("../../../workflows/daily-check.ts")).unwrap();
     let (mut journal, mut letter, mut saved) = (Journal::new(), Value::Null, String::new());
-    for _ in 0..60 {
+    for _ in 0..90 {
         let calls = match run_step(&source, &journal, &json!({})) {
             StepResult::Completed(value) => return (value, letter, saved),
             StepResult::Suspended(calls) => calls,
@@ -83,6 +83,15 @@ fn morning_with_archive(at: i64, tasks: &Value, refused: bool, archive: &Value) 
                     json!({"jobCosts":{"weekCosts":[1,2,12],"yesterday":[{"title":"buttons","apiUsd":12,"models":{"opus":{"calls":40,"apiUsd":10,"averageOutputTokens":100},"minimax":{"calls":20,"apiUsd":2}}}]}})
                 }
                 ("herder", Some("workflow_list")) => json!({"workflows": [{"name": "daily-check"}, {"name": "hand-out"}]}),
+                // The nightly cron runs away from home: home holds an old trial, codex-local the fresh pass.
+                ("herder", Some("discover_instances")) => json!({"instances": [
+                    {"instance_ref": "opencode-noticeplace-local"}, {"instance_ref": "codex-local"}]}),
+                ("herder", Some("workflow_runs")) if call.args["args"]["name"] == "nightly-live-path" => json!({"runs": [
+                    if call.args["args"]["instance_ref"] == "codex-local" {
+                        json!({"state": "completed", "updated_at_ms": at, "result": {"check": {"kind": "ok"}}})
+                    } else {
+                        json!({"state": "completed", "updated_at_ms": at - 2 * DAY, "result": {"check": {"kind": "ok"}}})
+                    }]}),
                 ("herder", Some("search_sessions")) if refused => {
                     journal.insert(call.key.clone(), JournalValue::Err { ok: false, error: "refused: source_unavailable".into(), rev: 0, issued_rev: 0 });
                     continue;
