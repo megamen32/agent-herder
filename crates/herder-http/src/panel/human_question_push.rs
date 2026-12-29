@@ -6,7 +6,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, params};
 use serde::Deserialize;
 use serde_json::{Value,json};
-use std::{fs, path::{Path,PathBuf}, sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}, time::{Duration,SystemTime,UNIX_EPOCH}};
+use std::{fs, path::{Path,PathBuf}, sync::{Arc,Mutex}, time::{Duration,SystemTime,UNIX_EPOCH}};
 use web_push_native::{WebPushBuilder,p256::PublicKey,jwt_simple::algorithms::{ES256KeyPair,ECDSAP256KeyPairLike,ECDSAP256PublicKeyLike}};
 
 const MAX_DEVICES: i64 = 16;
@@ -15,7 +15,11 @@ const RETRY_SECONDS: i64 = 60;
 const HISTORY_SECONDS: i64 = 30*24*60*60;
 
 mod message;
+mod decide;
 use message::{push_message,valid_question};
+use decide::{Decision,Memory,Read,decide,silent};
+/// Safety net above the per-source limit inside the snapshot.
+const LOOK_SECONDS: u64 = 30;
 
 #[derive(Clone,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -89,7 +93,9 @@ impl Store {
             PRIMARY KEY(owner,endpoint,question_id),
             FOREIGN KEY(owner,endpoint) REFERENCES question_push_subscriptions(owner,endpoint) ON DELETE CASCADE);
           CREATE TABLE IF NOT EXISTS question_push_since(endpoint TEXT PRIMARY KEY REFERENCES question_push_subscriptions(endpoint) ON DELETE CASCADE,since INTEGER NOT NULL);
-          CREATE TABLE IF NOT EXISTS question_push_seen(owner TEXT NOT NULL,question_id TEXT NOT NULL,first_seen INTEGER NOT NULL,PRIMARY KEY(owner,question_id));")?;
+          CREATE TABLE IF NOT EXISTS question_push_seen(owner TEXT NOT NULL,question_id TEXT NOT NULL,first_seen INTEGER NOT NULL,PRIMARY KEY(owner,question_id));
+          CREATE TABLE IF NOT EXISTS question_push_baseline(owner TEXT NOT NULL,source TEXT NOT NULL,taken INTEGER NOT NULL,PRIMARY KEY(owner,source));
+          CREATE TABLE IF NOT EXISTS question_push_failing(owner TEXT NOT NULL,source TEXT NOT NULL,since INTEGER NOT NULL,PRIMARY KEY(owner,source));")?;
         Ok(Self(db))
     }
     fn save(&mut self,owner:&str,key_id:&str,sub:&Subscription,time:i64)->rusqlite::Result<Save>{
@@ -131,13 +137,51 @@ impl Store {
           WHERE accepted=0 AND last_attempt<=?5",params![owner,endpoint,id,time,time.saturating_sub(RETRY_SECONDS)])?;
         Ok(n==1)
     }
-    /// Record the first sighting of each pending question. `time` 0 marks the
-    /// baseline after a start: those questions were already waiting and never ring.
+    /// Record the first sighting of each pending question. `time` 0 marks a
+    /// question already waiting when its source took the baseline: never rings.
+    #[cfg(test)]
     fn observe(&self,owner:&str,ids:&[String],time:i64)->rusqlite::Result<()>{
         for id in ids{
             self.0.execute("INSERT OR IGNORE INTO question_push_seen VALUES(?1,?2,?3)",params![owner,id,time])?;
         }
         Ok(())
+    }
+    fn failing(&self,owner:&str)->rusqlite::Result<std::collections::BTreeMap<String,i64>>{
+        let mut stmt=self.0.prepare("SELECT source,since FROM question_push_failing WHERE owner=?1")?;
+        let rows=stmt.query_map(params![owner],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        rows.collect()
+    }
+    fn memory(&self,owner:&str)->rusqlite::Result<Memory>{
+        let mut stmt=self.0.prepare("SELECT source FROM question_push_baseline WHERE owner=?1")?;
+        let baselines=stmt.query_map(params![owner],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(Memory{baselines,failing:self.failing(owner)?})
+    }
+    /// Baselines are kept across restarts: taken once per source, never again
+    /// while a device stays subscribed.
+    fn apply(&self,owner:&str,decision:&Decision,time:i64)->rusqlite::Result<()>{
+        let tx=self.0.unchecked_transaction()?;
+        for source in &decision.baselines{
+            tx.execute("INSERT OR IGNORE INTO question_push_baseline VALUES(?1,?2,?3)",params![owner,source,time])?;
+        }
+        for (id,first_seen) in &decision.sightings{
+            tx.execute("INSERT OR IGNORE INTO question_push_seen VALUES(?1,?2,?3)",params![owner,id,first_seen])?;
+        }
+        tx.execute("DELETE FROM question_push_failing WHERE owner=?1",params![owner])?;
+        for (source,since) in &decision.failing{
+            tx.execute("INSERT INTO question_push_failing VALUES(?1,?2,?3)",params![owner,source,since])?;
+        }
+        tx.commit()
+    }
+    /// The last device left: the next first device takes fresh baselines, so
+    /// questions asked while nobody listened never ring on it.
+    fn reset(&self,owner:&str)->rusqlite::Result<()>{
+        self.0.execute("DELETE FROM question_push_baseline WHERE owner=?1",params![owner])?;
+        self.0.execute("DELETE FROM question_push_failing WHERE owner=?1",params![owner])?;Ok(())
+    }
+    /// One look: decide from the read and the stored memory, then store it.
+    fn record(&self,owner:&str,read:&Read,time:i64)->rusqlite::Result<()>{
+        let decision=decide(read,&self.memory(owner)?,time);
+        self.apply(owner,&decision,time)
     }
     fn accepted(&self,owner:&str,endpoint:&str,id:&str)->rusqlite::Result<()>{
         self.0.execute("UPDATE question_push_delivery SET accepted=1 WHERE owner=?1 AND endpoint=?2 AND question_id=?3",
@@ -176,12 +220,15 @@ struct Push {
     subject:String,
     store:Mutex<Store>,
     http:reqwest::Client,
-    /// False until the first complete snapshot after start or after the last
-    /// device left: what waits then is a baseline and never rings.
-    ready:AtomicBool,
 }
-/// First-sighting time recorded for a pending question.
-fn sighting(ready:bool,time:i64)->i64 { if ready {time} else {0} }
+/// The sources of one look: every row's origin, all sources asked, the failed.
+fn read_of(value:&Value,notices:&[(String,Value)])->Read{
+    let names=|key:&str|->std::collections::BTreeSet<String>{value[key].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()};
+    let rows=value["questions"].as_array().into_iter().flatten()
+        .filter_map(|row|Some((row["id"].as_str()?.to_owned(),row["origin"].as_str()?.to_owned())))
+        .filter(|(id,_)|notices.iter().any(|(n,_)|n==id)).collect();
+    Read{rows,sources:names("sources"),failed:names("failed_sources")}
+}
 fn configured() -> Option<(PathBuf,String)> {
     let dir=PathBuf::from(std::env::var_os("AGENT_HERDER_WEB_PUSH_DIR")?);
     let subject=std::env::var("AGENT_HERDER_WEB_PUSH_SUBJECT").unwrap_or_else(|_|"mailto:postmaster@bezrabotnyi.com".into());
@@ -251,7 +298,7 @@ impl Push {
         let store=Store::new(db).ok()?;
         let http=reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy()
             .connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(8)).build().ok()?;
-        Some(Self{owner,key,public_key,subject,store:Mutex::new(store),http,ready:AtomicBool::new(false)})
+        Some(Self{owner,key,public_key,subject,store:Mutex::new(store),http})
     }
     fn build(&self,sub:&Subscription,id:&str,payload:&Value)->Option<axum::http::Request<Vec<u8>>>{
         if !valid_question(id){return None;}
@@ -288,18 +335,21 @@ impl Push {
     }
     async fn tick(&self,panel:&Panel){
         let Some(subs)=self.store.lock().ok().and_then(|store|store.subscriptions(&self.owner,&self.public_key).ok())else{return;};
-        if subs.is_empty(){self.ready.store(false,Ordering::Relaxed);return;}
-        let Ok(Ok(value))=tokio::time::timeout(Duration::from_secs(10),human_questions::pending(panel)).await else{return;};
+        if subs.is_empty(){if let Ok(store)=self.store.lock(){let _=store.reset(&self.owner);}return;}
+        // Each source has its own limit inside the snapshot; a slow one is
+        // reported failed and the others' rows still arrive.
+        let Ok(Ok(value))=tokio::time::timeout(Duration::from_secs(LOOK_SECONDS),human_questions::pending(panel)).await else{return;};
         let rows=value["questions"].as_array().cloned().unwrap_or_default();
         let notices:Vec<_>=rows.iter().filter(|row|row["status"]=="pending")
             .filter_map(|row|push_message(row,details_enabled())).collect();
         let ids:Vec<_>=notices.iter().map(|(id,_)|id.clone()).collect();
         let time=now();
-        let ready=self.ready.load(Ordering::Relaxed);
-        if let Ok(store)=self.store.lock(){let _=store.observe(&self.owner,&ids,sighting(ready,time));}
-        if value["partial"]!=true {
-            self.ready.store(true,Ordering::Relaxed);
-            if let Ok(store)=self.store.lock(){let _=store.prune(&self.owner,time,&ids);}
+        let read=read_of(&value,&notices);
+        if let Ok(store)=self.store.lock(){
+            let _=store.record(&self.owner,&read,time);
+            // Forget only from a complete look: a failing source's questions
+            // are absent, not gone.
+            if read.failed.is_empty(){let _=store.prune(&self.owner,time,&ids);}
         }
         let mut sent=0;
         for id in &ids{
@@ -319,7 +369,9 @@ async fn config(State(push):State<PushState>)->Json<Value>{
     Json(push.and_then(|p|{
         let subs=p.store.lock().ok()?.subscriptions(&p.owner,&p.public_key).ok()?;
         let devices:Vec<_>=subs.iter().map(|s|json!({"name":s.name,"id":topic(&s.endpoint)})).collect();
-        Some(json!({"available":true,"applicationServerKey":p.public_key,"devices":devices}))
+        let failing=p.store.lock().ok()?.failing(&p.owner).ok()?;
+        let failed:Vec<_>=silent(&failing,now()).into_iter().map(|(source,since)|json!({"source":source,"since":since})).collect();
+        Some(json!({"available":true,"applicationServerKey":p.public_key,"devices":devices,"failed_sources":failed}))
     }).unwrap_or_else(||json!({"available":false})))
 }
 async fn trial(State(push):State<PushState>,Json(value):Json<Remove>)->Result<Json<Value>,Error>{
@@ -417,37 +469,117 @@ mod tests{
         store.remove("alice",&sub.endpoint).unwrap();
         assert_eq!(store.save("bob","key",&sub,7000).unwrap(),Save::Saved);
     }
+    fn look(rows:&[(&str,&str)],sources:&[&str],failed:&[&str])->Read{
+        Read{rows:rows.iter().map(|(i,o)|((*i).to_owned(),(*o).to_owned())).collect(),
+            sources:sources.iter().map(|s|(*s).to_owned()).collect(),failed:failed.iter().map(|s|(*s).to_owned()).collect()}
+    }
+    const CODEX:&str="codex:h:codex-local";
     #[test]
-    fn device_hears_only_questions_seen_after_it_subscribed_even_across_restart(){
+    fn a_source_failing_for_ever_does_not_silence_a_new_question_of_another(){
+        let mut store=Store::new(Connection::open_in_memory().unwrap()).unwrap();
+        let sub=fixture("https://fcm.googleapis.com/fcm/send/fixture");
+        assert_eq!(store.save("o","key",&sub,100).unwrap(),Save::Saved);
+        // codex never answers; goal answers. Old pending goal question is baseline.
+        store.record("o",&look(&[("workflow:r:old","goal")],&["goal",CODEX],&[CODEX]),120).unwrap();
+        assert!(!store.claim("o",&sub.endpoint,"workflow:r:old",121).unwrap());
+        store.record("o",&look(&[("workflow:r:old","goal"),("workflow:r:new","goal")],&["goal",CODEX],&[CODEX]),140).unwrap();
+        assert!(store.claim("o",&sub.endpoint,"workflow:r:new",141).unwrap());
+        store.accepted("o",&sub.endpoint,"workflow:r:new").unwrap();
+        assert!(!store.claim("o",&sub.endpoint,"workflow:r:new",500).unwrap());
+    }
+    #[test]
+    fn question_asked_while_herder_was_down_rings_once_after_start(){
         let dir=tempfile::tempdir().unwrap();
         let path=dir.path().join("subscriptions.sqlite");
         let sub=fixture("https://fcm.googleapis.com/fcm/send/fixture");
         let mut store=Store::new(Connection::open(&path).unwrap()).unwrap();
-        // A question waiting for days before the device subscribed never rings.
-        store.observe("o",&["workflow:r:old".into()],100).unwrap();
-        assert_eq!(store.save("o","key",&sub,200).unwrap(),Save::Saved);
-        store.observe("o",&["workflow:r:old".into()],sighting(true,210)).unwrap();
-        assert!(!store.claim("o",&sub.endpoint,"workflow:r:old",220).unwrap());
-        // Same second as the subscription is not "after" it.
-        store.observe("o",&["workflow:r:same".into()],200).unwrap();
-        assert!(!store.claim("o",&sub.endpoint,"workflow:r:same",230).unwrap());
-        store.observe("o",&["workflow:r:new".into()],sighting(true,240)).unwrap();
-        assert!(store.claim("o",&sub.endpoint,"workflow:r:new",250).unwrap());
-        store.accepted("o",&sub.endpoint,"workflow:r:new").unwrap();
+        assert_eq!(store.save("o","key",&sub,100).unwrap(),Save::Saved);
+        store.record("o",&look(&[("workflow:r:old","workflow")],&["workflow"],&[]),120).unwrap();
         drop(store);
-        // Restart: the first snapshot is a baseline, nothing old rings again.
+        // Restart. The question asked meanwhile is new, the old one stays baseline.
         let store=Store::new(Connection::open(&path).unwrap()).unwrap();
-        let waiting=vec!["workflow:r:old".to_owned(),"workflow:r:new".to_owned(),"workflow:r:while-down".to_owned()];
-        store.observe("o",&waiting,sighting(false,900)).unwrap();
-        for id in &waiting{assert!(!store.claim("o",&sub.endpoint,id,1000).unwrap(),"{id}");}
-        store.observe("o",&["workflow:r:fresh".into()],sighting(true,1100)).unwrap();
-        assert!(store.claim("o",&sub.endpoint,"workflow:r:fresh",1110).unwrap());
+        let rows=[("workflow:r:old","workflow"),("workflow:r:while-down","workflow")];
+        store.record("o",&look(&rows,&["workflow"],&[]),900).unwrap();
+        assert!(!store.claim("o",&sub.endpoint,"workflow:r:old",901).unwrap());
+        assert!(store.claim("o",&sub.endpoint,"workflow:r:while-down",901).unwrap());
+        store.accepted("o",&sub.endpoint,"workflow:r:while-down").unwrap();
+        drop(store);
+        // Another restart: nothing rings twice.
+        let store=Store::new(Connection::open(&path).unwrap()).unwrap();
+        store.record("o",&look(&rows,&["workflow"],&[]),2000).unwrap();
+        for (id,_) in rows{assert!(!store.claim("o",&sub.endpoint,id,2001).unwrap(),"{id}");}
+    }
+    #[test]
+    fn question_older_than_the_device_never_rings_after_restart_or_late_first_answer(){
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("subscriptions.sqlite");
+        let sub=fixture("https://fcm.googleapis.com/fcm/send/fixture");
+        let mut store=Store::new(Connection::open(&path).unwrap()).unwrap();
+        // Seen days before the device subscribed (no device: no look; legacy row).
+        store.observe("o",&["workflow:r:ancient".into()],50).unwrap();
+        assert_eq!(store.save("o","key",&sub,100).unwrap(),Save::Saved);
+        // codex is down at first; its old question is not seen yet.
+        store.record("o",&look(&[("workflow:r:ancient","workflow")],&["workflow",CODEX],&[CODEX]),120).unwrap();
+        assert!(!store.claim("o",&sub.endpoint,"workflow:r:ancient",121).unwrap());
+        drop(store);
+        let store=Store::new(Connection::open(&path).unwrap()).unwrap();
+        // codex answers for the first time after the restart: its rows are its baseline.
+        let codex_old=format!("codex:{}","a".repeat(64));
+        let rows=[("workflow:r:ancient","workflow"),(codex_old.as_str(),CODEX)];
+        store.record("o",&look(&rows,&["workflow",CODEX],&[]),900).unwrap();
+        for (id,_) in rows{assert!(!store.claim("o",&sub.endpoint,id,901).unwrap(),"{id}");}
+        assert!(store.failing("o").unwrap().is_empty());
+        // A second device later hears neither; a really new codex question rings on both.
+        let mut store=store;
+        let phone=fixture("https://web.push.apple.com/phone");
+        assert_eq!(store.save("o","key",&phone,1000).unwrap(),Save::Saved);
+        let codex_new=format!("codex:{}","b".repeat(64));
+        store.record("o",&look(&[(codex_old.as_str(),CODEX),(codex_new.as_str(),CODEX)],&["workflow",CODEX],&[]),1100).unwrap();
+        assert!(!store.claim("o",&phone.endpoint,&codex_old,1101).unwrap());
+        assert!(store.claim("o",&phone.endpoint,&codex_new,1101).unwrap());
+        assert!(store.claim("o",&sub.endpoint,&codex_new,1101).unwrap());
+    }
+    #[test]
+    fn last_device_leaving_resets_baselines_so_unheard_questions_never_ring(){
+        let mut store=Store::new(Connection::open_in_memory().unwrap()).unwrap();
+        let sub=fixture("https://fcm.googleapis.com/fcm/send/fixture");
+        assert_eq!(store.save("o","key",&sub,100).unwrap(),Save::Saved);
+        store.record("o",&look(&[],&["goal"],&[]),120).unwrap();
+        store.remove("o",&sub.endpoint).unwrap();
+        store.reset("o").unwrap();
+        // Asked while nobody listened; then a new first device subscribes.
+        assert_eq!(store.save("o","key",&sub,500).unwrap(),Save::Saved);
+        store.record("o",&look(&[("goal:unheard","goal")],&["goal"],&[]),520).unwrap();
+        assert!(!store.claim("o",&sub.endpoint,"goal:unheard",521).unwrap());
+    }
+    #[test]
+    fn silent_sources_survive_restart_and_leave_on_answer(){
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("subscriptions.sqlite");
+        let store=Store::new(Connection::open(&path).unwrap()).unwrap();
+        store.record("o",&look(&[],&["goal",CODEX],&[CODEX]),100).unwrap();
+        drop(store);
+        let store=Store::new(Connection::open(&path).unwrap()).unwrap();
+        store.record("o",&look(&[],&["goal",CODEX],&[CODEX]),1000).unwrap();
+        assert_eq!(silent(&store.failing("o").unwrap(),1000),vec![(CODEX.to_owned(),100)]);
+        store.record("o",&look(&[],&["goal",CODEX],&[]),1100).unwrap();
+        assert!(silent(&store.failing("o").unwrap(),1100).is_empty());
+    }
+    #[test]
+    fn read_of_maps_rows_to_their_source(){
+        let value=json!({"questions":[{"id":"workflow:r:q","origin":"workflow"},{"id":"goal:x"}],
+            "sources":["workflow","goal",CODEX],"failed_sources":[CODEX]});
+        let notices=vec![("workflow:r:q".to_owned(),json!({})),("goal:x".to_owned(),json!({}))];
+        let read=read_of(&value,&notices);
+        assert_eq!(read.rows,vec![("workflow:r:q".to_owned(),"workflow".to_owned())]);
+        assert_eq!(read.sources.len(),3);
+        assert!(read.failed.contains(CODEX));
     }
     fn fake_push()->Push{
         let key=ES256KeyPair::from_bytes(&[1_u8;32]).unwrap();
         let public_key=URL_SAFE_NO_PAD.encode(key.public_key().public_key().to_bytes_uncompressed());
         Push{owner:"owner".into(),key,public_key,subject:"mailto:fixture@example.invalid".into(),
-            store:Mutex::new(Store::new(Connection::open_in_memory().unwrap()).unwrap()),http:reqwest::Client::new(),ready:AtomicBool::new(false)}
+            store:Mutex::new(Store::new(Connection::open_in_memory().unwrap()).unwrap()),http:reqwest::Client::new()}
     }
     #[tokio::test]
     async fn fake_push_service_decrypts_title_question_and_buttons_for_every_source(){
