@@ -353,7 +353,7 @@ fn handover_batches_old_letters_once_and_keeps_today_separate() {
         .collect::<Vec<_>>();
     assert_eq!(handed.len(), 2, "{first}");
     assert_eq!(
-        handed[0].tag.as_ref().map(|tag| tag.as_str()),
+        handed[0].tag.as_ref().map(|tag| tag.name()),
         Some("report")
     );
     assert!(
