@@ -2,6 +2,32 @@
 
 use super::*;
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unfinished_page_with_cursor_is_partial() {
+        assert!(session_listing_partial(
+            &json!({"complete":false,"next_cursor":"next"})
+        ));
+    }
+
+    #[test]
+    fn complete_page_without_native_coverage_is_partial() {
+        assert!(session_listing_partial(
+            &json!({"complete":true,"native_coverage_complete":false})
+        ));
+        assert!(!session_listing_partial(
+            &json!({"complete":true,"next_cursor":null})
+        ));
+    }
+}
+
+fn session_listing_partial(value: &Value) -> bool {
+    value["complete"] != true || value["native_coverage_complete"] == false
+}
+
 pub(super) async fn directory(
     State(fleet): State<Arc<Fleet>>,
     Query(query): Query<Params>,
@@ -107,7 +133,7 @@ pub(super) async fn directory(
                 host.partial = true;
                 continue;
             };
-            host.partial |= (value["complete"] != true && value["next_cursor"].is_null()) || value["native_coverage_complete"] == false;
+            host.partial |= session_listing_partial(&value);
             for row in rows {
                 if let Some((id, session)) =
                     project_session(&peer.host, &peer.instance, &peer.harness, row)
