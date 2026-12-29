@@ -222,7 +222,7 @@ fn observe_frame(line: &str, v: &Value, session: &str, usage: &Path) {
 }
 
 /// The words the CLI gets: the message, or a nudge when a real conversation continues.
-fn prompt(row: &Value, fresh: bool) -> &str {
+pub(in crate::adapters) fn prompt(row: &Value, fresh: bool) -> &str {
     if row["resumed"] == true && !fresh {
         "Your turn was cut off by a Herder restart. Continue where you left off."
     } else {
@@ -335,11 +335,7 @@ pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<sup
     let stdout = child.stdout.take().unwrap();
     let session = id.to_owned();
     let usage = dir.join("usage.jsonl");
-    let prompt = if row["resumed"] == true && !fresh {
-        "Your turn was cut off by a Herder restart. Continue where you left off."
-    } else {
-        messages.last().unwrap()["text"].as_str().unwrap()
-    }.to_owned();
+    let prompt = prompt(row, fresh).to_owned();
     if let Some(owner) = owner {
         return owned::drive(child, stdout, owner, prompt, &session, &usage, &stop);
     }
