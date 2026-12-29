@@ -26,25 +26,55 @@ test('notification contains no question or secret text and no arbitrary URL', as
  assert.equal(options.actions,undefined);
 });
 
-test('one selected action posts exactly one ordinary answer and reports receipt', async()=>{
- const requests=[];const f=fixture(async(...args)=>{requests.push(args);return {ok:true,status:200,headers:{get:()=> 'application/json'},json:async()=>({ok:true})}});
- await f.call('notificationclick',{action:'0',notification:{data:{id:'workflow:r:q',answers:{'0':{run_id:'r',question_id:'q',text:'A'}}},close(){}}});
- assert.equal(requests.length,1);
- assert.equal(requests[0][0],'/api/human-questions/answer');
- assert.deepEqual(JSON.parse(requests[0][1].body),{run_id:'r',question_id:'q',text:'A'});
- assert.equal(f.calls[0][1],'Пастух');
- assert.equal(f.calls[0][2].body,'Ответ принят.');
+process.env.TZ='Europe/Moscow';
+const json=(body)=>({ok:true,status:200,headers:{get:()=> 'application/json'},json:async()=>body});
+const tap=(f,action='1')=>f.call('notificationclick',{action,notification:{data:{id:'opencode:aa:form',reply:{field:'q0',labels:['Ship','Wait']}},close(){}}});
+
+test('a button answers every source through /reply once; a second press says already answered', async()=>{
+ const requests=[];let closed=false;
+ const f=fixture(async(...args)=>{requests.push(args);const status=closed?'already_closed':'answered';closed=true;return json({ok:status==='answered',status})});
+ await tap(f);
+ await tap(f,'0');
+ assert.equal(requests.length,2);
+ assert.deepEqual(requests.map(r=>r[0]),['/api/human-questions/reply','/api/human-questions/reply']);
+ assert.deepEqual(JSON.parse(requests[0][1].body),{id:'opencode:aa:form',answers:{q0:['Wait']}});
+ assert.deepEqual(f.calls.map(c=>c[2]?.body),['Ответ принят','Уже отвечено']);
+});
+
+test('an unconfirmed or failed button reply opens the exact question instead', async()=>{
+ for(const fetchImpl of [async()=>json({ok:false,status:'unconfirmed'}),async()=>{throw Error('offline')},async()=>({ok:false,status:401,headers:{get:()=> 'text/html'}})]){
+  const f=fixture(fetchImpl);
+  await tap(f);
+  assert.equal(f.calls[0][0],'navigate');
+  assert.equal(f.calls[0][1],'https://herder.example/?page=questions&question=opencode%3Aaa%3Aform');
+ }
+ const requests=[];const f=fixture(async(...a)=>{requests.push(a);return json({status:'answered'})});
+ await f.call('notificationclick',{action:'7',notification:{data:{id:'workflow:r:q',reply:{field:'answer',labels:['A']}},close(){}}});
+ assert.equal(requests.length,0);
+});
+
+test('the worker writes the asked time as local time and sets timestamp', async()=>{
+ const today=new Date();today.setHours(7,1,0,0);
+ const old=new Date(2026,11,28,23,5);
+ for(const [at,suffix] of [[today.toISOString(),' · 07:01'],[old.toISOString(),' · 28.12 23:05'],['garbage',''],[undefined,'']]){
+  const f=fixture();
+  await f.call('push',{data:{json:()=>({web_push:8030,kind:'question',id:'goal:x',asked_at:at,notification:{title:'Release',body:'Ship?',navigate:'/?page=questions&question=goal:x'}})}});
+  const options=f.calls[0][2];
+  assert.equal(options.body,'Ship?'+suffix);
+  assert.equal(options.timestamp,suffix?Date.parse(at):undefined);
+ }
 });
 
 test('declarative question notification opens exact inbox URL without worker state', async()=>{
  const f=fixture();
- await f.call('push',{data:{json:()=>({web_push:8030,kind:'question',id:'workflow:r:q',notification:{title:'Build session',body:'Choose a release',navigate:'/?page=questions&question=workflow%3Ar%3Aq',actions:[{action:'0',title:'Ship'}]},answers:{'0':{run_id:'r',question_id:'q',text:'Ship'}}})}});
+ await f.call('push',{data:{json:()=>({web_push:8030,kind:'question',id:'workflow:r:q',notification:{title:'Build session',body:'Choose a release',navigate:'/?page=questions&question=workflow%3Ar%3Aq',actions:[{action:'0',title:'Ship',navigate:'/?page=questions'}]},reply:{field:'answer',labels:['Ship']}})}});
  const [,title,options]=f.calls[0];
  assert.equal(title,'Build session');
  assert.equal(options.body,'Choose a release');
  assert.equal(options.data.url,'https://herder.example/?page=questions&question=workflow%3Ar%3Aq');
  assert.equal(options.tag,'herder-question-workflow:r:q');
- assert.equal(options.actions.length,1);
+ assert.equal(JSON.stringify(options.actions),JSON.stringify([{action:'0',title:'Ship'}]));
+ assert.equal(JSON.stringify(options.data.reply),JSON.stringify({field:'answer',labels:['Ship']}));
 });
 
 test('same origin deep link only; malformed IDs go to question inbox', async()=>{

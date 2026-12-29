@@ -53,6 +53,18 @@ export function hooksHookStateText(hook: { state?: string; kind?: HookKind }): s
   return "выполняется, но не запрещает";
 }
 
+/** How one event switch looks: its own choice, and whether it acts right now. */
+export function hookSwitchView(view: Pick<HooksView, "known" | "hooksEnabled" | "inactiveHooks"> | null, kind: HookKind): { checked: boolean; looksOn: boolean } {
+  const checked = !(view?.inactiveHooks ?? []).includes(kind);
+  return { checked, looksOn: checked && view?.known !== false && view?.hooksEnabled === true };
+}
+
+/** The one sentence under the switches while the whole processing is off. */
+export function hooksOffNote(view: Pick<HooksView, "known" | "hooksEnabled"> | null): string | null {
+  if (!view || view.known === false || view.hooksEnabled === true) return null;
+  return "Обработка событий выключена, поэтому отдельные события сейчас не действуют.";
+}
+
 /** The scope of the general switch, in the words of the owner. */
 export const HOOKS_RUNTIME_SCOPE = "Область: эта машина (узел). Общие настройки флота этот переключатель не переносят и не включают.";
 
@@ -99,32 +111,29 @@ export function HooksRuntimeSwitch(): React.ReactElement {
 
   return (
     <section className="herder-settings-block" aria-label="Хуки BezHarness">
-      <h2 className="section-title">Обработка событий</h2>
-      <p className="herder-settings-state-line" role="status">{hooksRuntimeText(view)}</p>
+      {!view || view.known === false ? <p className="herder-settings-state-line" role="status">{hooksRuntimeText(view)}</p> : null}
       {error ? <p className="herder-settings-error" role="alert">{error}</p> : null}
 
-      <div className="herder-settings-actions">
-        <button
-          type="button"
-          className={view?.hooksEnabled === true ? "herder-settings-button herder-settings-button-danger" : "herder-settings-button"}
-          disabled={busy || view?.known === false}
-          onClick={() => { setPending({ enable: view?.hooksEnabled !== true }); }}
-        >
-          {hooksRuntimeToggleLabel(view)}
-        </button>
-        <button type="button" className="herder-settings-button" disabled={busy} onClick={() => { void reload(); }}>
-          Обновить состояние
-        </button>
+      <div className="rows">
+        <label className="row-top switch-row">
+          <span><strong>Обработка событий</strong></span>
+          <input type="checkbox" role="switch" className="switch" checked={view?.hooksEnabled === true}
+            disabled={busy || !view || view.known === false} aria-label="Обработка событий"
+            onChange={() => { setPending({ enable: view?.hooksEnabled !== true }); }} />
+        </label>
+        {hooks.map(hook => {
+          const look = hookSwitchView(view, hook.kind);
+          return <label className="row-top switch-row" key={hook.kind}>
+            <span>{eventText(hook.kind)}</span>
+            <input type="checkbox" role="switch" className="switch" checked={look.checked} data-looks-on={look.looksOn}
+              aria-label={eventText(hook.kind)} disabled={busy || view?.known === false}
+              onChange={() => void toggleHook(hook.kind)} />
+          </label>;
+        })}
       </div>
-
-      <div className="rows">{hooks.map(hook => <div className="row-top" key={hook.kind}>
-        <span>{eventText(hook.kind)}</span>
-        <button className="btn" role="switch" aria-checked={!inactive.has(hook.kind)} aria-label={eventText(hook.kind)}
-          disabled={busy || view?.known === false} onClick={() => void toggleHook(hook.kind)}>
-          {inactive.has(hook.kind) ? 'Выключено' : 'Включено'}
-        </button>
-      </div>)}</div>
+      {hooksOffNote(view) ? <p className="hint">{hooksOffNote(view)}</p> : null}
       <details><summary>Подробности</summary>
+      <button type="button" className="btn" disabled={busy} onClick={() => { void reload(); }}>Обновить состояние</button>
       <p className="herder-settings-hint">
         Хуки — это то, что BezHarness подвешивает к сессии: подмешивание контекста, отметка работы
         с файлами, проверка маршрута модели и решение, можно ли остановить ход. Это необязательная

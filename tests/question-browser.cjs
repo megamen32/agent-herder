@@ -16,7 +16,13 @@ const assert=require('node:assert/strict');
       await page.route('**/session-sidebar.*',r=>r.fulfill({contentType:'text/javascript',body:'export const sessionAddress=()=>""'}));
       await page.goto(server.resolvedUrls.local[0]+'?page=questions&question=workflow:r:q');
       await page.evaluate(async()=>{
-        let sub=null, devices=[], questions=['a','q'].map(id=>({source:'workflow',id:'workflow:r:'+id,run_id:'r',question_id:id,status:'pending',kind:'user',read_only:false,question:id==='q'?'Когда опубликовать отчёт?':'Сохранить черновик?',options:id==='q'?['Сейчас','Завтра утром']:['Да','Нет']}));
+        // Rows in the common shape GET /api/human-questions returns.
+        const field=(id,question,options,extra={})=>({id,question,options,multi:false,allow_free_text:false,...extra});
+        let sub=null, devices=[], replies=[], questions=[
+          {source:'opencode',id:'opencode:aa:form',status:'pending',kind:'user',read_only:false,title:'Черновик статьи',
+            fields:[field('q0','Что сохранить?',[{label:'Текст'},{label:'Картинки'}],{multi:true}),field('q1','Куда?',[{label:'Диск'}])]},
+          {source:'workflow',id:'workflow:r:q',status:'pending',kind:'user',read_only:false,title:'Месячный отчёт',
+            fields:[field('answer','Когда опубликовать отчёт?',[{label:'Сейчас',description:'Отчёт уйдёт подписчикам сразу'},{label:'Завтра утром',description:'В 09:00 по Москве'}],{allow_free_text:true})]}];
         const endpoint='https://fcm.googleapis.com/fcm/send/test';
         const reg={active:{scriptURL:'/questions-sw.js'},pushManager:{getSubscription:async()=>sub,subscribe:async options=>sub={options,endpoint,toJSON:()=>({endpoint}),unsubscribe:async()=>sub=null}}};
         Object.assign(navigator.serviceWorker,{register:async()=>reg,getRegistration:async()=>reg});
@@ -26,7 +32,7 @@ const assert=require('node:assert/strict');
           if(path.endsWith('/push'))return {available:true,applicationServerKey:btoa('\x04'+'a'.repeat(64)).replace(/=+$/,''),devices};
           if(path.endsWith('/subscriptions'))devices=init.method==='DELETE'?[]:[{name:data.name,id:'desk'}];
           if(path.endsWith('/trial'))window.trial=data.endpoint;
-          if(path.endsWith('/answer'))questions=questions.filter(q=>q.question_id!==data.question_id);
+          if(path.endsWith('/reply')){replies.push(data);window.replies=replies;const open=questions.some(q=>q.id===data.id);questions=questions.filter(q=>q.id!==data.id);return {ok:open,status:open?'answered':'already_closed'};}
           return {ok:true,id:'desk',questions};
         };
         await import('/tokens.css');await import('/design.css');
@@ -36,11 +42,19 @@ const assert=require('node:assert/strict');
       await page.getByText(/Включить уведомления/).click();
       await page.getByText('Прислать пробное уведомление').click();
       assert.equal(await page.evaluate(()=>window.trial),'https://fcm.googleapis.com/fcm/send/test');
+      // The question from the notification comes first, with one-tap options.
       assert.match(await page.locator('article').first().innerText(),/опубликовать/);
+      const tap=page.locator('.question-tap',{hasText:'Сейчас'});
+      assert.match(await tap.innerText(),/подписчикам сразу/);
+      assert.ok((await tap.boundingBox()).height>=44);
+      // Several fields keep the form with radio/checkboxes.
+      assert.equal(await page.locator('article').nth(1).locator('input[type=checkbox]').count(),2);
       if(width!==1280)await page.screenshot({path:`docs/questions-${width}.png`,fullPage:true});
-      await page.getByText('Сейчас',{exact:true}).click();
-      await page.getByText(/Уже отвечено/).waitFor();
+      await tap.click();
+      await page.getByText(/Месячный отчёт: Ответ принят/).waitFor();
+      assert.deepEqual(await page.evaluate(()=>window.replies),[{id:'workflow:r:q',answers:{answer:['Сейчас']}}]);
       assert.equal(await page.locator('article').count(),1);
+      if(width!==1280)await page.screenshot({path:`docs/questions-${width}-answered.png`,fullPage:true});
       await page.close();
     }
   }finally{await browser.close();await server.close()}

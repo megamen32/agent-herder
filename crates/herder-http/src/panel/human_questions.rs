@@ -5,6 +5,11 @@ use axum::{Json, Router, extract::State, http::StatusCode, routing::{get, post}}
 use serde::Deserialize;
 use serde_json::{Value,json};
 use std::collections::{BTreeMap,BTreeSet};
+mod forms;
+mod common;
+use common::{digest,project};
+use herder::application::scoped_stop::mcp_task_server::QuestionAdapter;
+pub(crate) use common::answer;
 
 fn workflow_rows(runs: &Value) -> Option<Vec<Value>> {
     let rows = runs["runs"].as_array()?;
@@ -19,9 +24,9 @@ fn workflow_rows(runs: &Value) -> Option<Vec<Value>> {
             let options: Vec<_> = q["options"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             Some(json!({
                 "id":format!("workflow:{run_id}:{question_id}"),"kind":"user","question":text,
-                "source":"workflow","status":"pending","read_only":false,
-                "run_id":run_id,"question_id":question_id,"options":options,"native_form":q["native_form"]==true,
-                "project":run["project"],"created_at":q["created_at"],"session":{"title":run["title"],"harness":run["harness"]}
+                "source":"workflow","status":"pending","read_only":false,"title":run["metadata"]["workflow_name"].as_str().unwrap_or(run_id),
+                "run_id":run_id,"question_id":question_id,"options":options,"native_form":q["native_form"]==true,"_key":q["form_key"],
+                "asked_at":q["created_at"]
             }))
         })
     }).collect())
@@ -29,19 +34,22 @@ fn workflow_rows(runs: &Value) -> Option<Vec<Value>> {
 
 /// Called only from the owner-authorized HTTP route/notification service.
 /// Read each current owner instance once; no fanout across all its sessions.
-pub(super) async fn pending(panel: &Panel) -> Result<Value, Error> {
+async fn snapshot(panel: &Panel) -> Result<Value, Error> {
     let sources = panel.sources();
     let ordinary = futures_util::future::join_all(sources.iter().map(|source| async move {
         source.server.panel_human_requests(source.instance.clone(),source.host.clone(),source.harness.clone()).await
     }));
-    let codex = futures_util::future::join_all(sources.iter().filter(|source|source.harness=="codex").map(|source| async move {
-        source.server.panel_codex_questions(source.instance.clone(),source.host.clone(),source.harness.clone()).await
+    let codex = futures_util::future::join_all(sources.iter().filter(|s|s.server.question_adapter()==Some(QuestionAdapter::Codex)).map(|source| async move {
+        (source,source.server.panel_codex_questions(source.instance.clone(),source.host.clone(),source.harness.clone()).await)
     }));
-    let claude = futures_util::future::join_all(sources.iter().filter(|source|source.harness=="claude").map(|source| async move {
-        (source.host.clone(),source.server.panel_claude_questions(source.instance.clone(),source.host.clone(),source.harness.clone()).await)
+    let claude = futures_util::future::join_all(sources.iter().filter(|s|s.server.question_adapter()==Some(QuestionAdapter::Claude)).map(|source| async move {
+        (source,source.server.panel_claude_questions(source.instance.clone(),source.host.clone(),source.harness.clone()).await)
     }));
     let workflows = panel.call("workflow_runs",json!({"state":"waiting","limit":500}));
-    let (ordinary,workflows,codex,claude) = tokio::join!(ordinary,workflows,codex,claude);
+    let goals=panel.call("goal_list",json!({}));
+    let (ordinary,workflows,codex,claude,goals,forms) = tokio::join!(ordinary,workflows,codex,claude,goals,forms::list(&sources));
+    let mut failed=BTreeSet::<String>::new();
+    let mut covered=BTreeMap::new();
     let mut partial = false;
     let mut items = BTreeMap::new();
     let mut insert = |row:Value| {
@@ -52,17 +60,37 @@ pub(super) async fn pending(panel: &Panel) -> Result<Value, Error> {
     match workflows {
         Ok(value) => {
             if value["runs"].as_array().is_some_and(|rows| rows.len()>=500) { partial=true; }
-            if let Some(rows)=workflow_rows(&value) { for row in rows { insert(row); } }
+            if let Some(rows)=workflow_rows(&value) { for row in rows {
+                if let Some(key)=row["_key"].as_str(){covered.insert(key.to_owned(),row);}else{insert(row);}
+            } }
             else { partial=true; }
         }
         Err(_) => partial=true,
     }
-    for result in ordinary {
-        let Some(result)=result else { partial=true;continue; };
-        if result.is_error==Some(true) { partial=true;continue; }
-        let Some(data)=result.structured_content else { partial=true;continue; };
-        if data["partial"]==true { partial=true; }
-        let Some(rows)=data["questions"].as_array() else { partial=true;continue; };
+    if partial {failed.insert("workflow".into());}
+    for (name,rows,unavailable) in forms {
+        if unavailable {failed.insert(name);}
+        for row in rows {
+            if let Some(workflow)=covered.get_mut(row["_key"].as_str().unwrap_or_default()) {
+                workflow["title"]=row["title"].clone();
+                workflow["session"]=row["session"].clone();
+                if row["fields"].as_array().is_some_and(|f|f.len()==1) {
+                    workflow["fields"]=row["fields"].clone();
+                    workflow["fields"][0]["id"]=json!("answer");
+                }
+            } else {insert(row);}
+        }
+    }
+    for row in covered.into_values(){insert(row);}
+    if let Some(tasks)=goals.as_ref().ok().and_then(|v|v["tasks"].as_array()) {
+        for row in tasks.iter().filter_map(common::goal){insert(row);}
+    } else {failed.insert("goal".into());}
+    for (source,result) in sources.iter().zip(ordinary) {
+        let name=format!("human_request:{}:{}",source.host,source.instance);
+        failed.insert(name.clone());
+        let Some(data)=result.filter(|r|r.is_error!=Some(true)).and_then(|r|r.structured_content) else {continue};
+        let Some(rows)=data["questions"].as_array() else {continue};
+        let mut partial=data["partial"]==true;
         for row in rows {
             // The owner adapter exposes only verified display fields; never
             // forward receipt, answer, incident detail or a secret prompt.
@@ -78,32 +106,51 @@ pub(super) async fn pending(panel: &Panel) -> Result<Value, Error> {
             if kind=="user" { if let Some(text)=row["question"].as_str(){item["question"]=json!(text);} }
             insert(item);
         }
+        if !partial {failed.remove(&name);}
     }
-    for result in codex {
-        let Some(data)=result.filter(|r|r.is_error!=Some(true)).and_then(|r|r.structured_content) else {partial=true;continue;};
-        if data["partial"]==true {partial=true;}
-        let Some(rows)=data["questions"].as_array() else {partial=true;continue;};
+    for (source,result) in codex {
+        let name=format!("codex:{}:{}",source.host,source.instance);
+        failed.insert(name.clone());
+        let Some(data)=result.filter(|r|r.is_error!=Some(true)).and_then(|r|r.structured_content) else {continue};
+        let Some(rows)=data["questions"].as_array() else {continue};
+        let mut partial=data["partial"]==true;
         for row in rows {
             if let Some(item)=codex_row(row) {insert(item);} else {partial=true;}
         }
+        if !partial {failed.remove(&name);}
     }
     // Reject duplicate Claude question IDs rather than silently choosing a
     // different owner source. The native ID binds the registered target.
     let mut claude_items=BTreeMap::new();
     let mut ambiguous=BTreeSet::new();
-    for (host,result) in claude {
-        let Some(data)=result.filter(|r|r.is_error!=Some(true)).and_then(|r|r.structured_content) else {partial=true;continue;};
-        if data["partial"]==true {partial=true;}
-        let Some(rows)=data["questions"].as_array() else {partial=true;continue;};
+    for (source,result) in claude {
+        let host=&source.host;
+        let name=format!("claude:{host}:{}",source.instance);
+        failed.insert(name.clone());
+        let Some(data)=result.filter(|r|r.is_error!=Some(true)).and_then(|r|r.structured_content) else {continue};
+        let Some(rows)=data["questions"].as_array() else {continue};
+        let mut partial=data["partial"]==true;
         for row in rows {
-            if let Some(item)=claude_row(row,&host) {
+            if let Some(item)=claude_row(row,host) {
                 let id=item["id"].as_str().unwrap().to_owned();
                 if claude_items.insert(id.clone(),item).is_some() {ambiguous.insert(id);partial=true;}
             } else {partial=true;}
         }
+        if !partial {failed.remove(&name);}
     }
     for (id,item) in claude_items {if !ambiguous.contains(&id) {insert(item);}}
-    Ok(json!({"questions":items.into_values().collect::<Vec<_>>(),"partial":partial}))
+    for item in items.values_mut().filter(|q|!q["title"].is_string() && q["kind"]!="secret") {
+        let session=&item["session"];
+        if let Some(title)=sources.iter().find(|s|session["hostId"]==s.host.as_str() && session["harness"]==s.harness.as_str())
+            .and_then(|s|s.cached_title(session["nativeSessionId"].as_str()?)) {item["title"]=json!(title);}
+    }
+    Ok(json!({"questions":items.into_values().collect::<Vec<_>>(),"partial":!failed.is_empty(),"failed_sources":failed}))
+}
+
+pub(super) async fn pending(panel:&Panel)->Result<Value,Error>{
+    let mut data=snapshot(panel).await?;
+    for row in data["questions"].as_array_mut().unwrap(){project(row);}
+    Ok(data)
 }
 
 fn codex_row(row:&Value)->Option<Value> {
@@ -124,7 +171,7 @@ fn codex_row(row:&Value)->Option<Value> {
         if fields.is_empty() || fields.len()>32 {return None;}
         let fields=fields.iter().map(|f|Some(json!({"id":f["id"].as_str()?,"question":f["question"].as_str()?,
             "options":f["options"].as_array()?.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?,
-            "allow_free_text":f["allow_free_text"].as_bool()?}))).collect::<Option<Vec<_>>>()?;
+            "descriptions":f["descriptions"],"allow_free_text":f["allow_free_text"].as_bool()?}))).collect::<Option<Vec<_>>>()?;
         item["fields"]=json!(fields);
     }
     Some(item)
@@ -185,7 +232,7 @@ fn claude_row(row:&Value,expected_host:&str)->Option<Value> {
         let options=field["options"].as_array()?.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?;
         if options.is_empty()||options.len()>64||options.iter().any(|s|!bounded(s,4096))||
             options.iter().copied().collect::<BTreeSet<_>>().len()!=options.len() {return None;}
-        projected.push(json!({"id":fid,"question":question,"options":options,"allow_free_text":false,"multi_select":multi}));
+        projected.push(json!({"id":fid,"question":question,"options":options,"descriptions":field["descriptions"],"allow_free_text":false,"multi_select":multi}));
     }
     Some(json!({"id":id,"kind":"user","source":"claude","status":"pending","read_only":false,
         "session":{"hostId":host,"harness":"claude","nativeSessionId":native},"fields":projected}))
@@ -220,27 +267,9 @@ async fn claude_answer(State(panel):State<Panel>,Json(answer):Json<ClaudeAnswer>
     else {Ok((StatusCode::ACCEPTED,Json(json!({"ok":false,"status":"submitted_unconfirmed"}))))}
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Answer { run_id:String, question_id:String, text:String }
-
-fn answer_arguments(answer: Answer) -> Result<Value, Error> {
-    if answer.run_id.trim().is_empty() || answer.run_id.len()>256 || answer.question_id.trim().is_empty()
-        || answer.question_id.len()>256 || answer.text.trim().is_empty() || answer.text.len()>4096
-    { return Err(error(StatusCode::BAD_REQUEST,"invalid_human_question_answer")); }
-    Ok(json!({"run_id":answer.run_id,"question_id":answer.question_id,"text":answer.text}))
-}
-
 async fn read(State(panel):State<Panel>) -> Result<Json<Value>,Error> { pending(&panel).await.map(Json) }
-async fn answer(State(panel):State<Panel>,Json(answer):Json<Answer>) -> Result<Json<Value>,Error> {
-    let arguments=answer_arguments(answer)?;
-    // The existing application verifies the caller, run affinity, pending
-    // question id and exact child delivery/native form; no second route.
-    panel.call("workflow_answer",arguments).await?;
-    Ok(Json(json!({"ok":true})))
-}
 pub(super) fn routes()->Router<Panel> {
-    Router::new().route("/api/human-questions",get(read)).route("/api/human-questions/answer",post(answer)).route("/api/human-questions/codex-answer",post(codex_answer)).route("/api/human-questions/claude-answer",post(claude_answer))
+    Router::new().route("/api/human-questions",get(read)).route("/api/human-questions/reply",post(common::reply))
 }
 
 #[cfg(test)]
@@ -258,7 +287,7 @@ mod tests {
         assert!(!item.to_string().contains("DO_NOT_EXPOSE"));
     }
     #[test]
-    fn only_typed_waiting_questions_appear_and_answer_cannot_target_another_source() {
+    fn only_typed_waiting_questions_appear() {
         let rows=workflow_rows(&json!({"runs":[
             {"id":"r","state":"waiting","human_questions":[{"question_id":"q1","question":"Which?","options":["A","B"],"native_form":true}]},
             {"id":"done","state":"completed","human_questions":[{"question_id":"q1","question":"stale"}]},
@@ -266,9 +295,6 @@ mod tests {
         assert_eq!(rows.len(),1);
         assert_eq!(rows[0]["id"],"workflow:r:q1");
         assert_eq!(rows[0]["native_form"],true);
-        assert_eq!(answer_arguments(Answer{run_id:"r".into(),question_id:"q1".into(),text:"A".into()}).unwrap(),
-            json!({"run_id":"r","question_id":"q1","text":"A"}));
-        assert!(serde_json::from_value::<Answer>(json!({"run_id":"r","question_id":"q1","text":"A","kind":"secret"})).is_err());
     }
 }
 
@@ -281,7 +307,7 @@ mod claude_http_tests {
         mcp::{catalog,transport::{ApplicationFuture,ApplicationPort}},
     };
     use rmcp::model::CallToolResult;
-    use std::sync::{Arc,atomic::{AtomicUsize,Ordering},Mutex};
+    use std::sync::{Arc,atomic::{AtomicBool,AtomicUsize,Ordering},Mutex};
 
     fn question_id(letter:char)->String {format!("claude:{}",letter.to_string().repeat(64))}
     fn card(id:&str,host:&str)->Value {
@@ -291,12 +317,13 @@ mod claude_http_tests {
                 {"id":"many","question":"Which items?","options":["X","Y","Z"],"allow_free_text":false,"multi_select":true}],
             "internal_secret":"must not escape"})
     }
-    struct ClaudeOwner {answers:AtomicUsize, effects:AtomicUsize, closed:Mutex<BTreeSet<String>>}
+    struct ClaudeOwner {answers:AtomicUsize, effects:AtomicUsize, closed:Mutex<BTreeSet<String>>, foreign:AtomicBool}
     impl ApplicationPort for ClaudeOwner {
         fn call<'a>(&'a self,identity:&'a ConnectionIdentity,request:catalog::Request)->ApplicationFuture<'a>{
             Box::pin(async move {
                 assert!(matches!(identity.caller(),Caller::Principal(p) if p.id.0=="fixture-owner"));
                 match request {
+                    catalog::Request::Coordination{name:"goal_list",..}=>Some(CallToolResult::structured(json!({"tasks":[]}))),
                     catalog::Request::Session(catalog::Session::Resolve{harness,native_session_id,node_ref})=>{
                         if harness!="claude"||native_session_id!="fixture-session"||node_ref.as_deref()!=Some("fixture-host"){
                             return Some(CallToolResult::structured_error(json!({"code":"native_session_not_registered","effect":"none"})));
@@ -311,7 +338,8 @@ mod claude_http_tests {
                     catalog::Request::HumanRequest(catalog::HumanRequest::ClaudeListForPanel{instance_ref,host_id,harness})=>{
                         assert_eq!((instance_ref.as_str(),host_id.as_str(),harness.as_str()),("fixture-instance","fixture-host","claude"));
                         let closed=self.closed.lock().unwrap();
-                        let mut cards=vec![card(&question_id('f'),"foreign-host")];
+                        let mut cards=Vec::new();
+                        if self.foreign.load(Ordering::SeqCst) {cards.push(card(&question_id('f'),"foreign-host"));}
                         for id in [question_id('a'),question_id('b')] {
                             if !closed.contains(&id) {cards.push(card(&id,"fixture-host"));}
                         }
@@ -338,11 +366,11 @@ mod claude_http_tests {
     }
 
     #[tokio::test]
-    async fn actual_claude_inbox_route_exact_owner_structured_answer_and_replay() {
+    async fn claude_question_answers_once_through_common_reply_route() {
         let dir=tempfile::tempdir().unwrap();
         let authority=Arc::new(ScopedAuthority::new(dir.path().join("db"),dir.path().join("gate"),"fixture".into()).unwrap());
-        let fixture=Arc::new(ClaudeOwner{answers:AtomicUsize::new(0),effects:AtomicUsize::new(0),closed:Mutex::new(BTreeSet::new())});
-        let owner=Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal{id:PrincipalId("fixture-owner".into())}),None),vec![],authority,fixture.clone()));
+        let fixture=Arc::new(ClaudeOwner{answers:AtomicUsize::new(0),effects:AtomicUsize::new(0),closed:Mutex::new(BTreeSet::new()),foreign:AtomicBool::new(true)});
+        let owner=Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal{id:PrincipalId("fixture-owner".into())}),None),vec![],authority,fixture.clone()).with_question_adapter(Some(QuestionAdapter::Claude)));
         let panel=Panel{sources:crate::panel::fixed_sources(vec![crate::panel::Source::new("fixture-instance","fixture-host","claude",owner.clone())]),server:owner.into(),harness:"claude".into(),host:"fixture-host".into()};
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base=format!("http://{}",listener.local_addr().unwrap());
@@ -354,28 +382,33 @@ mod claude_http_tests {
         assert_eq!(rows.len(),2);
         assert_eq!(listing["partial"],true); // foreign row rejected, not silently accepted
         assert!(rows.iter().all(|r|r["session"]["hostId"]=="fixture-host"&&r.get("internal_secret").is_none()));
-        assert_eq!(rows[0]["fields"][1]["multi_select"],true);
+        assert_eq!(rows[0]["fields"][1]["multi"],true);
         assert_eq!(fixture.effects.load(Ordering::SeqCst),0);
-        let payload=|id:String,host:&str|json!({"id":id,"session":{"hostId":host,"harness":"claude","nativeSessionId":"fixture-session"},
-            "answers":{"one":["B"],"many":["X","Z"]}});
-        let url=format!("{base}/api/human-questions/claude-answer");
-        let foreign=client.post(&url).json(&payload(question_id('a'),"foreign-host")).send().await.unwrap();
-        assert_eq!(foreign.status(),reqwest::StatusCode::CONFLICT);
+        let url=format!("{base}/api/human-questions/reply");
+        let payload=|id:String|json!({"id":id,"answers":{"one":["B"],"many":["X","Z"]}});
+        // A row from another host never entered the inbox, so it is not answerable.
+        let foreign=client.post(&url).json(&payload(question_id('f'))).send().await.unwrap();
+        assert_ne!(foreign.json::<Value>().await.unwrap()["status"],"answered");
         assert_eq!(fixture.answers.load(Ordering::SeqCst),0);
-        let duplicate=json!({"id":question_id('a'),"session":{"hostId":"fixture-host","harness":"claude","nativeSessionId":"fixture-session"},
-            "answers":{"one":["B"],"many":["X","X"]}});
+        // A rejected row marks the source unavailable; replies then stay unconfirmed.
+        fixture.foreign.store(false,Ordering::SeqCst);
+        let duplicate=json!({"id":question_id('a'),"answers":{"one":["B"],"many":["X","X"]}});
         assert_eq!(client.post(&url).json(&duplicate).send().await.unwrap().status(),reqwest::StatusCode::BAD_REQUEST);
         assert_eq!(fixture.answers.load(Ordering::SeqCst),0);
-        let reply=client.post(&url).json(&payload(question_id('a'),"fixture-host")).send().await.unwrap();
+        let reply=client.post(&url).json(&payload(question_id('a'))).send().await.unwrap();
         assert_eq!(reply.status(),reqwest::StatusCode::OK);
-        assert_eq!(reply.json::<Value>().await.unwrap(),json!({"ok":true,"status":"resolved"}));
-        let replay=client.post(&url).json(&payload(question_id('a'),"fixture-host")).send().await.unwrap();
-        assert_eq!(replay.status(),reqwest::StatusCode::CONFLICT);
+        assert_eq!(reply.json::<Value>().await.unwrap(),json!({"ok":true,"status":"answered"}));
+        // A second press (another device, the notification) is told it is closed.
+        let replay=client.post(&url).json(&payload(question_id('a'))).send().await.unwrap();
+        assert_eq!(replay.json::<Value>().await.unwrap(),json!({"ok":false,"status":"already_closed"}));
         assert_eq!(fixture.effects.load(Ordering::SeqCst),1);
-        let unconfirmed=client.post(&url).json(&payload(question_id('b'),"fixture-host")).send().await.unwrap();
-        assert_eq!(unconfirmed.status(),reqwest::StatusCode::ACCEPTED);
-        assert_eq!(unconfirmed.json::<Value>().await.unwrap(),json!({"ok":false,"status":"submitted_unconfirmed"}));
+        let unconfirmed=client.post(&url).json(&payload(question_id('b'))).send().await.unwrap();
+        assert_eq!(unconfirmed.json::<Value>().await.unwrap(),json!({"ok":false,"status":"unconfirmed"}));
         assert_eq!(fixture.effects.load(Ordering::SeqCst),2);
+        for old in ["answer","codex-answer","claude-answer"]{
+            let gone=client.post(format!("{base}/api/human-questions/{old}")).json(&payload(question_id('a'))).send().await.unwrap();
+            assert!(matches!(gone.status().as_u16(),404|405),"{old}: {}",gone.status());
+        }
         let after=read().send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
         assert!(after["questions"].as_array().unwrap().is_empty());
         server.abort();

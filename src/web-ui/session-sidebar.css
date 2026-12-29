@@ -20,3 +20,98 @@
   .session-pin { flex-basis:44px; width:44px; height:44px; opacity:1; }
   .session-context-tooltip { display:none; }
 }
+
+/* Chats list head: title with the count, «Фильтры», search, one row of state chips, active filters. */
+.sessions-pane .sessions-heading { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:14px 14px 10px 18px; }
+.sessions-pane .sessions-heading h1 { display:flex; align-items:baseline; gap:8px; min-width:0; margin:0; font-size:var(--text-xl); font-weight:650; letter-spacing:-.02em; }
+.sessions-pane .chat-count { color:var(--muted); font-size:var(--text-md); font-weight:500; letter-spacing:0; }
+.sessions-pane .chat-filter-toggle { flex:none; min-height:36px; padding:6px 12px; font-size:var(--text-sm); }
+.sessions-pane .chat-filter-toggle[aria-expanded="true"] { background:var(--surface-3); }
+.sessions-pane .chat-filter-toggle b { min-width:20px; padding:0 6px; border-radius:999px; background:var(--accent-soft); color:var(--accent); font-size:var(--text-xs); font-weight:600; line-height:20px; text-align:center; }
+.sessions-pane .session-search { padding:0 14px 10px; }
+.sessions-pane .session-search input { box-sizing:border-box; width:100%; min-height:40px; padding:8px 12px; border:1px solid var(--border-2); border-radius:10px; background:var(--surface-2); color:var(--text); font:inherit; font-size:var(--text-sm); }
+.sessions-pane .session-search input::placeholder { color:var(--muted); }
+.sessions-pane .session-quick-filters { display:flex; align-items:center; gap:5px; padding:0 14px 8px; overflow-x:auto; scrollbar-width:none; }
+.sessions-pane .chat-chip-period { flex:none; margin-right:2px; color:var(--muted); font-size:var(--text-xs); white-space:nowrap; }
+.sessions-pane .session-quick-chip { flex:none; display:inline-flex; align-items:center; gap:6px; min-height:30px; padding:3px 9px; border:1px solid var(--border); border-radius:999px; background:transparent; color:var(--text-2); font:inherit; font-size:var(--text-xs); white-space:nowrap; cursor:pointer; }
+.sessions-pane .session-quick-chip:hover { background:var(--surface-hover); }
+.sessions-pane .session-quick-chip b { color:var(--muted); font-weight:600; }
+.sessions-pane .session-quick-chip.pressed { border-color:var(--border-2); background:var(--surface-3); color:var(--text); }
+.sessions-pane .session-quick-chip.pressed b { color:var(--text); }
+.sessions-pane .chat-filter-summary { display:flex; align-items:center; gap:10px; min-width:0; padding:0 14px 8px 18px; color:var(--muted); font-size:var(--text-xs); }
+.sessions-pane .chat-filter-summary > span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.sessions-pane .chat-filter-reset { flex:none; padding:0; border:0; background:none; color:var(--accent); font:inherit; cursor:pointer; }
+.sessions-pane .chat-filter-reset:hover { text-decoration:underline; }
+
+/* «Фильтры» opened: everything rare lives here. */
+.sessions-pane .session-settings { grid-template-columns:minmax(0,1fr); gap:10px; max-height:min(60dvh,520px); margin:0 14px 10px; padding:14px; border:1px solid var(--border); border-radius:var(--radius-m); background:var(--surface-2); }
+.sessions-pane .session-settings label { color:var(--text-2); font-size:var(--text-xs); }
+.sessions-pane .session-settings select { min-height:36px; background:var(--surface-1); }
+.sessions-pane .session-settings > small { grid-column:1/-1; color:var(--muted); font-size:var(--text-xs); line-height:1.4; }
+.sessions-pane .session-settings-actions { grid-column:1/-1; display:flex; flex-wrap:wrap; align-items:flex-start; gap:8px; }
+.sessions-pane .session-settings-actions .btn { min-height:36px; padding:6px 12px; font-size:var(--text-sm); }
+.sessions-pane .rescan-control { display:grid; gap:4px; }
+.sessions-pane .rescan-control small { color:var(--muted); font-size:var(--text-xs); }
+.sessions-pane .session-settings > .hint { grid-column:1/-1; font-size:var(--text-xs); }
+.sessions-pane .session-cache-settings { grid-column:1/-1; display:grid; gap:8px; color:var(--muted); font-size:var(--text-xs); }
+.sessions-pane .session-cache-settings > summary { cursor:pointer; color:var(--text-2); }
+.sessions-pane .session-cache-settings[open] { padding-top:2px; }
+
+/* A chat in the list: the title (two lines at most), then «state · среда · машина · когда». */
+.sessions-pane .session-list { padding:4px 8px 16px; }
+.sessions-pane .session-row { align-items:flex-start; min-height:0; padding:9px 10px; }
+.sessions-pane .session-title-line { display:flex; align-items:flex-start; gap:6px; min-width:0; }
+.sessions-pane .session-title-line strong { display:-webkit-box; min-width:0; overflow:hidden; -webkit-box-orient:vertical; -webkit-line-clamp:2; color:var(--text); font-size:var(--text-sm); font-weight:600; line-height:20px; overflow-wrap:anywhere; }
+.sessions-pane .session-autopilot-icon { flex:none; width:14px; height:14px; margin-top:3px; color:var(--accent); }
+.sessions-pane .session-list .session-copy .session-identity { margin-top:2px; line-height:18px; }
+.sessions-pane .session-identity .state { gap:5px; font-size:var(--text-xs); }
+.sessions-pane .session-identity .state::before { width:6px; height:6px; }
+.sessions-pane .chat-list-more { width:100%; margin-top:8px; font-size:var(--text-sm); }
+.sessions-pane .empty-list { padding:24px 10px; text-align:center; }
+
+/* Start page: nobody chose a chat, so the right side greets instead of opening one. */
+.empty-chat:has(> .chat-welcome) { padding:0; text-align:left; }
+.chat-welcome { display:grid; justify-items:center; gap:18px; width:min(600px,100%); box-sizing:border-box; margin:0 auto; padding:16vh 24px 40px; text-align:center; }
+.chat-welcome-lead { max-width:30ch; margin:0; color:var(--text); font-size:var(--text-xl); font-weight:600; line-height:1.35; text-wrap:balance; }
+.chat-welcome-live { display:grid; gap:10px; width:100%; margin-top:18px; text-align:left; }
+.chat-welcome-live .section-title { margin:0; color:var(--muted); font-size:var(--text-sm); font-weight:500; }
+.chat-welcome-live .rows > li { padding:0; }
+.chat-welcome-open { display:grid; grid-template-columns:minmax(0,1fr); gap:4px; width:100%; padding:14px 18px; border:0; background:transparent; color:var(--text); font:inherit; text-align:left; cursor:pointer; }
+.chat-welcome-open:hover { background:var(--surface-hover); }
+.chat-welcome-open .row-top > strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+
+/* Head of an open chat: the title, under it one muted line «state · среда · машина». */
+.oc-app .chat-header-chat .chat-heading { display:flex; flex-direction:column; align-items:stretch; justify-content:center; gap:0; min-width:0; overflow:hidden; }
+.oc-app .chat-header-chat .chat-heading h2 { margin:0; overflow:hidden; color:var(--text); font-size:var(--text-sm); font-weight:600; line-height:20px; text-overflow:ellipsis; white-space:nowrap; }
+.oc-app .chat-header-chat .chat-heading .chat-session-state { display:flex; align-items:center; gap:0; min-width:0; margin:0; overflow:hidden; color:var(--muted); font-size:var(--text-xs); line-height:18px; white-space:nowrap; }
+.oc-app .chat-header-chat .chat-session-state .state { gap:5px; font-size:var(--text-xs); }
+.oc-app .chat-header-chat .chat-session-state .state::before { width:6px; height:6px; }
+.oc-app .chat-header-chat .chat-session-state .chat-harness-link { padding:0 2px; color:inherit; }
+.oc-app .chat-header-chat .chat-session-state > span:last-child { overflow:hidden; text-overflow:ellipsis; }
+.oc-app .chat-header-chat:not(.chat-header-noactive) { min-height:52px; height:auto; }
+
+@media(max-width:900px) {
+  .sessions-pane .sessions-heading { padding:12px 12px 8px 16px; }
+  .sessions-pane .chat-filter-toggle { min-height:44px; }
+  .sessions-pane .session-search { padding:0 12px 8px; }
+  .sessions-pane .session-search input { min-height:44px; font-size:16px; }
+  .sessions-pane .session-quick-filters { padding:0 12px 8px; }
+  .sessions-pane .session-quick-chip { min-height:36px; }
+  .sessions-pane .session-settings { grid-template-columns:minmax(0,1fr); margin:0 12px 8px; }
+  .chat-welcome { padding-top:10vh; }
+  .oc-app .chat-header-chat .chat-heading .chat-session-state { display:flex; }
+}
+
+/* A chat that did not open. */
+.empty-chat:has(> .chat-open-problem) { padding:12vh 24px; }
+.chat-open-problem { display:grid; gap:6px; max-width:520px; margin:0 auto; text-align:left; }
+.chat-open-problem strong { color:var(--text); }
+.chat-open-problem details { color:var(--muted); font-size:var(--text-xs); }
+.chat-open-problem summary { cursor:pointer; }
+.chat-open-problem code { overflow-wrap:anywhere; }
+.oc-app .chat-header-chat .chat-session-state > span[aria-hidden="true"] { padding:0 5px; }
+.chat-open-problem > button { justify-self:start; }
+/* The start page has no chat, so its head draws no line. */
+.oc-app .chat-header-chat.chat-header-noactive:not(:has(.session-inspector-button)) { border-color:transparent; background:transparent; }
+.composer[data-creating=true] .composer-create-task { border-radius:var(--radius-m); }
+.composer[data-creating=true] .composer-create-task:focus { outline:none; }

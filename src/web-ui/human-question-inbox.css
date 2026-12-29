@@ -22,3 +22,12 @@
 
 .question-field .claude-choice { display:flex; align-items:flex-start; gap:.5rem; padding:.2rem 0; }
 .question-field .claude-choice input { flex:0 0 auto; width:auto; margin-top:.2rem; }
+
+/* One tap answers a single-choice question; each option is a large target. */
+.question-taps { display:grid; grid-template-columns:repeat(auto-fill,minmax(12rem,1fr)); gap:.5rem; margin-top:.5rem; }
+.question-card .question-tap { justify-self:stretch; display:grid; gap:.15rem; min-height:44px; padding:.6rem .9rem; text-align:left;
+  color:var(--text); background:var(--surface-2); border:1px solid var(--border); border-radius:10px; font:inherit; cursor:pointer; }
+.question-tap small { color:var(--text-2); }
+.question-tap:hover:not(:disabled), .question-tap:focus-visible { border-color:var(--accent); outline:none; }
+.question-result { margin:0; }
+@media (max-width:600px) { .question-taps { grid-template-columns:1fr; } .question-card .question-tap { min-height:48px; } }

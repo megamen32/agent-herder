@@ -17,7 +17,7 @@ export const SESSION_LIST_SETTINGS_STORAGE_KEY = "agent-herder.list-settings";
  */
 export const SESSION_LIST_SHOW_COMPLETED_LABEL = "Показывать завершённые";
 export const SESSION_LIST_SHOW_COMPLETED_ARIA = "Показывать завершённые сессии";
-export const SESSION_LIST_SHOW_COMPLETED_HINT = "Снимите отметку, чтобы скрыть завершённые сессии и ошибки.";
+export const SESSION_LIST_SHOW_COMPLETED_HINT = "Снимите отметку, чтобы скрыть завершённые чаты и чаты с ошибкой.";
 
 export const DEFAULT_SESSION_LIST_SETTINGS: SessionListSettings = {
   cwd: "",
