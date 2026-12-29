@@ -102,6 +102,12 @@ export function moreChatsLabel(shown: number, total: number | undefined): string
   return `Показать ещё · осталось ${total - shown}`;
 }
 
+type ListAnswer = {total: number; warming: boolean; partial?: boolean; options: {harnesses: readonly string[]}};
+/** Right after a restart no agent has answered yet: that is a list on its way, not an empty one. */
+export function listStillComing(page: ListAnswer | undefined): boolean {
+  return !page || (!page.total && (page.warming || (page.partial === true && !page.options.harnesses.length)));
+}
+
 const LIVE = new Set(["running", "needs_input", "waiting", "idle"]);
 /** The start page offers up to three chats that work or wait now. */
 export function welcomeChats<T extends {session: {status: string; needsPermission?: boolean}}>(entries: readonly T[]): T[] {

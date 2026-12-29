@@ -10,6 +10,8 @@ it('uses only available agents and remembers an explicit project',()=>{
   expect(creationPreset(['opencode','codex'],['/work/a','/work/b'],{harness:'codex',cwd:'/work/b'})).toEqual({harness:'codex',cwd:'/work/b'});
   expect(creationPreset(['opencode'],['/work/a'],{harness:'codex',cwd:'/gone'})).toEqual({harness:'opencode',cwd:'/work/a'});
   expect(creationPreset([],[]).harness).toBeUndefined();
+  expect(creationPreset(['zcode','codex','opencode'],[]).harness).toBe('opencode');
+  expect(creationPreset(['codex','opencode','zcode'],[]).harness).toBe('opencode');
   expect(projectName('/work/a/')).toBe('a');
 });
 it('starts on the machine the person just picked, then the remembered one, then the default one',()=>{

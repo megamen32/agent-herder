@@ -402,7 +402,9 @@ export function whyNotStart(state:{loading:boolean;host:boolean;cwd:string;task:
   return state.task.trim() ? undefined : 'Напишите, что нужно сделать.';
 }
 export function creationPreset(agents:FleetHarness[], projects:string[], saved?:Partial<CreationDraft>) {
-  return {harness: agents.find(id=>id===saved?.harness) ?? agents[0],
+  // The server names its agents in no fixed order; the same person gets the same one each time.
+  const known=(Object.keys(agentNames) as FleetHarness[]).find(id=>agents.includes(id)) ?? agents[0];
+  return {harness: agents.find(id=>id===saved?.harness) ?? known,
     cwd: projects.find(path=>path===saved?.cwd) ?? projects[0] ?? ''};
 }
 type Choice = CreationDraft & {hostId:string};
