@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import main, {
-  checkConfig, continuePrompt, freshReplies, nextStep, on, parseHttp, replyPrompt, reportBody, requestKey, sessionOf, workerPrompt,
+  answerFromText, checkConfig, continuePrompt, freshReplies, nextStep, on, parseHttp, replyPrompt, reportBody, requestKey, sessionOf, workerPrompt,
   type Job, type Row,
 } from "../crates/herder/workflows/np-repair.js";
 
@@ -203,6 +203,31 @@ test("a restart in the middle starts no second session", async () => {
     expect(world.asks[1].prompt).toContain("restarted");
     expect(np.seen.filter(s => s.path === "/v1/repair-jobs/claim")).toHaveLength(1);
     expect(np.seen.filter(s => s.path.endsWith("/report"))).toHaveLength(1);
+  } finally { np.close(); }
+});
+
+test("the answer is found in free text, and a text without one still reaches the owner", () => {
+  expect(answerFromText('Готово {x}.\n```json\n{"outcome":"done","summary":"ок","options":[{"id":"a","title":"А"}]}\n```'))
+    .toEqual({ outcome: "done", summary: "ок", options: [{ id: "a", title: "А" }] });
+  expect(answerFromText("Не вышло")).toEqual({ outcome: "not_done", summary: "Не вышло", options: [] });
+  expect(answerFromText("")).toMatchObject({ outcome: "not_done", summary: "no answer" });
+});
+
+// 29.12.2026, live: the second job for one incident died at once, because its OpenCode session takes no schema.
+test("a continuation in a session that takes no answer schema asks for the answer as text", async () => {
+  const np = await notice([{ ...job, kind: "continuation", continuation: { session_id: "opencode-local:ses_1" } }]);
+  try {
+    const { world } = herderWorld(np.url);
+    vi.stubGlobal("sleep", () => pause(5));
+    vi.stubGlobal("ask", async (prompt: string, options: any) => {
+      world.asks.push({ prompt, options });
+      if (options.schema) throw Error('deliver failed: {"allowed":[],"code":"turn_settings_unsupported","effect":"none","unsupported":["outputSchema"]}');
+      return `Сайт открывается.\n${JSON.stringify(answer)}`;
+    });
+    expect(await main()).toEqual({ demo: "reported done" });
+    expect(world.asks.map(a => a.options.session)).toEqual(["opencode-local:ses_1", "opencode-local:ses_1"]);
+    expect(world.asks[1].prompt).toContain("one JSON object");
+    expect(np.seen.filter(s => s.path.endsWith("/report"))[0].body).toMatchObject({ outcome: "done", summary: answer.summary });
   } finally { np.close(); }
 });
 

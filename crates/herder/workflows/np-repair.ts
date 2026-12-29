@@ -75,6 +75,25 @@ export function nextStep(row: Row | null, previous: string | null): Step {
 // Pure: the same request key until the job is reported, so a repeated claim gets the same job.
 export const requestKey = (project: string, row: Pick<Row, "seed" | "n">) => `herder:${project}:${row.seed}:${row.n}`;
 
+// Pure: a session that already runs may refuse the answer schema (OpenCode does), before anything started.
+export const refusesSchema = (error: unknown) => /turn_settings_unsupported/.test(String(error)) && /outputSchema/.test(String(error));
+
+export const textAnswerPrompt = (prompt: string) =>
+  `${prompt}\n\nEnd with one JSON object and nothing after it: {"outcome": "done" | "not_done" | "needs_owner", "summary": "...", "options": [{"id": "...", "title": "..."}]}`;
+
+// Pure: the last JSON object with an outcome in a free text; without one the text itself tells the owner.
+export function answerFromText(said: unknown): Answer {
+  if (said && typeof said === "object") return said as Answer;
+  const text = String(said ?? "");
+  for (let from = text.lastIndexOf("{"); from >= 0; from = from ? text.lastIndexOf("{", from - 1) : -1) {
+    try {
+      const value = JSON.parse(text.slice(from, text.lastIndexOf("}") + 1));
+      if (["done", "not_done", "needs_owner"].includes(value?.outcome)) return value;
+    } catch { /* an inner brace: look further left */ }
+  }
+  return { outcome: "not_done", summary: text.slice(-500) || "no answer", options: [] };
+}
+
 // Pure: the session as Notice Place records it. The id is the herder session reference, so a
 // continuation job brings back exactly what herder needs to resume.
 export function sessionOf(ref: string | undefined, herderUrl: string) {
@@ -214,7 +233,15 @@ async function work(c: Config, folder: string, start: Row, save: (row: Row) => P
     let answer: Answer;
     try {
       const prompt = resumed ? continuePrompt(job) : workerPrompt(job);
-      answer = await ask<Answer>(prompt, row.child ? { ...options, session: row.child } : options);
+      if (!row.child) answer = await ask<Answer>(prompt, options);
+      else {
+        const { schema, ...plain } = { ...options, session: row.child };
+        try { answer = await ask<Answer>(prompt, { ...plain, schema }); }
+        catch (error) {
+          if (!refusesSchema(error)) throw error;
+          answer = answerFromText(await ask(textAnswerPrompt(prompt), plain));
+        }
+      }
     } catch (error) {
       answer = { outcome: "not_done", summary: `The worker session failed: ${String((error as Error)?.message ?? error)}`.slice(0, 500), options: [] };
     }
