@@ -85,7 +85,7 @@ pub(super) fn thread_row(channel: &Value, thread: &Value) -> Option<Value> {
     let status = thread["thread_status"].as_str().unwrap_or_default();
     let at = if thread["last_reply_at"].is_string() { &thread["last_reply_at"] } else { &thread["created_at"] };
     let mut row = row(id, head(thread["body"].as_str().unwrap_or_default()), at, status == "working",
-        json!({"claudeWeb":true,"kind":"thread","createdAt":thread["created_at"],"threadId":thread["id"],"threadStatus":status,
+        json!({"claudeWeb":true,"kind":"thread","startSign":"project_thread","createdAt":thread["created_at"],"threadId":thread["id"],"threadStatus":status,
             "sessionId":own.clone().or(session_id(&channel["channel_session_id"]))}));
     row["parentThreadId"] = channel["id"].clone();
     Some(row)
