@@ -201,4 +201,17 @@ mod tests {
         );
         let _ = fs::remove_file(file);
     }
+    #[test]
+    fn answer_with_value_persists_the_owner_reply() {
+        let file = path();
+        let mut store = NoticeStore::open(&file).unwrap();
+        store.publish(question("q1")).unwrap();
+        assert!(store.answer_with_value("q1", "Синий").unwrap());
+        drop(store);
+        let restarted = NoticeStore::open(&file).unwrap();
+        let notice = restarted.notices().next().unwrap();
+        assert_eq!(notice.answer.as_deref(), Some("Синий"));
+        let _ = fs::remove_file(file);
+    }
+
 }
