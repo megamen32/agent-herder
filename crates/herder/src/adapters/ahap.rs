@@ -95,6 +95,7 @@ struct State {
     eof: Arc<AtomicBool>,
     timeout_reaped: bool,
     init_pending: bool,
+    owned_questions_ready:bool,
     instance: String,
     #[cfg(test)]
     timeout_exited_before_poison: Option<bool>,
@@ -475,6 +476,7 @@ impl AhapClient {
             eof,
             timeout_reaped: false,
             init_pending: false,
+            owned_questions_ready:false,
             instance: config.instance_id.clone(),
             #[cfg(test)]
             timeout_exited_before_poison: None,
@@ -538,6 +540,18 @@ impl AhapClient {
                 crate::qlog!("Owned Claude question event subscription unavailable");
             }
         }
+        if allow_owner_question_events && event_gate.load(Ordering::Acquire)
+            && init["capabilities"][crate::adapters::claude::private_questions::PRIVATE_CAPABILITY]==true {
+            // Private list is the activation handshake. Only this verified
+            // opener can bypass the generic public method dispatcher.
+            let initial=rpc(&mut state,crate::adapters::claude::private_questions::LIST,json!({}),
+                deadline.saturating_duration_since(Instant::now()),&config.harness)
+                .map_err(|cause|AhapError::Initialization{phase:"owner-question-activation",cause:Box::new(cause)})?;
+            if !initial["questions"].is_array(){
+                return Err(AhapError::Initialization{phase:"owner-question-activation",cause:Box::new(AhapError::Protocol)});
+            }
+            state.owned_questions_ready=true;
+        }
         let live = Live {
             allow_owner_question_events,
             concurrent_reads: init.pointer("/capabilities/concurrentReads")
@@ -560,6 +574,64 @@ impl AhapClient {
             owner_managed,
         })
     }
+    #[cfg(unix)]
+    fn owned_question_rpc(&self,principal:&crate::auth::identity::VerifiedPrincipal,
+        instance:&crate::domain::address::InstanceRef,method:&str,params:Value)->Result<Value,AhapError>{
+        use crate::adapters::claude::owner_binding::{OwnerLaunchBinding,OWNER_BINDING_ENV};
+        use crate::adapters::claude::private_questions as private;
+        if !private::is_private(method){return Err(AhapError::Unsupported);}
+        let mut lease=self.checkout(Instant::now()+Duration::from_secs(3))?;
+        let live=self.live();
+        let metadata=live.config.env.iter().filter(|(k,_)|k==OWNER_BINDING_ENV).collect::<Vec<_>>();
+        let binding=OwnerLaunchBinding::from_launch(metadata.first().map(|(_,v)|v.as_str()),&live.config.args)
+            .map_err(|_|AhapError::Unsupported)?;
+        let state=lease.state.as_mut().expect("checked out AHAP state");
+        if !live.allow_owner_question_events || !state.owned_questions_ready ||
+            self.harness!="claude" || self.instance_id!=instance.instance_id || metadata.len()!=1 ||
+            !binding.is_some_and(|binding|binding.matches_verified(principal,instance)) {
+            return Err(AhapError::Unsupported);
+        }
+        // No recovery/retry on mutations. The private answer has one
+        // native request identity and the independent receipt is read-only.
+        rpc(state,method,params,Duration::from_secs(3),&self.harness)
+    }
+
+    #[cfg(unix)]
+    pub fn owned_claude_questions(&self,principal:&crate::auth::identity::VerifiedPrincipal,
+        instance:&crate::domain::address::InstanceRef)->Result<Value,AhapError>{
+        self.owned_question_rpc(principal,instance,crate::adapters::claude::private_questions::LIST,json!({}))
+    }
+
+    #[cfg(unix)]
+    pub fn owned_claude_question_answer(&self,principal:&crate::auth::identity::VerifiedPrincipal,
+        address:&crate::domain::address::SessionAddress,id:&str,answers:std::collections::BTreeMap<String,Vec<String>>)
+        ->Result<bool,AhapError>{
+        use crate::adapters::claude::private_questions as private;
+        if !private::valid_id(id)||!private::valid_session(&address.native_session_id)||!private::valid_answer(&answers){
+            return Err(AhapError::InvalidConfig);
+        }
+        let result=self.owned_question_rpc(principal,&address.instance,private::ANSWER,
+            json!({"nativeSessionId":address.native_session_id,"id":id,"answers":answers}));
+        match result {
+            Ok(value) if value["status"]=="submitted_unconfirmed"=>{},
+            Err(AhapError::OutcomeUnknown)=>{},
+            Err(error)=>return Err(error),
+            Ok(_)=>return Err(AhapError::OutcomeUnknown),
+        }
+        // Acknowledge only exact native readback. A short wait reduces normal
+        // latency/unknowns without replaying the answer on missing evidence.
+        for _ in 0..10 {
+            let receipt=self.owned_question_rpc(principal,&address.instance,private::RECEIPT,
+                json!({"nativeSessionId":address.native_session_id,"id":id}));
+            match receipt{
+                Ok(value) if value["status"]=="resolved"=>return Ok(true),
+                Ok(value) if value["status"]=="submitted_unconfirmed"=>std::thread::sleep(Duration::from_millis(50)),
+                _=>return Ok(false),
+            }
+        }
+        Ok(false)
+    }
+
     pub fn instance_id(&self) -> &str {
         &self.instance_id
     }

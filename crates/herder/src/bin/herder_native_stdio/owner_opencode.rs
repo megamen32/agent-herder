@@ -1,6 +1,7 @@
 //! Trusted owner composition for one pinned AHAP subprocess.
 #[path = "owner_opencode/app.rs"]
 mod app;
+mod claude_questions;
 #[path = "owner_opencode/permission_reply.rs"]
 mod permission_reply;
 #[path = "owner_opencode/session_rename.rs"]

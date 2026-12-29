@@ -12,6 +12,7 @@ use std::{
 };
 pub(super) mod turn;
 pub(super) mod registry;
+mod private_stdio;
 pub(in crate::adapters) use turn::cached_plan;
 
 const MODE: &str = "CLAUDE_WORKER_PERMISSION_MODE";
@@ -112,39 +113,38 @@ pub(super) fn serve() -> io::Result<()> {
     if !matches!(mode.as_str(), "dontAsk" | "acceptEdits") {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    serve_bound(root,&mode,question_owner,io::stdout().lock())
+}
+
+fn serve_bound(root:PathBuf,mode:&str,question_owner:Option<super::owner_binding::OwnerLaunchBinding>,output:impl Write)->io::Result<()>{
     if let Ok(id) = env::var(TASK) {
         if !valid_id(&id) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        return run_detached(&root.join(&id), &id, &mode, question_owner.as_ref());
+        return run_detached(&root.join(&id), &id, mode, question_owner.as_ref());
     }
     fs::DirBuilder::new()
         .mode(0o700)
         .recursive(true)
         .create(&root)?;
-    let profile = Profile::new(
-        "claude",
-        &[
-            "init",
-            "createSession",
-            "listSessions",
-            "getSession",
-            "getCoordinationActiveTurnId",
-            "getSessionMessages",
-            "sendMessage",
-            "stopSession",
-            "getTranscript",
-        ],
-    )
-    .unwrap()
-    .with_launcher_caps(&["quotaFallback", "statusFromSession", "modelAtCreate"])
-    .with_delivery_modes(&["queue"]);
-    stdio::serve(&profile, io::stdin().lock(), io::stdout().lock(), |call| {
-        invoke(&root, call,question_owner.as_ref()).map_err(|_| Fault {
-            code: -32000,
-            message: "Claude worker state unavailable",
-            data: None,
-        })
+    let mut methods=vec![
+        "init","createSession","listSessions","getSession","getCoordinationActiveTurnId",
+        "getSessionMessages","sendMessage","stopSession","getTranscript",
+    ];
+    if question_owner.is_some(){methods.push("subscribeEvents");}
+    let mut profile=Profile::new("claude",&methods).unwrap().with_delivery_modes(&["queue"]);
+    if let Some(launch)=question_owner.as_ref(){
+        profile=profile.with_launcher_caps(&["quotaFallback","statusFromSession","modelAtCreate",
+            super::private_questions::CAPABILITY,super::private_questions::PRIVATE_CAPABILITY]);
+        return private_stdio::serve(&profile,launch,output,|call,registry| {
+            invoke(&root,call,Some(launch),registry).map_err(|_|Fault{
+                code:-32000,message:"Claude worker state unavailable",data:None})
+        });
+    }
+    profile=profile.with_launcher_caps(&["quotaFallback","statusFromSession","modelAtCreate"]);
+    stdio::serve(&profile,io::stdin().lock(),output,|call|{
+        invoke(&root,call,None,None).map_err(|_|Fault{
+            code:-32000,message:"Claude worker state unavailable",data:None})
     })
 }
 
@@ -166,11 +166,11 @@ fn run_detached(dir:&Path,id:&str,mode:&str,question_owner:Option<&super::owner_
     turn::run(dir, mode, owner)
 }
 
-fn invoke(root: &Path, call: &Call,question_owner:Option<&super::owner_binding::OwnerLaunchBinding>) -> io::Result<Value> {
+fn invoke(root: &Path, call: &Call,question_owner:Option<&super::owner_binding::OwnerLaunchBinding>,registry:Option<&registry::Registry>) -> io::Result<Value> {
     let opts = call.params.options.as_ref().unwrap_or(&Value::Null);
     let id = call.params.id.as_deref().unwrap_or_default();
     match call.method() {
-        "init" => return Ok(Value::Null),
+        "init" | "subscribeEvents" => return Ok(Value::Null),
         "createSession" => {
             let model = opts["model"].as_str().unwrap_or("sonnet");
             if model.is_empty()
@@ -234,7 +234,7 @@ fn invoke(root: &Path, call: &Call,question_owner:Option<&super::owner_binding::
             )?;
             Ok(json!({"ok":true}))
         }
-        "sendMessage" => send_with(&dir, id, opts, env::current_exe,question_owner,None),
+        "sendMessage" => send_with(&dir, id, opts, env::current_exe,question_owner,registry),
         _ => Ok(json!({"ok":false,"error":"No running turn"})),
     }
 }
@@ -514,4 +514,84 @@ os.execv({},[{},"--exact","adapters::claude::worker::owned_spawn_fixture_child",
     assert_eq!(row["info"]["status"],"idle");
     assert_eq!(row["messages"].as_array().unwrap().last().unwrap()["text"],"fixture answer");
     assert!(changes.load(Ordering::Relaxed)>=3);
+}
+
+#[cfg(target_os="linux")]
+#[test]
+fn owned_ahap_fixture_child(){
+    let Ok(root)=env::var("HERDER_CLAUDE_AHAP_FIXTURE") else{return;};
+    let raw=env::var(super::owner_binding::OWNER_BINDING_ENV).unwrap();
+    let args=["--harness","claude","--node","fixture-host","--instance","fixture-instance"].map(str::to_owned);
+    let binding=super::owner_binding::OwnerLaunchBinding::from_launch(Some(&raw),&args).unwrap().unwrap();
+    if env::var_os(TASK).is_some(){
+        serve_bound(PathBuf::from(root).join("herder-workers"),"dontAsk",Some(binding),io::sink()).unwrap();
+    }else{
+        // Fixture wrapper transfers protocol stdout to FD 3; libtest writes
+        // human progress to stderr, never to the actual AHAP frame stream.
+        use std::os::fd::FromRawFd;
+        let flags=unsafe{libc::fcntl(3,libc::F_GETFD)};
+        assert!(flags>=0&&unsafe{libc::fcntl(3,libc::F_SETFD,flags|libc::FD_CLOEXEC)}>=0);
+        let output=unsafe{File::from_raw_fd(3)};
+        let _=serve_bound(PathBuf::from(root).join("herder-workers"),"dontAsk",Some(binding),output);
+    }
+}
+
+#[cfg(target_os="linux")]
+#[tokio::test]
+async fn verified_private_ahap_owns_actual_worker_and_native_answer(){
+    use crate::{adapters::{ahap::{AhapClient,AhapConfig},claude::owner_binding::install_verified_owner_metadata},
+        auth::identity::{PrincipalId,VerifiedPrincipal},domain::address::{InstanceRef,NodeRef,SessionAddress}};
+    use std::{collections::BTreeMap,os::unix::fs::PermissionsExt,time::{Duration,Instant}};
+    let root=tempfile::tempdir().unwrap();
+    let exe=root.path().join("herder_claude_ahap");
+    let cli=root.path().join("fixture-cli");
+    let test_exe=env::current_exe().unwrap();
+    let literal=|path:&Path|serde_json::to_string(path.to_str().unwrap()).unwrap();
+    // Only a synthetic Rust subprocess, no real Claude or credentials.
+    fs::write(&exe,format!("#!/usr/bin/python3\nimport os\nos.dup2(1,3,inheritable=True)\nos.dup2(2,1)\nos.execv({},[{},'--exact','adapters::claude::worker::owned_ahap_fixture_child','--nocapture'])\n",
+        literal(&test_exe),literal(&test_exe))).unwrap();
+    fs::set_permissions(&exe,fs::Permissions::from_mode(0o700)).unwrap();
+    let script=super::native_stream::tests::SCRIPT
+        .replace("herder-initialize-fixture-connection","PLACEHOLDER")
+        .replace("\"request_id\":\"PLACEHOLDER\"","\"request_id\":i[\"request_id\"]")
+        .replace("i=read()","i=read()\nassert i['request_id'].startswith('herder-initialize-')")
+        .replace("u=read()","u=read()\nsession=u['session_id']")
+        .replace("\"fixture-session\"","session");
+    fs::write(&cli,format!("#!/usr/bin/python3\n{script}")).unwrap();
+    fs::set_permissions(&cli,fs::Permissions::from_mode(0o700)).unwrap();
+    let owner=VerifiedPrincipal{id:PrincipalId("fixture-principal".into())};
+    let instance=InstanceRef{node:NodeRef("fixture-host".into()),instance_id:"fixture-instance".into()};
+    let mut env=vec![("HERDER_CLAUDE_AHAP_FIXTURE".into(),root.path().to_string_lossy().into_owned()),
+        ("CLAUDE_BIN".into(),cli.to_string_lossy().into_owned())];
+    install_verified_owner_metadata(&mut env,Some(&owner),&instance,true).unwrap();
+    let config=AhapConfig{instance_id:instance.instance_id.clone(),harness:"claude".into(),executable:exe,
+        args:["--harness","claude","--node","fixture-host","--instance","fixture-instance"].map(str::to_owned).to_vec(),
+        cwd:root.path().to_owned(),env,timeout:Duration::from_secs(5)};
+    let mut watch=crate::mcp::catalog_watch::question_changes();
+    let client=AhapClient::open_owned_claude_question_runner(config,Duration::from_secs(7),None,&owner,&instance).unwrap();
+    assert!(client.call(super::private_questions::LIST,json!({})).is_err());
+    let foreign=VerifiedPrincipal{id:PrincipalId("foreign".into())};
+    assert!(client.owned_claude_questions(&foreign,&instance).is_err());
+    let created=client.call("createSession",json!({"options":{"name":"Fixture","cwd":root.path(),"model":"fixture"}})).unwrap();
+    let id=created["id"].as_str().unwrap().to_owned();
+    let address=SessionAddress{instance:instance.clone(),native_session_id:id.clone()};
+    let ack=client.call("sendMessage",json!({"id":id,"options":{"message":"fixture prompt","inputId":"fixture-input"}})).unwrap();
+    assert_eq!(ack["ok"],true);
+    tokio::time::timeout(Duration::from_secs(5),watch.changed()).await.unwrap().unwrap();
+    let deadline=Instant::now()+Duration::from_secs(5);
+    let question=loop{
+        let list=client.owned_claude_questions(&owner,&instance).unwrap();
+        if let Some(row)=list["questions"].as_array().unwrap().first(){
+            assert_eq!(row["native_session_id"],id);
+            break row["question"]["id"].as_str().unwrap().to_owned();
+        }
+        assert!(Instant::now()<deadline);
+        thread::sleep(Duration::from_millis(10));
+    };
+    let answers=BTreeMap::from([("q1".into(),vec!["Detailed".into()])]);
+    assert!(client.owned_claude_question_answer(&foreign,&address,&question,answers.clone()).is_err());
+    let wrong=SessionAddress{instance:instance.clone(),native_session_id:"foreign-session".into()};
+    assert!(client.owned_claude_question_answer(&owner,&wrong,&question,answers.clone()).is_err());
+    assert!(client.owned_claude_question_answer(&owner,&address,&question,answers.clone()).unwrap());
+    assert!(client.owned_claude_question_answer(&owner,&address,&question,answers).is_err());
 }

@@ -244,6 +244,19 @@ impl OwnerChannel{
             submitted:BTreeSet::new(),seen:BTreeSet::new(),closed:false},child))
     }
     pub fn pending(&self)->impl Iterator<Item=&PendingQuestion>{self.pending.values()}
+    pub(super) fn launch_matches(&self,launch:&super::owner_binding::OwnerLaunchBinding)->bool{
+        self.scope.principal==launch.principal_id()
+            && self.scope.address==launch.address(self.scope.address.native_session_id.clone())
+    }
+    pub(super) fn has_seen(&self,id:&str)->bool{self.seen.contains(id)}
+    // The verified parent is the authority for this private stdio call.
+    // The worker only checks its own exact launch/child binding.
+    pub(super) fn answer_from_launch(&mut self,launch:&super::owner_binding::OwnerLaunchBinding,id:&str,selections:Selections)->Result<OwnerDispatch>{
+        if self.closed||!self.launch_matches(launch){return Err(denied());}
+        let pending=self.pending.get(id).ok_or_else(denied)?;
+        if !valid_selections(pending,&selections){return Err(invalid());}
+        self.dispatch(id,ParentFrame::Answer{binding:self.binding.clone(),id:id.into(),selections})
+    }
     pub(super) fn ready(&self) -> Result<bool> { self.pipe.ready() }
     pub(super) fn scope_matches(&self, principal:&VerifiedPrincipal, address:&SessionAddress, turn:&str,generation:&str)->bool {
         self.exact_owner(principal,address,turn,generation).is_ok()

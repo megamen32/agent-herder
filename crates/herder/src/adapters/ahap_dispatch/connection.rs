@@ -104,6 +104,12 @@ impl Connection {
         }
     }
 
+    // Only the native Claude worker uses the separate private owner stream.
+    // The ordinary profile decoder never accepts its private methods.
+    pub(crate) fn private_owner_ready(&self)->bool {
+        self.phase==Phase::Ready && self.events.subscribed
+    }
+
     pub(crate) fn closed(&self) -> bool {
         self.phase == Phase::Failed
     }
