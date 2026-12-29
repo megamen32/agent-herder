@@ -21,11 +21,15 @@ fn verified_source_requires_one_matching_proof() {
         )
     };
     let create = row(&receipt, "create-v1:hash");
+    let mut child = receipt.clone();
+    child["native_parent"] = "session:room".into();
+    child["native_input"] = "root-message".into();
     receipt["harness"] = "codex".into();
     receipt["authority_generation"] = "g".into();
     let hash = registration_payload(&instance, "codex", "native", None).unwrap();
     let register = row(&receipt, &format!("register-v1:{hash}"));
     for (rows, generation, harness, expected) in [
+        (vec![row(&child, "create-v1:hash")], "g", "chatgpt", Some("verified_fresh_root_receipt")),
         (
             vec![create.clone()],
             "g",
@@ -67,16 +71,7 @@ fn verified_source_requires_one_matching_proof() {
     ));
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct CreateProof {
-    pub(super) version: u8,
-    pub(super) request_key: String,
-    pub(super) instance: InstanceRef,
-    pub(super) native_session_id: String,
-    pub(super) session_ref: String,
-    pub(super) parent_ref: Option<String>,
-}
+pub(super) use super::super::create_recovery::Receipt as CreateProof;
 
 /// A request-local index, tied to the same pinned read transaction as the bindings.
 pub(crate) struct ListingProofs<'a> {

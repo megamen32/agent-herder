@@ -43,9 +43,16 @@ fn after(idle_turns: usize, restarts: Option<u32>, minutes: u64) -> Next {
     }
 }
 
+/// Pure: the chat works through commands it writes (`@run`, `application::text_commands`): it calls no app by design, so
+/// a turn without a call is its ordinary turn, never a reason to start anew.
+fn by_text(start: &Start) -> bool {
+    use crate::application::text_commands::ask::asked;
+    start.preceding.iter().any(|message| message.id == start.command_id && asked(&message.text).is_some())
+}
+
 /// Pure: what follows the finished turn `answer` of `run`.
 pub(super) fn next(run: &Run, start: &Start, app: bool, answer: &NormalizedMessage, at: u64) -> Next {
-    if !is_idle(app, answer.tools, claims_end(run)) {
+    if by_text(start) || !is_idle(app, answer.tools, claims_end(run)) {
         return Next::Review;
     }
     let first = run.expected_user.is_none() && run.state.results.is_empty() && run.human.is_empty();

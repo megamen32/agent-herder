@@ -179,6 +179,9 @@ impl Sessions {
         self.foreign_copy = None;
         let normalized = (config.provider == Provider::ChatGpt).then(|| normalize::normalize(text));
         let text = normalized.as_deref().unwrap_or(text);
+        // A message that turns the commands on has the instruction in front of its task.
+        let instructed = (config.provider == Provider::ChatGpt).then(|| crate::application::text_commands::ask::with_instruction(text));
+        let text = instructed.as_deref().unwrap_or(text);
         let deadline = poll_deadline();
         if recovery.is_some() && !config.provider.supports_guarded_recovery() {
             return Err(BeforeSend);
@@ -198,7 +201,11 @@ impl Sessions {
                 match (&draft.state, draft.remote_id.as_deref()) {
                     (DraftState::Pending, None) if recovery.is_none() => {
                         self.restore_if_needed(config, &key).await.map_err(|_| BeforeSend)?;
-                        return self.first(config, deadline, &key, input, text, files).await;
+                        let sent = self.first(config, deadline, &key, input, text, files).await;
+                        if sent.is_ok() && let Ok(Draft { remote_id: Some(remote), .. }) = self.drafts.get(&key) {
+                            self.expect_text_run(&remote, id, text);
+                        }
+                        return sent;
                     }
                     (DraftState::Admitted, Some(remote)) => (remote, draft.target_id.as_deref()),
                     _ if recovery.is_some() => return Err(BeforeSend),
@@ -255,6 +262,7 @@ impl Sessions {
             if let Some(previous) = self.foreign_warning.take() { warning["previous_warning"] = previous; }
             self.foreign_warning = Some(warning);
         }
+        if task.is_none() { self.expect_text_run(remote, id, text); }
         observed::record(config, remote, BrowserActivity::Busy, observed::Kind::Sent); Ok(message)
     }
 }

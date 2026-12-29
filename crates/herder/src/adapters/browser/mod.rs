@@ -37,6 +37,7 @@ mod ring_turn;
 mod seen_chats;
 #[cfg(unix)]
 mod sessions;
+pub(crate) use sessions::notify_deepseek;
 #[cfg(test)]
 pub(crate) mod schema_check;
 #[cfg(unix)]
@@ -312,6 +313,21 @@ struct Config {
 }
 
 impl Config {
+    fn has_session_waits(&self) -> bool {
+        matches!(self.provider, Provider::DeepSeek)
+    }
+
+    fn session_wait(&self, chat: &str) -> Option<serde_json::Value> {
+        if !self.has_session_waits() { return None; }
+        crate::adapters::deepseek::pause::status(&self.scope, chat)
+    }
+
+    fn retry_delay(&self, chat: &str) -> Option<(&'static str, u64)> {
+        use crate::adapters::deepseek::{pause, pace};
+        let wait = self.session_wait(chat)?;
+        (wait["failed"] != true).then(|| pause::delay(&wait, pace::now()))
+    }
+
     async fn load(
         args: impl Iterator<Item = OsString>,
     ) -> Result<Self, Box<dyn std::error::Error>> {

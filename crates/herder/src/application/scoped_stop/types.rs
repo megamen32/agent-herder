@@ -162,6 +162,8 @@ pub struct NativeInterruptBinding {
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct CodexCreateOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub cwd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -188,6 +190,10 @@ impl CodexCreateOptions {
 /// Only a trusted native adapter that can prove an isolated root creation may
 /// implement this synchronous bounded seam. UNKNOWN must never be retried.
 pub trait BoundedFreshRootCreate {
+    fn supports_child_create(&self) -> bool { false }
+    fn create_child(&self, _parent: &str, _key: &str, _prompt: &str) -> Result<crate::domain::adapter::NativeReceipt, SubmitError> {
+        Err(SubmitError::DefinitelyNotSent { reason: "Adapter does not support creation inside a session".into() })
+    }
     /// Selected by the trusted adapter, never by an MCP request. Existing
     /// adapters retain Start; Queue must be explicitly supported by snapshot.
     fn initial_delivery_mode(&self) -> crate::domain::adapter::SendMode {

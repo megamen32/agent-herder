@@ -248,6 +248,11 @@ impl Sessions {
                 Err(error)
             }
             _ => {
+                if let Page::DeepSeek(page) = &fresh && let Some(remote) = page.pending_route().map(str::to_owned) {
+                    self.drafts.uncertain(key).map_err(|_| Unknown)?;
+                    self.at_tools.insert(remote, fresh);
+                    return Err(Unknown);
+                }
                 if config.provider == Provider::ChatGpt
                     && let Some(ticket) =
                         self.drafts.get(key).ok().and_then(|draft| {

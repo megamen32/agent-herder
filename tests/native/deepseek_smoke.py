@@ -6,6 +6,9 @@ button of the page, which is the BezHands bridge's. Nothing told that an answer 
 """
 import json
 import sys
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
 
 from ahap_opencode_stand import RpcProcess, rpc_tool
 from bezbrowser_smoke import mutate, tool, transcript
@@ -34,12 +37,37 @@ def start(bins, home, world, config, env):
     return profile, RpcProcess(bins["herder_native_stdio"], profile, env)
 
 
+def notice_sink(stack, home):
+    received = []
+
+    class Sink(BaseHTTPRequestHandler):
+        def do_POST(self):
+            received.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+            self.send_response(200)
+            self.end_headers()
+
+    server = HTTPServer(('127.0.0.1', 0), Sink)
+    stack.callback(server.server_close)
+    Thread(target=server.serve_forever, daemon=True).start()
+    stack.callback(server.shutdown)
+    config = home / '.config/ask-human/env'
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(f'ASK_HUMAN_URL=http://127.0.0.1:{server.server_port}/v1/human-requests\n'
+                      'NOTIFY_CENTER_PROJECT=fixture\nNOTIFY_CENTER_TOKEN=fixture\n')
+    config.chmod(0o600)
+    return received
+
+
 def run(stack, bins, root):
     world = World(root, "deepseek")
     stack.callback(world.close)
     home = root / "home"
     home.mkdir(mode=0o700)
     env = base_env(home)
+    notices = notice_sink(stack, home)
+    limits = home / '.local/state/agent-herder/deepseek-pace.json'
+    limits.parent.mkdir(parents=True, exist_ok=True)
+    limits.write_text(json.dumps(dict(minute=40, hour=100)))
     profile, rpc = start(bins, home, world, bridge_config(root, world), env)
     stack.callback(rpc.close)
     # Live 25.12 after a reboot: herder started while Chrome was still closed and DeepSeek never came back.
@@ -113,11 +141,69 @@ def run(stack, bins, root):
     exact(wait_for(lambda: len(world.rows("call")) == 2, 30), True, "the call of the first chat is pressed")
     exact(wait_for(lambda: texts(rpc, first)[-1:] == ["Нашёл: server-100."], 30), True, "its result is answered")
 
-    # A runner that knows nothing of the chat reads it from the page again.
+    world.flag('fail-result')
+    retry = mutate(rpc, 'session_create', {'instance_ref': INSTANCE, 'request_key': 'retry',
+        'prompt': '@mcp Повтор'})['create']['session_ref']
+    exact(wait_for(lambda: len(world.rows('failed-result')) == 1, 20), True, 'result refused')
+    world.flag('fail-result', on=False)
+    exact(wait_for(lambda: texts(rpc, retry)[-1:] == ['Нашёл: server-100.'], 95), True, 'row recovered')
+    exact(len(world.rows('call')), 3, 'command ran once')
+    exact(len(texts(rpc, retry)), 4, 'no duplicate result')
+
+    for n, flag in enumerate(('captcha', 'login'), 1):
+        world.flag('slow')
+        paused = mutate(rpc, 'session_create', {'instance_ref': INSTANCE, 'request_key': flag,
+            'prompt': '@mcp Проверка паузы'})['create']['session_ref']
+        sent = len(world.rows('send'))
+        world.flag(flag)
+        exact(wait_for(lambda: len(notices) == n, 20), True, 'one owner request')
+        started = time.monotonic()
+        tool(rpc, 'session_list', instance_ref=INSTANCE)
+        tool(rpc, 'session_messages', session_ref=session)
+        check(time.monotonic() - started < 5, 'sibling reads remain available')
+        for method in ('session_status', 'session_messages'):
+            wait = tool(rpc, method, session_ref=paused)['wait']
+            exact(wait['reason'], 'captcha' if flag == 'captcha' else 'sign_in', 'owner wait reason')
+            check(wait['since'] > 0 and wait['until'] is None, 'until owner clears the page')
+        exact(wait_for(lambda: len(world.rows('call')) > 2+n, 8), False, 'no press during owner wait')
+        exact(len(world.rows('send')), sent, 'no send during owner wait')
+        world.flag(flag, on=False)
+        if flag == 'login':
+            world.ask({'sign_in_elsewhere': True})
+        world.flag('slow', on=False)
+        exact(wait_for(lambda: texts(rpc, paused)[-1:] == ['Нашёл: server-100.'], 40), True, 'owner cleared page')
+        exact(len(notices), n, 'owner request was not repeated')
+
+    world.flag('slow')
+    many = mutate(rpc, 'session_create', {'instance_ref': INSTANCE, 'request_key': 'many',
+        'prompt': '@mcp Пятнадцать'})['create']['session_ref']
+    world.flag('slow', on=False)
+    limits.write_text(json.dumps(dict(minute=1, hour=100)))
+    exact(wait_for(lambda: any('pace' in p.read_text() for p in limits.parent.glob('deepseek-*.wait')), 25), True, 'lower limit takes effect')
+    world.flag('rate-four')
+    limits.write_text(json.dumps(dict(minute=4, hour=100)))
+    exact(wait_for(lambda: texts(rpc, many)[-1:] == ['Нашёл: server-100.'], 320), True, 'paced answer')
+    exact(len(world.rows('call')), 20, 'fifteen calls')
+    exact(world.rows('over-rate'), [], 'no rate refusals')
+
+    world.flag('rate-four', on=False)
+    limits.write_text(json.dumps(dict(minute=40, hour=100)))
+    world.flag('slow')
+    mutate(rpc, 'session_create', {'instance_ref': INSTANCE, 'request_key': 'restart-pause',
+        'prompt': '@mcp Пауза перед перезапуском'})
+    world.flag('captcha')
+    exact(wait_for(lambda: len(notices) == 3, 20), True, 'captcha before restart')
     rpc.close()
+    world.ask({'only': [0]})
     again = RpcProcess(bins["herder_native_stdio"], profile, env)
     stack.callback(again.close)
     again.preflight()
+    world.flag('captcha', on=False)
+    world.flag('slow', on=False)
+    resumed = mutate(again, 'session_create', {'instance_ref': INSTANCE, 'request_key': 'after-pause',
+        'prompt': 'Продолжай.'})['create']['session_ref']
+    exact(wait_for(lambda: texts(again, resumed)[-1:] == ['Ответ: Продолжай.'], 30), True, 'new tab recovered')
+    exact(len(notices), 3, 'restart did not repeat the notice')
     exact(wait_for(lambda: texts(again, session)[:len(asked)] == asked, 30), True, "the chat is read after a restart")
     exact(world.rows("unexpected"), [], "herder makes no request of its own")
     return {"turns": 4}

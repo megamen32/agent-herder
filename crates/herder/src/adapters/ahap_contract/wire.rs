@@ -50,7 +50,7 @@ dto!(Capabilities { #[serde(deserialize_with="method_names")]
     #[schemars(extend("uniqueItems"=true,"items"={"type":"string","minLength":1}))]
     methods:Vec<String>, #[serde(flatten)] extra:Object;
     delivery_modes:Vec<DeliveryMode>, control_capabilities:ControlCapabilities,
-    native_protocol:String, native_start_admission:String, native_automatic_continuation:String,
+    create_inside_session:bool, native_protocol:String, native_start_admission:String, native_automatic_continuation:String,
     browser_features:BrowserFeatures, stop_hook:StopHook, single_turn:bool,
     quota_wait:bool, quota_fallback:bool, quota_operator:bool, quota_retry429:bool,
     quota_continuation_prefix:String });
@@ -137,6 +137,7 @@ choices!(
 );
 dto!(Create {options:CreateSessionOptions;});
 dto!(CreateSessionOptions {name:String,cwd:String;model:String,service_tier:ServiceTier,
+    parent:String,request_key:String,prompt:String,
     task_class:TaskClass,reasoning_effort:Effort,latency_sensitive:bool,effort:ClaudeEffort,
     thinking_budget:u32,permission_mode:PermissionMode,health_recovery:bool,full_access:bool,mode:String});
 choices!(Origin, "lowercase", Human, Automation);
@@ -235,6 +236,7 @@ dto!(CodexTurnState {session_id:String,turn_id:String,state:TurnState,outcome:Nu
 dto!(PermissionRequest {id:String,#[serde(rename="type")] kind:String,description:String;tool_name:String,details:String});
 dto!(AgentSession {id:String,harness:String,status:AgentStatus,title:String,cwd:String,host_id:String,
     last_activity:String,needs_permission:bool;launch_cwd:String,model:String,permission_details:PermissionRequest,
+    parent_thread_id:String,native_input_message_id:String,
     message_count:u64,cost_usd:f64,duration_sec:f64,last_message:String,short_id:String,meta:Object});
 // The second result is only valid for the explicit attachmentDeliveryOnly option.
 dto!(AttachmentDelivery {image_input:bool,file_input:bool,max_files:NonZeroU32,max_total_bytes:NonZeroU32;});

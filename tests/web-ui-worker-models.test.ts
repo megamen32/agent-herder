@@ -1,4 +1,5 @@
 import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test, vi } from "vitest";
 import { add, available, Cards, Editor, limitText, strengthText, move, remove, toggle, autosave, SaveStatus } from "../src/web-ui/settings/worker-models.js";
 
@@ -130,6 +131,16 @@ test('project account survives edits and can be cleared', () => {
   }
 });
 
+test("a place keeps members of the mail instead of an instance", () => {
+  const change = vi.fn();
+  const blank = { ...models, places: { Dot: { instance: "" } } };
+  find(Editor({ models: blank, change, limits: {} }), "Участники почты: Dot").onChange({ target: { value: " pro100-dot, maha-dot ," } });
+  const kept = change.mock.calls[0][0];
+  expect(kept.places.Dot).toEqual({ members: ["pro100-dot", "maha-dot"] });
+  expect(find(Editor({ models: kept, change, limits: {} }), "Участники почты: Dot").defaultValue).toBe("pro100-dot, maha-dot");
+  expect(find(Editor({ models, change, limits: {} }), "Участники почты: D")).toBeUndefined();
+});
+
 test.each([
   [{ rank: 8, of: 81, effort: "medium", ours: "low" }, "Сила: 8-е место из 81 (замер на Medium, у нас Low)"],
   [{ rank: 4, of: 81, effort: "high", ours: "high" }, "Сила: 4-е место из 81"],
@@ -141,7 +152,10 @@ test.each([
 test("a name with a place shows its strength, a name without one shows the note or why it gets nothing", () => {
   const draft = { ...models, sizes: { S: ["A", "B", "D"] }, notes: { A: "Работает только в браузере" } };
   const strength = { D: { rank: 8, of: 81, effort: "medium", ours: "low" } };
-  const text = JSON.stringify(Cards({ models: draft, change: vi.fn(), limits: {}, strength }));
+  const text = renderToStaticMarkup(Cards({ models: draft, change: vi.fn(), limits: { A: { remainingPercent: 42 } }, strength }))
+    .replace(/<details\b[^>]*>.*?<\/details>/gs, '');
+  expect(text).not.toContain('лимит неизвестен');
+  expect(text).not.toContain('осталось 42');
   expect(text).toContain("Сила: 8-е место из 81 (замер на Medium, у нас Low)");
   expect(text).toContain("Работает только в браузере");
   expect(text).toContain("Дела не получает: не указано, где запускать");

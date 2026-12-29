@@ -159,6 +159,11 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 Ok(messages) => messages,
                 Err(e) => return Ok(e.into().diagnostic(&instance.instance_id)),
             };
+            if messages["wait"].is_object() && messages["wait"]["readsPaused"] == true {
+                return Ok(json!({"session_ref":canonical.0,"native_session_id":address.native_session_id,
+                    "wait":messages["wait"],"page":{"messages":[],"ended_message_ids":[],"next_cursor":null,
+                    "complete":false,"limitations":["Адаптер приостановил чтение сообщений."]}}));
+            }
             if include_observation && messages["draft_history_unknown"] == true && messages["messages"] == json!([]) && messages["index_observations"] == json!([]) {
                 return Ok(json!({"session_ref":canonical.0,"requested_reference":session_ref,
                     "reference_kind":if native_reference{"native_session_id"}else{"session_ref"},
@@ -166,6 +171,9 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                     "page":{"messages":[],"ended_message_ids":[],"next_cursor":null,"complete":false,"draft_history_unknown":true,
                         "limitations":["No messages are known for this chat. It is not known whether the first message was sent."]}}));
             }
+            let waiting = messages.as_array().or_else(|| messages["messages"].as_array())
+                .and_then(|rows| rows.last()).and_then(|row| row.get("wait"))
+                .or_else(|| messages.get("wait")).filter(|wait| wait.is_object()).cloned();
             let (messages, rows) = native_messages_with_observation(messages, include_observation)?;
             // The private evidence leaves the page: name the replies the index holds final (an ask on a chat with no tab).
             let ended = herder::search::observation::final_message_ids(&rows);
@@ -176,11 +184,13 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             if limit < 200 {
                 limitations.push(format!("Requested at most {limit} newest messages; older messages may be omitted."));
             }
-            Ok(json!({"session_ref":canonical.0,"requested_reference":session_ref,
+            let mut result = json!({"session_ref":canonical.0,"requested_reference":session_ref,
                     "reference_kind":if native_reference{"native_session_id"}else{"session_ref"},
                     "native_session_id":address.native_session_id,
                     "page":{"messages":messages,"ended_message_ids":ended,"next_cursor":null,
-                    "complete":false,"limitations":limitations}}))
+                    "complete":false,"limitations":limitations}});
+            if let Some(wait) = waiting { result["wait"] = wait; }
+            Ok(result)
         }
         Request::Session(Session::Context { session_ref }) => {
             let (session, address, native_reference) = match session_ref {

@@ -9,6 +9,23 @@ use serde_json::Value;
 
 const SESSION: &str = "dottask_";
 const TOPIC: &str = "~TaskTopic_";
+const REPLY: &str = "dotreply_";
+
+#[test]
+fn reply_ids_require_a_complete_root() {
+    let a = "a".repeat(32);
+    let root = format!("{a}~{a}~CalpicoMessage~Sentinel_{a}");
+    for (value, valid) in [(&root[..], true), (&root[1..], false), (&root[..root.len()-1], false), ("../x", false)] {
+        assert_eq!(session_id(value).is_some_and(|id| is_session(&id)), valid);
+    }
+}
+
+pub fn reply_id(root: &str) -> Option<String> {
+    let (room, rest) = root.split_once('~')?;
+    let (part, suffix) = rest.split_once("~CalpicoMessage~Sentinel_")?;
+    [room, part, suffix].iter().all(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| format!("{REPLY}{suffix}"))
+}
 
 /// A task as the page listed it last.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,13 +43,14 @@ pub struct Task {
 
 /// The herder session id of a task, `None` for anything that is not one.
 pub fn session_id(topic: &str) -> Option<String> {
+    if let Some(id) = reply_id(topic) { return Some(id); }
     let (prefix, id) = topic.split_once(TOPIC)?;
     let hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-');
     (hex(prefix) && prefix.len() <= 64 && hex(id) && id.len() == 32).then(|| format!("{SESSION}{id}"))
 }
 
 pub fn is_session(id: &str) -> bool {
-    id.strip_prefix(SESSION).is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    id.strip_prefix(SESSION).or_else(|| id.strip_prefix(REPLY)).is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// What names a task to the page side: its Dot and its own id in one word (never a session id, never stored).

@@ -269,6 +269,7 @@ try {
       return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[],records:[]}});
     });
     await settingsPage.goto(origin+'/?page=settings');
+    await settingsPage.locator('[role=tabpanel] > details > summary').click();
     const section=settingsPage.getByRole('region',{name:'Подключение к центру уведомлений'});
     const button=section.getByRole('button',{name:/Проверить (сохранённую запись|отзыв)/});
     await button.waitFor({timeout:8000});

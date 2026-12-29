@@ -84,6 +84,7 @@ where
                 // session.
                 let receipt_ref = format!("named-intent:{suffix}");
                 let options = super::super::CodexCreateOptions {
+                    parent: None,
                     name: Some(title.clone().unwrap_or_else(|| name.clone())),
                     cwd: Some(cwd.clone()),
                     model: model.clone(),
@@ -137,6 +138,7 @@ where
                 ));
             }
             let catalog::Request::Create(catalog::Create::Create {
+                parent,
                 on_complete,
                 sender,
                 settings,
@@ -258,7 +260,15 @@ where
                     "Choose a supported tier for the Codex owner.",
                 ));
             }
+            if parent.is_some() && !self.creator.supports_child_create() {
+                return Some(CallToolResult::structured_error(json!({"effect":"none","code":"parent_unsupported",
+                    "reason":"This adapter cannot create a chat inside another session"})));
+            }
+            if parent.is_some() && (attachments.as_ref().is_some_and(|a| !a.is_empty()) || prompt.trim().is_empty()) {
+                return Some(CallToolResult::structured_error(json!({"effect":"none","code":"child_requires_text_only"})));
+            }
             let options = super::super::CodexCreateOptions {
+                parent,
                 name: None,
                 cwd: project_ref,
                 // Without an owner the model belongs to the first message, not to the empty session.

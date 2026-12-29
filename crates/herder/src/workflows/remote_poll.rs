@@ -2,15 +2,6 @@ use super::*;
 
 /// How often a step on another instance is polled for its answer.
 pub(crate) const REMOTE_POLL_MS: u64 = 5_000;
-const REMOTE_POLL_MAX_MS: u64 = 30_000;
-
-pub(crate) fn remote_poll_pause_ms(previous_ms: u64, activity_changed: bool) -> u64 {
-    if activity_changed || previous_ms < REMOTE_POLL_MS {
-        REMOTE_POLL_MS
-    } else {
-        previous_ms.saturating_mul(2).min(REMOTE_POLL_MAX_MS)
-    }
-}
 
 pub const WORKFLOW_TURN_CURSOR: &str = "workflow-turn";
 
@@ -38,60 +29,6 @@ where
         (read(request(None)).await, true)
     } else {
         (messages, false)
-    }
-}
-
-#[cfg(test)]
-mod polling_cost_tests {
-    use super::*;
-    use std::sync::Mutex;
-
-    #[test]
-    fn silent_remote_ask_backs_off_and_resets_when_activity_changes() {
-        assert_eq!(remote_poll_pause_ms(0, false), 5_000);
-        assert_eq!(remote_poll_pause_ms(5_000, false), 10_000);
-        assert_eq!(remote_poll_pause_ms(10_000, false), 20_000);
-        assert_eq!(remote_poll_pause_ms(20_000, false), 30_000);
-        assert_eq!(remote_poll_pause_ms(30_000, false), 30_000);
-        assert_eq!(remote_poll_pause_ms(30_000, true), 5_000);
-    }
-
-    #[tokio::test]
-    async fn silent_ask_does_not_repeat_refused_cursor_and_caps_answer_latency() {
-        let cursors = Mutex::new(Vec::new());
-        let read = |request| {
-            let catalog::Request::Session(catalog::Session::Messages { cursor, .. }) = request else {
-                unreachable!()
-            };
-            cursors.lock().unwrap().push(cursor.clone());
-            std::future::ready(if cursor.is_some() {
-                json!({"code":"unsupported_cursor"})
-            } else {
-                json!({"messages":[]})
-            })
-        };
-        let mut now = 0;
-        let mut pause = 0;
-        let mut cursor_supported = true;
-        let mut polls = Vec::new();
-        while now < 60_000 {
-            polls.push(now);
-            let (_, refused) = read_remote_workflow_messages(
-                &read,
-                "child",
-                "workflow-turn:ask".into(),
-                cursor_supported,
-            )
-            .await;
-            cursor_supported &= !refused;
-            pause = remote_poll_pause_ms(pause, false);
-            now += pause;
-        }
-        let cursors = cursors.into_inner().unwrap();
-        assert_eq!(cursors.len(), 5, "four polls, with only one refused cursor attempt");
-        assert_eq!(cursors.iter().filter(|cursor| cursor.is_some()).count(), 1);
-        assert_eq!(polls, [0, 5_000, 15_000, 35_000]);
-        assert!(polls.windows(2).all(|pair| pair[1] - pair[0] <= REMOTE_POLL_MAX_MS));
     }
 }
 

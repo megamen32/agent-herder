@@ -103,7 +103,7 @@ impl Sessions {
         let Ok(Some((status, handoff))) = observed else {
             return Ok(unknown());
         };
-        let status = match status {
+        let status = match self.text_status(&remote, status) {
             BrowserActivity::Idle => "idle",
             BrowserActivity::Busy => "running",
             BrowserActivity::Unknown => "unknown",
