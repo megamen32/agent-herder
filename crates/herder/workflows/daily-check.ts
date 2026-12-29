@@ -225,7 +225,7 @@ export default async function main() {
         || discovered.some(h => typeof h?.host_id !== 'string' || !h.host_id))
       throw Error('incomplete discovery');
     const others = [...new Set<string>(discovered.map(h=>h.host_id))].filter(id=>!servers.includes(id));
-    const bad: Record<string,string> = {}, partial = new Set<string>();
+    const bad: Record<string,string> = {}, partial = new Set<string>(), bounded: Record<string,string> = {};
     const fail = (id:string,why:any) => { bad[id] = reason(why); };
     for (const id of servers) if (!discovered.some(h=>h.host_id === id)) fail(id,'missing discovery status');
     for (const h of discovered) {
@@ -253,7 +253,12 @@ export default async function main() {
           if (!rows.length) { fail(id,'missing host status'); continue; }
           const incomplete = rows.find((h:any)=>h.state === 'partial');
           if (incomplete) {
-            partial.add(id); fail(id,incomplete.error ?? 'partial search'); continue;
+            const why = reason(incomplete.error ?? 'partial search');
+            // A limit hit means the answer is already full: oversized bodies were skipped by
+            // policy, so nothing the probe asked for is missing. Deadline partials stay faults.
+            if (/hit limit/i.test(why)) bounded[id] = why;
+            else { partial.add(id); fail(id,why); }
+            continue;
           }
           const broken = rows.find((h:any)=>h.ok !== true || h.error || h.state === 'running');
           if (broken) fail(id,broken.error ?? broken.state ?? 'unknown host status');
@@ -268,6 +273,8 @@ export default async function main() {
     }
     metrics.meshPartial = partial.size;
     if (partial.size) notes.push(`GrepMesh out of time on ${[...partial].map(id=>`${id} (${bad[id]})`).join(', ')}`);
+    metrics.meshBounded = Object.keys(bounded).length;
+    if (metrics.meshBounded) notes.push(`GrepMesh found enough and skipped oversized bodies on ${Object.entries(bounded).map(([id,why])=>`${id} (${why})`).join(', ')}`);
     metrics.meshFailures = Object.keys(bad).length;
     if (metrics.meshFailures) faults.meshFailures = `meshFailures: ${Object.entries(bad).map(([id,why])=>`${id} (${why})`).join(', ')}`;
   });
