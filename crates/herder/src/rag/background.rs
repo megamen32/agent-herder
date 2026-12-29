@@ -189,11 +189,16 @@ async fn sweep(profiles: &[PathBuf], limit: &mut Limiter, stop: &Arc<AtomicBool>
         if !allowed(limit.budget) { return; }
         let profile_path = profile.clone();
         let Ok(Ok(sources)) = tokio::task::spawn_blocking(move || {
-            IndexScope::for_owner_profile(profile_path)?.sources()
+            let discovered=IndexScope::for_owner_profile(profile_path)?.discovered_sources()?;
+            let now=chrono::Utc::now().timestamp_millis();
+            Ok::<_,&'static str>(discovered.into_iter().filter_map(|row| {
+                (indexing::enabled(&row.source.harness) && indexing::should_prepare(&row,now).unwrap_or(false))
+                    .then_some(row.source)
+            }).collect::<Vec<_>>())
         }).await else { continue; };
         for source in sources {
             if !allowed(limit.budget) { return; }
-            if !indexing::enabled(&source.harness) || !super::source::fingerprint_supported(&source.harness) { continue; }
+            if !indexing::enabled(&source.harness) { continue; }
             let harness = source.harness;
             let source_id = source.source;
             let path = profile.clone();

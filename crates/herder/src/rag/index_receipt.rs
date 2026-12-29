@@ -33,13 +33,15 @@ pub(super) struct State {
     // Only a fully reconciled source revision may suppress its next read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_complete_ms: Option<i64>,
     // Version 4 records only one homogeneous <=16-ID mutation batch's
     // exact post-state. Older full-source pending receipts are not adopted.
     pub pending: Option<Points>,
 }
 impl State {
     pub fn new(scope: &str) -> Self {
-        Self { version: 4, scope: scope.into(), committed: Points::new(), source_fingerprint: None, pending: None }
+        Self { version: 4, scope: scope.into(), committed: Points::new(), source_fingerprint: None, last_complete_ms: None, pending: None }
     }
 }
 
@@ -73,6 +75,15 @@ fn read_private(path: &Path) -> Result<Option<Vec<u8>>, &'static str> {
     Ok(Some(bytes))
 }
 
+fn load_state(path:&Path,scope:&str)->Result<Option<State>, &'static str> {
+    let Some(bytes)=read_private(path)? else {return Ok(None);};
+    let state:State=serde_json::from_slice(&bytes).map_err(|_|RECEIPT_ERROR)?;
+    if state.version!=4 || state.scope!=scope || state.source_fingerprint.as_ref().is_some_and(|digest|
+        state.pending.is_some() || digest.len()!=64 || !digest.bytes().all(|b|b.is_ascii_hexdigit()))
+        || state.last_complete_ms.is_some_and(|time|time<0 || state.pending.is_some()) {return Err(RECONCILE);}
+    Ok(Some(state))
+}
+
 pub(super) struct Checkpoint {
     dir: PathBuf,
     path: PathBuf,
@@ -99,12 +110,20 @@ impl Checkpoint {
         }
         Ok(Self{dir:dir.into(),path:dir.join(format!("{key}.checkpoint.json")),_lock:lock})
     }
+    /// A private atomic checkpoint read only; no directory, lock or state
+    /// creation on a discovery sweep. The actual writer reloads under lock.
+    pub fn peek(dir:&Path,key:&str,scope:&str)->Result<Option<State>, &'static str> {
+        if key.len()!=64 || !key.bytes().all(|b|b.is_ascii_hexdigit()) {return Err(RECEIPT_ERROR);}
+        let m=match fs::symlink_metadata(dir) {
+            Ok(m)=>m,
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),
+            Err(_)=>return Err(RECEIPT_ERROR),
+        };
+        if !m.is_dir() || m.uid()!=unsafe{libc::geteuid()} || m.mode()&0o077!=0 {return Err(RECEIPT_ERROR);}
+        load_state(&dir.join(format!("{key}.checkpoint.json")),scope)
+    }
     pub fn load(&self, scope: &str) -> Result<(State,bool), &'static str> {
-        let Some(bytes) = read_private(&self.path)? else {return Ok((State::new(scope),false));};
-        let state: State = serde_json::from_slice(&bytes).map_err(|_| RECEIPT_ERROR)?;
-        if state.version != 4 || state.scope != scope || state.source_fingerprint.as_ref().is_some_and(|digest|
-            state.pending.is_some() || digest.len()!=64 || !digest.bytes().all(|b| b.is_ascii_hexdigit())) {return Err(RECONCILE);}
-        Ok((state,true))
+        Ok(match load_state(&self.path,scope)? {Some(state)=>(state,true),None=>(State::new(scope),false)})
     }
     pub fn save(&self, state: &State) -> Result<(), &'static str> {
         let bytes=serde_json::to_vec(state).map_err(|_|RECEIPT_ERROR)?;
@@ -130,6 +149,29 @@ mod tests {
         assert!(!completed_response(200,&json!({"result":{"status":"completed"}})));
         assert!(completed_response(200,&json!({"status":"ok","result":{"status":"completed"}})));
         assert_eq!(count_response(200,&json!({"status":"ok","result":{"count":3}})),Some(3));
+    }
+
+    #[test]
+    fn discovery_peek_never_creates_receipt_or_lock_and_reads_completion() {
+        let tmp=tempfile::tempdir().unwrap();
+        let dir=tmp.path().join("receipts");
+        let key="d".repeat(64);
+        assert!(Checkpoint::peek(&dir,&key,"scope").unwrap().is_none());
+        assert!(!dir.exists());
+        let lock=Checkpoint::open(&dir,&key).unwrap();
+        let mut state=State::new("scope");
+        state.last_complete_ms=Some(123);
+        lock.save(&state).unwrap();
+        let before=fs::metadata(&lock.path).unwrap();
+        let seen=Checkpoint::peek(&dir,&key,"scope").unwrap().unwrap();
+        let after=fs::metadata(&lock.path).unwrap();
+        assert_eq!(seen.last_complete_ms,Some(123));
+        assert_eq!((before.ino(),before.mtime(),before.mtime_nsec(),before.ctime(),before.ctime_nsec()),
+            (after.ino(),after.mtime(),after.mtime_nsec(),after.ctime(),after.ctime_nsec()));
+        assert!(Checkpoint::peek(&dir,&key,"foreign").is_err());
+        state.pending=Some(Points::new());
+        lock.save(&state).unwrap();
+        assert!(Checkpoint::peek(&dir,&key,"scope").is_err());
     }
 
     #[test]

@@ -149,10 +149,33 @@ struct PreparedReceipt {
     state: index_receipt::State,
     exists: bool,
     fingerprint: Option<super::source::SourceFingerprint>,
+    prepared_at_ms: Option<i64>,
 }
 const STABLE_MS: i64 = 10 * 60 * 1000;
-fn same_fingerprint(left: &super::source::SourceFingerprint, right: &super::source::SourceFingerprint) -> bool {
-    left.digest == right.digest && left.last_changed_ms == right.last_changed_ms
+const DAILY_MS: i64 = 24 * 60 * 60 * 1000;
+fn settled(fingerprint:Option<&super::source::SourceFingerprint>,now:i64)->bool {
+    now>=0 && fingerprint.is_none_or(|fp|now.checked_sub(fp.last_changed_ms).is_some_and(|age|age>=STABLE_MS))
+}
+fn due(fingerprint:Option<&super::source::SourceFingerprint>,state:Option<&index_receipt::State>,now:i64)->bool {
+    if !settled(fingerprint,now) {return false;}
+    let Some(state)=state else {return true;};
+    if state.pending.is_some() {return true;}
+    match fingerprint {
+        Some(fp)=>state.source_fingerprint.as_ref()!=Some(&fp.digest),
+        None=>state.last_complete_ms.is_none_or(|last|now.checked_sub(last).is_some_and(|age|age>=DAILY_MS)),
+    }
+}
+fn finish_source(state:&mut index_receipt::State,digest:Option<&str>,prepared_at_ms:Option<i64>) {
+    state.source_fingerprint=digest.map(str::to_owned);
+    state.last_complete_ms=prepared_at_ms.map(|start|start.max(chrono::Utc::now().timestamp_millis()));
+}
+
+/// Discovery has no authority to read or write a transcript. It can only
+/// avoid a fresh permit for a not-due candidate using a read-only receipt.
+pub(super) fn should_prepare(source:&scope::DiscoveredSource,now_ms:i64)->Result<bool,&'static str> {
+    if !settled(source.fingerprint.as_ref(),now_ms) {return Ok(false);}
+    let state=Checkpoint::peek(&source.checkpoints,&source.checkpoint_scope,&source.source_scope)?;
+    Ok(due(source.fingerprint.as_ref(),state.as_ref(),now_ms))
 }
 
 /// The real background selection boundary, with injected clock and read observation so
@@ -162,28 +185,24 @@ pub fn prepare_source(
     mut on_read: impl FnMut(),
 ) -> Result<Option<PreparedSource>, &'static str> {
     active(&permit,permit.harness())?;
-    let Some(fingerprint)=super::source::fingerprint(&permit).map_err(|_|"RAG source fingerprint unavailable")? else {
-        return Ok(None); // No exact cheap revision witness: never read this source in a sweep.
-    };
-    if fingerprint.digest.len()!=64 || !fingerprint.digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let fingerprint=super::source::fingerprint(&permit).map_err(|_|"RAG source fingerprint unavailable")?;
+    if fingerprint.as_ref().is_some_and(|fp|fp.digest.len()!=64 || !fp.digest.bytes().all(|b|b.is_ascii_hexdigit())) {
         return Err("RAG source fingerprint unavailable");
     }
-    if !now_ms.checked_sub(fingerprint.last_changed_ms).is_some_and(|age| age>=STABLE_MS) {
-        return Ok(None);
-    }
-    let checkpoint=Checkpoint::open(permit.checkpoints(),&permit.checkpoint_scope())?;
-    let (state,exists)=checkpoint.load(&permit.source_scope())?;
-    if exists && state.pending.is_none() && state.source_fingerprint.as_ref()==Some(&fingerprint.digest) {
-        return Ok(None);
-    }
+    if !settled(fingerprint.as_ref(),now_ms) {return Ok(None);}
+    let key=permit.checkpoint_scope();
+    let scope=permit.source_scope();
+    let peek=Checkpoint::peek(permit.checkpoints(),&key,&scope)?;
+    if !due(fingerprint.as_ref(),peek.as_ref(),now_ms) {return Ok(None);}
+    let checkpoint=Checkpoint::open(permit.checkpoints(),&key)?;
+    let (state,exists)=checkpoint.load(&scope)?;
+    if !due(fingerprint.as_ref(),exists.then_some(&state),now_ms) {return Ok(None);}
     active(&permit,permit.harness())?;
     on_read();
     let transcript=super::source::read(&permit).map_err(|_|"source read unavailable")?;
     let current=super::source::fingerprint(&permit).map_err(|_|"RAG source fingerprint unavailable")?;
-    if !current.as_ref().is_some_and(|current|same_fingerprint(&fingerprint,current)) {
-        return Err("RAG source changed during read");
-    }
-    Ok(Some(PreparedSource{permit,transcript,receipt:PreparedReceipt{checkpoint,state,exists,fingerprint:Some(fingerprint)}}))
+    if current!=fingerprint {return Err("RAG source changed during read");}
+    Ok(Some(PreparedSource{permit,transcript,receipt:PreparedReceipt{checkpoint,state,exists,fingerprint,prepared_at_ms:Some(now_ms)}}))
 }
 
 impl VectorIndex {
@@ -207,7 +226,7 @@ impl VectorIndex {
         active(permit,doc.harness)?;
         let checkpoint=Checkpoint::open(permit.checkpoints(),&permit.checkpoint_scope())?;
         let (state,exists)=checkpoint.load(&permit.source_scope())?;
-        self.index_checked(permit,doc,messages,limiter,PreparedReceipt{checkpoint,state,exists,fingerprint:None},
+        self.index_checked(permit,doc,messages,limiter,PreparedReceipt{checkpoint,state,exists,fingerprint:None,prepared_at_ms:None},
             ||{}).await
     }
 
@@ -216,7 +235,7 @@ impl VectorIndex {
         messages:impl IntoIterator<Item=Message>,limiter:&mut super::background::Limiter,
         receipt:PreparedReceipt,mut on_read:impl FnMut(),
     )->Result<usize,&'static str> {
-        let PreparedReceipt{checkpoint,mut state,exists,fingerprint}=receipt;
+        let PreparedReceipt{checkpoint,mut state,exists,fingerprint,prepared_at_ms}=receipt;
         let digest=fingerprint.as_ref().map(|value|value.digest.as_str());
         permit.require(doc.harness,doc.source,doc.id,doc.directory)?;
         active(permit,doc.harness)?;
@@ -225,8 +244,8 @@ impl VectorIndex {
         let rows=points(doc,&owner,&scope,messages)?;
         let desired=point_entries(&rows);
         if exists&&state.pending.is_none()&&state.committed==desired {
-            if let Some(digest)=digest.filter(|digest|state.source_fingerprint.as_deref()!=Some(*digest)) {
-                state.source_fingerprint=Some(digest.to_owned());
+            if prepared_at_ms.is_some() {
+                finish_source(&mut state,digest,prepared_at_ms);
                 active(permit,doc.harness)?;
                 checkpoint.save(&state)?;
             }
@@ -248,7 +267,8 @@ impl VectorIndex {
                 // Exact recipient receipt after a dropped ACK. Finalize only
                 // this batch before planning the latest source revision.
                 state.committed=pending;
-                state.source_fingerprint=digest.filter(|_|state.committed==desired).map(str::to_owned);
+                if state.committed==desired {finish_source(&mut state,digest,prepared_at_ms);}
+                else {finish_source(&mut state,None,None);}
                 active(permit,doc.harness)?;
                 checkpoint.save(&state)?;
             } else {
@@ -265,8 +285,8 @@ impl VectorIndex {
             return Err(RECONCILE);
         }
         if state.committed==desired&&state.pending.is_none() {
-            if !exists || digest.is_some_and(|digest|state.source_fingerprint.as_deref()!=Some(digest)) {
-                state.source_fingerprint=digest.map(str::to_owned);
+            if !exists || (prepared_at_ms.is_some() && state.last_complete_ms.is_none()) {
+                finish_source(&mut state,digest,prepared_at_ms);
                 active(permit,doc.harness)?;checkpoint.save(&state)?;
             }
             return Ok(0);
@@ -293,11 +313,9 @@ impl VectorIndex {
         // an obsolete deletion/overwrite.
         on_read();
         let fresh=super::source::read(permit).map_err(|_|"RAG source changed during read")?;
-        if let Some(fingerprint)=&fingerprint {
+        if prepared_at_ms.is_some() {
             let current=super::source::fingerprint(permit).map_err(|_|"RAG source fingerprint unavailable")?;
-            if !current.as_ref().is_some_and(|current|same_fingerprint(fingerprint,current)) {
-                return Err("RAG source changed during read");
-            }
+            if current!=fingerprint {return Err("RAG source changed during read");}
         }
         if fresh.id!=doc.id||fresh.cwd!=doc.directory||fresh.title!=doc.title||
             point_entries(&points(doc,&owner,&scope,fresh.messages)?)!=desired {
@@ -314,7 +332,7 @@ impl VectorIndex {
                 after.insert(id.to_owned(),target[id].clone());
             }
             let final_ids=(deleted.is_empty()&&i+1==changed.len().div_ceil(16)).then_some(&ids);
-            self.write_batch(permit,doc,&checkpoint,&mut state,after,json!({"points":batch}),false,final_ids,digest.filter(|_|final_ids.is_some()&&target==desired)).await?;
+            self.write_batch(permit,doc,&checkpoint,&mut state,after,json!({"points":batch}),false,final_ids,prepared_at_ms.filter(|_|final_ids.is_some()&&target==desired).map(|time|(digest,time))).await?;
         }
         for (i,batch) in deleted.chunks(16).enumerate() {
             let exact: BTreeSet<_>=batch.iter().cloned().collect();
@@ -323,7 +341,7 @@ impl VectorIndex {
             let mut after=state.pending.clone().unwrap_or_else(||state.committed.clone());
             for id in batch {after.remove(id);}
             let final_ids=(i+1==deleted.len().div_ceil(16)).then_some(&ids);
-            self.write_batch(permit,doc,&checkpoint,&mut state,after,json!({"points":batch}),true,final_ids,digest.filter(|_|final_ids.is_some()&&target==desired)).await?;
+            self.write_batch(permit,doc,&checkpoint,&mut state,after,json!({"points":batch}),true,final_ids,prepared_at_ms.filter(|_|final_ids.is_some()&&target==desired).map(|time|(digest,time))).await?;
         }
         if state.committed!=target||state.pending.is_some(){return Err(RECONCILE);}
         Ok(changed.len()+deleted.len())
@@ -333,11 +351,11 @@ impl VectorIndex {
     /// completed prefixes remain durable even if later source messages change.
     async fn write_batch(&self,permit:&scope::SourcePermit,doc:&Document<'_>,checkpoint:&Checkpoint,
         state:&mut index_receipt::State,after:Points,body:Value,delete:bool,final_ids:Option<&BTreeSet<String>>,
-        final_fingerprint:Option<&str>)->Result<(),&'static str>{
+        final_complete:Option<(Option<&str>,i64)>)->Result<(),&'static str>{
         let (affected,is_delete)=batch_ids(&state.committed,&after).ok_or(RECONCILE)?;
         if is_delete!=delete||state.pending.as_ref().is_some_and(|pending|pending!=&after){return Err(RECONCILE);}
         active(permit,doc.harness)?;
-        state.source_fingerprint=None;
+        finish_source(state,None,None);
         state.pending=Some(after.clone());
         checkpoint.save(state)?;
         active(permit,doc.harness)?;
@@ -358,7 +376,7 @@ impl VectorIndex {
         active(permit,doc.harness)?;
         state.committed=after;
         state.pending=None;
-        state.source_fingerprint=final_fingerprint.map(str::to_owned);
+        if let Some((digest,time))=final_complete {finish_source(state,digest,Some(time));}
         // The acknowledged batch remains durably pending until the next
         // pre-send checkpoint (or final save); a crash reconciles it exactly.
         if final_ids.is_some(){checkpoint.save(state)}else{Ok(())}
@@ -389,6 +407,29 @@ impl VectorIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stable_and_daily_eligibility_respect_completed_and_uncertain_receipts() {
+        let fp=super::super::source::SourceFingerprint{digest:"a".repeat(64),last_changed_ms:1000};
+        let now=1000+STABLE_MS;
+        let mut state=index_receipt::State::new("fixture");
+        assert!(!due(Some(&fp),None,now-1));
+        assert!(due(Some(&fp),None,now));
+        assert!(due(None,None,now));
+        state.source_fingerprint=Some(fp.digest.clone());
+        state.last_complete_ms=Some(now);
+        assert!(!due(Some(&fp),Some(&state),now+DAILY_MS));
+        assert!(!due(None,Some(&state),now+DAILY_MS-1));
+        assert!(due(None,Some(&state),now+DAILY_MS));
+        assert!(!due(None,Some(&state),now-1));
+        let edit=super::super::source::SourceFingerprint{digest:"b".repeat(64),last_changed_ms:now};
+        assert!(!due(Some(&edit),Some(&state),now+STABLE_MS-1));
+        assert!(due(Some(&edit),Some(&state),now+STABLE_MS));
+        state.source_fingerprint=None;
+        state.last_complete_ms=None;
+        state.pending=Some(Points::new());
+        assert!(due(None,Some(&state),now));
+        assert!(due(Some(&fp),Some(&state),now));
+    }
     #[test]
     fn native_chunks_fit_operator_text_bound() {
         let doc=Document{harness:"codex",source:"fixture",id:"same",title:"fixture",directory:"/fixture"};
