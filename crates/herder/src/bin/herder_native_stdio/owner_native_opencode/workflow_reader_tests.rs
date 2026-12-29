@@ -317,3 +317,17 @@ fn workflow_error_keeps_http_status_for_retry_classification() {
 
     assert!(observation.outcome.unwrap_err().contains("503"));
 }
+
+#[test]
+fn next_user_is_the_first_successor_in_unordered_history() {
+    let messages = [
+        message("later", "user", "", 3.0, None),
+        message("old", "user", "", 1.0, None),
+        message("answer", "assistant", "", 1.5, Some("stop")),
+        message("next", "user", "", 2.0, None),
+    ];
+    for (baseline, expected) in [("old", Some("next")), ("next", Some("later")),
+        ("later", None), ("missing", None)] {
+        assert_eq!(next_opencode_user(&messages, baseline), expected);
+    }
+}

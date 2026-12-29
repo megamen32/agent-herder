@@ -166,6 +166,24 @@ impl herder::application::scoped_stop::wait_automation::NativeTurnReader for Nat
         ))
     }
 
+    fn next_turn(
+        &self,
+        target: &SessionAddress,
+        baseline: &str,
+    ) -> Result<Option<herder::application::scoped_stop::NativeTurn>, ReadError> {
+        let reader = self.reader.clone();
+        let target = target.clone();
+        let baseline_id = baseline.to_owned();
+        let (session, messages) = thread_block_on(async move {
+            let session = reader.get_session(&target, "herder-owner-next-turn").await?;
+            let messages = reader.workflow_messages_through(&target, Some(&baseline_id)).await?;
+            Ok::<_, ReadError>((session, messages))
+        })?;
+        Ok(next_opencode_user(&messages.messages, baseline).and_then(|id| {
+            opencode_native_turn(&messages.messages, session.time.busy.is_some(), Some(id))
+        }))
+    }
+
     fn observed_turn(
         &self,
         target: &SessionAddress,
@@ -191,6 +209,14 @@ impl herder::application::scoped_stop::wait_automation::NativeTurnReader for Nat
             Some(turn_id),
         ))
     }
+}
+
+pub(super) fn next_opencode_user<'a>(messages: &'a [OpenCodeMessage], baseline: &str) -> Option<&'a str> {
+    let old = messages.iter().find(|m| m.role == "user" && m.id == baseline)?;
+    messages.iter().filter(|m| m.role == "user" &&
+        m.created.total_cmp(&old.created).then_with(|| m.id.cmp(&old.id)).is_gt())
+        .min_by(|a, b| a.created.total_cmp(&b.created).then_with(|| a.id.cmp(&b.id)))
+        .map(|m| m.id.as_str())
 }
 
 pub(super) fn opencode_native_turn(
