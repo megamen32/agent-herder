@@ -385,6 +385,9 @@ export function creationPayload(draft: CreationDraft, nowIso: string, uuid: stri
 const agentNames = {opencode:'OpenCode', codex:'Codex', zcode:'ZCode'};
 export const projectName = (path:string) => path.split('/').filter(Boolean).pop() || path;
 export const availableHosts = (hosts:FleetHost[],now:number) => hosts.filter(h=>h.state==='ready' && h.createHarnesses.length && (h.expiresAt??0)>now);
+/** The machine just picked on «Машины» wins over the remembered one. */
+export const creationHost = (hosts:FleetHost[],{picked,saved,fallback}:{picked?:string;saved?:string;fallback?:string}) =>
+  [picked,saved,fallback].map(id=>hosts.find(h=>h.hostId===id)).find(Boolean) ?? hosts[0];
 export const creationSummary = (host:FleetHost,agent:FleetHarness,cwd:string) =>
   `${agentNames[agent]} · ${machineName(host.hostId,host.label)} · ${projectName(cwd)||'Выберите проект'}`;
 export function creationPreset(agents:FleetHarness[], projects:string[], saved?:Partial<CreationDraft>) {
@@ -438,7 +441,7 @@ export function useCreateSession(api:CreationApi) {
       local.current=info.defaultHostId;
       const available=availableHosts(info.hosts,Date.now());
       const saved=lastChoice();
-      const target=available.find(h=>h.hostId===(saved?.hostId || preferred)) ?? available.find(h=>h.hostId===info.defaultHostId) ?? available[0];
+      const target=creationHost(available,{picked:preferred,saved:saved?.hostId,fallback:info.defaultHostId});
       if(!target){setError('Сейчас нет доступных агентов. Откройте форму позже.');return;}
       if(!rows.length){
         const page=await fleet.inventory?.(undefined,AbortSignal.timeout(10000),target.hostId).catch(()=>undefined);
@@ -476,7 +479,7 @@ export function useCreateSession(api:CreationApi) {
     .filter(p=>p.name.toLowerCase().includes(query.toLowerCase()));
   const pick=(path:string)=>{edited.current=true;setQuery(undefined);setCwd(path);};
   const canStart=!!(host && agent && cwd.startsWith('/') && task.trim() && !busy && !locked);
-  const createNewSession=async(open:(agent:string,id:string,host:string)=>void)=>{
+  const createNewSession=async(open:(agent:string,id:string,host:string,task:string)=>void)=>{
     if(!canStart || !host || !agent)return;
     await runAutomationWrite(gate,async()=>{
       const hostId=host.hostId, inputId=crypto.randomUUID();
@@ -484,24 +487,18 @@ export function useCreateSession(api:CreationApi) {
       const payload=creationPayload(choice,new Date().toISOString(),inputId);
       if(!payload)return;
       setBusy(true);setError('');
-      let created=false;
       try {
         const receipt=await fleet.create({...payload,harness:agent,hostId,inputId});
         if(receipt.state==='not_attempted'){setError('Чат не создан. Проверьте агента и проект и попробуйте снова.');return;}
         const a=receipt.address;
         if(receipt.state!=='created'||receipt.inputId!==inputId||a?.hostId!==hostId||a.harness!==agent||!a.nativeSessionId)throw new Error();
-        created=true;
         if(edited.current){
           try {localStorage.setItem(preferenceKey,JSON.stringify(choice));} catch { /* Preferences are optional. */ }
         }
-        const messageId=crypto.randomUUID();
-        const response=await api<{admitted:boolean;inputId:string}>(`/api/sessions/${agent}/${encodeURIComponent(a.nativeSessionId)}/message`,{
-          method:'POST',signal:AbortSignal.timeout(30000),body:JSON.stringify({message:task,mode:'queue',humanRequested:true,hostId,inputId:messageId})});
-        if(!response.admitted || response.inputId!==messageId)throw new Error();
-        setTask('');setShowCreateSession(false);open(agent,a.nativeSessionId,hostId);
+        setTask('');setShowCreateSession(false);open(agent,a.nativeSessionId,hostId,task);
       } catch {
         setLocked(true);
-        setError(created?'Чат создан. Скопируйте задачу и проверьте её в новом чате перед повторной отправкой.':'Ответ не получен. Скопируйте задачу и проверьте список чатов.');
+        setError('Ответ не получен. Скопируйте задачу и проверьте список чатов.');
       } finally {setBusy(false);}
     });
   };

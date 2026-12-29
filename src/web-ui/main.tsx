@@ -859,11 +859,15 @@ function App() {
     setRemoteSelection(undefined);
     setShowCreateSession(true);
   };
-  const createNewSession = () => creation.createNewSession((harness, sessionId, hostId) => {
+  const createNewSession = () => creation.createNewSession((harness, sessionId, hostId, task) => {
     setListSettings((current) => ({ ...current, harness, cwd: "", sort: current.sort, showAll: true }));
     const key = `${harness}:${sessionId}`;
     selectSession(key, hostId);
     setMobileView("chat");
+    setSelectedCreationHostId(undefined);
+    // The first message takes the road of every other one: a queued or lost answer stays visible in the chat.
+    const inputId = newInputId();
+    void submitOutboxEntry(key, task, "queue", inputId, [], { inputId, sessionKey: key, hostId, text: task, mode: "queue", createdAt: Date.now(), status: "ready" });
     // The active-key effect loads this exact chat while the list refreshes.
     // A slow unrelated adapter must not leave the user in the old chat.
     void loadSessions();

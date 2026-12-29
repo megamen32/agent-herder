@@ -121,8 +121,8 @@ for (const [width,harness] of [[1363,'chatgpt'],[390,'opencode'],[1363,'codex']]
   } catch(error) { console.error((await page.locator('body').innerText()).slice(-900)); throw error; } finally { await page.context().close(); }
 }
 // New local session form: all reads and the create mutation are synthetic intercepted HTTP.
-for(const [width,scenario] of [[390,'start'],[1440,'start'],[1440,'settings'],[1440,'unconfirmed']]) {
-const failed=scenario==='unconfirmed';
+for(const [width,scenario] of [[390,'start'],[1440,'start'],[1440,'settings'],[1440,'queued']]) {
+const queued=scenario==='queued';
 const createPage=await browser.newPage({viewport:{width,height:820}});
 createPage.setDefaultTimeout(10000);
 let releaseOldCwd, releaseCreate;
@@ -145,7 +145,7 @@ try {
     }
     if(url.pathname===`/api/sessions/${writes[0]?.harness}/${created.id}/message`&&method==='POST'){
       messages.push(route.request().postDataJSON());
-      return route.fulfill({json:{admitted:!failed,inputId:messages[0].inputId}});
+      return route.fulfill({json:{ok:true,admitted:!queued,inputId:messages[0].inputId}});
     }
     if(method!=='GET')return route.abort();
     if(url.pathname==='/api/fleet/hosts')return route.fulfill({json:{hosts:[{hostId,label:'Test',state:'ready',expiresAt:Date.now()+60000,createHarnesses:['opencode','codex']}],complete:true,defaultHostId:hostId,scopeKey:'fixture'}});
@@ -185,14 +185,11 @@ try {
   if(scenario!=='settings'){
     created.harness='opencode';
     releaseCreate();await submit.click();
-    if(failed){
-      await form.getByRole('alert').waitFor();
-      assert.equal(await task.inputValue(),'Проверь проект');
-      assert.ok(await submit.isDisabled());
-    }else await createPage.waitForFunction(id=>document.querySelector('.chat-pane')?.dataset.nativeSessionId===id,created.id);
+    await createPage.waitForFunction(id=>document.querySelector('.chat-pane')?.dataset.nativeSessionId===id,created.id);
+    if(queued)await createPage.locator('.composer-stack').getByText('Проверь проект').first().waitFor();
     assert.equal(writes.length,1);assert.equal(writes[0].cwd,'/work/example');assert.equal(writes[0].model,undefined);
     assert.deepEqual(messages.map(m=>m.message),['Проверь проект']);
-    console.log(`${width}: focused task, one press, one creation and one message${failed?', retained task after unconfirmed delivery':''}`);continue;
+    console.log(`${width}: focused task, one press, one creation and one message${queued?', a queued task opens its chat and stays visible':''}`);continue;
   }
   await form.getByText('Изменить').click();
   await form.locator('.cwd-picker input').click();
