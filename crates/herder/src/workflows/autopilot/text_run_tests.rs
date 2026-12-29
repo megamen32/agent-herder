@@ -31,7 +31,7 @@ fn instructions_and_mentions_stay_out_of_text_tasks() {
 #[test]
 fn reminder_and_truncated_output_are_not_answers() {
     let start = msg("cmd", "/autopilot\n@run h:/w\nbuild");
-    let mut page = vec![start, msg("r1", "checking"), msg("rem", output::REMINDER)];
+    let mut page = vec![start, msg("r1", "checking"), msg("hint", output::REMINDER)];
     let (chat, effects) = step(record(), &page, None, 1);
     assert!(effects.is_empty());
     page.push(msg("r2", "finished"));

@@ -220,9 +220,9 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
         // A read that is not accepted keeps the fresh marker, never its boundary: the boundary would become an
         // established cursor, and the next read would lose the fresh rule (`baseline::unaccepted`).
         let fresh = baseline::fresh_read(chat.cursor.as_deref(), entry_cursor.as_deref());
-        let entered = with_entry(chat, entry_cursor.clone());
         let visible = text_runs::view(snapshot);
         text_runs::note_progress(chat.runtime.run.as_mut(), snapshot, &visible, at);
+        let entered = with_entry(chat, entry_cursor.clone());
         let snapshot = visible.as_ref();
         let Ok(next) = apply_complete_snapshot(&entered, snapshot, fresh, &chat.runtime.own_ids) else {
             *chat = baseline::unaccepted(chat, entry_cursor);
