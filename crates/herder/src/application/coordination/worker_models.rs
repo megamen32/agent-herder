@@ -251,7 +251,9 @@ pub fn ranked(mut models: WorkerModels, limits: &serde_json::Value, now: i64) ->
             let Some(reset) = reset.as_i64() else { return (1, 0., None) };
             let period = length_seconds(limit["window"].as_str().unwrap_or_default(), period)
                 .or_else(|| limit["window"].is_null().then_some(WEEK_SECONDS));
-            let Some(behind) = behind(100. - left, Some(reset), period, now) else { return (1, 0., None) };
+            let Some(behind) = behind(100. - left, Some(reset), period, now) else {
+                return (if reset <= now { 2 } else { 1 }, 0., None);
+            };
             let share = limit["baseItemPercent"].as_f64().or_else(|| limit["itemPercent"].as_f64());
             let reserve = period == Some(SESSION_SECONDS) && left < RESERVE_PERCENT;
             (if reserve { 4 } else { 3 }, behind, share)
