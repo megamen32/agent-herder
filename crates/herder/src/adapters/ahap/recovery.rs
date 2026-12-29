@@ -54,7 +54,10 @@ impl AhapClient {
         state.timeout_reaped = false;
         // The runner in place now: a swap may have changed it since this client was opened.
         let live = self.live();
-        let replacement = Self::open_bounded_startup(live.config.clone(), false, deadline.saturating_duration_since(Instant::now()))?;
+        let remaining=deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero(){return Err(AhapError::InvalidConfig);}
+        let replacement = Self::open_inner(live.config.clone(),false,Some(remaining),None,
+            live.allow_owner_question_events)?;
         if *replacement.capabilities() != *live.capabilities { return Err(AhapError::Protocol); }
         *state = replacement.state.into_inner().map_err(|_| AhapError::Unavailable)?.ok_or(AhapError::Unavailable)?;
         self.publish(Live { side: state.side.clone(), listed: Arc::default(), ..(*live).clone() });

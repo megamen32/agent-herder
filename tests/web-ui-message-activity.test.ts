@@ -1,7 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { MessageActivityRows, ToolDetails, groupMessagePartSegments } from "../src/web-ui/message-activity.js";
+import { MessageActivityRows, ToolDetails, groupMessagePartSegments, chatParts, activitySummary, turnRows, waitingQuestion } from "../src/web-ui/message-activity.js";
+import {statusLabel} from '../src/web-ui/session-activity-panel.js';
+
+it('offers the last agent question, never a user prompt or tool payload', () => {
+  const message = {id:'q',role:'assistant' as const,parts:[{type:'text' as const,text:'План готов.\nКогда выезжаем?'}]};
+  expect(waitingQuestion(message)).toBe('Когда выезжаем?');
+  expect(waitingQuestion({...message,role:'user'})).toBe('Ждёт вашего ответа');
+  expect(statusLabel('unknown')).toBe('Статус не подтверждён');
+});
 
 describe("message activity rows", () => {
   it("does not serialize or render tool payloads while the row is closed", () => {
@@ -130,4 +138,25 @@ describe("message activity rows", () => {
     expect(html).toContain('data-activity-icon="terminal"');
     expect(html.match(/<summary>Думаю<\/summary>/g)).toHaveLength(2);
   });
+});
+it('groups native work by turn without merging replies or different turns', () => {
+  const row = (id:string,turnId:string,type:'tool_call'|'tool_result'|'text') => ({message:{id,turnId,role:'assistant' as const,parts:[{type,text:id}]}});
+  const input = [row('a','1','tool_call'), row('b','1','tool_result'), row('c','1','text'), row('d','2','tool_call')];
+  expect(turnRows(input).map(r=>r.message.parts.length)).toEqual([2,1,1]);
+  expect(input[0]?.message.parts).toHaveLength(1);
+});
+
+it('keeps the request between session context and workflow schema, including literal code', () => {
+  const schema = 'Answer with ONLY one JSON object matching this schema: {"type":"object","properties":{}}';
+  const text = `<session-context>private</session-context>\nЗадача\n${schema}`;
+  expect(chatParts(text).text).toBe('Задача');
+  expect(chatParts(text).blocks).toHaveLength(2);
+  const code = '```\n' + text + '\n```';
+  expect(chatParts(code).text).toBe(code);
+  expect(chatParts('Пример: {"type":"object"}').text).toContain('Пример');
+});
+
+it('counts paired calls once and shows elapsed whole minutes', () => {
+  expect(activitySummary([{type:'tool_call', name:'x'}, {type:'tool_result', name:'x'}], 180000)).toBe('Сделал 1 действие · 3 мин');
+  expect(activitySummary([{type:'thinking'}])).toBe('Размышления');
 });
