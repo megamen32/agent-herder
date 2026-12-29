@@ -226,30 +226,35 @@ pub fn project_route(models: &WorkerModels, topic: &str, names: &[String]) -> Ve
 pub fn ranked(mut models: WorkerModels, limits: &serde_json::Value, now: i64) -> WorkerModels {
     let sort = |sizes: &mut Lists, alias: Option<&str>| {
         let limit_for = |name: &String| {
-            let Some(model) = models.places.get(name).and_then(|p| p.model.as_deref()) else { return (-1.0, None) };
+            let Some(model) = models.places.get(name).and_then(|p| p.model.as_deref()) else { return (-1.0, None, None) };
             let limit = &limits[account_model(&models.accounts, alias, model)];
             let Some(left) = limit["remainingPercent"].as_f64() else { return (-1.0, None) };
-            if left <= 0.0 { return (-2.0, None); }
+            if left <= 0.0 { return (-2.0, None, None); }
             let (left, size, reset) = match limit["weekLeft"].as_f64() {
                 Some(week) => (week, limit["weekSize"].as_f64().unwrap_or(1.0), &limit["weekReset"]),
                 None => (left, limit["windowSize"].as_f64().unwrap_or(1.0), &limit["resetAt"]),
             };
-            let Some(reset) = reset.as_i64().filter(|r| *r > now) else { return (-1.0, None) };
+            let Some(reset) = reset.as_i64().filter(|r| *r > now) else { return (-1.0, None, None) };
             let share = limit["baseItemPercent"].as_f64().or_else(|| limit["itemPercent"].as_f64());
-            (left / size.max(f64::MIN_POSITIVE) * 3600.0 / (reset - now) as f64, share)
+            (left / size.max(f64::MIN_POSITIVE) * 3600.0 / (reset - now) as f64, share, Some(reset - now))
         };
         for level in sizes.values_mut().flatten() {
             if let Level::Together(group) = level {
                 let measured: Vec<_> = group.iter().filter_map(|name| {
-                    let (rank, share) = limit_for(name);
+                    let (rank, share, _) = limit_for(name);
                     (rank >= 0.0).then_some((name, share))
                 }).collect();
                 let use_shares = !measured.is_empty() && measured.iter().all(|(_, share)| share.is_some_and(|v| v > 0.0));
                 group.sort_by(|a, b| {
-                    let (rank_a, share_a) = limit_for(a);
-                    let (rank_b, share_b) = limit_for(b);
+                    let (rank_a, share_a, distance_a) = limit_for(a);
+                    let (rank_b, share_b, distance_b) = limit_for(b);
                     let score = |rank: f64, share: Option<f64>| if use_shares { rank / share.unwrap_or(1.0) } else { rank };
-                    score(rank_b, share_b).total_cmp(&score(rank_a, share_a))
+                    score(rank_b, share_b).total_cmp(&score(rank_a, share_a)).then_with(|| {
+                        match (distance_a, distance_b) {
+                            (Some(a), Some(b)) => a.cmp(&b),
+                            _ => std::cmp::Ordering::Equal,
+                        }
+                    })
                 });
             }
         }
