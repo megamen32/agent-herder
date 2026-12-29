@@ -55,3 +55,6 @@ generated/*
 # data application/coordination/limit_board.rs: "codex" => "ChatGPT",
 # data application/coordination/limit_board.rs: "claude" => "Claude",
 # data application/coordination/limit_board.rs: "minimax" => "MiniMax",
+# A provider label written with a Codex reading, and the name of a cursor row.
+# data application/limit_history/parse.rs: provider: "codex".into(),
+# data application/limit_history/pass.rs: let key = "opencode".to_owned();
