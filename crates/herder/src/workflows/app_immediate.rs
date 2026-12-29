@@ -156,14 +156,12 @@ impl WorkflowApplication {
                     }
                     Err(_) => return Err(format!("herder {tool} is not a known read")),
                 };
-                let letter = tool == "mailbox_post" && arguments.get("nonce")
-                    .and_then(Value::as_str).is_some_and(|nonce| !nonce.trim().is_empty() && nonce.len() <= 128);
                 // Joining twice changes nothing, so a repeated step is safe. The owner's words are not a script's to give.
                 let join = tool == "mailbox_join" && !arguments.contains_key("ownerSaid");
-                if dispatched.access != catalog::Access::Read && tool != "goal_set" && !letter && !join {
-                    return Err(format!(
-                        "herder() only reads except goal_set, mailbox_join and mailbox_post with a nonce: refused {tool}"
-                    ));
+                if dispatched.access != catalog::Access::Read && tool != "goal_set" && !join {
+                    if let Some(refusal) = write_refusal(tool, arguments.get("nonce")) {
+                        return Err(refusal);
+                    }
                 }
                 let fleet_limit = matches!(&dispatched.request, catalog::Request::Session(
                     catalog::Session::Status { include_limit: Some(true), .. }));
@@ -411,5 +409,33 @@ impl WorkflowApplication {
             return Err(content.to_string());
         }
         Ok(content)
+    }
+}
+
+/// Pure: why herder() refuses a write, or `None` for a letter with a usable nonce.
+fn write_refusal(tool: &str, nonce: Option<&Value>) -> Option<String> {
+    let nonce = nonce.and_then(Value::as_str).filter(|nonce| !nonce.trim().is_empty());
+    match nonce {
+        Some(nonce) if tool == "mailbox_post" && nonce.len() > 128 => Some(format!(
+            "herder() refused mailbox_post: its nonce has {} bytes, at most 128 are allowed", nonce.len()
+        )),
+        Some(_) if tool == "mailbox_post" => None,
+        _ => Some(format!("herder() only reads except goal_set, mailbox_join and mailbox_post with a nonce: refused {tool}")),
+    }
+}
+
+#[cfg(test)]
+mod write_refusal_tests {
+    use super::*;
+
+    #[test]
+    fn a_too_long_nonce_is_called_too_long_not_missing() {
+        let long = Value::String("n".repeat(129));
+        let said = write_refusal("mailbox_post", Some(&long)).unwrap();
+        assert!(said.contains("129 bytes") && said.contains("at most 128"), "{said}");
+        assert_eq!(write_refusal("mailbox_post", Some(&Value::String("n".repeat(128)))), None);
+        let missing = write_refusal("mailbox_post", None).unwrap();
+        assert!(missing.contains("with a nonce: refused mailbox_post"), "{missing}");
+        assert!(write_refusal("goal_list", Some(&long)).unwrap().ends_with("refused goal_list"));
     }
 }
