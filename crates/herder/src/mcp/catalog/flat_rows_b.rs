@@ -250,14 +250,14 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "goal_set",
         tool: "goal_set",
         action: None,
-        description: "Personal goal: me, topic (or cwd), text, check, todos at start/on change. Updates only supplied fields; todos replaces the list, new text starts a new goal; no wake. Shared item: me, topic, state open, text, check and area (notifies its member); add due for later. Take id/state active; finish state done + proof in note. Wait via follow:true on an item (or new one with assignee); closing wakes registered followers. Hand-out: goal_list first; size S/M/L, after dependencies. Final item: no size, assignee=me, follow:true, check wake.on. Read skill://via-herder/SKILL.md.",
+        description: "Personal goal: me, topic (or cwd), text, check, todos at start/on change. Updates only supplied fields; todos replaces the list, new text starts a new goal; no wake. Shared item: me, topic, state open, text, check and area (notifies its member); add due for later. Take id/state active; finish state done + proof in note. Wait via follow:true on an item (or new one with assignee); closing wakes registered followers. Hand-out: goal_list first; size S/M/L, after dependencies. Final item: no size, assignee=me, follow:true, check wake.on. Plan tree: parent, level goal/direction, lead, measure (docs/goal-tree.md). Read skill://via-herder/SKILL.md.",
         read_only: false,
     },
     Flat {
         name: "goal_list",
         tool: "goal_list",
         action: None,
-        description: "Who is working on what: tasks are the shared items of the topic (standing free: take it; models: who to give it to by its size, the first choice first), areas is who takes which part, goals are what agents set for themselves (topic or cwd; neither means every topic). harnesses is the unfinished work Codex, OpenCode, ZCode, Claude Code and OpenChamber keep in their own files for that project: only shown, old sessions too, with the time of the last movement (for OpenChamber, of the newest item). Read it before you start, to avoid doing the same work twice.",
+        description: "Who is working on what: tasks are the shared items of the topic (standing free: take it; models: who to give it to by its size, the first choice first; a branch of the plan tree has need, reason and children counts, an item under one its path of ids), areas is who takes which part, goals are what agents set for themselves (topic or cwd; neither means every topic). harnesses is the unfinished work Codex, OpenCode, ZCode, Claude Code and OpenChamber keep in their own files for that project: only shown, old sessions too, with the time of the last movement (for OpenChamber, of the newest item). Read it before you start, to avoid doing the same work twice.",
         read_only: true,
     },
     Flat {
