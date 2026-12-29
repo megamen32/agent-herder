@@ -37,32 +37,46 @@ impl Refused {
     }
 }
 
-/// Pure: the places that refused the sign-in in the last `REFUSED_MS` before `now_ms`, each once,
-/// with its first refusal. Asks record when they failed and why (workflows/app_ask_fail.rs).
+/// Pure: the places whose latest dispatch was a refused sign-in in the last `REFUSED_MS` before `now_ms`,
+/// each once, with the first refusal since its last other dispatch. A later dispatch of the place that
+/// was not refused ends the refusal at once. Asks record when they failed and why (workflows/app_ask_fail.rs).
 pub(in crate::application::coordination) fn refused<'a>(runs: impl Iterator<Item = &'a Value>, now_ms: u64) -> Vec<Refused> {
-    let mut places: BTreeMap<(Option<&str>, &str), Refused> = BTreeMap::new();
     let rows = runs.flat_map(|run| run["dispatch"].as_object().into_iter().flat_map(|rows| rows.values()));
-    for row in rows {
-        let (Some(error), Some(model), Some(at)) = (row["last_error"].as_str(), row["model"].as_str(), row["failed_at"].as_u64()) else {
-            continue;
+    let mut events: Vec<(u64, (Option<&str>, &str), Option<Refused>)> = rows
+        .filter_map(|row| {
+            let model = row["model"].as_str()?;
+            let instance = row["instance"].as_str().filter(|instance| !instance.is_empty());
+            let refusal = row["last_error"].as_str().filter(|error| workflows_core::provider_error::sign_in_refused(error));
+            let at = match refusal {
+                Some(_) => row["failed_at"].as_u64()?,
+                None => row["failed_at"].as_u64().max(row["last_activity_at"].as_u64()).max(row["dispatched_at"].as_u64())?,
+            };
+            let refusal = refusal.map(|_| Refused {
+                instance: instance.map(str::to_owned),
+                model: model.to_owned(),
+                topic: row["hand_out_item"][0].as_str().map(str::to_owned),
+                item: row["hand_out_item"][1].as_str().map(str::to_owned),
+                since_ms: at,
+            });
+            Some((at, (instance, model), refusal))
+        })
+        .collect();
+    events.sort_by_key(|event| (event.0, event.2.is_some()));
+    // Per place: the first refusal of the latest run of refusals and when the last of them came.
+    let latest = events.into_iter().fold(BTreeMap::new(), |mut places: BTreeMap<_, Option<(Refused, u64)>>, (at, place, refusal)| {
+        let kept = match (places.remove(&place).flatten(), refusal) {
+            (Some((first, _)), Some(_)) => Some((first, at)),
+            (_, refusal) => refusal.map(|refusal| (refusal, at)),
         };
-        if now_ms.saturating_sub(at) >= REFUSED_MS || !workflows_core::provider_error::sign_in_refused(error) {
-            continue;
-        }
-        let instance = row["instance"].as_str().filter(|instance| !instance.is_empty());
-        let refusal = Refused {
-            instance: instance.map(str::to_owned),
-            model: model.to_owned(),
-            topic: row["hand_out_item"][0].as_str().map(str::to_owned),
-            item: row["hand_out_item"][1].as_str().map(str::to_owned),
-            since_ms: at,
-        };
-        let entry = places.entry((instance, model)).or_insert_with(|| refusal.clone());
-        if at < entry.since_ms {
-            *entry = refusal;
-        }
-    }
-    places.into_values().collect()
+        places.insert(place, kept);
+        places
+    });
+    latest
+        .into_values()
+        .flatten()
+        .filter(|(_, last)| now_ms.saturating_sub(*last) < REFUSED_MS)
+        .map(|(first, _)| first)
+        .collect()
 }
 
 /// The last ask of an item in the live runs.
@@ -322,6 +336,37 @@ mod tests {
             let asks = current(std::iter::once(&run));
             assert_eq!(asks[&("a", "One")].answered, wanted, "{name}");
             assert_eq!(answered(&asks).contains(&("a".into(), "one".into())), wanted, "{name}");
+        }
+    }
+
+    #[test]
+    fn only_the_latest_dispatch_of_a_place_counts() {
+        let auth = r#"OpenCode turn reported an error: {"cause":"auth","httpStatus":401}"#;
+        let refusal = |at: u64, item: &str| json!({"model":"p/a","instance":"oc","last_error":auth,"failed_at":at,"hand_out_item":["t",item]});
+        let answered = |at: u64| json!({"model":"p/a","instance":"oc","dispatched_at":at - 10,"last_activity_at":at,"hand_out_item":["t","ok"]});
+        let other_error = |at: u64| json!({"model":"p/a","instance":"oc","last_error":"invalid_request 400","failed_at":at});
+        let elsewhere = |at: u64| json!({"model":"p/a","instance":"other","dispatched_at":at,"last_activity_at":at});
+        let first = |at: u64, item: &str| Some((at, item.to_owned()));
+        // (dispatches of the place, now, the refusal still standing: its first time and item)
+        for (rows, now, wanted) in [
+            (vec![refusal(1_000, "a")], 2_000, first(1_000, "a")),
+            (vec![refusal(1_000, "a"), answered(1_500)], 2_000, None),
+            (vec![answered(500), refusal(1_000, "a")], 2_000, first(1_000, "a")),
+            (vec![refusal(1_000, "a"), answered(1_500), refusal(1_800, "b")], 2_000, first(1_800, "b")),
+            (vec![refusal(1_000, "a"), refusal(1_800, "b")], 2_000, first(1_000, "a")),
+            (vec![refusal(1_000, "a"), other_error(1_500)], 2_000, None),
+            (vec![refusal(1_000, "a"), elsewhere(1_500)], 2_000, first(1_000, "a")),
+            (vec![refusal(1_000, "a"), refusal(1_800, "b")], 1_000 + REFUSED_MS + 1, first(1_000, "a")),
+            (vec![refusal(1_000, "a"), refusal(1_800, "b")], 1_800 + REFUSED_MS, None),
+        ] {
+            let dispatch: serde_json::Map<String, Value> = rows.iter().enumerate().map(|(n, row)| (n.to_string(), row.clone())).collect();
+            let run = json!({ "dispatch": dispatch });
+            let found: Vec<_> = refused(std::iter::once(&run), now)
+                .into_iter()
+                .filter(|refusal| refusal.instance.as_deref() == Some("oc"))
+                .map(|refusal| (refusal.since_ms, refusal.item.unwrap_or_default()))
+                .collect();
+            assert_eq!(found, wanted.into_iter().collect::<Vec<_>>(), "{rows:?} at {now}");
         }
     }
 

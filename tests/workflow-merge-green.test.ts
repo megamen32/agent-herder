@@ -58,11 +58,13 @@ test.each([
   ["still red after the rerun", broken, [], {}, { "megamen32/App#9@abc": 1 }, "repair"],
   ["a conflict needs no rerun", conflict, [], {}, {}, "repair"],
   ["somebody is at it", conflict, [{ id: "pr-app-9", state: "active" }], {}, {}, "leave"],
+  ["its worker was lost just now and may still be at it", conflict, [{ id: "pr-app-9", state: "blocked", at: new Date(time - hour).toISOString() }], {}, {}, "leave"],
+  ["its worker was lost hours ago", conflict, [{ id: "pr-app-9", state: "blocked", at: new Date(time - 3 * hour).toISOString() }], { "megamen32/App#9": 1 }, {}, "repair"],
   ["the first repair was not enough", conflict, [{ id: "pr-app-9", state: "done" }], { "megamen32/App#9": 1 }, {}, "repair"],
   ["two repairs did not help", conflict, [], { "megamen32/App#9": 2 }, {}, "stuck"],
   ["already told", conflict, [{ id: "pr-app-9-stuck", state: "cancelled" }], { "megamen32/App#9": 2 }, {}, "leave"],
 ] as [string, Pull, any[], any, any, string][])("%s", (_, p, items, tries, reruns, step) => {
-  expect(repairStep(p, items, tries, reruns)).toBe(step);
+  expect(repairStep(p, items, tries, reruns, time)).toBe(step);
 });
 
 test.each([
