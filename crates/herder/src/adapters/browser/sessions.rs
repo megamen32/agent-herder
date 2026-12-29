@@ -146,7 +146,11 @@ fn writer_owns_route(writer_route: Option<&str>, remote: &str) -> bool {
 }
 
 fn waiting_for_work(wait: &Value, remote: Option<&str>) -> bool {
-    wait["readsPaused"] != true || (wait["pendingWork"] == true && remote.is_some_and(|chat| wait["chat"] == chat))
+    if wait["readsPaused"] != true {
+        // A chat wait without work (a send refused before the press) must not keep a finished chat running.
+        return wait["pendingWork"] != false;
+    }
+    wait["pendingWork"] == true && remote.is_some_and(|chat| wait["chat"] == chat)
 }
 
 #[test]
@@ -158,6 +162,8 @@ fn only_the_chat_with_work_runs_during_an_account_pause() {
     wait["pendingWork"] = json!(false);
     assert!(!waiting_for_work(&wait, Some("active")));
     assert!(waiting_for_work(&json!({"reason":"pace"}), Some("active")));
+    assert!(waiting_for_work(&json!({"reason":"pace","pendingWork":true}), Some("active")));
+    assert!(!waiting_for_work(&json!({"reason":"pace","pendingWork":false}), Some("finished")));
 }
 
 fn session(

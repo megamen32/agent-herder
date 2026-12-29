@@ -12,8 +12,8 @@ pub(in crate::adapters::browser) enum RpcError {
     RateLimited(Option<u64>),
     /// Our own pause of a read (not a provider answer): the code that names it and the wait in ms.
     Paused(&'static str, u64),
-    /// The send did not reach the page; the caller may safely retry after this wait.
-    NotSubmitted(u64),
+    /// The send did not reach the page: the stable code of our own pause and the wait in ms before a retry is useful.
+    NotSubmitted(&'static str, u64),
     Unavailable,
     /// The runner is busy with a write and answers a read that needs the tab with this at once.
     Busy,
@@ -45,8 +45,9 @@ impl RpcError {
             Self::Invalid => (-32602, "invalid browser adapter parameters"),
             Self::Identity | Self::Missing | Self::RateLimited(_) | Self::Paused(..) => return super::methods::read_error(self, id),
             Self::Unavailable | Self::Busy => (-32000, "scoped browser operation unavailable"),
-            Self::NotSubmitted(ms) => return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"message not sent",
-                "data":{"outcome":"not_submitted","notSubmitted":true,"admitted":false,"reason":format!("Message not sent; retry after {ms} ms")}}}),
+            Self::NotSubmitted(code, ms) => return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,
+                "message":format!("message not sent; retry after {ms} ms"),
+                "data":{"outcome":"not_submitted","notSubmitted":true,"admitted":false,"reason":code,"retryAfterMs":ms}}}),
             Self::TabLimit(ids) => return json!({"jsonrpc":"2.0","id":id,"error":crate::adapters::ahap::tab_limit::error(&ids[..ids.partition_point(|id| *id != 0)])}),
             Self::TabAsk => return json!({"jsonrpc":"2.0","id":id,"error":crate::adapters::ahap::tab_limit::ask(&Value::Null)}),
             Self::NothingChanged(reason) => return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"nothing was changed",
@@ -88,9 +89,10 @@ mod cause_tests {
         assert_eq!((busy["error"]["data"]["error"].as_str(), busy["error"]["data"]["busyMethod"].as_str(), busy["error"]["data"]["busyForMs"].as_u64()), (Some("runner_busy_with_a_write"), Some("getSessionMessagesdrop"), Some(8_246)));
         let refused = RpcError::NothingChanged("name_taken").frame(&id);
         assert_eq!(refused["error"]["data"], json!({"outcome":"not_submitted","notSubmitted":true,"admitted":false,"reason":"name_taken"}));
-        let paused_send = RpcError::NotSubmitted(12_345).frame(&id);
-        assert_eq!(paused_send["error"]["data"]["outcome"], "not_submitted");
-        assert_eq!(paused_send["error"]["data"]["reason"], "Message not sent; retry after 12345 ms");
+        let paused_send = RpcError::NotSubmitted("deepseek_pace", 12_345).frame(&id);
+        assert_eq!(paused_send["error"]["data"], json!({"outcome":"not_submitted","notSubmitted":true,"admitted":false,
+            "reason":"deepseek_pace","retryAfterMs":12_345}));
+        assert_eq!(paused_send["error"]["message"], "message not sent; retry after 12345 ms");
         // A cause belongs to `Unavailable` only: another error keeps its own frame.
         assert_eq!(RpcError::Missing.frame_with_cause(&id, Some("draft_limit")), RpcError::Missing.frame(&id));
     }

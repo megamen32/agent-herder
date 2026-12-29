@@ -83,8 +83,8 @@ def run(stack, bins, root):
     profiles = owner_profiles(bins, home, world, config, env, f'http://127.0.0.1:{fake.server_port}')
     http = Herder(bins['herder_native_stdio'].with_name('herder-http'), {'opencode': profiles['opencode']}, env, home, root / 'http.log')
     stack.callback(http.close)
-    def save(minute):
-        limits = dict(minute=minute, hour=100)
+    def save(minute, hour=100):
+        limits = dict(minute=minute, hour=hour)
         origin = f'http://{http.address}'
         req = urllib.request.Request(f'{origin}/api/settings/deepseek-pace', json.dumps(limits).encode(),
                                      {'Content-Type': 'application/json', 'Origin': origin}, method='PUT')
@@ -220,9 +220,19 @@ def run(stack, bins, root):
         exact(wait_for(lambda: texts(rpc, paused)[-1:] == ['Нашёл: server-100.'], 40), True, 'owner cleared page')
         exact(len(notices), n, 'owner request was not repeated')
 
-    # Earlier turns are outside this scenario: keep the one-minute limit check
-    # from inheriting their recent sends and appearing to leave a stale wait.
-    (runner / state / 'deepseek-fixture-user.json').unlink(missing_ok=True)
+    def ledger():
+        """The runner's own record of sends of this account, in ms (one file per account scope)."""
+        files = [p for p in (runner / state).glob('deepseek-*.json') if len(p.stem) == len('deepseek-') + 64]
+        exact(len(files), 1, 'one send ledger for the one account')
+        now = time.time() * 1000
+        return sorted(at for at in json.loads(files[0].read_text()) if now - at < 3_600_000)
+
+    def pace_until(minute, hour):
+        """The end of the wait that the limits in force allow, as the runner must compute it, or None for room now."""
+        times, now = ledger(), time.time() * 1000
+        ends = [times[-count] + window for count, window in ((minute, 60_000), (hour, 3_600_000)) if len(times) >= count]
+        return max((end for end in ends if end > now), default=None)
+
     world.flag('slow')
     many = mutate(rpc, 'session_create', {'instance_ref': INSTANCE, 'request_key': 'many',
         'prompt': '@mcp Пятнадцать'})['create']['session_ref']
@@ -231,8 +241,12 @@ def run(stack, bins, root):
     exact(wait_for(lambda: any('pace' in p.read_text() for p in (runner / state).glob('deepseek-*.wait')), 25), True, 'lower limit takes effect')
     world.flag('rate-four')
     save(4)
-    exact(wait_for(lambda: tool(rpc, 'session_status', session_ref=many).get('wait') is None, 5), True,
-          'raising the live limit clears the stale pace wait')
+    # The sends of the earlier turns may still fill the minute: then waiting is right, but only as long as 4/min asks.
+    def follows_raised_limit():
+        until = (tool(rpc, 'session_status', session_ref=many).get('wait') or {}).get('until')
+        expected = pace_until(4, 100)
+        return until == expected or (until is not None and expected is not None and abs(until - expected) <= 1_000)
+    exact(wait_for(follows_raised_limit, 5), True, 'raising the live limit moves the pace wait to the new limit')
     exact(wait_for(lambda: texts(rpc, many)[-1:] == ['Нашёл: server-100.'], 320), True, 'paced answer')
     exact(sum(row['text'] == '@mcp Пятнадцать' for row in world.rows('send')), 1,
           'the paced message is sent exactly once')
@@ -240,7 +254,29 @@ def run(stack, bins, root):
     exact(world.rows('over-rate'), [], 'no rate refusals')
 
     world.flag('rate-four', on=False)
+
+    # Live 29.12 on server-100: a finished, idle chat; the hour was used up; the send over the limit came back
+    # "outcome unknown", the chat stayed running for 57 minutes and refused every later message, also after the
+    # limit was raised. Now the send is plainly not sent, the chat stays idle, and a raised limit frees it at once.
+    exact(status(rpc, session), 'idle', 'the old chat is finished')
+    save(40, len(ledger()))
+    time.sleep(3)  # the core hands the limits to the runner every second
+    sent = len(world.rows('send'))
+    refused, _ = owner_task(rpc, 'deliver_message', {'session_ref': session, 'mode': 'current',
+                                                    'message': 'Сверх лимита.', 'request_key': 'over-pace'})
+    said = json.dumps(refused, ensure_ascii=False)
+    check('deepseek_pace' in said and 'retry after' in said and 'outcome_unknown' not in said and 'admissionUnknown' not in said,
+          f'a send over the limit is plainly not sent, with when to retry: {said[:1500]}')
+    exact(len(world.rows('send')), sent, 'nothing is sent over the limit')
+    exact(status(rpc, session), 'idle', 'a refused send does not leave the finished chat running')
     save(40)
+    time.sleep(3)
+    mutate(rpc, 'deliver_message', {'session_ref': session, 'mode': 'current', 'message': 'После лимита.',
+                                    'request_key': 'after-pace'})
+    exact(wait_for(lambda: texts(rpc, session)[-2:] == ['После лимита.', 'Ответ: После лимита.'], 30), True,
+          'a raised limit frees the chat')
+    exact(sum(row['text'] == 'После лимита.' for row in world.rows('send')), 1, 'the message arrives exactly once')
+    exact(sum(row['text'] == 'Сверх лимита.' for row in world.rows('send')), 0, 'the refused message never went out')
     world.flag('slow')
     mutate(rpc, 'session_create', {'instance_ref': INSTANCE, 'request_key': 'restart-pause',
         'prompt': '@mcp Пауза перед перезапуском'})
