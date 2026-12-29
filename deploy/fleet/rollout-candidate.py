@@ -101,6 +101,21 @@ def _stage_native_candidate(release: Path, directory: Path):
     return staged, verify
 
 
+def reviewed_native_gate(path, sha, fingerprint):
+    if path is None:
+        return None
+    from deployment_config import private_json
+    receipt = private_json(Path(path).absolute(), outside_git=True)
+    tested = receipt.get("report", {}).get("candidate_bundle", {})
+    policy = receipt.get("native_candidate_gate", {})
+    if (receipt.get("cli_candidate") != "PASS" or receipt.get("zcode_candidate") != "PASS"
+            or tested.get("source_sha") != sha or tested.get("bundle_fingerprint") != fingerprint
+            or tested.get("whole_bundle_matches") is not True or tested.get("payload_manifest_verified") is not True
+            or not isinstance(policy, dict) or policy.get("mode") != "local"):
+        raise RuntimeError("native candidate build receipt does not match this release")
+    return policy
+
+
 def native_gate_options(release: Path, configuration=None):
     manifest = json.loads((Path(release) / "build-manifest.json").read_text())
     pinned = manifest.get("nativeCandidateGate")
@@ -762,6 +777,7 @@ def main() -> int:
     parser.add_argument("--release-proof", default="", help="protected proof path on the target authority host; never transferred")
     parser.add_argument("--node", default="", help="node id from private deployment configuration")
     parser.add_argument("--deployment-config", default="")
+    parser.add_argument("--native-gate-receipt", help="protected build receipt for the controller-local native test runtime")
     parser.add_argument("--deployment-descriptor", default="", help=argparse.SUPPRESS)
     parser.add_argument("--descriptor-sha", default="", help=argparse.SUPPRESS)
     parser.add_argument("--catalog", default=str(DEFAULT_CATALOG))
@@ -810,6 +826,10 @@ def main() -> int:
         return 1
     manifest = manifest_result["manifest"]
     fingerprint = manifest_result["bundle_fingerprint"]
+
+    native_policy = reviewed_native_gate(arguments.native_gate_receipt, arguments.sha, fingerprint)
+    if arguments.native_gate_receipt is not None:
+        native_gate_options(release, native_policy)
 
     live_sha = ""
     if node["kind"] == "owner":
@@ -880,7 +900,7 @@ def main() -> int:
             # staging, remote mutation, readiness and any guarded rollback.
             with ReleaseGate(arguments.release_proof, target=target) as gate:
                 gate.candidate_descends_from(live_sha, arguments.sha)
-                run_native_candidate_preflight(release, arguments.sha, catalog, gate)
+                run_native_candidate_preflight(release, arguments.sha, catalog, gate, native_policy)
                 ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
                        "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10",
                        "-o", "ServerAliveCountMax=2", "-p", ssh_port, host]
