@@ -80,6 +80,9 @@ pub fn choices(
     multi: Option<bool>,
     allow_free_text: Option<bool>,
 ) -> Result<Choices> {
+    // Keep retries of legacy plain requests idempotent: omitted new fields must
+    // deserialize and reserialize exactly like pre-options records.
+    let legacy_plain = options.is_none() && multi.is_none() && allow_free_text.is_none();
     let options = options.unwrap_or_default();
     if options.len() > MAX_OPTIONS {
         return Err("too_many_options");
@@ -108,7 +111,7 @@ pub fn choices(
     if out.is_empty() && !allow_free_text {
         return Err("answer_impossible");
     }
-    Ok(Choices { options: out, multi, allow_free_text, in_inbox: true })
+    Ok(Choices { options: out, multi, allow_free_text, in_inbox: !legacy_plain })
 }
 
 const OWNER: &str = "owner-answer:";
@@ -186,7 +189,8 @@ mod tests {
         assert_eq!(c.options[0], Choice { label: "Да".into(), description: None });
         assert_eq!(c.options[1].description.as_deref(), Some("потом"));
         assert!(c.allow_free_text && !c.multi, "free text is on by default");
-        assert!(choices(None, None, None).unwrap().in_inbox, "an asked question is answered in the inbox");
+        assert!(!choices(None, None, None).unwrap().in_inbox, "legacy plain questions keep their old path");
+        assert!(choices(None, Some(false), None).unwrap().in_inbox, "explicit new fields opt into the inbox");
         assert!(!Choices::default().in_inbox, "a question herder files itself is not");
     }
 
