@@ -539,6 +539,9 @@ fn browser_interrupt_requires_a_configured_native_browser_and_advertised_control
     ] {
         assert!(!f.adapter(harness, caps).supports_browser_interrupt());
     }
+    let worker = json!({"methods":["init","cancelTurn"],"cancelByInput":true});
+    assert!(f.adapter("claude", worker.clone()).supports_browser_interrupt());
+    assert!(f.adapter("fast-agent", worker).supports_browser_interrupt());
     let port = f.adapter("chatgpt", capabilities());
     let mut wrong = f.address.clone();
     wrong.instance.instance_id = "other".into();

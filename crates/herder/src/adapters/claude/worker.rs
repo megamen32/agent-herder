@@ -127,12 +127,12 @@ fn serve_bound(driver:&Driver,root:PathBuf,mode:&str,question_owner:Option<super
         .create(&root)?;
     let mut methods=vec![
         "init","createSession","listSessions","getSession","getCoordinationActiveTurnId",
-        "getSessionMessages","sendMessage","stopSession","getTranscript",
+        "getSessionMessages","sendMessage","stopSession","cancelTurn","getTranscript",
     ];
     if question_owner.is_some(){methods.push("subscribeEvents");}
     let mut profile=Profile::new(driver.harness,&methods).unwrap().with_delivery_modes(&["queue"]);
     if let Some(launch)=question_owner.as_ref(){
-        profile=profile.with_launcher_caps(&["quotaFallback","statusFromSession","modelAtCreate",
+        profile=profile.with_launcher_caps(&["quotaFallback","statusFromSession","modelAtCreate","cancelByInput",
             super::private_questions::CAPABILITY,super::private_questions::PRIVATE_CAPABILITY]);
         let (dir,owner,resume_error)=(root.clone(),launch.clone(),driver.resume_error);
         let watch=move|registry:std::sync::Arc<registry::Registry>,active:std::sync::Arc<std::sync::atomic::AtomicBool>|
@@ -143,7 +143,7 @@ fn serve_bound(driver:&Driver,root:PathBuf,mode:&str,question_owner:Option<super
                 code:-32000,message:"Worker state unavailable",data:None})
         });
     }
-    profile=profile.with_launcher_caps(&["quotaFallback","statusFromSession","modelAtCreate"]);
+    profile=profile.with_launcher_caps(&["quotaFallback","statusFromSession","modelAtCreate","cancelByInput"]);
     let resume_error=driver.resume_error;
     follow(&root,move|dir|snapshot(resume_error,dir,None,None));
     stdio::serve(&profile,io::stdin().lock(),output,|call|{
@@ -221,7 +221,7 @@ fn invoke(driver:&Driver,root: &Path, call: &Call,question_owner:Option<&super::
         return Ok(Value::Null);
     }
     let dir = root.join(id);
-    let mut row = if call.method() == "stopSession" {
+    let mut row = if matches!(call.method(), "stopSession" | "cancelTurn") {
         read(&dir)?
     } else {
         snapshot(driver.resume_error,&dir,question_owner,registry)?
@@ -241,15 +241,38 @@ fn invoke(driver:&Driver,root: &Path, call: &Call,question_owner:Option<&super::
             Ok(Value::Array(list.split_off(list.len().saturating_sub(n))))
         }
         "stopSession" if row["info"]["status"] == "running" => {
-            fs::write(
-                dir.join(format!("stop-{}", row["turn"].as_str().unwrap())),
-                "",
-            )?;
+            request_stop(&dir, &row)?;
             Ok(json!({"ok":true}))
+        }
+        "cancelTurn" => {
+            let input = call.params.input_message_id.as_deref();
+            let cancelled = runs_input(&row, input);
+            if cancelled {
+                request_stop(&dir, &row)?;
+            }
+            Ok(json!({"sessionId":id,"inputMessageId":input,"cancelled":cancelled}))
         }
         "sendMessage" => send_with(driver,&dir, id, opts, env::current_exe,question_owner,registry),
         _ => Ok(json!({"ok":false,"error":"No running turn"})),
     }
+}
+
+/// A stop names the input it means, so a late one never cuts the turn after it.
+fn runs_input(row: &Value, input: Option<&str>) -> bool {
+    input.is_some() && row["info"]["status"] == "running" && row["turn"].as_str() == input
+}
+
+#[test]
+fn a_stop_cuts_only_the_input_it_names() {
+    let row = |status: &str| json!({"turn":"now","info":{"status":status}});
+    assert!(runs_input(&row("running"), Some("now")));
+    assert!(!runs_input(&row("running"), Some("before")));
+    assert!(!runs_input(&row("running"), None));
+    assert!(!runs_input(&row("idle"), Some("now")));
+}
+
+fn request_stop(dir: &Path, row: &Value) -> io::Result<()> {
+    fs::write(dir.join(format!("stop-{}", row["turn"].as_str().unwrap())), "")
 }
 
 fn send_with(
