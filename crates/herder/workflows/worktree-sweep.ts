@@ -366,6 +366,9 @@ def drop_one(row, keep, want, said):
     return dict(done=True, ref=ref, work=work)
 
 def push(want):
+    """Only to the owner's own repositories: other people's never get a branch from here."""
+    if not re.search(r"[:/]megamen32/", git(want["common"], "remote", "get-url", "--push", "origin")):
+        return dict(pushed=False)
     git(want["common"], "push", "-q", "origin", want["commit"] + ":refs/heads/leftover/" + want["name"])
     return dict(pushed=True)
 

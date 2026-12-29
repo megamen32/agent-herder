@@ -7,7 +7,7 @@ import main, { decide, itemText, lookAgain, nextBatch, nextLetter, question, slu
 
 afterEach(() => vi.unstubAllGlobals());
 
-const hour = 3600000, day = 24 * hour;
+const origin = "megamen32/origin.git", hour = 3600000, day = 24 * hour;
 const row: Row = { path: "/h/w", common: "/h/p/.git", entry: "/h/p/.git/worktrees/w", head: "abc", branch: "b", gone: false, locked: false, error: "", used: "", inner: "",
   submodules: "", quietH: 100, changed: 0, hollow: false, extras: [], extraBytes: 0, unpushed: false };
 
@@ -72,14 +72,14 @@ function world() {
   const env = { ...process.env, HOME: home, GIT_CONFIG_GLOBAL: join(home, ".gitconfig"), GIT_CONFIG_NOSYSTEM: "1" };
   const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   writeFileSync(join(home, ".gitconfig"), "[user]\nname=t\nemail=t@t\n[init]\ndefaultBranch=main\n");
-  execFileSync("git", ["init", "-q", "--bare", join(home, "origin.git")], { env });
+  execFileSync("git", ["init", "-q", "--bare", join(home, origin)], { env });
   mkdirSync(repo, { recursive: true });
   git(repo, "init", "-q");
   writeFileSync(join(repo, "a.txt"), "one\n");
   writeFileSync(join(repo, "gone.txt"), "x\n");
   writeFileSync(join(repo, ".gitignore"), ".env\nnode_modules\n");
   git(repo, "add", "-A"); git(repo, "commit", "-qm", "first");
-  git(repo, "remote", "add", "origin", join(home, "origin.git"));
+  git(repo, "remote", "add", "origin", join(home, origin));
   git(repo, "push", "-qu", "origin", "main"); git(repo, "remote", "set-head", "origin", "main");
   const add = (name: string) => { git(repo, "worktree", "add", "-q", "-b", name, at(name)); return at(name); };
   const age = (path: string) => {
@@ -149,9 +149,9 @@ test("what is only in the folder goes into git, then the folder goes, and unfini
     // Luna read both works; the pushed branches never carry the ignored file.
     expect(w.asked).toHaveLength(1);
     expect(w.items).toMatchObject([{ topic: "app", state: "open", needsOwner: true, text: expect.stringContaining("on origin") }]);
-    const branches = w.git(join(w.home, "origin.git"), "for-each-ref", "--format=%(refname:short)", "refs/heads/leftover").split("\n");
+    const branches = w.git(join(w.home, origin), "for-each-ref", "--format=%(refname:short)", "refs/heads/leftover").split("\n");
     expect(branches).toHaveLength(2);
-    for (const name of branches) expect(w.git(join(w.home, "origin.git"), "ls-tree", "-r", "--name-only", name)).not.toContain(".env");
+    for (const name of branches) expect(w.git(join(w.home, origin), "ls-tree", "-r", "--name-only", name)).not.toContain(".env");
     expect(w.saved.get("works")).toEqual([]);
   } finally { w.end(); }
 });
@@ -184,5 +184,15 @@ test("work that main has already is not read again, and a silent model loses not
     await main();
     expect(w.items).toHaveLength(1);
     expect(w.items[0].text).toContain("only on server-100");
+
+    // A repository of somebody else gets no branch, the item names the saved state.
+    const theirs = join(w.home, "theirs.git"), foreign = w.add("foreign");
+    w.git(w.home, "clone", "-q", "--bare", join(w.home, origin), theirs); w.git(w.repo, "remote", "set-url", "origin", theirs);
+    writeFileSync(join(foreign, "e.txt"), "e\n"); w.age(join(w.home, "w")); w.saved.set("last", {});
+    w.say(text => ({ works: [...text.matchAll(/ref (\S+):/g)].map(found => ({ ...judged(work("x"), "useful"), ref: found[1] })) }));
+    await main();
+    expect(w.items).toHaveLength(2);
+    expect(w.items[1].text).toContain("only on server-100");
+    expect(w.git(theirs, "branch", "--list", "leftover/*")).toBe("");
   } finally { w.end(); }
 });
