@@ -153,3 +153,41 @@ Primary dependency clusters:
 A single later full check is useful after these grouped seams land;
 independent native witnesses can be compiled without repeating the
 unchanged 217-diagnostic gate. No release or installer is enabled here.
+
+## Stage A2: versioned capture and observe
+
+The telemetry_identity module extends the tested retained-handle birth
+primitive with documented ProcessTelemetryIdInformation (class 64) via
+dynamically resolved NtQueryInformationProcess. It validates returned prefix
+size, PID and CreateTime against independent GetProcessTimes on that same
+handle. Only the identity prefix is inspected, never the trailing
+command-line/path/SID metadata. Missing or unsupported query capability
+does not fall back to an uptime-derived or estimated boot time.
+
+Field mapping to the existing ProcessIdentity is exact: node_ref is the
+authenticated local store node, boot_id is canonical
+windows-telemetry-v1:<kernel BootId>, pid is exact, start_ticks is native
+ProcessStartKey. Windows observations require the independently supplied
+local node_ref, reject foreign nodes and unsupported token versions,
+and treat query/open failures as Unknown. A proven higher BootId on the
+same node establishes earlier boot gone; a lower counter is Unknown
+(OS restore/reinstallation not trusted). On the same boot, the identity
+of the retained handle must match before a living/exited observation:
+a different kernel start key proves PID reuse. Missing/reopened PID by
+itself is never a successful absence. No termination API is exported.
+
+The existing native identity test runner compiles the new nested module;
+it adds tests for native repeated capture, exact same-handle observation,
+versioned fields, foreign node and boot/query failures, and malformed
+binary telemetry prefixes. Keep job/authority/scope gates disabled until
+the remaining stages are verified. No changes to the existing serde
+ProcessIdentity struct or Linux/Darwin receipt decoding. A future adapter
+maps these fields one-for-one and must supply the actual local store node,
+never copy the expected receipt's node as authorization.
+
+Class 64 and structure are documented, but NtQueryInformationProcess is
+version-sensitive and Microsoft recommends dynamic resolution. Minimum
+native support must be established by the runner, not assumed:
+https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntqueryinformationprocess
+https://learn.microsoft.com/en-us/windows/win32/devnotes/process_telemetry_id_information_type
+https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetprocessstartkey

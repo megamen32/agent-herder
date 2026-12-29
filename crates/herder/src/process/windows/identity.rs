@@ -5,6 +5,9 @@
 //! on a Windows runner; run identity-tests.exe.
 #![cfg(windows)]
 
+#[path = "telemetry_identity.rs"]
+pub(crate) mod telemetry_identity;
+
 use std::{ffi::c_void, io, os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle}};
 
 type Handle = *mut c_void;
