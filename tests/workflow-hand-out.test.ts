@@ -98,11 +98,16 @@ test("without a PR the original answer passes straight through", async () => {
 });
 
 /** Runs the workflow on one topic; `answers` are what the models say, an Error is an ask that failed. */
-async function run(ids: string[], answers: Array<Record<string, string> | Error>, heldBy?: string) {
+test("a planner's refusal is recorded without an immediate retry", async () => {
+  const { asked, sets } = await run(["direction"], [{ outcome: "not_done", result: "missing reading" }], undefined, true);
+  expect(asked).toHaveLength(1);
+  expect(sets[1].answer.outcome).toBe("not_done");
+});
+async function run(ids: string[], answers: Array<Record<string, string> | Error>, heldBy?: string, planner = false) {
   const sets: any[] = [];
   const asked: any[] = [];
   const lists: any[] = [];
-  const start = ids.map((id) => ({ id, topic: "p", me: "herder-hands-1", prompt: `do ${id}`, route: [{ instance: "oc", model: "glm" }], folder: "/srv/p" }));
+  const start = ids.map((id) => ({ id, planner, topic: "p", me: "herder-hands-1", prompt: `do ${id}`, route: [{ instance: "oc", model: "glm" }], folder: "/srv/p" }));
   vi.stubGlobal("retry", (_: number, fn: (attempt: number) => unknown) => fn(1));
   vi.stubGlobal("herder", async (tool: string, args: any) => {
     if (tool === "goal_list") { lists.push(args); return { start }; }

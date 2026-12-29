@@ -56,6 +56,9 @@ mod tests {
 
     #[test]
     fn a_repair_receipt_distinguishes_delivery_from_owner_input() {
+        let branch = "d: you decide the next step of this one branch of the shared list \"plan\"\nGrow";
+        assert_eq!(item(branch), Some(("plan", "d")));
+        assert!(super::super::child_title("hand-out", None, branch).contains("plan/d"));
         assert_eq!(
             item("one: you do this one item of the shared list \"plan\".\n\nwork"),
             Some(("plan", "one"))
@@ -76,10 +79,11 @@ use serde_json::Value;
 
 /// The first line produced by coordination::hand_out::prompt. Ownership is checked separately.
 pub fn item(prompt: &str) -> Option<(&str, &str)> {
-    let (id, topic) = prompt
-        .lines()
-        .next()?
-        .split_once(": you do this one item of the shared list \"")?;
+    let first = prompt.lines().next()?;
+    if let Some((id, topic)) = first.split_once(": you decide the next step of this one branch of the shared list \"") {
+        return Some((topic.strip_suffix('"')?, id));
+    }
+    let (id, topic) = first.split_once(": you do this one item of the shared list \"")?;
     Some((topic.strip_suffix("\".")?, id))
 }
 

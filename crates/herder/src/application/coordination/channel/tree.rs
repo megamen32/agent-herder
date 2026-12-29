@@ -84,6 +84,7 @@ fn reaches(channel: &Channel, start: &Task, key: &str) -> bool {
 /// The item it serves: a known one that does not serve it back.
 pub fn parent_of<'a>(channel: &'a Channel, task: &Task) -> Option<&'a Task> {
     let parent = named(channel, given(&task.parent)?)?;
+    if parent.parent.is_none() { return Some(parent); }
     (!reaches(channel, parent, &task_key(&task.id))).then_some(parent)
 }
 
@@ -99,17 +100,35 @@ pub fn path<'a>(channel: &'a Channel, task: &Task) -> Vec<&'a Task> {
     up
 }
 
+/// Maintain the reverse links on replay, including moves and cleared parents.
+pub(in crate::application::coordination) fn record(channel: &mut Channel, key: String, task: Task) {
+    if let Some(old) = channel.tasks.get(&key) {
+        if let Some(parent) = given(&old.parent)
+            && let Some(set) = channel.children.get_mut(&task_key(parent)) {
+            set.remove(&key);
+        }
+        if old.measure != task.measure {
+            channel.unchanged.remove(&key);
+        } else if task.measure.is_some() && task.goal.state == GoalState::Open
+            && task.goal.note.is_some() && (old.goal.state == GoalState::Active || task.goal.note != old.goal.note) {
+            *channel.unchanged.entry(key.clone()).or_default() += 1;
+        }
+    }
+    if let Some(parent) = given(&task.parent) {
+        channel.children.entry(task_key(parent)).or_default().insert(key.clone());
+    }
+    channel.tasks.insert(key, task);
+}
+
 /// The items right under it, open or closed.
 pub fn children<'a>(channel: &'a Channel, task: &Task) -> Vec<&'a Task> {
     let key = task_key(&task.id);
-    let under = |child: &&Task| {
-        given(&child.parent).is_some_and(|id| task_key(id) == key) && parent_of(channel, child).is_some()
-    };
-    channel.tasks.values().filter(under).collect()
+    channel.children.get(&key).into_iter().flatten().filter_map(|id| channel.tasks.get(id))
+        .filter(|child| parent_of(channel, child).is_some()).collect()
 }
 
 /// Everything under it, at any depth.
-fn below<'a>(channel: &'a Channel, task: &Task) -> Vec<&'a Task> {
+pub(super) fn below<'a>(channel: &'a Channel, task: &Task) -> Vec<&'a Task> {
     let mut all = Vec::new();
     let mut next = children(channel, task);
     while let Some(child) = next.pop() {
@@ -121,18 +140,29 @@ fn below<'a>(channel: &'a Channel, task: &Task) -> Vec<&'a Task> {
 
 /// A branch is planned, never handed out as work.
 pub fn branch(channel: &Channel, task: &Task) -> bool {
-    given(&task.level).is_some() || !children(channel, task).is_empty()
+    given(&task.level).is_some() || channel.children.get(&task_key(&task.id)).is_some_and(|ids| {
+        ids.iter().any(|id| channel.tasks.get(id).is_some_and(|child| parent_of(channel, child).is_some()))
+    })
 }
 
 /// Whether an item above it was cancelled: then its open items wait with it.
 pub fn cancelled(channel: &Channel, task: &Task) -> bool {
-    path(channel, task).iter().any(|above| above.goal.state == GoalState::Cancelled)
+    let mut next = parent_of(channel, task);
+    while let Some(parent) = next {
+        if parent.goal.state == GoalState::Cancelled { return true; }
+        next = parent_of(channel, parent);
+    }
+    false
 }
 
 /// Its own gain, else that of the nearest item above that has one.
 pub fn gain(channel: &Channel, task: &Task) -> Gain {
-    let above = path(channel, task).into_iter().rev().find_map(|above| above.gain);
-    task.gain.or(above).unwrap_or_default()
+    let mut next = Some(task);
+    while let Some(item) = next {
+        if let Some(gain) = item.gain { return gain; }
+        next = parent_of(channel, item);
+    }
+    Gain::default()
 }
 
 fn ms(at: &Option<String>) -> Option<i64> {
@@ -155,6 +185,9 @@ pub fn need(channel: &Channel, task: &Task, now_ms: i64) -> Need {
     if !task.goal.state.open() || cancelled(channel, task) {
         return Need::Closed;
     }
+    if task.goal.state == GoalState::Active && task.assignee.as_deref().is_some_and(super::super::hand_out::is_hands) {
+        return Need::Moving;
+    }
     if task.needs_owner {
         return Need::Owner;
     }
@@ -166,7 +199,15 @@ pub fn need(channel: &Channel, task: &Task, now_ms: i64) -> Need {
     }
     let under = children(channel, task);
     let open: Vec<&Task> = under.iter().copied().filter(|child| child.goal.state.open()).collect();
-    let last_below = below(channel, task).iter().filter_map(|child| ms(&child.goal.at)).max();
+    if !open.is_empty() && open.iter().all(|child| ms(&child.due).is_some_and(|due| due > now_ms)) {
+        return Need::Moving;
+    }
+    let mut last_below = under.iter().filter_map(|child| ms(&child.goal.at)).max();
+    for child in &under {
+        if branch(channel, child) {
+            last_below = last_below.max(below(channel, child).iter().filter_map(|t| ms(&t.goal.at)).max());
+        }
+    }
     let own = ms(&task.goal.at);
     let decided = match last_below {
         Some(below) => own.is_some_and(|own| own > below),

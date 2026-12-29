@@ -384,6 +384,19 @@ pub fn decide_task(
         })
     };
     let refiled = filed && line.follow.is_none() && current.is_some_and(|task| task.goal.state.open());
+    // Two scans can pick different branches before either workflow takes the lock.
+    if line.goal.state == Some(GoalState::Active) && super::super::hand_out::is_hands(&line.goal.from)
+        && let Some(branch) = current.filter(|t| super::tree::branch(channel, t))
+        && branch.assignee.as_ref() != Some(&line.goal.from) {
+        let other = channel.tasks.values().find(|t| t.goal.state == GoalState::Active
+            && t.assignee.as_deref().is_some_and(super::super::hand_out::is_hands) && super::tree::branch(channel, t));
+        if let Some(holder) = other.and_then(|t| t.assignee.as_deref()) {
+            return Ok(unchanged(Some(holder)).unwrap());
+        }
+        if standing(channel, branch, clock.now_ms) != Standing::Decide || !super::planner::ready(channel, topic, branch, clock.now_ms) {
+            return Ok(unchanged(Some(&branch.goal.from)).unwrap());
+        }
+    }
     let holder = held_by(channel, current, &line, clock.now_ms);
     if (refiled || holder.is_some() || late || follow::missed(current, &line))
         && let Some(answer) = unchanged(holder)

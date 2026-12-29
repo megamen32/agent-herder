@@ -184,7 +184,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
           if (answer.pr) answer = await followChecks(answer, prompt, repair);
         } else {
           answer = await run(prompt, part.models);
-          if (answer.outcome !== "done") answer = await run(prompt + "\n\nThe previous try did not finish it: " + answer.result, part.models);
+          if (!start.planner && answer.outcome !== "done") answer = await run(prompt + "\n\nThe previous try did not finish it: " + answer.result, part.models);
           if (answer.outcome === "done" && answer.pr) answer = await followChecks(answer, prompt, text => run(text, part.models));
         }
       }
