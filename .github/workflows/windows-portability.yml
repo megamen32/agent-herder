@@ -33,7 +33,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$env:RUNNER_TEMP\herder-win32-identity-tests.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Native Win32 private leaf witness tests
+      - name: Native Win32 shared private directory and file witness tests
         if: ${{ always() && !cancelled() && steps.checkout.outcome == 'success' }}
         shell: pwsh
         run: |
@@ -48,6 +48,38 @@ jobs:
           rustc --edition 2024 --test crates/herder/src/process/windows/job.rs -o "$env:RUNNER_TEMP\herder-win32-job-tests.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$env:RUNNER_TEMP\herder-win32-job-tests.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Portable delivery file lock witness tests
+        if: ${{ always() && !cancelled() && steps.checkout.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          rustc --edition 2024 --test crates/herder/src/application/delivery_keys/file_lock.rs -o "$env:RUNNER_TEMP\herder-delivery-file-lock-tests.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP\herder-delivery-file-lock-tests.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Native Win32 no-replace publication witness tests
+        if: ${{ always() && !cancelled() && steps.checkout.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          rustc --edition 2024 --test crates/herder/src/application/delivery_keys/windows_publish.rs -o "$env:RUNNER_TEMP\herder-win32-publication-tests.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP\herder-win32-publication-tests.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Native Win32 sealed snapshot witness tests
+        if: ${{ always() && !cancelled() && steps.checkout.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          rustc --edition 2024 --test crates/herder/src/ownership/migration_hold/windows_snapshot.rs -o "$env:RUNNER_TEMP\herder-win32-snapshot-tests.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP\herder-win32-snapshot-tests.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Portable display excerpt witness test
+        if: ${{ always() && !cancelled() && steps.checkout.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          rustc --edition 2024 --test crates/herder/src/application/excerpt.rs -o "$env:RUNNER_TEMP\herder-display-excerpt-tests.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP\herder-display-excerpt-tests.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Actual locked HTTP cabinet compile (manual full portability gate)
         if: ${{ always() && !cancelled() && steps.checkout.outcome == 'success' && github.event_name == 'workflow_dispatch' }}

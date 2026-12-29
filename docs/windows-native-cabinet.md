@@ -182,3 +182,14 @@ Additional primary API contracts:
 - [GetFileInformationByHandleEx](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getfileinformationbyhandleex)
 - [File ID and volume identity](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_id_info)
 - [File standard info including links and directory type](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_standard_info)
+
+The next exact native run
+[52427551642](https://github.com/megamen32/agent-herder/actions/runs/52427551642)
+at `55d1cb528329a55fa3b112a705f2354c5ccbf79a` passed the original three
+standalone identity, private leaf and Job Object witness steps. That does not
+change the full-cabinet RED. The shared relative directory/file primitive
+extends the original leaf step in the same runner. The next aggregate also
+adds separate witness steps for the portable delivery lock, native no-replace
+publication, native file snapshot and pure display excerpt. Browser/RAG
+authority gates are compiled/tested with the future whole-crate port, not
+claimed proven by these isolated witnesses. No release artifact is produced.
