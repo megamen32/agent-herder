@@ -383,6 +383,13 @@ if text=="asks": ask()
 if text=="asks later": open("begun","w").close(); wait("release"); ask()
 if text=="signal": open("begun","w").close(); wait("release"); os.kill(os.getpid(),signal.SIGTERM)
 if text=="breaks": print("no frame",flush=True); time.sleep(60)
+if text=="after lost jobs":
+    # Claude Code 2.1.333 on --resume after a former turn left a background command.
+    a=sys.argv[1:]; sid=a[a.index("--session-id")+1] if "--session-id" in a else a[a.index("--resume")+1]
+    send({"type":"result","subtype":"success","is_error":False,"num_turns":0,"result":"","session_id":sid,"modelUsage":{},"origin":{"kind":"task-notification"}})
+    send({"type":"system","subtype":"init","session_id":sid})
+    send({"type":"assistant","session_id":sid,"message":{"role":"assistant","content":[{"type":"text","text":"answer"}]}})
+    send({"type":"result","subtype":"success","is_error":False,"result":"answer","session_id":sid}); sys.exit(0)
 send({"type":"result","subtype":"success","is_error":False,"result":"done"})
 "#;
 
@@ -429,6 +436,33 @@ fn an_owned_turn_outlives_its_runner() {
         let calls = fs::read_to_string(root.join("calls")).unwrap();
         assert_eq!(calls.matches("--resume").count(), resumed, "{prompt}: {calls}");
     }
+}
+
+/// The CLI first reports the background jobs its former process lost, as an
+/// empty result of our session. The question channel must stay open for the
+/// real answer that follows.
+#[test]
+fn an_owned_turn_after_lost_jobs_records_the_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("claude"), OWNED_CLI).unwrap();
+    fs::set_permissions(root.join("claude"), fs::Permissions::from_mode(0o700)).unwrap();
+    let mut rpc = owned_runner(root);
+    let create = json!({"options":{"name":"test","cwd":root,"model":"opus"}});
+    let key = json!({"id":rpc("createSession", create)["id"]});
+    let send = json!({"id":key["id"],"options":{"message":"after lost jobs","inputId":"once"}});
+    assert_eq!(rpc("sendMessage", send)["ok"], true);
+    let mut row = Value::Null;
+    for _ in 0..750 {
+        row = rpc("getSession", key.clone());
+        if row["status"] != "running" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(row["status"], "idle", "{row}");
+    let messages = rpc("getSessionMessages", key);
+    assert_eq!(messages.as_array().unwrap().last().unwrap()["text"], "answer", "{messages}");
 }
 
 /// A turn that nobody asks about goes on as well: its answer is waited for by a callback.
