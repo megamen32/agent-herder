@@ -3,7 +3,7 @@
 //! only the decisions: which member is free, the one letter it gets, and what
 //! the item says about its work. The workflow `hand-out` posts and waits.
 
-use super::channel::{Channel, GoalState, Standing, Task, quiet_for, standing};
+use super::channel::{Channel, GoalState, HOLD_MS, Standing, Task, quiet_for, standing};
 use super::hand_out::{ANSWER_PART, LIST_PART, WORK_PART};
 use super::take;
 use serde::Serialize;
@@ -47,8 +47,13 @@ pub fn seen(members: &[String], channels: &[(String, Channel)], rooms: &Map<Stri
         });
         let bound = bound_in(false).or_else(|| bound_in(true));
         let holds = channels.iter().any(|(_, channel)| channel.tasks.values().any(|task| {
-            task.assignee.as_deref() == Some(id.as_str())
-                && matches!(standing(channel, task, now_ms), Standing::Asked | Standing::Held)
+            // Its queue counts too: an unanswered ask is free for others after an
+            // hour, but the member still has it to finish, for a day.
+            task.assignee.as_deref() == Some(id.as_str()) && match standing(channel, task, now_ms) {
+                Standing::Asked | Standing::Held => true,
+                Standing::Free => quiet_for(task, now_ms) < HOLD_MS,
+                _ => false,
+            }
         }));
         let taken = rooms.get(id).is_some_and(|page| take::taken(page, now_ms.max(0) as u64));
         let why = match (&bound, holds, taken) {
