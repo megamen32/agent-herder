@@ -135,6 +135,23 @@ pub(crate) fn repair_conflicts(job: &JobRecord, candidate: &Value, automatic: bo
             || repair_worker(job).is_some())
 }
 
+/// Only questions which the existing answer route can actually resolve.
+fn human_questions(job: &JobRecord) -> Vec<Value> {
+    if job.state != JobState::Waiting { return Vec::new(); }
+    let Some(result) = job.result.as_ref() else { return Vec::new(); };
+    let Some(pending) = result["pending"].as_array() else { return Vec::new(); };
+    let Some(dispatch) = result["dispatch"].as_object() else { return Vec::new(); };
+    dispatch.iter().filter_map(|(key,child)| {
+        let q = &child["question"];
+        if q["state"] != "human" || !pending.iter().any(|call| call["key"] == key.as_str())
+            || result["journal"].get(key).is_some() { return None; }
+        let id = q["id"].as_str().filter(|v| !v.is_empty())?;
+        let text = q["text"].as_str().filter(|v| !v.trim().is_empty())?;
+        let options: Vec<_> = q["options"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        Some(json!({"question_id":id,"question":text,"options":options,"native_form":q["form"].is_object()}))
+    }).collect()
+}
+
 pub(crate) fn run_view(job: &JobRecord) -> Value {
     let project = |value: &Value, keys: &[&str]| -> Value {
         value.as_object().map_or(Value::Null, |object| {
@@ -176,6 +193,7 @@ pub(crate) fn run_view(job: &JobRecord) -> Value {
         "created_at_ms": job.created_at_ms, "updated_at_ms": job.updated_at_ms,
         "owner_session_id": job.owner_session_id, "progress": job.progress,
         "status_message": job.status_message, "result": result, "metadata": metadata,
+        "human_questions": human_questions(job),
         "error": job.error,
     });
     redact_sensitive_json(&mut value, None);

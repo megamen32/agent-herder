@@ -46,6 +46,24 @@
         }
     }
 
+    #[test]
+    fn run_view_lists_only_current_human_questions_without_dispatch_receipts() {
+        let mut job=review3_record();
+        job.result=Some(json!({"pending":[{"key":"a"},{"key":"b"},{"key":"c"}],
+            "dispatch":{
+                "a":{"question":{"id":"q1","state":"human","text":"Which?","options":["A"],"form":{"id":"secret-form"}},"delivery_key":"secret-delivery"},
+                "b":{"question":{"id":"q2","state":"leader","text":"not for the owner"}},
+                "c":{"question":{"id":"q3","state":"human","text":"already answered"}},
+                "stale":{"question":{"id":"q4","state":"human","text":"stale"}}},
+            "journal":{"c":{"receipt":"private"}}}));
+        let view=run_view(&job);
+        assert_eq!(view["human_questions"],json!([{"question_id":"q1","question":"Which?","options":["A"],"native_form":true}]));
+        assert!(!view.to_string().contains("secret-"));
+        job.state=JobState::Completed;
+        job.result=None;
+        assert_eq!(run_view(&job)["human_questions"],json!([]));
+    }
+
     fn review3_record() -> JobRecord {
         JobRecord {
             id: "synthetic-run".into(), kind: "workflow".into(), request_key: "synthetic-key".into(),

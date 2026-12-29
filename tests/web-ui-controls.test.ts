@@ -272,7 +272,7 @@ describe("mobile chat and session controls", () => {
   });
 
   it("keeps automation dialogs and long settings usable", () => {
-    expect(automationSettings).toContain('role="dialog" aria-modal="true" aria-label="Настройки автоматизации"');
+    expect(automationSettings).toContain('role="dialog" aria-modal="true" aria-label={title}');
     expect(main).toContain('const trapFocus = (event: KeyboardEvent) => {');
     expect(main).toContain('summary, [href]');
     expect(main).toContain('element.getClientRects().length > 0');
@@ -284,7 +284,7 @@ describe("mobile chat and session controls", () => {
   });
 
   it("opens automation from every top-level view and explains harness capability limits", () => {
-    expect(automationSettings).toContain('Автопродолжение после сбоя для ${AUTOPILOT_HARNESS_LABELS[activeSession.harness as AutopilotHarness]} пока недоступно');
+    expect(automationSettings).toContain('Для ${AUTOPILOT_HARNESS_LABELS[activeSession.harness as AutopilotHarness]} эта функция недоступна.');
     expect(main).toContain('<span className="chat-menu-section">Вид переписки</span>');
     expect(main).toContain('<span className="chat-menu-section">Автоматизация</span>');
     expect(main).toContain('<span className="chat-menu-section">Разделы</span>');

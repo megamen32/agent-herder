@@ -20,8 +20,8 @@ describe("heading hierarchy for BezHarness admin sections", () => {
     const jobs = shell.slice(shell.indexOf("function JobsView"));
     const schedule = renderToStaticMarkup(<ScheduledTasksPanel />);
     expect(jobs).not.toContain("<h2>");
-    expect(jobs).toMatch(/<section[^>]*aria-labelledby="background-jobs-title"[\s\S]*<h3 id="background-jobs-title">В фоне<\/h3>/);
-    expect(schedule).toMatch(/<section[^>]*aria-labelledby="[^"]+"[\s\S]*<h3[^>]*>По расписанию<\/h3>/);
+    expect(jobs).toMatch(/<section[^>]*aria-labelledby="background-jobs-title"[\s\S]*<h3 id="background-jobs-title">Идёт сейчас<\/h3>/);
+    expect(schedule).toMatch(/<section[^>]*aria-labelledby="[^"]+"[\s\S]*<h3[^>]*>Запустится само<\/h3>/);
   });
   it("keeps one localized Workflows title in the shell", () => {
     expect(renderToStaticMarkup(<PageFrame section="workflows">x</PageFrame>).match(/<h1>Процессы<\/h1>/g)).toHaveLength(1);
@@ -95,8 +95,8 @@ it("accepts only the exact cancelled schedule receipt and preserves independent 
   for(const state of ["cancelled","confirmed","rejected","failed"])expect(visibleScheduledCancelWarnings([{...a,state}],warnings)).toEqual(["B"]);
   expect(scheduledCancellationMessage(a,409,"schedule_changed")).not.toContain("Исход неизвестен");
   expect(scheduledCancellationMessage(a,409,"schedule_not_cancellable")).not.toContain("Исход неизвестен");
-  expect(scheduledCancellationMessage(a,409,"fixture unknown")).toContain("Исход неизвестен");
-  expect(scheduledCancellationMessage(a,503,"fixture unavailable")).toContain(a.id);
+  expect(scheduledCancellationMessage(a,409,"fixture unknown")).toContain("проверьте состояние");
+  expect(scheduledCancellationMessage(a,503,"fixture unavailable")).not.toContain(a.id);
 });
 
 it("requires explicit scheduled task and source-error arrays before replacing the last list", async () => {
