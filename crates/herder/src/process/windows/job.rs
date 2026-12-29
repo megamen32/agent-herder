@@ -4,6 +4,10 @@
 //! Independent Windows tests: rustc --edition 2024 --test job.rs -o job-tests.exe
 #![cfg(windows)]
 
+#[cfg(all(test, feature = "owned-stdio-proof"))]
+#[path = "stdio.rs"]
+mod stdio;
+
 use std::{
     ffi::{OsStr, c_void},
     io,
@@ -203,9 +207,9 @@ struct Attributes {
     memory: Vec<usize>,
 }
 impl Attributes {
-    fn new() -> io::Result<Self> {
+    fn new(count: u32) -> io::Result<Self> {
         let mut size = 0;
-        let initial = unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size) };
+        let initial = unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut size) };
         let initial_error = io::Error::last_os_error();
         if initial != 0 || initial_error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER)
             || size == 0 || size > 1_048_576
@@ -214,7 +218,7 @@ impl Attributes {
         }
         let mut memory = vec![0usize; size.div_ceil(size_of::<usize>())];
         bool_result(unsafe {
-            InitializeProcThreadAttributeList(memory.as_mut_ptr().cast(), 1, 0, &mut size)
+            InitializeProcThreadAttributeList(memory.as_mut_ptr().cast(), count, 0, &mut size)
         })?;
         Ok(Self { memory })
     }
@@ -296,7 +300,7 @@ impl OwnedJob {
         let mut command = command_line(executable, args)?;
         let mut handles = [self.handle.as_raw_handle()];
         // The value array lives until after Attributes is destroyed.
-        let mut attributes = Attributes::new()?;
+        let mut attributes = Attributes::new(1)?;
         attributes.job_list(&mut handles)?;
         // These C structs intentionally start zeroed; all fields are scalars
         // or nullable native pointers. Size must be sizeof(STARTUPINFOEXW).
@@ -309,6 +313,16 @@ impl OwnedJob {
             null(), null(), 0, EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
             null(), null(), &mut startup.startup, &mut process) })?;
 
+        self.finish_suspended_launch(process)
+    }
+
+    fn finish_suspended_launch(&self, process: ProcessInfo) -> io::Result<OwnedChild> {
+        self.finish_suspended_launch_with(process, |_| Ok(()))
+    }
+
+    fn finish_suspended_launch_with(
+        &self, process: ProcessInfo, verify: impl FnOnce(Handle) -> io::Result<()>,
+    ) -> io::Result<OwnedChild> {
         // Success returns two owned handles. Never look them up again by PID.
         let process_handle = unsafe { OwnedHandle::from_raw_handle(process.process) };
         let thread_handle = unsafe { OwnedHandle::from_raw_handle(process.thread) };
@@ -316,6 +330,7 @@ impl OwnedJob {
             if !in_job(process_handle.as_raw_handle(), self.handle.as_raw_handle())? {
                 return Err(io::Error::other("creation-time job membership not proven"));
             }
+            verify(process_handle.as_raw_handle())?;
             match unsafe { ResumeThread(thread_handle.as_raw_handle()) } {
                 1 => Ok(()), // exactly the suspended primary thread resumes
                 u32::MAX => Err(io::Error::last_os_error()),

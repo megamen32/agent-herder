@@ -220,3 +220,46 @@ existing serde dependency closure and is to be validated by native Cargo:
 
 No scoped-stop, worker, storage, execution, job termination or authority
 backend is activated for Windows by this change.
+
+## Stage B2: synthetic owned stdio launch proof
+
+The already-proven creation-time Job Object now has a focused test-only
+fixture that combines two STARTUPINFOEX attributes: JOB_LIST and
+HANDLE_LIST. Exactly three intended child handles are made temporarily
+inheritable; the parent endpoints remain non-inheritable. The parent
+clears and verifies those temporary flags immediately after CreateProcessW
+and before the same suspended-launch membership/image/resume boundary.
+There is no general production child-launch constructor in this fixture.
+
+Each pipe is a new random local named-pipe endpoint, first-instance only,
+remote clients rejected. The same shared current-token owner SID and
+owner-only DACL builder used by private filesystem creation is reused.
+GetSecurityInfo (SE_KERNEL_OBJECT) reads back the exact connected pipe
+handles, verifies current owner, protected single owner ACE, and rejects
+additional principals. The client must be the creating process before
+passing its handle to the child. No ACL or permission mutation is used.
+
+The chosen fixture executable is only current_exe; the cwd is a fresh
+owner-private local fixture directory. Both canonical native paths are
+pinned with non-reparse handles that deny write/delete sharing; the exact
+native image path is checked on the suspended child handle before resume.
+The environment is an explicit Unicode block containing only the tested
+SystemRoot and fixture cwd/probe, not inherited PATH, CODEX_HOME or tokens.
+The child itself verifies actual cwd/environment and exact incoming bytes,
+then emits distinct stdout and stderr markers. Parent stdin goes through
+the same proven bounded Windows overlapped writer. Job emptiness and
+closed parent copies precede the fixed small fixture-only output reads.
+
+Run on the selected Windows native runner, serially to exclude unrelated
+spawn races during temporary handle inheritance:
+    cargo test --locked --manifest-path tests/native/windows-process-identity-contract/Cargo.toml --features owned-stdio-proof --test owned_stdio stdio::actual_owned_child_bidirectional_stdio_with_private_explicit_handles -- --test-threads=1
+
+The opt-in test target includes actual existing shared private filesystem
+source and the existing native pipe writer, no new dependencies. The
+ordinary standalone Job Object tests are unchanged unless this proof
+feature is enabled. Required before real owner use: durable named job
+identity/launch-crash admission, production pinned ancestor/executable
+authorization, process-wide launch synchronization (not just one test
+thread), bounded stdout/stderr readers, explicit authority-defined env/cwd
+and restart/stop proofs. No Windows native Codex owner capability is
+enabled here.

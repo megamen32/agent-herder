@@ -57,6 +57,43 @@ fn owner_descriptor_for(owner: &[u8], directory:bool) -> io::Result<Local> {
     Ok(Local(NonNull::new(raw).ok_or_else(rejected)?))
 }
 
+/// Reuse the exact current-token owner-only descriptor for a newly created
+/// private kernel object that accepts SECURITY_ATTRIBUTES (such as a local
+/// named pipe). The descriptor and attributes live only for this call.
+/// No existing object ACL is mutated and the original handle is not inheritable.
+pub(crate) fn with_owner_private_security_attributes<T>(
+    create: impl FnOnce(*const c_void) -> io::Result<T>,
+) -> io::Result<T> {
+    #[repr(C)]
+    struct SecurityAttributes { length: u32, descriptor: Ptr, inherit: i32 }
+    let descriptor = owner_descriptor(&current_user()?)?;
+    let attributes = SecurityAttributes {
+        length: std::mem::size_of::<SecurityAttributes>() as u32,
+        descriptor: descriptor.0.as_ptr(), inherit: 0,
+    };
+    create((&attributes as *const SecurityAttributes).cast())
+}
+
+fn verify_owner_only(file: &File, object_type: u32) -> io::Result<()> {
+    let expected=current_user()?;
+    check_descriptor_for_type(file,object_type,|control,acl,owner| {
+        // The freshly created owner-only descriptor must not contain even an
+        // additional trusted system ACE. Reuse the proven owner/ACL parser.
+        acl.len()>=8 && u16le(&acl[4..])==1 &&
+            private_acl_with_policy(control,acl,owner,&expected,PrivateFilePolicy::OwnerPrivate)
+    })
+}
+
+/// Verify owner-only descriptor of a retained file/directory handle.
+pub(crate) fn verify_owner_private_descriptor(file:&File)->io::Result<()> {
+    verify_owner_only(file,1) // SE_FILE_OBJECT
+}
+/// Verify owner-only descriptor of a retained local kernel pipe handle.
+/// GetSecurityInfo supports all SE_KERNEL_OBJECT types including local pipes.
+pub(crate) fn verify_owner_private_pipe(file:&File)->io::Result<()> {
+    verify_owner_only(file,6) // SE_KERNEL_OBJECT
+}
+
 fn same_object(a: FileIdentity,b: FileIdentity) -> bool {
     a.volume_serial==b.volume_serial && a.file_id==b.file_id
 }

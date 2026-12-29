@@ -20,3 +20,11 @@ serde_json = "=1.0.157"
 [[test]]
 name = "windows_private_fs"
 path = "../../../crates/herder-http/src/windows_private_leaf.rs"
+
+[features]
+owned-stdio-proof = []
+
+[[test]]
+name = "owned_stdio"
+path = "../../../crates/herder/src/process/windows/job.rs"
+required-features = ["owned-stdio-proof"]

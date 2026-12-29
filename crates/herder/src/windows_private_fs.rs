@@ -9,7 +9,10 @@
 mod profile;
 #[path = "windows_private_fs/write.rs"]
 mod write;
-pub(crate) use write::{PrivateStoreLock, PublishOutcome};
+pub(crate) use write::{
+    PrivateStoreLock, PublishOutcome, with_owner_private_security_attributes,
+    verify_owner_private_descriptor, verify_owner_private_pipe,
+};
 
 use std::{
     ffi::{c_void, OsStr},
@@ -202,10 +205,15 @@ fn verify_directory_descriptor(file: &File, expected: &[u8]) -> io::Result<()> {
 }
 
 fn check_descriptor(file: &File, accepts: impl FnOnce(u16, &[u8], &[u8]) -> bool) -> io::Result<()> {
+    check_descriptor_for_type(file, 1, accepts) // SE_FILE_OBJECT
+}
+
+fn check_descriptor_for_type(file: &File, object_type: u32,
+    accepts: impl FnOnce(u16, &[u8], &[u8]) -> bool) -> io::Result<()> {
     let (mut owner, mut dacl, mut descriptor) = (null_mut(), null_mut(), null_mut());
-    // SE_FILE_OBJECT=1, OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION=5.
+    // OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION=5.
     let result = unsafe {
-        GetSecurityInfo(file.as_raw_handle(), 1, 5, &mut owner, null_mut(),
+        GetSecurityInfo(file.as_raw_handle(), object_type, 5, &mut owner, null_mut(),
             &mut dacl, null_mut(), &mut descriptor)
     };
     let descriptor = NonNull::new(descriptor).map(Local);
