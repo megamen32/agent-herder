@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import main, { apart, banned, keyOf, look, on, over, readyNow, repairStep, repairText, requested, serious, taken, useless, type Pull, type Thread } from "../crates/herder/workflows/merge-green.js";
+import main, { apart, banned, batches, halves, keyOf, look, members, on, over, readyNow, repairStep, repairText, requested, serious, taken, useless, type Pull, type Thread } from "../crates/herder/workflows/merge-green.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -80,7 +80,7 @@ test("the worker learns the reason and the limits", () => {
   expect(repairText(pull, "It conflicts with main.")).toMatch(/pull\/9\nIt conflicts with main\.[\s\S]*never merge/);
 });
 
-function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: item app/page", update = "Updating pull request branch.", tasks = [] as any[], refuse = "", files = { ours: [] as string[], theirs: [] as string[] } as any, seen = true } = {}) {
+function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: item app/page", update = "Updating pull request branch.", tasks = [] as any[], refuse = "", files = { ours: [] as string[], theirs: [] as string[] } as any, seen = true, conflicts = [] as string[], touches = {} as { [number: string]: string[] } } = {}) {
   let hiccups = 1; // GitHub answers a heavy list with an error page now and then
   const saved = new Map<string, any>(), calls: string[][] = [], sets: any[] = [];
   if (seen) saved.set("seen", Object.fromEntries(pulls.map(p => [keyOf(p), p.head]))); // the look before found them ready too
@@ -101,9 +101,11 @@ function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: ite
       return done([{ next }, ...pulls.slice(from, from + 2)].map(line => JSON.stringify(line)).join("\n"));
     }
     if (script.includes("reviewThreads")) return done(JSON.stringify({ body, threads }));
+    if (script.includes("--paginate")) return done((touches[argv[5]] ?? []).join("\n"));
     if (script.includes("/compare/")) return files ? done(JSON.stringify(files)) : done("", 1);
-    const verb = ["/merge", "update-branch", "gh run rerun", "refs/heads"].find(part => script.includes(part))!;
+    const verb = /# (batch|open|cancel|landed|close)\n/.exec(script)?.[1] ?? ["/merge", "update-branch", "gh run rerun", "refs/heads"].find(part => script.includes(part))!;
     calls.push([verb, ...argv.slice(4)]);
+    if (verb === "batch") return done(argv.slice(7).map((one: string) => one.split(":")[0]).filter((n: string) => !conflicts.includes(n)).join("\n"));
     if (verb === refuse) return done("", 1);
     return done(verb === "update-branch" ? update : "");
   });
@@ -114,7 +116,7 @@ test("a finished PR is merged at the judged head without a model, PRs above it m
   expect(on.cron).toBe("*/5 * * * *");
   const { calls, sets } = world([pull, { ...pull, number: 10, base: "feature", branch: "above" }]);
   expect((await main()).told).toEqual({ "megamen32/App#9": "merged" });
-  expect(calls).toEqual([["/merge", "megamen32/App", "9", "abc"], ["refs/heads", "megamen32/App", "main", "feature", "10"]]);
+  expect(calls).toEqual([["/merge", "megamen32/App", "9", "abc", "squash"], ["refs/heads", "megamen32/App", "main", "feature", "10"]]);
   expect(sets).toEqual([]);
 });
 
@@ -262,3 +264,110 @@ test.each([
   ["changed a second ago", [{ ...pull, updatedMs: time }], [], time + 1000, {}],
   ["none", [], [], time, {}],
 ])("readyNow: %s", (_, pulls, off, now, found) => expect(readyNow(pulls, off, now)).toEqual(found));
+
+// More than eight PRs that wait for a machine go through the checks together.
+const queued = { ...green, state: "QUEUED", run: 7 };
+const waitingPull = (number: number): Pull => ({ ...pull, number, branch: `b${number}`, head: `h${number}`, checks: [{ ...queued, run: number }] });
+const nine = Array.from({ length: 9 }, (_, i) => waitingPull(i + 1));
+const batch: Pull = { ...pull, number: 50, title: "Batch of 4 PRs: #1 #2 #3 #4", branch: "merge-batch/1", head: "hb" };
+
+test("members: only a branch of ours names them", () => {
+  expect(members(batch)).toEqual([1, 2, 3, 4]);
+  expect(members({ ...batch, branch: "feature" })).toEqual([]);
+});
+
+test("a member is left alone while its batch is open", () => {
+  expect(look(nine[0], [...nine, batch], [], time)).toBe("in a batch");
+  expect(look({ ...nine[0], checks: [{ ...queued, state: "CANCELLED" }] }, [...nine, batch], [], time)).toBe("in a batch");
+  expect(look({ ...nine[0], repo: "megamen32/Other" }, [batch], [], time)).toBe("checks are running");
+});
+
+test.each([
+  ["nine that wait", nine, {}, [1, 2, 3, 4, 5, 6, 7, 8, 9]],
+  ["eight are few enough", nine.slice(1), {}, null],
+  ["one that runs already goes on alone", [...nine.slice(1), { ...nine[0], checks: [queued, { ...queued, state: "IN_PROGRESS" }] }], {}, null],
+  ["a red one is no candidate", [...nine.slice(1), { ...nine[0], checks: [queued, red] }], {}, null],
+  ["a fresh push is no candidate", [...nine.slice(1), { ...nine[0], committedMs: time - 60000 }], {}, null],
+  ["one that a batch gave back proves itself alone", nine, { "megamen32/App#1@alone@h1": 1 }, null],
+  ["no second batch beside an open one", [...nine, { ...batch, title: "Batch of 2 PRs: #20 #21" }], {}, null],
+  ["two bases are two queues", nine.map(p => p.number > 5 ? { ...p, base: "release" } : p), {}, null],
+])("batches: %s", (_, pulls, reruns, found) =>
+  expect(batches(pulls as Pull[], [], time, reruns as any).map(all => all.map(p => p.number))).toEqual(found ? [found] : []));
+
+test("halves", () => {
+  expect(halves([1, 2, 3])).toEqual([[1, 2], [3]]);
+  expect(halves([1, 2])).toEqual([[1], [2]]);
+});
+
+const script = (calls: string[][], verb: string) => calls.filter(call => call[0] === verb).map(call => call.slice(1));
+
+test("nine waiting PRs become one batch and give their places in the queue back", async () => {
+  const { calls } = world(nine, { conflicts: ["3"] });
+  const { told } = await main();
+  expect(script(calls, "batch")[0].slice(0, 2)).toEqual(["megamen32/App", "main"]);
+  expect(script(calls, "batch")[0].slice(3)).toEqual(nine.map(p => `${p.number}:${p.head}`));
+  expect(script(calls, "open")[0]).toContain("Batch of 8 PRs: #1 #2 #4 #5 #6 #7 #8 #9");
+  expect(script(calls, "cancel")).toEqual([["megamen32/App", "1", "2", "4", "5", "6", "7", "8", "9"]]);
+  expect(told["megamen32/App batch"]).toContain("#9");
+});
+
+test("a PR with an unanswered P1 stays out of the batch", async () => {
+  const { calls } = world(nine, { threads: [remark] });
+  await main();
+  expect(calls).toEqual([]);
+});
+
+test("a green batch is merged with its history, so that GitHub closes the members", async () => {
+  const { calls } = world([batch, ...nine.slice(0, 4)]);
+  expect((await main()).told[keyOf(batch)]).toBe("merged 4 PRs");
+  expect(script(calls, "/merge")).toEqual([["megamen32/App", "50", "hb", "merge"]]);
+  expect(script(calls, "landed")[0].slice(0, 3)).toEqual(["megamen32/App", "main", "merge-batch/1"]);
+  expect(script(calls, "landed")[0].slice(3)).toEqual(["1:b1:", "2:b2:", "3:b3:", "4:b4:"]);
+});
+
+test("a green batch with a withdrawn member is built again without it", async () => {
+  const { calls } = world([batch, ...nine.slice(0, 3), { ...nine[3], draft: true }]);
+  await main();
+  expect(script(calls, "/merge")).toEqual([]);
+  expect(script(calls, "close")).toEqual([["megamen32/App", "50", "merge-batch/1"]]);
+  expect(script(calls, "open")[0]).toContain("Batch of 3 PRs: #1 #2 #3");
+});
+
+const cancelled = (p: Pull) => ({ ...p, checks: [{ ...p.checks[0], state: "CANCELLED" }] });
+
+test("a red batch runs once more, then goes on in halves; a single one gets its own checks back", async () => {
+  const list = [{ ...batch, title: "Batch of 3 PRs: #1 #2 #3", checks: [red] }, ...nine.slice(0, 3).map(cancelled)];
+  const { calls, saved, sets } = world(list);
+  expect((await main()).told[keyOf(batch)]).toBe("rerun");
+  calls.length = 0;
+  await main();
+  expect(script(calls, "close")).toEqual([["megamen32/App", "50", "merge-batch/1"]]);
+  expect(script(calls, "open").map(call => call[3])).toEqual(["Batch of 2 PRs: #1 #2"]);
+  expect(script(calls, "gh run rerun")).toEqual([["megamen32/App", "3"]]);
+  expect(saved.get("reruns")["megamen32/App#3@alone@h3"]).toBe(time);
+  expect(sets).toEqual([]); // no repair item
+});
+
+test("a batch that conflicts with its base is built again whole", async () => {
+  const { calls } = world([{ ...batch, mergeable: "CONFLICTING" }, ...nine.slice(0, 4).map(cancelled)], { conflicts: ["2"] });
+  await main();
+  expect(script(calls, "open")[0]).toContain("Batch of 3 PRs: #1 #3 #4");
+  expect(script(calls, "gh run rerun")).toEqual([["megamen32/App", "2"]]);
+});
+
+test("a repository without merge commits gets no batch", async () => {
+  const { calls } = world(nine, { conflicts: nine.map(p => String(p.number)) });
+  await main();
+  expect(script(calls, "open")).toEqual([]);
+  expect(script(calls, "cancel")).toEqual([]);
+});
+
+test("while a batch is open, a finished PR with the same files waits for it, another one goes on", async () => {
+  const list = [batch, ...nine.slice(0, 4), { ...pull, number: 20, branch: "b20" }].map((p, i) => i ? p : { ...p, checks: [queued] });
+  const same = world(list, { touches: { 50: ["src/a.ts", "src/b.ts"], 20: ["src/b.ts"] } });
+  expect((await main()).told["megamen32/App#20"]).toBe("waits for the batch #50, which changes the same files");
+  expect(same.calls).toEqual([]);
+  const other = world(list, { touches: { 50: ["src/a.ts"], 20: ["src/b.ts"] } });
+  expect((await main()).told["megamen32/App#20"]).toBe("merged");
+  expect(script(other.calls, "/merge")).toHaveLength(1);
+});
