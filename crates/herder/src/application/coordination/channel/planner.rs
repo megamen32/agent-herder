@@ -13,7 +13,7 @@ fn lead(c: &Channel, topic: &str, task: &Task, now: i64) -> Option<String> {
 }
 
 fn nonce(c: &Channel, task: &Task) -> String {
-    let last = tree::below(c, task)
+    let last = tree::below(&tree::index(c), task)
         .into_iter()
         .filter_map(|t| t.goal.at.as_deref().and_then(parse_due))
         .max();
@@ -92,7 +92,7 @@ Do not write code or open PRs. You may call goal_set on this branch and its desc
 4. Decide reversible matters yourself. Ask the owner only before deleting data, spending money, changing keys or messaging real customers. Use question in plain Russian on the item that needs it.
 5. Or defer with due and explain why. As lead, record your decision in the branch note. As planner answer outcome done with the decision in result, or not_done with the reason."#
     );
-    let mut rows = tree::below(c, task);
+    let mut rows = tree::below(&tree::index(c), task);
     if task.level.as_deref() == Some("goal") {
         rows.extend(
             c.tasks

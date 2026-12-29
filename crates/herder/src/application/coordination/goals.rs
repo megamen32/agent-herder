@@ -93,6 +93,10 @@ struct ListArgs {
     follows_checks: Option<bool>,
     /// Workflow identity used to make an active hand-out item recoverable.
     run_id: Option<String>,
+    /// Branches only, in brief (goal_brief.rs).
+    brief: Option<bool>,
+    /// One item of the topic with its path and children.
+    id: Option<String>,
     /// The hand-out asks which member of a place of the mail is free.
     hand: Option<HandArgs>,
     /// The hand-out asks what an item given to a member says now.
@@ -448,6 +452,9 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
         "goal_list" => {
             let args: ListArgs = decode(args)?;
             let picked = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?;
+            if args.id.is_some() || args.brief == Some(true) {
+                return super::goal_brief::read(store, picked.as_deref(), args.id.as_deref(), ctx.now_ms);
+            }
             let folders = hand_out::Folders::default();
             let topics = match &picked {
                 Some(topic) => vec![topic.clone()],
