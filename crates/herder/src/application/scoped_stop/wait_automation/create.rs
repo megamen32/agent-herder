@@ -68,6 +68,7 @@ impl WaitAutomationApplication {
             None => self.source.capture(identity, &session, true)?,
         };
         let mut dependencies = Vec::new();
+        let mut next_dependencies = BTreeSet::new();
         if let catalog::AutomationRule::SessionCompletion {
             dependencies: refs, ..
         } = &original
@@ -84,6 +85,9 @@ impl WaitAutomationApplication {
                         .ok_or("completion_identity_unavailable")?,
                 );
                 resume_after::check_turn(&original, &proof)?;
+                if resume_after::wait_for_next(&original, &proof) {
+                    next_dependencies.insert(proof.session_ref.clone());
+                }
                 dependencies.push(proof);
             }
         }
@@ -167,6 +171,7 @@ impl WaitAutomationApplication {
                 baseline,
                 target,
                 dependencies,
+                next_dependencies,
             };
             let admission = parent
                 .writer
