@@ -58,13 +58,24 @@ impl WorkflowApplication {
         let allow_retry = allow_retry && call.args["mutating"] != true && super::ask_accepted::may_resend(expected);
         let class = classify(error);
         let now = unix_ms();
-        let next_at = allow_retry
-            .then(|| retry_at(call, class, error, now, id))
-            .flatten();
+        // A start refused at admission sent nothing: it waits for the node, whatever the retry cap.
+        let busy = allow_retry.then(|| {
+            let started = self.jobs.get(id).ok().flatten().and_then(|job| job.result)
+                .and_then(|result| result["dispatch"][&call.key]["started_at"].as_u64());
+            super::busy_retry::busy_step(error, proven_unsent, call.args["attempt"].as_u64().unwrap_or(1),
+                call.args["backoff_ms"].as_u64(), started.map_or(0, |started| now.saturating_sub(started)))
+        }).flatten();
+        let next_at = match busy {
+            Some(super::busy_retry::Busy::Wait(pause)) => Some(now.saturating_add(pause)),
+            Some(super::busy_retry::Busy::GiveUp) => None,
+            None => allow_retry.then(|| retry_at(call, class, error, now, id)).flatten(),
+        };
         let action = if !allow_retry {
             "fail"
         } else if next_at.is_some() {
             "retry"
+        } else if busy.is_some() {
+            "fallback"
         } else if error.starts_with("code: unsupported_model") {
             "model_fallback"
         } else if class != AskError::Permanent || error.starts_with("schema") {
@@ -73,9 +84,11 @@ impl WorkflowApplication {
             "fail"
         };
         let class = match class {
+            _ if busy.is_some() => "busy",
             AskError::Transient => "transient",
             AskError::Quota => "quota",
             AskError::Permanent => "permanent",
+            AskError::SignIn => "sign_in",
         };
         let mut active = false;
         let mut unsent = false;
@@ -112,6 +125,8 @@ impl WorkflowApplication {
                     dispatch["slot"] = Value::Null;
                 }
                 dispatch["last_error"] = json!(error);
+                // When the place failed: a refused sign-in passes the place over for a while.
+                dispatch["failed_at"] = json!(now);
                 dispatch["next_at"] = json!(next_at);
                 if next_at.is_some() {
                     dispatch["retrying"] = json!(class);
@@ -128,7 +143,7 @@ impl WorkflowApplication {
             call,
             JournalValue::Err {
                 ok: false,
-                error: format!("workflow_ask:{}", json!({"action":action,"error":error,"unsent":unsent})),
+                error: format!("workflow_ask:{}", json!({"action":action,"error":error,"unsent":unsent,"busy":unsent && busy.is_some()})),
                 rev: 0,
                 issued_rev: 0,
             },

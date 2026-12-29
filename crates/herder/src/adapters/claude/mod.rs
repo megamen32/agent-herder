@@ -5,6 +5,7 @@ mod channels;
 pub mod inventory;
 pub(crate) mod login;
 pub(super) mod native;
+mod own_limit;
 pub mod native_questions;
 pub(crate) mod private_questions;
 #[path = "worker/native_stream.rs"]
@@ -46,9 +47,14 @@ pub const HARNESS: &str = "claude";
 /// The shipped runner binary serves Claude when the owner launches it with
 /// `--harness claude --node N --instance I`, like the browser harnesses.
 pub fn runner_args(args: &[String]) -> bool {
+    worker_args(args, HARNESS)
+}
+
+/// The same for any harness whose turns the durable worker runs.
+pub fn worker_args(args: &[String], harness: &str) -> bool {
     args.len() == 6
         && args.chunks(2).all(|pair| matches!(pair[0].as_str(), "--harness" | "--node" | "--instance"))
-        && args.chunks(2).any(|pair| pair[0] == "--harness" && pair[1] == HARNESS)
+        && args.chunks(2).any(|pair| pair[0] == "--harness" && pair[1] == harness)
 }
 
 pub fn supported_models(methods: &[String]) -> bool {

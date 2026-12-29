@@ -200,6 +200,13 @@ pub(super) fn refresh_behind(config: &Config) {
 
 /// Pure: what a listing adds to the row of a seen chat.
 pub(super) fn describe(config: &Config, mut row: Value, seen: &Seen) -> Value {
+    // The account's own lists named it and herder did not create it: a person opened it,
+    // unless it is a task a Dot's agents run.
+    row["meta"]["startSign"] = json!(match (&seen.task, row["meta"]["sourceRoute"].as_str().is_some_and(|route| route.contains("/dots/"))) {
+        (Some(_), _) => "dot_task",
+        (None, true) => "dot",
+        (None, false) => "client_chat",
+    });
     if row.get("lastActivity").is_none()
         && let Some(at) = seen.at_ms.and_then(chrono::DateTime::from_timestamp_millis)
     {

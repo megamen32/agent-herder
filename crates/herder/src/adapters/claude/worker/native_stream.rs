@@ -5,7 +5,7 @@
 //! session, exposes permissions, or claims delivery from a local write.
 use crate::adapters::claude::native_questions::{
     ControlEvent, DispatchOutcome, PendingQuestion, QuestionDispatcher, QuestionError, QuestionScope,
-    MAX_QUESTION_FRAME, MAX_STREAM_FRAME,
+    MAX_STREAM_FRAME,
 };
 use serde_json::{Value,json};
 use std::{collections::BTreeMap,io::{self,Write}};
@@ -84,10 +84,6 @@ impl<W:Write> NativeStream<W> {
         if raw.len()>MAX_STREAM_FRAME{return Err(StreamError::InvalidFrame);}
         let frame:Value=serde_json::from_slice(raw).map_err(|_|StreamError::InvalidFrame)?;
         if matches!(&self.stage,Stage::Initializing(_)) {
-            if frame["type"]=="control_response" && raw.len()>MAX_QUESTION_FRAME {
-                self.close();
-                return Err(StreamError::InvalidFrame);
-            }
             if frame["type"]!="control_response" || frame["response"]["request_id"].as_str()!=Some(self.init_id.as_str()){
                 // An early question before initialization is a protocol
                 // failure, never an implicit authorization.

@@ -1,28 +1,62 @@
 name: macOS checks
 
-# Apart from the full CI on purpose: GitHub often has no free macOS machine and drops the job after 15-20 minutes
-# ("not acquired by Runner"), on arm64 and on Intel alike. The dev build and releases ship Linux binaries and must not
-# wait for it. A red run here with failed steps is a real macOS breakage.
+# Optional platform gate. Linux CI and the required browser check are not
+# dependent on a Mac runner; selected Mac jobs build useful exact-source artifacts.
 on:
   push:
     branches: [main]
-    paths: ['src/**', 'packages/**', 'tests/**', 'scripts/**', 'crates/**/*.mjs', 'package*.json', 'tsconfig*.json', 'vite*.config.ts', '.github/workflows/routing.yml', '.github/workflows/macos.yml']
+    tags: ['v[0-9]*']
   pull_request:
-    types: [labeled, synchronize]
+    types: [opened, synchronize, reopened, labeled]
   schedule:
-    - cron: '27 3 * * *'
+    - cron: '27 3 * * *'  # daily arm64
+    - cron: '47 3 * * 0'  # weekly Intel coverage
   workflow_dispatch:
+    inputs:
+      architecture:
+        description: 'Mac runner architecture'
+        type: choice
+        options: [arm64, intel, both]
+        default: arm64
 
 permissions:
   contents: read
 
 concurrency:
   group: macos-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') }}
 
 jobs:
+  select:
+    # Ignore unrelated label events; they cannot cancel a running Mac check.
+    if: github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'full-ci'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      macos: ${{ steps.platform.outputs.macos }}
+      herder: ${{ steps.platform.outputs.herder }}
+      watch: ${{ steps.platform.outputs.watch }}
+      targets: ${{ steps.platform.outputs.targets }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select affected Mac platform
+        id: platform
+        run: |
+          python3 scripts/platform-ci-needed.py >> "$GITHUB_OUTPUT"
+
   macos:
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
+    needs: select
+    if: needs.select.outputs.macos == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.select.outputs.targets) }}
     uses: ./.github/workflows/routing.yml
     with:
-      os: macos-15-intel
+      os: ${{ matrix.os }}
+      macos_target: ${{ matrix.target }}
+      native_herder: ${{ needs.select.outputs.herder == 'true' }}
+      native_watch: ${{ needs.select.outputs.watch == 'true' }}

@@ -64,6 +64,34 @@ pub(super) fn child_turn(status: &Value, sent_at_ms: u64) -> ChildTurn {
     }
 }
 
+/// Pure: the child's status says that its turn is over, so a failed ask may go on to the next model. A refused turn
+/// may have no `event`: a Claude worker out of quota, or cut off twice, is only `failed`.
+pub(super) fn turn_ended(status: &Value) -> bool {
+    match status["status"].as_str() {
+        Some("running" | "active") => false,
+        Some("failed") => true,
+        _ => matches!(status["event"].as_str(), Some("completed" | "failed" | "stopped")),
+    }
+}
+
+#[test]
+fn a_turn_ends_by_its_event_or_by_failing() {
+    use serde_json::json;
+    for (status, ended) in [
+        (json!({"status": "failed", "failure": "quota exhausted"}), true),
+        (json!({"status": "failed", "failure": null}), true),
+        (json!({"status": "failed", "event": "failed"}), true),
+        (json!({"status": "idle", "event": "completed"}), true),
+        (json!({"status": "idle", "failure": "an older turn"}), false),
+        (json!({"status": "running", "failure": "an older turn"}), false),
+        (json!({"status": "running", "event": "completed"}), false),
+        (json!({"status": "stopped"}), false),
+        (Value::Null, false),
+    ] {
+        assert_eq!(turn_ended(&status), ended, "{status}");
+    }
+}
+
 /// How long an answer must stay unchanged, with the turn known not to run, before it is taken as final: two reads
 /// of the chat a short pause apart, not two idle intervals.
 pub(super) const QUIET_MS: u64 = 25_000;

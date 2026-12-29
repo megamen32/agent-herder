@@ -115,3 +115,7 @@
 .oc-app .chat-header-chat.chat-header-noactive:not(:has(.session-inspector-button)) { border-color:transparent; background:transparent; }
 .composer[data-creating=true] .composer-create-task { border-radius:var(--radius-m); }
 .composer[data-creating=true] .composer-create-task:focus { outline:none; }
+.composer-create-actions { flex-wrap:wrap; align-items:center; }
+.composer-create-reason { color:var(--text-2); font-size:var(--text-sm); }
+.sessions-pane .chat-list-hidden { padding:12px 10px; }
+.cwd-suggestions { margin-top:var(--space-1); }

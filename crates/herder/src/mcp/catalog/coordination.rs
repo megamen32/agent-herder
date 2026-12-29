@@ -253,13 +253,11 @@ pub(super) struct MailboxRead {
     /// Show letters after this seq instead of the unread ones.
     cursor: Option<u64>,
     limit: Option<u64>,
-    /// Only letters with these tags, read or not: important, question,
-    /// report, log. Opens the reports and logs that an answer counts in `folded`.
+    /// Filter read and unread letters by tag: important, question, report, log. Includes matches counted in `folded`.
     tags: Option<Vec<String>>,
     /// Show every letter in full, reports and logs as well.
     all: Option<bool>,
-    /// Short reading: only important letters and those for you; the rest is
-    /// counted in `folded`.
+    /// Only important letters and those for you; the rest count in `folded`.
     mine: Option<bool>,
     /// Show the instructions and the member list again; a first read has them.
     help: Option<bool>,
@@ -268,20 +266,15 @@ pub(super) struct MailboxRead {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[allow(dead_code)]
 pub(super) struct MailboxPost {
-    /// Topic name. Optional: with a `to` of `role@project` the letter goes to the
-    /// first project found, else to `agents`.
+    /// Defaults to the first project in `to` (`role@project`), else `agents`.
     topic: Option<String>,
     me: String,
     text: String,
-    /// Ids this letter is for: a member id, an alias, or a role such as
-    /// `coordinator@bezhands` («отдай координатору»): herder finds who holds it
-    /// now. A named member with a session is woken.
+    /// Member ids, aliases or roles such as `coordinator@bezhands` («отдай координатору»). Herder finds the current holder.
     to: Option<Vec<String>>,
     reply_to: Option<u64>,
-    /// Tag every letter. important: something its reader uses is broken.
-    /// question: your work stands still without the answer. report or log:
-    /// anything else. Only important, question and the answer to a question
-    /// (replyTo) wake their reader.
+    /// important: something the reader uses broke. question: work needs an answer. Otherwise use report or log.
+    /// Herder tries to wake readers for important letters, questions and answers to questions (replyTo).
     tag: Option<String>,
     /// Any random string; the same nonce from the same id writes once.
     nonce: Option<String>,
@@ -311,12 +304,9 @@ pub(super) struct MailboxJoin {
     project_names: Option<Vec<String>>,
     /// Extra names of yours in herder; `to` with one of them reaches you. The whole list.
     aliases: Option<Vec<String>>,
-    /// Needed only when an answer asks for it in `wake.ask`; Codex and OpenCode
-    /// connected to herder directly are recognised by themselves.
-    /// Your herder session_ref (session_context shows it); in a claude.ai cloud
-    /// session it is `claude-web:session_…` with your own id. Herder then sends a
-    /// notice there when a letter names you in `to` or answers yours. Empty
-    /// string stops the notices.
+    /// Needed only for `wake.ask`; directly connected Codex and OpenCode sessions are recognised automatically.
+    /// Use session_ref from session_context, or `claude-web:session_…` with your own cloud id on claude.ai.
+    /// Herder tries to notify this session for letters naming you or answering yours. Empty string stops notices.
     session: Option<String>,
     /// Parts of the project you take: new shared items (`goal_set`) of these
     /// areas come to you as letters. `*`: whatever nobody else declared. The
@@ -335,68 +325,9 @@ pub(super) struct MailboxShare {
 #[allow(dead_code)]
 pub(super) struct MailboxInvite {}
 
-#[derive(JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[allow(dead_code)]
-pub(super) struct GoalSet {
-    /// Project name, e.g. `agent-herder`. In a git worktree pass the project's
-    /// name, not the worktree folder.
-    topic: Option<String>,
-    /// Project folder; its last path component is the topic.
-    cwd: Option<String>,
-    /// Your own id, the same as in the mailbox.
-    me: String,
-    /// The goal. Required the first time.
-    text: Option<String>,
-    /// How anyone can check that it is reached.
-    check: Option<String>,
-    state: Option<GoalStateArg>,
-    /// For blocked: the reason and what you already tried. For done: the proof.
-    /// A new note wakes everyone who follows the item.
-    note: Option<String>,
-    /// The whole list, not only the changes.
-    todos: Option<Vec<GoalTodo>>,
-    /// Your herder session_ref, if you know it.
-    session: Option<String>,
-    /// Changes the shared item with this id instead of your own goal. A new id
-    /// with `text` files a new item; without an id, `state: open` files one.
-    id: Option<String>,
-    /// Shared item: the part of the project it belongs to, e.g. `UserIO`.
-    area: Option<String>,
-    /// Shared item: hand it to this member. Empty string: to nobody.
-    assignee: Option<String>,
-    /// Shared item: it waits for the owner. Pass question instead, it says for
-    /// what; without one only the project's coordinator hears of it.
-    needs_owner: Option<bool>,
-    /// Shared item: asks the owner and marks it as waiting. Only what your
-    /// rules, the project's coordinator and you cannot settle.
-    question: Option<OwnerQuestion>,
-    /// Shared item: the owner's own answer to its question, never your guess.
-    /// It becomes the note and wakes whoever asked.
-    choice: Option<OwnerChoice>,
-    /// Shared item to do later, e.g. `2026-12-25T09:00:00+03:00` or a date. At
-    /// that time herder asks you first; without an answer within an hour any
-    /// agent of the project may take it. Empty string: no time.
-    due: Option<String>,
-    /// Shared item: ids to close first. Until then nobody is asked to do it;
-    /// then its assignee gets a letter with their results. Name only items
-    /// whose result it needs or that touch the same files.
-    after: Option<Vec<String>>,
-    /// Shared item: S routine, M clear but real work, L hard or unclear.
-    /// Join jobs of a few minutes into one item: every worker pays for its start.
-    size: Option<GoalSize>,
-    /// Shared item: what it is good for; decides who goes first. owner: the
-    /// owner notices the result. upkeep (the default): herder keeps working.
-    /// tidy: only the code or its tests and texts look better, e.g. a file split.
-    gain: Option<GoalGain>,
-    /// Shared item as an event: true, and you are woken with the news of it;
-    /// false ends that. No item yet: pass a clear id, text (what will be true),
-    /// and in assignee whoever is doing it; that one is told how to tell you.
-    follow: Option<bool>,
-    /// Shared item started from `goal_list {start}`: what the worker answered.
-    /// herder closes it, gives it to stronger models or returns it to its author.
-    answer: Option<GoalAnswer>,
-}
+#[path = "coordination_goal_set.rs"]
+mod goal_set;
+use goal_set::GoalSet;
 #[derive(JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[allow(dead_code)]
@@ -488,6 +419,9 @@ struct ProgressShow {
 #[allow(dead_code)]
 pub(super) struct GoalList {
     topic: Option<String>,
+    /// Your member name: the first time in a topic with a goal, `tree` says
+    /// the goal and the direction your items serve.
+    me: Option<String>,
     cwd: Option<String>,
     /// Also done and cancelled goals.
     all: Option<bool>,
@@ -496,6 +430,12 @@ pub(super) struct GoalList {
     /// The calling workflow follows the PR checks itself, so the worker is
     /// asked to answer the PR address instead of waiting for CI.
     follows_checks: Option<bool>,
+    /// Branches of the plan tree only, as a tree: title, need, measure,
+    /// counts, last decision, question. Without topic it fits 8 KB and counts
+    /// what did not fit per topic.
+    brief: Option<bool>,
+    /// With topic: one item with its full text, path and direct children.
+    id: Option<String>,
     /// For the hand-out: which of these members of the mail is free, and the
     /// one letter for it. {topic, id, members, rooms?, prompt, folder}
     hand: Option<serde_json::Value>,
