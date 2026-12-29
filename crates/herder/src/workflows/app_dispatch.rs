@@ -176,8 +176,12 @@ impl WorkflowApplication {
                     }
                 }
                 let last = previous["last_assistant"].as_str().unwrap_or_default();
-                prompt.push_str("\n\nPrevious worker handoff. The previous worker may have left commits; check git log.\n");
-                prompt.push_str(last);
+                // A new session for a cut hand-out item: name the work it left so nobody starts over.
+                let work = match archive_policy::item(original) {
+                    Some((_, item)) => super::handoff::facts(std::path::Path::new(cwd), item).await,
+                    None => None,
+                };
+                prompt.push_str(&super::handoff::note(work.as_ref(), last, super::handoff::clean));
             }
         }
         let inherited = if reuse { previous } else { &Value::Null };

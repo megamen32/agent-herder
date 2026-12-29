@@ -240,7 +240,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
           if (answer.pr) answer = await followChecks(answer, prompt, repair);
         } else {
           answer = await run(prompt, part.models);
-          if (answer.outcome !== "done") answer = await run(prompt + "\n\nThe previous try did not finish it: " + answer.result, part.models);
+          if (!start.planner && answer.outcome !== "done") answer = await run(prompt + "\n\nThe previous try did not finish it: " + answer.result, part.models);
           if (answer.outcome === "done" && answer.pr) answer = await followChecks(answer, prompt, text => run(text, part.models));
         }
       }
@@ -259,6 +259,10 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     return { id: start.id, outcome: answer.outcome };
   };
   const list = await call("goal_list", { start: 100, followsChecks: true });
+  // A place whose sign-in was refused is passed over for an hour; its coordinator gets one letter (same nonce, one letter).
+  for (const letter of list.letters ?? []) {
+    try { await herder("mailbox_post", { ...letter, tag: "important" }); } catch (_) { /* the next run writes it */ }
+  }
   const nowMs = await now();
   const started = Promise.all(list.start.filter((start: any) => {
     const until = heldUntil(start.note);

@@ -230,13 +230,26 @@ impl Sessions {
             .then(|| json!([{"id":message,"nativeMessageId":message,"role":"user","sessionId":id}]))
     }
 
+    /// The first message of a draft whose own first send was this input, from the draft journal. It reads no page.
+    pub(in crate::adapters::browser) fn draft_receipt(config: &Config, id: &str, input: &str) -> Option<String> {
+        let SessionId::Draft(key) = config.provider.parse_id(id).ok()? else { return None };
+        let draft = Self::store(config).get(&key).ok()?;
+        (draft.state == DraftState::Admitted && draft.chatgpt_attempt.as_ref().is_some_and(|a| a.input == input))
+            .then_some(draft.first_message)
+            .flatten()
+    }
+
     pub(in crate::adapters::browser) async fn chatgpt_receipt_messages(
         &mut self,
         config: &Config,
         id: &str,
         input: &str,
     ) -> Result<Value, RpcError> {
-        if let Some(message) = self.accepted.message(id, input) {
+        let journaled = || match self.drafts.sent(id, input) {
+            Ok(Some(super::super::drafts::SendRecord { state: super::super::drafts::SendState::Accepted, message, .. })) => message,
+            _ => None,
+        };
+        if let Some(message) = self.accepted.message(id, input).map(str::to_owned).or_else(journaled) {
             return Ok(json!([{"id":message,"nativeMessageId":message,"role":"user","sessionId":id,"inputId":input}]));
         }
         let deadline = receipt_read_deadline(Instant::now());
