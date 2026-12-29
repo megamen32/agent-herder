@@ -77,6 +77,23 @@ fn a_cyber_policy_refusal_keeps_the_item_away_from_every_gpt_account_after_a_rer
 }
 
 #[test]
+fn a_project_account_rewrite_does_not_hide_the_gpt_place_from_the_away_route() {
+    let models: WorkerModels = serde_json::from_value(json!({
+        "accounts": {"project": {"openai": "account"}},
+        "sizes": {"S": ["Luna", "GLM"]},
+        "projects": {"p": {"account": "project", "folder": "/srv/p"}},
+        "accountPlaces": {"gpt/account": ["oc/openai"], "zai/main": ["oc/zai"]},
+        "places": {"Luna": {"instance": "oc", "model": "openai/luna"},
+            "GLM": {"instance": "oc", "model": "zai/glm"}}
+    })).unwrap();
+    let file = r#"{"type":"task","id":"a","from":"lead","text":"do a","size":"S"}
+"#;
+    let folder = |_: &WorkerModels, _: &str, _: &Task| Some("/srv/p".to_owned());
+    let starts = hand_out::startable(folder, &fold(file), "p", &models, 5, 0, "r1", false, &[], &mut hand_out::Slots::default());
+    assert_eq!(json!(starts[0].away), json!([{"instance": "oc", "model": "zai/glm"}]));
+}
+
+#[test]
 fn items_that_need_somebody_come_first() {
     let channel = fold(concat!(
         r#"{"type":"join","from":"dot","areas":["*"]}"#,

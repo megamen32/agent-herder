@@ -131,12 +131,17 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
     let fitting = lessons::fitting(topic, channel, common);
     let start = |(_, task): (&String, &Task)| {
         let names = names(models, topic, task, task.size?);
-        let route = worker_models::project_route(models, topic, &names);
-        if route.is_empty() { return None; }
+        let original_route = worker_models::route(models, &names);
+        let projected_route = worker_models::project_route(models, topic, &names);
+        if projected_route.is_empty() { return None; }
         let folder = resolve(models, topic, task)?;
-        let route = slots.fitting(route)?;
+        let route = slots.fitting(projected_route.clone())?;
         slots.take(&route);
-        let away = route.iter().filter(|place| !worker_models::gpt(models, place)).cloned().collect();
+        let away = original_route.iter().zip(projected_route.iter())
+            .filter(|(_, place)| route.contains(place))
+            .filter(|(place, _)| !worker_models::gpt(models, place))
+            .map(|(_, place)| place.clone())
+            .collect();
         Some(Start {
             topic: topic.to_owned(),
             id: task.id.clone(),
