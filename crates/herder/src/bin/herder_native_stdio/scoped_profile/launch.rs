@@ -352,6 +352,11 @@ fn open_profile(path: &Path) -> Result<(ScopedAuthority, Profile, String), Box<d
 
 /// Every configured key is one the selected harness documents.
 pub(super) fn validate_adapter_env(owner: &OwnerProfile) -> io::Result<()> {
+    for key in herder::adapters::profiles::profile(&owner.kind).runner_paths {
+        if !owner.ahap_env.get(*key).is_some_and(|v| Path::new(v).is_absolute()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("expected absolute {key}")));
+        }
+    }
     for (key, value) in &owner.ahap_env {
         if !allowed_adapter_env(&owner.kind, key) || value.contains('\0') || value.len() > 8192 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput,

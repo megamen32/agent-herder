@@ -54,7 +54,9 @@ pub mod adapters {
     pub mod cdp;
     pub mod claude;
     pub mod fast_agent;
-    pub mod fast_agent_port;
+    #[cfg(unix)]
+    #[path = "fast_agent/worker.rs"]
+    pub mod fast_agent_worker;
     pub mod profiles;
     pub mod qoder;
     pub mod minimax_code {
