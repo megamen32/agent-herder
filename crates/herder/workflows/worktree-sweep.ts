@@ -311,10 +311,10 @@ def save(row, stamp):
         with tempfile.TemporaryDirectory(dir=row["entry"]) as room:
             env = {"GIT_INDEX_FILE": room + "/index"}
             shutil.copy2(row["entry"] + "/index", room + "/index")  # keeps the sizes and times, so git reads only what changed
-            git(path, "add", *(["--ignore-removal"] if row["hollow"] else ["-A"]), "--", ".", env=env)
+            git(path, "add", "--sparse", *(["--ignore-removal"] if row["hollow"] else ["-A"]), "--", ".", env=env)
             trees = [git(path, "write-tree", env=env).strip()]
             if row["extras"]:
-                git(path, "add", "-f", "--", *[":(literal)" + one for one in row["extras"]], env=env)
+                git(path, "add", "--sparse", "-f", "--", *[":(literal)" + one for one in row["extras"]], env=env)
                 trees.append(git(path, "write-tree", env=env).strip())
         who = {"GIT_%s_%s" % (a, b): c for a in ("AUTHOR", "COMMITTER") for b, c in (("NAME", "worktree-sweep"), ("EMAIL", "worktree-sweep@localhost"))}
         text = "Saved state of the worktree %s\n\nBranch: %s\nBring back: git worktree add %s %s && git -C %s restore --source=%s --worktree ." % (
@@ -390,8 +390,24 @@ def drop_one(row, keep, want, said):
             return dict(done=False, why="in use")
     ref, commit = save(row, want["stamp"]) if keep else ("", row["head"])
     work = work_of(row, ref, commit)
-    git(common, "worktree", "remove", "--force", path, timeout=900)
+    try:
+        git(common, "worktree", "remove", "--force", path, timeout=900)
+    except Exception as error:  # what is saved must reach somebody even when the folder stays
+        left = emptied(path) if not any(one["path"] == path for one in listed(common)) else str(error)[:200]
+        if left:
+            return dict(done=False, why="failed: " + left, ref=ref, work=work)
     return dict(done=True, ref=ref, work=work)
+
+def emptied(path):
+    """Git empties a folder behind a link or a mount but cannot remove it. The link goes; an empty mount point may stay."""
+    if os.path.isdir(path) and os.listdir(path):
+        return "git let go of it, but files are left"
+    if os.path.islink(path):
+        real = os.path.realpath(path)
+        os.unlink(path)
+        if os.path.isdir(real) and not os.path.ismount(real):
+            os.rmdir(real)
+    return ""
 
 def push(want):
     """Only to the owner's own repositories: other people's never get a branch from here."""
