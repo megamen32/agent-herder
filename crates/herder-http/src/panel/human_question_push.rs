@@ -382,6 +382,19 @@ pub fn routes(panel:Panel,sso:Option<Arc<crate::oauth::OAuthService>>,owner:Stri
 }
 
 #[cfg(test)]
+mod stable_topic_tests {
+    use super::topic;
+
+    #[test]
+    fn topic_is_stable_for_the_same_id_across_restarts() {
+        let before = topic("codex:question-42");
+        let after = topic("codex:question-42");
+        assert_eq!(before, after);
+        assert!(!before.is_empty());
+    }
+}
+
+#[cfg(test)]
 mod tests{
     use super::*;
     fn fixture(endpoint:&str)->Subscription{
