@@ -260,6 +260,49 @@ mod tests {
     }
 
     #[test]
+    fn send_batches_old_and_sends_today_once_at_the_file_boundary() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChannelStore::new(dir.path());
+        let old_at = chrono::DateTime::from_timestamp_millis(NOW - DAY_MS - 1).unwrap().to_rfc3339();
+        let today_at = chrono::DateTime::from_timestamp_millis(NOW - 1).unwrap().to_rfc3339();
+        let lines = vec![
+            boss_leads(),
+            {
+                let mut value = letter("asker", "question", "old question");
+                value["at"] = json!(old_at);
+                value["seq"] = json!(1);
+                value
+            },
+            {
+                let mut value = letter("asker", "report", "today report");
+                value["at"] = json!(today_at);
+                value["seq"] = json!(2);
+                value
+            },
+        ];
+        let path = store.topic_path("test").unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, lines.iter().map(|line| format!("{line}\n")).collect::<String>()).unwrap();
+        let channel = store.read(&path).unwrap();
+        let letters = channel.posts.iter().filter(|post| post.to == ["old"]).cloned().collect();
+        let wake = Wake { member: "old".into(), session: "session:old".into(), up_to: 9, letters, lapsed: vec![], roles: vec![], waits: None, asks: vec![], finished: Some(Finished { lead: Some("boss".into()), lead_is: Some("session:far".into()) }) };
+        let ctx = Context {
+            now_ms: NOW, at: "T".into(), new_id: "id".into(), new_key: String::new(), via: "t".into(),
+            session: None, mark: None, public_base: String::new(), harnesses: Default::default,
+        };
+        assert!(send(&store, "test", &wake, &ctx).unwrap());
+        let first = fs::read_to_string(&path).unwrap();
+        let first_channel = fold(&first);
+        let handovers = first_channel.posts.iter().filter(|post| post.via.as_deref() == Some(VIA)).collect::<Vec<_>>();
+        assert_eq!(handovers.len(), 2, "old and today must be separate at send() boundary");
+        assert!(handovers.iter().any(|post| post.nonce.as_deref().unwrap_or_default().starts_with("lead-batch-1-")));
+        assert!(handovers.iter().any(|post| post.nonce.as_deref() == Some("lead-2-old")));
+        assert!(send(&store, "test", &wake, &ctx).unwrap(), "nothing remains to wake");
+        assert_eq!(fs::read_to_string(&path).unwrap(), first, "second send must not append either letter");
+    }
+
+    #[test]
     fn only_a_telling_id_names_an_item() {
         for (text, id, named) in [
             ("see items/fix-login, please", "fix-login", true),
