@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import select
+import shlex
 import socket
 import subprocess
 import sys
@@ -21,7 +22,7 @@ class LocalInstall(unittest.TestCase):
         # since actual bootstrap correctly rejects /tmp ancestors.
         with tempfile.TemporaryDirectory(prefix='herder-install-fixture-',dir=Path.home()) as tmp:
             root=Path(tmp)
-            home=root/'install'; binary=root/'bin'; web=root/'web'; out=root/'out'
+            home=root/"install $literal 'quote'"; binary=root/'bin'; web=root/'web'; out=root/'out'
             for folder in (binary,web,out):folder.mkdir()
             (web/'index.html').write_text('fixture')
             (binary/'ahap-owner-bootstrap').write_text("""#!/usr/bin/env python3
@@ -70,6 +71,12 @@ server.serve_forever()
                             if 'Healthy local cabinet:' in line:break
                         if proc.poll() is not None:break
                     self.assertIn('Healthy local cabinet:', ''.join(lines))
+                    # Read the next line, exactly as an owner would copy it.
+                    login=proc.stdout.readline().strip()
+                    self.assertEqual(login,f'For first Codex sign-in: CODEX_HOME={shlex.quote(str(home/"local/codex-home"))} codex login')
+                    self.assertEqual(shlex.split(login.split('For first Codex sign-in: ',1)[1]),
+                                     [f'CODEX_HOME={home}/local/codex-home','codex','login'])
+
                     auth=home/'local/herder-owner-home/authority'
                     snapshots.append({p.name:p.read_bytes() for p in auth.iterdir() if p.is_file()})
                     self.assertIn('profile.json',snapshots[-1])

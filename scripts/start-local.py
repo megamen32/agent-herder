@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import shlex
 import signal
 import socket
 import stat
@@ -151,7 +152,7 @@ def run(home):
                     else:
                         fail(f"Cabinet did not become healthy. See {log}; the authority was preserved.")
                 print(f'Healthy local cabinet: http://{address}/',flush=True)
-                print(f'For first Codex sign-in: CODEX_HOME="{code_home}" codex login',flush=True)
+                print(f'For first Codex sign-in: CODEX_HOME={shlex.quote(str(code_home))} codex login',flush=True)
                 print('Keep this terminal open; Ctrl-C stops this cabinet. Updates never stop active sessions.',flush=True)
                 return process.wait()
             finally:
