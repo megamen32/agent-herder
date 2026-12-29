@@ -59,14 +59,19 @@ pub fn settings() -> Value {
 pub fn settings_view() -> Value {
     let state = settings();
     let active = migration_active(&state);
-    let background = active && indexing::background_enabled();
+    #[cfg(unix)]
+    let background = background::Budget::configured().is_some();
+    #[cfg(not(unix))]
+    let background = false;
     let mut run = state
         .get("run")
         .cloned()
-        .unwrap_or(json!({"status":"idle","processed":0,"indexed":0}));
-    if !background {
-        run["status"] = json!("paused");
-    }
+        .unwrap_or(json!({"processed":0,"indexed":0}));
+    #[cfg(unix)]
+    let status = if background { background::status() } else { "paused" };
+    #[cfg(not(unix))]
+    let status = "paused";
+    run["status"] = json!(status);
     json!({"enabled":active && state["options"]["enabled"]==true,"qwenActivation":active,"backgroundIndexing":background,
         "harnesses":state["options"].get("harnesses").cloned().unwrap_or(json!({"codex":true,"zcode":true,"opencode":true})),
         "collection":COLLECTION,"dimensions":DIMENSIONS,"model":MODEL,"run":run})
@@ -340,6 +345,10 @@ pub fn scrub(text: &str) -> String {
     PATTERNS[2].replace_all(&t, "${1}[redacted]").into_owned()
 }
 
+#[cfg(unix)]
+pub mod background;
+#[cfg(unix)]
+pub mod source;
 mod collection_contract;
 mod embedding_reply;
 mod index_receipt;
