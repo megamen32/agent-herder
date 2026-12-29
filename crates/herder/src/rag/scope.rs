@@ -58,7 +58,11 @@ fn denied_roots() -> Result<Vec<PathBuf>, &'static str> {
 /// canonical registration membership. The indexed native project and any
 /// current registered workspace must both be eligible; never stat denied roots.
 pub fn semantic_project_allowed(db:&rusqlite::Connection,session:&SessionRef,project:&str)->bool {
-    let Ok(denied)=denied_roots() else { return false; };
+    semantic_project_allowed_with(db,session,project,&super::settings()["options"])
+}
+
+pub fn semantic_project_allowed_with(db:&rusqlite::Connection,session:&SessionRef,project:&str,options:&serde_json::Value)->bool {
+    let Ok(denied)=excluded_roots(options) else { return false; };
     if denied.is_empty() { return true; }
     let project=Path::new(project);
     if !paths::lexically_exact(project) || excluded(&denied,project,project) { return false; }
