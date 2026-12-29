@@ -1,7 +1,9 @@
-//! Coordinator notification is portable; the existing secure local Notice
-//! producer is available only with the Unix owner profile.
+//! Coordinator mailbox and Notice producer both require a supported
+//! protected owner-local profile store.
+#[cfg(unix)]
 use serde_json::json;
 
+#[cfg(unix)]
 pub(crate) fn notify_deepseek(node: &str, chat: &str, reason: &str, since: u64) {
     use crate::application::coordination::{channel_store::ChannelStore, mailbox};
     let action = if reason == "captcha" { "пройдите капчу" } else { "войдите в аккаунт" };
@@ -13,11 +15,12 @@ pub(crate) fn notify_deepseek(node: &str, chat: &str, reason: &str, since: u64) 
             crate::adapters::chatgpt::diag_emit("deepseek coordinator letter unavailable");
         }
     }
-    #[cfg(unix)]
     super::sessions::notify_deepseek_notice(node,chat,reason,since,message);
-    #[cfg(not(unix))]
-    {
-        let _=(node,since);
-        crate::adapters::chatgpt::diag_emit("deepseek local human request producer requires a Unix owner profile");
-    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn notify_deepseek(_node: &str, _chat: &str, _reason: &str, _since: u64) {
+    // The owner-local channel store and Notice producer require a protected
+    // profile write path. Do not invent a successful notification.
+    crate::adapters::chatgpt::diag_emit("deepseek owner notice delivery requires a supported private profile store");
 }
