@@ -7,10 +7,8 @@ use herder::{
     application::scoped_stop::NativeTurn,
 };
 
-/// At most this many earlier turns are reported by one read.
-const MAX_EARLIER: usize = 8;
-
 /// Pure: turns oldest first. Earlier turns that ended at `since_ms` or later,
+/// all of them, as a turn left out here would never be reported;
 /// then the newest turn as `opencode_native_turn` sees it (also while it runs).
 pub(super) fn opencode_recent_turns(
     messages: &[OpenCodeMessage],
@@ -29,9 +27,6 @@ pub(super) fn opencode_recent_turns(
         .filter_map(|user| super::opencode_native_turn(messages, false, Some(&user.id)))
         .filter(|turn| turn.status.terminal())
         .collect();
-    if turns.len() > MAX_EARLIER {
-        turns.drain(..turns.len() - MAX_EARLIER);
-    }
     turns.extend(super::opencode_native_turn(messages, busy, Some(&newest.id)));
     turns
 }
@@ -104,7 +99,7 @@ mod tests {
     }
 
     #[test]
-    fn earlier_turns_are_bounded() {
+    fn no_turn_of_the_window_is_left_out() {
         let mut messages = Vec::new();
         for index in 0..20u32 {
             let at = f64::from(index) * 100.0 + 1_000.0;
@@ -112,9 +107,8 @@ mod tests {
             messages.push(reply(&format!("a{index:02}"), &format!("u{index:02}"), at + 10.0, Some(at + 50.0)));
         }
         let turns = opencode_recent_turns(&messages, false, 0);
-        assert_eq!(turns.len(), MAX_EARLIER + 1);
-        assert_eq!(turns.last().unwrap().turn_id, "u19");
-        assert_eq!(turns[0].turn_id, "u11", "the newest earlier turns are kept");
+        let expected: Vec<_> = (0..20).map(|index| format!("u{index:02}")).collect();
+        assert_eq!(turns.iter().map(|turn| turn.turn_id.clone()).collect::<Vec<_>>(), expected);
     }
 
     #[test]
