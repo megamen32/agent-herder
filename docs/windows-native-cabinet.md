@@ -126,3 +126,18 @@ Primary API contracts:
 - [GetTokenInformation TokenUser](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-gettokeninformation)
 - [Security descriptor control](https://learn.microsoft.com/en-us/windows/win32/secauthz/security-descriptor-control)
 - [ACCESS_ALLOWED_ACE layout](https://learn.microsoft.com/en-us/windows/desktop/api/Winnt/ns-winnt-access_allowed_ace)
+
+### Observed first full native gate
+
+The first dedicated Windows runner on source
+`261502b1b612c2e05f654cc0a8559ade19c56b92`, Actions run
+[52426618821](https://github.com/megamen32/agent-herder/actions/runs/52426618821),
+successfully executed the standalone Win32 process identity witness tests,
+then failed the real locked HTTP compile with 217 compiler errors. This is
+the current full-port RED, not a runner failure or successful Windows build.
+The standalone private-leaf and Job Object prerequisites are tested on the
+same intentional branch on later pushes; they are not yet wired into the
+cabinet, so repeating the known full compile for each isolated prerequisite
+adds no evidence. The full compile remains a strict explicit/manual gate
+when the branch is ready for core integration; no release or publish is
+enabled and the existing full compile failure is not waived.
