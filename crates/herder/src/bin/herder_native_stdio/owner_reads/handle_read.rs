@@ -559,11 +559,11 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                     started.elapsed().as_millis() - semantic_ms,
                     semantic_ms,
                     |id, row| {
-                        allowed
+                        allowed_rows
                             .iter()
-                            .find(|address| address.native_session_id == id)
-                            .is_some_and(|address| {
-                                super::super::owner_rag::scoped_payload(&db, address, row)
+                            .find(|(_, address)| address.native_session_id == id && allowed.contains(address))
+                            .is_some_and(|(session, address)| {
+                                super::super::owner_rag::scoped_payload(&db, session, address, row)
                             })
                     },
                 );

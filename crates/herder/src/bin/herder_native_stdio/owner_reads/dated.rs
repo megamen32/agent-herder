@@ -227,14 +227,53 @@ fn describe(value: &mut Value, history: &History, window: Window, source: Source
 /// Adds the sessions the vector index finds by meaning, after those found by the words.
 fn by_meaning(value: &mut Value, policy: &OwnerPolicy, input: &IndexedSearch, window: Window, limit: usize, corpus: &Corpus) -> ReadResult<()> {
     let ids = corpus.sessions.iter().map(|(_, address)| address.native_session_id.as_str()).collect();
-    let stages = Stages::fetch(input, policy, ids, Some(window), limit.min(Stages::MAX_LIMIT))?;
-    let only_meaning = input.mode == SearchMode::Semantic && stages.semantic.is_ok();
-    let addresses: BTreeMap<_, _> = corpus.sessions.iter().map(|(_, address)| (address.native_session_id.as_str(), address)).collect();
-    let bindings = corpus.sessions.iter().map(|(session, address)| (address.native_session_id.as_str(), session.0.as_str())).collect();
+    let mut stages = Stages::fetch(input, policy, ids, Some(window), limit.min(Stages::MAX_LIMIT))?;
     let db = read_store(policy)?;
+    // The query can take minutes. Rebuild the same registered visibility
+    // from this fresh read transaction, then intersect exact bindings with
+    // the original date corpus. Revoked/rebound sessions cannot surface.
+    let revalidate = input.mode != SearchMode::Exact
+        && matches!(policy.harness.as_str(), "codex" | "zcode" | "opencode");
+    let current = if revalidate {
+        match rag::scope::registered_visible(
+            &db, &policy.principal.0, &policy.instance, &policy.generation,
+            &policy.harness, REGISTRY_LIMIT,
+        ) {
+            Ok((current, _)) => current,
+            Err(_) => {
+                stages.semantic = Err("semantic scope unavailable".into());
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let only_meaning = input.mode == SearchMode::Semantic && stages.semantic.is_ok();
+    let visible: BTreeMap<_, _> = corpus.sessions.iter()
+        .filter(|binding| current.contains(binding))
+        .map(|(session, address)| (address.native_session_id.as_str(), (session, address)))
+        .collect();
+    // Exact fallback was computed before vector I/O; never return a row
+    // whose original binding disappeared in the meantime.
+    if revalidate {
+        if let Some(rows) = value["results"].as_array_mut() {
+            let before = rows.len();
+            rows.retain(|row| row["session_id"].as_str().and_then(|id| visible.get(id))
+                .is_some_and(|(session, _)| row["session_ref"] == session.0));
+            if rows.len() != before || visible.len() != corpus.sessions.len() {
+                let count = rows.len();
+                value["total_hits"] = json!(count);
+                value["has_more"] = json!(false);
+                value["continue_from"] = Value::Null;
+                value["complete"] = json!(false);
+                value["coverage"] = json!("partial");
+            }
+        }
+    }
+    let bindings = visible.iter().map(|(id, (session, _))| (*id, session.0.as_str())).collect();
     let mut meaning = json!({"hits":[]});
     stages.combine(&mut meaning, bindings, &policy.harness, 0, 0, |id, row| {
-        addresses.get(id).is_some_and(|address| super::super::owner_rag::scoped_payload(&db, address, row))
+        visible.get(id).is_some_and(|(session, address)| super::super::owner_rag::scoped_payload(&db, session, address, row))
     });
     join(value, &meaning, only_meaning);
     Ok(())

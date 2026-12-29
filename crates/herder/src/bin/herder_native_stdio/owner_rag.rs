@@ -75,27 +75,7 @@ impl Stages {
             &policy.generation,
             harness,
         );
-        if !(1..=Self::MAX_LIMIT).contains(&limit) {
-            return Err("invalid_limit");
-        }
-        if input.query.chars().count() > QUERY_LIMIT {
-            return Err("search_query_limit_exceeded");
-        }
-        let must = scoped_filter(
-            &owner_scope,
-            harness,
-            &ids,
-            input.project.as_deref(),
-            window,
-        );
-        let settings = rag::settings();
-        let semantic = if input.mode == SearchMode::Exact || ids.is_empty() {
-            Ok(vec![])
-        } else if !rag::migration_active(&settings) {
-            Err("Qwen migration not activated".into())
-        } else if let Some(reason) = semantic_refusal(&settings["options"], harness) {
-            Err(reason.into())
-        } else {
+        Self::fetch_with(input, &owner_scope, harness, ids, window, limit, &rag::settings(), |query, must, limit| {
             std::thread::scope(|scope| {
                 scope
                     .spawn(|| {
@@ -108,7 +88,7 @@ impl Stages {
                                 rag::SEARCH_TIMEOUT,
                                 VectorIndex::configured()
                                     .ok_or("embedding settings unavailable")?
-                                    .search(&input.query, must, limit),
+                                    .search(query, must, limit),
                             )
                             .await
                             .map_err(|_| "semantic search timeout")?
@@ -117,7 +97,43 @@ impl Stages {
                     .join()
                     .unwrap_or_else(|_| Err("semantic worker unavailable".into()))
             })
-            .map(|hits| matching_owner(hits, &owner_scope))
+        })
+    }
+
+    // One actual query boundary; tests supply a deterministic fake model/vector
+    // reply, never configure the production client or use the network.
+    pub(super) fn fetch_with(
+        input: &IndexedSearch,
+        owner_scope: &str,
+        harness: &str,
+        ids: Vec<&str>,
+        window: Option<Window>,
+        limit: usize,
+        settings: &Value,
+        search: impl FnOnce(&str, Vec<Value>, usize) -> Result<Vec<rag::Hit>, String>,
+    ) -> Result<Self, &'static str> {
+        if !(1..=Self::MAX_LIMIT).contains(&limit) {
+            return Err("invalid_limit");
+        }
+        if input.query.chars().count() > QUERY_LIMIT {
+            return Err("search_query_limit_exceeded");
+        }
+        let must = scoped_filter(
+            owner_scope,
+            harness,
+            &ids,
+            input.project.as_deref(),
+            window,
+        );
+        let semantic = if input.mode == SearchMode::Exact || ids.is_empty() {
+            Ok(vec![])
+        } else if !rag::migration_active(settings) {
+            Err("Qwen migration not activated".into())
+        } else if let Some(reason) = semantic_refusal(&settings["options"], harness) {
+            Err(reason.into())
+        } else {
+            search(&input.query, must, limit)
+            .map(|hits| matching_owner(hits, owner_scope))
         };
         Ok(Self {
             mode: input.mode,
@@ -218,6 +234,21 @@ fn session_contents(db: &rusqlite::Connection, key: &str) -> rusqlite::Result<Ve
 /// TS points have no owner/node field. Project text only when it occurs in
 /// this exact registered address's snapshot, including JSON-escaped strings.
 pub(super) fn scoped_payload(
+    db: &rusqlite::Connection,
+    session: &herder::domain::address::SessionRef,
+    address: &herder::domain::address::SessionAddress,
+    row: &mut Value,
+) -> bool {
+    // Check current exclusion before scope_payload can blank labels. Never
+    // infer the registered session from a vector point's untrusted fields.
+    if !row["project"].as_str().is_some_and(|project|
+        rag::scope::semantic_project_allowed(db, session, project)) {
+        return false;
+    }
+    current_text(db, address, row)
+}
+
+pub(super) fn current_text(
     db: &rusqlite::Connection,
     address: &herder::domain::address::SessionAddress,
     row: &mut Value,
