@@ -1,6 +1,6 @@
 use super::*;
 use crate::adapters::{claude::channels::address, limit_resets::claude_reset_ms};
-use crate::application::coordination::mailbox_choice::cut;
+use crate::application::coordination::{channel_store::ChannelStore, mailbox_choice::cut};
 
 #[test]
 fn newest_usage_only() {
@@ -33,6 +33,24 @@ pub(crate) fn observation(page: &Value, now: i64) -> Value {
     json!({"status":status,"window":window,"resets_at_ms":reset,"seen_at":said_at(event)})
 }
 
+// Transcript sharing needs the Unix-proven channel-store root and private
+// observation writer. Ordinary quota observations remain portable.
+#[cfg(unix)]
+fn observation_store(id: &str, cfg: &Value) -> Option<ChannelStore> {
+    ChannelStore::from_env().filter(|_| web_id(id) && matches!(cfg["share"].as_u64(), Some(1..=100)))
+}
+
+#[cfg(not(unix))]
+fn observation_store(_id: &str, _cfg: &Value) -> Option<ChannelStore> {
+    None
+}
+
+#[cfg(all(test, not(unix)))]
+#[test]
+fn transcript_sharing_requires_a_verified_native_store() {
+    assert!(observation_store("session_fixture", &json!({"share":100})).is_none());
+}
+
 impl Web {
     pub(super) async fn with_limit(&self, call: &Call, id: &str, now: &str) -> Result<Value, Fault> {
         let mut row = match address(id) {
@@ -48,10 +66,10 @@ impl Web {
         let mut limit = observation(&page, now);
         if limit["status"] == "unknown" { limit["warning"] = json!("No usable Claude limit observation"); }
         row["meta"]["limit"] = limit;
-        use crate::application::coordination::{channel_store::ChannelStore, mailbox_choice::live, mailbox_cold};
+        use crate::application::coordination::{mailbox_choice::live, mailbox_cold};
         let section = mailbox_cold::settings().unwrap_or_default();
         let cfg = &section["hand_over"];
-        let store = ChannelStore::from_env().filter(|_| web_id(id) && matches!(cfg["share"].as_u64(), Some(1..=100)));
+        let store = observation_store(id, cfg);
         let session = format!("claude-web:{id}");
         let mut seen = json!({});
         if let Some(events) = page.get_mut("data").and_then(Value::as_array_mut) {

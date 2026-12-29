@@ -185,6 +185,21 @@ jobs:
             if (($proof -join "`n") -notmatch ([regex]::Escape($name)+' \.\.\. ok')) { throw "Expected Codex question test did not run: $name" }
           }
 
+          # Reuse the already-built native Herder test binary. These exact
+          # boundaries must refuse unsupported owner/private-store effects.
+          foreach ($filter in @(
+            'adapters::ahap::account::unsupported_human_request_does_not_report_delivery',
+            'adapters::ahap::account::unsupported_mailbox_notice_cannot_be_recorded_as_sent',
+            'adapters::claude::web::create::routines_require_proven_private_token_permissions',
+            'adapters::claude::web::limit::transcript_sharing_requires_a_verified_native_store',
+            'application::coordination::mailbox_choice::live::private_observations_refuse_unproven_file_permissions'
+          )) {
+            cargo test --locked --target x86_64-pc-windows-msvc --manifest-path crates/herder/Cargo.toml --features owned-stdio-proof --lib $filter -- --exact --test-threads=1 | Tee-Object -Variable proof
+            $code = $LASTEXITCODE
+            if ($code -ne 0) { exit $code }
+            if (($proof -join "`n") -notmatch 'test result: ok\. 1 passed' -or ($proof -join "`n") -notmatch ([regex]::Escape($filter)+' \.\.\. ok')) { throw "Expected native refusal test did not run: $filter" }
+          }
+
       - name: Portable production HTTP entrypoint and admission contract
         if: ${{ always() && !cancelled() && steps.cabinet_compile.outcome == 'success' }}
         shell: pwsh

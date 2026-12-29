@@ -1,5 +1,6 @@
 //! Opt-in account heartbeat. The frame pump also sees waits on ordinary session reads.
 use super::{AhapConfig, AhapError, Side};
+#[cfg(unix)]
 use crate::application::coordination::{channel_store::ChannelStore, mailbox};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -241,6 +242,7 @@ fn deliver(display: &str, harness: &str, wait: &Wait, id: &str) -> io::Result<bo
     Ok(mail && human)
 }
 
+#[cfg(unix)]
 fn letter(harness: &str, id: &str, message: &str) -> io::Result<()> {
     let store = ChannelStore::from_env().ok_or(io::ErrorKind::NotFound)?;
     let ctx = mailbox::Context::now(harness.into()).map_err(|_| io::ErrorKind::InvalidData)?;
@@ -248,6 +250,16 @@ fn letter(harness: &str, id: &str, message: &str) -> io::Result<()> {
     mailbox::call(&store, "mailbox_post", letter, &ctx)
         .map_err(|_| io::Error::other("mailbox post failed"))?;
     Ok(())
+}
+
+// This observer carries a harness label, not a verified native owner. The
+// legacy mailbox entry point is Unix-only; do not invent an authorized sender.
+#[cfg(not(unix))]
+fn letter(_harness: &str, _id: &str, _message: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "account mailbox notice requires a supported owner-scoped mailbox",
+    ))
 }
 
 #[cfg(unix)]
@@ -264,8 +276,8 @@ fn request(home: &Path, harness: &str, wait: &Wait, id: &str, message: &str) -> 
     Ok(())
 }
 
-// The producer reads a protected Unix profile. Preserve account observation,
-// mailbox delivery, and the failed human-request receipt on other platforms.
+// The producer reads a protected Unix profile. Preserve account observation
+// and a failed human-request receipt on other platforms.
 #[cfg(not(unix))]
 fn request(_home: &Path, _harness: &str, _wait: &Wait, _id: &str, _message: &str) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "human request producer requires a secure Unix profile store"))
@@ -283,6 +295,21 @@ fn unsupported_human_request_does_not_report_delivery() {
     };
     let error = request(Path::new("fixture"), "deepseek", &wait, "fixture", "fixture").unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+}
+
+#[cfg(all(test, not(unix)))]
+#[test]
+fn unsupported_mailbox_notice_cannot_be_recorded_as_sent() {
+    let error = letter("fixture", "fixture-id", "synthetic notice").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+
+    let dir = tempfile::tempdir().unwrap();
+    let receipt = dir.path().join("fixture.letter");
+    assert!(!attempt(&receipt, 1000, || {
+        letter("fixture", "fixture-id", "synthetic notice")
+    }).unwrap());
+    assert_eq!(fs::read_to_string(&receipt).unwrap(), "[1,31000]");
+    assert!(!attempt(&receipt, 1001, || panic!("premature retry")).unwrap());
 }
 
 #[test]
