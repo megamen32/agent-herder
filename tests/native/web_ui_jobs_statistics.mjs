@@ -178,7 +178,7 @@ try {
     const completed=jobsPage.locator('.scheduled-history');
     await completed.getByText('Выполнено · последние 1',{exact:true}).waitFor();
     await completed.locator('summary').click();
-    await completed.getByText('Fixture',{exact:true}).waitFor();
+    await completed.getByText('new refresh',{exact:true}).waitFor();
     const terminalWarnings=await warnings();
     const terminal={a:terminalWarnings.includes('job-a'),b:terminalWarnings.includes('job-b'),prefixed:terminalWarnings.includes('Не удалось обновить задачи:'),reads:reads-beforeTerminal,writes:cancels.length-beforeWrites};
     readFailure=true;
