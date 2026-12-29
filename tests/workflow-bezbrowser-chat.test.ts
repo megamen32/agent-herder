@@ -67,7 +67,7 @@ test("a run listens until its ten minutes end", () => {
 });
 
 // The clock moves only when the workflow sleeps or waits.
-function world(answers: string[]) {
+function world(answers: string[], loading = 0) {
   let at = 1000, sent = 0, failures = 1;
   const row = { messageId: "m1", conversationId: "c1", tabId: 7, createdAt: 900, status: "pending", browserId: "b1" };
   const calls: any[] = [], kept = new Map<string, any>();
@@ -77,7 +77,7 @@ function world(answers: string[]) {
       if (args.action === "get") return { data: Buffer.from(JSON.stringify({ text: "Найди Байкал", context: null })).toString("base64"), nextOffset: null };
       return args.action === "poll" ? { requests: [{ ...row, status: "claimed" }] } : {};
     },
-    browser_dom_snapshot: () => ({ url: "https://example.com", title: "Page", nodes: [{ ref: "r1", visible: true, interactive: true, role: "link", name: "Байкал" }] }),
+    browser_dom_snapshot: () => { if (calls.some(c => c.name === "browser_locator") && loading-- > 0) throw "no document"; return { url: "https://example.com", title: "Page", nodes: [{ ref: "r1", visible: true, interactive: true, role: "link", name: "Байкал" }] }; },
     browser_content: () => ({ text: "text of the page" }),
     browser_locator: () => ({}),
     // The first call outlasts its 30 seconds; the same key then gives the outcome.
@@ -103,4 +103,10 @@ test("a message is claimed, worked on in its tab and answered once, although ope
   expect(calls.find(c => c.name === "browser_locator").args).toEqual({ browserId: "b1", tabId: 7, locator: { ref: "r1" }, action: "click" });
   expect(calls.filter(c => c.args.action === "reply").map(c => c.args.text)).toEqual(["1642 метра"]);
   expect(kept.get("chat:c1").session).toBe("s1");
+});
+
+test("a page that is still loading after a click is read again", async () => {
+  const { calls } = world(['{"actions":[{"do":"click","n":1}],"reply":""}', '{"actions":[],"reply":"ок"}'], 2);
+  expect(await main({ browsers: ["b"], listenMs: 60000 })).toEqual(["ок"]);
+  expect(calls.find(c => c.name === "deliver_message").args.message).toContain("text of the page");
 });

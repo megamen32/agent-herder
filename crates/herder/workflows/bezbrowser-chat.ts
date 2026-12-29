@@ -122,13 +122,18 @@ async function written(target: string, waitMs: number): Promise<Found[]> {
 
 async function look(f: Found, skip: number): Promise<Page | null> {
   const tab = { browserId: f.browserId, tabId: f.tabId };
-  try {
+  // While a page is loading it cannot be read for a moment.
+  for (let left = 3; left > 0; left--) try {
     const snap = await tool(f.target, "browser_dom_snapshot", { ...tab, interactiveOnly: true, limit: CONTROLS, maxText: 90 });
     // 28000 letters of two bytes just fit into the 64 KB that GPT Admin passes on.
     const content = await tool(f.target, "browser_content", { ...tab, kind: "page", format: "text", maxChars: 28000 }).catch(() => ({}));
     const text = dense(String(content.text ?? content.content ?? ""));
     return { url: snap.url, title: snap.title, controls: controls(snap.nodes ?? []), text: text.slice(skip, skip + TEXT), more: text.length > skip + TEXT, cut: content.truncated === true };
-  } catch { return null; }
+  } catch (error) {
+    await log({ unread: why(error), left });
+    if (left > 1) await sleep(2500);
+  }
+  return null;
 }
 
 // Sends one message to the ChatGPT chat of the conversation, opening it when there is none, and waits for the answer.
