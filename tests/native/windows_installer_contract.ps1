@@ -21,7 +21,12 @@ function Test-PE([UInt16]$Machine) {
 }
 function New-TestBundle([string]$Place,[string]$Version,[string]$Sha,[switch]$UnsafeEntry,[switch]$WrongArch,[switch]$NoLauncher) {
     [void][IO.Directory]::CreateDirectory($Place)
-    if ($PSVersionTable.PSEdition -eq 'Desktop') { Add-Type -AssemblyName System.IO.Compression.FileSystem }
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        # Windows PowerShell 5.1 needs the enum/ZipArchive assembly loaded
+        # explicitly before the ZipFile facade is evaluated.
+        Add-Type -AssemblyName System.IO.Compression -ErrorAction Stop
+        Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+    }
     $archive=Join-Path $Place $script:Bundle; $checksum=Join-Path $Place ($script:Bundle+'.sha256')
     $zip=[IO.Compression.ZipFile]::Open($archive,[IO.Compression.ZipArchiveMode]::Create)
     try {

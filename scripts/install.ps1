@@ -162,7 +162,12 @@ function Assert-Checksum([string]$Archive,[string]$Sidecar) {
     }
 }
 function Expand-VerifiedZip([string]$Archive,[string]$Stage) {
-    if ($PSVersionTable.PSEdition -eq 'Desktop') { Add-Type -AssemblyName System.IO.Compression.FileSystem }
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        # Windows PowerShell 5.1 needs the enum/ZipArchive assembly loaded
+        # explicitly before the ZipFile facade is evaluated.
+        Add-Type -AssemblyName System.IO.Compression -ErrorAction Stop
+        Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+    }
     $zip=[IO.Compression.ZipFile]::OpenRead($Archive)
     try {
         if ($zip.Entries.Count -gt 20000) { throw 'Too many ZIP entries.' }
