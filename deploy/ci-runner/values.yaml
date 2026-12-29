@@ -1,0 +1,37 @@
+# Values of the chart gha-runner-scale-set. A fresh pod per job; it is gone with everything in it afterwards.
+githubConfigUrl: https://github.com/megamen32/agent-herder
+githubConfigSecret: github
+runnerScaleSetName: herder-ci
+minRunners: 0
+maxRunners: 2
+template:
+  spec:
+    serviceAccountName: runner
+    automountServiceAccountToken: false
+    enableServiceLinks: false
+    restartPolicy: Never
+    # The label chooses the machine; it is set by whoever runs the cluster.
+    nodeSelector: {herder-ci: "true"}
+    # Checks give way to the services of the machine.
+    terminationGracePeriodSeconds: 30
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 1001
+      runAsGroup: 1001
+      fsGroup: 1001
+      seccompProfile: {type: RuntimeDefault}
+    containers:
+      - name: runner
+        image: SET_BY_THE_INSTALL
+        command: [/home/runner/run.sh]
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities: {drop: [ALL]}
+        resources:
+          requests: {cpu: "2", memory: 6Gi, ephemeral-storage: 10Gi}
+          limits: {cpu: "8", memory: 16Gi, ephemeral-storage: 40Gi}
+        volumeMounts:
+          - {name: work, mountPath: /home/runner/_work}
+    volumes:
+      - name: work
+        emptyDir: {sizeLimit: 35Gi}

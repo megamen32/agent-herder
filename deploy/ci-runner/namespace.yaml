@@ -1,0 +1,36 @@
+# One namespace for the runner: no way to our network, no rights in the cluster, a fixed share of the machine.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: arc-herder
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: runner, namespace: arc-herder}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata: {name: runner, namespace: arc-herder}
+spec:
+  hard: {pods: "4", limits.cpu: "24", limits.memory: 48Gi, limits.ephemeral-storage: 90Gi, persistentvolumeclaims: "0", services: "0"}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: internet-only, namespace: arc-herder}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  egress:
+    - ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+      to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+    - ports: [{port: 443, protocol: TCP}, {port: 80, protocol: TCP}]
+      to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4]
