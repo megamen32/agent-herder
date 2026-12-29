@@ -372,8 +372,14 @@ fn wrong_header_id_and_symlink_are_denied_before_body() {
     assert_failure(f.cli().output().unwrap(), "RAG path not verified");
 }
 #[test]
-fn exact_native_metadata_path_must_match_old_path_argument_before_rollout_open() {
+fn canonical_native_selector_rejects_rollout_path_and_bad_native_metadata() {
     let f = Fixture::new("codex");
+    // Even the exact owned rollout path cannot replace the registered native
+    // ID. The old manual index CLI is gone, so reject before opening it.
+    assert_failure(
+        f.cli_for(&f.profile, "codex", f.source.to_str().unwrap()).output().unwrap(),
+        "RAG scope denied",
+    );
     let db = rusqlite::Connection::open(f.home.join("state_5.sqlite")).unwrap();
     db.execute(
         "UPDATE threads SET rollout_path=?1 WHERE id=?2",
@@ -381,9 +387,7 @@ fn exact_native_metadata_path_must_match_old_path_argument_before_rollout_open()
     )
     .unwrap();
     fs::write(&f.source, b"not a transcript").unwrap();
-    // Bounded compatibility for an old explicit rollout path: it cannot select
-    // a different file from the protected native metadata.
-    let result = f.cli_for(&f.profile, "codex", f.source.to_str().unwrap()).output().unwrap();
+    let result = f.cli().output().unwrap();
     assert!(!result.status.success());
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(stderr.contains("RAG source identity mismatch") || stderr.contains("RAG scope denied") ||

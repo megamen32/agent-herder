@@ -136,7 +136,10 @@ pub(super) fn current_project(
 
 pub(super) fn resolve(path:&Path,harness:&str,source:&str,denied:&[PathBuf])->Result<(Record,String,File),&'static str>{
     let owner=opened(path,denied)?;
-    if !supported(harness) || owner.owner.kind!=harness || !super::super::indexing::enabled(harness) || !valid_id(source) {
+    // The retired manual index CLI accepted an absolute Codex rollout path.
+    // Only the exact registered native ID is a source selector now.
+    if !supported(harness) || owner.owner.kind!=harness || !super::super::indexing::enabled(harness)
+        || !valid_id(source) || (profile(harness).rollout && Path::new(source).is_absolute()) {
         return Err("RAG scope denied");
     }
     let instance=instance(&owner);
@@ -145,23 +148,13 @@ pub(super) fn resolve(path:&Path,harness:&str,source:&str,denied:&[PathBuf])->Re
     db.execute_batch("BEGIN").map_err(|_|"scope_unavailable")?;
     let (candidates,_)=registered_candidates(db,&owner.owner.principal,&instance,&owner.generation,REGISTRY_LIMIT).map_err(|_|"scope_unavailable")?;
     let proofs=registration::ListingProofs::load(db,&owner.owner.principal,&instance,&owner.generation,harness).map_err(|_|"scope_unavailable")?;
-    // Native ID is the canonical selector. For the old Codex CLI, a rollout
-    // path is only a comparison against metadata of proved visible IDs.
-    let old_rollout=profile(harness).rollout && Path::new(source).is_absolute();
     let mut matched=None;
     for (session,native) in candidates {
-        if !old_rollout && native!=source { continue; }
+        if native!=source { continue; }
         if !proofs.member(&session).map_err(|_|"scope_unavailable")? || !workspace_allowed(db,&session,denied)? { continue; }
         let address=SessionAddress{instance:instance.clone(),native_session_id:native};
         if store.resolve(&session).map_err(|_|"scope_unavailable")?.as_ref()!=Some(&address) {
             return Err("RAG source identity mismatch");
-        }
-        if old_rollout {
-            let home=owner.owner.ahap_env.get("CODEX_HOME").map(Path::new).unwrap_or(&owner.owner.code_home);
-            if excluded(denied,home,home) { return Err("RAG scope denied"); }
-            paths::canonical_dir(home)?;
-            let Ok((file,_))=crate::adapters::codex::inventory::exact_rollout_metadata(home,&address.native_session_id) else { continue; };
-            if file!=Path::new(source) { continue; }
         }
         if matched.is_some() { return Err("RAG source identity mismatch"); }
         matched=Some((session,address));
@@ -170,7 +163,6 @@ pub(super) fn resolve(path:&Path,harness:&str,source:&str,denied:&[PathBuf])->Re
     drop(proofs);
     drop(store);
     let (file,project,pin)=source_metadata(&owner,&address,denied)?;
-    if old_rollout && file!=Path::new(source) { return Err("RAG source identity mismatch"); }
     Ok((Record{harness:harness.into(),source:source.into(),project,owner_profile:path.to_path_buf(),
         principal:owner.owner.principal,address,session_ref,file},owner.generation,pin))
 }

@@ -171,8 +171,7 @@ impl SourcePermit {
     fn check_scope(&self)->Result<(),&'static str> {
         // Re-evaluate the exact native ID rather than replay the old CLI path.
         // A moved/revoked source must never acquire a different owner's grant.
-        let (mut current,generation,_) = authority::resolve(&self.record.owner_profile,self.harness(),self.native_id(),&denied_roots()?)?;
-        current.source=self.record.source.clone();
+        let (current,generation,_) = authority::resolve(&self.record.owner_profile,self.harness(),self.native_id(),&denied_roots()?)?;
         if generation!=self.generation || current!=self.record { return Err("RAG scope changed"); }
         Ok(())
     }
