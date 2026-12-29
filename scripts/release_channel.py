@@ -7,7 +7,7 @@ The rules are described in docs/release-channels.md.
     release_channel.py release vX.Y.Z[-rc.N]   -> checks the version, prints GITHUB_OUTPUT lines
     release_channel.py notes                   -> stdin to stdout, cut to what GitHub accepts
     release_channel.py dev <new-sha> <published-sha or "">  -> publish=true|false
-    release_channel.py pack <binaries-dir> <web-dir> <version> <sha> <out-dir>
+    release_channel.py pack <binaries-dir> <web-dir> <version> <sha> <out-dir> [target]
 """
 import hashlib
 from pathlib import Path
@@ -18,6 +18,7 @@ import sys
 import tarfile
 
 TARGET = "x86_64-unknown-linux-gnu"
+MAC_TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin")
 VERSION = re.compile(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-rc\.([1-9]\d*))?")
 
 
@@ -72,8 +73,14 @@ def dev_decision(new, published, new_descends_from_published):
     return not published or (new != published and new_descends_from_published)
 
 
-def bundle_name():
-    return f"agent-herder-{TARGET}.tar.gz"
+def bundle_name(target=TARGET, sha=None):
+    if target == TARGET:
+        return f"agent-herder-{target}.tar.gz"
+    if target in MAC_TARGETS and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha):
+        # The dev tag is immutable; its assets advance. A source-qualified
+        # macOS filename cannot silently select an older asynchronously built binary.
+        return f"agent-herder-{target}-{sha}.tar.gz"
+    raise ValueError("unsupported release target or missing source identity")
 
 
 def commit(name):
@@ -98,7 +105,8 @@ def sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def pack(binaries, web, version, sha, out):
+def pack(binaries, web, version, sha, out, *, target=TARGET):
+    name = bundle_name(target, sha)
     root = out / "agent-herder"
     (root / "bin").mkdir(parents=True)
     for source in sorted(p for p in binaries.iterdir() if p.name not in ("SOURCE_SHA", "SHA256SUMS")):
@@ -111,11 +119,15 @@ def pack(binaries, web, version, sha, out):
     shutil.copy(repo / "scripts/start-local.py", root / "start-local.py")
     (root / "VERSION").write_text(version + "\n")
     (root / "SOURCE_SHA").write_text(sha + "\n")
-    bundle = out / bundle_name()
+    (root / "TARGET").write_text(target + "\n")
+    bundle = out / name
     with tarfile.open(bundle, "w:gz") as archive:
         archive.add(root, "agent-herder")
     (out / (bundle.name + ".sha256")).write_text(f"{sha256(bundle)}  {bundle.name}\n")
-    shutil.copy(repo / "scripts/install.sh", out / "install.sh")
+    if target == TARGET:
+        shutil.copy(repo / "scripts/install.sh", out / "install.sh")
+        (out / "SOURCE_SHA").write_text(sha + "\n")
+        (out / "VERSION").write_text(version + "\n")
     shutil.rmtree(root)
 
 
@@ -130,7 +142,8 @@ def main(argv):
         descends = bool(published) and git_ok("merge-base", "--is-ancestor", published, new)
         print(f"publish={str(dev_decision(new, published, descends)).lower()}")
     elif command == "pack":
-        pack(Path(args[0]), Path(args[1]), args[2], args[3], Path(args[4]))
+        pack(Path(args[0]), Path(args[1]), args[2], args[3], Path(args[4]),
+             target=args[5] if len(args) == 6 else TARGET)
     else:
         raise SystemExit(__doc__)
 
