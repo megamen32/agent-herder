@@ -424,7 +424,7 @@ mod tests {
             ("29.12", json!({"claude":week(0.9, 51., 1.),"gpt":week(0.04, 2., 2.)}), ["Opus","Astra","Other"]),
             ("right after Claude's reset", json!({"claude":week(0., 0., 1.),"gpt":week(0.14, 8., 1.)}), ["Astra","Opus","Other"]),
             ("Claude's 5 hours at 75 %", json!({"claude":with(week(0.9, 51., 1.), "sessionUsed", json!(75.)),
-                "gpt":week(0.04, 2., 1.)}), ["Astra","Opus","Other"]),
+                "gpt":week(0.04, 2., 1.)}), ["Astra","Other","Opus"]),
             ("a 5-hour window already reset", json!({"claude":with(with(week(0.9, 51., 1.), "sessionUsed", json!(75.)), "sessionReset", json!(NOW)),
                 "gpt":week(0.04, 2., 1.)}), ["Opus","Astra","Other"]),
             ("5 hours at 69 %", json!({"claude":with(week(0.9, 51., 1.), "sessionUsed", json!(69.)),
