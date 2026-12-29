@@ -474,6 +474,44 @@ pub(super) fn stop_epochs(
     }
     Ok(rows)
 }
+pub(super) fn completion_turn_matches(
+    baseline: Option<&NativeTurn>,
+    observed: &NativeTurn,
+) -> bool {
+    match baseline {
+        Some(previous) if previous.status.terminal() => {
+            previous.turn_id != observed.turn_id && observed.status.terminal()
+        }
+        Some(previous) => previous.turn_id == observed.turn_id && observed.status.terminal(),
+        None => observed.status.terminal(),
+    }
+}
+
+#[cfg(test)]
+mod completion_turn_tests {
+    use super::*;
+
+    #[test]
+    fn a_finished_registration_turn_is_only_a_baseline_for_the_next_turn() {
+        let old = native_turn("old", "completed").unwrap();
+        let same = native_turn("old", "completed").unwrap();
+        let next_running = native_turn("next", "running").unwrap();
+        let next_done = native_turn("next", "completed").unwrap();
+        assert!(!completion_turn_matches(Some(&old), &same));
+        assert!(!completion_turn_matches(Some(&old), &next_running));
+        assert!(completion_turn_matches(Some(&old), &next_done));
+    }
+
+    #[test]
+    fn a_running_registration_turn_waits_for_its_own_completion() {
+        let current = native_turn("current", "running").unwrap();
+        let same_done = native_turn("current", "completed").unwrap();
+        let next_done = native_turn("next", "completed").unwrap();
+        assert!(completion_turn_matches(Some(&current), &same_done));
+        assert!(!completion_turn_matches(Some(&current), &next_done));
+    }
+}
+
 pub(super) fn valid_id(value: &str) -> bool {
     !value.is_empty() && value.len() <= 4096 && !value.chars().any(char::is_control)
 }

@@ -121,36 +121,51 @@ impl WaitAutomationApplication {
                 let source = self.registry.for_proof(identity, proof, false)?;
                 let mut selected = proof.clone();
                 let next = rule.next_dependencies.contains(&proof.session_ref);
-                let baseline = proof.native_turn.as_ref().map(|t| t.turn_id.as_str());
+                // The successor of a finished baseline is selected once and
+                // pinned, so a restart keeps waiting for the same turn.
                 let successor = if next {
-                    if let Some(id) = state.selected_turns.get(&proof.session_ref) {
-                        if let Some(turn) = selected.native_turn.as_mut() {
-                            turn.turn_id = id.clone();
+                    match state.selected_turns.get(&proof.session_ref) {
+                        Some(pinned) => {
+                            selected.native_turn = Some(pinned.clone());
+                            None
                         }
-                        None
-                    } else {
-                        baseline
+                        None => proof.native_turn.as_ref().map(|t| t.turn_id.as_str()),
                     }
                 } else {
                     None
                 };
+                let waiting = if next {
+                    "waiting for next native turn"
+                } else {
+                    "waiting for the registered turn to complete"
+                };
                 match source.read_turn(&selected, successor).await {
-                    Ok(Some(turn)) if resume_after::matches_dependency(
-                        selected.native_turn.as_ref().map(|t| t.turn_id.as_str()),
-                        successor.is_some(), &turn.turn_id,
-                    ) => {
-                        if successor.is_some() {
-                            state.selected_turns.insert(proof.session_ref.clone(), turn.turn_id.clone());
+                    Ok(Some(turn)) => {
+                        if successor.is_some()
+                            && resume_after::matches_dependency(
+                                selected.native_turn.as_ref().map(|t| t.turn_id.as_str()),
+                                true,
+                                &turn.turn_id,
+                            )
+                        {
+                            state
+                                .selected_turns
+                                .insert(proof.session_ref.clone(), turn.clone());
                         }
-                        if turn.status.terminal() {
-                            state.completed_dependencies.insert(proof.session_ref.clone(), turn);
+                        // A finished baseline is the baseline of the next turn,
+                        // never proof that this wait already fired.
+                        if wait_sources::completion_turn_matches(
+                            selected.native_turn.as_ref(),
+                            &turn,
+                        ) {
+                            state
+                                .completed_dependencies
+                                .insert(proof.session_ref.clone(), turn);
+                        } else {
+                            detail = Some(waiting.into());
                         }
                     }
-                    Ok(_) => detail = Some(if successor.is_some() {
-                        "waiting for next native turn".into()
-                    } else {
-                        "original native turn completion remains unproven".into()
-                    }),
+                    Ok(None) => detail = Some(waiting.into()),
                     Err(code) => detail = Some(code.into()),
                 }
             }

@@ -59,7 +59,7 @@ pub(super) struct WaitState {
     pub(super) wake_message: Option<String>,
     pub(super) completed_dependencies: BTreeMap<String, NativeTurn>,
     #[serde(default)]
-    pub(super) selected_turns: BTreeMap<String, String>,
+    pub(super) selected_turns: BTreeMap<String, NativeTurn>,
     pub(super) completed_at: Option<String>,
     pub(super) webhook_token: Option<String>,
 }
@@ -75,6 +75,9 @@ impl WaitState {
             completed_at: None,
             webhook_token: None,
             selected_turns: BTreeMap::new(),
+            // A terminal turn at registration is the baseline for the next
+            // turn, not proof that this wait has already fired. An explicitly
+            // bound turn keeps its own path: it is joined exactly.
             completed_dependencies: rule
                 .dependencies
                 .iter()

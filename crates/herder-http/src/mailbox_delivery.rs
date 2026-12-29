@@ -123,10 +123,13 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
     crate::lease_hold::spawn(store.clone(), owners.clone());
     crate::mailbox_said::spawn(store.clone(), owners.clone());
     let observed = owners.clone();
+    let observations = store.clone();
     let holds: Holds = Arc::new(move |session, waits| {
         let owners = observed.clone();
+        let store = observations.clone();
         Box::pin(async move {
-            let status = owners.status(session, json!({})).await;
+            let status = owners.status(session.clone(), json!({})).await;
+            experiment::refresh(&store, &session, status.as_ref());
             let Ok(now) = Context::now("wake".into()) else {
                 return false;
             };
@@ -160,6 +163,7 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
         })
     });
     let edges = crate::mailbox_first::edges(owners.clone());
+    let trial = experiment::production(owners.clone(), read.clone());
     let deliver = move |args: Value| {
         let owners = owners.clone();
         async move { owners.deliver(args).await.map(drop) }
@@ -174,6 +178,7 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
     });
     tokio::spawn(async move {
         let mut waker = Waker::holding(holds)
+            .experiment(trial)
             .leaving(taken)
             .trying(tries)
             .observing(read, Arc::new(herder::application::log_queue::line));

@@ -28,6 +28,7 @@ pub enum Kind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Entry {
+    Handover { from: String, letters: Vec<u64>, arm: String },
     Post(Post),
     Edit(Edit),
     Delete(Target),
