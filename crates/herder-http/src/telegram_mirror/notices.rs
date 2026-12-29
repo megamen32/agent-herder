@@ -26,6 +26,20 @@ pub(super) enum Callback {
     Closed,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CallbackDelivery {
+    Edit,
+    AlreadyAnswered,
+}
+
+pub(super) fn callback_delivery(answered: bool) -> CallbackDelivery {
+    if answered {
+        CallbackDelivery::Edit
+    } else {
+        CallbackDelivery::AlreadyAnswered
+    }
+}
+
 #[derive(Default, Deserialize)]
 struct Body {
     #[serde(default)]
@@ -177,6 +191,12 @@ mod tests {
         );
     }
     #[test]
+    fn failed_concurrent_answer_does_not_edit_telegram() {
+        assert_eq!(callback_delivery(false), CallbackDelivery::AlreadyAnswered);
+        assert_eq!(callback_delivery(true), CallbackDelivery::Edit);
+    }
+
+    #[test]
     fn closed_or_malformed_callback_never_answers() {
         let mut notice = question(r#"{"question":"?","options":["Да"]}"#);
         notice.state = NoticeState::Answered;
@@ -274,14 +294,14 @@ pub(super) async fn handle_update(
     match resolve_callback(&notice, settings.owner, from, data) {
         Callback::Answer { value } => {
             let answered = store.answer(&notice.id)?;
-            let callback = if answered {
-                json!({"callback_query_id":query.get("id")})
-            } else {
-                json!({"callback_query_id":query.get("id"),"text":"Уже отвечено в другом месте"})
-            };
-            let _ = bot.call("answerCallbackQuery", callback).await;
-            if answered {
-                let _ = bot.call("editMessageText", json!({"chat_id":settings.owner,"message_id":message["message_id"],"text":format!("Ответ: {value}"),"reply_markup":{"inline_keyboard":[]}})).await;
+            match callback_delivery(answered) {
+                CallbackDelivery::Edit => {
+                    let _ = bot.call("answerCallbackQuery", json!({"callback_query_id":query.get("id")})).await;
+                    let _ = bot.call("editMessageText", json!({"chat_id":settings.owner,"message_id":message["message_id"],"text":format!("Ответ: {value}"),"reply_markup":{"inline_keyboard":[]}})).await;
+                }
+                CallbackDelivery::AlreadyAnswered => {
+                    let _ = bot.call("answerCallbackQuery", json!({"callback_query_id":query.get("id"),"text":"Уже отвечено в другом месте"})).await;
+                }
             }
         }
         Callback::Closed | Callback::Ignored => {
