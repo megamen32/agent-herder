@@ -57,6 +57,7 @@ impl WorkflowRepository {
         let path = path.into();
         fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
         let repository = Self {
+            store: definition::store_cache::shared(&path),
             path,
             lock: Arc::new(Mutex::new(())),
             clock: WorkflowClock::system(),
@@ -111,7 +112,7 @@ impl WorkflowRepository {
         }
         let _guard = self.lock.lock().map_err(lock_error)?;
         let _file_guard = self.lock_file()?;
-        let mut file = self.read()?;
+        let mut file = self.read_to_change()?;
         let now = self.now();
         let current = file.workflows.iter().find(|item| item.name == name).cloned();
         let marked_explicit = file.explicit_triggers.contains(name);
@@ -193,7 +194,7 @@ impl WorkflowRepository {
         }
         let _guard = self.lock.lock().map_err(lock_error)?;
         let _file_guard = self.lock_file()?;
-        let mut file = self.read()?;
+        let mut file = self.read_to_change()?;
         let index = file
             .workflows
             .iter()
@@ -221,8 +222,9 @@ impl WorkflowRepository {
         let mut revisions: Vec<_> = self
             .read()?
             .revisions
-            .into_iter()
+            .iter()
             .filter(|item| item.name == name)
+            .cloned()
             .collect();
         revisions.sort_by_key(|item| item.revision);
         Ok(revisions)
@@ -232,8 +234,9 @@ impl WorkflowRepository {
         let mut automations: Vec<_> = self
             .read()?
             .automations
-            .into_iter()
+            .iter()
             .filter(|item| workflow.is_none_or(|name| item.workflow == name))
+            .cloned()
             .collect();
         automations.sort_by(|left, right| left.automation_ref.cmp(&right.automation_ref));
         Ok(automations)
@@ -247,7 +250,7 @@ impl WorkflowRepository {
     ) -> io::Result<WorkflowAutomation> {
         let _guard = self.lock.lock().map_err(lock_error)?;
         let _file_guard = self.lock_file()?;
-        let mut file = self.read()?;
+        let mut file = self.read_to_change()?;
         let automation = file
             .automations
             .iter_mut()
@@ -286,7 +289,7 @@ impl WorkflowRepository {
 
     /// Saved definitions plus the built-in ones; a saved name is never shadowed.
     pub fn list(&self) -> io::Result<Vec<WorkflowDefinition>> {
-        let mut workflows = self.read()?.workflows;
+        let mut workflows = self.read()?.workflows.clone();
         for builtin in builtin_workflows() {
             if !workflows.iter().any(|item| item.name == builtin.name) {
                 workflows.push(builtin);
@@ -327,17 +330,28 @@ impl WorkflowRepository {
         let file = self.read()?;
         let now = self.now();
         // An archived workflow keeps its automations, but its webhooks do not fire.
-        Ok(file.workflows.into_iter().filter(|workflow| {
+        Ok(file.workflows.iter().filter(|workflow| {
             !workflow.is_archived(now) && has_enabled_webhook(&file.automations, &workflow.name, event)
-        }).collect())
+        }).cloned().collect())
     }
 
     pub fn get(&self, name: &str) -> io::Result<Option<WorkflowDefinition>> {
         Ok(self.list()?.into_iter().find(|item| item.name == name))
     }
 
-    pub(in crate::workflows) fn read(&self) -> io::Result<WorkflowFile> {
-        Ok(Self::read_with_format(&self.path)?.0)
+    /// The store as it is now, parsed once per change of its file.
+    pub(in crate::workflows) fn read(&self) -> io::Result<Arc<WorkflowFile>> {
+        self.store.lock().map_err(lock_error)?.read(&self.path)
+    }
+
+    /// A copy of the store for a writer, who holds the store lock.
+    pub(in crate::workflows) fn read_to_change(&self) -> io::Result<WorkflowFile> {
+        self.read().map(Arc::unwrap_or_clone)
+    }
+
+    #[cfg(test)]
+    pub(in crate::workflows) fn parses(&self) -> usize {
+        self.store.lock().unwrap().parses
     }
 
     /// Validate a rollback target's store without locking, migrating, or writing it.
@@ -365,6 +379,7 @@ impl WorkflowRepository {
         }
         let (mut file, legacy) = Self::read_with_format(&self.path)?;
         let previous = file.clone();
+        workflows_core::state_write::drop_receipt_payloads(&mut file);
         let now = unix_ms();
         for workflow in file.workflows.clone() {
             let migrated_at = if workflow.updated_at_ms == 0 {
