@@ -226,9 +226,10 @@ mod tests{
         let dir=root.path().join(&id);
         create_dir_with(&dir,|path|atomic(path,&original)).unwrap();
         let template=root.path().join("cli-template");
+        // The row has no conversation on disk, so the resumed turn starts it
+        // over: `--session-id` with the original prompt, not a continue hint.
         let source=super::super::super::native_stream::tests::SCRIPT.replace("fixture-session",&id)
-            .replace("fixture prompt","Your turn was cut off by a Herder restart. Continue where you left off.")
-            .replace("i=read()","assert '--resume' in sys.argv and '--session-id' not in sys.argv\ni=read()");
+            .replace("fixture prompt","original prompt");
         fs::write(&template,source).unwrap();
         let wrapper=root.path().join("fixture-worker");
         let test_exe=env::current_exe().unwrap();

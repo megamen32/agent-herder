@@ -159,7 +159,47 @@ fn event(previous: Outcome, v: &Value, id: &str) -> Outcome {
     }
 }
 
+/// Claude Code resumes only a conversation it has written down: without a
+/// frame of this session or the transcript file there is nothing to continue,
+/// and the turn starts the conversation over under the same id.
+fn resumable(seen: bool, transcript: bool) -> bool {
+    seen && transcript
+}
+
+#[test]
+fn without_a_written_conversation_a_turn_starts_over() {
+    for (seen, transcript, resume) in [
+        (false, false, false), // cut before any output: the CLI never began
+        (false, true, false),  // transcript the runner never saw a frame of
+        (true, false, false),  // frames seen, transcript gone: nothing to read
+        (true, true, true),    // a conversation to continue
+    ] {
+        assert_eq!(resumable(seen, transcript), resume);
+    }
+}
+
+/// Where Claude Code keeps a conversation: <config>/projects/<cwd, / and . as ->/<id>.jsonl.
+fn transcript_path(config: &Path, cwd: &str, id: &str) -> PathBuf {
+    config.join("projects").join(cwd.replace(['/', '.'], "-")).join(format!("{id}.jsonl"))
+}
+
+#[test]
+fn the_transcript_lives_under_the_slashed_cwd() {
+    assert_eq!(
+        transcript_path(Path::new("/cfg"), "/home/w/.proj", "s1"),
+        Path::new("/cfg/projects/-home-w--proj/s1.jsonl")
+    );
+}
+
 fn observe_frame(line: &str, v: &Value, session: &str, usage: &Path) {
+    // A frame naming this session proves the CLI knows the conversation.
+    if v["session_id"].as_str() == Some(session)
+        && let Some(dir) = usage.parent()
+        && let Ok(seen) = dir.join("seen").try_exists()
+        && !seen
+    {
+        let _ = File::create(dir.join("seen"));
+    }
     if v["type"] == "rate_limit_event" {
         let _ = publish(line);
     }
@@ -184,6 +224,16 @@ fn execute(dir: &Path, row: &Value, mode: &str, owner: Option<super::super::owne
     let info = &row["info"];
     let id = info["id"].as_str().unwrap();
     let messages = row["messages"].as_array().unwrap();
+    // No frame of this session was ever read, or the transcript is gone:
+    // Claude Code has no conversation to resume, so the turn starts it over.
+    let fresh = !resumable(
+        dir.join("seen").exists(),
+        env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| {
+            env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude"))
+        }).is_some_and(|config| {
+            transcript_path(&config, info["cwd"].as_str().unwrap(), id).exists()
+        }),
+    );
     let stop = dir.join(format!("stop-{}", row["turn"].as_str().unwrap()));
     if stop.exists() {
         return Ok(Outcome::Stopped);
@@ -219,7 +269,7 @@ fn execute(dir: &Path, row: &Value, mode: &str, owner: Option<super::super::owne
             info["model"].as_str().unwrap(),
             "--permission-mode",
             mode,
-            if messages.len() == 1 && row["resumed"] != true {
+            if fresh {
                 "--session-id"
             } else {
                 "--resume"
@@ -253,7 +303,7 @@ fn execute(dir: &Path, row: &Value, mode: &str, owner: Option<super::super::owne
     let stdout = child.stdout.take().unwrap();
     let session = id.to_owned();
     let usage = dir.join("usage.jsonl");
-    let prompt = if row["resumed"] == true {
+    let prompt = if row["resumed"] == true && !fresh {
         "Your turn was cut off by a Herder restart. Continue where you left off."
     } else {
         messages.last().unwrap()["text"].as_str().unwrap()
