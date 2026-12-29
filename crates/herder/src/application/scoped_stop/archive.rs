@@ -45,8 +45,7 @@ fn archive_outcome(
 /// not be cleaned up); the stop itself stays and still holds off automatic
 /// continuing. Bringing a session back out stays refused while it is stopped.
 fn stop_refuses(held: bool, archived: bool) -> bool {
-    let _ = archived;
-    held
+    held && !archived
 }
 
 impl ScopedAuthority {

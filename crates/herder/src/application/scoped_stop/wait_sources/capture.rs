@@ -13,8 +13,7 @@ pub(super) enum Purpose {
 
 /// Pure: does a person's stop refuse a proof taken for `purpose`?
 pub(super) fn stop_blocks_read(purpose: Purpose) -> bool {
-    let _ = purpose;
-    true
+    !matches!(purpose, Purpose::Observe)
 }
 
 impl DependencySource {

@@ -66,7 +66,6 @@ impl ScanState {
     pub(super) fn busy_count(&self)->usize { self.busy.len() }
     pub(super) fn owner_busy(&self,owner:usize)->bool { self.busy.contains(&owner) }
     pub(super) fn queued(&self,key:&RegistrationKey)->bool { self.pending.contains(key) }
-    pub(super) fn following(&self,key:&RegistrationKey)->bool { self.follow.contains_key(key) }
 }
 
 struct Work {

@@ -17,14 +17,46 @@ pub(super) fn opencode_recent_turns(
     busy: bool,
     since_ms: u64,
 ) -> Vec<NativeTurn> {
-    let _ = since_ms;
-    super::opencode_native_turn(messages, busy, None).into_iter().collect()
+    let mut users: Vec<_> = messages.iter().filter(|message| message.role == "user").collect();
+    users.sort_by(|a, b| a.created.total_cmp(&b.created).then_with(|| a.id.cmp(&b.id)));
+    let Some((newest, earlier)) = users.split_last() else {
+        return Vec::new();
+    };
+    let since = since_ms as f64;
+    let mut turns: Vec<_> = earlier
+        .iter()
+        .filter(|user| ended_at(messages, user).is_some_and(|ended| ended >= since))
+        .filter_map(|user| super::opencode_native_turn(messages, false, Some(&user.id)))
+        .filter(|turn| turn.status.terminal())
+        .collect();
+    if turns.len() > MAX_EARLIER {
+        turns.drain(..turns.len() - MAX_EARLIER);
+    }
+    turns.extend(super::opencode_native_turn(messages, busy, Some(&newest.id)));
+    turns
+}
+
+/// Pure: when the turn of `user` ended, by its latest finished reply.
+fn ended_at(messages: &[OpenCodeMessage], user: &OpenCodeMessage) -> Option<f64> {
+    let next_user = messages
+        .iter()
+        .filter(|message| message.role == "user" && message.created > user.created)
+        .map(|message| message.created)
+        .min_by(f64::total_cmp);
+    messages
+        .iter()
+        .filter(|message| message.role == "assistant" && message.created >= user.created)
+        .filter(|message| match message.parent_id.as_deref() {
+            Some(parent) => parent == user.id,
+            None => next_user.is_none_or(|next| message.created < next),
+        })
+        .filter_map(|message| message.completed)
+        .max_by(f64::total_cmp)
 }
 
 /// Pure: a reply broken off by a person or a restart, not refused by a provider.
 pub(super) fn aborted(error: &serde_json::Value) -> bool {
-    let _ = error;
-    false
+    error["type"] == "aborted"
 }
 
 #[cfg(test)]

@@ -14,16 +14,14 @@ pub(super) const FOLLOW_UPS: u8 = 5;
 /// something was sent to it; `event`: its harness said a turn ended (or a
 /// follow-up of such an event is pending).
 pub(super) fn due_now(due: bool, event: bool) -> bool {
-    let _ = event;
-    due
+    due || event
 }
 
 /// Pure: the follow-up count after one read, or `None` when nothing follows.
 /// `event`: the read was made for an event or a follow-up; `open`: it still saw
 /// the newest turn open; `attempts`: follow-ups already made.
 pub(super) fn follow_after(event: bool, open: bool, attempts: u8) -> Option<u8> {
-    let _ = (event, open, attempts);
-    None
+    (event && open && attempts < FOLLOW_UPS).then_some(attempts.saturating_add(1))
 }
 
 /// Pure: does a read of this owner's child book a pause (a settled child is
@@ -31,8 +29,7 @@ pub(super) fn follow_after(event: bool, open: bool, attempts: u8) -> Option<u8> 
 /// Before, only owners without events booked, so the full pass re-read every
 /// settled OpenCode child every five minutes.
 pub(super) fn books_reads(polled: bool, event_feed: bool, controlled: bool) -> bool {
-    let _ = (event_feed, controlled);
-    polled
+    polled || (event_feed && !controlled)
 }
 
 #[cfg(test)]
