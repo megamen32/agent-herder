@@ -377,7 +377,9 @@ def ask():
     send({"type":"control_request","request_id":"q","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","tool_use_id":"toolu_q","input":{"questions":q}}})
     open("asked","w").close()
     time.sleep(60)
-if text.startswith("Your turn was cut off"): send({"type":"result","subtype":"success","is_error":False,"result":"","modelUsage":{},"origin":{"kind":"task-notification"}}); time.sleep(.3)
+if text.startswith("Your turn was cut off"):
+    send({"type":"result","subtype":"success","is_error":False,"result":"","modelUsage":{},"origin":{"kind":"task-notification"}}); time.sleep(.3)
+    if os.path.exists("hold-resume"): wait("second-release")
 if text=="works": open("begun","w").close(); wait("release")
 if text=="asks": ask()
 if text=="asks later": open("begun","w").close(); wait("release"); ask()
@@ -472,4 +474,112 @@ fn a_cut_turn_goes_on_without_being_asked_about() {
         }
         assert_eq!(status, "idle", "owned {owned}");
     }
+}
+
+/// Kills the helper and the CLI of the turn recorded in this session row:
+/// the CLI's own process group and, through its parent, the helper's group.
+fn kill_turn(file: &Path) -> u64 {
+    let row: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    let cli = row["process"]["pid"].as_u64().unwrap() as i32;
+    let out = Command::new("ps")
+        .args(["-o", "ppid=", "-p", &cli.to_string()])
+        .output()
+        .unwrap();
+    let helper: i32 = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .unwrap();
+    for group in [helper, cli] {
+        Command::new("/bin/kill")
+            .args(["-s", "TERM", &format!("-{group}")])
+            .output()
+            .unwrap();
+    }
+    cli as u64
+}
+
+/// A kill under a living runner must not leave the turn unknown: the runner
+/// follows the turn it started itself, resumes the dead one once, and a turn
+/// killed a second time after its one resume ends failed, not restarted.
+#[test]
+fn a_killed_turn_is_resumed_once_under_a_living_runner() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("claude"), OWNED_CLI).unwrap();
+    fs::set_permissions(root.join("claude"), fs::Permissions::from_mode(0o700)).unwrap();
+    let mut rpc = owned_runner(root);
+    let create = json!({"options":{"name":"test","cwd":root,"model":"opus"}});
+    let key = json!({"id":rpc("createSession", create)["id"]});
+    let id = key["id"].as_str().unwrap().to_owned();
+    let file = root.join("herder-workers").join(&id).join("session");
+    let row = || serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap();
+    let calls = || fs::read_to_string(root.join("calls")).unwrap_or_default();
+    let mut send = |input: &str| {
+        assert_eq!(
+            rpc("sendMessage", json!({"id":key["id"],"options":{"message":"works","inputId":input}}))["ok"],
+            true
+        );
+    };
+    let begun = || {
+        for _ in 0..500 {
+            if root.join("begun").exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("the CLI never began the turn");
+    };
+    // The turn is killed while the runner stays alive and nobody asks about
+    // the session: only the runner's own following can bring it back.
+    send("once");
+    begun();
+    let first_cli = kill_turn(&file);
+    let mut ended = Value::Null;
+    for _ in 0..2000 {
+        ended = row();
+        if ended["info"]["status"] != "running" {
+            break;
+        }
+        assert!(
+            calls().matches("--resume").count() <= 1,
+            "the dead turn was resumed more than once: {}",
+            calls()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(ended["info"]["status"], "idle");
+    assert_eq!(ended["messages"].as_array().unwrap().last().unwrap()["text"], "done");
+    assert_eq!(calls().matches("--resume").count(), 1, "{}", calls());
+    // The same turn killed a second time, after its one resume, ends failed.
+    fs::write(root.join("hold-resume"), "").unwrap();
+    fs::remove_file(root.join("begun")).unwrap();
+    send("twice");
+    begun();
+    assert_ne!(kill_turn(&file), first_cli, "a fresh turn must run its own CLI");
+    let deadline = std::time::Instant::now() + Duration::from_secs(40);
+    loop {
+        let resumed = row();
+        let pid = resumed["process"]["pid"].as_u64().unwrap_or(0);
+        if calls().matches("--resume").count() == 2 && pid != first_cli {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the runner never resumed the killed turn");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    kill_turn(&file);
+    let mut status = Value::Null;
+    for _ in 0..2000 {
+        status = row()["info"]["status"].clone();
+        if status != "running" {
+            break;
+        }
+        assert!(
+            calls().matches("--resume").count() <= 2,
+            "the resumed turn was restarted after the second kill: {}",
+            calls()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(status, "failed");
+    assert_eq!(calls().matches("--resume").count(), 2, "{}", calls());
 }
