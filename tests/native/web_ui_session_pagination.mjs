@@ -56,7 +56,7 @@ const origin = 'http://bezharness-fixture.test';
    phase=1;await pagination.evaluate(()=>window.emitPaginationEvent());
    await pagination.locator('.session-row').filter({hasText:'Updated first row'}).waitFor();
    assert.ok(reads.some(row=>row.phase===1&&row.cursor===null),'single-page event refresh still fetches current list');
-   if(!await older.count())await pagination.getByRole('button',{name:/Догрузить ещё с сервера/}).click();
+   if(!await older.count())await pagination.getByRole('button',{name:/Показать ещё · осталось/}).click();
    await older.waitFor();await older.click();
    await pagination.locator('.chat-header').getByRole('heading',{name:rows[firstSize+4].title}).waitFor();
    const before=await pagination.locator('.session-row').count(),beforeReads=reads.length;phase=2;
@@ -71,7 +71,7 @@ const origin = 'http://bezharness-fixture.test';
    assert.deepEqual(refreshReads.map(row=>[row.cursor,row.limit]),firstSize===100?[[null,105],['100',5]]:[[null,100],['40',60]],'fresh first page uses current row count and follows numeric byte-capped pages');
    if(firstSize===100){
     const skipped=pagination.locator('.session-row').filter({hasText:rows[105].title});await skipped.waitFor();
-    await pagination.getByRole('button',{name:/Догрузить ещё с сервера/}).click();
+    await pagination.getByRole('button',{name:/Показать ещё · осталось/}).click();
     await pagination.locator('.session-row').filter({hasText:rows[109].title}).waitFor();
     assert.equal(reads.at(-1).cursor,'105','append uses refreshed cursor');
    }
@@ -85,8 +85,7 @@ const origin = 'http://bezharness-fixture.test';
    if(firstSize===100){
     phase=4;const held=new Promise(resolve=>holdPage=resolve);
     await pagination.evaluate(()=>window.emitPaginationEvent());await held;
-    await pagination.getByRole('button',{name:/Фильтры/}).click();
-    await pagination.locator('.session-settings').getByRole('textbox',{name:'Поиск'}).fill('Filtered');
+    await pagination.getByRole('searchbox',{name:'Найти чат'}).fill('Filtered');
     await pagination.locator('.session-row').filter({hasText:'Filtered new query'}).waitFor();
     const summaryButtons=await pagination.locator('.chat-filter-summary button').evaluateAll(buttons=>buttons.map(button=>{
       const style=getComputedStyle(button), rect=button.getBoundingClientRect();

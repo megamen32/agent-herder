@@ -61,8 +61,8 @@ try {
     await drawnPage.getByRole('heading',{name:'Статистика',exact:true}).waitFor({timeout:10000});
     assert.equal(await card('Чаты'),String(counted.deep.sessions));
     assert.equal(await card('Изменения файлов'),String(counted.sample.pathWriteEvents));
-    assert.deepEqual(await drawnPage.locator('.model-bars .ranked-row b').allInnerTexts(),counted.deep.models.map(model=>model.name));
-    assert.equal(await drawnPage.locator('.statistics-warning').count(),0,'whole sources give no warning');
+    assert.deepEqual(await drawnPage.locator('.model-bars .ranked-row b').allInnerTexts(),['GPT Luna','GLM 5.4','GPT Astra'],'model names as people read them, as on the settings page');
+    assert.equal(await drawnPage.locator('.page-statistics .notice.bad').count(),0,'whole sources give no warning');
     await drawnPage.getByRole('button',{name:'ZCode',exact:true}).click();
     assert.equal(await card('Чаты'),'1');
     await drawnPage.getByRole('button',{name:'Обновить',exact:true}).click();
@@ -111,7 +111,7 @@ try {
     });
     await jobsPage.goto(origin+'/?page=jobs');
     await jobsPage.getByText('initial refresh',{exact:true}).first().waitFor();
-    const refresh=jobsPage.getByRole('button',{name:'Обновить фоновые задачи'});
+    const refresh=jobsPage.getByRole('button',{name:'Обновить расписание и задачи'});
     const oldRead=jobsPage.waitForRequest(req=>new URL(req.url()).pathname==='/api/jobs',{timeout:10000});
     await Promise.all([refresh.click(),oldRead]);
     await jobsPage.evaluate(()=>window.emitFixtureJobs());
@@ -122,16 +122,16 @@ try {
     const visible={old:await jobsPage.getByText('old refresh',{exact:true}).count(),current:await jobsPage.getByText('new refresh',{exact:true}).count()};
     const firstA=jobsPage.waitForRequest(req=>req.method()==='POST'&&new URL(req.url()).pathname==='/api/jobs/job-a/cancel',{timeout:10000});
     const firstB=jobsPage.waitForRequest(req=>req.method()==='POST'&&new URL(req.url()).pathname==='/api/jobs/job-b/cancel',{timeout:10000});
-    await Promise.all([jobsPage.locator('.jobs-list').evaluate(list=>{const buttons=list.querySelectorAll('button.btn.danger');buttons[0].click();buttons[0].click();buttons[1].click();}),firstA,firstB]);
+    await Promise.all([jobsPage.locator('.jobs-list').evaluate(list=>{const buttons=list.querySelectorAll('button.btn.stop');buttons[0].click();buttons[0].click();buttons[1].click();}),firstA,firstB]);
     releaseCancels();
-    await jobsPage.waitForFunction(()=>[...document.querySelectorAll('.jobs-list button.danger-button')].every(button=>!button.disabled));
+    await jobsPage.waitForFunction(()=>[...document.querySelectorAll('.jobs-list button.stop')].every(button=>!button.disabled));
     await jobsPage.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
     assert.deepEqual({visible,cancels},{visible:{old:0,current:2},cancels:[{id:'job-a',body:{}},{id:'job-b',body:{}}]},'newest job refresh and exact per-job cancel admission');
     console.log('jobs fixture: newer poll retained, duplicate A suppressed, unrelated B admitted');
     const failed=[];
     const warnings=()=>jobsPage.locator('.background-jobs-panel .statistics-warning').allTextContents().then(lines=>lines.join(' '));
     const settle=async()=>{
-      await jobsPage.waitForFunction(()=>[...document.querySelectorAll('.jobs-list button.btn.danger')].every(button=>!button.disabled));
+      await jobsPage.waitForFunction(()=>[...document.querySelectorAll('.jobs-list button.btn.stop')].every(button=>!button.disabled));
       await jobsPage.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
     };
     for(const [mode,id] of [['http','job-a'],['network','job-b']]){
@@ -150,7 +150,7 @@ try {
     const parallelStart=cancels.length,parallelReads=reads;
     const parallelA=jobsPage.waitForRequest(req=>req.method()==='POST'&&new URL(req.url()).pathname==='/api/jobs/job-a/cancel',{timeout:10000});
     const parallelB=jobsPage.waitForRequest(req=>req.method()==='POST'&&new URL(req.url()).pathname==='/api/jobs/job-b/cancel',{timeout:10000});
-    await Promise.all([jobsPage.locator('.jobs-list').evaluate(list=>{const buttons=list.querySelectorAll('button.btn.danger');buttons[0].click();buttons[0].click();buttons[1].click();}),parallelA,parallelB]);
+    await Promise.all([jobsPage.locator('.jobs-list').evaluate(list=>{const buttons=list.querySelectorAll('button.btn.stop');buttons[0].click();buttons[0].click();buttons[1].click();}),parallelA,parallelB]);
     releaseParallelFailures();await settle();
     const both=await warnings();
     const observed={a:both.includes('job-a')&&both.includes('parallel A refusal'),b:both.includes('job-b'),posts:cancels.slice(parallelStart).map(item=>item.id).sort(),reloads:reads-parallelReads};
@@ -169,7 +169,7 @@ try {
     const repeatStart=cancels.length,repeatReads=reads;
     const againA=jobsPage.waitForRequest(req=>req.method()==='POST'&&new URL(req.url()).pathname==='/api/jobs/job-a/cancel',{timeout:10000});
     const againB=jobsPage.waitForRequest(req=>req.method()==='POST'&&new URL(req.url()).pathname==='/api/jobs/job-b/cancel',{timeout:10000});
-    await Promise.all([jobsPage.locator('.jobs-list').evaluate(list=>{const buttons=list.querySelectorAll('button.btn.danger');buttons[0].click();buttons[1].click();}),againA,againB]);await settle();
+    await Promise.all([jobsPage.locator('.jobs-list').evaluate(list=>{const buttons=list.querySelectorAll('button.btn.stop');buttons[0].click();buttons[1].click();}),againA,againB]);await settle();
     const activeWarnings=await warnings();
     const pending={a:activeWarnings.includes('job-a'),b:activeWarnings.includes('job-b'),prefixed:activeWarnings.includes('Не удалось обновить задачи:'),posts:cancels.slice(repeatStart).map(item=>item.id).sort(),reloads:reads-repeatReads};
     rows[0].state='completed';
@@ -264,7 +264,7 @@ try {
         const late=page.waitForResponse(res=>new URL(res.url()).pathname==='/api/scheduled-tasks');releaseOld();await late;await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
         more.push({mode,state:await card.locator('.state').textContent(),cancel:await button.count(),posts,reads});
       }else if(mode==='same-tick'){
-        await page.locator('.scheduled-tasks-list').evaluate(list=>{const buttons=list.querySelectorAll('button.danger-button');buttons[0].click();buttons[0].click();buttons[1].click();});
+        await page.locator('.scheduled-tasks-list').evaluate(list=>{const buttons=list.querySelectorAll('button.btn.stop');buttons[0].click();buttons[0].click();buttons[1].click();});
         await page.waitForTimeout(100);const admitted=posts.slice();releaseB();await page.waitForTimeout(150);
         more.push({mode,admitted,aEnabled:await card.locator('.scheduled-task-actions button').isEnabled().catch(()=>false),posts:posts.slice()});releaseA();await settle();
       }else{
@@ -310,7 +310,7 @@ try {
         return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
       });
       await page.goto(origin+'/?page=jobs');const refresh=page.getByRole('button',{name:'Обновить расписание'});await refresh.waitFor();
-      const settled=()=>page.waitForFunction(()=>{const button=document.querySelector('button[aria-label="Обновить расписание"]');return button&&!button.disabled;});
+      const settled=()=>page.waitForFunction(()=>{const button=document.querySelector('button[aria-label="Обновить расписание и задачи"]');return button&&!button.disabled;});
       const snapshot=async()=>({empty:await page.getByText('Нет задач, которые запустятся сами.',{exact:true}).count(),row:await page.locator('.scheduled-task-card').filter({hasText:task.id}).count(),error:(await page.locator('.scheduled-tasks-error').allTextContents()).join(''),partial:await page.getByText(/Не удалось получить часть расписания/).count()});
       await settled();const snapshots=[await snapshot()];
       if(mode==='malformed-after-row')for(let n=0;n<2;n++){const response=page.waitForResponse(res=>new URL(res.url()).pathname==='/api/scheduled-tasks');await refresh.click();await response;await settled();snapshots.push(await snapshot());}
