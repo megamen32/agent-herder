@@ -8,6 +8,17 @@ export type CommonProjectRules = Pick<ProjectLaunchRoute, "harnesses" | "models"
 export type WorkerModelsProject = { parallel?: number; [key: string]: unknown };
 export type WorkerModelsSettings = { parallel?: number; projects?: Record<string, WorkerModelsProject> };
 
+export function resetProjectRules(route: ProjectLaunchRoute, common: CommonProjectRules): ProjectLaunchRoute {
+  return {
+    ...route,
+    harnesses: [...common.harnesses],
+    models: common.models ? { ...common.models } : undefined,
+    allowedModels: common.allowedModels ? [...common.allowedModels] : undefined,
+    deniedModels: common.deniedModels ? [...common.deniedModels] : undefined,
+    fallbackModels: common.fallbackModels ? Object.fromEntries(Object.entries(common.fallbackModels).map(([key, models]) => [key, [...models]])) : undefined,
+  };
+}
+
 export function projectParallelValue(settings: WorkerModelsSettings | undefined, project: string): number {
   return settings?.projects?.[project]?.parallel ?? settings?.parallel ?? 5;
 }

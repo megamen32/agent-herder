@@ -39,8 +39,8 @@ import {
   type ModelVerdict,
 } from "./model-status.js";
 import { machineName } from "./fleet/machine-labels.js";
-import { ProjectModelPriorities, chatCountLabel, projectHasOwnRules, projectParallelValue, updateProjectParallel, useProjectParallelSettings, type CommonProjectRules } from "./project-model-priorities.js";
-export { chatCountLabel, projectHasOwnRules, projectParallelValue, updateProjectParallel, type CommonProjectRules } from "./project-model-priorities.js";
+import { ProjectModelPriorities, chatCountLabel, projectHasOwnRules, projectParallelValue, resetProjectRules, updateProjectParallel, useProjectParallelSettings, type CommonProjectRules } from "./project-model-priorities.js";
+export { chatCountLabel, projectHasOwnRules, projectParallelValue, resetProjectRules, updateProjectParallel, type CommonProjectRules } from "./project-model-priorities.js";
 export { BLOCKED_MODEL_ACTION, hasRestrictedProviderToken } from "./model-status.js";
 export { RESTRICTED_PROJECT_ROOTS } from "./model-status.js";
 /**
@@ -893,6 +893,7 @@ export function ProjectModelPolicyEditor({
 }: {
   project: string;
   route: ProjectLaunchRoute;
+  commonRoute: CommonProjectRules;
   policy: LaunchPolicy;
   runtimes: LaunchRuntimeOption[];
   modelOptions: Record<string, string[]>;
@@ -1048,7 +1049,6 @@ export function ProjectModelPolicyEditor({
 export function ProjectRoutesEditor({
   project,
   route,
-  commonRoute,
   policy,
   runtimes,
   modelOptions,
@@ -1068,12 +1068,12 @@ export function ProjectRoutesEditor({
   parallel,
   parallelSaving,
   hasOwnParallel,
+  commonRoute,
   onReset,
   onRemove,
 }: {
   project: string;
   route: ProjectLaunchRoute;
-  commonRoute: CommonProjectRules;
   policy: LaunchPolicy;
   runtimes: LaunchRuntimeOption[];
   modelOptions: Record<string, string[]>;
@@ -1098,6 +1098,7 @@ export function ProjectRoutesEditor({
   parallel: number;
   parallelSaving?: boolean;
   hasOwnParallel?: boolean;
+  commonRoute: CommonProjectRules;
   onReset: () => void;
   onRemove: () => void;
 }) {
@@ -1237,7 +1238,7 @@ export function ProjectRoutesEditor({
           <small className="projects-help">Через запятую. Карточка приходит с таким идентификатором, а не с путём к папке.</small>
         </div>
       </fieldset>
-      <ProjectModelPolicyEditor project={project} route={route} policy={policy} runtimes={runtimes}
+      <ProjectModelPolicyEditor project={project} route={route} commonRoute={commonRoute} policy={policy} runtimes={runtimes}
         modelOptions={modelOptions} checks={checks} leafVerdicts={leafVerdicts} disabled={disabled} onChange={onChange} />
     </div>}
   </details>;
@@ -1486,7 +1487,7 @@ export function ProjectsSettings({ onOpenLaunchSettings }: { onOpenLaunchSetting
         hasOwnParallel={workerParallel.hasOwn(project)}
         onParallelChange={(value) => workerParallel.update(project, value)}
         onReset={() => {
-          setRoutes({ ...(policy.projectRoutes ?? {}), [project]: { ...commonRoute, aliases: route.aliases } });
+          setRoutes({ ...(policy.projectRoutes ?? {}), [project]: resetProjectRules(route, commonRoute) });
           workerParallel.reset(project);
         }}
         onRemove={() => {

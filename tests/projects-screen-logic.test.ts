@@ -9,6 +9,7 @@ import {
   projectName,
   projectHasOwnRules,
   projectParallelValue,
+  resetProjectRules,
   updateProjectParallel,
   sortProjectEntries,
   type FleetHostFact,
@@ -175,5 +176,15 @@ describe("project parallel decisions", () => {
   it("updates only the selected project's parallel value", () => {
     const before = { parallel: 5, projects: { "/a": { parallel: 2, sizes: {} }, "/b": { sizes: {} } } };
     expect(updateProjectParallel(before, "/a", 4)).toEqual({ parallel: 5, projects: { "/a": { parallel: 4, sizes: {} }, "/b": { sizes: {} } } });
+  });
+});
+
+
+describe("project rule reset", () => {
+  it("keeps identity fields while restoring the common rules", () => {
+    const route = { harnesses: ["zcode"], profileId: "keep-me", aliases: ["card"], allowedModels: ["old"] };
+    expect(resetProjectRules(route, { harnesses: ["opencode"], models: { opencode: "common/model" }, allowedModels: [], deniedModels: [], fallbackModels: {} })).toEqual({
+      harnesses: ["opencode"], models: { opencode: "common/model" }, allowedModels: [], deniedModels: [], fallbackModels: {}, profileId: "keep-me", aliases: ["card"],
+    });
   });
 });
