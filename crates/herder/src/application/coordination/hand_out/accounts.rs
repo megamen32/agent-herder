@@ -94,15 +94,27 @@ impl Slots {
         Ok(slots)
     }
 
-    pub(in crate::application::coordination) fn first(&self, route: &[Place]) -> Option<usize> {
-        route.iter().position(|place| {
-            !place.members.is_empty()
-                || keys(&self.limits, place.model.as_deref())
-                    .all(|id| self.left.get(id) != Some(&0))
-        })
+    /// The places whose account has room, in their order. Members of the mail have
+    /// no account, but may all be busy, so models of full accounts alone hold the item back.
+    pub(in crate::application::coordination) fn fitting(&self, route: Vec<Place>) -> Option<Vec<Place>> {
+        let modelled = |route: &[Place]| route.iter().any(|place| place.members.is_empty());
+        let had = modelled(&route);
+        let left: Vec<Place> = route
+            .into_iter()
+            .filter(|place| {
+                keys(&self.limits, place.model.as_deref()).all(|id| self.left.get(id) != Some(&0))
+            })
+            .collect();
+        (!left.is_empty() && (modelled(&left) || !had)).then_some(left)
     }
 
-    pub(super) fn charge(&mut self, model: Option<&str>) {
+    /// A start takes a slot of the first model it can reach, also behind members of the mail.
+    pub(super) fn take(&mut self, route: &[Place]) {
+        let first = route.iter().find(|place| place.members.is_empty());
+        self.charge(first.and_then(|place| place.model.as_deref()));
+    }
+
+    fn charge(&mut self, model: Option<&str>) {
         for id in keys(&self.limits, model) {
             if let Some(n) = self.left.get_mut(id) {
                 *n = n.saturating_sub(1);
@@ -133,21 +145,27 @@ mod tests {
         for (_, model) in current(std::iter::once(&run)).into_values() {
             slots.charge(model);
         }
-        for (models, first) in [
+        for (route, wanted) in [
             (vec!["p/a", "p/b"], None),
-            (vec!["p/a", "q/c"], Some(1)),
-            (vec!["p-herder-side/a"], Some(0)),
-            (vec!["unknown"], Some(0)),
+            (vec!["p/a", "q/c"], Some(vec!["q/c"])),
+            (vec!["q/c", "p/a", "unknown"], Some(vec!["q/c", "unknown"])),
+            (vec!["p-herder-side/a"], Some(vec!["p-herder-side/a"])),
+            (vec!["unknown"], Some(vec!["unknown"])),
+            (vec!["@dot"], Some(vec!["@dot"])),
+            (vec!["@dot", "p/a"], None),
+            (vec!["@dot", "p/a", "q/c"], Some(vec!["@dot", "q/c"])),
         ] {
-            let route: Vec<_> = models
-                .into_iter()
-                .map(|m| Place {
-                    instance: "fixture".into(),
-                    model: Some(m.into()),
-                    members: vec![],
-                })
-                .collect();
-            assert_eq!(slots.first(&route), first);
+            assert_eq!(slots.fitting(places(&route)), wanted.map(|w| places(&w)), "{route:?}");
         }
+        slots.take(&places(&["@dot", "q/c"]));
+        assert_eq!(slots.fitting(places(&["@dot", "q/c"])), None);
+    }
+
+    fn places(names: &[&str]) -> Vec<Place> {
+        let place = |name: &&str| match name.strip_prefix('@') {
+            Some(member) => Place { instance: String::new(), model: None, members: vec![member.into()] },
+            None => Place { instance: "fixture".into(), model: Some((*name).into()), members: vec![] },
+        };
+        names.iter().map(place).collect()
     }
 }

@@ -171,27 +171,42 @@ function AddName({ label, taken, create }: { label: string; taken: object; creat
   </div>;
 }
 
+/** One row per subscription, called by what the owner sees elsewhere: the family of its models and the account's own name. */
+export function accountRows(limits: Record<string, Limit>, limited: string[]): { id: string; title: string; account?: Account }[] {
+  const seen = new Map<string, { account?: Account; families: Set<string>; aliases: Set<string> }>();
+  for (const id of limited) seen.set(id, { families: new Set(), aliases: new Set() });
+  for (const [key, limit] of Object.entries(limits)) {
+    const [alias, name] = key.includes("/") ? [key.slice(0, key.indexOf("/")), key.slice(key.indexOf("/") + 1)] : ["", key];
+    for (const [id, account] of Object.entries(limit.accounts ?? {})) {
+      const row = seen.get(id) ?? { families: new Set<string>(), aliases: new Set<string>() };
+      row.account = account;
+      if (name) row.families.add(name.split(" ")[0]);
+      if (alias) row.aliases.add(alias);
+      seen.set(id, row);
+    }
+  }
+  return Array.from(seen, ([id, { account, families, aliases }]) =>
+    ({ id, account, title: [...families, ...aliases].join(" ") || id }))
+    .sort((a, b) => a.title.localeCompare(b.title));
+}
+
 export function Editor(props: Props) {
   const { models, change, knownProjects = {} } = props;
   const { projects, places } = models;
   const all = { ...knownProjects, ...projects };
-  const accounts = new Map<string, Account | undefined>();
-  for (const limit of Object.values(props.limits)) {
-    for (const [id, account] of Object.entries(limit.accounts ?? {})) accounts.set(id, account);
-  }
-  for (const id of Object.keys(models.accountParallel ?? {})) if (!accounts.has(id)) accounts.set(id, undefined);
+  const accounts = accountRows(props.limits, Object.keys(models.accountParallel ?? {}));
   return <>
     <Cards {...props} />
-    {accounts.size > 0 && <section className="card">
+    {accounts.length > 0 && <section className="card">
       <h3>Аккаунты</h3>
-      {Array.from(accounts, ([id, account]) => {
+      {accounts.map(({ id, title, account }) => {
         const plan = account?.name || models.accountPlans?.[id];
         return <div key={id} className="worker-line">
-          <strong>{id}</strong>
+          <strong>{title}</strong>
           {plan && <span>Тариф: {plan}</span>}
           {account?.weekLeft != null && <span>Осталось {Math.round(account.weekLeft)} % на неделю</span>}
           <label>Одновременно дел <input type="number" min="1" step="1" placeholder="Без ограничения"
-            aria-label={`Одновременно дел: ${id}`} defaultValue={models.accountParallel?.[id] ?? ""}
+            aria-label={`Одновременно дел: ${title}`} defaultValue={models.accountParallel?.[id] ?? ""}
             onChange={event => {
               const input = event.target;
               if (!input.validity.valid) return;

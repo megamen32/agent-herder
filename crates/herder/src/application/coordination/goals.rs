@@ -170,7 +170,7 @@ fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerMod
             let exists = folder.is_some_and(|path| std::path::Path::new(path).is_dir());
             if let Some(reason) = hand_out::reason(enabled, folder, exists, !route.is_empty()) {
                 value["notStarted"] = json!(reason);
-            } else if slots.first(&route).is_none() {
+            } else if slots.fitting(route).is_none() {
                 value["notStarted"] = json!("All accounts on this route are at their parallel limit. Waiting for a slot.");
             }
         }

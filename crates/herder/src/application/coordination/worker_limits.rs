@@ -368,10 +368,59 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
 }
 
 pub(super) fn for_start(store: &ChannelStore, models: WorkerModels, now: i64) -> (WorkerModels, Value) {
-    let file = store.root().join(CACHE);
+    let root = store.root().to_owned();
+    let file = root.join(CACHE);
     let mut cached = inputs::load(&file);
     let limits = cached["limits"].take();
+    // The start never waits for the network: what is read now serves the next one.
+    if needs_limits(&models) && !inputs::fresh(&file, TTL) {
+        let draft = models.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                snapshot(&root, &draft).await;
+            });
+        } else {
+            let _ = std::thread::Builder::new().spawn(move || {
+                if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    runtime.block_on(snapshot(&root, &draft));
+                }
+            });
+        }
+    }
     // Account identities outlive the quota measurements used to rank peers.
     let models = if inputs::fresh(&file, 900) { ranked(models, &limits, now) } else { models };
     (models, limits)
+}
+
+/// Models on one level are ordered by their limits, and a number per account needs to know the accounts.
+fn needs_limits(models: &WorkerModels) -> bool {
+    let grouped = || std::iter::once(&models.sizes)
+        .chain(models.projects.values().map(|p| &p.sizes))
+        .flat_map(|sizes| sizes.values())
+        .flatten()
+        .any(|level| matches!(level, super::worker_models::Level::Together(_)));
+    !models.places.is_empty() && (!models.account_parallel.is_empty() || grouped())
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+
+    #[test]
+    fn limits_are_kept_fresh_for_levels_and_for_numbers_per_account() {
+        let place = json!({"A":{"instance":"oc","model":"p/a"}});
+        for (settings, wanted) in [
+            (json!({"places":place,"sizes":{"S":["A"]}}), false),
+            (json!({"places":place,"sizes":{"S":[["A","B"]]}}), true),
+            (json!({"places":place,"sizes":{"S":["A"]},"projects":{"p":{"sizes":{"M":[["A","B"]]}}}}), true),
+            (json!({"places":place,"sizes":{"S":["A"]},"accountParallel":{"x":1}}), true),
+            (json!({"sizes":{"S":[["A","B"]]},"accountParallel":{"x":1}}), false),
+        ] {
+            let models: WorkerModels = serde_json::from_value(settings.clone()).unwrap();
+            assert_eq!(needs_limits(&models), wanted, "{settings}");
+        }
+    }
 }

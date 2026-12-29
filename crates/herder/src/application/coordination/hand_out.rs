@@ -99,12 +99,11 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
     let fitting = lessons::fitting(topic, channel, common);
     let start = |(_, task): (&String, &Task)| {
         let names = worker_models::for_item(models, topic, task.size?);
-        let mut route = worker_models::project_route(models, topic, &names);
+        let route = worker_models::project_route(models, topic, &names);
         if route.is_empty() { return None; }
         let folder = resolve(models, topic, task)?;
-        let first = slots.first(&route)?;
-        route.drain(..first);
-        slots.charge(route[0].model.as_deref());
+        let route = slots.fitting(route)?;
+        slots.take(&route);
         Some(Start {
             topic: topic.to_owned(),
             id: task.id.clone(),
