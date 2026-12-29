@@ -99,7 +99,7 @@ impl Stand {
         drop(guard);
         let instance = InstanceRef { node: NodeRef("node".into()), instance_id: "chatgpt-1".into() };
         let policy = OwnerPolicy { existing_sessions: Vec::new(), principal: PrincipalId("alice".into()),
-            harness: "chatgpt".into(), instance: instance.clone(), generation: "generation".into(), db, gate };
+            harness: "chatgpt".into(), instance: instance.clone(), generation: "generation".into(), db, gate, semantic_profile: None };
         let authority = ScopedAuthority::new(policy.db.clone(), policy.gate.clone(), policy.generation.clone()).unwrap();
         let grants = [Grant { principal: PrincipalId("alice".into()), action: Action::Write,
             resource: PrivateResource::Resource(format!("instance:{}", serde_json::to_string(&instance).unwrap())) }];
