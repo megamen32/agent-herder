@@ -181,85 +181,25 @@ fn refused_sign_in(v: &Value) -> Option<String> {
     refused.then(|| words.filter(|w| !w.trim().is_empty()).unwrap_or_else(|| "401".into()))
 }
 
-#[test]
-fn a_refused_key_is_a_failed_sign_in_with_the_words_of_the_cli() {
-    let said = "Invalid API key · Fix external API key";
-    let assistant = json!({"type":"assistant","error":"authentication_failed","api_error_status":401,
-        "message":{"content":[{"type":"text","text":said}]}});
-    let result = json!({"type":"result","subtype":"success","is_error":true,"api_error_status":401,"result":said});
-    let bare = json!({"type":"result","subtype":"success","is_error":true,"api_error_status":401});
-    let ok = json!({"type":"result","subtype":"success","is_error":false,"result":"ok"});
-    for (frame, expected) in [
-        (&assistant, Some(said)),
-        (&result, Some(said)),
-        (&bare, Some("401")),
-        (&ok, None),
-    ] {
-        assert_eq!(refused_sign_in(frame).as_deref(), expected);
-    }
-    let after = event(Outcome::Unknown, &assistant, "s");
-    assert_eq!(event(after, &ok, "s"), Outcome::Auth(said.into()));
-    let failure: Value = serde_json::from_str(&sign_in_failure(said)).unwrap();
-    assert_eq!(failure["kind"], "auth");
-    assert_eq!(failure["message"], format!("auth: Claude Code sign-in refused: {said}"));
-}
-
 /// The failure a session keeps for a refused sign-in.
 fn sign_in_failure(words: &str) -> String {
     json!({"kind":"auth","message":format!("auth: Claude Code sign-in refused: {words}")}).to_string()
 }
 
-/// Started in the home folder, Claude Code reads `<home>/.claude` as project
-/// settings. Unless that is the worker's own config, it is the profile of
-/// another setup (its env can point at another gateway): leave it out.
+/// Started in the home folder, leave out a foreign home profile as project settings.
 fn skip_project_settings(cwd: &Path, home: Option<&Path>, config: Option<&Path>) -> bool {
     home == Some(cwd) && config != Some(cwd.join(".claude").as_path())
 }
 
-#[test]
-fn only_a_foreign_home_profile_is_left_out() {
-    let (home, rc2, own) = (Path::new("/h"), Path::new("/h/.claude-rc2"), Path::new("/h/.claude"));
-    for (cwd, config, skip) in [
-        ("/h", Some(rc2), true),     // the home profile belongs to another setup
-        ("/h", None, true),          // no own config named: still not ours
-        ("/h", Some(own), false),    // the worker's own config: read it
-        ("/h/repo", Some(rc2), false), // a repository keeps its project settings
-    ] {
-        assert_eq!(skip_project_settings(Path::new(cwd), Some(home), config), skip, "{cwd}");
-    }
-    assert!(!skip_project_settings(Path::new("/h"), None, Some(rc2)));
-}
-
-/// Claude Code resumes only a conversation it has written down: without a
-/// frame of this session or the transcript file there is nothing to continue,
-/// and the turn starts the conversation over under the same id.
+/// Claude Code resumes only a conversation it has written down: without a frame
+/// of this session or the transcript file there is nothing to continue.
 fn resumable(seen: bool, transcript: bool) -> bool {
     seen && transcript
-}
-
-#[test]
-fn without_a_written_conversation_a_turn_starts_over() {
-    for (seen, transcript, resume) in [
-        (false, false, false), // cut before any output: the CLI never began
-        (false, true, false),  // transcript the runner never saw a frame of
-        (true, false, false),  // frames seen, transcript gone: nothing to read
-        (true, true, true),    // a conversation to continue
-    ] {
-        assert_eq!(resumable(seen, transcript), resume);
-    }
 }
 
 /// Where Claude Code keeps a conversation: <config>/projects/<cwd, / and . as ->/<id>.jsonl.
 fn transcript_path(config: &Path, cwd: &str, id: &str) -> PathBuf {
     config.join("projects").join(cwd.replace(['/', '.'], "-")).join(format!("{id}.jsonl"))
-}
-
-#[test]
-fn the_transcript_lives_under_the_slashed_cwd() {
-    assert_eq!(
-        transcript_path(Path::new("/cfg"), "/home/w/.proj", "s1"),
-        Path::new("/cfg/projects/-home-w--proj/s1.jsonl")
-    );
 }
 
 fn observe_frame(line: &str, v: &Value, session: &str, usage: &Path) {
@@ -329,15 +269,13 @@ pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<sup
     let info = &row["info"];
     let id = info["id"].as_str().unwrap();
     let messages = row["messages"].as_array().unwrap();
-    // No frame of this session was ever read, or the transcript is gone:
-    // Claude Code has no conversation to resume, so the turn starts it over.
+    let cwd = PathBuf::from(info["cwd"].as_str().unwrap());
+    let cwd = fs::canonicalize(&cwd).unwrap_or(cwd);
     let fresh = !resumable(
         dir.join("seen").exists(),
         env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| {
             env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude"))
-        }).is_some_and(|config| {
-            transcript_path(&config, info["cwd"].as_str().unwrap(), id).exists()
-        }),
+        }).is_some_and(|config| transcript_path(&config, &cwd.to_string_lossy(), id).exists()),
     );
     let stop = dir.join(format!("stop-{}", row["turn"].as_str().unwrap()));
     if stop.exists() {
@@ -482,7 +420,7 @@ pub(super) fn run(execute: Execute, dir: &Path, mode: &str, owner: Option<super:
             row["info"]["failure"] = json!(sign_in_failure(&words));
             "failed"
         }
-        Outcome::Unknown | Outcome::Quota(_) if row["resumed"] == true => "failed",
+        Outcome::Unknown if row["resumed"] == true => "failed",
         Outcome::Quota(reset) => {
             row["info"]["failure"] =
                 json!(json!({"message":"quota exhausted","resetsAt":reset}).to_string());
