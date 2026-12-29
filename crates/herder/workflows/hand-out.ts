@@ -112,6 +112,18 @@ async function followChecks(answer: any, prompt: string, run: (text: string) => 
   }
 }
 
+// Pure: the nonce of a letter to a member, at most 128 bytes for any item id. The mailbox
+// keeps nonces per writer, so the writer is not in it. A long or non-ASCII id keeps an
+// ASCII start and a hash of the whole id, so two ids with one start differ.
+export function letterNonce(id: string, givenMs: number, suffix: string): string {
+  const tail = `-${givenMs}${suffix ? `-${suffix}` : ""}`;
+  if (/^[\x21-\x7e]*$/.test(id) && id.length + tail.length <= 128) return `${id}${tail}`;
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < id.length; i++) hash = Math.imul(hash ^ id.charCodeAt(i), 0x01000193) >>> 0;
+  const mark = `~${hash.toString(16).padStart(8, "0")}`;
+  return `${id.replace(/[^\x21-\x7e]/g, "_").slice(0, 128 - tail.length - mark.length)}${mark}${tail}`;
+}
+
 type Part = { members: string[] } | { models: any[] };
 
 // The route in parts: a place of members of the mail alone, the models next to each other together.
@@ -157,15 +169,14 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       // Written in the member's name, so that herder sends no letter of its own: the one below is the only one.
       await call("goal_set", { topic, me: member, id: start.id, state: "open", assignee: member });
       const givenMs = await now();
-      const nonce = `${start.me}-${start.id}-${givenMs}`;
       let reminded = false;
-      const sent = await call("mailbox_post", { topic: chosen.pick.topic, me: start.me, to: [member], tag: "important", text: chosen.letter, nonce });
+      const sent = await call("mailbox_post", { topic: chosen.pick.topic, me: start.me, to: [member], tag: "important", text: chosen.letter, nonce: letterNonce(start.id, givenMs, "") });
       const watch = { topic, id: start.id, member, givenMs, letterTopic: chosen.pick.topic, letterSeq: sent.post?.seq, takeMs: args.takeMs, quietMs: args.quietMs };
       for (;;) {
         await sleep(args.lookMs ?? 60000);
         const seen = (await call("goal_list", { watch: { ...watch, reminded } })).watch;
         if (seen.step === "remind") {
-          await call("mailbox_post", { topic: chosen.pick.topic, me: start.me, to: [member], tag: "important", text: seen.text, nonce: `${nonce}-remind` });
+          await call("mailbox_post", { topic: chosen.pick.topic, me: start.me, to: [member], tag: "important", text: seen.text, nonce: letterNonce(start.id, givenMs, "remind") });
           reminded = true;
           continue;
         }
@@ -173,7 +184,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
         if (seen.step === "gone") return { gone: true };
         await call("goal_set", { ...item, state: "active", assignee: start.me, note: seen.note });
         if (seen.step === "done") return { outcome: "done", result: seen.note, pr: seen.pr, member };
-        await call("mailbox_post", { topic: chosen.pick.topic, me: start.me, to: [member], tag: "log", text: seen.late, nonce: `${nonce}-late` });
+        await call("mailbox_post", { topic: chosen.pick.topic, me: start.me, to: [member], tag: "log", text: seen.late, nonce: letterNonce(start.id, givenMs, "late") });
         return { back: true, note: seen.note };
       }
     };

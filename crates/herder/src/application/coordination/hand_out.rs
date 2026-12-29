@@ -196,7 +196,7 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
 /// Parts of every worker's prompt that a member of the mail is told otherwise.
 pub(super) const WORK_PART: &str = "Work in the current folder and follow its AGENTS.md.";
 pub(super) const LIST_PART: &str = " and do not change the shared list; that is done for you";
-pub(super) const ANSWER_PART: &str = "Answer outcome done with a result others can build on (what changed, where, the output of the check). If you could not finish, answer outcome not_done and say in result what stopped you.";
+pub(super) const ANSWER_PART: &str = "Answer outcome done with a result others can build on (what changed, where, the output of the check). If you could not finish, answer outcome not_done and say in result what stopped you. Run long commands in the foreground with a long enough time limit, and never end your turn before the final JSON answer: nobody continues it.";
 
 /// What the worker needs and nothing else.
 fn prompt(channel: &Channel, topic: &str, task: &Task, follows_checks: bool, advice: &str) -> String {
@@ -431,7 +431,8 @@ mod tests {
             + &item("ui", r#","size":"S","after":["API"],"check":"page opens""#);
         let start = &startable(configured, &fold(&file), "p", &models(), 1, 0, "r1", false, &[], &mut Slots::default())[0];
         assert_eq!((start.me.as_str(), start.folder.as_str()), ("herder-hands-r1", "/srv/p"));
-        for part in ["do ui", "Done when: page opens", "- api: PR 7", "`Requested: item p/ui, filed by lead`", "a branch whose name contains `ui`"] {
+        let foreground = "Run long commands in the foreground with a long enough time limit, and never end your turn before the final JSON answer: nobody continues it.";
+        for part in ["do ui", "Done when: page opens", "- api: PR 7", "`Requested: item p/ui, filed by lead`", "a branch whose name contains `ui`", foreground] {
             assert!(start.prompt.contains(part), "{part}: {}", start.prompt);
         }
         assert!(!start.prompt.contains("not yours"));
