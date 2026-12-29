@@ -190,6 +190,22 @@ fn directory_binding(root: FileIdentity, child: FileIdentity, name: &str, storag
 }
 
 impl PrivateDir {
+    /// The authority gate is provisioned and bound before runtime. Unlike a
+    /// general store sidecar, it may never be recreated when missing. The
+    /// caller supplies the trusted persisted full native identity, not a path
+    /// or client-supplied identifier. Retain the same checked locked handle.
+    pub(crate) fn try_lock_existing(&self, lock_leaf: &OsStr, expected: FileIdentity)
+        -> io::Result<PrivateStoreLock<'_>>
+    {
+        let name = checked_name(lock_leaf)?.to_owned();
+        let held = open_write(self, lock_leaf, SHARE_READ | SHARE_WRITE, FILE_OPEN, false)?;
+        if !same_object(held.identity, expected) { return Err(rejected()); }
+        held.file.try_lock().map_err(io::Error::from)?;
+        let locked = verify_object(&held.file, &self.owner, false, PrivateFilePolicy::OwnerPrivate)?;
+        if !same_object(locked, expected) { return Err(rejected()); }
+        Ok(PrivateStoreLock { dir: self, held, name })
+    }
+
     pub(crate) fn try_lock_store(&self,lock_leaf:&OsStr)->io::Result<PrivateStoreLock<'_>>{
         let name=checked_name(lock_leaf)?.to_owned();
         let held=open_write(self,lock_leaf,SHARE_READ|SHARE_WRITE,FILE_OPEN_IF,false)?;
@@ -509,6 +525,29 @@ pub(crate) mod tests{
         // Real directory mode matches the PowerShell installer. Existing
         // test fixture creates this descriptor rather than repairing ACLs.
         let root=Fixture::new();let _dir=root.anchor();
+    }
+    #[test]
+    fn native_authority_gate_locks_only_existing_matching_file() {
+        let root = Fixture::new();
+        let dir = root.anchor();
+        let provision = dir.try_lock_store(OsStr::new("gate")).unwrap();
+        let expected = provision.lock_identity();
+        drop(provision);
+        let other = dir.try_lock_store(OsStr::new("other")).unwrap();
+        let wrong = other.lock_identity();
+        drop(other);
+        assert_ne!(expected, wrong);
+        assert!(dir.try_lock_existing(OsStr::new("gate"), wrong).is_err());
+        assert!(dir.try_lock_existing(OsStr::new("missing"), expected).is_err());
+        assert!(!root.0.join("missing").exists());
+        let guard = dir.try_lock_existing(OsStr::new("gate"), expected).unwrap();
+        assert_eq!(guard.lock_identity(), expected);
+        let competitor = root.anchor();
+        assert!(matches!(competitor.try_lock_existing(OsStr::new("gate"), expected),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+        drop(guard);
+        let reopened = competitor.try_lock_existing(OsStr::new("gate"), expected).unwrap();
+        assert_eq!(reopened.lock_identity(), expected);
     }
     #[test]
     fn native_stable_lock_create_reopen_append_and_collision(){
