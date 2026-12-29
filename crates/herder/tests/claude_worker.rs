@@ -156,6 +156,50 @@ fn worker_survives_runner_restart_and_recovers_with_fresh_inputs() {
 }
 
 #[test]
+fn an_own_limit_refuses_new_turns_and_lets_a_running_one_finish() {
+    type Rpc<'a> = &'a mut dyn FnMut(&str, Value) -> Value;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let (cache, state) = (root.join(".cache/agent-herder"), root.join(".local/state/agent-herder/autopilot-live"));
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let mut rpc = runner(root);
+    let turn = |rpc: Rpc, msg: &str| {
+        let id = rpc("createSession", json!({"options":{"name":msg,"cwd":root,"model":"opus"}}))["id"].clone();
+        assert_eq!(rpc("sendMessage", json!({"id":id,"options":{"message":msg,"inputId":msg}}))["ok"], true);
+        id
+    };
+    let soon = |check: &mut dyn FnMut() -> bool| {
+        assert!((0..250).any(|_| check() || { std::thread::sleep(Duration::from_millis(20)); false }));
+    };
+    let end = |rpc: Rpc, id: &Value| {
+        let mut row = Value::Null;
+        soon(&mut || { row = rpc("getSession", json!({"id":id})); row["status"] != "running" });
+        row
+    };
+    let calls = || fs::read_to_string(root.join("calls")).unwrap_or_default().lines().count();
+    let begun = turn(&mut rpc, "wait");
+    soon(&mut || calls() == 1);
+    fs::write(cache.join("claude-limit.json"), json!({"provider":"claude","windows":[
+        {"window":"session","used_percent":92.0,"reset_at":1900000000}]}).to_string()).unwrap();
+    let own = |percent: u8| fs::write(state.join("harness-runtime-settings.json"),
+        json!({"ownLimits":{"claude":{"session":percent,"until":"2030-01-01T00:00:00Z"}}}).to_string()).unwrap();
+    own(90);
+    let refused = turn(&mut rpc, "fresh");
+    let row = end(&mut rpc, &refused);
+    assert_eq!(row["status"], "failed", "{row}");
+    let failure = row["failure"].as_str().unwrap();
+    assert!(failure.contains("quota exhausted") && failure.contains("1900000000"), "{row}");
+    assert_eq!(calls(), 1, "the CLI is not asked");
+    fs::write(root.join("release"), "").unwrap();
+    assert_eq!(end(&mut rpc, &begun)["status"], "idle");
+    own(95);
+    let free = turn(&mut rpc, "raised");
+    assert_eq!(end(&mut rpc, &free)["status"], "idle");
+}
+
+#[test]
 fn orphan_is_durable_and_broken_sibling_does_not_hide_it() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

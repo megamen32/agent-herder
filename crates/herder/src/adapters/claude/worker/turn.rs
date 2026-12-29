@@ -1,4 +1,5 @@
 use super::*;
+use crate::adapters::claude::own_limit;
 pub(super) mod owned;
 use std::{
     io::{BufRead, BufReader},
@@ -250,7 +251,15 @@ pub(super) fn run(dir: &Path, mode: &str, owner: Option<super::super::owner_ipc:
     if row["info"]["status"] != "running" {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let outcome = execute(dir, &row, mode, owner).unwrap_or_default();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    // Work that has begun goes on; a new turn is refused as the provider would do it.
+    let held = own_limit::read(now_ms).filter(|_| row["resumed"] != true).and_then(|own| {
+        own_limit::reached(own, &own_limit::of_plan(&cached_plan(None)?), now_ms)
+    });
+    let outcome = match held {
+        Some((_, _, reset)) => Outcome::Quota(Some(reset / 1000)),
+        None => execute(dir, &row, mode, owner).unwrap_or_default(),
+    };
     let at = now();
     let status = match outcome {
         Outcome::Answer(text) => {

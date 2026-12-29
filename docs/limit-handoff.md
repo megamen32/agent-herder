@@ -60,3 +60,22 @@ records require checking the run and recipient history before taking action.
 coordinator wakes once. Only an `unknown` send also posts the report to the
 mailbox; if that fails it logs a warning and never reopens delivery. Keep the records while their reset can recur. They
 contain project context and reports; use the same access controls as the project.
+
+## A limit of your own
+
+To keep a reserve, or to try the handover without waiting for the provider, set
+a lower limit in the runtime settings document (`harness-runtime-settings.json`,
+read again on every use, no restart):
+
+```json
+{ "ownLimits": { "claude": { "session": 90, "weekly": 95, "until": "2026-12-29T18:00:00+03:00" } } }
+```
+
+`session` is the five-hour window; a window left out keeps 100. `until` is
+required: after it, or without it, nothing is held back. When the last reading
+of a window is at the limit, `session_status` reports `limited` (with
+`"own": true`) for claude.ai sessions, so this recipe and the relay of letters
+act as at a real refusal, and a new turn on a Claude Code worker ends with the
+same quota failure, so a workflow goes on to its next model. Running turns
+finish. Raise the number, or remove the entry, and Claude is used again. Herder
+cannot stop claude.ai itself: chats there go on answering.
