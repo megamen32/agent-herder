@@ -21,7 +21,7 @@ import { ComposerStack, useCreateSession, splitKey, outboxStatusUrl, canEditQueu
 import {useHistoryUpdates,useHistoryScroll} from "./use-history-scroll.js";
 import { pausesDetailPolling, sessionDetailsErrorText } from "./session-error-text.js";
 import { AutomationSettingsDialog, useAutomationSettings, AUTOPILOT_HARNESS_LABELS, AUTOCONTINUE_HARNESSES, type AutopilotHarness } from "./harness-automation-settings.js";
-import "./tokens.css"; import "./styles.css"; import "./statistics-page.css";
+import "./tokens.css"; import "./styles.css"; import "./statistics-page.css"; import "./jobs-schedule.css";
 import "./codex-theme.css";
 import "./interface-polish.css";
 import "./projects-screen.css";
