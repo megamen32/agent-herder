@@ -45,7 +45,7 @@ pub fn next_pause(failure: StartFailure, failures: u32) -> Option<Duration> {
 pub fn remaining_budget(elapsed: Duration) -> Duration {
     STARTUP_BUDGET.saturating_sub(elapsed)
 }
-\n/// Pure: the pause during herder's own start, or None when the owner should come up as
+/// Pure: the pause during herder's own start, or None when the owner should come up as
 /// unavailable now and be tried again in the background. The start never waits past the budget.
 pub fn startup_pause(failure: StartFailure, failures: u32, elapsed: Duration) -> Option<Duration> {
     next_pause(failure, failures).filter(|pause| elapsed.saturating_add(*pause) <= STARTUP_BUDGET)

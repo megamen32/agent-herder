@@ -424,6 +424,7 @@ impl LiveOwners {
             .iter()
             .position(|binding| binding.instance.instance_id == instance)
             .ok_or_else(|| ("no such owner".to_owned(), false))?;
+        let fingerprint = profile.fingerprint.clone();
         let list_config = list_configs(std::slice::from_ref(&profile));
         let source = launched_source(&profile);
         let registry = self.registry.clone();
@@ -440,7 +441,7 @@ impl LiveOwners {
             return Err(("owner changed during reconnect".into(), false));
         }
         let desired = self.desired_profiles.read().unwrap_or_else(|e| e.into_inner());
-        if !publication::wanted(desired.as_ref(), &instance, profile.fingerprint.as_deref()) {
+        if !publication::wanted(desired.as_ref(), &instance, fingerprint.as_deref()) {
             return Err(("owner profile is no longer desired".into(), false));
         }
         self.replace(index, binding, list_config, source).map_err(|reason| (reason, false))
