@@ -139,7 +139,8 @@ class Tester {
       }
     }
     // A new window for a page outside stays empty: back to the page it was opened from.
-    if (this.page.url() === "about:blank" && this.context.pages().length > 1) await this.page.close();
+    const empty = async () => !await this.page.evaluate(() => document.body?.childNodes.length).catch(() => 0);
+    if (this.page.url() === "about:blank" && this.context.pages().length > 1 && await empty()) await this.page.close();
     return { did, ...await this.view() };
   }
 
