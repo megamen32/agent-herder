@@ -385,6 +385,9 @@ export function creationPayload(draft: CreationDraft, nowIso: string, uuid: stri
 const agentNames = {opencode:'OpenCode', codex:'Codex', zcode:'ZCode'};
 export const projectName = (path:string) => path.split('/').filter(Boolean).pop() || path;
 export const availableHosts = (hosts:FleetHost[],now:number) => hosts.filter(h=>h.state==='ready' && h.createHarnesses.length && (h.expiresAt??0)>now);
+/** The machine just picked on «Машины» wins over the remembered one. */
+export const creationHost = (hosts:FleetHost[],{picked,saved,fallback}:{picked?:string;saved?:string;fallback?:string}) =>
+  [picked,saved,fallback].map(id=>hosts.find(h=>h.hostId===id)).find(Boolean) ?? hosts[0];
 export const creationSummary = (host:FleetHost,agent:FleetHarness,cwd:string) =>
   `${agentNames[agent]} · ${machineName(host.hostId,host.label)} · ${projectName(cwd)||'Выберите проект'}`;
 export function creationPreset(agents:FleetHarness[], projects:string[], saved?:Partial<CreationDraft>) {
@@ -438,7 +441,7 @@ export function useCreateSession(api:CreationApi) {
       local.current=info.defaultHostId;
       const available=availableHosts(info.hosts,Date.now());
       const saved=lastChoice();
-      const target=available.find(h=>h.hostId===(saved?.hostId || preferred)) ?? available.find(h=>h.hostId===info.defaultHostId) ?? available[0];
+      const target=creationHost(available,{picked:preferred,saved:saved?.hostId,fallback:info.defaultHostId});
       if(!target){setError('Сейчас нет доступных агентов. Откройте форму позже.');return;}
       if(!rows.length){
         const page=await fleet.inventory?.(undefined,AbortSignal.timeout(10000),target.hostId).catch(()=>undefined);
@@ -476,7 +479,7 @@ export function useCreateSession(api:CreationApi) {
     .filter(p=>p.name.toLowerCase().includes(query.toLowerCase()));
   const pick=(path:string)=>{edited.current=true;setQuery(undefined);setCwd(path);};
   const canStart=!!(host && agent && cwd.startsWith('/') && task.trim() && !busy && !locked);
-  const createNewSession=async(open:(agent:string,id:string,host:string)=>void)=>{
+  const createNewSession=async(open:(agent:string,id:string,host:string,task:string)=>void)=>{
     if(!canStart || !host || !agent)return;
     await runAutomationWrite(gate,async()=>{
       const hostId=host.hostId, inputId=crypto.randomUUID();
@@ -484,24 +487,18 @@ export function useCreateSession(api:CreationApi) {
       const payload=creationPayload(choice,new Date().toISOString(),inputId);
       if(!payload)return;
       setBusy(true);setError('');
-      let created=false;
       try {
         const receipt=await fleet.create({...payload,harness:agent,hostId,inputId});
         if(receipt.state==='not_attempted'){setError('Чат не создан. Проверьте агента и проект и попробуйте снова.');return;}
         const a=receipt.address;
         if(receipt.state!=='created'||receipt.inputId!==inputId||a?.hostId!==hostId||a.harness!==agent||!a.nativeSessionId)throw new Error();
-        created=true;
         if(edited.current){
           try {localStorage.setItem(preferenceKey,JSON.stringify(choice));} catch { /* Preferences are optional. */ }
         }
-        const messageId=crypto.randomUUID();
-        const response=await api<{admitted:boolean;inputId:string}>(`/api/sessions/${agent}/${encodeURIComponent(a.nativeSessionId)}/message`,{
-          method:'POST',signal:AbortSignal.timeout(30000),body:JSON.stringify({message:task,mode:'queue',humanRequested:true,hostId,inputId:messageId})});
-        if(!response.admitted || response.inputId!==messageId)throw new Error();
-        setTask('');setShowCreateSession(false);open(agent,a.nativeSessionId,hostId);
+        setTask('');setShowCreateSession(false);open(agent,a.nativeSessionId,hostId,task);
       } catch {
         setLocked(true);
-        setError(created?'Чат создан. Скопируйте задачу и проверьте её в новом чате перед повторной отправкой.':'Ответ не получен. Скопируйте задачу и проверьте список чатов.');
+        setError('Ответ не получен. Скопируйте задачу и проверьте список чатов.');
       } finally {setBusy(false);}
     });
   };
@@ -537,7 +534,7 @@ type ComposerStackData = {
   goalAllowed: boolean; goalCommandUnavailable: boolean;
   outbox: OutboxEntry[]; dismissOutboxEntry: (inputId: string) => void; checkOutboxEntry: (entry: OutboxEntry) => Promise<void>;
   currentLocalTranscript?: TranscriptView; detailsVerified: boolean; cachedDetails: boolean;
-  details: {session: HerderSession; messages: SessionMessageView[]} | null; activeKey?: string; activeSession?: HerderSession;
+  details: {session: HerderSession; messages: SessionMessageView[]; history?: {source:string}} | null; activeKey?: string; activeSession?: HerderSession;
   sending: boolean; activeOutbox: OutboxEntry[]; scopedOutbox: OutboxEntry[]; creation: ReturnType<typeof useCreateSession>;
   sessionActivity?: {kind: string; label: string}; runningSince?: number; cancellingOutbox: ReadonlySet<string>;
   messageDispatcherRef: React.RefObject<MessageAdmissionDispatcher>;
@@ -548,7 +545,7 @@ type ComposerStackData = {
   createNewSession: () => Promise<void>; submitComposerGoal: (mode?: DeliveryMode) => boolean; isResumeMode: boolean;
   runAction: (action: "resume" | "stop" | "recover") => Promise<void>; sendMessage: (mode?: DeliveryMode) => Promise<void>;
   directory: {hosts: readonly {hostId: string; label: string}[]; localHostId: string};
-  setFleetCreationMode: React.Dispatch<React.SetStateAction<boolean>>; setShowFleet: React.Dispatch<React.SetStateAction<boolean>>;
+  setShowFleet: React.Dispatch<React.SetStateAction<boolean>>;
   supportsImages: boolean; readOnlySession: boolean; imageInputRef: React.RefObject<HTMLInputElement | null>;
   setAttachmentMenuOpen: React.Dispatch<React.SetStateAction<boolean>>; uploadImages: (files: FileList | null, kind?: "image" | "file") => Promise<void>;
   supportsFiles: boolean; fileInputRef: React.RefObject<HTMLInputElement | null>; attachmentMenuOpen: boolean; imageUploading: boolean;
@@ -580,15 +577,19 @@ export function ComposerStack({data}: {data: ComposerStackData}) {
   } = data;
   const {showCreateSession,setShowCreateSession} = creation;
   return <div className="composer-stack">
-      {(goalAllowed || goalCommandUnavailable) && <AutopilotGoalPanel commandUnavailable={goalCommandUnavailable} />}
+      {goalCommandUnavailable && <AutopilotGoalPanel commandUnavailable={goalCommandUnavailable} />}
 
       <UnaddressedQueue entries={outbox} onReviewed={dismissOutboxEntry} onCheck={checkOutboxEntry}/>
-      {currentLocalTranscript && detailsVerified && !cachedDetails && details?.session && keyOf(details.session) === activeKey && details.session.hostId === currentLocalTranscript.scope.hostId && activeSession?.status !== "running" && <QuotaStopLine proof={currentLocalTranscript.quotaStop} status={details.session.status} held={details.session.meta?.humanStopHeld} timestamps={[...currentLocalTranscript.events.map(event=>integratorEventDisplay(event).message.timestamp),...details.messages.map(message=>message.timestamp)]} pending={sending || activeOutbox.length > 0 || scopedOutbox.some(entry => entry.sessionKey === activeKey && entry.createdAt >= (currentLocalTranscript.quotaStop?.observedAtMs ?? 0))}/> }<div className="activity-slot">{!showCreateSession && sessionActivity && <div className={`activity-line activity-${sessionActivity.kind}`} role="status" aria-live="polite"><span className="pulse-dot" aria-hidden="true" />{activeSession?.status === "running" && !sending ? <span><ActivityElapsed sinceMs={runningSince} />{sessionActivity.label ? <em className="activity-detail"> · {sessionActivity.label}</em> : null}</span> : <span>{sessionActivity.label}</span>}</div>}</div>
+      {currentLocalTranscript && detailsVerified && !cachedDetails && details?.session && keyOf(details.session) === activeKey && details.session.hostId === currentLocalTranscript.scope.hostId && activeSession?.status !== "running" && <QuotaStopLine proof={currentLocalTranscript.quotaStop} status={details.session.status} held={details.session.meta?.humanStopHeld} timestamps={[...currentLocalTranscript.events.map(event=>integratorEventDisplay(event).message.timestamp),...details.messages.map(message=>message.timestamp)]} pending={sending || activeOutbox.length > 0 || scopedOutbox.some(entry => entry.sessionKey === activeKey && entry.createdAt >= (currentLocalTranscript.quotaStop?.observedAtMs ?? 0))}/> }<div className="activity-slot">{!showCreateSession && !readOnlySession && details && sessionActivity && <div className={`activity-line activity-${sessionActivity.kind}`} role="status" aria-live="polite"><span className="pulse-dot" aria-hidden="true" />{activeSession?.status === "running" && !sending ? <span><ActivityElapsed sinceMs={runningSince} />{sessionActivity.label ? <em className="activity-detail"> · {sessionActivity.label}</em> : null}</span> : <span>{sessionActivity.label}</span>}</div>}</div>
       {!showCreateSession && activeSession?.harness === "zcode" && activeSession.hostId && <QueueProcessingControl target={{hostId:activeSession.hostId,harness:activeSession.harness,sessionId:activeSession.id}} readState={readSessionQueueProcessing} resume={submitSessionQueueProcessing}/>}
       {activeOutbox.length>0&&<ComposerQueue entries={activeOutbox} busy={cancellingOutbox} pending={id=>messageDispatcherRef.current.hasPending(id)} canSteer={entry=>canSteerOutboxEntry(entry,splitKey(entry.sessionKey).harness,harnessAdapters.find(adapter=>adapter.id===splitKey(entry.sessionKey).harness)?.capabilities?.steer===true)} onSteer={id=>void steerOutboxEntry(id)} onCancel={id=>void deleteOutboxEntry(id)} onEdit={id=>void editOutboxEntry(id)} onCheck={entry=>void checkOutboxEntry(entry)} onRetry={id=>void retryOutboxEntry(id)} onDismiss={dismissOutboxEntry}/>}
       {queueEdit&&<div className="composer-queue-edit"><span>Редактирование сообщения очереди</span><button type="button" onClick={cancelQueueEdit}>Отмена редактирования</button></div>}
       {queueEditError&&<div className="composer-queue-edit-error" role="status">{queueEditError}</div>}
-      {(activeKey || showCreateSession) && <form className="composer" data-creating={showCreateSession} onSubmit={(event) => { event.preventDefault(); if(showCreateSession){void createNewSession();return;} if (submitComposerGoal()) return; if (isResumeMode && !queueEdit) void runAction("resume"); else void sendMessage(); }}>
+      {!showCreateSession && activeKey && details && readOnlySession && (cachedDetails || !["unavailable","unknown-draft"].includes(details.history?.source || "")) && <div className="chat-notice" role="status">
+        {cachedDetails ? 'Сохранённая переписка. Отправка станет доступна после проверки соединения.' : archivedSession ? 'Чат в архиве.' : 'В этот чат нельзя писать.'}
+        {!cachedDetails && <button type="button" className="quiet-button" onClick={openCreateSession}>Продолжить в новом чате</button>}
+      </div>}
+      {((activeKey && !readOnlySession) || showCreateSession) && <form className="composer" data-creating={showCreateSession} onSubmit={(event) => { event.preventDefault(); if(showCreateSession){void createNewSession();return;} if (submitComposerGoal()) return; if (isResumeMode && !queueEdit) void runAction("resume"); else void sendMessage(); }}>
         {showCreateSession && <NewChat creation={creation}/>}
         {!showCreateSession && <><div className="composer-left">{supportsImages && !readOnlySession ? <input ref={imageInputRef} className="composer-file-input" type="file" disabled={Boolean(queueEdit)} accept="image/png,image/jpeg,image/webp" multiple aria-label="Прикрепить изображение" onChange={event => { setAttachmentMenuOpen(false); void uploadImages(event.target.files, "image"); }} /> : null}{supportsFiles && !readOnlySession ? <input ref={fileInputRef} className="composer-file-input" type="file" disabled={Boolean(queueEdit)} multiple aria-label="Прикрепить файл" onChange={event => { setAttachmentMenuOpen(false); void uploadImages(event.target.files, "file"); }} /> : null}{(goalAllowed || supportsImages || supportsFiles) && !readOnlySession ? <>
           <button type="button" className="composer-plus" aria-label="Добавить" title="Незавершённая работа и вложения" aria-haspopup="menu" aria-expanded={attachmentMenuOpen}
@@ -602,7 +603,6 @@ export function ComposerStack({data}: {data: ComposerStackData}) {
         </> : <button type="button" className={`composer-plus ${showCreateSession ? "active" : ""}`} aria-label="Новая сессия" title="Новая сессия агента" onClick={() => { if (showCreateSession) setShowCreateSession(false); else void openCreateSession(); }}>+</button>}{activeKey && !readOnlySession && <button type="button" className="composer-delivery-mode" aria-label="Режим отправки" title={effectiveDeliveryMode === "queue" ? "Поставить сообщение в очередь после ответа" : "Передать в текущий ход агента"} aria-expanded={deliveryMenuOpen} onClick={() => setDeliveryMenuOpen(current => !current)}><span aria-hidden="true">{effectiveDeliveryMode === "queue" ? "↳" : "↪"}</span><span className="composer-delivery-mode-chevron" aria-hidden="true">▾</span></button>}</div>
         {deliveryMenuOpen && <div className="composer-delivery-menu" role="dialog" aria-label="Когда отправлять сообщение">{deliveryModeChoice}</div>}
         {(composerImages.length > 0 || imageUploading || imageError) && <div className="composer-images">{composerImages.map(image => <div className="composer-image" key={image.id}>{image.kind === "file" ? <span className="composer-file-name">📎 {image.fileName}</span> : <img src={image.url} alt={image.fileName} />}{image.reducedPhotoBytes && <small>{photoReductionLabel(image.reducedPhotoBytes)}</small>}<button type="button" disabled={Boolean(queueEdit)} aria-label={`Убрать ${image.fileName}`} onClick={() => setComposerImages(current => current.filter(item => item.id !== image.id))}>×</button></div>)}{imageUploading && <span>Загружаю файл…</span>}{imageError && <span role="alert">{imageError}</span>}</div>}
-        {readOnlySession ? <div className="composer-readonly"><strong>{archivedSession ? "Архивная сессия" : "Только просмотр"}</strong><span>{archivedSession ? "Сохранённая история сессии доступна для просмотра." : "Эта сессия пока не поддерживает отправку сообщений."}</span></div> : <>
           <textarea ref={composerTextareaRef} value={composer} onChange={(event) => setComposer(event.target.value)} placeholder={isResumeMode ? "Продолжите работу…" : activeKey ? "Работайте с агентом" : "Сначала выберите сессию"} disabled={!activeKey || readOnlySession} onKeyDown={(event) => {
             if (event.nativeEvent.isComposing) return;
             if (event.key === "Enter" && !event.shiftKey && submitComposerGoal()) { event.preventDefault(); return; }
@@ -627,7 +627,6 @@ export function ComposerStack({data}: {data: ComposerStackData}) {
           <VoiceComposerControl key={activeKey??"no-session"} sessionKey={activeKey??""} disabled={!activeKey||readOnlySession} onTranscript={appendVoiceTranscript} />
           {stopError && <span className="composer-stop-error" role="alert">{stopError}</span>}
           <ComposerSendControl className={isResumeMode?"resume-button":""} stop={(activeSession?.status === "running" || sending) ? { busy: stopSending, onStop: () => void runAction("stop") } : undefined} disabled={!activeKey||imageUploading||(!isResumeMode&&!composer.trim()&&!composerImages.length)} busy={false} supportsSteer={supportsSteer} allowModeChoice={canOfferSendMode} title={queueEdit?"Сохранить изменения в том же сообщении очереди":isResumeMode?"Возобновить работу в той же сессии":effectiveDeliveryMode==="queue"?"Отправить после ответа агента":"Передать в текущий ход агента"} label={queueEdit?"Сохранить сообщение очереди":isResumeMode?"Продолжить сессию":"Отправить сообщение"} icon={queueEdit?"↑":isResumeMode?<svg className="send-open-icon" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M8 3H3v11h11V9M9 3h5v5M14 3 8 9" /></svg>:"↑"} onSend={clickSendButton} />
-        </>}
         </>}
       </form>}</div>;
 }

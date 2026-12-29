@@ -8,7 +8,7 @@ export const machineName = (host: Pick<FleetHost,'hostId'|'label'>): string => (
  'mac-mini-2012.lan':'Mac mini · 2012',
 } as Record<string,string>)[host.hostId] ?? host.label;
 
-export const machineStatus = (host: FleetHost): string => ({ready:'Доступна',offline:'Нет связи',unavailable:'Не отвечает',stale:'Нужна проверка'} as const)[host.state];
+export const machineStatus = (host: FleetHost): string => ({ready:'На связи',offline:'Нет связи',unavailable:'Не отвечает'} as Record<string,string>)[host.state] ?? 'Нужна проверка';
 
 export const machineReason = (host: FleetHost): string => {
  const missing=host.unavailableInstances?.length?` Не отвечают агенты: ${host.unavailableInstances.join(', ')}.`:'';
@@ -26,5 +26,5 @@ export const machineReason = (host: FleetHost): string => {
   host_offline:'Нет свежего подтверждения связи с этой машиной.',
   host_unavailable:'Подключение к этой машине сейчас не подтверждено.',
  };
- return (reasons[host.reason??'']??'Доступность агента пока не подтверждена. Кабинет проверяет связь автоматически.')+missing;
+ return (reasons[host.reason??'']??'Связь пока не подтверждена. Кабинет проверяет связь автоматически.')+missing;
 };

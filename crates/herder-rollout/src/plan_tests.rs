@@ -229,11 +229,27 @@ fn an_absent_adapter_brings_the_old_version_back_and_a_failed_rollout_is_only_re
     assert_eq!(next(&done, &absent, false), Next::Report, "another version was installed meanwhile");
     assert_eq!(next(&failed, &absent, true), Next::Report);
     assert_eq!(next(&Value::Null, &[], true), Next::Report);
-    let moves = [("/old/a", "/new/a"), ("/old/b", "/new/b")];
-    assert_eq!(expected(moves.into_iter(), &["/old/b".to_owned(), "/other".to_owned()]), ["/new/b"], "what did not run is not missed");
-    let twice = [("/old/a", "/new/a"), ("/old/a", "/new/a")];
-    assert_eq!(expected(twice.into_iter(), &["/old/a".to_owned()]), ["/new/a"], "one of two ran");
-    assert_eq!(expected(twice.into_iter(), &["/old/a".to_owned(), "/old/a".to_owned()]).len(), 2);
+    let moves = [("/old/a", "/new/a", "listed"), ("/old/b", "/new/b", "dropin")];
+    let ran = ["/old/b".to_owned(), "/other".to_owned()];
+    assert_eq!(expected(moves.into_iter(), &ran, &[]), ["/new/b"], "what did not run is not missed");
+    assert_eq!(expected(moves.into_iter(), &["/old/a".to_owned(), "/old/b".to_owned()], &["listed".to_owned()]),
+        ["/new/b"], "an instance in herder's list is moved later, not awaited after restart");
+    assert_eq!(expected(moves.into_iter(), &["/old/a".to_owned(), "/old/b".to_owned()], &[]),
+        ["/new/a", "/new/b"], "drop-in-only instances remain expected");
+    let twice = [("/old/a", "/new/a", "one"), ("/old/a", "/new/a", "two")];
+    assert_eq!(expected(twice.into_iter(), &["/old/a".to_owned()], &[]), ["/new/a"], "one of two ran");
+    assert_eq!(expected(twice.into_iter(), &["/old/a".to_owned(), "/old/a".to_owned()], &[]).len(), 2);
+}
+
+#[test]
+fn profile_instances_extracts_only_named_instances_from_list_profiles() {
+    let profiles = [
+        json!({"owner": {"instance": "chat"}}),
+        json!({"owner": {"executable": "/runner"}}),
+        json!({"owner": {"instance": "claude-web"}}),
+        json!({}),
+    ];
+    assert_eq!(profile_instances(&profiles), ["chat", "claude-web"]);
 }
 
 #[test]

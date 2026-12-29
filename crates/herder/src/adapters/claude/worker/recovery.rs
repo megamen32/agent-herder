@@ -10,26 +10,32 @@ enum Recovery {
     Fail,
 }
 
-fn recovery(stopped: bool, gone: bool, resumed: bool) -> Recovery {
+/// A herder restart may kill the CLI some seconds before the runner that looks
+/// at it. A turn resumed in that moment is cut again and has no attempt left.
+const SETTLE_MS: i64 = 5_000;
+
+fn recovery(stopped: bool, gone: bool, resumed: bool, dead_ms: i64) -> Recovery {
     match (stopped, gone, resumed) {
         (true, _, _) => Recovery::Stop,
         (_, false, _) => Recovery::Wait,
         (_, _, true) => Recovery::Fail,
+        _ if dead_ms < SETTLE_MS => Recovery::Wait,
         _ => Recovery::Resume,
     }
 }
 
 #[test]
 fn recovery_requires_a_dead_worker_and_one_unused_attempt() {
-    for (stop, gone, tried, expected) in [
-        (true, true, false, Recovery::Stop),
-        (true, true, true, Recovery::Stop),
-        (false, false, false, Recovery::Wait),
-        (false, false, true, Recovery::Wait),
-        (false, true, false, Recovery::Resume),
-        (false, true, true, Recovery::Fail),
+    for (stop, gone, tried, dead_ms, expected) in [
+        (true, true, false, 0, Recovery::Stop),
+        (true, true, true, SETTLE_MS, Recovery::Stop),
+        (false, false, false, SETTLE_MS, Recovery::Wait),
+        (false, false, true, SETTLE_MS, Recovery::Wait),
+        (false, true, false, SETTLE_MS - 1, Recovery::Wait),
+        (false, true, false, SETTLE_MS, Recovery::Resume),
+        (false, true, true, 0, Recovery::Fail),
     ] {
-        assert_eq!(recovery(stop, gone, tried), expected);
+        assert_eq!(recovery(stop, gone, tried, dead_ms), expected);
     }
 }
 
@@ -55,8 +61,16 @@ fn reconcile_with(
         let gone = row["process"].is_null()
             || crate::process::observe_process(&serde_json::from_value(row["process"].clone())?)
                 == crate::process::ProcessObservation::Gone;
-        let status = match recovery(stopped, gone, row["resumed"] == true) {
-            Recovery::Wait => return Ok(row),
+        let at = chrono::Utc::now().timestamp_millis();
+        let dead_ms = row["deadSince"].as_i64().map_or(0, |since| at - since);
+        let status = match recovery(stopped, gone, row["resumed"] == true, dead_ms) {
+            Recovery::Wait => {
+                if gone && row["deadSince"].is_null() {
+                    row["deadSince"] = json!(at);
+                    atomic(&dir.join("session"), &row)?;
+                }
+                return Ok(row);
+            }
             Recovery::Stop => "stopped",
             Recovery::Fail => "failed",
             Recovery::Resume => {
@@ -80,6 +94,7 @@ fn reconcile_with(
                 // Keep the original prompt/receipt. Only a new authenticated
                 // process generation may produce new native question forms.
                 row["resumed"] = json!(true);
+                row["deadSince"] = Value::Null;
                 atomic(&dir.join("session"), &row)?;
                 match executable().map_err(SpawnFailure::BeforeSpawn).and_then(|exe|
                     launch(exe,row["info"]["id"].as_str().unwrap(),row["turn"].as_str().unwrap(),guard,
@@ -114,6 +129,18 @@ pub(super) fn mark_unknown(row: &mut Value) {
     {
         message["unknown"] = json!(true);
     }
+}
+
+/// Look after the turns that run when a runner starts until each has ended, so
+/// that a cut one goes on even if nobody asks about its session.
+pub(super) fn follow(root:&Path,look:impl Fn(&Path)->io::Result<Value>+Send+'static){
+    let running=|row:io::Result<Value>|row.is_ok_and(|row|row["info"]["status"]=="running");
+    let mut turns:Vec<PathBuf>=fs::read_dir(root).into_iter().flatten().flatten()
+        .map(|entry|entry.path()).filter(|dir|running(read(dir))).collect();
+    thread::spawn(move||while !turns.is_empty(){
+        turns.retain(|dir|running(look(dir)));
+        thread::sleep(std::time::Duration::from_millis(SETTLE_MS as u64));
+    });
 }
 
 pub(super) fn snapshot(
@@ -155,7 +182,7 @@ mod tests{
         child.kill().unwrap();child.wait().unwrap();
         json!({"info":{"id":id,"status":"running","cwd":root,"model":"fixture",
                 "nativeLastTurn":{"turnId":turn,"status":"running"}},
-            "turn":turn,"resumed":false,"process":process,"questionOwner":owner,
+            "turn":turn,"resumed":false,"deadSince":1,"process":process,"questionOwner":owner,
             "messages":[{"id":turn,"nativeMessageId":turn,"role":"user","text":"original prompt","inputId":"original-input"}]})
     }
 

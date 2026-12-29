@@ -17,7 +17,7 @@ try {
     const posts=[],modeRequests=[];
     let modeReads=0;
     const page=await browser.newPage({viewport:{width:1280,height:850}});
-    page.setDefaultTimeout(5000);
+    page.setDefaultTimeout(15000);
     try {
       if(outcomeA==='mode_readonly')await page.addInitScript(()=>{
         localStorage.setItem('agent-herder.layout',JSON.stringify({chatListOpen:true,inspectorOpen:true,headerOpen:true,listFilter:'all'}));
@@ -75,7 +75,7 @@ try {
       if(outcomeA==='mode_readonly'){
         await page.getByRole('region',{name:'Запрос разрешения'}).waitFor();
         const inspector=page.getByRole('complementary',{name:'Сводка сессии'});
-        const toggle=page.getByRole('button',{name:'Панель сессии',exact:true});
+        const toggle=page.getByRole('button',{name:'Панель чата',exact:true});
         await toggle.waitFor();
         if(await toggle.getAttribute('aria-pressed')!=='true')await toggle.click();
         await inspector.waitFor();

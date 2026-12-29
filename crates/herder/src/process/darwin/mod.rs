@@ -13,7 +13,8 @@ mod signal;
 mod tests;
 mod types;
 
-pub(crate) use identity::*;
+pub use identity::{capture_process, observe_process};
+pub(crate) use identity::{boot_changed, descendants};
 pub(crate) use launch::*;
 pub(crate) use scope::*;
 pub(crate) use signal::*;

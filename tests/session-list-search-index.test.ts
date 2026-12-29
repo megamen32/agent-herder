@@ -43,16 +43,20 @@ describe("статус индекса поиска", () => {
   it("не выдумывает статус, которого нет", () => {
     expect(ragIndexNoticeRu(undefined)).toBeUndefined();
     expect(ragIndexNoticeRu({ status: "paused" })).toBeUndefined();
+    expect(ragIndexNoticeRu({ status: "invalid_rate" })).toEqual({
+      tone: "warning", text: "Индексация приостановлена: некорректный лимит запросов.",
+    });
   });
 });
 
 describe("панель списка сессий", () => {
   it("показывает число строк и полный размер серверной выборки", () => {
-    expect(sidebar).toContain("показано ${Math.min(entries.length,windowSize)} из ${total}");
+    expect(sidebar).toContain("aria-label={`, всего ${total}`}>{total}</span>");
+    expect(sidebar).toContain("moreChatsLabel(shown,");
   });
 
   it("ждёт серверной выборки перед пустым состоянием", () => {
-    expect(sidebar).toContain('pending || total!==0 ? "Загрузка…" : "Нет сессий"');
+    expect(sidebar).toContain('pending || total!==0 ? "Загрузка…" : "Чатов пока нет"');
   });
 
   it("подписывает переключатель прямо и объясняет значение по умолчанию", () => {
@@ -63,7 +67,7 @@ describe("панель списка сессий", () => {
   });
 
   it("говорит владельцу, по чему идёт поиск", () => {
-    expect(sidebar).toContain("Поиск по всем сессиям выбранной области");
+    expect(sidebar).toContain("Ищет по названию, среде, папке и тексту чатов");
   });
 });
 
