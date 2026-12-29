@@ -112,7 +112,13 @@ impl StoreCache {
         {
             self.parses += 1;
         }
-        let store: Store = serde_json::from_slice(&bytes).map_err(invalid_store)?;
+        let store: Store = match serde_json::from_slice(&bytes) {
+            Ok(store) => store,
+            Err(error) if super::runs::workflow(path) => serde_json::from_slice::<super::runs::Index>(&bytes)
+                .map_err(|_| invalid_store(error))?
+                .load(path)?,
+            Err(error) => return Err(invalid_store(error)),
+        };
         self.keep(file, &store);
         Ok(store)
     }

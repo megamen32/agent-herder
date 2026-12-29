@@ -2,6 +2,32 @@ use super::*;
 use std::fs;
 
 #[test]
+fn workflow_index_is_read_and_next_write_is_legacy() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("state.workflow-jobs.json");
+    let registry = JobRegistry::open(&path).unwrap();
+    let mut job = registry.start("workflow", "rollback", None).unwrap();
+    job.state = JobState::Running;
+    drop(registry);
+
+    let bytes = serde_json::to_vec(&job).unwrap();
+    let digest = super::helpers::hex_digest(&bytes);
+    fs::write(path.with_extension(format!("run-{digest}")), bytes).unwrap();
+    let index = serde_json::json!({"jobs": [{
+        "id": job.id,
+        "request_key": job.request_key,
+        "state": job.state,
+        "digest": digest,
+    }]});
+    fs::write(&path, index.to_string()).unwrap();
+
+    let registry = JobRegistry::open(&path).unwrap();
+    assert_eq!(registry.get(&job.id).unwrap().unwrap().state, JobState::Interrupted);
+    let legacy: super::types::Store = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(legacy.jobs[0].id, job.id);
+}
+
+#[test]
 fn unchanged_observation_shares_the_record() {
     let directory = tempfile::tempdir().unwrap();
     let jobs = JobRegistry::open(directory.path().join("jobs.json")).unwrap();
