@@ -75,6 +75,15 @@ CREATE TABLE IF NOT EXISTS account_name(
     name TEXT PRIMARY KEY,
     label TEXT NOT NULL,
     reset_at INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS fit(
+    account TEXT NOT NULL,
+    calculated_ms INTEGER NOT NULL,
+    from_ms INTEGER NOT NULL,
+    days INTEGER NOT NULL,
+    steps INTEGER NOT NULL,
+    result TEXT NOT NULL,
+    PRIMARY KEY(account, calculated_ms));
+CREATE INDEX IF NOT EXISTS fit_latest ON fit(account, calculated_ms);
 ";
 
 /// `$AGENT_HERDER_LIMIT_HISTORY_FILE`, else beside `channels/` in the state folder.
@@ -99,8 +108,44 @@ pub(super) fn open(path: &Path) -> rusqlite::Result<Connection> {
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version < VERSION {
         db.execute_batch(&format!("BEGIN; {SCHEMA} PRAGMA user_version={VERSION}; COMMIT;"))?;
+    } else {
+        db.execute_batch("CREATE TABLE IF NOT EXISTS fit(account TEXT NOT NULL, calculated_ms INTEGER NOT NULL, from_ms INTEGER NOT NULL, days INTEGER NOT NULL, steps INTEGER NOT NULL, result TEXT NOT NULL, PRIMARY KEY(account, calculated_ms)); CREATE INDEX IF NOT EXISTS fit_latest ON fit(account, calculated_ms);")?;
     }
     Ok(db)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct StoredFit {
+    pub account: String,
+    pub calculated_ms: i64,
+    pub from_ms: i64,
+    pub days: i64,
+    pub steps: usize,
+    pub result: serde_json::Value,
+}
+
+pub(crate) fn latest_fit(path: &Path, account: &str) -> rusqlite::Result<Option<StoredFit>> {
+    let db = open(path)?;
+    db.query_row("SELECT account, calculated_ms, from_ms, days, steps, result FROM fit WHERE account=?1 ORDER BY calculated_ms DESC LIMIT 1", [account], |row| {
+        let result: String = row.get(5)?;
+        Ok(StoredFit { account: row.get(0)?, calculated_ms: row.get(1)?, from_ms: row.get(2)?, days: row.get(3)?, steps: row.get::<_, i64>(4)? as usize, result: serde_json::from_str(&result).unwrap_or_default() })
+    }).optional()
+}
+
+pub(crate) fn latest_fits(path: &Path) -> rusqlite::Result<Vec<StoredFit>> {
+    let db = open(path)?;
+    let mut query = db.prepare("SELECT f.account, f.calculated_ms, f.from_ms, f.days, f.steps, f.result FROM fit f JOIN (SELECT account, max(calculated_ms) calculated_ms FROM fit GROUP BY account) latest ON latest.account=f.account AND latest.calculated_ms=f.calculated_ms ORDER BY f.account")?;
+    query.query_map([], |row| {
+        let result: String = row.get(5)?;
+        Ok(StoredFit { account: row.get(0)?, calculated_ms: row.get(1)?, from_ms: row.get(2)?, days: row.get(3)?, steps: row.get::<_, i64>(4)? as usize, result: serde_json::from_str(&result).unwrap_or_default() })
+    })?.collect()
+}
+
+pub(crate) fn save_fit(path: &Path, fit: &StoredFit) -> rusqlite::Result<()> {
+    let db = open(path)?;
+    let result = serde_json::to_string(&fit.result).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    db.execute("INSERT INTO fit(account, calculated_ms, from_ms, days, steps, result) VALUES(?1, ?2, ?3, ?4, ?5, ?6)", params![fit.account, fit.calculated_ms, fit.from_ms, fit.days, fit.steps as i64, result])?;
+    Ok(())
 }
 
 pub(super) type Cursors = BTreeMap<String, (u64, String)>;
@@ -284,6 +329,19 @@ pub fn steps_for(path: &Path, account: &str, from_ms: i64, links: &BTreeMap<Stri
         }
     }
     Ok(steps::steps(&readings, &spent, from_ms))
+}
+
+pub(crate) fn readings_for(path: &Path, account: &str, links: &BTreeMap<String, String>) -> rusqlite::Result<Vec<Reading>> {
+    let db = read_only(path)?;
+    let own = db.prepare("SELECT * FROM reading WHERE account=?1")?.query_map([account], reading)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut candidates: Vec<String> = db.prepare("SELECT DISTINCT account FROM spent UNION SELECT DISTINCT account FROM reading")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    candidates.sort();
+    let members = steps::members(account, &own, &candidates, links);
+    let mut out = Vec::new();
+    for member in members {
+        out.extend(db.prepare("SELECT * FROM reading WHERE account=?1")?.query_map([member], reading)?.collect::<rusqlite::Result<Vec<_>>>()?);
+    }
+    Ok(out)
 }
 
 fn read_only(path: &Path) -> rusqlite::Result<Connection> {

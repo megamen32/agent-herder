@@ -189,6 +189,7 @@ pub mod application {
     pub mod lease_queue;
     pub mod list;
     pub mod model_quotas;
+    pub mod limit_rates;
     pub mod models;
     pub mod plan_accounts;
     pub mod plan_credentials;

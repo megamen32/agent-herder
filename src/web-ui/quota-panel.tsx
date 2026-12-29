@@ -80,7 +80,14 @@ export type LimitMark = { usedPercent: number; passedPercent?: number | null; to
 export type LimitWindow = LimitMark & { name: string; resetAt?: number | null };
 export type Subscription = { id: string; title: string; account?: string | null; plan?: string | null; known: boolean; windows: LimitWindow[] };
 /** The answer of /api/settings/worker-models/subscriptions (application/coordination/limit_board.rs). */
-export type LimitBoard = { headline: string; subscriptions: Subscription[]; checkedAt?: string | null };
+type ModelRate = {
+  model: string; modelVersion?: string; tokensPerPercent?: number | null; dollarsPerPercent?: number | null;
+  dollarsPerPercentInterval?: { low: number; high: number } | null; tokensPerPercentInterval?: { low: number; high: number } | null;
+  accuracy?: string; level?: "good" | "rough" | "none"; estimated?: boolean; steps?: number; modelSteps?: number; days?: number;
+  outsideUse?: number; ratioTo?: string; ratio?: number; ratioInterval?: { low: number; high: number } | null;
+};
+type ModelRateAccount = { account: string; name?: string; models: ModelRate[]; windows?: Array<{ window: string; points: Array<{ at: number; percent: number }> }> };
+export type LimitBoard = { headline: string; subscriptions: Subscription[]; modelRates?: ModelRateAccount[]; checkedAt?: string | null };
 
 const WEEKDAY_IN = ["в воскресенье", "в понедельник", "во вторник", "в среду", "в четверг", "в пятницу", "в субботу"];
 /** «Обновится в среду, 00:00»; today and tomorrow by name, farther by date. */
@@ -96,6 +103,43 @@ export function resetText(resetAt: number, now: Date): string {
 }
 export const subscriptionName = (s: Pick<Subscription, "title" | "account">): string => s.account ? `${s.title} · ${s.account}` : s.title;
 const share = (value: number) => Math.min(100, Math.max(0, value));
+
+const modelRateRows = (rates: ModelRate[]) => [...rates].sort((a, b) => (a.dollarsPerPercent ?? Infinity) - (b.dollarsPerPercent ?? Infinity) || (a.modelVersion || a.model).localeCompare(b.modelVersion || b.model));
+const millions = (value?: number | null) => value == null || !Number.isFinite(value) ? "—" : `${(value / 1_000_000).toLocaleString("ru-RU", { maximumFractionDigits: 1 })} млн`;
+const dollars = (value?: number | null) => value == null || !Number.isFinite(value) ? "—" : `$${value.toLocaleString("ru-RU", { maximumFractionDigits: 2 })}`;
+const modelTitle = (rate: ModelRate) => humanModelName(rate.modelVersion || rate.model);
+
+function RateTimeline({ windows }: { windows?: ModelRateAccount["windows"] }) {
+  if (!windows?.length) return null;
+  return <div className="qp-rate-timeline">
+    <small>Использовано за последние 14 дней</small>
+    {windows.map(item => {
+      const points = item.points || [];
+      const first = points[0]?.at ?? 0;
+      const last = points[points.length - 1]?.at ?? first + 1;
+      const path = points.map(point => `${((point.at - first) / Math.max(1, last - first) * 100).toFixed(2)},${(24 - Math.min(100, Math.max(0, point.percent)) / 100 * 20).toFixed(2)}`).join(" ");
+      const current = points[points.length - 1]?.percent ?? 0;
+      return <div className="qp-rate-window" key={item.window}><span>{item.window === "weekly" ? "Неделя" : item.window}</span><svg viewBox="0 0 100 28" preserveAspectRatio="none" role="img" aria-label={`${item.window}: ${current} %`}><line x1="0" y1="26" x2="100" y2="26" /><polyline points={path || "0,24 100,24"} /></svg></div>;
+    })}
+  </div>;
+}
+
+export function ModelLimitSection({ accounts }: { accounts?: ModelRateAccount[] }) {
+  if (!accounts?.some(account => account.models?.length)) return null;
+  return <div className="qp-model-limits">
+    <h2 className="section-title">Сколько лимита берёт модель</h2>
+    {accounts.map(account => <div className="qp-model-limit-account" key={account.account}>
+      <h3 className="qp-title">{account.name || account.account}</h3>
+      {modelRateRows(account.models).map(rate => <div className="qp-model-limit-row" key={`${account.account}/${rate.model}`}>
+        <div className="row-top"><strong>{modelTitle(rate)}</strong><span className="qp-muted">{rate.accuracy || "данных пока мало"}</span></div>
+        <p>1 % недели = {millions(rate.tokensPerPercent)} токенов · {dollars(rate.dollarsPerPercent)}{rate.ratio != null && rate.ratioTo ? ` · в ${rate.ratio.toLocaleString("ru-RU", { maximumFractionDigits: 1 })} раза дороже ${humanModelName(rate.ratioTo)} за те же токены` : ""}</p>
+        {(rate.outsideUse ?? 0) > 0 && <small className="qp-muted">Часть лимита тратится мимо пастуха (около {Math.round((rate.outsideUse || 0) * 100)} %), поэтому цифра примерная.</small>}
+        <details className="qp-rate-details"><summary>Подробности</summary><p>API-цены: {dollars(rate.dollarsPerPercent)} за 1 %. {rate.steps ?? 0} шагов за {rate.days ?? 0} дней.</p><p>Каждый запрос записывается вместе с моделью, поэтому параллельные чаты друг другу не мешают.</p>{rate.dollarsPerPercentInterval && <p>Интервал цены: {dollars(rate.dollarsPerPercentInterval.low)}–{dollars(rate.dollarsPerPercentInterval.high)}.</p>}</details>
+      </div>)}
+      <RateTimeline windows={account.windows} />
+    </div>)}
+  </div>;
+}
 
 /** A limit bar: the filled part is what was used, the thin line is how much of the period has passed. */
 export function LimitBar({ window: w, now = new Date() }: { window: LimitWindow; now?: Date }) {
@@ -130,11 +174,12 @@ export function SubscriptionLimits({ request }: { request: <T>(path: string) => 
       : !board ? <p className="empty">Лимиты подписок сейчас не прочитать. Страница попробует снова через 3 минуты.</p>
       : <>
         <p className="limit-headline">{board.headline}</p>
-        {board.subscriptions.map(s => <div className="limit-sub" key={s.id}>
+         {board.subscriptions.map(s => <div className="limit-sub" key={s.id}>
           <div className="row-top"><strong>{subscriptionName(s)}</strong>{s.plan && <span className="qp-muted">Тариф: {s.plan}</span>}</div>
-          {s.known && s.windows.length ? s.windows.map(w => <LimitBar key={w.name} window={w} />) : <span className="qp-muted">Остаток неизвестен</span>}
-        </div>)}
-      </>}
+           {s.known && s.windows.length ? s.windows.map(w => <LimitBar key={w.name} window={w} />) : <span className="qp-muted">Остаток неизвестен</span>}
+         </div>)}
+         <ModelLimitSection accounts={board.modelRates} />
+       </>}
   </section>;
 }
 
@@ -359,7 +404,7 @@ export function humanModelName(raw: string): string {
   const base = (raw.split("/").pop() || raw).toLowerCase().replace(/^(free|opencode)-/, "").replace(/-(free|worker|native-api)$/, "");
   const words = base.split("-").filter(Boolean);
   if (["haiku", "sonnet", "opus"].includes(base)) return `Claude ${capital(base)}`;
-  if (words[0] === "gpt" && words.length > 2) return ["GPT", ...words.slice(2).map(capital)].join(" ");
+  if (words[0] === "gpt" && words.length > 1) return ["GPT", ...words.slice(1).map(capital)].join(" ");
   if (words[0] === "deepseek") return ["DeepSeek", ...words.slice(1).filter((word) => !/^v\d/.test(word)).map(capital)].join(" ");
   return words.map((word) => MODEL_BRANDS[word] ?? (/^[a-z]\d/.test(word) ? word.toUpperCase() : capital(word))).join(" ") || raw;
 }
