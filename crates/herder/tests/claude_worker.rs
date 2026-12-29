@@ -490,8 +490,10 @@ fn kill_turn(file: &Path) -> u64 {
         .parse()
         .unwrap();
     for group in [helper, cli] {
+        // "--" keeps "-PGID" a kill operand: without it the option parser
+        // misreads it and TERMs the caller's own group (the agent's on CI).
         Command::new("/bin/kill")
-            .args(["-s", "TERM", &format!("-{group}")])
+            .args(["-s", "TERM", "--", &format!("-{group}")])
             .output()
             .unwrap();
     }
