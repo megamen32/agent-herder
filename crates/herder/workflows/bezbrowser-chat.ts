@@ -11,12 +11,14 @@ type Found = Row & { target: string; browserId: string };
 type Control = { ref: string; line: string };
 type Page = { url: string; title: string; text: string; controls: Control[]; more: boolean; cut?: boolean };
 type Seat = { session: string; account: string; had?: string } | null;
+type Active = Found & { startedAt: number };
 
 const herderTarget = "mcp:shell:server-100:agent-herder";
 // The Mac M1 (through server-100: herder has no right to call the Mac itself) and server-100.
 const HOME = ["mcp:shell:server-100:bezbrowser-m1-direct", "mcp:shell:server-100:bezbrowser"];
 const LISTEN = 8000; // ms on each machine in turn
 const minute = 60000, OLD = 30 * minute, TEXT = 7000, CONTROLS = 90;
+const LISTENER = "bezbrowser-chat:listener", ACTIVE = "bezbrowser-chat:active";
 const DOES = ["click", "type", "press", "select", "open", "back", "scroll", "read"];
 const KEYS = ["Enter", "Escape", "Tab", "ArrowDown", "ArrowUp", "PageDown", "PageUp", "Backspace"];
 
@@ -173,9 +175,17 @@ async function talk(seat: Seat, accounts: string[], prompt: string, key: string)
 async function serve(f: Found, args: Args): Promise<unknown> {
   // Two runs may see the same message: the first to write its name here has it.
   try { await state.set(`taken:${f.messageId}`, f.createdAt, { expectedRevision: 0 }); } catch { return "taken by another run"; }
+  const active: Active = { ...f, startedAt: await now() };
+  const pending: Active[] = await state.get(ACTIVE) ?? [];
+  await state.set(ACTIVE, [...pending.filter(row => row.messageId !== f.messageId), active]);
   const chat = (action: string, more = {}) => tool(f.target, "browser_chat", { browserId: f.browserId, messageId: f.messageId, action, ...more });
   const tab = { browserId: f.browserId, tabId: f.tabId };
-  const answer = async (text: string) => { await chat("reply", { text, replyId: `herder:${f.messageId}` }); return text; };
+  const answer = async (text: string) => {
+    await chat("reply", { text, replyId: `herder:${f.messageId}` });
+    const left: Active[] = await state.get(ACTIVE) ?? [];
+    await state.set(ACTIVE, left.filter(row => row.messageId !== f.messageId));
+    return text;
+  };
   await chat("claim", { includeContent: false });
   if (await now() - f.createdAt > OLD) return answer("Это сообщение ждало слишком долго, страница с тех пор могла измениться. Напишите ещё раз.");
   const history: string[] = [];
@@ -215,7 +225,10 @@ async function serve(f: Found, args: Args): Promise<unknown> {
         const plan = call(action, page?.controls ?? []);
         if ("no" in plan) { did.push(`${name}: ${plan.no}`); break; }
         try { await tool(f.target, plan.tool, { ...tab, ...plan.args }); did.push(`${name}: done`); }
-        catch (error) { did.push(`${name}: did not work, ${why(error)}`); break; }
+        catch (error) {
+          if (why(error).includes("workflow_effect_unconfirmed")) throw error;
+          did.push(`${name}: did not work, ${why(error)}`); break;
+        }
       }
       history.push(...did);
       if (later) did.push(`${later} more not done: the page may have changed, choose again from the new list`);
@@ -227,8 +240,26 @@ async function serve(f: Found, args: Args): Promise<unknown> {
     return "no turns left";
   } catch (error) {
     await log({ failed: why(error), history });
+    // The runner uses this error when it lost the effect receipt. Do not reply or
+    // retry: the active record lets the next run close the claimed panel message.
+    if (why(error).includes("workflow_effect_unconfirmed")) throw error;
     return await answer(`Не получилось: ${why(error)}${history.length ? `\nДо этого сделано: ${history.join("; ")}` : ""}`).catch(() => "the person cancelled");
   }
+}
+
+async function recover(): Promise<void> {
+  const active: Active[] = await state.get(ACTIVE) ?? [];
+  const left: Active[] = [];
+  for (const f of active) {
+    try {
+      await tool(f.target, "browser_chat", {
+        browserId: f.browserId, messageId: f.messageId, action: "reply",
+        text: "Работа была прервана перезапуском. Я не повторяю действие на странице — напишите сообщение ещё раз.",
+        replyId: `herder:${f.messageId}`,
+      });
+    } catch { left.push(f); }
+  }
+  await state.set(ACTIVE, left);
 }
 
 // Pure: the message as the panel kept it; of a cut one what stands before the attachments.
@@ -257,9 +288,17 @@ export const listenUntil = (at: number) => (Math.floor(at / (10 * minute)) + 1) 
 // One loop for all machines, because a run does its calls one after another: a long wait would hold up the answers.
 export default async function main(args: Args = {}) {
   const from = await now(), until = args.listenMs === undefined ? listenUntil(from) : from + args.listenMs;
+  const lease = await state.get(LISTENER);
+  if (lease && lease.until > from) return ["listener already running"];
+  try {
+    await state.set(LISTENER, { until: from + minute }, lease ? undefined : { expectedRevision: 0 });
+  }
+  catch { return ["listener already running"]; }
+  await recover();
   const seen = new Set<string>(), served: Promise<unknown>[] = [], restUntil: Record<string, number> = {};
   let busy = 0;
   for (let at = from; at < until; at = await now()) {
+    await state.set(LISTENER, { until: at + minute });
     const awake = (args.browsers ?? HOME).filter(target => (restUntil[target] ?? 0) <= at);
     for (const target of awake) {
       let found: Found[] = [];
@@ -274,5 +313,7 @@ export default async function main(args: Args = {}) {
     // Every look in between slows the answer in work, so a second person waits a little.
     if (busy || !awake.length) await sleep(15000);
   }
-  return Promise.all(served);
+  const result = await Promise.all(served);
+  await state.set(LISTENER, null);
+  return result;
 }

@@ -88,7 +88,8 @@ function world(answers: string[], loading = 0) {
   vi.stubGlobal("sleep", async (ms: number) => { at += ms; });
   vi.stubGlobal("log", async () => {});
   vi.stubGlobal("state", { get: async (key: string) => kept.get(key) ?? null, set: async (key: string, value: any, options?: any) => {
-    if (options?.expectedRevision === 0 && kept.has(key)) throw Error("conflict"); kept.set(key, value); } });
+    if (options?.expectedRevision === 0 && kept.has(key)) throw Error("conflict");
+    if (value === null) kept.delete(key); else kept.set(key, value); } });
   vi.stubGlobal("mcp", async (target: string, name: string, args: any) => { calls.push({ target, name, args }); return tools[name](args); });
   tools.session_messages = () => ({ page: { ended_message_ids: [`a${sent}`], messages: [{ id: `a${sent}`, role: "assistant", text: answers[sent - 1] }] } });
   return { calls, kept };
@@ -135,6 +136,26 @@ test("a conversation begun on an account no longer used goes on in a new chat on
   expect(await main({ browsers: ["b"], listenMs: 60000 })).toEqual(["ок"]);
   expect(calls.filter(c => c.name === "deliver_message")).toEqual([]);
   expect(new Set(calls.filter(c => c.name === "session_create").map(c => c.args.instance_ref))).toEqual(new Set(["chatgpt-pro100-srv"]));
+});
+
+test("a cut run is recovered with one reply and never repeats its page action", async () => {
+  const { calls, kept } = world(['{"actions":[{"do":"click","n":1}],"reply":""}']);
+  let cut = true, pageActions = 0;
+  const original = (globalThis as any).mcp;
+  vi.stubGlobal("mcp", async (target: string, name: string, args: any) => {
+    if (name === "browser_locator") pageActions++;
+    if (cut && name === "browser_locator") { cut = false; throw Error("workflow_effect_unconfirmed"); }
+    return original(target, name, args);
+  });
+  expect(await main({ browsers: ["b"], listenMs: 60000 })).toEqual(["workflow_effect_unconfirmed"]);
+  expect(pageActions).toBe(1);
+  vi.stubGlobal("now", async () => 62000);
+  expect(await main({ browsers: ["b"], listenMs: 0 })).toEqual([]);
+  expect(pageActions).toBe(1);
+  expect(calls.filter(c => c.args.action === "reply").map(c => c.args.text)).toEqual([
+    "Работа была прервана перезапуском. Я не повторяю действие на странице — напишите сообщение ещё раз.",
+  ]);
+  expect(kept.get("bezbrowser-chat:active")).toEqual([]);
 });
 
 test("a kept chat counts only on an account in use", () => {
