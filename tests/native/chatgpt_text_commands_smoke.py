@@ -48,7 +48,9 @@ def run(stack, bins, root):
     home = root / "home"
     home.mkdir(mode=0o700)
     env = {**base_env(home), "AGENT_HERDER_TEXT_RUN_LOCAL_SHELL": str(HERE / "chatgpt_stand" / "text_shell.py"),
-           "AGENT_HERDER_TEXT_RUN_GAP_S": "1"}
+           "AGENT_HERDER_TEXT_RUN_GAP_S": "1",
+           # One short limit for the whole stand, above the 8 s of the slow blocks.
+           "AGENT_HERDER_TEXT_RUN_BLOCK_LIMIT_S": "12"}
     profile = owner_profiles(bins, home, world, bridge_config(root, world), env)["chatgpt"]
     rpc = RpcProcess(bins["herder_native_stdio"], profile, env)
     stack.callback(rpc.close)
@@ -112,24 +114,20 @@ def run(stack, bins, root):
     exact(len(world.rows("send")), 14, "the ask and seven outputs")
 
     # A block that hangs: the wrapper stops its process group at the limit, the model gets exit 124 and what came so far.
-    third.close()
-    short = RpcProcess(bins["herder_native_stdio"], profile, {**env, "AGENT_HERDER_TEXT_RUN_BLOCK_LIMIT_S": "2"})
-    stack.callback(short.close)
-    short.preflight()
     hang = root / "hang"
     hang.mkdir()
-    session = ask(short, "hang", hang, "Зависни.")
-    check(wait_for(lambda: world.rows("send")[-1]["reply"].endswith("DONE: блок остановлен"), 45),
+    session = ask(third, "hang", hang, "Зависни.")
+    check(wait_for(lambda: world.rows("send")[-1]["reply"].endswith("DONE: блок остановлен"), 60),
           f"the hanging block is stopped and its output sent: {world.rows('send')[-1]}")
-    rows = texts(short, session)
+    rows = texts(third, session)
     check("\nA block is stopped after 20 minutes: narrow a command, put a long wait in shorter pieces.\n" in rows[0]
           and f"\nThe AGENTS.md of the project is in {hang} itself: do not search above that folder.\n" in rows[0],
           f"the instruction tells the limit and where AGENTS.md is: {rows[0][:900]}")
     check(rows[2].startswith("[Output of your block]\nexit 124\n") and "partial-output" in rows[2]
-          and "herder stopped the block after 2 seconds: narrow the command, or put a long wait in shorter pieces." in rows[2],
+          and "herder stopped the block after 12 seconds: narrow the command, or put a long wait in shorter pieces." in rows[2],
           f"exit 124, the output so far and the plain line: {rows[2]}")
     exact((lines(hang / "began.txt"), lines(hang / "runs.txt")), (["begun"], []), "the block ran once and did not go on")
-    exact(wait_for(lambda: status(short, session) == "idle", 30), True, "the turn ends after the stopped block")
+    exact(wait_for(lambda: status(third, session) == "idle", 30), True, "the turn ends after the stopped block")
     exact(len(world.rows("send")), 16, "the ask and the output of the stopped block")
     return {"turns": 5}
 
