@@ -1,6 +1,6 @@
 # The goal tree
 
-**Status: design, not built yet.** `goal_set` refuses the fields below until the items `agent-herder/goal-tree-core`, `goal-tree-planner` and `goal-tree-board` are merged. The last of them removes this line.
+**Status: design, not built yet.** `goal_set` refuses the fields below until the items `agent-herder/goal-tree-core`, `goal-tree-planner`, `goal-tree-board` and `goal-tree-remind` are merged. The last of them removes this line.
 
 Requested by the owner, 29.12.2026: a top-level plan with tasks under it, subtasks under those, to any depth, each with somebody responsible, and nobody has to remind the agents to work on it. Shared items (`goal_set`) were tactical; this adds strategy and the goal above them. There is no second system: a node of the tree is a shared item.
 
@@ -34,6 +34,12 @@ The planner gets the path up to the goal, the measure, what closed since the las
 5. or puts the branch off with `due` and says why.
 
 Its answer becomes the note of the branch, which stays open. That note is the decision, so the same state never starts a second planner.
+
+## Put-off work
+
+Put off means open, with a reason in `note` and what brings it back: a date (`due`), another item (`after`), or a condition in words (`until`, for example "when there are more limits"). A condition in words is checked by the planner of the branch on `due`, or after 7 days: it starts the work, puts it off again with a fresh reason, or asks the owner if only the owner can know.
+
+Herder also tells an agent that joins a project the goal and the direction it serves, in two lines, and at the end of a turn asks about an item that belongs to no direction. It wakes no chat for that.
 
 ## Rules that follow
 
