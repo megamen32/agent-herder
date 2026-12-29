@@ -13,11 +13,13 @@ pub struct Coverage {
     pub seen: usize,
     /// Sessions whose vectors match the current word index text.
     pub indexed: usize,
+    pub partial: usize,
     /// Sessions still to be read or retried, by reason.
     pub waiting: usize,
     pub waiting_reasons: BTreeMap<String, usize>,
     /// Sessions (or whole owner profiles) refused, by reason.
     pub refused: usize,
+    pub refused_profiles: usize,
     pub refused_reasons: BTreeMap<String, usize>,
     /// The sweep has looked at every owner profile.
     pub complete: bool,
@@ -59,16 +61,18 @@ impl Coverage {
     }
     /// A whole owner profile could not be looked at; its sessions are unknown.
     pub(super) fn refuse_profile(&mut self, reason: &str) {
-        self.refused += 1;
+        self.refused_profiles += 1;
         add(&mut self.refused_reasons, &format!("owner profile: {reason}"));
     }
-    pub(super) fn current(&mut self) {
+    pub(super) fn current(&mut self, partial: bool) {
         self.seen += 1;
         self.indexed += 1;
+        self.partial += usize::from(partial);
     }
-    pub(super) fn due(&mut self) {
+    pub(super) fn due(&mut self, partial: bool) {
         self.seen += 1;
         self.waiting += 1;
+        self.partial += usize::from(partial);
         add(&mut self.waiting_reasons, QUEUED);
     }
     /// Moves one queued source to where its attempt left it.
@@ -89,21 +93,28 @@ mod tests {
     #[test]
     fn every_session_lands_in_exactly_one_count_with_its_reason() {
         let mut coverage = Coverage::default();
-        coverage.current();
+        coverage.current(true);
         coverage.refuse("no text in the word index yet");
         coverage.refuse("no text in the word index yet");
-        for _ in 0..3 { coverage.due(); }
+        for _ in 0..3 { coverage.due(false); }
         coverage.settle(outcome(Ok(())));
         coverage.settle(outcome(Err("embeddings unavailable")));
         coverage.settle(outcome(Err("RAG scope denied")));
         coverage.settle(Outcome::Indexed); // nothing queued is left
         coverage.refuse_profile("RAG scope not private");
-        assert_eq!((coverage.seen, coverage.indexed, coverage.waiting, coverage.refused), (6, 2, 1, 4));
+        assert_eq!((coverage.seen, coverage.indexed, coverage.partial, coverage.waiting, coverage.refused, coverage.refused_profiles), (6, 2, 1, 1, 3, 1));
         assert_eq!(coverage.waiting_reasons, BTreeMap::from([("embeddings unavailable".into(), 1)]));
         assert_eq!(coverage.refused_reasons, BTreeMap::from([
             ("RAG scope denied".into(), 1),
             ("no text in the word index yet".into(), 2),
             ("owner profile: RAG scope not private".into(), 1),
         ]));
+    }
+    #[test]
+    fn a_changed_revision_stays_waiting_after_an_old_batch_finishes() {
+        let mut coverage = Coverage::default();
+        coverage.due(false);
+        coverage.settle(outcome(Err("RAG source changed during read")));
+        assert_eq!((coverage.indexed, coverage.waiting), (0, 1));
     }
 }
