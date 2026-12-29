@@ -25,7 +25,8 @@ fn workflow_rows(runs: &Value) -> Option<Vec<Value>> {
             Some(json!({
                 "id":format!("workflow:{run_id}:{question_id}"),"kind":"user","question":text,
                 "source":"workflow","status":"pending","read_only":false,"title":run["metadata"]["workflow_name"].as_str().unwrap_or(run_id),
-                "run_id":run_id,"question_id":question_id,"options":options,"native_form":q["native_form"]==true,"_key":q["form_key"]
+                "run_id":run_id,"question_id":question_id,"options":options,"native_form":q["native_form"]==true,"_key":q["form_key"],
+                "asked_at":q["created_at"]
             }))
         })
     }).collect())
@@ -99,6 +100,9 @@ async fn snapshot(panel: &Panel) -> Result<Value, Error> {
             let (Some(host),Some(harness),Some(native))=(session.get("hostId").and_then(Value::as_str),session.get("harness").and_then(Value::as_str),session.get("nativeSessionId").and_then(Value::as_str)) else { partial=true;continue; };
             let mut item=json!({"id":id,"kind":kind,"source":"human_request","status":"pending","read_only":true,
                 "session":{"hostId":host,"harness":harness,"nativeSessionId":native}});
+            if let Some(title)=session.get("title") { item["session"]["title"]=title.clone(); }
+            if let Some(project)=row["project"].as_str() { item["project"]=json!(project); }
+            if let Some(created)=row["created_at"].as_str() { item["created_at"]=json!(created); }
             if kind=="user" { if let Some(text)=row["question"].as_str(){item["question"]=json!(text);} }
             insert(item);
         }
@@ -159,6 +163,9 @@ fn codex_row(row:&Value)->Option<Value> {
     let native=row["session"]["nativeSessionId"].as_str()?;
     let mut item=json!({"id":id,"kind":kind,"source":"codex","status":"pending","read_only":secret,
         "session":{"hostId":host,"harness":"codex","nativeSessionId":native}});
+    if let Some(title)=row["session"]["title"].as_str() { item["session"]["title"]=json!(title); }
+    if let Some(project)=row["project"].as_str() { item["project"]=json!(project); }
+    if let Some(created)=row["created_at"].as_str() { item["created_at"]=json!(created); }
     if !secret {
         let fields=row["fields"].as_array()?;
         if fields.is_empty() || fields.len()>32 {return None;}
@@ -260,27 +267,9 @@ async fn claude_answer(State(panel):State<Panel>,Json(answer):Json<ClaudeAnswer>
     else {Ok((StatusCode::ACCEPTED,Json(json!({"ok":false,"status":"submitted_unconfirmed"}))))}
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Answer { run_id:String, question_id:String, text:String }
-
-fn answer_arguments(answer: Answer) -> Result<Value, Error> {
-    if answer.run_id.trim().is_empty() || answer.run_id.len()>256 || answer.question_id.trim().is_empty()
-        || answer.question_id.len()>256 || answer.text.trim().is_empty() || answer.text.len()>4096
-    { return Err(error(StatusCode::BAD_REQUEST,"invalid_human_question_answer")); }
-    Ok(json!({"run_id":answer.run_id,"question_id":answer.question_id,"text":answer.text}))
-}
-
 async fn read(State(panel):State<Panel>) -> Result<Json<Value>,Error> { pending(&panel).await.map(Json) }
-async fn workflow_answer(State(panel):State<Panel>,Json(answer):Json<Answer>) -> Result<Json<Value>,Error> {
-    let arguments=answer_arguments(answer)?;
-    // The existing application verifies the caller, run affinity, pending
-    // question id and exact child delivery/native form; no second route.
-    panel.call("workflow_answer",arguments).await?;
-    Ok(Json(json!({"ok":true})))
-}
 pub(super) fn routes()->Router<Panel> {
-    Router::new().route("/api/human-questions",get(read)).route("/api/human-questions/reply",post(common::reply)).route("/api/human-questions/answer",post(workflow_answer)).route("/api/human-questions/codex-answer",post(codex_answer)).route("/api/human-questions/claude-answer",post(claude_answer))
+    Router::new().route("/api/human-questions",get(read)).route("/api/human-questions/reply",post(common::reply))
 }
 
 #[cfg(test)]
@@ -298,7 +287,7 @@ mod tests {
         assert!(!item.to_string().contains("DO_NOT_EXPOSE"));
     }
     #[test]
-    fn only_typed_waiting_questions_appear_and_answer_cannot_target_another_source() {
+    fn only_typed_waiting_questions_appear() {
         let rows=workflow_rows(&json!({"runs":[
             {"id":"r","state":"waiting","human_questions":[{"question_id":"q1","question":"Which?","options":["A","B"],"native_form":true}]},
             {"id":"done","state":"completed","human_questions":[{"question_id":"q1","question":"stale"}]},
@@ -306,9 +295,6 @@ mod tests {
         assert_eq!(rows.len(),1);
         assert_eq!(rows[0]["id"],"workflow:r:q1");
         assert_eq!(rows[0]["native_form"],true);
-        assert_eq!(answer_arguments(Answer{run_id:"r".into(),question_id:"q1".into(),text:"A".into()}).unwrap(),
-            json!({"run_id":"r","question_id":"q1","text":"A"}));
-        assert!(serde_json::from_value::<Answer>(json!({"run_id":"r","question_id":"q1","text":"A","kind":"secret"})).is_err());
     }
 }
 
@@ -321,7 +307,7 @@ mod claude_http_tests {
         mcp::{catalog,transport::{ApplicationFuture,ApplicationPort}},
     };
     use rmcp::model::CallToolResult;
-    use std::sync::{Arc,atomic::{AtomicUsize,Ordering},Mutex};
+    use std::sync::{Arc,atomic::{AtomicBool,AtomicUsize,Ordering},Mutex};
 
     fn question_id(letter:char)->String {format!("claude:{}",letter.to_string().repeat(64))}
     fn card(id:&str,host:&str)->Value {
@@ -331,7 +317,7 @@ mod claude_http_tests {
                 {"id":"many","question":"Which items?","options":["X","Y","Z"],"allow_free_text":false,"multi_select":true}],
             "internal_secret":"must not escape"})
     }
-    struct ClaudeOwner {answers:AtomicUsize, effects:AtomicUsize, closed:Mutex<BTreeSet<String>>}
+    struct ClaudeOwner {answers:AtomicUsize, effects:AtomicUsize, closed:Mutex<BTreeSet<String>>, foreign:AtomicBool}
     impl ApplicationPort for ClaudeOwner {
         fn call<'a>(&'a self,identity:&'a ConnectionIdentity,request:catalog::Request)->ApplicationFuture<'a>{
             Box::pin(async move {
@@ -352,7 +338,8 @@ mod claude_http_tests {
                     catalog::Request::HumanRequest(catalog::HumanRequest::ClaudeListForPanel{instance_ref,host_id,harness})=>{
                         assert_eq!((instance_ref.as_str(),host_id.as_str(),harness.as_str()),("fixture-instance","fixture-host","claude"));
                         let closed=self.closed.lock().unwrap();
-                        let mut cards=vec![card(&question_id('f'),"foreign-host")];
+                        let mut cards=Vec::new();
+                        if self.foreign.load(Ordering::SeqCst) {cards.push(card(&question_id('f'),"foreign-host"));}
                         for id in [question_id('a'),question_id('b')] {
                             if !closed.contains(&id) {cards.push(card(&id,"fixture-host"));}
                         }
@@ -379,10 +366,10 @@ mod claude_http_tests {
     }
 
     #[tokio::test]
-    async fn actual_claude_inbox_route_exact_owner_structured_answer_and_replay() {
+    async fn claude_question_answers_once_through_common_reply_route() {
         let dir=tempfile::tempdir().unwrap();
         let authority=Arc::new(ScopedAuthority::new(dir.path().join("db"),dir.path().join("gate"),"fixture".into()).unwrap());
-        let fixture=Arc::new(ClaudeOwner{answers:AtomicUsize::new(0),effects:AtomicUsize::new(0),closed:Mutex::new(BTreeSet::new())});
+        let fixture=Arc::new(ClaudeOwner{answers:AtomicUsize::new(0),effects:AtomicUsize::new(0),closed:Mutex::new(BTreeSet::new()),foreign:AtomicBool::new(true)});
         let owner=Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal{id:PrincipalId("fixture-owner".into())}),None),vec![],authority,fixture.clone()).with_question_adapter(Some(QuestionAdapter::Claude)));
         let panel=Panel{sources:crate::panel::fixed_sources(vec![crate::panel::Source::new("fixture-instance","fixture-host","claude",owner.clone())]),server:owner.into(),harness:"claude".into(),host:"fixture-host".into()};
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -395,28 +382,33 @@ mod claude_http_tests {
         assert_eq!(rows.len(),2);
         assert_eq!(listing["partial"],true); // foreign row rejected, not silently accepted
         assert!(rows.iter().all(|r|r["session"]["hostId"]=="fixture-host"&&r.get("internal_secret").is_none()));
-        assert_eq!(rows[0]["fields"][1]["multi_select"],true);
+        assert_eq!(rows[0]["fields"][1]["multi"],true);
         assert_eq!(fixture.effects.load(Ordering::SeqCst),0);
-        let payload=|id:String,host:&str|json!({"id":id,"session":{"hostId":host,"harness":"claude","nativeSessionId":"fixture-session"},
-            "answers":{"one":["B"],"many":["X","Z"]}});
-        let url=format!("{base}/api/human-questions/claude-answer");
-        let foreign=client.post(&url).json(&payload(question_id('a'),"foreign-host")).send().await.unwrap();
-        assert_eq!(foreign.status(),reqwest::StatusCode::CONFLICT);
+        let url=format!("{base}/api/human-questions/reply");
+        let payload=|id:String|json!({"id":id,"answers":{"one":["B"],"many":["X","Z"]}});
+        // A row from another host never entered the inbox, so it is not answerable.
+        let foreign=client.post(&url).json(&payload(question_id('f'))).send().await.unwrap();
+        assert_ne!(foreign.json::<Value>().await.unwrap()["status"],"answered");
         assert_eq!(fixture.answers.load(Ordering::SeqCst),0);
-        let duplicate=json!({"id":question_id('a'),"session":{"hostId":"fixture-host","harness":"claude","nativeSessionId":"fixture-session"},
-            "answers":{"one":["B"],"many":["X","X"]}});
+        // A rejected row marks the source unavailable; replies then stay unconfirmed.
+        fixture.foreign.store(false,Ordering::SeqCst);
+        let duplicate=json!({"id":question_id('a'),"answers":{"one":["B"],"many":["X","X"]}});
         assert_eq!(client.post(&url).json(&duplicate).send().await.unwrap().status(),reqwest::StatusCode::BAD_REQUEST);
         assert_eq!(fixture.answers.load(Ordering::SeqCst),0);
-        let reply=client.post(&url).json(&payload(question_id('a'),"fixture-host")).send().await.unwrap();
+        let reply=client.post(&url).json(&payload(question_id('a'))).send().await.unwrap();
         assert_eq!(reply.status(),reqwest::StatusCode::OK);
-        assert_eq!(reply.json::<Value>().await.unwrap(),json!({"ok":true,"status":"resolved"}));
-        let replay=client.post(&url).json(&payload(question_id('a'),"fixture-host")).send().await.unwrap();
-        assert_eq!(replay.status(),reqwest::StatusCode::CONFLICT);
+        assert_eq!(reply.json::<Value>().await.unwrap(),json!({"ok":true,"status":"answered"}));
+        // A second press (another device, the notification) is told it is closed.
+        let replay=client.post(&url).json(&payload(question_id('a'))).send().await.unwrap();
+        assert_eq!(replay.json::<Value>().await.unwrap(),json!({"ok":false,"status":"already_closed"}));
         assert_eq!(fixture.effects.load(Ordering::SeqCst),1);
-        let unconfirmed=client.post(&url).json(&payload(question_id('b'),"fixture-host")).send().await.unwrap();
-        assert_eq!(unconfirmed.status(),reqwest::StatusCode::ACCEPTED);
-        assert_eq!(unconfirmed.json::<Value>().await.unwrap(),json!({"ok":false,"status":"submitted_unconfirmed"}));
+        let unconfirmed=client.post(&url).json(&payload(question_id('b'))).send().await.unwrap();
+        assert_eq!(unconfirmed.json::<Value>().await.unwrap(),json!({"ok":false,"status":"unconfirmed"}));
         assert_eq!(fixture.effects.load(Ordering::SeqCst),2);
+        for old in ["answer","codex-answer","claude-answer"]{
+            let gone=client.post(format!("{base}/api/human-questions/{old}")).json(&payload(question_id('a'))).send().await.unwrap();
+            assert!(matches!(gone.status().as_u16(),404|405),"{old}: {}",gone.status());
+        }
         let after=read().send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
         assert!(after["questions"].as_array().unwrap().is_empty());
         server.abort();

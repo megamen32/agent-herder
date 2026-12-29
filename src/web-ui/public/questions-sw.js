@@ -1,28 +1,82 @@
 /* Standard Web Push entry point. No fetch/cache handler: private chats and
  * question bodies must never be copied into an offline cache or lock screen. */
 const questionId = value => typeof value === 'string' && /^[A-Za-z0-9._:-]{1,256}$/.test(value) ? value : null;
+const two = n => String(n).padStart(2, '0');
+
+/* Local wall time of an ISO instant: «07:01» today, «28.12 07:01» otherwise. */
+const localTime = (iso, now = new Date()) => {
+  const at = typeof iso === 'string' && iso.length <= 64 ? new Date(iso) : null;
+  if (!at || Number.isNaN(at.getTime())) return null;
+  const time = two(at.getHours()) + ':' + two(at.getMinutes());
+  const today = at.getFullYear() === now.getFullYear() && at.getMonth() === now.getMonth() && at.getDate() === now.getDate();
+  return {label: today ? time : `${two(at.getDate())}.${two(at.getMonth() + 1)} ${time}`, timestamp: at.getTime()};
+};
+
+/* The one-field reply a notification button sends: {id, answers:{field:[label]}}. */
+const buttonReply = (id, reply, action) => {
+  const label = Array.isArray(reply?.labels) && /^\d$/.test(action ?? '') ? reply.labels[Number(action)] : undefined;
+  return id && typeof reply?.field === 'string' && reply.field && typeof label === 'string' && label
+    ? {id, answers: {[reply.field]: [label]}} : null;
+};
+const receiptText = status => status === 'answered' ? 'Ответ принят' : status === 'already_closed' ? 'Уже отвечено' : null;
 
 self.addEventListener('push', event => {
-  let id = null;
-  try { id = questionId(event.data?.json()?.id); } catch { /* generic notification */ }
-  event.waitUntil(self.registration.showNotification('Agent Herder', {
-    body: 'Агент ждёт вашего решения.',
-    icon: '/assets/herder-icon.svg',
+  let message = {};
+  try { message = event.data?.json() ?? {}; } catch { /* generic notification */ }
+  const id = questionId(message.id);
+  let navigate = null;
+  try {
+    const candidate = new URL(message.notification?.navigate, self.location.origin);
+    if (candidate.origin === self.location.origin) navigate = candidate.href;
+  } catch { /* Keep the ordinary inbox fallback. */ }
+  const standard = message.web_push === 8030 && message.notification;
+  const actions = Array.isArray(message.notification?.actions) &&
+    message.notification.actions.length <= (self.Notification?.maxActions ?? 0)
+    ? message.notification.actions.filter(action => typeof action?.action === 'string' && typeof action?.title === 'string')
+      .map(({action, title}) => ({action, title})) : [];
+  const body = standard && typeof message.notification.body === 'string' ? message.notification.body : 'Агент ждёт вашего решения.';
+  const when = standard ? localTime(message.asked_at) : null;
+  event.waitUntil(self.registration.showNotification(
+    standard && typeof message.notification.title === 'string' ? message.notification.title : 'Пастух', {
+    body: when ? `${body} · ${when.label}` : body,
+    icon: '/assets/herder-icon-192.png',
     tag: id ? 'herder-question-' + id : 'herder-question',
-    data: { id },
+    data: { id, url: navigate, reply: actions.length ? message.reply : undefined },
+    ...(when ? {timestamp: when.timestamp} : {}),
+    ...(actions.length ? {actions} : {}),
+    ...(message.kind === 'question' && !/Android|iPhone|iPad|iPod/.test(self.navigator?.userAgent ?? '') ? {requireInteraction: true} : {}),
   }));
 });
 
 self.addEventListener('notificationclick', event => {
   event.notification.close();
-  const url = new URL('/', self.location.origin);
+  const url = new URL(event.notification.data?.url || '/', self.location.origin);
   url.searchParams.set('page', 'questions');
   const id = questionId(event.notification.data?.id);
   if (id) url.searchParams.set('question', id);
   event.waitUntil((async () => {
+    const answer = event.action ? buttonReply(id, event.notification.data?.reply, event.action) : null;
+    if (answer) {
+      try {
+        const response = await fetch('/api/human-questions/reply', {method:'POST',credentials:'same-origin',
+          headers:{'content-type':'application/json'},body:JSON.stringify(answer)});
+        const contentType = response.headers.get('content-type') || '';
+        const receipt = contentType.includes('application/json') && response.ok ? await response.json() : null;
+        const text = receiptText(receipt?.status);
+        if (text) {
+          await self.registration.showNotification('Пастух', {body:text, tag:'herder-answer-'+id});
+          return;
+        }
+      } catch { /* Sign-in or network failure opens the exact question. */ }
+    }
     for (const client of await self.clients.matchAll({ type: 'window', includeUncontrolled: true })) {
       if (new URL(client.url).origin !== self.location.origin || !client.navigate) continue;
       try {
+        if (!event.action && client.postMessage && id && new URL(client.url).pathname==='/') {
+          client.postMessage({type: 'herder-open-question', id});
+          await client.focus();
+          return;
+        }
         const opened = await client.navigate(url.href);
         if (opened) { await opened.focus(); return; }
       } catch { /* Fall back to an ordinary cabinet tab. */ }

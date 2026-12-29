@@ -24,6 +24,9 @@ pub(super) fn goal(task: &Value) -> Option<Value> {
 
 // Project only display values. Native option values and routing keys stay server-side.
 pub(super) fn project(row: &mut Value) {
+    if !row["asked_at"].is_string() && row["created_at"].is_string() {
+        row["asked_at"] = row["created_at"].clone();
+    }
     if !row["title"].is_string() {
         row["title"] = row["session"]["nativeSessionId"]
             .as_str()
