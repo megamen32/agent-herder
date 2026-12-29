@@ -79,8 +79,22 @@ fn set(server: &CstObject, key: &str, value: Option<bool>) {
     }
 }
 
+/// How a server is switched off in `mcp.servers`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Switch {
+    /// OpenCode 2: `disabled: true`.
+    Disabled,
+    /// ZCode: `enabled: false`; its schema is strict, an unknown `disabled` drops the server.
+    Enabled,
+}
+
 /// `None`: the file already says so.
 pub fn edit(text: &str, name: &str, edit: Edit) -> Result<Option<String>, EditError> {
+    edit_switched(text, name, edit, Switch::Disabled)
+}
+
+/// The same edit for a harness that keeps servers in `mcp.servers` with another switch.
+pub fn edit_switched(text: &str, name: &str, edit: Edit, switch: Switch) -> Result<Option<String>, EditError> {
     let options = ParseOptions {
         allow_loose_object_property_names: false,
         allow_missing_commas: false,
@@ -121,7 +135,8 @@ pub fn edit(text: &str, name: &str, edit: Edit) -> Result<Option<String>, EditEr
         (Edit::Enabled(_), None) => return Err(EditError::NotFound),
         (Edit::Enabled(on), Some(found)) => {
             let server = found.entry.object_value().ok_or(EditError::Unreadable)?;
-            let (key, off) = if found.legacy { ("enabled", false) } else { ("disabled", true) };
+            let (key, off) =
+                if found.legacy || switch == Switch::Enabled { ("enabled", false) } else { ("disabled", true) };
             set(&server, key, (!on).then_some(off));
         }
     }
