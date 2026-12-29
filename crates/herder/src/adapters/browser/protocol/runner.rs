@@ -71,18 +71,28 @@ impl Runner {
             return;
         }
         // hold_anchor schedules the next attempt on failure, including after a caller lost the tab.
-        let _ = self.hold_anchor().await;
+        let _ = Box::pin(self.hold_anchor()).await;
     }
 
     /// Opens the runner's tab, or a new one when Chrome was restarted or somebody closed it.
     async fn hold_anchor(&mut self) -> Result<(), RpcError> {
         if let Some(sessions) = &mut self.sessions {
-            match sessions.verify_anchor(&self.config).await {
-                Ok(()) => return Ok(()),
-                Err(error) if may_come_back(&error) => (),
-                Err(error) => return Err(error),
-            }
+            let result = sessions.verify_anchor(&self.config).await;
+            return match result {
+                Ok(()) => Ok(()),
+                Err(error) => Box::pin(self.recover_anchor(error)).await,
+            };
         }
+        Box::pin(self.replace_anchor()).await
+    }
+
+    /// The caller already verified the anchor. Keep account and permission failures intact.
+    pub(super) async fn recover_anchor(&mut self, error: RpcError) -> Result<(), RpcError> {
+        if !may_come_back(&error) { return Err(error); }
+        Box::pin(self.replace_anchor()).await
+    }
+
+    async fn replace_anchor(&mut self) -> Result<(), RpcError> {
         if let Some(gone) = self.sessions.take() {
             gone.close().await;
             self.resume_kept();

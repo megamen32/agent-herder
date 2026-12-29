@@ -57,7 +57,6 @@ def run(stack, bins, root):
     work.mkdir()
     task = "Скажи медленно, где ты."
     session = ask(rpc, "plain", work, task)
-    plain = session
     exact(wait_for(lambda: lines(work / "began.txt"), 60), ["begun"], "the first block began")
     exact(status(rpc, session), "running", "a turn that ended with a block works")
     exact(wait_for(lambda: len(texts(rpc, session)) >= 4, 60), True, f"the turn goes on by itself: {texts(rpc, session)}")
@@ -72,7 +71,6 @@ def run(stack, bins, root):
     session = ask(rpc, "lost", lost, task)
     exact(wait_for(lambda: lines(lost / "began.txt"), 60), ["begun"], "the block began before tab loss")
     world.ask({"only": []})
-    exact(wait_for(lambda: len(texts(rpc, plain)) >= 4, 60), True, "another chat reopens the anchor")
     exact(wait_for(lambda: finished(world, lost, 2), 90), True, "the runner sends after tab loss without a read")
     check_turn(texts(rpc, session), lost, task, "after tab loss")
     exact((lines(lost / "began.txt"), lines(lost / "runs.txt")), (["begun"], ["ran"]), "ran once after tab loss")

@@ -24,6 +24,17 @@ const ATTEMPTS: u32 = 5;
 /// How long a stop by the site lasts before herder tries again, in seconds.
 const STOP_S: u64 = 1_800;
 
+#[derive(Debug, PartialEq, Eq)]
+enum ReadFailure { Forget, Reopen, LookLater }
+
+fn read_failure(error: RpcError, healthy: bool) -> ReadFailure {
+    match (error, healthy) {
+        (RpcError::Missing | RpcError::Unavailable, false) => ReadFailure::Reopen,
+        (RpcError::Missing, true) => ReadFailure::Forget,
+        _ => ReadFailure::LookLater,
+    }
+}
+
 /// One chat whose turn works.
 pub(in crate::adapters::browser) struct TextRun {
     session: String,
@@ -206,18 +217,32 @@ impl Sessions {
         !self.text_runs.is_empty()
     }
 
-    /// One look at every chat whose time has come.
-    pub(in crate::adapters::browser) async fn step_text_runs(&mut self, config: &Config) {
+    /// Stop this pass if the runner needs to replace the anchor.
+    pub(in crate::adapters::browser) async fn step_text_runs(&mut self, config: &Config) -> Result<(), RpcError> {
         let now = Instant::now();
         let due: Vec<String> = self.text_runs.iter().filter(|(_, run)| run.next_look <= now).map(|(remote, _)| remote.clone()).collect();
         if due.is_empty() {
-            return;
+            return Ok(());
         }
         let settings = text_run::settings();
         let path = ledger_path(config);
         for remote in due {
-            Box::pin(self.step_text_run(config, &settings, &path, &remote)).await;
+            let Err(error) = Box::pin(self.step_text_run(config, &settings, &path, &remote)).await else { continue };
+            self.look_later(&remote, LOOK * 3);
+            if !matches!(error, RpcError::Missing | RpcError::Unavailable) { continue; }
+            let anchor = Box::pin(self.verify_anchor(config)).await;
+            match read_failure(error, anchor.is_ok()) {
+                ReadFailure::Reopen => return anchor,
+                ReadFailure::LookLater => (),
+                ReadFailure::Forget => {
+                    // The first miss may have been a lost tab identity. Confirm it on the verified anchor.
+                    if let Err(RpcError::Missing) = Box::pin(self.step_text_run(config, &settings, &path, &remote)).await {
+                        self.forget_text_run(config, &remote);
+                    }
+                }
+            }
         }
+        Ok(())
     }
 
     fn look_later(&mut self, remote: &str, after: Duration) {
@@ -226,16 +251,17 @@ impl Sessions {
         }
     }
 
-    async fn step_text_run(&mut self, config: &Config, settings: &Settings, path: &Path, remote: &str) {
-        let Some(run) = self.text_runs.get_mut(remote) else { return };
+    async fn step_text_run(&mut self, config: &Config, settings: &Settings, path: &Path, remote: &str) -> Result<(), RpcError> {
+        let Some(run) = self.text_runs.get_mut(remote) else { return Ok(()) };
         if Ledger::expired(run.read_s, now_s()) {
-            return self.forget_text_run(config, remote);
+            self.forget_text_run(config, remote);
+            return Ok(());
         }
         if let Some((key, job)) = run.job.take() {
             if !job.is_finished() {
                 run.job = Some((key, job));
                 run.next_look = Instant::now() + LOOK;
-                return;
+                return Ok(());
             }
             let reply = job.await.unwrap_or_else(|error| Err(error.to_string()));
             let failed = reply.is_err();
@@ -250,19 +276,20 @@ impl Sessions {
             }
         }
         let session = run.session.clone();
-        let rows = match self.read_messages_for_remote(config, (remote, remote), &session, turn::READ_LIMIT).await {
-            Ok(rows) => rows,
-            Err(RpcError::Missing) => return self.forget_text_run(config, remote),
-            Err(_) => return self.look_later(remote, LOOK * 3),
-        };
-        let messages = messages(&rows);
+        let rows = self.read_messages_for_remote(config, (remote, remote), &session, turn::READ_LIMIT).await?;
+        self.advance_text_run(config, settings, path, remote, &session, &rows).await;
+        Ok(())
+    }
+
+    async fn advance_text_run(&mut self, config: &Config, settings: &Settings, path: &Path, remote: &str, session: &str, rows: &Value) {
+        let messages = messages(rows);
         let next = turn::next(&messages);
         let mut ledger = text_run::load(path).trimmed(now_s());
         match next {
             Next::Run { key, script, target } => match book::action(ledger.blocks.get(key)) {
-                Action::Start | Action::Read { .. } => {
-                    let task = match ledger.blocks.get(key) {
-                        Some(Record::Started { task }) => task.clone(),
+                action @ (Action::Start | Action::Read { .. }) => {
+                    let task = match action {
+                        Action::Read { task } => task.map(str::to_owned),
                         _ => {
                             // Kept before the host is asked: a restart in between reads the block, never starts it anew.
                             ledger.blocks.insert(key.to_owned(), Record::Started { task: None });
@@ -282,7 +309,7 @@ impl Sessions {
                 }
                 Action::Send { message } => {
                     let message = message.to_owned();
-                    self.send_text(config, settings, path, ledger, remote, &session, key, &message).await;
+                    self.send_text(config, settings, path, ledger, remote, session, key, &message).await;
                 }
                 Action::Nothing => self.look_later(remote, LOOK),
             },
@@ -297,7 +324,7 @@ impl Sessions {
                     Action::Send { message } => message.to_owned(),
                     _ => return self.look_later(remote, LOOK),
                 };
-                self.send_text(config, settings, path, ledger, remote, &session, &key, &message).await;
+                self.send_text(config, settings, path, ledger, remote, session, &key, &message).await;
             }
             Next::Wait | Next::Incomplete => self.look_later(remote, LOOK),
             Next::End | Next::Off => self.forget_text_run(config, remote),
@@ -351,6 +378,21 @@ impl Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_only_a_missing_chat_on_a_healthy_anchor_is_forgotten() {
+        use ReadFailure::*;
+        for (error, healthy, expected) in [
+            (RpcError::Missing, false, Reopen),
+            (RpcError::Unavailable, false, Reopen),
+            (RpcError::Missing, true, Forget),
+            (RpcError::Unavailable, true, LookLater),
+            (RpcError::Busy, false, LookLater),
+            (RpcError::Identity, true, LookLater),
+        ] {
+            assert_eq!(read_failure(error, healthy), expected, "{error:?}, healthy={healthy}");
+        }
+    }
 
     #[test]
     fn table_the_rows_of_a_read_become_messages() {

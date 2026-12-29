@@ -89,10 +89,13 @@ impl Dispatcher for Runner {
     }
     async fn tick(&mut self) {
         if self.closing.active() { return; }
-        if self.sessions.is_none() { self.reopen_kept().await; }
+        if self.sessions.is_none() { Box::pin(self.reopen_kept()).await; }
         if let Some(sessions) = &mut self.sessions {
             sessions.press_tools().await;
-            sessions.step_text_runs(&self.config).await;
+            let result = Box::pin(sessions.step_text_runs(&self.config)).await;
+            if let Err(error) = result {
+                let _ = Box::pin(self.recover_anchor(error)).await;
+            }
         }
     }
     async fn finish(&mut self) -> io::Result<()> {
