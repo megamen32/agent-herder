@@ -1,6 +1,19 @@
 .qp-details { margin-block: var(--space-2); }
 .qp-details > summary, .cost-section summary { min-height: 44px; cursor: pointer; }
 .cost-section { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.cost-section > button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+.qp-meter small { color: var(--muted); }
+
+/* «Вход в Claude» card */
+.claude-signin { display: grid; gap: 12px; }
+.claude-signin-code { display: grid; gap: 10px; margin-top: 6px; }
+.claude-signin-code input { width: 100%; box-sizing: border-box; }
+.claude-signin-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.claude-signin .btn { min-height: 44px; }
+.claude-signin .row-top { flex-wrap: wrap; }
+.claude-signin .row-top > .state { white-space: normal; }
+.claude-signin-code > .btn { justify-self: start; }
+
 .cost-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); margin-block: var(--space-2); }
 /* Limit bars: the fill is what was used, the thin line how much of the period has passed. */
 .limit-board { display: grid; gap: var(--space-3); }

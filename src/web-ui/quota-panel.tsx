@@ -503,3 +503,4 @@ export function CostSection({ days, setDays, reload, report }: {
   </section>;
 }
 import "./quota-page.css";
+export { ClaudeSigninPanel } from "./claude-signin-panel.js";
