@@ -57,9 +57,9 @@ export function useProjectParallelSettings() {
 
 const normalize = (values: string[] | undefined) => [...(values ?? [])].map((value) => value.trim()).filter(Boolean).sort();
 const ruleMap = (value: Record<string, string> | undefined) =>
-  Object.fromEntries(Object.entries(value ?? {}).map(([key, model]) => [key, model.trim()]).sort(([left], [right]) => left.localeCompare(right)));
+  Object.fromEntries(Object.entries(value ?? {}).sort(([left], [right]) => left.localeCompare(right)).map(([key, model]) => [key, model.trim()]));
 const ruleLists = (value: Record<string, string[]> | undefined) =>
-  Object.fromEntries(Object.entries(value ?? {}).map(([key, models]) => [key, [...models].map((model) => model.trim()).filter(Boolean).sort()]).sort(([left], [right]) => left.localeCompare(right)));
+  Object.fromEntries(Object.entries(value ?? {}).sort(([left], [right]) => left.localeCompare(right)).map(([key, models]) => [key, [...models].map((model) => model.trim()).filter(Boolean).sort()]));
 
 export function projectHasOwnRules(route: ProjectLaunchRoute, common: CommonProjectRules): boolean {
   const own = {

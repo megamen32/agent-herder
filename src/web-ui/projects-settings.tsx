@@ -893,7 +893,6 @@ export function ProjectModelPolicyEditor({
 }: {
   project: string;
   route: ProjectLaunchRoute;
-  commonRoute: CommonProjectRules;
   policy: LaunchPolicy;
   runtimes: LaunchRuntimeOption[];
   modelOptions: Record<string, string[]>;
@@ -1049,6 +1048,7 @@ export function ProjectModelPolicyEditor({
 export function ProjectRoutesEditor({
   project,
   route,
+  commonRoute,
   policy,
   runtimes,
   modelOptions,
@@ -1068,10 +1068,12 @@ export function ProjectRoutesEditor({
   parallel,
   parallelSaving,
   hasOwnParallel,
+  onReset,
   onRemove,
 }: {
   project: string;
   route: ProjectLaunchRoute;
+  commonRoute: CommonProjectRules;
   policy: LaunchPolicy;
   runtimes: LaunchRuntimeOption[];
   modelOptions: Record<string, string[]>;
