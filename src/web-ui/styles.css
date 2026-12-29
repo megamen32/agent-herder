@@ -86,10 +86,7 @@ h1 { font-size: var(--text-xl); } h2 { font-size: var(--text-lg); }
 /* Однострочная шапка чата: название и статус в одной строке, рабочее место
    рядом, кнопки справа. Подробности рабочего места открываются карточкой. */
 .chat-header-chat { justify-content: flex-start; }
-.chat-header-chat .chat-heading { display: flex; flex-direction: row; align-items: baseline; gap: 8px; }
 .chat-header-chat .chat-heading .eyebrow { display: none; }
-.chat-header-chat .chat-heading h2 { flex: 0 1 auto; min-width: 0; font-size: var(--text-sm); font-weight: 600; }
-.chat-header-chat .chat-heading .chat-session-state { display: inline-flex; align-items: baseline; gap: 2px; margin-top: 0; flex: 0 1 auto; min-width: 0; }
 .chat-header-chat .chat-heading .load-timings { display: none; }
 .chat-header-chat .header-actions { margin-left: auto; }
 .chat-header-chat .work-target { position: relative; display: flex; align-items: center; flex: 0 1 auto; min-width: 0; max-width: min(46%, 520px); padding: 0 0 0 10px; border: 0; background: transparent; }

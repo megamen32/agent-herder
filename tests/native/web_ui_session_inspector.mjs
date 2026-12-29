@@ -154,7 +154,7 @@ try {
     await header.getByRole('heading',{name:'MiniMax fixture'}).waitFor();
     await header.getByRole('region',{name:'Рабочая машина'}).getByRole('button',{name:'Развернуть рабочую машину',exact:true}).click();
     await header.getByRole('textbox',{name:'Рабочий каталог',exact:true}).waitFor();
-    await miniPage.getByRole('button',{name:'Панель сессии',exact:true}).click();
+    await miniPage.getByRole('button',{name:'Панель чата',exact:true}).click();
     const inspector=miniPage.getByRole('complementary',{name:'Сводка сессии'});
     await inspector.waitFor();
     await inspector.getByText('Разрешения и диагностика',{exact:true}).click();
@@ -420,7 +420,7 @@ try {
     });
     await scopedPage.goto(origin+'/#/session/'+encodeURIComponent(targetKey(a)));
     await scopedPage.getByText('Scope A',{exact:true}).first().waitFor();
-    await scopedPage.getByRole('button',{name:'Панель сессии'}).click();
+    await scopedPage.getByRole('button',{name:'Панель чата'}).click();
     await scopedPage.locator('.inspector-pane summary').filter({hasText:'Управление и автопилот'}).click();
     const toggle=scopedPage.getByRole('switch',{name:'Автопилот для текущей сессии'});
     await toggle.waitFor();
@@ -431,7 +431,7 @@ try {
     await scopedPage.evaluate(hash=>{location.hash=hash;},'/session/'+encodeURIComponent(targetKey(b)));
     await scopedPage.waitForFunction(()=>document.querySelector('.chat-pane')?.textContent?.includes('Scope B'));
     const panel=scopedPage.locator('.inspector-pane');
-    if(!await panel.isVisible())await scopedPage.getByRole('button',{name:'Панель сессии'}).click();
+    if(!await panel.isVisible())await scopedPage.getByRole('button',{name:'Панель чата'}).click();
     const section=panel.locator('details.inspector-section').filter({hasText:'Управление и автопилот'});
     if(!(await section.getAttribute('open')!==null))await section.locator('summary').click();
     await toggle.waitFor();
@@ -453,7 +453,7 @@ try {
       await scopedPage.evaluate(hash=>{location.hash=hash;},'/session/'+encodeURIComponent(targetKey(session)));
       await response;
       await scopedPage.waitForFunction(({title,id})=>{const pane=document.querySelector('.chat-pane');return pane?.textContent?.includes(title)&&pane.dataset.detailsVerified==='true'&&pane.dataset.nativeSessionId===id;},{title:session.title,id:session.id});
-      if(!await panel.isVisible())await scopedPage.getByRole('button',{name:'Панель сессии'}).click();
+      if(!await panel.isVisible())await scopedPage.getByRole('button',{name:'Панель чата'}).click();
       if(await section.getAttribute('open')===null)await section.locator('summary').click();
       await toggle.waitFor();
       await scopedPage.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
@@ -492,7 +492,7 @@ try {
         return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
       });
       await page.goto(origin+'/#/session/'+encodeURIComponent(key));
-      const button = page.getByRole('button',{name:'Панель сессии'});
+      const button = page.getByRole('button',{name:'Панель чата'});
       const panel = page.getByRole('complementary',{name:'Сводка сессии'});
       await button.waitFor({timeout:8000});
       assert.equal(await panel.count(),0,'opening a direct session never auto-opens the inspector');
@@ -589,7 +589,7 @@ try {
       return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
     });
     await page.goto(origin+'/#/session/'+encodeURIComponent(key));
-    await page.getByRole('button',{name:'Панель сессии'}).click();
+    await page.getByRole('button',{name:'Панель чата'}).click();
     const labels=page.locator('.session-metadata');
     await labels.waitFor({timeout:8000});
     await readStarted;

@@ -8,6 +8,7 @@ import {draftKey} from './composer-queue.js';
 import {SessionQuickFilters, chatFilterSummary, chatHeadLine, chatListTitle, chatPeriodLabel, chatRowState, harnessLabel, moreChatsLabel, welcomeChats, type SessionStatusFilter, type SessionQuickFilterCounts} from './session-list-quick-filters.js';
 import {SESSION_LIST_SHOW_COMPLETED_ARIA, SESSION_LIST_SHOW_COMPLETED_HINT, SESSION_LIST_SHOW_COMPLETED_LABEL} from './session-list-preferences.js';
 import {RescanButton} from './rescan-button.js';
+import {sessionDetailsErrorText} from './session-error-text.js';
 import type {ViewCacheSettings} from './fleet/view-cache.js';
 import {dotDisplayActivity, dotDisplayLabel} from './fleet/RemoteSessionView.js';
 import {SessionWorkTarget, type WorkTargetHost} from './session-work-target.js';
@@ -168,6 +169,13 @@ export function EmptyChatActions({ onCreate, onShowAll, filtered }: { onCreate: 
   return <div className="empty-chat-actions"><button type="button" className="btn" onClick={onCreate}>Новый чат</button>{filtered && <button type="button" className="btn" onClick={onShowAll}>Показать все чаты</button>}</div>;
 }
 
+/** A chat that did not open: one message, what to do, the raw answer only under «Подробности». */
+export function ChatOpenProblem({error}: {error: string}) {
+  const text = sessionDetailsErrorText(error);
+  return <div className="chat-open-problem notice wait" role="alert"><strong>{text?.reason}</strong><span>{text?.hint}</span>
+    <details><summary>Подробности</summary><code>{error}</code></details></div>;
+}
+
 /** The start page: nobody chose a chat yet, so none is opened. */
 export function ChatWelcome({entries, total, filtered, onCreate, onShowAll, onOpen}: {
   entries: readonly SessionListEntry[]; total?: number; filtered: boolean;
@@ -235,9 +243,8 @@ export function SessionList({ scope,onScope,onClearFilters,onCreate,error,pendin
   return <nav id="herder-chat-list" className="sessions-pane" aria-label="Чаты">
     <div className="sessions-heading"><h1>Чаты{total!==undefined&&<span className="chat-count" aria-label={`, всего ${total}`}>{total}</span>}</h1>
       <button type="button" className="btn chat-filter-toggle" aria-expanded={settingsOpen} onClick={onSettingsToggle}>Фильтры{labels.length>0&&<b>{labels.length}</b>}</button></div>
-    <div className="session-search"><input type="search" value={searchQuery} onChange={(event) => onSearchChange(event.target.value)} placeholder="Найти чат" aria-label="Найти чат" /></div>
-    {quickCounts && onQuickStatusChange && <SessionQuickFilters counts={quickCounts} period={period} status={quickStatus || "all"} allActive={!labels.length}
-      onStatusChange={status=>{if(status==="all")clear();else onQuickStatusChange(status);}} />}
+    <div className="session-search"><input type="search" value={searchQuery} onChange={(event) => onSearchChange(event.target.value)} placeholder="Найти чат" aria-label="Найти чат" title="Ищет по названию, среде, папке и тексту чатов" /></div>
+    {quickCounts && onQuickStatusChange && <SessionQuickFilters counts={quickCounts} period={period} status={quickStatus || "all"} onStatusChange={onQuickStatusChange} />}
     {labels.length>0 && <div className="chat-filter-summary"><span>{labels.join(" · ")}</span><button type="button" className="chat-filter-reset" onClick={clear}>Сбросить</button></div>}
     {settingsOpen && <div className="session-settings" aria-label="Фильтры чатов">
       <label>Период<select value={scope} onChange={event=>onScope(event.target.value)}><option value="recent">Работают и за последние сутки</option><option value="running">Сейчас работают</option><option value="all">За всё время</option></select></label>
@@ -324,7 +331,7 @@ export function ChatHeader({data}: {data: ChatHeaderData}) {
   const {showCreateSession, activeSession, showSessionList, loading, detailsLoading, detailsHydrating, setListSettings, setMobileView, setLayoutField, SHOW_DEBUG_TIMINGS, sessionsTimingMs, activeKey, latestTimingMs, hydrateTimingMs, remoteSelection, workTargetHosts, directory, layout, chatMenuContent, loadSessions, loadDetails, dedicatedSection, showInspector, setSessionSettingsReturn, setShowInspector} = data;
   return <header className={`chat-header ${showCreateSession ? "chat-header-page" : "chat-header-chat"} ${activeSession ? "" : "chat-header-noactive"}`}>
         <button className="mobile-back" onClick={() => showSessionList()} aria-label="К списку чатов">← <span>Чаты</span></button>
-        <div className="chat-heading">{showCreateSession ? <><h2>Новый чат</h2><small>Выберите среду, модель и каталог проекта.</small></> : activeSession ? <ActiveChatHeading session={activeSession} loading={detailsLoading || detailsHydrating} onAgent={() => { setListSettings((current) => ({ ...current, harness: activeSession.harness })); setMobileView("sessions"); setLayoutField("chatListOpen", true); }} /> : <h2>{loading ? "Загружаю чаты…" : "Чат не выбран"}</h2>}{SHOW_DEBUG_TIMINGS && !showCreateSession && <div className="load-timings" role="status" aria-label="Тайминги загрузки в браузере"><span title="Страница → список сессий готов">sessions <b>{formatLoadTiming(sessionsTimingMs)}</b></span>{activeKey && <><span title="Запрос свежих ходов">latest <b>{detailsLoading ? "…" : formatLoadTiming(latestTimingMs)}</b></span><span title="Фоновая история и метрики">hydrate <b>{detailsHydrating ? "…" : formatLoadTiming(hydrateTimingMs)}</b></span></>}</div>}</div>
+        <div className="chat-heading">{showCreateSession ? <><h2>Новый чат</h2><small>Выберите среду, модель и каталог проекта.</small></> : activeSession ? <ActiveChatHeading session={activeSession} loading={detailsLoading || detailsHydrating} onAgent={() => { setListSettings((current) => ({ ...current, harness: activeSession.harness })); setMobileView("sessions"); setLayoutField("chatListOpen", true); }} /> : loading ? <h2>Загружаю чаты…</h2> : null}{SHOW_DEBUG_TIMINGS && !showCreateSession && <div className="load-timings" role="status" aria-label="Тайминги загрузки в браузере"><span title="Страница → список сессий готов">sessions <b>{formatLoadTiming(sessionsTimingMs)}</b></span>{activeKey && <><span title="Запрос свежих ходов">latest <b>{detailsLoading ? "…" : formatLoadTiming(latestTimingMs)}</b></span><span title="Фоновая история и метрики">hydrate <b>{detailsHydrating ? "…" : formatLoadTiming(hydrateTimingMs)}</b></span></>}</div>}</div>
         {activeSession && !remoteSelection && !showCreateSession && <SessionWorkTarget
           session={{ id: activeSession.id, harness: activeSession.harness, cwd: activeSession.cwd, hostId: activeSession.hostId }}
           hosts={workTargetHosts}

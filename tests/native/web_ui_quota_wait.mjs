@@ -74,7 +74,7 @@ try{
       }
       else if(mode!=='confirmed'&&mode!=='codex-confirmed'&&mode!=='codex-error') {await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));assert.equal(await page.getByText(label,{exact:true}).count(),0);}
       if(mode==='confirmed'){
-        const inspector=page.getByRole('button',{name:'Панель сессии'});
+        const inspector=page.getByRole('button',{name:'Панель чата'});
         if(await inspector.getAttribute('aria-pressed')!=='true')await inspector.click();
         await page.locator('summary').filter({hasText:'Управление и автопилот'}).click();
         await page.getByRole('switch',{name:'Ожидание квоты для текущей сессии'}).waitFor();

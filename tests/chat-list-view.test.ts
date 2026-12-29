@@ -1,5 +1,6 @@
 import {describe, expect, it} from 'vitest';
-import {chatPeriodLabel, chatListTitle, chatRowState, chatFilterSummary, moreChatsLabel, welcomeChats, chatHeadLine, shouldClearSelection} from '../src/web-ui/session-list-quick-filters.js';
+import {nextQuickStatus, chatPeriodLabel, chatListTitle, chatRowState, chatFilterSummary, moreChatsLabel, welcomeChats, chatHeadLine, shouldClearSelection} from '../src/web-ui/session-list-quick-filters.js';
+import {sessionDetailsErrorText, emptyInspectorText} from '../src/web-ui/session-error-text.js';
 
 describe('chat list: what the page says', () => {
   it('names the period the chip numbers count', () => {
@@ -63,5 +64,25 @@ describe('chat list: what the page says', () => {
     expect(shouldClearSelection('codex:a', undefined, ['codex:a'])).toBe(false);
     expect(shouldClearSelection('codex:a', 'codex:a', [])).toBe(false);
     expect(shouldClearSelection('codex:gone', undefined, ['codex:a'])).toBe(true);
+  });
+
+  it('says one plain sentence per problem with what to do, never the raw server code', () => {
+    const missing = sessionDetailsErrorText('Session not found');
+    expect(missing?.reason).toBe('Этого чата нет на его машине');
+    expect(missing?.hint).toMatch(/^Что делать: /);
+    const odd = sessionDetailsErrorText('native_queue_unavailable: E42');
+    expect(odd?.reason).toBe('Не удалось открыть чат');
+    expect(odd?.reason).not.toContain('E42');
+    expect(odd?.hint).not.toContain('E42');
+    expect(sessionDetailsErrorText('request timed out')?.reason).toBe('Чат не ответил вовремя');
+    for (const text of [missing, odd].flatMap(item => [item?.reason, item?.hint])) expect(text).not.toMatch(/сесси|herder/i);
+    expect(emptyInspectorText(undefined, undefined)).toBe('Чат не выбран.');
+    expect(emptyInspectorText('codex:a', 'Session not found')).not.toContain('Этого чата нет');
+  });
+
+  it('turns a state chip off when it is pressed again', () => {
+    expect(nextQuickStatus('all', 'working')).toBe('working');
+    expect(nextQuickStatus('working', 'waiting')).toBe('waiting');
+    expect(nextQuickStatus('waiting', 'waiting')).toBe('all');
   });
 });

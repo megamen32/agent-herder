@@ -376,7 +376,7 @@ export function SessionWorkTarget({ session, hosts, localHostId, onApplied, expa
           <path d="M9 5l7 7-7 7" />
         </svg>
       </button>
-      <button type="button" className="work-target-summary" aria-expanded={expanded} onClick={() => onExpandedChange?.(!expanded)}
+      <button type="button" className="work-target-summary" aria-expanded={expanded} onClick={() => onExpandedChange?.(!expanded)} aria-label={`Машина и папка: ${machineLabel(current.hostId, workTargetHostLabel(hosts, current.hostId))}`}
         title={expanded ? "Свернуть рабочую машину" : "Развернуть рабочую машину"}>
         <span className="work-target-label">Машина и папка</span>
       </button>

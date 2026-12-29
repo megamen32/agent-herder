@@ -17,10 +17,10 @@ const receipt = (overrides: Partial<SessionTargetReceipt> = {}): SessionTargetRe
 
 describe("work target block of the chat", () => {
   it("shows the machine and the directory of the selected session", () => {
-    expect(component).toContain("РАБОЧАЯ МАШИНА");
+    expect(component).toContain("Машина и папка");
     expect(component).toContain('aria-label="Рабочая машина"');
     expect(component).toContain('aria-label="Рабочий каталог"');
-    expect(component).toContain("Каталог:");
+    expect(component).toContain("Папка агента:");
     expect(component).toContain("workTargetHostLabel(hosts, current.hostId)");
   });
 

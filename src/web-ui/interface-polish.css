@@ -1,5 +1,4 @@
 /* Calm chat navigation and a bounded, independently scrolling settings dialog. */
-.sessions-machines-button { display: none; }
 .session-list { padding: 8px 10px 20px; }
 .session-fold-placeholder { display: none; }
 .session-fold { align-self: center; width: 20px; flex-basis: 20px; }
@@ -234,13 +233,10 @@
 
 /* Keep chat controls on one compact line, including on narrow screens. */
 .chat-header-chat { min-height: 30px; height: 30px; padding: 0 8px; gap: 6px; }
-.chat-header-chat .chat-heading { align-items: center; overflow: hidden; }
-.chat-header-chat .chat-heading h2 { font-size: 13px; line-height: 20px; white-space: nowrap; }
-.chat-header-chat .chat-heading .chat-session-state { margin-top: 0; white-space: nowrap; }
 .chat-header-chat .header-actions .icon-button { width: 28px; height: 28px; }
 .chat-header-chat .mobile-back { padding: 0 4px; height: 28px; }
 @container chat-pane (min-width: 1200px) {
-  .chat-header-chat:not(.chat-header-noactive) .chat-heading { top: 1px; flex-direction: row; align-items: center; gap: 6px; height: 28px; }
+  .chat-header-chat:not(.chat-header-noactive) .chat-heading { top: 4px; }
   .chat-header-chat:not(.chat-header-noactive) .header-actions { top: 1px; }
 }
 .remote-chat-pane .chat-header.chat-header { display: flex; min-height: 30px; height: 30px; padding: 0 6px; gap: 4px; }

@@ -116,27 +116,29 @@ export function shouldClearSelection(activeKey: string | undefined, deepLinkKey:
   return Boolean(activeKey && activeKey !== deepLinkKey && !visibleKeys.includes(activeKey));
 }
 
+/** A pressed chip pressed again turns the state filter off. */
+export function nextQuickStatus(current: SessionStatusFilter, clicked: SessionStatusFilter): SessionStatusFilter {
+  return current === clicked ? "all" : clicked;
+}
+
 export type SessionQuickFiltersProps = {
   counts: SessionQuickFilterCounts;
   status: SessionStatusFilter;
-  /** Status all does not imply the other filters are cleared. */
-  allActive?: boolean;
   period: string;
   onStatusChange: (status: SessionStatusFilter) => void;
 };
 
 /** One row of state chips; the period says what the numbers count. */
-export function SessionQuickFilters({counts, status, allActive = true, period, onStatusChange}: SessionQuickFiltersProps) {
+export function SessionQuickFilters({counts, status, period, onStatusChange}: SessionQuickFiltersProps) {
   const chips: {key: SessionStatusFilter; label: string; count?: number; pressed: boolean}[] = [
     {key: "working", label: "Работают", count: counts.working, pressed: status === "working"},
     {key: "waiting", label: "Ждут", count: counts.waiting, pressed: status === "waiting"},
-    {key: "all", label: "Все", count: allActive ? counts.total : undefined, pressed: status === "all" && allActive},
   ];
   return <div className="session-quick-filters" role="group" aria-label={`Состояние чатов, ${period.toLowerCase()}`}>
     <span className="chat-chip-period">{period}</span>
     {chips.map(chip => <button key={chip.key} type="button" className={`session-quick-chip${chip.pressed ? " pressed" : ""}`}
-      aria-pressed={chip.pressed} onClick={() => onStatusChange(chip.key)}
-      title={chip.key === "all" ? "Показать все чаты" : `Показать только: ${chip.label.toLowerCase()}`}>
+      aria-pressed={chip.pressed} onClick={() => onStatusChange(nextQuickStatus(status, chip.key))}
+      title={chip.pressed ? "Показать все чаты" : `Показать только: ${chip.label.toLowerCase()}`}>
       <span>{chip.label}</span>{chip.count !== undefined && <b>{chip.count}</b>}
     </button>)}
   </div>;
