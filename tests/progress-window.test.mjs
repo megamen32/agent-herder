@@ -88,7 +88,7 @@ test("a branch of the plan is never stuck and an item under a cancelled one is n
   assert.deepEqual([seen.rest, seen.stuck, seen.queue], [[], [], []]);
 });
 
-const tree = new Function(`${pure};return{plan,statusOf,measureText,countsText,titleOf}`)();
+const tree = new Function(`${pure};return{plan,statusOf,measureText,countsText,titleOf,firstLine}`)();
 const node = (id, more) => task(id, { standing: "branch", need: "moving", ...more });
 const strip = n => [n.id, n.status, n.kids.map(strip)].filter((x, i) => i < 2 || x.length);
 
@@ -115,7 +115,7 @@ test("the plan: goal on top, directions under it, items and subitems at any dept
     ["board", "ждёт вас"], ["planner", "решается следующий шаг"], ["core", "движется", [["view", "в работе", [["view-test", "в очереди"]]]]],
     ["remind", "отложено до 05.01.2027"]]]);
   assert.equal(goal.title, "Пастух ведёт планы сам");
-  assert.equal(goal.measure, "планов без напоминаний: 0 → 2 → 10");
+  assert.equal(goal.measure, "планов без напоминаний: было 0, сейчас 2, цель 10");
   assert.equal(goal.counts, "в работе 2, в очереди 3, готово 7");
   assert.equal(goal.note, "Решено: начать с доски");
   assert.equal(goal.kids[2].kids[0].title, "view");
@@ -142,7 +142,8 @@ test("statuses, measures and counts in plain Russian", () => {
   assert.equal(tree.statusOf(node("l", { need: "later" })), "отложено");
   assert.equal(tree.statusOf(task("o", { needsOwner: true })), "ждёт вас");
   assert.equal(tree.statusOf(task("s", { state: "blocked" })), "застряло");
-  assert.equal(tree.measureText({ what: "время ответа", now: "3 мин" }), "время ответа: ? → 3 мин → ?");
+  assert.equal(tree.measureText({ what: "время ответа", now: "3 мин" }), "время ответа: было ?, сейчас 3 мин, цель ?");
+  assert.equal(tree.measureText({ start: "10", now: "10", target: "0" }), "сейчас 10, цель 0");
   assert.equal(tree.measureText(undefined), "");
   assert.equal(tree.countsText({ open: 0, active: 1, stuck: 2, done: 0 }), "в работе 1, в очереди 0, готово 0, застряло 2");
   assert.equal(tree.countsText(undefined), "");
@@ -157,4 +158,13 @@ test("Russian titles replace the worker text on the board, old items keep their 
     [["new", "t", "Починить доску", ""], ["old", "t", undefined, "Old goal"]]);
   const done = page.doneToday([{ ...titled, state: "done" }, { ...legacy, state: "done" }], now - 864e5);
   assert.deepEqual(done.map(r => [r.title, r.what]), [["Починить доску", ""], [undefined, "Old goal"]]);
+});
+
+test("a long decision line is cut whole, between words", () => {
+  const long = "Решили: " + "слово ".repeat(40) + "хвост\nподробности по-английски";
+  const line = tree.firstLine(long);
+  assert.ok(line.includes("Решили:") && !line.includes("подробности"), "only the first line: " + line);
+  assert.ok(line.length <= 220, "kept short: " + line.length);
+  assert.ok(line.endsWith("слово"), "cut falls between words, not inside one: …" + line.slice(-20));
+  assert.equal(tree.firstLine("Решили: ждать\ndetails"), "Решили: ждать");
 });

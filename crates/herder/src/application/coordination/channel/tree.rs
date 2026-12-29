@@ -20,6 +20,7 @@ const SHORT_CHARS: usize = 80;
 
 pub const NOTHING_UNDER: &str = "nothing under it yet";
 pub const ALL_CLOSED: &str = "all under it closed";
+pub const ALL_PUT_OFF: &str = "only put-off items under it";
 pub const ALL_STUCK: &str = "everything under it stuck";
 pub const QUIET: &str = "nothing below changed for a day";
 pub const OWNER_SAID: &str = "the owner said their word";
@@ -217,9 +218,6 @@ pub fn need(channel: &Channel, task: &Task, now_ms: i64) -> Need {
     }
     let under = children(channel, task);
     let open: Vec<&Task> = under.iter().copied().filter(|child| child.goal.state.open()).collect();
-    if !open.is_empty() && open.iter().all(|child| waits_for_time(child, now_ms)) {
-        return Need::Moving;
-    }
     let last_below = below(channel, task).iter().filter_map(|child| ms(&child.goal.at)).max();
     let own = ms(&task.goal.at);
     let decided = match last_below {
@@ -229,10 +227,15 @@ pub fn need(channel: &Channel, task: &Task, now_ms: i64) -> Need {
     let states: Vec<(bool, bool)> = open.iter().map(|child| stuck_or_deciding(channel, child, now_ms)).collect();
     // A branch below that needs a decision gets it first.
     let deciding = states.iter().any(|(_, deciding)| *deciding);
+    // Put-off work moves nothing: only put-off items under it ask for a
+    // decision, unless the branch was itself decided after the last change below.
+    let put_off = !open.is_empty() && open.iter().all(|child| waits_for_time(child, now_ms));
     let reason = if under.is_empty() {
         Some(NOTHING_UNDER)
     } else if open.is_empty() {
         Some(ALL_CLOSED)
+    } else if put_off {
+        Some(ALL_PUT_OFF)
     } else if !deciding && states.iter().all(|(stuck, _)| *stuck) {
         Some(ALL_STUCK)
     } else {

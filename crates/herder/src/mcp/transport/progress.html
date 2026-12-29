@@ -46,7 +46,12 @@ ol li:last-child::before{display:none}
 const HANDS = "herder-hands-";
 const STEPS = ["Взято", "Пишет код", "Проверки", "Готово"];
 const arr = x => Array.isArray(x) ? x : [];
-const firstLine = text => String(text || "").split("\n").find(l => l.trim())?.replace(/^(Goal|Цель):\s*/i, "").trim().slice(0, 220) || "";
+const firstLine = text => {
+  const line = String(text || "").split("\n").find(l => l.trim())?.replace(/^(Goal|Цель):\s*/i, "").trim() || "";
+  if (line.length <= 220) return line;
+  const cut = line.slice(0, 220), at = cut.lastIndexOf(" ");
+  return at > 0 ? cut.slice(0, at) : cut;
+};
 const askOf = p => {
   const text = p?.kind === "agent.ask" ? String(p.args?.prompt || "") : "";
   const m = /^(\S+): you (?:do this one item|decide the next step of this one branch) of the shared list "([^"]+)"/.exec(text);
@@ -140,7 +145,9 @@ const rankOf = status => status in RANK ? RANK[status] : status.startsWith("от
 function measureText(m) {
   if (!m || !["what", "start", "now", "target"].some(k => m[k])) return "";
   const part = k => String(m[k] || "").trim() || "?";
-  return (m.what ? String(m.what).trim() + ": " : "") + [part("start"), part("now"), part("target")].join(" → ");
+  const [was, is, aim] = [part("start"), part("now"), part("target")];
+  const body = was === is ? `сейчас ${is}, цель ${aim}` : `было ${was}, сейчас ${is}, цель ${aim}`;
+  return (m.what ? String(m.what).trim() + ": " : "") + body;
 }
 function countsText(c) {
   if (!c) return "";

@@ -29,12 +29,39 @@ fn planner_changes_approach_after_three_flat_decisions() {
 }
 
 #[test]
-fn planner_leaves_future_children_and_active_branches_alone() {
-    for extra in [r#"{"type":"task","id":"x","parent":"g","text":"later","from":"a","due":"2026-02-01"}"#,
-                  r#"{"type":"task","id":"g","from":"herder-hands-1","state":"active"}"#] {
-        let c = fold(&format!("{ROOT}{extra}"));
-        assert_eq!(need(&c, &c.tasks["g"], parse_due("2026-01-10").unwrap()), Need::Moving);
+fn planner_leaves_active_branches_alone_but_put_off_children_ask_for_a_decision() {
+    let c = fold(&format!("{ROOT}{}", r#"{"type":"task","id":"x","parent":"g","text":"later","from":"a","due":"2026-02-01"}"#));
+    assert_eq!(need(&c, &c.tasks["g"], parse_due("2026-01-10").unwrap()), Need::Decide { reason: ALL_PUT_OFF });
+    let c = fold(&format!("{ROOT}{}", r#"{"type":"task","id":"g","from":"herder-hands-1","state":"active"}"#));
+    assert_eq!(need(&c, &c.tasks["g"], parse_due("2026-01-10").unwrap()), Need::Moving);
+}
+
+#[test]
+fn only_put_off_items_under_a_direction() {
+    let child = |extra: &str| {
+        format!("{ROOT}{{\"type\":\"task\",\"id\":\"x\",\"parent\":\"g\",\"text\":\"later\",\"from\":\"a\",\"due\":\"2026-02-01\",\"at\":\"2026-01-02\"{extra}}}\n")
+    };
+    let decided = |at: &str| format!("{{\"type\":\"task\",\"id\":\"g\",\"from\":\"a\",\"note\":\"wait for it\",\"at\":\"{at}\"}}\n");
+    let moving = "{\"type\":\"task\",\"id\":\"y\",\"parent\":\"g\",\"text\":\"now\",\"from\":\"a\",\"at\":\"2026-01-09\"}\n";
+    let now = parse_due("2026-01-09").unwrap();
+    let cases = [
+        ("only a put-off child under it", child(""), Need::Decide { reason: ALL_PUT_OFF }),
+        ("decided after the child changed", child("") + &decided("2026-01-09"), Need::Moving),
+        ("decided before the child changed", child("") + &decided("2026-01-01"), Need::Decide { reason: ALL_PUT_OFF }),
+        ("another open item moves", child("") + moving, Need::Moving),
+    ];
+    for (name, file, want) in cases {
+        let c = fold(&file);
+        assert_eq!(need(&c, &c.tasks["g"], now), want, "{name}");
     }
+}
+
+#[test]
+fn the_planner_asks_for_the_decision_in_russian_first() {
+    let c = fold(ROOT);
+    let text = super::super::planner::prompt(&c, "p", &c.tasks["g"], 0);
+    assert!(text.contains("one plain Russian sentence for the owner"), "{text}");
+    assert!(text.contains("after a line break, in English"), "{text}");
 }
 
 #[test]
@@ -91,7 +118,7 @@ fn a_condition_in_words_is_not_started_and_comes_up_after_a_week_once() {
     let soon = start + 7 * DAY - 1;
     assert_eq!(standing(&c, x, soon), Standing::Later);
     assert!(offers(&c, "a", soon).is_empty(), "nobody is offered it");
-    assert_eq!(need(&c, &c.tasks["g"], soon), Need::Moving, "the branch waits with it");
+    assert_eq!(need(&c, &c.tasks["g"], soon), Need::Decide { reason: ALL_PUT_OFF }, "put-off work moves nothing: the branch needs a decision");
     assert_eq!(standing(&c, x, start + 7 * DAY), Standing::Decide, "its planner looks at it");
     assert!(offers(&c, "a", start + 8 * DAY).is_empty(), "still not handed out as work");
     // The planner puts it off again with a fresh reason: the next look is a week later.
