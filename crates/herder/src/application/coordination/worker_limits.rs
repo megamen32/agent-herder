@@ -155,6 +155,10 @@ struct Pool {
     resets: Vec<i64>,
 }
 
+fn measured(plan: &Value) -> usize {
+    plan["windows"].as_array().map_or(0, Vec::len)
+}
+
 fn pools(
     plan: &Value,
     settings: &WorkerModels,
@@ -166,10 +170,8 @@ fn pools(
     let mut accounts = json!({});
     let rows = plan["accounts"]
         .as_array()
-        .filter(|a| {
-            a.iter()
-                .any(|r| r["windows"].as_array().is_some_and(|w| !w.is_empty()))
-        })
+        // Totals of the provider stand in for accounts of which none could be read.
+        .filter(|rows| !rows.is_empty() && (measured(plan) == 0 || rows.iter().any(|row| measured(row) > 0)))
         .map(Vec::as_slice)
         .unwrap_or(std::slice::from_ref(plan));
     for row in rows {
@@ -234,6 +236,29 @@ fn pools(
         }
     }
     (pools, accounts)
+}
+
+#[test]
+fn an_account_stays_known_when_its_limits_cannot_be_read() {
+    let refused = json!({"backend_id":"side","error_class":"auth","windows":[]});
+    let window = json!([{"window":"weekly","used_percent":20}]);
+    for (plan, ids, readable) in [
+        (json!({"provider":"codex","accounts":[refused]}), vec!["side"], false),
+        (json!({"provider":"codex","accounts":[refused, {"backend_id":"main","windows":window}]}), vec!["main", "side"], true),
+        (json!({"provider":"glm","accounts":[refused],"windows":window}), vec!["glm"], true),
+    ] {
+        let (pools, accounts) = pools(&plan, &WorkerModels::default(), &BTreeMap::new());
+        assert_eq!(accounts.as_object().unwrap().keys().collect::<Vec<_>>(), ids, "{plan}");
+        let limit = reading(&pools, accounts);
+        assert_eq!(limit["remainingPercent"].is_number(), readable, "{limit}");
+    }
+}
+
+/// Without a measurement only the accounts are known; the ranking then reads the limit as unknown.
+fn reading(pools: &BTreeMap<String, Pool>, accounts: Value) -> Value {
+    let mut reading = tightest(pools).unwrap_or_else(|| json!({}));
+    reading["accounts"] = accounts;
+    reading
 }
 
 fn tightest(pools: &BTreeMap<String, Pool>) -> Option<Value> {
@@ -326,10 +351,7 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
                 let model = key.as_str();
                 let route = routes.reachable(plan, model, &reported, &models);
                 let (pools, accounts) = pools(&route, &models, &reported);
-                let Some(mut reading) = tightest(&pools) else {
-                    continue;
-                };
-                reading["accounts"] = accounts;
+                let mut reading = reading(&pools, accounts);
                 let week = pools.get("weekly").filter(|w| !w.resets.is_empty());
                 if let Some(w) = week {
                     let (prefix, real) = routes.resolve(model);

@@ -55,6 +55,8 @@ set -eu
 echo "$*" >> calls
 read -r prompt || :
 case "$prompt" in
+ restart*|twice*) while [ ! -e cut ]; do /bin/sleep .02; done; kill -9 "$PPID"; exit 1;;
+ 'Your turn was cut off'*) if [ -e twice ]; then kill -9 "$PPID"; exit 1; fi;;
  wait) while [ ! -e release ]; do /bin/sleep .02; done;;
  limit) echo '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":1900000000}}'; exit 1;;
  crash) echo '{"type":"assistant"}'; exit 2;;
@@ -189,7 +191,7 @@ fn workflow_ask_replays_answer_or_dispatches_the_opencode_place() {
     let root = tmp.path();
     fixture(root);
     let mut rpc = runner(root);
-    for prompt in ["answer", "limit"] {
+    for prompt in ["answer", "limit", "restart", "twice"] {
         let source=r#"async function main(){return await ask('PROMPT',{schema:{type:'object',properties:{ok:{type:'boolean'}},required:['ok'],additionalProperties:false},route:[{instance:'claude-code-local',model:'opus',cwd:DIR},{instance:'opencode-local',model:'opencodex/astra',cwd:DIR}]});}"#
             .replace("PROMPT",prompt).replace("DIR",&json!(root).to_string());
         let mut journal = Journal::new();
@@ -208,6 +210,14 @@ fn workflow_ask_replays_answer_or_dispatches_the_opencode_place() {
             "sendMessage",
             json!({"id":session["id"],"options":{"message":args["prompt"],"inputId":call.key}}),
         );
+        if matches!(prompt, "restart" | "twice") {
+            drop(rpc);
+            if prompt == "twice" {
+                fs::write(root.join("twice"), "").unwrap();
+            }
+            fs::write(root.join("cut"), "").unwrap();
+            rpc = runner(root);
+        }
         let receipt = format!(
             "ahap-receipt:v1:{}",
             json!({"kind":"message","native_id":sent["nativeInputMessageId"]})
@@ -221,6 +231,9 @@ fn workflow_ask_replays_answer_or_dispatches_the_opencode_place() {
             std::thread::sleep(Duration::from_millis(20));
         }
         let messages = json!({"page":{"messages":rpc("getSessionMessages",key)}});
+        if prompt == "restart" {
+            fs::remove_file(root.join("cut")).unwrap();
+        }
         let entry = match remote_answer(&status, &messages, None, Some(&receipt)) {
             Ok(Some(answer)) => JournalValue::Ok {
                 ok: true,
@@ -230,8 +243,12 @@ fn workflow_ask_replays_answer_or_dispatches_the_opencode_place() {
             },
             Err(error) => {
                 let class = classify(&error);
-                assert_eq!(class, AskError::Quota);
-                assert_eq!(retry_at(call, class, &error, 0, "test"), None);
+                if prompt == "twice" {
+                    assert_eq!(class, AskError::Transient);
+                } else {
+                    assert_eq!(class, AskError::Quota);
+                    assert_eq!(retry_at(call, class, &error, 0, "test"), None);
+                }
                 JournalValue::Err {
                     ok: false,
                     error: format!(
@@ -246,13 +263,22 @@ fn workflow_ask_replays_answer_or_dispatches_the_opencode_place() {
         };
         journal.insert(call.key.clone(), entry);
         let result = run_step(&source, &journal, &Value::Null);
-        if prompt == "answer" {
+        if matches!(prompt, "answer" | "restart") {
             assert_eq!(result, StepResult::Completed(json!({"ok":true})));
+            if prompt == "restart" {
+                let calls = fs::read_to_string(root.join("calls")).unwrap();
+                let id = session["id"].as_str().unwrap();
+                assert_eq!(calls.matches(&format!("--session-id {id}")).count(), 1);
+                assert_eq!(calls.matches(&format!("--resume {id}")).count(), 1);
+            }
         } else {
             let StepResult::Suspended(next) = result else {
                 panic!("expected fallback")
             };
             assert_eq!(next[0].args["instance"], "opencode-local");
+            if prompt == "twice" {
+                continue;
+            }
             let plan: Value = serde_json::from_slice(
                 &fs::read(root.join(".cache/agent-herder/claude-limit.json")).unwrap(),
             )

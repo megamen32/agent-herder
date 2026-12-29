@@ -18,6 +18,7 @@ const RELEASE_WORKFLOWS: &[(&str, &str)] = &[
     ("bezbrowser-inbox", include_str!("../../../workflows/bezbrowser-inbox.ts")),
     ("ci-repair", include_str!("../../../workflows/ci-repair.ts")),
     ("daily-check", include_str!("../../../workflows/daily-check.ts")),
+    ("focus-group", include_str!("../../../workflows/focus-group.ts")),
     ("hand-out", include_str!("../../../workflows/hand-out.ts")),
     ("lead-branch-debt", include_str!("../../../workflows/lead-branch-debt.ts")),
     ("lead-sessions-stalled", include_str!("../../../workflows/lead-sessions-stalled.ts")),

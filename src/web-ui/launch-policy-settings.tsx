@@ -892,8 +892,8 @@ export function LaunchPolicySettings({ onOpenProjects }: { onOpenProjects?: () =
     </div>
     {loading ? <p className="settings-loading" role="status">Загружаем настройки запуска…</p> : <>
       {needsSetup && <p className="launch-policy-notice" role="status">Настройки запуска ещё не сохранены. До сохранения автоматический запуск новых сессий запрещён.</p>}
-      {draft.phase === "invalid" && <p className="autopilot-error" role="alert">Политика запуска повреждена, поэтому сохранить её из формы нельзя: {loadError}. Файл политики на сервере нужно исправить вручную.</p>}
-      {draft.phase === "error" && <p className="autopilot-error" role="alert">Не удалось загрузить настройки запуска: {loadError}. Обновите страницу и повторите.</p>}
+      {draft.phase === "invalid" && <p className="autopilot-error" role="alert">Настройки запуска повреждены. Их нужно исправить, прежде чем сохранять изменения.</p>}
+      {draft.phase === "error" && <p className="autopilot-error" role="alert">Не удалось загрузить настройки запуска. Попробуйте обновить окно.</p>}
       <details className="settings-advanced"><summary>Дополнительно: локальный маршрут инцидентов BezHarness</summary>
       <fieldset className="settings-group" disabled={saving || Boolean(loadError)}>
         <legend>Локальный маршрут инцидентов BezHarness</legend>
