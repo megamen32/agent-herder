@@ -203,7 +203,7 @@ impl Sessions {
                         self.restore_if_needed(config, &key).await.map_err(|_| BeforeSend)?;
                         let sent = self.first(config, deadline, &key, input, text, files).await;
                         if sent.is_ok() && let Ok(Draft { remote_id: Some(remote), .. }) = self.drafts.get(&key) {
-                            self.expect_text_run(config, &remote, id, text);
+                            self.expect_text_run(config, &remote, id, text, sent.as_deref().ok());
                         }
                         return sent;
                     }
@@ -262,7 +262,7 @@ impl Sessions {
             if let Some(previous) = self.foreign_warning.take() { warning["previous_warning"] = previous; }
             self.foreign_warning = Some(warning);
         }
-        if task.is_none() { self.expect_text_run(config, remote, id, text); }
+        if task.is_none() { self.expect_text_run(config, remote, id, text, Some(message.as_str())); }
         observed::record(config, remote, BrowserActivity::Busy, observed::Kind::Sent); Ok(message)
     }
 }
