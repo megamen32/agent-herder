@@ -1,6 +1,7 @@
 use super::*;
 use std::{
     io::{BufRead, BufReader},
+    os::unix::process::ExitStatusExt,
     time::Duration,
 };
 
@@ -79,6 +80,39 @@ enum Outcome {
     Answer(String),
     Quota(Option<i64>),
     Stopped,
+    /// The CLI was killed from outside, as a herder restart does: the turn stays running and is resumed.
+    Cut,
+}
+
+/// Pure: what a finished CLI means. `signal` is the one that ended it, `code` its own exit code; a CLI that handles
+/// SIGTERM exits with 128 + signal instead.
+fn ended(result: Outcome, code: Option<i32>, signal: Option<i32>) -> Outcome {
+    let killed = signal.is_some()
+        || code.is_some_and(|code| {
+            [libc::SIGHUP, libc::SIGINT, libc::SIGKILL, libc::SIGTERM].contains(&(code - 128))
+        });
+    match result {
+        Outcome::Unknown if killed => Outcome::Cut,
+        Outcome::Answer(_) if code != Some(0) && !killed => Outcome::Unknown,
+        result => result,
+    }
+}
+
+#[test]
+fn a_killed_cli_is_cut_and_a_crashed_one_unknown() {
+    let answer = || Outcome::Answer("ok".into());
+    for (result, code, signal, expected) in [
+        (answer(), Some(0), None, answer()),
+        (answer(), Some(1), None, Outcome::Unknown),
+        (answer(), None, Some(15), answer()),
+        (Outcome::Unknown, Some(0), None, Outcome::Unknown),
+        (Outcome::Unknown, Some(2), None, Outcome::Unknown),
+        (Outcome::Unknown, Some(143), None, Outcome::Cut),
+        (Outcome::Unknown, None, Some(9), Outcome::Cut),
+        (Outcome::Quota(None), Some(143), None, Outcome::Quota(None)),
+    ] {
+        assert_eq!(ended(result, code, signal), expected);
+    }
 }
 
 fn event(previous: Outcome, v: &Value, id: &str) -> Outcome {
@@ -216,7 +250,7 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
     let deadline = std::time::Instant::now() + Duration::from_secs(1);
     while !reader.is_finished() && !stop.exists() {
         if std::time::Instant::now() >= deadline {
-            return Ok(Outcome::Unknown);
+            return Ok(ended(Outcome::Unknown, status.code(), status.signal()));
         }
         thread::sleep(Duration::from_millis(20));
     }
@@ -224,11 +258,7 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
         return Ok(Outcome::Stopped);
     }
     let result = reader.join().unwrap_or_default();
-    Ok(if status.success() || matches!(result, Outcome::Quota(_)) {
-        result
-    } else {
-        Outcome::Unknown
-    })
+    Ok(ended(result, status.code(), status.signal()))
 }
 
 pub(super) fn run(dir: &Path, mode: &str) -> io::Result<()> {
@@ -237,6 +267,10 @@ pub(super) fn run(dir: &Path, mode: &str) -> io::Result<()> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let outcome = execute(dir, &row, mode).unwrap_or_default();
+    if outcome == Outcome::Cut {
+        // The session on disk still says running and names the dead process: `reconcile` decides what follows.
+        return Ok(());
+    }
     let at = now();
     let status = match outcome {
         Outcome::Answer(text) => {
@@ -255,7 +289,7 @@ pub(super) fn run(dir: &Path, mode: &str) -> io::Result<()> {
             mark_unknown(&mut row);
             "unknown"
         }
-        Outcome::Stopped => "stopped",
+        Outcome::Stopped | Outcome::Cut => "stopped",
     };
     row["info"]["lastActivity"] = json!(at);
     row["info"]["nativeLastTurn"]["status"] = json!(match status {

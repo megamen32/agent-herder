@@ -57,6 +57,8 @@ read -r prompt || :
 case "$prompt" in
  restart*|twice*) while [ ! -e cut ]; do /bin/sleep .02; done; kill -9 "$PPID"; exit 1;;
  'Your turn was cut off'*) if [ -e twice ]; then kill -9 "$PPID"; exit 1; fi;;
+ signal*) echo '{"type":"assistant"}'; kill -TERM $$;;
+ exit143*) echo '{"type":"assistant"}'; exit 143;;
  wait) while [ ! -e release ]; do /bin/sleep .02; done;;
  limit) echo '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":1900000000}}'; exit 1;;
  crash) echo '{"type":"assistant"}'; exit 2;;
@@ -191,7 +193,8 @@ fn workflow_ask_replays_answer_or_dispatches_the_opencode_place() {
     let root = tmp.path();
     fixture(root);
     let mut rpc = runner(root);
-    for prompt in ["answer", "limit", "restart", "twice"] {
+    // signal, exit143: a herder restart kills the CLI first and our helper sees it end without a result.
+    for prompt in ["answer", "limit", "signal", "exit143", "restart", "twice"] {
         let source=r#"async function main(){return await ask('PROMPT',{schema:{type:'object',properties:{ok:{type:'boolean'}},required:['ok'],additionalProperties:false},route:[{instance:'claude-code-local',model:'opus',cwd:DIR},{instance:'opencode-local',model:'opencodex/astra',cwd:DIR}]});}"#
             .replace("PROMPT",prompt).replace("DIR",&json!(root).to_string());
         let mut journal = Journal::new();
@@ -223,7 +226,7 @@ fn workflow_ask_replays_answer_or_dispatches_the_opencode_place() {
             json!({"kind":"message","native_id":sent["nativeInputMessageId"]})
         );
         let mut status = Value::Null;
-        for _ in 0..250 {
+        for _ in 0..750 {
             status = rpc("getSession", key.clone());
             if status["status"] != "running" {
                 break;
@@ -263,9 +266,9 @@ fn workflow_ask_replays_answer_or_dispatches_the_opencode_place() {
         };
         journal.insert(call.key.clone(), entry);
         let result = run_step(&source, &journal, &Value::Null);
-        if matches!(prompt, "answer" | "restart") {
+        if matches!(prompt, "answer" | "restart" | "signal" | "exit143") {
             assert_eq!(result, StepResult::Completed(json!({"ok":true})));
-            if prompt == "restart" {
+            if prompt != "answer" {
                 let calls = fs::read_to_string(root.join("calls")).unwrap();
                 let id = session["id"].as_str().unwrap();
                 assert_eq!(calls.matches(&format!("--session-id {id}")).count(), 1);
