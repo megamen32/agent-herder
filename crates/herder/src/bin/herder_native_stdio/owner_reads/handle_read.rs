@@ -28,7 +28,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
     let Caller::Principal(principal) = identity.caller() else {
         return Some(error("unauthorized"));
     };
-    if principal.id != policy.principal || instance != &policy.instance {
+    if !owner_identity_matches(principal.id == policy.principal, instance == &policy.instance) {
         return Some(error("unauthorized"));
     }
     // Who asks for chat messages, once a minute in the log: a pass over many chats has no other name.
@@ -114,17 +114,14 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             if options.observation_only {
                 return Ok(callback_status::observe(policy, &canonical.0, exported));
             }
-            exported["indexing"] = match ingest(
+            exported["indexing"] = export_indexing_result(ingest(
                 identity,
                 policy,
                 instance,
                 &canonical,
                 &raw,
                 revision.as_ref(),
-            ) {
-                Ok(truncated) => json!({"status":"indexed","content_truncated":truncated}),
-                Err(code) => json!({"status":"not_indexed","code":code}),
-            };
+            ));
             Ok(exported)
         }
         Request::Session(
@@ -140,7 +137,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
         ) => {
             let (canonical, address, native_reference) =
                 authorize_reference(identity, policy, instance, session_ref)?;
-            if cursor.is_some() {
+            if !message_cursor_supported(cursor.is_some()) {
                 return Err("unsupported_cursor");
             }
             let revision = observation_revision(identity, policy, &canonical).ok();
@@ -292,7 +289,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 return dated::answer(identity, policy, instance, input, window, store, native);
             }
             let started = std::time::Instant::now();
-            if query.trim().is_empty() || query.len() > 4096 {
+            if !valid_search_query(query) {
                 return Err("invalid_query");
             }
             let harness = super::super::owner_enroll::profiles::profile(&policy.harness);
@@ -315,17 +312,13 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 .iter()
                 .filter(|(session, a)| {
                     rag.is_none_or(|r| {
-                        r.harnesses
-                            .as_ref()
-                            .is_none_or(|h| h.is_empty() || h.contains(&policy.harness))
+                        search_harness_matches(r.harnesses.as_deref(), &policy.harness)
                     }) && project_ref.as_deref().is_none_or(|p| {
                         let workspace = registration::read_workspace(&db, session).ok();
-                        registration::nested_project_matches(
+                        session_matches_project(
+                            observed.get(&a.native_session_id),
+                            workspace.as_ref().and_then(|workspace| workspace.workspace.as_ref()),
                             p,
-                            workspace
-                                .as_ref()
-                                .and_then(|workspace| workspace.workspace.as_ref()),
-                            observed.get(&a.native_session_id).and_then(project),
                         )
                     })
                 })
@@ -334,7 +327,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             let mut refreshed = 0usize;
             let mut partial_snapshot = false;
             let mut failures = Vec::new();
-            let readable = if harness.search_refresh { allowed_rows.len() } else { 0 };
+            let readable = search_refresh_count(harness.search_refresh, allowed_rows.len());
             let turn = RefreshTurn::new(&policy.db, &instance.instance_id, readable);
             for (session, address) in turn.map(|n| allowed_rows[n]) {
                 // Recheck before each exact read, even though enumeration already
@@ -387,38 +380,35 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             let mut allowed = Vec::new();
             let grants = policy.list_grants(&db, identity, instance)?;
             for (session, address) in &allowed_rows {
-                if grants(session)?.is_none() {
-                    continue;
-                }
-                let exact: bool = db.prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM session_bindings WHERE session_ref=?1 AND node_ref=?2 AND instance_id=?3 AND native_session_id=?4)"
-                ).map_err(|_| "scope_unavailable")?.query_row(
-                    params![session.0, instance.node.0, instance.instance_id, address.native_session_id],
-                    |r| r.get(0),
-                ).map_err(|_| "scope_unavailable")?;
-                if exact {
+                let has_grant = grants(session)?.is_some();
+                let exact = if has_grant {
+                    db.prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM session_bindings WHERE session_ref=?1 AND node_ref=?2 AND instance_id=?3 AND native_session_id=?4)"
+                    ).map_err(|_| "scope_unavailable")?.query_row(
+                        params![session.0, instance.node.0, instance.instance_id, address.native_session_id],
+                        |r| r.get(0),
+                    ).map_err(|_| "scope_unavailable")?
+                } else {
+                    false
+                };
+                if search_binding_allowed(has_grant, exact) {
                     allowed.push(address.clone());
                 }
             }
             drop(grants);
-            let fresh_complete = !corpus.truncated
-                && failures.is_empty()
-                && refreshed == allowed.len()
-                && (rag.is_some()
-                    || allowed
-                        .iter()
-                        .all(|address| observed.contains_key(&address.native_session_id)))
-                && !partial_snapshot;
-            let literal;
-            let fts = if rag.is_some() {
-                literal = format!("\"{}\"", query.replace('"', "\"\""));
-                &literal
-            } else {
-                query
-            };
+            let fresh_complete = search_snapshot_complete(
+                corpus.truncated,
+                failures.is_empty(),
+                refreshed,
+                allowed.len(),
+                rag.is_some(),
+                allowed.iter().all(|address| observed.contains_key(&address.native_session_id)),
+                partial_snapshot,
+            );
+            let fts = search_index_query(query, rag.is_some());
             let page = index::search_page(
                 &db,
-                fts,
+                &fts,
                 &allowed,
                 fresh_complete,
                 0,
@@ -433,7 +423,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 if !search_failure_policy(rag.is_some(), &error).retry_literal {
                     return Err(error);
                 }
-                let literal = format!("\"{}\"", query.replace('"', "\"\""));
+                let literal = search_index_query(query, true);
                 index::search_page(
                     &db,
                     &literal,
@@ -453,7 +443,6 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 hits.push(json!({"session_ref":reference.0,"excerpt":hit.excerpt}));
             }
             if rag.is_none() {
-                let needle = query.to_lowercase();
                 for (reference, address) in &allowed_rows {
                     if !allowed.contains(address)
                         || hits.iter().any(|hit| hit["session_ref"] == reference.0)
@@ -461,15 +450,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                         continue;
                     }
                     let metadata = observed.get(&address.native_session_id);
-                    let matches = address.native_session_id.to_lowercase().contains(&needle)
-                        || metadata.is_some_and(|row| {
-                            ["title", "name", "cwd"].iter().any(|field| {
-                                row[*field]
-                                    .as_str()
-                                    .is_some_and(|value| value.to_lowercase().contains(&needle))
-                            })
-                        });
-                    if matches {
+                    if search_metadata_matches(&address.native_session_id, metadata, query) {
                         hits.push(
                             json!({"session_ref":reference.0,"excerpt":"", "match":"metadata"}),
                         );
@@ -504,30 +485,9 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                     .to_string()
                     .as_bytes(),
                 ));
-                let offset = if let Some(cursor) = cursor {
-                    if cursor.len() > 4096 {
-                        return Err("unsupported_cursor");
-                    }
-                    let bytes = URL_SAFE_NO_PAD
-                        .decode(cursor)
-                        .map_err(|_| "unsupported_cursor")?;
-                    let (saved, offset): (String, usize) =
-                        serde_json::from_slice(&bytes).map_err(|_| "unsupported_cursor")?;
-                    if saved != snapshot
-                        || offset == 0
-                        || offset >= hits.len()
-                        || offset % PAGE_SIZE != 0
-                    {
-                        return Err("unsupported_cursor");
-                    }
-                    offset
-                } else {
-                    0
-                };
                 let total = hits.len();
-                let end = offset.saturating_add(PAGE_SIZE).min(total);
-                let next = (end < total)
-                    .then(|| URL_SAFE_NO_PAD.encode(json!([snapshot, end]).to_string()));
+                let (offset, end, next) =
+                    search_page_decision(cursor.map(String::as_str), &snapshot, total)?;
                 return Ok(
                     json!({"hits":&hits[offset..end],"total_hits":total,"coverage":page.coverage,
                     "complete":page.coverage==index::SearchCoverage::Complete && next.is_none(),
@@ -571,10 +531,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             Ok(result)
         }
         Request::Discover(Discover::Projects { instance_ref }) => {
-            if instance_ref
-                .as_ref()
-                .is_some_and(|v| v != &instance.instance_id)
-            {
+            if !discover_instance_matches(instance_ref.as_deref(), &instance.instance_id) {
                 return Err("invalid_instance");
             }
             let corpus = registered_corpus(identity, policy, instance)?;
@@ -595,18 +552,4 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
         }
         Err(code) => error(code),
     })
-}
-
-fn native_message_limit(last: Option<usize>, supports_visible_tail: bool) -> usize {
-    if supports_visible_tail { last.unwrap_or(200) } else { 200 }
-}
-
-#[test]
-fn native_message_limit_preserves_legacy_adapters_and_unspecified_reads() {
-    for (last, supported, expected) in [
-        (None, false, 200), (None, true, 200), (Some(20), true, 20),
-        (Some(20), false, 200), (Some(1), true, 1), (Some(200), true, 200),
-    ] {
-        assert_eq!(native_message_limit(last, supported), expected);
-    }
 }
