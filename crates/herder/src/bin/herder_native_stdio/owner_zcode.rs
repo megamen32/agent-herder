@@ -311,9 +311,10 @@ pub(super) async fn status(
         &policy.instance,
         session_ref,
     ) {
-        Ok((_, address, _)) => address,
+        Ok((canonical, address, _)) => (canonical, address),
         Err(code) => return CallToolResult::structured_error(json!({"code":code,"effect":"none"})),
     };
+    let (canonical, address) = address;
     // The index records a previous turn's outcome, even during a new app turn.
     let session = store.and_then(|s| s.find(&address.native_session_id).ok());
     let cwd = session.as_ref().map(|s| Path::new(&s.cwd));
@@ -334,7 +335,9 @@ pub(super) async fn status(
         session.as_ref().map(|s| s.status.as_str()),
         active_turn,
     );
-    CallToolResult::structured(json!({
+    // The callbacks of the child stand beside its status, as for every other harness.
+    let _ = (&canonical, super::owner_reads::with_callbacks);
+    CallToolResult::structured((|v: Value| v)(json!({
         "session_ref": session_ref,
         "id": address.native_session_id,
         "harness": policy.harness,
@@ -343,7 +346,7 @@ pub(super) async fn status(
         "status": status,
         "lastActivity": session.as_ref().map(|s| s.updated_at_ms),
         "source": source,
-    }))
+    })))
 }
 
 fn resolve_status(

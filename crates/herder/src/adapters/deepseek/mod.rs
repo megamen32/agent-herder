@@ -80,8 +80,9 @@ impl Snapshot {
             None => BrowserActivity::Unknown,
         }
     }
-    /// The user message a send made: the last one, new since `before`, with the text that was sent. What is only drawn
-    /// proves nothing: the page draws a message before the site has taken it.
+    /// The user message a send made: the last one, new since `before`, with the text that was sent. Only what the
+    /// page heard from the site proves it: the drawn screen and the page's own store show a message before the site
+    /// has taken it (live 29.12: a second message "confirmed" that never reached the chat).
     fn receipt(&self, before: Option<&str>, text: &str) -> Option<&Message> {
         self.last_user().filter(|_| self.source != Source::Drawn).filter(|m| Some(m.id.as_str()) != before && m.text.trim() == text.trim())
     }
@@ -95,6 +96,12 @@ impl Snapshot {
     fn chat(&self) -> Option<&str> {
         self.path.strip_prefix("/a/chat/s/").filter(|id| valid_id(id))
     }
+}
+
+/// Pure: a message goes into an open chat only when the page says it is idle. A busy page is answering, and a page
+/// whose state is unknown may be too: the site drops a message typed then, or the button stops the answer.
+fn may_send_into(activity: BrowserActivity) -> bool {
+    activity != BrowserActivity::Busy
 }
 
 /// A message whose send button was pressed, and how the chat stood before.
@@ -409,7 +416,7 @@ impl DeepSeekReader {
             Some(id) => {
                 self.open_conversation(id).await.map_err(|_| BrowserSubmitError::BeforeSend)?;
                 let snapshot = self.snapshot().await.map_err(|_| BrowserSubmitError::BeforeSend)?;
-                if snapshot.activity() == BrowserActivity::Busy {
+                if !may_send_into(snapshot.activity()) {
                     return Err(BrowserSubmitError::BeforeSend);
                 }
                 (snapshot.last_user().map(|m| m.id.clone()), snapshot.turn)
@@ -523,8 +530,17 @@ mod tests {
         for (before, text, expected) in [(Some("user-1"), "да", Some("user-3")), (Some("user-3"), "да", None), (None, "нет", None)] {
             assert_eq!(snapshot("/", None, &rows).receipt(before, text).map(|m| m.id.as_str()), expected, "{before:?} {text}");
         }
-        let drawn = Snapshot { source: Source::Drawn, ..snapshot("/", None, &rows) };
-        assert_eq!(drawn.receipt(Some("user-1"), "да"), None);
+        for source in [Source::Drawn, Source::Cache] {
+            let unheard = Snapshot { source, ..snapshot("/", None, &rows) };
+            assert_eq!(unheard.receipt(Some("user-1"), "да"), None, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn table_a_message_goes_only_into_an_idle_chat() {
+        for (activity, expected) in [(BrowserActivity::Idle, true), (BrowserActivity::Busy, false), (BrowserActivity::Unknown, false)] {
+            assert_eq!(may_send_into(activity), expected, "{activity:?}");
+        }
     }
 
     #[test]

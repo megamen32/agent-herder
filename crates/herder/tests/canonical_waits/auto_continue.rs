@@ -28,6 +28,11 @@ async fn auto_continue_completes_with_the_real_answer_when_asked_what_to_continu
 }
 
 #[tokio::test]
+async fn auto_continue_ends_a_chatgpt_turn_that_answered_without_continuing_it() {
+    run(Case::ChatGptAnswered).await;
+}
+
+#[tokio::test]
 async fn auto_continue_reports_a_finished_opencode_answer_at_once() {
     run(Case::LoopFinished).await;
 }

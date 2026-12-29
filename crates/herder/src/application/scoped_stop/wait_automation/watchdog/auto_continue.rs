@@ -38,6 +38,10 @@ type Input = (String, String, String, Option<String>);
 pub(super) struct Config {
     pub mode: Mode,
     pub max: u32,
+    /// The harness may continue an answer that has no report, offer or failure.
+    pub unmarked: bool,
+    /// Continuations of the same answer before the parent is asked.
+    pub stalls: u32,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -388,9 +392,10 @@ pub(super) fn admit(
         &hex(&Sha256::digest(answer.as_bytes())),
         &s.auto,
         turn.max,
-        !idle_only,
+        turn.unmarked && !idle_only,
     );
     let (plan, history) = policy::unless_old(plan, history, park::stale(park::last_sent_age(writer.connection(), &turn.session, turn.now)));
+    let (plan, history) = crate::domain::continue_rules::limit_stall(plan, history, turn.stalls);
     // A later Wait of the same input never replaces the result already settled for it.
     if !(plan == Plan::Wait && readiness_recorded(writer, &turn.session, intent)) {
         record_readiness(
