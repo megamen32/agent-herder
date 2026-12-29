@@ -1,7 +1,8 @@
 // Free ChatGPT Instant answers what a person writes in the side panel of BezBrowser, and works on that tab for them:
 // it answers in text ("click 12"), this program does it and tells what the page shows then. No model runs while
 // nobody writes. One conversation of the panel stays one ChatGPT chat.
-// Save as bezbrowser-chat on opencode-noticeplace-local with the cron "*/10 * * * *".
+// Save as bezbrowser-chat on opencode-noticeplace-local.
+export const on = { cron: "*/10 * * * *" };
 export type Args = { nodes?: string[]; accounts?: string[]; turns?: number; listenMs?: number };
 type Do = { do: string; n?: number; text?: string };
 export type Said = { reply: string; actions: Do[] };
@@ -111,11 +112,9 @@ async function keyed(name: string, args: { request_key: string; [more: string]: 
   catch (error) { if (left === 1) throw error; await sleep(3000); }
 }
 
-async function inboxes(target: string): Promise<Found[]> {
-  const browsers: any[] = (await tool(target, "browser_status", {})).browsers.filter((b: any) => b.status === "connected");
-  const read = await Promise.all(browsers.map(b =>
-    tool(target, "browser_chat", { browserId: b.browserId, action: "poll", includeContent: false, limit: 20 }).catch(() => ({ requests: [] }))));
-  return read.flatMap((got, i) => got.requests.filter((r: Row) => r.status === "pending").map((r: Row) => ({ ...r, target, browserId: browsers[i].browserId })));
+// Answers when somebody has written in any browser of the machine, or with nothing after 20 seconds; no polling there.
+async function written(target: string): Promise<Found[]> {
+  return (await tool(target, "browser_chat", { action: "wait", waitMs: 20000 })).requests.map((r: Row) => ({ ...r, target }));
 }
 
 async function look(f: Found, skip: number): Promise<Page | null> {
@@ -140,12 +139,16 @@ async function talk(seat: Seat, accounts: string[], prompt: string, key: string)
     break;
   } catch (error) { if (account === accounts[accounts.length - 1]) throw error; }
   const mine = receipt(sent);
-  for (let i = 0; i < 90; i++) {
+  let trouble = "";
+  for (const until = await now() + 3 * minute; await now() < until;) {
     await sleep(2000);
-    const answer = answerTo(await herder("session_messages", { session_ref: at!.session, last: 6 }).catch(() => null), mine);
-    if (answer) return { seat: at, answer };
+    try {
+      const answer = answerTo(await tool(herderTarget, "session_messages", { session_ref: at!.session, last: 4 }), mine);
+      if (answer) return { seat: at, answer };
+      trouble = "";
+    } catch (error) { trouble = `; reading it: ${why(error)}`; }
   }
-  throw Error("ChatGPT did not answer in three minutes");
+  throw Error(`ChatGPT did not answer in three minutes${trouble}`);
 }
 
 async function serve(f: Found, args: Args): Promise<unknown> {
@@ -234,12 +237,13 @@ export default async function main(args: Args = {}) {
   return (await Promise.all((args.nodes ?? ["macbook-m1-node", "server-100"]).map(async node => {
     const target = `mcp:shell:${node}:bezbrowser`, seen = new Set<string>(), served: Promise<unknown>[] = [];
     while (await now() < until) {
-      const found = await inboxes(target).catch(() => null);
+      const found = await written(target).catch(() => null);
       for (const f of found ?? []) if (!seen.has(f.messageId)) {
         seen.add(f.messageId);
         served.push(serve(f, args).catch(error => why(error)));
       }
-      await sleep(found ? 5000 : 30000);
+      // A message counts as pending until its claim; a machine that is off is asked again in half a minute.
+      if (!found) await sleep(30000); else if (found.length) await sleep(2000);
     }
     return Promise.all(served);
   }))).flat();
