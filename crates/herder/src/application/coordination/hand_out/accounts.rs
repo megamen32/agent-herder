@@ -19,6 +19,9 @@ fn current<'a>(
             .into_iter()
             .flat_map(|rows| rows.values())
         {
+            if row["awaiting_receipt"].as_bool() == Some(false) {
+                continue;
+            }
             let item = &row["hand_out_item"];
             let (Some(topic), Some(id)) = (item[0].as_str(), item[1].as_str()) else {
                 continue;
