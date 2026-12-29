@@ -459,11 +459,18 @@ mod tests{
         let name:Vec<u16>=path.as_os_str().encode_wide().chain([0]).collect();
         assert_ne!(unsafe{CreateDirectoryW(name.as_ptr(),&attrs)},0,"{}",io::Error::last_os_error());
     }
+    // Windows SystemTime has coarser native resolution than parallel test
+    // starts. PID + time alone collided in the hosted witness (WinError183).
+    fn fixture_name(tick:u128)->String{
+        use std::sync::atomic::{AtomicU64,Ordering};
+        static NEXT:AtomicU64=AtomicU64::new(0);
+        format!("herder-private-write-{}-{}-{}",std::process::id(),tick,NEXT.fetch_add(1,Ordering::Relaxed))
+    }
     struct Fixture(PathBuf);
     impl Fixture {
         fn new()->Self{
-            let path=std::env::temp_dir().join(format!("herder-private-write-{}-{}",
-                std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+            let tick=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let path=std::env::temp_dir().join(fixture_name(tick));
             create_private_directory(&path);Self(path)
         }
         fn anchor(&self)->PrivateDir{
@@ -476,6 +483,12 @@ mod tests{
     fn read(dir:&PrivateDir,leaf:&str)->Vec<u8>{
         let mut file=dir.open_file(OsStr::new(leaf),PrivateFilePolicy::OwnerPrivate).unwrap().file;
         let mut bytes=Vec::new();file.read_to_end(&mut bytes).unwrap();bytes
+    }
+    #[test]
+    fn parallel_fixtures_at_the_same_clock_tick_have_distinct_names(){
+        let a=std::thread::spawn(||fixture_name(1));
+        let b=std::thread::spawn(||fixture_name(1));
+        assert_ne!(a.join().unwrap(),b.join().unwrap());
     }
     #[test]
     fn directory_inheritance_allowlist_does_not_weaken_private_leaf(){
