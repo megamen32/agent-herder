@@ -40,11 +40,11 @@ The successor is a new session of the same harness and folder. It gets the lette
 
 The lasting chat of a claude.ai project is never replaced: claude.ai shortens it by itself.
 
-A letter to a project whose role is empty goes to the owner's latest session there within 30 days. If there is none, a `question` or `important` starts a main session in the project's folder on the models of size L; any other letter waits.
+A letter to a project whose role is empty goes to the owner's latest session there within 30 days. If there is none, a `question` or `important` starts a main session in the project's folder on the models of size L; any other letter waits for the next session of the owner there, which gets the role and the letter. This is on purpose: a report nobody asked for is no reason to pay for a new session.
 
 ## What the owner sees
 
-- In any chat: "напиши координатору проекта X", "узнай у главной сессии X". The agent sends a letter to `coordinator@X`; the answer comes back into the same chat.
+- In any chat: "напиши координатору проекта X", "узнай у главной сессии X". The agent sends a letter to `coordinator@X`, always tagged `question`, because the owner waits for it, so it wakes or starts a main session; the answer comes back into the same chat.
 - On herder's page «Проекты»: the main session of each project, a link to it, since when, and «Сделать главной» for another one. In the list of chats the main session has a mark.
 - `/main` as the first word in a chat gives this chat the role by the owner's word. It is read from the owner's own message, as `/take` is.
 
