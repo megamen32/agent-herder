@@ -1,5 +1,17 @@
 import { describe, it, expect } from "vitest";
 import { creationModels } from "../src/web-ui/creation-models.js";
+import { creationPreset, projectName, availableHosts, creationSummary } from '../src/web-ui/composer-queue.js';
+it('offers only live machines with creation and shows a human-readable preset',()=>{
+  const host={hostId:'roomhacker-server-100',label:'local',state:'ready' as const,expiresAt:12,createHarnesses:['opencode' as const],fetchedAt:1,generation:null};
+  expect(availableHosts([{...host,state:'offline'},{...host,expiresAt:10},{...host,createHarnesses:[]},host],10)).toEqual([host]);
+  expect(creationSummary(host,'opencode','/projects/example')).toBe('OpenCode · Сервер 100 · example');
+});
+it('uses only available agents and remembers an explicit project',()=>{
+  expect(creationPreset(['opencode','codex'],['/work/a','/work/b'],{harness:'codex',cwd:'/work/b'})).toEqual({harness:'codex',cwd:'/work/b'});
+  expect(creationPreset(['opencode'],['/work/a'],{harness:'codex',cwd:'/gone'})).toEqual({harness:'opencode',cwd:'/work/a'});
+  expect(creationPreset([],[]).harness).toBeUndefined();
+  expect(projectName('/work/a/')).toBe('a');
+});
 describe("native new-session model choices", () => {
   it("offers the required ZCode reasoning selection instead of its rejected alias", () => {
     const base = "account:zai-individual-coding-plan/GLM-5.3";
