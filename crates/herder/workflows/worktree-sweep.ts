@@ -43,6 +43,7 @@ export function decide(row: Row): Verdict {
 export const lookAgain = (why: string, time: number) => time + (["in use", "still in work"].includes(why) ? day : 3 * day);
 export const waiting = (kept: Kept, time: number): Kept => Object.fromEntries(Object.entries(kept).filter(([, one]) => one.until > time));
 
+const chatsPerRun = 5, answerIn = 40 * 60000;
 const perAsk = 6;    // works of one repository read in one chat
 const perLetter = 8; // works in one item; its text may have 16 KiB
 const route = [
@@ -457,24 +458,29 @@ export default async function main(args: { preview?: boolean; repos?: string[]; 
   await report(swept);
   if (args?.preview) return swept;
 
-  // One chat at a time, also when it takes longer than the hour to the next run: the queue is kept, nothing waits for it.
-  const works = (await state.get("reading") ?? 0) > start ? [] : nextBatch(await state.get("works") ?? []);
-  let useless: unknown[] = [], failed: string | undefined;
-  if (works.length) {
-    await state.set("reading", start + 3 * hour);
-    let answers: Judged[] = [];
-    try {
-      answers = (await ask<{ works: Judged[] }>(question(works), { route: route.map(place => ({ ...place, cwd: works[0].folder })), schema, maxMs: 2 * hour, questions: false })).works;
-    } catch (error) { failed = message(error); }
-    const sorted = sort(works, answers), read = works.map(work => work.ref);
-    useless = sorted.useless;
-    // First noted as read, then taken from the queue: a run that breaks off between the two loses nothing.
-    const ready: Told[] = await state.get("ready") ?? [];
-    await state.set("ready", [...ready.filter(one => !read.includes(one.work.ref)), ...sorted.tell]);
-    await state.set("works", [...(await state.get("works") ?? [] as Work[]).filter((work: Work) => !read.includes(work.ref)), ...sorted.again]);
-    await state.set("reading", 0);
+  // One chat after the other, also across runs. The lock outlives an answer by little: a restart of herder may leave it behind.
+  const useless: unknown[] = [], told: string[] = [];
+  let failed: string | undefined;
+  for (let chat = 0; chat < chatsPerRun && !failed && (await state.get("reading") ?? 0) <= await now(); chat++) {
+    const works = nextBatch(await state.get("works") ?? []);
+    if (works.length) {
+      await state.set("reading", await now() + answerIn + 10 * 60000);
+      let answers: Judged[] = [];
+      try {
+        answers = (await ask<{ works: Judged[] }>(question(works), { route: route.map(place => ({ ...place, cwd: works[0].folder })), schema, maxMs: answerIn, questions: false })).works;
+      } catch (error) { failed = message(error); }
+      const sorted = sort(works, answers), read = works.map(work => work.ref);
+      useless.push(...sorted.useless);
+      // First noted as read, then taken from the queue: a run that breaks off between the two loses nothing.
+      const ready: Told[] = await state.get("ready") ?? [];
+      await state.set("ready", [...ready.filter(one => !read.includes(one.work.ref)), ...sorted.tell]);
+      await state.set("works", [...(await state.get("works") ?? [] as Work[]).filter((work: Work) => !read.includes(work.ref)), ...sorted.again]);
+      await state.set("reading", 0);
+    }
+    const said = await letter(start);
+    if (said) told.push(said);
+    if (!works.length && !said) break;
   }
-  const told = await letter(start);
   return { ...swept, works: { waiting: (await state.get("works") ?? []).length, useless, failed, told } };
 }
 
