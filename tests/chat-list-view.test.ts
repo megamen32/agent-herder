@@ -1,5 +1,5 @@
 import {describe, expect, it} from 'vitest';
-import {nextQuickStatus, chatPeriodLabel, chatListTitle, chatRowState, chatFilterSummary, moreChatsLabel, welcomeChats, chatHeadLine, shouldClearSelection} from '../src/web-ui/session-list-quick-filters.js';
+import {nextQuickStatus, chatPeriodLabel, chatListTitle, chatRowState, chatFilterSummary, moreChatsLabel, listStillComing, welcomeChats, chatHeadLine, shouldClearSelection} from '../src/web-ui/session-list-quick-filters.js';
 import {sessionDetailsErrorText, emptyInspectorText} from '../src/web-ui/session-error-text.js';
 
 describe('chat list: what the page says', () => {
@@ -48,6 +48,16 @@ describe('chat list: what the page says', () => {
     expect(chatListTitle({id: 'a', title: '/home/me/export/index.md содержит переписку'})).toBe('index.md содержит переписку');
     expect(chatListTitle({id: 'a', title: '/home/me/export/index.md', lastMessage: 'Разобрать переписку'})).toBe('Разобрать переписку');
     expect(chatListTitle({id: 'a', title: '<!-- reply 1 -->', lastMessage: 'Почини вход'})).toBe('Почини вход');
+  });
+
+  it('does not call a list empty before any agent has answered', () => {
+    const page = {total: 0, warming: false, partial: true, options: {harnesses: [] as string[]}};
+    expect(listStillComing(undefined)).toBe(true);
+    expect(listStillComing(page)).toBe(true);
+    expect(listStillComing({...page, warming: true, partial: false})).toBe(true);
+    expect(listStillComing({...page, partial: false})).toBe(false);
+    expect(listStillComing({...page, options: {harnesses: ['codex']}})).toBe(false);
+    expect(listStillComing({...page, total: 3, warming: true})).toBe(false);
   });
 
   it('says how many chats are left behind «Показать ещё»', () => {
