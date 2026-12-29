@@ -1,7 +1,6 @@
 """Our own runner takes jobs of this repository only, whatever a pull request writes into its workflow files."""
 import json
 import os
-import re
 import subprocess
 from pathlib import Path
 
@@ -41,11 +40,17 @@ def test_a_missing_event_file_is_refused(tmp_path):
     assert not allowed(tmp_path, "pull_request", {"full_name": OURS}, extra={"GITHUB_EVENT_PATH": "/nonexistent"})
 
 
-def test_only_the_rust_jobs_can_leave_githubs_machines():
+def test_only_the_light_jobs_can_leave_githubs_machines_and_a_fork_never():
+    switched = {}
     for path in (ROOT / ".github/workflows").glob("*.yml"):
-        for line in re.findall(r"runs-on: (.+)", path.read_text()):
-            if "RUST_RUNNER" in line:
-                assert path.name == "fleet-session.yml"
-                assert "head.repo.fork" in line and re.search(r"\|\| 'ubuntu-2[24]\.04' }}$", line), line
-            else:
-                assert "herder-ci" not in line and "self-hosted" not in line, line
+        for line in path.read_text().splitlines():
+            assert "herder-ci" not in line and "self-hosted" not in line, line
+            if "LIGHT_RUNNER" in line:
+                assert "!github.event.pull_request.head.repo.fork && vars.LIGHT_RUNNER ||" in line, line
+                switched[path.name] = switched.get(path.name, 0) + 1
+    assert switched == {"arch-guard.yml": 1, "fleet-session.yml": 1}
+
+
+def test_what_a_job_writes_stays_off_the_disk():
+    values = (ROOT / "deploy/ci-runner/values.yaml").read_text()
+    assert values.count("emptyDir:") == values.count("emptyDir: {medium: Memory") == 2

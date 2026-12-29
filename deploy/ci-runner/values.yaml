@@ -27,10 +27,15 @@ template:
           allowPrivilegeEscalation: false
           capabilities: {drop: [ALL]}
         resources:
-          requests: {cpu: "2", memory: 6Gi, ephemeral-storage: 10Gi}
-          limits: {cpu: "8", memory: 12Gi, ephemeral-storage: 22Gi}
+          requests: {cpu: 500m, memory: 1Gi, ephemeral-storage: 256Mi}
+          # Memory includes the two folders below.
+          limits: {cpu: "4", memory: 6Gi, ephemeral-storage: 1Gi}
         volumeMounts:
           - {name: work, mountPath: /home/runner/_work}
+          - {name: tmp, mountPath: /tmp}
+    # In memory: the SSD of the machine is its narrow place.
     volumes:
       - name: work
-        emptyDir: {sizeLimit: 20Gi}
+        emptyDir: {medium: Memory, sizeLimit: 4Gi}
+      - name: tmp
+        emptyDir: {medium: Memory, sizeLimit: 1Gi}

@@ -11,7 +11,7 @@ concurrency:
 jobs:
   arch-guard:
     name: Architecture guard
-    runs-on: ubuntu-latest
+    runs-on: ${{ !github.event.pull_request.head.repo.fork && vars.LIGHT_RUNNER || 'ubuntu-latest' }} # deploy/ci-runner/README.md
     steps:
       - uses: actions/checkout@v4
         with:

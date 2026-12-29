@@ -24,11 +24,6 @@ on:
   schedule:
     - cron: '47 2 * * *'
   workflow_dispatch:
-    inputs:
-      runner:
-        description: 'Runner of the Rust jobs for this run only (deploy/ci-runner/README.md)'
-        required: false
-        type: string
   # A release runs the same full tier on its own commit (release.yml).
   workflow_call:
     inputs:
@@ -51,14 +46,13 @@ concurrency:
   group: ${{ github.workflow }}-fleet-session-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# The Rust jobs run on our own runner while the repository variable RUST_RUNNER names it, else on GitHub's machines.
-# A cache of one image does not fit the other (glibc), hence the ending "-own" of the keys. deploy/ci-runner/README.md
 jobs:
   routing:
     if: (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
     uses: ./.github/workflows/routing.yml
     with:
       os: ubuntu-latest
+      runner: ${{ !github.event.pull_request.head.repo.fork && vars.LIGHT_RUNNER || '' }}
 
   browser-full:
     # On a PR the browser workflow decides for itself, and it has its own nightly run.
@@ -97,7 +91,7 @@ jobs:
     if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
     name: Rust release build (${{ matrix.part }})
     # The server runs glibc 2.35: a binary linked on a newer image does not start there.
-    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner || !github.event.pull_request.head.repo.fork && vars.RUST_RUNNER || 'ubuntu-22.04' }}
+    runs-on: ubuntu-22.04
     timeout-minutes: 30
     strategy:
       matrix:
@@ -128,7 +122,7 @@ jobs:
             deploy/fleet/owner-bootstrap -> ../../../target-rust-core
             crates/herder-rollout -> ../../target-rust-core
             crates/herder -> ../../target-rust-core
-          shared-key: rust-release-22.04-${{ matrix.part }}${{ runner.environment == 'self-hosted' && '-own' || '' }}
+          shared-key: rust-release-22.04-${{ matrix.part }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Release build of the deployed binaries
         shell: bash
@@ -196,7 +190,7 @@ jobs:
     # so dependencies compile once and linking overlaps.
     if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main' || inputs.version)
     name: Rust core tests (herder-http, herder, cd-updater)
-    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner || !github.event.pull_request.head.repo.fork && vars.RUST_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: '0'
@@ -219,7 +213,7 @@ jobs:
             crates/load-watch -> ../../target-rust-core
             crates/leak-watch -> ../../target-rust-core
             crates/herder-rollout -> ../../target-rust-core
-          shared-key: rust-core-tests${{ runner.environment == 'self-hosted' && '-own' || '' }}
+          shared-key: rust-core-tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: TypeScript for the workflow compiler tests
         run: npm install --prefix "$RUNNER_TEMP/ts" --no-save --no-audit --no-fund typescript@5.9.3
@@ -259,7 +253,7 @@ jobs:
     # the tests of `herder` itself, and the check of all its targets plus the other crates.
     name: Rust affected crates (fast, ${{ matrix.part }})
     if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci')
-    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner || !github.event.pull_request.head.repo.fork && vars.RUST_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -297,7 +291,7 @@ jobs:
             crates/load-watch -> ../../target-rust-core
             crates/leak-watch -> ../../target-rust-core
             crates/herder-rollout -> ../../target-rust-core
-          shared-key: rust-core-tests${{ runner.environment == 'self-hosted' && '-own' || '' }}
+          shared-key: rust-core-tests
           save-if: false
       - name: TypeScript for the workflow compiler tests
         if: steps.affected.outputs.crates != ''
