@@ -429,6 +429,9 @@ struct ProgressShow {
 #[allow(dead_code)]
 pub(super) struct GoalList {
     topic: Option<String>,
+    /// Your member name: the first time in a topic with a goal, `tree` says
+    /// the goal and the direction your items serve.
+    me: Option<String>,
     cwd: Option<String>,
     /// Also done and cancelled goals.
     all: Option<bool>,

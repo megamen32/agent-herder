@@ -537,6 +537,9 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
                     if let Some(channel) = channel.as_ref().filter(|_| joined["role"]["status"] == "taken") {
                         joined["wake"] = wake_json(channel, &args.topic, &me);
                     }
+                    if let Some(lines) = channel.as_ref().and_then(|channel| super::goal_tree::tell_once(store, &args.topic, &me, channel)) {
+                        joined["tree"] = json!(lines);
+                    }
                     let work = channel.and_then(|channel| free_work(&channel, &args.topic, &me, ctx.now_ms, ON_JOIN));
                     if let Some(work) = work {
                         joined["freeWork"] = work;

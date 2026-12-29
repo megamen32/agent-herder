@@ -35,3 +35,26 @@ pub fn with_hint(channel: &Channel, task: &Task, rest: Option<String>) -> Option
     let parts: Vec<String> = [tree::hint(channel, task), rest].into_iter().flatten().collect();
     (!parts.is_empty()).then(|| parts.join(" "))
 }
+
+/// The file where herder notes whom it told the goal of a topic.
+#[cfg(unix)]
+const TOLD: &str = "tree-told.jsonl";
+
+/// The two lines for `me` the first time it joins a topic with a goal or
+/// reads its list, once per topic and agent. Best effort: a lost mark only
+/// repeats two lines.
+#[cfg(unix)]
+pub fn tell_once(store: &super::channel_store::ChannelStore, topic: &str, me: &str, channel: &Channel) -> Option<String> {
+    let me = me.trim();
+    let lines = tree::orientation(channel, me).filter(|_| !me.is_empty())?;
+    let path = store.root().join(TOLD);
+    let mark = json!({"topic": topic, "me": me}).to_string();
+    let told = std::fs::read_to_string(&path).unwrap_or_default();
+    if told.lines().any(|line| line == mark) {
+        return None;
+    }
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok()?;
+    writeln!(file, "{mark}").ok()?;
+    Some(lines)
+}
