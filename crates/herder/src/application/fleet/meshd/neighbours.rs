@@ -1,7 +1,9 @@
 //! What the neighbouring herders of this machine look like: their instances and
 //! registered sessions, read over meshd in the background. A caller never waits
 //! for a neighbour that has been tried before, so a dead one costs nothing.
-use super::{fanout, service::Reply, wire};
+use super::{fanout, Reply};
+#[cfg(unix)]
+use super::wire;
 use futures_util::future::join_all;
 use serde_json::{json, Value};
 use std::{
@@ -228,6 +230,7 @@ static SHARED: OnceLock<Option<Arc<Neighbours>>> = OnceLock::new();
 
 /// Names this machine once at startup. Neighbours are the explicitly allowed
 /// roster keys; without an allowlist or a local meshd there are none.
+#[cfg(unix)]
 pub fn start(local: &str) {
     SHARED.get_or_init(|| {
         let keys = wire::parse_allowed(std::env::var("AGENT_HERDER_MESHD_ALLOWED_PEERS").ok().as_deref());
@@ -240,6 +243,9 @@ pub fn start(local: &str) {
     });
 }
 
+/// The shared local meshd observation exists only after the native transport
+/// was started. Other platforms have no such observation; a configured
+/// HTTPS/relay owner remains a separate, real route.
 pub fn shared() -> Option<&'static Arc<Neighbours>> {
     SHARED.get()?.as_ref()
 }
@@ -249,6 +255,12 @@ mod tests {
     use super::*;
 
     const S: fn(u64) -> Duration = Duration::from_secs;
+
+    #[cfg(not(unix))]
+    #[test]
+    fn unavailable_local_meshd_is_not_a_fabricated_snapshot() {
+        assert!(shared().is_none());
+    }
 
     #[test]
     fn a_silent_neighbour_is_tried_less_often_and_never_twice_at_once() {

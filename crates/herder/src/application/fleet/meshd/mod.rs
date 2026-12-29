@@ -8,7 +8,6 @@ pub mod fanout;
 pub mod fit;
 #[cfg(unix)]
 mod long_call;
-#[cfg(unix)]
 pub mod neighbours;
 pub mod wire;
 
@@ -18,6 +17,10 @@ mod wire_tests;
 #[cfg(unix)]
 pub use client::MeshdClient;
 pub use wire::{AfterFailure, MeshdFailure};
+
+/// The portable answer of an explicitly configured peer. No local transport
+/// or ownership authority is implied by this result type.
+pub type Reply = std::pin::Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value, &'static str>> + Send>>;
 
 /// Fail open: meshd first; on a failure that cannot repeat a side effect, the
 /// explicit `fallback` route runs and a warning is printed. Without a local

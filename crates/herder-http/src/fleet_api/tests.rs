@@ -30,6 +30,7 @@ async fn peer_does_not_retry_flat_inventory_stop_and_delivery_names() {
     assert_eq!(calls.lock().unwrap().len(), 3);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn meshd_peer_without_a_daemon_uses_its_explicit_fallback_or_reports_meshd() {
     let key = "ab56f645792b4e4a0c93745ba5b252f468087b8087447ec06d975e62e1b94504".to_string();

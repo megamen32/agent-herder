@@ -2,13 +2,13 @@
 //! Each connection carries one JSON request through EOF and one JSON reply.
 use super::{long_call::LongCalls, wire};
 use serde_json::Value;
-use std::{collections::BTreeSet, future::Future, path::Path, pin::Pin, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
 };
 
-pub type Reply = Pin<Box<dyn Future<Output = Result<Value, &'static str>> + Send>>;
+pub use super::Reply;
 pub type Dispatch = Arc<dyn Fn(String, Value) -> Reply + Send + Sync>;
 
 /// mesh-core gives the whole remote call 3 s; leave room for the trip back.

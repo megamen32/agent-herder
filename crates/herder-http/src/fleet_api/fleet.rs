@@ -132,3 +132,53 @@ async fn lookup_tries_the_next_instance_after_one_refuses() {
     let found = fleet.session(&query).await.unwrap();
     assert_eq!(found.0.instance, "second");
 }
+
+#[cfg(all(test, not(unix)))]
+#[tokio::test]
+async fn absent_local_meshd_preserves_an_explicit_remote_http_owner() {
+    use herder::application::fleet::owner_http::OwnerHttp;
+    use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
+
+    // No local transport is initialized. A protected, explicit HTTP peer
+    // still answers from the real OwnerHttp transport, not a fabricated
+    // local inventory. The listener and credential are synthetic.
+    assert!(herder::application::fleet::meshd::neighbours::shared().is_none());
+    async fn answer(headers: axum::http::HeaderMap, Json(req): Json<Value>) -> Json<Value> {
+        assert_eq!(headers.get("authorization").unwrap(), "Bearer fixture-owner");
+        assert_eq!(headers.get("mcp-name").unwrap().to_str().unwrap(), req["params"]["name"].as_str().unwrap());
+        assert_eq!(headers.get("mcp-method").unwrap(), "tools/call");
+        let args = &req["params"]["arguments"];
+        assert_eq!(args["node_ref"], "remote-fixture");
+        let response = match req["params"]["name"].as_str().unwrap() {
+            "discover_instances" => json!({"instances":[{"node_ref":"remote-fixture","instance_ref":"owner-fixture","harness":"codex"}]}),
+            "session_resolve" => {
+                let id = args["native_session_id"].as_str().unwrap();
+                json!({"session_ref":"fixture-ref","owner":{"instance_ref":"owner-fixture",
+                    "native_session_id":id,"harness":"codex",
+                    "node_ref":if id=="foreign-fixture" {"wrong-node"} else {"remote-fixture"}}})
+            }
+            _ => panic!("unexpected remote operation"),
+        };
+        Json(json!({"jsonrpc":"2.0","id":req["id"],"result":{"structuredContent":response}}))
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap()).parse().unwrap();
+    let app = Router::new().route("/mcp", axum::routing::post(answer));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut headers = HeaderMap::new();
+    headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer fixture-owner"));
+    let peer = Peer::owner_http("remote-fixture".into(), "owner-fixture".into(), "codex".into(),
+        Arc::new(OwnerHttp::new(endpoint, headers).unwrap()));
+    let fleet = Fleet { local_host:"local-fixture".into(), profile:"profile".into(), principal:"owner".into(),
+        sender:None, peers:vec![Arc::new(peer)], local_peers:None };
+    assert_eq!(fleet.everyone().await.len(),1);
+    let query = |id: &str| [("hostId","remote-fixture"),("harness","codex"),("sessionId",id)]
+        .map(|(k,v)|(k.into(),v.into())).into();
+    assert_eq!(fleet.session(&query("owned-fixture")).await.map(|found|found.1).ok(), Some("fixture-ref".into()));
+    let Err((status, Json(error))) = fleet.session(&query("foreign-fixture")).await else {
+        panic!("foreign owner response must be rejected");
+    };
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["reason"], "native_owner_identity_mismatch");
+    server.abort();
+}
