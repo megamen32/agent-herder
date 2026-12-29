@@ -27,7 +27,7 @@ pub(super) fn workflow(path: &Path) -> bool {
 impl Entry {
     fn read(&self, path: &Path) -> io::Result<JobRecord> {
         let digest = &self.digest;
-        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(invalid_store("invalid workflow record name"));
         }
         let bytes = fs::read(path.with_extension(format!("run-{digest}")))?;
