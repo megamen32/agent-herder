@@ -141,13 +141,13 @@ for line in sys.stdin:
   db.execute('INSERT OR REPLACE INTO threads VALUES(?,?,?)',(p['threadId'],int(m=='thread/archive'),home))
   db.commit();db.close()
   v={}
- elif m=='thread/read':
+  elif m in ('thread/read','thread/resume'):
   if not fresh and not os.path.exists(os.path.join(home,'sent')):
    print(json.dumps({'id':r['id'],'error':{'code':-32000,'message':'thread not yet persisted for another process'}}),flush=True);continue
   if fresh and not os.path.exists(os.path.join(home,'sent')) and p.get('includeTurns') is True:
    print(json.dumps({'id':r['id'],'error':{'code':-32000,'message':'includeTurns unavailable before first message'}}),flush=True);continue
   turns=[{'id':'fake-turn','status':'completed','items':[{'type':'userMessage'}]}] if os.path.exists(os.path.join(home,'sent')) else []
-  v={'thread':{'id':'fake-thread','status':{'type':'idle'},'path':os.path.join(home,'sessions','fixture.jsonl'),'turns':turns,**current()}}
+   v={'thread':{'id':'fake-thread','status':{'type':'idle'},'path':os.path.join(home,'sessions','fixture.jsonl'),'cwd':home,'modelProvider':'fixture','model':'fixture','turns':turns,**current()},'modelProvider':'fixture'}
   if os.path.exists(os.path.join(home,'active-fixture')):
    v['thread']['status']={'type':'active'}
    v['thread']['turns']=[{'id':'active-turn','status':'inProgress'}] if p.get('includeTurns') else []
