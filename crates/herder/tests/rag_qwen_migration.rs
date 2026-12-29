@@ -697,6 +697,21 @@ fn ambiguous_http_acknowledgment_and_count_never_replay() {
 
 #[test]
 fn growing_rollout_indexes_new_message_and_recovers_lost_ack_without_duplicate_write() {
+    exercise_incremental(None);
+}
+#[test]
+fn legacy_pending_zero_effect_recovers_exact_missing_points() {
+    exercise_incremental(Some((0,false)));
+}
+#[test]
+fn legacy_pending_partial_effect_recovers_only_missing_points() {
+    exercise_incremental(Some((1,false)));
+}
+#[test]
+fn legacy_completed_partial_effect_cannot_be_adopted() {
+    exercise_incremental(Some((1,true)));
+}
+fn exercise_incremental(legacy_mode:Option<(usize,bool)>) {
     use std::{collections::BTreeMap, sync::{Arc, Mutex, atomic::{AtomicBool,AtomicUsize,Ordering}},thread::JoinHandle};
     let f=Fixture::new("codex");
     let qdrant=TcpListener::bind("127.0.0.1:0").unwrap();
@@ -714,8 +729,9 @@ fn growing_rollout_indexes_new_message_and_recovers_lost_ack_without_duplicate_w
     let embedded=Arc::new(AtomicUsize::new(0));
     let lose=Arc::new(AtomicBool::new(false));
     let drop_before_effect=Arc::new(AtomicBool::new(false));
+    let partial_effect_limit=Arc::new(AtomicUsize::new(usize::MAX));
     let qthread:JoinHandle<()> = {
-        let (done,store,writes,lose,drop_before_effect)=(done.clone(),store.clone(),writes.clone(),lose.clone(),drop_before_effect.clone());
+        let (done,store,writes,lose,drop_before_effect,partial_effect_limit)=(done.clone(),store.clone(),writes.clone(),lose.clone(),drop_before_effect.clone(),partial_effect_limit.clone());
         thread::spawn(move || {
             while !done.load(Ordering::SeqCst) {
                 let mut stream=match qdrant.accept(){
@@ -738,7 +754,8 @@ fn growing_rollout_indexes_new_message_and_recovers_lost_ack_without_duplicate_w
                 } else if line==format!("PUT /collections/{COLLECTION}/points?wait=true HTTP/1.1") {
                     if drop_before_effect.swap(false,Ordering::SeqCst) {continue;}
                     let mut data=store.lock().unwrap();
-                    for row in body["points"].as_array().unwrap() {
+                    let limit=partial_effect_limit.swap(usize::MAX,Ordering::SeqCst);
+                    for row in body["points"].as_array().unwrap().iter().take(limit) {
                         assert!(data.insert(row["id"].as_str().unwrap().into(),row.clone()).is_none(),"duplicate write");
                         writes.fetch_add(1,Ordering::SeqCst);
                     }
@@ -776,15 +793,58 @@ fn growing_rollout_indexes_new_message_and_recovers_lost_ack_without_duplicate_w
         assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
         child_json(&out)["indexed"].as_u64().unwrap()
     };
+    let append=|text:&str,ts:&str| {
+        let mut file=OpenOptions::new().append(true).open(&f.source).unwrap();
+        writeln!(file,"{}",json!({"type":"response_item","timestamp":ts,"payload":{"type":"message","role":"assistant","content":[{"text":text}]}})).unwrap();
+    };
+    if let Some((persisted,complete_marker))=legacy_mode {
+        append("A second synthetic message for a legacy marker.","2026-01-01T00:01:00Z");
+        partial_effect_limit.store(persisted,Ordering::SeqCst);
+        lose.store(true,Ordering::SeqCst);
+        assert_failure(run(),"upsert outcome unknown");
+        assert_eq!(writes.load(Ordering::SeqCst),persisted);
+        // Replace only our synthetic V2 pending fixture with the old format.
+        // Old and new initial-round fingerprint algorithms are the same:
+        // identical full point payload (before source_fingerprint), model/dim.
+        let dir=f.profile.parent().unwrap().join("rag-qwen1024-v1.receipts");
+        let checkpoint=fs::read_dir(&dir).unwrap().map(|e|e.unwrap().path())
+            .find(|p|p.file_name().unwrap().to_string_lossy().ends_with(".v2.json")).unwrap();
+        let state:Value=serde_json::from_slice(&fs::read(&checkpoint).unwrap()).unwrap();
+        assert_eq!(state["pending"]["entries"].as_array().unwrap().len(),2);
+        let fingerprint=state["pending"]["fingerprint"].as_str().unwrap();
+        let key=checkpoint.file_name().unwrap().to_str().unwrap().strip_suffix(".v2.json").unwrap();
+        let mut marker=format!("{}\n",json!({"state":"pending","source_fingerprint":fingerprint,"points":2}));
+        if complete_marker {marker.push_str(&format!("{}\n",json!({"state":"completed","points":2})));}
+        let legacy=dir.join(format!("{key}.jsonl"));
+        private(&legacy,&marker);
+        fs::remove_file(&checkpoint).unwrap();
+        let existing=store.lock().unwrap().clone();
+        if complete_marker {
+            assert_failure(run(),"reconciliation required");
+            assert_eq!(writes.load(Ordering::SeqCst),persisted);
+            assert_eq!(embedded.load(Ordering::SeqCst),2);
+            assert!(!checkpoint.exists(),"completed inconsistent claim was adopted");
+        } else {
+            assert_eq!(indexed(run()),(2-persisted) as u64);
+            assert_eq!(indexed(run()),0);
+            assert_eq!(writes.load(Ordering::SeqCst),2);
+            assert_eq!(embedded.load(Ordering::SeqCst),4-persisted);
+            let actual=store.lock().unwrap();
+            assert_eq!(actual.len(),2);
+            for (id,row) in existing {assert_eq!(actual.get(&id),Some(&row));}
+            assert!(checkpoint.exists());
+        }
+        assert_eq!(fs::read_to_string(&legacy).unwrap(),marker);
+        done.store(true,Ordering::SeqCst);
+        qthread.join().unwrap();
+        ethread.join().unwrap();
+        return;
+    }
     assert_eq!(indexed(run()),1);
     let initial=store.lock().unwrap().clone();
     assert_eq!(indexed(run()),0);
     assert_eq!(writes.load(Ordering::SeqCst),1);
     assert_eq!(embedded.load(Ordering::SeqCst),1);
-    let append=|text:&str,ts:&str| {
-        let mut file=OpenOptions::new().append(true).open(&f.source).unwrap();
-        writeln!(file,"{}",json!({"type":"response_item","timestamp":ts,"payload":{"type":"message","role":"assistant","content":[{"text":text}]}})).unwrap();
-    };
     const GROWTH:&str="A newly appended synthetic message uniquely searchable.";
     append(GROWTH,"2026-01-01T00:01:00Z");
     assert_eq!(indexed(run()),1);

@@ -56,7 +56,7 @@ impl State {
     }
 }
 
-pub(super) struct Legacy { pub fingerprint: String, pub count: usize }
+pub(super) struct Legacy { pub fingerprint: String, pub count: usize, pub completed: bool }
 
 fn private_file(file: &File) -> Result<(), &'static str> {
     let m = file.metadata().map_err(|_| RECEIPT_ERROR)?;
@@ -122,11 +122,12 @@ impl Checkpoint {
         let fingerprint=first["source_fingerprint"].as_str().ok_or(RECONCILE)?.to_owned();
         let count=usize::try_from(first["points"].as_u64().ok_or(RECONCILE)?).map_err(|_|RECONCILE)?;
         if first["state"]!="pending" || count==0 || fingerprint.len()!=64 {return Err(RECONCILE);}
-        if let Some(line)=lines.next() {
+        let completed=if let Some(line)=lines.next() {
             let end: Value=serde_json::from_slice(line).map_err(|_|RECONCILE)?;
             if end["state"]!="completed" || end["points"].as_u64()!=Some(count as u64) || lines.next().is_some(){return Err(RECONCILE);}
-        }
-        Ok(Some(Legacy{fingerprint,count}))
+            true
+        } else {false};
+        Ok(Some(Legacy{fingerprint,count,completed}))
     }
     pub fn save(&self, state: &State) -> Result<(), &'static str> {
         let bytes=serde_json::to_vec(state).map_err(|_|RECEIPT_ERROR)?;
@@ -179,4 +180,24 @@ mod tests {
         assert!(state.pending.is_none());
         assert!(state.require_prefix(&[entry("a"),entry("b")]).is_ok());
     }
+    #[test]
+    fn legacy_pending_and_completed_have_distinct_recovery_claims() {
+        let tmp=tempfile::tempdir().unwrap();
+        let dir=tmp.path().join("receipts");
+        let key="b".repeat(64);
+        let lock=Checkpoint::open(&dir,&key).unwrap();
+        let mut old=OpenOptions::new().create_new(true).write(true).mode(0o600)
+            .open(dir.join(format!("{key}.jsonl"))).unwrap();
+        let fingerprint="c".repeat(64);
+        writeln!(old,"{}",json!({"state":"pending","points":2,"source_fingerprint":fingerprint})).unwrap();
+        old.sync_all().unwrap();
+        let pending=lock.legacy().unwrap().unwrap();
+        assert_eq!(pending.count,2);
+        assert_eq!(pending.fingerprint,fingerprint);
+        assert!(!pending.completed);
+        writeln!(old,"{}",json!({"state":"completed","points":2})).unwrap();
+        old.sync_all().unwrap();
+        assert!(lock.legacy().unwrap().unwrap().completed);
+    }
+
 }

@@ -192,8 +192,20 @@ impl VectorIndex {
             let mut expected=prefix.to_vec();
             for row in &mut expected { row["payload"]["source_fingerprint"]=json!(legacy.fingerprint); }
             let found=self.readback(permit,doc,&expected,true).await?;
-            if found.len()!=legacy.count || self.source_count(doc,&owner,&scope,None).await?!=legacy.count {return Err("RAG source reconciliation required");}
-            state.committed=entries[..legacy.count].to_vec();
+            // A completed legacy receipt promises every point; a pending
+            // marker only promises the exact attempted identities. A matching
+            // subset (including none) is recoverable by the same native
+            // idempotent upsert/readback path as a newly pending v2 round.
+            // Never adopt unrelated extras or repair a broken completed claim.
+            if self.source_count(doc,&owner,&scope,None).await?!=found.len() ||
+                (legacy.completed && found.len()!=legacy.count) {
+                return Err("RAG source reconciliation required");
+            }
+            if found.len()==legacy.count {
+                state.committed=entries[..legacy.count].to_vec();
+            } else {
+                state.pending=Some(Pending{entries:entries[..legacy.count].to_vec(),fingerprint:legacy.fingerprint});
+            }
             active(permit,doc.harness)?;
             checkpoint.save(&state)?;
         }
