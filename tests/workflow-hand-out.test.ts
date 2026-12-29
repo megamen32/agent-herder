@@ -181,6 +181,13 @@ test("a worker that may still be running is not started again", async () => {
   expect(sets[1].answer.outcome).toBe("lost");
 });
 
+test("a start the node kept refusing as busy goes back to the list, a merely unsent one does not", async () => {
+  const busy = Object.assign(new Error("code: node_busy"), { unsent: true, busy: true });
+  expect((await run(["a"], [busy])).sets[1].answer.outcome).toBe("unsent");
+  const unreachable = Object.assign(new Error("workflow child instance is unreachable"), { unsent: true });
+  expect((await run(["a"], [unreachable])).sets[1].answer.outcome).toBe("lost");
+});
+
 test("an item somebody took meanwhile is left alone", async () => {
   const { result, asked } = await run(["a"], [], "dot");
   expect([result, asked]).toEqual([[{ id: "a", heldBy: "dot" }], []]);
