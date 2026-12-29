@@ -170,7 +170,7 @@ mod tests {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = [0_u8; 4096];
             let n = stream.read(&mut request).await.unwrap();
-            if request[..n].starts_with(b"POST /bot/token/sendMessage ") {
+            if request[..n].starts_with(b"POST /bottoken/sendMessage ") {
                 seen.fetch_add(1, Ordering::SeqCst);
             }
             // Drop the accepted connection after observing the actual request line.
