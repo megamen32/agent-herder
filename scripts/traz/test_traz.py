@@ -1,6 +1,6 @@
 import os, sys, unittest
 sys.path.insert(0, os.path.dirname(__file__))
-import ask, reading, stretch
+import ask, reading, stretch, theory
 
 
 class Traz(unittest.TestCase):
@@ -30,6 +30,33 @@ class Traz(unittest.TestCase):
         self.assertEqual(stretch.facts([{'message': {'model': 'claude-opus-5'}, 'cwd': '/a'}]), {'model': 'claude-opus-5', 'cwd': '/a'})
         self.assertEqual(stretch.facts([{'payload': {'model': 'gpt-6', 'effort': 'low', 'cwd': '/b'}}]), {'model': 'gpt-6', 'effort': 'low', 'cwd': '/b'})
         self.assertEqual(stretch.facts([{'row': {'data': '{"model": {"modelID": "glm-5", "variant": "high"}}'}}]), {'model': 'glm-5', 'effort': 'high'})
+
+    def row(self, case='s1-0', **more):
+        return {'case': case, 'family': 'gpt', 'situation': 'stuck', 'way_out': 'looked', 'found_by': 'agent', 'confidence': 0.9, **more}
+
+    def test_a_stretch_read_twice_counts_once(self):
+        value = {'value': {'difficulties': [{'situation': 'x'}]}}
+        rows = theory.cases({'both': ['a'], 'sonnet': ['b']}, {'a.opus': value, 'a.sonnet': value, 'b.sonnet': value}, {'a': {}, 'b': {'family': 'glm'}}, ('both', 'sonnet'))
+        self.assertEqual([(r['case'], r['family']) for r in rows], [('a-0', None), ('b-0', 'glm')])
+
+    def test_only_cases_with_a_known_way_out_are_tested(self):
+        rows = [self.row(), self.row(way_out=None), self.row(found_by='nobody'), self.row(confidence=0.3)]
+        self.assertEqual(len(theory.testable(rows)), 1)
+
+    def test_scores_go_back_to_the_help_they_belong_to(self):
+        row = self.row(); names = [f'try.s1-0.opus.{k}' for k in theory.HELP]
+        order = theory.shuffled(names, 's1-0opus')
+        verdict = {'judge.s1-0.opus': {'value': {'scores': [2 if n.endswith('theory') else 0 for n in order]}}}
+        got = theory.score([row], verdict, ['opus'])['opus']
+        self.assertEqual(got['mean'], {'none': 0, 'theory': 2, 'general': 0} | {}); self.assertEqual(got['theory_against']['none'], {'better': 1, 'worse': 0})
+
+    def test_the_catalogue_shows_no_case_ids(self):
+        self.assertNotIn('s7-1', theory.shown([{'id': 'e', 'moves': [{'do': 'go', 'cases': ['s7-1']}], 'fails': [{'do': 'no', 'cases': ['s7-1']}]}]))
+
+    def test_table_counts_moves_by_family(self):
+        got = theory.table([self.row(), self.row('s2-0', family='glm', way_out=None)], [{'id': 'e', 'moves': [{'do': 'go'}]}],
+                           [{'value': {'cases': {'s1-0': {'entry': 'e', 'ended_by': 0}, 's2-0': {'entry': 'e', 'failed': 0}}}}])
+        self.assertEqual(got['entries'][0], {'id': 'e', 'cases': 2, 'open': 1, 'families': {'gpt': 1, 'glm': 1}, 'moves': [{'do': 'go', 'ended': 1, 'failed': 1, 'families': {'gpt': 1}}]})
 
 
 if __name__ == '__main__': unittest.main()
