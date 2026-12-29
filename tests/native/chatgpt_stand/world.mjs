@@ -198,6 +198,11 @@ async function serve(q, s) {
   const own = () => { log("own-request", { p, after_send: sends > 0 }); return flag("limit-after-send") && sends > 0; };
   if (p === "/backend-api/conversations") { if (own()) return json({ detail: "rate limited" }, 429); return json(inventory()); }
   const read = p.match(/^\/backend-api\/conversations?\/([^/]+)$/);
+  if (read && q.method === "PATCH") {
+    const chunks = []; for await (const c of q) chunks.push(c);
+    const { is_archived: archived } = JSON.parse(Buffer.concat(chunks)); log("archive", { chat: read[1], archived });
+    return json({ success: true });
+  }
   if (read) { if (own()) return json({ detail: "rate limited" }, 429); return chats.has(read[1]) ? json(conversation(read[1])) : json({}, 404); }
   if (q.method === "POST" && p === "/backend-api/f/conversation") {
     const chunks = []; for await (const c of q) chunks.push(c);
