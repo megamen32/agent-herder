@@ -45,12 +45,14 @@ async fn a_full_node_queues_the_listing_instead_of_dropping_instances() {
             ("node".into(), id, "codex".into(), server)
         })
         .collect();
+    let (host, id, harness, main) = readers[0].clone();
     let fleet = Arc::new(Fleet {
         local_host: "node".into(),
         profile: "p".into(),
         principal: "o".into(),
         sender: None,
-        peers: vec![],
+        // The main owner has an entry of its own, which wins over the same one below.
+        peers: vec![Arc::new(cabinet_peer((host, id, harness), Arc::new(main).into()))],
         local_peers: Some(Arc::new(move || cabinet_peers(readers.clone()))),
     });
     // Other readers hold both places for a moment.
