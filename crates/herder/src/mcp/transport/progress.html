@@ -33,6 +33,7 @@ ol li:last-child::before{display:none}
 .plan details{margin:0}.plan summary{font-size:16px;font-weight:400;padding:4px 0}.plan summary .top{display:inline-flex;width:calc(100% - 24px);vertical-align:top}
 [hidden]{display:none!important}.say{margin-top:8px}.say>button{font-size:15px}
 #done{margin-top:26px}details{margin-top:18px}summary{font-size:18px;font-weight:700;min-height:44px;padding:9px 0;cursor:pointer}
+.said{margin:-4px 0 8px}
 </style></head><body><main>
 <header><div><h1 id="head" aria-live="polite">Спрашиваю пастуха…</h1><p class="dim" id="fresh"></p></div>
 <select id="project" aria-label="Проект"><option value="">Все проекты</option></select></header>
@@ -43,7 +44,7 @@ ol li:last-child::before{display:none}
 <script>
 /* pure:start — данные на входе, вид на выходе; без сети, часов и DOM */
 const HANDS = "herder-hands-";
-const STEPS = ["Взято", "Пишет код", "Проверки PR", "Готово"];
+const STEPS = ["Взято", "Пишет код", "Проверки", "Готово"];
 const arr = x => Array.isArray(x) ? x : [];
 const firstLine = text => String(text || "").split("\n").find(l => l.trim())?.replace(/^(Goal|Цель):\s*/i, "").trim().slice(0, 220) || "";
 const askOf = p => {
@@ -262,10 +263,10 @@ const track = r => {
   STEPS.forEach((s, i) => { const li = el("li", i < r.step ? "past" : i === r.step ? "now" : "", s); if (i === r.step) li.setAttribute("aria-current", "step"); ol.append(li); });
   return ol;
 };
-const section = (box, title, rows, draw) => {
+const section = (box, title, rows, draw, said) => {
   if (!rows.length) return;
   const ul = el("ul"); rows.forEach(r => ul.append(draw(r)));
-  box.append(el("h2", "", title), ul);
+  box.append(el("h2", "", title)); if (said) box.append(el("p", "dim said", said)); box.append(ul);
 };
 /* Ответ владельца: кнопки и своё слово. */
 const forms = new Map();
@@ -385,7 +386,7 @@ function draw() {
       if (r.pr) li.append(link(r.pr));
     }
     return li;
-  });
+  }, "Агенты доводят эти дела сами, от вас ничего не нужно.");
   section(box, "Застряло", v.stuck, r => { const li = line(r, r.topic + " · " + r.age); li.append(el("p", "warn", r.why)); if (r.note) li.append(el("p", "what", r.note)); return li; });
   const waiting = r => { const li = line(r, r.topic); li.append(el("p", "dim", r.why)); return li; };
   folded(box, "В очереди", v.queue, waiting);
