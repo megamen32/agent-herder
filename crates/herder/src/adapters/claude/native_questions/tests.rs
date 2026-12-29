@@ -191,3 +191,37 @@ fn cancel_before_replay_does_not_arm_stale_form_and_empty_input_defaults_are_har
     assert!(matches!(observe(&mut dispatcher,&next),Ok(ControlEvent::Pending(_))));
     assert!(sink.frames().is_empty());
 }
+
+fn exact_readback()->Value {
+    json!({"type":"user","session_id":"native-session","message":{"role":"user","content":[
+        {"type":"tool_result","tool_use_id":"toolu_fixture","content":"fixture","is_error":false}
+    ]},"tool_use_result":{"questions":request()["request"]["input"]["questions"],
+        "answers":{"Choose a format?":"Detailed","Choose sections?":"Intro, Conclusion"}}})
+}
+
+#[test]
+fn ambiguous_write_can_be_reconciled_only_by_exact_native_readback() {
+    let writes=Arc::new(Mutex::new(0));
+    let mut dispatcher=QuestionDispatcher::new(scope(),BrokenStream{writes:writes.clone()}).unwrap();
+    let pending=question(&mut dispatcher);
+    assert_eq!(dispatcher.answer(&scope(),&pending.id,&selections()).unwrap(),DispatchOutcome::WriteUnconfirmed);
+    let mut wrong=exact_readback();wrong["session_id"]=json!("foreign-session");
+    assert_eq!(observe(&mut dispatcher,&wrong).unwrap(),ControlEvent::Other);
+    let mut wrong=exact_readback();wrong["message"]["content"][0]["tool_use_id"]=json!("foreign-tool");
+    assert_eq!(observe(&mut dispatcher,&wrong).unwrap(),ControlEvent::Other);
+    assert_eq!(observe(&mut dispatcher,&exact_readback()).unwrap(),ControlEvent::NativeResolved(pending.id));
+    assert_eq!(observe(&mut dispatcher,&exact_readback()).unwrap(),ControlEvent::Other);
+    assert_eq!(*writes.lock().unwrap(),1);
+}
+
+#[test]
+fn native_cancel_after_write_never_accepts_late_tool_result_as_resolution() {
+    let sink=Stream::default();
+    let mut dispatcher=QuestionDispatcher::new(scope(),sink.clone()).unwrap();
+    let pending=question(&mut dispatcher);
+    dispatcher.answer(&scope(),&pending.id,&selections()).unwrap();
+    let cancelled=json!({"type":"control_cancel_request","request_id":"req-1"});
+    assert_eq!(observe(&mut dispatcher,&cancelled).unwrap(),ControlEvent::NativeCancelled(pending.id));
+    assert_eq!(observe(&mut dispatcher,&exact_readback()).unwrap(),ControlEvent::Other);
+    assert_eq!(sink.frames().len(),1);
+}

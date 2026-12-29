@@ -48,6 +48,7 @@ pub struct PendingQuestion {
 pub enum ControlEvent {
     Pending(PendingQuestion),
     NativeCancelled(String),
+    NativeResolved(String),
     AlreadyObserved,
     /// Not an AskUserQuestion; the normal permission handler still owns it.
     Other,
@@ -87,6 +88,12 @@ struct NativeField {
 struct NativeOption {
     label: String,
     description: String,
+}
+
+struct Submitted {
+    visible_id: String,
+    request_id: String,
+    updated_input: Value,
 }
 
 struct Pending {
@@ -189,6 +196,7 @@ pub struct QuestionDispatcher<W: Write> {
     pending: BTreeMap<String, Pending>,
     retired: BTreeSet<String>,
     retired_tool_ids: BTreeSet<String>,
+    submitted: BTreeMap<String, Submitted>,
     closed: bool,
 }
 
@@ -198,7 +206,8 @@ impl<W: Write> QuestionDispatcher<W> {
             .iter().any(|v| !bounded(v, 512)) {
             return Err(QuestionError::InvalidScope);
         }
-        Ok(Self { scope, writer, pending: BTreeMap::new(), retired: BTreeSet::new(), retired_tool_ids: BTreeSet::new(), closed: false })
+        Ok(Self { scope, writer, pending: BTreeMap::new(), retired: BTreeSet::new(), retired_tool_ids: BTreeSet::new(),
+            submitted: BTreeMap::new(), closed: false })
     }
 
     /// The transport supplies a single bounded real JSONL frame, not text
@@ -211,6 +220,26 @@ impl<W: Write> QuestionDispatcher<W> {
             return Err(QuestionError::InvalidFrame);
         }
         let value: Value = serde_json::from_slice(frame).map_err(|_| QuestionError::InvalidFrame)?;
+        // Pinned SDKUserMessage.tool_use_result carries the tool's complete
+        // typed output. A matching typed result proves the answer was read;
+        // text-only or mismatched output is not evidence.
+        if value["type"] == "user" && value["session_id"].as_str() == Some(self.scope.session.as_str())
+            && value["message"]["role"] == "user" {
+            let matched = value["message"]["content"].as_array().and_then(|results|
+                self.submitted.iter().find_map(|(id,submitted)| {
+                    let exact = results.iter().filter(|row| row["type"] == "tool_result"
+                        && row["tool_use_id"].as_str() == Some(id.as_str())).collect::<Vec<_>>();
+                    (exact.len() == 1
+                        && exact[0].get("is_error").is_none_or(|error| error.as_bool()==Some(false))
+                        && value["tool_use_result"]["questions"] == submitted.updated_input["questions"]
+                        && value["tool_use_result"]["answers"] == submitted.updated_input["answers"])
+                        .then(|| (id.clone(),submitted.visible_id.clone()))
+                }));
+            if let Some((native,visible))=matched {
+                self.submitted.remove(&native);
+                return Ok(ControlEvent::NativeResolved(visible));
+            }
+        }
         let question = value["type"] == "control_request" && value["request"]["subtype"] == "can_use_tool"
             && value["request"]["tool_name"] == "AskUserQuestion";
         if !question && value["type"] != "control_cancel_request" && value["type"] != "result" {
@@ -227,6 +256,13 @@ impl<W: Write> QuestionDispatcher<W> {
                 self.retired.insert(request.to_owned());
                 self.retired_tool_ids.insert(pending.tool_use_id);
                 return Ok(ControlEvent::NativeCancelled(pending.visible.id));
+            }
+            let submitted = self.submitted.iter()
+                .find(|(_, value)| value.request_id == request)
+                .map(|(id, value)| (id.clone(), value.visible_id.clone()));
+            if let Some((id,visible))=submitted {
+                self.submitted.remove(&id);
+                return Ok(ControlEvent::NativeCancelled(visible));
             }
             // Cancellation can arrive before a replayed request.
             if self.pending.len() + self.retired.len() < MAX_REQUESTS {
@@ -312,11 +348,51 @@ impl<W: Write> QuestionDispatcher<W> {
         // Retire BEFORE the first possible write; an ambiguous result cannot
         // ever get a second response from the same dispatcher.
         let sent = self.pending.remove(&request_id).ok_or(QuestionError::NotPending)?;
-        self.retired_tool_ids.insert(sent.tool_use_id);
-        self.retired.insert(request_id);
+        self.retired_tool_ids.insert(sent.tool_use_id.clone());
+        self.retired.insert(request_id.clone());
+        if frame["response"]["response"]["behavior"] == "allow" {
+            self.submitted.insert(sent.tool_use_id,Submitted {
+                visible_id: sent.visible.id, request_id,
+                updated_input: frame["response"]["response"]["updatedInput"].clone(),
+            });
+        }
         Ok(match self.writer.write_all(&encoded).and_then(|_| self.writer.flush()) {
             Ok(()) => DispatchOutcome::WrittenAwaitingReadback,
             Err(_) => DispatchOutcome::WriteUnconfirmed,
+        })
+    }
+
+    /// Unapproved ordinary tool requests on the non-interactive worker keep
+    /// the pre-existing refusal policy. Never use this method for a question.
+    pub fn deny_nonquestion_permission(&mut self, frame: &Value) -> Result<DispatchOutcome,QuestionError> {
+        if self.closed {return Err(QuestionError::Closed);}
+        if frame["type"] != "control_request" || frame["request"]["subtype"] != "can_use_tool"
+            || frame["request"]["tool_name"] == "AskUserQuestion"
+            || frame["request"]["tool_name"].as_str().is_none_or(|name| !bounded(name,256)) {
+            return Err(QuestionError::InvalidFrame);
+        }
+        if frame.get("session_id").is_some_and(|id| id.as_str()!=Some(self.scope.session.as_str())) {
+            return Err(QuestionError::InvalidScope);
+        }
+        let request_id=wire_id(&frame["request_id"])?;
+        let tool_use_id=wire_id(&frame["request"]["tool_use_id"])?;
+        if self.retired.contains(request_id) || self.retired_tool_ids.contains(tool_use_id) {
+            return Err(QuestionError::NotPending);
+        }
+        if self.pending.contains_key(request_id) || self.pending.values().any(|p|p.tool_use_id==tool_use_id) {
+            self.close();
+            return Err(QuestionError::AmbiguousRequest);
+        }
+        if self.pending.len()+self.retired.len()>=MAX_REQUESTS {return Err(QuestionError::TooManyRequests);}
+        let response=json!({"type":"control_response","response":{"subtype":"success",
+            "request_id":request_id,"response":{"behavior":"deny","message":"Tool not approved by worker policy","toolUseID":tool_use_id}}});
+        let mut bytes=serde_json::to_vec(&response).map_err(|_|QuestionError::InvalidFrame)?;
+        bytes.push(b'\n');
+        self.retired.insert(request_id.to_owned());
+        self.retired_tool_ids.insert(tool_use_id.to_owned());
+        Ok(match self.writer.write_all(&bytes).and_then(|_|self.writer.flush()){
+            Ok(())=>DispatchOutcome::WrittenAwaitingReadback,
+            Err(_)=>DispatchOutcome::WriteUnconfirmed,
         })
     }
 
@@ -325,6 +401,7 @@ impl<W: Write> QuestionDispatcher<W> {
     pub fn close(&mut self) {
         self.closed = true;
         self.pending.clear();
+        self.submitted.clear();
     }
 }
 

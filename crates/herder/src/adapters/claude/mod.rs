@@ -6,6 +6,8 @@ pub mod inventory;
 pub(crate) mod login;
 pub(super) mod native;
 pub mod native_questions;
+#[path = "worker/native_stream.rs"]
+pub mod native_stream;
 mod span;
 mod times;
 mod web;
