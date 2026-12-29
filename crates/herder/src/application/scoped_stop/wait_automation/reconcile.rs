@@ -119,22 +119,38 @@ impl WaitAutomationApplication {
                     continue;
                 }
                 let source = self.registry.for_proof(identity, proof, false)?;
-                match source.turn(proof).await {
-                    Ok(Some(turn))
-                        if proof
-                            .native_turn
-                            .as_ref()
-                            .is_some_and(|p| p.turn_id == turn.turn_id) =>
-                    {
+                let mut selected = proof.clone();
+                let next = rule.next_dependencies.contains(&proof.session_ref);
+                let baseline = proof.native_turn.as_ref().map(|t| t.turn_id.as_str());
+                let successor = if next {
+                    if let Some(id) = state.selected_turns.get(&proof.session_ref) {
+                        if let Some(turn) = selected.native_turn.as_mut() {
+                            turn.turn_id = id.clone();
+                        }
+                        None
+                    } else {
+                        baseline
+                    }
+                } else {
+                    None
+                };
+                match source.read_turn(&selected, successor).await {
+                    Ok(Some(turn)) if resume_after::matches_dependency(
+                        selected.native_turn.as_ref().map(|t| t.turn_id.as_str()),
+                        successor.is_some(), &turn.turn_id,
+                    ) => {
+                        if successor.is_some() {
+                            state.selected_turns.insert(proof.session_ref.clone(), turn.turn_id.clone());
+                        }
                         if turn.status.terminal() {
-                            state
-                                .completed_dependencies
-                                .insert(proof.session_ref.clone(), turn);
+                            state.completed_dependencies.insert(proof.session_ref.clone(), turn);
                         }
                     }
-                    Ok(_) => {
-                        detail = Some("original native turn completion remains unproven".into())
-                    }
+                    Ok(_) => detail = Some(if successor.is_some() {
+                        "waiting for next native turn".into()
+                    } else {
+                        "original native turn completion remains unproven".into()
+                    }),
                     Err(code) => detail = Some(code.into()),
                 }
             }

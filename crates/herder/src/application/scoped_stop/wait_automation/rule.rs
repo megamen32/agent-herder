@@ -15,6 +15,8 @@ pub(super) struct WaitRule {
     pub(super) baseline: Option<Value>,
     pub(super) target: SessionProof,
     pub(super) dependencies: Vec<SessionProof>,
+    #[serde(default)]
+    pub(super) next_dependencies: BTreeSet<String>,
 }
 impl WaitRule {
     pub(super) fn kind(&self) -> &'static str {
@@ -56,6 +58,8 @@ pub(super) struct WaitState {
     pub(super) cancel_generation: u64,
     pub(super) wake_message: Option<String>,
     pub(super) completed_dependencies: BTreeMap<String, NativeTurn>,
+    #[serde(default)]
+    pub(super) selected_turns: BTreeMap<String, String>,
     pub(super) completed_at: Option<String>,
     pub(super) webhook_token: Option<String>,
 }
@@ -70,9 +74,11 @@ impl WaitState {
             wake_message: None,
             completed_at: None,
             webhook_token: None,
+            selected_turns: BTreeMap::new(),
             completed_dependencies: rule
                 .dependencies
                 .iter()
+                .filter(|p| !rule.next_dependencies.contains(&p.session_ref))
                 .filter_map(|p| {
                     p.native_turn
                         .as_ref()

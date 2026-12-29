@@ -62,6 +62,16 @@ pub trait NativeTurnReader: Send + Sync + 'static {
         &self,
         target: &SessionAddress,
     ) -> std::result::Result<Option<NativeTurn>, ReadError>;
+    /// First observed successor of a completed baseline. Readers with ordered
+    /// history override this to recover the exact successor across polling gaps.
+    fn next_turn(
+        &self,
+        target: &SessionAddress,
+        baseline: &str,
+    ) -> std::result::Result<Option<NativeTurn>, ReadError> {
+        self.current_turn(target)
+            .map(|turn| turn.filter(|t| t.turn_id != baseline))
+    }
     fn observed_turn(
         &self,
         target: &SessionAddress,
@@ -388,12 +398,20 @@ impl DependencySource {
         Ok(())
     }
     pub(super) async fn turn(self: &Arc<Self>, proof: &SessionProof) -> Result<Option<NativeTurn>> {
+        self.read_turn(proof, None).await
+    }
+
+    pub(super) async fn read_turn(
+        self: &Arc<Self>, proof: &SessionProof, successor: Option<&str>,
+    ) -> Result<Option<NativeTurn>> {
         let source = self.clone();
         let address = proof.owner.address();
         let captured = proof.native_turn.as_ref().map(|t| t.turn_id.clone());
-        tokio::task::spawn_blocking(move || match captured {
-            Some(turn) => source.reader.observed_turn(&address, &turn),
-            None => source.reader.current_turn(&address),
+        let successor = successor.map(str::to_owned);
+        tokio::task::spawn_blocking(move || match (captured, successor) {
+            (_, Some(baseline)) => source.reader.next_turn(&address, &baseline),
+            (Some(turn), None) => source.reader.observed_turn(&address, &turn),
+            (None, None) => source.reader.current_turn(&address),
         })
         .await
         .map_err(|_| "completion_source_unavailable")?

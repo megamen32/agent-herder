@@ -181,13 +181,19 @@ impl WaitAutomationApplication {
         ) {
             return Err("invalid_wait_state");
         }
-        if state.completed_dependencies.iter().any(|(session, turn)| {
+        if state.selected_turns.iter().any(|(session, id)| {
+            !rule.next_dependencies.contains(session)
+                || !rule.dependencies.iter().any(|p| p.session_ref == *session
+                    && p.native_turn.as_ref().is_some_and(|t| t.turn_id != *id))
+        }) || state.completed_dependencies.iter().any(|(session, turn)| {
             !turn.status.terminal()
                 || !rule.dependencies.iter().any(|p| {
                     p.session_ref == *session
-                        && p.native_turn
-                            .as_ref()
-                            .is_some_and(|captured| captured.turn_id == turn.turn_id)
+                        && if rule.next_dependencies.contains(session) {
+                            state.selected_turns.get(session) == Some(&turn.turn_id)
+                        } else {
+                            p.native_turn.as_ref().is_some_and(|captured| captured.turn_id == turn.turn_id)
+                        }
                 })
         }) || state
             .delivery_task
@@ -300,6 +306,7 @@ impl WaitAutomationApplication {
         let dependencies:Vec<_>=rule.dependencies.iter().map(|p|json!({"session_ref":p.session_ref,"owner":p.owner,
             "native_turn_id":p.native_turn.as_ref().map(|t|&t.turn_id),"captured_status":p.native_turn.as_ref().map(|t|&t.status),
             "authority_generation":p.authority_generation,"scope_generation":p.scope_generation,
+            "wait_for_next":rule.next_dependencies.contains(&p.session_ref), "selected_turn_id":state.selected_turns.get(&p.session_ref),
             "completion":state.completed_dependencies.get(&p.session_ref)})).collect();
         let mut owner = rule.target.owner.clone();
         if cloud_wait_session(&rule.session_ref).is_some() {
