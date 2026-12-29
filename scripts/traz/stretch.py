@@ -215,6 +215,13 @@ def load(harness, path):
     return [e for e in READERS[harness](rows) if e[3]], facts(rows)
 
 
+def family(model):
+    """Habits are shared inside a family more than between families."""
+    known = re.search(r'claude|opus|sonnet|haiku|fable|gpt|codex|glm|minimax|deepseek|qwen|kimi|gemini', model.lower())
+    name = known[0] if known else 'other'
+    return {'opus': 'claude', 'sonnet': 'claude', 'haiku': 'claude', 'fable': 'claude', 'codex': 'gpt'}.get(name, name)
+
+
 def look(job):
     """One session: how much trouble its worst stretch has, and the stretch itself."""
     harness, host, key, path, meta = job
@@ -227,7 +234,7 @@ def look(job):
     model = seen.get('model') or model; effort = seen.get('effort') or ''
     project = os.path.basename((meta.get('cwd') or meta.get('directory') or seen.get('cwd') or '').rstrip('/'))
     head = f'Harness {harness}; project folder {project}; model {model or "?"}; effort {effort or "?"}; steps {a}-{b} of {len(events)}\n'
-    return {'key': key, 'score': score, 'harness': harness, 'project': project, 'model': model, 'effort': effort, 'text': mask(head + text)}
+    return {'key': key, 'score': score, 'harness': harness, 'project': project, 'model': model, 'effort': effort, 'family': family(model), 'month': re.search(r'/(20\d\d-\d\d)/', path)[1], 'text': mask(head + text)}
 
 
 def main():
@@ -236,25 +243,27 @@ def main():
     rows = db.execute('select harness,host,key,path,meta,stored_bytes from sessions where stored_bytes between 15000 and 4000000').fetchall()
     dice = random.Random(29); dice.shuffle(rows)
     groups = collections.defaultdict(list)
-    for r in rows: groups[r[0]].append(r[:5])
+    # The newest month first: rules for models nobody runs any more are worth little.
+    month = lambda r: re.search(r'/(20\d\d-\d\d)/', r[3])[1]
+    for r in sorted(rows, key=month, reverse=True): groups[r[0]].append(r[:5])
     print({k: len(v) for k, v in groups.items()}, flush=True)
     jobs = [r for g in groups.values() for r in g[:int(sys.argv[4])]]
     with ProcessPoolExecutor(4) as pool: seen = list(pool.map(look, jobs, chunksize=8))
     print('errors', collections.Counter(s['error'][:60] for s in seen if 'error' in s).most_common(5))
     good = sorted((s for s in seen if s.get('score', 0) >= 4), key=lambda s: -s['score'])
     print('looked', len(seen), 'with trouble', len(good), collections.Counter(s['harness'] for s in good))
-    # Fair over harness and project: nobody gets a second place before the others had a first.
+    # Fair over model family and project: nobody gets a second place before the others had a first.
     turn = collections.Counter(); taken, first = [], set()
     for s in good:
         mark = hashlib.sha1(re.sub(r'\W+', '', s['text'].split('USER:')[1][:300] if 'USER:' in s['text'] else s['text'][:300]).encode()).hexdigest()
         if mark in first: continue
-        first.add(mark); s['turn'] = (turn[s['harness'], s['project']], dice.random()); turn[s['harness'], s['project']] += 1; taken.append(s)
+        first.add(mark); s['turn'] = (turn[s['family'], s['project']], dice.random()); turn[s['family'], s['project']] += 1; taken.append(s)
     taken = sorted(taken, key=lambda s: s['turn'])[:count]; dice.shuffle(taken)
     index = []
     for n, s in enumerate(taken):
-        open(f'{out}/s{n:03}.txt', 'w').write(s['text']); index.append({k: s[k] for k in ('key', 'score', 'harness', 'project', 'model', 'effort')} | {'id': f's{n:03}'})
+        open(f'{out}/s{n:03}.txt', 'w').write(s['text']); index.append({k: s[k] for k in ('key', 'score', 'harness', 'project', 'model', 'effort', 'family', 'month')} | {'id': f's{n:03}'})
     json.dump(index, open(out + '/index.json', 'w'), ensure_ascii=False, indent=0)
-    print('taken', len(taken), collections.Counter(s['harness'] for s in taken), collections.Counter(s['project'] for s in taken).most_common(15), 'chars', sum(len(s['text']) for s in taken))
+    print('taken', len(taken), collections.Counter(s['harness'] for s in taken), collections.Counter(s['month'] for s in taken), collections.Counter((s['family'], s['model']) for s in taken).most_common(30), collections.Counter(s['project'] for s in taken).most_common(15), 'chars', sum(len(s['text']) for s in taken))
 
 
 if __name__ == '__main__': main()
