@@ -104,6 +104,7 @@ pub(super) fn available(provider: Provider, bezbrowser: bool) -> Vec<&'static st
         "getRecoveryBoundary",
         "createSession",
         "sendMessage",
+        "getMessageAdmission",
         "cancelTurn",
         "getMessageAttachment",
         "archiveSession",
@@ -120,6 +121,8 @@ pub(super) fn available(provider: Provider, bezbrowser: bool) -> Vec<&'static st
         .filter(|method| match *method {
             // Only Z.ai archives its own conversation; ChatGPT is hidden in the herder registry.
             "archiveSession" => bezbrowser && provider == Provider::Zai,
+            // Only ChatGPT keeps a journal of its sends to answer it from.
+            "getMessageAdmission" => provider == Provider::ChatGpt,
             "watchdogObserve" | "sessionHandoff" | "clickHandoff" | "listExtensions" | "applyExtension" => {
                 bezbrowser && provider == Provider::ChatGpt
             }
