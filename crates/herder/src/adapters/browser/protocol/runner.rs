@@ -44,6 +44,14 @@ fn without_anchor(method: &str, error: &RpcError) -> NoAnchor {
     }
 }
 
+pub(super) fn account_sync(config: &Config, params: &Value) -> Result<Value, RpcError> {
+    if !config.has_session_waits() { return Err(RpcError::Unsupported); }
+    if let Some(limits) = params.get("limits") {
+        crate::adapters::deepseek::pace::configure(limits).map_err(|_| RpcError::Protocol)?;
+    }
+    Ok(json!({"wait":config.session_wait(""),"hostId":config.identity.node_id}))
+}
+
 impl Runner {
     /// Opens the runner's tab, or a new one when Chrome was restarted or somebody closed it.
     async fn hold_anchor(&mut self) -> Result<(), RpcError> {
@@ -80,6 +88,7 @@ impl Runner {
         if !self.initialized {
             return Err(RpcError::Protocol);
         }
+        if method == "accountSync" { return account_sync(config, params); }
         if method == "shutdown" {
             self.closing.shutdown(&mut self.sessions).await?;
             return Ok(Value::Null);

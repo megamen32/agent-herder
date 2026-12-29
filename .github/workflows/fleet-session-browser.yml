@@ -99,6 +99,7 @@ jobs:
         run: |
           cargo build --locked --manifest-path crates/herder/Cargo.toml --bin herder_native_stdio --bin herder-browser
           cargo build --locked --manifest-path deploy/fleet/owner-bootstrap/Cargo.toml
+          cargo build --locked --manifest-path crates/herder-http/Cargo.toml --bin herder-http
           cargo test --locked --manifest-path crates/herder/Cargo.toml --test browser_registration --no-run
       - name: Install the pinned Chromium
         if: steps.needed.outputs.run == 'true' || steps.needed.outputs.permission_ui == 'true'
