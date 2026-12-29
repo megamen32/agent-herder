@@ -155,3 +155,11 @@ fn without_a_topic_the_brief_view_is_the_default() {
         assert_eq!(wants_brief(topic, id, brief, asks), expected, "{topic} {id} {brief:?} {asks}");
     }
 }
+
+#[test]
+fn open_branch_with_a_completed_parent_is_shown_as_a_root() {
+    let file = line("done", json!({"level":"goal","state":"done"}))
+        + &line("open", json!({"level":"direction","parent":"done"}));
+    let brief = all(&[("p".into(), Some(fold(&file)))], NOW, BUDGET);
+    assert_eq!(shown(&brief), vec![("p".into(), "open".into())]);
+}

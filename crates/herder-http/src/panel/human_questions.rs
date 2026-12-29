@@ -45,7 +45,6 @@ async fn snapshot(panel: &Panel) -> Result<Value, Error> {
         (source,source.server.panel_claude_questions(source.instance.clone(),source.host.clone(),source.harness.clone()).await)
     }));
     let workflows = panel.call("workflow_runs",json!({"state":"waiting","limit":500}));
-<<<<<<< HEAD
     let goals=panel.call("goal_list",json!({"brief":false}));
     let web=async {
         if sources.iter().any(|s|s.harness=="claude" && (s.instance=="claude-web" || s.host=="claude-web")) {

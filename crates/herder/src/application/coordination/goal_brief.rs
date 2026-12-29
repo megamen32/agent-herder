@@ -215,7 +215,7 @@ fn with_above(all: &BTreeMap<Key, Branch>, order: &[Key], count: usize) -> BTree
     for key in order.iter().take(count) {
         let mut at = Some(key.clone());
         while let Some(next) = at.filter(|next| shown.insert(next.clone())) {
-            at = all[&next].up.clone();
+            at = all.get(&next).and_then(|branch| branch.up.clone());
         }
     }
     shown

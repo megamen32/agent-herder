@@ -200,8 +200,23 @@ impl ServerHandler for HttpServer {
                 deprecated["removed_after"].as_str().unwrap_or("unknown")
             );
         }
-        let parsed = catalog::dispatch(&request.name, raw_input)
-            .map_err(|_| ErrorData::invalid_params("unknown tool or invalid arguments", None))?;
+        let parsed = match catalog::dispatch(&request.name, raw_input) {
+            Ok(parsed) => parsed,
+            Err(catalog::DispatchError::UnknownTool) => {
+                return Err(ErrorData::invalid_params("unknown tool", None));
+            }
+            Err(error) => {
+                let detail = match error {
+                    catalog::DispatchError::InvalidInput(error) => error.to_string(),
+                    catalog::DispatchError::InvalidArguments(message) => message,
+                    _ => "unclassified action".to_owned(),
+                };
+                let result = CallToolResult::structured_error(json!({
+                    "code":"invalid_arguments","effect":"none","message":detail
+                }));
+                return Ok(deprecated_result(result, deprecated).into());
+            }
+        };
         if matches!(
             &parsed.request,
             catalog::Request::Session(catalog::Session::Context { session_ref: None })
