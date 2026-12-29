@@ -61,8 +61,8 @@ try {
     await drawnPage.getByRole('heading',{name:'Статистика',exact:true}).waitFor({timeout:10000});
     assert.equal(await card('Чаты'),String(counted.deep.sessions));
     assert.equal(await card('Изменения файлов'),String(counted.sample.pathWriteEvents));
-    assert.deepEqual(await drawnPage.locator('.model-bars .ranked-row b').allInnerTexts(),counted.deep.models.map(model=>model.name));
-    assert.equal(await drawnPage.locator('.statistics-warning').count(),0,'whole sources give no warning');
+    assert.deepEqual(await drawnPage.locator('.model-bars .ranked-row b').allInnerTexts(),['GPT Luna','GLM 5.4','GPT Astra'],'model names as people read them, as on the settings page');
+    assert.equal(await drawnPage.locator('.page-statistics .notice.bad').count(),0,'whole sources give no warning');
     await drawnPage.getByRole('button',{name:'ZCode',exact:true}).click();
     assert.equal(await card('Чаты'),'1');
     await drawnPage.getByRole('button',{name:'Обновить',exact:true}).click();

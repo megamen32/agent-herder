@@ -256,7 +256,7 @@ body { font-size: 15px; -webkit-font-smoothing: antialiased; }
 .settings-footer { background: linear-gradient(to bottom, color-mix(in srgb, var(--panel) 92%, transparent), var(--panel) 28%); }
 
 /* статистика и задачи — тот же плоский холст */
-.statistics-scroll, .jobs-scroll { background: var(--bg); }
+.jobs-scroll { background: var(--bg); }
 .statistics-cards article { border-color: var(--border); border-radius: var(--radius-m); background: var(--surface-1); box-shadow: none; }
 .statistics-cards article.recommendation { border-color: var(--border-2); background: var(--surface-2); }
 .statistics-cards .recommendation strong { color: var(--text); }
