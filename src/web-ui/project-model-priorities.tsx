@@ -150,9 +150,10 @@ export function projectRows({ ruleFolders, lists, chats, aliases = {} }: {
   }).sort((a, b) => time(b.lastActivity) - time(a.lastActivity) || b.chatCount - a.chatCount || a.name.localeCompare(b.name, "ru"));
 }
 
-/** The muted line of a project row: «3 чата · 5 минут назад». */
-export function projectRowSub(chatCount: number, when: string): string {
-  return chatCount > 0 ? [chatCountLabel(chatCount), when].filter(Boolean).join(" · ") : "Чатов пока не было";
+/** The muted line of a project row: «3 чата · 5 минут назад»; nothing while the chats are not known. */
+export function projectRowSub(chatCount: number, when: string, known = true): string {
+  if (!known) return "";
+  return chatCount > 0 ? [chatCountLabel(chatCount), when].filter(Boolean).join(" · ") : "Нет недавних чатов";
 }
 
 /** The muted line of the row of the common rules. */
