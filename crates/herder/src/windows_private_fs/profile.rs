@@ -4,6 +4,12 @@
 use super::*;
 use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::{Component, PathBuf, Prefix}};
 const ADMIN_SID: &[u8] = &[1,2,0,0,0,0,0,5,32,0,0,0,32,2,0,0];
+// Fixed Windows Modules Installer service SID, for diagnostics only.
+// It is deliberately not added to any owner or ACL admission rule.
+const TRUSTED_INSTALLER_SID: &[u8] = &[
+    1,6,0,0,0,0,0,5,80,0,0,0,181,137,251,56,25,132,194,203,
+    92,108,35,109,87,0,119,110,192,2,100,135,
+];
 const GENERIC_READ_EXECUTE: u32 = 0xA0000000;
 const FILE_READ_EXECUTE: u32 = FILE_GENERIC_READ | 0x001200A0;
 // Ancestors may admit ordinary create-file/create-directory rights, but not
@@ -19,7 +25,9 @@ enum ProfileStage {
     OsProfileAncestor(usize), UserProfile, RelativeAncestor(usize), ProtectedRoot,
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-enum ProfileRefusal { NativePathOrIdentity, DifferentVolume, DescriptorUnavailable, OwnerMismatch, DaclRejected }
+enum OwnerCategory { CurrentUser, System, Administrators, TrustedInstaller, Other }
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+enum ProfileRefusal { NativePathOrIdentity, DifferentVolume, DescriptorUnavailable, OwnerMismatch(OwnerCategory), DaclRejected }
 #[derive(Clone,Copy)]
 enum DescriptorPolicy { Prefix, Ancestor, Protected }
 fn profile_error(stage:ProfileStage, reason:ProfileRefusal, kind:io::ErrorKind)->io::Error {
@@ -97,6 +105,15 @@ fn split_profile_path(path: &Path) -> io::Result<(PathBuf, Vec<OsString>)> {
 // not apply to this object, and each next component is independently checked.
 // Privileged SYSTEM/admin are trusted as on Unix root. The final App root
 // still requires the separate stricter protected owner-only policy.
+// The only output is a fixed category; unknown identities remain Other.
+// Categorization is independent of owner_allowed and cannot grant access.
+fn owner_category(actual:&[u8],expected:&[u8])->OwnerCategory {
+    if actual == expected { OwnerCategory::CurrentUser }
+    else if actual == SYSTEM_SID { OwnerCategory::System }
+    else if actual == ADMIN_SID { OwnerCategory::Administrators }
+    else if actual == TRUSTED_INSTALLER_SID { OwnerCategory::TrustedInstaller }
+    else { OwnerCategory::Other }
+}
 fn owner_allowed(actual:&[u8],expected:&[u8],prefix:bool)->bool {
     actual == expected || (prefix && (actual == SYSTEM_SID || actual == ADMIN_SID))
 }
@@ -136,7 +153,7 @@ fn descriptor_refusal(control:u16,acl:&[u8],actual:&[u8],expected:&[u8],policy:D
     };
     if accepted { None }
     else if !owner_allowed(actual,expected,matches!(policy,DescriptorPolicy::Prefix)) {
-        Some(ProfileRefusal::OwnerMismatch)
+        Some(ProfileRefusal::OwnerMismatch(owner_category(actual,expected)))
     } else { Some(ProfileRefusal::DaclRejected) }
 }
 fn check_profile_descriptor(file:&File,expected:&[u8],stage:ProfileStage,policy:DescriptorPolicy)->io::Result<()> {
@@ -263,17 +280,54 @@ mod tests {
     #[test]
     fn profile_descriptor_diagnostics_distinguish_owner_dacl_and_success() {
         assert_eq!(descriptor_refusal(DACL_PRESENT, &acl(WORLD,FILE_GENERIC_READ,0),
-            WORLD,SYSTEM_SID,DescriptorPolicy::Prefix),Some(ProfileRefusal::OwnerMismatch));
+            WORLD,SYSTEM_SID,DescriptorPolicy::Prefix),Some(ProfileRefusal::OwnerMismatch(OwnerCategory::Other)));
         assert_eq!(descriptor_refusal(DACL_PRESENT, &acl(WORLD,0x40,0),
             SYSTEM_SID,SYSTEM_SID,DescriptorPolicy::Prefix),Some(ProfileRefusal::DaclRejected));
         assert_eq!(descriptor_refusal(DACL_PRESENT, &acl(WORLD,FILE_GENERIC_READ,0),
             SYSTEM_SID,SYSTEM_SID,DescriptorPolicy::Prefix),None);
         assert_eq!(descriptor_refusal(DACL_PRESENT, &acl(SYSTEM_SID,FILE_GENERIC_READ,0),
-            WORLD,SYSTEM_SID,DescriptorPolicy::Protected),Some(ProfileRefusal::OwnerMismatch));
+            WORLD,SYSTEM_SID,DescriptorPolicy::Protected),Some(ProfileRefusal::OwnerMismatch(OwnerCategory::Other)));
         assert_eq!(descriptor_refusal(DACL_PRESENT, &acl(SYSTEM_SID,FILE_GENERIC_READ,0),
             SYSTEM_SID,SYSTEM_SID,DescriptorPolicy::Protected),Some(ProfileRefusal::DaclRejected));
         assert_eq!(descriptor_refusal(DACL_PRESENT|DACL_PROTECTED, &acl(SYSTEM_SID,FILE_GENERIC_READ,0),
             SYSTEM_SID,SYSTEM_SID,DescriptorPolicy::Protected),None);
+    }
+    #[test]
+    fn profile_owner_classification_does_not_change_admission() {
+        const USER: &[u8] = &[1,5,0,0,0,0,0,5,21,0,0,0,1,0,0,0,
+            2,0,0,0,3,0,0,0,233,3,0,0];
+        const OTHER_SERVICE: &[u8] = &[1,6,0,0,0,0,0,5,80,0,0,0,
+            1,0,0,0,2,0,0,0,3,0,0,0,4,0,0,0,5,0,0,0];
+        let safe_acl=acl(USER,FILE_GENERIC_READ,0);
+        assert_eq!(owner_category(USER,USER),OwnerCategory::CurrentUser);
+        for (sid,category) in [(SYSTEM_SID,OwnerCategory::System),
+            (ADMIN_SID,OwnerCategory::Administrators),
+            (TRUSTED_INSTALLER_SID,OwnerCategory::TrustedInstaller),
+            (OTHER_SERVICE,OwnerCategory::Other)] {
+            assert_eq!(owner_category(sid,USER),category);
+        }
+        for sid in [USER,SYSTEM_SID,ADMIN_SID] {
+            assert_eq!(descriptor_refusal(DACL_PRESENT,&safe_acl,sid,USER,DescriptorPolicy::Prefix),None);
+        }
+        for policy in [DescriptorPolicy::Prefix,DescriptorPolicy::Ancestor,DescriptorPolicy::Protected] {
+            let control=DACL_PRESENT|DACL_PROTECTED;
+            assert_eq!(descriptor_refusal(control,&safe_acl,TRUSTED_INSTALLER_SID,USER,policy),
+                Some(ProfileRefusal::OwnerMismatch(OwnerCategory::TrustedInstaller)));
+            assert_eq!(descriptor_refusal(control,&safe_acl,OTHER_SERVICE,USER,policy),
+                Some(ProfileRefusal::OwnerMismatch(OwnerCategory::Other)));
+            assert_eq!(descriptor_refusal(control,&acl(TRUSTED_INSTALLER_SID,0x10000000,0),
+                USER,USER,policy),Some(ProfileRefusal::DaclRejected));
+        }
+        for policy in [DescriptorPolicy::Ancestor,DescriptorPolicy::Protected] {
+            for (sid,category) in [(SYSTEM_SID,OwnerCategory::System),(ADMIN_SID,OwnerCategory::Administrators)] {
+                assert_eq!(descriptor_refusal(DACL_PRESENT|DACL_PROTECTED,&safe_acl,sid,USER,policy),
+                    Some(ProfileRefusal::OwnerMismatch(category)));
+            }
+            assert_eq!(descriptor_refusal(DACL_PRESENT|DACL_PROTECTED,&safe_acl,USER,USER,policy),None);
+        }
+        let error=denied_at(ProfileStage::VolumeRoot,ProfileRefusal::OwnerMismatch(OwnerCategory::TrustedInstaller));
+        assert_eq!(error.kind(),io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(),"unverified private profile: VolumeRoot/OwnerMismatch(TrustedInstaller)");
     }
     #[test]
     fn profile_diagnostic_retains_kind_without_path_or_security_values() {
