@@ -66,6 +66,7 @@ class PlatformCI(unittest.TestCase):
         self.assertIn("runs-on: ubuntu-latest",mac)
         self.assertIn("scripts/platform-ci-needed.py",mac)
         self.assertIn("native_herder:",routing)
+        self.assertIn("python3 -m unittest discover -s tests/native -p test_macos_release_receipt.py",routing)
         pack=routing.index("python3 scripts/package_macos.py")
         native=routing.index("cargo test --release --locked --target",pack)
         upload=routing.index("uses: actions/upload-artifact@v4",native)
