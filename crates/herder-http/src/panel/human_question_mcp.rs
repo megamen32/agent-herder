@@ -1,7 +1,7 @@
 //! One owner-authorized projection for MCP notifications; no agent or
 //! per-subscription poll. The wire notice has only the exact resource URI.
 use super::{Panel,human_questions};
-use rmcp::{ErrorData,RoleServer,model::{Resource,ResourceContents,ReadResourceResult,ReadResourceResponse,SubscriptionFilter},service::{RequestContext,SubscriptionContext}};
+use rmcp::{ErrorData,RoleServer,model::{CacheScope,Resource,ResourceContents,ReadResourceResult,ReadResourceResponse,SubscriptionFilter},service::{RequestContext,SubscriptionContext}};
 use serde_json::{Value,json};
 use sha2::{Digest,Sha256};
 use std::{collections::BTreeSet,sync::Arc,time::Duration};
@@ -73,7 +73,8 @@ impl Questions {
         let bytes=serde_json::to_vec(&value).map_err(|_|ErrorData::internal_error("question source unavailable",None))?;
         let version=Sha256::digest(bytes).iter().map(|b|format!("{b:02x}")).collect::<String>();
         value["version"]=json!(version);
-        Ok(ReadResourceResult::new(vec![ResourceContents::text(value.to_string(),URI).with_mime_type("application/json")]).into())
+        Ok(ReadResourceResult::new(vec![ResourceContents::text(value.to_string(),URI).with_mime_type("application/json")])
+            .with_ttl_ms(0).with_cache_scope(CacheScope::Private).into())
     }
     pub async fn listen(&self,subscription:SubscriptionContext)->Result<(),ErrorData>{
         if !self.authorized(subscription.request_context()).await {return Ok(());}
@@ -184,6 +185,9 @@ mod wire_tests {
             let call=client.post(&url).header("accept","application/json, text/event-stream")
                 .header("mcp-protocol-version","2026-07-28").header("mcp-method",method)
                 .json(&json!({"jsonrpc":"2.0","id":7,"method":method,"params":params}));
+            // 2026-07-28 SEP-2243 requires Mcp-Name equal to params.uri
+            // for resources/read. subscriptions/listen has no name.
+            let call=if method=="resources/read"{call.header("mcp-name",URI)}else{call};
             if owner{call.bearer_auth(&token)}else{call}
         };
         let denied=request("resources/read",json!({"uri":URI}),false).send().await.unwrap();
@@ -200,7 +204,26 @@ mod wire_tests {
         let event=until(&mut stream,"notifications/resources/updated").await;
         assert!(event.contains(URI)&&event.contains("io.modelcontextprotocol/subscriptionId"),"{event}");
         assert!(!event.contains("PRIVATE_FIXTURE"));
-        let read:Value=request("resources/read",json!({"uri":URI}),true).send().await.unwrap().json().await.unwrap();
+        // A valid bearer must not bypass the protocol's URI/header binding.
+        for override_name in [None,Some("herder://wrong-resource")] {
+            let mut malformed=request("resources/read",json!({"uri":URI}),true).build().unwrap();
+            malformed.headers_mut().remove("mcp-name");
+            if let Some(name)=override_name {
+                malformed.headers_mut().insert("mcp-name",reqwest::header::HeaderValue::from_static(name));
+            }
+            let rejected=client.execute(malformed).await.unwrap();
+            assert_eq!(rejected.status(),reqwest::StatusCode::BAD_REQUEST);
+            let error:Value=rejected.json().await.unwrap();
+            assert!(error["error"]["message"].as_str().is_some_and(|message|message.contains("Mcp-Name")),"{error}");
+            assert!(error.get("result").is_none()&&!error.to_string().contains("PRIVATE_FIXTURE"));
+        }
+        let response=request("resources/read",json!({"uri":URI}),true).send().await.unwrap();
+        let status=response.status();
+        let read:Value=response.json().await.unwrap();
+        assert_eq!(status,reqwest::StatusCode::OK,"{read}");
+        assert_eq!(read["result"]["resultType"],"complete");
+        assert_eq!(read["result"]["ttlMs"],0);
+        assert_eq!(read["result"]["cacheScope"],"private");
         let text=read["result"]["contents"][0]["text"].as_str().expect("question resource");
         let data:Value=serde_json::from_str(text).unwrap();
         assert_eq!(data["questions"][0]["id"],"human_request:instance:q");
