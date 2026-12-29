@@ -177,6 +177,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     let from = line.goal.from.clone();
     let asked = line.goal.state;
     let followers = follow::followers(current, &line);
+    let owner_said = super::owner_say::next(current, &line);
     if let Some(task) = current.filter(|_| follow::only_follows(&line)) {
         return Some(Task { followers, ..task.clone() });
     }
@@ -215,7 +216,6 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         Some(_) => given(new).map(Into::into),
         None => old,
     };
-    let owner_said = super::owner_say::next(current, &line);
     let waits = current.is_some_and(|task| task.needs_owner);
     let needs_owner =
         goal.state.open() && line.needs_owner.unwrap_or(waits && asked != Some(GoalState::Active));
