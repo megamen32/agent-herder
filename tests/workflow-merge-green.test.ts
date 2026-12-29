@@ -296,6 +296,21 @@ test.each([
 ])("batches: %s", (_, pulls, reruns, found) =>
   expect(batches(pulls as Pull[], [], time, reruns as any).map(all => all.map(p => p.number))).toEqual(found ? [found] : []));
 
+test("a PR that joins others by hand (#1887) holds its members, even as a draft", () => {
+  const joined = { ...pull, number: 60, branch: "joined", joins: [1, 2] };
+  expect(look(nine[0], [...nine, joined], [], time)).toBe("in a batch");
+  expect(look(nine[1], [...nine, { ...joined, draft: true }], [], time)).toBe("in a batch");
+  expect(look(nine[2], [...nine, joined], [], time)).toBe("checks are running");
+  expect(look(nine[0], [...nine, { ...joined, author: "somebody" }], [], time)).toBe("checks are running");
+  expect(look(joined, [...nine, joined], [], time)).toBe("ready");
+});
+
+test("a PR that joins others is merged with its history, so that GitHub closes the members", async () => {
+  const { calls } = world([{ ...pull, joins: [1, 2] }]);
+  expect((await main()).told).toEqual({ "megamen32/App#9": "merged" });
+  expect(calls[0]).toEqual(["/merge", "megamen32/App", "9", "abc", "merge"]);
+});
+
 test("halves", () => {
   expect(halves([1, 2, 3])).toEqual([[1, 2], [3]]);
   expect(halves([1, 2])).toEqual([[1], [2]]);

@@ -26,6 +26,7 @@ export type Pull = {
   repo: string; number: number; title: string; labels: string[]; author: string; fork: boolean; draft: boolean;
   head: string; branch: string; base: string; mergeable: string; merge: string; rollup: string | null;
   committedMs: number; updatedMs: number; checkedMs: number; checks: Check[];
+  joins?: number[]; // the line "Joins: #1, #2" of its description: PRs that somebody put together by hand
 };
 export type Thread = { resolved: boolean; outdated: boolean; author: string; last: string; url: string; body: string };
 type Item = { id: string; state: string; at?: string; from?: string; topic?: string; text?: string; note?: string };
@@ -44,12 +45,14 @@ const withdrawn = (p: Pull) => p.draft || forbids.test([p.title, ...p.labels].jo
 
 // Pure: the PRs that a batch carries; its title names them.
 export const members = (p: Pull) => p.branch.startsWith(batchBranch) ? [...p.title.matchAll(/#(\d+)/g)].map(found => Number(found[1])) : [];
+const carries = (other: Pull, p: Pull) => other.repo === p.repo && other.number !== p.number
+  && (members(other).includes(p.number) || (other.author === owner && !other.fork && (other.joins ?? []).includes(p.number)));
 
 // Pure: what the list alone says about one PR. "ready" still has to be read for reviews.
 export function look(p: Pull, all: Pull[], off: string[], time: number): "ready" | "conflict" | "red" | string {
   if (off.includes(p.repo)) return "repository is off";
   if (p.author !== owner || p.fork) return "not the owner's";
-  if (all.some(other => other.repo === p.repo && members(other).includes(p.number))) return "in a batch";
+  if (all.some(other => carries(other, p))) return "in a batch";
   if (p.draft) return "draft";
   if (withdrawn(p)) return "do not merge";
   if (p.branch.startsWith("ci-repair/")) return "ci-repair merges it";
@@ -154,8 +157,8 @@ export const requested = (body: string) => /requested|по чьей просьб
 
 // One page at a time: herder cuts the output of a process at 64 KiB, and GitHub gives up after 10 seconds. The first line names the next page.
 const scan = `gh api graphql \${1:+-f after="$1"} -f query='query($after:String){search(query:"is:pr is:open user:${owner} archived:false",type:ISSUE,first:25,after:$after){pageInfo{hasNextPage endCursor} nodes{... on PullRequest{
-number title isDraft mergeable mergeStateStatus isCrossRepository updatedAt headRefName headRefOid baseRefName author{login} repository{nameWithOwner} labels(first:20){nodes{name}}
-commits(last:1){nodes{commit{committedDate statusCheckRollup{state contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion completedAt checkSuite{app{slug} workflowRun{databaseId}}} ... on StatusContext{context state createdAt}}}}}}}}}}}' --jq 'def ms: if . then fromdate*1000 else 0 end; {next:(.data.search.pageInfo|if .hasNextPage then .endCursor else null end)},(.data.search.nodes[]|.commits.nodes[0].commit as $c|($c.statusCheckRollup.contexts.nodes//[]) as $k|{repo:.repository.nameWithOwner,number,title,labels:[.labels.nodes[].name],author:(.author.login//""),fork:.isCrossRepository,draft:.isDraft,head:.headRefOid,branch:.headRefName,base:.baseRefName,mergeable,merge:.mergeStateStatus,rollup:$c.statusCheckRollup.state,committedMs:($c.committedDate|ms),updatedMs:(.updatedAt|ms),checkedMs:([$k[]|(.completedAt//.createdAt)|ms]|max//0),checks:[$k[]|{name:(.name//.context),app:(.checkSuite.app.slug//"status"),state:(if .conclusion then .conclusion elif .status then .status else .state end),run:.checkSuite.workflowRun.databaseId}|select(.state|IN("SKIPPED","NEUTRAL")|not)|if .state=="SUCCESS" then {name:"",app,state,run:null} else . end]|unique})'`;
+number title body isDraft mergeable mergeStateStatus isCrossRepository updatedAt headRefName headRefOid baseRefName author{login} repository{nameWithOwner} labels(first:20){nodes{name}}
+commits(last:1){nodes{commit{committedDate statusCheckRollup{state contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion completedAt checkSuite{app{slug} workflowRun{databaseId}}} ... on StatusContext{context state createdAt}}}}}}}}}}}' --jq 'def ms: if . then fromdate*1000 else 0 end; {next:(.data.search.pageInfo|if .hasNextPage then .endCursor else null end)},(.data.search.nodes[]|.commits.nodes[0].commit as $c|($c.statusCheckRollup.contexts.nodes//[]) as $k|{repo:.repository.nameWithOwner,number,title,labels:[.labels.nodes[].name],author:(.author.login//""),fork:.isCrossRepository,draft:.isDraft,joins:[(.body//"")|scan("(?im)^Joins:.*")|scan("#([0-9]+)")[0]|tonumber],head:.headRefOid,branch:.headRefName,base:.baseRefName,mergeable,merge:.mergeStateStatus,rollup:$c.statusCheckRollup.state,committedMs:($c.committedDate|ms),updatedMs:(.updatedAt|ms),checkedMs:([$k[]|(.completedAt//.createdAt)|ms]|max//0),checks:[$k[]|{name:(.name//.context),app:(.checkSuite.app.slug//"status"),state:(if .conclusion then .conclusion elif .status then .status else .state end),run:.checkSuite.workflowRun.databaseId}|select(.state|IN("SKIPPED","NEUTRAL")|not)|if .state=="SUCCESS" then {name:"",app,state,run:null} else . end]|unique})'`;
 
 const read = `gh api graphql -f owner="\${1%/*}" -f name="\${1#*/}" -F number="$2" -f query='query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){body reviewThreads(first:100){nodes{isResolved isOutdated first:comments(first:1){nodes{url body author{login}}} last:comments(last:1){nodes{author{login}}}}}}}}' --jq '.data.repository.pullRequest|{body:(.body//""),threads:[.reviewThreads.nodes[]|{resolved:.isResolved,outdated:.isOutdated,author:(.first.nodes[0].author.login//""),last:(.last.nodes[0].author.login//""),url:(.first.nodes[0].url//""),body:((.first.nodes[0].body//"")[0:1500])}]}'`;
 
@@ -229,7 +232,7 @@ async function makeBatch(all: Pull[], branch: string): Promise<{ joined: Pull[];
 
 // The merge names the head that was judged. PRs built on this branch move to its base before the branch goes.
 async function merge(p: Pull, all: Pull[]) {
-  await press(p, "squash");
+  await press(p, p.joins?.length ? "merge" : "squash"); // only the history closes the members
   const above = aboveOf(p, all);
   await shell(`repo=$1 base=$2 branch=$3; shift 3
 for number in "$@"; do gh api -X PATCH "repos/$repo/pulls/$number" -f base="$base" --silent || exit 0; done
