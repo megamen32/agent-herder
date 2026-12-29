@@ -426,7 +426,7 @@ async function refresh() {
   if (busy || document.hidden) return;
   busy = true;
   try {
-    await read("tasks", "goal_list", {}, "tasks");
+    await read("tasks", "goal_list", { brief: false }, "tasks");
     if (!bad.tasks) stamp = Date.now();
     else if (!got.tasks) $("head").textContent = "Прогресс пастуха";
     delete bad.runs;

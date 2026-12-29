@@ -140,3 +140,18 @@ fn the_title_for_the_owner_wins_over_the_text() {
     let node = node(&channel, channel.tasks.values().next().unwrap(), NOW);
     assert_eq!(node["title"], "Вырасти впятеро");
 }
+
+#[test]
+fn without_a_topic_the_brief_view_is_the_default() {
+    // (topic, id, brief, hand-out question) → brief
+    for (topic, id, brief, asks, expected) in [
+        (false, false, None, false, true),
+        (false, false, Some(false), false, false),
+        (false, false, None, true, false),
+        (true, false, None, false, false),
+        (true, false, Some(true), false, true),
+        (true, true, None, false, true),
+    ] {
+        assert_eq!(wants_brief(topic, id, brief, asks), expected, "{topic} {id} {brief:?} {asks}");
+    }
+}

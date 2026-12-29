@@ -256,6 +256,13 @@ pub fn item(name: &str, channel: &Channel, id: &str, now_ms: i64) -> Option<Valu
     Some(json!({"item": full, "path": path, "children": children, "note": NOT_A_TASK}))
 }
 
+/// Whether `goal_list` answers the brief view: asked for, one item by id, or
+/// no topic at all (every item of every topic once answered 318,000
+/// characters), unless `brief: false` or a hand-out question (`asks`).
+pub fn wants_brief(topic: bool, id: bool, brief: Option<bool>, asks: bool) -> bool {
+    id || brief == Some(true) || (!topic && !asks && brief != Some(false))
+}
+
 /// `goal_list` with `id` or `brief`: reads the topics and answers.
 #[cfg(unix)]
 pub fn read(store: &super::channel_store::ChannelStore, picked: Option<&str>, id: Option<&str>, now_ms: i64) -> Result<Value, super::channel::Code> {

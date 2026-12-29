@@ -43,8 +43,8 @@ receipt as proof of no effect.
 ## Control and rollback
 
 Use `workflow_state_set` with the current revision, preserving the value and
-setting `paused: true`. Pause the armed rule with `automation_pause` using
-its revision, then verify its status. Check in-flight registration by request
+setting `paused: true`. Retract the armed rule with `automation_delete` using
+its revision (resuming arms a new one), then verify its status. Check in-flight registration by request
 key. `workflow_cancel` ends the run; it does not pause or retract a wait.
 To resume after reconciliation, clear the old rule only once settled, set
 the next future deadline in milliseconds and `paused: false`, then call

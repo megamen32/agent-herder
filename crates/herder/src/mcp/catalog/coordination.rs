@@ -530,10 +530,12 @@ pub(super) fn flat_schema(row: &Flat) -> serde_json::Value {
             schema["properties"]["around"] = serde_json::json!({"type":["integer","null"],"minimum":0,"maximum":3,
                 "description":"With session_ref: neighbouring messages around each hit."});
         }
+        joins::extend_schema(row.name, &mut schema);
         return schema;
     }
-    let schema = coordination_schema(row.name).expect("flat coordination schema exists");
-    with_properties(schema)
+    let mut schema = with_properties(coordination_schema(row.name).expect("flat coordination schema exists"));
+    joins::extend_schema(row.name, &mut schema);
+    schema
 }
 
 /// A tool without arguments still advertises `properties`: strict clients

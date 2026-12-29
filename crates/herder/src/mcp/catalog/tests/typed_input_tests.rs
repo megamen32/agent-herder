@@ -277,10 +277,10 @@ use super::*;
     #[test]
     fn flat_discovery_and_dispatch_use_one_tool_per_verb() {
         let tools = discovery();
-        let node = tools
-            .iter()
+        let node = definitions(FLAT)
+            .into_iter()
             .find(|tool| tool.name == "discover_nodes")
-            .expect("flat discover_nodes tool is advertised");
+            .expect("flat discover_nodes tool still answers");
         assert_eq!(node.input_schema["type"], "object");
         assert!(node.input_schema.get("action").is_none());
         assert!(node.input_schema.get("oneOf").is_none());

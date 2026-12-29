@@ -178,7 +178,7 @@ async fn revisions(
     Path(name): Path<String>,
 ) -> Result<Json<Value>, Error> {
     panel
-        .call("workflow_revisions", json!({"name":name}))
+        .call("workflow_get", json!({"name":name,"show":"revisions"}))
         .await
         .map(Json)
 }
@@ -188,7 +188,7 @@ async fn list_automations(
     Query(filter): Query<NameFilter>,
 ) -> Result<Json<Value>, Error> {
     panel
-        .call("workflow_automations", json!({"name":filter.name}))
+        .call("workflow_get", json!({"name":filter.name,"show":"automations"}))
         .await
         .map(Json)
 }
@@ -314,8 +314,8 @@ async fn delete_state(
 ) -> Result<Json<Value>, Error> {
     panel
         .call(
-            "workflow_state_delete",
-            json!({"name":name,"key":key,"revision":input.revision}),
+            "workflow_state_set",
+            json!({"name":name,"key":key,"revision":input.revision,"delete":true}),
         )
         .await
         .map(Json)

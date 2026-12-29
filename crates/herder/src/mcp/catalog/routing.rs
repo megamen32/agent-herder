@@ -138,6 +138,20 @@ pub fn legacy_deprecation(name: &str, _input: &serde_json::Value) -> Option<serd
     }))
 }
 
+/// A retired tool's answer, a success or an error, names what replaces it.
+pub fn with_deprecation(content: &mut serde_json::Value, deprecated: &serde_json::Value) {
+    let Some(fields) = content.as_object_mut() else { return };
+    fields.insert("deprecated".into(), deprecated.clone());
+    if fields.contains_key("code") {
+        let hint = format!(
+            "This tool is retired: use {}. It answers until {}.",
+            deprecated["use"].as_str().unwrap_or("its replacement"),
+            deprecated["removed_after"].as_str().unwrap_or("its removal")
+        );
+        fields.insert("hint".into(), serde_json::Value::String(hint));
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolDefinition {
     pub name: &'static str,

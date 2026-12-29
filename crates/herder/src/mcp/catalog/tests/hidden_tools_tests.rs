@@ -1,9 +1,9 @@
 use super::*;
 
     /// Raise it only for a tool that no advertised one can cover, and say so in the PR.
-    /// 89: `progress_show` opens the progress window; the page belongs to a tool of
-    /// its own because clients would open it at every call of `goal_list`.
-    const MAX_ADVERTISED_TOOLS: usize = 89;
+    /// 63 since the joins of joins.rs and the retired watch and automation tools
+    /// (owner, 2026-12-13 and 2026-12-24: fewer tools, each more universal).
+    const MAX_ADVERTISED_TOOLS: usize = 63;
 
     #[test]
     fn the_advertised_list_does_not_grow_unnoticed() {
@@ -72,4 +72,28 @@ use super::*;
                 Request::Search(Search::Indexed(_))
             ));
         }
+    }
+
+    #[test]
+    fn an_error_of_a_retired_tool_names_its_replacement() {
+        let deprecated = legacy_deprecation("worker_list", &json!({})).unwrap();
+        let mut answer = json!({"code":"unsupported","effect":"none","message":"operation is not connected"});
+        with_deprecation(&mut answer, &deprecated);
+        assert_eq!(answer["deprecated"], deprecated);
+        assert!(answer["hint"].as_str().unwrap().contains("use goal_list and goal_set"), "{answer}");
+        let mut success = json!({"pins": []});
+        with_deprecation(&mut success, &deprecated);
+        assert!(success.get("hint").is_none() && success["deprecated"] == deprecated);
+    }
+
+    /// Every session that loads herder pays for the whole list once. 89 tools
+    /// cost about 80,000 characters of names, descriptions and schemas; the
+    /// 63 left after the joins about 59,000.
+    #[test]
+    fn the_advertised_list_stays_small() {
+        let chars: usize = discovery()
+            .iter()
+            .map(|tool| tool.name.len() + tool.description.len() + tool.input_schema.to_string().len())
+            .sum();
+        assert!(chars < 64_000, "tools/list costs {chars} characters");
     }

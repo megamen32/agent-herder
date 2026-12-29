@@ -81,6 +81,12 @@ pub(super) struct FanoutPlan {
 
 /// The branch for one tool call. `views` lists the bound owners in order.
 pub(super) fn branch(name: &str, args: &Map<String, Value>, views: &[BindingView]) -> Branch {
+    // A neighbour's switch that stands for a joined tool routes like that tool.
+    if let Some((joined_name, Value::Object(joined))) = herder::mcp::catalog::joined(name, &Value::Object(args.clone()))
+        && joined_name != name
+    {
+        return branch(joined_name, &joined, views);
+    }
     let route_name = routed_tool(name);
     let action = routed_action_for(name, Some(args));
     let action = action.as_deref();
