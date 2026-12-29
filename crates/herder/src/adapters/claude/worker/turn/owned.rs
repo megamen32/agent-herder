@@ -1,7 +1,7 @@
 //! The native answer stream belongs to the same detached worker as the turn.
 //! Only one actor owns CLI stdin; typed IPC requests and native stdout are
 //! handled sequentially, and no user form is answered by generic text.
-use super::{ended, event, observe_frame, Outcome};
+use super::{ended, event, observe_frame, only_lost_jobs, Outcome};
 use crate::adapters::claude::{
     native_questions::MAX_STREAM_FRAME,
     native_stream::{NativeStream, StreamEvent},
@@ -94,11 +94,13 @@ pub(super) fn drive(
                     // A matching terminal frame is the existing turn
                     // completion witness. Question resolution itself only
                     // comes from the native typed tool-use receipt.
-                    if value["type"]=="result" && value["session_id"].as_str().is_none_or(|s|s==session){
+                    if value["type"]=="result" && value["session_id"].as_str().is_none_or(|s|s==session)
+                        && !only_lost_jobs(&result,&value){
                         native.close();
                         // Preserve the old process-exit witness, not merely a
                         // terminal frame. No result from killed/failed child.
-                        let deadline=Instant::now()+Duration::from_secs(5);
+                        // Its exit hooks may take a while on a busy machine.
+                        let deadline=Instant::now()+Duration::from_secs(60);
                         while !crate::process::child_exited_without_reap(child.id())? {
                             if stop.exists(){return Ok(Outcome::Stopped);}
                             if Instant::now()>=deadline{return Ok(Outcome::Unknown);}

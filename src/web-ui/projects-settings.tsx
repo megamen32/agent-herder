@@ -519,8 +519,8 @@ function nodeShortName(node: ProjectNodeState): string {
  * project (worktrees, caches, temporary worktrees) are not project folders, so
  * they are not offered.
  */
-export function useKnownProjectPaths(): ChatFolderFact[] {
-  const [chats, setChats] = React.useState<ChatFolderFact[]>([]);
+export function useKnownProjectPaths(): ChatFolderFact[] | undefined {
+  const [chats, setChats] = React.useState<ChatFolderFact[]>();
   React.useEffect(() => {
     let cancelled = false;
     void (async () => {
@@ -535,7 +535,7 @@ export function useKnownProjectPaths(): ChatFolderFact[] {
           .filter((session) => typeof session.cwd === "string" && isRealProjectPath(session.cwd))
           .map((session) => ({ cwd: normalizePath(session.cwd as string), lastActivity: typeof session.lastActivityAt === "number" ? new Date(session.lastActivityAt).toISOString() : session.lastActivityAt ?? "" })));
       } catch {
-        if (!cancelled) setChats([]);
+        if (!cancelled) setChats(undefined);
       }
     })();
     return () => { cancelled = true; };
@@ -1089,7 +1089,7 @@ export function ProjectRoutesEditor({
   const environments = [...route.harnesses, ...available.filter((harness) => !route.harnesses.includes(harness))];
   return <details className="projects-row" open={open} onToggle={(event) => onOpenChange(event.currentTarget.open)}>
     <summary>
-      <span className="projects-row-text"><strong>{name}</strong><span className="row-sub">{sub}</span></span>
+      <span className="projects-row-text"><strong>{name}</strong>{sub && <span className="row-sub">{sub}</span>}</span>
       {own && <span className="projects-own">свои правила</span>}
     </summary>
     {open && <div className="projects-row-body">
@@ -1261,7 +1261,7 @@ export function ProjectsSettings({ onOpenLaunchSettings }: { onOpenLaunchSetting
   const [openCards, setOpenCards] = React.useState<Record<string, boolean>>({});
   const [scrollTo, setScrollTo] = React.useState<string | null>(null);
   const workerParallel = useProjectParallelSettings();
-  const chats = useKnownProjectPaths();
+  const knownChats = useKnownProjectPaths(), chats = knownChats ?? [];
 
   const routes = Object.entries(policy.projectRoutes ?? {});
   const allowed = policy.allowedHarnesses;
@@ -1352,7 +1352,7 @@ export function ProjectsSettings({ onOpenLaunchSettings }: { onOpenLaunchSetting
           <ProjectRoutesEditor
             project={row.project}
             name={row.name}
-            sub={projectRowSub(row.chatCount, row.lastActivity ? relativeTime(row.lastActivity) : "")}
+            sub={projectRowSub(row.chatCount, row.lastActivity ? relativeTime(row.lastActivity) : "", knownChats !== undefined)}
             own={own}
             hasRule={Boolean(saved)}
             route={route}

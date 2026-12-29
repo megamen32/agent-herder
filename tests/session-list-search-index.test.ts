@@ -43,6 +43,9 @@ describe("статус индекса поиска", () => {
   it("не выдумывает статус, которого нет", () => {
     expect(ragIndexNoticeRu(undefined)).toBeUndefined();
     expect(ragIndexNoticeRu({ status: "paused" })).toBeUndefined();
+    expect(ragIndexNoticeRu({ status: "invalid_rate" })).toEqual({
+      tone: "warning", text: "Индексация приостановлена: некорректный лимит запросов.",
+    });
   });
 });
 

@@ -14,7 +14,7 @@ pub(super) mod turn;
 pub(super) mod registry;
 mod private_stdio;
 mod recovery;
-use recovery::{mark_unknown, reconcile, snapshot};
+use recovery::{follow, mark_unknown, reconcile, snapshot};
 use super::owner_ipc::SpawnFailure;
 pub(in crate::adapters) use turn::cached_plan;
 
@@ -107,12 +107,17 @@ fn serve_bound(root:PathBuf,mode:&str,question_owner:Option<super::owner_binding
     if let Some(launch)=question_owner.as_ref(){
         profile=profile.with_launcher_caps(&["quotaFallback","statusFromSession","modelAtCreate",
             super::private_questions::CAPABILITY,super::private_questions::PRIVATE_CAPABILITY]);
-        return private_stdio::serve(&profile,launch,output,|call,registry| {
+        let (dir,owner)=(root.clone(),launch.clone());
+        let watch=move|registry:std::sync::Arc<registry::Registry>,active:std::sync::Arc<std::sync::atomic::AtomicBool>|
+            follow(&dir,move|dir|snapshot(dir,Some(&owner),
+                active.load(std::sync::atomic::Ordering::Acquire).then_some(&*registry)));
+        return private_stdio::serve(&profile,launch,output,watch,|call,registry| {
             invoke(&root,call,Some(launch),registry).map_err(|_|Fault{
                 code:-32000,message:"Claude worker state unavailable",data:None})
         });
     }
     profile=profile.with_launcher_caps(&["quotaFallback","statusFromSession","modelAtCreate"]);
+    follow(&root,|dir|snapshot(dir,None,None));
     stdio::serve(&profile,io::stdin().lock(),output,|call|{
         invoke(&root,call,None,None).map_err(|_|Fault{
             code:-32000,message:"Claude worker state unavailable",data:None})

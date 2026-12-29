@@ -41,12 +41,22 @@ pub fn decide(
     }
 }
 
-pub fn estimate(section: &Value, row: &Value, now: i64) -> Estimate {
-    let model = row["model"].as_str().unwrap_or_default();
-    let idle = activity_ms(&row["lastActivityAt"])
+fn idle_ms(row: &Value, now: i64) -> Option<i64> {
+    activity_ms(&row["lastActivityAt"])
         .and_then(|at| i64::try_from(at).ok())
         .filter(|at| *at <= now && mailbox_cold::is_quiet(row))
-        .map(|at| now - at);
+        .map(|at| now - at)
+}
+
+/// Whether the chat has been quiet for longer than its model keeps the conversation cached.
+pub fn is_cold(section: &Value, row: &Value, now: i64) -> bool {
+    let after = mailbox_cold::parse(section).0.after_ms(row["model"].as_str().unwrap_or_default());
+    idle_ms(row, now).zip(after).is_some_and(|(idle, after)| idle >= after)
+}
+
+pub fn estimate(section: &Value, row: &Value, now: i64) -> Estimate {
+    let model = row["model"].as_str().unwrap_or_default();
+    let idle = idle_ms(row, now);
     let cut = row["meta"]["cut"].as_str().unwrap_or_default();
     choice(
         row["meta"]["contextTokens"].as_u64(),
