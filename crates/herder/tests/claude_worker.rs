@@ -294,7 +294,9 @@ fn workflow_ask_replays_answer_or_dispatches_the_opencode_place() {
             json!({"kind":"message","native_id":sent["nativeInputMessageId"]})
         );
         let mut status = Value::Null;
-        for _ in 0..750 {
+        // A turn that dies at once is resumed up to the crash-loop limit
+        // before it fails, so the fallback may take three settle windows.
+        for _ in 0..2500 {
             status = rpc("getSession", key.clone());
             if status["status"] != "running" {
                 break;
@@ -377,7 +379,13 @@ def ask():
     send({"type":"control_request","request_id":"q","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","tool_use_id":"toolu_q","input":{"questions":q}}})
     open("asked","w").close()
     time.sleep(60)
+if os.path.exists("die-now"):
+    os.kill(os.getppid(), signal.SIGKILL)
+    os._exit(1)
 if text.startswith("Your turn was cut off"):
+    if os.path.exists("resume-work") and not os.path.exists("resume-release"):
+        send({"type":"assistant"})
+        wait("resume-release")
     send({"type":"result","subtype":"success","is_error":False,"result":"","modelUsage":{},"origin":{"kind":"task-notification"}}); time.sleep(.3)
     if os.path.exists("hold-resume"): wait("second-release")
 if text=="works": open("begun","w").close(); wait("release")
@@ -501,10 +509,12 @@ fn kill_turn(file: &Path) -> u64 {
 }
 
 /// A kill under a living runner must not leave the turn unknown: the runner
-/// follows the turn it started itself, resumes the dead one once, and a turn
-/// killed a second time after its one resume ends failed, not restarted.
+/// follows the turn it started itself and resumes it. The same turn killed a
+/// second time goes on too when it moved on in between (the resumed
+/// generation answered); only a turn that dies at once without any new frame
+/// again and again is failed after the limit.
 #[test]
-fn a_killed_turn_is_resumed_once_under_a_living_runner() {
+fn a_killed_turn_goes_on_under_a_living_runner() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     fs::write(root.join("claude"), OWNED_CLI).unwrap();
@@ -552,7 +562,7 @@ fn a_killed_turn_is_resumed_once_under_a_living_runner() {
     assert_eq!(ended["info"]["status"], "idle");
     assert_eq!(ended["messages"].as_array().unwrap().last().unwrap()["text"], "done");
     assert_eq!(calls().matches("--resume").count(), 1, "{}", calls());
-    // The same turn killed a second time, after its one resume, ends failed.
+    // The same turn killed a second time goes on too when it moved on.
     fs::write(root.join("hold-resume"), "").unwrap();
     fs::remove_file(root.join("begun")).unwrap();
     send("twice");
@@ -571,7 +581,12 @@ fn a_killed_turn_is_resumed_once_under_a_living_runner() {
         assert!(std::time::Instant::now() < deadline, "the runner never resumed the killed turn");
         std::thread::sleep(Duration::from_millis(20));
     }
+    // The resumed generation answers and is killed before its helper can
+    // record the answer. The turn moved on since the last resume (a new
+    // frame in the usage trace), so the runner resumes it once more and the
+    // answer still lands.
     kill_turn(&file);
+    fs::write(root.join("second-release"), "").unwrap();
     let mut status = Value::Null;
     for _ in 0..2000 {
         status = row()["info"]["status"].clone();
@@ -579,12 +594,107 @@ fn a_killed_turn_is_resumed_once_under_a_living_runner() {
             break;
         }
         assert!(
-            calls().matches("--resume").count() <= 3,
-            "the resumed turn was restarted after the second kill: {}",
+            calls().matches("--resume").count() <= 4,
+            "the turn was restarted without moving on: {}",
             calls()
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    assert_eq!(status, "idle");
+    assert_eq!(row()["messages"].as_array().unwrap().last().unwrap()["text"], "done");
+    assert_eq!(calls().matches("--resume").count(), 4, "{}", calls());
+}
+
+/// A herder restart replaces the runner and cuts the turn with it. The turn
+/// is resumed by the new runner, moves on (a new frame in the usage trace),
+/// and is cut by a second replacement — and still ends idle with its answer:
+/// one long turn survives every rollout, not only the first one.
+#[test]
+fn a_turn_cut_by_two_runner_replacements_ends_with_the_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("claude"), OWNED_CLI).unwrap();
+    fs::set_permissions(root.join("claude"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(root.join("resume-work"), "").unwrap();
+    let mut rpc = owned_runner(root);
+    let create = json!({"options":{"name":"test","cwd":root,"model":"opus"}});
+    let key = json!({"id":rpc("createSession", create)["id"]});
+    let id = key["id"].as_str().unwrap().to_owned();
+    let file = root.join("herder-workers").join(&id).join("session");
+    let row = || serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap();
+    let calls = || fs::read_to_string(root.join("calls")).unwrap_or_default();
+    let usage = root.join("herder-workers").join(&id).join("usage.jsonl");
+    let frames = || fs::read_to_string(&usage).map_or(0, |text| text.matches('\n').count());
+    assert_eq!(
+        rpc("sendMessage", json!({"id":key["id"],"options":{"message":"works","inputId":"once"}}))["ok"],
+        true
+    );
+    for _ in 0..500 {
+        if root.join("begun").exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Replacement one cuts the turn and nobody asks about the session.
+    drop(rpc);
+    kill_turn(&file);
+    let rpc = owned_runner(root);
+    for _ in 0..1000 {
+        if frames() > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(frames() > 0, "the resumed turn never moved on");
+    assert_eq!(calls().matches("--resume").count(), 1, "{}", calls());
+    // Replacement two cuts the resumed generation. The turn moved on since
+    // the first resume, so the third runner resumes it again.
+    drop(rpc);
+    kill_turn(&file);
+    fs::write(root.join("resume-release"), "").unwrap();
+    let _rpc = owned_runner(root);
+    let mut status = Value::Null;
+    for _ in 0..2000 {
+        status = row()["info"]["status"].clone();
+        if status != "running" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(status, "idle");
+    assert_eq!(row()["messages"].as_array().unwrap().last().unwrap()["text"], "done");
+    assert_eq!(calls().matches("--resume").count(), 2, "{}", calls());
+    assert_eq!(calls().matches(&format!("--session-id {id}")).count(), 1);
+}
+
+/// A CLI that dies at once every time it is started, helper killed with it,
+/// never moves on: the runner tries twice more and then fails the turn
+/// instead of resuming it forever.
+#[test]
+fn a_cli_that_dies_at_once_each_time_ends_failed_after_the_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("claude"), OWNED_CLI).unwrap();
+    fs::set_permissions(root.join("claude"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(root.join("die-now"), "").unwrap();
+    let mut rpc = owned_runner(root);
+    let create = json!({"options":{"name":"test","cwd":root,"model":"opus"}});
+    let key = json!({"id":rpc("createSession", create)["id"]});
+    let id = key["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        rpc("sendMessage", json!({"id":key["id"],"options":{"message":"loop","inputId":"loop"}}))["ok"],
+        true
+    );
+    let mut status = Value::Null;
+    for _ in 0..4500 {
+        status = rpc("getSession", key.clone())["status"].clone();
+        if status != "running" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert_eq!(status, "failed");
-    assert_eq!(calls().matches("--resume").count(), 3, "{}", calls());
+    let calls = fs::read_to_string(root.join("calls")).unwrap();
+    assert_eq!(calls.matches("--resume").count(), 3, "{calls}");
+    assert_eq!(calls.matches(&format!("--session-id {id}")).count(), 1);
 }
