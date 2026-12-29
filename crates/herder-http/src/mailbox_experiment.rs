@@ -2,7 +2,10 @@ use super::*;
 use herder::application::coordination::{
     channel::{Outcome, key_hash},
     first_answer,
-    mailbox_choice::live::{self, Arm},
+    mailbox_choice::{
+        Action::HandOver,
+        live::{self, Arm},
+    },
 };
 pub use live::remember;
 use std::{fs, io, os::unix::fs::DirBuilderExt, path::Path};
@@ -39,6 +42,8 @@ type Create = Arc<dyn Fn(String, String, String) -> BoxFuture<'static, Value> + 
 #[derive(Clone)]
 pub struct Trial {
     pub settings: Arc<dyn Fn() -> Value + Send + Sync>,
+    /// Reads the chat as it is now and so renews its stored observation.
+    pub look: LimitRead,
     pub create: Create,
 }
 
@@ -49,8 +54,9 @@ impl Waker {
     }
 }
 
-pub(super) fn production(owners: Arc<Owners>) -> Trial {
+pub(super) fn production(owners: Arc<Owners>, look: LimitRead) -> Trial {
     Trial {
+        look,
         settings: Arc::new(|| mailbox_cold::settings().unwrap_or_default()),
         create: Arc::new(move |session, key, prompt| {
             let owners = owners.clone();
@@ -135,10 +141,24 @@ impl Trial {
         {
             return None;
         }
-        let row: Value = live::recent(&store.root().join(".observations").join(key_hash(session)))
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        let price = live::estimate(&section, &row, now);
+        let stored = || -> Value {
+            live::recent(&store.root().join(".observations").join(key_hash(session)))
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default()
+        };
+        let mut row = stored();
+        let mut price = live::estimate(&section, &row, now);
+        // The stored cut dates from just after the previous letter, so it lacks the
+        // turn that letter started. Only a likely handover pays for a second look.
+        if price.action == HandOver {
+            let seen = (self.look)(session.to_owned()).await;
+            row = if seen.is_some() {
+                stored()
+            } else {
+                Value::Null
+            };
+            price = live::estimate(&section, &row, now);
+        }
         let day = now.div_euclid(86400000);
         let choose = |count| {
             live::decide(

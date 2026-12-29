@@ -4,11 +4,16 @@ use herder::application::coordination::{
     mailbox_wake,
 };
 use herder_http::mailbox::{
-    Waker,
+    LimitRead, Waker,
     experiment::{Trial, remember},
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
+
+/// The chat is as the last observation says.
+fn unchanged() -> LimitRead {
+    Arc::new(|_| Box::pin(async { Some(Value::Null) }))
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn fake_claude_gets_one_copy() {
@@ -76,6 +81,7 @@ async fn fake_claude_gets_one_copy() {
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let trace = attempts.clone();
         let mut waker = Waker::default().experiment(Trial {
+            look: unchanged(),
             settings: Arc::new(move || json!({"hand_over":{"share":share,"members":"*"}})),
             create: Arc::new(move |_, _, prompt| {
                 trace.lock().unwrap().push(prompt);
@@ -112,7 +118,9 @@ async fn fake_claude_gets_one_copy() {
         let prompts = attempts.lock().unwrap();
         assert_eq!(prompts.len(), fresh);
         for prompt in prompts.iter() {
-            assert!(prompt.find("example-nonce").unwrap() < prompt.find("private summary").unwrap());
+            assert!(
+                prompt.find("example-nonce").unwrap() < prompt.find("private summary").unwrap()
+            );
             assert!(
                 prompt.contains("private summary")
                     && prompt.contains("private task")
@@ -166,6 +174,7 @@ async fn one_daily_slot_across_topics_and_restarts() {
         remember(&store, &json!({"share":100,"members":"*"}), session, &row).unwrap();
         let fresh = trace.clone();
         let mut waker = Waker::default().experiment(Trial {
+            look: unchanged(),
             settings: Arc::new(|| json!({"hand_over":{"members":["b"],"share":100,"per_day":1}})),
             create: Arc::new(move |_, _, _| {
                 fresh.lock().unwrap().push("fresh");
@@ -190,4 +199,78 @@ async fn one_daily_slot_across_topics_and_restarts() {
         *trace.lock().unwrap(),
         ["old", "old", "old", "fresh", "old"]
     );
+}
+
+/// The observation dates from just after the previous letter: what the chat did
+/// with that letter is not in it, and somebody may have written there since.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_chat_gets_the_old_one_as_it_is_now() {
+    let cfg = || json!({"share":100,"members":"*"});
+    let hours_ago = |now: i64, hours: i64| now - hours * 3600000;
+    for (case, seen, idle_hours, expected) in [
+        ("still cold", true, 2, vec!["fresh"]),
+        ("warm again", true, 0, vec!["old"]),
+        ("cannot be read", false, 2, vec!["old"]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChannelStore::new(dir.path().join("mail"));
+        let now = Context::now("test".into()).unwrap().now_ms;
+        let session = "claude-web:session_Test";
+        let observe = move |store: &ChannelStore, cut: &str, last: i64| {
+            let row = json!({"status":"idle","model":"opus-5-6","lastActivityAt":last,
+                "meta":{"contextTokens":300000,"cut":cut}});
+            remember(store, &cfg(), session, &row).unwrap();
+        };
+        for (tool, args) in [
+            (
+                "mailbox_join",
+                json!({"topic":"t","me":"b","session":session}),
+            ),
+            (
+                "mailbox_post",
+                json!({"topic":"t","me":"a","to":["b"],"tag":"question","text":"?"}),
+            ),
+        ] {
+            mailbox::call(
+                &store,
+                tool,
+                args,
+                &Context::now("mcp:test".into()).unwrap(),
+            )
+            .unwrap();
+        }
+        observe(&store, "before the last turn", hours_ago(now, 5));
+        let (went, prompts) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
+        let (to_fresh, given, mail) = (went.clone(), prompts.clone(), store.clone());
+        let mut waker = Waker::default().experiment(Trial {
+            settings: Arc::new(move || json!({"hand_over":cfg()})),
+            look: Arc::new(move |_| {
+                if seen {
+                    observe(&mail, "after the last turn", hours_ago(now, idle_hours));
+                }
+                Box::pin(async move { seen.then_some(Value::Null) })
+            }),
+            create: Arc::new(move |_, _, prompt| {
+                to_fresh.lock().unwrap().push("fresh");
+                given.lock().unwrap().push(prompt);
+                Box::pin(async { json!({"session_ref":"session:new"}) })
+            }),
+        });
+        waker
+            .round(&store, true, |_| {
+                let old = went.clone();
+                async move {
+                    old.lock().unwrap().push("old");
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        while waker.settle(&store).await.unwrap() {}
+        assert_eq!(*went.lock().unwrap(), expected, "{case}");
+        for prompt in prompts.lock().unwrap().iter() {
+            assert!(prompt.contains("after the last turn"), "{case}");
+            assert!(!prompt.contains("before the last turn"), "{case}");
+        }
+    }
 }
