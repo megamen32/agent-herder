@@ -19,7 +19,7 @@ jobs:
   native:
     name: Windows standalone prerequisites (not a product build)
     runs-on: windows-2022
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         id: checkout
@@ -143,8 +143,33 @@ jobs:
         run: |
           & .\tests\native\windows_installer_contract.ps1
       - name: Actual locked HTTP cabinet compile (changed core or manual full gate)
+        id: cabinet_compile
         if: ${{ always() && !cancelled() && steps.checkout.outcome == 'success' && (github.event_name == 'workflow_dispatch' || steps.compile.outputs.full == 'true') }}
         shell: pwsh
         run: |
           cargo check --locked --target x86_64-pc-windows-msvc --manifest-path crates/herder-http/Cargo.toml --bin herder-http
           exit $LASTEXITCODE
+      - name: Native retained SQLite authority handle and canonical identity proof
+        if: ${{ always() && !cancelled() && steps.cabinet_compile.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          cargo test --locked --target x86_64-pc-windows-msvc --manifest-path crates/herder/Cargo.toml --features owned-stdio-proof --lib store::authority_identity -- --test-threads=1 | Tee-Object -Variable proof
+          $code = $LASTEXITCODE
+          if ($code -ne 0) { exit $code }
+          if (($proof -join "`n") -notmatch 'native_boot_read_matches_sqlite_handle_and_marked_file_not_copy \.\.\. ok') { throw "Expected native test did not run" }
+      - name: Native ChannelStore nonce and reply receipt proof
+        if: ${{ always() && !cancelled() && steps.cabinet_compile.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          cargo test --locked --target x86_64-pc-windows-msvc --manifest-path crates/herder/Cargo.toml --features owned-stdio-proof --lib application::coordination::channel_store::windows_contract::native_channel_store_replays_real_mail_nonce_and_reply_receipts -- --exact | Tee-Object -Variable proof
+          $code = $LASTEXITCODE
+          if ($code -ne 0) { exit $code }
+          if (($proof -join "`n") -notmatch 'native_channel_store_replays_real_mail_nonce_and_reply_receipts \.\.\. ok') { throw "Expected native test did not run" }
+      - name: Native owned Codex RPC lifecycle proof
+        if: ${{ always() && !cancelled() && steps.cabinet_compile.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          cargo test --locked --target x86_64-pc-windows-msvc --manifest-path crates/herder/Cargo.toml --features owned-stdio-proof --lib actual_owned_codex_rpc_ -- --test-threads=1 | Tee-Object -Variable proof
+          $code = $LASTEXITCODE
+          if ($code -ne 0) { exit $code }
+          if (($proof -join "`n") -notmatch 'test result: ok\. 2 passed') { throw "Expected native test did not run" }
