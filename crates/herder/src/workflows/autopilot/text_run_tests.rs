@@ -29,6 +29,30 @@ fn instructions_and_mentions_stay_out_of_text_tasks() {
 }
 
 #[test]
+fn table_with_ask_restores_a_shortened_turn() {
+    let ask = msg("ask", "/autopilot\n@run h:/w\nseven");
+    let output = msg("out", output::HEAD);
+    let answer = msg("answer", "DONE: finished");
+    for (rows, expected) in [
+        (vec![ask.clone(), output.clone(), answer.clone()], false),
+        (vec![output.clone(), answer.clone()], true),
+    ] {
+        let snapshot = crate::adapters::chatgpt::passive::ConversationSnapshot { messages: rows, omitted: Some(true), contiguous_tail_start: Some("out".into()) };
+        let restored = with_ask(&snapshot, Some(&ask));
+        assert_eq!(restored.messages.first().map(|m| m.id.as_str()), Some(if expected { "ask" } else { "ask" }));
+        assert_eq!(restored.contiguous_tail_start.as_deref(), Some(if expected { "ask" } else { "out" }));
+    }
+}
+
+#[test]
+fn latest_visible_ask_is_the_one_saved() {
+    let old = msg("old", "@run h:/w\nold");
+    let output = msg("out", output::HEAD);
+    let new = msg("new", "@run h:/w\nnew");
+    assert_eq!(latest_ask(&crate::adapters::chatgpt::passive::ConversationSnapshot { messages: vec![old, output, new], omitted: None, contiguous_tail_start: None }).unwrap().id, "new");
+}
+
+#[test]
 fn reminder_and_truncated_output_are_not_answers() {
     let start = msg("cmd", "/autopilot\n@run h:/w\nbuild");
     let mut page = vec![start, msg("r1", "checking"), msg("hint", output::REMINDER)];

@@ -92,6 +92,22 @@ def run(stack, bins, root):
     exact(wait_for(lambda: status(again, session) == "idle", 30), True, "the turn ends after the restart")
     exact(len(world.rows("send")), 6, "two more sends: the slow ask and its output")
     exact(world.rows("unexpected"), [], "herder makes no request of its own")
+
+    # A shortened page keeps only the last ten rows. Restart after the sixth output.
+    seven = root / "seven"
+    seven.mkdir()
+    (root / "short-window").touch()
+    (root / "seven-rounds").touch()
+    task = "Сделай семь раундов."
+    session = ask(rpc, "seven", seven, task)
+    exact(wait_for(lambda: lines(seven / "runs.txt") == ["ran"] * 6, 120), True, "six short-window blocks ran")
+    rpc.close()
+    again = RpcProcess(bins["herder_native_stdio"], profile, env)
+    stack.callback(again.close)
+    again.preflight()
+    exact(wait_for(lambda: status(again, session) == "idle", 120), True, "short-window turn ends after restart")
+    exact(lines(seven / "runs.txt"), ["ran"] * 7, "every short-window block ran once")
+    exact(len(world.rows("send")), 14, "seven outputs plus the ask")
     return {"turns": 3}
 
 

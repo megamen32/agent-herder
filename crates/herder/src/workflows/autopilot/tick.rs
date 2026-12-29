@@ -205,6 +205,22 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
         declared,
     } = observation
     {
+        if let Some(ask) = text_runs::latest_ask(snapshot) {
+            chat.ask = Some(ask);
+        } else if let Some(run) = chat.runtime.run.as_ref()
+            && let Some(expected) = run.expected_user.as_ref()
+            && let Some(text) = chat.runtime.pending.iter().find_map(|intent| match &intent.effect {
+                Effect::SendCorrection { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+        {
+            if let Some(ask) = chat.ask.as_mut() {
+                ask.id = expected.clone();
+                ask.text = text;
+            }
+        }
+        let snapshot_with_ask = text_runs::with_ask(snapshot, chat.ask.as_ref());
+        let snapshot = snapshot_with_ask.as_ref();
         if let Some(r) = receipt
             && let Some(intent) = chat.runtime.pending.iter_mut().find(|p| p.key == r.key)
         {

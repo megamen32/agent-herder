@@ -10,7 +10,7 @@ use crate::application::text_commands::{
     ledger::{self as book, Action, Record, Sent},
     output::{self, Outcome},
     pace::{self, Gate, Site},
-    turn::{self, Author, Message, Next},
+    turn::{self, Author, Message, Next, RememberedAsk},
     wrap,
 };
 use std::path::{Path, PathBuf};
@@ -165,6 +165,7 @@ impl Sessions {
         let path = ledger_path(config);
         let mut ledger = text_run::load(&path);
         ledger.working.remove(remote);
+        ledger.asks.remove(remote);
         save_working(&path, &ledger);
     }
 
@@ -173,7 +174,16 @@ impl Sessions {
         if config.provider != Provider::ChatGpt {
             return false;
         }
-        let next = turn::next(&messages(rows));
+        let parsed = messages(rows);
+        let path = ledger_path(config);
+        let mut ledger = text_run::load(&path);
+        if let Some((ask_id, asked)) = parsed.iter().rev().find_map(|m| (m.author == Author::User).then(|| crate::application::text_commands::ask::asked(m.text).map(|asked| (m.id, asked))).flatten()) {
+            if ledger.asks.get(remote).is_none_or(|old| old.id != ask_id) && self.text_runs.contains_key(remote) {
+                ledger.asks.insert(remote.to_owned(), RememberedAsk { id: ask_id.to_owned(), target: asked.target, rounds: 0 });
+                save_working(&path, &ledger);
+            }
+        }
+        let next = turn::next(&parsed, ledger.asks.get(remote));
         if next == Next::Incomplete {
             return self.text_runs.contains_key(remote);
         }
@@ -283,8 +293,8 @@ impl Sessions {
 
     async fn advance_text_run(&mut self, config: &Config, settings: &Settings, path: &Path, remote: &str, session: &str, rows: &Value) {
         let messages = messages(rows);
-        let next = turn::next(&messages);
         let mut ledger = text_run::load(path).trimmed(now_s());
+        let next = turn::next(&messages, ledger.asks.get(remote));
         match next {
             Next::Run { key, script, target } => match book::action(ledger.blocks.get(key)) {
                 action @ (Action::Start | Action::Read { .. }) => {
@@ -359,6 +369,11 @@ impl Sessions {
         if outcome == Sent::Delivered {
             ledger.sent_s.push(now);
             ledger.stopped = None;
+            if reminder.is_none() {
+                if let Some(ask) = ledger.asks.get_mut(remote) {
+                    ask.rounds += 1;
+                }
+            }
         }
         if let Some(answer) = reminder && outcome == Sent::Delivered {
             ledger.reminded.push(answer.to_owned());

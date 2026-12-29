@@ -25,6 +25,23 @@ fn internal(m: &NormalizedMessage) -> bool {
     m.role == Role::User && (output::is_output(&m.text) || output::is_reminder(&m.text))
 }
 
+pub(super) fn with_ask(snapshot: &ConversationSnapshot, ask: Option<&NormalizedMessage>) -> Cow<'_, ConversationSnapshot> {
+    let Some(ask) = ask else { return Cow::Borrowed(snapshot) };
+    let first_user = snapshot.messages.iter().find(|message| message.role == Role::User);
+    if snapshot.messages.iter().any(|message| message.id == ask.id) || first_user.is_none_or(|message| !internal(message)) { return Cow::Borrowed(snapshot) }
+    let mut messages = Vec::with_capacity(snapshot.messages.len() + 1);
+    messages.push(ask.clone());
+    messages.extend(snapshot.messages.iter().cloned());
+    let contiguous_tail_start = snapshot.contiguous_tail_start.as_ref().and_then(|id| {
+        (snapshot.messages.first().is_some_and(|message| &message.id == id)).then(|| ask.id.clone()).or_else(|| Some(id.clone()))
+    });
+    Cow::Owned(ConversationSnapshot { messages, contiguous_tail_start, omitted: snapshot.omitted })
+}
+
+pub(super) fn latest_ask(snapshot: &ConversationSnapshot) -> Option<NormalizedMessage> {
+    snapshot.messages.iter().rev().find(|message| message.role == Role::User && ask::asked(&message.text).is_some()).cloned()
+}
+
 /// Activity inside the expected exchange resets the timeout without registering a result.
 pub(super) fn note_progress(run: Option<&mut super::tick::Run>, raw: &ConversationSnapshot, visible: &ConversationSnapshot, at: u64) {
     let (Some(run), Some(request), Some(last)) = (run, visible.messages.last(), raw.messages.last()) else { return };
@@ -55,7 +72,7 @@ pub(super) fn view(snapshot: &ConversationSnapshot) -> Cow<'_, ConversationSnaps
             author: if m.role == Role::User { Author::User } else { Author::Assistant },
             finished: m.end_turn == Some(true) && m.completion_status.as_deref() == Some("finished_successfully"),
         }).collect();
-        match turn::next(&exchange) {
+        match turn::next(&exchange, None) {
             Next::Off => messages.extend(group.iter().filter(|m| !internal(m)).cloned()),
             Next::Incomplete => (),
             Next::End => messages.extend([first.clone(), group[end - 1].clone()]),
