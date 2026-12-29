@@ -25,7 +25,8 @@ pub struct QuestionScope {
     pub connection: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QuestionField {
     pub id: String,
     pub question: String,
@@ -38,7 +39,8 @@ pub struct QuestionField {
     pub multi_select: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PendingQuestion {
     pub id: String,
     pub fields: Vec<QuestionField>,
@@ -66,7 +68,8 @@ pub enum QuestionError {
     Closed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DispatchOutcome {
     /// Exactly one response was written and flushed to the owned stream;
     /// the provider has not yet returned verified native result evidence.

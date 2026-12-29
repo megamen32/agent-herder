@@ -8,6 +8,9 @@ pub(super) mod native;
 pub mod native_questions;
 #[path = "worker/native_stream.rs"]
 pub mod native_stream;
+#[cfg(unix)]
+#[path = "worker/owner_ipc.rs"]
+pub mod owner_ipc;
 mod span;
 mod times;
 mod web;
