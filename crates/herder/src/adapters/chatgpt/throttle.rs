@@ -1,9 +1,27 @@
 use std::{
     fs::File,
     io::{Read, Seek, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     time::SystemTime,
 };
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(windows)]
+#[path = "throttle/windows_marker.rs"]
+mod windows_marker;
+
+#[cfg(unix)]
+fn failure_marked(file:&File)->std::io::Result<bool>{
+    Ok(file.metadata()?.permissions().mode() & 0o200 == 0)
+}
+#[cfg(windows)]
+fn failure_marked(file:&File)->std::io::Result<bool>{windows_marker::marked(file)}
+
+#[cfg(unix)]
+fn set_failure_marker(file:&File,marked:bool)->std::io::Result<()>{
+    file.set_permissions(std::fs::Permissions::from_mode(if marked{0o400}else{0o600}))
+}
+#[cfg(windows)]
+fn set_failure_marker(file:&File,marked:bool)->std::io::Result<()>{windows_marker::set_marked(file,marked)}
 
 pub(super) fn needs_gate(op: &str, recovery: bool) -> bool {
     provider_read(op) && (op != "click" || recovery)
@@ -69,7 +87,7 @@ fn now() -> u64 {
         .as_secs()
 }
 
-#[cfg(not(test))]
+#[cfg(all(unix,not(test)))]
 pub(crate) fn shared_root() -> Option<std::path::PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let uid = unsafe { libc::geteuid() };
@@ -100,6 +118,12 @@ pub(crate) fn shared_root() -> Option<std::path::PathBuf> {
     let home = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(bytes));
     home.is_absolute().then_some(home)
 }
+
+// Windows has no verified owner-private shared anchor/create path yet. A
+// per-process temp directory, arbitrary HOME or readonly file attribute alone
+// cannot establish the shared gate or permit a provider request.
+#[cfg(windows)]
+pub(crate) fn shared_root()->Option<std::path::PathBuf>{None}
 
 // AHAP workers are separate processes. Keep the lock across the provider call.
 #[cfg(test)]
@@ -156,13 +180,20 @@ fn book_gap(path: &std::path::Path) -> bool {
     true
 }
 
+#[cfg(all(windows,not(test)))]
+async fn admission_with(_profile:&str,_gapped:bool)->Option<Option<File>> {
+    // Unavailable is distinct from a known persisted cooldown.
+    None
+}
+
+#[cfg(any(unix,test))]
 async fn admission_with(profile: &str, gapped: bool) -> Option<Option<File>> {
     #[cfg(test)]
     let root = {
         thread_local! { static HOME: tempfile::TempDir = tempfile::tempdir().unwrap(); }
         HOME.with(|dir| dir.path().to_owned())
     };
-    #[cfg(not(test))]
+    #[cfg(all(unix,not(test)))]
     let root = std::path::PathBuf::from(std::env::var_os("HOME")?);
     use sha2::{Digest, Sha256};
     let key: String = Sha256::digest(profile.as_bytes())
@@ -171,7 +202,7 @@ async fn admission_with(profile: &str, gapped: bool) -> Option<Option<File>> {
         .collect();
     let path = root.join(format!(".herder-read-{key}"));
     // Native workers have private HOME directories; autopilot runs in the HTTP process.
-    #[cfg(not(test))]
+    #[cfg(all(unix,not(test)))]
     let path = {
         let shared = shared_root()?.join(path.file_name()?);
         if shared != path && path.try_exists().ok()? {
@@ -185,14 +216,12 @@ async fn admission_with(profile: &str, gapped: bool) -> Option<Option<File>> {
         shared
     };
     let gap_path = path.with_file_name(format!("{}-gap", path.file_name()?.to_str()?));
-    let mut file = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)
-        .ok()?;
+    let mut options = File::options();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    options.mode(0o600);
+    // Windows reaches this open only in a disposable test fixture.
+    let mut file=options.open(path).ok()?;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
         match file.try_lock() {
@@ -204,7 +233,7 @@ async fn admission_with(profile: &str, gapped: bool) -> Option<Option<File>> {
         }
     }
     // A waiter may have opened this file before the previous writer failed.
-    if file.metadata().ok()?.permissions().mode() & 0o200 == 0 {
+    if failure_marked(&file).ok()? {
         return None;
     }
     let mut text = String::new();
@@ -278,7 +307,7 @@ fn armed_line(attempt: u8, until: u64, header: Option<&str>, via: &str) -> Strin
 pub(super) fn block(mut file: File, header: Option<&str>, via: &str) -> std::io::Result<u64> {
     let time = now();
     // Keep a cross-process failure marker even if the disk accepts zero bytes.
-    file.set_permissions(std::fs::Permissions::from_mode(0o400))?;
+    set_failure_marker(&file,true)?;
     file.rewind()?;
     let mut text = String::new();
     file.read_to_string(&mut text)?;
@@ -294,7 +323,7 @@ pub(super) fn block(mut file: File, header: Option<&str>, via: &str) -> std::io:
     let len = file.stream_position()?;
     file.set_len(len)?;
     file.sync_all()?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    set_failure_marker(&file,false)?;
     file.sync_all()?;
     Ok(until.saturating_sub(time).saturating_mul(1000))
 }
@@ -302,6 +331,12 @@ pub(super) fn block(mut file: File, header: Option<&str>, via: &str) -> std::io:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn no_production_windows_shared_root_is_claimed_before_anchor_proof(){
+        assert!(shared_root().is_none());
+    }
 
     #[test]
     fn table_the_armed_line_names_attempt_end_and_server_hint_and_nothing_else() {

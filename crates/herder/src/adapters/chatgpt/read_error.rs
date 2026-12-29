@@ -11,6 +11,9 @@ pub enum ChatGptReadError {
     AccountMismatch,
     ProviderStatus(u16),
     RateLimited(u64),
+    /// A required shared profile gate is unavailable before any provider call.
+    #[cfg(windows)]
+    SharedGateUnavailable,
     InvalidResponse,
     Normalize(NormalizeError),
 }

@@ -31,17 +31,26 @@ fn rooms<T>(with: impl FnOnce(&mut HashMap<(String, String), Remembered>) -> T) 
     with(ROOMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert_with(HashMap::new))
 }
 
-/// Provider requests go through the profile's gate: `None` means "no gate here" (go on), an `Err`
-/// that the profile is cooling down. Room reads and the Dot list only respect a 429 cooldown: the
+/// Provider requests go through the profile's gate. A missing gate may be
+/// allowed on an ungated transport; a required Windows gate must exist. An error
+/// distinguishes unavailable storage from a persisted cooldown. Room reads and the Dot list only respect a 429 cooldown: the
 /// 15 s gap guards conversation fetches, and the autopilot's chat reads keep it taken most of the
 /// time, so a gapped Dot read would miss about every second try (pro100, 20.12).
 async fn gate(reader: &ChatGptReader) -> Result<Option<std::fs::File>, ChatGptReadError> {
     if !reader.cdp.is_bezbrowser() {
         return Ok(None);
     }
-    match throttle::admission(&reader.cdp.identity().browser_context_id).await {
+    gate_result(throttle::admission(&reader.cdp.identity().browser_context_id).await)
+}
+fn gate_result(admission:Option<Option<std::fs::File>>)->Result<Option<std::fs::File>,ChatGptReadError>{
+    match admission {
         Some(Some(file)) => Ok(Some(file)),
         Some(None) => Err(ChatGptReadError::ProviderStatus(429)),
+        // No trusted Windows shared gate yet. Do not call the provider
+        // ungated or misrepresent unavailable storage as a server 429.
+        #[cfg(windows)]
+        None => Err(ChatGptReadError::SharedGateUnavailable),
+        #[cfg(not(windows))]
         None => Ok(None),
     }
 }
@@ -436,3 +445,10 @@ impl ChatGptReader {
 #[cfg(test)]
 #[path = "dots_history_test.rs"]
 mod history_tests;
+
+#[cfg(all(test,windows))]
+#[test]
+fn unavailable_windows_dot_gate_is_not_permission_to_read(){
+    assert_eq!(gate_result(None).unwrap_err(),ChatGptReadError::SharedGateUnavailable);
+    assert_eq!(gate_result(Some(None)).unwrap_err(),ChatGptReadError::ProviderStatus(429));
+}
