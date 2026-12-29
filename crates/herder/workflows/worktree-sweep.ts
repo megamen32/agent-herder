@@ -377,7 +377,6 @@ export default async function main(args: { preview?: boolean; repos?: string[]; 
   const seen: { repositories: number; all: number; quiet: number; broken: string[]; rows: Row[] } =
     await python("scan", { quietH, limit: args?.limit ?? perRun, skip: Object.keys(kept), repos: args?.repos });
   const removed: string[] = [], saved: { [path: string]: string } = {}, stays: { [path: string]: string } = {}, plan: { [path: string]: string } = {};
-  let queue: Work[] = args?.preview ? [] : await state.get("works") ?? [];
   const keep = (path: string, why: string) => { stays[path] = why; kept[path] = { until: lookAgain(why, start), why }; };
   const go: { row: Row; save: boolean }[] = [];
   for (const row of seen.rows) {
@@ -393,24 +392,27 @@ export default async function main(args: { preview?: boolean; repos?: string[]; 
     try {
       results = (await python("drop", { rows, quietH, stamp: String(Math.floor(start / 1000)) })).done;
     } catch (error) { rows.forEach(({ row }) => keep(row.path, `failed: ${message(error)}`)); continue; }
+    const found: Work[] = [];
     results.forEach((said, i) => {
       const path = rows[i].row.path;
       if (!said.done) { keep(path, said.why); return; }
       removed.push(path);
       if (said.ref) saved[path] = said.ref;
-      if (said.work) queue.push(said.work);
+      if (said.work) found.push(said.work);
     });
-    await state.set("works", queue);
+    if (found.length) await state.set("works", [...await state.get("works") ?? [], ...found]);
   }
   if (!args?.preview) await state.set("kept", kept);
   const { repositories, all, quiet, broken } = seen;
   const swept = { repositories, all, quiet, broken, removed, saved, stays, ...(args?.preview ? { plan } : {}) };
   await report(swept);
+  if (args?.preview) return swept;
 
-  // One chat a run: the queue is kept, nothing waits for it.
-  const works = nextBatch(queue);
+  // One chat at a time, also when it takes longer than the hour to the next run: the queue is kept, nothing waits for it.
+  const works = (await state.get("reading") ?? 0) > start ? [] : nextBatch(await state.get("works") ?? []);
   let useless: unknown[] = [], failed: string | undefined;
   if (works.length) {
+    await state.set("reading", start + 3 * hour);
     let answers: Judged[] = [];
     try {
       answers = (await ask<{ works: Judged[] }>(question(works), { route: route.map(place => ({ ...place, cwd: works[0].folder })), schema, maxMs: 2 * hour, questions: false })).works;
@@ -420,11 +422,11 @@ export default async function main(args: { preview?: boolean; repos?: string[]; 
     // First noted as read, then taken from the queue: a run that breaks off between the two loses nothing.
     const ready: Told[] = await state.get("ready") ?? [];
     await state.set("ready", [...ready.filter(one => !read.includes(one.work.ref)), ...sorted.tell]);
-    queue = [...queue.filter(work => !read.includes(work.ref)), ...sorted.again];
-    await state.set("works", queue);
+    await state.set("works", [...(await state.get("works") ?? [] as Work[]).filter((work: Work) => !read.includes(work.ref)), ...sorted.again]);
+    await state.set("reading", 0);
   }
   const told = await letter(start);
-  return { ...swept, works: { waiting: queue.length, useless, failed, told } };
+  return { ...swept, works: { waiting: (await state.get("works") ?? []).length, useless, failed, told } };
 }
 
 // Whoever begins to work on a project finds the work as an item: needsOwner without a question is for its coordinator alone.
