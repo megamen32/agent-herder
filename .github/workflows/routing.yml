@@ -24,7 +24,10 @@ jobs:
   routing:
     name: ${{ inputs.os }}
     runs-on: ${{ inputs.os }}
-    timeout-minutes: ${{ inputs.macos_target != '' && 60 || 15 }}
+    # Intel runner 162174081818 finished all four release builds in ~55m
+    # then hit the 60m job cap compiling the required native tests. Keep the
+    # release/test gate intact and give that slower architecture a real budget.
+    timeout-minutes: ${{ inputs.macos_target == 'x86_64-apple-darwin' && 120 || inputs.macos_target != '' && 60 || 15 }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -105,8 +108,6 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ inputs.macos_target }}
-          NATIVE_HERDER: ${{ inputs.native_herder }}
-          NATIVE_WATCH: ${{ inputs.native_watch }}
           CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-core
         run: |
           set -euo pipefail
@@ -121,14 +122,30 @@ jobs:
           fi
           # Reuse the installed Node dependencies; build the static UI only once.
           npx --no-install vite build --config vite.config.ts
-          python3 scripts/package_macos.py "${args[@]}"
+          time python3 scripts/package_macos.py "${args[@]}"
+      - name: Verify native macOS release tests
+        if: inputs.macos_target != ''
+        shell: bash
+        env:
+          TARGET: ${{ inputs.macos_target }}
+          NATIVE_HERDER: ${{ inputs.native_herder }}
+          NATIVE_WATCH: ${{ inputs.native_watch }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-core
+        run: |
+          set -euo pipefail
+          SOURCE_SHA="$(git rev-parse HEAD)"
+          test "$SOURCE_SHA" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
+          export HERDER_RELEASE_VERSION="dev-$SOURCE_SHA"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            export HERDER_RELEASE_VERSION="$GITHUB_REF_NAME"
+          fi
           # Same release profile, target and version as the package build.
           # An actual failing platform test prevents the artifact handoff.
           if [ "$NATIVE_HERDER" = "true" ]; then
-            cargo test --release --locked --target "$TARGET" --manifest-path crates/herder/Cargo.toml --test process_supervision
+            time cargo test --release --locked --target "$TARGET" --manifest-path crates/herder/Cargo.toml --test process_supervision
           fi
           if [ "$NATIVE_WATCH" = "true" ]; then
-            cargo test --release --locked --target "$TARGET" --manifest-path crates/load-watch/Cargo.toml
+            time cargo test --release --locked --target "$TARGET" --manifest-path crates/load-watch/Cargo.toml
           fi
       - name: Retain verified exact-source macOS archive
         if: inputs.macos_target != ''
