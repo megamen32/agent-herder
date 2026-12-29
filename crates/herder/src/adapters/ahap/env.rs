@@ -31,7 +31,8 @@ pub(super) fn current(name: &str) -> Option<String> {
         "AGENT_HERDER_RUNTIME_SETTINGS_PATH" => settings::document_path()?,
         _ => return std::env::var(name).ok(),
     };
-    path.into_os_string().into_string().ok()
+    // The runner has a working directory of its own.
+    std::path::absolute(path).ok()?.into_os_string().into_string().ok()
 }
 
 /// The configured variables followed by every inherited setting the runner's
