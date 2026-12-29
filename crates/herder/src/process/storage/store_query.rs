@@ -257,6 +257,11 @@ impl ExecutionStore {
         atomic_json(&dir.join("record.json"), &record)
     }
 
+    /// A stop of a run may end when nothing of a lost local start is left.
+    pub fn lost_tree_gone(&self, snapshot: &ExecutionSnapshot) -> bool {
+        lost_tree_gone(&snapshot.record, snapshot.worker_lock_held, platform::observe_process)
+    }
+
     pub fn cancel(&self, execution_ref: &str) -> io::Result<ExecutionSnapshot> {
         let record = self.load_record(execution_ref)?;
         if matches!(record.request, ExecutionRequest::Attach(_)) {

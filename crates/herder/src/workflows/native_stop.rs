@@ -120,6 +120,12 @@ impl NativeExec {
         {
             Ok(ExecCancellation::Stopped(status))
         } else if snapshot.record.state == ExecutionState::Unknown
+            && self.store.lost_tree_gone(&snapshot)
+        {
+            // Nobody is left to stop. The status stays reconcile_required, so the
+            // journal keeps an error for this step and nothing is restarted.
+            Ok(ExecCancellation::Stopped(status))
+        } else if snapshot.record.state == ExecutionState::Unknown
             || (snapshot.record.state != ExecutionState::Prepared && !snapshot.worker_lock_held)
         {
             Err(unavailable(&descriptor.execution_id))
