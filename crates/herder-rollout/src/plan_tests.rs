@@ -23,6 +23,16 @@ fn the_newest_green_run_is_taken_and_never_a_pull_request() {
 }
 
 #[test]
+fn a_manual_run_on_main_that_skipped_everything_is_no_build() {
+    let skipped = run(9, "c", "workflow_dispatch", "completed", json!("skipped"));
+    let alone = json!({"workflow_runs": [skipped]});
+    let hint = green_build(&alone, Some("c")).unwrap_err();
+    assert!(hint.contains("no run") && hint.contains("build-c"), "{hint}");
+    let beside = json!({"workflow_runs": [skipped, run(8, "c", "push", "in_progress", Value::Null)]});
+    assert!(green_build(&beside, Some("c")).unwrap_err().contains("run 8 of c is in_progress"));
+}
+
+#[test]
 fn a_second_green_run_of_the_same_commit_outweighs_a_red_one() {
     let runs = json!({"workflow_runs": [
         run(2, NEW, "workflow_dispatch", "completed", json!("failure")),
