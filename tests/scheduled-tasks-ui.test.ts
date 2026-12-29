@@ -6,9 +6,9 @@ describe("scheduled task labels", () => {
     expect(scheduledTaskName({ message: "  ", state: "waiting" })).toBe("Продолжить задачу");
   });
 
-  it("keeps only the ten most recently updated completed tasks", () => {
+  it("keeps the ten most recently completed scheduled tasks", () => {
     const tasks = Array.from({ length: 12 }, (_, index) => ({
-      id: String(index), state: "resumed", updatedAt: new Date(index * 1000).toISOString(),
+      id: String(index), state: "resumed", createdAt: new Date(index * 1000).toISOString(), lastWakeAt: null,
     }));
     expect(visibleScheduledHistory(tasks).map((task) => task.id)).toEqual(["11", "10", "9", "8", "7", "6", "5", "4", "3", "2"]);
   });

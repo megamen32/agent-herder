@@ -75,9 +75,9 @@ export function visibleCompletedJobs<T extends {state: string; updatedAt: string
   return jobs.filter((job) => ["completed", "failed", "cancelled", "interrupted"].includes(job.state))
     .slice().sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)).slice(0, 10);
 }
-export function visibleScheduledHistory<T extends {state: string; updatedAt: string}>(tasks: readonly T[]): T[] {
+export function visibleScheduledHistory<T extends {state: string; createdAt: string | null; lastWakeAt: string | null}>(tasks: readonly T[]): T[] {
   return tasks.filter((task) => scheduledTerminalStates.includes(task.state))
-    .slice().sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)).slice(0, 10);
+    .slice().sort((a, b) => Date.parse(b.lastWakeAt || b.createdAt || "") - Date.parse(a.lastWakeAt || a.createdAt || "")).slice(0, 10);
 }
 const knownScheduleRefusal = (status: number | undefined, detail: string) => status === 409 && ["schedule_changed", "schedule_not_cancellable"].includes(detail);
 export function scheduledCancellationMessage(task: ScheduledIdentity, status: number | undefined, detail: string): string {
@@ -274,7 +274,7 @@ export function JobsView({ jobs, loading, error, cancelWarnings = [], cancelling
   jobs: HerderJob[]; loading: boolean; error?: string; cancelWarnings?: readonly string[]; cancellingJobIds: ReadonlySet<string>; onRefresh: () => void; onCancel: (jobId: string) => void;
 }) {
   const activeJobs = jobs.filter((job) => ["queued", "running", "waiting"].includes(job.state));
-  const completedJobs = visibleCompletedJobs(jobs);
+  const completedJobs = visibleCompletedJobs<HerderJob>(jobs);
   const renderJob = (job: HerderJob) => {
       const cancellable = job.state === "queued" || job.state === "running" || job.state === "waiting";
       const progress = Math.max(0, Math.min(1, job.progress ?? (job.state === "completed" ? 1 : 0)));
