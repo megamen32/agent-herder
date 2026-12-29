@@ -1,5 +1,5 @@
 import os, sys, unittest
-sys.path.insert(0, os.path.dirname(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../scripts/traz'))
 import ask, reading, stretch, theory
 
 
@@ -57,6 +57,29 @@ class Traz(unittest.TestCase):
         got = theory.table([self.row(), self.row('s2-0', family='glm', way_out=None)], [{'id': 'e', 'moves': [{'do': 'go'}]}],
                            [{'value': {'cases': {'s1-0': {'entry': 'e', 'ended_by': 0}, 's2-0': {'entry': 'e', 'failed': 0}}}}])
         self.assertEqual(got['entries'][0], {'id': 'e', 'cases': 2, 'open': 1, 'families': {'gpt': 1, 'glm': 1}, 'moves': [{'do': 'go', 'ended': 1, 'failed': 1, 'families': {'gpt': 1}}]})
+
+    def test_what_looks_like_a_key_is_masked(self):
+        text = stretch.mask('PASSWORD=hunter2hunter curl https://u:topsecret@h.example/ mail a.b@example.com at 10.1.2.3 with Bearer abcdefgh12345')
+        for leak in ('hunter2', 'topsecret', 'a.b@', '10.1.2.3', 'abcdefgh12345'): self.assertNotIn(leak, text)
+
+    def test_the_window_holds_the_trouble_and_room_after_it(self):
+        calm = [(0, 1, 'ok shell', f'step {n}') for n in range(300)]
+        events = calm[:200] + [(0, 6, 'FAILED shell', f'different failure {chr(97 + n)}') for n in range(5)] + calm[:100]
+        a, b = stretch.window(events)
+        self.assertTrue(a <= 200 and b >= 205 + 15)
+
+    def test_each_harness_gives_the_same_kind_of_steps(self):
+        claude = [{'type': 'user', 'message': {'content': 'do it'}}, {'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': '1', 'name': 'Bash', 'input': {'command': 'ls'}}]}},
+                  {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': '1', 'content': 'no such file', 'is_error': True}]}}]
+        codex = [{'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [{'text': 'do it'}]}},
+                 {'type': 'response_item', 'payload': {'type': 'function_call', 'call_id': '1', 'name': 'shell', 'arguments': 'ls'}},
+                 {'type': 'response_item', 'payload': {'type': 'function_call_output', 'call_id': '1', 'output': 'Exit code: 1 no such file'}}]
+        for reader, rows in ((stretch.claude, claude), (stretch.codex, codex)):
+            self.assertEqual([(e[1], e[2].split()[0]) for e in reader(rows)], [(9, 'USER'), (6, 'FAILED')])
+
+    def test_the_text_for_the_agent(self):
+        entry = {'name': 'Stale build', 'plain': True, 'signs': ['fix has no effect'], 'must': '', 'but': '', 'moves': [{'do': 'Hash it.'}], 'fails': [{'do': 'Read code.'}]}
+        self.assertEqual(theory.render([entry]), '## Stale build\nSigns: fix has no effect\nMoves:\n1. Hash it.\nDoes not work:\n- Read code.\n')
 
 
 if __name__ == '__main__': unittest.main()

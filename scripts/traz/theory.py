@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """From readings to a theory and its test. Every step writes a job file for ask.py.
 
-usage: theory.py compare|derive|assign|table|try|judge|score DIR
+usage: theory.py compare|derive|assign|table|render|general|try|judge|score DIR
 """
 import collections, json, os, random, sys
 
@@ -112,6 +112,20 @@ def table(rows, entries, answers):
     return {'rows': len(rows), 'placed': sum(t['cases'] for t in out), 'entries': sorted(out, key=lambda t: -t['cases'])}
 
 
+def render(entries):
+    """The theory as the text an agent reads: the frequent situations first."""
+    def one(e):
+        clash = '' if e.get('plain') else f"\nContradiction: {e['must']} But: {e['but']}"
+        moves = ''.join(f"\n{n}. {m['do']}" for n, m in enumerate(e['moves'], 1))
+        fails = ''.join(f"\n- {f['do']}" for f in e.get('fails') or [])
+        return f"## {e['name']}\nSigns: {'; '.join(e['signs'])}{clash}\nMoves:{moves}" + (f'\nDoes not work:{fails}' if fails else '')
+    return '\n\n'.join(map(one, entries)) + '\n'
+
+
+GENERAL = '''Write general advice for AI agents that work on software and servers for a person: how to get on when the work is stuck, and how to avoid getting stuck. Use what is commonly known as good practice. The text must be about %d characters long and have the same outer form: %d sections with a heading, signs, numbered moves, and what does not work.
+{"text": "the advice as markdown"}'''
+
+
 TRY = '''%(help)sYou took over this piece of work at this point:
 
 %(situation)s
@@ -194,6 +208,8 @@ def main(step, root, *more):
     if step == 'derive': write(root, step, derive(learn))
     if step == 'assign': write(root, step, assign(learn, load('theory.json')['entries']))
     if step == 'table': print(json.dumps(table(learn, load('theory.json')['entries'], list(answers(root, 'assign').values())), ensure_ascii=False, indent=1))
+    if step == 'render': open(os.path.join(root, 'theory.md'), 'w').write(render(load('theory.json')['entries']))
+    if step == 'general': write(root, step, [job('general', 'opus', WORKER, GENERAL % (len(text('theory.md')), len(load('theory.json')['entries'])), 'high')])
     if step == 'try': write(root, step, trials(held, text('theory.md'), text('general.md'), models))
     if step == 'judge': write(root, step, judging(held, answers(root, 'try'), models))
     if step == 'score': print(json.dumps(score(held, answers(root, 'judge'), models), indent=1))
