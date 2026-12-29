@@ -380,6 +380,8 @@ pub fn scrub(text: &str) -> String {
 pub mod background;
 #[cfg(unix)]
 pub mod source;
+#[cfg(unix)]
+mod worker_lock;
 mod collection_contract;
 pub mod coverage;
 mod embedding_reply;

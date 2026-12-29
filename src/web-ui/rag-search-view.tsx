@@ -40,6 +40,9 @@ export function ragIndexNoticeRu(run: RagIndexRun | undefined): RagIndexNotice |
   if (run.status === "invalid_rate") {
     return { tone: "warning", text: "Индексация приостановлена: некорректный лимит запросов." };
   }
+  if (run.status === "elsewhere") {
+    return { tone: "status", text: "Индексирует другой процесс herder." };
+  }
   if (run.status === "error") {
     return { tone: "warning", text: "Индексация остановилась — поиск по тексту и смыслу сейчас не работает. Ищите по списку сессий." };
   }
