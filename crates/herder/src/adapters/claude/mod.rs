@@ -5,6 +5,7 @@ mod channels;
 pub mod inventory;
 pub(crate) mod login;
 pub(super) mod native;
+pub mod native_questions;
 mod span;
 mod times;
 mod web;
