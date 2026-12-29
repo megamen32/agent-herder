@@ -109,7 +109,34 @@ def run(stack, bins, root):
     exact(wait_for(lambda: status(third, session) == "idle", 30), True, "the end of the short page ends the turn")
     exact(lines(seven / "runs.txt"), ["ran"] * 7, "every block ran once")
     exact(len(world.rows("send")), 14, "the ask and seven outputs")
-    return {"turns": 4}
+    world.flag("short-window", on=False)
+    world.flag("seven-rounds", on=False)
+    old_page(world, third, root / "again")
+    return {"turns": 6}
+
+
+def old_page(world, rpc, folder):
+    """After DONE the chat gets a new `@run` message, and for a few reads its page still gives the messages from before it
+    (live 29.12: the runner looked once, saw DONE last and forgot the chat; the block of the new answer never ran). Only the
+    status is asked meanwhile, as the autopilot does: no read of the messages may take the chat up again."""
+    folder.mkdir()
+    session = ask(rpc, "again", folder, "Сделай.")
+    exact(wait_for(lambda: status(rpc, session) == "idle", 60), True, "the first turn ends")
+    exact(lines(folder / "runs.txt"), ["ran"], "the first block ran")
+    before = len(world.rows("send"))
+    world.flag("drop-events")  # the end of the new turn is not told by the page script: only the page's data tell it
+    world.flag("old-reads", "6")
+    mutate(rpc, "deliver_message", {"session_ref": session, "mode": "queue", "request_key": "again-second",
+                                    "message": f"@run stand:{folder}\nСделай ещё раз."})
+    check(wait_for(lambda: len(lines(folder / "runs.txt")) >= 2, 60),
+          f"the block of the new answer ran although the page was old at first: {world.rows('send')[before:]}")
+    world.flag("drop-events", on=False)
+    check(wait_for(lambda: len(world.rows("send")) == before + 2
+                   and world.rows("send")[-1]["reply"].endswith("DONE: блок выполнен"), 60),
+          f"its output went: {world.rows('send')[before:]}")
+    exact(wait_for(lambda: status(rpc, session) == "idle", 90), True, "the second turn ends")
+    exact(lines(folder / "runs.txt"), ["ran", "ran"], "each block ran once")
+    exact(len(world.rows("send")), before + 2, "the new ask and its output")
 
 
 if __name__ == "__main__":

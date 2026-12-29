@@ -7,7 +7,8 @@
 // lost-reply (the site takes the question and answers it, but the page's request fails: Failed to fetch),
 // drop-notice (and the bridge says that it dropped events),
 // long-turn (seconds the first words of an answer take: the page's query cache has nothing of a new chat until the turn ends),
-// stale (the page's query cache no longer gets new turns), cut / cut-half (the site cuts the stream of an answer after
+// stale (the page's query cache no longer gets new turns), old-reads (N: after the next send into a chat, the next N reads of its
+// data, the page's own and herder's, still give the messages from before that send, as the live site did 29.12), cut / cut-half (the site cuts the stream of an answer after
 // its last line or in the middle, and nothing names the end of the turn), busy (tab ids another program holds), offline (Chrome is closed). stdin: {"tab":103,"js":"..."} evaluates in a tab,
 // {"open":url} opens a tab nobody leases, {"close":103} closes one, {"close_chat":id} the tabs of a chat, {"only":[id]} every other tab,
 // {"fill":20} opens
@@ -36,6 +37,7 @@ const scope = createHash("sha256").update(other?.ACCOUNT ?? account).digest("hex
 const chats = new Map(); // id -> rows
 let sends = 0;
 let longRounds = 0;
+const held = new Map(); // chat id -> {rows, left}: the old messages its data still give (`old-reads`)
 
 // ---- the model
 function reply(text) {
@@ -60,9 +62,14 @@ function reply(text) {
   if (text.includes("/autopilot")) return "Волга.\n\nШАГ 1 ГОТОВ";
   return "ГОТОВ";
 }
+function shown(id) {
+  const old = held.get(id); if (!old) return chats.get(id);
+  if (--old.left <= 0) held.delete(id);
+  return old.rows;
+}
 function conversation(id) {
   const mapping = {}; let parent = null;
-  const rows = flag("short-window") ? chats.get(id).slice(-10) : chats.get(id);
+  const rows = flag("short-window") ? shown(id).slice(-10) : shown(id);
   for (const r of rows) {
     if (parent) mapping[parent].children.push(r.id);
     mapping[r.id] = { id: r.id, parent, children: [], message: { id: r.id, author: { role: r.role }, create_time: r.time, channel: r.role === "assistant" ? "final" : null,
@@ -209,6 +216,7 @@ async function serve(q, s) {
     const body = JSON.parse(Buffer.concat(chunks)); const m = body.messages[0]; const text = m.content.parts[0];
     const id = body.conversation_id ?? randomUUID(); sends++;
     if (!chats.has(id)) chats.set(id, []);
+    if (flag("old-reads")) { held.set(id, { rows: chats.get(id).slice(), left: Number(readFileSync(join(dir, "old-reads"), "utf8")) }); rmSync(join(dir, "old-reads")); }
     const answer = { id: randomUUID(), text: reply(text) };
     log("send", { chat: id, message: m.id, answer: answer.id, text: text.slice(0, 600), reply: answer.text.slice(0, 90) });
     chats.get(id).push({ id: m.id, role: "user", text, time: Date.now() / 1000 });
