@@ -48,7 +48,7 @@ def run(stack, bins, root):
     home = root / "home"
     home.mkdir(mode=0o700)
     env = {**base_env(home), "AGENT_HERDER_TEXT_RUN_LOCAL_SHELL": str(HERE / "chatgpt_stand" / "text_shell.py"),
-           "AGENT_HERDER_TEXT_RUN_GAP_S": "1"}
+           "AGENT_HERDER_TEXT_RUN_GAP_S": "1", "AGENT_HERDER_TEXT_RUN_STALL_S": "5"}
     profile = owner_profiles(bins, home, world, bridge_config(root, world), env)["chatgpt"]
     rpc = RpcProcess(bins["herder_native_stdio"], profile, env)
     stack.callback(rpc.close)

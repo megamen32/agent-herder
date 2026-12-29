@@ -11,6 +11,7 @@ use crate::application::text_commands::{
     output::{self, Outcome},
     pace::{self, Gate, Site},
     sent::{self, Awaited, Page},
+    stall,
     turn::{self, Author, Message, Next, RememberedAsk},
     wrap,
 };
@@ -43,6 +44,8 @@ pub(in crate::adapters::browser) struct TextRun {
     next_look: Instant,
     job: Option<(String, tokio::task::JoinHandle<Result<Reply, String>>)>,
     failures: u32,
+    /// The last message the turn waits on, since when (or since the last reload of its tab), and how many reloads.
+    waiting: Option<(String, Instant, u32)>,
 }
 
 /// Pure: the messages of the rows of a read, as the shared module wants them.
@@ -132,7 +135,7 @@ fn kept(config: &Config) -> std::collections::BTreeMap<String, (String, u64)> {
 pub(super) fn restore(config: &Config) -> std::collections::HashMap<String, TextRun> {
     let next_look = Instant::now();
     kept(config).into_iter().map(|(remote, (session, read_s))| {
-        (remote, TextRun { session, read_s, next_look, job: None, failures: 0 })
+        (remote, TextRun { session, read_s, next_look, job: None, failures: 0, waiting: None })
     }).collect()
 }
 
@@ -152,7 +155,7 @@ impl Sessions {
     fn keep_text_run(&mut self, config: &Config, remote: &str, session: &str, delay: Duration) {
         let read_s = now_s();
         let run = self.text_runs.entry(remote.to_owned()).or_insert_with(|| TextRun {
-            session: session.to_owned(), read_s, next_look: Instant::now() + delay, job: None, failures: 0,
+            session: session.to_owned(), read_s, next_look: Instant::now() + delay, job: None, failures: 0, waiting: None,
         });
         run.read_s = read_s;
         let path = ledger_path(config);
@@ -397,9 +400,48 @@ impl Sessions {
                 };
                 self.send_text(config, settings, path, ledger, remote, session, &key, &message).await;
             }
-            Next::Wait | Next::Incomplete => self.look_later(remote, LOOK),
+            Next::Wait => {
+                let last = messages.last().map_or_else(String::new, |m| m.id.to_owned());
+                let ask = ledger.asks.get(remote).cloned();
+                self.wait_text_run(config, settings, path, remote, session, last, ask).await;
+            }
+            Next::Incomplete => self.look_later(remote, LOOK),
             Next::End => self.forget_text_run(config, remote, "the turn is over"),
             Next::Off => self.forget_text_run(config, remote, "the last turn has no @run message"),
+        }
+    }
+
+    /// The turn waits on `last`: after a while on the same message the tab is loaded again (its copy of the chat may get no
+    /// new turns before that), and the chat goes on from the rows that no longer wait. Never forgotten for it.
+    #[allow(clippy::too_many_arguments)]
+    async fn wait_text_run(&mut self, config: &Config, settings: &Settings, path: &Path, remote: &str, session: &str, last: String, ask: Option<RememberedAsk>) {
+        self.look_later(remote, LOOK);
+        let now = Instant::now();
+        let Some(run) = self.text_runs.get_mut(remote) else { return };
+        let current = run.waiting.as_ref().filter(|(on, _, _)| *on == last).map(|(_, since, reloads)| (*since, *reloads));
+        let Some((since, reloads)) = current else {
+            run.waiting = Some((last, now, 0));
+            return;
+        };
+        if !stall::reload_due(settings.stall_s, reloads, now.duration_since(since).as_secs()) {
+            return;
+        }
+        let moved = move |rows: &Value| turn::next(&messages(rows), ask.as_ref()) != Next::Wait;
+        let found = super::super::page::settling(super::reread::reread(config, remote, session, turn::READ_LIMIT, moved)).await;
+        let Some(run) = self.text_runs.get_mut(remote) else { return };
+        match found {
+            Some(rows) => {
+                run.waiting = None;
+                crate::adapters::chatgpt::diag_emit(&format!("text commands: chat {remote}: loaded again after a long wait; the turn goes on"));
+                Box::pin(self.advance_text_run(config, settings, path, remote, session, &rows)).await;
+            }
+            None => {
+                if let Some((_, since, reloads)) = run.waiting.as_mut() {
+                    *since = Instant::now();
+                    *reloads += 1;
+                }
+                crate::adapters::chatgpt::diag_emit(&format!("text commands: chat {remote}: still waits after a reload ({})", reloads + 1));
+            }
         }
     }
 

@@ -203,7 +203,7 @@ impl Sessions {
                         self.restore_if_needed(config, &key).await.map_err(|_| BeforeSend)?;
                         let sent = self.first(config, deadline, &key, input, text, files).await;
                         if sent.is_ok() && let Ok(Draft { remote_id: Some(remote), .. }) = self.drafts.get(&key) {
-                            self.expect_text_run(config, &remote, id, text, None);
+                            self.expect_text_run(config, &remote, id, text, sent.as_deref().ok());
                         }
                         return sent;
                     }
