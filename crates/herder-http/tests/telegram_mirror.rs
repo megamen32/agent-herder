@@ -181,3 +181,50 @@ async fn friends_only_reach_the_connected_child() {
     assert_eq!(texts[3], "ответ");
     assert_eq!(output[3]["reply_parameters"]["message_id"], 10);
 }
+
+
+/// RED boundary contract for the Telegram addition. The notice source is
+/// intentionally supplied by the existing owner-notices producer in config.
+/// Until the mirror consumes that source, this assertion must fail without
+/// inventing a second notice lifecycle.
+#[tokio::test]
+async fn owner_notice_is_mirrored_once_from_the_existing_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_owned();
+    let token = root.join("token");
+    fs::write(&token, "22:test").unwrap();
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(root.join("telegram-mirror.json"), json!({
+        "enabled": true, "owner": 1, "token_file": token, "poll_seconds": 1,
+        "letters": false, "sessions": [{"session_ref":"session:a","title":"A"}],
+        "notices": [{"id":"q1","kind":"question","text":"Выберите вариант"}]
+    }).to_string()).unwrap();
+    let sent = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let output = sent.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/bot22:test/{method}", post(move |Path(method): Path<String>, Json(v): Json<Value>| {
+        let output = output.clone();
+        async move {
+            let result = match method.as_str() {
+                "createForumTopic" => json!({"message_thread_id": 10}),
+                "getUpdates" => { tokio::time::sleep(Duration::from_millis(25)).await; json!([]) }
+                "sendMessage" => { output.lock().unwrap().push(v); json!({"message_id": 11}) }
+                "getMe" => json!({"id": 22, "username": "testbot"}),
+                _ => panic!("unexpected Telegram method {method}"),
+            };
+            Json(json!({"ok": true, "result": result}))
+        }
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let task = tokio::spawn(run(root, base, |_tool, _args| async {
+        Ok(json!({"page":{"messages":[], "ended_message_ids":[]}}))
+    }));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    task.abort();
+    let _ = task.await;
+    server.abort();
+    let messages = sent.lock().unwrap();
+    assert_eq!(messages.iter().filter(|m| m["text"] == "Выберите вариант").count(), 1,
+        "owner-notices source must produce one Telegram message");
+}
