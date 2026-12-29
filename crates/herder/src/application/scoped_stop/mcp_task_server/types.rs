@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct ScopedTaskServer {
+    pub(super) question_adapter: Option<super::QuestionAdapter>,
+    pub(super) forms: Option<crate::adapters::opencode::read::OpenCodeSessionReader>,
     pub(super) inner: NativeServer,
     pub(super) identity: ConnectionIdentity,
     pub(super) grants: Vec<Grant>,

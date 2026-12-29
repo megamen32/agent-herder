@@ -1,0 +1,89 @@
+use super::*;
+
+const NOW: i64 = 1_800_000_000;
+const DAY: i64 = 86400;
+
+fn plans() -> Value {
+    json!([
+        {"provider":"glm","state":"unknown","error_class":"auth","windows":[],
+         "accounts":[{"backend_id":"key-closed","state":"unknown","error_class":"auth","windows":[]}]},
+        {"provider":"minimax","windows":[
+            {"window":"interval","used_percent":6,"reset_at":NOW + 3600,"model":"a"},
+            {"window":"weekly","used_percent":44,"reset_at":NOW + 3 * DAY,"model":"a"},
+            {"window":"weekly","used_percent":51,"reset_at":NOW + 3 * DAY,"model":"b"}]},
+        {"provider":"codex","accounts":[
+            {"backend_id":"key-main","plan_type":"pro","windows":[
+                {"window":"secondary_window","limit_window_seconds":604800,"used_percent":20,"reset_at":NOW + DAY},
+                {"window":"primary_window","limit_window_seconds":18000,"used_percent":5,"reset_at":NOW + 3600}]},
+            {"backend_id":"key-side","state":"unknown","error_class":"timeout","windows":[]}]},
+        {"provider":"claude","windows":[{"window":"weekly","used_percent":50,"reset_at":NOW + DAY / 2}]},
+        {"provider":"opencodex","windows":[{"window":"weekly","used_percent":1}]}
+    ])
+}
+
+fn limits() -> Value {
+    json!({"maha/GPT Luna":{"accounts":{"key-main":{"name":"pro"}}},
+           "GPT Luna":{"accounts":{"key-main":{"name":"pro"},"key-side":{"name":null}}}})
+}
+
+#[test]
+fn every_subscription_by_a_name_a_person_understands() {
+    let subs = subscriptions(&plans(), &limits(), &BTreeMap::new(), NOW);
+    let rows: Vec<_> = subs
+        .iter()
+        .map(|s| (s["title"].as_str().unwrap(), s["account"].as_str(), s["known"].as_bool().unwrap()))
+        .collect();
+    // The closed GLM account without a plan is left out; the unread Codex account stays.
+    assert_eq!(rows, [
+        ("MiniMax", None, true),
+        ("ChatGPT", Some("maha"), true),
+        ("ChatGPT", None, false),
+        ("Claude", None, true),
+    ]);
+    let text = serde_json::to_string(&subs).unwrap();
+    assert!(!text.contains("key-"), "no backend ids on the page: {text}");
+    let minimax = &subs[0]["windows"];
+    assert_eq!(minimax[0]["name"], "Окно 5 ч");
+    assert_eq!(minimax[1]["name"], "Неделя");
+    assert_eq!(minimax[1]["usedPercent"], 51.);
+    let codex = &subs[1];
+    assert_eq!(codex["plan"], "pro");
+    assert_eq!(codex["windows"][0]["periodSeconds"], 18000);
+    assert_eq!(codex["windows"][1]["passedPercent"], 85.7);
+    assert_eq!(codex["windows"][1]["caption"], "Сейчас: 7-й день из 7");
+    assert!(subs[2]["windows"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn a_closed_account_with_a_plan_stays_listed() {
+    let subs = subscriptions(&plans(), &limits(), &BTreeMap::from([("key-closed".into(), "max".into())]), NOW);
+    assert_eq!(subs[0]["title"], "GLM");
+    assert_eq!(subs[0]["plan"], "max");
+    assert_eq!(subs[0]["known"], false);
+}
+
+#[test]
+fn one_line_on_top_in_plain_words() {
+    let bar = |used: f64, reset: i64| mark(used, Some(NOW + reset), Some(crate::domain::limit_period::WEEK_SECONDS), NOW);
+    let sub = |title: &str, bars: Vec<Value>| json!({"title":title,"account":null,"windows":bars});
+    for (subs, expected) in [
+        (vec![sub("Claude", vec![bar(50., DAY / 2)])], "Claude отстаёт: прошло 93 % недели, потрачено 50 %"),
+        (vec![sub("Claude", vec![bar(50., DAY / 2)]), sub("GLM", vec![bar(70., 5 * DAY)])],
+            "GLM опережает время: прошло 29 % недели, потрачено 70 %"),
+        (vec![sub("GLM", vec![bar(45., 7 * DAY / 2)])], "GLM идёт вровень со временем: прошло 50 % недели, потрачено 45 %"),
+        (vec![sub("Claude", vec![bar(96., DAY)])], "Claude: лимит почти исчерпан, потрачено 96 % недели"),
+        (vec![sub("Claude", vec![mark(10., None, None, NOW)])], "Сколько времени прошло, неизвестно: подписки не сообщили дату сброса"),
+        (vec![], "Подписки пока не прочитаны"),
+    ] {
+        assert_eq!(headline(&subs), expected);
+    }
+}
+
+#[test]
+fn accounts_on_the_settings_page_carry_their_weekly_mark() {
+    let mut limit = json!({"accounts":{"a":{"weekLeft":50,"weekReset":NOW + DAY / 2},"b":{"name":null}}});
+    with_account_marks(&mut limit, NOW);
+    assert_eq!(limit["accounts"]["a"]["weekMark"]["passedPercent"], 92.9);
+    assert_eq!(limit["accounts"]["a"]["weekMark"]["usedPercent"], 50.);
+    assert!(limit["accounts"]["b"]["weekMark"].is_null());
+}

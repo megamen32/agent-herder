@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 pub const ANY_AREA: &str = "*";
 pub const MAX_AREAS: usize = 32;
 pub const MAX_AFTER: usize = 32;
+/// A condition in words is short: one sentence.
+pub const MAX_UNTIL_BYTES: usize = 200;
 const MAX_AREA_BYTES: usize = 64;
 /// How much of an item's text and check a letter repeats.
 const MAX_QUOTED_BYTES: usize = 4096;
@@ -27,6 +29,14 @@ const MAX_QUOTED_BYTES: usize = 4096;
 #[serde(rename_all = "camelCase")]
 pub struct TaskLine {
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lead: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub measure: Option<super::measure::Measure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// The part of the work it belongs to; picks who is asked to take it.
@@ -43,12 +53,19 @@ pub struct TaskLine {
     /// The owner's answer. It is written as the note, never as itself.
     #[serde(skip)]
     pub choice: Option<Choice>,
+    /// The owner's own word to a branch; see owner_say.rs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_said: Option<String>,
     /// Not before this time: until then nobody is asked to do it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
     /// The items to close first; an empty list clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<Vec<String>>,
+    /// Put off until a condition in words that no clock can see; an empty
+    /// string clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<Size>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -74,6 +91,14 @@ pub struct TaskLine {
 pub struct Task {
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lead: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub measure: Option<super::measure::Measure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub area: Option<String>,
@@ -84,10 +109,16 @@ pub struct Task {
     /// What the owner is asked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub question: Option<OwnerAsk>,
+    /// The owner's own word to a branch, until somebody decides on it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_said: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
+    /// A condition in words; its branch's planner looks at it again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<Size>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -139,6 +170,15 @@ pub fn check_task_line(line: &TaskLine) -> Result<(), Code> {
         return Err("invalid_title");
     }
     validate_member(&line.id).map_err(|_| "invalid_task_id")?;
+    for name in [given(&line.parent), given(&line.lead)].into_iter().flatten() {
+        validate_member(name)?;
+    }
+    if given(&line.level).is_some_and(|v| !matches!(v, "goal" | "direction")) {
+        return Err("invalid_level");
+    }
+    if let Some(measure) = &line.measure {
+        measure.check()?;
+    }
     if let Some(assignee) = given(&line.assignee) {
         validate_member(assignee)?;
     }
@@ -148,6 +188,9 @@ pub fn check_task_line(line: &TaskLine) -> Result<(), Code> {
     let after = line.after.as_deref().unwrap_or_default();
     if after.len() > MAX_AFTER || after.iter().any(|id| validate_member(id).is_err()) {
         return Err("invalid_after");
+    }
+    if line.until.as_deref().is_some_and(|until| until.len() > MAX_UNTIL_BYTES || until.chars().any(char::is_control)) {
+        return Err("invalid_until");
     }
     line.question.as_ref().map_or(Ok(()), owner_ask::check_ask)?;
     given(&line.area).map_or(Ok(()), |area| check_areas(&[area.into()]))
@@ -162,6 +205,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     let from = line.goal.from.clone();
     let asked = line.goal.state;
     let followers = follow::followers(current, &line);
+    let owner_said = super::owner_say::next(current, &line);
     if let Some(task) = current.filter(|_| follow::only_follows(&line)) {
         return Some(Task { followers, ..task.clone() });
     }
@@ -207,9 +251,14 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         id: current.map_or(line.id, |task| task.id.clone()),
         title: kept(&line.title, current.and_then(|task| task.title.clone())),
         area: kept(&line.area, current.and_then(|task| task.area.clone())),
+        parent: kept(&line.parent, current.and_then(|task| task.parent.clone())),
+        level: kept(&line.level, current.and_then(|task| task.level.clone())),
+        lead: kept(&line.lead, current.and_then(|task| task.lead.clone())),
+        measure: super::measure::next_measure(current, line.measure),
         assignee,
         due: kept(&line.due, current.and_then(|task| task.due.clone())),
         after: line.after.unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone())),
+        until: kept(&line.until, current.and_then(|task| task.until.clone())),
         cwd: line.cwd.or_else(|| current.and_then(|task| task.cwd.clone())),
         size: line.size.or(current.and_then(|task| task.size)),
         gain: line.gain.or(current.and_then(|task| task.gain)),
@@ -218,6 +267,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         without_gpt: line.without_gpt.unwrap_or_else(|| current.is_some_and(|task| task.without_gpt)),
         needs_owner,
         question: owner_ask::question(current, line.question, needs_owner),
+        owner_said,
         goal,
     })
 }
@@ -334,6 +384,7 @@ pub fn decide_task(
     line.id = line.id.trim().into();
     check_task_line(&line)?;
     let current = channel.tasks.get(&task_key(&line.id));
+    let line = super::owner_say::said(channel, current, line)?;
     let late = owner_ask::too_late(current, &line);
     // A follower's call changes nothing else, but one that asks or answers does.
     let mut line = if line.question.is_some() || line.choice.is_some() {
@@ -354,6 +405,19 @@ pub fn decide_task(
         })
     };
     let refiled = filed && line.follow.is_none() && current.is_some_and(|task| task.goal.state.open());
+    // Two scans can pick different branches before either workflow takes the lock.
+    if line.goal.state == Some(GoalState::Active) && super::super::hand_out::is_hands(&line.goal.from)
+        && let Some(branch) = current.filter(|t| super::tree::branch(channel, t))
+        && branch.assignee.as_ref() != Some(&line.goal.from) {
+        let other = channel.tasks.values().find(|t| t.goal.state == GoalState::Active
+            && t.assignee.as_deref().is_some_and(super::super::hand_out::is_hands) && super::tree::branch(channel, t));
+        if let Some(holder) = other.and_then(|t| t.assignee.as_deref()) {
+            return Ok(unchanged(Some(holder)).unwrap());
+        }
+        if standing(channel, branch, clock.now_ms) != Standing::Decide || !super::planner::ready(channel, topic, branch, clock.now_ms) {
+            return Ok(unchanged(Some(&branch.goal.from)).unwrap());
+        }
+    }
     let holder = held_by(channel, current, &line, clock.now_ms);
     if (refiled || holder.is_some() || late || follow::missed(current, &line))
         && let Some(answer) = unchanged(holder)
@@ -367,7 +431,8 @@ pub fn decide_task(
     let mut next = next_task(current, line.clone()).ok_or("task_not_found")?;
     // A closed item that is filed again is as new.
     let known = current.filter(|task| task.goal.state.open());
-    if known.is_none() && next.goal.state == GoalState::Open && next.assignee.is_none() && line.assignee.is_none() {
+    let ordinary = !super::tree::branch(channel, &next) && !super::tree::cancelled(channel, &next);
+    if ordinary && known.is_none() && next.goal.state == GoalState::Open && next.assignee.is_none() && line.assignee.is_none() {
         // Offered, not taken: the state stays open and anyone may start it.
         line.assignee = member_for(channel, next.area.as_deref());
         next.assignee = line.assignee.clone();
@@ -390,7 +455,7 @@ pub fn decide_task(
     let asked = next
         .assignee
         .clone()
-        .filter(|to| *to != from && next.goal.state.open())
+        .filter(|to| ordinary && *to != from && next.goal.state.open())
         // Its letter comes when it is due, or when the items before it are closed.
         .filter(|_| !matches!(standing(channel, &next, clock.now_ms), Standing::Later | Standing::After))
         .filter(|to| held || known.and_then(|task| task.assignee.as_ref()) != Some(to));
@@ -441,7 +506,8 @@ pub fn decide_task(
         write(vec![to], Tag::Important, &text, &format!("{}-{n}", clock.new_id))
     });
     let starts: Vec<String> = starts.collect();
-    let owner = owner_ask::mail(channel, topic, (current, &next), &from, &told, clock.now_ms);
+    let owner = owner_ask::mail(channel, topic, (current, &next), &from, &told, clock.now_ms)
+        .or_else(|| super::owner_say::mail(topic, current, &next));
     let owner = owner.and_then(|(to, text)| write(to, Tag::Important, &text, &format!("{}-owner", clock.new_id)));
     let news = news.and_then(|(to, text)| write(to, Tag::Important, &text, &format!("{}-news", clock.new_id)));
     // The worker is at it already; this can wait until its chat is awake.

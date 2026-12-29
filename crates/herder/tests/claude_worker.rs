@@ -79,7 +79,8 @@ echo "$*" >> calls
 read -r prompt || :
 case "$prompt" in
  restart*|twice*) while [ ! -e cut ]; do /bin/sleep .02; done; kill -9 "$PPID"; exit 1;;
- 'Your turn was cut off'*) if [ -e twice ]; then kill -9 "$PPID"; exit 1; fi;;
+ 'Your turn was cut off'*) if [ -e twice ]; then kill -9 "$PPID"; exit 1; fi
+  echo '{"type":"result","subtype":"success","is_error":false,"result":"","modelUsage":{},"origin":{"kind":"task-notification"}}'; /bin/sleep .3;;
  signal*) echo '{"type":"assistant"}'; kill -TERM $$;;
  exit143*) echo '{"type":"assistant"}'; exit 143;;
  wait) while [ ! -e release ]; do /bin/sleep .02; done;;
@@ -178,6 +179,50 @@ fn worker_survives_runner_restart_and_recovers_with_fresh_inputs() {
         )
     );
     assert!(calls.contains("--model opus"));
+}
+
+#[test]
+fn an_own_limit_refuses_new_turns_and_lets_a_running_one_finish() {
+    type Rpc<'a> = &'a mut dyn FnMut(&str, Value) -> Value;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    let (cache, state) = (root.join(".cache/agent-herder"), root.join(".local/state/agent-herder/autopilot-live"));
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let mut rpc = runner(root);
+    let turn = |rpc: Rpc, msg: &str| {
+        let id = rpc("createSession", json!({"options":{"name":msg,"cwd":root,"model":"opus"}}))["id"].clone();
+        assert_eq!(rpc("sendMessage", json!({"id":id,"options":{"message":msg,"inputId":msg}}))["ok"], true);
+        id
+    };
+    let soon = |check: &mut dyn FnMut() -> bool| {
+        assert!((0..250).any(|_| check() || { std::thread::sleep(Duration::from_millis(20)); false }));
+    };
+    let end = |rpc: Rpc, id: &Value| {
+        let mut row = Value::Null;
+        soon(&mut || { row = rpc("getSession", json!({"id":id})); row["status"] != "running" });
+        row
+    };
+    let calls = || fs::read_to_string(root.join("calls")).unwrap_or_default().lines().count();
+    let begun = turn(&mut rpc, "wait");
+    soon(&mut || calls() == 1);
+    fs::write(cache.join("claude-limit.json"), json!({"provider":"claude","windows":[
+        {"window":"session","used_percent":92.0,"reset_at":1900000000}]}).to_string()).unwrap();
+    let own = |percent: u8| fs::write(state.join("harness-runtime-settings.json"),
+        json!({"ownLimits":{"claude":{"session":percent,"until":"2030-01-01T00:00:00Z"}}}).to_string()).unwrap();
+    own(90);
+    let refused = turn(&mut rpc, "fresh");
+    let row = end(&mut rpc, &refused);
+    assert_eq!(row["status"], "failed", "{row}");
+    let failure = row["failure"].as_str().unwrap();
+    assert!(failure.contains("quota exhausted") && failure.contains("1893456000"), "free again at `until`: {row}");
+    assert_eq!(calls(), 1, "the CLI is not asked");
+    fs::write(root.join("release"), "").unwrap();
+    assert_eq!(end(&mut rpc, &begun)["status"], "idle");
+    own(95);
+    let free = turn(&mut rpc, "raised");
+    assert_eq!(end(&mut rpc, &free)["status"], "idle");
 }
 
 #[test]
@@ -321,7 +366,8 @@ signal.alarm(60)
 open("calls","a").write(" ".join(sys.argv[1:])+"\n")
 def send(frame): print(json.dumps(frame),flush=True)
 i=json.loads(sys.stdin.readline())
-send({"type":"control_response","response":{"subtype":"success","request_id":i["request_id"],"response":{}}})
+# Claude Code 2.1.333 names all its commands and agents here: 77 KB on server-100.
+send({"type":"control_response","response":{"subtype":"success","request_id":i["request_id"],"response":{"commands":"x"*77000}}})
 u=json.loads(sys.stdin.readline())
 text=u["message"]["content"][0]["text"]
 def wait(name):
@@ -331,6 +377,7 @@ def ask():
     send({"type":"control_request","request_id":"q","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","tool_use_id":"toolu_q","input":{"questions":q}}})
     open("asked","w").close()
     time.sleep(60)
+if text.startswith("Your turn was cut off"): send({"type":"result","subtype":"success","is_error":False,"result":"","modelUsage":{},"origin":{"kind":"task-notification"}}); time.sleep(.3)
 if text=="works": open("begun","w").close(); wait("release")
 if text=="asks": ask()
 if text=="asks later": open("begun","w").close(); wait("release"); ask()
@@ -381,5 +428,48 @@ fn an_owned_turn_outlives_its_runner() {
         assert_eq!(status, expected, "{prompt}");
         let calls = fs::read_to_string(root.join("calls")).unwrap();
         assert_eq!(calls.matches("--resume").count(), resumed, "{prompt}: {calls}");
+    }
+}
+
+/// A turn that nobody asks about goes on as well: its answer is waited for by a callback.
+#[test]
+fn a_cut_turn_goes_on_without_being_asked_about() {
+    for owned in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fixture(root);
+        if owned {
+            fs::write(root.join("claude"), OWNED_CLI).unwrap();
+        }
+        let start = |root: &Path| -> Box<dyn FnMut(&str, Value) -> Value> {
+            if owned { Box::new(owned_runner(root)) } else { Box::new(runner(root)) }
+        };
+        let mut rpc = start(root);
+        let create = json!({"options":{"name":"test","cwd":root,"model":"opus"}});
+        let id = rpc("createSession", create)["id"].clone();
+        let prompt = if owned { "asks" } else { "restart" };
+        let send = json!({"id":id,"options":{"message":prompt,"inputId":"once"}});
+        assert_eq!(rpc("sendMessage", send)["ok"], true);
+        for _ in 0..500 {
+            if root.join(if owned { "asked" } else { "calls" }).exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(rpc);
+        fs::write(root.join("cut"), "").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let _rpc = start(root);
+        let file = root.join("herder-workers").join(id.as_str().unwrap()).join("session");
+        let mut status = Value::Null;
+        for _ in 0..1000 {
+            let row: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            status = row["info"]["status"].clone();
+            if status != "running" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(status, "idle", "owned {owned}");
     }
 }

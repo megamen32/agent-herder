@@ -53,7 +53,9 @@ for line in sys.stdin:
     m=r["method"]
     if m=="initialize":
         if os.environ.get("FIXTURE_UNSOLICITED")=="1": burst()
-        reply(r,{"harness":"claude","capabilities":{"methods":["init","subscribeEvents","getSession"],"nativeQuestionInvalidationV1":True}})
+        owned="HERDER_CLAUDE_QUESTION_OWNER_BINDING" in os.environ
+        methods=["init","getSession"]+(["subscribeEvents"] if owned else [])
+        reply(r,{"harness":"claude","capabilities":{"methods":methods,"nativeQuestionInvalidationV1":True}})
     elif m=="init": reply(r,None)
     elif m=="subscribeEvents":
         open("subscribed","w").close()
@@ -94,6 +96,43 @@ for line in sys.stdin:
         assert!(dir.path().join("subscribed").is_file());
         assert_eq!(client.call("getSession",json!({"id":"fixture"})).unwrap(),
             json!({"id":"fixture","status":"idle"}));
+    }
+
+    /// Server-100, 29.12 18:30: `subscribeEvents is no longer advertised` refused every new runner of the Claude
+    /// adapter, because the swap started it without the owner launch metadata that a herder restart gives it.
+    #[cfg(unix)]
+    #[test]
+    fn an_owned_runner_is_replaced_by_an_owned_one_and_only_by_a_native_worker(){
+        use super::super::{AhapClient,replace::{ReplaceError,RunnerLaunch}};
+        use std::{fs,time::Duration};
+        let (dir,config,principal,instance)=fixture(false);
+        let args=config.args.clone();
+        let source=config.executable.clone();
+        let copy=|name:&str|{
+            let path=dir.path().join("new").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::copy(&source,&path).unwrap();
+            path
+        };
+        let client=AhapClient::open_owned_claude_question_runner(
+            config,Duration::from_secs(5),None,&principal,&instance).unwrap();
+        let subscribed=dir.path().join("subscribed");
+        fs::remove_file(&subscribed).unwrap();
+        let swap=|name:&str,args:&[String]|client.replace_runner(
+            RunnerLaunch{executable:copy(name),args:args.to_vec()},Duration::from_secs(5));
+        let mut foreign=args.clone();
+        foreign[3]="another-host".into();
+        assert!(matches!(swap("another_program",&args),Err(ReplaceError::Incompatible(_))));
+        assert!(matches!(swap("herder_native_stdio",&foreign),Err(ReplaceError::Incompatible(_))));
+        assert!(!subscribed.exists());
+        for name in ["herder_native_stdio","herder_claude_ahap"]{
+            swap(name,&args).unwrap();
+            assert_eq!(client.runner_executable(),dir.path().join("new").join(name));
+            assert!(subscribed.exists(),"the new runner is armed for owner questions");
+            fs::remove_file(&subscribed).unwrap();
+            assert_eq!(client.call("getSession",json!({"id":"fixture"})).unwrap(),
+                json!({"id":"fixture","status":"idle"}));
+        }
     }
 
     #[cfg(unix)]
