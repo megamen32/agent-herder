@@ -57,8 +57,72 @@ fn create_dir_with(dir: &Path, write: impl FnOnce(&Path) -> io::Result<()>) -> i
     })
 }
 
-fn reconcile(dir: &Path, _guard: &File) -> io::Result<Value> {
+#[derive(Debug, PartialEq)]
+enum Recovery {
+    Wait,
+    Stop,
+    Resume,
+    Fail,
+}
+
+fn recovery(stopped: bool, gone: bool, resumed: bool) -> Recovery {
+    match (stopped, gone, resumed) {
+        (true, _, _) => Recovery::Stop,
+        (_, false, _) => Recovery::Wait,
+        (_, _, true) => Recovery::Fail,
+        _ => Recovery::Resume,
+    }
+}
+
+#[test]
+fn recovery_requires_a_dead_worker_and_one_unused_attempt() {
+    for (stop, gone, tried, expected) in [
+        (true, true, false, Recovery::Stop),
+        (true, true, true, Recovery::Stop),
+        (false, false, false, Recovery::Wait),
+        (false, false, true, Recovery::Wait),
+        (false, true, false, Recovery::Resume),
+        (false, true, true, Recovery::Fail),
+    ] {
+        assert_eq!(recovery(stop, gone, tried), expected);
+    }
+}
+
+fn reconcile(dir: &Path, guard: &File) -> io::Result<Value> {
     let mut row = read(dir)?;
+    if row["info"]["status"] == "running"
+        && row["turn"].is_string()
+        && row["info"]["nativeLastTurn"]["turnId"] == row["turn"]
+        && row["info"]["nativeLastTurn"]["status"] == "running"
+    {
+        let stopped = dir
+            .join(format!("stop-{}", row["turn"].as_str().unwrap()))
+            .try_exists()?;
+        let gone = row["process"].is_null()
+            || crate::process::observe_process(&serde_json::from_value(row["process"].clone())?)
+                == crate::process::ProcessObservation::Gone;
+        let status = match recovery(stopped, gone, row["resumed"] == true) {
+            Recovery::Wait => return Ok(row),
+            Recovery::Stop => "stopped",
+            Recovery::Fail => "failed",
+            Recovery::Resume => {
+                // Keep the original prompt and receipt so the pending ask owns the reply.
+                row["resumed"] = json!(true);
+                atomic(&dir.join("session"), &row)?;
+                if env::current_exe()
+                    .and_then(|exe| launch(exe, row["info"]["id"].as_str().unwrap(), guard))
+                    .is_ok()
+                {
+                    return Ok(row);
+                }
+                "failed"
+            }
+        };
+        row["info"]["status"] = json!(status);
+        row["info"]["nativeLastTurn"]["status"] =
+            json!(if stopped { "interrupted" } else { "failed" });
+        atomic(&dir.join("session"), &row)?;
+    }
     if row["info"]["status"] == "running" {
         row["info"]["status"] = json!("unknown");
         row["info"]["nativeLastTurn"] = Value::Null;
@@ -181,7 +245,11 @@ fn invoke(root: &Path, call: &Call) -> io::Result<Value> {
         return Ok(Value::Null);
     }
     let dir = root.join(id);
-    let mut row = snapshot(&dir)?;
+    let mut row = if call.method() == "stopSession" {
+        read(&dir)?
+    } else {
+        snapshot(&dir)?
+    };
     match call.method() {
         "getSession" => Ok(row["info"].take()),
         "getCoordinationActiveTurnId" if row["info"]["status"] == "running" => {
@@ -262,11 +330,24 @@ fn send_with(
     }));
     row["info"]["nativeLastTurn"] = json!({"turnId":mid,"status":"running"});
     row["turn"] = mid.clone();
+    row["resumed"] = json!(false);
+    row["process"] = Value::Null;
     row["info"]["status"] = json!("running");
     row["info"]["event"] = Value::Null;
     row["info"]["lastActivity"] = json!(at);
+    let exe = executable()?;
+    let path = dir.join("session");
+    atomic(&path, &row)?;
+    if let Err(error) = launch(exe, id, &guard) {
+        atomic(&path, &original)?;
+        return Err(error);
+    }
+    Ok(receipt(&mid))
+}
+
+fn launch(exe: PathBuf, id: &str, guard: &File) -> io::Result<()> {
     // The helper inherits the locked file on stdin. No pipes to the runner survive exec.
-    let mut cmd = Command::new(executable()?);
+    let mut cmd = Command::new(exe);
     crate::child_env::strip_owner_credentials(&mut cmd);
     cmd.args(env::args_os().skip(1))
         .env(TASK, id)
@@ -274,19 +355,11 @@ fn send_with(
         .stdin(guard.try_clone()?)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let path = dir.join("session");
-    atomic(&path, &row)?;
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            atomic(&path, &original)?;
-            return Err(error);
-        }
-    };
+    let mut child = cmd.spawn()?;
     thread::spawn(move || {
         let _ = child.wait();
     });
-    Ok(receipt(&mid))
+    Ok(())
 }
 
 #[test]
