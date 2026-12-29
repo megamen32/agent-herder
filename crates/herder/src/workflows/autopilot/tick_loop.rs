@@ -159,7 +159,7 @@ mod tests {
     use serde_json::{json, Value};
 
     fn message(id: &str, role: Role, status: Option<&str>, end: Option<bool>) -> NormalizedMessage {
-        NormalizedMessage {
+        NormalizedMessage { question: None,
             id: id.into(),
             role,
             text: format!("text {id}"),

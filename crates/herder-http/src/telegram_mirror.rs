@@ -420,6 +420,7 @@ where
                     break;
                 };
                 let page = &v["page"];
+                crate::dot_questions::record(key, page);
                 let Some(rows) = changes(&t, page, s.letters, last == 100, before.as_ref()) else {
                     continue;
                 };

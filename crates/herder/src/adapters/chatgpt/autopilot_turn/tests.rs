@@ -8,7 +8,7 @@ fn message(
     status: Option<&str>,
     end_turn: Option<bool>,
 ) -> NormalizedMessage {
-    NormalizedMessage {
+    NormalizedMessage { question: None,
         id: id.into(),
         role,
         text: " hello  world ".into(),

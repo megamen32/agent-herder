@@ -1,6 +1,8 @@
 export type HumanQuestion = {
   id: string;
-  source: "workflow" | "human_request" | "codex" | "claude" | "opencode" | "goal";
+  source: "workflow" | "human_request" | "codex" | "claude" | "opencode" | "goal" | "chatgpt_dot";
+  /** A Dot's picker: the Dot page to answer on. */
+  url?: string;
   title?: string;
   kind: "user" | "secret";
   status: "pending";

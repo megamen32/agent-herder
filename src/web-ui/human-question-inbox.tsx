@@ -7,7 +7,7 @@ import "./human-question-inbox.css";
 type Request = <T>(path: string, init?: RequestInit) => Promise<T>;
 type Inbox = {questions: unknown; partial?: boolean; failed_sources?: string[]};
 const currentQuestion = () => new URLSearchParams(window.location.search).get("question");
-const names = {goal:"Общее дело",workflow:"Процесс",human_request:"Запрос агента",opencode:"OpenCode",codex:"Codex",claude:"Claude"};
+const names = {goal:"Общее дело",workflow:"Процесс",human_request:"Запрос агента",opencode:"OpenCode",codex:"Codex",claude:"Claude",chatgpt_dot:"ChatGPT Dot"};
 
 type Result = (id:string,text:string)=>void;
 const UNCERTAIN="Ответ не подтверждён. Проверьте исходную сессию перед повторной отправкой.";
@@ -142,6 +142,7 @@ export function HumanQuestionInbox({request}: {request: Request}) {
         <div className="question-source">{names[q.source]}{session ? ` · ${session.hostId}` : ""}</div>
         {q.title && <h3>{q.title}</h3>}
         {link && <a className="quiet-button" href={link}>Открыть исходную сессию</a>}
+        {q.url && <a className="quiet-button" href={q.url} target="_blank" rel="noreferrer">Ответить в Dot</a>}
         <QuestionForm q={q} request={request} refresh={refresh} disabled={!!error}
           onResult={(id,text)=>setResults(old=>({...old,[id]:{title:q.title??"",text}}))}/>
       </article>;

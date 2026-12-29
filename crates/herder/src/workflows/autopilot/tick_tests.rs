@@ -103,7 +103,7 @@ fn autopilot_busy_start_and_stale_review() {
 
 fn msg(id: &str, text: &str) -> NormalizedMessage {
     let answer = id.starts_with('r');
-    NormalizedMessage {
+    NormalizedMessage { question: None,
         id: id.into(),
         text: text.into(),
         role: if answer { Role::Assistant } else { Role::User },

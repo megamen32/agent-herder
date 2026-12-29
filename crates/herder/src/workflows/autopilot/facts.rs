@@ -298,7 +298,7 @@ fi
         assert_eq!(fact["checks"], json!({"passed":1,"failed":[],"pending":[]}));
     }
     fn message(id: &str, role: Role, text: &str) -> crate::adapters::chatgpt::NormalizedMessage {
-        crate::adapters::chatgpt::NormalizedMessage {
+        crate::adapters::chatgpt::NormalizedMessage { question: None,
             id: id.into(), role, text: text.into(), attachments: vec![], create_time: None, model: None,
             phase: None, completion_status: None, end_turn: None, tools: None, effort: None,
         }

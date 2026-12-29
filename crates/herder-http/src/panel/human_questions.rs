@@ -144,6 +144,10 @@ async fn snapshot(panel: &Panel, limit: std::time::Duration) -> Result<Value, Er
         if !partial {failed.remove(&name);}
     }
     for (id,item) in claude_items {if !ambiguous.contains(&id) {insert(item,"claude");}}
+    // Dot pickers come from reads herder already made: a local memory, never a
+    // request, so nothing here can be slow or fail.
+    asked.insert("chatgpt_dot".into());
+    for item in herder_http::dot_questions::open() {insert(item,"chatgpt_dot");}
     for item in items.values_mut().filter(|q|!q["title"].is_string() && q["kind"]!="secret") {
         let session=&item["session"];
         if let Some(title)=sources.iter().find(|s|session["hostId"]==s.host.as_str() && session["harness"]==s.harness.as_str())

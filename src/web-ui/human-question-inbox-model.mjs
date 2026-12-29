@@ -10,9 +10,14 @@ export function pendingQuestions(rows) {
   const count = new Map();
   for (const q of rows) if (q && stable(q.id)) count.set(q.id, (count.get(q.id) ?? 0) + 1);
   return rows.filter(q => q && stable(q.id) && count.get(q.id) === 1 &&
-    q.status === "pending" && sources.includes(q.source) &&
-    (!["opencode","goal","claude"].includes(q.source) || commonFields(q).length>0) &&
+    q.status === "pending" && ((sources.includes(q.source) &&
+    (!["opencode","goal","claude"].includes(q.source) || commonFields(q).length>0)) || dotQuestion(q)) &&
     (q.kind === "user" || q.kind === "secret") && typeof q.read_only === "boolean");
+}
+/** A Dot's own picker: read-only until pressing it is proven, answered on the Dot's page. */
+function dotQuestion(q) {
+  return q.source === "chatgpt_dot" && q.read_only === true && typeof q.url === "string" &&
+    /^https:\/\/chatgpt\.com\/dots\/[0-9a-f-]{36,64}~[0-9a-f]{32}$/.test(q.url);
 }
 export function commonFields(q) {
   if (q.kind!=="user" || q.read_only || !Array.isArray(q.fields)) return [];

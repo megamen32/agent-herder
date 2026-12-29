@@ -13,7 +13,10 @@ pub(super) fn chatgpt_values(rows: Vec<crate::adapters::chatgpt::NormalizedMessa
                 ChatGptRole::Assistant => "assistant",
             };
             let evidence = json!({"phase":m.phase,"completionStatus":m.completion_status,"endTurn":m.end_turn});
+            let question = m.question.clone();
             let mut row = message(session, m.id, role, m.text, m.model, m.attachments);
+            // A Dot's own question picker: the owner inbox shows the open one, the Telegram mirror skips it.
+            if let Some(question) = question { row["question"] = json!(question); }
             // The AHAP presentation boundary strips this field or
             // moves it to the explicitly requested internal sidecar.
             row["_herder_index"] = evidence;
@@ -53,7 +56,7 @@ pub(super) fn message(
 
 #[test]
 fn last_chatgpt_row_preserves_message_and_evidence() {
-    let row = crate::adapters::chatgpt::NormalizedMessage {
+    let row = crate::adapters::chatgpt::NormalizedMessage { question: None,
         id: "last".into(), role: crate::adapters::chatgpt::Role::Assistant,
         text: "ok".into(), model: Some("model".into()), create_time: Some(1.125),
         phase: Some("final".into()), completion_status: Some("done".into()),

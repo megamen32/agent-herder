@@ -48,6 +48,8 @@ struct CheckedRow {
     id: String,
     root: Option<String>,
     kind: RowKind,
+    /// The picker parts of the native content (`ask_question`, `ask_question_response`), `Null` when none.
+    picker: Value,
 }
 
 #[derive(Clone, PartialEq)]
@@ -79,6 +81,18 @@ impl CheckedRow {
 
     fn into_message(self) -> Option<NormalizedMessage> {
         match self.kind { RowKind::Text {message,..} => Some(message), _ => None }
+    }
+
+    /// The row as the picker decision reads it (author, text, picker parts).
+    fn picker_item(&self) -> Option<Value> {
+        let (author, text) = match &self.kind {
+            RowKind::Text {message,identity} => (&identity.author, Some(message.text.as_str())),
+            RowKind::Attachment {identity,..} => (&identity.author, None),
+            RowKind::Deleted {..} => return None,
+        };
+        let mut content = if self.picker.is_object() { self.picker.clone() } else { serde_json::json!({}) };
+        if let Some(text) = text { content["text"] = text.into(); }
+        Some(serde_json::json!({"id": self.id, "account_user_id": author, "deleted_at": null, "content": content}))
     }
 }
 
@@ -138,7 +152,7 @@ fn checked_row(item: &Value, own: &str) -> Result<CheckedRow,HistoryError> {
         let stamp=deleted.as_str().filter(|stamp|stamp.len()<=128).ok_or(HistoryError::MalformedPage)?;
         chrono::DateTime::parse_from_rfc3339(stamp).map_err(|_|HistoryError::MalformedPage)?;
         // Never retain the deleted content, only its exact native tombstone identity.
-        return Ok(CheckedRow {id,root:None,kind:RowKind::Deleted {raw_deleted_at:stamp.into()}});
+        return Ok(CheckedRow {id,root:None,kind:RowKind::Deleted {raw_deleted_at:stamp.into()},picker:Value::Null});
     }
     let author=native_id(&item["account_user_id"]).ok_or(HistoryError::MalformedPage)?;
     let raw_time=item["created_at"].as_str().filter(|stamp|stamp.len()<=128).ok_or(HistoryError::MalformedPage)?;
@@ -150,6 +164,9 @@ fn checked_row(item: &Value, own: &str) -> Result<CheckedRow,HistoryError> {
     } else {
         match content.get("text") {
             // Unreadable attachment-only rows retain identity and count, not contents.
+            // A pressed option of a Dot's picker: no text of its own, only what it answers.
+            None | Some(Value::Null) if content.get("ask_question_response").is_some_and(Value::is_object) =>
+                RowKind::Attachment {identity,count:0},
             None | Some(Value::Null) => {
                 let files=content.get("attachments").and_then(Value::as_array)
                     .filter(|files| !files.is_empty() && files.iter().all(Value::is_object))
@@ -159,7 +176,10 @@ fn checked_row(item: &Value, own: &str) -> Result<CheckedRow,HistoryError> {
             _ => return Err(HistoryError::MalformedPage),
         }
     };
-    Ok(CheckedRow {id,kind,root:native_id(&item["reply_root_message_id"]).map(str::to_owned)})
+    let picker: serde_json::Map<String,Value> = ["ask_question","ask_question_response"].into_iter()
+        .filter_map(|key| content.get(key).filter(|v| v.is_object()).map(|v| (key.to_owned(), v.clone()))).collect();
+    let picker = if picker.is_empty() { Value::Null } else { Value::Object(picker) };
+    Ok(CheckedRow {id,kind,root:native_id(&item["reply_root_message_id"]).map(str::to_owned),picker})
 }
 
 fn parse(room: &RoomBinding, page: &Value) -> Result<Page, HistoryError> {
@@ -333,7 +353,11 @@ impl RoomHistory {
         let omitted=self.stopped || self.next.is_some() || self.unseen_newer || visible>self.limit;
         if omitted && visible==0 { return Err(HistoryError::IncompleteWithoutMessages); }
         let skip=visible.saturating_sub(self.limit);
-        Ok(HistoryResult {messages:self.rows.into_iter().filter(|row| row.visible(&self.excluded)).filter_map(CheckedRow::into_message).skip(skip).collect(),
+        let items: Vec<Value> = self.rows.iter().filter_map(CheckedRow::picker_item).collect();
+        let pickers = super::picker::pickers(&items, &self.room.owner);
+        for (id, found) in &pickers { super::picker::log_unknown(id, found); }
+        Ok(HistoryResult {messages:self.rows.into_iter().filter(|row| row.visible(&self.excluded)).filter_map(CheckedRow::into_message)
+            .map(|mut message| { message.question = pickers.get(&message.id).cloned(); message }).skip(skip).collect(),
             omitted,pages_read:self.pages})
     }
 }

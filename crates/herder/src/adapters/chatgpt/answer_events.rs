@@ -231,7 +231,7 @@ pub fn overlay(rows: &mut Vec<NormalizedMessage>, confirmed: &Confirmed) {
             row.phase.get_or_insert_with(|| "final".into());
             row.tools = row.tools.or(*tools);
         }
-        None => rows.insert(end_of_turn(rows, prompt.as_ref()), NormalizedMessage {
+        None => rows.insert(end_of_turn(rows, prompt.as_ref()), NormalizedMessage { question: None,
             id: answer.message_id.clone(),
             role: Role::Assistant,
             text: answer.text.clone(),
@@ -245,7 +245,7 @@ pub fn overlay(rows: &mut Vec<NormalizedMessage>, confirmed: &Confirmed) {
     }
     if let Some(prompt) = prompt.as_ref().filter(|prompt| !rows.iter().any(|row| row.id == prompt.message_id)) {
         let at = rows.iter().position(|row| row.id == answer.message_id).unwrap_or(rows.len());
-        rows.insert(at, NormalizedMessage {
+        rows.insert(at, NormalizedMessage { question: None,
             id: prompt.message_id.clone(),
             role: Role::User,
             text: prompt.text.clone(),
@@ -462,7 +462,7 @@ mod tests {
     }
 
     fn row(id: &str, text: &str) -> NormalizedMessage {
-        NormalizedMessage { id: id.into(), role: Role::Assistant, text: text.into(), attachments: vec![], create_time: Some(1.0), model: None, phase: None, completion_status: None, end_turn: None, tools: None, effort: None }
+        NormalizedMessage { question: None, id: id.into(), role: Role::Assistant, text: text.into(), attachments: vec![], create_time: Some(1.0), model: None, phase: None, completion_status: None, end_turn: None, tools: None, effort: None }
     }
 
     /// Live 23.12: the hidden tab showed 84 characters of an answer of 2573, with no end of the turn.
