@@ -239,8 +239,8 @@ File::try_lock, permits competing opens but not delete sharing, and is never
 removed on unlock. Each guarded store must use one stable lock identity.
 
 The guard supports append without truncation (exclusive checked handle,
-seek EOF, write, sync) and exclusive staging plus same-root handle-relative
-FILE_RENAME_INFO no-replace publication (sync staged contents, rename,
+seek EOF, write, sync) and exclusive staging plus same-root native handle-based
+FILE_RENAME_INFORMATION no-replace publication (sync staged contents, rename,
 reopen through verified root and verify native file identity). Existing
 targets, reparse and invalid alias names are not replaced. A successful
 rename with missing/incorrect counter-read is explicitly returned as
@@ -272,3 +272,22 @@ installable Windows archive exists; native mutation remains disabled.
 The next source batch adds guarded write tests to that same shared witness
 and resolves grouped real CLI/MCP, application, adapter errors without
 fabricating unavailable authority. Exact next compiler result is required.
+
+
+Run [52432070739](https://github.com/megamen32/agent-herder/actions/runs/52432070739)
+at `55560ae85a6ce986e89cef04d91886fba6e05599` passed the installer synthetic
+contract and actual retained private owned-job stdio witness. The shared
+filesystem witness compiled and ran 12 tests: 10 passed, two failed with the
+same WinError 87 on the first no-replace rename, after stable lock/append and
+strict directory ACL checks. The production HTTP compile failed with **65**
+errors (from 71, 97, 217 on earlier exact runs).
+The next source correction uses the documented native same-directory
+NtSetInformationFile FileRenameInformation form on the already verified
+retained staging handle (no DELETE sharing), with NULL RootDirectory and a
+buffer sized at least sizeof structure plus counted UTF-16 name bytes.
+It does not replace existing targets, rebuild paths, relax ACLs or bypass
+same-ID counter-read. Both actual failing native fixtures are preserved;
+the next Windows result is needed before claiming write publication works.
+
+- [Native FILE_RENAME_INFORMATION same-directory form and sizing](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information)
+- [NtSetInformationFile native operation](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntsetinformationfile)
