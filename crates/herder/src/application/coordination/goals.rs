@@ -65,6 +65,7 @@ struct SetArgs {
     needs_owner: Option<bool>,
     question: Option<OwnerAsk>,
     choice: Option<Choice>,
+    say: Option<String>,
     due: Option<String>,
     after: Option<Vec<String>>,
     size: Option<Size>,
@@ -357,6 +358,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     needs_owner: args.needs_owner,
                     question: args.question,
                     choice: args.choice.filter(|choice| !choice.answer.trim().is_empty()),
+                    owner_said: args.say,
                     due: args.due,
                     after: args.after,
                     cwd: args.cwd.filter(|path| std::path::Path::new(path).is_absolute()),
@@ -412,7 +414,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     "file": path,
                 }));
             }
-            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.due.is_some() || args.after.is_some() || args.size.is_some() || args.gain.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() {
+            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.after.is_some() || args.size.is_some() || args.gain.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() {
                 return Err("id_required");
             }
             let (goal, changed) = store

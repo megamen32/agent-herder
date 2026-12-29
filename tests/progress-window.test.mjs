@@ -77,6 +77,67 @@ test("a branch of the plan is never stuck and an item under a cancelled one is n
   const tasks = [task("plan", { level: "goal", state: "blocked", standing: "branch", need: "moving" }),
     task("idle", { level: "direction", standing: "decide", need: "decide" }), task("off", { standing: "closed", size: "S" })];
   const seen = page.view(tasks, [], [], [], now, "t");
-  assert.deepEqual(seen.rest.map(r => [r.id, r.why]), [["plan", "план"], ["idle", "нужно решение"]]);
-  assert.deepEqual([seen.stuck, seen.queue], [[], []]);
+  // Branches are shown in the plan only.
+  assert.deepEqual([seen.rest, seen.stuck, seen.queue], [[], [], []]);
+});
+
+const tree = new Function(`${pure};return{plan,statusOf,measureText,countsText,titleOf}`)();
+const node = (id, more) => task(id, { standing: "branch", need: "moving", ...more });
+const strip = n => [n.id, n.status, n.kids.map(strip)].filter((x, i) => i < 2 || x.length);
+
+test("a topic without branches has no plan", () => {
+  assert.equal(tree.plan([task("a", { size: "S" }), task("b")], "t"), null);
+  assert.equal(tree.plan([], ""), null);
+});
+
+test("the plan: goal on top, directions under it, items and subitems at any depth", () => {
+  const tasks = [
+    node("goal", { level: "goal", title: "Пастух ведёт планы сам", measure: { what: "планов без напоминаний", start: "0", now: "2", target: "10" },
+      children: { open: 3, active: 2, stuck: 0, done: 7 }, note: "Решено: начать с доски\nподробности" }),
+    node("board", { level: "direction", parent: "goal", need: "owner", needsOwner: true, question: { text: "Как?" }, path: ["goal"] }),
+    node("planner", { level: "direction", parent: "goal", need: "decide", reason: "nothing under it yet", path: ["goal"] }),
+    node("remind", { level: "direction", parent: "goal", need: "later", due: "2027-01-05T09:00:00+03:00", path: ["goal"] }),
+    node("core", { level: "direction", parent: "goal", path: ["goal"] }),
+    task("view", { parent: "core", size: "M", state: "active", assignee: "herder-hands-1", path: ["goal", "core"] }),
+    task("view-test", { parent: "view", size: "S", path: ["goal", "core", "view"] }),
+    task("loose", { size: "S" }),
+  ];
+  const [goal, ...more] = tree.plan(tasks, "t");
+  assert.equal(more.length, 0);
+  assert.deepEqual(strip(goal), ["goal", "движется", [
+    ["board", "ждёт вас"], ["planner", "решается следующий шаг"], ["core", "движется", [["view", "в работе", [["view-test", "в очереди"]]]]],
+    ["remind", "отложено до 05.01.2027"]]]);
+  assert.equal(goal.title, "Пастух ведёт планы сам");
+  assert.equal(goal.measure, "планов без напоминаний: 0 → 2 → 10");
+  assert.equal(goal.counts, "в работе 2, в очереди 3, готово 7");
+  assert.equal(goal.note, "Решено: начать с доски");
+  assert.equal(goal.kids[2].kids[0].title, "view");
+  assert.ok(!JSON.stringify(goal).includes("%"), "never a percentage");
+  // Items stay in their sections and only name the direction they serve.
+  const seen = page.view(tasks, [], [], [], now, "t");
+  assert.deepEqual(seen.work.map(r => [r.id, r.serves]), [["view", "core"]]);
+  assert.deepEqual(seen.queue.map(r => [r.id, r.serves]), [["view-test", "view"], ["loose", ""]]);
+  assert.deepEqual(seen.rest.map(r => r.id), [], "branches are in the plan, not in the sections");
+  assert.deepEqual(seen.asks.map(r => r.id), ["board"], "the question of a branch stays where the owner answers");
+});
+
+test("a circle and an orphan hold nothing, and the filter keeps to one project", () => {
+  const tasks = [node("a", { level: "direction", parent: "b" }), node("b", { level: "direction", parent: "a" }),
+    node("lost", { level: "direction", parent: "gone" }), task("stray", { parent: "gone", size: "S" }),
+    node("x", { topic: "u", level: "goal" })];
+  assert.deepEqual(tree.plan(tasks, "t").map(n => [n.id, n.kids.length]), [["a", 0], ["b", 0], ["lost", 0]]);
+  assert.deepEqual(tree.plan(tasks, "u").map(n => n.id), ["x"]);
+  assert.equal(tree.plan(tasks, "").length, 4);
+});
+
+test("statuses, measures and counts in plain Russian", () => {
+  assert.equal(tree.statusOf(node("d", { state: "done", need: "closed" })), "цель достигнута");
+  assert.equal(tree.statusOf(node("l", { need: "later" })), "отложено");
+  assert.equal(tree.statusOf(task("o", { needsOwner: true })), "ждёт вас");
+  assert.equal(tree.statusOf(task("s", { state: "blocked" })), "застряло");
+  assert.equal(tree.measureText({ what: "время ответа", now: "3 мин" }), "время ответа: ? → 3 мин → ?");
+  assert.equal(tree.measureText(undefined), "");
+  assert.equal(tree.countsText({ open: 0, active: 1, stuck: 2, done: 0 }), "в работе 1, в очереди 0, готово 0, застряло 2");
+  assert.equal(tree.countsText(undefined), "");
+  assert.equal(tree.titleOf(task("t", { text: "Goal: сделать\nподробно" })), "сделать");
 });

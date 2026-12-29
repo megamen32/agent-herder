@@ -22,6 +22,7 @@ pub const NOTHING_UNDER: &str = "nothing under it yet";
 pub const ALL_CLOSED: &str = "all under it closed";
 pub const ALL_STUCK: &str = "everything under it stuck";
 pub const QUIET: &str = "nothing below changed for a day";
+pub const OWNER_SAID: &str = "the owner said their word";
 
 /// What an open branch needs now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +157,9 @@ pub fn need(channel: &Channel, task: &Task, now_ms: i64) -> Need {
     }
     if task.needs_owner {
         return Need::Owner;
+    }
+    if task.owner_said.is_some() {
+        return Need::Decide { reason: OWNER_SAID };
     }
     if ms(&task.due).is_some_and(|due| due > now_ms) {
         return Need::Later;
