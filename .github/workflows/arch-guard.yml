@@ -3,6 +3,11 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
 
+# A newer commit ends the check of the older one instead of queueing behind it.
+concurrency:
+  group: arch-guard-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   arch-guard:
     name: Architecture guard
@@ -21,5 +26,5 @@ jobs:
           REMOVE_AFTER_OK: ${{ contains(github.event.pull_request.labels.*.name, 'expired-ok') && '1' || '0' }}
         run: |
           python3 -m pip install --quiet pytest
-          python3 -m pytest -q tests/native/test_check_remove_after.py tests/native/test_session_copy.py
+          python3 -m pytest -q tests/native/test_check_remove_after.py tests/native/test_session_copy.py tests/native/test_pr_concurrency.py
           python3 scripts/check_remove_after.py
