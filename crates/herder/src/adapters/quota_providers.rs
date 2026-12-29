@@ -428,6 +428,8 @@ pub async fn read_plans(budget: Duration) -> Value {
     let minimax = joined(minimax, minimax_pool, "minimax");
     let mut plans = vec![glm, minimax, codex];
     plans.extend(super::claude::worker::cached_plan(claude));
+    // Accounts herder cannot read itself arrive as small files (docs/limit-readings.md).
+    super::limit_files::apply(&mut plans);
     Value::Array(plans)
 }
 

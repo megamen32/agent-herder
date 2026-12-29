@@ -27,14 +27,15 @@ pub fn green_build(runs: &Value, sha: Option<&str>) -> Result<Build, String> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|r| r["event"] != "pull_request" && sha.is_none_or(|s| r["head_sha"] == s))
+        // Started by hand on main, the workflow skips every job: no build.
+        .filter(|r| r["event"] != "pull_request" && r["conclusion"] != "skipped" && sha.is_none_or(|s| r["head_sha"] == s))
         .collect();
     let green = mine.iter().find(|r| r["conclusion"] == "success");
     match green.and_then(|r| Some((r["id"].as_u64()?, r["head_sha"].as_str()?))) {
         Some((run, sha)) => Ok(Build { run, sha: sha.to_owned() }),
         None => Err(match (sha, mine.first()) {
             (None, _) => "no green CI run of main found".to_owned(),
-            (Some(s), None) => format!("CI has no run of {s}: start fleet-session.yml for it"),
+            (Some(s), None) => format!("CI has no run of {s}: start fleet-session.yml on a branch build-{s} (docs/dev-release.md)"),
             (Some(s), Some(r)) => {
                 let state = r["conclusion"].as_str().or(r["status"].as_str()).unwrap_or("unknown");
                 format!("CI run {} of {s} is {state}, not green: nothing installed", r["id"])
