@@ -88,18 +88,42 @@ pub(crate) fn civil_day_of(date: &str) -> Option<i64> {
 
 /// Today's civil date in the process time zone, the zone git reports local dates in.
 pub(crate) fn today_local() -> Option<(i64, u32, u32)> {
-    // SAFETY: `localtime_r` writes only into the zeroed `tm` we own and reads the zone database.
-    unsafe {
-        let now = (unix_ms() / 1000) as libc::time_t;
-        let mut local: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&now, &mut local).is_null() {
-            return None;
-        }
-        Some((
-            i64::from(local.tm_year + 1900),
-            (local.tm_mon + 1) as u32,
-            local.tm_mday as u32,
-        ))
+    local_date_at(unix_ms() / 1000)
+}
+
+#[cfg(any(unix, windows))]
+fn local_date_at(seconds: u64) -> Option<(i64, u32, u32)> {
+    let now: libc::time_t = seconds.try_into().ok()?;
+    // Each CRT writes into our own initialized tm; never read the shared
+    // static result buffer of localtime. Microsoft uses destination-first
+    // localtime_s and reports a nonzero error code instead of a null pointer.
+    let mut local: libc::tm = unsafe { std::mem::zeroed() };
+    #[cfg(unix)]
+    let succeeded = unsafe { !libc::localtime_r(&now, &mut local).is_null() };
+    #[cfg(windows)]
+    let succeeded = unsafe { libc::localtime_s(&mut local, &now) == 0 };
+    succeeded.then(|| (
+        i64::from(local.tm_year + 1900),
+        (local.tm_mon + 1) as u32,
+        local.tm_mday as u32,
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn local_date_at(_: u64) -> Option<(i64, u32, u32)> {
+    None
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod local_date_tests {
+    use super::*;
+
+    #[test]
+    fn local_date_reads_the_crt_calendar_and_rejects_overflow() {
+        // 2023-11-14 22:13 UTC: all civil time zones yield the 14th or 15th.
+        let date = local_date_at(1_700_000_000).expect("local CRT date");
+        assert!(matches!(date, (2023, 11, 14 | 15)));
+        assert_eq!(local_date_at(u64::MAX), None);
     }
 }
 
