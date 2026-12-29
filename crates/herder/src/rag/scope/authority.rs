@@ -113,12 +113,12 @@ pub(super) fn discovered_sources(path:&Path,denied:&[PathBuf])->Result<Discovery
     for (session,address) in selected {
         if rejected.contains(&address.native_session_id) { found.refused.push(AMBIGUOUS); continue; }
         let key=canonical_session_ref(&address).map_err(|_|"scope_unavailable")?;
-        let Some(revision)=corpus::revision(db,&key)? else { found.refused.push(corpus::NO_TEXT); continue; };
+        let Some((revision, partial))=corpus::revision(db,&key)? else { found.refused.push(corpus::NO_TEXT); continue; };
         let project=workspace_project(db,&session)?;
         let record=Record{harness:harness.clone(),source:address.native_session_id.clone(),project,owner_profile:path.into(),
             principal:owner.owner.principal.clone(),address,session_ref:session};
         let fingerprint=corpus_witness(&record,&owner.generation,&revision)?;
-        found.sources.push(discovered(record,&owner.generation,Some(fingerprint))?);
+        found.sources.push(discovered(record,&owner.generation,Some(fingerprint),partial)?);
     }
     Ok(found)
 }
@@ -165,7 +165,7 @@ pub(super) fn resolve_with<T>(path:&Path,harness:&str,source:&str,denied:&[PathB
     drop(proofs);
     corpus::schema_ready(db)?;
     let key=canonical_session_ref(&address).map_err(|_|"scope_unavailable")?;
-    let revision=corpus::revision(db,&key)?.ok_or(corpus::NO_TEXT)?;
+    let (revision, _partial)=corpus::revision(db,&key)?.ok_or(corpus::NO_TEXT)?;
     let project=workspace_project(db,&session_ref)?;
     let value=with(db,&key)?;
     drop(store);
