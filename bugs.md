@@ -57,3 +57,15 @@
 - **Воспроизведение:** нагрузка на раннере тестовом шаге; локальный прогон того же файла 10 раз подряд проходит.
 - **Контекст:** этот шаг падал и на `main` (`d25dcbed`), то есть до текущей работы. Ветка `codex/rust-chatgpt-zai-adapters` не меняет ни одного файла TypeScript в `src/**` и `tests/**` относительно `origin/main`, поэтому её код не может быть причиной. Повторный прогон того же коммита в CI проходит. Считать единичный отказ этого шага флейком и не повторять тест ради «красного» статуса.
 
+## 2026-11-23 — список зарегистрированных чатов ChatGPT возвращает `scope_unavailable`
+
+На server100 с установленным Rust `a261215d` вызов `sessions` с `action=list`, `instance_ref=chatgpt-userio-vk-browser` и `node_ref=roomhacker-server-100` вернул `scope_unavailable`. Путь списка проходит через `registered_listing` в `crates/herder/src/bin/herder_native_stdio/owner_reads.rs`. В том же рабочем процессе `session action=messages` прочитал 10 сообщений одного зарегистрированного чата через расширение. Точная проверка полномочий, на которой падает список, пока неизвестна.
+
+## 2026-11-23 — квитанция выпуска теряет идентичность первого процесса при смене дочернего процесса
+
+На server100 при переключении на `34f50002` подтверждённый рестарт запустил Rust, но запрос послерелизной проверки планировщика через GPTAdmin истёк. GPTAdmin затем поднял ту же сборку новым процессом. `deploy/fleet/process-leases-rollout.py` оставил выпуск в `unknown`, а `native_provenance` в `deploy/fleet/process-leases-reconcile.py` требует полную запись первого поколения. Оператор сохранил квитанцию с его PID, а сведения о времени рождения процессов остались только в памяти. Повторный запрос планировщика по исходному чату успешно вернул `rust_recovery_handoff` для нового процесса. Квитанции лежат в `/home/roomhacker/herder-artifacts/codex-composer-goal-P7NzaI/activation`.
+
+
+## Каталог MCP пропускает inventory в тестовой таблице действий
+
+В `crates/herder/src/mcp/catalog.rs` каталог публикует `sessions.inventory`, а таблица тестовых запросов содержит только `sessions.list`. Воспроизведение на исходниках main `34f50002` через `cargo test --manifest-path crates/herder/Cargo.toml --lib discovery_and_dispatch_agree_on_all_action_branches`. Проверка сравнивает наборы действий и падает на `sessions`. Обнаружено при общем прогоне библиотеки после правки recovery.
