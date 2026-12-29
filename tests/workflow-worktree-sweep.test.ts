@@ -9,7 +9,7 @@ afterEach(() => vi.unstubAllGlobals());
 
 const hour = 3600000, day = 24 * hour;
 const row: Row = { path: "/h/w", common: "/h/p/.git", entry: "/h/p/.git/worktrees/w", head: "abc", branch: "b", gone: false, locked: false, error: "", used: "", inner: "",
-  submodules: "", quietH: 100, changed: 0, extras: [], extraBytes: 0, unpushed: false };
+  submodules: "", quietH: 100, changed: 0, hollow: false, extras: [], extraBytes: 0, unpushed: false };
 
 test.each([
   ["a clean pushed one", {}, "drop", "everything is pushed"],
@@ -150,6 +150,15 @@ test("work that main has already is not read again, and a silent model loses not
     w.age(join(w.home, "w"));
     await main();
     expect([existsSync(landed), w.asked.length]).toEqual([false, 0]);
+
+    // An emptied folder is no change; the one new file in another still counts, without the deletions around it.
+    const empty = w.add("empty"), left = w.add("left"), wipe = (path: string) => ["a.txt", "gone.txt", ".gitignore"].forEach(name => rmSync(join(path, name)));
+    wipe(empty); wipe(left); writeFileSync(join(left, "a new.txt"), "n\n"); w.age(join(w.home, "w"));
+    w.say(() => ({ works: [] }));
+    const said = await main() as any;
+    expect([existsSync(empty), existsSync(left), Object.keys(said.saved)]).toEqual([false, false, [left]]);
+    expect(w.git(w.repo, "ls-tree", "-r", "--name-only", said.saved[left]).split("\n")).toEqual([".gitignore", "a new.txt", "a.txt", "c.txt", "gone.txt"]);
+    w.saved.set("works", []); w.asked.length = 0;
 
     const lost = w.add("lost");
     writeFileSync(join(lost, "d.txt"), "d\n"); w.age(join(w.home, "w"));

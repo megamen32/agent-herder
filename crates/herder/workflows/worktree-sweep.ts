@@ -15,7 +15,7 @@ const roomForExtras = 20 * 1048576; // files outside git up to this size go into
 
 export type Row = {
   path: string; common: string; entry: string; head: string; branch: string; gone: boolean; locked: boolean; error: string; used: string;
-  inner: string; submodules: string; quietH: number; changed: number; extras: string[]; extraBytes: number; unpushed: boolean;
+  inner: string; submodules: string; quietH: number; changed: number; hollow: boolean; extras: string[]; extraBytes: number; unpushed: boolean;
 };
 export type Verdict = { act: "drop" | "save" | "keep"; why: string };
 export type Work = { ref: string; commit: string; common: string; folder: string; remote: boolean; path: string; branch: string; tries?: number };
@@ -202,7 +202,7 @@ def weigh(top):
     return total, ""
 
 def look(row, all_paths, said):
-    path, facts = row["path"], dict(error="", used="", inner="", submodules="", changed=0, extras=[], extraBytes=0, unpushed=False)
+    path, facts = row["path"], dict(error="", used="", inner="", submodules="", changed=0, hollow=False, extras=[], extraBytes=0, unpushed=False)
     row = {**row, **facts}
     try:
         last = moved(row)
@@ -214,7 +214,10 @@ def look(row, all_paths, said):
             status = names(git(path, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal", "--ignored=traditional"))
             changed = [line[3:] for line in status if line[:2] != "!!"]
             ignored = [line[3:] for line in status if line[:2] == "!!"]
-            row["changed"], last = len(changed), max(last, newest(os.path.join(path, one) for one in changed))
+            # Mostly deleted: a cleaner emptied the folder, nobody changed the code. What is left still counts.
+            missing = [line for line in status if line[:2] == " D"]
+            row["hollow"] = len(missing) * 2 > len(names(git(path, "ls-files", "-z")))
+            row["changed"], last = len(changed) - (len(missing) if row["hollow"] else 0), max(last, newest(os.path.join(path, one) for one in changed))
             for one in ignored:
                 name = one.rstrip("/").split("/")[-1]
                 if name in REBUILT - {".tmp"} or name.endswith((".pyc", ".tsbuildinfo")):
@@ -273,7 +276,7 @@ def save(row, stamp):
         with tempfile.TemporaryDirectory(dir=row["entry"]) as room:
             env = {"GIT_INDEX_FILE": room + "/index"}
             shutil.copy2(row["entry"] + "/index", room + "/index")  # keeps the sizes and times, so git reads only what changed
-            git(path, "add", "-A", "--", ".", env=env)
+            git(path, "add", *(["--ignore-removal"] if row["hollow"] else ["-A"]), "--", ".", env=env)
             trees = [git(path, "write-tree", env=env).strip()]
             if row["extras"]:
                 git(path, "add", "-f", "--", *[":(literal)" + one for one in row["extras"]], env=env)
