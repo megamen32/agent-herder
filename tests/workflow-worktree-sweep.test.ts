@@ -165,6 +165,30 @@ test("what is only in the folder goes into git, then the folder goes, and unfini
   } finally { w.end(); }
 });
 
+test("a run that breaks off after the folder went still tells of the work", { timeout: 60000 }, async () => {
+  const w = world();
+  try {
+    const cut = w.add("cut"), half = w.add("half");
+    for (const path of [cut, half]) writeFileSync(join(path, "f.txt"), "f\n");
+    writeFileSync(join(cut, ".env"), "KEY=1\n"); w.age(join(w.home, "w"));
+    const set = (globalThis as any).state.set;
+    w.say(() => { throw Error("no limits"); });
+    // The answer of the first try never arrives; one folder went, the other came back to life half way.
+    vi.stubGlobal("state", { ...(globalThis as any).state, set: async (key: string, value: any) => { if (key === "works") throw Error("herder stopped"); await set(key, value); } });
+    await expect(main()).rejects.toThrow("herder stopped");
+    const batch = w.saved.get("batch");
+    expect([existsSync(cut), existsSync(half), batch.rows.length]).toEqual([false, false, 2]);
+    vi.stubGlobal("state", { ...(globalThis as any).state, set });
+    w.git(w.repo, "worktree", "add", "-q", half, "half");
+
+    const said = await main() as any;
+    const works: Work[] = w.saved.get("works");
+    expect(works.map(work => work.path).sort()).toEqual([cut, half]);
+    expect([said.removed, said.stays, w.saved.get("batch").rows, existsSync(half)]).toEqual([[cut], { [half]: "failed: broke off" }, [], true]);
+    for (const work of works) expect(w.git(w.repo, "ls-tree", "-r", "--name-only", work.commit).split("\n")).toEqual([".gitignore", "a.txt", "f.txt", "gone.txt"]);
+  } finally { w.end(); }
+});
+
 test("work that main has already is not read again, and a silent model loses nothing", { timeout: 60000 }, async () => {
   const w = world();
   try {

@@ -18,6 +18,7 @@ export type Row = {
   inner: string; submodules: string; quietH: number; changed: number; hollow: boolean; extras: string[]; extraBytes: number; unpushed: boolean;
 };
 export type Verdict = { act: "drop" | "save" | "keep"; why: string };
+type Batch = { stamp: string; rows: { row: Row; save: boolean }[] };
 export type Work = { ref: string; commit: string; common: string; folder: string; remote: boolean; path: string; branch: string; repo?: string; tries?: number };
 export type Judged = { ref: string; verdict: "useful" | "useless" | "unclear"; title: string; purpose: string; done: string; missing: string; secrets: boolean };
 export type Told = { work: Work; said: Judged };
@@ -298,10 +299,12 @@ def fitting(rows, room):
         chosen.append(row)
     return chosen
 
+def ref_of(row, stamp):
+    return "refs/archive/worktrees/%s-%s-%s" % (stamp, re.sub(r"[^A-Za-z0-9_-]+", "-", os.path.basename(row["path"])).strip("-") or "worktree", row["head"][:8])
+
 def save(row, stamp):
     """The state of the folder as a commit nobody pushes: refs/archive is neither a branch nor a tag."""
-    path, common = row["path"], row["common"]
-    ref = "refs/archive/worktrees/%s-%s-%s" % (stamp, re.sub(r"[^A-Za-z0-9_-]+", "-", os.path.basename(path)).strip("-") or "worktree", row["head"][:8])
+    path, common, ref = row["path"], row["common"], ref_of(row, stamp)
     commit = source = row["head"]
     if not row["gone"]:
         with tempfile.TemporaryDirectory(dir=row["entry"]) as room:
@@ -352,9 +355,29 @@ def drop(want):
             done.append(dict(done=False, why="failed: " + str(error)[:200]))
     return dict(done=done)
 
+def saved_before(row, stamp):
+    """What an earlier try of the same batch saved; with files git ignores the last commit is theirs."""
+    ref = ref_of(row, stamp)
+    commit = git(row["common"], "rev-parse", "-q", "--verify", ref + ("~1" if row["extras"] and not row["gone"] else ""), must=False).strip()
+    return (ref, commit) if commit else ("", "")
+
+def work_of(row, ref, commit):
+    common = row["common"]
+    if not commit.strip("0") or not (ref or row["unpushed"]) or landed(common, row["head"], commit):
+        return None
+    url = git(common, "config", "--get", "remote.origin.url", must=False).strip()
+    return dict(ref=ref or "refs/heads/" + row["branch"], commit=commit, common=common, folder=os.path.dirname(common),
+                remote=bool(url), path=row["path"], branch=row["branch"], repo=re.sub(r"\.git$", "", url).split("/")[-1])
+
 def drop_one(row, keep, want, said):
     path, common = row["path"], row["common"]
     now = next((one for one in listed(common) if one["path"] == path), None)
+    if want.get("again"):  # the last try broke off: what it saved must still reach somebody
+        ref, commit = saved_before(row, want["stamp"]) if keep else ("", row["head"])
+        if not now:
+            return dict(done=True, ref=ref, work=work_of(row, ref, commit))
+        if ref:
+            return dict(done=False, why="failed: broke off", ref=ref, work=work_of(row, ref, commit))
     if not now:
         return dict(done=True)
     if any(now[key] != row[key] for key in ("head", "branch", "gone", "locked")) or time.time() - moved(now) < want["quietH"] * 3600:
@@ -365,11 +388,7 @@ def drop_one(row, keep, want, said):
         if user_of(path, said):
             return dict(done=False, why="in use")
     ref, commit = save(row, want["stamp"]) if keep else ("", row["head"])
-    work = None
-    if commit.strip("0") and (ref or row["unpushed"]) and not landed(common, row["head"], commit):
-        work = dict(ref=ref or "refs/heads/" + row["branch"], commit=commit, common=common, folder=os.path.dirname(common),
-                    remote=bool(git(common, "config", "--get", "remote.origin.url", must=False).strip()), path=path, branch=row["branch"],
-                    repo=re.sub(r"\.git$", "", git(common, "config", "--get", "remote.origin.url", must=False).strip()).split("/")[-1])
+    work = work_of(row, ref, commit)
     git(common, "worktree", "remove", "--force", path, timeout=900)
     return dict(done=True, ref=ref, work=work)
 
@@ -397,33 +416,40 @@ async function python(command: "scan" | "drop" | "push", want: unknown) {
 export default async function main(args: { preview?: boolean; repos?: string[]; limit?: number } = {}) {
   const start = await now(), quietH = quietDays * 24;
   const kept = args?.preview ? {} : waiting(await state.get("kept") ?? {}, start);
-  const seen: { repositories: number; all: number; quiet: number; broken: string[]; rows: Row[] } =
-    await python("scan", { quietH, limit: args?.limit ?? perRun, skip: Object.keys(kept), repos: args?.repos });
   const removed: string[] = [], saved: { [path: string]: string } = {}, stays: { [path: string]: string } = {}, plan: { [path: string]: string } = {};
   const keep = (path: string, why: string) => { stays[path] = why; kept[path] = { until: lookAgain(why, start), why }; };
-  const go: { row: Row; save: boolean }[] = [];
+  // A few at a time, noted before and after: a run that breaks off (herder restarts often) loses no work.
+  const drop = async (batch: Batch, again: boolean) => {
+    let results: { done: boolean; why: string; ref?: string; work?: Work }[];
+    try {
+      results = (await python("drop", { ...batch, quietH, again })).done;
+    } catch (error) { batch.rows.forEach(({ row }) => keep(row.path, `failed: ${message(error)}`)); return false; }
+    results.forEach((said, i) => {
+      const path = batch.rows[i].row.path;
+      if (said.ref) saved[path] = said.ref;
+      if (said.done) removed.push(path); else keep(path, said.why);
+    });
+    const works: Work[] = await state.get("works") ?? [], found = results.flatMap(said => said.work ?? []);
+    const fresh = found.filter(work => !works.some(one => one.ref === work.ref));
+    if (fresh.length) await state.set("works", [...works, ...fresh]);
+    await state.set("batch", { stamp: "", rows: [] });
+    return true;
+  };
+  const brokenOff: Batch | null = args?.preview ? null : await state.get("batch");
+  if (brokenOff?.rows.length) await drop(brokenOff, true);
+  const seen: { repositories: number; all: number; quiet: number; broken: string[]; rows: Row[] } =
+    await python("scan", { quietH, limit: args?.limit ?? perRun, skip: Object.keys(kept), repos: args?.repos });
+  const go: Batch["rows"] = [];
   for (const row of seen.rows) {
     const { act, why } = decide(row);
     if (args?.preview) plan[row.path] = `${act}: ${why}`;
     else if (act === "keep") keep(row.path, why);
     else go.push({ row, save: act === "save" });
   }
-  // A few at a time: what one call did is written down before the next.
   for (let n = 0; n < go.length && await now() - start < runFor; n += perCall) {
-    const rows = go.slice(n, n + perCall);
-    let results: { done: boolean; why: string; ref?: string; work?: Work }[];
-    try {
-      results = (await python("drop", { rows, quietH, stamp: String(Math.floor(start / 1000)) })).done;
-    } catch (error) { rows.forEach(({ row }) => keep(row.path, `failed: ${message(error)}`)); continue; }
-    const found: Work[] = [];
-    results.forEach((said, i) => {
-      const path = rows[i].row.path;
-      if (!said.done) { keep(path, said.why); return; }
-      removed.push(path);
-      if (said.ref) saved[path] = said.ref;
-      if (said.work) found.push(said.work);
-    });
-    if (found.length) await state.set("works", [...await state.get("works") ?? [], ...found]);
+    const batch = { stamp: String(Math.floor(start / 1000)), rows: go.slice(n, n + perCall) };
+    await state.set("batch", batch);
+    if (!await drop(batch, false)) break; // the next run finishes this one first
   }
   if (!args?.preview) await state.set("kept", kept);
   const { repositories, all, quiet, broken } = seen;
