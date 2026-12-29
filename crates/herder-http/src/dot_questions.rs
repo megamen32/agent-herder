@@ -38,8 +38,23 @@ fn seen() -> &'static Mutex<BTreeMap<String, Vec<Value>>> {
 /// What the newest read of a Dot shows replaces what an older one showed: an answered picker disappears.
 pub fn record(session_ref: &str, page: &Value) {
     let found = cards(session_ref, page);
+    let closed: Vec<String> = page["messages"].as_array().into_iter().flatten().filter_map(|row| {
+        let id = row["id"].as_str()?;
+        let closed = row["question"]["open"] == false
+            || row["ask_question_response"]["message_id"].is_string();
+        closed.then(|| id.to_owned())
+    }).collect();
     let mut seen = seen().lock().unwrap_or_else(|e| e.into_inner());
-    if found.is_empty() { seen.remove(session_ref); } else { seen.insert(session_ref.to_owned(), found); }
+    let mut merged = seen.remove(session_ref).unwrap_or_default();
+    merged.retain(|card| {
+        let Some(id) = card["id"].as_str().and_then(|id| id.strip_prefix("dot:")) else { return true; };
+        !closed.iter().any(|message| digest(json!([session_ref, message])) == id)
+    });
+    for card in found {
+        let id = card["id"].clone();
+        if !merged.iter().any(|old| old["id"] == id) { merged.push(card); }
+    }
+    if !merged.is_empty() { seen.insert(session_ref.to_owned(), merged); }
 }
 
 pub fn open() -> Vec<Value> {
@@ -73,6 +88,15 @@ mod tests {
         assert_eq!(card["fields"][0]["question"], "Which?");
         assert_eq!(card["fields"][0]["options"], json!([{"label": "A"}, {"label": "B"}]));
         assert_ne!(cards("s2", &page)[0]["id"], card["id"], "one id per session and message");
+    }
+
+    #[test]
+    fn a_partial_newer_read_keeps_a_picker_outside_that_page() {
+        let session = "dot-partial-test";
+        let open = json!({"question": "Which?", "options": ["A", "B"], "open": true});
+        record(session, &json!({"messages": [row("m-old", "assistant", open)]}));
+        record(session, &json!({"messages": [row("m-new", "assistant", Value::Null)]}));
+        assert_eq!(open_of(session).len(), 1);
     }
 
     #[test]
