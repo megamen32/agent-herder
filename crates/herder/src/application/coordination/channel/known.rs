@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 /// How a member can write when its plain words are not enough, by what it has done so far.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Way {
-    /// It has not written yet, so nobody knows.
+    /// It has not written yet, or only answered in plain words, which needs no tool.
     #[default]
     Unknown,
     /// Herder's tools are connected.
@@ -22,7 +22,7 @@ pub fn way(channel: &Channel, me: &str) -> Way {
         let mut own = channel.posts.iter().filter(|post| post.from == me).filter_map(|post| post.via.as_deref());
         own.any(|via| via.starts_with(start))
     };
-    match (used("link"), used("mcp") || used("said")) {
+    match (used("link"), used("mcp")) {
         (true, _) => Way::Link,
         (_, true) => Way::Tools,
         _ => Way::Unknown,
@@ -54,7 +54,7 @@ mod tests {
             (vec![], Way::Unknown),
             (vec!["lead", "resource"], Way::Unknown),
             (vec!["mcp:local-owner"], Way::Tools),
-            (vec!["said"], Way::Tools),
+            (vec!["said"], Way::Unknown),
             (vec!["link"], Way::Link),
             (vec!["link", "mcp:x"], Way::Link),
         ] {
