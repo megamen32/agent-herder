@@ -1,5 +1,5 @@
 //! Read-only Claude Web inbox. A posted card's tool_result is a receipt, not a vote.
-use super::super::channels::{Address, address, session_id};
+use super::super::channels::{address, session_id, Address};
 use super::*;
 use std::collections::BTreeSet;
 use std::sync::{Arc, LazyLock, Mutex};

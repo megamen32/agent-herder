@@ -46,12 +46,10 @@ async fn web_question_disappears_after_external_reply() {
         for page in [json!([ask()]), json!([answer, ask()])] {
             let (mut stream, _) = socket.accept().unwrap();
             let mut reader = BufReader::new(&stream).lines().map(Result::unwrap);
-            assert!(
-                reader
-                    .next()
-                    .unwrap()
-                    .starts_with("GET /v1/code/sessions/cse_ABC/events?")
-            );
+            assert!(reader
+                .next()
+                .unwrap()
+                .starts_with("GET /v1/code/sessions/cse_ABC/events?"));
             reader.take_while(|s| !s.is_empty()).for_each(drop);
             let body = json!({"data":page}).to_string();
             write!(
