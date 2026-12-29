@@ -1,6 +1,7 @@
 //! One independent loop per topic; the poller only writes the durable inbox.
 mod api;
 mod groups;
+mod notices;
 use crate::mailbox::Owners;
 use api::{Bot, NO_TOPIC};
 use herder::application::{coordination::channel::OUTCOME_UNKNOWN, session_mirror::*};
@@ -23,6 +24,10 @@ struct Settings {
     poll_seconds: u64,
     letters: bool,
     sessions: Vec<Session>,
+    #[serde(default)]
+    notices: bool,
+    #[serde(default)]
+    notice_store: Option<PathBuf>,
 }
 fn load(root: &Path) -> io::Result<Option<(Settings, String)>> {
     let bytes = match fs::read(root.join("telegram-mirror.json")) {
@@ -48,6 +53,7 @@ fn load(root: &Path) -> io::Result<Option<(Settings, String)>> {
                 || !seen.insert(&x.session_ref)
         })
         || !s.token_file.is_absolute()
+        || (s.notices && s.notice_store.as_ref().is_none_or(|path| !path.is_absolute()))
         || fs::metadata(&s.token_file)?.permissions().mode() & 0o7777 != 0o600
     {
         return Err(invalid());
@@ -189,7 +195,7 @@ where
             let Some((settings, token)) = &active else {
                 return std::future::pending().await;
             };
-            if settings.sessions.is_empty() {
+            if settings.sessions.is_empty() && !settings.notices {
                 return std::future::pending().await;
             }
             let path = root.join("telegram-mirror-state.json");
@@ -224,7 +230,7 @@ where
                 .sessions
                 .iter()
                 .map(|x| worker(&bot, &store, settings, x, &call));
-            tokio::select! {v=poll(&bot,&store,settings,&call)=>v,v=groups::workers(&bot,&store,settings,&call)=>v,v=futures_util::future::try_join_all(jobs)=>v.map(drop)}
+            tokio::select! {v=poll(&bot,&store,settings,&call)=>v,v=groups::workers(&bot,&store,settings,&call)=>v,v=notices::worker(&bot,settings)=>v,v=futures_util::future::try_join_all(jobs)=>v.map(drop)}
         };
         tokio::select! {new=watch=>active=new,_=work=>{herder::qlog!("telegram mirror: worker stopped");sleep(Duration::from_secs(5)).await;}}
     }
@@ -250,6 +256,10 @@ where F:Fn(&'static str,Value)->R,R:Future<Output=Result<Value,String>> {
                 continue;
             };
             if id < store.get().received {
+                continue;
+            }
+            if s.notices && notices::handle_update(bot, s, u).await? {
+                store.save(|st| st.received = id + 1)?;
                 continue;
             }
             let m = &u["message"];
