@@ -8,7 +8,7 @@ export const machineName = (host: Pick<FleetHost,'hostId'|'label'>): string => (
  'mac-mini-2012.lan':'Mac mini · 2012',
 } as Record<string,string>)[host.hostId] ?? host.label;
 
-export const machineStatus = (host: FleetHost): string => ({ready:'Доступна',offline:'Нет связи',unavailable:'Не отвечает',stale:'Нужна проверка'} as const)[host.state];
+export const machineStatus = (host: FleetHost): string => ({ready:'На связи',offline:'Нет связи',unavailable:'Не отвечает'} as Record<string,string>)[host.state] ?? 'Нужна проверка';
 
 export const machineReason = (host: FleetHost): string => {
  const missing=host.unavailableInstances?.length?` Не отвечают агенты: ${host.unavailableInstances.join(', ')}.`:'';
@@ -26,9 +26,5 @@ export const machineReason = (host: FleetHost): string => {
   host_offline:'Нет свежего подтверждения связи с этой машиной.',
   host_unavailable:'Подключение к этой машине сейчас не подтверждено.',
  };
- return (reasons[host.reason??'']??'Доступность агента пока не подтверждена. Кабинет проверяет связь автоматически.')+missing;
+ return (reasons[host.reason??'']??'Связь пока не подтверждена. Кабинет проверяет связь автоматически.')+missing;
 };
-
-export type MachineChatRow = {hostId:string;working:boolean};
-export const machineChatCounts = (rows:readonly MachineChatRow[]|null, hostId:string):{chats:number;working:number}|null => rows === null ? null : rows.reduce((count,row)=>row.hostId.toLowerCase()===hostId.toLowerCase()?{chats:count.chats+1,working:count.working+Number(row.working)}:count,{chats:0,working:0});
-export const sessionWhen = (value:string, now=Date.now()):string => { const timestamp=Date.parse(value); if(!Number.isFinite(timestamp)) return ''; const minutes=Math.max(0,Math.floor((now-timestamp)/60000)); if(minutes<1) return 'Только что'; if(minutes<60) return `${minutes} мин. назад`; const hours=Math.floor(minutes/60); if(hours<24) return `${hours} ч. назад`; const days=Math.floor(hours/24); return days<7 ? `${days} дн. назад` : new Date(timestamp).toLocaleDateString('ru-RU'); };

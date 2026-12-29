@@ -357,7 +357,6 @@ function App() {
   const consumeAdvancedSearchInitialQuery = React.useCallback(() => setAdvancedSearchQuery(undefined), []);
   const [showFleet, setShowFleet] = React.useState(() => readPage() === "machines");
   const [selectedCreationHostId,setSelectedCreationHostId] = React.useState<string>();
-  const [fleetCreationMode,setFleetCreationMode] = React.useState(false);
   const [showSessionSettings, setShowSessionSettings] = React.useState(false);
   const [showSessionSearch, setShowSessionSearch] = React.useState(false);
   const [sessionSearch, setSessionSearch] = React.useState(() => readSessionSearchPreferences(window.localStorage).query);
@@ -909,7 +908,7 @@ function App() {
   /** Единственный переход между разделами: меню, шторка «Ещё» и кнопка «Назад» браузера. */
   const goTo = (next: HerderPage) => {
     const open = screensOf(next);
-    setShowSearch(open.search); setShowFleet(open.fleet); setFleetCreationMode(false);
+    setShowSearch(open.search); setShowFleet(open.fleet);
     setShowJobs(open.jobs); setWorkSection(open.work); setShowStatistics(open.statistics); setShowQuota(open.quota);
     setShowProjects(open.settingsTab !== undefined); if (open.settingsTab) setSettingsTab(open.settingsTab);
     setAutomationSettings(open.automation);
@@ -1459,7 +1458,7 @@ function App() {
       activeHost={remoteSelection?.hostId ?? draftHost} isSessionOnAutopilot={isSessionOnAutopilot} onSelect={openListed} />}
     {showProjects && <SettingsScreen onOpenAutomationSettings={(section) => { setShowProjects(false); setAutomationSettings(section); }} tab={settingsTab} onTabChange={setSettingsTab} onOpenLaunchSettings={() => { setShowProjects(false); setAutomationSettings("launch-policy"); }} />}
 {showSearch && <PageFrame section="search"><RagSearchView initialQuery={advancedSearchQuery} onInitialQueryApplied={consumeAdvancedSearchInitialQuery} onOpenSession={(harness, id) => { setShowSearch(false); setShowFleet(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); selectSession(`${harness}:${id}`); setMobileView("chat"); }} /></PageFrame>}
-    {showFleet && <PageFrame section={fleetCreationMode ? undefined : "machines"} label="Машины флота"><FleetCabinet creationMode={fleetCreationMode} defaultHostId={selectedCreationHostId} onSelectedHostChange={setSelectedCreationHostId} activityRows={activity.snapshot.confirmed} /></PageFrame>}
+    {showFleet && <PageFrame section="machines"><FleetCabinet defaultHostId={selectedCreationHostId} onSelectedHostChange={setSelectedCreationHostId} onNewChat={openCreateSession} onOpenChat={(chat) => { goTo("chat"); selectSession(`${chat.harness}:${chat.nativeSessionId}`, chat.hostId); }} activityRows={activity.snapshot.confirmed} /></PageFrame>}
     {remoteSelection&&directory.hosts.find(h=>h.hostId===remoteSelection.hostId)&&<RemoteSessionView key={JSON.stringify(remoteSelection)+cacheEpoch} groupWork={groupThinkingTools} renderMessage={(message,elapsedMs)=>!hasVisibleMessage(message,showReasoning,showTools)?null:serviceNoteLabel(message)?<ServiceNote label={serviceNoteLabel(message)!} message={message}/>:<CollapsibleMessage elapsedMs={elapsedMs} message={message} showReasoning={showReasoning} showTools={showTools} jsonRendering={jsonRendering} collapseLongMessages={collapseLongMessages} groupThinkingTools={groupThinkingTools}/>} address={remoteSelection} host={directory.hosts.find(h=>h.hostId===remoteSelection.hostId)!} scope={directory.scope} cache={viewCache} onClose={()=>{setRemoteSelection(undefined);setMobileView("sessions");}}/>}
     {workSection && <PageFrame section={workSection}>{workSection === "workflows" ? <WorkflowScreen /> : workSection === "logs" ? <LogsConsole /> : workSection === "questions" ? <HumanQuestionInbox request={api} /> : <ProgressScreen />}</PageFrame>}
     {showJobs && <PageFrame section="jobs"><JobsView jobs={jobs} loading={jobsLoading} error={jobsError} cancelWarnings={cancelWarnings} cancellingJobIds={cancellingJobIds} onRefresh={() => void loadJobs()} onCancel={(jobId) => void cancelJob(jobId)} /></PageFrame>}
@@ -1514,7 +1513,7 @@ function App() {
         cachedDetails, details, activeKey, activeSession, sending, activeOutbox, scopedOutbox,
         creation, sessionActivity, runningSince, cancellingOutbox, messageDispatcherRef, harnessAdapters, steerOutboxEntry,
         deleteOutboxEntry, editOutboxEntry, retryOutboxEntry, queueEdit, cancelQueueEdit, queueEditError, createNewSession,
-        submitComposerGoal, isResumeMode, runAction, sendMessage, directory, setFleetCreationMode, setShowFleet,
+        submitComposerGoal, isResumeMode, runAction, sendMessage, directory, setShowFleet,
         supportsImages, readOnlySession, imageInputRef, setAttachmentMenuOpen, uploadImages, supportsFiles, fileInputRef,
         attachmentMenuOpen, imageUploading, nativeGoalAllowed, openNativeGoal, attachmentControlRef, openCreateSession, effectiveDeliveryMode,
         deliveryMenuOpen, setDeliveryMenuOpen, deliveryModeChoice, composerImages, imageError, setComposerImages, archivedSession,

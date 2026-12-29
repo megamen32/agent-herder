@@ -545,7 +545,7 @@ type ComposerStackData = {
   createNewSession: () => Promise<void>; submitComposerGoal: (mode?: DeliveryMode) => boolean; isResumeMode: boolean;
   runAction: (action: "resume" | "stop" | "recover") => Promise<void>; sendMessage: (mode?: DeliveryMode) => Promise<void>;
   directory: {hosts: readonly {hostId: string; label: string}[]; localHostId: string};
-  setFleetCreationMode: React.Dispatch<React.SetStateAction<boolean>>; setShowFleet: React.Dispatch<React.SetStateAction<boolean>>;
+  setShowFleet: React.Dispatch<React.SetStateAction<boolean>>;
   supportsImages: boolean; readOnlySession: boolean; imageInputRef: React.RefObject<HTMLInputElement | null>;
   setAttachmentMenuOpen: React.Dispatch<React.SetStateAction<boolean>>; uploadImages: (files: FileList | null, kind?: "image" | "file") => Promise<void>;
   supportsFiles: boolean; fileInputRef: React.RefObject<HTMLInputElement | null>; attachmentMenuOpen: boolean; imageUploading: boolean;

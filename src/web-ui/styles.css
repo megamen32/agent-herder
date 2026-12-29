@@ -565,10 +565,6 @@ details.activity-group .message-activity-rows { padding: 4px 10px; }
 }
 
 /* Fleet cabinet overlays the local conversation without replacing its delivery state. */
-.fleet-overlay { position: fixed; inset: 0; z-index: 90; background: rgba(0, 0, 0, .55); padding: 20px; display: grid; place-items: center; }
-.fleet-overlay-panel { width: min(1100px, 100%); max-height: calc(100dvh - 40px); overflow: auto; background: var(--background, #171717); color: inherit; border: 1px solid var(--border, #444); border-radius: 14px; padding: 18px; }
-.fleet-overlay-close { float: right; position: sticky; top: 0; z-index: 1; }
-@media (max-width: 600px) { .fleet-overlay { padding: 8px; } .fleet-overlay-panel { max-height: calc(100dvh - 16px); padding: 12px; } }
 .remote-session-pane { grid-column: 3 / -1; overflow: auto; min-width: 0; padding: 24px; }
 .remote-session-pane pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .remote-session-pane article { margin: 20px 0; }
