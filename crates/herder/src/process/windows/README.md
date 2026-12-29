@@ -42,6 +42,21 @@ execution or job absent.
 
 ## Stage B: supervised scope and crash proof
 
+The independent `job.rs` primitive now exercises creation into an unnamed
+Job Object using creation-time JOB_LIST with a suspended primary thread.
+It confirms membership through the two retained native handles before
+resume, verifies kill-on-close and no breakaway limits, never exports or
+reopens a job handle, consumes one launch attempt and reads native accounting.
+Tests exercise owned child and grandchild, a separate unaffected child,
+breakaway rejection, kill-on-close, no second launch after success/failure,
+ABI layout and UTF-16 argv quoting. This proves only the live handle primitive
+when native tests pass. It does not authenticate persistent scope across
+restarts, create a private named-job DACL, establish kernel boot generation,
+or claim recovery if the launcher dies during CreateProcess.
+
+    rustc --edition 2024 --test crates/herder/src/process/windows/job.rs -o job-tests.exe
+    .\job-tests.exe
+
 Target Windows 10/11 x64 first. Use native named Job Objects with no
 breakaway. The owning supervisor must retain exact job handles and a
 private unique name, reject an already-existing job rather than adopt it,
