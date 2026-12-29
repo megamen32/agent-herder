@@ -230,6 +230,18 @@ pub fn report(facts: &Facts, ask: &Ask, limit: Option<&Limit>, price: impl Fn(&s
     out
 }
 
+/// The part of a report that answers "what ran on it" at a glance.
+pub fn brief(report: &Value) -> Value {
+    const TOP: usize = 10;
+    let top = |key: &str| report[key].as_array().into_iter().flatten().take(TOP).cloned().collect::<Vec<_>>();
+    let mut out = report.clone();
+    for key in ["projects", "sessions", "refused"] {
+        out[key] = json!(top(key));
+    }
+    out["projectsTotal"] = json!(report["projects"].as_array().map_or(0, Vec::len));
+    out
+}
+
 fn drop_percent(value: &mut Value) {
     match value {
         Value::Object(map) => {

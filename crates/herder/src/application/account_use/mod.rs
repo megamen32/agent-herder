@@ -1,6 +1,7 @@
 //! What ran on one subscription account: projects, sessions, models, how the
 //! work was started and its share of the week. Answers `discover_model_quotas`
-//! when it is asked for an `account`.
+//! when it is asked for an `account`, and in brief for every named account
+//! (`accountUse`) when it is not.
 //!
 //! Pure core: `ask` (names and periods), `link` (which session sent which
 //! request of the proxy), `report` (sums). Thin edge: `read` (the request rows
@@ -13,7 +14,7 @@ mod link;
 mod read;
 mod report;
 
-pub use read::{Places, answer, answer_at};
+pub use read::{Places, answer, answer_at, week, week_at};
 
 /// One request a harness on this machine recorded.
 #[derive(Clone, Debug, Default, PartialEq)]

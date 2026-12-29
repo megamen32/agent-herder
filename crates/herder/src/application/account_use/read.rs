@@ -10,6 +10,8 @@ use std::{
     collections::BTreeSet,
     fs,
     path::PathBuf,
+    sync::Mutex,
+    time::{Duration, Instant},
 };
 
 const WEEK_MS: i64 = 604_800_000;
@@ -23,22 +25,55 @@ pub struct Places {
     pub opencode: PathBuf,
 }
 
-/// The answer from this user's own records.
-pub fn answer(account: &str, since: Option<&str>) -> Value {
-    let (Some(home), Some(store)) = (std::env::home_dir(), ChannelStore::from_env()) else {
-        return failed("records_unavailable", json!({}));
-    };
+/// This user's own records.
+fn places() -> Option<Places> {
+    let (home, store) = (std::env::home_dir()?, ChannelStore::from_env()?);
     let state = store.root().parent().unwrap_or(store.root());
-    let places = Places {
+    Some(Places {
         history: limit_history::path(state),
         prices: store.root().join("worker-prices.json"),
         opencode: std::env::var_os("OPENCODE_DB_PATH")
             .filter(|p| !p.is_empty())
             .map_or_else(|| home.join(".local/share/opencode/opencode.db"), PathBuf::from),
         home,
+    })
+}
+
+/// The answer from this user's own records.
+pub fn answer(account: &str, since: Option<&str>) -> Value {
+    let Some(places) = places() else {
+        return failed("records_unavailable", json!({}));
     };
     let now = chrono::Utc::now();
     answer_at(&places, account, since, now.timestamp_millis(), zone(now.timestamp()))
+}
+
+/// What ran on every named account this week, in brief: for clients that keep
+/// an old tool list and cannot pass `account`. Read at most every 5 minutes.
+pub fn week() -> Value {
+    static LAST: Mutex<Option<(Instant, Value)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, value)) = last.as_ref()
+        && at.elapsed() < Duration::from_secs(300)
+    {
+        return value.clone();
+    }
+    let value = places().map_or(Value::Null, |p| week_at(&p, chrono::Utc::now().timestamp_millis()));
+    *last = Some((Instant::now(), value.clone()));
+    value
+}
+
+/// `null` when no account has a name or nothing is recorded.
+pub fn week_at(places: &Places, now_ms: i64) -> Value {
+    let names = limit_history::names_in(&places.history);
+    let rows: serde_json::Map<_, _> = names
+        .into_iter()
+        .map(|(name, _)| {
+            let brief = report::brief(&answer_at(places, &name, None, now_ms, 0));
+            (name, brief)
+        })
+        .collect();
+    if rows.is_empty() { Value::Null } else { Value::Object(rows) }
 }
 
 /// Seconds the time zone of this machine is ahead of UTC; 0 when unknown.

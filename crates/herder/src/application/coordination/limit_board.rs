@@ -1,9 +1,9 @@
 //! Every subscription for the page «Лимиты»: names a person understands, one
 //! bar per window with the mark of time passed, and one line on top. Pure:
 //! the plan readings, the cached limits and `now` are arguments.
-use crate::domain::limit_period::{AHEAD_POINTS, mark, period_genitive, window_length};
+use crate::domain::limit_period::{AHEAD_POINTS, mark, period_genitive, same_week, window_length, WEEK_SECONDS};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 fn title(provider: &str) -> Option<&'static str> {
     Some(match provider {
@@ -38,22 +38,44 @@ fn label(kind: &str, length: Option<u64>) -> String {
     }
 }
 
-/// Owner's aliases and known plan names per account, from the cached limits:
-/// a key `alias/model` lists the accounts that alias reaches.
-fn names(limits: &Value) -> (BTreeMap<String, BTreeSet<String>>, BTreeMap<String, String>) {
-    let (mut aliases, mut plans) = (BTreeMap::<String, BTreeSet<String>>::new(), BTreeMap::new());
-    for (key, limit) in limits.as_object().into_iter().flatten() {
-        let alias = key.split_once('/').map(|(a, _)| a).filter(|a| !a.is_empty());
-        for (id, account) in limit["accounts"].as_object().into_iter().flatten() {
-            if let Some(alias) = alias {
-                aliases.entry(id.clone()).or_default().insert(alias.to_owned());
-            }
-            if let Some(name) = account["name"].as_str() {
-                plans.insert(id.clone(), name.to_owned());
-            }
+/// Known plan names per account, from the cached limits.
+fn plan_names(limits: &Value) -> BTreeMap<String, String> {
+    limits
+        .as_object()
+        .into_iter()
+        .flat_map(|limits| limits.values())
+        .filter_map(|limit| limit["accounts"].as_object())
+        .flatten()
+        .filter_map(|(id, account)| Some((id.clone(), account["name"].as_str()?.to_owned())))
+        .collect()
+}
+
+/// How long a reading stands in for looks that fail.
+const LAST_KNOWN_MS: i64 = 3_600_000;
+
+fn measured(row: &Value) -> bool {
+    row["windows"].as_array().is_some_and(|w| !w.is_empty())
+}
+
+/// A provider that did not answer this time shows what it said last, until
+/// that is an hour old or its period has ended.
+pub fn with_last_known(mut plans: Value, old: &Value, now: i64) -> Value {
+    for plan in plans.as_array_mut().into_iter().flatten() {
+        let rows = plan["accounts"].as_array().into_iter().flatten();
+        if measured(plan) || rows.clone().any(measured) {
+            continue;
+        }
+        let last = old.as_array().into_iter().flatten().find(|o| {
+            o["provider"] == plan["provider"]
+                && measured(o)
+                && o["observed_ms"].as_i64().is_some_and(|at| now * 1000 - at < LAST_KNOWN_MS)
+                && o["windows"].as_array().into_iter().flatten().all(|w| w["reset_at"].as_i64().is_none_or(|r| r > now))
+        });
+        if let Some(last) = last {
+            *plan = last.clone();
         }
     }
-    (aliases, plans)
+    plans
 }
 
 fn windows(row: &Value, now: i64) -> Vec<Value> {
@@ -101,14 +123,14 @@ pub fn subscriptions(
     plans: &Value,
     limits: &Value,
     account_plans: &BTreeMap<String, String>,
+    names: &[(String, i64)],
     now: i64,
 ) -> Vec<Value> {
-    let (aliases, known) = names(limits);
+    let known = plan_names(limits);
     let mut out = Vec::new();
     for plan in plans.as_array().into_iter().flatten() {
         let provider = plan["provider"].as_str().unwrap_or_default();
         let Some(title) = title(provider) else { continue };
-        let measured = |row: &Value| row["windows"].as_array().is_some_and(|w| !w.is_empty());
         let rows = plan["accounts"]
             .as_array()
             .filter(|rows| !rows.is_empty() && (!measured(plan) || rows.iter().any(measured)))
@@ -126,7 +148,9 @@ pub fn subscriptions(
             if bars.is_empty() && name.is_none() && closed(row) {
                 continue;
             }
-            let account = aliases.get(id).map(|a| a.iter().cloned().collect::<Vec<_>>().join(", "));
+            // Only GPT accounts are told apart by the moment their week ends.
+            let week = bars.iter().find(|b| b["periodSeconds"] == WEEK_SECONDS).and_then(|b| b["resetAt"].as_i64());
+            let account = week.filter(|_| title == "ChatGPT").and_then(|reset| same_week(reset, names.iter().map(|(n, end)| (n.as_str(), *end))));
             out.push(json!({"id":format!("{provider}-{}", out.len() + 1),"title":title,
                 "account":account,"plan":name,"known":!bars.is_empty(),"windows":bars}));
         }
@@ -176,8 +200,8 @@ pub fn headline(subs: &[Value]) -> String {
 }
 
 /// The answer of the page: every subscription and the line on top.
-pub fn board(plans: &Value, limits: &Value, account_plans: &BTreeMap<String, String>, now: i64) -> Value {
-    let subs = subscriptions(plans, limits, account_plans, now);
+pub fn board(plans: &Value, limits: &Value, account_plans: &BTreeMap<String, String>, names: &[(String, i64)], now: i64) -> Value {
+    let subs = subscriptions(plans, limits, account_plans, names, now);
     json!({"headline":headline(&subs),"subscriptions":subs})
 }
 

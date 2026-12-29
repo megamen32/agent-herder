@@ -108,7 +108,11 @@ async fn subscriptions(State(store): State<Store>) -> Answer {
     let (models, _) = file::read(&store);
     let snapshot = worker_limits::snapshot(store.root(), &models).await;
     let now = unix_now();
-    let mut board = limit_board::board(&snapshot["plans"], &snapshot["limits"], &models.account_plans, now);
+    let state = store.root().parent().unwrap_or(store.root()).to_owned();
+    let names = tokio::task::spawn_blocking(move || herder::application::limit_history::account_names(&state))
+        .await
+        .unwrap_or_default();
+    let mut board = limit_board::board(&snapshot["plans"], &snapshot["limits"], &models.account_plans, &names, now);
     board["checkedAt"] = snapshot["checkedAt"].clone();
     Ok(Json(board))
 }
