@@ -138,9 +138,10 @@ the current full-port RED, not a runner failure or successful Windows build.
 The standalone private-leaf and Job Object prerequisites are tested on the
 same intentional branch on later pushes; they are not yet wired into the
 cabinet, so repeating the known full compile for each isolated prerequisite
-adds no evidence. The full compile remains a strict explicit/manual gate
-when the branch is ready for core integration; no release or publish is
-enabled and the existing full compile failure is not waived.
+adds no evidence. The full compile remains a strict gate on intentional changes to actual core
+source or an explicit manual run. Isolated witness-only changes do not repeat
+it. No release or publish is enabled and the existing full compile failure
+is not waived.
 
 ### Shared handle-relative private filesystem prerequisite
 
@@ -190,7 +191,7 @@ standalone identity, private leaf and Job Object witness steps. That does not
 change the full-cabinet RED. The shared relative directory/file primitive
 extends the original leaf step in the same runner. The next aggregate also
 adds separate witness steps for the portable delivery lock, native no-replace
-publication, native file snapshot and pure display excerpt. Browser/RAG
+publication, native file snapshot, pure display excerpt and Win32 throttle marker. Browser/RAG
 authority gates are compiled/tested with the future whole-crate port, not
 claimed proven by these isolated witnesses. No release artifact is produced.
 
