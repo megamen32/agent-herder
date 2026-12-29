@@ -1,7 +1,7 @@
 # 00605b7e… is the text of #1661 as it was saved on server-100 by hand, with one comment line on top.
 # A changed workflow file needs its new line here: sha256sum < crates/herder/workflows/NAME.ts
 6b9e019551c9071639df27650ba89534e63b62efa9ff5bda7f3d0a8b5b76de39 bezbrowser-inbox
-09e9d9e81d2bb6cf42586c1a4cca8f02f644d4a6e1192df8cdb2704ade3d194e bezbrowser-chat
+a84e45eb9c5b9453a945a1e420b2bffecb34d49e6b0a33090afdfac3543b7b0b bezbrowser-chat
 8c92c8f1d6bc72d864be9dff1d7554f3264a312ee0abc36339a1230090c0b9f2 ci-repair
 cef46b96d0151084c220af5214df5b97a6ea28669e1a9b1f0f51d06addc1bcd8 ci-repair
 03f2c01840478f214d4ef4b3dbd2fc6092e555c879f91aee1dce2c74aba50bec daily-check

@@ -15,6 +15,7 @@ type Seat = { session: string; account: string; had?: string } | null;
 const herderTarget = "mcp:shell:server-100:agent-herder";
 // The Mac M1 (through server-100: herder has no right to call the Mac itself) and server-100.
 const HOME = ["mcp:shell:server-100:bezbrowser-m1-direct", "mcp:shell:server-100:bezbrowser"];
+const LISTEN = 8000; // ms on each machine in turn
 const minute = 60000, OLD = 30 * minute, TEXT = 7000, CONTROLS = 90;
 const DOES = ["click", "type", "press", "select", "open", "back", "scroll", "read"];
 const KEYS = ["Enter", "Escape", "Tab", "ArrowDown", "ArrowUp", "PageDown", "PageUp", "Backspace"];
@@ -114,9 +115,9 @@ async function keyed(name: string, args: { request_key: string; [more: string]: 
   catch (error) { if (left === 1) throw error; await sleep(3000); }
 }
 
-// Answers when somebody has written in any browser of the machine, or with nothing after 20 seconds; no polling there.
-async function written(target: string): Promise<Found[]> {
-  return (await tool(target, "browser_chat", { action: "wait", waitMs: 20000 })).requests.map((r: Row) => ({ ...r, target }));
+// Answers when somebody has written in any browser of the machine, or with nothing after waitMs; no polling there.
+async function written(target: string, waitMs: number): Promise<Found[]> {
+  return (await tool(target, "browser_chat", { action: "wait", waitMs })).requests.map((r: Row) => ({ ...r, target }));
 }
 
 async function look(f: Found, skip: number): Promise<Page | null> {
@@ -234,20 +235,24 @@ export function utf8(chunks: string): string {
 // Pure: one run listens to the end of its ten minutes; the next one starts then. A little overlap leaves no gap.
 export const listenUntil = (at: number) => (Math.floor(at / (10 * minute)) + 1) * 10 * minute + 10000;
 
+// One loop for all machines, because a run does its calls one after another: a long wait would hold up the answers.
 export default async function main(args: Args = {}) {
   const from = await now(), until = args.listenMs === undefined ? listenUntil(from) : from + args.listenMs;
-  // Each machine on its own: one that is off does not slow the other. New messages are heard while others are answered.
-  return (await Promise.all((args.browsers ?? HOME).map(async target => {
-    const seen = new Set<string>(), served: Promise<unknown>[] = [];
-    while (await now() < until) {
-      const found = await written(target).catch(() => null);
-      for (const f of found ?? []) if (!seen.has(f.messageId)) {
+  const seen = new Set<string>(), served: Promise<unknown>[] = [], restUntil: Record<string, number> = {};
+  let busy = 0;
+  for (let at = from; at < until; at = await now()) {
+    const awake = (args.browsers ?? HOME).filter(target => (restUntil[target] ?? 0) <= at);
+    for (const target of awake) {
+      let found: Found[] = [];
+      // A machine that is off is asked again in a minute.
+      try { found = await written(target, busy ? 0 : LISTEN); } catch { restUntil[target] = at + minute; }
+      for (const f of found) if (!seen.has(f.messageId)) {
         seen.add(f.messageId);
-        served.push(serve(f, args).catch(error => why(error)));
+        busy++;
+        served.push(serve(f, args).catch(error => why(error)).then(done => { busy--; return done; }));
       }
-      // A message counts as pending until its claim; a machine that is off is asked again in half a minute.
-      if (!found) await sleep(30000); else if (found.length) await sleep(2000);
     }
-    return Promise.all(served);
-  }))).flat();
+    if (busy || !awake.length) await sleep(6000);
+  }
+  return Promise.all(served);
 }
