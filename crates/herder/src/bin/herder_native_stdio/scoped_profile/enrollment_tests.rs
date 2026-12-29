@@ -201,6 +201,21 @@ use std::collections::BTreeMap;
         assert!(validate_existing_sessions(&profile).is_ok());
     }
     #[test]
+    fn fast_agent_uses_the_native_runner_with_an_explicit_home() {
+        let mut profile = owner();
+        profile.kind = "fast-agent".into();
+        profile.ahap_script = None;
+        profile.ahap_env = BTreeMap::from([
+            ("FAST_AGENT_HOME".into(), "/h/fast".into()),
+            ("FAST_AGENT_BIN".into(), "/h/bin/fast-agent".into()),
+        ]);
+        assert!(profile.has_ahap_runner() && !profile.is_extra_harness());
+        assert!(super::launch::validate_adapter_env(&profile).is_ok());
+        profile.ahap_env.insert("FAST_AGENT_HOME".into(), "relative".into());
+        assert!(super::launch::validate_adapter_env(&profile).is_err());
+    }
+
+    #[test]
     fn claude_runs_on_the_shipped_runner_with_its_documented_env() {
         let mut profile = owner();
         profile.kind = "claude".into();

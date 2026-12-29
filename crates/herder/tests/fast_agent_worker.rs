@@ -1,0 +1,194 @@
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::{Command, Stdio},
+    time::Duration,
+};
+fn runner(root: &Path) -> impl FnMut(&str, Value) -> Value + use<> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
+        .env_clear()
+        .env("HOME", root)
+        .args([
+            "--harness",
+            "fast-agent",
+            "--node",
+            "local",
+            "--instance",
+            "fast-agent-local",
+        ])
+        .env("FAST_AGENT_HOME", root)
+        .env("FAST_AGENT_BIN", root.join("fast-agent"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut rpc = move |method: &str, params: Value| {
+        writeln!(
+            child.stdin.as_mut().unwrap(),
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})
+        )
+        .unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert!(v.get("result").is_some(), "{v}");
+        v["result"].clone()
+    };
+    let init = rpc(
+        "initialize",
+        json!({"harness":"fast-agent","ahapVersion":"0.1"}),
+    );
+    assert_eq!(init["capabilities"]["modelAtCreate"], true);
+    rpc("init", json!({}));
+    rpc
+}
+
+#[test]
+fn durable_fast_agent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let cli = root.join("fast-agent");
+    fs::write(&cli,r#"#!/usr/bin/python3
+import sys,json,pathlib,time,os,signal
+args=sys.argv
+def arg(k): return args[args.index(k)+1]
+assert args[1]=='go' and '-x' in args and '--quiet' in args
+home=pathlib.Path(arg('--home'))
+assert pathlib.Path(arg('--workspace'))==home
+p=pathlib.Path(arg('--prompt-file'))
+assert p.stat().st_mode & 0o077 == 0
+msg=json.loads(p.read_text())['messages'][0]['content']['text']
+with open('calls','a') as f: print(msg[:8],file=f)
+if msg in ('firstcut','latercut'):
+ assert ('--resume' in args)==(msg=='latercut')
+ if msg=='latercut': assert arg('--resume')=='native-one'
+ for _ in range(500):
+  if json.loads((p.parent/'session').read_text()).get('process'): break
+  time.sleep(.01)
+ else: sys.exit('missing process')
+ parent=os.getppid();assert parent>1
+ os.kill(parent,signal.SIGKILL)
+ (home/msg).touch()
+ for _ in range(500):
+  if (home/(msg+'.exit')).exists(): break
+  time.sleep(.01)
+ sys.exit(1)
+if msg=='signaled': os.kill(os.getpid(),signal.SIGTERM);time.sleep(5)
+if msg in ('one','two'):
+ assert '--resume' not in args
+ sid='native-'+msg
+ while not (home/'release').exists(): time.sleep(.01)
+else:
+ sid=arg('--resume')
+ assert sid==('native-two' if msg=='second' else 'native-one')
+if msg=='limit': sys.exit('429 rate limit exceeded')
+if msg=='crash': sys.exit('api_key=sk-private\nworker crashed')
+if msg=='empty': sys.exit(0)
+if msg=='mismatch': sid='native-two'
+if msg=='hold': time.sleep(30)
+if msg.startswith('-'): assert msg=='-'+('x'*150000)+'\n---ASSISTANT'
+d=home/'sessions'/sid;d.mkdir(parents=True,exist_ok=True)
+(d/'session.json').write_text(json.dumps(dict(session_id=sid)))
+t=pathlib.Path(arg('--trajectory-output'));assert not t.exists()
+t.write_text(json.dumps(dict(session_id=sid,final_metrics=dict(total_prompt_tokens=10,total_cached_tokens=3,total_completion_tokens=2))))
+print('ok')
+"#).unwrap();
+    fs::set_permissions(cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut rpc = runner(root);
+    let create = json!({"options":{"cwd":root,"name":"test","model":"responses.gpt-6.3-astra?reasoning=low"}});
+    let a = rpc("createSession", create.clone())["id"].clone();
+    let b = rpc("createSession", create.clone())["id"].clone();
+    let cut = rpc("createSession", create)["id"].clone();
+    let send = |id: &Value, msg: &str| json!({"id":id,"options":{"inputId":&msg[..msg.len().min(8)],"message":msg}});
+    let receipt = rpc("sendMessage", send(&a, "one"));
+    assert_eq!(receipt["ok"], true);
+    assert_eq!(rpc("sendMessage", send(&b, "two"))["ok"], true);
+    drop(rpc);
+    let mut rpc = runner(root);
+    assert_eq!(rpc("sendMessage", send(&a, "one")), receipt);
+    fs::write(root.join("release"), "").unwrap();
+    let long = format!("-{}\n---ASSISTANT", "x".repeat(150000));
+    for (id, msg, status) in [
+        (&a, "", "idle"),
+        (&b, "", "idle"),
+        (&b, "second", "idle"),
+        (&cut, "firstcut", "failed"),
+        (&a, "latercut", "idle"),
+        (&a, "signaled", "idle"),
+        (&a, long.as_str(), "idle"),
+        (&a, "limit", "failed"),
+        (&a, "crash", "failed"),
+        (&a, "empty", "failed"),
+        (&a, "mismatch", "unknown"),
+        (&a, "hold", "stopped"),
+    ] {
+        let key = json!({"id":id});
+        if !msg.is_empty() {
+            assert_eq!(rpc("sendMessage", send(id, msg))["ok"], true);
+        }
+        if msg == "hold" {
+            rpc("stopSession", key.clone());
+        }
+        if msg.ends_with("cut") {
+            for _ in 0..500 {
+                if root.join(msg).exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(root.join(msg).exists());
+            assert_eq!(rpc("getSession", key.clone())["status"], "running");
+            fs::write(root.join(format!("{msg}.exit")), "").unwrap();
+        }
+        let mut row = Value::Null;
+        for _ in 0..500 {
+            row = rpc("getSession", key.clone());
+            if row["status"] != "running" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(row["status"], status, "{row}");
+        if msg == "firstcut" {
+            assert!(row["failure"].as_str().unwrap().contains("native session"));
+        }
+        if msg == "mismatch" {
+            assert_ne!(rpc("sendMessage", send(id, msg))["admitted"], true);
+        }
+        if msg == "limit" {
+            assert!(row.to_string().contains("quota exhausted"));
+        }
+        if msg == "crash" {
+            assert!(row.to_string().contains("worker crashed"));
+            assert!(!row.to_string().contains("sk-private"));
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("calls"))
+            .unwrap()
+            .lines()
+            .filter(|s| *s == "one")
+            .count(),
+        1
+    );
+    let calls = fs::read_to_string(root.join("calls")).unwrap();
+    for (prompt, count) in [("firstcut", 1), ("latercut", 1), ("signaled", 1), ("Your tur", 2)] {
+        assert_eq!(
+            calls.lines().filter(|line| *line == prompt).count(),
+            count,
+            "{calls}"
+        );
+    }
+    let usage = fs::read_to_string(
+        root.join("herder-workers")
+            .join(a.as_str().unwrap())
+            .join("usage.jsonl"),
+    )
+    .unwrap();
+    assert!(usage.contains("\"cacheReadInputTokens\":3"));
+}

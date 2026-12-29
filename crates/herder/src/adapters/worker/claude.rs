@@ -1,7 +1,6 @@
 use super::*;
 use std::{
     io::{BufRead, BufReader},
-    os::unix::process::ExitStatusExt,
     time::Duration,
 };
 
@@ -73,48 +72,21 @@ fn publish(line: &str) -> io::Result<()> {
     Ok(())
 }
 
-#[derive(Default, Debug, PartialEq)]
-enum Outcome {
-    #[default]
-    Unknown,
-    Answer(String),
-    Quota(Option<i64>),
-    Stopped,
-    /// The CLI was killed from outside, as a herder restart does: the turn stays running and is resumed.
-    Cut,
-}
-
-/// Pure: what a finished CLI means. `signal` is the one that ended it, `code` its own exit code; a CLI that handles
-/// SIGTERM exits with 128 + signal instead.
-fn ended(result: Outcome, code: Option<i32>, signal: Option<i32>) -> Outcome {
-    let killed = signal.is_some()
-        || code.is_some_and(|code| {
-            [libc::SIGHUP, libc::SIGINT, libc::SIGKILL, libc::SIGTERM].contains(&(code - 128))
-        });
-    match result {
-        Outcome::Unknown if killed => Outcome::Cut,
-        Outcome::Answer(_) if code != Some(0) && !killed => Outcome::Unknown,
-        result => result,
+const MODE: &str = "CLAUDE_WORKER_PERMISSION_MODE";
+pub(in crate::adapters) fn serve() -> io::Result<()> {
+    let mode = env::var(MODE).map_err(|_| io::ErrorKind::InvalidInput)?;
+    if !matches!(mode.as_str(), "dontAsk" | "acceptEdits") {
+        return Err(io::ErrorKind::InvalidInput.into());
     }
+    super::serve(Driver {
+        harness: "claude",
+        home: "CLAUDE_CONFIG_DIR",
+        default_model: "sonnet",
+        punctuation: b"._-:",
+        resume_error: |_| None,
+        execute,
+    })
 }
-
-#[test]
-fn a_killed_cli_is_cut_and_a_crashed_one_unknown() {
-    let answer = || Outcome::Answer("ok".into());
-    for (result, code, signal, expected) in [
-        (answer(), Some(0), None, answer()),
-        (answer(), Some(1), None, Outcome::Unknown),
-        (answer(), None, Some(15), answer()),
-        (Outcome::Unknown, Some(0), None, Outcome::Unknown),
-        (Outcome::Unknown, Some(2), None, Outcome::Unknown),
-        (Outcome::Unknown, Some(143), None, Outcome::Cut),
-        (Outcome::Unknown, None, Some(9), Outcome::Cut),
-        (Outcome::Quota(None), Some(143), None, Outcome::Quota(None)),
-    ] {
-        assert_eq!(ended(result, code, signal), expected);
-    }
-}
-
 fn event(previous: Outcome, v: &Value, id: &str) -> Outcome {
     if v["session_id"].as_str().is_some_and(|s| s != id) || matches!(previous, Outcome::Quota(_)) {
         return previous;
@@ -132,14 +104,11 @@ fn event(previous: Outcome, v: &Value, id: &str) -> Outcome {
     }
 }
 
-fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
+fn execute(dir: &Path, row: &mut Value, stop: &Path) -> io::Result<Outcome> {
     let info = &row["info"];
     let id = info["id"].as_str().unwrap();
     let messages = row["messages"].as_array().unwrap();
-    let stop = dir.join(format!("stop-{}", row["turn"].as_str().unwrap()));
-    if stop.exists() {
-        return Ok(Outcome::Stopped);
-    }
+    let mode = env::var(MODE).map_err(|_| io::ErrorKind::InvalidInput)?;
     let mut command = Command::new(env::var_os("CLAUDE_BIN").unwrap_or_else(|| "claude".into()));
     crate::child_env::strip_owner_credentials(&mut command);
     for key in [
@@ -164,7 +133,7 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
             "--model",
             info["model"].as_str().unwrap(),
             "--permission-mode",
-            mode,
+            &mode,
             if messages.len() == 1 && row["resumed"] != true {
                 "--session-id"
             } else {
@@ -185,14 +154,7 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    // Record the CLI before giving it work: the helper can die first.
-    let mut running = row.clone();
-    running["process"] = json!(crate::process::capture_process(child.id(), "local")?);
-    if let Err(error) = atomic(&dir.join("session"), &running) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error);
-    }
+    record_process(dir, row, &mut child)?;
     let stdout = child.stdout.take().unwrap();
     let session = id.to_owned();
     let usage = dir.join("usage.jsonl");
@@ -230,27 +192,16 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
         outcome
     });
     let mut input = child.stdin.take().unwrap();
-    let prompt = if row["resumed"] == true {
-        "Your turn was cut off by a Herder restart. Continue where you left off."
-    } else {
-        messages.last().unwrap()["text"].as_str().unwrap()
-    }
-    .to_owned();
+    let prompt = prompt(row).to_owned();
     thread::spawn(move || {
         let _ = input.write_all(prompt.as_bytes());
     });
-    while !stop.exists() && !crate::process::child_exited_without_reap(child.id())? {
-        thread::sleep(Duration::from_millis(50));
-    }
-    unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
-    }
-    let status = child.wait()?;
+    let status = supervise(child, stop)?;
     // A detached descendant may still hold the pipe after a crash.
     let deadline = std::time::Instant::now() + Duration::from_secs(1);
     while !reader.is_finished() && !stop.exists() {
         if std::time::Instant::now() >= deadline {
-            return Ok(ended(Outcome::Unknown, status.code(), status.signal()));
+            return Ok(ended(Outcome::Unknown, status));
         }
         thread::sleep(Duration::from_millis(20));
     }
@@ -258,47 +209,7 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
         return Ok(Outcome::Stopped);
     }
     let result = reader.join().unwrap_or_default();
-    Ok(ended(result, status.code(), status.signal()))
-}
-
-pub(super) fn run(dir: &Path, mode: &str) -> io::Result<()> {
-    let mut row = read(dir)?;
-    if row["info"]["status"] != "running" {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let outcome = execute(dir, &row, mode).unwrap_or_default();
-    if outcome == Outcome::Cut {
-        // The session on disk still says running and names the dead process: `reconcile` decides what follows.
-        return Ok(());
-    }
-    let at = now();
-    let status = match outcome {
-        Outcome::Answer(text) => {
-            let message = json!({"id":uuid()?,"sessionId":row["info"]["id"],"role":"assistant","text":text,"timestamp":at,"endTurn":true,"completionStatus":"finished_successfully"});
-            row["messages"].as_array_mut().unwrap().push(message);
-            row["info"]["event"] = json!("completed");
-            "idle"
-        }
-        Outcome::Unknown | Outcome::Quota(_) if row["resumed"] == true => "failed",
-        Outcome::Quota(reset) => {
-            row["info"]["failure"] =
-                json!(json!({"message":"quota exhausted","resetsAt":reset}).to_string());
-            "failed"
-        }
-        Outcome::Unknown => {
-            mark_unknown(&mut row);
-            "unknown"
-        }
-        Outcome::Stopped | Outcome::Cut => "stopped",
-    };
-    row["info"]["lastActivity"] = json!(at);
-    row["info"]["nativeLastTurn"]["status"] = json!(match status {
-        "idle" => "completed",
-        "stopped" => "interrupted",
-        other => other,
-    });
-    row["info"]["status"] = json!(status);
-    atomic(&dir.join("session"), &row)
+    Ok(ended(result, status))
 }
 
 #[test]
