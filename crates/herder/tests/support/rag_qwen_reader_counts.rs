@@ -89,7 +89,19 @@ impl Peers {
                     } else if line==format!("PUT /collections/{COLLECTION}/points?wait=true HTTP/1.1") {
                         for row in body["points"].as_array().unwrap(){
                             let id=row["id"].as_str().unwrap();
-                            assert!(points.insert(id.to_owned(),row.clone()).is_none(),"unchanged point was rewritten");
+                            if let Some(old)=points.insert(id.to_owned(),row.clone()) {
+                                assert_ne!(old,*row,"unchanged point was rewritten");
+                                assert_eq!(old["payload"]["message_id"],row["payload"]["message_id"]);
+                                assert_eq!(old["payload"]["owner_scope"],row["payload"]["owner_scope"]);
+                                assert_eq!(old["payload"]["source_scope"],row["payload"]["source_scope"]);
+                            }
+                            writes.fetch_add(1,Ordering::SeqCst);
+                        }
+                        json!({"status":"ok","result":{"status":"completed"}})
+                    } else if line==format!("POST /collections/{COLLECTION}/points/delete?wait=true HTTP/1.1") {
+                        assert!(body.get("filter").is_none(),"broad deletion forbidden");
+                        for id in body["points"].as_array().unwrap() {
+                            assert!(points.remove(id.as_str().unwrap()).is_some(),"unknown or duplicate deletion");
                             writes.fetch_add(1,Ordering::SeqCst);
                         }
                         json!({"status":"ok","result":{"status":"completed"}})
@@ -121,7 +133,10 @@ impl Peers {
         (self.requests.load(Ordering::SeqCst),self.embeds.load(Ordering::SeqCst),self.writes.load(Ordering::SeqCst))
     }
     fn run(&self,f:&Fixture,now_ms:i64)->Output{
-        f.cli().env("RAG_SYNTHETIC_READER_COUNTS","1")
+        self.run_source(f,&f.native_id,now_ms)
+    }
+    fn run_source(&self,f:&Fixture,native:&str,now_ms:i64)->Output{
+        f.cli_for(&f.profile,&f.harness,native).env("RAG_SYNTHETIC_READER_COUNTS","1")
             .env("RAG_SYNTHETIC_NOW_MS",now_ms.to_string())
             .env("AGENT_HERDER_QDRANT_URL",&self.qurl)
             .env("AGENT_HERDER_EMBEDDING_URL",&self.eurl)
@@ -153,9 +168,17 @@ fn checkpoint(f:&Fixture)->PathBuf{
     fs::read_dir(dir).unwrap().map(|entry|entry.unwrap().path())
         .find(|p|p.file_name().unwrap().to_string_lossy().ends_with(".checkpoint.json")).unwrap()
 }
-fn checkpoint_snapshot(f:&Fixture)->(Vec<u8>,(u64,u64,i64,i64,i64,i64)){
-    let path=checkpoint(f);let m=fs::metadata(&path).unwrap();
+type Snapshot=(Vec<u8>,(u64,u64,i64,i64,i64,i64));
+fn snapshot(path:&Path)->Snapshot{
+    let m=fs::metadata(path).unwrap();
     (fs::read(path).unwrap(),(m.ino(),m.len(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec()))
+}
+fn checkpoint_snapshot(f:&Fixture)->Snapshot{snapshot(&checkpoint(f))}
+fn checkpoint_set(f:&Fixture)->BTreeMap<PathBuf,Snapshot>{
+    fs::read_dir(f.home.join("rag-qwen1024-v1.checkpoints")).unwrap()
+        .map(|entry|entry.unwrap().path())
+        .filter(|p|p.file_name().unwrap().to_string_lossy().ends_with(".checkpoint.json"))
+        .map(|p|{let saved=snapshot(&p);(p,saved)}).collect()
 }
 fn now_ms()->i64{chrono::Utc::now().timestamp_millis()}
 const SETTLED_MS:i64=600_001;
@@ -218,5 +241,161 @@ fn codex_outer_reader_counts_first_unchanged_hot_append_and_old_checkpoint(){
     assert_eq!(child_json(&result)["eligible_sources"],0);
     assert_eq!(peers.stats(),after_append);
     assert_eq!(checkpoint_snapshot(&f),upgraded);
+    peers.finish();
+}
+
+
+// Both sessions share the same native database and owner. A database-wide
+// mtime/change counter would admit both after a single provider update.
+const OTHER_SQLITE:&str="synthetic-second-sqlite-session";
+fn register_other_sqlite(f:&Fixture) {
+    let opened=scoped_profile::open_owner(&f.profile).unwrap();
+    let principal=PrincipalId(PRINCIPAL.into());
+    let identity=ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal{id:principal.clone()}),None);
+    let instance=InstanceRef{node:NodeRef(NODE.into()),instance_id:INSTANCE.into()};
+    let grants=[Grant{
+        principal,resource:PrivateResource::Resource(format!("instance:{}",serde_json::to_string(&instance).unwrap())),
+        action:Action::Write,
+    }];
+    opened.authority.register_existing(&identity,&grants,
+        &Probe{instance,harness:f.harness.clone()},
+        RegistrationRequest{native_session_id:OTHER_SQLITE,workspace:None,
+            request_key:"synthetic-registration-other",now:"2026-01-01T00:00:00Z",
+            wait:std::time::Duration::ZERO}).unwrap();
+}
+
+#[test]
+fn sqlite_provider_revision_selects_only_changed_settled_session(){
+    let f=Fixture::new("opencode");
+    let mut db=rusqlite::Connection::open(&f.source).unwrap();
+    // Provider revisions are per session; parts may arrive slightly later.
+    // The old fixture's schema remains intact for legacy daily fallback tests.
+    let revision=now_ms()-86_400_000;
+    db.execute_batch("ALTER TABLE session ADD COLUMN time_updated INTEGER;        ALTER TABLE part ADD COLUMN time_updated INTEGER;        CREATE UNIQUE INDEX provider_session_id ON session(id);        CREATE INDEX provider_part_session_id ON part(session_id);").unwrap();
+    db.execute("UPDATE session SET time_updated=?1 WHERE id=?2",rusqlite::params![revision,NATIVE]).unwrap();
+    db.execute("UPDATE part SET time_updated=?1 WHERE session_id=?2",rusqlite::params![revision,NATIVE]).unwrap();
+    db.execute("INSERT INTO session(id,title,directory,time_updated) VALUES(?1,'synthetic other',?2,?3)",
+        rusqlite::params![OTHER_SQLITE,f.project.to_str().unwrap(),revision]).unwrap();
+    db.execute("INSERT INTO message VALUES('other-m',?1,'{\"role\":\"user\"}',?2,?2)",
+        rusqlite::params![OTHER_SQLITE,revision]).unwrap();
+    db.execute("INSERT INTO part VALUES('other-p',?1,'other-m',?2,?3,?3)",
+        rusqlite::params![OTHER_SQLITE,json!({"type":"text","text":"Independent synthetic SQLite message with sufficient text."}).to_string(),revision]).unwrap();
+    register_other_sqlite(&f);
+    let peers=Peers::start();
+    let first=revision+SETTLED_MS;
+    expect(peers.run_source(&f,NATIVE,first),1,2,1);
+    let primary=checkpoint(&f);
+    expect(peers.run_source(&f,OTHER_SQLITE,first),1,2,1);
+    let baseline=peers.stats();
+    assert_eq!((baseline.1,baseline.2),(2,2));
+    let saved=checkpoint_set(&f);
+    assert_eq!(saved.len(),2);
+    for source in [NATIVE,OTHER_SQLITE]{expect(peers.run_source(&f,source,first),0,0,0);}
+    assert_eq!(peers.stats(),baseline);
+    assert_eq!(checkpoint_set(&f),saved);
+
+    // Simulate the provider atomically creating a message and bumping the
+    // session revision; the final part has its own later timestamp.
+    let append=first+1;
+    let tx=db.transaction().unwrap();
+    tx.execute("UPDATE session SET time_updated=?1 WHERE id=?2",rusqlite::params![append,NATIVE]).unwrap();
+    tx.execute("INSERT INTO message VALUES('added',?1,'{\"role\":\"assistant\"}',?2,?2)",
+        rusqlite::params![NATIVE,append]).unwrap();
+    tx.execute("INSERT INTO part VALUES('added-p',?1,'added',?2,?3,?3)",
+        rusqlite::params![NATIVE,json!({"type":"text","text":"A genuine synthetic SQLite append, belonging to the first session only."}).to_string(),append+31_000]).unwrap();
+    tx.commit().unwrap();
+    for source in [NATIVE,OTHER_SQLITE]{expect(peers.run_source(&f,source,append+599_999),0,0,0);}
+    assert_eq!(peers.stats(),baseline);
+    assert_eq!(checkpoint_set(&f),saved);
+    expect(peers.run_source(&f,NATIVE,append+600_000),1,2,1);
+    expect(peers.run_source(&f,OTHER_SQLITE,append+600_000),0,0,0);
+    let after_append=peers.stats();
+    assert_eq!((after_append.1,after_append.2),(3,3));
+    let appended=checkpoint_set(&f);
+    for (path,old) in &saved {if path!=&primary {assert_eq!(&appended[path],old);}}
+    for source in [NATIVE,OTHER_SQLITE]{expect(peers.run_source(&f,source,append+600_000),0,0,0);}
+    assert_eq!(peers.stats(),after_append);
+    assert_eq!(checkpoint_set(&f),appended);
+
+    // Provider-style edit and deletion also bump only the affected source.
+    let edit=append+600_001;
+    let tx=db.transaction().unwrap();
+    tx.execute("UPDATE session SET time_updated=?1 WHERE id=?2",rusqlite::params![edit,NATIVE]).unwrap();
+    tx.execute("UPDATE part SET data=?1,time_updated=?2 WHERE id='p'",rusqlite::params![json!({"type":"text","text":"Edited synthetic SQLite message retains its original native identity."}).to_string(),edit]).unwrap();
+    tx.commit().unwrap();
+    expect(peers.run_source(&f,NATIVE,edit+600_000),1,2,1);
+    expect(peers.run_source(&f,OTHER_SQLITE,edit+600_000),0,0,0);
+    let edited=peers.stats();
+    assert_eq!((edited.1,edited.2),(4,4));
+    let delete=edit+600_001;
+    let tx=db.transaction().unwrap();
+    tx.execute("UPDATE session SET time_updated=?1 WHERE id=?2",rusqlite::params![delete,NATIVE]).unwrap();
+    tx.execute("DELETE FROM part WHERE id='added-p'",[]).unwrap();
+    tx.execute("DELETE FROM message WHERE id='added'",[]).unwrap();
+    tx.commit().unwrap();
+    expect(peers.run_source(&f,NATIVE,delete+600_000),1,2,1);
+    expect(peers.run_source(&f,OTHER_SQLITE,delete+600_000),0,0,0);
+    let deleted=peers.stats();
+    assert_eq!((deleted.1,deleted.2),(4,5));
+    let final_saved=checkpoint_set(&f);
+    for (path,old) in &saved {if path!=&primary {assert_eq!(&final_saved[path],old);}}
+    for source in [NATIVE,OTHER_SQLITE]{expect(peers.run_source(&f,source,delete+600_000),0,0,0);}
+    assert_eq!(peers.stats(),deleted);
+    assert_eq!(checkpoint_set(&f),final_saved);
+    peers.finish();
+}
+
+#[test]
+fn sqlite_legacy_missing_revision_checks_once_per_day_and_upgrades_old_checkpoint(){
+    let f=Fixture::new("opencode"); // actual legacy schema without session.time_updated
+    let peers=Peers::start();
+    let first=now_ms()+SETTLED_MS;
+    expect(peers.run(&f,first),1,2,1);
+    let baseline=peers.stats();
+    let path=checkpoint(&f);
+    let receipt=||serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+    let daily=86_400_000;
+    let completed=receipt()["last_complete_ms"].as_i64().unwrap();
+    let saved=snapshot(&path);
+    for time in [completed,completed+daily-1]{expect(peers.run(&f,time),0,0,0);}
+    assert_eq!(peers.stats(),baseline);
+    assert_eq!(snapshot(&path),saved);
+    // At precisely 24 hours the body must be checked, despite missing revision.
+    // An unchanged transcript needs no model, recipient access, or guard reread.
+    expect(peers.run(&f,completed+daily),1,1,0);
+    assert_eq!(peers.stats(),baseline);
+    let next=receipt()["last_complete_ms"].as_i64().unwrap();
+    assert!(next>=completed+daily);
+    let renewed=snapshot(&path);
+    expect(peers.run(&f,next+daily-1),0,0,0);
+    assert_eq!(snapshot(&path),renewed);
+    // Pre-migration receipts have neither a fingerprint nor a completion time.
+    let mut old=receipt();
+    old.as_object_mut().unwrap().remove("source_fingerprint");
+    assert!(old.as_object_mut().unwrap().remove("last_complete_ms").is_some());
+    fs::write(&path,old.to_string()).unwrap();
+    expect(peers.run(&f,next),1,1,0);
+    assert_eq!(peers.stats(),baseline);
+    assert!(receipt()["last_complete_ms"].as_i64().unwrap()>=next);
+    expect(peers.run(&f,next),0,0,0);
+    assert_eq!(peers.stats(),baseline);
+    // A present but unusable (NULL) provider revision has the same fallback.
+    // Append real data while the daily gate is closed, then reconcile it when due.
+    let db=rusqlite::Connection::open(&f.source).unwrap();
+    db.execute_batch("ALTER TABLE session ADD COLUMN time_updated INTEGER; ALTER TABLE part ADD COLUMN time_updated INTEGER;").unwrap();
+    db.execute("INSERT INTO message VALUES('late',?1,'{\"role\":\"assistant\"}',2,2)",[NATIVE]).unwrap();
+    db.execute("INSERT INTO part(id,session_id,message_id,data,time_created,time_updated) VALUES('late-p',?1,'late',?2,2,2)",
+        rusqlite::params![NATIVE,json!({"type":"text","text":"Synthetic legacy source append becomes visible at the next daily check."}).to_string()]).unwrap();
+    let completed=receipt()["last_complete_ms"].as_i64().unwrap();
+    let saved=snapshot(&path);
+    expect(peers.run(&f,completed+daily-1),0,0,0);
+    assert_eq!(snapshot(&path),saved);
+    assert_eq!(peers.stats(),baseline);
+    expect(peers.run(&f,completed+daily),1,2,1);
+    let changed=peers.stats();
+    assert_eq!((changed.1,changed.2),(baseline.1+1,baseline.2+1));
+    let final_complete=receipt()["last_complete_ms"].as_i64().unwrap();
+    expect(peers.run(&f,final_complete+daily-1),0,0,0);
+    assert_eq!(peers.stats(),changed);
     peers.finish();
 }
