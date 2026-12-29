@@ -106,7 +106,11 @@ async function run(ids: string[], answers: Array<Record<string, string> | Error>
   vi.stubGlobal("retry", (_: number, fn: (attempt: number) => unknown) => fn(1));
   vi.stubGlobal("herder", async (tool: string, args: any) => {
     if (tool === "goal_list") { lists.push(args); return { start, held: holders }; }
-    if (tool === "workflow_status") return { run: statuses[args.run_id] };
+    if (tool === "workflow_status") {
+      const status = statuses[args.run_id];
+      if (status instanceof Error) throw status;
+      return { run: status };
+    }
     sets.push(args);
     return { heldBy: heldBy ?? null };
   });
