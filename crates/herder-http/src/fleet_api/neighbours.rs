@@ -37,7 +37,7 @@ fn peer(all: &Arc<Neighbours>, neighbour: &Arc<Neighbour>, row: &Value) -> Optio
 pub(super) async fn peers() -> Vec<Arc<Peer>> {
     let Some(all) = shared() else { return vec![] };
     let mut peers = Vec::new();
-    for neighbour in all.snapshot().await {
+    for neighbour in all.everyone().await {
         let neighbour = Arc::new(neighbour);
         peers.extend(neighbour.instances.iter().filter_map(|row| peer(all, &neighbour, row)));
     }

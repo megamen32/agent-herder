@@ -21,25 +21,23 @@ export const machineName = (host: Pick<FleetHost,'hostId'|'label'>): string => (
  'mac-mini-2012.lan':'Mac mini · 2012',
 } as Record<string,string>)[host.hostId] ?? host.label;
 
-export const machineStatus = (host: FleetHost): string => ({ready:'Доступна',metadata_only:'Только просмотр',offline:'Нет связи',unavailable:'Не отвечает',stale:'Нужна проверка'} as const)[host.state];
+export const machineStatus = (host: FleetHost): string => ({ready:'Доступна',offline:'Нет связи',unavailable:'Не отвечает',stale:'Нужна проверка'} as const)[host.state];
 
 export const machineReason = (host: FleetHost): string => {
- if(host.state==='ready')return 'Связь с агентом на этой машине подтверждена.';
+ const missing=host.unavailableInstances?.length?` Не отвечают агенты: ${host.unavailableInstances.join(', ')}.`:'';
+ if(host.state==='ready')return `Связь с машиной подтверждена.${missing}`;
  const reasons:Record<string,string>={
-  local_herder_not_registered:'Агент на этой машине ещё не подключён к кабинету.',
-  local_control_not_registered:'История доступна, но управление сессиями не подключено.',
-  local_herder_offline:'Служба агента не отвечает. Нажмите «Проверить связь» после восстановления.',
+  local_herder_not_registered:'Агент на этой машине ещё не подключён к кабинету.', local_control_not_registered:'История доступна, но управление сессиями не подключено.', local_herder_offline:'Служба агента не отвечает. Кабинет проверит её снова автоматически.',
+  meshd_send_failed:'Не удалось связаться с агентом этой машины. Кабинет проверит снова автоматически.',
+  fleet_read_deadline:'Агент не успел ответить. Кабинет проверит снова автоматически.',
   direct_peer_unavailable:'Не удалось связаться со службой агента. Сама машина может продолжать работать.',
-  direct_deadline:'Проверка связи заняла слишком много времени. Попробуйте ещё раз.',
-  direct_ssh_connect_timeout:'SSH-соединение не ответило вовремя. Попробуйте проверить связь снова.',
-  direct_ssh_refused:'Обратное SSH-соединение сейчас недоступно. Нужна повторная проверка.',
+  direct_deadline:'Проверка связи заняла слишком много времени. Попробуйте ещё раз.', direct_ssh_connect_timeout:'SSH-соединение не ответило вовремя. Попробуйте проверить связь снова.', direct_ssh_refused:'Обратное SSH-соединение сейчас недоступно. Нужна повторная проверка.',
   direct_ssh_host_key_unverified:'Не удалось подтвердить доверенное SSH-соединение.',
   direct_native_listener_unavailable:'SSH работает, но служба агента на машине не отвечает.',
   native_owner_identity_mismatch:'Подключение не подтвердило выбранную машину и её пользователя.',
-  metadata_expired:'Истекло подтверждение связи и возможности команд, а не подтверждение исправности машины. Состояние обновится автоматически, пока открыт кабинет; можно также нажать «Проверить связь».',
-  registry_read_failed:'Список подключений сейчас недоступен. Попробуйте обновить его.',
+  metadata_expired:'Срок свежих данных истёк. Кабинет обновит их автоматически.', registry_read_failed:'Список подключений сейчас недоступен. Кабинет проверит снова автоматически.',
   host_offline:'Нет свежего подтверждения связи с этой машиной.',
   host_unavailable:'Подключение к этой машине сейчас не подтверждено.',
  };
- return reasons[host.reason??'']??'Доступность агента пока не подтверждена. Нажмите «Проверить связь».';
+ return (reasons[host.reason??'']??'Доступность агента пока не подтверждена. Кабинет проверяет связь автоматически.')+missing;
 };

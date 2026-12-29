@@ -83,7 +83,7 @@ export function FleetCabinet({creationMode=false,defaultHostId,onSelectedHostCha
   document.addEventListener('visibilitychange',onVisibility);
   return()=>{window.clearInterval(timer);document.removeEventListener('visibilitychange',onVisibility);active?.abort();};
  },[client,creationMode,loaded]);
-  useEffect(()=>{if(!loaded)return;const abort=new AbortController();client.sessions(undefined,abort.signal).then(r=>{if(abort.signal.aborted)return;setSessionSnapshot({hostId:'',sessions:r.sessions,complete:r.complete&&!r.limited,stale:false,hasPrevious:true});}).catch(()=>{if(!abort.signal.aborted){setSessionSnapshot(previous=>failedSessionSnapshot(previous,''));setError('Не удалось прочитать список чатов');}});return()=>abort.abort();},[client,loaded,refresh]);
+  useEffect(()=>{if(!loaded)return;const abort=new AbortController();client.sessions(undefined,abort.signal).then(r=>{if(abort.signal.aborted)return;setSessionSnapshot({hostId:'',sessions:r.sessions,complete:r.complete&&!r.limited,limited:r.limited,stale:false,hasPrevious:true});}).catch(()=>{if(!abort.signal.aborted){setSessionSnapshot(previous=>failedSessionSnapshot(previous,''));setError('Не удалось прочитать список чатов');}});return()=>abort.abort();},[client,loaded,refresh]);
  const noHostSnapshot=!loaded&&(hostsAuthRequired||Boolean(error));
  const authMissingWithoutSnapshot=hostsAuthRequired&&noHostSnapshot;
  const visibleHosts=noHostSnapshot?[]:hosts;

@@ -21,7 +21,7 @@ describe('machine selection explanations',()=>{
  it('separates unavailable agent from live computer and expired proof',()=>{
   expect(machineReason(host({reason:'direct_peer_unavailable'}))).toContain('Сама машина может продолжать работать');
   expect(machineStatus(host({state:'stale'}))).toBe('Нужна проверка');
-  expect(machineReason(host({reason:'metadata_expired'}))).toContain('Истекло подтверждение связи');
+  expect(machineReason(host({reason:'metadata_expired'}))).toContain('Срок свежих данных истёк');
   expect(machineReason(host({reason:'metadata_expired'}))).not.toContain('машина выключена');
  });
  it('distinguishes SSH outage, missing listener and confirmed readiness',()=>{
@@ -30,6 +30,10 @@ describe('machine selection explanations',()=>{
   expect(machineReason(host({state:'ready',reason:undefined}))).toContain('подтверждена');
  });
  it('never displays an unrecognized internal reason',()=>{
-  expect(machineReason(host({reason:'private_path_or_provider_payload'}))).toBe('Доступность агента пока не подтверждена. Нажмите «Проверить связь».');
- });
+  expect(machineReason(host({reason:'private_path_or_provider_payload'}))).toContain('проверяет связь автоматически');
+  expect(machineReason(host({reason:'meshd_send_failed'}))).toContain('Не удалось связаться');
+  expect(machineReason(host({reason:'fleet_read_deadline'}))).toContain('не успел ответить');
+  expect(machineStatus(host({state:'ready',createHarnesses:[]}))).toBe('Доступна');
+  expect(machineReason(host({state:'ready',unavailableInstances:['deepseek-maha-srv']}))).toContain('Не отвечают агенты: deepseek-maha-srv');
+});
 });

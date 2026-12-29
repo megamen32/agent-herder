@@ -67,10 +67,10 @@ pub(crate) fn quota_model(model: &str) -> Option<&str> {
 
 /// The part of a local manifest that callers of a native owner need: what it can attach.
 pub fn local_extensions(name: &str) -> Value {
-    match declarations(name).get("extensions") {
-        Some(block) => json!({"extensions":block}),
-        None => json!({}),
-    }
+    let manifest = declarations(name);
+    let extensions = manifest.get("extensions");
+    if name == "opencode" { json!({"create":true,"extensions":extensions}) }
+    else { match extensions { Some(block) => json!({"extensions":block}), None => json!({}) } }
 }
 
 #[test]

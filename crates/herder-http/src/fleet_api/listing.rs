@@ -2,6 +2,32 @@
 
 use super::*;
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unfinished_page_with_cursor_is_partial() {
+        assert!(session_listing_partial(
+            &json!({"complete":false,"next_cursor":"next"})
+        ));
+    }
+
+    #[test]
+    fn complete_page_without_native_coverage_is_partial() {
+        assert!(session_listing_partial(
+            &json!({"complete":true,"native_coverage_complete":false})
+        ));
+        assert!(!session_listing_partial(
+            &json!({"complete":true,"next_cursor":null})
+        ));
+    }
+}
+
+fn session_listing_partial(value: &Value) -> bool {
+    value["complete"] != true || value["native_coverage_complete"] == false
+}
+
 pub(super) async fn directory(
     State(fleet): State<Arc<Fleet>>,
     Query(query): Query<Params>,
@@ -63,6 +89,7 @@ pub(super) async fn directory(
         live: bool,
         reason: Option<&'static str>,
         create: Vec<String>,
+        unavailable: Vec<String>,
         sessions: BTreeMap<(String, String), Value>,
         partial: bool,
     }
@@ -75,6 +102,7 @@ pub(super) async fn directory(
             Ok(v) => v,
             Err(reason) => {
                 host.reason = Some(reason);
+                host.unavailable.push(peer.instance.clone());
                 host.partial = true;
                 continue;
             }
@@ -95,6 +123,7 @@ pub(super) async fn directory(
                 Ok(v) => v,
                 Err(reason) => {
                     host.reason = Some(reason);
+                    host.unavailable.push(peer.instance.clone());
                     host.partial = true;
                     continue;
                 }
@@ -104,7 +133,7 @@ pub(super) async fn directory(
                 host.partial = true;
                 continue;
             };
-            host.partial |= value["complete"] != true || value["native_coverage_complete"] == false;
+            host.partial |= session_listing_partial(&value);
             for row in rows {
                 if let Some((id, session)) =
                     project_session(&peer.host, &peer.instance, &peer.harness, row)
@@ -131,11 +160,14 @@ pub(super) async fn directory(
     let mut pages = Vec::new();
     let mut complete = true;
     for (id, host) in groups {
-        complete &= !host.partial;
-        let mut row = json!({"hostId":id,"label":id,"state":if !host.live{"unavailable"}else if host.create.is_empty(){"metadata_only"}else{"ready"},
+        complete &= host.live;
+        let mut row = json!({"hostId":id,"label":id,"state":if !host.live{"unavailable"}else{"ready"},
             "createHarnesses":host.create,"fetchedAt":host.live.then_some(now),"expiresAt":host.live.then_some(now+60000),"generation":null});
         if let Some(reason) = host.reason {
             row["reason"] = json!(reason);
+        }
+        if !host.unavailable.is_empty() {
+            row["unavailableInstances"] = json!(host.unavailable);
         }
         hosts.push(row);
         if inventory {
