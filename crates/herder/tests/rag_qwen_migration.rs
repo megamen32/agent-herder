@@ -1,4 +1,5 @@
-//! Loopback-only test of the actual CLI and synthetic registered owner sources.
+//! Loopback-only tests of the shared RAG source and index with synthetic owner sources.
+#![cfg(unix)]
 #[path = "support/owner_state.rs"]
 mod owner_state;
 use herder::{
@@ -17,7 +18,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Command, Output},
     thread,
@@ -70,14 +71,16 @@ struct Fixture {
     source: PathBuf,
     project: PathBuf,
     deny: PathBuf,
-    scope: PathBuf,
     state: PathBuf,
     profile: PathBuf,
-    session_ref: String,
+    session_ref: Option<String>,
     harness: String,
 }
 impl Fixture {
     fn new(harness: &str) -> Self {
+        Self::with_registration(harness, true)
+    }
+    fn with_registration(harness: &str, register: bool) -> Self {
         // Trusted-launch profiles reject replaceable /tmp ancestors. This is a
         // fresh test-owned directory under the current HOME, not native data.
         let parent = fs::canonicalize(std::env::var_os("HOME").unwrap()).unwrap();
@@ -125,7 +128,7 @@ impl Fixture {
             )),
             action: Action::Write,
         }];
-        let result = opened
+        let session_ref = register.then(|| opened
             .authority
             .register_existing(
                 &identity,
@@ -142,7 +145,7 @@ impl Fixture {
                     wait: std::time::Duration::ZERO,
                 },
             )
-            .unwrap();
+            .unwrap().session_ref);
         let source = if caps.rollout {
             home.join("sessions/fixture.jsonl")
         } else {
@@ -195,41 +198,28 @@ impl Fixture {
             .unwrap();
         }
         let state = home.join("legacy.json");
-        let scope = home.join("scope.json");
         private(&state,&json!({"options":{"enabled":true,"harnesses":{(harness):true}},"checkpoints":{"legacy":123}}).to_string());
         private(&home.join("legacy.json.qwen1024-v1"),
-            &json!({"options":{"enabled":true,"harnesses":{(harness):true}},
+            &json!({"options":{"enabled":true,"harnesses":{(harness):true},"excludedFolders":[deny]},
                     "qwen_activation":{"collection":COLLECTION,"model":MODEL,
-                                       "dimensions":DIMENSIONS,"verified":true}}).to_string());
+                                       "dimensions":DIMENSIONS,"verified":true,
+                                       "indexing_budget":{"requests_per_second":10,"texts_per_request":16}}}).to_string());
         Self {
             _dir: dir,
             home,
             source,
             project,
             deny,
-            scope,
             state,
             profile,
-            session_ref: result.session_ref,
+            session_ref,
             harness: harness.into(),
         }
     }
-    fn source_arg(&self) -> String {
-        if herder::adapters::profiles::profile(&self.harness).rollout {
-            self.source.to_str().unwrap().into()
-        } else {
-            NATIVE.into()
-        }
-    }
-    fn manifest(&self) -> Value {
-        let meta = fs::symlink_metadata(&self.source).unwrap();
-        json!({"version":2,"denied_roots":[self.deny],"allowed":[{"harness":self.harness,"source":self.source_arg(),"project":self.project,"owner_profile":self.profile,"principal":PRINCIPAL,"address":{"instance":{"node":NODE,"instance_id":INSTANCE},"native_session_id":NATIVE},"session_ref":self.session_ref,"file":self.source,"device":meta.dev(),"inode":meta.ino()}]})
-    }
-    fn write_scope(&self, value: &Value) {
-        private(&self.scope, &value.to_string());
-    }
-    fn cli(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_herder_rag_index"));
+    fn cli_for(&self, profile: &Path, harness: &str, source: &str) -> Command {
+        // No production manual index binary: this integration-test executable
+        // alone owns an isolated child with env-scoped synthetic services.
+        let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .env_clear()
             .env("HOME", &self.home)
@@ -244,11 +234,80 @@ impl Fixture {
                 "AGENT_HERDER_EMBEDDING_URL",
                 "http://127.0.0.1:1/v1/embeddings",
             )
-            .env("AGENT_HERDER_RAG_SCOPE_FILE", &self.scope)
-            .args([&self.harness, &self.source_arg()]);
+            .env("RAG_SYNTHETIC_INDEX_CHILD", "1")
+            .env("RAG_SYNTHETIC_OWNER_PROFILE", profile)
+            .env("RAG_SYNTHETIC_HARNESS", harness)
+            .env("RAG_SYNTHETIC_SOURCE", source)
+            .args(["--exact", "synthetic_index_child", "--nocapture"]);
         command
     }
+    fn cli(&self) -> Command {
+        self.cli_for(&self.profile, &self.harness, NATIVE)
+    }
+    fn mark_hidden(&self) {
+        let opened = scoped_profile::open_owner(&self.profile).unwrap();
+        let (_guard, mut writer) = opened.authority.lock_bounded(Duration::from_secs(1)).unwrap();
+        writer.connection_mut().execute(
+            "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at) VALUES (?1,?2,?3,1,'fixture')",
+            rusqlite::params![json!(["registry-archive-v1", PRINCIPAL]).to_string(),
+                self.session_ref.as_ref().unwrap(), json!({"archived":true,"reason":"operator"}).to_string()],
+        ).unwrap();
+    }
 }
+/// Isolated fixture process exercises the exact shared parser and bounded index,
+/// never an independent operator entrypoint. Normal test discovery is inert.
+#[test]
+fn synthetic_index_child() {
+    if !matches!(std::env::var("RAG_SYNTHETIC_INDEX_CHILD").as_deref(), Ok("1")) {
+        return;
+    }
+    use herder::rag::{VectorIndex, background::{Budget, Limiter}, indexing, scope::IndexScope, source};
+    let result = (|| -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        let home = PathBuf::from(std::env::var_os("HOME").ok_or("missing fixture HOME")?);
+        let profile = PathBuf::from(std::env::var_os("RAG_SYNTHETIC_OWNER_PROFILE").ok_or("missing fixture owner")?);
+        let harness = std::env::var("RAG_SYNTHETIC_HARNESS")?;
+        let source_id = std::env::var("RAG_SYNTHETIC_SOURCE")?;
+        if profile.parent() != Some(home.as_path())
+            || !home.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("rag-synthetic-")) {
+            return Err("synthetic fixture only".into());
+        }
+        if !indexing::enabled(&harness) {
+            return Err("indexing paused".into());
+        }
+        let scope = IndexScope::for_owner_profile(profile)?;
+        let permit = scope.authorize(&harness, &source_id)?;
+        let transcript = source::read(&permit)?;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let count = runtime.block_on(async {
+            let mut limiter = Limiter::new(Budget::configured().ok_or("indexing budget unavailable")?);
+            let vector = VectorIndex::configured().ok_or("embedding settings unavailable")?;
+            let document = indexing::Document {
+                harness: permit.harness(), source: permit.source(), id: &transcript.id,
+                title: &transcript.title, directory: &transcript.cwd,
+            };
+            vector.index_with_budget(&permit, &document, transcript.messages, &mut limiter).await
+        })?;
+        Ok(json!({"harness":harness,"session_id":transcript.id,"indexed":count}))
+    })();
+    match result {
+        Ok(value) => {
+            println!("\n{value}");
+            std::io::stdout().flush().unwrap();
+            std::process::exit(0);
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn child_json(output: &Output) -> Value {
+    String::from_utf8_lossy(&output.stdout).lines()
+        .find_map(|line| serde_json::from_str::<Value>(line).ok())
+        .expect("synthetic indexing result")
+}
+
 fn assert_failure(output: Output, reason: &str) {
     assert!(!output.status.success());
     assert!(
@@ -258,24 +317,40 @@ fn assert_failure(output: Output, reason: &str) {
     );
 }
 #[test]
-fn invalid_owner_or_registered_session_denied_before_source_body() {
-    for (field, reason) in [
-        ("principal", "RAG owner identity mismatch"),
-        ("session_ref", "RAG session identity mismatch"),
-    ] {
-        let f = Fixture::new("codex");
-        let mut m = f.manifest();
-        m["allowed"][0][field] = json!("unverified");
-        f.write_scope(&m);
-        // Source is deliberately unreadable as JSON: expected authority error, not parser error.
-        fs::write(&f.source, b"not a transcript").unwrap();
-        assert_failure(f.cli().output().unwrap(), reason);
-    }
+fn unregistered_hidden_or_wrong_profile_denied_before_source_body() {
+    let f = Fixture::with_registration("codex", false);
+    fs::write(&f.source, b"not a transcript").unwrap();
+    assert_failure(f.cli().output().unwrap(), "RAG scope denied");
+
+    let f = Fixture::new("codex");
+    f.mark_hidden();
+    fs::write(&f.source, b"not a transcript").unwrap();
+    assert_failure(f.cli().output().unwrap(), "RAG scope denied");
+
+    let f = Fixture::new("codex");
+    fs::write(&f.source, b"not a transcript").unwrap();
+    let settings = f.home.join("legacy.json.qwen1024-v1");
+    let mut config: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    config["options"]["harnesses"]["opencode"] = json!(true);
+    fs::write(settings, config.to_string()).unwrap();
+    assert_failure(f.cli_for(&f.profile, "opencode", NATIVE).output().unwrap(), "RAG scope denied");
+    let mut profile: Value = serde_json::from_slice(&fs::read(&f.profile).unwrap()).unwrap();
+    profile["owner"]["principal"] = json!("unregistered-fixture-principal");
+    fs::write(&f.profile, profile.to_string()).unwrap();
+    assert_failure(f.cli().output().unwrap(), "RAG scope denied");
+}
+#[test]
+fn legacy_manifest_cannot_replace_the_explicit_owner_profile() {
+    let f = Fixture::new("codex");
+    let legacy = f.home.join("scope.json");
+    private(&legacy, "{}");
+    let output = f.cli_for(&f.home.join("absent-profile.json"), "codex", NATIVE)
+        .env("AGENT_HERDER_RAG_SCOPE_FILE", legacy).output().unwrap();
+    assert_failure(output, "RAG path not verified");
 }
 #[test]
 fn wrong_header_id_and_symlink_are_denied_before_body() {
     let f = Fixture::new("codex");
-    f.write_scope(&f.manifest());
     let mut bytes = format!(
         "{}\n",
         json!({"type":"session_meta","payload":{"id":"other-native","cwd":f.project}})
@@ -289,13 +364,11 @@ fn wrong_header_id_and_symlink_are_denied_before_body() {
     let denied = f.deny.join("blocked");
     private(&denied, "unreadable synthetic fixture");
     symlink(&denied, &f.source).unwrap();
-    f.write_scope(&f.manifest());
     assert_failure(f.cli().output().unwrap(), "RAG path not verified");
 }
 #[test]
-fn exact_native_metadata_path_must_match_manifest_before_rollout_open() {
+fn exact_native_metadata_path_must_match_old_path_argument_before_rollout_open() {
     let f = Fixture::new("codex");
-    f.write_scope(&f.manifest());
     let db = rusqlite::Connection::open(f.home.join("state_5.sqlite")).unwrap();
     db.execute(
         "UPDATE threads SET rollout_path=?1 WHERE id=?2",
@@ -303,7 +376,13 @@ fn exact_native_metadata_path_must_match_manifest_before_rollout_open() {
     )
     .unwrap();
     fs::write(&f.source, b"not a transcript").unwrap();
-    assert_failure(f.cli().output().unwrap(), "RAG source identity mismatch");
+    // Bounded compatibility for an old explicit rollout path: it cannot select
+    // a different file from the protected native metadata.
+    let result = f.cli_for(&f.profile, "codex", f.source.to_str().unwrap()).output().unwrap();
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("RAG source identity mismatch") || stderr.contains("RAG scope denied") ||
+        stderr.contains("RAG path not verified"), "{stderr}");
 }
 #[path = "support/rag_qwen_activation.rs"]
 mod activation;
@@ -369,7 +448,6 @@ enum ReplyCase {
 }
 fn run(harness: &str, case: ReplyCase) {
     let f = Fixture::new(harness);
-    f.write_scope(&f.manifest());
     let legacy = fs::read(&f.state).unwrap();
     let versioned = f.home.join("legacy.json.qwen1024-v1");
     let versioned_before = fs::read(&versioned).unwrap();
@@ -384,6 +462,7 @@ fn run(harness: &str, case: ReplyCase) {
             | ReplyCase::MissingModel
             | ReplyCase::ChangedSource
     );
+    let native_message_id = if harness == "codex" { "line-0" } else { "m" };
     let qthread = thread::spawn(move || {
         let mut stream = qdrant.accept().unwrap().0;
         let (line, _) = request(&mut stream);
@@ -429,6 +508,7 @@ fn run(harness: &str, case: ReplyCase) {
         assert_eq!(points.len(), 1);
         assert_eq!(points[0]["vector"].as_array().unwrap().len(), DIMENSIONS);
         assert_eq!(points[0]["payload"]["session_id"], NATIVE);
+        assert_eq!(points[0]["payload"]["message_id"], native_message_id);
         assert_eq!(points[0]["payload"]["text"], TEXT);
         assert_eq!(points[0]["payload"]["embedding_model"], MODEL);
         for key in ["owner_scope", "source_scope", "source_fingerprint"] {
@@ -540,7 +620,7 @@ fn run(harness: &str, case: ReplyCase) {
                 String::from_utf8_lossy(&output.stderr)
             );
             assert_eq!(
-                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                child_json(&output),
                 json!({"harness":harness,"session_id":NATIVE,"indexed":1})
             );
         }
@@ -566,7 +646,7 @@ fn run(harness: &str, case: ReplyCase) {
         let output=f.cli().env("AGENT_HERDER_QDRANT_URL",&qurl)
             .env("AGENT_HERDER_EMBEDDING_URL",&eurl).output().unwrap();
         assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));
-        assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        assert_eq!(child_json(&output),
             json!({"harness":harness,"session_id":NATIVE,"indexed":0}));
         assert!(matches!(qdrant.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
     }
@@ -614,7 +694,6 @@ fn ambiguous_http_acknowledgment_and_count_never_replay() {
 fn growing_rollout_indexes_new_message_and_recovers_lost_ack_without_duplicate_write() {
     use std::{collections::BTreeMap, sync::{Arc, Mutex, atomic::{AtomicBool,AtomicUsize,Ordering}},thread::JoinHandle};
     let f=Fixture::new("codex");
-    f.write_scope(&f.manifest());
     let qdrant=TcpListener::bind("127.0.0.1:0").unwrap();
     let embeddings=TcpListener::bind("127.0.0.1:0").unwrap();
     qdrant.set_nonblocking(true).unwrap();
@@ -690,7 +769,7 @@ fn growing_rollout_indexes_new_message_and_recovers_lost_ack_without_duplicate_w
     let run=||f.cli().env("AGENT_HERDER_QDRANT_URL",&qurl).env("AGENT_HERDER_EMBEDDING_URL",&eurl).output().unwrap();
     let indexed=|out:Output| {
         assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
-        serde_json::from_slice::<Value>(&out.stdout).unwrap()["indexed"].as_u64().unwrap()
+        child_json(&out)["indexed"].as_u64().unwrap()
     };
     assert_eq!(indexed(run()),1);
     let initial=store.lock().unwrap().clone();

@@ -1,24 +1,40 @@
-//! Index one local native session using the existing RAG opt-in and collection.
-use herder::rag::{
-    VectorIndex,
-    indexing::{Document, Message},
-    scope::{IndexScope, SourcePermit},
-};
+//! One authorized transcript reader for the RAG worker and operator CLI.
+//! Only a current opaque SourcePermit may select a native source. The reader
+//! validates metadata before body reads and preserves native message identity.
+use super::{indexing::Message, scope::SourcePermit};
+use crate::adapters::profiles::profile;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::{
-    env,
     io::{BufRead, BufReader},
     os::unix::fs::MetadataExt,
 };
 
-type Error = Box<dyn std::error::Error>;
-struct Transcript {
-    id: String,
-    title: String,
-    cwd: String,
-    messages: Vec<Message>,
+type Error = Box<dyn std::error::Error + Send + Sync>;
+
+pub struct Transcript {
+    pub id: String,
+    pub title: String,
+    pub cwd: String,
+    pub messages: Vec<Message>,
 }
+
+/// Read one current, authorized source. The harness is bound to the permit,
+/// not chosen independently by the caller. Obtain a fresh permit per attempt.
+pub fn read(permit: &SourcePermit) -> Result<Transcript, Error> {
+    permit.recheck()?;
+    let caps = profile(permit.harness());
+    let transcript = if caps.rollout {
+        codex(permit)?
+    } else if caps.sqlite.is_some() {
+        sqlite(permit)?
+    } else {
+        return Err("RAG source unavailable".into());
+    };
+    permit.recheck()?;
+    Ok(transcript)
+}
+
 fn codex(permit: &SourcePermit) -> Result<Transcript, Error> {
     let file = permit.open_file()?;
     let before = file.metadata()?;
@@ -78,7 +94,7 @@ fn codex(permit: &SourcePermit) -> Result<Transcript, Error> {
                 continue;
             }
             if t.title.is_empty() && role == "user" {
-                t.title = herder::rag::scrub(&text)
+                t.title = super::scrub(&text)
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ")
@@ -186,49 +202,37 @@ fn sqlite_snapshot(
         messages,
     })
 }
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Error> {
-    let args: Vec<_> = env::args().skip(1).collect();
-    let [harness, source] = args.as_slice() else {
-        return Err(
-            "usage: herder_rag_index codex ROLLOUT.jsonl | (zcode|opencode) NATIVE_SESSION_ID"
-                .into(),
-        );
-    };
-    let scope = IndexScope::configured()?;
-    if !herder::rag::indexing::enabled(harness) {
-        return Err("indexing paused".into());
-    }
-    let permit = scope.authorize(harness, source)?;
-    let t = if herder::adapters::profiles::profile(harness).rollout {
-        codex(&permit)?
-    } else {
-        sqlite(&permit)?
-    };
-    let count = VectorIndex::configured()
-        .ok_or("embedding settings unavailable")?
-        .index(
-            &permit,
-            &Document {
-                harness,
-                source,
-                id: &t.id,
-                title: &t.title,
-                directory: &t.cwd,
-            },
-            t.messages,
-        )
-        .await?;
-    println!(
-        "{}",
-        serde_json::json!({"harness":harness,"session_id":t.id,"indexed":count})
-    );
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sqlite_denial_precedes_any_message_query() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE session(id TEXT,title TEXT,directory TEXT);INSERT INTO session VALUES('id','fixture','/synthetic/excluded');").unwrap();
+        // No message or part table exists. The permit callback must reject
+        // before any attempt to access those tables.
+        let tx = conn.transaction().unwrap();
+        let denied = sqlite_snapshot(&tx, "id".into(), |id, cwd| {
+            assert_eq!(id, "id");
+            assert_eq!(cwd, "/synthetic/excluded");
+            Err("fixture scope denied".into())
+        });
+        assert_eq!(denied.err().unwrap().to_string(), "fixture scope denied");
+    }
+
+    #[test]
+    fn sqlite_preserves_message_identity_and_part_order() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE session(id TEXT,title TEXT,directory TEXT);CREATE TABLE message(id TEXT,session_id TEXT,data TEXT,time_created INT,time_updated INT);CREATE TABLE part(id TEXT,session_id TEXT,message_id TEXT,data TEXT,time_created INT);INSERT INTO session VALUES('id','fixture','/synthetic/allowed');INSERT INTO message VALUES('b','id','{\"role\":\"assistant\"}',2,2),('a','id','{\"role\":\"user\"}',1,1),('ignored','id','{\"role\":\"tool\"}',3,3);INSERT INTO part VALUES('p2','id','a','{\"type\":\"text\",\"text\":\"second\"}',2),('p1','id','a','{\"type\":\"text\",\"text\":\"first\"}',1),('p3','id','b','{\"type\":\"text\",\"text\":\"third\"}',3),('p4','id','ignored','{\"type\":\"text\",\"text\":\"private-tool-fixture\"}',4);").unwrap();
+        let tx = conn.transaction().unwrap();
+        let transcript = sqlite_snapshot(&tx, "id".into(), |id, cwd| {
+            assert_eq!((id, cwd), ("id", "/synthetic/allowed"));
+            Ok(())
+        }).unwrap();
+        let actual: Vec<_> = transcript.messages.iter().map(|m| (m.id.as_str(), m.role.as_str(), m.text.as_str(), m.timestamp_ms)).collect();
+        assert_eq!(actual, vec![("a", "user", "first\nsecond", 1), ("b", "assistant", "third", 2)]);
+    }
 
     #[test]
     fn sqlite_metadata_and_messages_share_the_same_read_snapshot() {
