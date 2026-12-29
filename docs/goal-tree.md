@@ -1,0 +1,54 @@
+# The goal tree
+
+**Status: design, not built yet.** `goal_set` refuses the fields below until the items `agent-herder/goal-tree-core`, `goal-tree-planner`, `goal-tree-board` and `goal-tree-remind` are merged. The last of them removes this line.
+
+Requested by the owner, 29.12.2026: a top-level plan with tasks under it, subtasks under those, to any depth, each with somebody responsible, and nobody has to remind the agents to work on it. Shared items (`goal_set`) were tactical; this adds strategy and the goal above them. There is no second system: a node of the tree is a shared item.
+
+## Nodes
+
+| Field | Meaning |
+|---|---|
+| `parent` | Id of the item it serves, in the same topic. Any depth. An empty string takes it out. An unknown id or a circle holds nothing; `hint` names the mistake. |
+| `level` | `goal` (what the owner wants) or `direction` (a way there). Absent: ordinary work. |
+| `lead` | Who answers for the node for good: a member or a role such as `coordinator@agent-herder`, so a new coordinator inherits the plan. `assignee` stays whoever works on it right now. |
+| `measure` | `{what, start, now, target}`, short texts. `now` is a real reading, not the number of closed items. |
+
+An item is a **branch** when it has a `level` or an item under it. A branch is never handed out as work.
+
+## What runs by itself
+
+`tree.rs` (pure) says for every open branch what it needs, from the items and the clock; nothing about it is stored.
+
+1. **Moving**: something under it is being done, can start, or waits for its time. Leave it alone.
+2. **Needs a decision**: it has no item under it that moves, or nothing below has changed for a day, and nobody has decided on the branch since. A branch put off with `due` waits for that time.
+3. **Waits for the owner**: it has a `question`.
+
+A branch that needs a decision is offered to its `lead` by one letter. After an hour without an answer (no lead: at once) the hand-out starts a planner, the way it starts a worker for a free item, on the models of size L. So the plan goes on although every chat sleeps.
+
+The planner gets the path up to the goal, the measure, what closed since the last decision with its proof, what is stuck, and for a `goal` also open items without a parent. It does this:
+
+1. reads the measure anew;
+2. closes the branch if its own check holds. All items under it being done proves nothing;
+3. otherwise files the next one to five items under it, with `size`, `check` and `gain`; drops what no longer serves the goal; if the measure has not moved although items closed, changes the way instead of adding more of the same;
+4. asks the owner (`question`) only what the owner alone can decide;
+5. or puts the branch off with `due` and says why.
+
+Its answer becomes the note of the branch, which stays open unless the planner closed it, put it off or asked the owner. That note is the decision, so the same state never starts a second planner.
+
+## Put-off work
+
+Put off means open, with a reason in `note` and what brings it back: a date (`due`), another item (`after`), or a condition in words (`until`, for example "when there are more limits"). A condition in words is checked by the planner of the branch on `due`, or after 7 days: it starts the work, puts it off again with a fresh reason, or asks the owner if only the owner can know.
+
+Herder also tells an agent that joins a project the goal and the direction it serves, in two lines, and at the end of a turn asks about an item that belongs to no direction. It wakes no chat for that.
+
+## Rules that follow
+
+- Closing a branch with open items under it works and names them in `hint`.
+- Open items below a cancelled branch are not handed out. Opening the branch again brings them back.
+- An item without `gain` takes that of the nearest branch above it.
+- A worker's prompt says in one line per level what its item is for.
+
+## What the owner says
+
+- «Веди план через пастуха»: open the project's tree, or create it from the owner's words, and lead it.
+- «Работай через пастуха»: file items for one small goal, under the direction they serve if there is a tree. Said to the lead of a tree without a small goal, it means the plan.

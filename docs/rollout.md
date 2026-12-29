@@ -13,7 +13,9 @@ profile and database stay on disk, and `back` returns to the start line that had
 never loses an owner.
 
 Without SHA it takes the newest main whose whole `fleet-session.yml` run is green. A red or unfinished run
-installs nothing.
+installs nothing. Do not start that workflow by hand on `main`: it skips every job, because the push already has its
+own run. A commit whose waiting run a newer push replaced: take the newer one, or build it on a branch
+`build-<sha>` (docs/dev-release.md).
 
 What `apply` does, in order:
 

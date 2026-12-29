@@ -29,7 +29,7 @@ pub struct Message<'a> {
 pub enum Next<'a> {
     /// The chat has no `@run` message in its last turn: nothing in it is run.
     Off,
-    /// Only herder's own user messages are visible. Keep the previous tracking decision.
+    /// No user message other than herder's own is visible. Keep the previous tracking decision.
     Incomplete,
     /// The model still writes, or herder's last message has no answer yet.
     Wait,
@@ -52,7 +52,7 @@ impl Next<'_> {
 /// were sent since it.
 fn origin<'a>(messages: &[Message<'a>]) -> Result<(Target, usize, bool), Next<'a>> {
     let mut users = messages.iter().rev().filter(|m| m.author == Author::User);
-    let last = users.clone().next().ok_or(Next::Off)?;
+    let last = users.clone().next().ok_or(Next::Incomplete)?;
     let mut rounds = 0;
     for message in &mut users {
         if is_output(message.text) {
@@ -109,7 +109,8 @@ mod tests {
         let reminder = super::super::output::REMINDER;
         for (name, messages, expected) in [
             ("no @run", vec![user("u1", "Привет"), answer("a1", BLOCK)], Next::Off),
-            ("an empty chat", vec![], Next::Off),
+            ("an empty window", vec![], Next::Incomplete),
+            ("only an assistant visible", vec![answer("a", BLOCK)], Next::Incomplete),
             ("only results visible", vec![user("u", output), answer("a", BLOCK)], Next::Incomplete),
             ("only reminder visible", vec![user("u", reminder)], Next::Incomplete),
             ("the ask has no answer yet", vec![user("u1", ASK)], Next::Wait),
