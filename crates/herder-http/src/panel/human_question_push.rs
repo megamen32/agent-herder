@@ -384,13 +384,15 @@ pub fn routes(panel:Panel,sso:Option<Arc<crate::oauth::OAuthService>>,owner:Stri
 #[cfg(test)]
 mod stable_topic_tests {
     use super::topic;
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
 
     #[test]
     fn topic_is_stable_for_the_same_id_across_restarts() {
-        let before = topic("codex:question-42");
-        let after = topic("codex:question-42");
-        assert_eq!(before, after);
-        assert!(!before.is_empty());
+        let id = "codex:question-42";
+        let expected = URL_SAFE_NO_PAD.encode(&Sha256::digest(id.as_bytes())[..16]);
+        assert_eq!(topic(id), expected);
+        assert_eq!(topic(id), topic(id));
     }
 }
 
