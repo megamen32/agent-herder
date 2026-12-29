@@ -121,9 +121,12 @@ fn autopilot_role_chats_settle_split_skips_role_chats_with_a_reason() {
 /// A temp directory the draft store accepts as its root: it refuses a root that is group- or world-writable,
 /// and a host with umask 002 hands out 0775 directories.
 fn private_tempdir() -> tempfile::TempDir {
-    use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     directory
 }
 
@@ -145,6 +148,7 @@ fn source(instance: &str, env: &[(&str, &str)]) -> InstanceSource {
 }
 
 /// Writes one draft record where the draft store keeps it: `<home>/.local/state/...`, private.
+#[cfg(unix)]
 fn write_draft(root: &Path, uuid: &str, state: &str, remote: Option<&str>) {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let dir = root.join("chatgpt").join(SCOPE);
@@ -278,7 +282,10 @@ fn autopilot_role_chats_unresolved_reasons_keep_role_order_and_skip_resolved() {
 
 #[test]
 fn autopilot_role_chats_draft_routes_need_the_profile_scope_and_a_home() {
-    let home = Path::new("/home/u/herder-artifacts/chatgpt-maha-srv/home");
+    #[cfg(unix)]
+    let (home, absolute) = (Path::new("/home/u/herder-artifacts/chatgpt-maha-srv/home"), "/srv/drafts");
+    #[cfg(windows)]
+    let (home, absolute) = (Path::new(r"C:\Users\fixture\herder-home"), r"C:\drafts");
     let with_home = |env: &[(&str, &str)], home: Option<&Path>| InstanceSource {
         instance: "chatgpt-maha-srv".into(),
         ahap_env: env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(),
@@ -296,14 +303,15 @@ fn autopilot_role_chats_draft_routes_need_the_profile_scope_and_a_home() {
     for (sources, profile, expected) in cases {
         assert_eq!(draft_routes(profile, &sources), expected, "profile={profile}");
     }
-    let overridden = [("AHAP_BROWSER_ACCOUNT_SCOPE", SCOPE), ("AGENT_HERDER_BROWSER_DRAFT_ROOT", "/srv/drafts")];
+    let overridden = [("AHAP_BROWSER_ACCOUNT_SCOPE", SCOPE), ("AGENT_HERDER_BROWSER_DRAFT_ROOT", absolute)];
     assert_eq!(
         draft_routes("maha", &[with_home(&overridden, Some(home))]),
-        Some(DraftRoutes { root: "/srv/drafts".into(), scope: SCOPE.into() }),
+        Some(DraftRoutes { root: absolute.into(), scope: SCOPE.into() }),
     );
 }
 
 #[test]
+#[cfg(unix)]
 fn autopilot_role_chats_draft_session_resolves_to_the_route_of_its_draft_record() {
     use rusqlite::{Connection, functions::FunctionFlags};
     let root = private_tempdir();
@@ -336,6 +344,7 @@ fn autopilot_role_chats_draft_session_resolves_to_the_route_of_its_draft_record(
 /// profile `code_home`). The resolver must read it from there, not from herder-http's own HOME,
 /// which this test never sets or reads.
 #[test]
+#[cfg(unix)]
 fn autopilot_role_chats_draft_root_is_the_instance_home_not_the_process_home() {
     use rusqlite::{Connection, functions::FunctionFlags};
     let instance_home = private_tempdir();
@@ -365,6 +374,7 @@ fn autopilot_role_chats_draft_root_is_the_instance_home_not_the_process_home() {
 }
 
 #[test]
+#[cfg(unix)]
 fn autopilot_role_chats_sent_draft_route_is_the_chat_the_autopilot_holds() {
     use crate::application::autopilot_hold::{Holds, candidates, holds};
     let drafts = private_tempdir();

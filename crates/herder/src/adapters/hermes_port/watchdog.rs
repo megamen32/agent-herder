@@ -84,6 +84,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn progress_preview_boundaries() {
         use super::super::job::preview;
         for (line, expected) in [

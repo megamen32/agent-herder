@@ -157,6 +157,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn the_condition_stays_with_the_lease_and_everyone_sees_it() {
         let dir = tempfile::tempdir().unwrap();
         let ask = |who: &str, ttl, until| {

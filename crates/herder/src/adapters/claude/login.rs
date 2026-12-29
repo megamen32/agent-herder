@@ -104,6 +104,7 @@ mod tests {
 
     /// The live failure: an account nobody ran the CLI on for a day.
     #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn the_cli_renews_an_expired_login_once() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("account");
@@ -122,6 +123,7 @@ mod tests {
     /// Two accounts expired at once and the CLI renews neither: reads wait
     /// for one run of it, not for two in a row and not longer than it runs.
     #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn accounts_do_not_wait_for_each_other() {
         let root = tempfile::tempdir().unwrap();
         let cli = root.path().join("claude");

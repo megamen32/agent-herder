@@ -216,6 +216,7 @@ fn resource_dir_owner_exists(root: &Path) -> bool {
 mod release_races;
 
 #[test]
+#[cfg(unix)]
 fn owner_guard_inode_survives_claim_renew_and_release() {
     use std::os::unix::fs::MetadataExt;
 

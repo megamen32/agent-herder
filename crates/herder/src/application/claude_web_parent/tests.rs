@@ -234,6 +234,7 @@ fn cli_sender_kills_a_stalled_noninteractive_command() {
 }
 
 #[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn cli_sender_keeps_the_cloud_command_receipt_as_json() {
     let script = std::env::temp_dir().join(format!("herder-claude-sender-{}", std::process::id()));
     crate::local_owner::test_support::write_executable(

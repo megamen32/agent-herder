@@ -1,25 +1,4 @@
 use super::*;
-use super::super::decide::should_restart;
-
-#[test]
-fn closed_transport_only_restarts_for_safe_reads() {
-    for (closed, reaped, method, expected) in [
-        (true, false, "listSessions", true),
-        (true, false, "getSessionMessages", true),
-        (false, false, "listSessions", false),
-        (false, true, "listSessions", true),
-        (false, true, "getSessionMessages", true),
-        (false, true, "getSession", true),
-        (true, false, "getRawTranscript", true),
-        (false, true, "a method nobody declared", false),
-        (true, false, "sendMessage", false),
-        (false, true, "sendMessage", false),
-        (false, true, "createSession", false),
-        (false, true, "init", false),
-    ] {
-        assert_eq!(should_restart(closed, reaped, method), expected, "{method}");
-    }
-}
 
 #[test]
 fn history_distinguishes_queue_and_rpc_timeouts() {

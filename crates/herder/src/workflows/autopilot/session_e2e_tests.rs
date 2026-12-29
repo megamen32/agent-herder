@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, AtomicUsize, Ordering}};
 
+#[cfg(unix)]
 #[path = "goal_e2e_tests.rs"]
 mod goal;
 

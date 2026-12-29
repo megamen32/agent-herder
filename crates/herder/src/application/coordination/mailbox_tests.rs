@@ -68,6 +68,7 @@ fn post_outcome_is_idempotent_on_nonce() {
 /// One end-to-end pass through real files: post, read, the file edited by
 /// hand while "herder is down", read again, share a link.
 #[test]
+#[cfg(unix)]
 fn file_round_trip_survives_hand_edits() {
     let root = std::env::temp_dir().join(format!(
         "herder-mailbox-{}-{}",
@@ -151,6 +152,7 @@ fn file_round_trip_survives_hand_edits() {
 }
 
 #[test]
+#[cfg(unix)]
 fn mailbox_list_counts_members_without_their_ids() {
     let dir = tempfile::tempdir().unwrap();
     let store = ChannelStore::new(dir.path());
@@ -201,6 +203,7 @@ fn the_sender_learns_who_will_be_woken() {
 /// A saturated disk holds one fsync for minutes (seen live: goal_set wrote its line in 3 s and answered after
 /// 106 s, with the topic locked). The line is readable at once, so the caller does not wait for the disk.
 #[test]
+#[cfg(unix)]
 fn a_letter_a_goal_and_a_record_do_not_wait_for_the_disk() {
     use crate::application::coordination::channel_store::WAITED;
     let directory = tempfile::tempdir().unwrap();
@@ -228,6 +231,7 @@ fn a_letter_a_goal_and_a_record_do_not_wait_for_the_disk() {
 /// The session a connection names is kept for later letters, an agent without
 /// one is asked, and a letter with an unknown tag still arrives.
 #[test]
+#[cfg(unix)]
 fn sessions_and_tags_through_real_files() {
     let root = tempfile::tempdir().unwrap();
     let store = ChannelStore::new(root.path());
@@ -313,6 +317,7 @@ fn reading_is_short_and_a_writer_learns_who_sleeps() {
 
 /// The answer of the owner is a letter, and a letter needs a session to wake.
 #[test]
+#[cfg(unix)]
 fn whoever_asks_the_owner_can_be_woken_by_the_answer() {
     let dir = tempfile::tempdir().unwrap();
     let store = ChannelStore::new(dir.path());

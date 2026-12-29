@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::test_support::v4_fixture;
 
 #[test]
@@ -559,11 +560,13 @@ fn v5_upgrade_refusal_names_its_reason() {
 
 #[test]
 fn open_read_only_records_the_callers_site() {
-    let (_root, path, _gate) = v4_fixture();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("state.db");
+    drop(Writer::create_file(&path).unwrap());
     let writer = Writer::open_read_only(&path).unwrap();
     let site = writer.holder_site().expect("reader site recorded");
     assert!(
-        site.file().ends_with("store/tests.rs"),
+        site.file().replace('\\', "/").ends_with("store/tests.rs"),
         "reader site should identify its caller, got {}",
         site.file()
     );

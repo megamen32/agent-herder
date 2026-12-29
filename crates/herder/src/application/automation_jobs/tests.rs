@@ -215,6 +215,7 @@ fn review_stop_post_rename_sync_failure_reports_unknown_effect() {
 }
 
 #[test]
+#[cfg(unix)]
 fn native_job_publication_opens_directory_before_rename() {
     use std::os::unix::fs::PermissionsExt;
     if unsafe { libc::geteuid() } == 0 { return; }

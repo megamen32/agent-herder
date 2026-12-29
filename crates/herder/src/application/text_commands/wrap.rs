@@ -79,6 +79,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn only_the_lock_owner_expires_old_output_and_preserves_the_block_umask() {
         let home = tempfile::tempdir().unwrap();
         let dir = home.path().join(DIR);

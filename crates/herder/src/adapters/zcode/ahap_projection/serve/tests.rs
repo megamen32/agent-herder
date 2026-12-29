@@ -1,4 +1,6 @@
 use super::profile;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+use super::super::requires_local_writer;
 use crate::adapters::ahap_dispatch::connection::{Delivery, Input, Observation};
 use crate::adapters::ahap_dispatch::stdio::serve_stream;
 use crate::adapters::zcode::events;

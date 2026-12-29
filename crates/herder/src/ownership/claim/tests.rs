@@ -71,6 +71,7 @@ fn requested(claim_id: &str) -> ResourceClaim {
     }
 }
 
+#[cfg(unix)]
 fn install_legacy_hold(root: &Path, authority: &StorageAuthority) -> std::path::PathBuf {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
@@ -112,6 +113,7 @@ fn install_legacy_hold(root: &Path, authority: &StorageAuthority) -> std::path::
 }
 
 #[test]
+#[cfg(unix)]
 fn migration_unknown_blocks_claim_and_effect_without_expiry_or_fake_owner() {
     let (root, authority) = fixture();
     let resource_ref = ResourceRef("r".into());
@@ -212,6 +214,7 @@ fn migration_unknown_blocks_claim_and_effect_without_expiry_or_fake_owner() {
 }
 
 #[test]
+#[cfg(unix)]
 fn migration_hold_does_not_block_an_unrelated_resource() {
     let (root, authority) = fixture();
     install_legacy_hold(&root, &authority);

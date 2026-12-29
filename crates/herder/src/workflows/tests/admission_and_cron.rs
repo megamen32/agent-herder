@@ -455,7 +455,7 @@ fn workflow_cron_boundary_rejects_leap_only_intervals_explicitly() {
     assert_eq!(next_workflow_cron(&trigger("0 0 31 1 *"), at("2028-01-31T00:00:00Z")).unwrap(),
                Some(at("2029-01-31T00:00:00Z")));
     assert_eq!(next_workflow_cron(&trigger("* * * * *"), 1000).unwrap(), Some(60_000));
-    let syntax_error = crate::application::scoped_stop::wait_automation::parse_cron("invalid").err().unwrap();
+    let syntax_error = crate::application::cron_schedule::parse_cron("invalid").err().unwrap();
     assert_eq!(next_workflow_cron(&trigger("invalid"), january_2028).unwrap_err().to_string(), syntax_error);
 }
 

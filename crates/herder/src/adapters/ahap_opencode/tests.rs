@@ -273,6 +273,7 @@ for line in sys.stdin:
     b.map(|port| (Temp(dir), port))
 }
 #[tokio::test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn zcode_cold_queue_uses_typed_read_and_one_bounded_handoff() {
     for mode in [
         "cold",
@@ -347,6 +348,7 @@ async fn zcode_cold_queue_uses_typed_read_and_one_bounded_handoff() {
     }
 }
 #[tokio::test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn automatic_composition_sets_typed_origin_and_confirms_exact_synthetic_receipt() {
     for automatic in [false, true] {
         let (fixture, adapter) =
@@ -393,6 +395,7 @@ async fn automatic_composition_sets_typed_origin_and_confirms_exact_synthetic_re
 /// The browser runner's own pause between reads (or a stalled status read) must not forbid a queued send:
 /// the page decides, and the runner's preflight still refuses a chat whose turn is running.
 #[tokio::test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn a_chatgpt_status_read_that_fails_leaves_the_queued_send_open() {
     for (harness, opens) in [("chatgpt", true), ("opencode", false)] {
         let (_fixture, adapter) = setup_with_policy("status_fails", harness, SendMode::Queue, "chat-1").unwrap();

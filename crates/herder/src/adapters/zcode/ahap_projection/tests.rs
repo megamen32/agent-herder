@@ -311,6 +311,7 @@ fn cold_read_is_advertised_only_with_its_source_and_fails_open_when_runtime_is_a
 }
 
 #[test]
+#[cfg(unix)]
 fn official_control_socket_marks_a_stored_task_running_in_get_and_list() {
     use std::io::{BufRead, BufReader, Write};
     let reference = serde_json::from_value(json!({"node":"local","instance_id":"test"})).unwrap();

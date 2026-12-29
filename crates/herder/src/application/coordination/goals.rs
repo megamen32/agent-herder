@@ -540,6 +540,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn an_answer_counts_only_from_the_worker_that_holds_the_item() {
         let answer = hand_out::Answer { outcome: hand_out::Ended::NotDone, result: "why".into(), again: 1 };
         for (assignee, raised) in [(r#","assignee":"w1""#, true), (r#","assignee":"w2""#, false), ("", false)] {

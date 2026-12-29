@@ -1,5 +1,5 @@
 #[tokio::test]
-async fn direct_and_extension_sites_never_issue_bezbrowser_cdp_commands() {
+async fn direct_sites_never_issue_bezbrowser_cdp_commands() {
     let direct_methods = Arc::new(Mutex::new(Vec::new()));
     let direct_listener = crate::test_ports::loopback_listener_async();
     let direct_address = direct_listener.local_addr().unwrap();
@@ -72,7 +72,11 @@ async fn direct_and_extension_sites_never_issue_bezbrowser_cdp_commands() {
                     | "Emulation.setIdleOverride"
             )
     }));
+}
 
+#[cfg(unix)]
+#[tokio::test]
+async fn extension_sites_never_issue_bezbrowser_cdp_commands() {
     let token = "a".repeat(32);
     let token_path =
         std::env::temp_dir().join(format!("herder-extension-token-{}", std::process::id()));
@@ -161,4 +165,17 @@ async fn direct_and_extension_sites_never_issue_bezbrowser_cdp_commands() {
                 | Some("Emulation.setIdleOverride")
         )
     }));
+}
+
+#[cfg(not(unix))]
+#[tokio::test]
+async fn extension_token_without_native_authority_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let token = root.path().join("token");
+    std::fs::write(&token, "a".repeat(32)).unwrap();
+    let address = "127.0.0.1:1".parse().unwrap();
+    match ExtensionLink::bind(address, &token, "zai").await {
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::Unsupported),
+        Ok(_) => panic!("extension bound without native token authority"),
+    }
 }

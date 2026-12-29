@@ -503,6 +503,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_file_of_a_newer_herder_is_read_and_kept() {
         let root = tempfile::tempdir().unwrap();
         let store = crate::application::coordination::channel_store::ChannelStore::new(root.path());
