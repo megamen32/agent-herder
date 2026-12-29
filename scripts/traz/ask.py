@@ -39,6 +39,7 @@ def gateway_answer(lines):
 
 def through_gateway(job):
     url, key = provider(open(os.path.expanduser('~/.config/opencode/opencode.jsonc')).read())
+    if key.startswith('{file:'): key = open(key[6:-1]).read().strip()
     request = urllib.request.Request(url + '/responses', json.dumps(gateway_body(job)).encode(), {'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json', 'User-Agent': 'traz'})
     try:
         with urllib.request.urlopen(request, timeout=600) as answer: return gateway_answer(line.decode('utf-8', 'replace') for line in answer)
