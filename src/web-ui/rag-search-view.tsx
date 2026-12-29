@@ -1,5 +1,5 @@
 import * as React from "react";
-import { highlightSearchText, readAdvancedSearchPreferences, writeAdvancedSearchPreferences, type SearchHarness } from "./search-preferences.js";
+import { readAdvancedSearchPreferences, writeAdvancedSearchPreferences, type SearchHarness } from "./search-preferences.js";
 
 type Harness = SearchHarness;
 type SearchHit = { harness: Harness; session_id: string; message_id: string; role: string; title: string; directory: string; project: string; timestamp: string; text: string; score: number; source?: "exact" | "semantic" };
@@ -45,6 +45,21 @@ export function ragIndexNoticeRu(run: RagIndexRun | undefined): RagIndexNotice |
 
 type RagSearchEvidence = { exact: boolean; semantic: boolean; complete: boolean; error?: string };
 const initialSearchEvidence: RagSearchEvidence = { exact: false, semantic: false, complete: false };
+export function highlightSearchText(text: string, query: string): { text: string; match: boolean }[] {
+  const terms = query.trim().split(/\s+/).filter(Boolean).sort((a, b) => b.length - a.length);
+  if (!terms.length) return [{ text, match: false }];
+  const pattern = new RegExp(terms.map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "ig");
+  const pieces: { text: string; match: boolean }[] = [];
+  let end = 0;
+  for (const match of text.matchAll(pattern)) {
+    const index = match.index ?? 0;
+    if (index > end) pieces.push({ text: text.slice(end, index), match: false });
+    pieces.push({ text: match[0], match: true });
+    end = index + match[0].length;
+  }
+  if (end < text.length) pieces.push({ text: text.slice(end), match: false });
+  return pieces.length ? pieces : [{ text, match: false }];
+}
 function ragResultLane(event: Record<string, unknown>): "exact" | "semantic" | undefined {
   return event.type === "results" && Array.isArray(event.results) && (event.source === "exact" || event.source === "semantic") ? event.source : undefined;
 }

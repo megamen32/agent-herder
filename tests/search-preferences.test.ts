@@ -7,8 +7,8 @@ import {
   readSessionSearchPreferences,
   writeAdvancedSearchPreferences,
   writeSessionSearchPreferences,
-  highlightSearchText,
 } from "../src/web-ui/search-preferences.js";
+import { highlightSearchText } from "../src/web-ui/rag-search-view.js";
 
 function memoryStorage() {
   const values = new Map<string, string>();
