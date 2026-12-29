@@ -54,25 +54,32 @@ describe("chart of chats per day", () => {
 
 describe("model names", () => {
   it("uses the names of the settings page", () => {
-    expect(humanModelName("gpt-6.1-terra")).toBe("GPT Terra");
-    expect(humanModelName("cx/gpt-6-luna")).toBe("GPT Luna");
-    expect(humanModelName("gpt-6.3-astra-worker")).toBe("GPT Astra");
-    expect(humanModelName("opencodex/gpt-6.1-terra")).toBe("GPT Terra");
+    expect(humanModelName("gpt-6.1-terra")).toBe("GPT-6.1 Terra");
+    expect(humanModelName("cx/gpt-6-luna")).toBe("GPT-6 Luna");
+    expect(humanModelName("gpt-6.3-astra-worker")).toBe("GPT-6.3 Astra");
+    expect(humanModelName("opencodex/gpt-6.1-terra")).toBe("GPT-6.1 Terra");
     expect(humanModelName("MiniMax-M3.1-Flash")).toBe("MiniMax M3.1 Flash");
     expect(humanModelName("minimax-m4")).toBe("MiniMax M4");
     expect(humanModelName("glm-5.3-flash")).toBe("GLM 5.3 Flash");
     expect(humanModelName("free-glm-5.3-flash")).toBe("GLM 5.3 Flash");
     expect(humanModelName("zcode-native/glm-5.4")).toBe("GLM 5.4");
     expect(humanModelName("opencode-glm-5.4-native-api")).toBe("GLM 5.4");
-    expect(humanModelName("deepseek-v4.1-flash-free")).toBe("DeepSeek Flash");
+    expect(humanModelName("deepseek-v4.1-flash-free")).toBe("DeepSeek V4.1 Flash");
+    expect(humanModelName("opencodex/gpt-6.2-sol-high")).toBe("GPT-6.2 Sol");
+    expect(humanModelName("opencodex/p4a08eb/gpt-6.2-sol--fast")).toBe("GPT-6.2 Sol");
+    expect(humanModelName("zai-api/GLM-5.4$max")).toBe("GLM 5.4");
+    expect(humanModelName("claude-opus-5-6[1m]")).toBe("Claude Opus 5.6");
+    expect(humanModelName("claude-haiku-4-5-20251001")).toBe("Claude Haiku 4.5");
+    expect(humanModelName("gpt-6.2")).toBe("GPT-6.2");
+    expect(humanModelName("")).toBe("");
     expect(humanModelName("DeepSeek-Flash")).toBe("DeepSeek Flash");
     expect(humanModelName("opus")).toBe("Claude Opus");
     expect(humanModelName("gc/grok-4.7")).toBe("Grok 4.7");
   });
 
-  it("adds up equal names and sorts by count", () => {
+  it("keeps versions apart, adds up equal names and sorts by count", () => {
     expect(modelTotals([
       { name: "gpt-6.2-sol", count: 5 }, { name: "GLM-5.4", count: 4 }, { name: "cx/gpt-6.1-sol", count: 2 }, { name: "glm-5.4", count: 1 },
-    ])).toEqual([{ name: "GPT Sol", count: 7 }, { name: "GLM 5.4", count: 5 }]);
+    ])).toEqual([{ name: "GPT-6.2 Sol", count: 5 }, { name: "GLM 5.4", count: 5 }, { name: "GPT-6.1 Sol", count: 2 }]);
   });
 });
