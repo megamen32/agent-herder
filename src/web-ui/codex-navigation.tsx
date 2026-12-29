@@ -41,6 +41,11 @@ export const SETTINGS_TABS = ["projects", "settings", "harnesses", "hooks"] as c
 export const AUTOMATION_PAGES = ["autocontinue", "autopilot", "launch-policy"] as const;
 export type HerderPage = SectionId | (typeof SETTINGS_TABS)[number] | (typeof AUTOMATION_PAGES)[number];
 
+export const pageFromSearch = (search: string): HerderPage => {
+  const page = new URLSearchParams(search).get("page");
+  return ["statistics","search","machines","projects","settings","harnesses","hooks","jobs","workflows","unfinished","questions","autopilot","autocontinue","launch-policy","logs","quota"].includes(page || "") ? page as HerderPage : "chat";
+};
+
 /** Что открыто на адресе страницы. Всегда открыт ровно один экран. */
 export const screensOf = (page: HerderPage) => ({
   work: (["workflows", "unfinished", "logs", "questions"] as const).find(item => item === page),
