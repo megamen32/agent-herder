@@ -1,5 +1,5 @@
-//! Fixture-only v6 schema/readback seam. This module is compiled only for
-//! tests; it never opens, migrates or grants access to an installed store.
+//! Canonical v6 schema for a fresh in-memory Windows bootstrap and fixtures.
+//! Never opens, migrates or grants access to an installed store.
 use super::{Writer, authority_identity::{AuthorityBinding, FileIdentity, IdentityColumns}};
 use rusqlite::{Connection, Result, OptionalExtension, TransactionBehavior, functions::FunctionFlags};
 

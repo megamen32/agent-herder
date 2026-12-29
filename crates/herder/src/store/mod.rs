@@ -5,13 +5,15 @@ use authority::AuthorityStore;
 pub mod intents;
 pub(crate) mod authority;
 pub(crate) mod authority_identity;
-#[cfg(test)]
+#[cfg(any(test, windows))]
 mod authority_identity_candidate;
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 #[path = "../windows_private_fs.rs"]
 mod windows_private_fs;
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 mod authority_identity_windows;
+#[cfg(windows)]
+pub use authority_identity_windows::bootstrap_windows_owner;
 pub mod lineage;
 mod session_bindings;
 

@@ -217,6 +217,48 @@ impl PrivateDir {
 impl PrivateStoreLock<'_> {
     pub(crate) fn lock_identity(&self)->FileIdentity { self.held.identity }
 
+    /// Provision only a previously absent direct child of this checked root.
+    /// FILE_CREATE, never OPEN_IF, means a reparse/collision cannot be adopted.
+    /// The directory create uses FILE_DIRECTORY_FILE (not OPEN_REPARSE_POINT,
+    /// which is not a compatible create option) and explicit private DACL.
+    pub(crate) fn create_fresh_child(&self, leaf: &OsStr) -> io::Result<PrivateDir> {
+        self.check(leaf)?;
+        let name = checked_name(leaf)?;
+        let mut wide: Vec<u16> = OsStr::new(name).encode_wide().collect();
+        let len = wide.len().checked_mul(2).and_then(|n|u16::try_from(n).ok()).ok_or_else(rejected)?;
+        let mut unicode = UnicodeString { length: len, max_length: len, buffer: wide.as_mut_ptr() };
+        let security = owner_descriptor_for(&self.dir.owner, true)?;
+        let mut object = ObjectAttributes { length: std::mem::size_of::<ObjectAttributes>() as u32,
+            root: self.dir.file.as_raw_handle(), name: &mut unicode, attributes: 0x40,
+            descriptor: security.0.as_ptr(), qos: null_mut() };
+        let mut status = IoStatusBlock { status_or_pointer: 0, information: 0 };
+        let mut raw = null_mut();
+        let result = unsafe { NtCreateFile(&mut raw, FILE_GENERIC_READ | 0x20, &mut object,
+            &mut status, null_mut(), 0, SHARE_READ, FILE_CREATE, 0x1 | 0x20, null_mut(), 0) };
+        if result != 0 || raw.is_null() || raw as isize == -1 {
+            if !raw.is_null() && raw as isize != -1 { drop(unsafe{OwnedHandle::from_raw_handle(raw)}); }
+            return Err(io::Error::from_raw_os_error(unsafe{RtlNtStatusToDosError(result)} as i32));
+        }
+        let file = unsafe { File::from_raw_handle(raw) };
+        if status.information != FILE_CREATED { return Err(rejected()); }
+        let identity = verify_object(&file, &self.dir.owner, true, PrivateFilePolicy::OwnerPrivate)?;
+        if identity.volume_serial != self.dir.identity.volume_serial { return Err(rejected()); }
+        self.check(leaf)?;
+        Ok(PrivateDir {file, identity, owner: self.dir.owner.clone()})
+    }
+
+    /// Bind the exact newly provisioned directory; no adoption or overwrite.
+    pub(crate) fn publish_child_marker(&self, child: &PrivateDir, leaf: &OsStr,
+        stage: &OsStr, marker: &OsStr, storage_id: &str) -> io::Result<PublishOutcome>
+    {
+        self.check(leaf)?;
+        let actual = self.dir.open_dir(leaf)?;
+        if !same_object(actual.identity, child.identity) { return Err(rejected()); }
+        let binding = directory_binding(self.dir.identity, actual.identity, checked_name(leaf)?, storage_id)?;
+        let bytes = serde_json::to_vec(&binding).map_err(io::Error::other)?;
+        self.publish_new(stage, marker, &bytes)
+    }
+
     fn check(&self,leaf:&OsStr)->io::Result<()>{
         verify_root(self.dir)?;
         if checked_name(leaf)?.eq_ignore_ascii_case(&self.name) { return Err(rejected()); }
@@ -334,11 +376,20 @@ impl PrivateStoreLock<'_> {
     /// leaves target untouched and stage named for caller recovery.
     /// No claim of power-loss durability or POSIX directory-fsync equivalence.
     pub(crate) fn publish_new(&self,stage:&OsStr,target:&OsStr,bytes:&[u8])->io::Result<PublishOutcome>{
+        self.publish_new_with_identity(stage, target, |_| Ok(bytes))
+    }
+
+    /// Generate fresh content referencing the very file ID that will survive
+    /// no-replace publication (e.g. an embedded SQLite authority binding).
+    pub(crate) fn publish_new_with_identity<B: AsRef<[u8]>>(&self, stage:&OsStr, target:&OsStr,
+        generate: impl FnOnce(FileIdentity)->io::Result<B>) -> io::Result<PublishOutcome>
+    {
         self.check(stage)?;
         self.check(target)?;
         if checked_name(stage)?.eq_ignore_ascii_case(checked_name(target)?) { return Err(rejected()); }
         let mut file=open_write(self.dir,stage,SHARE_READ,FILE_CREATE,true)?;
-        file.file.write_all(bytes)?;
+        let bytes = generate(file.identity)?;
+        file.file.write_all(bytes.as_ref())?;
         file.file.sync_all()?;
         let source=verify_object(&file.file,&self.dir.owner,false,PrivateFilePolicy::OwnerPrivate)?;
         if !same_object(source,file.identity) { return Err(rejected()); }

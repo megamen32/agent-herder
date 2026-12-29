@@ -48,7 +48,7 @@ tokio-tungstenite = { version = "0.28", default-features = false, features = ["c
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 regex = "1"
-rusqlite = { version = "0.39", features = ["cache", "fallible_uint", "bundled", "functions", "hooks"] }
+rusqlite = { version = "0.39", features = ["cache", "fallible_uint", "bundled", "functions", "hooks", "serialize"] }
 rmcp = { version = "=3.9.0", default-features = false, features = ["server", "transport-io"] }
 schemars = "1.2.3"
 serde = { version = "1", features = ["derive", "rc"] }

@@ -133,6 +133,24 @@ impl PrivateDir {
     /// profile of the same process token whose user SID is checked. Product
     /// code must select the expected relative components, not user input from
     /// an unauthenticated request. Nothing is created or repaired.
+    /// Bootstrap accepts the exact installer path under the OS current-user
+    /// profile, not an environment-supplied home or arbitrary protected root.
+    /// The dedicated installation component may be customized by the installer.
+    pub(crate) fn open_bootstrap_owner_root(path: &Path) -> io::Result<Self> {
+        let token = process_token()?;
+        let profile = profile_path(&token)?;
+        let relative = path.strip_prefix(&profile).map_err(|_|rejected())?;
+        let components: Vec<&OsStr> = relative.components().map(|c| match c {
+            std::path::Component::Normal(name) => Ok(name), _ => Err(rejected()),
+        }).collect::<io::Result<_>>()?;
+        let [appdata, local, install, state, owner] = components.as_slice() else { return Err(rejected()); };
+        if *appdata != OsStr::new("AppData") || *local != OsStr::new("Local")
+            || *state != OsStr::new("local") || *owner != OsStr::new("herder-owner-home")
+            || !install.to_str().is_some_and(valid_leaf_name) { return Err(rejected()); }
+        if profile.join(relative) != path { return Err(rejected()); }
+        Self::open_existing_profile_root(&components)
+    }
+
     pub(crate) fn open_existing_profile_root(relative_components: &[&OsStr]) -> io::Result<Self> {
         if relative_components.is_empty() ||
             relative_components.iter().any(|v|!v.to_str().is_some_and(valid_leaf_name)) {

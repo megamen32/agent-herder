@@ -1,5 +1,5 @@
-//! Fixture-only native boot authority identity binding.
-//! No product wiring, migration, lock acquisition or authority grant here.
+//! Native fresh installer bootstrap and read-only authority identity binding.
+//! No runtime owner grant or installed database migration.
 //! The caller owns an already provisioned root/marker lock and a read-only
 //! SQLite connection. Windows SQLite's actual OS handle is verified, rather
 //! than inferring the identity of its DB from a path.
@@ -87,6 +87,110 @@ impl<'guard,'root> RetainedAuthority<'guard,'root> {
         }
         Ok(binding.as_ref() == Some(&self.expected))
     }
+}
+
+/// Explicit installer bootstrap. No runtime grant, existing database migration,
+/// or fallback owner root. A failed partial provisioning remains unadopted.
+pub fn bootstrap_windows_owner(protected: &std::path::Path)
+    -> std::result::Result<serde_json::Value, Box<dyn std::error::Error>>
+{
+    let root = PrivateDir::open_bootstrap_owner_root(protected)?;
+    let generation = format!("ahap-owner-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos());
+    bootstrap_at(&root, protected, &generation)
+}
+
+fn bootstrap_at(root: &PrivateDir, protected: &std::path::Path, generation: &str)
+    -> std::result::Result<serde_json::Value, Box<dyn std::error::Error>>
+{
+    use super::{authority_identity_candidate::v6_reference_fixture,
+        windows_private_fs::PublishOutcome};
+    let name = |s: &'static str| OsStr::new(s);
+    let verified = |outcome| -> io::Result<NativeId> { match outcome {
+        PublishOutcome::Verified(id) => Ok(id),
+        PublishOutcome::RenamedReadbackUnavailable{error,..} => Err(error),
+    }};
+    let root_lock = root.try_lock_store(name("bootstrap.lock"))?;
+    let child = root_lock.create_fresh_child(name("authority"))?;
+    let child_lock = child.try_lock_store(name("bootstrap.lock"))?;
+    let gate = verified(child_lock.publish_new(name("stage-gate"), name("gate"), b"")?)?;
+    let gate_lock = child.try_lock_existing(name("gate"),gate)?;
+    let gate_id = typed(gate);
+    let database_id = verified(gate_lock.publish_new_with_identity(name("stage-db"), name("state.db"), |native| {
+        // Create a complete empty v6 in memory; serialize directly to the
+        // checked staging handle. No path-based writable SQLite connection,
+        // WAL/shared memory, or sidecar can appear while bootstrapping.
+        let build = || -> Result<Vec<u8>> {
+            let database = v6_reference_fixture()?;
+            let (kind,gc) = gate_id.columns().ok_or(rusqlite::Error::InvalidQuery)?;
+            let (_,dc) = typed(native).columns().ok_or(rusqlite::Error::InvalidQuery)?;
+            let gv = gc.volume.ok_or(rusqlite::Error::InvalidQuery)?;
+            let gf = gc.file_id.ok_or(rusqlite::Error::InvalidQuery)?;
+            let dv = dc.volume.ok_or(rusqlite::Error::InvalidQuery)?;
+            let df = dc.file_id.ok_or(rusqlite::Error::InvalidQuery)?;
+            database.execute("INSERT INTO humanstop_authority(singleton,generation,identity_kind,gate_volume,gate_file_id,database_volume,database_file_id,created_at) VALUES(1,?1,?2,?3,?4,?5,?6,'bootstrap')",
+                rusqlite::params![generation,kind,&gv[..],&gf[..],&dv[..],&df[..]])?;
+            let expected = AuthorityBinding { generation:generation.into(), gate:gate_id, database:typed(native) };
+            if read_validated_v6(&database)?.as_ref() != Some(&expected) { return Err(rusqlite::Error::InvalidQuery); }
+            let bytes = database.serialize("main")?.to_vec();
+            Ok(bytes)
+        };
+        build().map_err(io::Error::other)
+    })?)?;
+    let authority = protected.join("authority");
+    let database = authority.join("state.db");
+    let gate_path = authority.join("gate");
+    let expected = AuthorityBinding { generation:generation.into(), gate:gate_id, database:typed(database_id) };
+    let pinned = gate_lock.open_root_file(name("state.db"))?;
+    let reader = Connection::open_with_flags(&database,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let actual = sqlite_read_handle(&reader)?;
+    if pinned.identity != database_id || child.verify_open_file(&actual,PrivateFilePolicy::OwnerPrivate)? != database_id
+        || read_validated_v6(&reader)?.as_ref() != Some(&expected) {
+        return Err("fresh authority readback mismatch".into());
+    }
+    let journal: String = reader.pragma_query_value(None,"journal_mode",|r|r.get(0))?;
+    if journal != "delete" || child.verify_open_file(&actual,PrivateFilePolicy::OwnerPrivate)? != database_id {
+        return Err("fresh authority database is not a closed rollback journal".into());
+    }
+    drop(reader); drop(actual); drop(pinned);
+    verified(root_lock.publish_child_marker(&child,name("authority"),name("stage-authority"),name("authority.json"),generation)?)?;
+    let seed_path = authority.join("seed.json");
+    let seed = serde_json::json!({"database":database,"gate":gate_path,"generation":generation,"profile_seed":seed_path});
+    // The installer treats this exact seed as the last completion marker.
+    verified(gate_lock.publish_new(name("stage-seed"),name("seed.json"),&serde_json::to_vec(&seed)?)?)?;
+    Ok(seed)
+}
+
+#[test]
+fn native_fresh_bootstrap_publishes_exact_v6_only_once() {
+    use super::windows_private_fs::with_owner_private_security_attributes;
+    use std::{fs::OpenOptions,os::windows::{ffi::OsStrExt,fs::OpenOptionsExt}};
+    #[link(name="kernel32")]
+    unsafe extern "system" { fn CreateDirectoryW(name:*const u16,security:*const c_void)->i32; }
+    let temp = tempfile::tempdir().unwrap();
+    let protected = temp.path().join("herder-owner-home");
+    let wide:Vec<u16> = protected.as_os_str().encode_wide().chain([0]).collect();
+    with_owner_private_security_attributes(|attributes| {
+        if unsafe { CreateDirectoryW(wide.as_ptr(),attributes) }==0 { Err(io::Error::last_os_error()) }
+        else { Ok(()) }
+    }).unwrap();
+    let file = OpenOptions::new().access_mode(0x00120089|0x20)
+        .share_mode(1).custom_flags(0x00200000|0x02000000).open(&protected).unwrap();
+    let root = PrivateDir::from_preverified_anchor(file).unwrap();
+    let seed = bootstrap_at(&root,&protected,"fixture-generation").unwrap();
+    let seed_path = protected.join("authority/seed.json");
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(&seed_path).unwrap()).unwrap(),seed);
+    let database = protected.join("authority/state.db");
+    let before = std::fs::read(&database).unwrap();
+    assert!(bootstrap_at(&root,&protected,"wrong-generation").is_err());
+    assert_eq!(std::fs::read(&database).unwrap(),before);
+    let root_lock = root.try_lock_store(OsStr::new("bootstrap.lock")).unwrap();
+    let native = RetainedAuthority::from_marked_root(&root_lock,"fixture-generation","fixture-generation").unwrap();
+    let reader = Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert!(native.read_matching(&reader).unwrap());
+    assert!(super::Writer::validate_scoped_schema(&reader).is_err());
+    assert!(!protected.join("authority/state.db-wal").exists());
+    assert!(!protected.join("authority/state.db-journal").exists());
 }
 
 #[test]
