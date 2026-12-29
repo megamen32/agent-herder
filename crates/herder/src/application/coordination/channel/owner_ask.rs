@@ -38,6 +38,39 @@ pub struct Choice {
     pub question: Option<String>,
 }
 
+/// The question the owner answered last, so that the page can show the answer
+/// and take another one. It goes with the item, or with the next question.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Answered {
+    #[serde(flatten)]
+    pub ask: OwnerAsk,
+    pub answer: String,
+}
+
+/// How the note begins that an answer becomes.
+const SAID: &str = "The owner's answer: ";
+
+fn asked_words(ask: &OwnerAsk) -> String {
+    format!(" (asked: {})", ask.text)
+}
+
+/// What is known as answered after a change: `note` is the item's new note.
+pub(super) fn answered(current: Option<&Task>, note: Option<&str>, waits: bool, open: bool) -> Option<Answered> {
+    let task = current.filter(|_| open && !waits)?;
+    let ask = task.question.as_ref().or(task.answered.as_ref().map(|known| &known.ask))?;
+    let said = note.and_then(|note| note.strip_prefix(SAID)?.strip_suffix(asked_words(ask).as_str()));
+    match said {
+        Some(answer) => Some(Answered { ask: ask.clone(), answer: answer.into() }),
+        None => task.answered.clone(),
+    }
+}
+
+/// Another answer to the question that was answered last.
+fn changes(task: &Task, choice: &Choice) -> bool {
+    let known = task.answered.as_ref().filter(|_| !task.needs_owner);
+    known.is_some_and(|known| choice.question.as_deref() == Some(known.ask.text.as_str()) && choice.answer.trim() != known.answer)
+}
+
 fn none_is_empty<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<String>, D::Error> {
     Option::deserialize(input).map(Option::unwrap_or_default)
 }
@@ -51,10 +84,13 @@ pub(super) fn check_ask(ask: &OwnerAsk) -> Result<(), Code> {
 }
 
 /// An answer that nothing waits for: the second press of a button, or the
-/// question has changed since.
+/// question has changed since. Another answer to the same question counts.
 pub(super) fn too_late(current: Option<&Task>, line: &TaskLine) -> bool {
     let Some((choice, task)) = line.choice.as_ref().zip(current) else { return false };
     let asked = task.question.as_ref().map(|ask| ask.text.as_str());
+    if changes(task, choice) {
+        return false;
+    }
     !task.needs_owner || choice.question.as_deref().is_some_and(|said| Some(said) != asked)
 }
 
@@ -68,14 +104,17 @@ pub(super) fn settled(current: Option<&Task>, line: TaskLine) -> TaskLine {
     };
     let Some((choice, task)) = line.choice.clone().zip(current) else { return line };
     let stuck = task.goal.state == GoalState::Blocked;
-    let asked = task.question.as_ref().map_or(String::new(), |ask| format!(" (asked: {})", ask.text));
+    let changed = changes(task, &choice);
+    let ask = task.question.as_ref().or(task.answered.as_ref().filter(|_| changed).map(|known| &known.ask));
+    let asked = ask.map_or(String::new(), asked_words);
     TaskLine {
         choice: None,
         needs_owner: Some(false),
-        assignee: stuck.then(|| task.assignee.clone().filter(|_| task.size.is_none()).unwrap_or_default()),
+        // Named here, whoever is at it keeps it, and the owner's word passes the hold of a hand-out worker.
+        assignee: if stuck && !changed { Some(task.assignee.clone().filter(|_| task.size.is_none()).unwrap_or_default()) } else { task.assignee.clone() },
         goal: GoalLine {
-            state: stuck.then_some(GoalState::Open),
-            note: Some(format!("The owner's answer: {}{asked}", choice.answer.trim())),
+            state: stuck.then_some(GoalState::Open).filter(|_| !changed),
+            note: Some(format!("{SAID}{}{asked}", choice.answer.trim())),
             ..line.goal
         },
         ..line
@@ -137,6 +176,17 @@ fn ends(topic: &str, before: Option<&Task>, after: &Task, by: &str, told: &[Stri
     })
 }
 
+/// The letter about another answer, to the same people.
+fn corrected(topic: &str, before: Option<&Task>, after: &Task, by: &str) -> Option<(Vec<String>, String)> {
+    let (old, new) = before?.answered.as_ref().zip(after.answered.as_ref())?;
+    let mut to = vec![old.ask.by.clone()];
+    to.extend(after.assignee.clone().filter(|who| !to.contains(who)));
+    to.retain(|who| who != by);
+    (old.ask == new.ask && old.answer != new.answer && !to.is_empty()).then(|| {
+        (to, format!("The owner changed the answer about \"{}\" in the shared list \"{topic}\".\nYou asked: {}\nIt was: {}\nNow it is: {}\n\nGo on with the new answer; undo what the old one led to, where that can be undone.", after.id, new.ask.text, old.answer, new.answer))
+    })
+}
+
 /// The letter a change of an item causes because of the owner, if any.
 pub(super) fn mail(
     channel: &Channel,
@@ -146,7 +196,9 @@ pub(super) fn mail(
     told: &[String],
     now_ms: i64,
 ) -> Option<(Vec<String>, String)> {
-    begins(channel, topic, before, after, by, now_ms).or_else(|| ends(topic, before, after, by, told))
+    begins(channel, topic, before, after, by, now_ms)
+        .or_else(|| ends(topic, before, after, by, told))
+        .or_else(|| corrected(topic, before, after, by))
 }
 
 /// What the answer to a caller adds while the item waits for the owner.

@@ -137,3 +137,34 @@ fn options_may_be_null() {
     let ask: OwnerAsk = serde_json::from_str(r#"{"text":"Какой адрес?","options":null}"#).unwrap();
     assert_eq!(ask.options, Vec::<String>::new());
 }
+
+#[test]
+fn the_owner_can_change_an_answer_and_whoever_asked_hears_of_it() {
+    const Q: &str = "Удалить старую сборку?";
+    let choose = |file: &str, answer, question| after(file, TaskLine { choice: said(answer, question), ..line("owner", "x") });
+    let hands = HELD.replace(r#""assignee":"worker""#, r#""assignee":"herder-hands-1""#);
+    for (held, worker) in [(HELD, "worker"), (hands.as_str(), "herder-hands-1")] {
+        let (file, _) = choose(&after(held, asks("lead")).0, "Да", Some(Q));
+        let known = item(&file).answered.unwrap();
+        assert_eq!((known.answer.as_str(), known.ask.options.len(), known.ask.by.as_str()), ("Да", 2, "lead"));
+        assert_eq!(choose(&file, "Да", Some(Q)).0, file, "the same answer again changes nothing");
+        assert_eq!(choose(&file, "Нет", Some("Другой вопрос?")).0, file, "an old window does not answer another question");
+
+        let (file, _) = choose(&file, "Нет", Some(Q));
+        let now = item(&file);
+        assert_eq!((now.answered.unwrap().answer.as_str(), now.assignee.as_deref(), now.goal.state), ("Нет", Some(worker), GoalState::Active));
+        let sent = letters(&fold(&file)).pop().unwrap();
+        assert_eq!(sent.0, ["lead", worker]);
+        assert!(sent.1.contains("It was: Да\nNow it is: Нет"), "{}", sent.1);
+    }
+}
+
+#[test]
+fn an_answer_is_known_until_the_item_closes_or_asks_again() {
+    let (file, _) = after(&after(HELD, asks("worker")).0, TaskLine { choice: said("Да", None), ..line("owner", "x") });
+    let with = |change: TaskLine| item(&after(&file, change).0).answered;
+    let goal = |state, note: &str| TaskLine { goal: GoalLine { state, note: Some(note.into()), ..line("worker", "x").goal }, ..line("worker", "x") };
+    assert_eq!(with(goal(None, "half done")).unwrap().answer, "Да");
+    assert_eq!(with(goal(Some(GoalState::Cancelled), "not needed")), None);
+    assert_eq!(with(asks("worker")), None);
+}

@@ -176,6 +176,11 @@ test("a measure becomes a place on the way to its target, or no bar at all", () 
     ["3,0 ч", "19 из 27", "только удаление, траты и ключи", "620"]);
 });
 
+test("the plan stands in a row on a wide screen until the owner chooses", () => {
+  const { viewOf } = new Function(`${pure};return{viewOf}`)();
+  assert.deepEqual([viewOf("", 1200), viewOf("", 390), viewOf("down", 1200), viewOf("row", 390), viewOf("x", 390)], ["row", "down", "down", "row", "down"]);
+});
+
 test("every item under a branch is one dot, finished ones first, and the legend counts them", () => {
   const tasks = [node("goal", { level: "goal" }), node("a", { level: "direction", parent: "goal", children: { done: 2 } }),
     task("w", { parent: "a", state: "active", assignee: "herder-hands-1" }), task("s", { parent: "w", state: "blocked" }),
@@ -184,4 +189,19 @@ test("every item under a branch is one dot, finished ones first, and the legend 
   assert.deepEqual(drawn.dotsOf(goal.kids.find(k => k.id === "a")), { did: 2, rest: ["stuck", "active", "open", "later"] });
   assert.deepEqual(drawn.legendOf(goal).map(x => [x.word, x.count]), [["застряло", 1], ["в работе", 1], ["в очереди", 1], ["отложено", 1], ["готово", 3]]);
   assert.deepEqual(["ждёт вас", "решается следующий шаг", "отложено до 05.01.2027", "в очереди"].map(drawn.kindOf), ["ask", "think", "later", "open"]);
+});
+
+test("a pressed answer leaves the waiting list at once and can be changed when herder knows it", () => {
+  const { settle } = new Function(`${pure};return{settle}`)();
+  const question = { text: "Удалить?", options: ["Да", "Нет"] }, key = JSON.stringify(["t", "x", "Удалить?"]);
+  const shown = (tasks, picks) => settle(page.view(tasks, [], [], [], now, ""), new Map(picks));
+  const waiting = [task("x", { needsOwner: true, question })];
+  assert.deepEqual([shown(waiting, []).asks.length, shown(waiting, []).answered.length], [1, 0]);
+  const pressed = shown(waiting, [[key, { answer: "Да", at }]]);
+  assert.deepEqual([pressed.asks.length, pressed.answered.map(r => [r.answer, r.known])], [0, [["Да", undefined]]]);
+  assert.equal(page.headline(pressed), "0 дел в работе", "the number follows at once");
+  const later = "2026-12-28T17:50:00Z";
+  assert.equal(shown([{ ...waiting[0], at: later }], [[key, { answer: "Да", at }]]).asks.length, 1, "asked again later, it waits again");
+  const known = shown([task("x", { size: "S", at: later, answered: { ...question, answer: "Да" } })], [[key, { answer: "Да", at }]]);
+  assert.deepEqual(known.answered.map(r => [r.answer, r.known]), [["Да", true]]);
 });

@@ -28,7 +28,7 @@ describe("the progress board inside herder", () => {
     expect(boardStep({ method: "ui/initialize", id: 1 }, context).kind).toBe("none");
   });
   it("keeps the plan of the chosen project in the address", () => {
-    expect(step("herder/plan", { topic: "vpn-panel" })).toEqual({ kind: "plan", topic: "vpn-panel" });
+    expect(step("herder/plan", { topic: "vpn-panel", view: "row" })).toEqual({ kind: "plan", topic: "vpn-panel", view: "row" });
     expect(planAddress("https://h/?page=unfinished#x", "vpn-panel")).toBe("https://h/?page=unfinished&plan=vpn-panel#x");
     expect(planAddress("https://h/?page=unfinished&plan=a", "")).toBe("https://h/?page=unfinished");
   });

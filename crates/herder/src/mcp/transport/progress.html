@@ -26,6 +26,9 @@ ol .past::before,ol .past::after{background:var(--ink)}
 ol .now{color:var(--ink);font-weight:600}ol .now::after{background:var(--hot);box-shadow:0 0 0 4px color-mix(in srgb,var(--hot) 25%,transparent)}
 ol li:last-child::before{display:none}
 .warn{color:var(--bad);font-weight:600}a{color:inherit}
+button:disabled{cursor:default;opacity:.4}.picked,.picked:disabled{background:var(--ok);border-color:var(--ok);color:var(--panel);opacity:1;font-weight:600}.picked::before{content:"✓ "}
+.answers.sent button:not(.picked){transform:scale(.96)}.answers button{transition:opacity .15s,transform .15s}
+.told{display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center}.told>span:first-child{flex:1 1 260px;overflow-wrap:anywhere}.told b{color:var(--ok)}
 .ask{font-weight:600;font-size:17px;overflow-wrap:anywhere}.answers,form{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}form input{flex:1 1 180px;font:inherit;min-height:44px;padding:0 12px;border:1px solid var(--line);border-radius:6px;background:transparent;color:var(--ink)}
 .said{margin:-4px 0 8px}
 .chip{font-size:14px;padding:1px 8px;border:1px solid var(--line);border-radius:999px;color:var(--dim);overflow-wrap:anywhere}.chip.s0{color:var(--hot);border-color:var(--hot);font-weight:600}.chip.s1{color:var(--ink);font-weight:600}
@@ -61,14 +64,27 @@ ol li:last-child::before{display:none}
 .twigs>li:first-child::before{top:var(--y)}.twigs .twigs>li:first-child::before{top:-6px}.twigs .twigs{margin-left:11px}
 .limbs>li:last-child::before,.twigs>li:last-child::before{bottom:auto;height:var(--y)}.twigs .twigs>li:only-child::before{height:calc(var(--y) + 6px)}
 @media (max-width:759px){
-.limbs{--x:0px;--y:32px;--w:16px;margin-left:14px}.limbs>li{padding:12px 0 0 18px}.limbs>li>.twigs{display:none;margin:0 0 0 14px;padding-top:8px}.limbs>li.open>.twigs{display:block}.limbs>li.open>.twigs>li:first-child::before{top:-8px}
+.down .limbs{--x:0px;--y:32px;--w:16px;margin-left:14px}.down .limbs>li{padding:12px 0 0 18px}.down .limbs>li>.twigs{display:none;margin:0 0 0 14px;padding-top:8px}.down .limbs>li.open>.twigs{display:block}.down .limbs>li.open>.twigs>li:first-child::before{top:-8px}
 .leaf{min-height:44px;padding-top:11px}.twigs{--y:21px}.all{min-height:44px}}
 @media (min-width:760px){
-.tree{display:grid;grid-template-columns:minmax(210px,260px) 1fr;align-items:start}.tree.bare{display:block}
-.limbs{--x:16px;--y:50%;--w:18px}.limbs>li{display:grid;grid-template-columns:minmax(230px,330px) 1fr;align-items:center;padding:7px 0 7px 34px}
-.goal{--stub:60px;margin-top:7px}.limbs>li:first-child::before{top:min(50%,67px)}.limbs>li:only-child::before{display:none}.tree:has(.limbs>li:only-child){align-items:center}.tree:has(.limbs>li:only-child)>.goal{--stub:50%}
-.tree:not(.bare)>.goal::after,.limbs>li>.knot:not(:last-child)::after{content:"";position:absolute;left:100%;top:var(--stub,50%);width:18px;border-top:2px solid var(--limb)}
-.limbs>li>.twigs{margin-left:16px}.dots .rest{display:none}.dots:not(:has(.did)){display:none}}
+.down{display:grid;grid-template-columns:minmax(210px,260px) 1fr;align-items:start}.down.bare{display:block}
+.down .limbs{--x:16px;--y:50%;--w:18px}.down .limbs>li{display:grid;grid-template-columns:minmax(230px,330px) 1fr;align-items:center;padding:7px 0 7px 34px}
+.down .goal{--stub:60px;margin-top:7px}.down .limbs>li:first-child::before{top:min(50%,67px)}.down .limbs>li:only-child::before{display:none}.down:has(.limbs>li:only-child){align-items:center}.down:has(.limbs>li:only-child)>.down .goal{--stub:50%}
+.down:not(.bare)>.goal::after,.down .limbs>li>.knot:not(:last-child)::after{content:"";position:absolute;left:100%;top:var(--stub,50%);width:18px;border-top:2px solid var(--limb)}
+.down .limbs>li>.twigs{margin-left:16px}.down .dots .rest,.down .dots:not(:has(.did)){display:none}}
+/* В ряд: цель сверху, направления столбцами; не поместились — ряд листается вбок. */
+.row{overflow-x:auto;padding:0 2px 10px}.row .goal{position:sticky;left:0;right:0;width:min(420px,100%);margin:0 auto}
+.row .limbs{display:flex;width:max-content;min-width:100%;padding:0;margin-top:22px}
+.row .limbs>li{flex:1 0 198px;width:198px;padding:22px 5px 0}
+.row .limbs>li::before{left:0;right:0;top:0;bottom:auto;height:0;border-left:0;border-top:2px solid var(--limb)}
+.row .limbs>li:first-child::before{left:50%}.row .limbs>li:last-child::before{right:50%}
+.row .limbs>li::after,.row:not(.bare)>.goal::after{content:"";position:absolute;left:50%;top:0;width:0;height:22px;border-top:0;border-left:2px solid var(--limb)}.row:not(.bare)>.goal::after{top:100%;height:24px}
+.row .limbs>li>.twigs{margin-left:14px;padding-top:8px}.row .limbs>li>.twigs>li:first-child::before{top:-8px;height:auto}.row .limbs>li>.twigs>li:only-child::before{height:calc(var(--y) + 8px)}
+.row .dots .rest,.row .dots:not(:has(.did)){display:none}.row .ends{flex-wrap:wrap;gap:0 12px}.row .ends span:last-child{text-align:left}.row .limbs .face b{font-size:15px}
+.row .leaf{flex-wrap:wrap}.row .leaf>span:nth-child(2){flex:1 1 0}.row .leaf .warn{flex-basis:100%;padding-left:24px;margin-top:-8px}
+main.wide{max-width:none}.plan>.top{align-items:center;margin:24px 0 8px}.plan h2{margin:0}
+.views{display:inline-flex}.views button{min-height:36px;font-size:14px;padding:0 12px;color:var(--dim)}.views button:first-child{border-radius:6px 0 0 6px}.views button:last-child{border-radius:0 6px 6px 0;border-left:0}.views [aria-pressed=true]{color:var(--ink);font-weight:600;box-shadow:inset 0 -3px var(--hot)}
+@media (max-width:759px){.views button{min-height:44px}}
 @media (prefers-reduced-motion:reduce){.mark{animation:none!important}}
 [hidden]{display:none!important}.say{margin-top:8px}.say>button{font-size:15px}
 #done{margin-top:26px}details{margin-top:18px}summary{font-size:18px;font-weight:700;min-height:44px;padding:9px 0;cursor:pointer}
@@ -106,6 +122,8 @@ function plural(n, one, few, many) {
   const d = n % 10, h = n % 100;
   return n + " " + (d === 1 && h !== 11 ? one : d > 1 && d < 5 && (h < 12 || h > 14) ? few : many);
 }
+/* Рядом с вопросом владельцу стоит только русское пояснение: описания для исполнителей английские. */
+const about = r => [r.topic, /[а-яё]/i.test(r.what || "") ? r.what : /[а-яё]/i.test(r.title || "") ? "" : r.id, "ждёт " + r.age].filter(Boolean).join(" · ");
 const itemLabel = t => t.title ? { title: t.title, what: "" } : { what: firstLine(t.text) };
 function view(tasks, waiting, running, failed, now, project) {
   const live = [...arr(waiting), ...arr(running)];
@@ -123,14 +141,15 @@ function view(tasks, waiting, running, failed, now, project) {
   if (arr(running).some(r => workflowOf(r) === "hand-out")) following++;
   const all = arr(tasks), open = new Set(all.map(t => t.topic + "/" + t.id)), byKey = keyed(all);
   const serves = t => { const up = arr(t.path).at(-1); return up ? titleOf(byKey.get(keyOf(t.topic, up))) || up : ""; };
-  const row = t => ({ id: t.id, topic: t.topic, ...itemLabel(t), note: firstLine(t.note), age: ago(now - Date.parse(t.at)), serves: serves(t) });
-  const out = { asks: [], work: [], queue: [], stuck: [], others: [...others.values()], rest: [], failed: [], topics: [] };
+  const row = t => ({ id: t.id, topic: t.topic, ...itemLabel(t), note: firstLine(t.note), at: t.at, age: ago(now - Date.parse(t.at)), serves: serves(t) });
+  const out = { asks: [], answered: [], work: [], queue: [], stuck: [], others: [...others.values()], rest: [], failed: [], topics: [] };
   for (const t of all) {
     const held = t.state === "active" && String(t.assignee || "").startsWith(HANDS);
     const dealt = held || t.size || arr(t.models).length || arr(t.after).length || t.needsOwner;
     if (!out.topics.includes(t.topic)) out.topics.push(t.topic);
     if (project && t.topic !== project) continue;
     if (t.standing === "closed") continue;
+    if (t.answered?.text && now - Date.parse(t.at) < 864e5) out.answered.push({ ...row(t), question: t.answered.text, options: arr(t.answered.options), answer: t.answered.answer, known: true });
     /* Ветки плана показаны в «Плане»; вопрос ветки остаётся в «Ждёт вашего решения», работа планировщика — в «Сейчас в работе». */
     if ((t.level || t.need || ["branch", "decide"].includes(t.standing)) && !t.question?.text && !(held && asks.has(t.topic + "/" + t.id))) continue;
     if (!dealt && t.state !== "blocked") {
@@ -209,6 +228,7 @@ function dotsOf(n) {
   const kinds = itemsOf(n).map(k => k.kind), did = doneOf(n) + kinds.filter(k => k === "done").length;
   return { did, rest: Object.keys(WORDS).filter(k => k !== "done").flatMap(k => kinds.filter(x => x === k)) };
 }
+const viewOf = (chosen, width) => ["row", "down"].includes(chosen) ? chosen : width < 760 ? "down" : "row";
 function legendOf(n) {
   const { did, rest } = dotsOf(n);
   return Object.entries(WORDS).map(([kind, word]) => ({ kind, word, count: kind === "done" ? did : rest.filter(k => k === kind).length })).filter(x => x.count);
@@ -243,6 +263,14 @@ function plan(tasks, project) {
   };
   const roots = shown.filter(t => (t.level || t.need || under.has(keyOf(t.topic, t.id))) && !parentOf(t)).map(node).sort((a, b) => a.rank - b.rank);
   return roots.length ? roots : null;
+}
+/* Нажатое сразу считается отвеченным: сервер подтвердит следующим чтением. */
+const askKey = r => JSON.stringify([r.topic, r.id, r.question]);
+function settle(v, picks) {
+  const known = new Set(v.answered.map(askKey)), pick = r => picks.get(askKey(r)), fresh = r => pick(r)?.at === r.at;
+  return { ...v, asks: v.asks.filter(r => !fresh(r)),
+    answered: [...v.asks.filter(r => fresh(r) && !known.has(askKey(r))).map(r => ({ ...r, answer: pick(r).answer })),
+      ...v.answered.map(r => fresh(r) ? { ...r, answer: pick(r).answer } : r)] };
 }
 function headline(v) {
   const parts = v.asks.length ? [plural(v.asks.length, "решение", "решения", "решений") + " за вами"] : [];
@@ -296,7 +324,7 @@ const paint = context => {
   }
 };
 const HEARD = {
-  "ui/notifications/tool-input": p => { project = String(p.arguments?.topic || ""); draw(); },
+  "ui/notifications/tool-input": p => { project = String(p.arguments?.topic || ""); chosenView = String(p.arguments?.view || chosenView); draw(); },
   "ui/notifications/host-context-changed": paint,
 };
 window.addEventListener("message", event => {
@@ -338,36 +366,54 @@ const section = (box, title, rows, draw, said) => {
   const ul = el("ul"); rows.forEach(r => ul.append(draw(r)));
   box.append(el("h2", "", title)); if (said) box.append(el("p", "dim said", said)); box.append(ul);
 };
-/* Ответ владельца: кнопки и своё слово. */
-const forms = new Map();
-const decide = r => {
-  const key = JSON.stringify([r.topic, r.id, r.title, r.question, r.options]);
-  if (forms.has(key)) return forms.get(key);
-  const li = el("li"), box = el("div", "answers"), own = el("form"), text = el("input"), said = el("p", "dim");
-  if (r.title) {
-    li.append(el("b", "", r.title), el("p", "dim", r.topic + " · " + r.id + " · ждёт " + r.age), el("p", "ask", r.question));
-  } else li.append(el("p", "ask", r.question), el("p", "dim", r.topic + ": " + (r.what || r.id) + " · ждёт " + r.age));
-  const answer = async choice => {
-    const parts = li.querySelectorAll("button,input");
-    parts.forEach(p => { p.disabled = true; });
-    said.className = "dim"; said.textContent = "Передаю: " + choice;
+/* Ответ владельца: нажатая кнопка сразу выбрана, остальные отступают, потом вопрос сворачивается в строку. */
+const forms = new Map(), picks = new Map(), changing = new Set();
+const choices = (li, r) => {
+  const box = el("div", "answers"), own = el("form"), text = el("input"), said = el("p", "warn");
+  const answer = async (choice, pressed) => {
+    const parts = [...li.querySelectorAll("button,input")];
+    const button = pressed || el("button", "", choice);
+    if (!pressed) { box.append(button); button.disabled = true; }
+    box.querySelectorAll(".picked").forEach(x => x.classList.remove("picked"));
+    parts.forEach(x => { x.disabled = true; }); button.classList.add("picked"); box.classList.add("sent"); own.hidden = true; said.textContent = "";
     try {
       const { failed, data } = await call("goal_set", { topic: r.topic, me: "owner", id: r.id, choice: { answer: choice, question: r.question } });
       if (failed) throw new Error(data?.message || data?.code || "отказ");
-      said.textContent = data?.changed === false ? "На этот вопрос уже ответили, или его изменили." : "Ответ передан: " + choice;
-      setTimeout(() => { forms.delete(key); refresh(); }, 2500);
+      if (data?.changed === false && choice !== r.answer) throw new Error("на этот вопрос уже ответили, или его изменили");
+      setTimeout(() => { picks.set(askKey(r), { answer: choice, at: r.at }); changing.delete(askKey(r)); forms.clear(); draw(); refresh(); }, 600);
     } catch (e) {
-      said.className = "warn"; said.textContent = "Ответ не дошёл: " + e.message + ". Нажмите ещё раз.";
-      parts.forEach(p => { p.disabled = false; });
+      said.textContent = "Ответ не дошёл: " + e.message + ". Нажмите ещё раз.";
+      parts.forEach(x => { x.disabled = false; }); button.classList.remove("picked"); box.classList.remove("sent"); own.hidden = false;
+      if (!pressed) button.remove();
     }
   };
-  r.options.forEach(option => { const b = el("button", "", option); b.type = "button"; b.addEventListener("click", () => answer(option)); box.append(b); });
+  [...new Set([...r.options, ...(r.answer ? [r.answer] : [])])].forEach(option => {
+    const b = el("button", option === r.answer ? "picked" : "", option); b.type = "button";
+    b.addEventListener("click", () => answer(option, b)); box.append(b);
+  });
   text.placeholder = r.options.length ? "Или свой ответ" : "Ваш ответ"; text.setAttribute("aria-label", "Свой ответ"); text.maxLength = 500; text.required = true;
   own.append(text, el("button", "", "Ответить"));
   own.addEventListener("submit", e => { e.preventDefault(); if (text.value.trim()) answer(text.value.trim()); });
   said.setAttribute("role", "status");
   li.append(box, own, said);
+};
+const decide = r => {
+  const key = JSON.stringify([r.topic, r.id, r.title, r.question, r.options]);
+  if (forms.has(key)) return forms.get(key);
+  const li = el("li");
+  if (r.title) li.append(el("b", "", r.title), el("p", "dim", r.topic + " · ждёт " + r.age), el("p", "ask", r.question));
+  else li.append(el("p", "ask", r.question), el("p", "dim", about(r)));
+  choices(li, r);
   forms.set(key, li);
+  return li;
+};
+const told = r => {
+  const key = askKey(r), li = el("li"), top = el("div", "told"), open = changing.has(key);
+  if (open && forms.has(key)) return forms.get(key);
+  top.append(el("span", "", r.question), el("b", "", "✓ " + r.answer));
+  if (r.known) { const b = el("button", "", open ? "Оставить как есть" : "Изменить"); b.type = "button"; b.addEventListener("click", () => { if (!changing.delete(key)) changing.add(key); forms.delete(key); draw(); }); top.append(b); }
+  li.append(top);
+  if (open) { choices(li, r); forms.set(key, li); }
   return li;
 };
 /* «Сказать своё»: слово владельца ветке. Пастух записывает его как слова владельца и сразу зовёт решить. */
@@ -452,15 +498,30 @@ const twigs = (key, kids) => {
   return ul;
 };
 const treeOf = root => {
-  const tree = el("div", "tree" + (root.kids.length ? "" : " bare")), limbs = el("ul", "limbs");
+  const tree = el("div", "tree " + planView() + (root.kids.length ? "" : " bare")), limbs = el("ul", "limbs");
   root.kids.forEach(k => { const li = el("li"); li.append(knot(k, "", open => li.classList.toggle("open", open))); if (k.kids.length) li.append(twigs(k.key, k.kids)); limbs.append(li); });
   tree.append(knot(root, " goal")); if (root.kids.length) tree.append(limbs);
   return tree;
 };
-const planned = (box, nodes) => arr(nodes).forEach(n => {
-  const part = el("section", "plan"), legend = el("div", "legend");
+/* Вид плана: в ряд или столбиком. Без выбора широкий экран показывает ряд, телефон столбик. */
+let chosenView = ""; try { chosenView = localStorage.getItem("plan-view") || ""; } catch { /* рамка без хранилища: выбор помнит сайт */ }
+const planView = () => viewOf(chosenView, innerWidth);
+const viewsOf = () => {
+  const box = el("div", "views"); box.setAttribute("role", "group"); box.setAttribute("aria-label", "Вид плана");
+  [["row", "В ряд"], ["down", "Столбиком"]].forEach(([view, word]) => {
+    const b = el("button", "", word); b.type = "button"; b.setAttribute("aria-pressed", String(planView() === view));
+    b.addEventListener("click", () => { chosenView = view; try { localStorage.setItem("plan-view", view); } catch { /* см. выше */ } tellHome(); draw(); });
+    box.append(b);
+  });
+  return box;
+};
+const tellHome = () => { if (home) notify("herder/plan", { topic: project, view: chosenView }); };
+window.matchMedia("(min-width:760px)").addEventListener("change", () => draw());
+const planned = (box, nodes) => arr(nodes).forEach((n, i) => {
+  const part = el("section", "plan"), legend = el("div", "legend"), top = el("div", "top");
   legendOf(n).forEach(x => { const s = el("span"); s.append(mark(x.kind), x.word + " " + x.count); legend.append(s); });
-  part.append(el("h2", "", project ? "План" : "План: " + n.topic), legend, treeOf(n)); box.append(part);
+  top.append(el("h2", "", project ? "План" : "План: " + n.topic)); if (!i) top.append(viewsOf());
+  part.append(top, legend, treeOf(n)); box.append(part);
 });
 const opened = new Set();
 const folded = (box, title, rows, draw) => {
@@ -473,7 +534,7 @@ const folded = (box, title, rows, draw) => {
 function draw() {
   /* Пока владелец пишет ответ, доска стоит: иначе поле потеряет курсор. */
   if (!got.tasks || ($("board").contains(document.activeElement) && document.activeElement.tagName === "INPUT")) return;
-  const v = view(got.tasks, got.waiting, got.running, got.failed, Date.now(), project);
+  const v = settle(view(got.tasks, got.waiting, got.running, got.failed, Date.now(), project), picks);
   $("head").textContent = headline(v);
   const pick = $("project"), names = [...new Set([...v.topics, ...(project ? [project] : [])])].sort();
   if (pick.dataset.names !== names.join()) {
@@ -484,6 +545,7 @@ function draw() {
   const box = el("div");
   const noRuns = !got.waiting;
   section(box, "Ждёт вашего решения", v.asks, decide);
+  section(box, "Вы ответили", v.answered, told);
   planned(box, plan(got.tasks, project));
   section(box, "Сейчас в работе", v.work, r => {
     const li = line(r, [r.topic, noRuns ? "" : r.model, r.age].filter(Boolean).join(" · "));
@@ -500,7 +562,11 @@ function draw() {
   folded(box, "Агенты ведут сами", v.rest, waiting);
   section(box, "Другие рабочие процессы", v.others, r => line(r, "идёт " + r.age));
   section(box, "Сбои за сутки", v.failed, r => { const li = line(r, r.age + " назад"); if (r.error) li.append(el("p", "what", r.error)); return li; });
+  /* Каждая минута перерисовывает доску: ряд остаётся там, куда его пролистали. */
+  const slid = [...$("board").querySelectorAll(".row")].map(x => x.scrollLeft);
+  document.querySelector("main").classList.toggle("wide", !!box.querySelector(".tree.row:not(.bare)"));
   $("board").replaceChildren(box);
+  $("board").querySelectorAll(".row").forEach((x, i) => { x.scrollLeft = slid[i] || 0; });
   $("fresh").textContent = "Данные на " + new Date(stamp).toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" }) + ". Обновляется само раз в минуту, модель не тратится.";
 }
 async function read(name, tool, input, take) {
@@ -544,7 +610,7 @@ async function refresh() {
   $("problem").textContent = Object.values(bad)[0] || "";
   draw();
 }
-$("project").addEventListener("change", e => { project = e.target.value; if (home) notify("herder/plan", { topic: project }); draw(); $("doneList").replaceChildren(); $("doneSaid").textContent = ""; });
+$("project").addEventListener("change", e => { project = e.target.value; tellHome(); draw(); $("doneList").replaceChildren(); $("doneSaid").textContent = ""; });
 $("showDone").addEventListener("click", async () => {
   const button = $("showDone"), midnight = new Date().setHours(0, 0, 0, 0), rows = [], missed = [];
   button.disabled = true;
@@ -569,6 +635,7 @@ document.addEventListener("visibilitychange", refresh);
     const host = await ask("ui/initialize", { protocolVersion: "2026-01-26", appInfo: { name: "herder-progress", version: "1.0.0" }, appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] } });
     paint(host?.hostContext);
     home = host?.hostInfo?.name === "agent-herder"; /* сайт пастуха держит выбранный проект в адресе */
+    setTimeout(() => { if (!got.tasks && !bad.tasks) $("fresh").textContent = "Пастух отвечает дольше обычного. Дела появятся сами, обновлять страницу не нужно."; }, 8000);
     notify("ui/notifications/initialized");
   } catch { $("head").textContent = "Прогресс пастуха"; $("problem").textContent = "Этот чат не отвечает окошку. Откройте его в claude.ai или Claude Desktop."; return; }
   ticking = setInterval(refresh, EVERY);

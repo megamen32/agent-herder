@@ -492,7 +492,7 @@ export type BoardStep =
   | { kind: "call"; id: number; url: string; init: RequestInit }
   | { kind: "open"; id: number; url: string }
   | { kind: "height"; height: number }
-  | { kind: "plan"; topic: string }
+  | { kind: "plan"; topic: string; view: string }
   | { kind: "none" };
 
 const PALETTE = { "--panel": "--surface-1", "--ink": "--text", "--dim": "--muted", "--line": "--border", "--hot": "--accent", "--bad": "--status-error", "--ok": "--status-done", "--wait": "--status-waiting" };
@@ -524,7 +524,7 @@ export function boardStep(message: BoardMessage, context: ReturnType<typeof boar
     const height = Number(params.height);
     return Number.isFinite(height) && height > 0 ? { kind: "height", height: Math.ceil(height) } : { kind: "none" };
   }
-  if (method === "herder/plan") return { kind: "plan", topic: String(params.topic ?? "") };
+  if (method === "herder/plan") return { kind: "plan", topic: String(params.topic ?? ""), view: String(params.view ?? "") };
   if (id === undefined || typeof method !== "string") return { kind: "none" };
   if (method === "ui/initialize") return { kind: "reply", id, result: {
     protocolVersion: params.protocolVersion, hostInfo: { name: "agent-herder", version: "1.0.0" },
@@ -554,11 +554,17 @@ export function ProgressScreen(): React.ReactElement {
       if (!frame.current || event.source !== frame.current.contentWindow) return;
       const step = boardStep(event.data as BoardMessage, readContext());
       if (step.kind === "height") setHeight(step.height);
-      if (step.kind === "plan") history.replaceState(history.state, "", planAddress(window.location.href, step.topic));
+      if (step.kind === "plan") {
+        history.replaceState(history.state, "", planAddress(window.location.href, step.topic));
+        // Рамка доски без своего хранилища: вид плана помнит страница.
+        try { localStorage.setItem("herder-plan-view", step.view); } catch { /* запомнится до перезагрузки */ }
+      }
       if (step.kind === "reply") {
         send({ id: step.id, result: step.result });
         const topic = new URLSearchParams(window.location.search).get("plan");
-        if (topic) send({ method: "ui/notifications/tool-input", params: { arguments: { topic } } });
+        let view: string | null = null;
+        try { view = localStorage.getItem("herder-plan-view"); } catch { /* вид по ширине экрана */ }
+        if (topic || view) send({ method: "ui/notifications/tool-input", params: { arguments: { topic, view } } });
       }
       if (step.kind === "refuse") refuse(step.id, step.message);
       if (step.kind === "open") { window.open(step.url, "_blank", "noopener"); send({ id: step.id, result: {} }); }

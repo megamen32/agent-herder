@@ -8,7 +8,7 @@ use super::decide::{Code, PostDecision, PostInput, decide_post, validate_member}
 use super::follow;
 use super::gather::{self, About};
 use super::goal::{Goal, GoalLine, GoalState, check_goal_line, next_goal};
-use super::owner_ask::{self, Choice, OwnerAsk};
+use super::owner_ask::{self, Answered, Choice, OwnerAsk};
 use super::model::{Channel, Entry, Kind};
 use super::parse::{line_id, render_entry};
 use super::plan::{Gain, Size, released, results, starter, waited_for};
@@ -107,6 +107,8 @@ pub struct Task {
     /// What the owner is asked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub question: Option<OwnerAsk>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answered: Option<Answered>,
     /// The owner's own word to a branch, until somebody decides on it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_said: Option<String>,
@@ -260,6 +262,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         followers,
         trial: line.trial.or_else(|| current.and_then(|task| task.trial.clone())),
         needs_owner,
+        answered: owner_ask::answered(current, goal.note.as_deref(), needs_owner, goal.state.open()),
         question: owner_ask::question(current, line.question, needs_owner),
         owner_said,
         goal,
