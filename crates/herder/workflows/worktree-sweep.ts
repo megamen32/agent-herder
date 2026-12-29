@@ -133,10 +133,19 @@ def newest(paths):
             pass
     return max(times)
 
+def last_step(log):
+    """Time of the last commit, checkout or reset. Not the time of the file: git gc rewrites it in every worktree."""
+    try:
+        with open(log, "rb") as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - 8192))
+            return int(re.findall(rb"> (\d+) [+-]\d{4}\t", f.read())[-1])
+    except (OSError, IndexError):
+        return 0
+
 def moved(row):
     inside = [] if row["gone"] else [row["path"]] + [e.path for e in os.scandir(row["path"])]
     entry = admin(row["common"], row["path"])
-    return newest(inside + [entry + "/" + n for n in ("index", "HEAD", "logs/HEAD", "COMMIT_EDITMSG", "gitdir")])
+    return max(newest(inside + [entry + "/" + n for n in ("index", "COMMIT_EDITMSG", "gitdir")]), last_step(entry + "/logs/HEAD"))
 
 def users():
     """Everything that may use a folder without being an agent: processes, units, cron, links, containers, pods."""

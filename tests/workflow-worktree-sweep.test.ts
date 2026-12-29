@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
@@ -74,7 +74,10 @@ function world() {
   git(repo, "remote", "add", "origin", join(home, "origin.git"));
   git(repo, "push", "-qu", "origin", "main"); git(repo, "remote", "set-head", "origin", "main");
   const add = (name: string) => { git(repo, "worktree", "add", "-q", "-b", name, at(name)); return at(name); };
-  const age = (path: string) => execFileSync("bash", ["-c", 'find "$1" "$2" -exec touch -h -d "10 days ago" {} +', "age", path, join(repo, ".git", "worktrees")], { env });
+  const age = (path: string) => {
+    const entries = join(repo, ".git", "worktrees"), then = Math.floor(Date.now() / 1000) - 10 * 86400;
+    execFileSync("bash", ["-c", 'sed -i -E "s/> [0-9]+ /> $3 /" "$2"/*/logs/HEAD; find "$1" "$2" -exec touch -h -d "@$3" {} +; touch "$2"/*/logs/HEAD', "age", path, entries, String(then)], { env });
+  };
   const saved = new Map<string, any>(), items: any[] = [], asked: string[] = [];
   let answer = (text: string): unknown => ({ works: [...text.matchAll(/ref (\S+):/g)].map(found => ({ ...judged(work("x"), "useful"), ref: found[1] })) });
   vi.stubGlobal("state", { get: async (key: string) => structuredClone(saved.get(key) ?? null), set: async (key: string, value: any) => void saved.set(key, structuredClone(value)) });
