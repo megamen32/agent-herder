@@ -63,7 +63,7 @@ done
         expected_runs = [
             ("node", "--test", "crates/herder/src/adapters/chatgpt/native.test.mjs", "crates/herder/src/adapters/chatgpt/reload-guard.test.mjs", native + "extension_transport.test.mjs"),
             ("node", "--test", native + "fixture_model_picker.test.mjs", native + "fixture_dots.test.mjs", native + "fake_bezbrowser_core.test.mjs"),
-            ("cargo", "test", "--locked", "--manifest-path", "crates/herder/Cargo.toml", "--test", "browser_registration", "auto_continue_repeat_notifies_parent_after_exactly_one_prompt", "--", "--ignored"),
+            ("cargo", "test", "--locked", "--manifest-path", "crates/herder/Cargo.toml", "--test", "browser_registration", "a_plain_answer_notifies_parent_and_is_not_continued", "--", "--ignored"),
             ("/usr/bin/python3", "-uB", "test_chatgpt_stand_world.py"),
             ("/usr/bin/python3", "-uB", "test_chatgpt_chain_stand.py"),
         ]
