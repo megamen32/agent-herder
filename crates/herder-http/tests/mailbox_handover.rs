@@ -4,10 +4,10 @@ use herder::application::coordination::{
     mailbox_wake,
 };
 use herder_http::mailbox::{
-    experiment::{remember, Trial},
     LimitRead, Waker,
+    experiment::{Trial, remember},
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
 /// The chat is as the last observation says.
@@ -340,7 +340,7 @@ fn handover_batches_old_letters_once_and_keeps_today_separate() {
         session: None,
         mark: None,
         public_base: String::new(),
-        harnesses: Default::default(),
+        harnesses: Default::default,
     };
 
     assert!(handover::send(&store, "t", &wake, &ctx).unwrap());
@@ -357,11 +357,12 @@ fn handover_batches_old_letters_once_and_keeps_today_separate() {
         Some("report")
     );
     assert!(
-        handed[0].text.contains("#3")
-            && handed[0].text.contains("#27")
+        handed[0].text.contains("\n#1 ")
+            && handed[0].text.contains("\n#25 ")
+            && !handed[0].text.contains("#26 ")
             && handed[0].text.contains("mailbox_read")
     );
-    assert_eq!(handed[1].text, "old has finished its work and sleeps, so this letter comes to you, who lead it now. Answer writer-today yourself, or do what it asks. Only if nobody but old can know it, ask old: a question to it with replyTo set to this letter wakes it. Letter #28:\ntoday");
+    assert_eq!(handed[1].text, "old has finished its work and sleeps, so this letter comes to you, who lead it now. Answer writer-today yourself, or do what it asks. Only if nobody but old can know it, ask old: a question to it with replyTo set to this letter wakes it. Letter #26:\ntoday");
 
     assert!(handover::send(&store, "t", &wake, &ctx).unwrap());
     assert_eq!(fs::read_to_string(&path).unwrap(), first);
@@ -386,8 +387,8 @@ fn old_letters_without_a_lead_or_with_a_lead_question_stay_unhanded() {
     let raw = [
         json!({"type":"join","from":"old","session":"session:old"}),
         json!({"type":"join","from":"lead","session":"session:lead"}),
-        json!({"from":"lead","to":["old"],"tag":"report","text":"handover","via":"lead","nonce":"lead-3-old","at":old}),
-        json!({"from":"lead","to":["old"],"replyTo":3,"tag":"question","text":"only old knows","at":old}),
+        json!({"from":"lead","to":["old"],"tag":"report","text":"handover","via":"lead","nonce":"lead-9-old","at":old}),
+        json!({"from":"lead","to":["old"],"replyTo":1,"tag":"question","text":"only old knows","at":old}),
         json!({"from":"ordinary","to":["old"],"tag":"important","text":"ordinary","at":old}),
     ];
     fs::write(&path, raw.into_iter().map(|line| format!("{line}\n")).collect::<String>()).unwrap();
@@ -401,11 +402,11 @@ fn old_letters_without_a_lead_or_with_a_lead_question_stay_unhanded() {
     let ctx = Context {
         now_ms: NOW, at: now.to_rfc3339_opts(SecondsFormat::Millis, true), new_id: "handover-test".into(),
         new_key: String::new(), via: "test".into(), session: None, mark: None, public_base: String::new(),
-        harnesses: Default::default(),
+        harnesses: Default::default,
     };
     assert!(!handover::send(&store, "t", &wake, &ctx).unwrap());
     let handed = store.read(&path).unwrap().posts.into_iter().filter(|post| post.via.as_deref() == Some(handover::VIA)).collect::<Vec<_>>();
     assert_eq!(handed.len(), 2);
     let report = &handed[1];
-    assert!(report.text.contains("#5") && !report.text.contains("#3") && !report.text.contains("#4"), "{}", report.text);
+    assert!(report.text.contains("\n#3 ") && !report.text.contains("#1 ") && !report.text.contains("#2 "), "{}", report.text);
 }

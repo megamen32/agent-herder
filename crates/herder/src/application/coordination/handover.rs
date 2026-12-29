@@ -132,7 +132,7 @@ pub fn hand_over(channel: &Channel, wake: &Wake, ctx: &Context) -> (Vec<String>,
             via: Some(VIA),
             verified: false,
         };
-        match decide_post(channel, input, ctx.now_ms, &ctx.at, &format!("{}-batch", ctx.new_id)) {
+        match decide_post(channel, input, ctx.now_ms, &ctx.at, &format!("{}-batch-{}", ctx.new_id, seqs[0])) {
             Ok(PostDecision::Append { line, .. }) => lines.push(line),
             Ok(PostDecision::Duplicate(_)) => {}
             Err(_) => all = false,
