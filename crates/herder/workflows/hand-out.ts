@@ -19,7 +19,8 @@ const interval = 3 * 60000;
 const longestWait = 24 * 3600000;
 const rarest = 3600000;
 
-type Follower = { deadlineMs: number; delayMs: number; errors: number; repairs: number; base: string };
+// `last`: the deadline has come, this read decides; nothing waits or repairs after it.
+type Follower = { deadlineMs: number; delayMs: number; errors: number; repairs: number; base: string; last?: boolean };
 
 type Seen =
   | { kind: "woke"; nowMs: number }
@@ -34,19 +35,20 @@ type Move =
   | { move: "finish"; outcome: string; result: string };
 
 const finish = (base: string, note: string, outcome = "done"): Move => ({ move: "finish", outcome, result: `${base}${note}` });
+const neverFinished = "the checks never finished: still pending after 24 hours";
 
 // Pure: what a follower does next after the clock moved, a check read or the
 // worker's repair. followChecks below only runs the returned action.
 export function advance(f: Follower, seen: Seen): Move {
   if (seen.kind === "woke") {
-    if (seen.nowMs >= f.deadlineMs) return finish(f.base, "the checks never finished: still pending after 24 hours", "not_done");
-    return { move: "read", next: f };
+    return { move: "read", next: seen.nowMs >= f.deadlineMs ? { ...f, last: true } : f };
   }
   if (seen.kind === "repaired") {
     if (seen.outcome !== "done") return { move: "finish", outcome: seen.outcome, result: seen.result };
     return { move: "sleep", next: { ...f, repairs: f.repairs + 1, delayMs: interval } };
   }
   if ("error" in seen) {
+    if (f.last) return finish(f.base, neverFinished, "not_done");
     const errors = f.errors + 1;
     if (errors === 3) return finish(f.base, `checks were not followed: ${seen.error}`);
     return { move: "sleep", next: { ...f, errors, delayMs: interval } };
@@ -56,8 +58,11 @@ export function advance(f: Follower, seen: Seen): Move {
   if (state === "MERGED") return finish(f.base, "all checks green");
   if (seen.pull.conflict === true) {
     const decision = `The PR conflicts with ${seen.pull.base}: merge origin/${seen.pull.base} into the branch, keep both sides, push`;
-    if (f.repairs === 2) return finish(f.base, `PR conflicts with ${seen.pull.base}`, "not_done");
+    if (f.repairs === 2 || f.last) return finish(f.base, `PR conflicts with ${seen.pull.base}`, "not_done");
     return { move: "repair", note: decision, next: { ...f, errors: 0 } };
+  }
+  if (f.last && (seen.pull.conflict == null || checks.pending.length || (!checks.passed && !checks.failed.length))) {
+    return finish(f.base, neverFinished, "not_done");
   }
   if (seen.pull.conflict == null) return { move: "sleep", next: { ...f, errors: 0, delayMs: interval } };
   if (checks.pending.length || (!checks.passed && !checks.failed.length)) {
@@ -65,7 +70,7 @@ export function advance(f: Follower, seen: Seen): Move {
   }
   if (!checks.failed.length) return finish(f.base, "all checks green");
   const decision = checks.failed.map(check => `${check.name}: ${check.detailsUrl || "no link"}`).join("\n");
-  if (f.repairs === 2) return finish(f.base, `Failed checks:\n${decision}`, "not_done");
+  if (f.repairs === 2 || f.last) return finish(f.base, `Failed checks:\n${decision}`, "not_done");
   return { move: "repair", note: decision, next: { ...f, errors: 0 } };
 }
 

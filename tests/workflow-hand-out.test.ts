@@ -15,7 +15,16 @@ const base = { deadlineMs: day, delayMs: 300000, errors: 0, repairs: 0, base: `p
 test.each([
   [{}, { kind: "woke", nowMs: 600000 }, { move: "read", next: base }],
   [{}, { kind: "woke", nowMs: 5400000 }, { move: "read", next: base }],
-  [{}, { kind: "woke", nowMs: day }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nthe checks never finished: still pending after 24 hours` }],
+  [{}, { kind: "woke", nowMs: day }, { move: "read", next: { ...base, last: true } }],
+  [{ last: true }, { kind: "read", pull: { ...empty, checks: { ...empty.checks, pending: ["lint"] } } }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nthe checks never finished: still pending after 24 hours` }],
+  [{ last: true }, { kind: "read", pull: empty }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nthe checks never finished: still pending after 24 hours` }],
+  [{ last: true }, { kind: "read", pull: { ...empty, conflict: null } }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nthe checks never finished: still pending after 24 hours` }],
+  [{ last: true }, { kind: "read", error: "offline" }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nthe checks never finished: still pending after 24 hours` }],
+  [{ last: true }, { kind: "read", pull: good }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nall checks green` }],
+  [{ last: true }, { kind: "read", pull: { ...empty, state: "MERGED" } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nall checks green` }],
+  [{ last: true }, { kind: "read", pull: { ...empty, state: "CLOSED" } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nthe PR was closed` }],
+  [{ last: true }, { kind: "read", pull: bad }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nFailed checks:\n${failure}` }],
+  [{ last: true }, { kind: "read", pull: { ...good, conflict: true, base: "main" } }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nPR conflicts with main` }],
   [{}, { kind: "read", error: "not found" }, { move: "sleep", next: { ...base, errors: 1, delayMs: 180000 } }],
   [{ errors: 2 }, { kind: "read", error: "HTTP 403" }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nchecks were not followed: HTTP 403` }],
   [{}, { kind: "read", pull: empty }, { move: "sleep", next: { ...base, delayMs: 600000 } }],
@@ -105,6 +114,29 @@ test("queued checks keep the item in work for up to 24 hours, read less and less
   expect(answer.outcome).toBe("not_done");
   expect(answer.result).toContain("the checks never finished: still pending after 24 hours");
   expect(answer.result).not.toContain("90 minutes");
+});
+
+// Looks at 5, 15, 35 minutes, then every hour from 75 minutes: the 26th is at 23 h 15 min, the 27th at the deadline.
+test("checks that turn green after the last hourly look are read once more at the deadline and end done", async () => {
+  const { answer, git, sleep, asked } = await follow([...Array(26).fill(queued), good]);
+  expect(sleep.mock.calls.slice(0, 26).reduce((sum, [ms]) => sum + ms, 0)).toBe(23 * 3600000 + 15 * 60000);
+  expect(sleep.mock.calls.reduce((sum, [ms]) => sum + ms, 0)).toBe(day);
+  expect(git).toHaveBeenCalledTimes(27);
+  expect(asked).toHaveLength(1);
+  expect(answer).toMatchObject({ outcome: "done", result: expect.stringContaining("all checks green") });
+});
+
+test("a PR merged after the last hourly look ends done at the deadline", async () => {
+  const { answer, git } = await follow([...Array(26).fill(queued), { ...queued, state: "MERGED" }]);
+  expect(git).toHaveBeenCalledTimes(27);
+  expect(answer).toMatchObject({ outcome: "done", result: expect.stringContaining("all checks green") });
+});
+
+test("checks still pending at the deadline end not_done after exactly one more read", async () => {
+  const { answer, git, sleep } = await follow(Array(40).fill(queued));
+  expect(git).toHaveBeenCalledTimes(27);
+  expect(sleep.mock.calls.reduce((sum, [ms]) => sum + ms, 0)).toBe(day);
+  expect(answer).toMatchObject({ outcome: "not_done", result: expect.stringContaining("the checks never finished: still pending after 24 hours") });
 });
 
 test("after hours of queued checks a red check sends the item back to repair", async () => {
