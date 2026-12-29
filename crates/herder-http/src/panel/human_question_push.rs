@@ -377,6 +377,7 @@ pub fn routes(panel:Panel,sso:Option<Arc<crate::oauth::OAuthService>>,owner:Stri
 #[cfg(test)]
 mod tests{
     use super::*;
+    use std::collections::BTreeMap;
     fn fixture(endpoint:&str)->Subscription{
         // Public RFC-format test keys; no real browser subscription or network.
         let private=web_push_native::p256::SecretKey::from_slice(&[2_u8;32]).unwrap();
@@ -416,6 +417,29 @@ mod tests{
         assert!(!store.claim("alice",&sub.endpoint,"workflow:r:q",6000).unwrap());
         store.remove("alice",&sub.endpoint).unwrap();
         assert_eq!(store.save("bob","key",&sub,7000).unwrap(),Save::Saved);
+    }
+    #[test]
+    fn common_question_started_by_device_claim_delivers_one_notice_across_repeated_snapshots(){
+        let sub=fixture("https://fcm.googleapis.com/fcm/send/fixture");
+        let mut store=Store::new(Connection::open_in_memory().unwrap()).unwrap();
+        assert_eq!(store.save("owner","key",&sub,100).unwrap(),Save::Saved);
+        let rows=[
+            json!({"id":"workflow:release:approve","kind":"user","status":"pending","source":"workflow","startedBy":{"by":"agent","reason":"workflow"},"title":"Release review","fields":[{"id":"answer","question":"Ship?","options":["Ship"]}]}),
+            json!({"id":"workflow:release:approve","kind":"user","status":"pending","source":"goal","startedBy":{"by":"agent","reason":"workflow"},"title":"Release review","fields":[{"id":"answer","question":"Ship?","options":["Ship"]}]}),
+        ];
+        let mut common=BTreeMap::new();
+        for row in rows { common.entry(row["id"].as_str().unwrap().to_owned()).or_insert(row); }
+        assert_eq!(common.len(),1);
+        let row=common.into_values().next().unwrap();
+        assert_eq!(row["startedBy"]["by"],"agent");
+        let (id,payload)=push_message(&row,true).unwrap();
+        assert_eq!(payload["notification"]["navigate"],format!("/?page=questions&question={id}"));
+        store.observe("owner",&[id.clone()],100).unwrap();
+        assert!(store.claim("owner",&sub.endpoint,&id,110).unwrap());
+        assert!(!store.claim("owner",&sub.endpoint,&id,111).unwrap());
+        store.accepted("owner",&sub.endpoint,&id).unwrap();
+        store.observe("owner",&[id.clone()],120).unwrap();
+        assert!(!store.claim("owner",&sub.endpoint,&id,5000).unwrap());
     }
     #[test]
     fn device_hears_only_questions_seen_after_it_subscribed_even_across_restart(){
