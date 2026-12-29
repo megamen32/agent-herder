@@ -102,5 +102,10 @@ class Traz(unittest.TestCase):
         jobs = {j['id'].rsplit('.', 1)[1]: j['prompt'] for j in theory.told(rows, {'s1': record}, {'watch.s1-0.told': {'value': {'message': 'LOOK'}}, 'watch.s1-0.free': {'value': {'message': None}}}, ['haiku'])}
         self.assertEqual({k: 'LOOK' in p for k, p in jobs.items()}, {'method': False, 'told': True, 'free': False}); self.assertNotIn('colleague', jobs['free'])
 
+    def test_a_model_goes_on_from_its_own_hand_over_only(self):
+        record = 'head\n' + '\n'.join(f'[{n}] AGENT: {n}' for n in range(1, 21)); rows = [self.row(steps=[9, 18])]
+        jobs = theory.by_itself(rows, {'s1': record}, {'retell.s1-0.haiku': {'value': {'handover': 'STATE', 'tried': ['x']}}}, ['haiku', 'opus'])
+        self.assertEqual([j['id'] for j in jobs], ['try.s1-0.haiku.self']); self.assertIn('STATE', jobs[0]['prompt']); self.assertNotIn('[3] AGENT', jobs[0]['prompt'])
+
 
 if __name__ == '__main__': unittest.main()
