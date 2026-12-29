@@ -4,12 +4,12 @@
 //! unknown parent or a circle holds nothing: a mistake in the plan must not
 //! stop the work.
 
-use super::deferred::{Standing, leaf, parse_due};
+use super::deferred::parse_due;
 use super::goal::GoalState;
 use super::model::Channel;
 use super::plan::Gain;
 use super::task::{Task, task_key};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Nothing below a branch changed for so long: somebody has to look at it.
 pub const QUIET_MS: i64 = 24 * 60 * 60 * 1000;
@@ -86,6 +86,17 @@ pub fn parent_of<'a>(channel: &'a Channel, task: &Task) -> Option<&'a Task> {
     let parent = named(channel, given(&task.parent)?)?;
     if parent.parent.is_none() { return Some(parent); }
     (!reaches(channel, parent, &task_key(&task.id))).then_some(parent)
+}
+
+/// The goal of another topic that a goal names as `parent` (`topic/id`). It
+/// only places the goal in the brief view of all topics; it holds nothing.
+pub fn above_topic(task: &Task) -> Option<(&str, &str)> {
+    if given(&task.level) != Some("goal") {
+        return None;
+    }
+    let (topic, id) = given(&task.parent)?.split_once('/')?;
+    let fine = super::decide::validate_topic(topic).is_ok() && !id.trim().is_empty();
+    fine.then_some((topic, id.trim()))
 }
 
 /// The items above it, the root first.
@@ -176,7 +187,8 @@ fn stuck_or_deciding(channel: &Channel, child: &Task, now_ms: i64) -> (bool, boo
         let need = need(channel, child, now_ms);
         return (need == Need::Owner, matches!(need, Need::Decide { .. }));
     }
-    (leaf(channel, child, now_ms) == Standing::Waits, false)
+    // The same as `leaf(..) == Standing::Waits` without reading the others.
+    (child.needs_owner || child.goal.state == GoalState::Blocked, false)
 }
 
 /// What a branch needs: see docs/goal-tree.md, "What runs by itself". A
@@ -202,12 +214,7 @@ pub fn need(channel: &Channel, task: &Task, now_ms: i64) -> Need {
     if !open.is_empty() && open.iter().all(|child| ms(&child.due).is_some_and(|due| due > now_ms)) {
         return Need::Moving;
     }
-    let mut last_below = under.iter().filter_map(|child| ms(&child.goal.at)).max();
-    for child in &under {
-        if branch(channel, child) {
-            last_below = last_below.max(below(channel, child).iter().filter_map(|t| ms(&t.goal.at)).max());
-        }
-    }
+    let last_below = below(channel, task).iter().filter_map(|child| ms(&child.goal.at)).max();
     let own = ms(&task.goal.at);
     let decided = match last_below {
         Some(below) => own.is_some_and(|own| own > below),
@@ -279,6 +286,7 @@ pub fn hint(channel: &Channel, task: &Task) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(id) = given(&task.parent) {
         match named(channel, id) {
+            None if above_topic(task).is_some() => {}
             None => parts.push(format!("parent {id}: no such item in this topic, so it serves nothing yet.")),
             Some(_) if parent_of(channel, task).is_none() => {
                 parts.push(format!("parent {id}: it is under this item itself, a circle, so neither serves the other."))
