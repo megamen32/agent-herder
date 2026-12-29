@@ -44,6 +44,7 @@ jobs:
                 'crates/herder-http/src/windows_private_leaf.rs',
                 'crates/herder/src/windows_private_fs.rs',
                 'crates/herder/src/windows_private_fs/profile.rs',
+                'crates/herder/src/windows_private_fs/write.rs',
                 'crates/herder/src/application/delivery_keys/windows_publish.rs',
                 'crates/herder/src/ownership/migration_hold/windows_snapshot.rs',
                 'crates/herder/src/adapters/chatgpt/throttle/windows_marker.rs'

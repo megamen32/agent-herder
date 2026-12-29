@@ -261,3 +261,14 @@ Primary additional API contracts:
 - [NtCreateFile access/share and create dispositions](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntcreatefile)
 - [FILE_RENAME_INFO no-replace and relative root](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info)
 - [SetFileInformationByHandle](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setfileinformationbyhandle)
+
+
+The next aggregate run [52429145094](https://github.com/megamen32/agent-herder/actions/runs/52429145094)
+at `bc934c33c2bd4f5dd3ea57854d4d611a6e838694` passed **all nine** standalone
+and exact production process-contract witness steps, including the shared root
+relative directory/file and temporary NTFS junction tests. The production
+HTTP compile still failed with 97 errors, down from 217. No Windows cabinet or
+installable Windows archive exists; native mutation remains disabled.
+The next source batch adds guarded write tests to that same shared witness
+and resolves grouped real CLI/MCP, application, adapter errors without
+fabricating unavailable authority. Exact next compiler result is required.
