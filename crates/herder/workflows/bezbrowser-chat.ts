@@ -306,10 +306,11 @@ export const listenUntil = (at: number) => (Math.floor(at / (10 * minute)) + 1) 
 // One loop for all machines, because a run does its calls one after another: a long wait would hold up the answers.
 export default async function main(args: Args = {}) {
   const from = await now(), until = args.listenMs === undefined ? listenUntil(from) : from + args.listenMs;
-  let lease = (await row<{ until: number }>(LISTENER)) ?? undefined;
-  if (lease?.value.until > from) return ["listener already running"];
+  const savedLease = await row<{ until: number }>(LISTENER);
+  if (savedLease?.value.until > from) return ["listener already running"];
+  let leaseRevision: number;
   try {
-    lease = await state.set(LISTENER, { until: from + minute }, { expectedRevision: lease?.revision ?? 0 });
+    leaseRevision = (await state.set(LISTENER, { until: from + minute }, { expectedRevision: savedLease?.revision ?? 0 })).revision;
   }
   catch { return ["listener already running"]; }
   await recover();
@@ -317,7 +318,7 @@ export default async function main(args: Args = {}) {
   let busy = 0;
   for (let at = from; at < until; at = await now()) {
     try {
-      lease = await state.set(LISTENER, { until: at + minute }, { expectedRevision: lease.revision });
+      leaseRevision = (await state.set(LISTENER, { until: at + minute }, { expectedRevision: leaseRevision })).revision;
     } catch {
       break;
     }
@@ -336,6 +337,6 @@ export default async function main(args: Args = {}) {
     if (busy || !awake.length) await sleep(15000);
   }
   const result = await Promise.all(served);
-  try { await state.set(LISTENER, null, { expectedRevision: lease.revision }); } catch { /* another run owns it now */ }
+  try { await state.set(LISTENER, null, { expectedRevision: leaseRevision }); } catch { /* another run owns it now */ }
   return result;
 }
