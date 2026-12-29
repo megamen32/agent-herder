@@ -13,7 +13,10 @@ use std::{
 
 const MAX_REQUESTS: usize = 128;
 const MAX_PENDING: usize = 8;
-const MAX_FRAME: usize = 64 * 1024;
+// The stream carries ordinary tool and result data as well as question
+// control. The larger stream budget never increases question authority.
+pub(super) const MAX_STREAM_FRAME: usize = 4 * 1024 * 1024;
+pub(super) const MAX_QUESTION_FRAME: usize = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuestionScope {
@@ -219,14 +222,28 @@ impl<W: Write> QuestionDispatcher<W> {
         if self.closed {
             return Err(QuestionError::Closed);
         }
-        if frame.len() > MAX_FRAME {
+        if frame.len() > MAX_STREAM_FRAME {
             return Err(QuestionError::InvalidFrame);
         }
         let value: Value = serde_json::from_slice(frame).map_err(|_| QuestionError::InvalidFrame)?;
+        self.observe_value(&value, frame.len())
+    }
+
+    pub(super) fn observe_value(&mut self, value: &Value, frame_len: usize) -> Result<ControlEvent, QuestionError> {
+        if self.closed {
+            return Err(QuestionError::Closed);
+        }
+        let question = value["type"] == "control_request" && value["request"]["subtype"] == "can_use_tool"
+            && value["request"]["tool_name"] == "AskUserQuestion";
+        if frame_len > MAX_STREAM_FRAME
+            || (frame_len > MAX_QUESTION_FRAME && (question || value["type"] == "control_cancel_request")) {
+            return Err(QuestionError::InvalidFrame);
+        }
         // Pinned SDKUserMessage.tool_use_result carries the tool's complete
         // typed output. A matching typed result proves the answer was read;
         // text-only or mismatched output is not evidence.
-        if value["type"] == "user" && value["session_id"].as_str() == Some(self.scope.session.as_str())
+        if frame_len <= MAX_QUESTION_FRAME && value["type"] == "user"
+            && value["session_id"].as_str() == Some(self.scope.session.as_str())
             && value["message"]["role"] == "user" {
             let matched = value["message"]["content"].as_array().and_then(|results|
                 self.submitted.iter().find_map(|(id,submitted)| {
@@ -243,8 +260,6 @@ impl<W: Write> QuestionDispatcher<W> {
                 return Ok(ControlEvent::NativeResolved(visible));
             }
         }
-        let question = value["type"] == "control_request" && value["request"]["subtype"] == "can_use_tool"
-            && value["request"]["tool_name"] == "AskUserQuestion";
         if !question && value["type"] != "control_cancel_request" && value["type"] != "result" {
             return Ok(ControlEvent::Other);
         }
@@ -281,7 +296,7 @@ impl<W: Write> QuestionDispatcher<W> {
         if !question {
             return Ok(ControlEvent::Other);
         }
-        let pending = parse_pending(&self.scope, &value)?;
+        let pending = parse_pending(&self.scope, value)?;
         if self.retired.contains(&pending.request_id) || self.retired_tool_ids.contains(&pending.tool_use_id) {
             return Ok(ControlEvent::AlreadyObserved);
         }
@@ -345,7 +360,7 @@ impl<W: Write> QuestionDispatcher<W> {
         }});
         let mut encoded = serde_json::to_vec(&frame).map_err(|_| QuestionError::InvalidFrame)?;
         encoded.push(b'\n');
-        if encoded.len() > MAX_FRAME {
+        if encoded.len() > MAX_QUESTION_FRAME {
             return Err(QuestionError::InvalidFrame);
         }
         // Retire BEFORE the first possible write; an ambiguous result cannot

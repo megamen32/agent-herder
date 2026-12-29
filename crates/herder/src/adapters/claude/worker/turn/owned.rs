@@ -3,6 +3,7 @@
 //! handled sequentially, and no user form is answered by generic text.
 use super::{event, observe_frame, Outcome};
 use crate::adapters::claude::{
+    native_questions::MAX_STREAM_FRAME,
     native_stream::{NativeStream, StreamEvent},
     owner_ipc::{ChildChannel, OwnerCommand},
 };
@@ -15,7 +16,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-const MAX_FRAME: u64 = 4 * 1024 * 1024;
+const MAX_FRAME: u64 = MAX_STREAM_FRAME as u64;
 
 pub(super) fn drive(
     mut child: Child, stdout: ChildStdout, mut channel: ChildChannel,

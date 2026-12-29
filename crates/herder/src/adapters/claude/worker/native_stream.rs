@@ -5,6 +5,7 @@
 //! session, exposes permissions, or claims delivery from a local write.
 use crate::adapters::claude::native_questions::{
     ControlEvent, DispatchOutcome, PendingQuestion, QuestionDispatcher, QuestionError, QuestionScope,
+    MAX_QUESTION_FRAME, MAX_STREAM_FRAME,
 };
 use serde_json::{Value,json};
 use std::{collections::BTreeMap,io::{self,Write}};
@@ -16,7 +17,6 @@ pub const AGENT_STREAM_ARGS: &[&str] = &[
     "--output-format","stream-json","--verbose","--input-format","stream-json",
     "--permission-prompt-tool","stdio",
 ];
-const MAX_FRAME:usize=64*1024;
 
 #[derive(Debug)]
 pub enum StreamError {
@@ -56,7 +56,7 @@ pub struct NativeStream<W:Write> {
 
 fn write_frame(writer:&mut impl Write, frame:&Value)->Result<(),StreamError>{
     let mut bytes=serde_json::to_vec(frame).map_err(|_|StreamError::InvalidFrame)?;
-    if bytes.len()>=MAX_FRAME{return Err(StreamError::InvalidFrame);}
+    if bytes.len()>=MAX_STREAM_FRAME{return Err(StreamError::InvalidFrame);}
     bytes.push(b'\n');
     writer.write_all(&bytes)?;
     writer.flush()?;
@@ -69,7 +69,7 @@ impl<W:Write> NativeStream<W> {
     pub fn begin(scope:QuestionScope,prompt:String,mut writer:W)->Result<Self,StreamError>{
         if [&scope.principal,&scope.instance,&scope.session,&scope.turn,&scope.connection].iter()
             .any(|value|value.trim().is_empty()||value.len()>512||value.chars().any(char::is_control))
-            || prompt.is_empty() || prompt.len()>MAX_FRAME-2048 {
+            || prompt.is_empty() || prompt.len()>MAX_STREAM_FRAME {
             return Err(StreamError::InvalidFrame);
         }
         let init_id=format!("herder-initialize-{}",scope.connection);
@@ -81,9 +81,13 @@ impl<W:Write> NativeStream<W> {
     /// The caller forwards a single complete stdout JSONL frame from this
     /// exact child, not a row read from a different session transcript.
     pub fn receive(&mut self,raw:&[u8])->Result<StreamEvent,StreamError>{
-        if raw.len()>MAX_FRAME{return Err(StreamError::InvalidFrame);}
+        if raw.len()>MAX_STREAM_FRAME{return Err(StreamError::InvalidFrame);}
         let frame:Value=serde_json::from_slice(raw).map_err(|_|StreamError::InvalidFrame)?;
         if matches!(&self.stage,Stage::Initializing(_)) {
+            if frame["type"]=="control_response" && raw.len()>MAX_QUESTION_FRAME {
+                self.close();
+                return Err(StreamError::InvalidFrame);
+            }
             if frame["type"]!="control_response" || frame["response"]["request_id"].as_str()!=Some(self.init_id.as_str()){
                 // An early question before initialization is a protocol
                 // failure, never an implicit authorization.
@@ -106,7 +110,7 @@ impl<W:Write> NativeStream<W> {
             return Ok(StreamEvent::Initialized);
         }
         let Stage::Ready(dispatcher)=&mut self.stage else{return Err(StreamError::NotReady);};
-        let event=dispatcher.observe(raw)?;
+        let event=dispatcher.observe_value(&frame,raw.len())?;
         if event==ControlEvent::Other && frame["type"]=="control_request"
             && frame["request"]["subtype"]=="can_use_tool" && frame["request"]["tool_name"]!="AskUserQuestion" {
             return Ok(StreamEvent::OrdinaryPermissionDenied(dispatcher.deny_nonquestion_permission(&frame)?));
