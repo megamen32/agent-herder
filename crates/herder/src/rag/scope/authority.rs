@@ -56,7 +56,7 @@ pub(super) fn workspace_allowed(db:&Connection,session:&SessionRef,denied:&[Path
 fn opened(path:&Path,denied:&[PathBuf])->Result<scoped_profile::OpenedOwner,&'static str>{
     if excluded(denied,path,path) { return Err("RAG scope denied"); }
     let _profile=paths::private_file(path)?;
-    scoped_profile::open_http_owner(path).map_err(|_|"RAG owner authority unavailable")
+    scoped_profile::open_read_owner(path).map_err(|_|"RAG owner authority unavailable")
 }
 fn instance(owner:&scoped_profile::OpenedOwner)->InstanceRef {
     InstanceRef{node:NodeRef(owner.owner.node.clone()),instance_id:owner.owner.instance.clone()}
@@ -81,10 +81,19 @@ pub(super) fn sources(path:&Path,denied:&[PathBuf])->Result<Vec<IndexSource>,&'s
 fn source_metadata(owner:&scoped_profile::OpenedOwner,address:&SessionAddress,denied:&[PathBuf])
     ->Result<(PathBuf,PathBuf,File),&'static str>
 {
-    let caps=profile(&owner.owner.kind);
-    let home=if caps.rollout {
+    let home=if profile(&owner.owner.kind).rollout {
         owner.owner.ahap_env.get("CODEX_HOME").map(Path::new).unwrap_or(&owner.owner.code_home)
     }else{&owner.owner.code_home};
+    source_metadata_at(home,&owner.owner.kind,address,denied)
+}
+
+/// The same native project evidence for indexing and semantic readback. The
+/// trusted home comes only from the protected owner profile, never a vector
+/// payload, guessed DB parent or ambient environment.
+pub(super) fn source_metadata_at(home:&Path,harness:&str,address:&SessionAddress,denied:&[PathBuf])
+    ->Result<(PathBuf,PathBuf,File),&'static str>
+{
+    let caps=profile(harness);
     if excluded(denied,home,home) { return Err("RAG scope denied"); }
     paths::canonical_dir(home)?;
     let native=&address.native_session_id;
@@ -109,6 +118,20 @@ fn source_metadata(owner:&scoped_profile::OpenedOwner,address:&SessionAddress,de
         (file,project,pin)
     }else{return Err("RAG source unsupported")};
     Ok((file,project,pin))
+}
+
+pub(super) fn current_project(
+    expected:&super::SemanticOwner<'_>,address:&SessionAddress,denied:&[PathBuf],
+)->Result<PathBuf,&'static str>{
+    let path=expected.profile.ok_or("RAG current project unavailable")?;
+    let owner=opened(path,denied)?;
+    if owner.owner.principal!=expected.principal || owner.owner.kind!=expected.harness
+        || owner.generation!=expected.generation || instance(&owner)!=address.instance
+        || owner.database!=expected.db || owner.gate!=expected.gate
+    {
+        return Err("RAG owner authority changed");
+    }
+    source_metadata(&owner,address,denied).map(|(_,project,_)|project)
 }
 
 pub(super) fn resolve(path:&Path,harness:&str,source:&str,denied:&[PathBuf])->Result<(Record,String,File),&'static str>{

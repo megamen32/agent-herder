@@ -54,19 +54,49 @@ fn denied_roots() -> Result<Vec<PathBuf>, &'static str> {
     excluded_roots(&super::settings()["options"])
 }
 
-/// Fresh semantic result exclusion, after the caller has re-established
-/// canonical registration membership. The indexed native project and any
-/// current registered workspace must both be eligible; never stat denied roots.
+/// The protected launcher identity already authorized by the owner router.
+pub(crate) struct SemanticOwner<'a>{
+    pub profile:Option<&'a Path>,
+    pub principal:&'a str,
+    pub generation:&'a str,
+    pub harness:&'a str,
+    pub db:&'a Path,
+    pub gate:&'a Path,
+}
+
+/// Fresh semantic result exclusion after the caller has re-established
+/// canonical registration membership. When exclusions are configured, no
+/// stale vector directory or declared workspace alone establishes native cwd.
+pub(crate) fn semantic_project_allowed_from_profile(
+    db:&rusqlite::Connection,session:&SessionRef,address:&SessionAddress,owner:&SemanticOwner<'_>,project:&str,
+)->bool{
+    let options=&super::settings()["options"];
+    let Ok(denied)=excluded_roots(options) else { return false; };
+    if denied.is_empty() { return true; }
+    // Refuse the known excluded payload before touching native metadata.
+    let path=Path::new(project);
+    if !paths::lexically_exact(path) || excluded(&denied,path,path) { return false; }
+    let Ok(current)=authority::current_project(owner,address,&denied) else { return false; };
+    project_allowed_with_current(db,session,path,Some(&current),&denied)
+}
+
+// Retain the injected API for tests/callers without a trusted profile, but
+// never grant semantic visibility when current metadata is unproved.
 pub fn semantic_project_allowed(db:&rusqlite::Connection,session:&SessionRef,project:&str)->bool {
     semantic_project_allowed_with(db,session,project,&super::settings()["options"])
 }
-
 pub fn semantic_project_allowed_with(db:&rusqlite::Connection,session:&SessionRef,project:&str,options:&serde_json::Value)->bool {
     let Ok(denied)=excluded_roots(options) else { return false; };
+    project_allowed_with_current(db,session,Path::new(project),None,&denied)
+}
+fn project_allowed_with_current(
+    db:&rusqlite::Connection,session:&SessionRef,project:&Path,current:Option<&Path>,denied:&[PathBuf],
+)->bool{
     if denied.is_empty() { return true; }
-    let project=Path::new(project);
-    if !paths::lexically_exact(project) || excluded(&denied,project,project) { return false; }
-    authority::workspace_allowed(db,session,&denied).unwrap_or(false)
+    let Some(current)=current else { return false; };
+    if !paths::lexically_exact(project) || !paths::lexically_exact(current) || project!=current
+        || excluded(denied,project,current) { return false; }
+    authority::workspace_allowed(db,session,denied).unwrap_or(false)
 }
 
 pub(crate) use authority::registered_candidates;
