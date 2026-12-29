@@ -6,7 +6,8 @@ use crate::adapters::profiles::profile;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::{
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Seek, SeekFrom},
+    collections::BTreeSet,
     os::unix::fs::MetadataExt,
 };
 
@@ -38,14 +39,11 @@ pub fn read(permit: &SourcePermit) -> Result<Transcript, Error> {
 /// Real native time when present. File mtime is a mutable observation, not
 /// the time of a message: using it as a fallback invalidates all earlier
 /// point fingerprints on a normal append.
-fn native_timestamp(value: &Value) -> Option<i64> {
-    value["timestamp"]
-        .as_str()
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|value| value.timestamp_millis())
+fn native_timestamp(value: &Value) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    value["timestamp"].as_str().and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok())
 }
 
-fn codex_header(first: &Value) -> Result<(Transcript, Option<i64>), Error> {
+fn codex_header(first: &Value) -> Result<(Transcript, Option<chrono::DateTime<chrono::FixedOffset>>), Error> {
     if first["type"] != "session_meta" {
         return Err("missing initial session metadata".into());
     }
@@ -62,8 +60,7 @@ fn codex_header(first: &Value) -> Result<(Transcript, Option<i64>), Error> {
     }
     // This metadata is part of immutable point identity. A later first user
     // message must not rename already committed points. Public lexical titles
-    // are separate. Old checkpoints with the former fallback may therefore
-    // require reconciliation; never rewrite their proven payload.
+    // are separate; a later first user message cannot rename older points.
     let title = p["title"].as_str().filter(|title| !title.is_empty()).unwrap_or(id);
     let fallback = native_timestamp(first).or_else(|| native_timestamp(p));
     Ok((Transcript {
@@ -74,45 +71,66 @@ fn codex_header(first: &Value) -> Result<(Transcript, Option<i64>), Error> {
     }, fallback))
 }
 
-fn codex_messages(body: impl BufRead, t: &mut Transcript, fallback: Option<i64>) -> Result<(), Error> {
-    for line in body.lines() {
-        let Ok(r) = serde_json::from_str::<Value>(&line?) else {
-            continue;
-        };
-        let p = &r["payload"];
-        if r["type"] == "session_meta" {
-            return Err("duplicate session metadata".into());
-        } else if r["type"] == "response_item" && p["type"] == "message" {
-            let role = p["role"].as_str().unwrap_or("");
-            if !matches!(role, "user" | "assistant") {
-                continue;
-            }
-            let text = p["content"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|part| part["text"].as_str())
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
-            if text.is_empty() {
-                continue;
-            }
-            t.messages.push(Message {
-                id: format!("line-{}", t.messages.len()),
-                role: role.into(),
-                text,
-                timestamp_ms: native_timestamp(&r)
-                    .or(fallback)
-                    .ok_or("RAG source timestamp unavailable")?,
-            });
+/// Exact stable source identity. A provider's message identifier wins;
+/// time/role is the only fallback for older rows without an explicit ID.
+/// Preserve sub-millisecond time and refuse duplicate fallback identities,
+/// rather than shifting every later point when an earlier row is removed.
+fn codex_message_id(p:&Value,role:&str,time:&chrono::DateTime<chrono::FixedOffset>)->Result<String,Error>{
+    let mut native=None;
+    for key in ["id","message_id"] {
+        if let Some(value)=p.get(key).filter(|value|!value.is_null()) {
+            let value=value.as_str().filter(|s|!s.is_empty()&&s.len()<=512&&!s.chars().any(char::is_control))
+                .ok_or("RAG source message identity unavailable")?;
+            if native.is_some_and(|old|old!=value) {return Err("RAG source message identity ambiguous".into());}
+            native=Some(value);
         }
+    }
+    Ok(native.map(str::to_owned).unwrap_or_else(||format!("time:{role}:{}",
+        time.to_utc().to_rfc3339_opts(chrono::SecondsFormat::Nanos,true))))
+}
+
+fn codex_messages(body: impl BufRead, t: &mut Transcript,
+    fallback: Option<chrono::DateTime<chrono::FixedOffset>>) -> Result<(), Error> {
+    let mut ids=BTreeSet::new();
+    for line in body.lines() {
+        let line=line?;
+        if line.trim().is_empty(){continue;}
+        // A malformed/truncated row must never masquerade as an actual
+        // deletion from a complete source snapshot.
+        let r:Value=serde_json::from_str(&line).map_err(|_|"RAG source incomplete or malformed")?;
+        let kind=r["type"].as_str().ok_or("RAG source incomplete or malformed")?;
+        let p=&r["payload"];
+        if kind=="session_meta" {return Err("duplicate session metadata".into());}
+        if kind!="response_item" {continue;}
+        let item=p["type"].as_str().ok_or("RAG source incomplete or malformed")?;
+        if item!="message" {continue;}
+        let role=p["role"].as_str().ok_or("RAG source incomplete or malformed")?;
+        if !matches!(role,"user"|"assistant") {
+            if matches!(role,"system"|"developer"|"tool"|"function") {continue;}
+            return Err("RAG source incomplete or malformed".into());
+        }
+        let time=native_timestamp(&r).or_else(||fallback.clone()).ok_or("RAG source timestamp unavailable")?;
+        let id=codex_message_id(p,role,&time)?;
+        if !ids.insert(id.clone()){return Err("RAG source message identity ambiguous".into());}
+        let mut text=vec![];
+        for part in p["content"].as_array().ok_or("RAG source incomplete or malformed")? {
+            if let Some(value)=part.get("text") {
+                let value=value.as_str().ok_or("RAG source incomplete or malformed")?;
+                if !value.is_empty(){text.push(value);}
+            } else if !matches!(part["type"].as_str(),Some("input_image"|"output_image"|"image"|"input_audio"|"output_audio"|"audio"|"input_file"|"file")) {
+                return Err("RAG source incomplete or malformed".into());
+            }
+        }
+        if !text.is_empty(){t.messages.push(Message{id,role:role.into(),text:text.join("\n"),timestamp_ms:time.timestamp_millis()});}
     }
     Ok(())
 }
 
 fn codex(permit: &SourcePermit) -> Result<Transcript, Error> {
-    let file = permit.open_file()?;
+    // try_clone shares the underlying file offset on Unix. The serial
+    // worker re-verifies the same pinned complete source before effects.
+    let mut file = permit.open_file()?;
+    file.seek(SeekFrom::Start(0))?;
     let before = file.metadata()?;
     // Do not read ahead into messages before the first metadata row is validated.
     let mut initial = BufReader::with_capacity(1, file);
@@ -178,26 +196,42 @@ fn sqlite_snapshot(
         [&id],
         |r| r.get(0),
     )?;
-    let mut stmt=db.prepare("SELECT m.id,json_extract(m.data,'$.role'),coalesce(nullif(m.time_created,0),m.time_updated),json_extract(p.data,'$.text')
-        FROM message m JOIN part p ON p.session_id=m.session_id AND p.message_id=m.id
-        WHERE m.session_id=?1 AND CASE WHEN json_valid(m.data) THEN json_extract(m.data,'$.role') IN ('user','assistant') END
-        AND CASE WHEN json_valid(p.data) THEN json_extract(p.data,'$.type')='text' AND json_type(p.data,'$.text')='text' END
-        ORDER BY m.time_created,m.id,p.time_created,p.id")?;
-    let mut rows = stmt.query([&id])?;
-    let mut messages: Vec<Message> = vec![];
-    while let Some(r) = rows.next()? {
-        let msg_id: String = r.get(0)?;
-        let part: String = r.get(3)?;
-        if let Some(last) = messages.last_mut().filter(|m| m.id == msg_id) {
-            last.text.push('\n');
-            last.text.push_str(&part);
+    let duplicates:i64=db.query_row(
+        "SELECT count(*) FROM (SELECT id FROM message WHERE session_id=?1 GROUP BY id HAVING count(*)>1 OR id IS NULL)",
+        [&id],|r|r.get(0))?;
+    if duplicates!=0 {return Err("RAG source message identity ambiguous".into());}
+    let mut stmt=db.prepare("SELECT m.id,m.data,coalesce(nullif(m.time_created,0),m.time_updated),p.id,p.data
+        FROM message m LEFT JOIN part p ON p.session_id=m.session_id AND p.message_id=m.id
+        WHERE m.session_id=?1 ORDER BY m.time_created,m.id,p.time_created,p.id")?;
+    let mut rows=stmt.query([&id])?;
+    let mut messages:Vec<Message>=vec![];
+    let mut part_ids=BTreeSet::new();
+    while let Some(r)=rows.next()? {
+        let msg_id:String=r.get(0)?;
+        if msg_id.is_empty(){return Err("RAG source message identity unavailable".into());}
+        let raw:String=r.get(1)?;
+        let message:Value=serde_json::from_str(&raw).map_err(|_|"RAG source incomplete or malformed")?;
+        let role=message["role"].as_str().ok_or("RAG source incomplete or malformed")?;
+        if !matches!(role,"user"|"assistant") {
+            if matches!(role,"system"|"developer"|"tool"|"function") {continue;}
+            return Err("RAG source incomplete or malformed".into());
+        }
+        let part_id:Option<String>=r.get(3)?;
+        let raw:Option<String>=r.get(4)?;
+        let (part_id,raw)=match (part_id,raw) {
+            (None,None)=>continue, // explicitly no part for this message
+            (Some(part_id),Some(raw))=>(part_id,raw),
+            _=>return Err("RAG source incomplete or malformed".into()),
+        };
+        if part_id.is_empty()||!part_ids.insert(part_id){return Err("RAG source message identity ambiguous".into());}
+        let part:Value=serde_json::from_str(&raw).map_err(|_|"RAG source incomplete or malformed")?;
+        let kind=part["type"].as_str().ok_or("RAG source incomplete or malformed")?;
+        if kind!="text" {continue;}
+        let part=part["text"].as_str().ok_or("RAG source incomplete or malformed")?;
+        if let Some(last)=messages.last_mut().filter(|m|m.id==msg_id) {
+            last.text.push('\n');last.text.push_str(part);
         } else {
-            messages.push(Message {
-                id: msg_id,
-                role: r.get(1)?,
-                timestamp_ms: r.get(2)?,
-                text: part,
-            });
+            messages.push(Message{id:msg_id,role:role.into(),timestamp_ms:r.get(2)?,text:part.into()});
         }
     }
     drop(rows);
@@ -234,9 +268,9 @@ mod tests {
         let identity = |message: &Message| (message.id.clone(), message.role.clone(),
             message.text.clone(), message.timestamp_ms);
         assert_eq!(identity(&before.messages[0]), identity(&after.messages[0]));
-        assert_eq!(after.messages[0].id, "line-0");
+        assert_eq!(after.messages[0].id, "time:assistant:2026-01-01T00:00:00.000000000Z");
         assert_eq!(after.messages[0].timestamp_ms, 1767225600000);
-        assert_eq!(after.messages[1].id, "line-1");
+        assert_eq!(after.messages[1].id, "time:user:2026-01-01T00:01:00.000000000Z");
         assert_eq!(after.messages[1].timestamp_ms, 1767225660000);
     }
 
@@ -258,6 +292,45 @@ mod tests {
                 "timestamp":"2026-01-01T00:00:00Z"}});
         assert_eq!(parsed_codex(&header_payload_time, &[malformed]).unwrap().messages[0].timestamp_ms,
             1767225600000);
+    }
+
+
+    #[test]
+    fn codex_edit_and_deletion_keep_exact_remaining_native_and_fallback_ids() {
+        let header=serde_json::json!({"type":"session_meta","payload":{"id":"fixture","cwd":"/synthetic/project"}});
+        let first=serde_json::json!({"type":"response_item","timestamp":"2026-01-01T00:00:00.000000001Z","payload":{"type":"message","id":"first","role":"user","content":[{"text":"First message"}]}});
+        let middle=serde_json::json!({"type":"response_item","timestamp":"2026-01-01T00:00:00.000000002Z","payload":{"type":"message","role":"user","content":[{"text":"Middle message"}]}});
+        let last=serde_json::json!({"type":"response_item","timestamp":"2026-01-01T00:00:00.000000003Z","payload":{"type":"message","message_id":"last","role":"user","content":[{"text":"Last message"}]}});
+        let before=parsed_codex(&header,&[first,middle.clone(),last.clone()]).unwrap();
+        let mut edited=last;
+        edited["payload"]["content"][0]["text"]=serde_json::json!("Edited independently");
+        let after=parsed_codex(&header,&[middle.clone(),edited]).unwrap();
+        assert_eq!(before.messages[0].id,"first");
+        assert_eq!(before.messages[1].id,"time:user:2026-01-01T00:00:00.000000002Z");
+        assert_eq!(after.messages[0].id,before.messages[1].id);
+        assert_eq!(after.messages[1].id,before.messages[2].id);
+        assert_eq!(after.messages[1].text,"Edited independently");
+        assert!(parsed_codex(&header,&[middle.clone(),middle]).is_err());
+        let conflict=serde_json::json!({"type":"response_item","timestamp":"2026-01-01T00:00:00Z","payload":{"type":"message","id":"one","message_id":"other","role":"user","content":[{"text":"Conflicting identity"}]}});
+        assert!(parsed_codex(&header,&[conflict]).is_err());
+    }
+
+    #[test]
+    fn malformed_rollout_is_not_a_complete_deleted_message_snapshot() {
+        let header=serde_json::json!({"type":"session_meta","payload":{"id":"fixture","cwd":"/synthetic/project"}});
+        let (mut transcript,fallback)=codex_header(&header).unwrap();
+        let body=std::io::Cursor::new(b"{\"type\":\"response_item\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"text\":\"Valid synthetic message\"}]}}\n{\"type\":\"response_item\"");
+        assert!(codex_messages(body,&mut transcript,fallback).is_err());
+        let bad=serde_json::json!({"type":"response_item","timestamp":"2026-01-01T00:00:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text"}]}});
+        assert!(parsed_codex(&header,&[bad]).is_err());
+    }
+
+    #[test]
+    fn malformed_sqlite_text_cannot_silently_remove_previous_message() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE session(id TEXT,title TEXT,directory TEXT);CREATE TABLE message(id TEXT,session_id TEXT,data TEXT,time_created INT,time_updated INT);CREATE TABLE part(id TEXT,session_id TEXT,message_id TEXT,data TEXT,time_created INT);INSERT INTO session VALUES('id','fixture','/synthetic/allowed');INSERT INTO message VALUES('a','id','{\"role\":\"user\"}',1,1);INSERT INTO part VALUES('p','id','a','{broken',1);").unwrap();
+        let tx=conn.transaction().unwrap();
+        assert!(sqlite_snapshot(&tx,"id".into(),|_,_|Ok(())).is_err());
     }
 
     #[test]

@@ -158,7 +158,7 @@ impl Fixture {
                 &format!(
                     "{}\n{}\n",
                     json!({"type":"session_meta","payload":{"id":NATIVE,"title":"synthetic","cwd":project}}),
-                    json!({"type":"response_item","timestamp":"2026-01-01T00:00:00Z","payload":{"type":"message","role":"user","content":[{"text":TEXT}]}})
+                    json!({"type":"response_item","timestamp":"2026-01-01T00:00:00Z","payload":{"type":"message","id":"m","role":"user","content":[{"text":TEXT}]}})
                 ),
             );
             let metadata = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
@@ -467,7 +467,7 @@ fn run(harness: &str, case: ReplyCase) {
             | ReplyCase::MissingModel
             | ReplyCase::ChangedSource
     );
-    let native_message_id = if harness == "codex" { "line-0" } else { "m" };
+    let native_message_id = "m";
     let qthread = thread::spawn(move || {
         let mut stream = qdrant.accept().unwrap().0;
         let (line, _) = request(&mut stream);
