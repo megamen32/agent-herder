@@ -51,3 +51,7 @@ generated/*
 # data bin/herder_opencode_read.rs: json!({"adapter":"rust-opencode-read","harness":"opencode","readOnly":true,"protocol":"v2","routes":{"sessionList":api.has_session_list,"sessionCreate":false,"eventStream":false}}),
 # RAG default selection
 # data rag/mod.rs: "harnesses":state["options"].get("harnesses").cloned().unwrap_or(json!({"codex":true,"zcode":true,"opencode":true})),
+# Shown product names of the plan providers, no branching on a harness.
+# data application/coordination/limit_board.rs: "codex" => "ChatGPT",
+# data application/coordination/limit_board.rs: "claude" => "Claude",
+# data application/coordination/limit_board.rs: "minimax" => "MiniMax",

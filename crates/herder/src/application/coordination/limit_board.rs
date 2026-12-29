@@ -1,7 +1,7 @@
 //! Every subscription for the page «Лимиты»: names a person understands, one
 //! bar per window with the mark of time passed, and one line on top. Pure:
 //! the plan readings, the cached limits and `now` are arguments.
-use crate::domain::limit_period::{mark, period_genitive, window_length};
+use crate::domain::limit_period::{AHEAD_POINTS, mark, period_genitive, window_length};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -160,12 +160,12 @@ pub fn headline(subs: &[Value]) -> String {
     if let Some((s, w)) = bars.iter().filter(|(_, w)| used(w) >= 95.).max_by(|a, b| used(a.1).total_cmp(&used(b.1))) {
         return format!("{}: лимит почти исчерпан, потрачено {:.0} % {}", who(s), used(w), period_genitive(w["periodSeconds"].as_u64()));
     }
-    let marked = || bars.iter().filter(|(_, w)| gap(w).is_some());
-    if let Some((s, w)) = marked().filter(|(_, w)| gap(w) < Some(-10.)).min_by(|a, b| gap(a.1).total_cmp(&gap(b.1))) {
+    let marked = || bars.iter().filter_map(|(s, w)| Some((*s, *w, gap(w)?)));
+    if let Some((s, w, _)) = marked().filter(|(_, _, g)| *g < -AHEAD_POINTS).min_by(|a, b| a.2.total_cmp(&b.2)) {
         return format!("{} опережает время: {}", who(s), words(w));
     }
-    if let Some((s, w)) = marked().max_by(|a, b| gap(a.1).total_cmp(&gap(b.1))) {
-        let verb = if gap(w) > Some(10.) { "отстаёт" } else { "идёт вровень со временем" };
+    if let Some((s, w, g)) = marked().max_by(|a, b| a.2.total_cmp(&b.2)) {
+        let verb = if g > AHEAD_POINTS { "отстаёт" } else { "идёт вровень со временем" };
         return format!("{} {verb}: {}", who(s), words(w));
     }
     if subs.is_empty() {
