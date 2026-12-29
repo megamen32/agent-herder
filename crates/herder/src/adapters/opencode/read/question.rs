@@ -38,6 +38,25 @@ fn question(body: &Value, session: &str, message: &str) -> Option<NativeQuestion
 }
 
 impl OpenCodeSessionReader {
+    pub async fn owner_forms(&self, directory:&str)->Option<Vec<Value>> {
+        let mut url=self.connection.endpoint().clone();
+        url.query_pairs_mut().append_pair("location[directory]",directory);
+        let path=format!("/api/form?{}",url.query()?);
+        let response=self.connection.request("owner-forms",Method::GET,&path).ok()?.send().await.ok()?;
+        if !response.status().is_success(){return None;}
+        let mut body:Value=serde_json::from_slice(&response.bounded_bytes(2*1024*1024).await?).ok()?;
+        if body["location"]["directory"].as_str().is_some_and(|d|d!=directory){return None;}
+        body["data"].take().as_array().cloned()
+    }
+
+    pub async fn reply_owner_form(&self, session:&str, form:&str, answer:Value)->Option<u16>{
+        let session=identifier(&Value::from(session))?;
+        let form=identifier(&Value::from(form))?;
+        let path=format!("/api/session/{session}/form/{form}/reply");
+        let request=self.connection.request("owner-form-answer",Method::POST,&path).ok()?;
+        Some(request.json(&serde_json::json!({"answer":answer})).send().await.ok()?.status().as_u16())
+    }
+
     /// Bounded read only; never replies, cancels or reads permission requests.
     pub async fn pending_workflow_question(&self, address: &SessionAddress, message: &str) -> Option<NativeQuestion> {
         self.validate_address(address).ok()?;

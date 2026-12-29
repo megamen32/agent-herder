@@ -1,7 +1,7 @@
 use super::*;
 
 /// How many of our own registered sessions one answer looks at.
-pub(in super::super) const REGISTRY_LIMIT: usize = 2048;
+pub(in super::super) const REGISTRY_LIMIT: usize = herder::rag::scope::REGISTRY_LIMIT;
 /// How many rows a harness, or the search index, is asked for at once.
 pub(in super::super) const NATIVE_PAGE: usize = 256;
 pub(in super::super) const PAGE_SIZE: usize = 50;

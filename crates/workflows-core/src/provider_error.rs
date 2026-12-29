@@ -7,6 +7,21 @@ pub enum AskError {
     Transient,
     Quota,
     Permanent,
+    /// The harness ended the turn because the provider refused the sign-in: nobody is at the
+    /// work any more, and the next place of the route may take it.
+    SignIn,
+}
+
+/// The words a harness puts before the failure that ended its turn.
+const TURN_FAILURE: &str = "turn reported an error:";
+
+/// Pure: whether the harness itself ended the turn with a refused sign-in (its failure names
+/// the cause `auth`). A refusal read anywhere else is not the end of a turn.
+pub fn sign_in_refused(error: &str) -> bool {
+    error
+        .split_once(TURN_FAILURE)
+        .and_then(|(_, failure)| serde_json::from_str::<Value>(failure.trim()).ok())
+        .is_some_and(|failure| failure["cause"] == "auth")
 }
 
 pub fn has_status(error: &str, status: &str) -> bool {
@@ -28,6 +43,9 @@ pub fn session_is_gone(error: &str) -> bool {
 }
 
 pub fn classify(error: &str) -> AskError {
+    if sign_in_refused(error) {
+        return AskError::SignIn;
+    }
     let error = error.to_ascii_lowercase();
     let contains = |markers: &[&str]| markers.iter().any(|marker| error.contains(marker));
     if error.starts_with("code: model_catalog_unavailable") {
@@ -170,6 +188,22 @@ mod tests {
         }
         for (error, expected) in [("reset_at: absent", None), (r#"{\"resetAt\":1700000000}"#, None)] {
             assert_eq!(quota_reset_ms(error), expected);
+        }
+    }
+
+    #[test]
+    fn only_a_turn_ended_by_a_refused_sign_in_is_a_sign_in_refusal() {
+        for (error, expected) in [
+            (r#"OpenCode turn reported an error: {"cause":"auth","class":null,"httpStatus":401,"message":"x"}"#, AskError::SignIn),
+            (r#"turn reported an error: {"cause":"auth","httpStatus":403}"#, AskError::SignIn),
+            (r#"turn reported an error: {"cause":"other","class":"provider.free-limit","httpStatus":429}"#, AskError::Transient),
+            (r#"turn reported an error: {"cause":"other","httpStatus":400,"message":"invalid_request"}"#, AskError::Permanent),
+            (r#"turn reported an error: {"cause":"other","httpStatus":503}"#, AskError::Transient),
+            (r#"turn reported an error: not json, cause auth"#, AskError::Permanent),
+            ("unauthorized 401", AskError::Permanent),
+            (r#"failure {"cause":"auth"}"#, AskError::Permanent),
+        ] {
+            assert_eq!(classify(error), expected, "{error}");
         }
     }
 

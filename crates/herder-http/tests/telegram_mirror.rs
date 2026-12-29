@@ -169,6 +169,8 @@ async fn friends_only_reach_the_connected_child() {
     let log = calls.lock().unwrap();
     assert_eq!(log.len(), 3);
     assert_eq!(log[0]["parent"], "session:a");
+    let first = log[0]["prompt"].as_str().unwrap();
+    assert!(first.contains("«Клуб»") && first.contains("вложенным ответом"), "{first}");
     assert_eq!(log[0]["request_key"], log[1]["request_key"]);
     assert_eq!(log[2]["session_ref"], "session:child");
     assert_eq!(log[2]["message"], "Лев: привет");
@@ -182,7 +184,67 @@ async fn friends_only_reach_the_connected_child() {
     assert_eq!(output[3]["reply_parameters"]["message_id"], 10);
 }
 
-
+/// herder stopped while a message was on its way: the next start finds it in the
+/// room, whether or not the same request key still knows its receipt.
+#[tokio::test]
+async fn an_interrupted_delivery_is_found_again() {
+    let lost = || Err("outcome_unknown".to_string());
+    // A message with nothing but an attachment reaches the room as 📎.
+    for (receipt, text, words) in [(Ok(json!({"message_id":"u"})), "hello", "hello"), (lost(), "hello", "hello"), (lost(), "", "📎")] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let token = root.join("token");
+        fs::write(&token, "22:test").unwrap();
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(root.join("telegram-mirror.json"),json!({"enabled":true,"owner":1,"token_file":token,"poll_seconds":1,"letters":false,"sessions":[{"session_ref":"session:a","title":"A"}]}).to_string()).unwrap();
+        fs::write(root.join("telegram-mirror-state.json"),json!({"bot":"22","owner":1,"offset":3,"received":3,
+            "pending":[{"id":3,"session":"session:a","started":true,"message":{"message_id":3,"chat":{"id":1,"type":"private"},"from":{"id":1},"text":text}}],
+            "topics":[{"place":{"chat":1,"topic":10,"private":true},"session_ref":"session:a","last":"old","pairs":[]}]}).to_string()).unwrap();
+        let sent = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let output = sent.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route("/bot22:test/{method}", post(move |Path(method): Path<String>, Json(v): Json<Value>| {
+            let output = output.clone();
+            async move {
+                let result = if method == "getUpdates" {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    json!([])
+                } else {
+                    output.lock().unwrap().push(v);
+                    json!({"message_id":17})
+                };
+                Json(json!({"ok":true,"result":result}))
+            }
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let keys = Arc::new(Mutex::new(Vec::new()));
+        let seen = keys.clone();
+        let task = tokio::spawn(run(root.to_owned(), base, move |tool, args: Value| {
+            let answer = if tool == "deliver_message" {
+                seen.lock().unwrap().push(args["request_key"].clone());
+                receipt.clone()
+            } else {
+                Ok(json!({"page":{"messages":[
+                    {"id":"old","role":"user","text":"old"},
+                    {"id":"u","role":"user","text":words},
+                    {"id":"r","role":"assistant","text":"answer"},
+                ],"ended_message_ids":[]}}))
+            };
+            async move { answer }
+        }));
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+        task.abort();
+        server.abort();
+        let keys = keys.lock().unwrap();
+        assert!(!keys.is_empty() && keys.iter().all(|key| key == "telegram-22-1-3"), "{keys:?}");
+        let sent = sent.lock().unwrap();
+        let texts: Vec<_> = sent.iter().filter_map(|v| v["text"].as_str()).collect();
+        assert_eq!(texts, ["answer"]);
+        let marks: Vec<_> = sent.iter().filter_map(|v| v["reaction"][0]["emoji"].as_str()).collect();
+        assert_eq!(marks, ["👌"]);
+    }
+}
 #[tokio::test]
 async fn notice_store_path_validation_boundary() {
     let dir = tempfile::tempdir().unwrap();

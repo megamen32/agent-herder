@@ -1,5 +1,5 @@
 //! Rebuild ownership from durable dispatches. Only a changed, quiet session needs a history check.
-use super::archive_policy::{ItemState, item, owner_wrote, should_archive};
+use super::archive_policy::{ItemState, item, owner_wrote, should_archive, wait_minutes};
 use super::*;
 use crate::application::coordination::{channel::GoalState, channel_store::ChannelStore, worker_models};
 
@@ -214,7 +214,7 @@ impl Cache {
                     let Some(session) = row["session_ref"].as_str() else {
                         continue;
                     };
-                    let Some(moved) = due_activity(row, now, minutes) else {
+                    let Some(moved) = due_activity(row, now, wait_minutes(ItemState::NotHandedOut, minutes)) else {
                         continue;
                     };
                     if !sessions.remove(session) {

@@ -44,6 +44,8 @@ pub struct Trial {
     pub settings: Arc<dyn Fn() -> Value + Send + Sync>,
     /// Reads the chat as it is now and so renews its stored observation.
     pub look: LimitRead,
+    /// The plain status, much cheaper than a look, for a chat without an observation.
+    pub status: LimitRead,
     pub create: Create,
 }
 
@@ -55,8 +57,10 @@ impl Waker {
 }
 
 pub(super) fn production(owners: Arc<Owners>, look: LimitRead) -> Trial {
+    let asked = owners.clone();
     Trial {
         look,
+        status: Arc::new(move |session| Box::pin(asked.clone().status(session, json!({})))),
         settings: Arc::new(|| mailbox_cold::settings().unwrap_or_default()),
         create: Arc::new(move |session, key, prompt| {
             let owners = owners.clone();
@@ -146,11 +150,21 @@ impl Trial {
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
                 .unwrap_or_default()
         };
+        // The stored observation dates from just after the previous letter: the chat was
+        // at work on it then, and the cut lacks that turn. Whether it still works is for
+        // a second look to tell, which only a likely handover pays for.
         let mut row = stored();
+        row["status"] = json!("idle");
+        row["status_authoritative"] = Value::Null;
         let mut price = live::estimate(&section, &row, now);
-        // The stored cut dates from just after the previous letter, so it lacks the
-        // turn that letter started. Only a likely handover pays for a second look.
-        if price.action == HandOver {
+        // Without an observation the plain status tells whether the chat is cold at all.
+        let look = if row["meta"]["contextTokens"].is_null() {
+            let status = (self.status)(session.to_owned()).await.unwrap_or_default();
+            live::is_cold(&section, &status, now)
+        } else {
+            price.action == HandOver
+        };
+        if look {
             let seen = (self.look)(session.to_owned()).await;
             row = if seen.is_some() {
                 stored()

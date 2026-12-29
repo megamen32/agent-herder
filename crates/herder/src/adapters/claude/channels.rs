@@ -45,7 +45,7 @@ pub(super) fn address(id: &str) -> Option<Address> {
 }
 
 /// `cse_X` and `session_X` are one session.
-fn session_id(value: &Value) -> Option<String> {
+pub(super) fn session_id(value: &Value) -> Option<String> {
     let id = value.as_str()?;
     let id = id.strip_prefix("cse_").map_or(id.to_owned(), |rest| format!("session_{rest}"));
     web_id(&id).then_some(id)
@@ -85,7 +85,7 @@ pub(super) fn thread_row(channel: &Value, thread: &Value) -> Option<Value> {
     let status = thread["thread_status"].as_str().unwrap_or_default();
     let at = if thread["last_reply_at"].is_string() { &thread["last_reply_at"] } else { &thread["created_at"] };
     let mut row = row(id, head(thread["body"].as_str().unwrap_or_default()), at, status == "working",
-        json!({"claudeWeb":true,"kind":"thread","createdAt":thread["created_at"],"threadId":thread["id"],"threadStatus":status,
+        json!({"claudeWeb":true,"kind":"thread","startSign":"project_thread","createdAt":thread["created_at"],"threadId":thread["id"],"threadStatus":status,
             "sessionId":own.clone().or(session_id(&channel["channel_session_id"]))}));
     row["parentThreadId"] = channel["id"].clone();
     Some(row)
@@ -199,7 +199,7 @@ impl Web {
         Ok(rows)
     }
 
-    async fn joined(&self) -> Result<Vec<Value>, Fault> {
+    pub(super) async fn joined(&self) -> Result<Vec<Value>, Fault> {
         let (mut rows, mut cursor) = (vec![], None::<String>);
         for _ in 0..PAGES {
             let mut query = vec![("scope", "joined"), ("limit", "50")];
@@ -217,7 +217,7 @@ impl Web {
     }
 
     /// Threads of a project: the first page has the head of every section.
-    async fn threads(&self, id: &str) -> Result<Vec<Value>, Fault> {
+    pub(super) async fn threads(&self, id: &str) -> Result<Vec<Value>, Fault> {
         let path = format!("{CHANNELS}/{id}/threads");
         let mut first = self.fetch(&path, &[("limit", "100")], false).await?;
         let mut rows = vec![];

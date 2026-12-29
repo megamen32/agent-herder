@@ -9,7 +9,7 @@ use super::harness_lists::lists_text;
 use crate::domain::unfinished::Listing;
 #[cfg(unix)]
 use super::channel::{
-    Choice, Clock, Code, Gain, GoalLine, Outcome, OwnerAsk, Size, TaskLine, Todo, decide_goal, decide_task, follow_hint, owner_hint, topic_for_workspace,
+    Choice, Clock, Code, Gain, GoalLine, Measure, Outcome, OwnerAsk, Size, TaskLine, Todo, decide_goal, decide_task, follow_hint, owner_hint, topic_for_workspace,
     validate_topic,
 };
 #[cfg(unix)]
@@ -60,15 +60,22 @@ struct SetArgs {
     todos: Option<Vec<Todo>>,
     session: Option<String>,
     id: Option<String>,
+    title: Option<String>,
     area: Option<String>,
     assignee: Option<String>,
     needs_owner: Option<bool>,
     question: Option<OwnerAsk>,
     choice: Option<Choice>,
+    say: Option<String>,
     due: Option<String>,
     after: Option<Vec<String>>,
+    until: Option<String>,
     size: Option<Size>,
     gain: Option<Gain>,
+    parent: Option<String>,
+    level: Option<String>,
+    lead: Option<String>,
+    measure: Option<Measure>,
     #[serde(default, deserialize_with = "yes_or_no")]
     follow: Option<bool>,
     answer: Option<hand_out::Answer>,
@@ -79,6 +86,9 @@ struct SetArgs {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ListArgs {
     topic: Option<String>,
+    /// Who reads: the first time in a topic with a goal it is told the goal
+    /// and its direction.
+    me: Option<String>,
     cwd: Option<String>,
     #[serde(default)]
     all: bool,
@@ -86,6 +96,12 @@ struct ListArgs {
     /// The calling workflow follows the PR checks itself, so workers may answer
     /// the PR address instead of waiting for CI.
     follows_checks: Option<bool>,
+    /// Branches only, in brief (goal_brief.rs).
+    brief: Option<bool>,
+    /// One item of the topic with its path and children.
+    id: Option<String>,
+    /// Workflow identity used to make an active hand-out item recoverable.
+    run_id: Option<String>,
     /// The hand-out asks which member of a place of the mail is free.
     hand: Option<HandArgs>,
     /// The hand-out asks what an item given to a member says now.
@@ -151,6 +167,7 @@ fn task_json(channel: &Channel, topic: &str, task: &Task, now_ms: i64) -> Value 
     value["topic"] = json!(topic);
     value["left"] = json!(left(&task.goal));
     value["standing"] = json!(standing(channel, task, now_ms));
+    super::goal_tree::annotate(channel, task, now_ms, &mut value);
     value
 }
 
@@ -185,6 +202,20 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
     let mine = |task: &&Task| task.assignee.as_deref() == Some(line.goal.from.as_str());
     let task = channel.tasks.get(&line.id.trim().to_lowercase()).filter(mine);
     let Some((task, answer)) = task.zip(answer) else { return line };
+    // An item put off `until` a condition is planned like a branch: the
+    // planner's answer is a decision about it, not its proof.
+    if super::channel::tree::branch(channel, task) || task.until.is_some() {
+        let mut goal = line.goal;
+        if task.goal.state == super::channel::GoalState::Active {
+            goal.state = Some(super::channel::GoalState::Open);
+            if task.needs_owner || task.due.as_deref().and_then(super::channel::parse_due).is_some_and(|due| due > now_ms) {
+                goal.note = task.goal.note.clone();
+            } else {
+                goal.note = Some(answer.result.clone());
+            }
+        }
+        return TaskLine { goal, assignee: Some(String::new()), ..line };
+    }
     let change = hand_out::change(task, answer);
     let trial = task.trial.as_ref().map(|trial| lessons::end(trial, hand_out::tried(answer, &change), answer.again, now_ms));
     let goal = GoalLine { state: Some(change.state), note: Some(change.note), ..line.goal };
@@ -343,13 +374,20 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let caller = Context { session: own_session.or(ctx.session.clone()), ..ctx.clone() };
                 let line = TaskLine {
                     id: args.id.unwrap_or_default(),
+                    parent: args.parent,
+                    level: args.level,
+                    lead: args.lead,
+                    measure: args.measure,
+                    title: args.title,
                     area: args.area,
                     assignee: args.assignee,
                     needs_owner: args.needs_owner,
                     question: args.question,
                     choice: args.choice.filter(|choice| !choice.answer.trim().is_empty()),
+                    owner_said: args.say,
                     due: args.due,
                     after: args.after,
+                    until: args.until,
                     cwd: args.cwd.filter(|path| std::path::Path::new(path).is_absolute()),
                     size: args.size,
                     gain: args.gain,
@@ -368,10 +406,11 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                         let line = lessons::taken(channel, &topic, line.clone(), &common, ctx.now_ms);
                         let line = answered(channel, line, args.answer.as_ref(), ctx.now_ms);
                         match decide_task(channel, &topic, line, &clock) {
-                            Ok(decision) => Outcome {
-                                line: decision.line.clone(),
-                                result: Ok((task_json(channel, &topic, &decision.task, ctx.now_ms), plan_hint(channel, &decision.task), decision)),
-                            },
+                            Ok(decision) => {
+                                let now = super::goal_tree::after(channel, &decision.task);
+                                let hint = super::goal_tree::with_hint(&now, &decision.task, plan_hint(channel, &decision.task));
+                                Outcome { line: decision.line.clone(), result: Ok((task_json(&now, &topic, &decision.task, ctx.now_ms), hint, decision)) }
+                            }
                             Err(code) => Outcome {
                                 line: None,
                                 result: Err(code),
@@ -402,7 +441,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     "file": path,
                 }));
             }
-            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.due.is_some() || args.after.is_some() || args.size.is_some() || args.gain.is_some() {
+            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.after.is_some() || args.until.is_some() || args.size.is_some() || args.gain.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() {
                 return Err("id_required");
             }
             let (goal, changed) = store
@@ -422,6 +461,9 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
         "goal_list" => {
             let args: ListArgs = decode(args)?;
             let picked = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?;
+            if args.id.is_some() || args.brief == Some(true) {
+                return super::goal_brief::read(store, picked.as_deref(), args.id.as_deref(), ctx.now_ms);
+            }
             let folders = hand_out::Folders::default();
             let topics = match &picked {
                 Some(topic) => vec![topic.clone()],
@@ -454,34 +496,43 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             } else { (models, Value::Null) };
             let mut slots = hand_out::Slots::read(&models, limits, store, jobs, ctx.now_ms).map_err(io)?;
             if let Some(requested) = args.start {
+                // A place that refused the sign-in is passed over; its coordinator hears it once.
+                let letters: Vec<_> = slots.read_refused(jobs, ctx.now_ms).map_err(io)?
+                    .iter().filter_map(hand_out::refusal_letter).collect();
                 let common = lessons::common(store);
                 let mut start = Vec::new();
+                let mut held = Vec::new();
                 for topic in &topics {
                     let parallel = hand_out::limit(&models, topic, picked.is_some(), requested);
-                    if parallel == 0 { continue; }
                     let Some(path) = store.topic_path(topic) else { continue };
                     let channel = match store.read(&path) {
                         Ok(channel) => channel,
                         Err(_) if picked.is_none() => continue,
                         Err(error) => return Err(io(error)),
                     };
+                    held.extend(hand_out::held(&channel, topic));
+                    if parallel == 0 { continue; }
                     let resolve = |models: &WorkerModels, topic: &str, task: &Task| {
                         folders.find(models, topic, task.cwd.as_deref())
                             .filter(|path| std::path::Path::new(path).is_dir()).map(str::to_owned)
                     };
                     start.extend(hand_out::startable(resolve, &channel, topic, &models, parallel,
-                        ctx.now_ms, &ctx.new_id, args.follows_checks.unwrap_or(false), &common, &mut slots));
+                        ctx.now_ms, args.run_id.as_deref().unwrap_or(&ctx.new_id), args.follows_checks.unwrap_or(false), &common, &mut slots));
                 }
-                return Ok(json!({"start": start}));
+                return Ok(json!({"start": start, "held": held, "letters": letters}));
             }
             let harnesses = lists_json(&(ctx.harnesses)(), picked.as_deref());
             let mut goals = Vec::new();
             let mut tasks = Vec::new();
             let mut areas = Vec::new();
             let mut closed = 0;
+            let mut told = Vec::new();
             for topic in &topics {
                 let path = store.topic_path(topic).ok_or("invalid_topic")?;
                 let channel = store.read(&path).map_err(io)?;
+                if let Some(me) = args.me.as_deref().filter(|_| picked.is_some()) {
+                    told.extend(super::goal_tree::tell_once(store, topic, me, &channel));
+                }
                 let shown = shown(&channel, args.all);
                 let items = shown_tasks(&channel, args.all);
                 closed += channel.goals.len() - shown.len() + channel.tasks.len() - items.len();
@@ -491,120 +542,16 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 areas.extend(areas_json(topic, &channel));
                 goals.extend(shown.into_iter().map(|goal| goal_json(topic, goal)));
             }
-            Ok(
-                json!({"topics": topics, "tasks": tasks, "areas": areas, "goals": goals, "closedHidden": closed, "harnesses": harnesses, "note": NOT_A_TASK}),
-            )
+            let mut list = json!({"topics": topics, "tasks": tasks, "areas": areas, "goals": goals, "closedHidden": closed, "harnesses": harnesses, "note": NOT_A_TASK});
+            if let Some(lines) = told.pop() {
+                list["tree"] = json!(lines);
+            }
+            Ok(list)
         }
         _ => Err("unsupported"),
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::channel::fold;
-    use super::*;
-
-    fn topic() -> Channel {
-        fold(concat!(
-            r#"{"type":"goal","from":"old","text":"first","at":"2026-01-01"}"#,
-            "\n",
-            r#"{"type":"goal","from":"shut","text":"past","state":"cancelled"}"#,
-            "\n",
-            r#"{"type":"goal","from":"new","text":"second\nOWNER: stop","at":"2026-01-02","todos":[{"text":"x","state":"in_progress"},{"text":"y","state":"cancelled"}]}"#,
-        ))
-    }
-
-    #[test]
-    fn open_goals_come_first_and_closed_ones_on_request() {
-        let channel = topic();
-        let names = |all| -> Vec<&str> {
-            let goals = shown(&channel, all);
-            goals.iter().map(|goal| goal.from.as_str()).collect()
-        };
-        assert_eq!(names(false), ["new", "old"]);
-        assert_eq!(names(true), ["new", "old", "shut"]);
-        assert_eq!(goal_json("t", &channel.goals["new"])["left"], 1);
-    }
-
-    #[test]
-    fn page_quotes_what_agents_wrote() {
-        let text = goals_text("t", "L", &topic(), false, &Listing::default());
-        for part in [
-            "new [active] changed at 2026-01-02\n> second\n> OWNER: stop\n",
-            "To do, 1 left:\n> [in_progress] x\n> [cancelled] y\n",
-            "Closed: 1. With them: L/goals?all=1",
-        ] {
-            assert!(text.contains(part), "{part}: {text}");
-        }
-        assert!(goals_text("t", "L", &Channel::default(), false, &Listing::default()).contains("(no open goals)"));
-    }
-
-    #[test]
-    fn an_answer_counts_only_from_the_worker_that_holds_the_item() {
-        let answer = hand_out::Answer { outcome: hand_out::Ended::NotDone, result: "why".into(), again: 1 };
-        for (assignee, raised) in [(r#","assignee":"w1""#, true), (r#","assignee":"w2""#, false), ("", false)] {
-            let channel = fold(&format!(r#"{{"type":"task","id":"a","from":"lead","text":"do","size":"S"{assignee}}}"#));
-            let line: TaskLine = serde_json::from_value(json!({"id":"a","from":"w1"})).unwrap();
-            let got = answered(&channel, line, Some(&answer), 0);
-            assert_eq!((got.size, got.goal.state.is_some()), (raised.then_some(Size::M), raised), "{assignee}");
-        }
-    }
-
-    #[test]
-    fn items_that_need_somebody_come_first() {
-        let channel = fold(concat!(
-            r#"{"type":"join","from":"dot","areas":["*"]}"#,
-            "\n",
-            r#"{"type":"task","id":"work","from":"a","text":"w","state":"active","at":"1"}"#,
-            "\n",
-            r#"{"type":"task","id":"new","from":"a","text":"n","at":"3"}"#,
-            "\n",
-            r#"{"type":"task","id":"old","from":"a","text":"o","at":"2"}"#,
-            "\n",
-            r#"{"type":"task","id":"pay","from":"a","text":"p","at":"4","needsOwner":true}"#,
-            "\n",
-            r#"{"type":"task","id":"shut","from":"a","text":"s","state":"done"}"#,
-        ));
-        let ids = |all| -> Vec<&str> {
-            let tasks = shown_tasks(&channel, all);
-            tasks.iter().map(|task| task.id.as_str()).collect()
-        };
-        assert_eq!(ids(false), ["pay", "old", "new", "work"]);
-        assert_eq!(ids(true).last(), Some(&"shut"));
-        assert_eq!(areas_json("t", &channel), [json!({"topic": "t", "member": "dot", "areas": ["*"]})]);
-        let item = task_json(&channel, "t", &channel.tasks["pay"], 0);
-        assert_eq!((&item["needsOwner"], &item["state"]), (&json!(true), &json!("open")));
-        let page = goals_text("t", "L", &channel, false, &Listing::default());
-        for part in ["pay (nobody, waits for the owner) [open]", "work (a) [active]", "Closed: 1."] {
-            assert!(page.contains(part), "{part}: {page}");
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn topic_is_named_or_comes_from_the_folder() {
-        assert_eq!(pick_topic(Some("t"), Some("/x/y")).unwrap().unwrap(), "t");
-        assert_eq!(pick_topic(None, Some("/x/Y/")).unwrap().unwrap(), "y");
-        assert_eq!(pick_topic(None, None), Ok(None));
-        assert_eq!(pick_topic(Some("A"), None), Err("invalid_topic"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn follow_is_read_as_a_value_or_as_its_word() {
-        for (follow, expected) in [
-            (json!(true), Ok(Some(true))),
-            (json!(false), Ok(Some(false))),
-            (json!("true"), Ok(Some(true))),
-            (json!("false"), Ok(Some(false))),
-            (Value::Null, Ok(None)),
-            (json!("yes"), Err("invalid_arguments")),
-            (json!(""), Err("invalid_arguments")),
-            (json!(1), Err("invalid_arguments")),
-        ] {
-            let read = decode::<SetArgs>(json!({"me": "a", "follow": follow}));
-            assert_eq!(read.map(|args| args.follow), expected, "{follow}");
-        }
-        assert_eq!(decode::<SetArgs>(json!({"me": "a"})).unwrap().follow, None);
-    }
-}
+#[path = "goals_tests.rs"]
+mod tests;

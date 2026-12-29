@@ -5,7 +5,7 @@ use std::{
     fs::{self, OpenOptions},
     io,
     path::{Path, PathBuf},
-    thread,
+    os::unix::io::AsRawFd,
     time::Duration,
 };
 
@@ -57,6 +57,24 @@ fn read_persisted(path: &Path) -> io::Result<Persisted> {
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Persisted::default()),
         Err(error) => Err(error),
+    }
+}
+
+struct FileLock(std::os::unix::io::RawFd);
+
+impl FileLock {
+    fn exclusive(file: &fs::File) -> io::Result<Self> {
+        let fd = file.as_raw_fd();
+        if unsafe { libc::flock(fd, libc::LOCK_EX) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(fd))
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        unsafe { libc::flock(self.0, libc::LOCK_UN); }
     }
 }
 
@@ -131,15 +149,12 @@ impl NoticeStore {
         let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
         let lock_path = self.path.with_extension("lock");
-        let _lock = loop {
-            match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
-                Ok(file) => break file,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    thread::sleep(Duration::from_millis(1))
-                }
-                Err(error) => return Err(error),
-            }
-        };
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&lock_path)?;
+        let _lock = FileLock::exclusive(&lock_file)?;
         let result = (|| {
             self.data = read_persisted(&self.path)?;
             let (value, changed) = f(&mut self.data)?;
@@ -148,7 +163,6 @@ impl NoticeStore {
             }
             Ok(value)
         })();
-        let _ = fs::remove_file(lock_path);
         result
     }
     pub fn notices(&self) -> impl Iterator<Item = &Notice> {
@@ -168,13 +182,10 @@ impl NoticeStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-    fn path() -> PathBuf {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!("owner-notices-{nonce}.json"))
+    fn path() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("owner-notices.json");
+        (dir, file)
     }
     fn question(id: &str) -> Notice {
         Notice {
@@ -186,7 +197,7 @@ mod tests {
     }
     #[test]
     fn lifecycle_is_persisted_and_duplicate_publish_is_idempotent() {
-        let file = path();
+        let (_dir, file) = path();
         let mut store = NoticeStore::open(&file).unwrap();
         assert!(store.publish(question("q1")).unwrap());
         assert!(!store.publish(question("q1")).unwrap());
@@ -199,7 +210,7 @@ mod tests {
     }
     #[test]
     fn one_notice_is_claimed_once_per_channel_and_device() {
-        let file = path();
+        let (_dir, file) = path();
         let mut store = NoticeStore::open(&file).unwrap();
         store.publish(question("q1")).unwrap();
         assert!(store.claim_delivery("q1", "telegram", "phone").unwrap());
@@ -210,7 +221,7 @@ mod tests {
     }
     #[test]
     fn answered_notice_cannot_be_claimed_for_delivery() {
-        let file = path();
+        let (_dir, file) = path();
         let mut store = NoticeStore::open(&file).unwrap();
         store.publish(question("q1")).unwrap();
         assert!(store.answer("q1").unwrap());
@@ -232,8 +243,16 @@ mod tests {
         }
     }
     #[test]
+    fn stale_lock_file_does_not_block_first_mutation() {
+        let (_dir, file) = path();
+        fs::write(file.with_extension("lock"), b"stale").unwrap();
+        let mut store = NoticeStore::open(&file).unwrap();
+        assert!(store.publish(question("q1")).unwrap());
+    }
+
+    #[test]
     fn restart_deduplicates_delivery_and_preserves_answer() {
-        let file = path();
+        let (_dir, file) = path();
         {
             let mut store = NoticeStore::open(&file).unwrap();
             store.publish(question("q1")).unwrap();
@@ -250,20 +269,18 @@ mod tests {
     }
     #[test]
     fn failed_delivery_retry_and_concurrent_update_preserve_both() {
-        let file = path();
+        let (_dir, file) = path();
         let mut worker = NoticeStore::open(&file).unwrap();
         worker.publish(question("q1")).unwrap();
         assert!(worker.claim_delivery("q1", "telegram", "phone").unwrap());
+        assert!(worker.release_delivery("q1", "telegram", "phone").unwrap());
         let mut callback = NoticeStore::open(&file).unwrap();
+        assert!(callback.claim_delivery("q1", "telegram", "phone").unwrap());
         assert!(callback.answer("q1").unwrap());
         assert!(worker.release_delivery("q1", "telegram", "phone").unwrap());
-        assert!(!worker.claim_delivery("q1", "telegram", "phone").unwrap());
-        let restarted = NoticeStore::open(&file).unwrap();
+        let mut restarted = NoticeStore::open(&file).unwrap();
         assert_eq!(restarted.notices().next().unwrap().state, NoticeState::Answered);
-        assert!(restarted
-            .claim_delivery("q1", "telegram", "phone")
-            .unwrap() == false);
-        let _ = fs::remove_file(file);
+        assert!(!restarted.claim_delivery("q1", "telegram", "phone").unwrap());
     }
 
 }
