@@ -172,6 +172,7 @@ export function Cards({ models, limits, strength = {}, change, project }: Props 
         </details>
       </li>;
       })}</ol>
+      {groups.some(group => group.length > 1) && <small>Из равных берётся та, чья подписка сильнее отстаёт по времени</small>}
       <select aria-label={`Добавить модель: ${titles[size]}`} value="" disabled={!choices.length}
         onChange={event => update([...levels, event.target.value])}>
         <option value="" disabled>Добавить модель</option>
@@ -429,7 +430,7 @@ export function WorkerModelsSection() {
     <p className="hint">Сначала пастух пробует верхнюю модель. Перетащите её за ручку или нажмите ↑ и ↓. Изменения сохраняются автоматически.</p>
     <details><summary>Как выбирается модель</summary>
     <p><a href="https://huggingface.co/datasets/lmarena-ai/leaderboard-dataset" target="_blank" rel="noreferrer">Место в рейтинге Arena для агентов</a>, меньше значит сильнее.</p>
-    <p>Из равных моделей пастух выбирает ту, у которой больше запаса. Расход указан примерно: работа вне OpenCode завышает оценку. Переключатель включает или выключает модель во всех списках.</p>
+    <p>Расход указан примерно: работа вне OpenCode завышает оценку. Переключатель включает или выключает модель во всех списках.</p>
     </details>
     {problem && (state === "idle" || state === "saved") && <p role="alert">{problem}</p>}
     {models && <>

@@ -63,6 +63,11 @@ impl JobRegistry {
         Ok(store.jobs)
     }
 
+    /// The append-only file of finished jobs. It only grows: read it from a saved offset.
+    pub(crate) fn history_path(&self) -> std::path::PathBuf {
+        archive::path(&self.path)
+    }
+
     pub(crate) fn find(&self, kind: &str, request_key: &str) -> io::Result<Option<JobRecord>> {
         self.get(&job_id(kind, request_key)?)
     }
