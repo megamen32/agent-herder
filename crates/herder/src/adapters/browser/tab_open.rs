@@ -68,6 +68,8 @@ async fn resolve(config: &Config, intent: Intent<'_>, allow_create: bool, wait: 
     // open may evict or wait, and neither may hold the lock.
     let scope = Scope { browser, origin: config.provider.origin(), owner: &route_key };
     let mut rounds = 0u8;
+    // Set once the tabs of others filled the profile and nothing of ours could close: the create goes on anyway.
+    let mut crowded_open = false;
     let (_guard, labels, tabs, choice) = loop {
         let guard = if allow_create { Some(create_guard(config, browser).await?) } else { None };
         let listing = list_tabs(config).await?;
@@ -88,14 +90,26 @@ async fn resolve(config: &Config, intent: Intent<'_>, allow_create: bool, wait: 
         }).collect();
         let choice = choose(&intent, &scope, remembered, &facts, labels, allow_create);
         if choice == TabChoice::Reject && !allow_create { return Err(RpcError::Unavailable); }
-        if choice == TabChoice::Create && room(&tabs) == Room::Reserve {
-            crate::adapters::chatgpt::diag_emit(&format!("chatgpt tabs over the limit: {} of ours, the reserve is used", tabs.iter().filter(|t| t["routeKey"].as_str().is_some_and(|k| !k.is_empty())).count()));
+        let recorded = super::tab_room::recorded(config, &memory);
+        let room = room(&tabs, &recorded);
+        let (chat, own) = counts(&tabs, &recorded);
+        if choice == TabChoice::Create && room == Room::Reserve {
+            crate::adapters::chatgpt::diag_emit(&format!("chatgpt tabs over the limit: {own} of ours, the reserve is used"));
         }
-        if choice == TabChoice::Create && !below_limit(&tabs) {
+        if choice == TabChoice::Create && (room == Room::Full || (room == Room::Crowded && !crowded_open)) {
             rounds += 1;
-            if rounds > super::tab_capacity::LIMIT as u8 { return Err(RpcError::TabAsk); }
+            let crowded = room == Room::Crowded;
             drop(guard);
-            super::tab_room::make_room(config, &memory, wait, held).await?;
+            // At the ceiling with few tabs of ours, only a tab of ours may close, and none is waited for.
+            let made = if rounds > super::tab_capacity::LIMIT as u8 { Err(RpcError::TabAsk) }
+                else { super::tab_room::make_room(config, &memory, if crowded { Duration::ZERO } else { wait }, held, crowded).await };
+            match made {
+                Err(RpcError::TabAsk) if crowded => {
+                    crate::adapters::chatgpt::diag_emit(&format!("chatgpt tabs at the ceiling: {chat} open, {own} of ours (below the limit of {}): the tabs of others stay and ours opens anyway", super::tab_capacity::LIMIT));
+                    crowded_open = true;
+                }
+                other => other?,
+            }
             continue;
         }
         break (guard, labels, tabs, choice);
@@ -192,20 +206,32 @@ pub(super) enum Room {
     Free,
     /// Over our own limit but inside the reserve: a create goes on, with a warning.
     Reserve,
+    /// At the ceiling, but the tabs of others fill it and ours are below the limit (live 29.12: 11 stale home tabs of
+    /// others refused every send). A tab of ours that may close goes first; else the create goes on, with a warning.
+    Crowded,
     Full,
 }
 
-/// Pure. Only tabs carrying our route label count against the limit: a tab of the owner's or one nobody can prove
-/// ours must not stop a chat from being created. The ceiling counts every ChatGPT tab.
-pub(super) fn room(tabs: &[Value]) -> Room {
+/// Pure. Every ChatGPT tab, and those that are ours: a route label or one of herder's own records (`recorded`).
+pub(super) fn counts(tabs: &[Value], recorded: &std::collections::HashSet<u64>) -> (usize, usize) {
     let chat = tabs.iter().filter(|tab| tab["url"].as_str().and_then(|s| reqwest::Url::parse(s).ok()).is_none_or(|url| url.host_str() == Some("chatgpt.com"))).count();
-    let own = tabs.iter().filter(|tab| tab["routeKey"].as_str().is_some_and(|key| !key.is_empty())).count();
-    let limit = super::tab_capacity::LIMIT;
-    if chat >= HARD_CEILING || own >= limit + RESERVE { Room::Full } else if own >= limit { Room::Reserve } else { Room::Free }
+    let own = tabs.iter().filter(|tab| tab["routeKey"].as_str().is_some_and(|key| !key.is_empty())
+        || tab["tabId"].as_u64().or_else(|| tab["id"].as_u64()).is_some_and(|id| recorded.contains(&id))).count();
+    (chat, own)
 }
 
-pub(super) fn below_limit(tabs: &[Value]) -> bool {
-    room(tabs) != Room::Full
+/// Pure. Only tabs of ours count against the limit: a tab of the owner's or one nobody can prove ours must not stop a
+/// chat from being created or sent to. The ceiling counts every ChatGPT tab, but stops a create only when ours fill the limit.
+pub(super) fn room(tabs: &[Value], recorded: &std::collections::HashSet<u64>) -> Room {
+    let (chat, own) = counts(tabs, recorded);
+    let limit = super::tab_capacity::LIMIT;
+    if own >= limit + RESERVE || (chat >= HARD_CEILING && own >= limit) { Room::Full }
+    else if chat >= HARD_CEILING { Room::Crowded }
+    else if own >= limit { Room::Reserve } else { Room::Free }
+}
+
+pub(super) fn below_limit(tabs: &[Value], recorded: &std::collections::HashSet<u64>) -> bool {
+    room(tabs, recorded) != Room::Full
 }
 
 async fn create_guard(config: &Config, browser: &str) -> Result<std::fs::File, RpcError> {
@@ -243,11 +269,23 @@ mod tests {
             tabs
         };
         for (foreign, own, expected) in [
-            (0, 0, Room::Free), (11, 0, Room::Free), (12, 0, Room::Free), (19, 0, Room::Free), (20, 0, Room::Full),
+            (0, 0, Room::Free), (11, 0, Room::Free), (12, 0, Room::Free), (19, 0, Room::Free), (20, 0, Room::Crowded),
             (0, limit - 1, Room::Free), (0, limit, Room::Reserve), (0, limit + 1, Room::Reserve), (0, limit + RESERVE, Room::Full),
             (6, limit, Room::Reserve), (6, limit + RESERVE, Room::Full), (limit, 0, Room::Free),
+            // Live 29.12: 11 home tabs of others and 9 of ours fill the ceiling; ours below the limit, a send goes on.
+            (11, 9, Room::Crowded), (HARD_CEILING - limit + 1, limit - 1, Room::Crowded), (HARD_CEILING - limit, limit, Room::Full),
         ] {
-            assert_eq!(room(&mix(foreign, own)), expected, "{foreign} foreign, {own} own");
+            assert_eq!(room(&mix(foreign, own), &std::collections::HashSet::new()), expected, "{foreign} foreign, {own} own");
+        }
+    }
+
+    #[test]
+    fn table_a_tab_herder_s_records_name_counts_as_ours_without_a_label() {
+        let tabs: Vec<Value> = (0..HARD_CEILING as u64).map(|i| json!({"tabId": i, "url": format!("https://chatgpt.com/c/{i}")})).collect();
+        let limit = super::super::tab_capacity::LIMIT as u64;
+        for (recorded, expected) in [(0, Room::Crowded), (limit - 1, Room::Crowded), (limit, Room::Full)] {
+            let recorded: std::collections::HashSet<u64> = (0..recorded).collect();
+            assert_eq!(room(&tabs, &recorded), expected, "{} recorded", recorded.len());
         }
     }
 
@@ -265,11 +303,16 @@ mod tests {
     }
     #[test]
     fn the_ceiling_counts_all_chatgpt_tabs_even_with_queries() {
+        let none = std::collections::HashSet::new();
         let mut tabs = vec![json!({"url":"https://chatgpt.com/?model=x"}); HARD_CEILING - 1];
         tabs.push(json!({"url":"https://example.org/"}));
-        assert!(below_limit(&tabs));
+        assert!(below_limit(&tabs, &none));
         tabs.push(json!({"url":"https://chatgpt.com/c/abc"}));
-        assert!(!below_limit(&tabs));
+        // At the ceiling, but none of these tabs is ours: they do not stop a create (live 29.12).
+        assert_eq!(room(&tabs, &none), Room::Crowded);
+        let ours = json!({"url":"https://chatgpt.com/c/ours","routeKey":"chatgpt:ours"});
+        tabs.iter_mut().take(super::super::tab_capacity::LIMIT).for_each(|tab| *tab = ours.clone());
+        assert!(!below_limit(&tabs, &none));
     }
     #[test]
     fn legacy_reader_requires_a_unique_unleased_home() {
@@ -298,7 +341,8 @@ mod tests {
             Ok(match tool {
                 "browser_tabs" if args["action"] == "list" => {
                     if self.fail_after_claim == Some("capacity") {
-                        let tabs: Vec<_> = (1..=HARD_CEILING as u64).map(|id| json!({"tabId":id,"windowId":7,"url":"https://chatgpt.com/c/other"})).collect();
+                        // Labelled by another automation: they count against the ceiling, yet herder may not close them.
+                        let tabs: Vec<_> = (1..=HARD_CEILING as u64).map(|id| json!({"tabId":id,"windowId":7,"url":"https://chatgpt.com/c/other","routeKey":"codex:other"})).collect();
                         return Ok(json!({"browserId":args["browserId"],"tabs":tabs,"leases":[]}));
                     }
                     let created = calls.iter().any(|(t, a)| t == "browser_tabs" && a["action"] == "create");
