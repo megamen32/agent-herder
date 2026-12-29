@@ -1,7 +1,7 @@
 //! The native answer stream belongs to the same detached worker as the turn.
 //! Only one actor owns CLI stdin; typed IPC requests and native stdout are
 //! handled sequentially, and no user form is answered by generic text.
-use super::{event, observe_frame, Outcome};
+use super::{ended, event, observe_frame, Outcome};
 use crate::adapters::claude::{
     native_questions::MAX_STREAM_FRAME,
     native_stream::{NativeStream, StreamEvent},
@@ -19,7 +19,7 @@ use std::{
 const MAX_FRAME: u64 = MAX_STREAM_FRAME as u64;
 
 pub(super) fn drive(
-    mut child: Child, stdout: ChildStdout, mut channel: ChildChannel,
+    mut child: Child, stdout: ChildStdout, channel: ChildChannel,
     prompt: String, session: &str, usage: &Path, stop: &Path,
 ) -> io::Result<Outcome> {
     let scope=channel.dispatcher_scope();
@@ -45,27 +45,34 @@ pub(super) fn drive(
             .map_err(|_|io::ErrorKind::InvalidData)?;
         let mut result=Outcome::Unknown;
         let mut exited_at=None;
+        // A turn works on without its owner, as a herder restart replaces it.
+        // Only an open form needs one: such a turn is cut and asks again.
+        let mut owner=Some(channel);
         loop {
             if stop.exists(){return Ok(Outcome::Stopped);}
-            if channel.ready()? {
-                let Some(command)=channel.receive()? else {
-                    // The owner connection is gone. Never leave a live form
-                    // waiting for an answer from a future, different process.
-                    return Ok(Outcome::Unknown);
-                };
-                match command {
-                    OwnerCommand::Answer{id,selections}=>{
+            let command=owner.as_mut().and_then(|channel|match channel.ready(){
+                Ok(false)=>None,
+                Ok(true)=>Some(channel.receive().ok().flatten()),
+                Err(_)=>Some(None),
+            });
+            if let Some(command)=command {
+                let submitted=match command {
+                    Some(OwnerCommand::Answer{id,selections})=>{
                         let dispatch=native.answer(&scope,&id,&selections)
                             .map_err(|_|io::ErrorKind::InvalidData)?;
-                        channel.submitted(&id,dispatch)?;
+                        Some((id,dispatch))
                     }
-                    OwnerCommand::Decline{id}=>{
+                    Some(OwnerCommand::Decline{id})=>{
                         let dispatch=native.decline(&scope,&id)
                             .map_err(|_|io::ErrorKind::InvalidData)?;
-                        channel.submitted(&id,dispatch)?;
+                        Some((id,dispatch))
                     }
-                }
+                    None=>None,
+                };
+                owner=owner.zip(submitted).and_then(|(mut channel,(id,dispatch))|
+                    channel.submitted(&id,dispatch).ok().map(|_|channel));
             }
+            if owner.is_none() && !native.pending().is_empty(){return Ok(Outcome::Cut);}
             if crate::process::child_exited_without_reap(child.id())? {
                 let deadline=*exited_at.get_or_insert_with(||Instant::now()+Duration::from_secs(1));
                 if Instant::now()>=deadline{return Ok(Outcome::Unknown);}
@@ -74,7 +81,11 @@ pub(super) fn drive(
                 Ok(Ok(line))=>{
                     let value:Value=serde_json::from_slice(&line).map_err(|_|io::ErrorKind::InvalidData)?;
                     match native.receive(&line).map_err(|_|io::ErrorKind::InvalidData)? {
-                        StreamEvent::Question(event)=>channel.publish(event)?,
+                        StreamEvent::Question(event)=>match owner.as_mut().map(|channel|channel.publish(event)) {
+                            Some(Err(error)) if error.kind()==io::ErrorKind::InvalidData=>return Err(error),
+                            Some(Err(_))=>owner=None,
+                            _=>{},
+                        },
                         _=>{},
                     }
                     let text=std::str::from_utf8(&line).map_err(|_|io::ErrorKind::InvalidData)?;
@@ -97,17 +108,27 @@ pub(super) fn drive(
                     }
                 }
                 Ok(Err(error))=>return Err(error),
-                Err(mpsc::RecvTimeoutError::Disconnected)=>return Ok(result),
+                Err(mpsc::RecvTimeoutError::Disconnected)=>{
+                    // The pipe closes just before the process is gone.
+                    let deadline=Instant::now()+Duration::from_secs(1);
+                    while !crate::process::child_exited_without_reap(child.id())? && Instant::now()<deadline {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    return Ok(result);
+                }
                 Err(mpsc::RecvTimeoutError::Timeout)=>{},
             }
         }
     })();
     // Same process-group containment as the legacy worker. Always reap the
     // owned native process, even on IPC/frame failure; no global PID lookup.
+    // How it ended says something only when it ended before our own kill.
+    let by_itself=crate::process::child_exited_without_reap(child.id()).unwrap_or(false);
     unsafe { libc::kill(-(child.id() as i32),libc::SIGKILL); }
     let status=child.wait()?;
-    let outcome=outcome.map(|result| if status.success() || matches!(result,Outcome::Quota(_)|Outcome::Stopped) {
-        result
-    } else { Outcome::Unknown });
-    outcome
+    outcome.map(|result| match result {
+        Outcome::Unknown|Outcome::Answer(_) if by_itself=>ended(result,status),
+        Outcome::Answer(_)=>Outcome::Unknown,
+        result=>result,
+    })
 }

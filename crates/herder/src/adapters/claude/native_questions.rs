@@ -15,8 +15,8 @@ const MAX_REQUESTS: usize = 128;
 const MAX_PENDING: usize = 8;
 // The stream carries ordinary tool and result data as well as question
 // control. The larger stream budget never increases question authority.
-pub(in crate::adapters) const MAX_STREAM_FRAME: usize = 4 * 1024 * 1024;
-pub(in crate::adapters) const MAX_QUESTION_FRAME: usize = 64 * 1024;
+pub(super) const MAX_STREAM_FRAME: usize = 4 * 1024 * 1024;
+pub(super) const MAX_QUESTION_FRAME: usize = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuestionScope {
@@ -229,7 +229,7 @@ impl<W: Write> QuestionDispatcher<W> {
         self.observe_value(&value, frame.len())
     }
 
-    pub(in crate::adapters) fn observe_value(&mut self, value: &Value, frame_len: usize) -> Result<ControlEvent, QuestionError> {
+    pub(super) fn observe_value(&mut self, value: &Value, frame_len: usize) -> Result<ControlEvent, QuestionError> {
         if self.closed {
             return Err(QuestionError::Closed);
         }

@@ -8,11 +8,12 @@ pub fn serve() -> io::Result<()> {
     if !bin.is_absolute() || !bin.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    super::serve(Driver {
+    super::serve_driver(Driver {
         harness: HARNESS,
         home: "FAST_AGENT_HOME",
         default_model: "responses.gpt-6.3-astra?reasoning=low",
         punctuation: b"._-:?=&/+",
+        questions: false,
         resume_error: |row| {
             if !row["nativeId"].is_string() {
                 Some(
@@ -177,7 +178,7 @@ fn execute(
     row: &mut Value,
     stop: &Path,
     _mode: &str,
-    _owner: Option<owner_ipc::ChildChannel>,
+    _owner: Option<super::owner_ipc::ChildChannel>,
 ) -> io::Result<Outcome> {
     let home = PathBuf::from(env::var_os("FAST_AGENT_HOME").unwrap());
     let cwd = row["info"]["cwd"].as_str().unwrap();

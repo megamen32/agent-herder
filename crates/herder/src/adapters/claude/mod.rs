@@ -51,14 +51,6 @@ pub fn runner_args(args: &[String]) -> bool {
         && args.chunks(2).any(|pair| pair[0] == "--harness" && pair[1] == HARNESS)
 }
 
-pub(super) fn worker_args(args: &[String], harness: &str) -> bool {
-    args.len() == 6
-        && args.chunks(2).all(|pair| matches!(pair[0].as_str(), "--harness" | "--node" | "--instance"))
-        && args.chunks(2).any(|pair| pair[0] == "--harness" && pair[1] == harness)
-}
-
-pub(super) use worker::serve_fast_agent;
-
 pub fn supported_models(methods: &[String]) -> bool {
     methods.iter().any(|method| method == "supportedModels")
 }
