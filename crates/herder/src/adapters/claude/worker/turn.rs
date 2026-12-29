@@ -1,4 +1,5 @@
 use super::*;
+use crate::adapters::claude::own_limit;
 use std::os::unix::process::ExitStatusExt;
 pub(super) mod owned;
 use std::{
@@ -116,6 +117,28 @@ fn a_killed_cli_is_cut_and_a_crashed_one_unknown() {
         (Outcome::Quota(None), Some(143), None, Outcome::Quota(None)),
     ] {
         assert_eq!(outcome(result, code, signal), expected);
+    }
+}
+
+/// A CLI that lost background jobs with its former process first reports them,
+/// as an empty turn of its own. The answer to our prompt comes after it.
+fn only_lost_jobs(outcome: &Outcome, v: &Value) -> bool {
+    *outcome == Outcome::Unknown && v["origin"]["kind"] == "task-notification"
+}
+
+#[test]
+fn a_report_of_lost_jobs_is_not_the_end_of_our_turn() {
+    // Frame of Claude Code 2.1.333, resumed after a kill with a background command.
+    let lost = json!({"type":"result","subtype":"success","is_error":false,"num_turns":0,"result":"",
+        "modelUsage":{},"origin":{"kind":"task-notification"}});
+    let ours = json!({"type":"result","subtype":"success","result":"","modelUsage":{"opus":{}}});
+    for (outcome, frame, expected) in [
+        (Outcome::Unknown, &lost, true),
+        (Outcome::Answer("ok".into()), &lost, false),
+        (Outcome::Quota(None), &lost, false),
+        (Outcome::Unknown, &ours, false),
+    ] {
+        assert_eq!(only_lost_jobs(&outcome, frame), expected);
     }
 }
 
@@ -246,7 +269,10 @@ fn execute(dir: &Path, row: &Value, mode: &str, owner: Option<super::super::owne
             };
             observe_frame(&line, &v, &session, &usage);
             outcome = event(outcome, &v, &session);
-            if v["type"] == "result" && v["session_id"].as_str().is_none_or(|s| s == session) {
+            if v["type"] == "result"
+                && v["session_id"].as_str().is_none_or(|s| s == session)
+                && !only_lost_jobs(&outcome, &v)
+            {
                 break;
             }
         }
@@ -283,7 +309,15 @@ pub(super) fn run(dir: &Path, mode: &str, owner: Option<super::super::owner_ipc:
     if row["info"]["status"] != "running" {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let outcome = execute(dir, &row, mode, owner).unwrap_or_default();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    // Work that has begun goes on; a new turn is refused as the provider would do it.
+    let held = own_limit::read(now_ms).filter(|_| row["resumed"] != true).and_then(|own| {
+        own_limit::reached(own, &own_limit::of_plan(&cached_plan(None)?), now_ms)
+    });
+    let outcome = match held {
+        Some((_, _, reset)) => Outcome::Quota(Some(reset / 1000)),
+        None => execute(dir, &row, mode, owner).unwrap_or_default(),
+    };
     if outcome == Outcome::Cut {
         // The session stays running with a dead process: recovery takes it from here.
         return Ok(());

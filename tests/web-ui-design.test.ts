@@ -1,6 +1,6 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { NAVIGATION_GROUPS, PHONE_NAVIGATION, SECTIONS, phoneMenuSections, pageFromSearch, screensOf, sectionHref, sectionOfPage, type HerderPage, type SectionId } from "../src/web-ui/codex-navigation.js";
+import { NAVIGATION_GROUPS, createApi, readAgainAfter, PHONE_NAVIGATION, SECTIONS, phoneMenuSections, pageFromSearch, readProblem, screensOf, sectionHref, sectionOfPage, type HerderPage, type SectionId } from "../src/web-ui/codex-navigation.js";
 
 const root = new URL("../src/web-ui/", import.meta.url);
 const sheets = readdirSync(root, { recursive: true }).map(String).filter(file => file.endsWith(".css"))
@@ -60,5 +60,35 @@ describe("внешний вид", () => {
   });
   it("цвета темы объявлены в одном месте", () => {
     expect(sheets.filter(({ css }) => /--(bg|text|accent):/.test(css)).map(({ file }) => file)).toEqual(["tokens.css"]);
+  });
+});
+
+describe("почему список не загрузился", () => {
+  it("говорит словами владельца и не показывает кодов", () => {
+    expect(readProblem(new Error("owner_sso_unavailable"))).toBe("Проверка входа не отвечает, попробуем ещё раз сами.");
+    expect(readProblem("owner_sso_required")).toBe("Вход закончился: обновите страницу и войдите снова.");
+    expect(readProblem(new TypeError("Failed to fetch"))).toBe("Нет связи с пастухом, попробуем ещё раз сами.");
+    expect(readProblem(new Error("503 Service Unavailable"))).toBe("");
+    expect(readProblem(undefined)).toBe("");
+  });
+});
+
+describe("занятый сервер", () => {
+  const answers = (...list: [number, unknown][]) => { const sent: string[] = [], waits: number[] = [];
+    const send = async (path: string) => { sent.push(path); const [status, body] = list[Math.min(sent.length, list.length) - 1]; return new Response(JSON.stringify(body), { status }); };
+    return { sent, waits, api: createApi(send as typeof fetch, async ms => { waits.push(ms); }) }; };
+  const busy: [number, unknown] = [409, { error: "node_busy" }];
+  it("чтение повторяется само и отдаёт ответ", async () => {
+    const { api, sent, waits } = answers(busy, busy, [200, { ok: 1 }]);
+    await expect(api("/api/x")).resolves.toEqual({ ok: 1 });
+    expect([sent.length, waits]).toEqual([3, [500, 1000]]);
+  });
+  it("запись не повторяется, другой отказ тоже, а повторы кончаются", async () => {
+    const write = answers(busy), other = answers([409, { error: "source_unavailable" }]), always = answers(busy);
+    await expect(write.api("/api/x", { method: "POST" })).rejects.toThrow("node_busy");
+    await expect(other.api("/api/x")).rejects.toThrow("source_unavailable");
+    await expect(always.api("/api/x")).rejects.toThrow("node_busy");
+    expect([write.sent.length, other.sent.length, always.sent.length]).toEqual([1, 1, 4]);
+    expect(readAgainAfter("post", "node_busy", 0)).toBeUndefined();
   });
 });

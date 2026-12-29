@@ -72,3 +72,13 @@ test("a run named by two hosts is one run", () => {
 test("numbers agree with their nouns", () => {
   assert.deepEqual([1, 2, 5, 11, 21].map(n => page.plural(n, "дело", "дела", "дел")), ["1 дело", "2 дела", "5 дел", "11 дел", "21 дело"]);
 });
+
+test("Russian titles replace the worker text on the board, old items keep their first line", () => {
+  const titled = task("new", { title: "Починить доску", text: "Fix board\nDetails", size: "S" });
+  const legacy = task("old", { text: "Old goal\nDetails", size: "S" });
+  const rows = page.view([titled, legacy], [], [], [], now, "").queue;
+  assert.deepEqual(rows.map(r => [r.id, r.topic, r.title, r.what]),
+    [["new", "t", "Починить доску", ""], ["old", "t", undefined, "Old goal"]]);
+  const done = page.doneToday([{ ...titled, state: "done" }, { ...legacy, state: "done" }], now - 864e5);
+  assert.deepEqual(done.map(r => [r.title, r.what]), [["Починить доску", ""], [undefined, "Old goal"]]);
+});
