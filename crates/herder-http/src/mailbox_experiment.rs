@@ -146,10 +146,13 @@ impl Trial {
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
                 .unwrap_or_default()
         };
+        // The stored observation dates from just after the previous letter: the chat was
+        // at work on it then, and the cut lacks that turn. Whether it still works is for
+        // a second look to tell, which only a likely handover pays for.
         let mut row = stored();
+        row["status"] = json!("idle");
+        row["status_authoritative"] = Value::Null;
         let mut price = live::estimate(&section, &row, now);
-        // The stored cut dates from just after the previous letter, so it lacks the
-        // turn that letter started. Only a likely handover pays for a second look.
         if price.action == HandOver {
             let seen = (self.look)(session.to_owned()).await;
             row = if seen.is_some() {

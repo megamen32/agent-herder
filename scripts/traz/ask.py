@@ -87,11 +87,13 @@ def ask(job, out, stop, empty):
     if os.path.exists(path):
         with open(path) as f: old = json.load(f)
         if old.get('mark') == mark(job): return 'kept'
+        os.replace(path, path + '.old')  # the answer to another question must not be read as this one's
     for attempt in range(3):
         if stop.is_set(): return 'stopped'
         try:
             answer = through_gateway(job) if job['model'].startswith('gpt') else through_claude(job, empty)
         except (subprocess.TimeoutExpired, ValueError): answer = {'is_error': True, 'result': 'no answer'}
+        except OSError as error: return 'failed: ' + str(error)[:120]  # no program or no key file: the jobs of the other provider go on
         if limited(answer): stop.set(); return 'limit'
         result = record(job, answer)
         if not answer.get('is_error') and result['value'] is not None:
