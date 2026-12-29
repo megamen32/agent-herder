@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { questionAnswer, questionText, pendingQuestions } from '../src/web-ui/human-question-inbox-model.ts';
+import { questionAnswer, questionText, pendingQuestions } from '../src/web-ui/human-question-inbox-model.mjs';
 const workflow={id:'workflow:r:q',source:'workflow',kind:'user',status:'pending',read_only:false,
   question:'Выберите действие',run_id:'r',question_id:'q'};
 test('only exact workflow ordinary question can be answered, no secret or stale row',()=>{
