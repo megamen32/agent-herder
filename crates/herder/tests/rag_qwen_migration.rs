@@ -1,4 +1,5 @@
 //! Loopback-only tests of the shared RAG source and index with synthetic owner sources.
+//! The text comes from the owner's word index; native transcripts are absent or unreadable.
 #![cfg(unix)]
 #[path = "support/owner_state.rs"]
 mod owner_state;
@@ -68,9 +69,8 @@ impl BoundedSessionProbe for Probe {
 struct Fixture {
     _dir: tempfile::TempDir,
     home: PathBuf,
-    source: PathBuf,
-    project: PathBuf,
-    deny: PathBuf,
+    db: PathBuf,
+    key: String,
     state: PathBuf,
     profile: PathBuf,
     session_ref: Option<String>,
@@ -85,6 +85,15 @@ impl Fixture {
         Self::with_native(harness,register,NATIVE)
     }
     fn with_native(harness:&str,register:bool,native:&str)->Self {
+        let f=Self::without_text(harness,register,native);
+        if register { f.set_messages(&[("m","user",TEXT)]); }
+        f
+    }
+    /// A copy of the real server shapes: the OpenCode profile's code home is
+    /// ~/.config/opencode while its database lives elsewhere and is not a
+    /// database here; the Codex rollout is gone; a daily folder has mode 775
+    /// and the month folder is a link to cold storage.
+    fn without_text(harness:&str,register:bool,native:&str)->Self {
         // Trusted-launch profiles reject replaceable /tmp ancestors. This is a
         // fresh test-owned directory under the current HOME, not native data.
         let parent = fs::canonicalize(std::env::var_os("HOME").unwrap()).unwrap();
@@ -102,8 +111,11 @@ impl Fixture {
         let db = home.join("authority.db");
         let gate = home.join("gate");
         owner_state::create(&db, &gate);
+        migrate_word_index(&db, &gate);
         let caps = herder::adapters::profiles::profile(harness);
-        let mut owner = json!({"kind":harness,"principal":PRINCIPAL,"node":NODE,"instance":INSTANCE,"executable":fs::canonicalize("/usr/bin/true").unwrap(),"code_home":home,"cwd":project});
+        let code_home = if caps.rollout { home.join(".codex") } else { home.join(".config/opencode") };
+        real_shapes(&home, &code_home);
+        let mut owner = json!({"kind":harness,"principal":PRINCIPAL,"node":NODE,"instance":INSTANCE,"executable":fs::canonicalize("/usr/bin/true").unwrap(),"code_home":code_home,"cwd":project});
         if caps.http_binding {
             owner["ahap_base_url"] = json!("http://127.0.0.1:1");
         }
@@ -150,57 +162,6 @@ impl Fixture {
                 },
             )
             .unwrap().session_ref);
-        let source = if caps.rollout {
-            home.join("sessions/fixture.jsonl")
-        } else {
-            home.join(caps.sqlite.unwrap().1)
-        };
-        fs::create_dir_all(source.parent().unwrap()).unwrap();
-        if caps.rollout {
-            private(
-                &source,
-                &format!(
-                    "{}\n{}\n",
-                    json!({"type":"session_meta","payload":{"id":native,"title":"synthetic","cwd":project}}),
-                    json!({"type":"response_item","timestamp":"2026-01-01T00:00:00Z","payload":{"type":"message","id":"m","role":"user","content":[{"text":TEXT}]}})
-                ),
-            );
-            let metadata = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
-            metadata
-                .execute_batch(
-                    "CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT,cwd TEXT)",
-                )
-                .unwrap();
-            metadata
-                .execute(
-                    "INSERT INTO threads VALUES(?1,?2,?3)",
-                    rusqlite::params![native, source.to_str().unwrap(), project.to_str().unwrap()],
-                )
-                .unwrap();
-        } else {
-            let conn = rusqlite::Connection::open(&source).unwrap();
-            conn.execute_batch("CREATE TABLE session(id TEXT,title TEXT,directory TEXT);CREATE TABLE message(id TEXT,session_id TEXT,data TEXT,time_created INT,time_updated INT);CREATE TABLE part(id TEXT,session_id TEXT,message_id TEXT,data TEXT,time_created INT);").unwrap();
-            conn.execute(
-                "INSERT INTO session VALUES(?1,'synthetic',?2)",
-                rusqlite::params![native, project.to_str().unwrap()],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO session VALUES('other','excluded',?1)",
-                [deny.to_str().unwrap()],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO message VALUES('m',?1,'{\"role\":\"user\"}',1,1)",
-                [native],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO part VALUES('p',?1,'m',?2,1)",
-                rusqlite::params![native, json!({"type":"text","text":TEXT}).to_string()],
-            )
-            .unwrap();
-        }
         let state = home.join("legacy.json");
         private(&state,&json!({"options":{"enabled":true,"harnesses":{(harness):true}},"checkpoints":{"legacy":123}}).to_string());
         private(&home.join("legacy.json.qwen1024-v1"),
@@ -208,18 +169,24 @@ impl Fixture {
                     "qwen_activation":{"collection":COLLECTION,"model":MODEL,
                                        "dimensions":DIMENSIONS,"verified":true,
                                        "indexing_budget":{"requests_per_second":10,"texts_per_request":16}}}).to_string());
+        let key = serde_json::to_string(&SessionAddress {
+            instance: InstanceRef { node: NodeRef(NODE.into()), instance_id: INSTANCE.into() },
+            native_session_id: native.into(),
+        }).unwrap();
         Self {
             _dir: dir,
             home,
-            source,
-            project,
-            deny,
+            db,
+            key,
             state,
             profile,
             session_ref,
             harness: harness.into(),
             native_id: native.into(),
         }
+    }
+    fn set_messages(&self, rows: &[(&str, &str, &str)]) {
+        store_messages(&self.db, &self.key, rows);
     }
     fn cli_for(&self, profile: &Path, harness: &str, source: &str) -> Command {
         // No production manual index binary: this integration-test executable
@@ -254,11 +221,11 @@ impl Fixture {
         let metadata=fs::metadata(&opened.gate).unwrap();
         let _guard=herder::application::target_gate::acquire_pinned(&opened.gate,metadata.dev(),metadata.ino()).unwrap();
         let db=rusqlite::Connection::open(&opened.database).unwrap();
-        // owner_state::create provisions v3; the disposable direct writer must
-        // match that schema, just like the production store writer.
+        // The fixture store carries the word index (v5); the disposable direct
+        // writer must match that schema, just like the production store writer.
         let schema_version: i32 = db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
-        assert_eq!(schema_version, 3);
-        db.create_scalar_function("herder_writer_version",0,rusqlite::functions::FunctionFlags::SQLITE_UTF8,|_|Ok(3)).unwrap();
+        assert_eq!(schema_version, 5);
+        db.create_scalar_function("herder_writer_version",0,rusqlite::functions::FunctionFlags::SQLITE_UTF8,|_|Ok(5)).unwrap();
         // In the disposable test authority, remove precisely the durable
         // registration receipt. The native session and binding remain, but
         // the canonical word-search membership proof is now absent.
@@ -268,6 +235,48 @@ impl Fixture {
         ).unwrap();
         assert_eq!(removed, 1);
     }
+}
+/// The complete current message list of one session in the word index.
+fn store_messages(db: &Path, key: &str, rows: &[(&str, &str, &str)]) {
+    let messages: Vec<_> = rows.iter().map(|(id, role, text)| {
+        let number: u64 = id.trim_start_matches('m').parse().unwrap_or(1);
+        herder::search::messages::IndexedMessage {
+            message_id: (*id).into(), message_no: number, role: (*role).into(), text: (*text).into(),
+            finished_at: None, timestamp_ms: Some(1_767_225_600_000 + number as i64 * 1000), is_final: false,
+        }
+    }).collect();
+    herder::search::messages::upsert_complete_messages(&mut writer(db, 5), key, &messages).unwrap();
+}
+fn writer(db: &Path, version: i32) -> rusqlite::Connection {
+    let connection = rusqlite::Connection::open(db).unwrap();
+    connection.busy_timeout(Duration::from_secs(10)).unwrap();
+    connection.create_scalar_function("herder_writer_version", 0,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8 | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+        move |_| Ok(version)).unwrap();
+    connection
+}
+/// The production upgrade path to the one-row-per-message word index.
+fn migrate_word_index(db: &Path, gate: &Path) {
+    let metadata = fs::metadata(gate).unwrap();
+    let guard = herder::application::target_gate::acquire_pinned(gate, metadata.dev(), metadata.ino()).unwrap();
+    herder::store::Writer::open_file(db).unwrap().migrate_search_v4(&guard).unwrap();
+    herder::store::Writer::open_file(db).unwrap().migrate_search_v5(&guard).unwrap();
+}
+fn real_shapes(home: &Path, code_home: &Path) {
+    let daily = code_home.join("sessions/2026/12/29");
+    let cold = home.join("offload/2026/11");
+    fs::create_dir_all(&daily).unwrap();
+    fs::create_dir_all(&cold).unwrap();
+    for folder in [code_home.join("sessions/2026"), daily.clone(), cold.clone()] {
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o775)).unwrap();
+    }
+    symlink(&cold, code_home.join("sessions/2026/11")).unwrap();
+    let rollout = cold.join("rollout-2026-11-30-synthetic.jsonl");
+    fs::write(&rollout, b"not a transcript").unwrap();
+    fs::set_permissions(&rollout, fs::Permissions::from_mode(0o664)).unwrap();
+    let elsewhere = home.join(".local/share/opencode");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(elsewhere.join("opencode.db"), b"not a database").unwrap();
 }
 /// Isolated fixture process exercises the exact shared parser and bounded index,
 /// never an independent operator entrypoint. Normal test discovery is inert.
@@ -337,16 +346,13 @@ fn unregistered_revoked_or_wrong_profile_denied_before_source_body() {
     // Owner-local unregistered history may be eligible for dated word
     // search; it does not grant the registered-only semantic source permit.
     let f = Fixture::with_registration("codex", false);
-    fs::write(&f.source, b"not a transcript").unwrap();
     assert_failure(f.cli().output().unwrap(), "RAG scope denied");
 
     let f = Fixture::new("codex");
     f.revoke_registration_proof();
-    fs::write(&f.source, b"not a transcript").unwrap();
     assert_failure(f.cli().output().unwrap(), "RAG scope denied");
 
     let f = Fixture::new("codex");
-    fs::write(&f.source, b"not a transcript").unwrap();
     let settings = f.home.join("legacy.json.qwen1024-v1");
     let mut config: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
     config["options"]["harnesses"]["opencode"] = json!(true);
@@ -367,44 +373,13 @@ fn legacy_manifest_cannot_replace_the_explicit_owner_profile() {
     assert_failure(output, "RAG path not verified");
 }
 #[test]
-fn wrong_header_id_and_symlink_are_denied_before_body() {
+fn a_rollout_path_selector_or_a_session_without_word_index_text_is_refused() {
     let f = Fixture::new("codex");
-    let mut bytes = format!(
-        "{}\n",
-        json!({"type":"session_meta","payload":{"id":"other-native","cwd":f.project}})
-    )
-    .into_bytes();
-    bytes.extend([0xff, 0xff, b'\n']);
-    fs::write(&f.source, bytes).unwrap();
-    assert_failure(f.cli().output().unwrap(), "RAG source identity mismatch");
-    let f = Fixture::new("codex");
-    fs::remove_file(&f.source).unwrap();
-    let denied = f.deny.join("blocked");
-    private(&denied, "unreadable synthetic fixture");
-    symlink(&denied, &f.source).unwrap();
-    assert_failure(f.cli().output().unwrap(), "RAG path not verified");
-}
-#[test]
-fn canonical_native_selector_rejects_rollout_path_and_bad_native_metadata() {
-    let f = Fixture::new("codex");
-    // Even the exact owned rollout path cannot replace the registered native
-    // ID. The old manual index CLI is gone, so reject before opening it.
-    assert_failure(
-        f.cli_for(&f.profile, "codex", f.source.to_str().unwrap()).output().unwrap(),
-        "RAG scope denied",
-    );
-    let db = rusqlite::Connection::open(f.home.join("state_5.sqlite")).unwrap();
-    db.execute(
-        "UPDATE threads SET rollout_path=?1 WHERE id=?2",
-        rusqlite::params![f.home.join("sessions/other").to_str().unwrap(), NATIVE],
-    )
-    .unwrap();
-    fs::write(&f.source, b"not a transcript").unwrap();
-    let result = f.cli().output().unwrap();
-    assert!(!result.status.success());
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(stderr.contains("RAG source identity mismatch") || stderr.contains("RAG scope denied") ||
-        stderr.contains("RAG path not verified"), "{stderr}");
+    // Even an owned rollout path cannot replace the registered native ID.
+    let rollout = f.home.join("offload/2026/11/rollout-2026-11-30-synthetic.jsonl");
+    assert_failure(f.cli_for(&f.profile, "codex", rollout.to_str().unwrap()).output().unwrap(), "RAG scope denied");
+    let f = Fixture::without_text("codex", true, NATIVE);
+    assert_failure(f.cli().output().unwrap(), "no text in the word index yet");
 }
 #[path = "support/rag_qwen_activation.rs"]
 mod activation;
@@ -573,7 +548,7 @@ fn run(harness: &str, case: ReplyCase) {
         }
         qdrant
     });
-    let source_for_embed = f.source.clone();
+    let (embed_db, embed_key) = (f.db.clone(), f.key.clone());
     let embed_thread = thread::spawn(move || {
         let mut stream = embeddings.accept().unwrap().0;
         let (line, body) = request(&mut stream);
@@ -594,11 +569,8 @@ fn run(harness: &str, case: ReplyCase) {
             reply.as_object_mut().unwrap().remove("model");
         }
         if matches!(case, ReplyCase::ChangedSource) {
-            let mut file = OpenOptions::new()
-                .append(true)
-                .open(source_for_embed)
-                .unwrap();
-            file.write_all(b"\n").unwrap();
+            // herder stores a newer message while the model is answering.
+            store_messages(&embed_db, &embed_key, &[("m", "user", TEXT), ("m2", "assistant", "A newer synthetic answer arrived meanwhile.")]);
         }
         respond(&mut stream, "200 OK", reply);
     });
@@ -648,11 +620,11 @@ fn run(harness: &str, case: ReplyCase) {
     }
 }
 #[test]
-fn registered_rollout_writes_only_new_collection() {
+fn codex_session_without_rollout_is_indexed_from_the_word_index() {
     run("codex", ReplyCase::Completed);
 }
 #[test]
-fn registered_sqlite_uses_only_bound_database_snapshot() {
+fn opencode_profile_with_config_code_home_is_indexed_from_the_word_index() {
     run("opencode", ReplyCase::Completed);
 }
 #[test]
@@ -670,7 +642,7 @@ fn incomplete_count_after_acknowledgment_is_not_replayed() {
     run("codex", ReplyCase::WrongCount);
 }
 #[test]
-fn rollout_changed_after_embedding_never_mutates() {
+fn word_index_changed_after_embedding_never_mutates() {
     run("codex", ReplyCase::ChangedSource);
 }
 #[test]

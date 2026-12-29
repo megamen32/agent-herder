@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { ragIndexNoticeRu, recordRagSearchEvent, ragSearchWarning } from "../src/web-ui/rag-search-view.js";
+import { ragCoverageRu, ragIndexNoticeRu, recordRagSearchEvent, ragSearchWarning } from "../src/web-ui/rag-search-view.js";
 
 /**
  * Поиск по сессиям и список сессий говорят прямо: пустой индекс назван
@@ -95,5 +95,17 @@ describe("доказательство завершения потока пои�
     expect(ragSearchWarning(failed)).toBe("Результаты поиска неполные: fixture error");
     expect(ragSearchWarning(both,"broken read")).toBe("Результаты поиска неполные: broken read");
     expect(initial).toEqual({exact:false,semantic:false,complete:false});
+  });
+});
+
+describe("покрытие поиска по смыслу", () => {
+  it("называет сколько сессий видно, в индексе, ждут и не взято, с причинами", () => {
+    expect(ragCoverageRu(null)).toEqual([]);
+    expect(ragCoverageRu({ seen: 5, indexed: 2, waiting: 1, refused: 2, complete: false,
+      waiting_reasons: { "embeddings unavailable": 1 }, refused_reasons: { "no text in the word index yet": 2 } })).toEqual([
+      "Сессий видно: 5, в индексе: 2, ждут: 1, не взято: 2 (обход идёт).",
+      "Ждут — embeddings unavailable: 1.",
+      "Не взято — no text in the word index yet: 2.",
+    ]);
   });
 });
