@@ -11,7 +11,7 @@
 .log-chip b { margin-left:var(--space-1); }
 .logs-console-body { min-height:clamp(260px,55dvh,720px); overflow:auto; padding:var(--space-2) var(--space-3); border:1px solid var(--border); border-radius:var(--radius-m); background:var(--surface-1); }
 .log-row { border-bottom:1px solid var(--border); content-visibility:auto; contain-intrinsic-size:auto 48px; }
-.log-row summary { display:grid; grid-template-columns:8ch max-content minmax(0,1fr) max-content; gap:var(--space-2); align-items:center; min-height:48px; cursor:pointer; list-style:none; }
+.log-row summary { display:grid; grid-template-columns:8ch max-content max-content minmax(0,1fr) max-content; gap:var(--space-2); align-items:center; min-height:48px; cursor:pointer; list-style:none; }
 .log-row summary::-webkit-details-marker { display:none; }
 .log-row summary:focus-visible { outline:2px solid var(--accent); }
 .log-row time,.log-detail-meta { color:var(--muted); font-size:var(--text-xs); }
@@ -21,7 +21,7 @@
 .log-level-info { color:var(--status-running); background:color-mix(in srgb,var(--status-running) 14%,var(--surface-1)); }
 .log-level-debug { color:var(--muted); background:var(--surface-2); }
 .log-component { color:var(--text-2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.log-message { grid-column:3; overflow-wrap:anywhere; }
+.log-message { grid-column:4; overflow-wrap:anywhere; }
 .log-text { margin-right:var(--space-2); }
 .log-field { color:var(--muted); font-size:var(--text-xs); }
 .log-field-key { color:var(--text-2); }
