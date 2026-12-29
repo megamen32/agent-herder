@@ -181,3 +181,48 @@ async fn friends_only_reach_the_connected_child() {
     assert_eq!(texts[3], "ответ");
     assert_eq!(output[3]["reply_parameters"]["message_id"], 10);
 }
+
+
+#[tokio::test]
+async fn notice_store_path_validation_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_owned();
+    let token = root.join("token");
+    fs::write(&token, "22:test").unwrap();
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = calls.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/bot22:test/{method}", post(move |Path(method): Path<String>, Json(_): Json<Value>| {
+        let seen = seen.clone();
+        async move {
+            seen.lock().unwrap().push(method);
+            Json(json!({"ok":true,"result":[]}))
+        }
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    fs::write(root.join("telegram-mirror.json"), json!({
+        "enabled": true, "owner": 1, "token_file": token, "poll_seconds": 1,
+        "letters": false, "sessions": [{"session_ref":"session:a","title":"A"}],
+        "notices": true, "notice_store": "relative/notices.json"
+    }).to_string()).unwrap();
+    let task = tokio::spawn(run(root.clone(), base.clone(), |_tool, _args| async { Ok(json!({})) }));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(calls.lock().unwrap().is_empty(), "relative notice_store must reject notices=true");
+    task.abort();
+    let _ = task.await;
+
+    fs::write(root.join("telegram-mirror.json"), json!({
+        "enabled": true, "owner": 1, "token_file": root.join("token"), "poll_seconds": 1,
+        "letters": false, "sessions": [{"session_ref":"session:a","title":"A"}],
+        "notices": false, "notice_store": "relative/notices.json"
+    }).to_string()).unwrap();
+    let task = tokio::spawn(run(root, base, |_tool, _args| async { Ok(json!({})) }));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(calls.lock().unwrap().iter().any(|method| method == "getUpdates"), "notices=false must not require notice_store path");
+    task.abort();
+    let _ = task.await;
+    server.abort();
+}
