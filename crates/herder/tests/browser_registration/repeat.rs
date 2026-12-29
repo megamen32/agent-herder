@@ -46,7 +46,7 @@ fn repeat_reload_diagnostics(home: &Path) -> Vec<(&'static str, usize)> {
 
 #[test]
 #[ignore = "requires the browser CI fixture with Playwright and Chrome"]
-fn auto_continue_repeat_notifies_parent_after_exactly_one_prompt() {
+fn a_plain_answer_notifies_parent_and_is_not_continued() {
     let fixture = Fixture::new();
     let home = &fixture.root;
     let scripts = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -118,14 +118,11 @@ fn auto_continue_repeat_notifies_parent_after_exactly_one_prompt() {
         let snapshot = browser.rpc("snapshot", json!({}));
         let sends = snapshot["result"]["sends"].as_array().unwrap();
         if sends.len() >= 3 {
+            // ChatGPT limits messages: a plain answer ends the turn, nobody writes «продолжай».
+            assert_eq!(sends.len(), 3);
             assert_ne!(sends[1]["id"], parent);
-            assert_eq!(sends[2]["id"], sends[1]["id"]);
-            assert_eq!(sends[2]["rows"][0]["text"], "продолжай");
-        }
-        if sends.len() >= 4 {
-            assert_eq!(sends.len(), 4);
-            assert_eq!(sends[3]["id"], parent);
-            let callback = sends[3]["rows"][0]["text"].as_str().unwrap();
+            assert_eq!(sends[2]["id"], parent);
+            let callback = sends[2]["rows"][0]["text"].as_str().unwrap();
             assert!(
                 callback.contains("completed") && callback.contains("E2E-OK 42"),
                 "{callback}"

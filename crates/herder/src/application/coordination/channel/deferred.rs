@@ -3,8 +3,9 @@
 //! stored: an item's standing follows from its lines and the clock, so a dead
 //! author or a dead holder cannot keep it.
 
-use super::decide::{PostDecision, PostInput, decide_post};
+use super::decide::{PostInput, decide_post};
 use super::follow;
+use super::gather::{About, marked};
 use super::goal::GoalState;
 use super::model::{Channel, Kind};
 use super::plan::{chains, closed_before, gains, unmet};
@@ -195,10 +196,10 @@ pub fn due_lines(channel: &Channel, topic: &str, clock: &Clock<'_>) -> Vec<Strin
             task.assignee.clone()
         };
         let Some(to) = to else { continue };
-        letters.push((vec![to.clone()], due_letter(topic, task, &to, free), nonce(key, due, free)));
+        letters.push((vec![to.clone()], due_letter(topic, task, &to, free), nonce(key, due, free), About::of(&task.id, true)));
     }
     let mut lines = Vec::new();
-    for (to, text, nonce) in letters {
+    for (to, text, nonce, about) in letters {
         let input = PostInput {
             from: HERDER,
             text: &text,
@@ -214,9 +215,7 @@ pub fn due_lines(channel: &Channel, topic: &str, clock: &Clock<'_>) -> Vec<Strin
         };
         let id = format!("{}-{}", clock.new_id, lines.len());
         // A repeated nonce means that the letter is already there.
-        if let Ok(PostDecision::Append { line, .. }) =
-            decide_post(channel, input, clock.now_ms, clock.at, &id)
-        {
+        if let Some(line) = decide_post(channel, input, clock.now_ms, clock.at, &id).ok().and_then(|decision| marked(decision, about)) {
             lines.push(line);
         }
     }
