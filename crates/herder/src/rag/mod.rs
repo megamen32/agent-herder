@@ -55,6 +55,16 @@ fn settings_for_path(legacy: &std::path::Path) -> Value {
         Err(_) => Value::Null,
     }
 }
+/// Why an existing activation file is not used, instead of a silent
+/// "migration not activated".
+fn activation_problem() -> Option<&'static str> {
+    let versioned = qwen_state_path(&path("AGENT_HERDER_RAG_STATE", ".local/state/agent-herder/rag.json"));
+    match fs::symlink_metadata(&versioned) {
+        Ok(_) => scope::read_private_activation(&versioned).err(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some("RAG activation unavailable"),
+    }
+}
 pub fn payload_matches_embedding(payload: &Value) -> bool {
     payload["embedding_model"] == MODEL
         && payload["embedding_dimensions"].as_u64() == Some(DIMENSIONS as u64)
@@ -89,9 +99,14 @@ pub fn settings_view() -> Value {
     #[cfg(not(unix))]
     let status = "paused";
     run["status"] = json!(status);
+    #[cfg(unix)]
+    let coverage = background::coverage();
+    #[cfg(not(unix))]
+    let coverage: Option<coverage::Coverage> = None;
     json!({"enabled":active && state["options"]["enabled"]==true,"qwenActivation":active,"backgroundIndexing":background,
         "harnesses":state["options"].get("harnesses").cloned().unwrap_or(json!({"codex":true,"zcode":true,"opencode":true})),
-        "collection":COLLECTION,"dimensions":DIMENSIONS,"model":MODEL,"run":run,
+        "collection":COLLECTION,"dimensions":DIMENSIONS,"model":MODEL,"run":run,"coverage":coverage,
+        "activationProblem":activation_problem(),
         "qdrant_ready":qdrant_response_status(),"embedding_response":embedding_response_status()})
 }
 fn token() -> Option<String> {
@@ -366,6 +381,7 @@ pub mod background;
 #[cfg(unix)]
 pub mod source;
 mod collection_contract;
+pub mod coverage;
 mod embedding_reply;
 mod index_receipt;
 pub mod indexing;
