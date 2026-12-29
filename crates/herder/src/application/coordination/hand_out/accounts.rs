@@ -54,32 +54,46 @@ impl Refused {
     }
 }
 
-/// Pure: the places that refused the sign-in in the last `REFUSED_MS` before `now_ms`, each once,
-/// with its first refusal. Asks record when they failed and why (workflows/app_ask_fail.rs).
+/// Pure: the places whose latest dispatch was a refused sign-in in the last `REFUSED_MS` before `now_ms`,
+/// each once, with the first refusal since its last other dispatch. A later dispatch of the place that
+/// was not refused ends the refusal at once. Asks record when they failed and why (workflows/app_ask_fail.rs).
 pub(in crate::application::coordination) fn refused<'a>(runs: impl Iterator<Item = &'a Value>, now_ms: u64) -> Vec<Refused> {
-    let mut places: BTreeMap<(Option<&str>, &str), Refused> = BTreeMap::new();
     let rows = runs.flat_map(|run| run["dispatch"].as_object().into_iter().flat_map(|rows| rows.values()));
-    for row in rows {
-        let (Some(error), Some(model), Some(at)) = (row["last_error"].as_str(), row["model"].as_str(), row["failed_at"].as_u64()) else {
-            continue;
+    let mut events: Vec<(u64, (Option<&str>, &str), Option<Refused>)> = rows
+        .filter_map(|row| {
+            let model = row["model"].as_str()?;
+            let instance = row["instance"].as_str().filter(|instance| !instance.is_empty());
+            let refusal = row["last_error"].as_str().filter(|error| workflows_core::provider_error::sign_in_refused(error));
+            let at = match refusal {
+                Some(_) => row["failed_at"].as_u64()?,
+                None => row["failed_at"].as_u64().max(row["last_activity_at"].as_u64()).max(row["dispatched_at"].as_u64())?,
+            };
+            let refusal = refusal.map(|_| Refused {
+                instance: instance.map(str::to_owned),
+                model: model.to_owned(),
+                topic: row["hand_out_item"][0].as_str().map(str::to_owned),
+                item: row["hand_out_item"][1].as_str().map(str::to_owned),
+                since_ms: at,
+            });
+            Some((at, (instance, model), refusal))
+        })
+        .collect();
+    events.sort_by_key(|event| (event.0, event.2.is_some()));
+    // Per place: the first refusal of the latest run of refusals and when the last of them came.
+    let latest = events.into_iter().fold(BTreeMap::new(), |mut places: BTreeMap<_, Option<(Refused, u64)>>, (at, place, refusal)| {
+        let kept = match (places.remove(&place).flatten(), refusal) {
+            (Some((first, _)), Some(_)) => Some((first, at)),
+            (_, refusal) => refusal.map(|refusal| (refusal, at)),
         };
-        if now_ms.saturating_sub(at) >= REFUSED_MS || !workflows_core::provider_error::sign_in_refused(error) {
-            continue;
-        }
-        let instance = row["instance"].as_str().filter(|instance| !instance.is_empty());
-        let refusal = Refused {
-            instance: instance.map(str::to_owned),
-            model: model.to_owned(),
-            topic: row["hand_out_item"][0].as_str().map(str::to_owned),
-            item: row["hand_out_item"][1].as_str().map(str::to_owned),
-            since_ms: at,
-        };
-        let entry = places.entry((instance, model)).or_insert_with(|| refusal.clone());
-        if at < entry.since_ms {
-            *entry = refusal;
-        }
-    }
-    places.into_values().collect()
+        places.insert(place, kept);
+        places
+    });
+    latest
+        .into_values()
+        .flatten()
+        .filter(|(_, last)| now_ms.saturating_sub(*last) < REFUSED_MS)
+        .map(|(first, _)| first)
+        .collect()
 }
 
 /// The last ask of an item in the live runs.
