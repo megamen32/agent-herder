@@ -21,7 +21,7 @@ pub struct Rules {
 /// continuation without progress costs the owner's account), the configured
 /// limit and whether the harness continues unmarked answers.
 pub fn rules(one_in_a_row: bool, max: u32, continue_unmarked: bool) -> Rules {
-    if one_in_a_row {
+    if one_in_a_row && max == u32::MAX {
         Rules { max, continue_unmarked: false, max_stalled: 1 }
     } else {
         Rules { max, continue_unmarked, max_stalled: MAX_STALLED }
@@ -58,6 +58,7 @@ static WHICH_TASK: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub(crate) fn asks_which_task(answer: &str) -> bool {
+    if !answer.is_empty() { return false; }
     answer
         .split(['.', '!', '…', '\n'])
         .map(str::trim)
