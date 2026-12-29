@@ -57,6 +57,7 @@ async fn snapshot(panel: &Panel, limit: std::time::Duration) -> Result<Value, Er
     let workflows = async {within(panel.call("workflow_runs",json!({"state":"waiting","limit":500})),limit).await.and_then(Result::ok)};
     let goals=async {within(panel.call("goal_list",json!({})),limit).await.and_then(Result::ok)};
     let (ordinary,workflows,codex,claude,goals,forms) = tokio::join!(ordinary,workflows,codex,claude,goals,forms::list(&sources));
+    for source in sources.iter() { deliver_kept(source); }
     let mut failed=BTreeSet::<String>::new();
     let mut asked=BTreeSet::<String>::from(["workflow".to_owned(),"goal".to_owned()]);
     let mut covered=BTreeMap::new();
@@ -105,19 +106,7 @@ async fn snapshot(panel: &Panel, limit: std::time::Duration) -> Result<Value, Er
         let Some(rows)=data["questions"].as_array() else {continue};
         let mut partial=data["partial"]==true;
         for row in rows {
-            // The owner adapter exposes only verified display fields; never
-            // forward receipt, answer, incident detail or a secret prompt.
-            if row["source"]!="human_request" || row["status"]!="pending" || row["read_only"]!=true { partial=true;continue; }
-            let (Some(id),Some(kind),Some(session))=(row["id"].as_str(),row["kind"].as_str(),row["session"].as_object()) else { partial=true;continue; };
-            if !matches!(kind,"user"|"secret") { partial=true;continue; }
-            let (Some(host),Some(harness),Some(native))=(session.get("hostId").and_then(Value::as_str),session.get("harness").and_then(Value::as_str),session.get("nativeSessionId").and_then(Value::as_str)) else { partial=true;continue; };
-            let mut item=json!({"id":id,"kind":kind,"source":"human_request","status":"pending","read_only":true,
-                "session":{"hostId":host,"harness":harness,"nativeSessionId":native}});
-            if let Some(title)=session.get("title") { item["session"]["title"]=title.clone(); }
-            if let Some(project)=row["project"].as_str() { item["project"]=json!(project); }
-            if let Some(created)=row["created_at"].as_str() { item["created_at"]=json!(created); }
-            if kind=="user" { if let Some(text)=row["question"].as_str(){item["question"]=json!(text);} }
-            insert(item,&name);
+            if let Some(item)=ordinary_row(row) {insert(item,&name);} else {partial=true;}
         }
         if !partial {failed.remove(&name);}
     }
@@ -167,6 +156,46 @@ pub(super) async fn pending(panel:&Panel)->Result<Value,Error>{
     let mut data=snapshot(panel,std::time::Duration::from_secs(SOURCE_SECONDS)).await?;
     for row in data["questions"].as_array_mut().unwrap(){project(row);}
     Ok(data)
+}
+
+/// Owner answers kept but not confirmed go out apart from the list: the page
+/// and the notice loop never wait for a slow chat. One try per source at a
+/// time; the store spaces tries with a growing pause.
+fn deliver_kept(source:&super::listing::Source) {
+    static BUSY:std::sync::Mutex<BTreeSet<String>>=std::sync::Mutex::new(BTreeSet::new());
+    let name=format!("{}:{}:{}",source.host,source.instance,source.harness);
+    if !BUSY.lock().unwrap_or_else(|e|e.into_inner()).insert(name.clone()) {return;}
+    let (server,instance,host,harness)=(source.server.clone(),source.instance.clone(),source.host.clone(),source.harness.clone());
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(300),server.panel_human_deliver_kept(instance,host,harness)).await;
+        BUSY.lock().unwrap_or_else(|e|e.into_inner()).remove(&name);
+    });
+}
+
+/// The owner adapter exposes only verified display fields; never forward
+/// receipt, answer, incident detail or a secret prompt. A user question is
+/// answered here (herder keeps the answer); a secret one stays read-only.
+fn ordinary_row(row:&Value)->Option<Value> {
+    let kind=row["kind"].as_str()?;
+    let user=match kind {"user"=>true,"secret"=>false,_=>return None};
+    let read_only=row["read_only"].as_bool()?;
+    if row["source"]!="human_request" || row["status"]!="pending" || (!user && !read_only) {return None;}
+    let id=row["id"].as_str()?;
+    let session=row["session"].as_object()?;
+    let (host,harness,native)=(session.get("hostId")?.as_str()?,session.get("harness")?.as_str()?,session.get("nativeSessionId")?.as_str()?);
+    let mut item=json!({"id":id,"kind":kind,"source":"human_request","status":"pending","read_only":read_only,
+        "session":{"hostId":host,"harness":harness,"nativeSessionId":native}});
+    if user {item["question"]=json!(row["question"].as_str()?);}
+    if row["delivery"]=="unconfirmed" {item["delivery"]=json!("unconfirmed");}
+    if !read_only {
+        let options=row["options"].as_array().map_or(&[][..],Vec::as_slice);
+        if options.len()>herder::application::human_request::choices::MAX_OPTIONS
+            || options.iter().any(|o|!o["label"].as_str().is_some_and(|l|bounded(l,1024))) {return None;}
+        let free=row["allow_free_text"].as_bool().unwrap_or(true);
+        item["fields"]=json!([{"id":"answer","question":row["question"],"options":options,
+            "multi":row["multi"]==true,"allow_free_text":free}]);
+    }
+    Some(item)
 }
 
 fn codex_row(row:&Value)->Option<Value> {
@@ -289,8 +318,91 @@ pub(super) fn routes()->Router<Panel> {
 }
 
 #[cfg(test)]
+mod slow_delivery_tests {
+    use super::*;
+    use herder::{application::scoped_stop::{ScopedAuthority,mcp_task_server::ScopedTaskServer},
+        auth::identity::{Caller,ConnectionIdentity,PrincipalId,VerifiedPrincipal},
+        mcp::{catalog,transport::{ApplicationFuture,ApplicationPort}}};
+    use rmcp::model::CallToolResult;
+    use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
+
+    /// A chat that never confirms: each delivery hangs far longer than a page read.
+    struct SlowChat(AtomicUsize);
+    impl ApplicationPort for SlowChat {
+        fn call<'a>(&'a self,_:&'a ConnectionIdentity,request:catalog::Request)->ApplicationFuture<'a>{
+            Box::pin(async move {
+                let value=match request {
+                    catalog::Request::HumanRequest(catalog::HumanRequest::ListForPanel{..})=>json!({"questions":[{
+                        "id":"human_request:instance:q","kind":"user","source":"human_request","status":"pending","read_only":true,
+                        "delivery":"unconfirmed","session":{"hostId":"host","harness":"chatgpt","nativeSessionId":"n"},
+                        "question":"Ответ сохранён, доставка не подтверждена. Вопрос: Какой цвет?"}],"partial":false}),
+                    catalog::Request::HumanRequest(catalog::HumanRequest::DeliverKeptForPanel{..})=>{
+                        self.0.fetch_add(1,Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+                        json!({"attempted":1})
+                    }
+                    _=>json!({"runs":[],"tasks":[]}),
+                };
+                Some(CallToolResult::structured(value))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_inbox_answers_before_a_slow_chat_gets_its_kept_answer() {
+        let dir=tempfile::tempdir().unwrap();
+        let authority=Arc::new(ScopedAuthority::new(dir.path().join("db"),dir.path().join("gate"),"fixture".into()).unwrap());
+        let chat=Arc::new(SlowChat(AtomicUsize::new(0)));
+        let server=Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal{id:PrincipalId("fixture".into())}),None),vec![],authority,chat.clone()));
+        let panel=Panel{sources:crate::panel::fixed_sources(vec![crate::panel::Source::new("instance","host","chatgpt",server.clone())]),
+            server:server.into(),harness:"chatgpt".into(),host:"host".into()};
+        for _ in 0..2 {
+            let data=tokio::time::timeout(std::time::Duration::from_secs(10),pending(&panel)).await.expect("the list does not wait for delivery").unwrap();
+            let row=&data["questions"][0];
+            assert_eq!((row["read_only"].clone(),row["delivery"].clone()),(json!(true),json!("unconfirmed")),"{data}");
+            assert!(row["question"].as_str().unwrap().starts_with("Ответ сохранён, доставка не подтверждена"));
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5),async{while chat.0.load(Ordering::SeqCst)==0 {tokio::task::yield_now().await;}}).await.unwrap();
+        assert_eq!(chat.0.load(Ordering::SeqCst),1,"delivery runs apart from the list, one try per source at a time");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_ordinary_user_question_is_answered_in_the_inbox_and_a_secret_stays_read_only() {
+        let session=json!({"hostId":"h","harness":"chatgpt","nativeSessionId":"n"});
+        let user=json!({"id":"human_request:i:q","kind":"user","source":"human_request","status":"pending","read_only":false,
+            "session":session,"question":"Какой цвет?","options":[{"label":"Синий","description":"советую"},{"label":"Красный"}],
+            "multi":false,"allow_free_text":false,"receipt":"never forwarded"});
+        let secret=json!({"id":"human_request:i:s","kind":"secret","source":"human_request","status":"pending","read_only":true,
+            "session":session,"question":"PRIVATE"});
+        let row=ordinary_row(&user).unwrap();
+        assert_eq!(row["read_only"],false);
+        assert_eq!(row["fields"][0]["options"][0]["label"],"Синий");
+        assert_eq!(row["fields"][0]["allow_free_text"],false);
+        assert!(row.get("receipt").is_none());
+        let mut projected=row.clone();
+        common::project(&mut projected);
+        assert_eq!(projected["fields"][0]["options"][0]["description"],"советую");
+        let hidden=ordinary_row(&secret).unwrap();
+        assert_eq!(hidden["read_only"],true);
+        assert!(!hidden.to_string().contains("PRIVATE"));
+        let too_many=json!(["1","2","3","4","5","6","7"].map(|l|json!({"label":l})));
+        let mut filed=user.clone();
+        filed["read_only"]=json!(true);
+        let filed=ordinary_row(&filed).unwrap();
+        assert!(filed["read_only"]==true && filed.get("fields").is_none(),"a question herder filed itself is shown, not answered");
+        for (index,(key,value)) in [("read_only",json!("no")),("options",too_many),("kind",json!("other")),("status",json!("answered"))].into_iter().enumerate() {
+            let mut bad=user.clone();
+            bad[key]=value;
+            assert!(ordinary_row(&bad).is_none(),"case {index}");
+        }
+        let mut writable_secret=secret.clone();
+        writable_secret["read_only"]=json!(false);
+        assert!(ordinary_row(&writable_secret).is_none(),"a secret is never answered here");
+    }
     #[test]
     fn codex_secret_projection_never_forwards_fields_or_raw_prompt() {
         let id=format!("codex:{}","a".repeat(64));
@@ -352,6 +464,8 @@ mod claude_http_tests {
                     catalog::Request::Workflow(catalog::Workflow::Runs{..}) if self.slow.load(Ordering::SeqCst)=>
                         Some(CallToolResult::structured(json!({"runs":[{"id":"r","state":"waiting",
                             "human_questions":[{"question_id":"q1","question":"Ship?","options":["Yes","No"]}]}]}))),
+                    catalog::Request::HumanRequest(catalog::HumanRequest::DeliverKeptForPanel{..})=>
+                        Some(CallToolResult::structured(json!({"attempted":0}))),
                     catalog::Request::Workflow(catalog::Workflow::Runs{..})=>
                         Some(CallToolResult::structured(json!({"runs":[]}))),
                     catalog::Request::HumanRequest(catalog::HumanRequest::ClaudeListForPanel{instance_ref,host_id,harness})=>{

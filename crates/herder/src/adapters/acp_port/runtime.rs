@@ -49,7 +49,7 @@ impl Ask {
         let store = Store::open(std::path::Path::new(&env::var_os("ACP_HUMAN_DB")?)).ok()?;
         let title = frame["params"]["toolCall"]["title"].as_str()?;
         let question =
-            Question { kind: Kind::User, question: format!("Allow once in {key}: {title}?"), incident_ref: None };
+            Question { kind: Kind::User, question: format!("Allow once in {key}: {title}?"), incident_ref: None, choices: Default::default() };
         let token = format!("acp:{}:{seq}:{}", std::process::id(), chrono::Utc::now().timestamp_micros());
         let id = store.create(&scope, &token, &question).ok()?.request_id;
         store.bind_wait(&scope, &id, &id).ok()?;
