@@ -20,9 +20,36 @@ const buttonReply = (id, reply, action) => {
 };
 const receiptText = status => status === 'answered' ? 'Ответ принят' : status === 'already_closed' ? 'Уже отвечено' : null;
 
+/* Notice Place incidents share the subscription and bring their own text:
+ * {kind:'incident', id, title, body, severity, url, tag, state}. */
+const text = (value, max) => typeof value === 'string' ? value.slice(0, max) : '';
+const webUrl = value => {
+  if (typeof value !== 'string' || value.length > 2048) return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : null;
+  } catch { return null; }
+};
+const incidentNotice = message => {
+  const tag = text(message.tag, 128) || text(message.id, 128) || 'incident';
+  return [text(message.title, 150) || 'Авария', {
+    body: text(message.body, 300),
+    icon: '/assets/herder-icon-192.png',
+    tag: 'herder-incident-' + tag,
+    renotify: true,
+    data: {kind: 'incident', url: webUrl(message.url)},
+    ...(['critical', 'emergency'].includes(message.severity) && message.state !== 'resolved' &&
+      !/Android|iPhone|iPad|iPod/.test(self.navigator?.userAgent ?? '') ? {requireInteraction: true} : {}),
+  }];
+};
+
 self.addEventListener('push', event => {
   let message = {};
   try { message = event.data?.json() ?? {}; } catch { /* generic notification */ }
+  if (message?.kind === 'incident') {
+    event.waitUntil(self.registration.showNotification(...incidentNotice(message)));
+    return;
+  }
   const id = questionId(message.id);
   let navigate = null;
   try {
@@ -50,6 +77,11 @@ self.addEventListener('push', event => {
 
 self.addEventListener('notificationclick', event => {
   event.notification.close();
+  if (event.notification.data?.kind === 'incident') {
+    const target = webUrl(event.notification.data.url) ?? new URL('/', self.location.origin).href;
+    event.waitUntil(self.clients.openWindow(target));
+    return;
+  }
   const url = new URL(event.notification.data?.url || '/', self.location.origin);
   url.searchParams.set('page', 'questions');
   const id = questionId(event.notification.data?.id);

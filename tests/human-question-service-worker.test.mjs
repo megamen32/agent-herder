@@ -92,3 +92,67 @@ test('malformed push payload still shows generic safe notification',async()=>{
  assert.equal(f.calls[0][2].data.id,null);
  assert.equal(f.calls[0][2].body,'Агент ждёт вашего решения.');
 });
+
+/* Notice Place incidents arrive through the same subscription and carry their own text. */
+const incident=(extra={})=>({kind:'incident',id:'inc-1',title:'Сервер 100 недоступен',body:'С 07:01 · ping не отвечает',severity:'critical',url:'https://notify.example/admin/?incident=inc-1',tag:'inc-1',state:'open',...extra});
+const pushed=async(f,message)=>f.call('push',{data:{json:()=>message}});
+
+test('an incident push shows its own title and body', async()=>{
+ const f=fixture();
+ await pushed(f,incident());
+ const [,title,options]=f.calls[0];
+ assert.equal(title,'Сервер 100 недоступен');
+ assert.equal(options.body,'С 07:01 · ping не отвечает');
+ assert.equal(options.data.kind,'incident');
+ assert.equal(options.data.url,'https://notify.example/admin/?incident=inc-1');
+ assert.equal(options.actions,undefined);
+});
+
+test('an incident with the same tag replaces the earlier notice', async()=>{
+ const f=fixture();
+ await pushed(f,incident());
+ await pushed(f,incident({title:'Починено: Сервер 100 недоступен',body:'Инцидент закрыт',state:'resolved'}));
+ await pushed(f,incident({tag:'inc-2',id:'inc-2'}));
+ const tags=f.calls.map(c=>c[2].tag);
+ assert.equal(tags[0],tags[1]);
+ assert.notEqual(tags[0],tags[2]);
+ assert.equal(f.calls[1][2].renotify,true);
+ assert.equal(f.calls[1][1],'Починено: Сервер 100 недоступен');
+});
+
+test('tapping an incident opens its http or https url', async()=>{
+ for(const url of ['https://notify.example/admin/?incident=inc-1','http://notify.example/admin/']){
+  const f=fixture();
+  await pushed(f,incident({url}));
+  await f.call('notificationclick',{notification:{data:f.calls[0][2].data,close(){}}});
+  assert.deepEqual(f.calls.slice(1),[['open',url]]);
+ }
+});
+
+test('an incident url that is not http or https opens the herder start page', async()=>{
+ for(const url of ['javascript:alert(1)','data:text/html,x','/admin/?incident=inc-1',42,undefined]){
+  const f=fixture();
+  await pushed(f,incident({url}));
+  assert.equal(f.calls[0][2].data.url,null,String(url));
+  await f.call('notificationclick',{notification:{data:f.calls[0][2].data,close(){}}});
+  assert.deepEqual(f.calls.slice(1),[['open','https://herder.example/']],String(url));
+ }
+});
+
+test('an unknown kind still shows a plain notice without its text', async()=>{
+ const f=fixture();
+ await pushed(f,{kind:'mystery',title:'private',body:'private',url:'https://evil.example'});
+ const [,title,options]=f.calls[0];
+ assert.equal(title,'Пастух');
+ assert.equal(options.body,'Агент ждёт вашего решения.');
+ assert.equal(JSON.stringify(options).includes('private'),false);
+});
+
+test('an incident with broken fields still shows a notice', async()=>{
+ const f=fixture();
+ await pushed(f,{kind:'incident',title:{x:1},body:null,tag:'x'.repeat(500)});
+ const [,title,options]=f.calls[0];
+ assert.equal(title,'Авария');
+ assert.equal(typeof options.body,'string');
+ assert.ok(options.tag.length<=200);
+});
