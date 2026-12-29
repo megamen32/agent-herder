@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.96.1"
 publish = false
 
+# Native Windows synthetic app-server witness; no production launch authority.
+[features]
+owned-stdio-proof = []
+
 [[bin]]
 name = "herder-wire-probe"
 path = "src/main.rs"

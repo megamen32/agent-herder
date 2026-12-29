@@ -190,7 +190,7 @@ fn private_pair(parent_writes: bool) -> io::Result<(OwnedHandle, OwnedHandle)> {
 
 struct StdioBundle {
     child: [OwnedHandle;3],
-    input: pipe_writer::PipeWriter,
+    input: OwnedHandle,
     output: File,
     error: File,
 }
@@ -201,7 +201,7 @@ impl StdioBundle {
         let (error,stderr) = private_pair(false)?;
         Ok(Self {
             child:[stdin,stdout,stderr],
-            input:unsafe { pipe_writer::PipeWriter::from_owned_overlapped_pipe(input) },
+            input,
             output:File::from(output), error:File::from(error),
         })
     }
@@ -289,7 +289,7 @@ impl Fixture {
 }
 
 impl OwnedJob {
-    fn launch_stdio_fixture(&mut self, fixture: &Fixture, bundle: &StdioBundle) -> io::Result<OwnedChild> {
+    fn launch_stdio_fixture_named(&mut self, fixture: &Fixture, bundle: &StdioBundle, test: &str) -> io::Result<OwnedChild> {
         if self.launch_attempted {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists,"job launch already attempted"));
         }
@@ -301,7 +301,7 @@ impl OwnedJob {
         }
         let mut command = command_line(&fixture.exe,&[
             OsStr::new("--ignored"),OsStr::new("--exact"),
-            OsStr::new("stdio::fixture_stdio_child"),OsStr::new("--nocapture")
+            OsStr::new(test),OsStr::new("--nocapture")
         ])?;
         let mut jobs = [self.handle.as_raw_handle()];
         let mut stdio = [
@@ -355,12 +355,14 @@ fn actual_owned_child_bidirectional_stdio_with_private_explicit_handles() {
     let (_temp,fixture) = Fixture::new().unwrap();
     let bundle = StdioBundle::new().unwrap();
     let mut job = OwnedJob::new().unwrap();
-    let child = job.launch_stdio_fixture(&fixture,&bundle).unwrap();
+    let name = fixture_test_name("fixture_stdio_child");
+    let child = job.launch_stdio_fixture_named(&fixture,&bundle,&name).unwrap();
     assert!(job.contains(child.handle.as_raw_handle()).unwrap());
     for handle in &bundle.child { assert!(!inherit_flag(handle).unwrap()); }
     // Drop the exact parent copies of the inherited child handles before I/O.
-    let StdioBundle{child:child_ends,mut input,mut output,mut error}=bundle;
+    let StdioBundle{child:child_ends,input,mut output,mut error}=bundle;
     drop(child_ends);
+    let mut input = unsafe { pipe_writer::PipeWriter::from_owned_overlapped_pipe(input) };
     input.write_before_deadline(INPUT,Instant::now()+Duration::from_secs(3)).unwrap();
     drop(input);
     assert_eq!(child.wait_exit(8000).unwrap(),Some(0));
@@ -379,4 +381,65 @@ fn actual_owned_child_bidirectional_stdio_with_private_explicit_handles() {
     assert!(stderr.contains(ERROR_OUTPUT));
     drop(fixture);
     drop(_temp);
+}
+
+fn fixture_test_name(leaf: &str) -> String {
+    let path = module_path!().split_once("::").map(|(_, p)| p).unwrap_or("");
+    format!("{path}::{leaf}")
+}
+
+/// Test-only transfer of the exact native Job-owned RPC fixture handles.
+/// The caller receives the same pipe / child objects, never reopens a PID.
+pub(crate) struct RpcFixture {
+    pub(crate) job: OwnedJob,
+    pub(crate) child: OwnedChild,
+    pub(crate) cwd: PathBuf,
+    // Preserve exact pin leases while the owner exists.
+    _fixture: Fixture,
+    _temp: TempDir,
+}
+
+pub(crate) fn launch_rpc_fixture() -> io::Result<(RpcFixture, OwnedHandle, File, File)> {
+    let (temp, fixture) = Fixture::new()?;
+    let bundle = StdioBundle::new()?;
+    let mut job = OwnedJob::new()?;
+    let child = job.launch_stdio_fixture_named(&fixture,&bundle,&fixture_test_name("fixture_rpc_child"))?;
+    let StdioBundle{child:ends,input,output,error}=bundle;
+    drop(ends);
+    Ok((RpcFixture{job,child,cwd:fixture.cwd.clone(),_fixture:fixture,_temp:temp},input,output,error))
+}
+
+#[test]
+#[ignore]
+fn fixture_rpc_child() {
+    // Rust harness emits a banner on stdout; the parent test waits for this
+    // exact marker before handing the stream to the unmodified RPC parser.
+    use std::io::BufRead;
+    assert_eq!(std::env::var("HERDER_STDIO_PROBE").unwrap(),"owned-stdio-fixture");
+    let mut out = std::io::stdout().lock();
+    writeln!(out,"\nHERDER-RPC-FIXTURE-READY").unwrap();
+    out.flush().unwrap();
+    let mut line = String::new();
+    let mut input = std::io::stdin().lock();
+    input.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(),r#"{"id":1,"method":"initialize","params":{}}"#);
+    writeln!(out,"{{\"method\":\"fixture/event\",\"params\":{{}}}}").unwrap();
+    writeln!(out,"{{\"id\":1,\"result\":{{\"ready\":true}}}}").unwrap();
+    out.flush().unwrap();
+    line.clear();
+    input.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(),r#"{"method":"initialized","params":{}}"#);
+    line.clear();
+    input.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(),r#"{"id":2,"method":"thread/list","params":{}}"#);
+    writeln!(out,"{{\"id\":2,\"result\":{{\"data\":[]}}}}").unwrap();
+    out.flush().unwrap();
+    line.clear();
+    // Graceful close is EOF, not a second invocation or provider mutation.
+    if input.read_line(&mut line).unwrap() == 0 { return; }
+    assert_eq!(line.trim(),r#"{"id":3,"method":"fixture/hang","params":{}}"#);
+    writeln!(out,"{{\"id\":3,\"result\":{{}}}}").unwrap();
+    out.flush().unwrap();
+    // Exercise bounded same-job shutdown, not a provider process.
+    std::thread::sleep(Duration::from_secs(30));
 }

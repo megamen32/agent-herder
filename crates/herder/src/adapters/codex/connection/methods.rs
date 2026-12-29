@@ -291,9 +291,13 @@ impl CodexConnection {
     }
 
     pub(in crate::adapters::codex) fn unavailable(&mut self) -> bool {
-        self.outgoing.as_ref().is_none_or(
+        #[cfg(unix)]
+        let transport_unavailable = self.outgoing.as_ref().is_none_or(
             |outgoing| matches!(outgoing, Outgoing::Proxy(writes) if writes.is_closed()),
-        ) || matches!(self.child.try_wait(), Ok(Some(_)))
+        );
+        #[cfg(windows)]
+        let transport_unavailable = self.outgoing.is_none();
+        transport_unavailable || matches!(self.child.try_wait(), Ok(Some(_)))
     }
 
     pub(super) fn send(

@@ -32,6 +32,16 @@ mod socket;
 mod transport;
 #[cfg(windows)]
 mod windows_pipe;
+#[cfg(all(windows,test,feature="owned-stdio-proof"))]
+#[path = "../../process/windows/job.rs"]
+mod windows_job;
+#[cfg(all(windows,test,feature="owned-stdio-proof"))]
+mod windows_owned_rpc;
+
+#[cfg(all(windows,test,feature="owned-stdio-proof"))]
+type ConnectionChild = windows_owned_rpc::FixtureChild;
+#[cfg(not(all(windows,test,feature="owned-stdio-proof")))]
+type ConnectionChild = Child;
 #[cfg(test)]
 pub(super) mod test_fixture;
 #[cfg(all(test, unix))]
@@ -184,7 +194,7 @@ impl std::error::Error for RpcError {}
 pub struct CodexConnection {
     instance_id: String,
     code_home: PathBuf,
-    child: Child,
+    child: ConnectionChild,
     outgoing: Option<Outgoing>,
     incoming: Receiver<Result<Value, IncomingError>>,
     next_request_id: u64,

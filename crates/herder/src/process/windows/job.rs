@@ -6,7 +6,7 @@
 
 #[cfg(all(test, feature = "owned-stdio-proof"))]
 #[path = "stdio.rs"]
-mod stdio;
+pub(crate) mod stdio;
 
 use std::{
     ffi::{OsStr, c_void},
@@ -142,6 +142,7 @@ unsafe extern "system" {
     fn TerminateProcess(process: Handle, exit_code: u32) -> i32;
     fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
     fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
+    fn GetProcessId(process: Handle) -> u32;
 }
 
 fn bool_result(ok: i32) -> io::Result<()> {
@@ -365,6 +366,10 @@ impl OwnedJob {
 
 pub(crate) struct OwnedChild { handle: OwnedHandle }
 impl OwnedChild {
+    pub(crate) fn process_id(&self) -> io::Result<u32> {
+        let pid = unsafe { GetProcessId(self.handle.as_raw_handle()) };
+        if pid == 0 { Err(io::Error::last_os_error()) } else { Ok(pid) }
+    }
     pub(crate) fn wait_exit(&self, timeout_ms: u32) -> io::Result<Option<u32>> {
         match unsafe { WaitForSingleObject(self.handle.as_raw_handle(), timeout_ms) } {
             WAIT_OBJECT_0 => {
