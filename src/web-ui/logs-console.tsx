@@ -264,6 +264,22 @@ export function summarizePatterns(events: readonly LogEvent[], muted: ReadonlySe
   return [...groups.values()].sort((a, b) => b.count - a.count);
 }
 
+export function warningSummary(events: readonly LogEvent[]): string {
+  const warnings = events.filter((event) => event.level === "warn");
+  const count = warnings.reduce((total, event) => total + event.count, 0);
+  if (!count) return "";
+  const common = humanLogText(summarizePatterns(warnings, new Set())[0]?.sample || "предупреждения службы");
+  return `${count} ${count === 1 ? "предупреждение" : count < 5 ? "предупреждения" : "предупреждений"}, больше всего: ${common}`;
+}
+
+export function humanLogText(text: string): string {
+  return text.replaceAll("_", " ").replace(/^(?:start|end)\s*·\s*/i, "").replace(/\s*·\s*(?:error|failed)$/i, "").replace(/\bsession messages\b/gi, "сообщения чатов").replace(/\bsession status\b/gi, "статус чата").replace(/\bcompleted\b/gi, "завершено").trim();
+}
+
+function humanComponent(component: string): string {
+  return component === "owner admission" ? "Пастух" : humanLogText(component);
+}
+
 const HIDDEN_CHIP_KEYS = new Set([...TEXT_KEYS, ...LEVEL_KEYS, ...COMPONENT_KEYS, "time", "ts", "timestamp", "request_id", "started_at_ms"]);
 
 /** Fields worth showing inline; the rest stay in the expanded record. */
@@ -359,13 +375,10 @@ const LogEventRow = React.memo(function LogEventRow({ event, onSession, onMute, 
     <details className={`log-row log-row-${event.level}`}>
       <summary>
         <time dateTime={event.time} title={event.time}>{formatLogTime(event.time)}</time>
-        <span className={levelClass(event.level)}>{event.level}</span>
-        <span className="log-component" title={event.component}>{event.component}</span>
+        <span className={levelClass(event.level)}>{LEVEL_LABELS[event.level]}</span>
+        <span className="log-component" title={humanComponent(event.component)}>{humanComponent(event.component)}</span>
         <span className="log-message">
-          {event.text && <span className="log-text">{event.text}</span>}
-          {chipFields(event).map(([key, value]) => (
-            <span className="log-field" key={key}><span className="log-field-key">{key}</span>={value}</span>
-          ))}
+          {event.text && <span className="log-text">{humanLogText(event.text)}</span>}
         </span>
         <span className="log-count">{event.count > 1 ? `×${event.count}` : ""}</span>
       </summary>
@@ -448,8 +461,10 @@ export function LogsConsole(): React.ReactElement {
   const filtered = React.useMemo(() => filterEvents(events, filter), [events, filter]);
   const facets = React.useMemo(() => logFacets(events, filter), [events, filter]);
   const patterns = React.useMemo(() => (view === "summary" ? summarizePatterns(events.filter((e) => matchesFilter(e, { ...filter, template: "", muted: new Set() })), filter.muted) : []), [events, filter, view]);
-  const { visible, hidden } = tailWindow(filtered, limit);
+  const priority = [...filtered].sort((a, b) => SEVERITY[a.level] - SEVERITY[b.level] || a.time.localeCompare(b.time));
+  const { visible, hidden } = tailWindow(priority, limit);
   const mutedCount = React.useMemo(() => events.filter((e) => filter.muted.has(e.template)).length, [events, filter.muted]);
+  const warnings = React.useMemo(() => warningSummary(events), [events]);
 
   React.useEffect(() => {
     if (view === "feed" && stickRef.current && bodyRef.current) bodyRef.current.scrollTop = bodyRef.current.scrollHeight;
@@ -465,28 +480,26 @@ export function LogsConsole(): React.ReactElement {
   };
 
   return (
-    <section className="logs-console" aria-label="Логи herder">
-      <header className="logs-console-header">
-        <div>
-          <h1>Логи</h1>
-          <p>Журнал службы agent-herder, дозагрузка раз в 4 секунды. Уровень определяется по тексту: служба пишет всё как INFO.</p>
-        </div>
+    <section className="logs-console" aria-label="Журнал">
         <div className="logs-console-controls">
-          <label>Период<select value={since} onChange={(e) => setSince(e.target.value)}>{SINCE_OPTIONS.map((o) => <option key={o.label} value={o.value}>{o.label}</option>)}</select></label>
-          <label>Первая загрузка<select value={lineCount} onChange={(e) => setLineCount(Number(e.target.value))}>{LINE_OPTIONS.map((n) => <option key={n} value={n}>{n} строк</option>)}</select></label>
-          <label>Компонент<select value={filter.component} onChange={(e) => update({ component: e.target.value })}>
+          <label className="field log-search">Поиск<input type="search" placeholder="Найти в журнале" value={filter.text} onChange={(e) => update({ text: e.target.value })} /></label>
+          <label className="field">Уровень<select value={filter.levels.size === 4 ? "all" : filter.levels.size === 1 ? [...filter.levels][0] : "important"} onChange={(e) => update({ levels: new Set<LogLevel>(e.target.value === "all" ? LOG_LEVELS : e.target.value === "important" ? ["error", "warn", "info"] : [e.target.value as LogLevel]) })}><option value="important">Важное</option><option value="all">Все уровни</option>{LOG_LEVELS.map((level) => <option key={level} value={level}>{LEVEL_LABELS[level]}</option>)}</select></label>
+          <label className="field">Период<select value={since} onChange={(e) => setSince(e.target.value)}>{SINCE_OPTIONS.map((o) => <option key={o.label} value={o.value}>{o.label}</option>)}</select></label>
+          <button className="btn" aria-pressed={paused} onClick={() => setPaused((p) => !p)}>{paused ? "Продолжить" : "Пауза"}</button>
+        </div>
+        <details className="log-extra-filters"><summary>Фильтры</summary><div className="logs-console-controls">
+          <label className="field">Компонент<select value={filter.component} onChange={(e) => update({ component: e.target.value })}>
             <option value="">все</option>
             {facets.components.map((f) => <option key={f.value} value={f.value}>{f.value} ({f.count})</option>)}
           </select></label>
-          <label>Сессия / владелец<select value={filter.session} onChange={(e) => update({ session: e.target.value })}>
+          <label className="field">Чат<select value={filter.session} onChange={(e) => update({ session: e.target.value })}>
             <option value="">все</option>
             {facets.sessions.slice(0, 200).map((f) => <option key={f.value} value={f.value}>{f.value} ({f.count})</option>)}
           </select></label>
-          <label>Поиск<input type="search" placeholder="429, chatgpt, failed…" value={filter.text} onChange={(e) => update({ text: e.target.value })} /></label>
-          <button className="quiet-button" aria-pressed={paused} onClick={() => setPaused((p) => !p)}>{paused ? "Продолжить" : "Пауза"}</button>
-          <button className="quiet-button" disabled={loading} onClick={() => void fetchLogs(false)}>{loading ? "…" : "Обновить"}</button>
-        </div>
-      </header>
+          <label className="field">Первая загрузка<select value={lineCount} onChange={(e) => setLineCount(Number(e.target.value))}>{LINE_OPTIONS.map((n) => <option key={n} value={n}>{n} строк</option>)}</select></label>
+          <button className="btn" disabled={loading} onClick={() => void fetchLogs(false)}>{loading ? "Обновляю…" : "Обновить"}</button>
+        </div></details>
+        {warnings && <p className="notice wait log-warning-summary">{warnings}</p>}
       <div className="logs-console-bar">
         <div className="log-level-chips" role="group" aria-label="Уровни">
           {LOG_LEVELS.map((level) => (
