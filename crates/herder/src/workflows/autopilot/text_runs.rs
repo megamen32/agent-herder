@@ -25,21 +25,61 @@ fn internal(m: &NormalizedMessage) -> bool {
     m.role == Role::User && (output::is_output(&m.text) || output::is_reminder(&m.text))
 }
 
-pub(super) fn with_ask(snapshot: &ConversationSnapshot, ask: Option<&NormalizedMessage>) -> Cow<'_, ConversationSnapshot> {
-    let Some(ask) = ask else { return Cow::Borrowed(snapshot) };
-    let first_user = snapshot.messages.iter().find(|message| message.role == Role::User);
-    if snapshot.messages.iter().any(|message| message.id == ask.id) || first_user.is_none_or(|message| !internal(message)) { return Cow::Borrowed(snapshot) }
-    let mut messages = Vec::with_capacity(snapshot.messages.len() + 1);
-    messages.push(ask.clone());
-    messages.extend(snapshot.messages.iter().cloned());
-    let contiguous_tail_start = snapshot.contiguous_tail_start.as_ref().and_then(|id| {
-        (snapshot.messages.first().is_some_and(|message| &message.id == id)).then(|| ask.id.clone()).or_else(|| Some(id.clone()))
-    });
-    Cow::Owned(ConversationSnapshot { messages, contiguous_tail_start, omitted: snapshot.omitted })
+/// The `@run` message a chat works on, kept because a reloaded page may hold only its last messages.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct KeptAsk {
+    pub message: NormalizedMessage,
+    /// The message before it. A page that shows that one, but not the ask, is an old copy from before the ask.
+    pub before: Option<String>,
 }
 
-pub(super) fn latest_ask(snapshot: &ConversationSnapshot) -> Option<NormalizedMessage> {
-    snapshot.messages.iter().rev().find(|message| message.role == Role::User && ask::asked(&message.text).is_some()).cloned()
+/// Pure: the ask to keep after a read: the latest one of the page, else the one kept so far. A page that ends before the
+/// kept ask is an old copy: its asks are older.
+pub(super) fn kept(snapshot: &ConversationSnapshot, old: Option<KeptAsk>) -> Option<KeptAsk> {
+    let rows = &snapshot.messages;
+    let Some(at) = rows.iter().rposition(|m| m.role == Role::User && ask::asked(&m.text).is_some()) else { return old };
+    let older = old.as_ref().and_then(|old| old.before.as_ref()).and_then(|id| rows.iter().position(|m| &m.id == id));
+    if older.is_some_and(|before| at <= before) { return old; }
+    let before = at.checked_sub(1).map(|i| rows[i].id.clone());
+    let before = before.or_else(|| old.filter(|old| old.message.id == rows[at].id).and_then(|old| old.before));
+    Some(KeptAsk { message: rows[at].clone(), before })
+}
+
+/// Pure: a delivered correction is the new ask, also when the page already lost it.
+pub(super) fn corrected(old: Option<KeptAsk>, text: &str, id: &str, cursor: &str) -> Option<KeptAsk> {
+    let old = old?;
+    if old.message.id == id || id.trim().is_empty() || ask::asked(text).is_none() { return Some(old); }
+    let message = NormalizedMessage { id: id.into(), text: text.into(), ..old.message };
+    Some(KeptAsk { message, before: Some(cursor.into()) })
+}
+
+/// Pure: the page with the kept ask put back in front, when the page starts later than the ask.
+pub(super) fn with_ask<'a>(snapshot: &'a ConversationSnapshot, kept: Option<&KeptAsk>) -> Cow<'a, ConversationSnapshot> {
+    let rows = &snapshot.messages;
+    let Some(KeptAsk { message, before }) = kept else { return Cow::Borrowed(snapshot) };
+    let started_later = rows.iter().find(|m| m.role == Role::User).is_some_and(internal)
+        && !rows.iter().any(|m| m.id == message.id || Some(&m.id) == before.as_ref());
+    if !started_later { return Cow::Borrowed(snapshot); }
+    let whole = snapshot.contiguous_tail_start.is_some() && snapshot.contiguous_tail_start.as_ref() == rows.first().map(|m| &m.id);
+    Cow::Owned(ConversationSnapshot {
+        messages: std::iter::once(message).chain(rows).cloned().collect(),
+        contiguous_tail_start: if whole { Some(message.id.clone()) } else { snapshot.contiguous_tail_start.clone() },
+        omitted: snapshot.omitted,
+    })
+}
+
+/// Keeps the ask of this read and shows the page with it. Where the page lost the ask, a place right before the ask is
+/// lost too: the chat goes on from the ask.
+pub(super) fn restore<'a>(chat: &mut super::ChatRecord, snapshot: &'a ConversationSnapshot) -> Cow<'a, ConversationSnapshot> {
+    chat.ask = kept(snapshot, chat.ask.take());
+    let shown = with_ask(snapshot, chat.ask.as_ref());
+    if let (Cow::Owned(_), Some(KeptAsk { message, before: Some(before) })) = (&shown, &chat.ask) {
+        let run = chat.runtime.run.as_mut().map(|run| &mut run.cursor);
+        for cursor in chat.cursor.as_mut().into_iter().chain(run).filter(|cursor| *cursor == before) {
+            cursor.clone_from(&message.id);
+        }
+    }
+    shown
 }
 
 /// Activity inside the expected exchange resets the timeout without registering a result.

@@ -205,22 +205,6 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
         declared,
     } = observation
     {
-        if let Some(ask) = text_runs::latest_ask(snapshot) {
-            chat.ask = Some(ask);
-        } else if let Some(run) = chat.runtime.run.as_ref()
-            && let Some(expected) = run.expected_user.as_ref()
-            && let Some(text) = chat.runtime.pending.iter().find_map(|intent| match &intent.effect {
-                Effect::SendCorrection { text, .. } => Some(text.clone()),
-                _ => None,
-            })
-        {
-            if let Some(ask) = chat.ask.as_mut() {
-                ask.id = expected.clone();
-                ask.text = text;
-            }
-        }
-        let snapshot_with_ask = text_runs::with_ask(snapshot, chat.ask.as_ref());
-        let snapshot = snapshot_with_ask.as_ref();
         if let Some(r) = receipt
             && let Some(intent) = chat.runtime.pending.iter_mut().find(|p| p.key == r.key)
         {
@@ -232,7 +216,11 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, now_ms: u64) -> V
             if delivery && !id.trim().is_empty() {
                 chat.runtime.own_ids.insert(id.clone());
             }
+            if let (Effect::SendCorrection { text, .. }, Some(run)) = (&intent.effect, chat.runtime.run.as_ref()) {
+                chat.ask = text_runs::corrected(chat.ask.take(), text, id, &run.cursor);
+            }
         }
+        let snapshot = &*text_runs::restore(chat, snapshot);
         // A read that is not accepted keeps the fresh marker, never its boundary: the boundary would become an
         // established cursor, and the next read would lose the fresh rule (`baseline::unaccepted`).
         let fresh = baseline::fresh_read(chat.cursor.as_deref(), entry_cursor.as_deref());

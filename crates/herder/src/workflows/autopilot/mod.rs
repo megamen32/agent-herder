@@ -80,7 +80,7 @@ pub struct ChatRecord {
     pub chat: String,
     pub cursor: Option<String>,
     #[serde(default)]
-    pub ask: Option<NormalizedMessage>,
+    pub ask: Option<text_runs::KeptAsk>,
     pub last_answer: Option<NormalizedMessage>,
     pub active: Option<Active>,
     pub queue: Vec<Start>,

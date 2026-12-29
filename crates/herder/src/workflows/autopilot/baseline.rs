@@ -90,7 +90,6 @@ pub fn complete_read(
     }
 }
 
-
 /// Pure: whether the window holds an autopilot start or off command that the tick would detect.
 fn command_visible(messages: &[NormalizedMessage], own_ids: &HashSet<String>) -> bool {
     detect_commands(messages, Some(""), own_ids, None).is_ok_and(|(_, commands, _)| !commands.is_empty())

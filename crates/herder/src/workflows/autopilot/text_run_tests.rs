@@ -1,4 +1,5 @@
 use super::*;
+use super::text_runs::KeptAsk;
 use crate::application::text_commands::{ask, output};
 
 #[test]
@@ -29,41 +30,94 @@ fn instructions_and_mentions_stay_out_of_text_tasks() {
 }
 
 #[test]
-fn table_with_ask_restores_a_shortened_turn() {
-    let ask = msg("ask", "/autopilot\n@run h:/w\nseven");
-    let output = msg("out", output::HEAD);
-    let answer = msg("answer", "DONE: finished");
-    for (rows, expected) in [
-        (vec![ask.clone(), output.clone(), answer.clone()], false),
-        (vec![output.clone(), answer.clone()], true),
-    ] {
-        let snapshot = crate::adapters::chatgpt::passive::ConversationSnapshot { messages: rows, omitted: Some(true), contiguous_tail_start: Some("out".into()) };
-        let restored = with_ask(&snapshot, Some(&ask));
-        assert_eq!(restored.messages.first().map(|m| m.id.as_str()), Some(if expected { "ask" } else { "ask" }));
-        assert_eq!(restored.contiguous_tail_start.as_deref(), Some(if expected { "ask" } else { "out" }));
-    }
-}
-
-#[test]
-fn latest_visible_ask_is_the_one_saved() {
-    let old = msg("old", "@run h:/w\nold");
-    let output = msg("out", output::HEAD);
-    let new = msg("new", "@run h:/w\nnew");
-    assert_eq!(latest_ask(&crate::adapters::chatgpt::passive::ConversationSnapshot { messages: vec![old, output, new], omitted: None, contiguous_tail_start: None }).unwrap().id, "new");
-}
-
-#[test]
 fn reminder_and_truncated_output_are_not_answers() {
     let start = msg("cmd", "/autopilot\n@run h:/w\nbuild");
     let mut page = vec![start, msg("r1", "checking"), msg("hint", output::REMINDER)];
     let (chat, effects) = step(record(), &page, None, 1);
     assert!(effects.is_empty());
     page.push(msg("r2", "finished"));
-    let (chat, effects) = step(chat, &page[2..], None, 2);
-    assert!(effects.is_empty());
-    let (_, effects) = step(chat, &page, None, 3);
+    // The page lost the start of the turn: the kept ask stands in for it.
+    let (_, effects) = step(chat, &page[2..], None, 2);
     assert!(matches!(&effects[..], [Effect::AskSummarizer { result_id, prompt, .. }]
         if result_id == "r2" && !prompt.contains("[Reminder]")));
+}
+
+fn page(rows: &[(&str, &str)], tail: Option<&str>) -> ConversationSnapshot {
+    let messages = rows.iter().map(|(id, text)| msg(id, text)).collect();
+    ConversationSnapshot { messages, omitted: Some(true), contiguous_tail_start: tail.map(Into::into) }
+}
+
+#[test]
+fn the_kept_ask_table() {
+    const ONE: &str = "@run h:/w\none";
+    let ask = |id: &str, before: Option<&str>| Some(KeptAsk { message: msg(id, ONE), before: before.map(Into::into) });
+    for (name, rows, old, expected) in [
+        ("nothing seen", vec![("r1", "hi")], None, None),
+        ("the first ask", vec![("u1", ONE), ("r1", "a")], None, ask("u1", None)),
+        ("the latest ask", vec![("u1", ONE), ("r1", "a"), ("u2", ONE)], ask("u1", None), ask("u2", Some("r1"))),
+        ("the ask left the page", vec![("o1", output::HEAD), ("r2", "a")], ask("u1", Some("r0")), ask("u1", Some("r0"))),
+        ("the ask is the first row", vec![("u1", ONE), ("r1", "a")], ask("u1", Some("r0")), ask("u1", Some("r0"))),
+        ("an old copy", vec![("u1", ONE), ("r1", "a")], ask("u2", Some("r1")), ask("u2", Some("r1"))),
+    ] {
+        assert_eq!(text_runs::kept(&page(&rows, None), old), expected, "{name}");
+    }
+    let old = || ask("u1", None);
+    let new = Some(KeptAsk { message: msg("u2", "@run h:/w\ntwo"), before: Some("r1".into()) });
+    for (name, old, text, id, expected) in [
+        ("a correction", old(), "@run h:/w\ntwo", "u2", new),
+        ("the same again", old(), "@run h:/w\ntwo", "u1", old()),
+        ("no id", old(), "@run h:/w\ntwo", " ", old()),
+        ("no written commands in the text", old(), "two", "u2", old()),
+        ("no written commands in the chat", None, "@run h:/w\ntwo", "u2", None),
+    ] {
+        assert_eq!(text_runs::corrected(old, text, id, "r1"), expected, "{name}");
+    }
+    for (name, rows, tail, kept, first, tail_after) in [
+        ("the page starts later", vec![("o1", output::HEAD), ("r2", "a")], Some("o1"), ask("u1", None), "u1", Some("u1")),
+        ("it starts with an answer", vec![("r1", "a"), ("o1", output::HEAD)], Some("o1"), ask("u1", None), "u1", Some("o1")),
+        ("the ask is there", vec![("u1", ONE), ("o1", output::HEAD)], Some("u1"), ask("u1", None), "u1", Some("u1")),
+        ("a message of a person", vec![("u9", "hi"), ("o1", output::HEAD)], None, ask("u1", None), "u9", None),
+        ("an old copy", vec![("o1", output::HEAD), ("r2", "DONE: a")], None, ask("u2", Some("r2")), "o1", None),
+        ("nothing kept", vec![("o1", output::HEAD)], None, None, "o1", None),
+    ] {
+        let short = page(&rows, tail);
+        let shown = text_runs::with_ask(&short, kept.as_ref());
+        assert_eq!((shown.messages[0].id.as_str(), shown.contiguous_tail_start.as_deref()), (first, tail_after), "{name}");
+    }
+}
+
+/// Live 29.12: after a reload the page holds the last ten messages, and the ask is not among them.
+#[test]
+fn a_page_of_ten_messages_still_reaches_the_leader_in_both_turns() {
+    let turn = |ask: &str, text: &str, name: &str| {
+        let mut rows = vec![msg(ask, text)];
+        for i in 1..=7 {
+            rows.extend([msg(&format!("r{name}{i}"), "```run\nls\n```"), msg(&format!("out{name}{i}"), output::HEAD)]);
+        }
+        rows.push(msg(&format!("r{name}"), "DONE: all"));
+        rows
+    };
+    let last = |rows: &[NormalizedMessage]| rows[rows.len().saturating_sub(10)..].to_vec();
+    let first = turn("cmd", "/autopilot\n@run host:/work\nfix tests", "a");
+    let (chat, effects) = step(record(), &first[..2], None, 1);
+    assert!(effects.is_empty());
+    let (chat, effects) = step(chat, &last(&first[..first.len() - 1]), None, 2);
+    assert!(effects.is_empty(), "the turn works: {effects:?}");
+    let (chat, effects) = step(chat, &last(&first), None, 3);
+    assert!(matches!(&effects[..], [Effect::AskSummarizer { result_id, .. }] if result_id == "ra"), "{effects:?}");
+    let ack = reply(&chat, "fix tests");
+    let (chat, _) = step(chat, &last(&first), ack, 4);
+    let ack = reply(&chat, FIX);
+    let (chat, effects) = step(chat, &last(&first), ack, 5);
+    let [Effect::SendCorrection { text, .. }] = &effects[..] else { panic!("{effects:?}") };
+    let second = turn("sent", text, "b");
+    let ack = reply(&chat, "sent");
+    let (chat, effects) = step(chat, &last(&first), ack, 6);
+    assert!(effects.is_empty(), "the old answer is not the answer to the correction: {effects:?}");
+    let (chat, effects) = step(chat, &last(&second[..second.len() - 1]), None, 7);
+    assert!(effects.is_empty(), "{effects:?}");
+    let (_, effects) = step(chat, &last(&second), None, 8);
+    assert!(matches!(&effects[..], [Effect::AskLeader { result_id, .. }] if result_id == "rb"), "{effects:?}");
 }
 
 #[test]
