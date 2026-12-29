@@ -172,7 +172,13 @@ fn load(path: &Path) -> io::Result<Value> {
     Ok(serde_json::from_reader(File::open(path)?)?)
 }
 
-fn execute(dir: &Path, row: &mut Value, stop: &Path) -> io::Result<Outcome> {
+fn execute(
+    dir: &Path,
+    row: &mut Value,
+    stop: &Path,
+    _mode: &str,
+    _owner: Option<owner_ipc::ChildChannel>,
+) -> io::Result<Outcome> {
     let home = PathBuf::from(env::var_os("FAST_AGENT_HOME").unwrap());
     let cwd = row["info"]["cwd"].as_str().unwrap();
     let spec = row["info"]["model"].as_str().unwrap();

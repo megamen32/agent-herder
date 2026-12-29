@@ -1,4 +1,6 @@
 use super::*;
+#[path = "turn/owned.rs"]
+mod owned;
 use std::{
     io::{BufRead, BufReader},
     time::Duration,
@@ -72,21 +74,39 @@ fn publish(line: &str) -> io::Result<()> {
     Ok(())
 }
 
-const MODE: &str = "CLAUDE_WORKER_PERMISSION_MODE";
+pub(super) const DRIVER: Driver = Driver {
+    harness: "claude",
+    home: "CLAUDE_CONFIG_DIR",
+    default_model: "sonnet",
+    punctuation: b"._-:",
+    resume_error: |_| None,
+    execute,
+};
 pub(in crate::adapters) fn serve() -> io::Result<()> {
+    use super::owner_binding::{OWNER_BINDING_ENV, OwnerLaunchBinding};
+    let metadata = env::var(OWNER_BINDING_ENV).ok();
+    let launch_args = env::args().skip(1).collect::<Vec<_>>();
+    let question_owner = match OwnerLaunchBinding::from_launch(metadata.as_deref(), &launch_args) {
+        Ok(binding) => binding,
+        Err(_) => {
+            // A mismatch disables metadata propagation, not ordinary
+            // worker execution. No fallback owner identity is invented.
+            crate::adapters::chatgpt::diag_emit("Claude question owner binding unavailable");
+            None
+        }
+    };
+    let root = env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .ok_or(io::ErrorKind::InvalidInput)?
+        .join("herder-workers");
     let mode = env::var(MODE).map_err(|_| io::ErrorKind::InvalidInput)?;
     if !matches!(mode.as_str(), "dontAsk" | "acceptEdits") {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    super::serve(Driver {
-        harness: "claude",
-        home: "CLAUDE_CONFIG_DIR",
-        default_model: "sonnet",
-        punctuation: b"._-:",
-        resume_error: |_| None,
-        execute,
-    })
+    serve_bound(&DRIVER, root, &mode, question_owner, io::stdout().lock())
 }
+
 fn event(previous: Outcome, v: &Value, id: &str) -> Outcome {
     if v["session_id"].as_str().is_some_and(|s| s != id) || matches!(previous, Outcome::Quota(_)) {
         return previous;
@@ -104,15 +124,44 @@ fn event(previous: Outcome, v: &Value, id: &str) -> Outcome {
     }
 }
 
-fn execute(dir: &Path, row: &mut Value, stop: &Path) -> io::Result<Outcome> {
+fn observe_frame(line: &str, v: &Value, session: &str, usage: &Path) {
+    if v["type"] == "rate_limit_event" {
+        let _ = publish(line);
+    }
+    if matches!(v["type"].as_str(), Some("assistant" | "result"))
+        && v["session_id"].as_str().is_none_or(|s| s == session)
+        && let Ok(mut file) = File::options().append(true).create(true).open(usage)
+    {
+        let m = &v["message"];
+        let mut models = v["modelUsage"].clone();
+        for (_, u) in models.as_object_mut().into_iter().flatten() {
+            if let Some(fields) = u.as_object_mut() {
+                fields.retain(|k, v| v.is_number() && (k.ends_with("Tokens") || k == "costUSD"));
+            }
+        }
+        let record = json!({"timestamp":now(),"type":v["type"],"message":{"model":m["model"],"id":m["id"]},
+            "isSidechain":!v["parent_tool_use_id"].is_null(),"modelUsage":models});
+        let _ = writeln!(file, "{record}");
+    }
+}
+
+fn execute(
+    dir: &Path,
+    row: &mut Value,
+    stop: &Path,
+    mode: &str,
+    owner: Option<super::owner_ipc::ChildChannel>,
+) -> io::Result<Outcome> {
     let info = &row["info"];
     let id = info["id"].as_str().unwrap();
     let messages = row["messages"].as_array().unwrap();
-    let mode = env::var(MODE).map_err(|_| io::ErrorKind::InvalidInput)?;
     let mut command = Command::new(env::var_os("CLAUDE_BIN").unwrap_or_else(|| "claude".into()));
     crate::child_env::strip_owner_credentials(&mut command);
     for key in [
         TASK,
+        super::owner_binding::OWNER_BINDING_ENV,
+        "HERDER_CLAUDE_QUESTION_IPC_FD",
+        super::owner_ipc::GENERATION_ENV,
         "ANTHROPIC_BASE_URL",
         "ANTHROPIC_AUTH_TOKEN",
         "ANTHROPIC_API_KEY",
@@ -122,6 +171,14 @@ fn execute(dir: &Path, row: &mut Value, stop: &Path) -> io::Result<Outcome> {
         "CLAUDE_CODE_USE_FOUNDRY",
     ] {
         command.env_remove(key);
+    }
+    if owner.is_some() {
+        command.args([
+            "--input-format",
+            "stream-json",
+            "--permission-prompt-tool",
+            "stdio",
+        ]);
     }
     let mut child = command
         .current_dir(info["cwd"].as_str().unwrap())
@@ -133,7 +190,7 @@ fn execute(dir: &Path, row: &mut Value, stop: &Path) -> io::Result<Outcome> {
             "--model",
             info["model"].as_str().unwrap(),
             "--permission-mode",
-            &mode,
+            mode,
             if messages.len() == 1 && row["resumed"] != true {
                 "--session-id"
             } else {
@@ -158,32 +215,17 @@ fn execute(dir: &Path, row: &mut Value, stop: &Path) -> io::Result<Outcome> {
     let stdout = child.stdout.take().unwrap();
     let session = id.to_owned();
     let usage = dir.join("usage.jsonl");
+    let prompt = prompt(row).to_owned();
+    if let Some(owner) = owner {
+        return owned::drive(child, stdout, owner, prompt, &session, &usage, stop);
+    }
     let reader = thread::spawn(move || {
         let mut outcome = Outcome::Unknown;
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             let Ok(v) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            if v["type"] == "rate_limit_event" {
-                let _ = publish(&line);
-            }
-            if matches!(v["type"].as_str(), Some("assistant" | "result"))
-                && v["session_id"].as_str().is_none_or(|s| s == session)
-                && let Ok(mut file) = File::options().append(true).create(true).open(&usage)
-            {
-                let m = &v["message"];
-                let mut models = v["modelUsage"].clone();
-                for (_, u) in models.as_object_mut().into_iter().flatten() {
-                    if let Some(fields) = u.as_object_mut() {
-                        fields.retain(|k, v| {
-                            v.is_number() && (k.ends_with("Tokens") || k == "costUSD")
-                        });
-                    }
-                }
-                let record = json!({"timestamp":now(),"type":v["type"],"message":{"model":m["model"],"id":m["id"]},
-                    "isSidechain":!v["parent_tool_use_id"].is_null(),"modelUsage":models});
-                let _ = writeln!(file, "{record}");
-            }
+            observe_frame(&line, &v, &session, &usage);
             outcome = event(outcome, &v, &session);
             if v["type"] == "result" && v["session_id"].as_str().is_none_or(|s| s == session) {
                 break;
@@ -192,7 +234,6 @@ fn execute(dir: &Path, row: &mut Value, stop: &Path) -> io::Result<Outcome> {
         outcome
     });
     let mut input = child.stdin.take().unwrap();
-    let prompt = prompt(row).to_owned();
     thread::spawn(move || {
         let _ = input.write_all(prompt.as_bytes());
     });
@@ -264,5 +305,36 @@ fn streamed_results() {
     assert_eq!(
         plan(&line.to_string()).unwrap()["windows"][0],
         json!({"window":"weekly","used_percent":25.0,"reset_at":42})
+    );
+}
+
+#[cfg(test)]
+pub(in crate::adapters::worker) fn verify_native_actor_fixture(
+    channel: super::owner_ipc::ChildChannel,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let script =
+        super::native_stream::tests::SCRIPT.replace("fixture-connection", "fixture-generation");
+    let mut child = Command::new("python3")
+        .args(["-u", "-c", &script])
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    assert_eq!(
+        owned::drive(
+            child,
+            stdout,
+            channel,
+            "fixture prompt".into(),
+            "fixture-session",
+            &dir.path().join("usage"),
+            &dir.path().join("stop")
+        )
+        .unwrap(),
+        Outcome::Answer("fixture answer".into())
     );
 }

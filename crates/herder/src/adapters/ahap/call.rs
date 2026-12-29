@@ -52,6 +52,9 @@ impl AhapClient {
     }
 
     pub fn call(&self, method: &str, params: Value) -> Result<Value, AhapError> {
+        if crate::adapters::claude::private_questions::is_private(method) {
+            return Err(AhapError::Unsupported);
+        }
         self.call_with_budget(method, params, false)
     }
 
