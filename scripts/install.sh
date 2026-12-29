@@ -64,6 +64,13 @@ main() {
         [ -L "$home/previous" ] || fail "no previous version to go back to"
         now=$(readlink "$home/current")
         back=$(readlink "$home/previous")
+        # A retained symlink is not a retained release. Refuse a cleaned or
+        # incomplete previous version before changing either link.
+        case "$back" in releases/*) version=${back#releases/} ;; *) fail "invalid previous version; installed version is unchanged" ;; esac
+        case "$version" in ''|.*|*[!A-Za-z0-9._-]*) fail "invalid previous version; installed version is unchanged" ;; esac
+        [ -d "$home/$back" ] && [ -f "$home/$back/VERSION" ] &&
+            [ "$(cat "$home/$back/VERSION")" = "$version" ] ||
+            fail "previous version is missing or incomplete; installed version is unchanged"
         point current "$back"
         point previous "$now"
         echo "Agent Herder: back to ${back#releases/}. Restart herder-http to use it."
@@ -96,6 +103,19 @@ main() {
         curl -fsSL --retry 3 -o "$tmp/$file" "$url/$file" ||
             fail "cannot download $url/$file; the installed version is unchanged"
     done
+    if [ -n "$mac_target" ]; then
+        # The checksum must bind this source-qualified archive, not another
+        # downloaded file (for example the channel's SOURCE_SHA marker).
+        python3 -c '
+import os, re, sys
+with open(sys.argv[1], "rb") as stream:
+    payload = stream.read(513)
+parts = payload.split()
+sys.exit(0 if len(payload) <= 512 and len(parts) == 2
+    and re.fullmatch(rb"[0-9a-f]{64}", parts[0])
+    and parts[1] == os.fsencode(sys.argv[2]) else 1)
+' "$tmp/$bundle.sha256" "$bundle" || fail "checksum does not name the expected macOS archive; installed version is unchanged"
+    fi
     if command -v sha256sum >/dev/null; then
         (cd "$tmp" && sha256sum -c --quiet "$bundle.sha256") || fail "checksum mismatch; the installed version is unchanged"
     else
