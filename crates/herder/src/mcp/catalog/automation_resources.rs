@@ -141,6 +141,10 @@ actions!(HumanRequest {
     #[serde(skip)]
     #[schemars(skip)]
     ListForPanel { instance_ref: String, host_id: String, harness: String },
+    /// Internal: deliver owner answers kept but not confirmed, apart from the list.
+    #[serde(skip)]
+    #[schemars(skip)]
+    DeliverKeptForPanel { instance_ref: String, host_id: String, harness: String },
     #[serde(skip)]
     #[schemars(skip)]
     CodexListForPanel { instance_ref: String, host_id: String, harness: String },

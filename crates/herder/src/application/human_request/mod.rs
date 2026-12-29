@@ -136,5 +136,9 @@ pub struct Record {
     pub question: Question,
     pub status: String,
     pub resolution_ref: Option<String>,
+    /// The owner's own answer from the inbox, kept in a column only herder
+    /// writes: an agent's resolution_ref can never read as the owner's word.
+    #[serde(default)]
+    pub owner_answer: Option<String>,
     pub receipt: Option<Value>,
 }

@@ -3,7 +3,7 @@ use herder::{
     application::{
         human_request::{
             Kind, Question, Record, Scope, Store, continuation, delivery_key, notice_answer,
-            choices::{choices, owner_answer, owner_text},
+            choices::{KEPT_UNCONFIRMED, choices, owner_answer},
         },
         scoped_stop::{ScopedAuthority, create_prompt::FreshSessionGrantPolicy},
     },
@@ -46,17 +46,18 @@ async fn handle(
     let Caller::Principal(principal) = identity.caller() else {
         return Err("unauthorized");
     };
-    if let HumanRequest::ListForPanel { instance_ref, host_id, harness } = &op {
+    let panel_target = match &op {
+        HumanRequest::ListForPanel { instance_ref, host_id, harness }
+        | HumanRequest::DeliverKeptForPanel { instance_ref, host_id, harness } => Some((instance_ref, host_id, harness)),
+        _ => None,
+    };
+    if let Some((instance_ref, host_id, harness)) = panel_target {
         if principal.id != policy.principal || instance_ref != &policy.instance.instance_id
             || host_id != &policy.instance.node.0 || harness != &policy.harness
         {
             return Err("unauthorized");
         }
         let path = policy.db.with_extension("human-requests.sqlite");
-        let Some(store) = Store::open_for_panel(&path)? else {return Ok(json!({"questions":[],"partial":false}));};
-        let (records, partial) = store.pending_for_panel(&principal.id.0, instance_ref, 500)?;
-        let kept = store.undelivered_owner_answers(&principal.id.0, instance_ref)?;
-        drop(store);
         let current = |scope: &Scope| -> Option<Grant> {
             let session = SessionRef(scope.session_ref.clone());
             let grant = policy.session_read_grant(&principal.id, &policy.instance, &session).ok()??;
@@ -64,16 +65,32 @@ async fn handle(
             (generation == scope.generation && address.native_session_id == scope.native_session_id
                 && address.instance == policy.instance).then_some(grant)
         };
+        if matches!(op, HumanRequest::DeliverKeptForPanel { .. }) {
+            // Apart from the inbox read: one slow chat never holds up the list.
+            // Each kept answer is claimed with a growing pause and goes out under
+            // its stable delivery key, so a sent one is found, never sent twice.
+            if !path.exists() { return Ok(json!({"attempted":0})); }
+            let due = Store::open(&path)?.claim_due(&principal.id.0, instance_ref, unix_now())?;
+            let mut attempted = 0;
+            for (scope, record) in due {
+                let (Some(grant), Some(text)) = (current(&scope), record.owner_answer.clone()) else { continue; };
+                attempted += 1;
+                let _ = settle(identity, writer, authority, adapter, mode, &[grant], &path, &scope, record, text).await;
+            }
+            return Ok(json!({"attempted":attempted}));
+        }
+        let Some(store) = Store::open_for_panel(&path)? else {return Ok(json!({"questions":[],"partial":false}));};
+        let (records, partial) = store.pending_for_panel(&principal.id.0, instance_ref, 500)?;
+        let kept = store.kept_unconfirmed(&principal.id.0, instance_ref, 500)?;
+        drop(store);
         let mut questions = Vec::new();
         for (scope, record) in records {
             if current(&scope).is_none() { continue; }
             questions.push(panel_row(instance_ref, host_id, harness, &scope, &record));
         }
-        // An owner answer kept before a restart goes out again under the same
-        // delivery key: the receipt lookup finds a sent one, so never twice.
         for (scope, record) in kept {
-            let (Some(grant), Some(text)) = (current(&scope), owner_text(record.resolution_ref.as_deref()).map(str::to_owned)) else { continue; };
-            let _ = settle(identity, writer, authority, adapter, mode, &[grant], &path, &scope, record, text).await;
+            if current(&scope).is_none() { continue; }
+            questions.push(kept_row(instance_ref, host_id, harness, &scope, &record));
         }
         return Ok(json!({"questions":questions,"partial":partial}));
     }
@@ -97,7 +114,7 @@ async fn handle(
         | HumanRequest::Get { session_ref, .. }
         | HumanRequest::Resolve { session_ref, .. }
         | HumanRequest::ResolveInteractive { session_ref, .. } => session_ref.clone(),
-        HumanRequest::ListForPanel { .. } | HumanRequest::CodexListForPanel{..} | HumanRequest::CodexAnswerForPanel{..}|HumanRequest::ClaudeListForPanel{..}|HumanRequest::ClaudeAnswerForPanel{..} => unreachable!(),
+        HumanRequest::ListForPanel { .. } | HumanRequest::DeliverKeptForPanel { .. } | HumanRequest::CodexListForPanel{..} | HumanRequest::CodexAnswerForPanel{..}|HumanRequest::ClaudeListForPanel{..}|HumanRequest::ClaudeAnswerForPanel{..} => unreachable!(),
     });
     let grant = policy
         .session_read_grant(&principal.id, &policy.instance, &session)
@@ -137,15 +154,15 @@ async fn handle(
     let path = policy.db.with_extension("human-requests.sqlite");
     let store = Store::open(&path)?;
     let (id, reference) = match op {
-        HumanRequest::ListForPanel { .. } | HumanRequest::CodexListForPanel{..} | HumanRequest::CodexAnswerForPanel{..}|HumanRequest::ClaudeListForPanel{..}|HumanRequest::ClaudeAnswerForPanel{..} => unreachable!(),
+        HumanRequest::ListForPanel { .. } | HumanRequest::DeliverKeptForPanel { .. } | HumanRequest::CodexListForPanel{..} | HumanRequest::CodexAnswerForPanel{..}|HumanRequest::ClaudeListForPanel{..}|HumanRequest::ClaudeAnswerForPanel{..} => unreachable!(),
         HumanRequest::AnswerForPanel { id, answers, .. } => {
             let record = store.get(&scope, &id)?;
             if !answered_in_inbox(&record) {
                 return Err("protected_answer_channel");
             }
             let text = owner_answer(&record.question.question, &record.question.choices, &answers)?;
-            let kept = store.admit_owner(&scope, &id, &text)?;
-            if kept.status == "cancelled" || owner_text(kept.resolution_ref.as_deref()) != Some(text.as_str()) {
+            let kept = store.admit_owner(&scope, &id, &text, unix_now())?;
+            if kept.status == "cancelled" || kept.owner_answer.as_deref() != Some(text.as_str()) {
                 return Ok(json!({"status":"already_closed"}));
             }
             if kept.receipt.is_some() {
@@ -446,6 +463,21 @@ fn panel_row(instance_ref: &str, host_id: &str, harness: &str, scope: &Scope, re
     item
 }
 
+/// An answer the owner gave whose delivery is not confirmed yet: shown
+/// read-only, never as an open question, until the receipt is there.
+fn kept_row(instance_ref: &str, host_id: &str, harness: &str, scope: &Scope, record: &Record) -> Value {
+    let mut item = panel_row(instance_ref, host_id, harness, scope, record);
+    item["read_only"] = json!(true);
+    item["delivery"] = json!("unconfirmed");
+    item["question"] = json!(format!("{KEPT_UNCONFIRMED}. Вопрос: {}", record.question.question));
+    for key in ["options", "multi", "allow_free_text"] { item.as_object_mut().map(|o| o.remove(key)); }
+    item
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
 /// Only a user question asked through human_request_create; a secret, a
 /// chat binding or a permission herder filed itself keeps its own path.
 fn answered_in_inbox(record: &Record) -> bool {
@@ -477,7 +509,7 @@ async fn deliver(
 }
 fn view(record: Record, include_answer: bool) -> Value {
     let answer = if include_answer && record.question.kind == Kind::User {
-        record.resolution_ref.as_deref()
+        record.owner_answer.as_deref().or(record.resolution_ref.as_deref())
     } else {
         None
     };
@@ -485,3 +517,7 @@ fn view(record: Record, include_answer: bool) -> Value {
         "incident_ref":record.question.incident_ref,"status":record.status,"receipt":record.receipt},
         "answer_ref":answer,"resolution_event":record.resolution_ref.is_some().then(||json!({"event":"human_request.resolved","request_id":record.request_id,"request_key":delivery_key(&record.request_id)}))})
 }
+
+#[cfg(test)]
+#[path = "owner_human_request_tests.rs"]
+mod tests;

@@ -3,7 +3,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use std::path::Path;
 
-pub struct Store(Connection);
+/// The flag says the table already has the owner's own answer column (an old
+/// file opened read-only for the panel may not).
+pub struct Store(Connection, bool);
+
+mod owner;
+pub use owner::retry_pause;
 
 impl Store {
     pub(crate) fn resumed_for_key(&self,scope:&Scope,key:&str)->Result<bool>{
@@ -22,7 +27,8 @@ impl Store {
     pub fn open_for_panel(path: &Path) -> Result<Option<Self>> {
         match std::fs::metadata(path) {
             Ok(_) => Connection::open_with_flags(path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map(|db|Some(Self(db))).map_err(|_|"human_request_store_unavailable"),
+                .map_err(|_|"human_request_store_unavailable")
+                .map(|db|{let owner=owner::has_owner_column(&db);Some(Self(db,owner))}),
             Err(error) if error.kind()==std::io::ErrorKind::NotFound => Ok(None),
             Err(_) => Err("human_request_store_unavailable"),
         }
@@ -73,7 +79,8 @@ impl Store {
                 request_id TEXT PRIMARY KEY, wait_id TEXT NOT NULL, timed_out INTEGER NOT NULL DEFAULT 0)",
         )
         .map_err(|_| "human_request_store_unavailable")?;
-        Ok(Self(db))
+        owner::migrate(&db)?;
+        Ok(Self(db, true))
     }
 
     pub fn create(&self, scope: &Scope, key: &str, question: &Question) -> Result<Record> {
@@ -144,12 +151,13 @@ impl Store {
 
     pub fn get(&self, scope: &Scope, id: &str) -> Result<Record> {
         let namespace = serde_json::to_string(scope).map_err(|_| "invalid_scope")?;
-        let (body, resolution, receipt, expired): (String, Option<String>, Option<String>,bool) = self
+        let column = if self.1 { "owner_answer" } else { "NULL" };
+        let (body, resolution, receipt, expired, owner_answer): (String, Option<String>, Option<String>,bool,Option<String>) = self
             .0
             .query_row(
-                "SELECT question,resolution,receipt,EXISTS(SELECT 1 FROM request_waits WHERE request_id=id AND timed_out=1) FROM requests WHERE scope=?1 AND id=?2",
+                &format!("SELECT question,resolution,receipt,EXISTS(SELECT 1 FROM request_waits WHERE request_id=id AND timed_out=1),{column} FROM requests WHERE scope=?1 AND id=?2"),
                 params![namespace, id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()
             .map_err(|_| "store_unavailable")?
@@ -168,6 +176,7 @@ impl Store {
             }
             .into(),
             resolution_ref: resolution,
+            owner_answer,
             receipt: receipt
                 .map(|s| serde_json::from_str(&s))
                 .transpose()
@@ -274,44 +283,6 @@ impl Store {
             .map_err(|_| "store_unavailable")?;
         if changed==1 {crate::mcp::catalog_watch::question_changed();}
         Ok(changed == 1)
-    }
-
-    /// The owner's own answer from the inbox. The first answer wins; the
-    /// caller compares the stored one to tell a replay from a lost race.
-    pub fn admit_owner(&self, scope: &Scope, id: &str, text: &str) -> Result<Record> {
-        if text.trim().is_empty() || text.len() > 8192 || text.chars().any(char::is_control) {
-            return Err("invalid_resolution_ref");
-        }
-        let namespace = serde_json::to_string(scope).map_err(|_| "invalid_scope")?;
-        self.0
-            .execute(
-                "UPDATE requests SET resolution=?3 WHERE scope=?1 AND id=?2 AND resolution IS NULL AND receipt IS NULL AND NOT EXISTS(SELECT 1 FROM request_waits WHERE request_id=?2 AND timed_out=1)",
-                params![namespace, id, super::choices::owner_resolution(text)],
-            )
-            .map_err(|_| "store_unavailable")?;
-        crate::mcp::catalog_watch::question_changed();
-        self.get(scope, id)
-    }
-
-    /// Owner answers kept but not yet confirmed in the asking chat. After a
-    /// restart they are delivered again under the same key, so at most once.
-    pub fn undelivered_owner_answers(&self, principal: &str, instance: &str) -> Result<Vec<(Scope, Record)>> {
-        let mut statement = self.0.prepare(
-            "SELECT scope,id FROM requests WHERE json_extract(scope,'$.principal')=?1
-             AND json_extract(scope,'$.instance')=?2 AND receipt IS NULL AND resolution LIKE 'owner-answer:%'
-             ORDER BY rowid LIMIT 50"
-        ).map_err(|_| "store_unavailable")?;
-        let rows = statement.query_map(params![principal, instance], |r| {
-            Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?))
-        }).map_err(|_| "store_unavailable")?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (scope, id) = row.map_err(|_| "store_unavailable")?;
-            let scope: Scope = serde_json::from_str(&scope).map_err(|_| "store_unavailable")?;
-            let record = self.get(&scope, &id)?;
-            out.push((scope, record));
-        }
-        Ok(out)
     }
 
     pub fn confirm(&self, scope: &Scope, id: &str, receipt: &Value) -> Result<Record> {
@@ -504,32 +475,5 @@ mod panel_tests {
         assert_eq!(rows.iter().map(|(_,r)|r.request_id.as_str()).collect::<Vec<_>>(),
             vec![first.request_id.as_str(),second.request_id.as_str()]);
         assert!(rows.iter().all(|(_,r)|r.resolution_ref.is_none()&&r.receipt.is_none()));
-    }
-
-    #[test]
-    fn an_owner_answer_is_kept_once_and_waits_for_its_delivery_receipt() {
-        let dir=tempfile::tempdir().unwrap();
-        let path=dir.path().join("owner.sqlite3");
-        let store=Store::open(&path).unwrap();
-        let scope=Scope{principal:"owner".into(),generation:"g".into(),instance:"local".into(),
-            session_ref:"session".into(),native_session_id:"native".into()};
-        let q=Question{kind:Kind::User,question:"Which?".into(),incident_ref:None,choices:Default::default()};
-        let id=store.create(&scope,"pick",&q).unwrap().request_id;
-        let first=store.admit_owner(&scope,&id,"Ответ владельца на вопрос \"Which?\": A").unwrap();
-        let second=store.admit_owner(&scope,&id,"Ответ владельца на вопрос \"Which?\": B").unwrap();
-        assert_eq!(first.resolution_ref,second.resolution_ref,"the first answer wins");
-        assert_eq!(crate::application::human_request::choices::owner_text(second.resolution_ref.as_deref()),
-            Some("Ответ владельца на вопрос \"Which?\": A"));
-        assert!(store.pending_for_panel("owner","local",500).unwrap().0.is_empty(),"an answered question leaves the inbox");
-        drop(store);
-        let store=Store::open(&path).unwrap(); // a restart before the delivery receipt
-        let waiting=store.undelivered_owner_answers("owner","local").unwrap();
-        assert_eq!(waiting.iter().map(|(_,r)|r.request_id.as_str()).collect::<Vec<_>>(),vec![id.as_str()]);
-        assert!(store.undelivered_owner_answers("other","local").unwrap().is_empty());
-        store.confirm(&scope,&id,&json!({"native_id":"m1"})).unwrap();
-        assert!(store.undelivered_owner_answers("owner","local").unwrap().is_empty(),"a confirmed delivery is not repeated");
-        let notice=store.create(&scope,"notice",&q).unwrap().request_id;
-        store.admit(&scope,&notice,"opaque").unwrap();
-        assert!(store.undelivered_owner_answers("owner","local").unwrap().is_empty(),"a Notice Place answer keeps its own path");
     }
 }

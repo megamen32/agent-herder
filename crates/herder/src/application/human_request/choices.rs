@@ -114,20 +114,24 @@ pub fn choices(
     Ok(Choices { options: out, multi, allow_free_text, in_inbox: !legacy_plain })
 }
 
-const OWNER: &str = "owner-answer:";
+/// How the inbox shows an answer kept but not yet confirmed in the chat.
+pub const KEPT_UNCONFIRMED: &str = "Ответ сохранён, доставка не подтверждена";
 
-/// How the store keeps an answer herder settled itself, apart from an opaque
-/// Notice Place reference.
-pub fn owner_resolution(text: &str) -> String {
-    format!("{OWNER}{text}")
+/// The owner's own words: line breaks kept, other control characters refused.
+pub fn owner_text_ok(text: &str) -> bool {
+    !text.trim().is_empty() && text.len() <= 2 * MAX_ANSWER && !text.chars().any(|c| c.is_control() && c != '\n')
 }
 
-pub fn owner_text(resolution: Option<&str>) -> Option<&str> {
-    resolution?.strip_prefix(OWNER)
+fn owner_words(text: &str) -> Option<String> {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let text = text.trim();
+    (text.chars().count() <= MAX_ANSWER && owner_text_ok(text)).then(|| text.to_owned())
 }
 
+/// One line in the quote: the question's own line breaks become spaces.
 fn quote(question: &str) -> String {
-    let question = question.trim();
+    let question = question.split(char::is_control).filter(|part| !part.trim().is_empty())
+        .map(str::trim).collect::<Vec<_>>().join(" ");
     let short: String = question.chars().take(QUOTE).collect();
     if short.len() == question.len() { short } else { format!("{short}…") }
 }
@@ -137,7 +141,7 @@ fn quote(question: &str) -> String {
 pub fn owner_answer(question: &str, choices: &Choices, answers: &[String]) -> Result<String> {
     let answers: Vec<String> = answers
         .iter()
-        .map(|a| clean(a, MAX_ANSWER).ok_or("empty_answer"))
+        .map(|a| owner_words(a).ok_or("empty_answer"))
         .collect::<Result<_>>()?;
     if answers.is_empty() {
         return Err("empty_answer");
@@ -195,14 +199,24 @@ mod tests {
     }
 
     #[test]
-    fn an_owner_answer_is_told_apart_from_a_notice_reference() {
-        let kept = owner_resolution("Ответ владельца на вопрос \"Q\": Да");
-        for (resolution, want) in [
-            (Some(kept.as_str()), Some("Ответ владельца на вопрос \"Q\": Да")),
-            (Some("opaque-notice-ref"), None),
-            (None, None),
-        ] {
-            assert_eq!(owner_text(resolution), want);
+    fn line_breaks_in_the_question_and_in_the_owners_words() {
+        let free = Choices::default();
+        let s = |v: &str| vec![v.to_string()];
+        let cases: Vec<(&str, Vec<String>, Result<&str>)> = vec![
+            ("Какой\nцвет?", s("Синий"), Ok("Ответ владельца на вопрос \"Какой цвет?\": Синий")),
+            (" Раз\r\n\n два\tтри ", s("ok"), Ok("Ответ владельца на вопрос \"Раз два три\": ok")),
+            ("Q?", s("первое\nвторое"), Ok("Ответ владельца на вопрос \"Q?\": первое\nвторое")),
+            ("Q?", s("a\r\nb"), Ok("Ответ владельца на вопрос \"Q?\": a\nb")),
+            ("Q?", s("a\u{7}b"), Err("empty_answer")),
+            ("Q?", s("\n\n"), Err("empty_answer")),
+        ];
+        for (index, (question, answers, want)) in cases.into_iter().enumerate() {
+            let got = owner_answer(question, &free, &answers);
+            assert_eq!(got.as_deref().map_err(|e| *e), want, "case {index}");
+            if let Ok(text) = got { assert!(owner_text_ok(&text), "case {index}: the store keeps it"); }
+        }
+        for (text, ok) in [("a\nb", true), ("a\tb", false), ("a\u{0}b", false), ("  ", false), ("ok", true)] {
+            assert_eq!(owner_text_ok(text), ok, "{text:?}");
         }
     }
 
@@ -220,6 +234,7 @@ mod tests {
     fn how_a_pressed_answer_reads() {
         let one = choices(Some(input(json!(["Да", "Нет"]))), None, Some(false)).unwrap();
         let many = choices(Some(input(json!(["Красный", "Синий"]))), Some(true), None).unwrap();
+        let plain = Choices::default();
         let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let cases: Vec<(&Choices, Vec<String>, Result<&str>)> = vec![
             (&one, s(&["Да"]), Ok("Ответ владельца на вопрос \"Q?\": Да")),
@@ -230,7 +245,7 @@ mod tests {
             (&many, s(&["Синий", "Красный"]), Ok("Ответ владельца на вопрос \"Q?\": Синий; Красный")),
             (&many, s(&["Синий", "Синий"]), Err("duplicate_answer")),
             (&many, s(&["Зелёный"]), Ok("Ответ владельца на вопрос \"Q?\": Зелёный")),
-            (&Choices::default(), s(&[" своими словами "]), Ok("Ответ владельца на вопрос \"Q?\": своими словами")),
+            (&plain, s(&[" своими словами "]), Ok("Ответ владельца на вопрос \"Q?\": своими словами")),
         ];
         for (index, (c, answers, want)) in cases.into_iter().enumerate() {
             assert_eq!(owner_answer(" Q? ", c, &answers).as_deref().map_err(|e| *e), want, "case {index}");
