@@ -4,7 +4,7 @@
 //! unknown parent or a circle holds nothing: a mistake in the plan must not
 //! stop the work.
 
-use super::deferred::{Standing, leaf, parse_due};
+use super::deferred::parse_due;
 use super::goal::GoalState;
 use super::model::Channel;
 use super::plan::Gain;
@@ -130,16 +130,24 @@ pub fn index(channel: &Channel) -> BTreeMap<String, Vec<&Task>> {
 }
 
 /// Everything under it, at any depth.
-fn below<'a>(channel: &'a Channel, task: &Task) -> Vec<&'a Task> {
-    let under = index(channel);
-    let kids = |task: &Task| under.get(&task_key(&task.id)).cloned().unwrap_or_default();
+fn below<'a>(under: &Under<'a>, task: &Task) -> Vec<&'a Task> {
     let mut all = Vec::new();
-    let mut next = kids(task);
+    let mut next = kids(under, task);
     while let Some(child) = next.pop() {
-        next.extend(kids(child));
+        next.extend(kids(under, child));
         all.push(child);
     }
     all
+}
+
+type Under<'a> = BTreeMap<String, Vec<&'a Task>>;
+
+fn kids<'a>(under: &Under<'a>, task: &Task) -> Vec<&'a Task> {
+    under.get(&task_key(&task.id)).cloned().unwrap_or_default()
+}
+
+fn branch_in(under: &Under, task: &Task) -> bool {
+    given(&task.level).is_some() || under.contains_key(&task_key(&task.id))
 }
 
 /// A branch is planned, never handed out as work.
@@ -164,17 +172,22 @@ fn ms(at: &Option<String>) -> Option<i64> {
 
 /// Whether an open item right under a branch is stuck, and whether it is a
 /// branch that needs a decision of its own.
-fn stuck_or_deciding(channel: &Channel, child: &Task, now_ms: i64) -> (bool, bool) {
-    if branch(channel, child) {
-        let need = need(channel, child, now_ms);
+fn stuck_or_deciding(channel: &Channel, under: &Under, child: &Task, now_ms: i64) -> (bool, bool) {
+    if branch_in(under, child) {
+        let need = need_in(channel, under, child, now_ms);
         return (need == Need::Owner, matches!(need, Need::Decide { .. }));
     }
-    (leaf(channel, child, now_ms) == Standing::Waits, false)
+    // The same as `leaf(..) == Standing::Waits` without reading the others.
+    (child.needs_owner || child.goal.state == GoalState::Blocked, false)
 }
 
 /// What a branch needs: see docs/goal-tree.md, "What runs by itself". A
 /// decision is any change of the branch's own line after the last change below.
 pub fn need(channel: &Channel, task: &Task, now_ms: i64) -> Need {
+    need_in(channel, &index(channel), task, now_ms)
+}
+
+fn need_in(channel: &Channel, index: &Under, task: &Task, now_ms: i64) -> Need {
     if !task.goal.state.open() || cancelled(channel, task) {
         return Need::Closed;
     }
@@ -184,15 +197,15 @@ pub fn need(channel: &Channel, task: &Task, now_ms: i64) -> Need {
     if ms(&task.due).is_some_and(|due| due > now_ms) {
         return Need::Later;
     }
-    let under = children(channel, task);
+    let under = kids(index, task);
     let open: Vec<&Task> = under.iter().copied().filter(|child| child.goal.state.open()).collect();
-    let last_below = below(channel, task).iter().filter_map(|child| ms(&child.goal.at)).max();
+    let last_below = below(index, task).iter().filter_map(|child| ms(&child.goal.at)).max();
     let own = ms(&task.goal.at);
     let decided = match last_below {
         Some(below) => own.is_some_and(|own| own > below),
         None => own.zip(ms(&task.goal.since)).is_some_and(|(own, since)| own > since),
     };
-    let states: Vec<(bool, bool)> = open.iter().map(|child| stuck_or_deciding(channel, child, now_ms)).collect();
+    let states: Vec<(bool, bool)> = open.iter().map(|child| stuck_or_deciding(channel, index, child, now_ms)).collect();
     // A branch below that needs a decision gets it first.
     let deciding = states.iter().any(|(_, deciding)| *deciding);
     let reason = if under.is_empty() {
@@ -267,7 +280,7 @@ pub fn hint(channel: &Channel, task: &Task) -> Option<String> {
         }
     }
     if !task.goal.state.open() {
-        let open: Vec<String> = below(channel, task).iter().filter(|child| child.goal.state.open()).map(|child| child.id.clone()).collect();
+        let open: Vec<String> = below(&index(channel), task).iter().filter(|child| child.goal.state.open()).map(|child| child.id.clone()).collect();
         if !open.is_empty() {
             parts.push(format!("Closed with open items under it: {}. Close or move them.", open.join(", ")));
         }
