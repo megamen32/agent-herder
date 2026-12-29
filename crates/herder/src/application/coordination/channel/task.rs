@@ -339,7 +339,7 @@ fn letter(topic: &str, task: &Task, to: &str) -> String {
         .as_ref()
         .map_or(String::new(), |check| format!("\nDone when: {}", start_of(check)));
     format!(
-        "Shared list \"{topic}\", item {id} is for you:\n{text}{check}\n\nTake it: goal_set {{\"topic\":\"{topic}\",\"me\":\"{to}\",\"id\":\"{id}\",\"state\":\"active\"}}. Then keep todos up to date there, and close it with state done and the proof in note. Cannot take it: state open, and the reason in note.{how}",
+        "Shared list \"{topic}\", item {id} is for you:\n{text}{check}\n\nTake it: goal_set {{\"topic\":\"{topic}\",\"me\":\"{to}\",\"id\":\"{id}\",\"state\":\"active\"}}. Cannot take it: state open, and the reason in note.{how}",
         how = follow::how_to_tell(topic, task, to),
         id = task.id,
         text = start_of(&task.goal.text),
