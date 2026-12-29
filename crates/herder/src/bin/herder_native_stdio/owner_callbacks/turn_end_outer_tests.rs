@@ -105,7 +105,7 @@ fn stand() -> Stand {
     let opened = super::super::scoped_profile::OpenedOwner {
         authority:authority.clone(), owner:profile, database:db, gate,
         codex_http_start: None,
-        generation:"generation".into(), legacy_workflow_owner:false, owner_host_exec:false, fingerprint:None,
+        generation:"generation".into(), legacy_workflow_owner:false, owner_host_exec:false, fingerprint:None, profile_path:None,
     };
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let owner = runtime
