@@ -115,7 +115,7 @@ export function createWorkflowClient(fetchImpl: typeof fetch = fetch): WorkflowC
     return body as T;
   };
   const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
-  let activeReads = 0; const readQueue: Array<() => void> = [];
+  let activeReads = 0, runsShown = false; const readQueue: Array<() => void> = [];
   const limited = <T,>(task: () => Promise<T>) => new Promise<T>((resolve, reject) => {
     const start = () => { activeReads++; task().then(resolve, reject).finally(() => { activeReads--; readQueue.shift()?.(); }); };
     if (activeReads < 2) start(); else readQueue.push(start);
@@ -160,15 +160,15 @@ export function createWorkflowClient(fetchImpl: typeof fetch = fetch): WorkflowC
         try {
           const runs = await read<{ runs: RuntimeRun[] }>("/api/workflow-runs");
           const summaries = new Map(runs.runs.map((run) => [run.id, run]));
-          if (runs.runs.length >= 100) {
-            const activePages = await Promise.all(activeStates.map((state) => read<{ runs: RuntimeRun[] }>(`/api/workflow-runs?state=${state}&limit=500`)));
-            for (const { runs: page } of activePages) for (const run of page) summaries.set(run.id, run);
+          const active = (run: WorkflowExecution) => activeStates.includes(run.status);
+          const split = (views: WorkflowExecution[]) => { executions = views.filter((run) => !active(run)); activeRuns = views.filter(active); };
+          if (runs.runs.length >= 100) { // First load: the newest runs show at once, older unfinished ones join them; a refresh never drops them for a moment.
+            if (!runsShown) { split(runs.runs.map((run) => runView(run))); status.runs = "ready"; publish(); }
+            for (const { runs: page } of await Promise.all(activeStates.map((state) => read<{ runs: RuntimeRun[] }>(`/api/workflow-runs?state=${state}&limit=500`)))) for (const run of page) summaries.set(run.id, run);
           }
           const ordered = [...summaries.values()].sort((a, b) => (b.updated_at_ms ?? b.created_at_ms) - (a.updated_at_ms ?? a.created_at_ms));
           const selected = summaries.get(selectedRunId ?? "") ?? ordered.find((run) => activeStates.includes(run.state)) ?? ordered[0];
-          const active = (run: WorkflowExecution) => activeStates.includes(run.status);
-          const split = (views: WorkflowExecution[]) => { executions = views.filter((run) => !active(run)); activeRuns = views.filter(active); };
-          split(ordered.map((run) => runView(run))); status.runs = "ready"; publish();
+          split(ordered.map((run) => runView(run))); status.runs = "ready"; runsShown = true; publish();
           const views = await Promise.all(ordered.map(async (run) => {
             if (run.id !== selected?.id) return runView(run);
             const [graph, state] = await Promise.allSettled([

@@ -104,9 +104,11 @@ pub(super) fn available(provider: Provider, bezbrowser: bool) -> Vec<&'static st
         "getRecoveryBoundary",
         "createSession",
         "sendMessage",
+        "getMessageAdmission",
         "cancelTurn",
         "getMessageAttachment",
         "archiveSession",
+        "unarchiveSession",
         "watchdogObserve",
         "chatgptBinding",
         "sessionHandoff",
@@ -118,9 +120,12 @@ pub(super) fn available(provider: Provider, bezbrowser: bool) -> Vec<&'static st
         .iter()
         .copied()
         .filter(|method| match *method {
-            // Only Z.ai archives its own conversation; ChatGPT is hidden in the herder registry.
-            "archiveSession" => bezbrowser && provider == Provider::Zai,
-            "watchdogObserve" | "sessionHandoff" | "clickHandoff" | "listExtensions" | "applyExtension" => {
+            // Z.ai archives its own conversation at once; ChatGPT is hidden in the herder registry, and the site follows
+            // for the chats herder opened (`sessions::site_archive`).
+            "archiveSession" => bezbrowser && matches!(provider, Provider::Zai | Provider::ChatGpt),
+            // Only ChatGPT keeps a journal of its sends to answer it from.
+            "getMessageAdmission" => provider == Provider::ChatGpt,
+            "unarchiveSession" | "watchdogObserve" | "sessionHandoff" | "clickHandoff" | "listExtensions" | "applyExtension" => {
                 bezbrowser && provider == Provider::ChatGpt
             }
             _ => true,
@@ -128,7 +133,7 @@ pub(super) fn available(provider: Provider, bezbrowser: bool) -> Vec<&'static st
         .collect()
 }
 
-/// The owner hides this provider's rows in its registry; the chat itself is never archived.
+/// The owner hides this provider's rows in its registry; the adapter archives the chat itself later.
 pub(super) fn registry_archive(provider: Provider) -> bool {
     provider == Provider::ChatGpt
 }
@@ -140,7 +145,7 @@ fn archive_follows_the_transport_and_the_provider() {
             let methods = available(provider, bez);
             assert_eq!(
                 methods.contains(&"archiveSession"),
-                bez && provider == Provider::Zai
+                bez && provider != Provider::DeepSeek
             );
             assert_eq!(registry_archive(provider), provider == Provider::ChatGpt);
             assert!(methods.contains(&"cancelTurn"));

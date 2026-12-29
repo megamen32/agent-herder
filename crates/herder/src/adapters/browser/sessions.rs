@@ -1,5 +1,5 @@
 mod accepted;
-mod archive;
+mod archive; pub(in crate::adapters::browser) mod site_archive;
 mod anchor; mod binding;
 mod first_send;
 pub(in crate::adapters::browser) mod lease_wait;

@@ -16,6 +16,40 @@ const WOKEN: &str = r#"{"type":"wake","from":"b","upTo":1,"atMs":1000}"#;
 const READ: &str = r#"{"type":"read","from":"b","upTo":1}"#;
 
 #[test]
+fn only_terminal_failures_of_waking_letters_tell_the_writer_once_per_member() {
+    let topic = format!("{JOIN}\n{}", r#"{"from":"b","text":"why?","tag":"question","to":["a"]}"#);
+    for (letter, failure, expected) in [
+        (r#"{"from":"a","text":"x","tag":"important","to":["b"]}"#, None, false),
+        (r#"{"from":"a","text":"x","tag":"important","to":["b"]}"#, Some("busy"), true),
+        (r#"{"from":"a","text":"x","tag":"question","to":["b"]}"#, Some(OUTCOME_UNKNOWN), true),
+        (r#"{"from":"a","text":"x","tag":"report","replyTo":1}"#, Some("closed"), true),
+        (r#"{"from":"a","text":"x","tag":"report","to":["b"]}"#, Some("closed"), false),
+        (r#"{"from":"herder","text":"x","tag":"important","to":["b"]}"#, Some("closed"), false),
+        (TO_B, Some("closed"), false),
+    ] {
+        let file = format!("{topic}\n{letter}");
+        let channel = fold(&file);
+        let mut wake = due_wakes(&channel, 0).pop().unwrap();
+        let lines = failure_lines(&channel, &wake, failure, 1);
+        assert_eq!(lines.len(), usize::from(expected), "{letter}");
+        if !expected { continue; }
+        let restarted = fold(&format!("{file}\n{}", lines[0]));
+        let notice = restarted.posts.last().unwrap();
+        assert_eq!(notice.to, ["a"]);
+        assert!(notice.text.contains(if failure == Some(OUTCOME_UNKNOWN) { "unconfirmed" } else { failure.unwrap() }));
+        assert!(failure_lines(&restarted, &wake, Some("another refusal"), 2).is_empty());
+        for seen in [r#"{"type":"read","from":"b","upTo":2}"#,
+                     r#"{"type":"wake","from":"b","upTo":2,"atMs":1,"given":[2]}"#] {
+            assert!(failure_lines(&fold(&format!("{file}\n{seen}")), &wake, failure, 2).is_empty());
+        }
+        if wake.letters[0].reply_to.is_none() {
+            wake.member = "c".into();
+            assert_eq!(failure_lines(&restarted, &wake, failure, 2).len(), 1);
+        }
+    }
+}
+
+#[test]
 fn only_a_called_member_with_a_session_is_woken() {
     let one = vec![("b".to_owned(), 1, vec!["a".to_owned()])];
     assert_eq!(wakes(&[JOIN, TO_B], 0), one);
