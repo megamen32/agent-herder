@@ -410,6 +410,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn server_ste_metadata_marks_a_recorded_instant_turn_without_a_tool_call() {
+        let metadata = json!({
+            "name": "server_ste_metadata",
+            "data": {
+                "conversationId": CHAT,
+                "metadata": {
+                    "tool_invoked": false,
+                    "tool_name": "functions.exec",
+                    "turn_use_case": "chat",
+                    "did_auto_switch_to_reasoning": false
+                }
+            }
+        });
+        let items = [conversation(CHAT), answer(CHAT, "a1", 1, 1, "nothing was called", true), metadata, done(CHAT, "turn_complete", Some("a1"), false)];
+        assert_eq!(confirmed(&items, CHAT).unwrap().tools, Some(false));
+    }
+
     /// Live 24.12, the summarizer of the autopilot: the whole answer, `stream_end {aborted}`, and no end from the socket.
     #[test]
     fn a_whole_answer_of_a_cut_stream_is_the_answer() {
