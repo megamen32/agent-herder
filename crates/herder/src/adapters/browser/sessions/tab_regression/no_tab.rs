@@ -364,6 +364,29 @@ async fn the_receipt_read_of_an_uncertain_send_binds_it_by_the_open_tab_instead_
     sessions.close().await;
 }
 
+/// A runner crash after the click must recover the persisted pre-click boundary read-only.
+#[tokio::test]
+async fn crash_between_click_and_receipt_recovers_without_a_second_click() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, browser) = no_tab_config(home.path(), "no-tab-crash-window");
+    *browser.chat_tab_says.lock().unwrap() = Some("hello there".into());
+    let mut sessions = Sessions::open(&config).await.unwrap();
+    let draft = sessions.drafts.create("fixture").unwrap();
+    sessions.drafts.begin(&draft.id).unwrap();
+    sessions.drafts.arm_chatgpt(&draft.id, "input", "hello there", "ticket", "bezbrowser-tab-1", vec!["before-message".into()]).unwrap();
+    // The outer fake has accepted the click, then the runner disappears before receipt.
+    browser.clicks.store(1, Ordering::SeqCst);
+    let id = config.provider.public_draft(&draft);
+    sessions.close().await;
+
+    let mut restarted = Sessions::for_request(&config, &id, true).await.unwrap();
+    assert!(matches!(restarted.drafts.get(&draft.id).unwrap().state, DraftState::Uncertain));
+    let rows = restarted.chatgpt_receipt_messages(&config, &id, "input").await.unwrap();
+    assert!(!rows.as_array().unwrap().is_empty(), "persisted boundary settles present");
+    assert_eq!(browser.clicks.load(Ordering::SeqCst), 1, "recovery never clicks again");
+    restarted.close().await;
+}
+
 /// The page of an open chat tab failed to load its own data (its query is in error), so a send finds no
 /// state to compare with. Our own request is not an option; the page loads the chat itself when reloaded.
 #[tokio::test]
