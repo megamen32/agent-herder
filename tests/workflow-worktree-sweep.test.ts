@@ -1,0 +1,160 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, expect, test, vi } from "vitest";
+import main, { decide, itemText, lookAgain, nextBatch, question, slug, sort, tool, waiting, type Judged, type Row, type Work } from "../crates/herder/workflows/worktree-sweep.js";
+
+afterEach(() => vi.unstubAllGlobals());
+
+const hour = 3600000, day = 24 * hour;
+const row: Row = { path: "/h/w", common: "/h/p/.git", head: "abc", branch: "b", gone: false, locked: false, error: "", used: "", inner: "",
+  submodules: "", quietH: 100, changed: 0, extras: [], extraBytes: 0, unpushed: false };
+
+test.each([
+  ["a clean pushed one", {}, "drop", "everything is pushed"],
+  ["commits on a local branch survive the folder", { unpushed: true }, "drop", "commits stay in the branch"],
+  ["commits without a branch", { unpushed: true, branch: "" }, "save", "commits without a branch"],
+  ["changed files", { changed: 2 }, "save", "files that are not in git"],
+  ["a file git ignores that nothing rebuilds", { extras: [".env"], extraBytes: 10 }, "save", "files that are not in git"],
+  ["a folder that is gone", { gone: true }, "drop", "folder is gone already"],
+  ["locked", { locked: true }, "keep", "locked"],
+  ["a service runs from it", { used: "a process", changed: 1 }, "keep", "in use"],
+  ["touched yesterday", { quietH: 20 }, "keep", "still in work"],
+  ["a clone inside", { inner: "/h/w/x" }, "keep", "another repository inside"],
+  ["a submodule with own work", { submodules: "lib" }, "keep", "unsaved work in a submodule"],
+  ["too much outside git", { changed: 1, extraBytes: 1e9 }, "keep", "large files outside git"],
+  ["unreadable", { error: "x" }, "keep", "git cannot read it"],
+] as [string, Partial<Row>, string, string][])("%s", (_, over, act, why) => expect(decide({ ...row, ...over })).toEqual({ act, why }));
+
+test("a kept one is looked at again later", () => {
+  expect([lookAgain("in use", 0), lookAgain("locked", 0)]).toEqual([day, 3 * day]);
+  expect(waiting({ a: { until: 5, why: "" }, b: { until: 9, why: "" } }, 6)).toEqual({ b: { until: 9, why: "" } });
+});
+
+const work = (name: string, more: Partial<Work> = {}): Work => ({ ref: `refs/archive/worktrees/1-${name}-abc`, commit: `c-${name}`, common: "/h/p/.git",
+  folder: "/h/p", remote: true, path: `/w/${name}`, branch: name, ...more });
+const judged = (one: Work, verdict: Judged["verdict"], secrets = false): Judged => ({ ref: one.ref, verdict, title: `T ${one.branch}`, purpose: "p", done: "d", missing: "m", secrets });
+
+test("one chat reads the works of one repository, at most six", () => {
+  const queue = [work("a"), work("x", { common: "/h/q/.git" }), ...["b", "c", "d", "e", "f", "g"].map(name => work(name))];
+  expect(nextBatch(queue).map(one => one.branch)).toEqual(["a", "b", "c", "d", "e", "f"]);
+  expect(nextBatch([])).toEqual([]);
+  expect(question([work("a")])).toContain("commit c-a, branch a, folder was /w/a");
+});
+
+test("useful and unclear work is told, useless only noted, an unread one is asked again and then told as unclear", () => {
+  const [a, b, c, d] = [work("a"), work("b"), work("c"), work("d", { tries: 1 })];
+  const said = sort([a, b, c, d], [judged(a, "useful"), judged(b, "useless")]);
+  expect(said.tell.map(one => [one.work.branch, one.said.verdict])).toEqual([["a", "useful"], ["d", "unclear"]]);
+  expect(said.useless).toEqual([{ ref: b.ref, proof: "d" }]);
+  expect(said.again).toEqual([{ ...c, tries: 1 }]);
+});
+
+test("the item says where the work is, and that a secret kept it from GitHub", () => {
+  const text = itemText([{ work: work("a"), said: judged(work("a"), "useful"), pushed: true }, { work: work("B_1"), said: judged(work("B_1"), "unclear", true), pushed: false }]);
+  expect(text).toContain("branch leftover/1-a-abc on origin");
+  expect(text).toContain("only on server-100, /h/p, commit c-B_1; not pushed, look for secrets first");
+  expect(slug(work("B_1"))).toBe("1-b-1-abc");
+});
+
+// One real path: git and the tool in a folder of its own, herder and the model are stand-ins.
+function world() {
+  const home = mkdtempSync(join(tmpdir(), "worktree-sweep-")), repo = join(home, "code", "app"), at = (name: string) => join(home, "w", name);
+  const env = { ...process.env, HOME: home, GIT_CONFIG_GLOBAL: join(home, ".gitconfig"), GIT_CONFIG_NOSYSTEM: "1" };
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  writeFileSync(join(home, ".gitconfig"), "[user]\nname=t\nemail=t@t\n[init]\ndefaultBranch=main\n");
+  execFileSync("git", ["init", "-q", "--bare", join(home, "origin.git")], { env });
+  mkdirSync(repo, { recursive: true });
+  git(repo, "init", "-q");
+  writeFileSync(join(repo, "a.txt"), "one\n");
+  writeFileSync(join(repo, "gone.txt"), "x\n");
+  writeFileSync(join(repo, ".gitignore"), ".env\nnode_modules\n");
+  git(repo, "add", "-A"); git(repo, "commit", "-qm", "first");
+  git(repo, "remote", "add", "origin", join(home, "origin.git"));
+  git(repo, "push", "-qu", "origin", "main"); git(repo, "remote", "set-head", "origin", "main");
+  const add = (name: string) => { git(repo, "worktree", "add", "-q", "-b", name, at(name)); return at(name); };
+  const age = (path: string) => execFileSync("bash", ["-c", 'find "$1" "$2" -exec touch -h -d "10 days ago" {} +', "age", path, join(repo, ".git", "worktrees")], { env });
+  const saved = new Map<string, any>(), items: any[] = [], asked: string[] = [];
+  let answer = (text: string): unknown => ({ works: [...text.matchAll(/ref (\S+):/g)].map(found => ({ ...judged(work("x"), "useful"), ref: found[1] })) });
+  vi.stubGlobal("state", { get: async (key: string) => structuredClone(saved.get(key) ?? null), set: async (key: string, value: any) => void saved.set(key, structuredClone(value)) });
+  vi.stubGlobal("now", async () => Date.now());
+  vi.stubGlobal("report", async () => null);
+  vi.stubGlobal("retry", async (_: number, act: any) => act(1));
+  vi.stubGlobal("herder", async (_: string, args: any) => void items.push(args));
+  vi.stubGlobal("ask", async (text: string) => { asked.push(text); return answer(text); });
+  vi.stubGlobal("exec", async ({ argv, stdin }: any) => {
+    const script = argv[2].replace("export HOME=~\n", "").replace("/usr/bin/python3", "python3");
+    // Units, containers and pods of the machine that runs the test are not part of it.
+    const quietTool = argv[4].replace("/usr/bin/docker", "/none").replace("/usr/local/bin/kubectl", "/none");
+    const r = spawnSync(argv[0], ["-c", script, argv[3], quietTool, argv[5]], { env, input: stdin, encoding: "utf8" });
+    return { exitCode: r.status, stdout: r.stdout, stderr: r.stderr, timedOut: false, truncated: false };
+  });
+  return { home, repo, at, git, add, age, saved, items, asked, say: (next: typeof answer) => { answer = next; }, end: () => rmSync(home, { recursive: true, force: true }) };
+}
+
+test("what is only in the folder goes into git, then the folder goes, and unfinished work reaches the coordinator", { timeout: 60000 }, async () => {
+  const w = world();
+  try {
+    const dirty = w.add("dirty");
+    writeFileSync(join(dirty, "a.txt"), "two\n"); writeFileSync(join(dirty, "new file.txt"), "new\n"); writeFileSync(join(dirty, ".env"), "KEY=1\n");
+    rmSync(join(dirty, "gone.txt"));
+    mkdirSync(join(dirty, "node_modules")); writeFileSync(join(dirty, "node_modules", "x.js"), "x");
+    const clean = w.add("clean"), local = w.add("local"), linked = w.add("linked"), locked = w.add("locked"), nested = w.add("nested");
+    writeFileSync(join(local, "b.txt"), "b\n"); w.git(local, "add", "-A"); w.git(local, "commit", "-qm", "work");
+    const head = w.git(local, "rev-parse", "HEAD");
+    const gone = w.add("gone"); rmSync(gone, { recursive: true });
+    mkdirSync(join(nested, "clone")); w.git(join(nested, "clone"), "init", "-q");
+    symlinkSync(linked, join(w.home, "service")); w.git(w.repo, "worktree", "lock", locked);
+    w.age(join(w.home, "w"));
+    const fresh = w.add("fresh");
+
+    const plan = (await main({ preview: true }) as any).plan;
+    expect(plan[dirty]).toBe("save: files that are not in git");
+    expect(existsSync(dirty)).toBe(true);
+    expect([...w.saved, ...w.items]).toEqual([]);
+
+    const said = await main() as any;
+    expect(said.stays).toEqual({ [linked]: "in use", [locked]: "locked", [nested]: "another repository inside" });
+    expect(said.removed.sort()).toEqual([clean, dirty, gone, local].sort());
+    expect([dirty, clean, local].map(existsSync)).toEqual([false, false, false]);
+    expect([fresh, linked, locked, nested].map(existsSync)).toEqual([true, true, true, true]);
+
+    // Everything comes back the way the header says, the file git ignores included.
+    const ref = said.saved[dirty];
+    w.git(w.repo, "worktree", "add", dirty, "dirty"); w.git(dirty, "restore", `--source=${ref}`, "--worktree", ".");
+    expect(["a.txt", "new file.txt", ".env"].map(name => readFileSync(join(dirty, name), "utf8"))).toEqual(["two\n", "new\n", "KEY=1\n"]);
+    expect(existsSync(join(dirty, "gone.txt"))).toBe(false);
+    expect(w.git(w.repo, "ls-tree", "-r", "--name-only", ref)).not.toContain("node_modules");
+    expect(w.git(w.repo, "rev-parse", "local")).toBe(head);
+
+    // Luna read both works; the pushed branches never carry the ignored file.
+    expect(w.asked).toHaveLength(1);
+    expect(w.items).toMatchObject([{ topic: "app", state: "open", needsOwner: true, text: expect.stringContaining("on origin") }]);
+    const branches = w.git(join(w.home, "origin.git"), "for-each-ref", "--format=%(refname:short)", "refs/heads/leftover").split("\n");
+    expect(branches).toHaveLength(2);
+    for (const name of branches) expect(w.git(join(w.home, "origin.git"), "ls-tree", "-r", "--name-only", name)).not.toContain(".env");
+    expect(w.saved.get("works")).toEqual([]);
+  } finally { w.end(); }
+});
+
+test("work that main has already is not read again, and a silent model loses nothing", { timeout: 60000 }, async () => {
+  const w = world();
+  try {
+    const landed = w.add("landed");
+    writeFileSync(join(landed, "c.txt"), "c\n"); w.git(landed, "add", "-A"); w.git(landed, "commit", "-qm", "c");
+    writeFileSync(join(w.repo, "c.txt"), "c\n"); w.git(w.repo, "add", "-A"); w.git(w.repo, "commit", "-qm", "squashed"); w.git(w.repo, "push", "-q");
+    w.age(join(w.home, "w"));
+    await main();
+    expect([existsSync(landed), w.asked.length]).toEqual([false, 0]);
+
+    const lost = w.add("lost");
+    writeFileSync(join(lost, "d.txt"), "d\n"); w.age(join(w.home, "w"));
+    w.say(() => { throw Error("no limits"); });
+    await main();
+    expect([existsSync(lost), w.items.length, w.saved.get("works").length]).toEqual([false, 0, 1]);
+    await main();
+    expect(w.items).toHaveLength(1);
+    expect(w.items[0].text).toContain("only on server-100");
+  } finally { w.end(); }
+});

@@ -52,6 +52,7 @@ const titles: Record<string,string> = {
   'dots-hourly':'Ежечасная проверка Dots', 'dots-lead':'Координация Dots',
   'autopilot-discovery':'Поиск задач для автопилота', 'ci-repair':'Исправление ошибок сборки',
   'daily-check':'Ежедневная проверка', 'nightly-live-path':'Ночная проверка сервиса',
+  'worktree-sweep':'Уборка брошенных рабочих копий',
 };
 export const processTitle = (name:string) => Object.hasOwn(titles,name) ? titles[name] :
   /^acceptance-/.test(name) ? 'Проверка запуска' : name.replace(/[-_.][a-f\d]{8,}$/i,'').replace(/[-_.]+/g,' ') || 'Без названия';
