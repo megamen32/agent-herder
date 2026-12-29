@@ -63,17 +63,17 @@ try {
     const tail=await cached(21),eventFullReads=fullReads-fullBeforeEvent;
     holdFull=true;
     await historyPage.reload();await message(21).waitFor();
-    await historyPage.locator('.history-loading-banner').waitFor();await entered;
+    await historyPage.locator('.message-column[aria-busy="true"]').waitFor();await entered;
     const reopened={old:await message(1).count(),newest:await message(21).count()};
     assert.ok(heldReads>0);
-    releaseHistory();await historyPage.locator('.history-loading-banner').waitFor({state:'hidden'});
+    releaseHistory();await historyPage.locator('.message-column[aria-busy="true"]').waitFor({state:'hidden'});
     const failed=await warning.count();
     const fullBeforeQuick=fullReads;newest=22;await historyPage.evaluate(()=>window.emitHistoryFixture());await message(22).waitFor();
     const afterQuick=await cached(22),quickWarning=await warning.count(),quickFullReads=fullReads-fullBeforeQuick;
     holdFull=false;
     const retryFull=historyPage.waitForResponse(res=>new URL(res.url()).pathname.endsWith('/details')&&new URL(res.url()).searchParams.get('quick')!=='1',{timeout:10000});
     await Promise.all([historyPage.locator('.session-row').filter({hasText:'History cache fixture'}).click(),retryFull]);
-    await message(1).waitFor();await historyPage.locator('.history-loading-banner').waitFor({state:'hidden'});
+    await message(1).waitFor();await historyPage.locator('.message-column[aria-busy="true"]').waitFor({state:'hidden'});
     const recovered=await warning.count();
     const expectIds=n=>Array.from({length:n},(_,i)=>'history-'+(i+1));
     assert.deepEqual({initial,tail,eventFullReads,reopened,failed,afterQuick,quickWarning,quickFullReads,recovered,writes},{initial:expectIds(20),tail:expectIds(21),eventFullReads:0,reopened:{old:1,newest:1},failed:1,afterQuick:expectIds(22),quickWarning:1,quickFullReads:0,recovered:0,writes:[]});
@@ -85,7 +85,7 @@ try {
     await Promise.all([historyPage.locator('.session-row').filter({hasText:'History cache fixture'}).click(),latestServer]);
     await historyPage.waitForFunction(()=>window.fixtureCacheHeld>0);
     const latestBeforeRelease=await message(23).waitFor({timeout:3000}).then(()=>true,()=>false),fullBeforeRelease=await fullServer;
-    await historyPage.evaluate(()=>window.fixtureReleaseCache());await message(23).waitFor();await historyPage.locator('.history-loading-banner').waitFor({state:'hidden'});
+    await historyPage.evaluate(()=>window.fixtureReleaseCache());await message(23).waitFor();await historyPage.locator('.message-column[aria-busy="true"]').waitFor({state:'hidden'});
     const finalCache=await cached(23);
     assert.deepEqual({latestBeforeRelease,fullBeforeRelease,finalCache,writes},{latestBeforeRelease:true,fullBeforeRelease:true,finalCache:expectIds(23),writes:[]},'server latest and full are independent of a held cache; late optional cache cannot overwrite the full result');
     console.log('local history cache fixture: slow IDB does not hold latest or full server reads; no late short write');
@@ -154,7 +154,7 @@ try {
     await header.getByRole('heading',{name:'MiniMax fixture'}).waitFor();
     await header.getByRole('region',{name:'Рабочая машина'}).getByRole('button',{name:'Развернуть рабочую машину',exact:true}).click();
     await header.getByRole('textbox',{name:'Рабочий каталог',exact:true}).waitFor();
-    await miniPage.getByRole('button',{name:'Панель сессии',exact:true}).click();
+    await miniPage.getByRole('button',{name:'Панель чата',exact:true}).click();
     const inspector=miniPage.getByRole('complementary',{name:'Сводка сессии'});
     await inspector.waitFor();
     await inspector.getByText('Разрешения и диагностика',{exact:true}).click();
@@ -420,7 +420,7 @@ try {
     });
     await scopedPage.goto(origin+'/#/session/'+encodeURIComponent(targetKey(a)));
     await scopedPage.getByText('Scope A',{exact:true}).first().waitFor();
-    await scopedPage.getByRole('button',{name:'Панель сессии'}).click();
+    await scopedPage.getByRole('button',{name:'Панель чата'}).click();
     await scopedPage.locator('.inspector-pane summary').filter({hasText:'Управление и автопилот'}).click();
     const toggle=scopedPage.getByRole('switch',{name:'Автопилот для текущей сессии'});
     await toggle.waitFor();
@@ -431,7 +431,7 @@ try {
     await scopedPage.evaluate(hash=>{location.hash=hash;},'/session/'+encodeURIComponent(targetKey(b)));
     await scopedPage.waitForFunction(()=>document.querySelector('.chat-pane')?.textContent?.includes('Scope B'));
     const panel=scopedPage.locator('.inspector-pane');
-    if(!await panel.isVisible())await scopedPage.getByRole('button',{name:'Панель сессии'}).click();
+    if(!await panel.isVisible())await scopedPage.getByRole('button',{name:'Панель чата'}).click();
     const section=panel.locator('details.inspector-section').filter({hasText:'Управление и автопилот'});
     if(!(await section.getAttribute('open')!==null))await section.locator('summary').click();
     await toggle.waitFor();
@@ -453,7 +453,7 @@ try {
       await scopedPage.evaluate(hash=>{location.hash=hash;},'/session/'+encodeURIComponent(targetKey(session)));
       await response;
       await scopedPage.waitForFunction(({title,id})=>{const pane=document.querySelector('.chat-pane');return pane?.textContent?.includes(title)&&pane.dataset.detailsVerified==='true'&&pane.dataset.nativeSessionId===id;},{title:session.title,id:session.id});
-      if(!await panel.isVisible())await scopedPage.getByRole('button',{name:'Панель сессии'}).click();
+      if(!await panel.isVisible())await scopedPage.getByRole('button',{name:'Панель чата'}).click();
       if(await section.getAttribute('open')===null)await section.locator('summary').click();
       await toggle.waitFor();
       await scopedPage.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
@@ -492,7 +492,7 @@ try {
         return route.fulfill({json:{sessions:[],total:0,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
       });
       await page.goto(origin+'/#/session/'+encodeURIComponent(key));
-      const button = page.getByRole('button',{name:'Панель сессии'});
+      const button = page.getByRole('button',{name:'Панель чата'});
       const panel = page.getByRole('complementary',{name:'Сводка сессии'});
       await button.waitFor({timeout:8000});
       assert.equal(await panel.count(),0,'opening a direct session never auto-opens the inspector');
@@ -589,7 +589,7 @@ try {
       return route.fulfill({json:{sessions:[session],total:1,applied:{},hosts:[],machines:[],jobs:[],items:[],messages:[],projects:[],choices:[],requests:[],overview:[],adapters:[]}});
     });
     await page.goto(origin+'/#/session/'+encodeURIComponent(key));
-    await page.getByRole('button',{name:'Панель сессии'}).click();
+    await page.getByRole('button',{name:'Панель чата'}).click();
     const labels=page.locator('.session-metadata');
     await labels.waitFor({timeout:8000});
     await readStarted;

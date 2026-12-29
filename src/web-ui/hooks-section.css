@@ -108,12 +108,3 @@
   background: none;
 }
 .herder-settings-page .rows > .row-top + .row-top { border-top: 1px solid var(--border); }
-.herder-settings-page .rows .row-top:has(> [role=switch]) {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 12px;
-}
-.herder-settings-page .rows [role=switch][aria-checked=true] {
-  background: var(--accent-soft);
-  color: var(--text);
-}

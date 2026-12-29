@@ -188,18 +188,18 @@ mod tests{
         create_dir_with(&dir,|path|atomic(path,&original)).unwrap();
         let guard=lock(&dir).unwrap();guard.lock().unwrap();
         let impossible=||->io::Result<PathBuf>{panic!("recovery must not spawn without the exact fresh owner")};
-        assert_eq!(reconcile_with(&dir,&guard,Some(&launch),None,impossible).unwrap(),original);
+        assert_eq!(reconcile_with(|_|None,&dir,&guard,Some(&launch),None,impossible).unwrap(),original);
         let registry=registry::Registry::new(Arc::new(||{}));
         for candidate in [None,Some(&foreign)]{
             atomic(&dir.join("session"),&original).unwrap();
-            let row=reconcile_with(&dir,&guard,candidate,Some(&registry),impossible).unwrap();
+            let row=reconcile_with(|_|None,&dir,&guard,candidate,Some(&registry),impossible).unwrap();
             assert_eq!(row["info"]["status"],"unknown");
             assert_eq!(row["messages"][0]["unknown"],true);
             assert_eq!(row["turn"],turn);
         }
         let mut missing=original.clone();missing["process"]=Value::Null;
         atomic(&dir.join("session"),&missing).unwrap();
-        let row=reconcile_with(&dir,&guard,Some(&launch),Some(&registry),impossible).unwrap();
+        let row=reconcile_with(|_|None,&dir,&guard,Some(&launch),Some(&registry),impossible).unwrap();
         assert_eq!(row["info"]["status"],"unknown");
         assert_eq!(row["messages"][0]["unknown"],true);
     }
@@ -237,7 +237,7 @@ os.execv({},[{},"--exact","adapters::claude::worker::owned_spawn_fixture_child",
         fs::set_permissions(&wrapper,fs::Permissions::from_mode(0o700)).unwrap();
         let registry=registry::Registry::new(Arc::new(||{}));
         let guard=lock(&dir).unwrap();guard.lock().unwrap();
-        let row=reconcile_with(&dir,&guard,Some(&launch),Some(&registry),||Ok(wrapper)).unwrap();
+        let row=reconcile_with(|_|None,&dir,&guard,Some(&launch),Some(&registry),||Ok(wrapper)).unwrap();
         assert_eq!(row["resumed"],true);
         assert_eq!(row["turn"],turn);
         assert_eq!(row["messages"],original["messages"]);
@@ -268,7 +268,7 @@ os.execv({},[{},"--exact","adapters::claude::worker::owned_spawn_fixture_child",
         // A retained old registry entry cannot be reused even if a stale row
         // happens to be observed again. No second process is spawned.
         atomic(&dir.join("session"),&original).unwrap();
-        let row=reconcile_with(&dir,&guard,Some(&launch),Some(&registry),
+        let row=reconcile_with(|_|None,&dir,&guard,Some(&launch),Some(&registry),
             ||->io::Result<PathBuf>{panic!("old registry must not replay")}).unwrap();
         assert_eq!(row["info"]["status"],"unknown");
     }

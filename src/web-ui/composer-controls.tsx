@@ -82,6 +82,11 @@ export function queueProcessingCanResume(state: QueueProcessingState | undefined
     && state.pendingCount > 0);
 }
 
+/** The panel appears only when it has something to say or to offer: waiting messages, an answer to a click, an open command. */
+export function queueProcessingVisible(input: { pendingCount?: number; message?: string; unresolved: boolean }): boolean {
+  return input.unresolved || Boolean(input.message) || (input.pendingCount ?? 0) > 0;
+}
+
 export function queueProcessingIntentCanClearOnReadback(
   intent: QueueProcessingIntent | undefined,
   state: QueueProcessingState,
@@ -310,6 +315,7 @@ export function QueueProcessingControl({
 
   const unresolved = Boolean(intent);
   const ready = queueProcessingCanResume(state, target, unresolved);
+  if (!queueProcessingVisible({ pendingCount: state?.pendingCount, message, unresolved })) return null;
   return <section className="queue-processing-control" aria-label="Обработка очереди этой сессии">
     <div className="queue-processing-copy">
       <strong>Обработка очереди</strong>

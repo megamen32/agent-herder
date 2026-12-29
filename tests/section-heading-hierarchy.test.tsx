@@ -20,7 +20,7 @@ describe("heading hierarchy for BezHarness admin sections", () => {
     const jobs = shell.slice(shell.indexOf("function JobsView"));
     const schedule = renderToStaticMarkup(<ScheduledTasksPanel />);
     expect(jobs).not.toContain("<h2>");
-    expect(jobs).toMatch(/<section[^>]*aria-labelledby="background-jobs-title"[\s\S]*<h3 id="background-jobs-title">Идёт сейчас<\/h3>/);
+    expect(jobs).toMatch(/<section[^>]*aria-labelledby="background-jobs-title"[\s\S]*<h3 id="background-jobs-title"[^>]*>Идёт сейчас<\/h3>/);
     expect(schedule).toMatch(/<section[^>]*aria-labelledby="[^"]+"[\s\S]*<h3[^>]*>Запустится само<\/h3>/);
   });
   it("keeps one localized Workflows title in the shell", () => {

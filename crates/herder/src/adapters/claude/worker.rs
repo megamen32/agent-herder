@@ -17,18 +17,9 @@ mod recovery;
 use recovery::{mark_unknown, reconcile, snapshot};
 use super::owner_ipc::SpawnFailure;
 pub(in crate::adapters) use turn::cached_plan;
-
 type ResumeError = fn(&Value) -> Option<&'static str>;
 #[derive(Clone, Copy)]
-pub(super) struct Driver {
-    pub harness: &'static str,
-    pub home: &'static str,
-    pub default_model: &'static str,
-    pub punctuation: &'static [u8],
-    pub resume_error: ResumeError,
-    pub questions: bool,
-    pub run: fn(&Path, &str, Option<super::owner_ipc::ChildChannel>) -> io::Result<()>,
-}
+pub(super) struct Driver { pub harness:&'static str, pub home:&'static str, pub default_model:&'static str, pub punctuation:&'static [u8], pub resume_error:ResumeError, pub run:fn(&Path,&str,Option<super::owner_ipc::ChildChannel>)->io::Result<()> }
 
 const MODE: &str = "CLAUDE_WORKER_PERMISSION_MODE";
 const TASK: &str = "HERDER_CLAUDE_TURN";
@@ -75,17 +66,15 @@ fn create_dir_with(dir: &Path, write: impl FnOnce(&Path) -> io::Result<()>) -> i
 }
 
 pub(super) fn serve() -> io::Result<()> {
-    let mode = env::var(MODE).map_err(|_| io::ErrorKind::InvalidInput)?;
-    if !matches!(mode.as_str(), "dontAsk" | "acceptEdits") { return Err(io::ErrorKind::InvalidInput.into()); }
-    serve_driver(Driver { harness: "claude", home: "CLAUDE_CONFIG_DIR", default_model: "sonnet", punctuation: b"._-:", resume_error: |_| None, questions: true, run: turn::run }, &mode)
+    let mode=env::var(MODE).map_err(|_|io::ErrorKind::InvalidInput)?;
+    if !matches!(mode.as_str(),"dontAsk"|"acceptEdits"){return Err(io::ErrorKind::InvalidInput.into());}
+    serve_driver(Driver{harness:"claude",home:"CLAUDE_CONFIG_DIR",default_model:"sonnet",punctuation:b"._-:",resume_error: |_|None,run:turn::run},&mode)
 }
-
-pub(super) fn serve_driver(driver: Driver, mode: &str) -> io::Result<()> {
-    let root = env::var_os(driver.home).map(PathBuf::from).filter(|p| p.is_absolute() && p.is_dir()).ok_or(io::ErrorKind::InvalidInput)?.join("herder-workers");
-    let metadata=driver.questions.then(|| env::var(super::owner_binding::OWNER_BINDING_ENV).ok()).flatten();
-    let launch_args=env::args().skip(1).collect::<Vec<_>>();
-    let owner=super::owner_binding::OwnerLaunchBinding::from_launch(metadata.as_deref(),&launch_args).ok().flatten();
-    serve_bound(&driver, root, mode, owner, io::stdout().lock())
+pub(super) fn serve_driver(driver:Driver,mode:&str)->io::Result<()> {
+    let root=env::var_os(driver.home).map(PathBuf::from).filter(|p|p.is_absolute()&&p.is_dir()).ok_or(io::ErrorKind::InvalidInput)?.join("herder-workers");
+    let metadata=env::var(super::owner_binding::OWNER_BINDING_ENV).ok(); let args=env::args().skip(1).collect::<Vec<_>>();
+    let owner=super::owner_binding::OwnerLaunchBinding::from_launch(metadata.as_deref(),&args).ok().flatten();
+    serve_bound(&driver,root,mode,owner,io::stdout().lock())
 }
 
 fn serve_bound(driver:&Driver,root:PathBuf,mode:&str,question_owner:Option<super::owner_binding::OwnerLaunchBinding>,output:impl Write)->io::Result<()>{
@@ -93,7 +82,7 @@ fn serve_bound(driver:&Driver,root:PathBuf,mode:&str,question_owner:Option<super
         if !valid_id(&id) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        return run_detached(driver, &root.join(&id), &id, mode, question_owner.as_ref());
+        return run_detached(driver,&root.join(&id), &id, mode, question_owner.as_ref());
     }
     fs::DirBuilder::new()
         .mode(0o700)
@@ -140,10 +129,10 @@ fn run_detached(driver:&Driver,dir:&Path,id:&str,mode:&str,question_owner:Option
         if !row["questionOwner"].is_null(){return Err(io::ErrorKind::PermissionDenied.into());}
         None
     };
-    (driver.run)(dir, mode, owner)
+    (driver.run)(dir,mode,owner)
 }
 
-fn invoke(driver:&Driver, root: &Path, call: &Call,question_owner:Option<&super::owner_binding::OwnerLaunchBinding>,registry:Option<&registry::Registry>) -> io::Result<Value> {
+fn invoke(driver:&Driver,root: &Path, call: &Call,question_owner:Option<&super::owner_binding::OwnerLaunchBinding>,registry:Option<&registry::Registry>) -> io::Result<Value> {
     let opts = call.params.options.as_ref().unwrap_or(&Value::Null);
     let id = call.params.id.as_deref().unwrap_or_default();
     match call.method() {
@@ -161,7 +150,7 @@ fn invoke(driver:&Driver, root: &Path, call: &Call,question_owner:Option<&super:
             }
             let id = uuid()?;
             let dir = root.join(&id);
-            let info = json!({"id":id,"harness":driver.harness,"hostId":env::var("HERDER_HOST_ID").unwrap_or_else(|_|"local".into()),"title":opts["name"],"cwd":opts["cwd"],"model":model,"status":"idle","needsPermission":false,"lastActivity":now()});
+            let info = json!({"id":id,"harness":"claude","hostId":env::var("HERDER_HOST_ID").unwrap_or_else(|_|"local".into()),"title":opts["name"],"cwd":opts["cwd"],"model":model,"status":"idle","needsPermission":false,"lastActivity":now()});
             create_dir_with(&dir, |path| {
                 atomic(path, &json!({"info":info,"messages":[]}))
             })?;
@@ -215,7 +204,7 @@ fn invoke(driver:&Driver, root: &Path, call: &Call,question_owner:Option<&super:
             )?;
             Ok(json!({"ok":true}))
         }
-        "sendMessage" => send_with(driver, &dir, id, opts, env::current_exe,question_owner,registry),
+        "sendMessage" => send_with(driver,&dir, id, opts, env::current_exe,question_owner,registry),
         _ => Ok(json!({"ok":false,"error":"No running turn"})),
     }
 }
@@ -236,7 +225,7 @@ fn send_with(
     } else {
         read(dir)?
     };
-    let receipt = |mid: &Value| json!({"ok":true,"admitted":true,"nativeInputMessageId":mid,"sessionId":id,"harness":driver.harness});
+    let receipt = |mid: &Value| json!({"ok":true,"admitted":true,"nativeInputMessageId":mid,"sessionId":id,"harness":"claude"});
     if opts["inputId"].is_string()
         && let Some(previous) = row["messages"]
             .as_array()
@@ -419,7 +408,7 @@ fn owned_spawn_fixture_child() {
     let raw=env::var(super::owner_binding::OWNER_BINDING_ENV).unwrap();
     let args=["--harness","claude","--node","fixture-host","--instance","fixture-instance"].map(str::to_owned);
     let binding=super::owner_binding::OwnerLaunchBinding::from_launch(Some(&raw),&args).unwrap().unwrap();
-    run_detached(&Driver { harness:"claude", home:"CLAUDE_CONFIG_DIR", default_model:"sonnet", punctuation:b"._-:", resume_error: |_| None, questions: true, run: turn::run },Path::new(&dir),&id,"dontAsk",Some(&binding)).unwrap();
+    run_detached(&Driver{harness:"claude",home:"CLAUDE_CONFIG_DIR",default_model:"sonnet",punctuation:b"._-:",resume_error: |_|None,run:turn::run},Path::new(&dir),&id,"dontAsk",Some(&binding)).unwrap();
 }
 
 #[cfg(target_os = "linux")]
@@ -506,7 +495,7 @@ fn owned_ahap_fixture_child(){
     let args=["--harness","claude","--node","fixture-host","--instance","fixture-instance"].map(str::to_owned);
     let binding=super::owner_binding::OwnerLaunchBinding::from_launch(Some(&raw),&args).unwrap().unwrap();
     if env::var_os(TASK).is_some(){
-        serve_bound(&Driver { harness:"claude", home:"CLAUDE_CONFIG_DIR", default_model:"sonnet", punctuation:b"._-:", resume_error: |_| None, questions: true, run: turn::run },PathBuf::from(root).join("herder-workers"),"dontAsk",Some(binding),io::sink()).unwrap();
+        serve_bound(&Driver{harness:"claude",home:"CLAUDE_CONFIG_DIR",default_model:"sonnet",punctuation:b"._-:",resume_error: |_|None,run:turn::run},PathBuf::from(root).join("herder-workers"),"dontAsk",Some(binding),io::sink()).unwrap();
     }else{
         // Fixture wrapper transfers protocol stdout to FD 3; libtest writes
         // human progress to stderr, never to the actual AHAP frame stream.
@@ -514,7 +503,7 @@ fn owned_ahap_fixture_child(){
         let flags=unsafe{libc::fcntl(3,libc::F_GETFD)};
         assert!(flags>=0&&unsafe{libc::fcntl(3,libc::F_SETFD,flags|libc::FD_CLOEXEC)}>=0);
         let output=unsafe{File::from_raw_fd(3)};
-        let _=serve_bound(&Driver { harness:"claude", home:"CLAUDE_CONFIG_DIR", default_model:"sonnet", punctuation:b"._-:", resume_error: |_| None, questions: true, run: turn::run },PathBuf::from(root).join("herder-workers"),"dontAsk",Some(binding),output);
+        let _=serve_bound(&Driver{harness:"claude",home:"CLAUDE_CONFIG_DIR",default_model:"sonnet",punctuation:b"._-:",resume_error: |_|None,run:turn::run},PathBuf::from(root).join("herder-workers"),"dontAsk",Some(binding),output);
     }
 }
 

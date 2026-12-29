@@ -246,6 +246,7 @@ export const statusLabel = (status: string) => {
     case "stopped":
     case "completed": return "Остановлена";
     case "archived": return "В архиве";
+    case "unknown": return "Статус не подтверждён";
     default: return status;
   }
 };
