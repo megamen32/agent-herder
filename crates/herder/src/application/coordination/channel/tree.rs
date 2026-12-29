@@ -9,7 +9,7 @@ use super::goal::GoalState;
 use super::model::Channel;
 use super::plan::Gain;
 use super::task::{Task, task_key};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Nothing below a branch changed for so long: somebody has to look at it.
 pub const QUIET_MS: i64 = 24 * 60 * 60 * 1000;
@@ -86,6 +86,17 @@ pub fn parent_of<'a>(channel: &'a Channel, task: &Task) -> Option<&'a Task> {
     (!reaches(channel, parent, &task_key(&task.id))).then_some(parent)
 }
 
+/// The goal of another topic that a goal names as `parent` (`topic/id`). It
+/// only places the goal in the brief view of all topics; it holds nothing.
+pub fn above_topic(task: &Task) -> Option<(&str, &str)> {
+    if given(&task.level) != Some("goal") {
+        return None;
+    }
+    let (topic, id) = given(&task.parent)?.split_once('/')?;
+    let fine = super::decide::validate_topic(topic).is_ok() && !id.trim().is_empty();
+    fine.then_some((topic, id.trim()))
+}
+
 /// The items above it, the root first.
 pub fn path<'a>(channel: &'a Channel, task: &Task) -> Vec<&'a Task> {
     let mut up = Vec::new();
@@ -107,12 +118,25 @@ pub fn children<'a>(channel: &'a Channel, task: &Task) -> Vec<&'a Task> {
     channel.tasks.values().filter(under).collect()
 }
 
+/// The items right under each item, read once: a topic can hold thousands.
+pub fn index(channel: &Channel) -> BTreeMap<String, Vec<&Task>> {
+    let mut under: BTreeMap<String, Vec<&Task>> = BTreeMap::new();
+    for task in channel.tasks.values() {
+        if let Some(parent) = parent_of(channel, task) {
+            under.entry(task_key(&parent.id)).or_default().push(task);
+        }
+    }
+    under
+}
+
 /// Everything under it, at any depth.
 fn below<'a>(channel: &'a Channel, task: &Task) -> Vec<&'a Task> {
+    let under = index(channel);
+    let kids = |task: &Task| under.get(&task_key(&task.id)).cloned().unwrap_or_default();
     let mut all = Vec::new();
-    let mut next = children(channel, task);
+    let mut next = kids(task);
     while let Some(child) = next.pop() {
-        next.extend(children(channel, child));
+        next.extend(kids(child));
         all.push(child);
     }
     all
@@ -234,6 +258,7 @@ pub fn hint(channel: &Channel, task: &Task) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(id) = given(&task.parent) {
         match named(channel, id) {
+            None if above_topic(task).is_some() => {}
             None => parts.push(format!("parent {id}: no such item in this topic, so it serves nothing yet.")),
             Some(_) if parent_of(channel, task).is_none() => {
                 parts.push(format!("parent {id}: it is under this item itself, a circle, so neither serves the other."))

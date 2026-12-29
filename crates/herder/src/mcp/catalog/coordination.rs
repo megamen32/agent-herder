@@ -504,6 +504,12 @@ pub(super) struct GoalList {
     /// The calling workflow follows the PR checks itself, so the worker is
     /// asked to answer the PR address instead of waiting for CI.
     follows_checks: Option<bool>,
+    /// Branches of the plan tree only, as a tree: title, need, measure,
+    /// counts, last decision, question. Without topic it fits 8 KB and counts
+    /// what did not fit per topic.
+    brief: Option<bool>,
+    /// With topic: one item with its full text, path and direct children.
+    id: Option<String>,
     /// For the hand-out: which of these members of the mail is free, and the
     /// one letter for it. {topic, id, members, rooms?, prompt, folder}
     hand: Option<serde_json::Value>,
