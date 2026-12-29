@@ -171,13 +171,16 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     };
     let answer: any;
     let prompt = start.prompt;
-    try {
-      const all = parts(start.route);
+    // A GPT `cyber_policy` refusal: the item goes at once to the places that are not GPT (`start.away`),
+    // and herder keeps the mark, so no later start, repair or GPT account is asked again.
+    let refused = false;
+    const walk = async (route: any[]) => {
+      const all = parts(route);
       for (let n = 0; n < all.length && !answer; n++) {
         const part = all[n];
         if ("members" in part) {
           const said = await give(part.members, prompt);
-          if (said.gone) return { id: start.id, outcome: "gone" };
+          if (said.gone) return "gone";
           if (said.back) { prompt += `\n\nA member of the mail had this item before you: ${said.note}`; continue; }
           answer = said;
           // One repair goes to the same member by the same way, the next ones to the models after it.
@@ -198,13 +201,28 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
           if (answer.outcome === "done" && answer.pr) answer = await followChecks(answer, prompt, text => run(text, part.models));
         }
       }
+    };
+    try {
+      try {
+        if (await walk(start.route) === "gone") return { id: start.id, outcome: "gone" };
+      } catch (error) {
+        if (refused || !/cyber_policy/i.test(String(error))) throw error;
+        refused = true;
+        answer = undefined;
+        const said = String(error).slice(0, 600);
+        prompt += `\n\nA GPT model refused this item (cyber_policy); it is not asked on GPT again: ${said}`;
+        const away = start.away ?? [];
+        if (away.length && await walk(away) === "gone") return { id: start.id, outcome: "gone" };
+        if (!away.length) answer = { outcome: "refused", result: `GPT refused it (cyber_policy) and no model that is not GPT has a place; it waits: ${said}` };
+      }
       if (!answer) answer = { outcome: "not_done", result: prompt.slice(start.prompt.length).trim() };
     } catch (error) {
       // Herder proved that nothing was sent (the node stayed busy): the item is open for the next run.
       const busy = (error as any)?.unsent === true && (error as any)?.busy === true;
       answer = { outcome: busy ? "unsent" : "lost", result: String(error).slice(0, 600) };
     }
-    await call("goal_set", { ...item, answer: { outcome: answer.outcome, result: answer.result, again: Math.max(0, asked - 1) } });
+    const told = { outcome: answer.outcome, result: answer.result, again: Math.max(0, asked - 1), ...(refused ? { gptRefused: true } : {}) };
+    await call("goal_set", { ...item, answer: told });
     return { id: start.id, outcome: answer.outcome };
   };
   const list = await call("goal_list", { start: 100, followsChecks: true });

@@ -51,6 +51,9 @@ pub struct Start {
     pub me: String,
     pub prompt: String,
     pub route: Vec<Place>,
+    /// The places of the route that are not GPT: where the item goes at once when GPT
+    /// refuses it as `cyber_policy`.
+    pub away: Vec<Place>,
     pub folder: String,
 }
 
@@ -133,6 +136,15 @@ pub fn known_projects(store: &super::channel_store::ChannelStore, models: &Worke
     Ok(known)
 }
 
+/// Who may do the item. GPT refused it once: no GPT account is asked again,
+/// and without another model it waits.
+pub(super) fn names(models: &WorkerModels, topic: &str, task: &Task, size: Size) -> Vec<String> {
+    let mut names = worker_models::for_item(models, topic, size);
+    let gpt = |name: &String| models.places.get(name).is_some_and(|place| worker_models::gpt(models, place));
+    names.retain(|name| !task.without_gpt || !gpt(name));
+    names
+}
+
 /// Items to start now, at most `parallel` in work: what is good for the owner first, then the longest chain.
 /// An item without a size, a folder or a place to run is left alone.
 pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<String>, channel: &Channel, topic: &str, models: &WorkerModels, parallel: usize, now_ms: i64, run: &str, follows_checks: bool, common: &[Lesson], slots: &mut Slots) -> Vec<Start> {
@@ -158,7 +170,7 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
     let fitting = lessons::fitting(topic, channel, common);
     let start = |(_, task, planner): (&String, &Task, bool)| {
         if planner && planning { return None; }
-        let names = worker_models::for_item(models, topic, if planner { Size::L } else { task.size? });
+        let names = names(models, topic, task, if planner { Size::L } else { task.size? });
         let mut route = worker_models::project_route(models, topic, &names);
         if planner { route.retain(|place| place.members.is_empty()); }
         if route.is_empty() { return None; }
@@ -166,6 +178,7 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         let route = slots.fitting(route)?;
         slots.take(&route);
         planning |= planner;
+        let away = route.iter().filter(|place| !worker_models::gpt(models, place)).cloned().collect();
         Some(Start {
             planner,
             topic: topic.to_owned(),
@@ -173,6 +186,7 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
             me: format!("{HANDS}{run}"),
             prompt: if planner { planner::prompt(channel, topic, task, now_ms) } else { prompt(channel, topic, task, follows_checks, &lessons::advice(topic, task, &fitting)) },
             route,
+            away,
             folder,
         })
     };
@@ -213,6 +227,8 @@ pub enum Ended {
     NotDone,
     /// No answer came. The worker may still be at it, so nobody else is sent.
     Lost,
+    /// GPT refused it as `cyber_policy` and no other model had a place: it waits for one.
+    Refused,
     /// Herder proved that nothing was sent (the node stayed busy): no worker started.
     Unsent,
 }
@@ -225,6 +241,9 @@ pub struct Answer {
     /// How many times the worker was asked again in this run.
     #[serde(default)]
     pub again: u32,
+    /// A GPT model refused it as `cyber_policy`; the item keeps the mark.
+    #[serde(default, rename = "gptRefused")]
+    pub gpt_refused: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -249,6 +268,7 @@ pub fn change(task: &Task, answer: &Answer) -> Change {
         (Ended::NotDone, Some(size)) => Change { state: GoalState::Open, size: Some(size), assignee: None, note: format!("Not finished: {result}") },
         (Ended::NotDone, None) => back(format!("Not finished by the strongest models: {result}")),
         (Ended::Lost, _) => back(format!("The worker did not answer and may still be at it, check before starting it again: {result}")),
+        (Ended::Refused, _) => Change { state: GoalState::Open, size: None, assignee: None, note: format!("Waits for a model that is not GPT: {result}") },
         (Ended::Unsent, _) => Change { state: GoalState::Open, size: None, assignee: None, note: format!("Not started, the place stayed busy; the next run tries again: {result}") },
     }
 }
@@ -257,7 +277,7 @@ pub fn change(task: &Task, answer: &Answer) -> Change {
 pub fn tried(answer: &Answer, change: &Change) -> Try {
     match (answer.outcome, change.state) {
         (Ended::Done, _) => Try::Done,
-        (Ended::Lost | Ended::Unsent, _) => Try::Lost,
+        (Ended::Lost | Ended::Refused | Ended::Unsent, _) => Try::Lost,
         (Ended::NotDone, GoalState::Open) => Try::Raised,
         (Ended::NotDone, _) => Try::GaveUp,
     }
@@ -470,7 +490,7 @@ mod tests {
             ("S", Ended::Unsent, GoalState::Open, None, None, Try::Lost),
         ] {
             let channel = fold(&item("a", &format!(r#","size":"{size}""#)));
-            let answer = Answer { outcome, result: "why".into(), again: 0 };
+            let answer = Answer { outcome, result: "why".into(), again: 0, gpt_refused: false };
             let got = change(&channel.tasks["a"], &answer);
             assert_eq!(tried(&answer, &got), expected);
             assert_eq!((got.state, got.size, got.assignee.as_deref()), (state, next, assignee), "{size} {outcome:?}");

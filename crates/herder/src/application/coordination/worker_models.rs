@@ -208,6 +208,19 @@ pub fn tidy(models: WorkerModels) -> WorkerModels {
     WorkerModels { planner: models.planner, accounts: models.accounts, account_places: models.account_places.into_iter().map(|(account, places)| (one_line(&account), names(places))).collect(), account_parallel: models.account_parallel, archive_after_minutes: models.archive_after_minutes, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes) }
 }
 
+/// Whether a place runs on a GPT account: one that a `gpt/...` account names, also
+/// under the provider a project's own account gets (`account_model`), or members
+/// of the mail (ChatGPT Dots) that no account names.
+pub fn gpt(models: &WorkerModels, place: &Place) -> bool {
+    let is_gpt = |account: Option<&str>| account.map(|account| allowed::service(account).eq_ignore_ascii_case("gpt"));
+    if place.instance.is_empty() {
+        return place.members.iter().any(|member| is_gpt(allowed::account(models, member, None)).unwrap_or(true));
+    }
+    let model = place.model.as_deref();
+    let common = model.and_then(|model| common_model(&models.accounts, model));
+    [model, common.as_deref().or(model)].into_iter().any(|model| is_gpt(allowed::account(models, &place.instance, model)) == Some(true))
+}
+
 /// Where herder can start an item given to these models, in their order.
 pub fn route<'a>(models: &'a WorkerModels, names: &[String]) -> Vec<&'a Place> {
     names.iter().filter_map(|name| models.places.get(name)).collect()
@@ -220,6 +233,13 @@ fn account_model(accounts: &BTreeMap<String, BTreeMap<String, String>>, alias: O
         return format!("{provider}-herder-{alias}/{id}");
     }
     model.to_owned()
+}
+
+/// The model id before `account_model` gave it the provider of an account.
+fn common_model(accounts: &BTreeMap<String, BTreeMap<String, String>>, model: &str) -> Option<String> {
+    let (provider, id) = model.split_once('/')?;
+    let (common, alias) = provider.rsplit_once("-herder-")?;
+    accounts.get(alias)?.contains_key(common).then(|| format!("{common}/{id}"))
 }
 
 pub fn variants(models: &WorkerModels) -> impl Iterator<Item=(String, String)> + '_ {

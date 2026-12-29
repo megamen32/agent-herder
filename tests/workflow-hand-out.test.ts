@@ -98,16 +98,16 @@ test("without a PR the original answer passes straight through", async () => {
 });
 
 test("a planner's refusal is recorded without an immediate retry", async () => {
-  const { asked, sets } = await run(["direction"], [{ outcome: "not_done", result: "missing reading" }], undefined, [], {}, true);
+  const { asked, sets } = await run(["direction"], [{ outcome: "not_done", result: "missing reading" }], undefined, [], {}, { planner: true });
   expect(asked).toHaveLength(1);
   expect(sets[1].answer.outcome).toBe("not_done");
 });
 /** Runs the workflow on one topic; `answers` are what the models say, an Error is an ask that failed. */
-async function run(ids: string[], answers: Array<Record<string, string> | Error>, heldBy?: string, holders: any[] = [], statuses: Record<string, any> = {}, planner = false) {
+async function run(ids: string[], answers: Array<Record<string, string> | Error>, heldBy?: string, holders: any[] = [], statuses: Record<string, any> = {}, over: Record<string, unknown> = {}) {
   const sets: any[] = [];
   const asked: any[] = [];
   const lists: any[] = [];
-  const start = ids.map((id) => ({ id, planner, topic: "p", me: "herder-hands-1", prompt: `do ${id}`, route: [{ instance: "oc", model: "glm" }], folder: "/srv/p" }));
+  const start = ids.map((id) => ({ id, planner: false, topic: "p", me: "herder-hands-1", prompt: `do ${id}`, route: [{ instance: "oc", model: "glm" }], folder: "/srv/p", ...over }));
   vi.stubGlobal("retry", (_: number, fn: (attempt: number) => unknown) => fn(1));
   vi.stubGlobal("herder", async (tool: string, args: any) => {
     if (tool === "goal_list") { lists.push(args); return { start, held: holders }; }
@@ -178,6 +178,24 @@ test("an item is taken, tried twice in its folder and answered", async () => {
     { topic: "p", me: "herder-hands-1", id: "a", state: "active" },
     { topic: "p", me: "herder-hands-1", id: "a", answer: { outcome: "done", result: "PR 8", again: 1 } },
   ]);
+});
+
+test("a GPT cyber_policy refusal moves the item at once to the places that are not GPT", async () => {
+  const route = [{ instance: "oc", model: "openai/luna" }, { instance: "codex-maha", model: "luna" }, { instance: "oc", model: "zai/glm" }];
+  const away = [{ instance: "oc", model: "zai/glm" }];
+  const refusal = new Error(`Codex turn reported an error: {"class":"cyber_policy","message":"flagged"}`);
+  const { sets, asked } = await run(["a"], [refusal, { outcome: "done", result: "fixed" }], undefined, [], {}, { route, away });
+  expect(asked.map(a => a.route.map((p: any) => p.model))).toEqual([["openai/luna", "luna", "zai/glm"], ["zai/glm"]]);
+  expect(asked[1].prompt).toContain("cyber_policy");
+  expect(sets[1].answer).toEqual({ outcome: "done", result: "fixed", again: 1, gptRefused: true });
+});
+
+test("a refused item with no place but GPT waits and is not asked on GPT again", async () => {
+  const route = [{ instance: "oc", model: "openai/luna" }, { instance: "codex-maha", model: "luna" }];
+  const refusal = new Error("workflow ask failed: code cyber_policy");
+  const { sets, asked } = await run(["a"], [refusal, { outcome: "done", result: "must not be asked" }], undefined, [], {}, { route, away: [] });
+  expect(asked).toHaveLength(1);
+  expect(sets[1].answer).toMatchObject({ outcome: "refused", gptRefused: true, result: expect.stringContaining("cyber_policy") });
 });
 
 test("a worker that may still be running is not started again", async () => {

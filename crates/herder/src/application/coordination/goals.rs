@@ -176,7 +176,7 @@ fn task_json(channel: &Channel, topic: &str, task: &Task, now_ms: i64) -> Value 
 #[cfg(unix)]
 fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerModels, topic: &str, task: &Task, slots: &hand_out::Slots) -> Value {
     if let Some(size) = task.size.filter(|_| task.goal.state.open()) {
-        let names = worker_models::for_item(models, topic, size);
+        let names = hand_out::names(models, topic, task, size);
         let route = worker_models::project_route(models, topic, &names);
         value["route"] = json!(route);
         value["models"] = json!(names);
@@ -185,7 +185,9 @@ fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerMod
         if value["standing"] == "free" {
             let enabled = models.projects.get(topic).is_none_or(|p| p.hand_out);
             let exists = folder.is_some_and(|path| std::path::Path::new(path).is_dir());
-            if let Some(reason) = hand_out::reason(enabled, folder, exists, !route.is_empty()) {
+            if task.without_gpt && route.is_empty() && enabled {
+                value["notStarted"] = json!("GPT refused it (cyber_policy); it waits for a model that is not GPT.");
+            } else if let Some(reason) = hand_out::reason(enabled, folder, exists, !route.is_empty()) {
                 value["notStarted"] = json!(reason);
             } else if slots.fitting(route).is_none() {
                 value["notStarted"] = json!("All accounts on this route are at their parallel limit. Waiting for a slot.");
@@ -219,7 +221,8 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
     let change = hand_out::change(task, answer);
     let trial = task.trial.as_ref().map(|trial| lessons::end(trial, hand_out::tried(answer, &change), answer.again, now_ms));
     let goal = GoalLine { state: Some(change.state), note: Some(change.note), ..line.goal };
-    TaskLine { size: change.size, assignee: change.assignee, trial, goal, ..line }
+    let without_gpt = answer.gpt_refused.then_some(true).or(line.without_gpt);
+    TaskLine { size: change.size, assignee: change.assignee, trial, without_gpt, goal, ..line }
 }
 
 /// Shared items: what waits for the owner, then what nobody works on, then the
@@ -393,6 +396,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     gain: args.gain,
                     follow: args.follow,
                     trial: None,
+                    without_gpt: None,
                     goal: line,
                 };
                 let clock = Clock {
