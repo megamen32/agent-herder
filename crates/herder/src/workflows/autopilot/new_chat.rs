@@ -123,6 +123,9 @@ fn standing(start: &Start, run: &Run) -> Standing {
 /// words are spent, the correction opens a new chat instead.
 fn meant(verdict: Verdict, chat: Standing) -> Verdict {
     match verdict {
+        Verdict::NewChat(_) if !chat.portable => {
+            Verdict::Blocked("новый чат не может безопасно перенести вложения".into())
+        }
         Verdict::Continue(next) if chat.portable && chat.idle_turns > MAX_IDLE_TURNS => Verdict::NewChat(next),
         verdict => verdict,
     }
@@ -338,6 +341,7 @@ mod tests {
             ("the leader's word stands while the short words are not spent", Verdict::Continue(next()), chat(0, 0, true, 1), "continue"),
             ("one more correction to a chat that calls nothing", Verdict::Continue(next()), chat(0, 0, true, spent), "new_chat"),
             ("the files of the task stay behind", Verdict::Continue(next()), Standing { portable: false, ..chat(0, 0, true, spent) }, "continue"),
+            ("a leader new_chat with files is blocked", Verdict::NewChat(next()), Standing { portable: false, ..chat(0, 0, true, 0) }, "blocked"),
             ("the task is done", Verdict::Done, chat(0, 0, true, spent), "done"),
             ("a person is needed", Verdict::Blocked(next()), chat(0, 0, true, spent), "blocked"),
             ("nobody knows whether the chats call", Verdict::NewChat(next()), chat(MAX_MOVES, MAX_MOVES, false, 0), "blocked"),
