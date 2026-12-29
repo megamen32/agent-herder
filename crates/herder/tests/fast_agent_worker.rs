@@ -107,10 +107,12 @@ print('ok')
     let create = json!({"options":{"cwd":root,"name":"test","model":"responses.gpt-6.3-astra?reasoning=low"}});
     let a = rpc("createSession", create.clone())["id"].clone();
     let b = rpc("createSession", create.clone())["id"].clone();
+    assert_eq!(rpc("getSession", json!({"id":a}))["harness"], "fast-agent");
     let cut = rpc("createSession", create)["id"].clone();
     let send = |id: &Value, msg: &str| json!({"id":id,"options":{"inputId":&msg[..msg.len().min(8)],"message":msg}});
     let receipt = rpc("sendMessage", send(&a, "one"));
     assert_eq!(receipt["ok"], true);
+    assert_eq!(receipt["harness"], "fast-agent");
     assert_eq!(rpc("sendMessage", send(&b, "two"))["ok"], true);
     drop(rpc);
     let mut rpc = runner(root);

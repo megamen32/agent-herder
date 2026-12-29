@@ -187,7 +187,7 @@ fn invoke(driver:&Driver,root: &Path, call: &Call,question_owner:Option<&super::
             }
             let id = uuid()?;
             let dir = root.join(&id);
-            let info = json!({"id":id,"harness":"claude","hostId":env::var("HERDER_HOST_ID").unwrap_or_else(|_|"local".into()),"title":opts["name"],"cwd":opts["cwd"],"model":model,"status":"idle","needsPermission":false,"lastActivity":now()});
+            let info = json!({"id":id,"harness":driver.harness,"hostId":env::var("HERDER_HOST_ID").unwrap_or_else(|_|"local".into()),"title":opts["name"],"cwd":opts["cwd"],"model":model,"status":"idle","needsPermission":false,"lastActivity":now()});
             create_dir_with(&dir, |path| {
                 atomic(path, &json!({"info":info,"messages":[]}))
             })?;
@@ -262,7 +262,7 @@ fn send_with(
     } else {
         read(dir)?
     };
-    let receipt = |mid: &Value| json!({"ok":true,"admitted":true,"nativeInputMessageId":mid,"sessionId":id,"harness":"claude"});
+    let receipt = |mid: &Value| json!({"ok":true,"admitted":true,"nativeInputMessageId":mid,"sessionId":id,"harness":driver.harness});
     if opts["inputId"].is_string()
         && let Some(previous) = row["messages"]
             .as_array()
