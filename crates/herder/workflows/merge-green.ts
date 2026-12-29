@@ -11,7 +11,7 @@ const topic = "ci-repair", me = "merge-green", owner = "megamen32";
 // little (the full check of bezhands runs once per set of PRs, and its releases install themselves).
 const offByDefault = ["ServersAdministartion", "bezhands", "gptadmin", "mesh-core"].map(name => `${owner}/${name}`);
 const minute = 60000, day = 1440 * minute;
-const settle = 10 * minute;  // reviewers answer a few minutes after the checks
+const settle = 5 * minute;   // reviewers answer a few minutes after the checks; the second look comes 5 later
 const quiet = 60 * minute;   // whoever opened it may be repairing it
 const stale = day;           // checks older than this are run again on top of the present base
 const old = 3 * day;         // older heads are sorted by somebody who reads them
@@ -59,6 +59,12 @@ export function look(p: Pull, all: Pull[], off: string[], time: number): "ready"
 export const serious = (threads: Thread[]) => threads.filter(thread => !thread.resolved && !thread.outdated
   && thread.author !== owner && thread.last !== owner
   && /\bP[01] Badge\b|(?<![A-Za-z])(Critical|Major)(?![A-Za-z])/.test(thread.body.slice(0, 1500)));
+
+// Pure: the PRs that this look finds ready, with their heads. A PR is touched only when the look before
+// found the same head ready: while a job is run again GitHub drops its old check for some seconds, and
+// the PR looks green without it (#1716 was refreshed in the middle of its macOS checks).
+export const readyNow = (pulls: Pull[], off: string[], time: number): { [key: string]: string } =>
+  Object.fromEntries(pulls.filter(p => look(p, pulls, off, time) === "ready").map(p => [keyOf(p), p.head]));
 
 // Pure: a line of the description that begins with a ban counts, a mention in a sentence does not.
 export const banned = (body: string) => /^[\s>*_#-]*(do not|don'?t) merge\b/im.test(body);
@@ -151,6 +157,8 @@ export default async function main() {
   const off: string[] = await state.get("off") ?? offByDefault;
   const items: Item[] = (await herder("goal_list", { topic, all: true })).tasks;
   const tries: Counts = await state.get("tries") ?? {}, reruns: Counts = await state.get("reruns") ?? {};
+  const seen: { [key: string]: string } = await state.get("seen") ?? {};
+  await state.set("seen", readyNow(pulls, off, time));
   const told: { [what: string]: string } = {}, waiting: { [why: string]: string[] } = {};
   const attempt = async (what: string, act: () => Promise<string>) => {
     try { told[what] = await act(); } catch (error) { told[what] = `failed: ${String((error as Error)?.message ?? error).slice(0, 300)}`; }
@@ -203,6 +211,7 @@ export default async function main() {
     if (said === "conflict") { await repair(p, `It conflicts with ${p.base}.`); continue; }
     if (said === "red") { await repair(p, `Failed checks: ${failed(p).map(check => check.name).join(", ")}.`); continue; }
     if (said !== "ready" || touched.includes(p.repo)) { (waiting[said === "ready" ? "next look" : said] ??= []).push(key); continue; }
+    if (seen[key] !== p.head) { (waiting["ready, one more look"] ??= []).push(key); continue; }
     await attempt(key, async () => {
       const text: { body: string; threads: Thread[] } = JSON.parse(await shell(read, p.repo, String(p.number)));
       if (banned(text.body)) return "its description says do not merge";
