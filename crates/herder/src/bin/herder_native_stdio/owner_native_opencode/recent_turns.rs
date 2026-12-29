@@ -97,7 +97,7 @@ mod tests {
             ("both ended before the read", second_ended.clone(), false, 0, vec![("u1", Completed), ("u2", Completed)]),
             ("the first ended before the window", second_ended.clone(), false, 1_501, vec![("u2", Completed)]),
             ("the first ended just in the window", second_ended, false, 1_500, vec![("u1", Completed), ("u2", Completed)]),
-            ("nothing yet", vec![user("u1", 1_000.0)], false, 0, vec![]),
+            ("nothing yet", vec![user("u1", 1_000.0)], false, 0, vec![("u1", Running)]),
         ] {
             let expected: Vec<_> = expected.into_iter().map(|(id, status)| (id.to_owned(), status)).collect();
             assert_eq!(ids(&opencode_recent_turns(&messages, busy, since)), expected, "{label}");
