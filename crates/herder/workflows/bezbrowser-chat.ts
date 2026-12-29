@@ -3,7 +3,7 @@
 // nobody writes. One conversation of the panel stays one ChatGPT chat.
 // Save as bezbrowser-chat on opencode-noticeplace-local.
 export const on = { cron: "*/10 * * * *" };
-export type Args = { nodes?: string[]; accounts?: string[]; turns?: number; listenMs?: number };
+export type Args = { browsers?: string[]; accounts?: string[]; turns?: number; listenMs?: number };
 type Do = { do: string; n?: number; text?: string };
 export type Said = { reply: string; actions: Do[] };
 type Row = { messageId: string; conversationId: string; tabId: number; createdAt: number; status: string };
@@ -13,6 +13,8 @@ type Page = { url: string; title: string; text: string; controls: Control[]; mor
 type Seat = { session: string; account: string; had?: string } | null;
 
 const herderTarget = "mcp:shell:server-100:agent-herder";
+// The Mac M1 (through server-100: herder has no right to call the Mac itself) and server-100.
+const HOME = ["mcp:shell:server-100:bezbrowser-m1-direct", "mcp:shell:server-100:bezbrowser"];
 const minute = 60000, OLD = 30 * minute, TEXT = 7000, CONTROLS = 90;
 const DOES = ["click", "type", "press", "select", "open", "back", "scroll", "read"];
 const KEYS = ["Enter", "Escape", "Tab", "ArrowDown", "ArrowUp", "PageDown", "PageUp", "Backspace"];
@@ -235,8 +237,8 @@ export const listenUntil = (at: number) => (Math.floor(at / (10 * minute)) + 1) 
 export default async function main(args: Args = {}) {
   const from = await now(), until = args.listenMs === undefined ? listenUntil(from) : from + args.listenMs;
   // Each machine on its own: one that is off does not slow the other. New messages are heard while others are answered.
-  return (await Promise.all((args.nodes ?? ["macbook-m1-node", "server-100"]).map(async node => {
-    const target = `mcp:shell:${node}:bezbrowser`, seen = new Set<string>(), served: Promise<unknown>[] = [];
+  return (await Promise.all((args.browsers ?? HOME).map(async target => {
+    const seen = new Set<string>(), served: Promise<unknown>[] = [];
     while (await now() < until) {
       const found = await written(target).catch(() => null);
       for (const f of found ?? []) if (!seen.has(f.messageId)) {

@@ -96,7 +96,7 @@ function world(answers: string[]) {
 
 test("a message is claimed, worked on in its tab and answered once, although opening the chat was slow", async () => {
   const { calls, kept } = world(['{"actions":[{"do":"click","n":1}],"reply":""}', '{"actions":[],"reply":"1642 метра"}']);
-  expect(await main({ nodes: ["n1"], listenMs: 60000 })).toEqual(["1642 метра"]);
+  expect(await main({ browsers: ["b"], listenMs: 60000 })).toEqual(["1642 метра"]);
   const creates = calls.filter(c => c.name === "session_create");
   expect(creates).toHaveLength(2);
   expect(creates[0].args.request_key).toBe(creates[1].args.request_key);
