@@ -454,6 +454,9 @@ async fn serve_http<S: ServerHandler + 'static>(
             guard_sessions,
             auth_mode == "oauth",
         ));
+    if auth_mode == "oauth" && let Some(judge) = herder_http::next_steps::Judge::configured(Arc::new(wake_owners.clone())) {
+        routes = routes.merge(judge.routes().route_layer(middleware::from_fn_with_state(oauth.clone(), panel::human_question_owner)));
+    }
     if let Some(root) = web {
         if !root.join("index.html").is_file() {
             return Err("web root must contain built index.html".into());
@@ -584,6 +587,9 @@ async fn serve_http<S: ServerHandler + 'static>(
     };
     #[cfg(unix)]
     if let Some(store) = mailbox {
+        if let Some(dir) = store.root().parent() {
+            herder::application::limit_history::spawn(dir.to_path_buf());
+        }
         herder::application::limit_resets::spawn(store.clone());
         herder::application::lease_turn::spawn(store.clone());
         herder_http::telegram_mirror::spawn(wake_owners.clone());

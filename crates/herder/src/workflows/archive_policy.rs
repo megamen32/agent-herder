@@ -9,6 +9,14 @@ pub enum ItemState {
     NotHandedOut,
 }
 
+/// A chat opened for one answer has nothing to wait for.
+const ONE_ANSWER_MINUTES: u64 = 5;
+
+/// How long a session of this kind stays quiet before it is archived; the setting is for the chats of handed-out items.
+pub fn wait_minutes(state: ItemState, after_minutes: u64) -> u64 {
+    if state == ItemState::NotHandedOut { after_minutes.min(ONE_ANSWER_MINUTES) } else { after_minutes }
+}
+
 /// Archive only a quiet, idle workflow-owned session after its configured grace period.
 pub fn should_archive(
     state: ItemState,
@@ -22,7 +30,7 @@ pub fn should_archive(
         && !busy
         && !owner_wrote_after_answer
         && matches!(state, ItemState::Done | ItemState::Cancelled | ItemState::NotHandedOut)
-        && now_ms.saturating_sub(last_movement_ms) >= after_minutes.saturating_mul(60_000)
+        && now_ms.saturating_sub(last_movement_ms) >= wait_minutes(state, after_minutes).saturating_mul(60_000)
 }
 
 #[cfg(test)]
@@ -38,6 +46,10 @@ mod tests {
             (ItemState::Cancelled, 100_000, false, false, after, true),
             (ItemState::AwaitingAnswer, 100_000, false, false, after, false),
             (ItemState::NotHandedOut, 100_000, false, false, after, true),
+            (ItemState::NotHandedOut, 3_400_000, false, false, after, true),
+            (ItemState::NotHandedOut, 3_400_001, false, false, after, false),
+            (ItemState::NotHandedOut, 100_000, false, false, 0, false),
+            (ItemState::Done, 3_400_000, false, false, after, false),
             (ItemState::Blocked, 100_000, false, false, after, false),
             (ItemState::Failed, 100_000, false, false, after, false),
             (ItemState::Active, 100_000, false, false, after, false),
@@ -56,6 +68,9 @@ mod tests {
 
     #[test]
     fn a_repair_receipt_distinguishes_delivery_from_owner_input() {
+        let branch = "d: you decide the next step of this one branch of the shared list \"plan\"\nGrow";
+        assert_eq!(item(branch), Some(("plan", "d")));
+        assert!(super::super::child_title("hand-out", None, branch).contains("plan/d"));
         assert_eq!(
             item("one: you do this one item of the shared list \"plan\".\n\nwork"),
             Some(("plan", "one"))
@@ -76,10 +91,11 @@ use serde_json::Value;
 
 /// The first line produced by coordination::hand_out::prompt. Ownership is checked separately.
 pub fn item(prompt: &str) -> Option<(&str, &str)> {
-    let (id, topic) = prompt
-        .lines()
-        .next()?
-        .split_once(": you do this one item of the shared list \"")?;
+    let first = prompt.lines().next()?;
+    if let Some((id, topic)) = first.split_once(": you decide the next step of this one branch of the shared list \"") {
+        return Some((topic.strip_suffix('"')?, id));
+    }
+    let (id, topic) = first.split_once(": you do this one item of the shared list \"")?;
     Some((topic.strip_suffix("\".")?, id))
 }
 
