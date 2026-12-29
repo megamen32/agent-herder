@@ -19,6 +19,8 @@ mod new_chat_e2e_tests;
 mod outage_e2e_tests;
 #[cfg(test)]
 mod idle_turn_tests;
+#[cfg(test)]
+mod quiet_chats_e2e_tests;
 
 use crate::adapters::chatgpt::{
     NormalizedMessage, Role,

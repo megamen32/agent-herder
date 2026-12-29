@@ -156,11 +156,16 @@ pub(super) fn application_owing(directory: &std::path::Path, owner: &Arc<Owner>,
 
 /// The application over what `directory` already stores, as after a restart of herder.
 pub(super) fn reopened(directory: &std::path::Path, owner: &Arc<Owner>, claude: &Arc<Claude>) -> WorkflowApplication {
+    opened(directory, owner.clone(), claude)
+}
+
+/// The application whose calls go to `port`.
+pub(super) fn opened(directory: &std::path::Path, port: Arc<dyn ApplicationPort>, claude: &Arc<Claude>) -> WorkflowApplication {
     let host = WorkflowHost {
         identity: ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal { id: PrincipalId("owner".into()) }), None),
-        create: owner.clone(),
+        create: port.clone(),
         create_resolver: None,
-        deliver: owner.clone(),
+        deliver: port,
         mcp: RelayLink::off(RelayOffReason::NoPin),
         callback: Some(claude.clone()),
         reader: Arc::new(NoCompletion),
