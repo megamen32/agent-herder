@@ -13,6 +13,8 @@ export function HumanQuestionPush({request}: {request: Request}) {
   const [busy, setBusy] = React.useState(false);
   const [confirmed, setConfirmed] = React.useState(false);
   const [local, setLocal] = React.useState(false);
+  const iosHomeScreenRequired = /iPhone|iPad|iPod/i.test(navigator.userAgent) &&
+    !window.matchMedia("(display-mode: standalone)").matches && (navigator as Navigator & {standalone?: boolean}).standalone !== true;
   React.useEffect(() => {
     let active = true;
     if (supported) {
@@ -44,7 +46,8 @@ export function HumanQuestionPush({request}: {request: Request}) {
   return <div className="question-push">
     {!supported ? <p>Пуш-уведомления недоступны в этом браузере. Вопросы можно читать здесь.</p>
       : config?.available ? <>
-          {!confirmed && <button type="button" className="quiet-button" disabled={busy} onClick={() => void change(true)}>
+          {iosHomeScreenRequired && <p>На iPhone: 1. нажмите «Поделиться»; 2. выберите «На экран Домой»; 3. откройте Пастух с экрана Домой.</p>}
+          {!confirmed && <button type="button" className="quiet-button" disabled={busy || iosHomeScreenRequired} onClick={() => void change(true)}>
             {local ? "Подтвердить подписку на этом устройстве" : "Включить уведомления на этом устройстве"}</button>}
           {local && <button type="button" className="quiet-button" disabled={busy} onClick={() => void change(false)}>
             Отключить уведомления на этом устройстве</button>}

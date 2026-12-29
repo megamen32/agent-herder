@@ -64,6 +64,38 @@ fn pending_ids(value:&Value)->Vec<String>{
         .filter_map(|row|row["id"].as_str().filter(|id|valid_question(id)).map(str::to_owned)).collect();
     ids.sort();ids.dedup();ids
 }
+fn push_message(row:&Value,details:bool)->Option<(String,Value)> {
+    let id=row["id"].as_str().filter(|id|valid_question(id))?.to_owned();
+    let secret=row["kind"]=="secret";
+    let session=row["session"]["title"].as_str().filter(|s|!s.trim().is_empty())
+        .or_else(||row["session"]["harness"].as_str()).unwrap_or("Агент");
+    let project=row["project"].as_str().filter(|s|!s.trim().is_empty()).unwrap_or("Пастух");
+    let question=if secret||!details {"Агент ждёт вашего решения."} else {
+        row["question"].as_str().filter(|s|!s.trim().is_empty()).unwrap_or("Агент ждёт вашего решения.")
+    };
+    let body=if secret||!details {"Агент ждёт вашего решения.".to_owned()} else {
+        format!("{} · {} · {}",project,question.chars().take(180).collect::<String>(),row["created_at"].as_str().unwrap_or("сейчас"))
+    };
+    let choices:Vec<_>=if row["source"]=="workflow"&&!secret {
+        row["options"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|s|!s.trim().is_empty()).collect()
+    } else {Vec::new()};
+    let answers:Vec<_>=if (1..=2).contains(&choices.len())&&row["run_id"].is_string()&&row["question_id"].is_string() {
+        choices.iter().enumerate().map(|(index,text)|(index.to_string(),json!({
+            "run_id":row["run_id"],"question_id":row["question_id"],"text":text
+        }))).collect()
+    } else {Vec::new()};
+    let actions:Vec<_>=if answers.is_empty(){Vec::new()}else{choices.iter().enumerate()
+        .map(|(index,title)|json!({"action":index.to_string(),"title":title})).collect()};
+    let url=format!("/?page=questions&question={id}");
+    Some((id.clone(),json!({"kind":"question","web_push":8030,"id":id,
+        "notification":{"title":if secret||!details{"Пастух"}else{session},"body":body,"navigate":url,"actions":actions},
+        "answers":answers.into_iter().collect::<serde_json::Map<_,_>>()})))
+}
+fn topic(id:&str)->String {
+    use std::hash::{Hash,Hasher};
+    let mut hasher=std::collections::hash_map::DefaultHasher::new();id.hash(&mut hasher);
+    URL_SAFE_NO_PAD.encode(hasher.finish().to_be_bytes())
+}
 
 #[derive(Debug,PartialEq,Eq)]
 enum Save { Saved, Limit, ForeignEndpoint }
@@ -151,6 +183,29 @@ fn configured() -> Option<(PathBuf,String)> {
     if subject.len()>256 || !subject.starts_with("mailto:") || subject.chars().any(char::is_control) || subject.len()<=7{return None;}
     Some((dir,subject))
 }
+fn details_enabled()->bool {
+    !matches!(std::env::var("AGENT_HERDER_WEB_PUSH_DETAILS").as_deref(),Ok("0"|"false"|"off"))
+}
+#[cfg(unix)]
+fn load_or_create_key(dir:&Path)->Option<ES256KeyPair>{
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path=dir.join("vapid.key");
+    if !path.exists(){
+        let encoded=URL_SAFE_NO_PAD.encode(ES256KeyPair::generate().to_bytes());
+        match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path){
+            Ok(mut file)=>{file.write_all(encoded.as_bytes()).ok()?;file.sync_all().ok()?;}
+            Err(error) if error.kind()==std::io::ErrorKind::AlreadyExists=>(),
+            Err(_)=>return None,
+        }
+    }
+    if !private_file(&path)||path.metadata().ok()?.len()>128{return None;}
+    let raw=URL_SAFE_NO_PAD.decode(fs::read_to_string(path).ok()?.trim()).ok()?;
+    if raw.len()!=32{return None;}
+    ES256KeyPair::from_bytes(&raw).ok()
+}
+#[cfg(not(unix))]
+fn load_or_create_key(_: &Path)->Option<ES256KeyPair>{None}
 #[cfg(unix)]
 fn protected(dir:&Path)->bool{
     use std::os::unix::fs::MetadataExt;
@@ -176,11 +231,7 @@ fn private_file(_: &Path)->bool{false}
 impl Push {
     fn open(owner:String,dir:PathBuf,subject:String)->Option<Self>{
         if owner.is_empty() || !protected(&dir){return None;}
-        let keyfile=dir.join("vapid.key");
-        if !private_file(&keyfile)||keyfile.metadata().ok()?.len()>128{return None;}
-        let raw=URL_SAFE_NO_PAD.decode(fs::read_to_string(keyfile).ok()?.trim()).ok()?;
-        if raw.len()!=32{return None;}
-        let key=ES256KeyPair::from_bytes(&raw).ok()?;
+        let key=load_or_create_key(&dir)?;
         let public_key=URL_SAFE_NO_PAD.encode(key.public_key().public_key().to_bytes_uncompressed());
         let database=dir.join("subscriptions.sqlite");
         if !database.exists(){
@@ -197,17 +248,19 @@ impl Push {
             .connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(8)).build().ok()?;
         Some(Self{owner,key,public_key,subject,store:Mutex::new(store),http})
     }
-    fn build(&self,sub:&Subscription,id:&str)->Option<axum::http::Request<Vec<u8>>>{
+    fn build(&self,sub:&Subscription,id:&str,payload:&Value)->Option<axum::http::Request<Vec<u8>>>{
         if !valid_question(id){return None;}
         let(public,auth)=subscription_keys(sub)?;
         // The maintained library handles RFC8291/8188 encryption and VAPID.
-        // Payload is strictly the opaque question locator, never private text.
+        // The payload is encrypted by RFC8291 before leaving this process.
         WebPushBuilder::new(sub.endpoint.parse().ok()?,public,auth)
-            .with_valid_duration(Duration::from_secs(300))
-            .with_vapid(&self.key,&self.subject).build(json!({"id":id}).to_string().into_bytes()).ok()
+            .with_valid_duration(Duration::from_secs(86_400))
+            .with_vapid(&self.key,&self.subject).build(payload.to_string().into_bytes()).ok()
     }
-    async fn deliver(&self,sub:&Subscription,id:&str) {
-        let Some(request)=self.build(sub,id)else{return;};
+    async fn deliver(&self,sub:&Subscription,id:&str,payload:&Value) {
+        let Some(mut request)=self.build(sub,id,payload)else{return;};
+        request.headers_mut().insert("urgency",axum::http::HeaderValue::from_static("high"));
+        request.headers_mut().insert("topic",topic(id).parse().ok()?);
         let Ok(request)=reqwest::Request::try_from(request)else{return;};
         let response=self.http.execute(request).await;
         // Never log a capability URL or response body. Permanent expiration
@@ -229,15 +282,19 @@ impl Push {
         let Some(subs)=self.store.lock().ok().and_then(|store|store.subscriptions(&self.owner,&self.public_key).ok())else{return;};
         if subs.is_empty(){return;}
         let Ok(Ok(value))=tokio::time::timeout(Duration::from_secs(10),human_questions::pending(panel)).await else{return;};
-        let ids=pending_ids(&value);
+        let rows=value["questions"].as_array().cloned().unwrap_or_default();
+        let notices:Vec<_>=rows.iter().filter(|row|row["status"]=="pending")
+            .filter_map(|row|push_message(row,details_enabled())).collect();
+        let ids:Vec<_>=notices.iter().map(|(id,_)|id.clone()).collect();
         let time=now();
         if value["partial"]!=true {if let Ok(store)=self.store.lock(){let _=store.prune(&self.owner,time,&ids);}}
         let mut sent=0;
         for id in &ids{
+            let Some((_,payload))=notices.iter().find(|(candidate,_)|candidate==id) else {continue;};
             for sub in &subs{
                 if sent>=MAX_BATCH{return;}
                 let claimed=self.store.lock().ok().and_then(|store|store.claim(&self.owner,&sub.endpoint,id,now()).ok()).unwrap_or(false);
-                if claimed{sent+=1;self.deliver(sub,id).await;}
+                if claimed{sent+=1;self.deliver(sub,id,payload).await;}
             }
         }
     }
@@ -331,15 +388,48 @@ mod tests{
         let public_key=URL_SAFE_NO_PAD.encode(key.public_key().public_key().to_bytes_uncompressed());
         let push=Push{owner:"owner".into(),key,public_key,subject:"mailto:fixture@example.invalid".into(),
             store:Mutex::new(Store::new(Connection::open_in_memory().unwrap()).unwrap()),http:reqwest::Client::new()};
-        let request=push.build(&sub,"workflow:r:q").unwrap();
+        let request=push.build(&sub,"workflow:r:q",&json!({"id":"workflow:r:q"})).unwrap();
         assert_eq!(request.uri().to_string(),sub.endpoint);
         assert_eq!(request.headers()["content-encoding"],"aes128gcm");
         assert!(request.headers()["authorization"].to_str().unwrap().starts_with("vapid "));
+        assert_eq!(request.headers()["ttl"],"86400");
+        assert_eq!(request.headers()["urgency"],"high");
+        assert_eq!(request.headers()["topic"],topic("workflow:r:q"));
         assert!(!request.body().windows(b"workflow:r:q".len()).any(|x|x==b"workflow:r:q"));
-        assert!(push.build(&sub,"https://evil.example/").is_none());
+        assert!(push.build(&sub,"https://evil.example/",&json!({})).is_none());
         let ids=pending_ids(&json!({"questions":[{"id":"workflow:r:q","status":"pending","kind":"user","question":"private"},
           {"id":"human_request:i:q","status":"pending","kind":"secret","question":"secret"},
           {"id":"workflow:r:old","status":"resolved","kind":"user"},{"id":"https://evil.example/","status":"pending","kind":"user"}]}));
         assert_eq!(ids,vec!["human_request:i:q","workflow:r:q"]);
+    }
+    #[test]
+    fn declarative_payload_details_are_owner_visible_but_secrets_stay_neutral(){
+        let row=json!({"id":"workflow:run:q","kind":"user","source":"workflow","status":"pending",
+            "question":"Choose release","project":"shipping","created_at":"2026-12-29T07:01Z",
+            "run_id":"run","question_id":"q","options":["Ship","Wait"],"session":{"title":"Release review"}});
+        let (_,message)=push_message(&row,true).unwrap();
+        assert_eq!(message["web_push"],8030);
+        assert_eq!(message["notification"]["title"],"Release review");
+        assert!(message["notification"]["body"].as_str().unwrap().contains("Choose release"));
+        assert_eq!(message["notification"]["actions"].as_array().unwrap().len(),2);
+        assert_eq!(message["answers"]["0"]["run_id"],"run");
+        let mut secret=row.clone();secret["kind"]=json!("secret");
+        let (_,message)=push_message(&secret,true).unwrap();
+        assert_eq!(message["notification"]["body"],"Агент ждёт вашего решения.");
+        assert_eq!(message["notification"]["actions"],json!([]));
+        assert_eq!(push_message(&row,false).unwrap().1["notification"]["body"],"Агент ждёт вашего решения.");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn missing_vapid_key_is_created_once_and_never_replaced(){
+        use std::os::unix::fs::MetadataExt;
+        let dir=tempfile::tempdir().unwrap();
+        let first=load_or_create_key(dir.path()).unwrap().to_bytes();
+        let path=dir.path().join("vapid.key");
+        let stored=fs::read(&path).unwrap();
+        assert_eq!(path.metadata().unwrap().mode()&0o777,0o600);
+        assert_eq!(first.len(),32);
+        assert_eq!(load_or_create_key(dir.path()).unwrap().to_bytes(),first);
+        assert_eq!(fs::read(path).unwrap(),stored);
     }
 }

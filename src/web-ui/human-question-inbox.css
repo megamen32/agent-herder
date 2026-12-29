@@ -12,3 +12,10 @@
 .question-field { border:1px solid var(--border); border-radius:8px; padding:.75rem; min-width:0; }
 .question-field legend { white-space:pre-wrap; overflow-wrap:anywhere; }
 .question-options button[aria-pressed=true] { outline:2px solid var(--accent); }
+@media (max-width:600px) {
+  .question-inbox { gap:.75rem; padding-bottom:env(safe-area-inset-bottom); }
+  .question-card { padding:1rem; }
+  .question-options { display:grid; grid-template-columns:1fr; }
+  .question-options button, .question-card form > button, .question-inbox-head button { min-height:48px; width:100%; justify-content:center; }
+  .question-card textarea { min-height:7rem; }
+}

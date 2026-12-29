@@ -39,12 +39,21 @@ export function HumanQuestionInbox({request}: {request: Request}) {
     alive.current = true;
     const update = () => {if (!document.hidden) void refresh();};
     const select = () => setSelected(currentQuestion());
+    const pushSelect = (event: MessageEvent) => {
+      const id=event.data?.type==="herder-open-question" && typeof event.data.id==="string" ? event.data.id : "";
+      if (!id) return;
+      const url=new URL(window.location.href);url.searchParams.set("page","questions");url.searchParams.set("question",id);
+      window.history.replaceState(window.history.state,"",url);
+      setSelected(id);
+    };
     void refresh();
     const timer=window.setInterval(update,15_000);
     document.addEventListener("visibilitychange",update);
     window.addEventListener("popstate",select);
+    navigator.serviceWorker?.addEventListener("message",pushSelect);
     return () => {alive.current=false;++seq.current;window.clearInterval(timer);
-      document.removeEventListener("visibilitychange",update);window.removeEventListener("popstate",select);};
+      document.removeEventListener("visibilitychange",update);window.removeEventListener("popstate",select);
+      navigator.serviceWorker?.removeEventListener("message",pushSelect);};
   },[refresh]);
   React.useEffect(() => {
     if (selected) document.getElementById("question-"+selected)?.scrollIntoView({block:"start"});
@@ -95,7 +104,7 @@ export function HumanQuestionInbox({request}: {request: Request}) {
     {partial && <p role="status">Не все источники сейчас ответили. Показаны подтверждённые вопросы.</p>}
     {!loading && !error && !rows.length && !partial && <p>Нет ожидающих вопросов.</p>}
     {!loading && selected && !rows.some(q=>q.id===selected) &&
-      <p role="status">Вопрос из уведомления сейчас не найден. Возможно, на него уже ответили или источник недоступен.</p>}
+      <p role="status">Уже отвечено или вопрос больше не ожидает решения. Остальные вопросы ниже.</p>}
     {rows.map(q=>{
       const session=q.session;
       const link=session && typeof session.hostId==="string" && typeof session.harness==="string" &&

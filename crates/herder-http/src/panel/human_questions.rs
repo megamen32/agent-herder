@@ -20,7 +20,8 @@ fn workflow_rows(runs: &Value) -> Option<Vec<Value>> {
             Some(json!({
                 "id":format!("workflow:{run_id}:{question_id}"),"kind":"user","question":text,
                 "source":"workflow","status":"pending","read_only":false,
-                "run_id":run_id,"question_id":question_id,"options":options,"native_form":q["native_form"]==true
+                "run_id":run_id,"question_id":question_id,"options":options,"native_form":q["native_form"]==true,
+                "project":run["project"],"created_at":q["created_at"],"session":{"title":run["title"],"harness":run["harness"]}
             }))
         })
     }).collect())
@@ -68,6 +69,9 @@ pub(super) async fn pending(panel: &Panel) -> Result<Value, Error> {
             let (Some(host),Some(harness),Some(native))=(session.get("hostId").and_then(Value::as_str),session.get("harness").and_then(Value::as_str),session.get("nativeSessionId").and_then(Value::as_str)) else { partial=true;continue; };
             let mut item=json!({"id":id,"kind":kind,"source":"human_request","status":"pending","read_only":true,
                 "session":{"hostId":host,"harness":harness,"nativeSessionId":native}});
+            if let Some(title)=session.get("title") { item["session"]["title"]=title.clone(); }
+            if let Some(project)=row["project"].as_str() { item["project"]=json!(project); }
+            if let Some(created)=row["created_at"].as_str() { item["created_at"]=json!(created); }
             if kind=="user" { if let Some(text)=row["question"].as_str(){item["question"]=json!(text);} }
             insert(item);
         }
@@ -93,6 +97,9 @@ fn codex_row(row:&Value)->Option<Value> {
     let native=row["session"]["nativeSessionId"].as_str()?;
     let mut item=json!({"id":id,"kind":kind,"source":"codex","status":"pending","read_only":secret,
         "session":{"hostId":host,"harness":"codex","nativeSessionId":native}});
+    if let Some(title)=row["session"]["title"].as_str() { item["session"]["title"]=json!(title); }
+    if let Some(project)=row["project"].as_str() { item["project"]=json!(project); }
+    if let Some(created)=row["created_at"].as_str() { item["created_at"]=json!(created); }
     if !secret {
         let fields=row["fields"].as_array()?;
         if fields.is_empty() || fields.len()>32 {return None;}
