@@ -116,6 +116,10 @@ impl Panel {
         // cwd, title); the panel reads absent fields, never null strings.
         native.retain(|_, value| !value.is_null());
         native.insert("id".into(), json!(id));
+        // Who started it is herder's answer, not the harness's: keep it beside the native fields.
+        if let Some(started) = row.get("startedBy").filter(|v| v.is_object()) {
+            native.insert("startedBy".into(), started.clone());
+        }
         native.insert("harness".into(), json!(harness));
         native.insert("hostId".into(), json!(host));
         if let Some(parent) = parent_key(row, harness) {
@@ -208,6 +212,13 @@ fn source_row_drops_nulls_of_a_registered_only_row() {
     for key in ["model", "cwd", "native"] {
         assert!(session.get(key).is_none(), "{key} should be absent: {session}");
     }
+}
+
+#[test]
+fn source_row_keeps_who_started_the_session() {
+    let row = json!({"id":"s1","native":{"id":"s1","title":"t"},"startedBy":{"by":"agent","reason":"workflow"}});
+    let session = Panel::source_row(&row, "opencode", "h1").unwrap();
+    assert_eq!(session["startedBy"], json!({"by":"agent","reason":"workflow"}));
 }
 
 #[test]
@@ -471,6 +482,12 @@ pub fn routes(
 }
 fn routes_with_store(panel:Panel,workflow_sso:Option<Arc<crate::oauth::OAuthService>>,guard_sessions:bool,service_grants:bool,dir:attachments::Directory) -> Router {
     let sessions = Router::new()
+        .route(
+            "/api/rag/settings",
+            get(|| async { Json(herder::rag::settings_view()) }),
+        )
+        .route("/api/rag/search", post(rag::search))
+        .route("/api/rag/search/stream", post(rag::subscribe))
         .route("/api/events", get(events::list))
         .route("/api/events/stream", get(events::subscribe))
         .route("/api/fleet/chats", get(chats::list))
@@ -528,12 +545,6 @@ fn routes_with_store(panel:Panel,workflow_sso:Option<Arc<crate::oauth::OAuthServ
     };
     Router::new()
         .merge(readiness)
-        .route(
-            "/api/rag/settings",
-            get(|| async { Json(herder::rag::settings_view()) }),
-        )
-        .route("/api/rag/search", post(rag::search))
-        .route("/api/rag/search/stream", post(rag::subscribe))
         .merge(sessions)
         .route("/api/models", get(models))
         .merge(workflows)
@@ -579,6 +590,37 @@ mod workflow_access_tests {
         ] {
             assert_eq!(panel_reader(&method, configured), expected, "{method} {configured:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn semantic_and_exact_search_share_the_owner_session_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Arc::new(crate::oauth::OAuthService::new(
+            dir.path().join("oauth.json"),
+            "https://agent.example".into(),
+            "https://agent.example/mcp".into(),
+        ));
+        let panel = Panel {
+            sources: fixed_sources(vec![]),
+            server: Primary::live(|| panic!("unadmitted search reached the owner")),
+            harness: "fixture".into(),
+            host: "fixture-node".into(),
+        };
+        let app = routes_with_store(panel, Some(service), true, false, attachments::Directory(None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for path in ["/api/rag/search", "/api/rag/search/stream"] {
+            for mode in ["exact", "semantic", "hybrid"] {
+                let response = client.post(format!("{base}{path}"))
+                    .json(&json!({"query":"fixture","mode":mode})).send().await.unwrap();
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path} {mode}");
+            }
+        }
+        let response = client.get(format!("{base}/api/rag/settings")).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        server.abort();
     }
 
     #[tokio::test]

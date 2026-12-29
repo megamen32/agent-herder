@@ -113,6 +113,62 @@ async fn workflow_catalog_refusal_retries_or_uses_explicit_fallback() {
     }
 }
 
+/// A place that cannot serve the item hands it to the next model of the route in the same run,
+/// and that model hears that work may already be begun. Other permanent refusals still end the ask.
+#[tokio::test]
+async fn workflow_refused_place_goes_on_to_the_next_model() {
+    let route = "[{ model: 'flash', retries: 2, backoffMs: 1 }, { model: 'terra' }]";
+    let free_route = "[{ model: 'flash', retries: 0 }, { model: 'terra' }]";
+    for (error, route, next) in [
+        // The harness ends the turn itself: the provider refused the sign-in.
+        (
+            r#"OpenCode turn reported an error: {"cause":"auth","class":null,"httpStatus":401,"message":"身份验证失败。"}"#,
+            route,
+            true,
+        ),
+        (
+            r#"OpenCode turn reported an error: {"cause":"auth","class":null,"httpStatus":403,"message":"forbidden"}"#,
+            route,
+            true,
+        ),
+        // The free limit of the harness is used up.
+        (
+            r#"OpenCode turn reported an error: {"cause":"other","class":"provider.free-limit","httpStatus":429,"message":"free limit reached"}"#,
+            free_route,
+            true,
+        ),
+        // A bad request is no reason to try another model.
+        (
+            r#"OpenCode turn reported an error: {"cause":"other","class":null,"httpStatus":400,"message":"invalid_request"}"#,
+            route,
+            false,
+        ),
+        // A refusal that is not the end of the turn stays as it is.
+        ("unauthorized 401", route, false),
+    ] {
+        let (done, events) = workflow_retry_case(error, route).await;
+        let models: Vec<_> = events
+            .iter()
+            .filter(|event| event["op"] == "create")
+            .map(|event| event["model"].clone())
+            .collect();
+        if next {
+            assert_eq!(done.result, Some(json!("done")), "{error}: {done:?}");
+            assert_eq!(models, [json!("flash"), json!("terra")], "{error}");
+            let handoff = events
+                .iter()
+                .filter(|event| event["op"] == "deliver")
+                .nth(1)
+                .and_then(|event| event["text"].as_str())
+                .unwrap_or_default();
+            assert!(handoff.contains("original prompt") && handoff.contains("check git log"), "{error}: {handoff}");
+        } else {
+            assert_eq!(done.state, JobState::Failed, "{error}");
+            assert_eq!(models, [json!("flash")], "{error}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn workflow_read_retry_consumes_original_turn_answer() {
     let directory = tempfile::tempdir().unwrap();

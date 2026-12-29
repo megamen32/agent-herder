@@ -127,7 +127,7 @@ const createPage=await browser.newPage({viewport:{width,height:820}});
 createPage.setDefaultTimeout(10000);
 let releaseOldCwd, releaseCreate;
 try {
-  const old={id:'old-fixture',harness:'codex',hostId,title:'Previous chat',cwd:'/fixture',status:'idle',messageCount:0,meta:{}};
+  const old={id:'old-fixture',harness:'codex',hostId,title:'Previous chat',cwd:'/work/.cache/old',status:'idle',messageCount:0,meta:{}};
   const created={...old,id:'created-fixture',title:'Created chat',cwd:'/fixture/current'};
   const reads=[],writes=[],messages=[];
   let createdVisible=false;
@@ -149,7 +149,7 @@ try {
     }
     if(method!=='GET')return route.abort();
     if(url.pathname==='/api/fleet/hosts')return route.fulfill({json:{hosts:[{hostId,label:'Test',state:'ready',expiresAt:Date.now()+60000,createHarnesses:['opencode','codex']}],complete:true,defaultHostId:hostId,scopeKey:'fixture'}});
-    if(url.pathname==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[{hostId,sessions:[{address:{hostId,harness:'opencode',nativeSessionId:'example'},project:{launchCwd:'/work/example'}}]}],scopeKey:'fixture'}});
+    if(url.pathname==='/api/fleet/chats'&&url.searchParams.get('limit')==='500')return route.fulfill({json:{sessions:[{...old,id:'example',harness:'opencode',cwd:'/work/example'}],total:1}});
     if(url.pathname==='/api/adapters'){
       reads.push('adapters');
       return route.fulfill({json:{adapters:[{id:'fast-agent',name:'Fast Agent',active:true,ready:true,status:'active'},{id:'codex',name:'Codex',active:true,ready:true,status:'active'}]}});
