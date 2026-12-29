@@ -11,6 +11,27 @@ const FILE_READ_EXECUTE: u32 = FILE_GENERIC_READ | 0x001200A0;
 const PREFIX_READ_CREATE: u32 = GENERIC_READ_EXECUTE | FILE_READ_EXECUTE | 2 | 4;
 const SHARE_ALL: u32 = 7;
 
+// Fixed stage/reason names only. Keep the original error kind but never
+// include the profile path, SIDs, ACL masks, descriptor bytes or OS text.
+#[derive(Clone,Copy,Debug)]
+enum ProfileStage {
+    BootstrapPath, ProcessToken, OsProfilePath, VolumeRoot,
+    OsProfileAncestor(usize), UserProfile, RelativeAncestor(usize), ProtectedRoot,
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+enum ProfileRefusal { NativePathOrIdentity, DifferentVolume, DescriptorUnavailable, OwnerMismatch, DaclRejected }
+#[derive(Clone,Copy)]
+enum DescriptorPolicy { Prefix, Ancestor, Protected }
+fn profile_error(stage:ProfileStage, reason:ProfileRefusal, kind:io::ErrorKind)->io::Error {
+    io::Error::new(kind,format!("unverified private profile: {stage:?}/{reason:?}"))
+}
+fn at<T>(stage:ProfileStage, result:io::Result<T>)->io::Result<T> {
+    result.map_err(|error|profile_error(stage,ProfileRefusal::NativePathOrIdentity,error.kind()))
+}
+fn denied_at(stage:ProfileStage, reason:ProfileRefusal)->io::Error {
+    profile_error(stage,reason,io::ErrorKind::PermissionDenied)
+}
+
 #[link(name = "userenv")]
 unsafe extern "system" {
     fn GetUserProfileDirectoryW(token: Ptr, path: *mut u16, size: *mut u32) -> i32;
@@ -76,10 +97,11 @@ fn split_profile_path(path: &Path) -> io::Result<(PathBuf, Vec<OsString>)> {
 // not apply to this object, and each next component is independently checked.
 // Privileged SYSTEM/admin are trusted as on Unix root. The final App root
 // still requires the separate stricter protected owner-only policy.
+fn owner_allowed(actual:&[u8],expected:&[u8],prefix:bool)->bool {
+    actual == expected || (prefix && (actual == SYSTEM_SID || actual == ADMIN_SID))
+}
 fn ancestor_acl(control: u16, acl: &[u8], actual: &[u8], expected: &[u8], prefix: bool) -> bool {
-    if actual != expected && (!prefix || (actual != SYSTEM_SID && actual != ADMIN_SID)) {
-        return false;
-    }
+    if !owner_allowed(actual,expected,prefix) { return false; }
     if control & DACL_PRESENT == 0 || acl.len() < 8 || acl[0] != 2 ||
         u16le(&acl[2..]) as usize != acl.len() { return false; }
     let mut offset = 8;
@@ -99,6 +121,32 @@ fn ancestor_acl(control: u16, acl: &[u8], actual: &[u8], expected: &[u8], prefix
         offset += size;
     }
     true
+}
+
+fn descriptor_refusal(control:u16,acl:&[u8],actual:&[u8],expected:&[u8],policy:DescriptorPolicy)
+    ->Option<ProfileRefusal>
+{
+    // Reuse exactly the existing admission predicates; classify only their
+    // refusals. The protected-root policy remains identical to the shared
+    // verify_directory_descriptor implementation.
+    let accepted=match policy {
+        DescriptorPolicy::Protected => private_acl_for(control,acl,actual,expected,PrivateFilePolicy::OwnerPrivate,true),
+        DescriptorPolicy::Prefix => ancestor_acl(control,acl,actual,expected,true),
+        DescriptorPolicy::Ancestor => ancestor_acl(control,acl,actual,expected,false),
+    };
+    if accepted { None }
+    else if !owner_allowed(actual,expected,matches!(policy,DescriptorPolicy::Prefix)) {
+        Some(ProfileRefusal::OwnerMismatch)
+    } else { Some(ProfileRefusal::DaclRejected) }
+}
+fn check_profile_descriptor(file:&File,expected:&[u8],stage:ProfileStage,policy:DescriptorPolicy)->io::Result<()> {
+    let mut refusal=ProfileRefusal::DescriptorUnavailable;
+    check_descriptor(file,|control,acl,actual| {
+        if let Some(reason)=descriptor_refusal(control,acl,actual,expected,policy) {
+            refusal=reason;
+            false
+        } else { true }
+    }).map_err(|error|profile_error(stage,refusal,error.kind()))
 }
 
 fn directory_identity(file: &File) -> io::Result<FileIdentity> {
@@ -137,54 +185,60 @@ impl PrivateDir {
     /// profile, not an environment-supplied home or arbitrary protected root.
     /// The dedicated installation component may be customized by the installer.
     pub(crate) fn open_bootstrap_owner_root(path: &Path) -> io::Result<Self> {
-        let token = process_token()?;
-        let profile = profile_path(&token)?;
-        let relative = path.strip_prefix(&profile).map_err(|_|rejected())?;
+        let invalid=||denied_at(ProfileStage::BootstrapPath,ProfileRefusal::NativePathOrIdentity);
+        let token = at(ProfileStage::ProcessToken,process_token())?;
+        let profile = at(ProfileStage::OsProfilePath,profile_path(&token))?;
+        let relative = path.strip_prefix(&profile).map_err(|_|invalid())?;
         let components: Vec<&OsStr> = relative.components().map(|c| match c {
-            std::path::Component::Normal(name) => Ok(name), _ => Err(rejected()),
+            std::path::Component::Normal(name) => Ok(name), _ => Err(invalid()),
         }).collect::<io::Result<_>>()?;
-        let [appdata, local, install, state, owner] = components.as_slice() else { return Err(rejected()); };
+        let [appdata, local, install, state, owner] = components.as_slice() else { return Err(invalid()); };
         if *appdata != OsStr::new("AppData") || *local != OsStr::new("Local")
             || *state != OsStr::new("local") || *owner != OsStr::new("herder-owner-home")
-            || !install.to_str().is_some_and(valid_leaf_name) { return Err(rejected()); }
-        if profile.join(relative) != path { return Err(rejected()); }
+            || !install.to_str().is_some_and(valid_leaf_name) { return Err(invalid()); }
+        if profile.join(relative) != path { return Err(invalid()); }
         Self::open_existing_profile_root(&components)
     }
 
     pub(crate) fn open_existing_profile_root(relative_components: &[&OsStr]) -> io::Result<Self> {
         if relative_components.is_empty() ||
             relative_components.iter().any(|v|!v.to_str().is_some_and(valid_leaf_name)) {
-            return Err(rejected());
+            return Err(denied_at(ProfileStage::BootstrapPath,ProfileRefusal::NativePathOrIdentity));
         }
-        let token=process_token()?;
-        let owner=token_user(&token)?;
-        let (root,profile)=split_profile_path(&profile_path(&token)?)?;
-        let mut current=volume_root(&root)?;
-        let volume=directory_identity(&current)?.volume_serial;
-        check_descriptor(&current,|control,acl,actual|ancestor_acl(control,acl,actual,&owner,true))?;
+        let token=at(ProfileStage::ProcessToken,process_token())?;
+        let owner=at(ProfileStage::ProcessToken,token_user(&token))?;
+        let path=at(ProfileStage::OsProfilePath,profile_path(&token))?;
+        let (root,profile)=at(ProfileStage::OsProfilePath,split_profile_path(&path))?;
+        let mut current=at(ProfileStage::VolumeRoot,volume_root(&root))?;
+        let volume=at(ProfileStage::VolumeRoot,directory_identity(&current))?.volume_serial;
+        check_profile_descriptor(&current,&owner,ProfileStage::VolumeRoot,DescriptorPolicy::Prefix)?;
         // Directory handles, not recomposed absolute paths. Prefix volumes
         // may be shared; their DACL cannot grant untrusted delete/rename/ACL
         // writes. The profile itself must have the current owner's exact SID.
         for (i,name) in profile.iter().enumerate() {
             let last=i+1==profile.len();
-            let next=relative_read_component(&current,name,true,SHARE_ALL)?;
-            if directory_identity(&next)?.volume_serial!=volume { return Err(rejected()); }
-            check_descriptor(&next,|control,acl,actual|ancestor_acl(control,acl,actual,&owner,!last))?;
+            let stage=if last { ProfileStage::UserProfile } else { ProfileStage::OsProfileAncestor(i) };
+            let next=at(stage,relative_read_component(&current,name,true,SHARE_ALL))?;
+            if at(stage,directory_identity(&next))?.volume_serial!=volume {
+                return Err(denied_at(stage,ProfileRefusal::DifferentVolume));
+            }
+            check_profile_descriptor(&next,&owner,stage,if last {DescriptorPolicy::Ancestor} else {DescriptorPolicy::Prefix})?;
             current=next;
         }
         for (i,name) in relative_components.iter().enumerate() {
             let last=i+1==relative_components.len();
-            let next=relative_read_component(&current,name,true,if last { SHARE_READ } else { SHARE_ALL })?;
-            let identity=directory_identity(&next)?;
-            if identity.volume_serial!=volume { return Err(rejected()); }
+            let stage=if last { ProfileStage::ProtectedRoot } else { ProfileStage::RelativeAncestor(i) };
+            let next=at(stage,relative_read_component(&current,name,true,if last { SHARE_READ } else { SHARE_ALL }))?;
+            let identity=at(stage,directory_identity(&next))?;
+            if identity.volume_serial!=volume { return Err(denied_at(stage,ProfileRefusal::DifferentVolume)); }
             if last {
-                verify_directory_descriptor(&next,&owner)?;
+                check_profile_descriptor(&next,&owner,stage,DescriptorPolicy::Protected)?;
                 return Ok(Self{file:next,identity,owner});
             }
-            check_descriptor(&next,|control,acl,actual|ancestor_acl(control,acl,actual,&owner,false))?;
+            check_profile_descriptor(&next,&owner,stage,DescriptorPolicy::Ancestor)?;
             current=next;
         }
-        Err(rejected())
+        Err(denied_at(ProfileStage::BootstrapPath,ProfileRefusal::NativePathOrIdentity))
     }
 }
 
@@ -205,6 +259,28 @@ mod tests {
         let size=8+sid.len();
         let mut out=vec![2,0,(8+size) as u8,0,1,0,0,0,0,flags,size as u8,0];
         out.extend_from_slice(&mask.to_le_bytes());out.extend_from_slice(sid);out
+    }
+    #[test]
+    fn profile_descriptor_diagnostics_distinguish_owner_dacl_and_success() {
+        assert_eq!(descriptor_refusal(DACL_PRESENT, &acl(WORLD,FILE_GENERIC_READ,0),
+            WORLD,SYSTEM_SID,DescriptorPolicy::Prefix),Some(ProfileRefusal::OwnerMismatch));
+        assert_eq!(descriptor_refusal(DACL_PRESENT, &acl(WORLD,0x40,0),
+            SYSTEM_SID,SYSTEM_SID,DescriptorPolicy::Prefix),Some(ProfileRefusal::DaclRejected));
+        assert_eq!(descriptor_refusal(DACL_PRESENT, &acl(WORLD,FILE_GENERIC_READ,0),
+            SYSTEM_SID,SYSTEM_SID,DescriptorPolicy::Prefix),None);
+        assert_eq!(descriptor_refusal(DACL_PRESENT, &acl(SYSTEM_SID,FILE_GENERIC_READ,0),
+            WORLD,SYSTEM_SID,DescriptorPolicy::Protected),Some(ProfileRefusal::OwnerMismatch));
+        assert_eq!(descriptor_refusal(DACL_PRESENT, &acl(SYSTEM_SID,FILE_GENERIC_READ,0),
+            SYSTEM_SID,SYSTEM_SID,DescriptorPolicy::Protected),Some(ProfileRefusal::DaclRejected));
+        assert_eq!(descriptor_refusal(DACL_PRESENT|DACL_PROTECTED, &acl(SYSTEM_SID,FILE_GENERIC_READ,0),
+            SYSTEM_SID,SYSTEM_SID,DescriptorPolicy::Protected),None);
+    }
+    #[test]
+    fn profile_diagnostic_retains_kind_without_path_or_security_values() {
+        let original=io::Error::new(io::ErrorKind::PermissionDenied,"private path or security data");
+        let error=at(ProfileStage::OsProfileAncestor(1),Err::<(),_>(original)).unwrap_err();
+        assert_eq!(error.kind(),io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(),"unverified private profile: OsProfileAncestor(1)/NativePathOrIdentity");
     }
     #[test]
     fn foreign_mutation_and_wrong_owner_rejected() {
