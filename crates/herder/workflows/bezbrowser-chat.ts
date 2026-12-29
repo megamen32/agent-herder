@@ -1,7 +1,7 @@
 // Free ChatGPT Instant answers what a person writes in the side panel of BezBrowser, and works on that tab for them:
 // it answers in text ("click 12"), this program does it and tells what the page shows then. No model runs while
 // nobody writes. One conversation of the panel stays one ChatGPT chat.
-// Save as bezbrowser-chat on opencode-noticeplace-local with the cron "* * * * *".
+// Save as bezbrowser-chat on opencode-noticeplace-local with the cron "*/10 * * * *".
 export type Args = { nodes?: string[]; accounts?: string[]; turns?: number; listenMs?: number };
 type Do = { do: string; n?: number; text?: string };
 export type Said = { reply: string; actions: Do[] };
@@ -29,6 +29,8 @@ export function said(answer: string): Said {
   return { reply: text, actions: [] };
 }
 
+// Pure: page text without the indents and empty lines of its markup, which would fill the message.
+export const dense = (text: string) => text.replace(/[^\S\n]+/g, " ").replace(/ ?\n[ \n]*/g, "\n").trim();
 const flat = (value: unknown, size: number) => String(value ?? "").replace(/\s+/g, " ").trim().slice(0, size);
 
 // Pure: what one can press or fill on the page, one line each. The numbers are those of this look only.
@@ -103,6 +105,11 @@ const value = (got: any) => typeof got === "string" ? JSON.parse(got) : got;
 const list = (got: any) => Array.isArray(got) ? got : got?.tabs ?? got?.value ?? [];
 
 async function tool(target: string, name: string, args: unknown) { return value(await mcp(target, name, args)); }
+// Opening a chat can outlast the 30 seconds one call has. The same request key asks for the outcome and never sends twice.
+async function keyed(name: string, args: { request_key: string }): Promise<any> {
+  for (let left = 4; ; left--) try { return await tool(herderTarget, name, args); }
+  catch (error) { if (left === 1) throw error; await sleep(3000); }
+}
 
 async function inboxes(target: string): Promise<Found[]> {
   const browsers: any[] = (await tool(target, "browser_status", {})).browsers.filter((b: any) => b.status === "connected");
@@ -116,7 +123,7 @@ async function look(f: Found, skip: number): Promise<Page | null> {
   try {
     const snap = await tool(f.target, "browser_dom_snapshot", { ...tab, interactiveOnly: true, limit: CONTROLS, maxText: 90 });
     const content = await tool(f.target, "browser_content", { ...tab, kind: "page", format: "text", maxChars: 80000 }).catch(() => ({}));
-    const text = String(content.text ?? content.content ?? "");
+    const text = dense(String(content.text ?? content.content ?? ""));
     return { url: snap.url, title: snap.title, controls: controls(snap.nodes ?? []), text: text.slice(skip, skip + TEXT), more: text.length > skip + TEXT };
   } catch { return null; }
 }
@@ -124,9 +131,9 @@ async function look(f: Found, skip: number): Promise<Page | null> {
 // Sends one message to the ChatGPT chat of the conversation, opening it when there is none, and waits for the answer.
 async function talk(seat: Seat, accounts: string[], prompt: string, key: string): Promise<{ seat: Seat; answer: string }> {
   let sent: any, at = seat;
-  if (at) sent = await tool(herderTarget, "deliver_message", { session_ref: at.session, message: prompt, mode: "start", request_key: key });
+  if (at) sent = await keyed("deliver_message", { session_ref: at.session, message: prompt, mode: "start", request_key: key });
   else for (const account of accounts) try {
-    const made = await tool(herderTarget, "session_create", { instance_ref: account, prompt, request_key: `${key}:${account}`, on_complete: "none" });
+    const made = await keyed("session_create", { instance_ref: account, prompt, request_key: `${key}:${account}`, on_complete: "none" });
     if (!made?.create?.session_ref) throw Error(JSON.stringify(made).slice(0, 200));
     at = { session: made.create.session_ref, account };
     sent = made.prompt;
@@ -218,13 +225,22 @@ export function utf8(chunks: string): string {
   return decodeURIComponent(hex.slice(0, hex.length - 9));
 }
 
+// Pure: one run listens to the end of its ten minutes; the next one starts then. A little overlap leaves no gap.
+export const listenUntil = (at: number) => (Math.floor(at / (10 * minute)) + 1) * 10 * minute + 10000;
+
 export default async function main(args: Args = {}) {
-  const nodes = (args.nodes ?? ["macbook-m1-node", "server-100"]).map(node => `mcp:shell:${node}:bezbrowser`);
-  const until = await now() + (args.listenMs ?? 0);
-  for (;;) {
-    const found = (await Promise.all(nodes.map(node => inboxes(node).catch(() => [] as Found[])))).flat();
-    if (found.length) return await Promise.all(found.map(f => serve(f, args).catch(error => why(error))));
-    if (await now() >= until) return null;
-    await sleep(5000);
-  }
+  const from = await now(), until = args.listenMs === undefined ? listenUntil(from) : from + args.listenMs;
+  // Each machine on its own: one that is off does not slow the other. New messages are heard while others are answered.
+  return (await Promise.all((args.nodes ?? ["macbook-m1-node", "server-100"]).map(async node => {
+    const target = `mcp:shell:${node}:bezbrowser`, seen = new Set<string>(), served: Promise<unknown>[] = [];
+    while (await now() < until) {
+      const found = await inboxes(target).catch(() => null);
+      for (const f of found ?? []) if (!seen.has(f.messageId)) {
+        seen.add(f.messageId);
+        served.push(serve(f, args).catch(error => why(error)));
+      }
+      await sleep(found ? 5000 : 30000);
+    }
+    return Promise.all(served);
+  }))).flat();
 }

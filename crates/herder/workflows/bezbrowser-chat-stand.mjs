@@ -2,7 +2,7 @@
 import { chromium } from "/home/roomhacker/agents-projects/focus-group/node_modules/playwright-core/index.mjs";
 import fs from "node:fs";
 const [dir, url, ...msgs] = process.argv.slice(2), root = "/var/lib/bezbrowser/roomhacker";
-const ext = `${dir}/ext`; fs.rmSync(ext, { recursive: true, force: true });
+const ext = `${dir}/ext`; for (const old of [ext, `${dir}/profile`]) fs.rmSync(old, { recursive: true, force: true });
 fs.cpSync(fs.realpathSync(`${root}/current/extension`), ext, { recursive: true });
 // Without its key the copy has an id of its own, so rules of this machine for the installed extension don't touch it.
 const { key, update_url, ...manifest } = JSON.parse(fs.readFileSync(`${ext}/manifest.json`));
@@ -22,7 +22,7 @@ try {
   const finished = () => sw.evaluate(async () => { const s = (await chrome.storage.local.get("bezbrowser.chat.v1"))["bezbrowser.chat.v1"]; return s?.queue.map(q => q.status) ?? []; });
   for (let i = 0; i < msgs.length; i++) {
     await panel.fill("#prompt", msgs[i]); await panel.click("#send"); const t0 = Date.now(); say("SENT", msgs[i]);
-    for (;;) { await panel.waitForTimeout(1000); const s = await finished(); if (s.length > i && ["answered", "cancelled"].includes(s[i])) break; if (Date.now() - t0 > 420000) { say("TIMEOUT", s); break; } }
+    for (;;) { await panel.waitForTimeout(1000); const s = await finished(); if (s.length > i && s.every(q => ["answered", "cancelled"].includes(q))) break; if (Date.now() - t0 > 420000) { say("TIMEOUT", s); break; } }
     const last = await sw.evaluate(async () => Object.values((await chrome.storage.local.get("bezbrowser.chat.v1"))["bezbrowser.chat.v1"].threads).flatMap(t => t.messages).filter(m => m.role === "assistant").at(-1)?.text);
     say(`ANSWER after ${Math.round((Date.now() - t0) / 1000)}s:`, last, "| page:", decodeURI(page.url()));
     await panel.waitForTimeout(1500); await panel.screenshot({ path: `${dir}/panel${i}.png` }); await page.screenshot({ path: `${dir}/page${i}.png` });
