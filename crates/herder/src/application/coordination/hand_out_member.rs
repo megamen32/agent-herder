@@ -48,10 +48,11 @@ pub fn seen(members: &[String], channels: &[(String, Channel)], rooms: &Map<Stri
         let bound = bound_in(false).or_else(|| bound_in(true));
         let holds = channels.iter().any(|(_, channel)| channel.tasks.values().any(|task| {
             // Its queue counts too: an unanswered ask is free for others after an
-            // hour, but the member still has it to finish, for a day.
+            // hour, but the member still has it to finish, for a day. Without a
+            // readable time (0) it would never end, so that one does not count.
             task.assignee.as_deref() == Some(id.as_str()) && match standing(channel, task, now_ms) {
                 Standing::Asked | Standing::Held => true,
-                Standing::Free => quiet_for(task, now_ms) < HOLD_MS,
+                Standing::Free => (1..HOLD_MS).contains(&quiet_for(task, now_ms)),
                 _ => false,
             }
         }));

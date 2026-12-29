@@ -26,6 +26,7 @@ fn table_the_first_free_member_of_the_place() {
         ("an open item anywhere keeps it busy", join("pro100-dot", "chatgpt:a") + &item("x", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), join("maha-dot", "chatgpt:b"), json!({}), [Some(BUSY), None]),
         ("one asked for over an hour ago is still its next work", join("pro100-dot", "chatgpt:a") + &item("x", "pro100-dot", "open", &format!(r#","at":"{}""#, at(-31))), join("maha-dot", "chatgpt:b"), json!({}), [Some(BUSY), None]),
         ("one asked for over a day ago and never answered does not", join("pro100-dot", "chatgpt:a") + &item("x", "pro100-dot", "open", &format!(r#","at":"{}""#, at(-1411))), join("maha-dot", "chatgpt:b"), json!({}), [None, None]),
+        ("one without a time does not either", join("pro100-dot", "chatgpt:a") + &item("x", "pro100-dot", "open", ""), join("maha-dot", "chatgpt:b"), json!({}), [None, None]),
         ("waiting for another item or a date", join("pro100-dot", "chatgpt:a") + &item("first", "lead", "open", "")
             + &item("x", "pro100-dot", "open", r#","after":["first"]"#), join("maha-dot", "chatgpt:b")
             + &item("y", "maha-dot", "open", r#","due":"2030-01-01""#), json!({}), [None, None]),
