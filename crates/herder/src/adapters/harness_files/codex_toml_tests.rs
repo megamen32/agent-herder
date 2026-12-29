@@ -26,8 +26,8 @@ fn local(program: &str) -> McpServer {
     McpServer { command: vec![program.into(), "--quiet".into()], ..McpServer::default() }
 }
 
-fn put(server: &McpServer, force: bool) -> Edit<'_> {
-    Edit::Put { server, force }
+fn put(server: &McpServer, force: bool) -> Edit<'static> {
+    Edit::Put { server: Box::leak(Box::new(super::server_json(server))), force }
 }
 
 #[test]
