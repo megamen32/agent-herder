@@ -65,7 +65,7 @@ fn nofollow(path: &Path) -> Result<File, &'static str> {
         .open(path)
         .map_err(|_| "RAG source unavailable")
 }
-pub(super) fn private_manifest(path: &Path) -> Result<File, &'static str> {
+pub(super) fn private_file(path: &Path) -> Result<File, &'static str> {
     let file = nofollow(path)?;
     let uid = unsafe { libc::geteuid() };
     let meta = file.metadata().map_err(|_| "RAG path not verified")?;
@@ -102,16 +102,14 @@ pub(super) fn stamp(file: &File) -> Result<Stamp, &'static str> {
     ))
 }
 
-pub(super) fn open_source(path: &Path, device: u64, inode: u64) -> Result<File, &'static str> {
+pub(super) fn open_source(path: &Path) -> Result<File, &'static str> {
     let file = nofollow(path)?;
-    verify_source(path, &file, device, inode)?;
+    verify_source(path, &file)?;
     Ok(file)
 }
 pub(super) fn verify_source(
     path: &Path,
     file: &File,
-    device: u64,
-    inode: u64,
 ) -> Result<(), &'static str> {
     if !exact_canonical(path) {
         return Err("RAG source identity mismatch");
@@ -122,13 +120,13 @@ pub(super) fn verify_source(
     let pinned = file
         .metadata()
         .map_err(|_| "RAG source identity mismatch")?;
+    let expected=(pinned.dev(),pinned.ino());
     for meta in [named, pinned] {
         if !meta.is_file()
             || meta.uid() != uid
             || meta.nlink() != 1
             || meta.mode() & 0o022 != 0
-            || meta.dev() != device
-            || meta.ino() != inode
+            || (meta.dev(),meta.ino()) != expected
         {
             return Err("RAG source identity mismatch");
         }
