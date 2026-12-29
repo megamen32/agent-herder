@@ -2,7 +2,7 @@
 //! bar per window with the mark of time passed, and one line on top. Pure:
 //! the plan readings, the cached limits and `now` are arguments.
 use crate::application::account_names::{Account, Names, identify};
-use crate::domain::limit_period::{AHEAD_POINTS, mark, period_genitive, same_week, window_length, WEEK_SECONDS};
+use crate::domain::limit_period::{AHEAD_POINTS, mark, period_genitive, same_week, window_length};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
