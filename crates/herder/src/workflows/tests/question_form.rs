@@ -108,8 +108,18 @@ async fn an_escalated_form_stays_open_for_the_person() {
 }
 
 #[tokio::test]
-async fn without_a_leader_the_form_is_left_to_the_person() {
+async fn without_a_leader_the_native_form_is_in_the_human_inbox_and_answers_in_place() {
     let (application, child, id, _directory) = ask("", false, false).await;
-    wait_until(&application, || child.seen.load(std::sync::atomic::Ordering::SeqCst) > 2).await;
-    assert!(question(&application, &id).is_null() && child.settled.lock().unwrap().is_none());
+    wait_until(&application, || question(&application, &id)["state"] == "human").await;
+    let runs = application.list_runs(&principal(), None, Some("waiting"), Some(20)).unwrap();
+    let row = runs.iter().find(|row| row["id"] == id).unwrap();
+    assert_eq!(row["human_questions"], json!([{"question_id":"q1","question":"red or blue?","options":["red","blue"],"native_form":true}]));
+    assert!(child.settled.lock().unwrap().is_none());
+    let answered = application.call(&principal(), catalog::Request::Workflow(catalog::Workflow::Answer {
+        instance_ref: None, run_id: id.clone(), question_id: "q1".into(), text: "blue".into()
+    })).await.unwrap();
+    assert_ne!(answered.is_error,Some(true));
+    let done = terminal_with_ticks(&application,&id).await;
+    assert_eq!(done.result, Some(json!("Done: Answer from the human: blue")));
+    assert_eq!(deliveries(&child.leader.requests()).len(),1,"the answer is a native form reply, not another turn");
 }

@@ -46,3 +46,15 @@ pub async fn listen(subscription: SubscriptionContext) -> Result<(), ErrorData> 
     }
     Ok(())
 }
+
+
+/// Internal invalidation edge only: no question text, IDs, or owner credentials.
+/// The one authenticated HTTP projection reads its own exact owner scope.
+static QUESTIONS: std::sync::OnceLock<watch::Sender<u64>> = std::sync::OnceLock::new();
+fn questions() -> &'static watch::Sender<u64> {
+    QUESTIONS.get_or_init(||watch::channel(0).0)
+}
+pub fn question_changed() {
+    questions().send_modify(|revision|*revision=revision.wrapping_add(1));
+}
+pub fn question_changes()->watch::Receiver<u64> {questions().subscribe()}
