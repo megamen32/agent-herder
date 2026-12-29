@@ -30,6 +30,12 @@ export function atHome(url, home) {
   return hostname === base || hostname === own || hostname.endsWith(`.${own}`);
 }
 
+// The first request of a new window comes before its frame exists, and request.frame() throws: it loads a whole page.
+export function wholePage(request) {
+  if (!request.isNavigationRequest()) return false;
+  try { return !request.frame().parentFrame(); } catch { return true; }
+}
+
 // Pure: the page as text, short enough to read whole: a control is told once by its name, a long list by its
 // first rows, and marks a tester has no use for are gone.
 export function readable(snapshot, longest = LONGEST, rows = 12) {
@@ -86,7 +92,7 @@ class Tester {
     this.context = await browser.newContext({ viewport: size, isMobile: !!phone, hasTouch: !!phone, locale: "ru-RU",
       timezoneId: "Europe/Moscow", serviceWorkers: "block", acceptDownloads: false, storageState: setup.signIn });
     await this.context.route("**/*", route => {
-      const request = route.request(), inMain = request.isNavigationRequest() && !request.frame().parentFrame();
+      const request = route.request(), inMain = wholePage(request);
       if (inMain && !atHome(request.url(), setup.url)) {
         this.news.push(`test rule: the link to ${new URL(request.url()).hostname} leads outside and was not followed`);
         return route.fulfill({ status: 204 }); // the page stays where it is
@@ -131,6 +137,8 @@ class Tester {
         break; // the rest was planned for a page that looks different now
       }
     }
+    // A new window for a page outside stays empty: back to the page it was opened from.
+    if (this.page.url() === "about:blank" && this.context.pages().length > 1) await this.page.close();
     return { did, ...await this.view() };
   }
 
