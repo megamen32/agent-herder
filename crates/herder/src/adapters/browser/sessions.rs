@@ -11,7 +11,7 @@ mod anchor_pause;
 pub(super) mod reread;
 mod observed;
 mod foreign_draft;
-pub(crate) use foreign_draft::notify_deepseek;
+pub(crate) use foreign_draft::notify_deepseek_notice;
 pub(super) mod completed;
 mod normalize;
 mod reservation; pub(in crate::adapters::browser) mod handoff;

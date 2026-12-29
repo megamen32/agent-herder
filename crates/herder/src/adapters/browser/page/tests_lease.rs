@@ -161,6 +161,7 @@ async fn the_page_script_of_a_lost_lease_is_saved_for_the_new_one_before_the_com
 
 /// Live 27.12.2026: the round over old chats claimed each open tab of pro100 every two minutes; each claim counted as a
 /// use, so no tab was ever idle and the full profile refused every new chat.
+#[cfg(unix)]
 #[tokio::test]
 async fn only_a_requested_read_makes_a_tab_recently_used() {
     use crate::adapters::browser::{idle_tabs::used_ago, sessions::read_gap::{Asker, asked_by}};

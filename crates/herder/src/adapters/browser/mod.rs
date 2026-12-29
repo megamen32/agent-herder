@@ -4,6 +4,7 @@
 mod drafts;
 pub(crate) mod draft_route;
 mod extension;
+#[cfg(unix)]
 mod extensions;
 mod refusal;
 pub use refusal::Refusal;
@@ -13,6 +14,7 @@ pub(in crate::adapters::browser) mod dead_targets;
 pub(in crate::adapters::browser) mod idle_tabs;
 #[cfg(unix)]
 mod tab_capacity;
+#[cfg(unix)]
 mod tab_spare;
 mod tab_choice;
 #[cfg(unix)]
@@ -29,13 +31,17 @@ mod message_values;
 #[cfg(unix)]
 mod port;
 pub(crate) mod cause;
+// Native browser owner requires the secure Unix draft store. The remote
+// PageConnection/BrowserMcp and AHAP client remain platform-independent.
+#[cfg(unix)]
 mod protocol;
 mod ring_turn;
 #[cfg(unix)]
 mod seen_chats;
 #[cfg(unix)]
 mod sessions;
-pub(crate) use sessions::notify_deepseek;
+mod deepseek_notice;
+pub(crate) use deepseek_notice::notify_deepseek;
 #[cfg(test)]
 pub(crate) mod schema_check;
 #[cfg(unix)]
@@ -447,6 +453,15 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
 #[cfg(not(unix))]
 pub async fn run(_: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std::error::Error>> {
     Err("native browser owner profiles require a Unix draft store".into())
+}
+
+#[cfg(all(test, not(unix)))]
+#[tokio::test]
+async fn local_browser_owner_explicitly_requires_secure_profile_store() {
+    // No browser, profile files or I/O is needed to reject this unsupported
+    // local entry point; remote AHAP browser routes are separate.
+    let error = run(std::iter::empty::<OsString>()).await.unwrap_err();
+    assert_eq!(error.to_string(), "native browser owner profiles require a Unix draft store");
 }
 
 #[cfg(test)]

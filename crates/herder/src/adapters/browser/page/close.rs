@@ -27,6 +27,7 @@ impl PageConnection {
                     return Ok(());
                 }
                 // The last use of the tab: it stays out of the way of the eviction for a while.
+                #[cfg(unix)]
                 crate::adapters::browser::idle_tabs::touch(&browser_id, tab);
                 if renew_lease_for_release(&mcp, &browser_id, &session_id, tab, &mut lease).await? {
                     return release_tab(mcp, &browser_id, tab, &lease.id, ||

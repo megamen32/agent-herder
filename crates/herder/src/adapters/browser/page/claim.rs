@@ -137,6 +137,7 @@ impl PageConnection {
             }
         };
         let lease_id = lease_id(&lease_value).ok_or(CdpError::Protocol)?;
+        #[cfg(unix)]
         crate::adapters::browser::idle_tabs::touch(&browser_id, tab);
         identity.browser_context_id = browser_id.clone();
         identity.target_id = format!("{BEZBROWSER_TAB_PREFIX}{tab}");

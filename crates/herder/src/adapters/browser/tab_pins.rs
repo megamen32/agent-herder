@@ -3,6 +3,7 @@
 //! several reads (the autopilot) says which ones it holds, and those tabs are never closed for room.
 //! The caller and the tab owner are different processes, so the set travels in one small file per
 //! browser in the shared runtime directory, with a deadline: a caller that died stops pinning.
+#[cfg(unix)]
 use super::tab_capacity::{Slot, Use};
 use std::collections::HashSet;
 
@@ -35,6 +36,7 @@ fn valid(chat: &str) -> bool {
 
 /// Pure: the slots with every conversation of the pinned set marked `Pinned`. A tab that already has a
 /// stronger claim (the anchor, a reserved draft) keeps it.
+#[cfg(unix)]
 pub(super) fn pin(slots: Vec<Slot>, pinned: &HashSet<String>) -> Vec<Slot> {
     if pinned.is_empty() {
         return slots;
@@ -84,11 +86,13 @@ pub(super) fn current(_: &str, _: u64) -> HashSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::adapters::browser::tab_capacity::{Lease, LIMIT, Plan, eviction_plan};
 
     const KEPT: &str = "6b2a522f-1cd8-83eb-bc00-7d01e3ee35f9";
     const OLD: &str = "6b2a4716-b778-83ed-88c8-f215ad6af4d0";
 
+    #[cfg(unix)]
     fn slot(id: u64, remote: &str, used: Use, read_at: u64) -> Slot {
         Slot { id, title: String::new(), route: format!("/c/{remote}"), used, lease: Lease::Free, herder: true, read_at, lease_id: None, used_ago: None }
     }
@@ -105,6 +109,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_full_profile_closes_the_other_conversation_not_the_pinned_one() {
         // The pinned tab is the oldest finished conversation: eviction would pick it first.
@@ -120,6 +125,7 @@ mod tests {
         assert_eq!(eviction_plan(&pinned, 0, 0, &none), Plan::Evict(2));
     }
 
+    #[cfg(unix)]
     #[test]
     fn when_only_pinned_tabs_could_go_the_owner_is_asked_not_a_pinned_tab_closed() {
         let mut slots = vec![slot(1, KEPT, Use::Read, 1)];
@@ -131,6 +137,7 @@ mod tests {
         assert_eq!(eviction_plan(&pinned, 0, 0, &HashSet::new()), Plan::Ask);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_stronger_claim_is_kept_and_an_empty_set_changes_nothing() {
         let slots = vec![slot(1, KEPT, Use::Reserved, 0), slot(2, OLD, Use::Home, 0)];
