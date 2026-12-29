@@ -147,23 +147,10 @@ fn readback_matches(rows: &[Value], body: &Value, exact_fingerprint: bool) -> Re
 }
 
 impl VectorIndex {
-    pub async fn index(
-        &self, permit: &scope::SourcePermit, doc: &Document<'_>,
-        messages: impl IntoIterator<Item = Message>,
-    ) -> Result<usize, &'static str> {
-        self.index_inner(permit,doc,messages,None).await
-    }
     pub async fn index_with_budget(
         &self, permit: &scope::SourcePermit, doc: &Document<'_>,
         messages: impl IntoIterator<Item = Message>,
         limiter: &mut super::background::Limiter,
-    ) -> Result<usize, &'static str> {
-        self.index_inner(permit,doc,messages,Some(limiter)).await
-    }
-    async fn index_inner(
-        &self, permit: &scope::SourcePermit, doc: &Document<'_>,
-        messages: impl IntoIterator<Item = Message>,
-        mut limiter: Option<&mut super::background::Limiter>,
     ) -> Result<usize, &'static str> {
         permit.require(doc.harness, doc.source, doc.id, doc.directory)?;
         active(permit,doc.harness)?;
@@ -248,10 +235,10 @@ impl VectorIndex {
             if count!=offset+found.len() {return Err("RAG source reconciliation required");}
             let mut missing: Vec<_>=expected.iter().filter(|r|!found.contains(r["id"].as_str().unwrap())).cloned().collect();
             // Validate every embedding batch before any mutation in this round.
-            let batch_size=limiter.as_ref().map_or(16,|l|l.batch_size()).clamp(1,16);
+            let batch_size=limiter.batch_size().clamp(1,16);
             for batch in missing.chunks_mut(batch_size) {
                 active(permit,doc.harness)?;
-                if let Some(limiter)=limiter.as_deref_mut() {limiter.acquire(doc.harness).await?;}
+                limiter.acquire(doc.harness).await?;
                 active(permit,doc.harness)?;
                 let inputs:Vec<_>=batch.iter().map(|r|r["payload"]["text"].as_str().unwrap().to_owned()).collect();
                 let vectors=self.embed(&inputs).await.map_err(|_|"embeddings unavailable")?;
