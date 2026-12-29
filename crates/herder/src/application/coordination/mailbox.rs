@@ -383,7 +383,7 @@ pub fn call_with_jobs(store: &ChannelStore, name: &str, mut args: Value, ctx: &C
     let _ = mailbox_address::settle_topic(store, name, &mut args);
     let caller = args["me"].as_str().map(|me| super::mailbox_marks::without_code(me).trim().to_owned());
     let topic = args["topic"].as_str().map(str::to_owned);
-    let result = dispatch(store, name, args, ctx);
+    let result = dispatch(store, name, args, ctx, jobs);
     if let (Ok(_), Some(me)) = (&result, caller) {
         if matches!(name, "mailbox_read" | "mailbox_post" | "goal_set") {
             let _ = mailbox_address::renew_held(store, &me, topic.as_deref(), ctx.now_ms, &ctx.at);
@@ -393,7 +393,8 @@ pub fn call_with_jobs(store: &ChannelStore, name: &str, mut args: Value, ctx: &C
 }
 
 #[cfg(unix)]
-fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context) -> Result<Value, Code> {
+fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
+    jobs: Option<&crate::application::automation_jobs::JobRegistry>) -> Result<Value, Code> {
     let ctx = &super::mailbox_marks::recognise(store, &mut args, ctx);
     match name {
         "mailbox_list" => {
