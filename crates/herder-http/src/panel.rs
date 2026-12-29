@@ -455,6 +455,12 @@ pub fn routes(
 }
 fn routes_with_store(panel:Panel,workflow_sso:Option<Arc<crate::oauth::OAuthService>>,guard_sessions:bool,service_grants:bool,dir:attachments::Directory) -> Router {
     let sessions = Router::new()
+        .route(
+            "/api/rag/settings",
+            get(|| async { Json(herder::rag::settings_view()) }),
+        )
+        .route("/api/rag/search", post(rag::search))
+        .route("/api/rag/search/stream", post(rag::subscribe))
         .route("/api/events", get(events::list))
         .route("/api/events/stream", get(events::subscribe))
         .route("/api/fleet/chats", get(chats::list))
@@ -508,12 +514,6 @@ fn routes_with_store(panel:Panel,workflow_sso:Option<Arc<crate::oauth::OAuthServ
     };
     Router::new()
         .merge(readiness)
-        .route(
-            "/api/rag/settings",
-            get(|| async { Json(herder::rag::settings_view()) }),
-        )
-        .route("/api/rag/search", post(rag::search))
-        .route("/api/rag/search/stream", post(rag::subscribe))
         .merge(sessions)
         .route("/api/models", get(models))
         .merge(workflows)
