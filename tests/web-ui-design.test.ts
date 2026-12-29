@@ -1,12 +1,5 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { statisticsDurationSummary } from "../src/web-ui/quota-panel.js";
-
-describe("statistics plain-language summaries", () => {
-  it("shows the usual and longest duration without percentile jargon", () => {
-    expect(statisticsDurationSummary("2 мин", "14 мин")).toBe("Обычно 2 мин, самые долгие — 14 мин.");
-  });
-});
 import { NAVIGATION_GROUPS, PHONE_NAVIGATION, SECTIONS, phoneMenuSections, pageFromSearch, screensOf, sectionHref, sectionOfPage, type HerderPage, type SectionId } from "../src/web-ui/codex-navigation.js";
 
 const root = new URL("../src/web-ui/", import.meta.url);

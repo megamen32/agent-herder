@@ -4,7 +4,7 @@
 .page { display: grid; align-content: start; gap: 20px; width: min(var(--page-width), 100%); margin: 0 auto; padding: 36px 32px 64px; }
 .page > * { min-width: 0; }
 /* Прежние обёртки экранов: прокрутка и поля теперь у .page */
-.page > :is(.statistics-scroll, .jobs-scroll, .workflow-screen, .progress-page, .logs-console, .fleet-cabinet, .quota-panel), .page :is(.statistics-page, .jobs-page) { width: auto; max-width: none; height: auto; margin: 0; padding: 0; overflow: visible; background: none; }
+.page > :is(.jobs-scroll, .workflow-screen, .progress-page, .logs-console, .fleet-cabinet, .quota-panel), .page .jobs-page { width: auto; max-width: none; height: auto; margin: 0; padding: 0; overflow: visible; background: none; }
 .page-head { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 14px 24px; }
 .page-head h1 { margin: 0; font-size: var(--text-2xl); font-weight: 700; line-height: 1.1; letter-spacing: -.03em; text-wrap: balance; }
 .page-head p { max-width: 62ch; margin: 8px 0 0; color: var(--muted); font-size: var(--text-lg); line-height: 1.45; }
