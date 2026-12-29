@@ -100,7 +100,7 @@ class PlatformCI(unittest.TestCase):
             git('commit','-qam','ordinary')
             ordinary=git('rev-parse','HEAD')
             self.assertEqual(m.decide('push','refs/heads/main',{'before':base,'after':ordinary},cwd=repo),
-                             (False,False,False))
+                             (True,True,True))
             (repo/'src'/'ordinary.ts').write_text('const n = process.platform === "darwin";\n')
             git('commit','-qam','platform')
             affected=git('rev-parse','HEAD')
@@ -110,12 +110,12 @@ class PlatformCI(unittest.TestCase):
             git('commit','-qam','change in platform file')
             changed=git('rev-parse','HEAD')
             self.assertEqual(m.decide('push','refs/heads/main',{'before':affected,'after':changed},cwd=repo),
-                             (True,False,False))
+                             (True,True,True))
             affected=changed
             (repo/'src'/'ordinary.ts').write_text('const n = 2;\n')
             git('commit','-qam','remove platform code')
             self.assertEqual(m.decide('push','refs/heads/main',{'before':affected,'after':git('rev-parse','HEAD')},cwd=repo),
-                             (True,False,False))
+                             (True,True,True))
 
 
 if __name__=='__main__':

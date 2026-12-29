@@ -6,7 +6,8 @@
 #   install.sh --channel stable  follow released versions (the default)
 #   install.sh                   update on the channel chosen earlier
 #   install.sh --rollback        go back to the version installed before this one
-#   install.sh --start-local     install/update and run a private local cabinet (foreground)
+#   install.sh --start-local     install/update and run the local cabinet (foreground)
+#   install.sh --autostart       install/update and run it as a user service
 #
 # It only writes under AGENT_HERDER_HOME (default ~/.local/share/agent-herder): releases/<version>
 # and the links `current` and `previous`; optional --start-local uses a separate persistent owner
@@ -47,11 +48,13 @@ main() {
     channel=
     rollback=
     start_local=
+    autostart=
     while [ $# -gt 0 ]; do
         case "$1" in
             --channel) [ $# -ge 2 ] || fail "--channel needs stable or dev"; channel=$2; shift 2 ;;
             --rollback) rollback=1; shift ;;
             --start-local) start_local=1; shift ;;
+            --autostart) autostart=1; shift ;;
             *) fail "unknown option '$1'" ;;
         esac
     done
@@ -128,6 +131,11 @@ main() {
         point current "releases/$version"
         echo "Agent Herder $version ($channel) is in $home/current."
         [ -z "$now" ] || echo "It replaced ${now#releases/}; restart herder-http to use it, or run install.sh --rollback."
+    fi
+    if [ -n "$autostart" ]; then
+        [ -f "$home/current/platform_service.py" ] || fail "this release predates --autostart; install the current release first"
+        command -v python3 >/dev/null || fail "python3 is required for --autostart"
+        python3 "$home/current/platform_service.py" install "$home"
     fi
     if [ -n "$start_local" ]; then
         [ -f "$home/current/start-local.py" ] || fail "this release predates --start-local; binaries are installed, see README.md"
