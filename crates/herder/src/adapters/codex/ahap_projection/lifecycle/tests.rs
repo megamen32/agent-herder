@@ -116,6 +116,7 @@ fn play(owner: &mut Owner, method: &str, params: Value, script: Vec<(&str, Value
     call.finish(result)
 }
 
+#[cfg(unix)]
 #[test]
 fn exact_owner_lifecycle_and_saved_provider() {
     let mut owner = Owner::default();
@@ -205,6 +206,7 @@ fn exact_owner_lifecycle_and_saved_provider() {
     assert!(owner.modes.is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn only_exact_effective_event_confirms_one_write() {
     let opts = json!({"id":"a","options":{"mode":"fullAuto"}});

@@ -144,18 +144,7 @@ pub struct NativeInterruptBinding {
     pub address: crate::domain::address::SessionAddress,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
-pub struct CodexCreateOptions {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    pub cwd: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    pub reasoning_effort: Option<String>,
-    pub service_tier: Option<String>,
-}
+pub use crate::application::codex_create_options::CodexCreateOptions;
 
 impl CodexCreateOptions {
     pub(super) fn payload_hash(

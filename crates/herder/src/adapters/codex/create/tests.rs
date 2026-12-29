@@ -226,7 +226,7 @@ fn create_plan_decision_table() {
         ),
     ];
     for (name, cwd, fallback_cwd, override_is_dir, canonical, expected) in cases {
-        let options = crate::application::scoped_stop::CodexCreateOptions {
+        let options = crate::application::codex_create_options::CodexCreateOptions {
             cwd: cwd.map(str::to_owned),
             ..Default::default()
         };
@@ -423,6 +423,7 @@ fn fake_create_control(
     CreateFixture { control, root }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn invalid_key_is_definitely_not_sent_by_both_ports() {
     let fixture = fake_create_control(None);
@@ -444,6 +445,7 @@ async fn invalid_key_is_definitely_not_sent_by_both_ports() {
     assert_eq!(methods.lines().collect::<Vec<_>>(), ["initialize"]);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn confirms_exact_native_thread_and_request_binding() {
     let fixture = fake_create_control(None);
@@ -468,6 +470,7 @@ async fn confirms_exact_native_thread_and_request_binding() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn disconnect_after_send_is_unknown_and_thread_start_is_not_repeated() {
     let barrier = super::super::connection::test_fixture::RpcBarrier::new();

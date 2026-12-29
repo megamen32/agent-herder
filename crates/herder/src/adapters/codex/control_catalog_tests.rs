@@ -87,7 +87,7 @@ fn create(
 ) -> Result<SessionAddress, SubmitError> {
     control.start_thread_with_options(
         root.to_str().unwrap(),
-        &crate::application::scoped_stop::CodexCreateOptions {
+        &crate::application::codex_create_options::CodexCreateOptions {
             model: model.map(str::to_owned),
             ..Default::default()
         },

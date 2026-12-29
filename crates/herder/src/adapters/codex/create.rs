@@ -64,7 +64,7 @@ fn validate_create_request_key(request_key: &str) -> Result<(), CreateRefusal> {
 }
 
 fn create_plan<'a>(
-    options: &'a crate::application::scoped_stop::CodexCreateOptions,
+    options: &'a crate::application::codex_create_options::CodexCreateOptions,
     observed: CwdObservation<'a>,
     current_instance: &'a InstanceRef,
 ) -> Result<CreatePlan<'a>, CreateRefusal> {
@@ -163,10 +163,22 @@ impl CodexCreateControl {
         self.create_with_options(request_key, &Default::default())
     }
 
+    #[cfg(windows)]
+    fn create_with_options(
+        &self, request_key: &str,
+        _options: &crate::application::codex_create_options::CodexCreateOptions,
+    ) -> Result<SessionAddress, SubmitError> {
+        validate_create_request_key(request_key).map_err(CreateRefusal::into_submit_error)?;
+        Err(SubmitError::DefinitelyNotSent {
+            reason: "Windows Codex native creation is not supported before owner transport proof".into(),
+        })
+    }
+
+    #[cfg(unix)]
     fn create_with_options(
         &self,
         request_key: &str,
-        options: &crate::application::scoped_stop::CodexCreateOptions,
+        options: &crate::application::codex_create_options::CodexCreateOptions,
     ) -> Result<SessionAddress, SubmitError> {
         // Reject the key before observing the filesystem, as the original port did.
         validate_create_request_key(request_key).map_err(CreateRefusal::into_submit_error)?;
@@ -214,7 +226,7 @@ impl crate::application::scoped_stop::BoundedFreshRootCreate for CodexCreateCont
         &self,
         key: &str,
         _: &str,
-        options: &crate::application::scoped_stop::CodexCreateOptions,
+        options: &crate::application::codex_create_options::CodexCreateOptions,
     ) -> Result<SessionAddress, SubmitError> {
         self.create_with_options(key, options)
     }

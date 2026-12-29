@@ -1,11 +1,13 @@
 use super::*;
 use crate::adapters::ahap_contract::SendMessageOptions;
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::{
     fs::{self, File},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
 };
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 
 fn uncertain() -> Value {
@@ -28,6 +30,7 @@ fn admission(r: &Value) -> Value {
 
 const LEGACY: &str = "herder-delivery-receipts.json";
 const MB: u64 = 1024 * 1024;
+#[cfg(unix)]
 fn records(path: &Path) -> Reply {
     let f = match File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
         Ok(f) => f,
@@ -51,6 +54,7 @@ fn records(path: &Path) -> Reply {
 }
 
 // Match the TS buckets across owner switches. Hold the directory lock through completion.
+#[cfg(unix)]
 fn once(home: &Path, id: &str, input: &str, apply: Option<impl FnOnce() -> Value>) -> Reply {
     let key: String = Sha256::digest(format!("{id}\0{input}")).iter().map(|b| format!("{b:02x}")).collect();
     let dir = home.join(format!("{LEGACY}.buckets"));
@@ -206,6 +210,7 @@ fn reconcile_page(page: &Value, input: &str) -> Option<Value> {
     found
 }
 
+#[cfg(unix)]
 pub(super) fn run(mut e: Edge, home: &Path, call: &Call) -> Reply {
     let id = call.params.id.as_deref().ok_or(REFUSED)?;
     let method = call.method();
@@ -282,4 +287,59 @@ pub(super) fn run(mut e: Edge, home: &Path, call: &Call) -> Reply {
             })())
         }),
     )
+}
+
+// Positive native history evidence can still reconcile an exact input when
+// the private local receipt store is unavailable on Windows. Do not read an
+// untrusted local file, infer notSubmitted from a missing receipt, or replay.
+#[cfg(any(windows, test))]
+fn read_native_admission(
+    method: &str, id: &str, input: &str, read: impl FnOnce(Value) -> Reply,
+) -> Reply {
+    if id.trim().is_empty() || input.trim().is_empty() {
+        return Err(REFUSED);
+    }
+    match method {
+        "getMessageAdmission" => {
+            let page=read(json!({"threadId":id,"sortDirection":"desc","limit":100})).ok();
+            let receipt=page.as_ref().and_then(|v|reconcile_page(v,input)).unwrap_or_default();
+            Ok(admission(&receipt))
+        }
+        // Unix coordination admission relies on the durable authoritative
+        // receipt store. There is no equivalent Windows store proved yet.
+        "getCoordinationMessageAdmission" => Ok(admission(&Value::Null)),
+        _ => Err(REFUSED),
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn run(mut e: Edge, _home: &Path, call: &Call) -> Reply {
+    let id=call.params.id.as_deref().ok_or(REFUSED)?;
+    let input=call.params.input_id.as_deref().ok_or(REFUSED)?;
+    read_native_admission(call.method(),id,input,|args|e.rpc("thread/items/list",args))
+}
+
+#[cfg(test)]
+mod portable_admission_tests {
+    use super::*;
+    #[test]
+    fn positive_exact_native_history_only_no_guess_and_no_effect() {
+        let page=json!({"nextCursor":null,"data":[{"item":{"type":"userMessage","clientId":"i1"},"turnId":"t1"}]});
+        let native=read_native_admission("getMessageAdmission","thread","i1",|args| {
+            assert_eq!(args,json!({"threadId":"thread","sortDirection":"desc","limit":100}));
+            Ok(page.clone())
+        }).unwrap();
+        assert_eq!(native["state"],"admitted");
+        let wrong=read_native_admission("getMessageAdmission","thread","other",|_|Ok(page.clone())).unwrap();
+        assert_eq!(wrong["state"],"unknown");
+        let unknown=read_native_admission("getMessageAdmission","thread","i1",|_|Err(BAD)).unwrap();
+        assert_eq!(unknown["state"],"unknown");
+        let mut partial=page.clone();
+        partial["nextCursor"]=json!("more");
+        assert_eq!(read_native_admission("getMessageAdmission","thread","i1",|_|Ok(partial)).unwrap()["state"],"unknown");
+        assert_eq!(read_native_admission("getCoordinationMessageAdmission","thread","i1",|_|panic!("missing durable store must not query or write")).unwrap()["state"],"unknown");
+        for method in ["sendMessage","sendActiveMessage","stopTurn","resumeSession"] {
+            assert!(read_native_admission(method,"thread","i1",|_|panic!("unsupported effect reached transport")).is_err());
+        }
+    }
 }

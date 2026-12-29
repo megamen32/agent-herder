@@ -39,7 +39,7 @@ mod settings;
 #[path = "recovery.rs"]
 mod recovery;
 pub(crate) use recovery::autopilot::{SemanticBaseline, SemanticTurn};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "control_catalog_tests.rs"]
 mod catalog_tests;
 #[cfg(test)]

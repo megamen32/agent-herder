@@ -15,10 +15,21 @@ impl CodexControl {
         self.start_thread_with_options(cwd, &Default::default())
     }
 
+    #[cfg(windows)]
+    pub(in crate::adapters::codex) fn start_thread_with_options(
+        &self, _cwd: &str,
+        _options: &crate::application::codex_create_options::CodexCreateOptions,
+    ) -> Result<SessionAddress, SubmitError> {
+        Err(SubmitError::DefinitelyNotSent {
+            reason: "Windows Codex native thread creation is not supported before owner transport proof".into(),
+        })
+    }
+
+    #[cfg(unix)]
     pub(in crate::adapters::codex) fn start_thread_with_options(
         &self,
         cwd: &str,
-        options: &crate::application::scoped_stop::CodexCreateOptions,
+        options: &crate::application::codex_create_options::CodexCreateOptions,
     ) -> Result<SessionAddress, SubmitError> {
         if cwd.trim().is_empty() {
             return Err(SubmitError::DefinitelyNotSent {

@@ -155,6 +155,7 @@ pub mod application {
     pub mod codex_cloud;
     pub mod completion;
     pub mod completion_message;
+    pub mod codex_create_options;
     pub mod excerpt;
     pub mod coordination;
     pub mod cron_schedule;

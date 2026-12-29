@@ -194,7 +194,18 @@ impl Edge<'_> {
     }
 }
 
+// Some apparently read-like lifecycle methods actually resume or mutate a
+// native session. Windows currently has no proven owner execution transport.
+#[cfg(any(windows, test))]
+fn windows_read_only_lifecycle(method: &str) -> bool {
+    matches!(method, "getMessageAdmission" | "getCoordinationMessageAdmission" | "getPermissionState")
+}
+
 pub(super) fn run(conn: &mut CodexConnection, owner: &mut Owner, host: &str, call: &Call) -> Reply {
+    #[cfg(windows)]
+    if !windows_read_only_lifecycle(call.method()) {
+        return Err(REFUSED);
+    }
     let home = conn.code_home().to_owned();
     let deadline = Instant::now() + TIMEOUT;
     observe(owner, conn.take_notifications());
@@ -274,7 +285,10 @@ fn execute(mut e: Edge<'_>, host: &str, call: &Call, now: &str) -> Reply {
     let t = e.read(id)?;
     let pending = e.owner.pending.get(id).map(Vec::as_slice).unwrap_or_default();
     let current = e.owner.modes.get(id);
+    #[cfg(unix)]
     let allowed = current.is_some() && pending.is_empty() && safe(&t, false);
+    #[cfg(windows)]
+    let allowed = false;
     let ok = json!({"ok":true,"sessionId":id});
     match method {
         "renameSession" => {
@@ -312,7 +326,8 @@ fn execute(mut e: Edge<'_>, host: &str, call: &Call, now: &str) -> Reply {
                 "canSetMode":allowed,"supportedModes":[],"pendingRequests":pending,"observedAt":now});
             if let Some(m) = current {
                 state["currentMode"] = json!(m);
-                state["supportedModes"] = json!(["default", "fullAuto"]);
+                #[cfg(unix)]
+                { state["supportedModes"] = json!(["default", "fullAuto"]); }
             }
             Ok(state)
         }
@@ -331,5 +346,20 @@ fn execute(mut e: Edge<'_>, host: &str, call: &Call, now: &str) -> Reply {
             Ok(ok)
         }
         _ => Err(REFUSED),
+    }
+}
+
+#[cfg(test)]
+mod portable_lifecycle_gate_tests {
+    use super::*;
+    #[test]
+    fn read_only_windows_lifecycle_does_not_resume_or_mutate() {
+        for method in ["getPermissionState","getMessageAdmission","getCoordinationMessageAdmission"] {
+            assert!(windows_read_only_lifecycle(method));
+        }
+        for method in ["getSessionSettings","createSession","renameSession","archiveSession",
+            "setPermissions","resumeSession","sendMessage","sendActiveMessage","stopTurn"] {
+            assert!(!windows_read_only_lifecycle(method),"{method}");
+        }
     }
 }
