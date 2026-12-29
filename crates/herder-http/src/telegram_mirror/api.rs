@@ -199,12 +199,14 @@ mod tests {
         tokio::spawn(async move {
             for attempt in 0..2 {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let mut request = [0_u8; 4096];
-                let _ = stream.read(&mut request).await;
                 if attempt == 0 {
+                    // Fail before reading the request, so no POST is accepted.
+                    drop(stream);
                     continue;
                 }
-                let body = br#"{"ok":true,"result":[]}"#;
+                let mut request = [0_u8; 4096];
+                let _ = stream.read(&mut request).await;
+                let body = br#"{\"ok\":true,\"result\":[]}"#;
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
                     body.len()
