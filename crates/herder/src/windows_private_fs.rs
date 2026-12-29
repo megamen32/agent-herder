@@ -7,6 +7,9 @@
 
 #[path = "windows_private_fs/profile.rs"]
 mod profile;
+#[path = "windows_private_fs/write.rs"]
+mod write;
+pub(crate) use write::{PrivateStoreLock, PublishOutcome};
 
 use std::{
     ffi::{c_void, OsStr},

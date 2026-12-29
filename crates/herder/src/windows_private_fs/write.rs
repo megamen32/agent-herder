@@ -1,0 +1,286 @@
+//! Mutating private store prerequisite. Only an already verified PrivateDir
+//! can create a guarded store. No arbitrary path operations, ACL repair, or
+//! replacement of an existing target. Native tests only until root proof.
+use super::*;
+use std::io::{Seek, SeekFrom, Write};
+
+const FILE_GENERIC_WRITE: u32 = 0x00120116;
+const DELETE: u32 = 0x00010000;
+const SHARE_WRITE: u32 = 2;
+const FILE_OPEN_IF: u32 = 3;
+const FILE_CREATE: u32 = 2;
+const FILE_OPENED: usize = 1;
+const FILE_CREATED: usize = 2;
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn ConvertSidToStringSidW(sid: Ptr, text: *mut *mut u16) -> i32;
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        text: *const u16, revision: u32, descriptor: *mut Ptr, size: *mut u32
+    ) -> i32;
+}
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetFileInformationByHandle(file: Ptr, class: u32, value: Ptr, size: u32) -> i32;
+}
+
+// A descriptor passed to the OS only while creating a new file, rather than
+// exposing data under inherited permissions and fixing them afterwards.
+fn owner_descriptor(owner: &[u8]) -> io::Result<Local> {
+    let mut string = null_mut();
+    let mut sid = vec![0u32; owner.len().div_ceil(std::mem::size_of::<u32>())];
+    // SID buffer has native DWORD alignment, even when caller stores bytes.
+    unsafe { std::ptr::copy_nonoverlapping(owner.as_ptr(),sid.as_mut_ptr().cast::<u8>(),owner.len()); }
+    if unsafe { ConvertSidToStringSidW(sid.as_mut_ptr().cast(), &mut string) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let text = Local(NonNull::new(string.cast()).ok_or_else(rejected)?);
+    let mut length = 0;
+    while unsafe { *string.add(length) } != 0 { length += 1; }
+    let sid = String::from_utf16(unsafe { std::slice::from_raw_parts(string,length) })
+        .map_err(|_|rejected())?;
+    drop(text);
+    let sddl: Vec<u16> = OsStr::new(&format!("O:{sid}D:P(A;;FA;;;{sid})")).encode_wide().chain([0]).collect();
+    let mut raw = null_mut();
+    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(),1,&mut raw,null_mut()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Local(NonNull::new(raw).ok_or_else(rejected)?))
+}
+
+fn same_object(a: FileIdentity,b: FileIdentity) -> bool {
+    a.volume_serial==b.volume_serial && a.file_id==b.file_id
+}
+
+fn verify_root(dir:&PrivateDir) -> io::Result<()> {
+    if current_user()? != dir.owner { return Err(rejected()); }
+    let actual=verify_object(&dir.file,&dir.owner,true,PrivateFilePolicy::OwnerPrivate)?;
+    if !same_object(actual,dir.identity) { return Err(rejected()); }
+    Ok(())
+}
+
+fn checked_name(name:&OsStr) -> io::Result<&str> {
+    name.to_str().filter(|v|valid_leaf_name(v)).ok_or_else(rejected)
+}
+
+fn open_write(dir:&PrivateDir,leaf:&OsStr,sharing:u32,disposition:u32,delete_right:bool)
+    -> io::Result<PrivateFile>
+{
+    verify_root(dir)?;
+    let checked=checked_name(leaf)?;
+    let mut name:Vec<u16>=OsStr::new(checked).encode_wide().collect();
+    let len=name.len().checked_mul(2).and_then(|v|u16::try_from(v).ok()).ok_or_else(rejected)?;
+    let mut unicode=UnicodeString{length:len,max_length:len,buffer:name.as_mut_ptr()};
+    let security=owner_descriptor(&dir.owner)?;
+    let mut object=ObjectAttributes{
+        length:std::mem::size_of::<ObjectAttributes>() as u32,root:dir.file.as_raw_handle(),
+        name:&mut unicode,attributes:0x40,descriptor:security.0.as_ptr(),qos:null_mut()
+    };
+    let mut status=IoStatusBlock{status_or_pointer:0,information:0};
+    let mut raw=null_mut();
+    let access=FILE_GENERIC_READ|FILE_GENERIC_WRITE|(if delete_right{DELETE}else{0});
+    // OPEN_REPARSE_POINT and type-neutral synchronous open. OPEN_IF never
+    // truncates/replaces, CREATE fails if any target exists. Descriptor is
+    // ignored by the OS on an existing object, so verify it before any write.
+    let result=unsafe{NtCreateFile(&mut raw,access,&mut object,&mut status,null_mut(),0x80,
+        sharing,disposition,0x20|OPEN_REPARSE_POINT,null_mut(),0)};
+    if result!=0||raw.is_null()||raw as isize == -1{
+        if !raw.is_null() && raw as isize != -1 { drop(unsafe{OwnedHandle::from_raw_handle(raw)}); }
+        return Err(io::Error::from_raw_os_error(unsafe{RtlNtStatusToDosError(result)} as i32));
+    }
+    let file=unsafe{File::from_raw_handle(raw)};
+    if !matches!(status.information,FILE_CREATED|FILE_OPENED)
+        || (disposition==FILE_CREATE && status.information!=FILE_CREATED) { return Err(rejected()); }
+    let identity=verify_object(&file,&dir.owner,false,PrivateFilePolicy::OwnerPrivate)?;
+    if identity.volume_serial!=dir.identity.volume_serial { return Err(rejected()); }
+    Ok(PrivateFile{file,identity})
+}
+
+/// Stable sidecar remains named; two independently opened handles compete for
+/// the same native exclusive lock, and neither shares delete access. No unlink
+/// on drop (which would permit a second independent lock inode/file ID).
+pub(crate) struct PrivateStoreLock<'a> {
+    dir:&'a PrivateDir,
+    held:PrivateFile,
+    name:String,
+}
+
+/// Successful rename is distinguished from unavailable verification afterwards.
+/// Never automatically reissue a publication after either of these outcomes.
+#[derive(Debug)]
+pub(crate) enum PublishOutcome {
+    Verified(FileIdentity),
+    RenamedReadbackUnavailable{expected:FileIdentity,error:io::Error},
+}
+
+impl PrivateDir {
+    pub(crate) fn try_lock_store(&self,lock_leaf:&OsStr)->io::Result<PrivateStoreLock<'_>>{
+        let name=checked_name(lock_leaf)?.to_owned();
+        let held=open_write(self,lock_leaf,SHARE_READ|SHARE_WRITE,FILE_OPEN_IF,false)?;
+        held.file.try_lock().map_err(io::Error::from)?;
+        Ok(PrivateStoreLock{dir:self,held,name})
+    }
+}
+
+impl PrivateStoreLock<'_> {
+    pub(crate) fn lock_identity(&self)->FileIdentity { self.held.identity }
+
+    fn check(&self,leaf:&OsStr)->io::Result<()>{
+        verify_root(self.dir)?;
+        if checked_name(leaf)?.eq_ignore_ascii_case(&self.name) { return Err(rejected()); }
+        let lock=verify_object(&self.held.file,&self.dir.owner,false,PrivateFilePolicy::OwnerPrivate)?;
+        if !same_object(lock,self.held.identity) { return Err(rejected()); }
+        Ok(())
+    }
+
+    /// The caller must choose one stable lock name per store and supply
+    /// record framing/idempotence. A failed write may have appended a prefix;
+    /// do not blindly retry it. No alternate path or write fallback.
+    pub(crate) fn append_record(&self,leaf:&OsStr,record:&[u8])->io::Result<FileIdentity>{
+        self.check(leaf)?;
+        let mut target=open_write(self.dir,leaf,SHARE_READ,FILE_OPEN_IF,false)?;
+        // Same handle, share denies competing writers/delete. Lock protects
+        // cooperative store operations. Explicit seek avoids truncation.
+        target.file.seek(SeekFrom::End(0))?;
+        target.file.write_all(record)?;
+        target.file.sync_all()?;
+        Ok(target.identity)
+    }
+
+    /// Stage exclusively, flush, then atomically rename the exact checked
+    /// source handle to an absent sibling. No replace-existing flag; collision
+    /// leaves target untouched and stage named for caller recovery.
+    /// No claim of power-loss durability or POSIX directory-fsync equivalence.
+    pub(crate) fn publish_new(&self,stage:&OsStr,target:&OsStr,bytes:&[u8])->io::Result<PublishOutcome>{
+        self.check(stage)?;
+        self.check(target)?;
+        if checked_name(stage)?.eq_ignore_ascii_case(checked_name(target)?) { return Err(rejected()); }
+        let mut file=open_write(self.dir,stage,SHARE_READ,FILE_CREATE,true)?;
+        file.file.write_all(bytes)?;
+        file.file.sync_all()?;
+        let source=verify_object(&file.file,&self.dir.owner,false,PrivateFilePolicy::OwnerPrivate)?;
+        if !same_object(source,file.identity) { return Err(rejected()); }
+        rename_no_replace(&file.file,&self.dir.file,target)?;
+        drop(file);
+        // Re-open with the same pinned parent and compare authoritative native
+        // identity, not display path or content length. Never conceal an
+        // acknowledged rename if this verification fails.
+        match self.dir.open_file(target,PrivateFilePolicy::OwnerPrivate) {
+            Ok(actual) if same_object(source,actual.identity) => Ok(PublishOutcome::Verified(actual.identity)),
+            Ok(_) => Ok(PublishOutcome::RenamedReadbackUnavailable{expected:source,error:rejected()}),
+            Err(error) => Ok(PublishOutcome::RenamedReadbackUnavailable{expected:source,error}),
+        }
+    }
+}
+
+#[repr(C)]
+struct RenameInfo {
+    flags:u32, // ReplaceIfExists union: zero means never replace
+    root:Ptr,
+    name_len:u32,
+    name:[u16;1],
+}
+
+fn rename_no_replace(file:&File,parent:&File,target:&OsStr)->io::Result<()>{
+    let checked=checked_name(target)?;
+    let name:Vec<u16>=OsStr::new(checked).encode_wide().collect();
+    let bytes=name.len().checked_mul(2).ok_or_else(rejected)?;
+    let offset=std::mem::offset_of!(RenameInfo,name);
+    let size=(offset+bytes).max(std::mem::size_of::<RenameInfo>());
+    let size_u32=u32::try_from(size).map_err(|_|rejected())?;
+    // Naturally aligned, zeroed variable-length FILE_RENAME_INFO, no copy
+    // or replacement flags and target is relative to the retained parent.
+    let mut storage=vec![0usize;size.div_ceil(std::mem::size_of::<usize>())];
+    let info=storage.as_mut_ptr().cast::<RenameInfo>();
+    unsafe{
+        (*info).root=parent.as_raw_handle();
+        (*info).name_len=u32::try_from(bytes).map_err(|_|rejected())?;
+        std::ptr::copy_nonoverlapping(name.as_ptr(),storage.as_mut_ptr().cast::<u8>().add(offset).cast::<u16>(),name.len());
+    }
+    // FileRenameInfo=3; source handle was opened with DELETE access.
+    if unsafe{SetFileInformationByHandle(file.as_raw_handle(),3,storage.as_mut_ptr().cast(),size_u32)}==0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use std::{io::Read,path::PathBuf};
+    #[repr(C)]
+    struct SecurityAttributes{ length:u32,descriptor:Ptr,inherit:i32 }
+    #[link(name="kernel32")]
+    unsafe extern "system" {
+        fn CreateDirectoryW(name:*const u16,security:*const SecurityAttributes)->i32;
+    }
+    fn create_private_directory(path:&Path){
+        let descriptor=owner_descriptor(&current_user().unwrap()).unwrap();
+        let attrs=SecurityAttributes{length:std::mem::size_of::<SecurityAttributes>() as u32,
+            descriptor:descriptor.0.as_ptr(),inherit:0};
+        let name:Vec<u16>=path.as_os_str().encode_wide().chain([0]).collect();
+        assert_ne!(unsafe{CreateDirectoryW(name.as_ptr(),&attrs)},0,"{}",io::Error::last_os_error());
+    }
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new()->Self{
+            let path=std::env::temp_dir().join(format!("herder-private-write-{}-{}",
+                std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+            create_private_directory(&path);Self(path)
+        }
+        fn anchor(&self)->PrivateDir{
+            let file=OpenOptions::new().access_mode(FILE_GENERIC_READ|0x20).share_mode(SHARE_READ)
+                .custom_flags(OPEN_REPARSE_POINT|0x02000000).open(&self.0).unwrap();
+            PrivateDir::from_preverified_anchor(file).unwrap()
+        }
+    }
+    impl Drop for Fixture{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+    fn read(dir:&PrivateDir,leaf:&str)->Vec<u8>{
+        let mut file=dir.open_file(OsStr::new(leaf),PrivateFilePolicy::OwnerPrivate).unwrap().file;
+        let mut bytes=Vec::new();file.read_to_end(&mut bytes).unwrap();bytes
+    }
+    #[test]
+    fn native_stable_lock_create_reopen_append_and_collision(){
+        let root=Fixture::new();let dir=root.anchor();
+        let guard=dir.try_lock_store(OsStr::new("store.lock")).unwrap();
+        let lock_id=guard.lock_identity();
+        let second=dir.try_lock_store(OsStr::new("store.lock"));
+        assert!(matches!(second,Err(error) if error.kind()==io::ErrorKind::WouldBlock));
+        assert!(guard.append_record(OsStr::new("STORE.LOCK"),b"x").is_err());
+        let first=guard.append_record(OsStr::new("events.jsonl"),b"first\n").unwrap();
+        let second=guard.append_record(OsStr::new("events.jsonl"),b"second\n").unwrap();
+        assert_eq!(first,second);
+        assert_eq!(read(&dir,"events.jsonl"),b"first\nsecond\n");
+        assert!(guard.append_record(OsStr::new("events.jsonl:other"),b"x").is_err());
+        drop(guard);
+        let reopened=dir.try_lock_store(OsStr::new("store.lock")).unwrap();
+        assert_eq!(lock_id,reopened.lock_identity());
+        let result=reopened.publish_new(OsStr::new("stage-one"),OsStr::new("published"),b"one").unwrap();
+        assert!(matches!(&result,PublishOutcome::Verified(_)), "{result:?}");
+        assert_eq!(read(&dir,"published"),b"one");
+        assert!(reopened.publish_new(OsStr::new("stage-two"),OsStr::new("published"),b"two").is_err());
+        assert_eq!(read(&dir,"published"),b"one");
+        assert_eq!(read(&dir,"stage-two"),b"two");
+        assert!(reopened.publish_new(OsStr::new("stage-three"),OsStr::new("STAGE-THREE"),b"x").is_err());
+        drop(reopened);
+        drop(dir);
+        assert!(!root.0.join("stage-one").exists());
+    }
+    #[test]
+    fn native_junction_is_neither_append_nor_publication_target(){
+        let root=Fixture::new();let nested=root.0.join("nested");
+        create_private_directory(&nested);
+        let junction=root.0.join("redirect");
+        let cmd=PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("cmd.exe");
+        assert!(std::process::Command::new(cmd).args(["/D","/C","mklink","/J"])
+            .arg(&junction).arg(&nested).status().unwrap().success());
+        let dir=root.anchor();let guard=dir.try_lock_store(OsStr::new("store.lock")).unwrap();
+        let append=guard.append_record(OsStr::new("redirect"),b"no");
+        let nested_path=guard.append_record(OsStr::new("redirect\\escape"),b"no");
+        let publish=guard.publish_new(OsStr::new("stage"),OsStr::new("redirect"),b"no");
+        drop(guard);drop(dir);
+        std::fs::remove_dir(&junction).unwrap();
+        assert!(append.is_err()&&nested_path.is_err()&&publish.is_err());
+        assert!(nested.is_dir()&&std::fs::read_dir(&nested).unwrap().next().is_none());
+    }
+}

@@ -225,3 +225,39 @@ Primary additional API contracts:
 - [GetDriveTypeW fixed local volume](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getdrivetypew)
 - [GetFinalPathNameByHandleW normalized volume root](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew)
 - [Windows file and directory rights](https://learn.microsoft.com/en-us/windows/win32/fileio/file-access-rights-constants)
+
+### Guarded private store creation and publication prerequisite
+
+The candidate shared module `windows_private_fs/write.rs` adds
+`PrivateDir::try_lock_store(lock_leaf)`, requiring the same verified root
+identity, owner SID and protected DACL before any operation. The stable lock
+file is opened or created relative to the retained root handle. New objects
+receive exact owner-only protected DACL at creation; existing objects must
+pass the same descriptor and single-link checks before any data access.
+The verified sidecar uses native exclusive nonblocking LockFileEx via
+File::try_lock, permits competing opens but not delete sharing, and is never
+removed on unlock. Each guarded store must use one stable lock identity.
+
+The guard supports append without truncation (exclusive checked handle,
+seek EOF, write, sync) and exclusive staging plus same-root handle-relative
+FILE_RENAME_INFO no-replace publication (sync staged contents, rename,
+reopen through verified root and verify native file identity). Existing
+targets, reparse and invalid alias names are not replaced. A successful
+rename with missing/incorrect counter-read is explicitly returned as
+RenamedReadbackUnavailable with expected identity, never retried automatically.
+An interrupted append may have written a prefix; the application must own
+record boundaries and use its stable receipt identity to reconcile. No
+replace-existing operation or directory-fsync/power-loss guarantee is
+claimed. A failed stage may remain for explicit recovery; no automatic
+deletion, broad ACL grants or security repair.
+
+Native standalone witness now includes two additional tests for exact stable
+lock identity, contention and release; private file creation/reopen/append;
+same-file native rename readback and target collision; and actual NTFS junction
+append/rename rejection. Only unique disposable test roots are created.
+These native tests are not yet executed and no production caller is wired.
+
+Primary additional API contracts:
+- [NtCreateFile access/share and create dispositions](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntcreatefile)
+- [FILE_RENAME_INFO no-replace and relative root](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info)
+- [SetFileInformationByHandle](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setfileinformationbyhandle)
