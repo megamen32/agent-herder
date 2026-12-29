@@ -127,7 +127,7 @@ async fn friends_only_reach_the_connected_child() {
                         0=>json!([msg(1,-5,2,"/connect"),msg(2,-5,1,"/connect")]),
                         3 if !log.is_empty()=>json!([
                             tap(3,2),msg(4,-5,2,"/ask early"),
-                            tap(5,1),tap(6,1),
+                            tap(5,1),tap(6,1),tap(6,1),
                             msg(7,-6,2,"/ask outside"),msg(8,2,2,"/ask private"),
                             msg(9,-5,2,"ordinary"),
                             msg(10,-5,2,"/ask привет"),msg(10,-5,2,"/ask привет")
@@ -148,13 +148,15 @@ async fn friends_only_reach_the_connected_child() {
         let result = match tool {
             "session_create" => {
                 log.push(args);
-                json!({"create":{"session_ref":"session:child"}})
+                // The first tap meets a refusal: the owner is told, and the next tap works.
+                if log.len() == 1 { json!({"create":{"effect":"unknown"},"isError":true}) }
+                else { json!({"create":{"session_ref":"session:child"}}) }
             }
             "deliver_message" => {
                 log.push(args);
                 json!({})
             }
-            _ if args["session_ref"] == "session:child" && log.len() > 1 => {
+            _ if args["session_ref"] == "session:child" && log.len() > 2 => {
                 json!({"page":{"messages":[{"id":"u","role":"user","text":"Лев: привет"},{"id":"a","role":"assistant","text":"ответ"}],"ended_message_ids":[]}})
             }
             _ => json!({"page":{"messages":[],"ended_message_ids":[]}}),
@@ -165,13 +167,17 @@ async fn friends_only_reach_the_connected_child() {
     task.abort();
     server.abort();
     let log = calls.lock().unwrap();
-    assert_eq!(log.len(), 2);
+    assert_eq!(log.len(), 3);
     assert_eq!(log[0]["parent"], "session:a");
-    assert_eq!(log[1]["session_ref"], "session:child");
-    assert_eq!(log[1]["message"], "Лев: привет");
+    assert_eq!(log[0]["request_key"], log[1]["request_key"]);
+    assert_eq!(log[2]["session_ref"], "session:child");
+    assert_eq!(log[2]["message"], "Лев: привет");
     let output = sent.lock().unwrap();
-    assert_eq!(output.len(), 2);
-    assert_eq!(output[1]["chat_id"], -5);
-    assert_eq!(output[1]["reply_parameters"]["message_id"], 10);
-    assert_eq!(output[1]["text"], "ответ");
+    assert!(output.iter().all(|v| v["chat_id"] == -5));
+    let texts: Vec<_> = output.iter().map(|v| v["text"].as_str().unwrap()).collect();
+    assert_eq!(texts.len(), 4, "{texts:?}");
+    assert!(texts[1].starts_with("Не получилось"));
+    assert!(texts[2].starts_with("Группа подключена: A."));
+    assert_eq!(texts[3], "ответ");
+    assert_eq!(output[3]["reply_parameters"]["message_id"], 10);
 }

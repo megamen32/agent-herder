@@ -180,7 +180,12 @@ def run(bins, output, locale="en"):
             expected = [("user", "Chain root"), ("assistant", "Dot heard: Chain root")]
             room = texts(rpc.call("getSessionMessages", {"id":session,"limit":20}))
             record["phase"] = f"unrendered root; child answer leaked: {expected[-1] in room}"
-            exact(texts(rpc.call("getSessionMessages", {"id":chain,"limit":20})), expected, "isolated chain")
+            for _ in range(5):  # the site may show a new chain only at a later look
+                look = rpc.frame("getSessionMessages", {"id":chain,"limit":20})
+                if look.get("result"):
+                    break
+                time.sleep(0.2)
+            exact(texts(look.get("result") or []), expected, "isolated chain")
             check(expected[-1] not in room and expected[0] in room, "room must exclude child answers")
             check(("assistant", "Dot heard: " + TEXT + " 2") in room, "other chains stay in room")
             sent = rpc.call("sendMessage", {"id":chain,"options":{"queue":True,"activeTurnOnly":False,"message":"Follow up","inputId":"follow"}})

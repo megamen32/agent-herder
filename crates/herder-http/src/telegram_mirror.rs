@@ -427,7 +427,10 @@ where
                 for (id, text) in rows {
                     if !t.place.private && let Some(row) = page["messages"].as_array().and_then(|a| a.iter().find(|r| r["id"] == id && r["role"] == "user")) {
                         recognise(&mut t,&id,row["text"].as_str().unwrap_or_default());
-                        t.reply_to=t.pairs.iter().find(|p|p.native.as_ref()==Some(&id)).map(|p|p.telegram);
+                        // A skipped mail letter between a question and its answer changes nothing.
+                        if !text.is_empty() || t.pairs.iter().any(|p| p.native.as_ref() == Some(&id)) {
+                            t.reply_to = t.pairs.iter().find(|p| p.native.as_ref() == Some(&id)).map(|p| p.telegram).filter(|id| *id > 0);
+                        }
                         t.last=Some(id);
                         store.update(&t)?;
                         continue;
@@ -440,8 +443,9 @@ where
                     } else {
                         let ids = match bot.reply(t.place, &text,t.reply_to).await {
                             Ok(ids) => ids,
-                            Err(403 | NO_TOPIC) if !t.place.private => {
-                                groups::pause(store,t.place.chat,true)?;
+                            Err(code @ (403 | NO_TOPIC)) if !t.place.private => {
+                                let here = t.place;
+                                groups::pause(store, |p| p == here || (code == 403 && p.chat == here.chat), true)?;
                                 return Ok(());
                             }
                             Err(NO_TOPIC) => {

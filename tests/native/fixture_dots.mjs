@@ -221,7 +221,7 @@ export function createDots(enabled, getAccount, locale = "en") {
   let messages = [];
   for (let n = 1; n <= 19; n++) messages = said(messages, "Fixture history " + n, Date.UTC(2026, 11, 20, 9, n));
   messages = said(messages, "Fixture Dot, are you there?", Date.UTC(2026, 11, 20, 10));
-  const sends = [], taskSends = [], historyReads = [], sentFiles = [];
+  const sends = [], taskSends = [], historyReads = [], sentFiles = [], seenRoots = new Set();
   const message = (n, speaker, text) => ({ id: DOT_ROOM + "~t" + String(n).padStart(4, "0"), at: Date.UTC(2026, 11, 24, 10, n) / 1000, speaker, text });
   let task = [message(1, "owner", "Please fix it"), message(2, "dot", "On it")];
   let draft = "", editor = null, attachmentCount = 0, omitNext = null, delayedHistoryReads = 0, taskListReads = 0;
@@ -238,7 +238,11 @@ export function createDots(enabled, getAccount, locale = "en") {
     if (method === "GET" && path === "/backend-api/messaging/rooms/" + DOT_ROOM + "/messages") {
       const url = new URL(request.url, "https://chatgpt.com");
       const root = url.searchParams.get('reply_root_message_id');
-      if (root) return json({items:messages.filter(m=>m.id===root || m.reply_root_message_id===root),prev_cursor:null,next_cursor:null}),true;
+      // Live 29.12 (pro100): the first read of a chain right after its root was posted did not show it yet.
+      if (root) {
+        const fresh = !seenRoots.has(root); seenRoots.add(root);
+        return json({items:fresh ? [] : messages.filter(m=>m.id===root || m.reply_root_message_id===root),prev_cursor:null,next_cursor:null}),true;
+      }
       const limit = url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : 10;
       const before = url.searchParams.get("before");
       const end = before === null ? messages.length : messages.findIndex(message => message.id === before);
