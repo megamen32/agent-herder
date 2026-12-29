@@ -45,6 +45,18 @@ fn fake_child(){
         assert_eq!(child.receive().unwrap(),None);
         return;
     }
+    if mode=="hold"{
+        let _=child.receive();
+        // The dead-helper opposite: this helper lives until the parent closes.
+        while !child.ready().unwrap(){std::thread::sleep(Duration::from_millis(20));}
+        return;
+    }
+    if mode=="exit"{
+        // Gone right after the handshake, like a killed helper under a
+        // living runner: the registered parent endpoint sees EOF.
+        let _=child.receive();
+        return;
+    }
     if mode=="native-actor" {
         super::super::worker::turn::verify_native_actor_fixture(child);
         return;
@@ -137,4 +149,36 @@ fn registered_owned_native_turn_projects_and_answers_real_child_stream() {
     }
     assert!(child.wait().unwrap().success());
     assert!(changes.load(Ordering::Relaxed)>=3);
+}
+
+#[test]
+fn a_dead_process_entry_yields_one_resume_and_a_live_one_never_does(){
+    use crate::adapters::claude::worker::registry::Registry;
+    use std::sync::Arc;
+    // A live helper's open channel never yields a second process.
+    let registry=Registry::new(Arc::new(||{}));
+    let (channel,mut live)=OwnerChannel::spawn(fixture("hold"),&owner(),&address(),
+        "fixture-turn","fixture-generation").unwrap();
+    registry.register("fixture-session".into(),"fixture-turn".into(),channel).unwrap();
+    assert!(!registry.claim_resume("fixture-session","fixture-turn").unwrap());
+    drop(registry);
+    assert!(live.wait().unwrap().success());
+    // The closed entry of the dead helper yields exactly one resume and is
+    // replaced: the resumed generation registers the same key again.
+    let registry=Registry::new(Arc::new(||{}));
+    let (channel,mut dead)=OwnerChannel::spawn(fixture("exit"),&owner(),&address(),
+        "fixture-turn","fixture-generation").unwrap();
+    registry.register("fixture-session".into(),"fixture-turn".into(),channel).unwrap();
+    assert!(dead.wait().unwrap().success());
+    let deadline=std::time::Instant::now()+Duration::from_secs(5);
+    while !registry.claim_resume("fixture-session","fixture-turn").unwrap(){
+        assert!(std::time::Instant::now()<deadline,"the dead helper's entry never yielded the resume");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (replacement,mut next)=OwnerChannel::spawn(fixture("hold"),&owner(),&address(),
+        "fixture-turn","fixture-generation").unwrap();
+    registry.register("fixture-session".into(),"fixture-turn".into(),replacement).unwrap();
+    assert!(!registry.claim_resume("fixture-session","fixture-turn").unwrap());
+    drop(registry);
+    assert!(next.wait().unwrap().success());
 }

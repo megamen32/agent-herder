@@ -1,6 +1,7 @@
 //! Recover at most one interrupted turn under its original receipt.
 use super::*;
 use super::super::owner_binding::OwnerLaunchBinding;
+use std::sync::{mpsc,Mutex};
 
 #[derive(Debug, PartialEq)]
 enum Recovery {
@@ -88,7 +89,10 @@ fn reconcile_with(
                         return unknown(dir,row);
                     }
                     let Some(registry)=registry else{return Ok(row);};
-                    if registry.has_turn(id,turn)?{return unknown(dir,row);}
+                    // The dead process's closed entry yields this one resume
+                    // and is replaced. A live helper's open entry, or a turn
+                    // resumed here before, never starts a second process.
+                    if !registry.claim_resume(id,turn)?{return unknown(dir,row);}
                     Some(registry)
                 };
                 // Keep the original prompt/receipt. Only a new authenticated
@@ -99,7 +103,10 @@ fn reconcile_with(
                 match executable().map_err(SpawnFailure::BeforeSpawn).and_then(|exe|
                     launch(exe,row["info"]["id"].as_str().unwrap(),row["turn"].as_str().unwrap(),guard,
                         question_owner,resume_registry)){
-                    Ok(())|Err(SpawnFailure::AfterSpawn(_))=>return Ok(row),
+                    Ok(())|Err(SpawnFailure::AfterSpawn(_))=>{
+                        follow_dir(dir);
+                        return Ok(row);
+                    },
                     Err(SpawnFailure::BeforeSpawn(_))=>"failed",
                 }
             }
@@ -132,15 +139,31 @@ pub(super) fn mark_unknown(row: &mut Value) {
 }
 
 /// Look after the turns that run when a runner starts until each has ended, so
-/// that a cut one goes on even if nobody asks about its session.
+/// that a cut one goes on even if nobody asks about its session. Turns the
+/// runner starts or resumes later join through follow_dir.
+static FOLLOWS: Mutex<Option<mpsc::Sender<PathBuf>>> = Mutex::new(None);
+
 pub(super) fn follow(root:&Path,look:impl Fn(&Path)->io::Result<Value>+Send+'static){
     let running=|row:io::Result<Value>|row.is_ok_and(|row|row["info"]["status"]=="running");
     let mut turns:Vec<PathBuf>=fs::read_dir(root).into_iter().flatten().flatten()
         .map(|entry|entry.path()).filter(|dir|running(read(dir))).collect();
-    thread::spawn(move||while !turns.is_empty(){
+    let (send,receive)=mpsc::channel();
+    if let Ok(mut follows)=FOLLOWS.lock(){*follows=Some(send);}
+    thread::spawn(move||loop{
+        while let Ok(dir)=receive.try_recv(){
+            if running(read(&dir))&&!turns.contains(&dir){turns.push(dir);}
+        }
         turns.retain(|dir|running(look(dir)));
         thread::sleep(std::time::Duration::from_millis(SETTLE_MS as u64));
     });
+}
+
+/// The runner also looks after a turn it has just started or resumed itself,
+/// so a killed one goes on even if nobody asks about its session.
+pub(super) fn follow_dir(dir:&Path){
+    if let Some(send)=FOLLOWS.lock().ok().and_then(|follows|follows.clone()){
+        let _=send.send(dir.to_owned());
+    }
 }
 
 pub(super) fn snapshot(

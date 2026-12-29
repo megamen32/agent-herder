@@ -22,15 +22,38 @@ type Shared = Arc<Mutex<Turn>>;
 
 pub(in crate::adapters::claude) struct Registry {
     turns: Mutex<BTreeMap<(String,String),Shared>>,
+    resumed: Mutex<BTreeSet<(String,String)>>,
     invalidate: Arc<dyn Fn()+Send+Sync>,
 }
 impl Registry {
     pub(in crate::adapters::claude) fn new(invalidate: Arc<dyn Fn()+Send+Sync>) -> Self {
-        Self{turns:Mutex::new(BTreeMap::new()),invalidate}
+        Self{turns:Mutex::new(BTreeMap::new()),resumed:Mutex::new(BTreeSet::new()),invalidate}
     }
 
-    pub(super) fn has_turn(&self,native:&str,turn:&str)->io::Result<bool>{
-        Ok(self.turns.lock().map_err(|_|io::ErrorKind::Other)?.contains_key(&(native.into(),turn.into())))
+    /// The one recovery decision about a turn's entry. A turn this runner
+    /// already resumed, or one whose helper channel is still open, must never
+    /// start a second process. The closed entry of a proven-dead process
+    /// yields exactly one resume and is replaced by the new generation.
+    fn resumable(resumed_here:bool,has_entry:bool,entry_closed:bool)->bool{
+        !resumed_here&&(!has_entry||entry_closed)
+    }
+
+    /// Grants the turn's single resume of this runner: removes the dead
+    /// process's closed entry so the resumed generation registers in its
+    /// place, and remembers that the resume was spent. False means the
+    /// caller must not start a second process.
+    pub(in crate::adapters::claude) fn claim_resume(&self,native:&str,turn:&str)->io::Result<bool>{
+        let key=(native.to_owned(),turn.to_owned());
+        let resumed_here=self.resumed.lock().map_err(|_|io::ErrorKind::Other)?.contains(&key);
+        let mut turns=self.turns.lock().map_err(|_|io::ErrorKind::Other)?;
+        let has_entry=turns.contains_key(&key);
+        let entry_closed=turns.get(&key).is_some_and(|entry|
+            entry.lock().map(|row|row.channel.is_closed()).unwrap_or(false));
+        if !Self::resumable(resumed_here,has_entry,entry_closed){return Ok(false);}
+        turns.remove(&key);
+        drop(turns);
+        self.resumed.lock().map_err(|_|io::ErrorKind::Other)?.insert(key);
+        Ok(true)
     }
 
     pub(in crate::adapters::claude) fn register(&self, native:String, turn:String, channel:OwnerChannel) -> io::Result<()> {
@@ -151,6 +174,23 @@ impl Drop for Registry {
     fn drop(&mut self){
         if let Ok(turns)=self.turns.lock(){
             for entry in turns.values(){if let Ok(mut entry)=entry.lock(){entry.channel.close();}}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn only_a_dead_process_entry_yields_the_one_resume(){
+        for (resumed,entry,closed,expected) in [
+            (false,false,false,true),   // no entry: a fresh runner resumes its cut turns
+            (false,true,true,true),     // the closed entry of the dead process: one resume
+            (false,true,false,false),   // an open channel: the helper still lives
+            (true,false,false,false),   // already resumed here: never a second process
+            (true,true,true,false),
+        ]{
+            assert_eq!(Registry::resumable(resumed,entry,closed),expected);
         }
     }
 }
