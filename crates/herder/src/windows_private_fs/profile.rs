@@ -160,7 +160,7 @@ impl PrivateDir {
             let identity=directory_identity(&next)?;
             if identity.volume_serial!=volume { return Err(rejected()); }
             if last {
-                verify_descriptor(&next,&owner,PrivateFilePolicy::OwnerPrivate)?;
+                verify_directory_descriptor(&next,&owner)?;
                 return Ok(Self{file:next,identity,owner});
             }
             check_descriptor(&next,|control,acl,actual|ancestor_acl(control,acl,actual,&owner,false))?;

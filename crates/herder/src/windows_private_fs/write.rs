@@ -28,6 +28,10 @@ unsafe extern "system" {
 // A descriptor passed to the OS only while creating a new file, rather than
 // exposing data under inherited permissions and fixing them afterwards.
 fn owner_descriptor(owner: &[u8]) -> io::Result<Local> {
+    owner_descriptor_for(owner,false)
+}
+
+fn owner_descriptor_for(owner: &[u8], directory:bool) -> io::Result<Local> {
     let mut string = null_mut();
     let mut sid = vec![0u32; owner.len().div_ceil(std::mem::size_of::<u32>())];
     // SID buffer has native DWORD alignment, even when caller stores bytes.
@@ -41,7 +45,11 @@ fn owner_descriptor(owner: &[u8]) -> io::Result<Local> {
     let sid = String::from_utf16(unsafe { std::slice::from_raw_parts(string,length) })
         .map_err(|_|rejected())?;
     drop(text);
-    let sddl: Vec<u16> = OsStr::new(&format!("O:{sid}D:P(A;;FA;;;{sid})")).encode_wide().chain([0]).collect();
+    // Match the installer DACL for directories. Files are created with
+    // an explicit protected leaf descriptor, never inherited ACEs.
+    let descriptor=if directory { format!("O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)") }
+        else { format!("O:{sid}D:P(A;;FA;;;{sid})") };
+    let sddl: Vec<u16> = OsStr::new(&descriptor).encode_wide().chain([0]).collect();
     let mut raw = null_mut();
     if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(),1,&mut raw,null_mut()) } == 0 {
         return Err(io::Error::last_os_error());
@@ -269,7 +277,7 @@ mod tests{
         fn CreateDirectoryW(name:*const u16,security:*const SecurityAttributes)->i32;
     }
     fn create_private_directory(path:&Path){
-        let descriptor=owner_descriptor(&current_user().unwrap()).unwrap();
+        let descriptor=owner_descriptor_for(&current_user().unwrap(),true).unwrap();
         let attrs=SecurityAttributes{length:std::mem::size_of::<SecurityAttributes>() as u32,
             descriptor:descriptor.0.as_ptr(),inherit:0};
         let name:Vec<u16>=path.as_os_str().encode_wide().chain([0]).collect();
@@ -292,6 +300,26 @@ mod tests{
     fn read(dir:&PrivateDir,leaf:&str)->Vec<u8>{
         let mut file=dir.open_file(OsStr::new(leaf),PrivateFilePolicy::OwnerPrivate).unwrap().file;
         let mut bytes=Vec::new();file.read_to_end(&mut bytes).unwrap();bytes
+    }
+    #[test]
+    fn directory_inheritance_allowlist_does_not_weaken_private_leaf(){
+        const WORLD:&[u8]=&[1,1,0,0,0,0,0,1,0,0,0,0];
+        let acl=|flags:u8,sid:&[u8]| {
+            let size=8+sid.len();
+            let mut out=vec![2,0,(8+size) as u8,0,1,0,0,0,0,flags,size as u8,0];
+            out.extend_from_slice(&FILE_GENERIC_READ.to_le_bytes());out.extend_from_slice(sid);out
+        };
+        let protected=DACL_PRESENT|DACL_PROTECTED;
+        let allow=acl(3,SYSTEM_SID);
+        assert!(private_acl_for(protected,&allow,SYSTEM_SID,SYSTEM_SID,PrivateFilePolicy::OwnerPrivate,true));
+        assert!(!private_acl_for(protected,&allow,SYSTEM_SID,SYSTEM_SID,PrivateFilePolicy::OwnerPrivate,false));
+        for flags in [1,2,4,8,0x10,0x13] {
+            assert!(!private_acl_for(protected,&acl(flags,SYSTEM_SID),SYSTEM_SID,SYSTEM_SID,PrivateFilePolicy::OwnerPrivate,true));
+        }
+        assert!(!private_acl_for(protected,&acl(3,WORLD),SYSTEM_SID,SYSTEM_SID,PrivateFilePolicy::OwnerPrivate,true));
+        // Real directory mode matches the PowerShell installer. Existing
+        // test fixture creates this descriptor rather than repairing ACLs.
+        let root=Fixture::new();let _dir=root.anchor();
     }
     #[test]
     fn native_stable_lock_create_reopen_append_and_collision(){

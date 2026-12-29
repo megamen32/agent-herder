@@ -149,6 +149,11 @@ fn private_acl(control: u16, acl: &[u8], owner: &[u8], expected: &[u8]) -> bool 
 
 fn private_acl_with_policy(control: u16, acl: &[u8], owner: &[u8], expected: &[u8],
     policy: PrivateFilePolicy) -> bool {
+    private_acl_for(control, acl, owner, expected, policy, false)
+}
+
+fn private_acl_for(control: u16, acl: &[u8], owner: &[u8], expected: &[u8],
+    policy: PrivateFilePolicy, directory: bool) -> bool {
     if owner != expected || control & (DACL_PRESENT | DACL_PROTECTED) != (DACL_PRESENT | DACL_PROTECTED)
         || acl.len() < 8 || acl[0] != 2 || u16le(&acl[2..]) as usize != acl.len()
     {
@@ -158,7 +163,12 @@ fn private_acl_with_policy(control: u16, acl: &[u8], owner: &[u8], expected: &[u
     let mut own_allow = false;
     for _ in 0..u16le(&acl[4..]) {
         let Some(ace) = acl.get(offset..) else { return false };
-        if ace.len() < 16 || ace[0] != 0 || ace[1] != 0 {
+        // The installer creates a protected directory with explicit
+        // OBJECT_INHERIT | CONTAINER_INHERIT owner/SYSTEM rules. Permit
+        // exactly that combination only on directories, never inherited,
+        // inherit-only, no-propagate, or on a regular private leaf.
+        if ace.len() < 16 || ace[0] != 0
+            || !(ace[1] == 0 || (directory && ace[1] == 3)) {
             return false;
         }
         let size = u16le(&ace[2..]) as usize;
@@ -184,6 +194,11 @@ fn private_acl_with_policy(control: u16, acl: &[u8], owner: &[u8], expected: &[u
 
 fn verify_descriptor(file: &File, expected: &[u8], policy: PrivateFilePolicy) -> io::Result<()> {
     check_descriptor(file, |control, acl, owner| private_acl_with_policy(control, acl, owner, expected, policy))
+}
+
+fn verify_directory_descriptor(file: &File, expected: &[u8]) -> io::Result<()> {
+    check_descriptor(file, |control, acl, owner|
+        private_acl_for(control, acl, owner, expected, PrivateFilePolicy::OwnerPrivate, true))
 }
 
 fn check_descriptor(file: &File, accepts: impl FnOnce(u16, &[u8], &[u8]) -> bool) -> io::Result<()> {
@@ -289,7 +304,8 @@ fn verify_object(file: &File, owner: &[u8], directory: bool, policy: PrivateFile
     {
         return Err(rejected());
     }
-    verify_descriptor(file, owner, policy)?;
+    if directory { verify_directory_descriptor(file, owner)?; }
+    else { verify_descriptor(file, owner, policy)?; }
     let id: NativeFileId = unsafe { query_info(file, 18) }?;
     Ok(FileIdentity { volume_serial: id.volume_serial, file_id: id.file_id, links: standard.links })
 }
