@@ -138,10 +138,7 @@ impl Judge {
                 return Err("history too large");
             }
         }
-        let last = rows
-            .last()
-            .filter(|r| r["role"] == "assistant")
-            .ok_or("no answer")?;
+        let last = newest_assistant(&rows).ok_or("no answer")?;
         let answer = last["text"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
@@ -195,4 +192,36 @@ fn valid_ref(session: &str) -> bool {
     session.starts_with("session:")
         && session.len() <= 512
         && !session.chars().any(char::is_whitespace)
+}
+
+fn newest_assistant(rows: &[Value]) -> Option<&Value> {
+    rows.iter()
+        .enumerate()
+        .filter(|(_, row)| row["role"] == "assistant")
+        .max_by(|(left_index, left), (right_index, right)| {
+            match (left["created"].as_f64(), right["created"].as_f64()) {
+                (Some(left), Some(right)) => left
+                    .partial_cmp(&right)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| left_index.cmp(right_index)),
+                _ => left_index.cmp(right_index),
+            }
+        })
+        .map(|(_, row)| row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newest_assistant_is_selected_across_newest_first_pages() {
+        let rows = vec![
+            json!({"role":"assistant", "text":"new", "created":2000.0}),
+            json!({"role":"user", "text":"new request", "created":1900.0}),
+            json!({"role":"assistant", "text":"old", "created":1000.0}),
+        ];
+
+        assert_eq!(newest_assistant(&rows).unwrap()["text"], "new");
+    }
 }
