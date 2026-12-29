@@ -286,6 +286,7 @@ fn reading_is_short_and_a_writer_learns_who_sleeps() {
     run("mailbox_join", json!({"topic":"t","me":"b","session":"https://claude.ai/duet/chan_01A?pane=tasks"}));
     let sent = say("a", "two", json!({"to":["b"]}));
     assert_eq!((sleepers(&sent).len(), &sent["wakes"]), (0, &json!(["b"])));
+    assert!(sent["wakesMeaning"].as_str().unwrap().contains("will try"));
 
     let first = read(json!({"topic":"t","me":"c"}));
     assert!(first["guide"].is_string() && first["members"].is_array());
