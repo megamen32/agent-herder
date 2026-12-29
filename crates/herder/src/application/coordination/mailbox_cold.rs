@@ -135,7 +135,7 @@ fn section(path: &std::path::Path) -> Option<Value> {
 }
 
 /// The whole section, for the settings that others own.
-pub(super) fn settings() -> Option<Value> {
+pub(crate) fn settings() -> Option<Value> {
     section(&document::document_path()?)
 }
 

@@ -1,6 +1,15 @@
 use super::*;
 
 #[test]
+fn only_the_web_profile_offers_cloud_creation() {
+    use crate::adapters::{claude::native, qoder_port::method_names};
+    assert!(method_names(true, true).contains(&"createSession"));
+    assert!(!method_names(true, false).contains(&"createSession"));
+    assert!(!method_names(false, true).contains(&"createSession"));
+    assert_eq!(native::route("createSession", ""), native::Route::Web);
+}
+
+#[test]
 fn a_session_without_a_live_container_is_idle_not_stopped() {
     // "stopped" would register a human STOP that nobody pressed.
     for (connection, status) in [(json!("connected"), "running"), (json!("disconnected"), "idle"), (Value::Null, "idle")] {
