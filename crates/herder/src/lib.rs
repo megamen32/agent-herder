@@ -54,7 +54,6 @@ pub mod adapters {
     pub mod cdp;
     pub mod claude;
     pub mod fast_agent;
-    pub mod worker;
     pub mod profiles;
     pub mod qoder;
     pub mod minimax_code {

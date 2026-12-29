@@ -1,6 +1,6 @@
 //! Registry for owned child endpoints, not an authority store. All owner
 //! operations take the authenticated principal and exact native address.
-use super::owner_ipc::{OwnerChannel, OwnerDispatch, OwnerEvent};
+use super::super::owner_ipc::{OwnerChannel, OwnerDispatch, OwnerEvent};
 use crate::{
     adapters::claude::native_questions::PendingQuestion,
     auth::identity::VerifiedPrincipal,
@@ -20,12 +20,12 @@ struct Turn {
 }
 type Shared = Arc<Mutex<Turn>>;
 
-pub(in crate::adapters::worker) struct Registry {
+pub(in crate::adapters::claude) struct Registry {
     turns: Mutex<BTreeMap<(String,String),Shared>>,
     invalidate: Arc<dyn Fn()+Send+Sync>,
 }
 impl Registry {
-    pub(in crate::adapters::worker) fn new(invalidate: Arc<dyn Fn()+Send+Sync>) -> Self {
+    pub(in crate::adapters::claude) fn new(invalidate: Arc<dyn Fn()+Send+Sync>) -> Self {
         Self{turns:Mutex::new(BTreeMap::new()),invalidate}
     }
 
@@ -33,7 +33,7 @@ impl Registry {
         Ok(self.turns.lock().map_err(|_|io::ErrorKind::Other)?.contains_key(&(native.into(),turn.into())))
     }
 
-    pub(in crate::adapters::worker) fn register(&self, native:String, turn:String, channel:OwnerChannel) -> io::Result<()> {
+    pub(in crate::adapters::claude) fn register(&self, native:String, turn:String, channel:OwnerChannel) -> io::Result<()> {
         let mut turns=self.turns.lock().map_err(|_|io::ErrorKind::Other)?;
         // Preserve exact recently resolved receipts after child EOF. Only
         // evict closed entries at the bounded registry capacity.
@@ -71,7 +71,7 @@ impl Registry {
         Ok(())
     }
 
-    pub(super) fn list_from_launch(&self,launch:&super::owner_binding::OwnerLaunchBinding)->io::Result<Vec<serde_json::Value>>{
+    pub(super) fn list_from_launch(&self,launch:&super::super::owner_binding::OwnerLaunchBinding)->io::Result<Vec<serde_json::Value>>{
         let turns=self.turns.lock().map_err(|_|io::ErrorKind::Other)?;
         let mut rows=Vec::new();
         for ((native,_),turn) in turns.iter(){
@@ -84,7 +84,7 @@ impl Registry {
         Ok(rows)
     }
 
-    fn from_launch(&self,launch:&super::owner_binding::OwnerLaunchBinding,native:&str,id:&str)->io::Result<Shared>{
+    fn from_launch(&self,launch:&super::super::owner_binding::OwnerLaunchBinding,native:&str,id:&str)->io::Result<Shared>{
         let turns=self.turns.lock().map_err(|_|io::ErrorKind::Other)?;
         let mut found=None;
         for ((candidate,_),turn) in turns.iter(){
@@ -98,7 +98,7 @@ impl Registry {
         found.ok_or(io::ErrorKind::NotFound.into())
     }
 
-    pub(super) fn answer_from_launch(&self,launch:&super::owner_binding::OwnerLaunchBinding,native:&str,id:&str,selections:BTreeMap<String,Vec<String>>)->io::Result<OwnerDispatch>{
+    pub(super) fn answer_from_launch(&self,launch:&super::super::owner_binding::OwnerLaunchBinding,native:&str,id:&str,selections:BTreeMap<String,Vec<String>>)->io::Result<OwnerDispatch>{
         let entry=self.from_launch(launch,native,id)?;
         let result=entry.lock().map_err(|_|io::ErrorKind::Other)?
             .channel.answer_from_launch(launch,id,selections);
@@ -106,7 +106,7 @@ impl Registry {
         result
     }
 
-    pub(super) fn receipt_from_launch(&self,launch:&super::owner_binding::OwnerLaunchBinding,native:&str,id:&str)->io::Result<bool>{
+    pub(super) fn receipt_from_launch(&self,launch:&super::super::owner_binding::OwnerLaunchBinding,native:&str,id:&str)->io::Result<bool>{
         let entry=self.from_launch(launch,native,id)?;
         let entry=entry.lock().map_err(|_|io::ErrorKind::Other)?;
         Ok(entry.resolved.contains(id))
@@ -118,20 +118,20 @@ impl Registry {
             .ok_or(io::ErrorKind::NotFound.into())
     }
 
-    pub(in crate::adapters::worker) fn generation_for(&self,principal:&VerifiedPrincipal,address:&SessionAddress,turn:&str)->io::Result<String>{
+    pub(in crate::adapters::claude) fn generation_for(&self,principal:&VerifiedPrincipal,address:&SessionAddress,turn:&str)->io::Result<String>{
         let entry=self.exact(address,turn)?;
         let entry=entry.lock().map_err(|_|io::ErrorKind::Other)?;
         entry.channel.generation_for(principal,address,turn).ok_or(io::ErrorKind::PermissionDenied.into())
     }
 
-    pub(in crate::adapters::worker) fn pending(&self,principal:&VerifiedPrincipal,address:&SessionAddress,turn:&str,generation:&str)->io::Result<Vec<PendingQuestion>>{
+    pub(in crate::adapters::claude) fn pending(&self,principal:&VerifiedPrincipal,address:&SessionAddress,turn:&str,generation:&str)->io::Result<Vec<PendingQuestion>>{
         let entry=self.exact(address,turn)?;
         let entry=entry.lock().map_err(|_|io::ErrorKind::Other)?;
         if !entry.channel.scope_matches(principal,address,turn,generation){return Err(io::ErrorKind::PermissionDenied.into());}
         Ok(entry.channel.pending().cloned().collect())
     }
 
-    pub(in crate::adapters::worker) fn answer(&self,principal:&VerifiedPrincipal,address:&SessionAddress,turn:&str,generation:&str,id:&str,selections:BTreeMap<String,Vec<String>>)->io::Result<OwnerDispatch>{
+    pub(in crate::adapters::claude) fn answer(&self,principal:&VerifiedPrincipal,address:&SessionAddress,turn:&str,generation:&str,id:&str,selections:BTreeMap<String,Vec<String>>)->io::Result<OwnerDispatch>{
         let entry=self.exact(address,turn)?;
         let result=entry.lock().map_err(|_|io::ErrorKind::Other)?
             .channel.answer(principal,address,turn,generation,id,selections);
@@ -139,7 +139,7 @@ impl Registry {
         result
     }
 
-    pub(in crate::adapters::worker) fn resolved(&self,principal:&VerifiedPrincipal,address:&SessionAddress,turn:&str,generation:&str,id:&str)->io::Result<bool>{
+    pub(in crate::adapters::claude) fn resolved(&self,principal:&VerifiedPrincipal,address:&SessionAddress,turn:&str,generation:&str,id:&str)->io::Result<bool>{
         let entry=self.exact(address,turn)?;
         let entry=entry.lock().map_err(|_|io::ErrorKind::Other)?;
         // Receipt identity must survive channel EOF, but cannot grant access.

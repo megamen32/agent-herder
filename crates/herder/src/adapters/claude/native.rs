@@ -30,7 +30,21 @@ pub(in crate::adapters) fn raw(path: &Path, bytes: &[u8]) -> Value {
         "source":{"kind":"native-file","location":path.to_string_lossy(),"format":"jsonl"}})
 }
 
-pub(in crate::adapters) use super::super::worker::transcript;
+pub(in crate::adapters) fn transcript(messages: &[Value]) -> Value {
+    json!(
+        messages
+            .iter()
+            .map(|m| {
+                let role = if m["role"] == "user" { "User" } else { "Assistant" };
+                format!(
+                    "{role}: {}",
+                    m["text"].as_str().unwrap_or_default().chars().take(2000).collect::<String>()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    )
+}
 
 /// In a claude.ai project the agent speaks to people through these tool calls;
 /// its plain text there is a private note.

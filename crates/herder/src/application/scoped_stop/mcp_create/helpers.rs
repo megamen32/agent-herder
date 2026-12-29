@@ -78,7 +78,7 @@ pub(super) fn valid_owner_model(model: &str) -> bool {
         && model.as_bytes()[0].is_ascii_alphanumeric()
         && model
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-/:$?=&+".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/:$".contains(&b))
 }
 /// A model as a page shows it in its picker, name and level: `6.2 Sol Instant`.
 fn valid_model_label(model: &str) -> bool {

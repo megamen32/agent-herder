@@ -7,7 +7,7 @@ fn scope()->QuestionScope{
         session:"fixture-session".into(),turn:"fixture-turn".into(),connection:"fixture-connection".into()}
 }
 
-pub(in crate::adapters::worker) const SCRIPT:&str=r#"
+pub(in crate::adapters::claude) const SCRIPT:&str=r#"
 import json,sys,signal
 signal.alarm(10)
 def read():

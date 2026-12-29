@@ -146,4 +146,5 @@ impl<W:Write> NativeStream<W> {
 }
 
 #[cfg(test)]
+#[path = "native_stream/tests.rs"]
 pub(super) mod tests;

@@ -518,7 +518,7 @@ fn trusted_extra_owner_profiles_open() {
     for kind in [
         "qoder",
         "hermes",
-        "fast-agent-archive",
+        "fast-agent",
         "minimax",
         "minimax-code",
         "acp",

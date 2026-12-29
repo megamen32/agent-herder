@@ -46,7 +46,7 @@ fn fake_child(){
         return;
     }
     if mode=="native-actor" {
-        super::super::claude::verify_native_actor_fixture(child);
+        super::super::worker::turn::verify_native_actor_fixture(child);
         return;
     }
     let scope=child.dispatcher_scope();
@@ -109,7 +109,7 @@ fn child_rejects_foreign_expected_turn_and_parent_closes_failed_handshake(){
 
 #[test]
 fn registered_owned_native_turn_projects_and_answers_real_child_stream() {
-    use crate::adapters::worker::registry::Registry;
+    use crate::adapters::claude::worker::registry::Registry;
     use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
     let changes=Arc::new(AtomicUsize::new(0));
     let observed=Arc::clone(&changes);

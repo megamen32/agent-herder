@@ -106,7 +106,7 @@ impl Fixture {
             "resources":{"storage_id":"native-mcp-resources","authority_node":"native-mcp-node","root":root.path().join("resources"),"schema":"herder-resource-v1","route":{"type":"local"}}});
         let profile = authority.join("profile.json");
         let data = json!({"database":db,"gate":gate,"generation":"native-mcp-generation","owner":{
-            "kind":"fast-agent-archive","principal":"native-mcp-owner","node":"native-mcp-node","instance":"native-mcp-instance",
+            "kind":"fast-agent","principal":"native-mcp-owner","node":"native-mcp-node","instance":"native-mcp-instance",
             "executable":"/usr/bin/false","code_home":code_home,"cwd":work,
             "native_exec":{"enabled":true,"uid":unsafe{libc::geteuid()},"gid":unsafe{libc::getegid()},
                 "allowed_cwds":[work],"default_cwd":work,"env":{"PATH":"/usr/bin:/bin","LANG":"C.UTF-8"},

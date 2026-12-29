@@ -7,10 +7,17 @@ pub(crate) mod login;
 pub(super) mod native;
 pub mod native_questions;
 pub(crate) mod private_questions;
-pub use super::worker::{native_stream,owner_binding,owner_ipc};
+#[path = "worker/native_stream.rs"]
+pub mod native_stream;
+#[cfg(unix)]
+#[path = "worker/owner_ipc.rs"]
+pub mod owner_ipc;
+#[path = "worker/owner_binding.rs"]
+pub mod owner_binding;
 mod span;
 mod times;
 mod web;
+pub(super) mod worker;
 #[cfg(test)]
 pub(crate) use web::limit::observation as limit_observation;
 pub(crate) use web::{cost_pages, has_routines, web_dirs};
@@ -28,7 +35,7 @@ pub async fn serve() -> std::io::Result<()> {
         ));
     }
     if std::env::var_os("CLAUDE_WORKER_PERMISSION_MODE").is_some() {
-        return super::worker::serve_claude();
+        return worker::serve();
     }
     super::qoder_port::serve_claude().await
 }
@@ -39,8 +46,18 @@ pub const HARNESS: &str = "claude";
 /// The shipped runner binary serves Claude when the owner launches it with
 /// `--harness claude --node N --instance I`, like the browser harnesses.
 pub fn runner_args(args: &[String]) -> bool {
-    super::worker::runner_args(args, HARNESS)
+    args.len() == 6
+        && args.chunks(2).all(|pair| matches!(pair[0].as_str(), "--harness" | "--node" | "--instance"))
+        && args.chunks(2).any(|pair| pair[0] == "--harness" && pair[1] == HARNESS)
 }
+
+pub(super) fn worker_args(args: &[String], harness: &str) -> bool {
+    args.len() == 6
+        && args.chunks(2).all(|pair| matches!(pair[0].as_str(), "--harness" | "--node" | "--instance"))
+        && args.chunks(2).any(|pair| pair[0] == "--harness" && pair[1] == harness)
+}
+
+pub(super) use worker::serve_fast_agent;
 
 pub fn supported_models(methods: &[String]) -> bool {
     methods.iter().any(|method| method == "supportedModels")

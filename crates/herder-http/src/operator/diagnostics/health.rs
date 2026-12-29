@@ -46,7 +46,7 @@ pub(super) async fn remediate(
     let valid_harness = v.get("harness").is_none()
         || matches!(
             v["harness"].as_str(),
-            Some("opencode" | "codex" | "hermes" | "zcode")
+            Some("opencode" | "codex" | "hermes" | "zcode" | "fast-agent")
         );
     let text_ok = |key: &str, n: usize| {
         v[key]
@@ -66,6 +66,7 @@ pub(super) async fn remediate(
     let harness = v["harness"].as_str().unwrap_or("zcode");
     let (provider, model, reasoning) = match harness {
         "opencode" => ("minimax-coding-plan", "MiniMax-M3.1-Flash", "default"),
+        "fast-agent" => ("minimax", "MiniMax-M3.1-Flash", "default"),
         "hermes" => ("openai-codex", "gpt-5.6-luna", "high"),
         "zcode" => (
             "account:zai-individual-coding-plan",

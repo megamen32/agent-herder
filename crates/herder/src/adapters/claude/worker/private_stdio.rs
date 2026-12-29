@@ -1,7 +1,7 @@
 //! Private RPC is accepted only on an initialized subscribed owned stdio
 //! stream; no generic AHAP method or externally listening endpoint exists.
 use super::registry::Registry;
-use super::owner_binding::OwnerLaunchBinding;
+use super::super::owner_binding::OwnerLaunchBinding;
 use crate::adapters::{
     ahap_contract::{EventKind,HarnessEvent},
     ahap_dispatch::{Call,Fault,Profile,connection::{Input,Observation},stdio},

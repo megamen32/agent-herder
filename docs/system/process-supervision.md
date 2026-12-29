@@ -1,6 +1,6 @@
 # Надзор за процессами и durable jobs
 
-Связанные контракты: [supervised jobs](../supervised-jobs.md), [remote process execution](../remote-process-execution.md), [canonical waits and resume](../canonical-waits-and-resume.md), [FastAgent worker](../fast-agent-worker.md).
+Связанные контракты: [supervised jobs](../supervised-jobs.md), [remote process execution](../remote-process-execution.md), [canonical waits and resume](../canonical-waits-and-resume.md), [health recovery](../fast-agent-health-recovery.md).
 
 ## Что система делает сейчас
 

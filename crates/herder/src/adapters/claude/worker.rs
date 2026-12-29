@@ -10,10 +10,17 @@ use std::{
     process::{Command, Stdio},
     thread,
 };
-mod claude;
+#[path = "../fast_agent/worker.rs"]
 mod fast_agent;
-pub(super) use claude::{cached_plan, serve as serve_claude};
-pub use fast_agent::{HARNESS as FAST_AGENT, serve as serve_fast_agent};
+#[path = "worker/owner_binding.rs"]
+pub mod owner_binding;
+#[cfg(unix)]
+#[path = "worker/owner_ipc.rs"]
+pub mod owner_ipc;
+#[path = "worker/native_stream.rs"]
+pub mod native_stream;
+pub(super) use fast_agent::{HARNESS as FAST_AGENT, serve as serve_fast_agent};
+
 pub fn runner_args(args: &[String], harness: &str) -> bool {
     args.len() == 6
         && args
