@@ -5,6 +5,8 @@ use std::time::Instant;
 
 /// The owner deleted the topic. Telegram has no code of its own for it.
 pub(super) const NO_TOPIC: i64 = -1;
+/// The request may have been accepted before the connection closed.
+pub(super) const UNKNOWN_OUTCOME: i64 = -2;
 
 pub(super) struct Bot {
     pub conflict: Mutex<Option<Instant>>,
@@ -55,6 +57,8 @@ impl Bot {
                     code if code < 500 => return Err(code),
                     _ => {}
                 }
+            } else {
+                return Err(UNKNOWN_OUTCOME);
             }
             sleep(Duration::from_secs(wait)).await;
             wait = (wait * 2).min(60);
@@ -135,5 +139,43 @@ impl Bot {
         Ok(vec![
             json!({"name":name,"mime_type":mime,"data_base64":STANDARD.encode(data)}),
         ])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+    use tokio::time::{timeout, Duration};
+
+    #[tokio::test]
+    async fn closes_after_accepting_post_without_retrying() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&requests);
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            seen.fetch_add(1, Ordering::SeqCst);
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request).await;
+        });
+
+        let bot = Bot {
+            conflict: Mutex::new(None),
+            base: format!("http://{address}"),
+            token: "token".into(),
+            client: reqwest::Client::new(),
+        };
+        let result = timeout(
+            Duration::from_millis(500),
+            bot.call("sendMessage", json!({"chat_id": 1, "text": "once"})),
+        )
+        .await
+        .expect("ambiguous close must return without retry");
+        assert_eq!(result, Err(UNKNOWN_OUTCOME));
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
     }
 }
