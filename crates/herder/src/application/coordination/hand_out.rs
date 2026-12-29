@@ -147,7 +147,7 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
     for (key, task) in &channel.tasks {
         match standing(channel, task, now_ms) {
             Standing::Branch if task.goal.state == GoalState::Active && ours(&task) => { planning = true; busy += 1; }
-            Standing::Held | Standing::Asked if ours(&task) => busy += 1,
+            Standing::Held | Standing::Asked if ours(&task) && !slots.only_waits(topic, task) => busy += 1,
             Standing::Free => free.push((key, task, false)),
             Standing::Decide if enabled && planner::ready(channel, topic, task, now_ms) => free.push((key, task, true)),
             _ => (),
@@ -369,6 +369,18 @@ mod tests {
         let busy = file + &item("run", r#","size":"S","state":"active","assignee":"herder-hands-r0""#);
         assert_eq!(ids(&busy, "p", 2), ["first"]);
         assert!(ids(&busy, "p", 1).is_empty());
+    }
+
+    #[test]
+    fn an_item_that_only_waits_for_its_checks_leaves_its_place_to_the_next() {
+        let file = item("next", r#","size":"S""#) + &item("run", r#","size":"S","state":"active","assignee":"herder-hands-r0""#);
+        let answer = json!({"ok": true, "value": {"outcome": "done"}});
+        for (journal, wanted) in [(json!({"ask": answer}), 1), (json!({}), 0)] {
+            let run = json!({"journal": journal, "dispatch": {"ask": {"hand_out_item": ["p", "run"], "dispatched_at": 1}}});
+            let mut slots = Slots::with_runs(std::iter::once(&run));
+            let starts = startable(configured, &fold(&file), "p", &models(), 1, 0, "r1", false, &[], &mut slots);
+            assert_eq!(starts.len(), wanted, "{run}");
+        }
     }
 
     #[test]
