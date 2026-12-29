@@ -1,0 +1,15 @@
+# User unit. ARGS in ~/.config/build-keeper.env say how many builds and cores the server bears.
+[Unit]
+Description=Only a few cargo builds at once, each on a few cores
+
+[Service]
+Environment="ARGS=--number 1 --cores 4"
+EnvironmentFile=-%h/.config/build-keeper.env
+ExecStart=/usr/bin/python3 %h/agents-projects/build-keeper/build_keeper.py $ARGS
+ExecStopPost=/usr/bin/python3 %h/agents-projects/build-keeper/build_keeper.py --release
+Restart=always
+RestartSec=5
+CPUQuota=30%
+
+[Install]
+WantedBy=default.target

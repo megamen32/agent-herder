@@ -15,6 +15,8 @@ import {
 } from "./workflow-api.js";
 import { declaredSteps } from "./workflow-inspection.js";
 import { automationUpdate, scheduleFailure, type WorkflowAutomationAction } from "./workflow-policy.js";
+import { promptItem, workSubject } from "./scheduled-tasks.js";
+import { plural } from "./projects-settings.js";
 import "./workflow-screen.css";
 
 type WorkflowSection = "definitions" | "automations" | "executions" | "active";
@@ -255,28 +257,56 @@ function projectedCancelOverview(overview:WorkflowOverview,facts:ReadonlyMap<str
   const rows=[...overview.activeRuns,...overview.executions].map(run=>projectWorkflowCancel(run,facts));
   return {...overview,activeRuns:rows.filter(run=>ACTIVE_RUN.includes(run.status)),executions:rows.filter(run=>!ACTIVE_RUN.includes(run.status))};
 }
+/** What a run is about: the hand-out items named in the prompts of its pending steps. */
+export const runSubject = (execution:Pick<WorkflowExecution,'prompts'>):string =>
+  workSubject((execution.prompts ?? []).map(promptItem).filter((item): item is [string,string] => !!item));
+type RunGroup = {name:string; runs:WorkflowExecution[]};
+const failedRun = (x:WorkflowExecution) => ['failed','interrupted'].includes(x.status);
+/** Failures stay single and on top; equal finished runs (scenario, outcome, subject) share one row, newest first. */
+export const finishedRunGroups = (runs:readonly WorkflowExecution[]):RunGroup[] => {
+  const newest = [...runs].sort((a,b)=>Date.parse(b.startedAt)-Date.parse(a.startedAt));
+  const groups = new Map<string,RunGroup>();
+  for (const run of newest.filter(x=>!failedRun(x))) {
+    const key = JSON.stringify([run.workflowName,run.status,runSubject(run)]);
+    groups.set(key,{name:run.workflowName,runs:[...(groups.get(key)?.runs ?? []),run]});
+  }
+  return [...newest.filter(failedRun).map(run=>({name:run.workflowName,runs:[run]})), ...groups.values()];
+};
+export const runGroupCount = (count:number, last:string) => `${count} ${plural(count,'запуск','запуска','запусков')}, последний ${last}`;
+export const runGroupLabel = (title:string, count:number, last:string) => `${title} · ${runGroupCount(count,last)}`;
 const runGroups = (overview:WorkflowOverview) => {
   const waiting = (x:WorkflowExecution) => x.status==='waiting' && x.pendingStep!=='sleep';
-  const failure = (x:WorkflowExecution) => Number(['failed','interrupted'].includes(x.status));
   return [
     ['Сейчас идут', overview.activeRuns.filter(x=>!waiting(x))],
     ['Ждут ответа', overview.activeRuns.filter(waiting)],
-    ['Последние завершённые', [...overview.executions].sort((a,b)=>failure(b)-failure(a))],
+    ['Последние завершённые', overview.executions],
   ] as const;
 };
 function ExecutionRow({ execution, selected, onSelect, cancelFact, onCancel }: { execution: WorkflowExecution; selected: boolean; onSelect: () => void; cancelFact?:CancelFact; onCancel?:()=>void }) {
   const current = execution.steps.find(x=>['running','waiting'].includes(x.status));
   const step = execution.pendingStep || current?.label;
-  const failed = ['failed','interrupted'].includes(execution.status);
+  const failed = ['failed','interrupted'].includes(execution.status), subject = runSubject(execution);
   return <div className="wf-run"><button type="button" className={`workflow-run-row ${selected ? 'selected':''}`} aria-pressed={selected} onClick={onSelect}>
-    <span><strong>{processTitle(execution.workflowName)}</strong>
+    <span><strong>{processTitle(execution.workflowName)}{subject && <span className="job-subject"><span className="job-sep"> · </span>{subject}</span>}</strong>
       {failed && <span className="wf-reason">{runReason(execution.error)}</span>}
       <span className="row-sub">{ACTIVE_RUN.includes(execution.status) ? 'С ' : ''}{formatDate(execution.startedAt)}{execution.finishedAt && ` · ${duration(execution)}`}
       {step && ` · ${stepTitle(step,current?.kind)}`}</span></span>
     <span className={`state ${failed ? 'bad':execution.status==='completed'?'ok':'wait'}`}>{statusLabel[execution.status]}</span>
-  </button>{onCancel && cancellableWorkflowRun(execution) && <button type="button" className="danger-button" aria-label={`Остановить запуск ${execution.workflowName} (${execution.id})`} disabled={cancelFact?.kind==="pending"||cancelFact?.kind==="accepted"} onClick={onCancel}>Остановить</button>}
+  </button>{onCancel && cancellableWorkflowRun(execution) && <button type="button" className="btn stop" aria-label={`Остановить запуск ${execution.workflowName} (${execution.id})`} disabled={cancelFact?.kind==="pending"||cancelFact?.kind==="accepted"} onClick={onCancel}>Остановить</button>}
     {cancelFact?.message && <div role="alert">{cancelFact.kind==='refused'?'Сервер отклонил отмену':cancelFact.message.split(':')[0]}
       <details><summary>Подробности</summary>{cancelFact.message}</details></div>}</div>;
+}
+
+/** Equal finished runs as one row; a press shows each run. */
+function RunGroupRow({ group, children }: { group: RunGroup; children: React.ReactNode }) {
+  const [open, setOpen] = React.useState(false);
+  const last = group.runs[0], at = Date.parse(last.finishedAt ?? last.startedAt);
+  const clock = new Date(at).toDateString() === new Date().toDateString() ? new Date(at).toLocaleTimeString('ru', {hour:'2-digit', minute:'2-digit'}) : formatDate(last.finishedAt ?? last.startedAt);
+  const title = [processTitle(group.name), runSubject(last)].filter(Boolean).join(' · ');
+  return <div className="wf-group"><button type="button" className="workflow-run-row" aria-expanded={open} aria-label={runGroupLabel(title, group.runs.length, clock)} onClick={() => setOpen(!open)}>
+    <span><strong>{title}</strong><span className="row-sub">{runGroupCount(group.runs.length, clock)} · {open ? 'скрыть' : 'показать все'}</span></span>
+    <span className={`state ${last.status === 'completed' ? 'ok' : ''}`}>{statusLabel[last.status]}</span>
+  </button>{open && children}</div>;
 }
 
 function ResourceTriggerFacts({ automation }: { automation: WorkflowAutomation }) {
@@ -370,9 +400,9 @@ export function WorkflowWorkspace({
   const runs = [...overview.activeRuns,...overview.executions];
   const visible = scenarioRows(overview.definitions,query);
   const showScenario = opened && (definition || creating);
-  const rows = (items:WorkflowExecution[]) => <div className="rows">{items.map(execution =>
-    <ExecutionRow key={execution.id} execution={execution} selected={runOpen && inspectedExecution?.id===execution.id}
-      onSelect={()=>chooseExecution(execution)} cancelFact={cancelFacts?.get(execution.id)} onCancel={onCancelExecution && (()=>onCancelExecution(execution))} />)}</div>;
+  const runRow = (execution:WorkflowExecution) => <ExecutionRow key={execution.id} execution={execution} selected={runOpen && inspectedExecution?.id===execution.id}
+      onSelect={()=>chooseExecution(execution)} cancelFact={cancelFacts?.get(execution.id)} onCancel={onCancelExecution && (()=>onCancelExecution(execution))} />;
+  const rows = (items:WorkflowExecution[]) => <div className="rows">{items.map(runRow)}</div>;
   const groups = runGroups(overview);
   const scenarios = (items:WorkflowDefinitionSummary[], archived=false) => <div className="rows">{items.map(item=>{
     const last = overview.executions.find(x=>x.workflowName===item.name);
@@ -465,7 +495,9 @@ export function WorkflowWorkspace({
         <div className="workflow-operation-error" key={fact.receipt.id} role="alert">{processTitle(fact.receipt.workflowName)}: {statusLabel[fact.receipt.status]}. Не удалось обновить список
           <details><summary>Подробности</summary>{fact.receipt.id} · {fact.message}</details></div>)}
       {!runsNotice && groups.map(([label,items],i)=><section className="card" key={label} aria-label={['Активные запуски','Ждут ответа','История запусков'][i]}>
-        <h3 className="section-title">{label} · {items.length}</h3>{rows(items)}
+        <h3 className="section-title">{label} · {items.length}</h3>{i < 2 ? rows(items) : <div className="rows">{finishedRunGroups(items).map(group => group.runs.length === 1
+          ? runRow(group.runs[0])
+          : <RunGroupRow key={group.runs[0].id} group={group}>{rows(group.runs)}</RunGroupRow>)}</div>}
       </section>)}
     </>}</div>
   </div>;

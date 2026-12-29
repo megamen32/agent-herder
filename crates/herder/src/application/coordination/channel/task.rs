@@ -27,6 +27,8 @@ const MAX_QUOTED_BYTES: usize = 4096;
 #[serde(rename_all = "camelCase")]
 pub struct TaskLine {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     /// The part of the work it belongs to; picks who is asked to take it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub area: Option<String>,
@@ -68,6 +70,8 @@ pub struct TaskLine {
 #[serde(rename_all = "camelCase")]
 pub struct Task {
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub area: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -122,6 +126,12 @@ pub fn check_areas(areas: &[String]) -> Result<(), Code> {
 
 pub fn check_task_line(line: &TaskLine) -> Result<(), Code> {
     check_goal_line(&line.goal)?;
+    if let Some(title) = &line.title
+        && (title.trim().is_empty() || title.chars().count() > 80
+            || title.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')))
+    {
+        return Err("invalid_title");
+    }
     validate_member(&line.id).map_err(|_| "invalid_task_id")?;
     if let Some(assignee) = given(&line.assignee) {
         validate_member(assignee)?;
@@ -189,6 +199,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         goal.state.open() && line.needs_owner.unwrap_or(waits && asked != Some(GoalState::Active));
     Some(Task {
         id: current.map_or(line.id, |task| task.id.clone()),
+        title: kept(&line.title, current.and_then(|task| task.title.clone())),
         area: kept(&line.area, current.and_then(|task| task.area.clone())),
         assignee,
         due: kept(&line.due, current.and_then(|task| task.due.clone())),
