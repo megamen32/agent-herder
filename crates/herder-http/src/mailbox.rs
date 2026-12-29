@@ -323,7 +323,7 @@ impl Waker {
         };
         let outcome = outcome.as_ref().copied().map_err(|reason| reason.as_str());
         let step = after_delivery(pending, outcome, now_ms);
-        if tell_unreachable(&step) {
+        if tell_unreachable(&step) && due.wake.letters.iter().any(|p| p.via.as_deref() != Some("wake-failure")) {
             tell_coordinator(store, &due, outcome.err().unwrap_or_default(), now_ms);
         }
         if let Err(reason) = &outcome {
@@ -520,6 +520,32 @@ pub use delivery::spawn_waker;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_final_refusal_wakes_the_writer_once_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChannelStore::new(dir.path());
+        let call = |name, args| mailbox::call(&store, name, args, &Context::now("test".into()).unwrap()).unwrap();
+        for me in ["writer", "reader"] {
+            call("mailbox_join", json!({"topic":"t","me":me,"session":format!("session:{me}")}));
+        }
+        call("mailbox_post", json!({"topic":"t","me":"writer","to":["reader"],"tag":"important","text":"broken"}));
+        let sent = std::sync::Mutex::new(Vec::new());
+        for _ in 0..3 {
+            let mut waker = Waker::default();
+            waker.round(&store, true, |args| {
+                sent.lock().unwrap().push(args);
+                std::future::ready(Err("cloud_session_archived".into()))
+            }).await.unwrap();
+            while waker.settle(&store).await.unwrap() {}
+        }
+        let sent = sent.into_inner().unwrap();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[0]["session_ref"], "session:reader");
+        assert_eq!(sent[1]["session_ref"], "session:writer");
+        let text = sent[1]["message"].as_str().unwrap();
+        assert!(["#1", "reader", "cloud_session_archived"].iter().all(|word| text.contains(*word)), "{text}");
+    }
 
     #[test]
     fn wake_diagnostic_marks_retry_decision() {

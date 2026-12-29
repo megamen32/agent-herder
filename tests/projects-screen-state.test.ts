@@ -176,7 +176,7 @@ describe("the screen of the projects", () => {
   });
 
   it("shows the name, the chats and the last activity in the row", () => {
-    expect(page).toContain("projectRowSub(row.chatCount, row.lastActivity ? relativeTime(row.lastActivity) : \"\")");
+    expect(page).toContain("projectRowSub(row.chatCount, row.lastActivity ? relativeTime(row.lastActivity) : \"\", knownChats !== undefined)");
   });
 
   it("keeps the search of the list", () => {

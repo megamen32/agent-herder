@@ -13,6 +13,8 @@ pub struct Ready {
     pub previous: String,
     pub args: Vec<String>,
     pub moves: Vec<Move>,
+    /// Instances already owned by herder's own list at planning time.
+    pub listed: Vec<String>,
     /// The runs of workflows, as herder keeps them.
     pub jobs: PathBuf,
 }
@@ -21,6 +23,7 @@ pub struct Ready {
 pub struct Move {
     pub from: String,
     pub to: String,
+    pub instance: String,
     pub log: PathBuf,
 }
 
@@ -50,6 +53,17 @@ pub fn prepare(place: &Place, build: &plan::Build, previous: &str, drop: &[Strin
     let mut launch = plan::launch(&edge::read(&place.dropin())?)?;
     let dropped = leave_out(&mut launch, drop)?;
     sources(place, &build.sha)?;
+    let listed = match &launch.owner_list {
+        Some(path) => {
+            let list = edge::json(Path::new(path))?;
+            let profiles = list["profiles"].as_array().into_iter().flatten()
+                .filter_map(Value::as_str)
+                .map(|path| edge::json(Path::new(path)))
+                .collect::<Res<Vec<_>>>()?;
+            plan::profile_instances(&profiles)
+        }
+        None => vec![],
+    };
     let (selected, moves) = move_owners(place, &launch, &build.sha, previous, &bin)?;
     let config = work.join("process-input.json");
     let mut input = edge::json(Path::new(&launch.process_config))?;
@@ -79,7 +93,7 @@ pub fn prepare(place: &Place, build: &plan::Build, previous: &str, drop: &[Strin
     }
     let beside = launch.profiles.iter().map(|p| Path::new(p).with_file_name("state.workflow-jobs.json"));
     let jobs = beside.into_iter().find(|p| p.exists()).unwrap_or_default();
-    Ok(Ready { sha: build.sha.clone(), previous: previous.to_owned(), args, moves, jobs })
+    Ok(Ready { sha: build.sha.clone(), previous: previous.to_owned(), args, moves, listed, jobs })
 }
 
 fn download(work: &Path, build: &plan::Build) -> Res<()> {
@@ -168,6 +182,7 @@ fn move_owners(place: &Place, launch: &Launch, sha: &str, previous: &str, bin: &
         moves.push(Move {
             from: program.map(edge::text).unwrap_or_default(),
             to: edge::text(&next),
+            instance: profile["owner"]["instance"].as_str().unwrap_or_default().to_owned(),
             log: Path::new(home).join("native-diag.log"),
         });
     }
@@ -229,7 +244,10 @@ pub fn apply(place: &Place, ready: &Ready) -> Res<bool> {
     let (since, old) = (now()?, edge::invocation().unwrap_or_default());
     let args = [ready.args.clone(), vec!["--apply".to_owned()]].concat();
     let result = script(place, "rollout-rust-http.py", &args)?;
-    let expected = plan::expected(ready.moves.iter().map(|m| (m.from.as_str(), m.to.as_str())), &ran);
+    let expected = plan::expected(
+        ready.moves.iter().map(|m| (m.from.as_str(), m.to.as_str(), m.instance.as_str())),
+        &ran, &ready.listed,
+    );
     let missing = if result["state"] == "completed" { missing(place, &expected) } else { vec![] };
     let log = plan::log(&journal(since), &old);
     log.last_words.iter().for_each(|l| say(&format!("the old version: {l}")));

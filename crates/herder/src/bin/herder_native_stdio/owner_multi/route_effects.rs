@@ -3,7 +3,7 @@
 //! and `route_assemble` functions for the answer, and then performs the call.
 //! Branch order is decided in `route_decide::branch`, not here.
 use super::route_assemble::{
-    classify_wait_status, invalid_request, model_quotas_valid, owner_unavailable,
+    classify_wait_status, invalid_request, model_quotas_arguments, owner_unavailable,
     wait_status_answer, wait_status_arguments, wait_status_target,
 };
 use super::route_decide::{
@@ -31,9 +31,17 @@ impl MultiOwner {
             .collect()
     }
 
-    pub(super) async fn model_quotas(&self) -> Result<CallToolResponse, ErrorData> {
-        if !model_quotas_valid() {
+    pub(super) async fn model_quotas(&self, args: Map<String, Value>) -> Result<CallToolResponse, ErrorData> {
+        let Some((account, since)) = model_quotas_arguments(args) else {
             return Ok(invalid_request());
+        };
+        if let Some(account) = account {
+            let answer = tokio::task::spawn_blocking(move || {
+                herder::application::account_use::answer(&account, since.as_deref())
+            })
+            .await
+            .unwrap_or_else(|_| json!({"error":"records_unavailable"}));
+            return Ok(CallToolResult::structured(answer).into());
         }
         Ok(CallToolResult::structured(herder::application::model_quotas::read().await).into())
     }

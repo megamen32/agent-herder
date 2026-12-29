@@ -16,6 +16,7 @@ struct Field {
     id:String,
     text:String,
     options:Vec<String>,
+    descriptions:Vec<String>,
     free:bool,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -68,7 +69,8 @@ fn parse(event:&Value)->Option<Pending> {
             }
         }
         let free=free || options.is_empty();
-        fields.push(Field{id,text:prompt,options,free});
+        let descriptions=q["options"].as_array().into_iter().flatten().map(|o|o["description"].as_str().unwrap_or_default().to_owned()).collect();
+        fields.push(Field{id,text:prompt,options,descriptions,free});
     }
     if secret {fields.clear();}
     Some(Pending {
@@ -136,7 +138,7 @@ impl Inbox {
             let mut item=json!({"id":token,"thread_id":p.thread,"kind":if p.secret {"secret"} else {"user"},
                 "blocking":p.blocking,"read_only":p.secret,"source":"codex","status":"pending"});
             if !p.secret {
-                item["fields"]=json!(p.fields.iter().map(|f|json!({"id":f.id,"question":f.text,"options":f.options,"allow_free_text":f.free})).collect::<Vec<_>>());
+                item["fields"]=json!(p.fields.iter().map(|f|json!({"id":f.id,"question":f.text,"options":f.options,"descriptions":f.descriptions,"allow_free_text":f.free})).collect::<Vec<_>>());
             }
             item
         }).collect()

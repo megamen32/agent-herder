@@ -8,7 +8,7 @@ pub const WORD: &str = "@run";
 pub const AUTOPILOT: &str = "/autopilot";
 
 /// Where the blocks of a chat run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Target {
     pub host: String,
     pub folder: String,
