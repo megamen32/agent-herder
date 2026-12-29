@@ -295,6 +295,7 @@ pub(crate) fn build_owner(
     // After the mount, so that `herder()` in a workflow reaches mail and goals too.
     let _ = workflows.attach_reads(app.clone());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
+        .with_question_adapter(Some(herder::application::scoped_stop::mcp_task_server::QuestionAdapter::Codex))
         .with_request_limit(opened.owner.request_limit)
         .with_owner_label(instance.instance_id.clone())
         .with_create_queue(create)

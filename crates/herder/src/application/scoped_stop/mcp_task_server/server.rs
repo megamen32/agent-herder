@@ -71,6 +71,8 @@ impl ScopedTaskServer {
         application: Arc<dyn ApplicationPort>,
     ) -> Self {
         Self {
+            forms: None,
+            question_adapter: None,
             inner: NativeServer::with_connection_identity(identity.clone(), application)
                 .with_owner_isolation(),
             identity,
@@ -78,6 +80,21 @@ impl ScopedTaskServer {
             authority,
             create_policy: None,
             reconciler: None,
+        }
+    }
+    pub fn with_question_adapter(mut self, adapter:Option<super::QuestionAdapter>)->Self {
+        self.question_adapter=adapter;
+        self
+    }
+    pub fn question_adapter(&self)->Option<super::QuestionAdapter>{self.question_adapter}
+    pub fn with_forms(mut self, reader:crate::adapters::opencode::read::OpenCodeSessionReader)->Self {
+        self.forms=Some(reader);
+        self
+    }
+    pub fn panel_forms(&self)->Option<&crate::adapters::opencode::read::OpenCodeSessionReader>{
+        match self.identity.caller() {
+            crate::auth::identity::Caller::Principal(_) => self.forms.as_ref(),
+            _=>None,
         }
     }
     pub async fn poll_codex_cloud(&self) {
