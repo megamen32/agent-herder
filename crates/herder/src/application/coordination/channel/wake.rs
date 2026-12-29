@@ -34,8 +34,7 @@ pub struct Waits {
     /// None of them wakes anyone, not even a chat that is still warm. `false`:
     /// questions that a cheap model may try while the chat is cold.
     pub news: bool,
-    /// When the first letter about an item was written: they all go together
-    /// a while after it (`gather`), or earlier into a running turn.
+    /// When the first item letter was written; item letters gather together.
     pub gathered_ms: Option<i64>,
 }
 
@@ -179,7 +178,7 @@ fn waits(channel: &Channel, me: &str, letters: &[&Post], gathering: bool) -> Opt
         return None;
     }
     let times: Option<Vec<i64>> = letters.iter().map(|post| Some(written(post)?.timestamp_millis())).collect();
-    let gathered = letters.iter().filter(|post| gathering && !can_wait(channel, me, post)).copied().collect::<Vec<_>>();
+    let gathered = letters.iter().filter(|post| gathering && gathers(post)).copied().collect::<Vec<_>>();
     Some(Waits {
         since_ms: times?.into_iter().min()?,
         news: true,
