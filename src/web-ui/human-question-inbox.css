@@ -9,3 +9,6 @@
 .question-card button { justify-self:start; }
 .question-push { padding:.75rem 0; }
 .question-options { display:flex; flex-wrap:wrap; gap:.5rem; }
+.question-field { border:1px solid var(--border); border-radius:8px; padding:.75rem; min-width:0; }
+.question-field legend { white-space:pre-wrap; overflow-wrap:anywhere; }
+.question-options button[aria-pressed=true] { outline:2px solid var(--accent); }

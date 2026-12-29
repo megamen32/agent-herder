@@ -1,6 +1,6 @@
 import * as React from "react";
 import { HumanQuestionPush } from "./human-question-push.js";
-import { pendingQuestions, questionAnswer, questionText, type HumanQuestion } from "./human-question-inbox-model.mjs";
+import { codexFields, codexQuestionAnswer, codexResolution, pendingQuestions, questionAnswer, questionText, type HumanQuestion } from "./human-question-inbox-model.mjs";
 import { sessionAddress } from "./session-sidebar.js";
 import "./human-question-inbox.css";
 
@@ -14,6 +14,8 @@ export function HumanQuestionInbox({request}: {request: Request}) {
   const [loading,setLoading] = React.useState(true);
   const [error,setError] = React.useState("");
   const [answers,setAnswers] = React.useState<Record<string,string>>({});
+  const [nativeAnswers,setNativeAnswers] = React.useState<Record<string,Record<string,string>>>({});
+  const [uncertain,setUncertain] = React.useState<Record<string,boolean>>({});
   const [feedback,setFeedback] = React.useState<Record<string,string>>({});
   const [sending,setSending] = React.useState<Record<string,boolean>>({});
   const [selected,setSelected] = React.useState(currentQuestion);
@@ -62,6 +64,29 @@ export function HumanQuestionInbox({request}: {request: Request}) {
       inFlight.current.delete(q.id);
     }
   };
+  const answerCodex = async (q:HumanQuestion) => {
+    const payload=codexQuestionAnswer(q,nativeAnswers[q.id]??{});
+    if (!payload || inFlight.current.has(q.id) || error || uncertain[q.id]) return;
+    inFlight.current.add(q.id);setSending(old=>({...old,[q.id]:true}));
+    try {
+      const result=await request("/api/human-questions/codex-answer",{method:"POST",body:JSON.stringify(payload)});
+      if (alive.current) {
+        const resolved=codexResolution(result)==="resolved";
+        if (!resolved) setUncertain(old=>({...old,[q.id]:true}));
+        setFeedback(old=>({...old,[q.id]:resolved
+          ? "Codex подтвердил закрытие формы."
+          : "Ответ отправлен, но Codex не подтвердил закрытие формы. Не повторяйте ответ; откройте исходную сессию."}));
+      }
+    } catch {
+      if (alive.current) {
+        setUncertain(old=>({...old,[q.id]:true}));
+        setFeedback(old=>({...old,[q.id]:"Результат не подтверждён. Не повторяйте ответ; откройте исходную сессию."}));
+      }
+    } finally {
+      if (alive.current) {await refresh();setSending(old=>({...old,[q.id]:false}));}
+      inFlight.current.delete(q.id);
+    }
+  };
   return <div className="question-inbox">
     <HumanQuestionPush request={request} />
     <div className="question-inbox-head"><strong>{loading ? "Загрузка…" : `Ожидают решения: ${rows.length}`}</strong>
@@ -77,18 +102,36 @@ export function HumanQuestionInbox({request}: {request: Request}) {
         typeof session.nativeSessionId==="string" && session.hostId && session.harness && session.nativeSessionId
         ? window.location.pathname+sessionAddress(session.harness+":"+session.nativeSessionId,session.hostId) : undefined;
       const allowed=questionAnswer(q,"проверка")!==null;
+      const fields=codexFields(q);
+      const nativeAllowed=fields.length>0&&!q.read_only;
+      const nativeDisabled=!!sending[q.id]||!!error||!!uncertain[q.id];
       return <article className={`question-card${selected===q.id?" question-selected":""}`} id={"question-"+q.id} key={q.id}>
-        <div className="question-source">{q.source==="workflow"?"Процесс":"Запрос агента"}{session ? ` · ${session.harness} · ${session.hostId}` : ""}</div>
-        <p className="question-text">{questionText(q)}</p>
+        <div className="question-source">{q.source==="workflow"?"Процесс":q.source==="codex"?"Codex":"Запрос агента"}{session ? ` · ${session.harness} · ${session.hostId}` : ""}</div>
+        {!fields.length && <p className="question-text">{questionText(q)}</p>}
         {link && <a className="quiet-button" href={link}>Открыть исходную сессию</a>}
         {allowed ? <form onSubmit={event=>{event.preventDefault();void answer(q);}}>
           {Array.isArray(q.options) && <div className="question-options">{q.options.filter(option=>typeof option==="string"&&option.trim()).map((option,index)=>
             <button type="button" className="quiet-button" key={index} disabled={sending[q.id]||!!error}
               onClick={()=>setAnswers(old=>({...old,[q.id]:option}))}>{option}</button>)}</div>}
-          <label>Ваш ответ<textarea value={answers[q.id]??""} maxLength={32000} disabled={sending[q.id]||!!error}
+          <label>Ваш ответ<textarea value={answers[q.id]??""} maxLength={4096} disabled={sending[q.id]||!!error}
             onChange={event=>setAnswers(old=>({...old,[q.id]:event.target.value}))}/></label>
           <button type="submit" className="quiet-button" disabled={!questionAnswer(q,answers[q.id]??"")||sending[q.id]||!!error}>
             {sending[q.id]?"Отправляем…":"Ответить"}</button>
+        </form> : nativeAllowed ? <form onSubmit={event=>{event.preventDefault();void answerCodex(q);}}>
+          {fields.map(field=>{
+            const value=nativeAnswers[q.id]?.[field.id]??"";
+            const change=(next:string)=>setNativeAnswers(old=>({...old,[q.id]:{...old[q.id],[field.id]:next}}));
+            return <fieldset className="question-field" key={field.id} disabled={nativeDisabled}>
+              <legend>{field.question}</legend>
+              {field.options.length>0 && <div className="question-options">{field.options.map((option,index)=>
+                <button type="button" className="quiet-button" key={index} aria-pressed={option===value}
+                  onClick={()=>change(option)}>{option}</button>)}</div>}
+              {field.allow_free_text && <label>Свой ответ<textarea value={value} maxLength={4096}
+                onChange={event=>change(event.target.value)} /></label>}
+            </fieldset>;
+          })}
+          <button type="submit" className="quiet-button" disabled={nativeDisabled||!codexQuestionAnswer(q,nativeAnswers[q.id]??{})}>
+            {sending[q.id]?"Отправляем…":"Ответить в Codex"}</button>
         </form> : <p>Ответьте через исходную сессию. Этот тип запроса здесь не отправляется.</p>}
         {feedback[q.id] && <p role="status">{feedback[q.id]}</p>}
       </article>;
