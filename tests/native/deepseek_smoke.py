@@ -128,7 +128,7 @@ def run(stack, bins, root):
 
     # Chrome is restarted under a running herder: its tabs are gone, the chat is not.
     world.flag("offline")
-    world.ask({"only": [0]})
+    exact(world.ask({"only": [0]}), True, "every tab but the keeper is closed")
     texts(rpc, session)
     world.flag("offline", on=False)
     exact(wait_for(lambda: texts(rpc, session) == asked, 30), True, "the chat is read after Chrome came back")
@@ -242,7 +242,7 @@ def run(stack, bins, root):
     exact(len({notice['request_id'] for notice in notices}), 3, 'each distinct wait has its own request')
     letters(3)
     rpc.close()
-    world.ask({'only': [0]})
+    exact(world.ask({'only': [0]}), True, 'every tab is closed for the restart')
     again = RpcProcess(bins["herder_native_stdio"], profile, env)
     stack.callback(again.close)
     again.preflight()
