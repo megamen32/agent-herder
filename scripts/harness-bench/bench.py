@@ -26,14 +26,15 @@ MODELS = {  # name -> harness -> model id
 
 
 def clean_env(out):
-    """OpenCode without the machine's MCP servers, plugins and global rules: shows what the harness itself costs."""
+    """OpenCode without the machine's MCP servers, plugins, skills and global rules: shows what the harness itself costs."""
+    (out / "clean/home").mkdir(parents=True, exist_ok=True)
     conf = out / "clean/config/opencode"; conf.mkdir(parents=True, exist_ok=True)
     levels = {l: {"reasoningEffort": l} for l in ("low", "medium")}
     (conf / "opencode.json").write_text(json.dumps({"provider": {"opencodex": {"npm": "@ai-sdk/openai", "options": {
         "baseURL": "https://ocx.bezrabotnyi.com/v1", "apiKey": "{file:%s/.config/opencode/ocx-hub44.key}" % HOME},
         "models": {"gpt-6.3-astra": {"reasoning": True, "limit": {"context": 272000, "output": 32000}, "variants": levels}}}}}))
     return {"XDG_CONFIG_HOME": str(out / "clean/config"), "XDG_DATA_HOME": str(out / "clean/data"), "XDG_STATE_HOME": str(out / "clean/state"),
-            "OPENCODE_DISABLE_CLAUDE_CODE": "1"}
+            "HOME": str(out / "clean/home"), "XDG_CACHE_HOME": str(HOME / ".cache"), "OPENCODE_DISABLE_CLAUDE_CODE": "1"}
 
 
 def prompt(title, files, tests):
@@ -131,6 +132,20 @@ def one(repo, out, harness, model, task, n, limit):
     return row
 
 
+def summary(rows):
+    """One line per harness and model: passed runs, and means per run."""
+    groups = {}
+    for r in rows: groups.setdefault((r["harness"], r["model"]), []).append(r)
+    lines = [f"{'harness':16}{'model':14}{'passed':>8}{'sec':>7}{'prompt':>9}{'uncached':>10}{'output':>8}{'calls':>7}"]
+    for (harness, model), g in sorted(groups.items()):
+        known = [r for r in g if r.get("prompt")]
+        mean = lambda f: sum(map(f, known)) / len(known) if known else 0
+        lines.append(f"{harness:16}{model:14}{str(sum(r['passed'] for r in g)) + '/' + str(len(g)):>8}{sum(r['seconds'] for r in g) / len(g):7.0f}"
+                     f"{mean(lambda r: r['prompt']):9.0f}{mean(lambda r: r['prompt'] - (r['cached'] or 0)):10.0f}"
+                     f"{mean(lambda r: r['output'] or 0):8.0f}{mean(lambda r: r['calls'] or 0):7.1f}")
+    return "\n".join(lines)
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("repo"); a.add_argument("out"); a.add_argument("--harness", default="fastagent,opencode")
@@ -141,6 +156,7 @@ def main():
     runs = [(h, o.model, t, n) for n in range(o.repeat) for t in o.tasks.split(",") for h in o.harness.split(",") if (h, o.model, t, n) not in done]
     with cf.ThreadPoolExecutor(o.jobs) as pool:
         for f in cf.as_completed([pool.submit(one, o.repo, out, *r, o.limit) for r in runs]): print(json.dumps(f.result()), flush=True)
+    print(summary(map(json.loads, open(out / "results.jsonl"))))
 
 
 if __name__ == "__main__": main()
