@@ -1,6 +1,7 @@
 import * as React from "react";
 import { HumanQuestionPush } from "./human-question-push.js";
 import { claudeFields, claudeSelection, claudeQuestionAnswer, claudeResolution, codexFields, codexQuestionAnswer, codexResolution, pendingQuestions, questionAnswer, questionText, type HumanQuestion } from "./human-question-inbox-model.mjs";
+import { readProblem } from "./codex-navigation.js";
 import { sessionAddress } from "./session-sidebar.js";
 import "./human-question-inbox.css";
 
@@ -116,9 +117,9 @@ export function HumanQuestionInbox({request}: {request: Request}) {
 
   return <div className="question-inbox">
     <HumanQuestionPush request={request} />
-    <div className="question-inbox-head"><strong>{loading ? "Загрузка…" : `Ожидают решения: ${rows.length}`}</strong>
+    <div className="question-inbox-head"><strong>{loading ? "Загрузка…" : error && !rows.length ? "Вопросы не загрузились" : `Ожидают решения: ${rows.length}`}</strong>
       <button type="button" className="quiet-button" onClick={()=>void refresh()}>Обновить</button></div>
-    {error && <p role="alert">Список не подтверждён: {error}. Показанные вопросы могут быть устаревшими.</p>}
+    {error && <p role="alert">{["Не удалось обновить вопросы.",readProblem(error)].filter(Boolean).join(" ")}{rows.length>0 && " Ниже то, что пришло раньше."}</p>}
     {partial && <p role="status">Не все источники сейчас ответили. Показаны подтверждённые вопросы.</p>}
     {!loading && !error && !rows.length && !partial && <p>Нет ожидающих вопросов.</p>}
     {!loading && selected && !rows.some(q=>q.id===selected) &&
