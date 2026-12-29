@@ -93,6 +93,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({"data": listed, "cursor": {"next": None}})
         if path == "/api/session/active":
             return self.reply({"data": {}})
+        # Parent callback stand: the test writes the session's clocks and history
+        # to turns.json; every history read is counted in message-reads.
+        if Path("turns.json").exists() and path in (base, base + "/message"):
+            state = json.loads(Path("turns.json").read_text())
+            if path == base:
+                return self.reply({"data": {**session, "time": state["time"]}})
+            with open("message-reads", "a") as out:
+                print(path, file=out)
+            return self.reply({"data": state["messages"], "cursor": {"next": None}})
         if path == "/api/session/ses_Offline":
             return self.reply({"code": "service_starting"}, 503)
         if path == "/api/session/ses_ScanEnd":

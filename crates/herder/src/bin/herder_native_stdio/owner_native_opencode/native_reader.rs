@@ -166,6 +166,27 @@ impl herder::application::scoped_stop::wait_automation::NativeTurnReader for Nat
         ))
     }
 
+    fn recent_turns(
+        &self,
+        target: &SessionAddress,
+        since_ms: u64,
+    ) -> Result<Vec<herder::application::scoped_stop::NativeTurn>, ReadError> {
+        let stamp = self.observation_revision(&target.native_session_id);
+        let reader = self.reader.clone();
+        let target = target.clone();
+        let (session, messages) = thread_block_on(async move {
+            let session = reader.get_session(&target, "herder-owner-recent-turns").await?;
+            let messages = reader.workflow_turn_messages(&target).await?;
+            Ok::<_, ReadError>((session, messages))
+        })?;
+        self.observe_messages(stamp.as_ref(), &messages.messages);
+        Ok(super::recent_turns::opencode_recent_turns(
+            &messages.messages,
+            session.time.busy.is_some(),
+            since_ms,
+        ))
+    }
+
     fn next_turn(
         &self,
         target: &SessionAddress,
@@ -261,7 +282,11 @@ pub(super) fn opencode_native_turn(
         (message.phase == Some("stop") || (message.completed.is_some() && message.error.is_some()))
             && !turn.clone().any(|message| message.running_tool)
     });
+    let stopped = terminal
+        .and_then(|message| message.error.as_ref())
+        .is_some_and(super::recent_turns::aborted);
     let status = match terminal {
+        Some(_) if stopped => NativeTurnStatus::Interrupted,
         Some(message) if message.error.is_some() => NativeTurnStatus::Failed,
         Some(_) => NativeTurnStatus::Completed,
         None if busy => NativeTurnStatus::Running,
@@ -269,6 +294,7 @@ pub(super) fn opencode_native_turn(
     };
     let failure = terminal
         .and_then(|message| message.error.as_ref())
+        .filter(|_| !stopped)
         .map(opencode_failure);
     Some(NativeTurn {
         turn_id: user.id.clone(),

@@ -58,6 +58,8 @@ pub(super) struct ScanState {
     pending: VecDeque<RegistrationKey>,
     busy: HashSet<usize>,
     streak: HashMap<usize, u8>,
+    /// Children an end-of-turn event named, with the follow-up reads made.
+    follow: HashMap<RegistrationKey, u8>,
 }
 #[cfg(test)]
 impl ScanState {
@@ -74,6 +76,8 @@ struct Work {
     stamp: Option<i64>,
     previous: Option<CallbackStamp>,
     explicit: std::sync::Arc<HashSet<(String,String)>>,
+    /// Read for an end-of-turn event or its follow-up.
+    event: bool,
 }
 
 #[derive(Default)]
@@ -191,7 +195,10 @@ fn plan_observed(
             current.insert(row.key.clone());
         }
     }
-    if !matches!(kind,ScanKind::Reactive(_)) { reconcile_seen(&mut state.seen,&current); }
+    if !matches!(kind,ScanKind::Reactive(_)) {
+        reconcile_seen(&mut state.seen,&current);
+        state.follow.retain(|key,_|current.contains(key));
+    }
     let mut rows=Vec::new();
     let mut work=HashMap::new();
     for owner in groups {
@@ -202,25 +209,32 @@ fn plan_observed(
             let ObservedChild{key,child,stamp,recorded,readiness,sent,backoff}=row;
             if cyclic(&child.target,&edges[&key.principal]) { continue; }
             let stamp=stamp.filter(|_|owner.controlled);
+            let included=scan_includes(kind,&owner.instance,owner.event_feed,owner.callback_inputs,&child.target.native_session_id);
+            if included && matches!(kind,ScanKind::Reactive(_)) { state.follow.entry(key.clone()).or_insert(0); }
+            let event=state.follow.contains_key(&key);
             let facts=schedule::Facts {
-                included:scan_includes(kind,&owner.instance,owner.event_feed,owner.callback_inputs,&child.target.native_session_id)
-                    && (!matches!(kind,ScanKind::InputPolling)||child.completion.is_some()),
+                included:included && (!matches!(kind,ScanKind::InputPolling)||child.completion.is_some()),
                 queued:queued.contains(&key),
                 explicit:child.completion.is_some(),recorded,controlled:owner.controlled,
                 changed:!unchanged(&state.seen,&key,stamp.as_ref()),
                 // Callback-input owners use age-based pacing; other owners keep today's rule.
-                due:if owner.callback_inputs {
+                due:turn_end::due_now(if owner.callback_inputs {
                     read_backoff::due_by_age(backoff,at,sent)
                 } else {
                     read_backoff::due_or_sent(backoff,at,||sent)
-                },
-                readiness,new_send:read_backoff::sent_after(backoff,sent),
+                },event),
+                readiness,new_send:read_backoff::sent_after(backoff,sent)||event,
             };
-            let Some(choice)=schedule::choose(facts) else { continue; };
+            let Some(choice)=schedule::choose(facts) else {
+                state.follow.remove(&key);
+                continue;
+            };
+            let event=event&&choice.native;
+            if !event { state.follow.remove(&key); }
             rows.push((key.clone(),owner.index,choice.urgent));
             work.insert(key.clone(),Work {
                 owner:owner.index,previous:state.seen.get(&key).copied(),key,child,
-                native:choice.native,stamp,explicit:explicit.clone(),
+                native:choice.native,stamp,explicit:explicit.clone(),event,
             });
         }
     }
@@ -240,6 +254,8 @@ struct WorkResult {
     reads: usize,
     stamp: Option<CallbackStamp>,
     retry: bool,
+    /// The read still saw the newest turn open.
+    open: bool,
 }
 
 fn admission_needs_retry(admission: &Result<Result<completion::Admission,completion::OutboxError>,&'static str>) -> bool {
@@ -254,6 +270,7 @@ fn execute_work(child_owner: &BoundOwner, work: Work) -> WorkResult {
     let mut result = WorkResult::default();
     if stopping::requested() { return result; }
     let Work { key,child,native,stamp,previous,explicit,.. } = work;
+    let event_feed = child_owner.callback_events.is_some();
     let policy = &child_owner.policy;
     let Ok(authority) = ScopedAuthority::new(policy.db.clone(),policy.gate.clone(),policy.generation.clone())
         else { return result; };
@@ -274,9 +291,10 @@ fn execute_work(child_owner: &BoundOwner, work: Work) -> WorkResult {
             result.reads += 1;
             let stamp = stamp.filter(|_| controlled && address.native_session_id == target.native_session_id);
             let observation = child_owner.callback_turns(address,child,completion.as_ref().map(|callback|callback.turn_id.as_str()));
+            result.open = observation.as_ref().is_ok_and(|observed| observed.open);
             if profiles::profile(&child_owner.harness).callback_inputs {
                 read_backoff::settle_callback_input(&key, now());
-            } else if read_backoff::polled(child_owner) {
+            } else if turn_end::books_reads(read_backoff::polled(child_owner),event_feed,controlled) {
                 let recorded:Vec<bool> = observation.as_ref().map(|observed| {
                     let db = read_store(policy).ok();
                     observed.turns.iter().map(|turn| db.as_ref().is_some_and(|db|
@@ -363,10 +381,22 @@ fn execute_work(child_owner: &BoundOwner, work: Work) -> WorkResult {
     result
 }
 
-#[cfg(test)]
-fn finish_work(state: &mut ScanState, owner: usize, key: RegistrationKey, result: WorkResult) {
+/// Records one finished observation: its stamp, a local retry, and the
+/// follow-up of an end-of-turn event whose read still saw the turn open.
+fn record_result(state: &mut ScanState, key: &RegistrationKey, event: bool, result: WorkResult) {
     if let Some(stamp) = result.stamp { state.seen.insert(key.clone(),stamp); }
-    if result.retry && !state.pending.contains(&key) { state.pending.push_back(key); }
+    let attempts = state.follow.get(key).copied().unwrap_or(0);
+    let follow = turn_end::follow_after(event, result.open, attempts);
+    match follow {
+        Some(attempts) => { state.follow.insert(key.clone(),attempts); }
+        None => { state.follow.remove(key); }
+    }
+    if (result.retry || follow.is_some()) && !state.pending.contains(key) { state.pending.push_back(key.clone()); }
+}
+
+#[cfg(test)]
+fn finish_work(state: &mut ScanState, owner: usize, key: RegistrationKey, event: bool, result: WorkResult) {
+    record_result(state,&key,event,result);
     state.busy.remove(&owner);
 }
 
@@ -376,13 +406,11 @@ struct Permit {
     state: std::sync::Arc<std::sync::Mutex<ScanState>>,
     owner: usize,
     key: RegistrationKey,
+    event: bool,
 }
 impl Permit {
     fn finish(&self,result:WorkResult) {
-        if let Ok(mut state) = self.state.lock() {
-            if let Some(stamp) = result.stamp { state.seen.insert(self.key.clone(),stamp); }
-            if result.retry && !state.pending.contains(&self.key) { state.pending.push_back(self.key.clone()); }
-        }
+        if let Ok(mut state) = self.state.lock() { record_result(&mut state,&self.key,self.event,result); }
     }
 }
 impl Drop for Permit {
@@ -400,7 +428,7 @@ pub(super) fn dispatch_plan(
 ) {
     for work in plan.work {
         let bindings = bindings.clone();
-        let permit = Permit {state:state.clone(),owner:work.owner,key:work.key.clone()};
+        let permit = Permit {state:state.clone(),owner:work.owner,key:work.key.clone(),event:work.event};
         tokio::task::spawn_blocking(move || {
             let started = std::time::Instant::now();
             let result = execute_work(&bindings[work.owner],work);
@@ -420,17 +448,23 @@ pub(super) fn dispatch_plan(
 pub(super) fn scan(bindings:&[std::sync::Arc<BoundOwner>], seen:&mut HashMap<RegistrationKey,CallbackStamp>,
     pending:&mut VecDeque<RegistrationKey>, kind:ScanKind<'_>) -> (usize,usize) {
     let mut state = ScanState {seen:std::mem::take(seen),pending:std::mem::take(pending),..Default::default()};
-    let plan = plan_scan(bindings,&mut state,kind);
-    let mut reads=0;
-    for work in plan.work {
-        let owner=work.owner;
-        let key=work.key.clone();
-        let result=execute_work(&bindings[owner],work);
-        reads+=result.reads;
-        finish_work(&mut state,owner,key,result);
-    }
+    let reads = scan_state(bindings,&mut state,kind);
     *seen=state.seen;
     *pending=state.pending;
+    (reads.0,reads.1)
+}
+
+/// The same pass over a kept scan state (the follow-ups live there).
+#[cfg(test)]
+pub(super) fn scan_state(bindings:&[std::sync::Arc<BoundOwner>], state:&mut ScanState, kind:ScanKind<'_>) -> (usize,usize) {
+    let plan = plan_scan(bindings,state,kind);
+    let mut reads=0;
+    for work in plan.work {
+        let (owner,key,event)=(work.owner,work.key.clone(),work.event);
+        let result=execute_work(&bindings[owner],work);
+        reads+=result.reads;
+        finish_work(state,owner,key,event,result);
+    }
     (plan.registered,reads)
 }
 

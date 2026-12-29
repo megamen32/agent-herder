@@ -87,6 +87,9 @@ mod owner_app;
 #[path = "owner_native_opencode/observation.rs"]
 mod observation;
 
+#[path = "owner_native_opencode/recent_turns.rs"]
+mod recent_turns;
+
 #[path = "owner_native_opencode/port.rs"]
 mod port;
 
