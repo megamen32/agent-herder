@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
 
 pub struct OwnerCoordination {
+    jobs: Option<Arc<herder::application::automation_jobs::JobRegistry>>,
     registry: Arc<DependencyRegistry>,
     store: Option<Store>,
     channels: Option<ChannelStore>,
@@ -82,11 +83,12 @@ impl OwnerCoordination {
         let name = name.to_owned();
         let registry = self.registry.clone();
         let host = self.local_host.clone();
+        let jobs = self.jobs.clone();
         let answer = tokio::task::spawn_blocking(move || {
             let mut context = mailbox::Context::now(via).map_err(|_| "coordination_unavailable")?;
             context.session = session;
             context.mark = mark;
-            let result = mailbox::call(&channels, &name, args, &context)?;
+            let result = mailbox::call_with_jobs(&channels, &name, args, &context, jobs.as_deref())?;
             if name == "goal_list" {
                 for item in result["start"].as_array().into_iter().flatten() {
                     let local = item["route"].as_array().into_iter().flatten()
@@ -207,6 +209,7 @@ impl OwnerCoordination {
 /// launch environment, never from an MCP request.
 pub(super) fn mount(
     inner: Arc<dyn ApplicationPort>,
+    jobs: Option<Arc<herder::application::automation_jobs::JobRegistry>>,
     registry: Arc<DependencyRegistry>,
     host: &str,
     caller: Option<&DeliveryPeer>,
@@ -228,6 +231,7 @@ pub(super) fn mount(
         return inner;
     }
     let mut coordinator = OwnerCoordination {
+        jobs,
         registry,
         store: database.map(Store::new),
         channels: None,
