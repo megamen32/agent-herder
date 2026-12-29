@@ -79,6 +79,7 @@ jobs:
           python3 -m unittest discover -s tests/native -p test_release_channel.py
           python3 -m unittest discover -s tests/native -p test_install_local.py
           python3 -m unittest discover -s tests/native -p test_release_reliability.py
+          python3 -m unittest discover -s tests/native -p test_harness_bench.py
           python3 -m unittest discover -s tests/native -p test_main_compiles_mail.py
           python3 -m unittest discover -s tests/native -p test_codex_recovery_goal_timing.py
           python3 -m unittest discover -s tests/native -p test_opencode_startup_diagnostic.py
