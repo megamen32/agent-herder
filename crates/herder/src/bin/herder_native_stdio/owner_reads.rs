@@ -70,6 +70,8 @@ mod permission_state;
 mod dispatch;
 #[path = "owner_reads/observe.rs"]
 mod observe;
+#[path = "owner_reads/handle_read_decide.rs"]
+mod handle_read_decide;
 #[path = "owner_reads/handle_read.rs"]
 mod handle_read;
 #[path = "owner_reads/dated.rs"]
@@ -86,6 +88,7 @@ pub(super) use types::*;
 pub(super) use decide::*;
 pub(super) use dispatch::*;
 pub(super) use observe::*;
+pub(super) use handle_read_decide::*;
 pub(super) use handle_read::*;
 pub(super) use access::*;
 pub(super) use listing::*;
