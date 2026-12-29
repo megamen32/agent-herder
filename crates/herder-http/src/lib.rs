@@ -8,6 +8,8 @@ pub mod history;
 pub mod lease_hold;
 pub mod mailbox;
 #[cfg(unix)]
+pub mod telegram_mirror;
+#[cfg(unix)]
 pub mod mailbox_first;
 pub mod mailbox_limit;
 #[cfg(unix)]

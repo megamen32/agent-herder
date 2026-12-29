@@ -596,6 +596,7 @@ async fn serve_http<S: ServerHandler + 'static>(
     if let Some(store) = mailbox {
         herder::application::limit_resets::spawn(store.clone());
         herder::application::lease_turn::spawn(store.clone());
+        herder_http::telegram_mirror::spawn(wake_owners.clone());
         herder_http::mailbox::spawn_waker(store, wake_owners);
     }
     herder::qlog!("herder-http: listening on {address}");
