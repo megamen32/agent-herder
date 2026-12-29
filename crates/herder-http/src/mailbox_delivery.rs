@@ -163,7 +163,7 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
         })
     });
     let edges = crate::mailbox_first::edges(owners.clone());
-    let trial = experiment::production(owners.clone());
+    let trial = experiment::production(owners.clone(), read.clone());
     let deliver = move |args: Value| {
         let owners = owners.clone();
         async move { owners.deliver(args).await.map(drop) }
