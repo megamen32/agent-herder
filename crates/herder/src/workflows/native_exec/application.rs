@@ -78,7 +78,7 @@ impl super::super::WorkflowApplication {
 
     pub(in crate::workflows) fn authorize_native_run(&self) -> Result<(), ExecError> {
         if let Some(executor) = &self.native_exec {
-            executor.policy.authorize_identity(executor.identity())?;
+            executor.authorize_identity()?;
         }
         Ok(())
     }
@@ -350,18 +350,7 @@ impl super::super::WorkflowApplication {
         }
         let executor = self.native_exec.as_ref().ok_or("exec_not_authorized")?;
         for descriptor in descriptors {
-            let snapshot = executor
-                .store
-                .status(&descriptor.execution_id)
-                .map_err(|_| "exec_reconcile_required")?;
-            if snapshot.record.receipt.is_some()
-                && executor
-                    .store
-                    .read_output(&descriptor.execution_id)
-                    .is_err()
-            {
-                return Err("exec_reconcile_required");
-            }
+            executor.validate_resume_output(&descriptor)?;
         }
         Ok(())
     }

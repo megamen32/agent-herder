@@ -146,6 +146,38 @@ async fn native_exec_default_denial_is_structured_without_a_host_or_session() {
     );
 }
 
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn unavailable_native_backend_does_not_confirm_an_accepted_receipt() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = WorkflowApplication::open(&directory.path().join("state.db")).unwrap();
+    assert!(app.native_exec.is_none());
+    let original = app.jobs.start("workflow", "accepted-exec", None).unwrap();
+    let descriptor = json!({
+        "executionId":"exec-id", "optionsHash":"hash", "principal":"owner",
+        "instance":"instance", "runId":original.id, "stepKey":"0:exec",
+        "policyGeneration":"generation", "timeoutMs":100
+    });
+    app.jobs.update(&original.id, |job| {
+        job.state = JobState::Cancelling;
+        job.metadata = Some(json!({
+            "owner_principal":"owner", "owner_instance_id":"instance",
+            "native_exec_policy":"generation"
+        }));
+        job.result = Some(json!({
+            "journal":{}, "pending":[],
+            "dispatch":{"0:exec":{"nativeExec":descriptor}}
+        }));
+    }).unwrap();
+    let job = app.jobs.get(&original.id).unwrap().unwrap();
+    assert_eq!(app.validate_resume_outputs(&job), Err("exec_not_authorized"));
+    assert!(!app.cancel_exec_calls(&job));
+    let refreshed = app.jobs.get(&job.id).unwrap().unwrap();
+    assert_eq!(refreshed.state, JobState::Cancelling);
+    assert_eq!(refreshed.result.as_ref().unwrap()["dispatch"]["0:exec"]["nativeExec"], descriptor);
+    assert!(refreshed.result.as_ref().unwrap()["journal"].as_object().unwrap().is_empty());
+}
+
 #[test]
 fn workflow_access_decisions_preserve_legacy_scope_and_native_instance() {
     for (caller, owner, expected) in [

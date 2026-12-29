@@ -2,6 +2,8 @@
 #[path = "native_policy_owner.rs"]
 mod owner_default;
 use super::native_exec::{ExecError, ExecOptions};
+use super::native_policy_config::*;
+pub use super::native_policy_config::{NativeExecConfig, NativeIsolation};
 use crate::{
     application::process_bindings::ProcessRuntimeConfig,
     auth::identity::ConnectionIdentity,
@@ -10,7 +12,6 @@ use crate::{
         isolation::{self, ProcessIsolation},
     },
 };
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -18,77 +19,6 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
-
-fn timeout_default() -> u64 {
-    120_000
-}
-fn timeout_max() -> u64 {
-    3_600_000
-}
-fn output_max() -> u64 {
-    65_536
-}
-fn stdin_max() -> u64 {
-    1_048_576
-}
-fn workflow_max() -> usize {
-    4
-}
-fn owner_max() -> usize {
-    8
-}
-fn total_max() -> usize {
-    32
-}
-fn bubblewrap_default() -> PathBuf {
-    "/usr/bin/bwrap".into()
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum NativeIsolation {
-    /// Explicit trusted-code grant. This is not a filesystem sandbox.
-    TrustedUser,
-    Bubblewrap {
-        #[serde(default = "bubblewrap_default")]
-        executable: PathBuf,
-        #[serde(default)]
-        read_only: Vec<PathBuf>,
-        /// Explicit host-network grant. False requires a private network namespace.
-        #[serde(default)]
-        network: bool,
-    },
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NativeExecConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    pub uid: u32,
-    pub gid: u32,
-    pub allowed_cwds: Vec<PathBuf>,
-    pub default_cwd: PathBuf,
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    #[serde(default)]
-    pub allowed_env: Vec<String>,
-    pub isolation: NativeIsolation,
-    #[serde(default = "timeout_default")]
-    pub default_timeout_ms: u64,
-    #[serde(default = "timeout_max")]
-    pub max_timeout_ms: u64,
-    #[serde(default = "output_max")]
-    pub max_output_bytes: u64,
-    #[serde(default = "stdin_max")]
-    pub max_stdin_bytes: u64,
-    #[serde(default = "workflow_max")]
-    pub max_workflow_processes: usize,
-    #[serde(default = "owner_max")]
-    pub max_owner_processes: usize,
-    #[serde(default = "total_max")]
-    pub max_total_processes: usize,
-}
 
 #[derive(Clone)]
 pub struct NativeExecPolicy {
@@ -117,6 +47,26 @@ fn denied() -> ExecError {
         "native execution is not authorized by the current owner policy",
     )
 }
+fn linux_supervision_unavailable() -> ExecError {
+    error(
+        "exec_isolation_unavailable",
+        "native workflow execution currently requires Linux process supervision",
+    )
+}
+
+// The runtime policy grants only observed Linux service credentials. Never
+// reinterpret a non-Linux account as a numeric uid/gid.
+fn observed_linux_user() -> Result<(u32, u32), ExecError> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok((unsafe { libc::geteuid() }, unsafe { libc::getegid() }))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(linux_supervision_unavailable())
+    }
+}
+
 fn invalid() -> ExecError {
     error(
         "exec_invalid_arguments",
@@ -227,10 +177,7 @@ fn validate_configuration(
     owner_generation: &str, runtime: &ProcessRuntimeConfig, process_user: (u32, u32),
 ) -> Result<(), ExecError> {
         if !cfg!(target_os = "linux") {
-            return Err(error(
-                "exec_isolation_unavailable",
-                "native workflow execution currently requires Linux process supervision",
-            ));
+            return Err(linux_supervision_unavailable());
         }
         if !config.enabled
             || principal.is_empty()
@@ -295,7 +242,7 @@ impl NativeExecPolicy {
         mut protected_paths: Vec<PathBuf>,
     ) -> Result<Self, ExecError> {
         validate_configuration(&config, principal, node, instance, owner_generation, runtime,
-            (unsafe { libc::geteuid() }, unsafe { libc::getegid() }))?;
+            observed_linux_user()?)?;
         runtime.validate().map_err(|_| invalid())?;
         protected_paths.push(runtime.execution_root.clone());
         protected_paths.push(runtime.resources.root.clone());
@@ -369,13 +316,13 @@ impl NativeExecPolicy {
 
     pub fn authorize_identity(&self, identity: &ConnectionIdentity) -> Result<(), ExecError> {
         authorize_observed_identity(&self.config, &self.principal, super::native_exec::principal(identity),
-            (unsafe { libc::geteuid() }, unsafe { libc::getegid() }),
+            observed_linux_user()?,
             self.authority_check.as_ref().is_none_or(|check| check()))
     }
 
     pub(super) fn authorize_bound_identity(&self, identity: &ConnectionIdentity) -> Result<(), ExecError> {
         authorize_observed_identity(&self.config, &self.principal, super::native_exec::principal(identity),
-            (unsafe { libc::geteuid() }, unsafe { libc::getegid() }), true)
+            observed_linux_user()?, true)
     }
 
     pub fn authorize(
@@ -588,5 +535,18 @@ mod policy_decision_tests {
         for (name,allowed) in [("VISIBLE",true),("A_1",true),("LD_PRELOAD",false),("HERDER_TOKEN",false),("BASH_ENV",false),("A=B",false),("1VAR",false)] {
             assert_eq!(valid_env_name(name),allowed);
         }
+    }
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+mod unavailable_platform_tests {
+    use super::*;
+
+    #[test]
+    fn non_linux_credentials_never_grant_native_execution() {
+        assert!(observed_linux_user().is_err());
+        assert!(NativeExecPolicy::service_account(
+            Path::new("."), "owner", "node", "instance", "generation", Path::new("store"),
+        ).is_err());
     }
 }

@@ -7,25 +7,32 @@
 #[path = "native_receipt.rs"]
 mod native_receipt;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "native_runtime.rs"]
 mod native_runtime;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[path = "native_runtime_unavailable.rs"]
+mod native_runtime;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "native_stop.rs"]
 mod native_stop;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use self::native_receipt::hex_digest;
 pub use self::native_receipt::{ExecError, ExecJournal, PreparedExec, options_hash};
 pub use self::native_runtime::NativeExec;
-use self::native_runtime::unavailable;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::native_policy::NativeExecPolicy;
-use crate::{
-    auth::identity::{Caller, ConnectionIdentity},
-    process::{
-        CompletionReason, ExecutionRecord, ExecutionRequest, ExecutionSnapshot, ExecutionState,
-        ExecutionStore, StartRequest, UnlaunchedCancellation, execution_ref_for,
-    },
+use crate::auth::identity::{Caller, ConnectionIdentity};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::process::{
+    CompletionReason, ExecutionRecord, ExecutionRequest, ExecutionSnapshot, ExecutionState,
+    ExecutionStore, StartRequest, UnlaunchedCancellation, execution_ref_for,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, io, path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::{io, path::PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -177,3 +184,17 @@ pub(super) use self::tick::ExecTick;
 use self::tick::*;
 #[cfg(test)]
 mod main_integration_tests;
+
+pub(super) fn unavailable(id: &str) -> ExecError {
+    ExecError::new(
+        "exec_reconcile_required",
+        "the original execution outcome cannot be confirmed; the command was not restarted",
+    )
+    .with_execution_id(id)
+}
+
+pub(super) fn elapsed_ms(started: Option<u64>, finished: Option<u64>, now: u64) -> u64 {
+    started
+        .map(|start| finished.unwrap_or(now).saturating_sub(start))
+        .unwrap_or(0)
+}

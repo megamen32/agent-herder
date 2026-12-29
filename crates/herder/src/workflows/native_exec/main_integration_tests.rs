@@ -1,4 +1,3 @@
-use super::native_runtime::elapsed_ms;
 use super::*;
 
 #[test]

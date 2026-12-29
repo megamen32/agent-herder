@@ -82,6 +82,19 @@ impl NativeExec {
             instance_ref,
         }
     }
+    pub(super) fn authorize_identity(&self) -> Result<(), ExecError> {
+        self.policy.authorize_identity(self.identity())
+    }
+
+    pub(super) fn validate_resume_output(&self, descriptor: &PreparedExec) -> Result<(), &'static str> {
+        let snapshot = self.store.status(&descriptor.execution_id)
+            .map_err(|_| "exec_reconcile_required")?;
+        if snapshot.record.receipt.is_some() && self.store.read_output(&descriptor.execution_id).is_err() {
+            return Err("exec_reconcile_required");
+        }
+        Ok(())
+    }
+
     pub fn identity(&self) -> &ConnectionIdentity {
         &self.identity
     }
@@ -377,13 +390,6 @@ impl NativeExec {
     }
 }
 
-pub(super) fn unavailable(id: &str) -> ExecError {
-    ExecError::new(
-        "exec_reconcile_required",
-        "the original execution outcome cannot be confirmed; the command was not restarted",
-    )
-    .with_execution_id(id)
-}
 pub(super) fn signal_name(signal: i32) -> String {
     match signal {
         libc::SIGTERM => "SIGTERM".into(),
@@ -433,10 +439,4 @@ pub(super) fn status_value(
         "startedAt":started_at,"elapsedMs":elapsed_ms(record.started_at_unix_ms, record.receipt.as_ref().map(|receipt| receipt.finished_at_unix_ms), now_ms),
         "timeoutMs":descriptor.timeout_ms,"stdoutBytes":stats.map_or(0, |stats| stats.stdout_bytes),"stderrBytes":stats.map_or(0, |stats| stats.stderr_bytes),
         "outputError":stats.and_then(|stats| stats.capture_error.as_deref())})
-}
-
-pub(super) fn elapsed_ms(started: Option<u64>, finished: Option<u64>, now: u64) -> u64 {
-    started
-        .map(|start| finished.unwrap_or(now).saturating_sub(start))
-        .unwrap_or(0)
 }

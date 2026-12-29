@@ -10,6 +10,7 @@ impl NativeExecPolicy {
         owner_generation: &str,
         store: &Path,
     ) -> Result<Self, ExecError> {
+        let user = observed_linux_user()?;
         owner_policy(
             canonical(cwd)?,
             principal,
@@ -17,7 +18,7 @@ impl NativeExecPolicy {
             instance,
             owner_generation,
             store,
-            (unsafe { libc::geteuid() }, unsafe { libc::getegid() }),
+            user,
         )
     }
 }
