@@ -7,9 +7,6 @@ use herder::{
     application::scoped_stop::NativeTurn,
 };
 
-/// At most this many earlier turns are reported by one read.
-const MAX_EARLIER: usize = 8;
-
 /// Pure: turns oldest first. Earlier turns that ended at `since_ms` or later,
 /// then the newest turn as `opencode_native_turn` sees it (also while it runs).
 pub(super) fn opencode_recent_turns(
@@ -29,10 +26,14 @@ pub(super) fn opencode_recent_turns(
         .filter_map(|user| super::opencode_native_turn(messages, false, Some(&user.id)))
         .filter(|turn| turn.status.terminal())
         .collect();
-    if turns.len() > MAX_EARLIER {
-        turns.drain(..turns.len() - MAX_EARLIER);
-    }
-    turns.extend(super::opencode_native_turn(messages, busy, Some(&newest.id)));
+    turns.push(super::opencode_native_turn(messages, busy, Some(&newest.id)).unwrap_or(
+        NativeTurn {
+            turn_id: newest.id.clone(),
+            status: herder::application::scoped_stop::NativeTurnStatus::Running,
+            last_assistant: None,
+            failure: None,
+        },
+    ));
     turns
 }
 
@@ -104,7 +105,7 @@ mod tests {
     }
 
     #[test]
-    fn earlier_turns_are_bounded() {
+    fn earlier_turns_are_not_dropped() {
         let mut messages = Vec::new();
         for index in 0..20u32 {
             let at = f64::from(index) * 100.0 + 1_000.0;
@@ -112,9 +113,16 @@ mod tests {
             messages.push(reply(&format!("a{index:02}"), &format!("u{index:02}"), at + 10.0, Some(at + 50.0)));
         }
         let turns = opencode_recent_turns(&messages, false, 0);
-        assert_eq!(turns.len(), MAX_EARLIER + 1);
+        assert_eq!(turns.len(), 20);
         assert_eq!(turns.last().unwrap().turn_id, "u19");
-        assert_eq!(turns[0].turn_id, "u11", "the newest earlier turns are kept");
+        assert_eq!(turns[0].turn_id, "u00");
+    }
+
+    #[test]
+    fn an_unfinished_newest_turn_stays_open_when_busy_flag_lags() {
+        let turns = opencode_recent_turns(&[user("u1", 1_000.0)], false, 0);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].status, NativeTurnStatus::Running);
     }
 
     #[test]

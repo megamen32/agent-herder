@@ -241,6 +241,27 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn newest_open_uses_the_last_turn_and_handles_all_terminal_statuses() {
+        use herder::application::scoped_stop::{NativeTurn, NativeTurnStatus};
+        let turn = |status| NativeTurn {
+            turn_id: "turn".into(),
+            status,
+            last_assistant: None,
+            failure: None,
+        };
+        assert!(newest_open(&[]));
+        assert!(newest_open(&[turn(NativeTurnStatus::Completed), turn(NativeTurnStatus::Running)]));
+        for status in [
+            NativeTurnStatus::Completed,
+            NativeTurnStatus::Failed,
+            NativeTurnStatus::Interrupted,
+            NativeTurnStatus::Cancelled,
+        ] {
+            assert!(!newest_open(&[turn(NativeTurnStatus::Completed), turn(status)]));
+        }
+    }
+
+    #[test]
     fn native_opencode_answer_reaches_the_observed_turn() {
         use herder::application::scoped_stop::{NativeTurn, NativeTurnStatus};
         let answer = "x".repeat(700);

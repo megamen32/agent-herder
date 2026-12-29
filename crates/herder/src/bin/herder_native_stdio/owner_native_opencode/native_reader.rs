@@ -176,7 +176,9 @@ impl herder::application::scoped_stop::wait_automation::NativeTurnReader for Nat
         let target = target.clone();
         let (session, messages) = thread_block_on(async move {
             let session = reader.get_session(&target, "herder-owner-recent-turns").await?;
-            let messages = reader.workflow_turn_messages(&target).await?;
+            let messages = reader
+                .workflow_recent_turn_messages(&target, since_ms)
+                .await?;
             Ok::<_, ReadError>((session, messages))
         })?;
         self.observe_messages(stamp.as_ref(), &messages.messages);
