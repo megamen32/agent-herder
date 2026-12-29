@@ -69,7 +69,7 @@ const short = (text, size = 200) => String(text).replace(/\s+/g, " ").trim().sli
 // One action of a tester. A refusal is told, not thrown: the tester shall see it and try something else.
 async function act(page, action, home) {
   const target = () => page.locator(`aria-ref=${action.ref}`);
-  const limit = { timeout: 5000 };
+  const limit = { timeout: 15000 }; // the machine is shared and often busy
   switch (action.do) {
     case "click": await target().click(limit); break;
     case "type": await target().fill(action.text ?? "", limit); break;
@@ -89,7 +89,7 @@ class Tester {
 
   async open(browser, { phone }) {
     const { setup } = this, size = phone ? { width: 390, height: 844 } : { width: 1440, height: 900 };
-    this.context = await browser.newContext({ viewport: size, isMobile: !!phone, hasTouch: !!phone, locale: "ru-RU",
+    this.context = await browser.newContext({ viewport: size, isMobile: !!phone, hasTouch: !!phone, locale: "ru-RU", reducedMotion: "reduce",
       timezoneId: "Europe/Moscow", serviceWorkers: "block", acceptDownloads: false, storageState: setup.signIn });
     await this.context.route("**/*", route => {
       const request = route.request(), inMain = wholePage(request);
@@ -134,6 +134,7 @@ class Tester {
         did.push(`${name}: done`);
       } catch (error) {
         did.push(`${name}: did not work, ${short(String(error?.message ?? error).split("\n")[0])}`);
+        console.log(`${this.id} ${did.at(-1)}`); // kept in the journal of the service
         break; // the rest was planned for a page that looks different now
       }
     }
