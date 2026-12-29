@@ -121,6 +121,9 @@ test("one shared account limit can be set and cleared", () => {
   const html = renderToStaticMarkup(editor);
   expect(html.match(/Одновременно дел: GPT maha/g)).toHaveLength(1);
   expect(html).toContain("72 % на неделю");
+  const unread = { accounts: { side: { reported: false, options: [] } } } as never;
+  expect(renderToStaticMarkup(Editor({ models, change, limits: { "side/GPT A": unread } }))).toContain("Остаток неизвестен");
+  expect(limitText(unread)).toBe("лимит неизвестен");
   const input = find(editor, "Одновременно дел: GPT maha");
   input.onChange({ target: { validity: { valid: true }, value: "2", valueAsNumber: 2 } });
   expect(change.mock.lastCall?.[0].accountParallel).toEqual({ shared: 2 });
