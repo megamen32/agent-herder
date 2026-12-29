@@ -228,7 +228,11 @@ def run(stack, bins, root):
     exact(wait_for(lambda: any('pace' in p.read_text() for p in (runner / state).glob('deepseek-*.wait')), 25), True, 'lower limit takes effect')
     world.flag('rate-four')
     save(4)
+    exact(wait_for(lambda: tool(rpc, 'session_status', session_ref=many).get('wait') is None, 5), True,
+          'raising the live limit clears the stale pace wait')
     exact(wait_for(lambda: texts(rpc, many)[-1:] == ['Нашёл: server-100.'], 320), True, 'paced answer')
+    exact(sum(row['text'] == '@mcp Пятнадцать' for row in world.rows('send')), 1,
+          'the paced message is sent exactly once')
     exact(len(world.rows('call')), 20, 'fifteen calls')
     exact(world.rows('over-rate'), [], 'no rate refusals')
 

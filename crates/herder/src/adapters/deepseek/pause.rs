@@ -91,6 +91,13 @@ fn wait_file(chat: &str) -> String {
 
 pub(crate) fn status(account: &str, chat: &str) -> Option<Value> {
     let mut wait = load(account, "owner").or_else(|| load(account, &wait_file(chat)))?;
+    if wait["reason"] == "pace" {
+        let until = pace::current_until(account).ok().flatten();
+        if until.is_none() {
+            return None;
+        }
+        wait["until"] = json!(until);
+    }
     if wait.as_object_mut()?.remove("target").is_some() {
         wait["readsPaused"] = json!(true);
     }
@@ -219,7 +226,16 @@ impl DeepSeekReader {
         let attempts = retry.map_or(0, |r| r.attempts);
         let last = retry.map_or(now, |r| r.last);
         let since = retry.map_or(now, |r| r.since);
-        let step = decide(&screen, attempts, last, now);
+        let reason = screen["reason"].as_str().unwrap_or("refused");
+        let step = if reason == "pace" {
+            match pace::current_until(&self.account_scope) {
+                Ok(Some(until)) => Step::Wait(until),
+                Ok(None) => Step::Retry,
+                Err(_) => decide(&screen, attempts, last, now),
+            }
+        } else {
+            decide(&screen, attempts, last, now)
+        };
         let path = pace::path(&self.account_scope)
             .map_err(|_| Error::InvalidResponse)?
             .with_extension("owner");
@@ -260,7 +276,6 @@ impl DeepSeekReader {
             }
             self.returning = None;
         }
-        let reason = screen["reason"].as_str().unwrap_or("refused");
         match step {
             Step::Clear => {
                 if self.retry.take().is_some() {
