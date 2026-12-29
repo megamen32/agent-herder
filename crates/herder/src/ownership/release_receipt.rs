@@ -280,7 +280,7 @@ pub(crate) fn spawn_with_execution_lock(
 #[cfg(not(unix))]
 pub(crate) fn spawn_with_execution_lock(
     _command: &mut Command,
-    _lock: TargetExecutionLock,
+    _lock: &TargetExecutionLock,
 ) -> io::Result<Child> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,

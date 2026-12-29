@@ -7,12 +7,15 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{
-    fs::{self, OpenOptions},
-    io::{self, Read},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::{Path, PathBuf},
-};
+use std::{io,path::{Path,PathBuf}};
+#[cfg(unix)]
+use std::{fs::{self,OpenOptions},io::Read,os::unix::fs::{MetadataExt,OpenOptionsExt}};
+#[cfg(all(test,windows))]
+#[path = "migration_hold/windows_snapshot.rs"]
+mod windows_snapshot;
+#[cfg(all(test,windows))]
+#[path = "migration_hold/windows_read.rs"]
+mod windows_read;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +58,7 @@ fn digest(bytes: &[u8]) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
+#[cfg(unix)]
 fn sealed(path: &Path, maximum: u64) -> io::Result<Vec<u8>> {
     if !path.is_absolute() || fs::canonicalize(path)? != path {
         return Err(invalid("migration evidence path is not canonical"));
@@ -122,21 +126,14 @@ fn canonical(value: &Value) -> Value {
         other => other.clone(),
     }
 }
-pub fn read(
-    authority: &StorageAuthority,
-    resource_ref: &ResourceRef,
-    authorization: Authorization,
-) -> io::Result<Option<MigrationHold>> {
-    let (dir, marker) = authority.read_local_resource_marker(resource_ref, authorization)?;
-    let path = dir.join("migration-hold.json");
-    match fs::symlink_metadata(&path) {
-        Ok(_) => (),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    }
-    let bytes = sealed(&path, 65536)?;
+fn validate_hold(
+    bytes:&[u8],
+    authority:&StorageAuthority,
+    resource_ref:&ResourceRef,
+    resource_revision:Option<u64>,
+)->io::Result<MigrationHold>{
     let hold: MigrationHold =
-        serde_json::from_slice(&bytes).map_err(|_| invalid("migration hold JSON is invalid"))?;
+        serde_json::from_slice(bytes).map_err(|_| invalid("migration hold JSON is invalid"))?;
     if hold.version != 1
         || hold.kind != "herder-legacy-resource-quarantine"
         || !exact(&hold.epoch)
@@ -144,7 +141,7 @@ pub fn read(
         || hold.storage_id != authority.storage_id
         || hold.resource_ref != *resource_ref
         || hold.resource_revision == 0
-        || marker.descriptor.as_ref().map(|d| d.revision) != Some(hold.resource_revision)
+        || resource_revision != Some(hold.resource_revision)
         || hold.outcome != "unknown"
         || !Path::new(&hold.source_project).is_absolute()
         || hold.source_fence == 0
@@ -154,11 +151,14 @@ pub fn read(
     {
         return Err(invalid("migration hold identity is invalid"));
     }
-    let original = sealed(&hold.archive.path, 16 * 1024 * 1024)?;
-    if digest(&original) != hold.archive.sha256 {
+    Ok(hold)
+}
+
+fn validate_archive(hold:&MigrationHold,original:&[u8])->io::Result<()>{
+    if digest(original) != hold.archive.sha256 {
         return Err(invalid("migration archive digest differs"));
     }
-    let ledger: Value = serde_json::from_slice(&original)
+    let ledger: Value = serde_json::from_slice(original)
         .map_err(|_| invalid("migration archive JSON is invalid"))?;
     let lease = ledger
         .get("projects")
@@ -174,8 +174,40 @@ pub fn read(
     {
         return Err(invalid("migration hold does not bind the original owner"));
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn read(
+    authority: &StorageAuthority,
+    resource_ref: &ResourceRef,
+    authorization: Authorization,
+) -> io::Result<Option<MigrationHold>> {
+    let (dir, marker) = authority.read_local_resource_marker(resource_ref, authorization)?;
+    let path = dir.join("migration-hold.json");
+    match fs::symlink_metadata(&path) {
+        Ok(_) => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let bytes = sealed(&path, 65536)?;
+    let hold=validate_hold(&bytes,authority,resource_ref,marker.descriptor.as_ref().map(|d|d.revision))?;
+    let original=sealed(&hold.archive.path,16*1024*1024)?;
+    validate_archive(&hold,&original)?;
     Ok(Some(hold))
 }
+
+/// The deployed legacy hold embeds an absolute archive path. A verified
+/// Windows profile root alone cannot establish that arbitrary historical
+/// path, nor the resource marker's authority. Never report a clear resource
+/// before those exact native bindings exist.
+#[cfg(not(unix))]
+pub fn read(
+    _authority:&StorageAuthority,_resource_ref:&ResourceRef,_authorization:Authorization,
+)->io::Result<Option<MigrationHold>>{
+    Err(io::Error::new(io::ErrorKind::Unsupported,"protected Windows migration hold authority unavailable"))
+}
+
 pub fn ensure_clear(
     authority: &StorageAuthority,
     resource_ref: &ResourceRef,
@@ -188,4 +220,42 @@ pub fn ensure_clear(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod portable_evidence_tests {
+    use super::*;
+    use crate::{domain::address::NodeRef,ownership::manifest::AuthorityRoute};
+
+    #[test]
+    fn exact_legacy_owner_evidence_remains_unknown_and_rejects_tamper() {
+        #[cfg(unix)]
+        let project="/synthetic/legacy";
+        #[cfg(windows)]
+        let project=r"C:\synthetic\legacy";
+        let authority=StorageAuthority{storage_id:StorageId("storage".into()),
+            authority_node:NodeRef("node".into()),root:project.into(),
+            schema:"v1".into(),route:AuthorityRoute::Local};
+        let resource=ResourceRef("fixture-resource".into());
+        let token="a".repeat(64);
+        let owner=serde_json::json!({"principal":"fixture-owner"});
+        let lease=serde_json::json!({"fence":3,"owner":owner,"tokenHash":token});
+        let ledger=serde_json::json!({"version":1,"projects":{(project):{"lease":lease}}});
+        let archive=serde_json::to_vec(&ledger).unwrap();
+        let lease=&ledger["projects"][project]["lease"];
+        let hold=MigrationHold{version:1,kind:"herder-legacy-resource-quarantine".into(),epoch:"fixture".into(),
+            schema:authority.schema.clone(),storage_id:authority.storage_id.clone(),resource_ref:resource.clone(),
+            resource_revision:7,source_project:project.into(),source_fence:3,source_owner:lease["owner"].clone(),
+            source_token_hash:token,source_lease_sha256:digest(&serde_json::to_vec(&canonical(lease)).unwrap()),
+            archive:Evidence{path:Path::new(project).join("archive.json"),sha256:digest(&archive)},outcome:"unknown".into()};
+        let decoded=validate_hold(&serde_json::to_vec(&hold).unwrap(),&authority,&resource,Some(7)).unwrap();
+        assert_eq!(decoded,hold);
+        assert!(validate_archive(&decoded,&archive).is_ok());
+        assert!(validate_archive(&decoded,b"{}").is_err());
+        assert!(validate_hold(&serde_json::to_vec(&hold).unwrap(),&authority,&resource,Some(8)).is_err());
+        let mut false_clear=hold.clone();false_clear.outcome="success".into();
+        assert!(validate_hold(&serde_json::to_vec(&false_clear).unwrap(),&authority,&resource,Some(7)).is_err());
+        #[cfg(windows)]
+        assert_eq!(ensure_clear(&authority,&resource,Authorization::Authorized).unwrap_err().kind(),io::ErrorKind::Unsupported);
+    }
 }
