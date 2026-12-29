@@ -18,7 +18,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Command, Output},
     thread,
@@ -246,11 +246,14 @@ impl Fixture {
     }
     fn revoke_registration_proof(&self) {
         let opened = scoped_profile::open_owner(&self.profile).unwrap();
-        let (_guard, mut writer) = opened.authority.lock_bounded(Duration::from_secs(1)).unwrap();
+        let metadata=fs::metadata(&opened.gate).unwrap();
+        let _guard=herder::application::target_gate::acquire_pinned(&opened.gate,metadata.dev(),metadata.ino()).unwrap();
+        let db=rusqlite::Connection::open(&opened.database).unwrap();
+        db.create_scalar_function("herder_writer_version",0,rusqlite::functions::FunctionFlags::SQLITE_UTF8,|_|Ok(4)).unwrap();
         // In the disposable test authority, remove precisely the durable
         // registration receipt. The native session and binding remain, but
         // the canonical word-search membership proof is now absent.
-        let removed = writer.connection_mut().execute(
+        let removed = db.execute(
             "DELETE FROM intents WHERE principal=?1 AND payload_hash LIKE 'register-v1:%' AND json_extract(native_receipt,'$.session_ref')=?2",
             rusqlite::params![PRINCIPAL, self.session_ref.as_ref().unwrap()],
         ).unwrap();

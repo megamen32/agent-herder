@@ -19,6 +19,7 @@ fn actual_sqlite_reader_reconciles_growth_edit_delete_and_lost_ack_by_exact_mess
     let deletes=Arc::new(AtomicUsize::new(0));
     let lose_delete=Arc::new(AtomicBool::new(false));
     let embedded=Arc::new(AtomicUsize::new(0));
+    let requests=Arc::new(AtomicUsize::new(0));
     let lose=Arc::new(AtomicBool::new(false));
     let drop_before_effect=Arc::new(AtomicBool::new(false));
     let drop_at=Arc::new(AtomicUsize::new(usize::MAX));
@@ -79,7 +80,7 @@ fn actual_sqlite_reader_reconciles_growth_edit_delete_and_lost_ack_by_exact_mess
         })
     };
     let ethread= {
-        let (done,embedded)=(done.clone(),embedded.clone());
+        let (done,embedded,requests)=(done.clone(),embedded.clone(),requests.clone());
         thread::spawn(move || {
             while !done.load(Ordering::SeqCst) {
                 let mut stream=match embeddings.accept(){
@@ -89,6 +90,7 @@ fn actual_sqlite_reader_reconciles_growth_edit_delete_and_lost_ack_by_exact_mess
                 };
                 let (line,body)=request(&mut stream);
                 assert_eq!(line,"POST /v1/embeddings HTTP/1.1");
+                requests.fetch_add(1,Ordering::SeqCst);
                 assert_eq!(body["model"],MODEL);
                 assert_eq!(body["dimensions"],DIMENSIONS);
                 let inputs=body["input"].as_array().unwrap();
@@ -114,8 +116,26 @@ fn actual_sqlite_reader_reconciles_growth_edit_delete_and_lost_ack_by_exact_mess
     foreign["payload"]["owner_scope"]=json!("foreign-owner");
     foreign["payload"]["source_scope"]=json!("foreign-source");
     store.lock().unwrap().insert("foreign-point".into(),foreign.clone());
+    // Actual second child, not a pure planner: no model request or persisted
+    // application write. Exclude access time (the expected read-only effect).
+    let dir=f.profile.parent().unwrap().join("rag-qwen1024-v1.checkpoints");
+    let disk=|| {
+        let stamp=|m:fs::Metadata|(m.dev(),m.ino(),m.len(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec());
+        let mut entries:Vec<_>=fs::read_dir(&dir).unwrap().map(|e| {
+            let e=e.unwrap();
+            (e.file_name(),stamp(e.metadata().unwrap()),fs::read(e.path()).unwrap())
+        }).collect();
+        entries.sort();
+        assert_eq!(entries.len(),2); // checkpoint plus its durable lock
+        (stamp(fs::metadata(&dir).unwrap()),entries)
+    };
+    let before_disk=disk();
+    let before_requests=requests.load(Ordering::SeqCst);
     assert_eq!(indexed(run()),0);
+    assert_eq!(requests.load(Ordering::SeqCst)-before_requests,0);
+    assert_eq!(disk(),before_disk);
     assert_eq!(writes.load(Ordering::SeqCst),1);
+    assert_eq!(deletes.load(Ordering::SeqCst),0);
     let db=rusqlite::Connection::open(&f.source).unwrap();
     let insert=|i:i32,role:&str,text:&str| {
         let msg=format!("m{i}");
@@ -201,7 +221,6 @@ fn actual_sqlite_reader_reconciles_growth_edit_delete_and_lost_ack_by_exact_mess
 
     // No checkpoint cannot adopt any existing source point even if the
     // recipient's hash matches the current source.
-    let dir=f.profile.parent().unwrap().join("rag-qwen1024-v1.checkpoints");
     let checkpoint=fs::read_dir(&dir).unwrap().map(|e|e.unwrap().path()).find(|p|p.file_name().unwrap().to_string_lossy().ends_with(".checkpoint.json")).unwrap();
     fs::remove_file(checkpoint).unwrap(); // synthetic fixture only
     let before=store.lock().unwrap().clone();

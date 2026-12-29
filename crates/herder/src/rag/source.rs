@@ -51,16 +51,14 @@ fn codex_header(first: &Value) -> Result<(Transcript, Option<chrono::DateTime<ch
     let cwd = p["cwd"].as_str().ok_or("missing project scope")?;
     let id = p["id"]
         .as_str()
-        .or(p["session_id"].as_str())
+        .or(p["session_id"].as_str()).filter(|id|!id.is_empty())
         .ok_or("missing session ID")?;
     if p["id"].as_str().is_some_and(|v| v != id)
         || p["session_id"].as_str().is_some_and(|v| v != id)
     {
         return Err("RAG source identity mismatch".into());
     }
-    // This metadata is part of immutable point identity. A later first user
-    // message must not rename already committed points. Public lexical titles
-    // are separate; a later first user message cannot rename older points.
+    // Immutable point identity is separate from public lexical titles.
     let title = p["title"].as_str().filter(|title| !title.is_empty()).unwrap_or(id);
     let fallback = native_timestamp(first).or_else(|| native_timestamp(p));
     Ok((Transcript {
@@ -89,6 +87,14 @@ fn codex_message_id(p:&Value,role:&str,time:&chrono::DateTime<chrono::FixedOffse
         time.to_utc().to_rfc3339_opts(chrono::SecondsFormat::Nanos,true))))
 }
 
+fn text_role(message:&Value)->Result<Option<&str>,Error>{
+    match message["role"].as_str() {
+        Some(role @ ("user"|"assistant"))=>Ok(Some(role)),
+        Some("system"|"developer"|"tool"|"function")=>Ok(None),
+        _=>Err("RAG source incomplete or malformed".into()),
+    }
+}
+
 fn codex_messages(body: impl BufRead, t: &mut Transcript,
     fallback: Option<chrono::DateTime<chrono::FixedOffset>>) -> Result<(), Error> {
     let mut ids=BTreeSet::new();
@@ -104,11 +110,7 @@ fn codex_messages(body: impl BufRead, t: &mut Transcript,
         if kind!="response_item" {continue;}
         let item=p["type"].as_str().ok_or("RAG source incomplete or malformed")?;
         if item!="message" {continue;}
-        let role=p["role"].as_str().ok_or("RAG source incomplete or malformed")?;
-        if !matches!(role,"user"|"assistant") {
-            if matches!(role,"system"|"developer"|"tool"|"function") {continue;}
-            return Err("RAG source incomplete or malformed".into());
-        }
+        let Some(role)=text_role(p)? else {continue;};
         let time=native_timestamp(&r).or_else(||fallback.clone()).ok_or("RAG source timestamp unavailable")?;
         let id=codex_message_id(p,role,&time)?;
         if !ids.insert(id.clone()){return Err("RAG source message identity ambiguous".into());}
@@ -148,9 +150,6 @@ fn codex(permit: &SourcePermit) -> Result<Transcript, Error> {
         || before.mtime_nsec() != after.mtime_nsec()
     {
         return Err("RAG source changed during read".into());
-    }
-    if t.id.is_empty() {
-        return Err("missing session metadata".into());
     }
     Ok(t)
 }
@@ -211,11 +210,7 @@ fn sqlite_snapshot(
         if msg_id.is_empty(){return Err("RAG source message identity unavailable".into());}
         let raw:String=r.get(1)?;
         let message:Value=serde_json::from_str(&raw).map_err(|_|"RAG source incomplete or malformed")?;
-        let role=message["role"].as_str().ok_or("RAG source incomplete or malformed")?;
-        if !matches!(role,"user"|"assistant") {
-            if matches!(role,"system"|"developer"|"tool"|"function") {continue;}
-            return Err("RAG source incomplete or malformed".into());
-        }
+        let Some(role)=text_role(&message)? else {continue;};
         let part_id:Option<String>=r.get(3)?;
         let raw:Option<String>=r.get(4)?;
         let (part_id,raw)=match (part_id,raw) {

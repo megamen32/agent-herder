@@ -396,10 +396,17 @@ use super::*;
                 hit("unregistered-hidden", &owner, "hidden secret"),
                 hit("native-owned", &owner, new_text), hit("native-owned", &owner, new_text)])
         };
+        let lexical = || registered_corpus_with_limit(&identity("alice"), &f.policy,
+            &f.policy.instance, REGISTRY_LIMIT, None).unwrap();
+        assert_eq!(lexical().sessions.iter().map(|(_,address)|address.native_session_id.as_str()).collect::<Vec<_>>(), ["native-owned"]);
+        let scope_owner=rag::scope::SemanticOwner{profile:f.policy.semantic_profile.as_deref(),
+            principal:&f.policy.principal.0,generation:&f.policy.generation,harness:&f.policy.harness,
+            db:&f.policy.db,gate:&f.policy.gate};
         let collect = |stages: Stages, allow_project: bool| {
             let db = read_store(&f.policy).unwrap();
             let (visible, _) = rag::scope::registered_visible(&db, &f.policy.principal.0,
                 &f.policy.instance, &f.policy.generation, &f.policy.harness, REGISTRY_LIMIT).unwrap();
+            assert_eq!(visible,lexical().sessions);
             let bindings = visible.iter().map(|(session,address)|
                 (address.native_session_id.as_str(),session.0.as_str())).collect();
             let mut output = json!({"hits":[]});
@@ -407,13 +414,16 @@ use super::*;
             stages.combine(&mut output, bindings, "opencode", 0, 0, |id, row| {
                 visible.iter().find(|(_,address)| address.native_session_id == id)
                     .is_some_and(|(session,address)| row["project"].as_str().is_some_and(|project|
-                        rag::scope::semantic_project_allowed_with(&db, session, project, &options))
+                        rag::scope::semantic_project_allowed(&db, session, address, &scope_owner, project, &options))
                         && current_text(&db, address, row))
             });
             output
         };
-        let query = || Stages::fetch_with(&input, &owner, "opencode", vec!["native-owned"],
-            None, 5, &settings, fake).unwrap();
+        let query = || {
+            let corpus=lexical();
+            let ids=corpus.sessions.iter().map(|(_,address)|address.native_session_id.as_str()).collect();
+            Stages::fetch_with(&input,&owner,"opencode",ids,None,5,&settings,fake).unwrap()
+        };
         assert_eq!(collect(query(), true)["results"], json!([]), "unobserved vector text is not authoritative");
         assert_eq!(refresh(&grown)["refresh"]["indexed"], 1);
         for _ in 0..2 {

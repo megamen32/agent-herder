@@ -247,7 +247,7 @@ pub(super) fn scoped_payload(
         generation:&policy.generation,harness:&policy.harness,db:&policy.db,gate:&policy.gate,
     };
     if !row["project"].as_str().is_some_and(|project|
-        rag::scope::semantic_project_allowed_from_profile(db, session, address, &owner, project)) {
+        rag::scope::semantic_project_allowed(db, session, address, &owner, project, &rag::settings()["options"])) {
         return false;
     }
     current_text(db, address, row)

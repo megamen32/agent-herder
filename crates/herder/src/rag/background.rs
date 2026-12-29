@@ -58,7 +58,7 @@ impl Limiter {
         Self { budget, next: None, last: None, in_flight:false, stop: None }
     }
 
-    pub fn batch_size(&self) -> usize {
+    pub(super) fn batch_size(&self) -> usize {
         self.budget.texts
     }
 
@@ -82,7 +82,7 @@ impl Limiter {
 
     /// A real 5xx or timeout fences the next background request for at least
     /// one minute after the failure. Keep any stricter configured deadline.
-    pub fn completed(&mut self, cooldown:bool) {
+    pub(super) fn completed(&mut self, cooldown:bool) {
         if !self.in_flight { return; }
         if cooldown {
             let Some(next)=Instant::now().checked_add(FAILURE_COOLDOWN) else {return;};
@@ -91,7 +91,7 @@ impl Limiter {
         self.in_flight=false;
     }
 
-    pub async fn acquire(&mut self, harness: &str) -> Result<(), &'static str> {
+    pub(super) async fn acquire(&mut self, harness: &str) -> Result<(), &'static str> {
         let budget = self.budget;
         let stop = self.stop.clone();
         self.acquire_if(|| !stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire))

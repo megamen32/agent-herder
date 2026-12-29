@@ -11,7 +11,7 @@ use std::{fs::File,path::{Path,PathBuf}};
 
 /// Shared with the lexical corpus: exact same newest candidate bound, before
 /// the existing membership proof and request-specific filters.
-pub(crate) fn registered_candidates(db:&Connection,principal:&str,instance:&InstanceRef,generation:&str,limit:usize)
+pub fn registered_candidates(db:&Connection,principal:&str,instance:&InstanceRef,generation:&str,limit:usize)
     ->rusqlite::Result<(Vec<(SessionRef,String)>,bool)>
 {
     let bound=i64::try_from(limit.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?).map_err(|_|rusqlite::Error::InvalidQuery)?;

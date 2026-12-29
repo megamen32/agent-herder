@@ -14,9 +14,8 @@ const RECEIPT_ERROR: &str = "RAG receipt unavailable";
 const RECONCILE: &str = "RAG source reconciliation required";
 const MAX_STATE_BYTES: u64 = 4 * 1024 * 1024;
 
-pub(super) fn write_status(status: u16) -> bool { matches!(status, 200 | 201) }
 pub(super) fn completed_response(status: u16, body: &Value) -> bool {
-    write_status(status) && body["status"] == "ok" && body["result"]["status"] == "completed"
+    matches!(status, 200 | 201) && body["status"] == "ok" && body["result"]["status"] == "completed"
 }
 pub(super) fn count_response(status: u16, body: &Value) -> Option<usize> {
     (status == 200 && body["status"] == "ok").then_some(())?;

@@ -47,12 +47,13 @@ fn moved_native_sqlite_project_revokes_old_vector_without_workspace() {
     let denied=excluded_roots(&options).unwrap();
     let (_,current,pin)=authority::source_metadata_at(&home,"opencode",&address,&denied).unwrap();
     drop(pin);
-    assert!(project_allowed_with_current(&registry,&session,&allowed,Some(&current),&denied));
-    assert!(!semantic_project_allowed_with(&registry,&session,allowed.to_str().unwrap(),&options));
+    assert!(project_allowed_with_current(&registry,&session,&allowed,&current,&denied));
+    let owner=SemanticOwner{profile:None,principal:"owner",generation:"generation",harness:"opencode",db:&native_db,gate:&native_db};
+    assert!(!semantic_project_allowed(&registry,&session,&address,&owner,allowed.to_str().unwrap(),&options));
     native.execute("UPDATE session SET directory=?1 WHERE id='native'",[excluded_project.to_str().unwrap()]).unwrap();
     assert!(authority::source_metadata_at(&home,"opencode",&address,&denied).is_err());
-    assert!(!project_allowed_with_current(&registry,&session,&allowed,Some(&excluded_project),&denied));
-    assert!(!project_allowed_with_current(&registry,&session,&allowed,Some(Path::new("/malformed/../path")),&denied));
+    assert!(!project_allowed_with_current(&registry,&session,&allowed,&excluded_project,&denied));
+    assert!(!project_allowed_with_current(&registry,&session,&allowed,Path::new("/malformed/../path"),&denied));
     // Optional exclusions do not alter owner authorization when unset.
-    assert!(project_allowed_with_current(&registry,&session,&allowed,None,&[]));
+    assert!(semantic_project_allowed(&registry,&session,&address,&owner,allowed.to_str().unwrap(),&json!({})));
 }
