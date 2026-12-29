@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {machineName,machineStatus,machineReason,machineChatCounts,sessionWhen} from '../src/web-ui/fleet/machine-labels.js';
+import {machineName,machineStatus,machineReason,machineChatCounts,sessionWhen,machineChatSummary,sessionMeta} from '../src/web-ui/fleet/machine-labels.js';
 import type {FleetHost} from '../src/mesh/fleet-contract.js';
 const host=(patch:Partial<FleetHost>={}):FleetHost=>({hostId:'MacBook-Pro-User.local',label:'MacBook-Pro-User.local',state:'unavailable',fetchedAt:null,expiresAt:null,generation:null,createHarnesses:[],...patch});
 // Fast unit expected <1s/max3s: agent outage must not claim the computer is off or expose raw diagnostic payloads.
@@ -35,5 +35,18 @@ describe('machine cabinet summaries',()=>{
  it('formats recent chat time without exposing an ISO timestamp',()=>{
   expect(sessionWhen('2026-12-29T08:00:00Z',Date.parse('2026-12-29T08:05:00Z'))).toBe('5 мин. назад');
   expect(sessionWhen('not-a-date',Date.parse('2026-12-29T08:05:00Z'))).toBe('');
+ });
+});
+
+
+describe('human-readable machine rows',()=>{
+ it('uses correct Russian count words and hides missing counts',()=>{
+  expect(machineChatSummary({chats:6,working:1})).toBe('6 чатов · 1 агент работает');
+  expect(machineChatSummary({chats:1,working:2})).toBe('1 чат · 2 агента работают');
+  expect(machineChatSummary(null)).toBe('');
+ });
+ it('uses user-facing harness and machine names in recent chat metadata',()=>{
+  expect(sessionMeta({harness:'chatgpt',host:host({hostId:'roomhacker-server-100',label:'roomhacker-server-100'}),status:'Выполняет задачу',when:'2 ч. назад'})).toBe('ChatGPT · Сервер 100 · Выполняет задачу · 2 ч. назад');
+  expect(sessionMeta({harness:'private-adapter',host:host({hostId:'roomhacker-server-100',label:'roomhacker-server-100'}),status:'',when:''})).toBe('Сервер 100');
  });
 });
