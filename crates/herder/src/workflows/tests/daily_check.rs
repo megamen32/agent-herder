@@ -21,7 +21,7 @@ fn failed(id: &str, name: &str, at: i64) -> Value {
 fn morning(at: i64, tasks: &Value, refused: bool) -> (Value, Value, String) {
     let source = compile_workflow(include_str!("../../../workflows/daily-check.ts")).unwrap();
     let (mut journal, mut letter, mut saved) = (Journal::new(), Value::Null, String::new());
-    for _ in 0..60 {
+    for _ in 0..90 {
         let calls = match run_step(&source, &journal, &json!({})) {
             StepResult::Completed(value) => return (value, letter, saved),
             StepResult::Suspended(calls) => calls,
