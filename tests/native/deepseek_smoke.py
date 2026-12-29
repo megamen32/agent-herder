@@ -76,8 +76,9 @@ def run(stack, bins, root):
     stack.callback(http.close)
     def save(minute):
         limits = dict(minute=minute, hour=100)
-        req = urllib.request.Request(f'http://{http.address}/api/settings/deepseek-pace', json.dumps(limits).encode(),
-                                     {'Content-Type': 'application/json'}, method='PUT')
+        origin = f'http://{http.address}'
+        req = urllib.request.Request(f'{origin}/api/settings/deepseek-pace', json.dumps(limits).encode(),
+                                     {'Content-Type': 'application/json', 'Origin': origin}, method='PUT')
         with urllib.request.urlopen(req, timeout=10) as response:
             exact(json.load(response), limits, 'saved pace')
     state = '.local/state/agent-herder'
