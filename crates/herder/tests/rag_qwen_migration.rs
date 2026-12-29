@@ -629,8 +629,9 @@ fn growing_rollout_indexes_new_message_and_recovers_lost_ack_without_duplicate_w
     let writes=Arc::new(AtomicUsize::new(0));
     let embedded=Arc::new(AtomicUsize::new(0));
     let lose=Arc::new(AtomicBool::new(false));
+    let drop_before_effect=Arc::new(AtomicBool::new(false));
     let qthread:JoinHandle<()> = {
-        let (done,store,writes,lose)=(done.clone(),store.clone(),writes.clone(),lose.clone());
+        let (done,store,writes,lose,drop_before_effect)=(done.clone(),store.clone(),writes.clone(),lose.clone(),drop_before_effect.clone());
         thread::spawn(move || {
             while !done.load(Ordering::SeqCst) {
                 let mut stream=match qdrant.accept(){
@@ -651,6 +652,7 @@ fn growing_rollout_indexes_new_message_and_recovers_lost_ack_without_duplicate_w
                     let found:Vec<_>=body["ids"].as_array().unwrap().iter().filter_map(|id|data.get(id.as_str().unwrap()).map(|r|json!({"id":r["id"],"payload":r["payload"]}))).collect();
                     respond(&mut stream,"200 OK",json!({"status":"ok","result":found}));
                 } else if line==format!("PUT /collections/{COLLECTION}/points?wait=true HTTP/1.1") {
+                    if drop_before_effect.swap(false,Ordering::SeqCst) {continue;}
                     let mut data=store.lock().unwrap();
                     for row in body["points"].as_array().unwrap() {
                         assert!(data.insert(row["id"].as_str().unwrap().into(),row.clone()).is_none(),"duplicate write");
@@ -718,6 +720,16 @@ fn growing_rollout_indexes_new_message_and_recovers_lost_ack_without_duplicate_w
     assert_eq!(writes.load(Ordering::SeqCst),3);
     assert_eq!(embedded.load(Ordering::SeqCst),3);
     assert!(store.lock().unwrap().values().any(|r|r["payload"]["text"]==LOST));
+    const MISSING:&str="A fourth synthetic message whose first PUT never took effect.";
+    append(MISSING,"2026-01-01T00:03:00Z");
+    drop_before_effect.store(true,Ordering::SeqCst);
+    assert_failure(run(),"upsert outcome unknown");
+    assert_eq!(writes.load(Ordering::SeqCst),3);
+    assert_eq!(indexed(run()),1); // exact missing ID + count, not blind whole-session retry
+    assert_eq!(indexed(run()),0);
+    assert_eq!(writes.load(Ordering::SeqCst),4);
+    assert_eq!(embedded.load(Ordering::SeqCst),5);
+    assert!(store.lock().unwrap().values().any(|r|r["payload"]["text"]==MISSING));
     done.store(true,Ordering::SeqCst);
     qthread.join().unwrap();
     ethread.join().unwrap();
