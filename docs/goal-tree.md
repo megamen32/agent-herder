@@ -8,7 +8,7 @@ Requested by the owner, 29.12.2026: a top-level plan with tasks under it, subtas
 
 | Field | Meaning |
 |---|---|
-| `parent` | Id of the item it serves, in the same topic. Any depth. An empty string takes it out. An unknown id or a circle holds nothing; `hint` names the mistake. |
+| `parent` | Id of the item it serves, in the same topic (for a project's goal also `topic/id`, see below). Any depth. An empty string takes it out. An unknown id or a circle holds nothing; `hint` names the mistake. |
 | `level` | `goal` (what the owner wants) or `direction` (a way there). Absent: ordinary work. |
 | `lead` | Who answers for the node for good: a member or a role such as `coordinator@agent-herder`, so a new coordinator inherits the plan. `assignee` stays whoever works on it right now. |
 | `measure` | `{what, start, now, target}`, short texts. `now` is a real reading, not the number of closed items. |
@@ -40,6 +40,15 @@ Its answer becomes the note of the branch, which stays open unless the planner c
 Put off means open, with a reason in `note` and what brings it back: a date (`due`), another item (`after`), or a condition in words (`until`, for example "when there are more limits"). A condition in words is checked by the planner of the branch on `due`, or after 7 days: it starts the work, puts it off again with a fresh reason, or asks the owner if only the owner can know.
 
 Herder also tells an agent that joins a project the goal and the direction it serves, in two lines, and at the end of a turn asks about an item that belongs to no direction. It wakes no chat for that.
+
+## Above the projects
+
+The end goal of herder, in the owner's words: one main coordinator that looks after everything and answers agents' questions. One chat has too little context for that today, so the tree is built to be read in levels:
+
+- Each project has its own tree in its own topic, kept by its coordinator (`lead: coordinator@<project>`).
+- `goal_list {brief: true}` returns branches only, for one topic or all: id, title, need, measure, counts, the last decision in one line, open questions. Never the texts of items. Without a topic it stays under 8 KB: what waits for a decision or the owner comes first, the rest is counted.
+- The goal of a project may name a goal of another topic as `parent` (`topic/id`). This link only places it in the brief view; it wakes nobody and holds nothing, so projects stay independent.
+- Details are opened on demand: `goal_list` with the topic and `id` of one branch.
 
 ## Rules that follow
 

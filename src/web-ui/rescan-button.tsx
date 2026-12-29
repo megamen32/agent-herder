@@ -1,4 +1,5 @@
 import React from "react";
+import {harnessLabel} from "./session-list-quick-filters.js";
 
 /** Refresh the registered harnesses through the owner inventory. */
 export function RescanButton(): React.ReactElement {
@@ -10,12 +11,12 @@ export function RescanButton(): React.ReactElement {
     setBusy(true); setResult(null);
     try {
       const r = await fetch("/api/sessions/rescan", { method: "POST" });
-      const d = await r.json().catch(() => ({ ok: false, error: "непонятный ответ" }));
-      if (!r.ok || !Array.isArray(d.results)) throw new Error("Не удалось получить результат");
+      const d = await r.json().catch(() => ({ ok: false, error: "сервер ответил непонятно" }));
+      if (!r.ok || !Array.isArray(d.results)) throw new Error("список не обновился, попробуйте ещё раз");
       setResult(d.results.map(({harness,status}:{harness:string;status:string}) =>
-        harness + " · " + (status==="ok"?"готово":status==="partial"?"частично (часть сессий не прочитана)":status==="skipped:unknown"?"неизвестная среда":"ошибка")).join(", "));
+        harnessLabel(harness) + ": " + (status==="ok"?"обновлено":status==="partial"?"обновлено не всё":status==="skipped:unknown"?"пропущено":"не удалось")).join(", "));
     } catch (e) {
-      setResult("Ошибка: " + (e instanceof Error ? e.message : String(e)));
+      setResult("Не получилось: " + (e instanceof Error ? e.message : String(e)));
     } finally { setBusy(false); }
   }, [busy]);
 
@@ -32,8 +33,8 @@ export function RescanButton(): React.ReactElement {
 
   return (
     <div className="rescan-control">
-      <button className="quiet-button" onClick={() => void rescan()} disabled={busy} title="Ctrl+Shift+R — пересканировать все чаты">
-        {busy ? "Сканирую…" : "Пересканировать чаты"}
+      <button type="button" className="btn" onClick={() => void rescan()} disabled={busy} title="Заново прочитать чаты на всех машинах (Ctrl+Shift+R)">
+        {busy ? "Обновляю…" : "Обновить список"}
       </button>
       {result && <small role="status">{result}</small>}
     </div>

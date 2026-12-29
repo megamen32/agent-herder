@@ -74,7 +74,7 @@ try{
       }
       else if(mode!=='confirmed'&&mode!=='codex-confirmed'&&mode!=='codex-error') {await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));assert.equal(await page.getByText(label,{exact:true}).count(),0);}
       if(mode==='confirmed'){
-        const inspector=page.getByRole('button',{name:'Панель сессии'});
+        const inspector=page.getByRole('button',{name:'Панель чата'});
         if(await inspector.getAttribute('aria-pressed')!=='true')await inspector.click();
         await page.locator('summary').filter({hasText:'Управление и автопилот'}).click();
         await page.getByRole('switch',{name:'Ожидание квоты для текущей сессии'}).waitFor();
@@ -147,7 +147,7 @@ try{
       await verified();
       const expectedScope=['known-scope-change','different-local-host'].includes(mode)?'scope-fixture-2':'scope-fixture-1';
       await page.getByText('Cold '+expectedScope,{exact:true}).first().waitFor();
-      await page.locator('.history-loading-banner').waitFor({state:'hidden'});
+      await page.locator('.message-column[aria-busy="true"]').waitFor({state:'hidden'});
       if(mode==='same-local')for(const deadline=Date.now()+10000;(!transcripts.length||!targets.length||!autostarts.length)&&Date.now()<deadline;)await page.waitForTimeout(25);
       const cached=async scopeKey=>page.evaluate(async key=>{
         const db=await new Promise((resolve,reject)=>{const request=indexedDB.open('agent-herder-session-views',1);request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
