@@ -359,5 +359,6 @@ where
         session: g.child.clone(),
         message,
         started: false,
+        blocked: false,
     }))
 }

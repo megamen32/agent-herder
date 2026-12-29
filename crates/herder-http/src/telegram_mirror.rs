@@ -84,6 +84,8 @@ struct Pending {
     session: String,
     message: Value,
     started: bool,
+    #[serde(default)]
+    blocked: bool,
 }
 struct Store {
     path: PathBuf,
@@ -271,6 +273,7 @@ where F:Fn(&'static str,Value)->R,R:Future<Output=Result<Value,String>> {
                         session: x.session_ref.clone(),
                         message: m.clone(),
                         started: false,
+                        blocked: false,
                     });
                 } else {
                     let names = s
@@ -397,13 +400,14 @@ where
     loop {
         let wake = store.wake.notified();
         if t.last.is_some()
-            && let Some(p) = store.get().pending.into_iter().find(|p| p.session == *key)
+            && let Some(p) = store.get().pending.into_iter().find(|p| p.session == *key && !p.blocked)
         {
             let m = &p.message;
             let id = m["message_id"].as_i64().unwrap();
             let body = if t.place.private {message(&t,m)} else {groups::body(&t,m)};
             let body = if body.is_empty() {"📎".to_owned()} else {body};
             let outcome = hand_over(bot, store, &t, &p, &body, call).await;
+            let unknown = matches!(&outcome, Err(e) if e == OUTCOME_UNKNOWN);
             let notice = match outcome {
                 Ok(native) => {
                     t.record(Pair {
@@ -424,7 +428,12 @@ where
                 Err(e) => Some(format!("Не отправлено: сессия отклонила запрос ({e}).")),
             };
             store.save(|st| {
-                st.pending.retain(|item| item.id != p.id);
+                if unknown {
+                    if let Some(item) = st.pending.iter_mut().find(|item| item.id == p.id) {
+                        item.blocked = true;
+                    }
+                }
+                st.pending.retain(|item| item.id != p.id || unknown);
                 st.offset = st.pending.first().map_or(st.received, |p| p.id);
                 if let Some(topic) = st.topics.iter_mut().find(|v| v.session_ref == *key && v.place == t.place) {
                     *topic = t.clone();
