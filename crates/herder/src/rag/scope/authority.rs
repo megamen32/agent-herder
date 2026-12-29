@@ -1,10 +1,14 @@
 //! Reuse the protected launcher and current scoped owner registry, without a
 //! native session or new grant. No manifests can manufacture owner membership.
-use super::{Record, excluded, paths};
+use super::Record;
+use crate::domain::address::InstanceRef;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::{excluded, paths};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::{
     adapters::profiles::profile,
     application::{scoped_stop::registration, target::SessionRegistry},
-    domain::address::{InstanceRef, NodeRef},
+    domain::address::NodeRef,
     local_owner::scoped_profile,
 };
 use std::path::{Path, PathBuf};
@@ -63,6 +67,7 @@ fn decide_sqlite_identity(observed_file: &Path, expected_file: &Path) -> Verdict
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn verify(record: &Record, denied: &[PathBuf]) -> Result<String, &'static str> {
     // Reuse the same protected, canonical path boundary for both grants and profile.
     let _profile = paths::private_manifest(&record.owner_profile)?;
@@ -131,6 +136,13 @@ pub(super) fn verify(record: &Record, denied: &[PathBuf]) -> Result<String, &'st
         return Err("RAG source unsupported");
     }
     Ok(opened.generation)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(super) fn verify(_record: &Record, _denied: &[PathBuf]) -> Result<String, &'static str> {
+    // A manifest cannot establish a principal/session without the protected
+    // local owner registry. No profile lookup, source IO or synthetic generation.
+    Err("RAG owner authority unsupported platform")
 }
 
 #[cfg(test)]
@@ -212,5 +224,22 @@ mod tests {
             decide_sqlite_identity(Path::new("/h/other.sqlite"), Path::new("/h/db.sqlite")),
             Err("RAG source identity mismatch")
         );
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn unavailable_owner_registry_cannot_mint_a_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile.json");
+        std::fs::write(&profile, b"synthetic profile").unwrap();
+        let record: super::Record = serde_json::from_value(serde_json::json!({
+            "harness":"codex","source":"synthetic","project":temp.path(),
+            "owner_profile":&profile,"principal":"owner",
+            "address":{"instance":{"node":"n","instance_id":"i"},"native_session_id":"s"},
+            "session_ref":"registered-ref","file":temp.path().join("fixture.jsonl"),
+            "device":1,"inode":2
+        })).unwrap();
+        assert_eq!(super::verify(&record, &[]), Err("RAG owner authority unsupported platform"));
+        assert_eq!(std::fs::read(&profile).unwrap(), b"synthetic profile");
     }
 }

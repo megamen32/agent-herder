@@ -13,11 +13,20 @@ struct Port {
 fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64
 }
+#[cfg(unix)]
 fn live(owner: &str) -> bool {
     pid(owner).is_some_and(|p| {
         // SAFETY: positive pid, signal zero only checks process existence.
         (unsafe { libc::kill(p, 0) == 0 }) || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     })
+}
+#[cfg(not(unix))]
+fn live(_owner: &str) -> bool {
+    // A local SQLite turn lease is not a native process-owner observation.
+    // Until Win32 identity/liveness is bound to this owner, decline the
+    // fallback. Verified local-controller continuation and message GETs
+    // remain available; snapshot already rejects incomplete empty results.
+    false
 }
 fn endpoint(port: u16, id: &str, suffix: &str) -> Result<reqwest::Url, Fault> {
     if port == 0 || !valid(id) || matches!(id, "." | "..") {
@@ -251,9 +260,20 @@ fn ahap_reads_only_live_leases_and_canonical_workspace() {
     stdio::serve(&profile, &input[..], &mut out, |c| port.invoke(c)).unwrap();
     let replies: Vec<Value> = serde_json::Deserializer::from_slice(&out).into_iter().collect::<Result<_, _>>().unwrap();
     assert_eq!(replies[0]["result"]["capabilities"]["methods"], json!(METHODS));
-    assert_eq!(replies[2]["result"].as_array().unwrap().len(), 1);
-    assert_eq!(replies[2]["result"][0]["title"], "goal");
-    assert_eq!(replies[3]["result"]["cwd"], json!(root.canonicalize().unwrap()));
+    #[cfg(unix)]
+    {
+        assert_eq!(replies[2]["result"].as_array().unwrap().len(), 1);
+        assert_eq!(replies[2]["result"][0]["title"], "goal");
+        assert_eq!(replies[3]["result"]["cwd"], json!(root.canonicalize().unwrap()));
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(replies[2]["error"]["message"], "minimax_active_runtime_unavailable");
+        assert!(replies[2].get("result").is_none());
+        // The legacy workspace path validator is POSIX-only. Do not claim
+        // that the Windows native directory has been verified.
+        assert!(replies[3]["result"].is_null());
+    }
     assert_eq!(replies[4]["error"]["code"], -32601);
 
     use std::io::{BufRead, Write};
@@ -285,11 +305,31 @@ fn ahap_reads_only_live_leases_and_canonical_workspace() {
             )
             .unwrap();
         }
+        // The active-session port probes each accepted turn, then reads the
+        // positively observed running session. Order is unspecified by SQL.
+        for _ in 0..5 {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut lines = io::BufReader::new(&socket).lines();
+            let request = lines.next().unwrap().unwrap();
+            let path = request.strip_prefix("GET /minimax-desktop/api/v1/session/").unwrap()
+                .strip_suffix(" HTTP/1.1").unwrap();
+            while !lines.next().unwrap().unwrap().is_empty() {}
+            let body = if let Some(id) = path.strip_suffix("/turn-continuation") {
+                assert!(matches!(id, "live" | "expired" | "done" | "terminal"));
+                json!({"state": if id == "live" { 2 } else { 0 }})
+            } else {
+                assert_eq!(path, "live");
+                json!({"session":{"session_id":"live","title":"Controller observed"}})
+            };
+            write!(socket, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.to_string().len()).unwrap();
+        }
     });
     let mut frames = input.split_inclusive(|b| *b == b'\n').take(2).flatten().copied().collect::<Vec<_>>();
     frames.extend_from_slice(
         br#"{"jsonrpc":"2.0","id":3,"method":"getSession","params":{"id":"live"}}
 {"jsonrpc":"2.0","id":4,"method":"getSessionMessages","params":{"id":"live","limit":3}}
+{"jsonrpc":"2.0","id":5,"method":"listActiveSessions","params":{}}
 "#,
     );
     out.clear();
@@ -297,5 +337,8 @@ fn ahap_reads_only_live_leases_and_canonical_workspace() {
     let replies: Vec<Value> = serde_json::Deserializer::from_slice(&out).into_iter().collect::<Result<_, _>>().unwrap();
     assert_eq!(replies[2]["result"]["status"], "running");
     assert_eq!(replies[3]["result"][0]["turnId"], "t");
+    assert_eq!(replies[4]["result"].as_array().unwrap().len(), 1);
+    assert_eq!(replies[4]["result"][0]["id"], "live");
+    assert_eq!(replies[4]["result"][0]["status"], "running");
     controller.join().unwrap();
 }
