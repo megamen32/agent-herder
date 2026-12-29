@@ -1,180 +1,184 @@
-#![cfg(unix)]
 use super::*;
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
     os::unix::fs::PermissionsExt,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
 };
 
-#[tokio::test]
-async fn owner_only_one_attempt_and_read_back() {
-    for case in [
-        "created",
-        "refused",
-        "found",
-        "absent",
-        "unreadable",
-        "dirty",
-        "bad-json",
+#[test]
+fn decisions() {
+    for (raw, expected) in [
+        (
+            r#"{"ok":true,"session_id":"session_A"}"#,
+            Receipt::Created("session_A".into()),
+        ),
+        (
+            "With --print, --cloud sends the prompt to an existing cloud session",
+            Receipt::Refused,
+        ),
+        (r#"{"ok":true,"session_id":"../bad"}"#, Receipt::Unknown),
+        ("broken", Receipt::Unknown),
     ] {
-        scenario(case).await;
+        assert_eq!(contract::receipt(raw, ""), expected);
     }
+    for (sources, valid) in [
+        (json!([]), false),
+        (json!([{}, {}]), false),
+        (json!([{"url":"https://github.com/team/app.git"}]), true),
+    ] {
+        assert_eq!(
+            contract::source(&json!({"session_context":{"sources":sources}})).is_some(),
+            valid
+        );
+    }
+    assert_eq!(
+        contract::repo("git@github.com:team/app.git"),
+        contract::repo("https://github.com/team/app")
+    );
 }
 
-async fn scenario(case: &'static str) {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
-    let folder = root.join("repo");
+#[tokio::test]
+async fn one_creation_on_owner_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let folder = root.join("checkout");
     fs::create_dir(&folder).unwrap();
-    for args in [
-        &["init", "-b", "main"][..],
-        &[
-            "-c",
-            "user.email=test@example.org",
-            "-c",
-            "user.name=test",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "test",
-        ],
-        &[
-            "remote",
-            "add",
-            "origin",
-            "https://github.com/example/project.git",
-        ],
-    ] {
-        git(&folder, args).await.unwrap();
-    }
-    if case == "dirty" {
-        fs::write(folder.join("private"), "uncommitted").unwrap();
-    }
+    let git = |args: &[&str]| {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&folder)
+            .output()
+            .unwrap()
+            .status
+            .success())
+    };
+    git(&["init", "-b", "main"]);
+    git(&[
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=a@b",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "start",
+    ]);
+    let url = format!("file://{}", folder.display());
+    git(&["remote", "add", "origin", &url]);
     let dirs = [root.join("other"), root.join("owner")];
-    for dir in &dirs {
+    for (dir, token) in dirs.iter().zip(["other", "owner"]) {
         fs::create_dir(dir).unwrap();
-        let token = dir.file_name().unwrap().to_str().unwrap();
         fs::write(
             dir.join(".credentials.json"),
-            json!({"claudeAiOauth":{"accessToken":token,"expiresAt":4102444800000_i64}})
-                .to_string(),
+            json!({"claudeAiOauth":{"accessToken":token}}).to_string(),
         )
         .unwrap();
     }
     let cli = root.join("claude");
-    let action = match case {
-        "created" => r#"echo '{"ok":true,"session_id":"session_New","not_applied":["model"]}'"#,
-        "refused" => {
-            "echo 'With --print, --cloud sends the prompt to an existing cloud session' >&2; exit 1"
+    let log = dirs[1].join("log");
+    let config = Config {
+        cli: cli.clone(),
+        folders: BTreeMap::from([(url.clone(), folder.clone())]),
+        timeout: Duration::from_millis(400),
+        delay: Duration::ZERO,
+    };
+    for (case, requests, outcome) in [
+        ("dirty", 2, "not_created"),
+        ("created", 3, "created"),
+        ("refused", 2, "not_created"),
+        ("found", 5, "created"),
+        ("absent", 4, "not_created"),
+        ("unreadable", 3, "unknown"),
+        ("bad", 3, "unknown"),
+    ] {
+        let dirty = folder.join("dirty");
+        if case == "dirty" {
+            fs::write(&dirty, "secret").unwrap();
         }
-        "bad-json" => "echo broken",
-        _ => "sleep 10",
-    };
-    fs::write(
-        &cli,
-        format!(
-            "#!/bin/sh\necho \"$CLAUDE_CONFIG_DIR $PWD $*\" >> ../calls\ncat > ../input\n{action}\n"
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
-    let launch = Launch {
-        remote: ".",
-        cli,
-        folders: json!({"example/project":folder}),
-        deadline: Duration::from_millis(500),
-        again: Duration::ZERO,
-    };
-    let opts = json!({"sourceSession":"session_Old","topic":"team","letters":[3,5],"prompt":"task","cwd":folder,"name":"handover"});
-    let marker = contract::marker(&opts).unwrap();
-    let socket = crate::test_ports::loopback_listener();
-    let api = format!("http://{}/v1/sessions/", socket.local_addr().unwrap());
-    let lists = Arc::new(AtomicUsize::new(0));
-    let count = lists.clone();
-    let key = marker.clone();
-    let addr = socket.local_addr().unwrap();
-    let server = std::thread::spawn(move || {
-        for stream in socket.incoming() {
-            let mut stream = stream.unwrap();
-            let lines: Vec<_> = BufReader::new(&stream)
-                .lines()
-                .map(Result::unwrap)
-                .take_while(|l| !l.is_empty())
-                .collect();
-            if lines.is_empty() {
-                break;
+        let action = match case {
+            "created" => r#"echo '{"ok":true,"session_id":"session_New","not_applied":["model"]}'"#,
+            "refused" => "echo 'With --print, --cloud sends the prompt to an existing cloud session' >&2; exit 1",
+            "bad" => "echo broken",
+            _ => "sleep 10",
+        };
+        fs::write(&cli,format!("#!/bin/sh\necho \"$PWD $*\" >>\"$CLAUDE_CONFIG_DIR/log\"\ncat >>\"$CLAUDE_CONFIG_DIR/log\"\n{action}\n")).unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = crate::test_ports::loopback_listener();
+        let api = format!("http://{}/v1/sessions/", socket.local_addr().unwrap());
+        let path = log.clone();
+        let source = url.clone();
+        let server = std::thread::spawn(move || {
+            for (i, stream) in socket.incoming().take(requests).enumerate() {
+                let mut stream = stream.unwrap();
+                let headers: Vec<_> = BufReader::new(&stream)
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|s| !s.is_empty())
+                    .collect();
+                let token = if i == 0 { "other" } else { "owner" };
+                assert!(headers
+                    .iter()
+                    .any(|h| h.eq_ignore_ascii_case(&format!("authorization: Bearer {token}"))));
+                assert!(headers[0].starts_with("GET "));
+                let body = match headers[0].split_whitespace().nth(1).unwrap() {
+                    "/v1/sessions/session_Old" if i==0 => json!({}),
+                    "/v1/sessions/session_Old" => json!({"id":"session_Old","session_context":{"model":"opus","sources":[{"url":source}]}}),
+                    "/v1/sessions/session_New" => json!({"id":"session_New","configured_model":"sonnet","bound_device_uuid":"device"}),
+                    "/v1/sessions/?limit=100" => match case {
+                        "absent" => json!({"data":[],"has_more":false}),
+                        "found" => json!({"data":[{"id":"session_New","created_at":chrono::Utc::now().to_rfc3339()}],"has_more":false}),
+                        _ => json!({}),
+                    },
+                    p if p.starts_with("/v1/code/sessions/cse_New/events?") => {
+                        let text = fs::read_to_string(&path).unwrap();
+                        json!({"data":[{"payload":{"type":"user","message":{"role":"user","content":text.lines().skip(1).collect::<Vec<_>>().join("\n")}}}]})
+                    },
+                    p => panic!("{p}"),
+                }.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
             }
-            let request = &lines[0];
-            assert!(request.starts_with("GET /v1/sessions/"));
-            let owner = lines.iter().any(|s| s.ends_with("Bearer owner"));
-            let mut status = "200 OK";
-            let body = if !owner {
-                assert!(request.contains("/session_Old"));
-                status = "404 Not Found";
-                Value::Null
-            } else if request.contains("/session_Old") {
-                json!({"id":"session_Old","configured_model":"old-model","session_context":{"sources":[{"url":"https://github.com/example/project"}]}})
-            } else if request.contains("/session_New/events") {
-                json!({"data":[{"payload":{"type":"user","message":{"content":format!("{key}\ntask")}}}]})
-            } else if request.contains("/session_New") {
-                json!({"id":"session_New","configured_model":"actual","bound_device_uuid":"test"})
-            } else {
-                assert!(request.contains("?limit=100"));
-                count.fetch_add(1, Ordering::SeqCst);
-                match case {
-                    "found" | "bad-json" => json!({"data":[{"id":"session_New","created_at":"2099-01-01T00:00:00Z"}]}),
-                    "unreadable" => {status = "503 Unavailable"; Value::Null},
-                    _ => json!({"data":[]}),
-                }
-            }.to_string();
-            write!(
-                stream,
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
-        }
-    });
-    let result = launch.run(&api, &dirs, &opts).await;
-    drop(std::net::TcpStream::connect(addr).unwrap());
-    server.join().unwrap();
-    match case {
-        "unreadable" => assert_eq!(result, Err(ERROR)),
-        "refused" | "absent" | "dirty" => assert_eq!(result, Err(OLD)),
-        _ => {
-            let row = result.unwrap();
-            assert_eq!(row["id"], "session_New");
-            assert_eq!(row["model"], "actual");
-            assert_eq!(row["meta"]["boundDevice"], true);
-            assert_eq!(row["meta"]["notApplied"], case == "created");
-        }
-    }
-    assert_eq!(
-        lists.load(Ordering::SeqCst),
-        match case {
-            "absent" => 2,
-            "found" | "bad-json" | "unreadable" => 1,
-            _ => 0,
-        }
-    );
-    if case == "dirty" {
-        assert!(!root.join("calls").exists());
-        return;
-    }
-    assert_eq!(
-        fs::read_to_string(root.join("calls")).unwrap(),
-        format!(
-            "{} {} -p --cloud --output-format json --model old-model\n",
-            dirs[1].display(),
-            folder.display()
+        });
+        let answer = run(
+            &api,
+            &dirs,
+            &json!({"sourceSessionId":"session_Old","prompt":"task"}),
+            &config,
         )
-    );
-    assert_eq!(
-        fs::read_to_string(root.join("input")).unwrap(),
-        format!("{marker}\ntask")
-    );
+        .await;
+        if outcome == "created" {
+            let row = answer.unwrap();
+            assert_eq!(row["id"], "session_New");
+            assert_eq!(row["model"], "sonnet");
+            assert_eq!(row["bound_device_uuid"], "device");
+        } else {
+            assert_eq!(
+                answer.unwrap_err().data.unwrap()["outcome"],
+                outcome,
+                "{case}"
+            );
+        }
+        server.join().unwrap();
+        assert!(!dirs[0].join("log").exists());
+        if case == "dirty" {
+            assert!(!log.exists());
+            fs::remove_file(dirty).unwrap();
+            continue;
+        }
+        let text = fs::read_to_string(&log).unwrap();
+        assert_eq!(text.lines().count(), 3, "{text}");
+        assert_eq!(
+            text.lines().next().unwrap(),
+            format!(
+                "{} -p --cloud --output-format json --model opus",
+                folder.display()
+            )
+        );
+        assert!(text.ends_with("\ntask"));
+        fs::remove_file(&log).unwrap();
+    }
 }

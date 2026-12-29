@@ -260,7 +260,11 @@ async fn serve_cli(claude: bool) -> io::Result<()> {
             let key = call.params.id.clone().unwrap_or_default();
             let method = call.method();
             let route = if claude {
-                native::route(method, &key)
+                if method == "createSession" {
+                    native::create_route(call.params.options.as_ref().unwrap_or(&Value::Null))
+                } else {
+                    native::route(method, &key)
+                }
             } else {
                 Route::Cli
             };

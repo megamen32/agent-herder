@@ -89,3 +89,4 @@ jobs:
         run: |
           npx vitest run --root . --config vitest.config.ts tests/session-sidebar.test.tsx tests/session-detail-identity.test.ts
           node --test crates/herder/assets/chatgpt-network.test.mjs crates/herder/src/adapters/chatgpt/foreign-draft-policy.test.mjs crates/herder/src/adapters/chatgpt/handoff.test.mjs
+          node --test tests/human-question-inbox-model.test.mjs tests/human-question-service-worker.test.mjs tests/human-question-push-client.test.mjs

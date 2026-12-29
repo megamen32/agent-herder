@@ -25,6 +25,14 @@ pub(in crate::adapters) fn route(method: &str, id: &str) -> Route {
     }
 }
 
+pub(in crate::adapters) fn create_route(options: &Value) -> Route {
+    if options["sourceSessionId"].as_str().is_some_and(|s| super::web::web_id(s)) {
+        Route::Web
+    } else {
+        Route::Cli
+    }
+}
+
 pub(in crate::adapters) fn raw(path: &Path, bytes: &[u8]) -> Value {
     json!({"bytes_base64":STANDARD.encode(bytes),"complete":true,"timestampCoverage":"native",
         "source":{"kind":"native-file","location":path.to_string_lossy(),"format":"jsonl"}})

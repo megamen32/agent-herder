@@ -8,11 +8,30 @@ fn is_gap(page: &Value) -> bool {
     page["complete"] != true && page["next_cursor"].is_null()
 }
 
+/// What a request wants to know about the chats of each machine.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Chats {
+    None,
+    /// One page in id order, so a cursor can go on from it.
+    Page,
+    /// Only the latest ones, out of all of them.
+    Newest(usize),
+}
+
+/// The `limit` most recently active chats, the latest first.
+fn newest<K>(sessions: &BTreeMap<K, Value>, limit: usize) -> Vec<&Value> {
+    let mut rows: Vec<_> = sessions.values().collect();
+    rows.sort_by(|a, b| b["lastActivity"].as_str().cmp(&a["lastActivity"].as_str()));
+    rows.truncate(limit);
+    rows
+}
+
 pub(super) async fn directory(
     State(fleet): State<Arc<Fleet>>,
     Query(query): Query<Params>,
-    inventory: bool,
+    chats: Chats,
 ) -> Result<Json<Value>, ApiError> {
+    let inventory = chats != Chats::None;
     let limit = query
         .get("limit")
         .map(|v| v.parse::<usize>())
@@ -156,8 +175,12 @@ pub(super) async fn directory(
                 .and_then(|cs| cs.get(&id))
                 .map(String::as_str);
             pages.push(if host.live {
-                session_page(&id, &host.sessions, cursor, limit, &observed, host.partial)
-                    .map_err(invalid)?
+                match chats {
+                    Chats::Newest(count) => json!({"hostId":id,"sessions":newest(&host.sessions, count),
+                        "total":host.sessions.len(),"partial":host.partial}),
+                    _ => session_page(&id, &host.sessions, cursor, limit, &observed, host.partial)
+                        .map_err(invalid)?,
+                }
             } else {
                 unavailable_page(&id, host.reason.unwrap_or("fleet_unavailable"))
             });
@@ -183,4 +206,13 @@ fn only_an_unfinished_listing_without_a_next_page_is_a_gap() {
     ] {
         assert_eq!(is_gap(&page), gap, "{page}");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn newest_takes_the_latest_of_all_rows() {
+    let rows = BTreeMap::from([(1, json!({"lastActivity":"2025"})), (2, json!({})), (3, json!({"lastActivity":"2026"}))]);
+    let years = |count| newest(&rows, count).iter().map(|row| row["lastActivity"].as_str()).collect::<Vec<_>>();
+    assert_eq!(years(9), [Some("2026"), Some("2025"), None]);
+    assert_eq!(years(1), [Some("2026")]);
 }

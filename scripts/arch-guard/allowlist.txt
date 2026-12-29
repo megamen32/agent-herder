@@ -1,6 +1,10 @@
 # Full-path patterns; * matches any sequence including directory separators.
 # Browser UI split from runtime-section.tsx (PR #1544).
 src/web-ui/settings/worker-models.tsx
+# Browser-only question inbox and PushManager permission controls (React presentation).
+# Owner identity, native question routing, persistence and delivery remain in Rust.
+src/web-ui/human-question-inbox.tsx
+src/web-ui/human-question-push.tsx
 *.lock
 *lock.json
 *lock.yaml

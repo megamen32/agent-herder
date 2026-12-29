@@ -204,7 +204,7 @@ export function Editor(props: Props) {
         return <div key={id} className="worker-line">
           <strong>{title}</strong>
           {plan && <span>Тариф: {plan}</span>}
-          {account?.weekLeft != null && <span>Осталось {Math.round(account.weekLeft)} % на неделю</span>}
+          <span>{account?.weekLeft != null ? `Осталось ${Math.round(account.weekLeft)} % на неделю` : "Остаток неизвестен"}</span>
           <label>Одновременно дел <input type="number" min="1" step="1" placeholder="Без ограничения"
             aria-label={`Одновременно дел: ${title}`} defaultValue={models.accountParallel?.[id] ?? ""}
             onChange={event => {

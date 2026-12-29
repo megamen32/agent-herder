@@ -19,6 +19,12 @@ fn control_never_crosses_transports() {
 }
 
 #[test]
+fn only_handover_create_uses_web_route() {
+    assert_eq!(create_route(&json!({"name":"local","cwd":"/work"})), Route::Cli);
+    assert_eq!(create_route(&json!({"sourceSessionId":"session_A","prompt":"task"})), Route::Web);
+}
+
+#[test]
 fn native_history_preserves_identity_and_bytes() {
     let text = r#"broken
 {"type":"human","cwd":"/work","message":{"content":"hello"}}

@@ -141,3 +141,16 @@ fn panel_rename_is_not_public_or_serializable() {
     assert!(action_access("session","rename_for_panel").is_none());
     assert!(!legacy_schema("session").unwrap().to_string().contains("rename_for_panel"));
 }
+
+
+#[test]
+fn human_question_panel_listing_is_not_a_public_mcp_action() {
+    assert!(serde_json::from_value::<HumanRequest>(json!({"action":"list_for_panel","instance_ref":"i","host_id":"h","harness":"opencode"})).is_err());
+    assert!(serde_json::to_value(HumanRequest::ListForPanel{instance_ref:"i".into(),host_id:"h".into(),harness:"opencode".into()}).is_err());
+    let value=json!({"action":"codex_answer_for_panel","instance_ref":"i","host_id":"h","harness":"codex","session_ref":"s","native_session_id":"n","id":"q","answers":{"field":"A"}});
+    assert!(serde_json::from_value::<HumanRequest>(value.clone()).is_err());
+    assert!(dispatch("human_request",value.clone()).is_err());
+    assert!(dispatch("human_request_codex_answer_for_panel",value).is_err());
+    assert!(!legacy_schema("human_request").unwrap().to_string().contains("codex_answer_for_panel"));
+
+}

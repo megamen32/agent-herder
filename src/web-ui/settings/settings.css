@@ -358,7 +358,7 @@
 }
 .worker-models :is(button, select, summary, [role=switch]) { cursor: pointer; }
 .worker-models select { width: 100%; }
-.worker-models input[type=number] { width: 5em; }
+.worker-models input[type=number] { width: min(12em, 100%); }
 .worker-models input:not([role=switch]) { padding: 6px; }
 .worker-models li button { border: 0; font-size: 20px; padding: 0; }
 .worker-models .worker-grip { cursor: grab; touch-action: none; user-select: none; -webkit-touch-callout: none; }
