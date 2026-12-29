@@ -38,14 +38,36 @@ pub fn serve_stream(
     profile: &Profile<'_>,
     mode: Delivery,
     inputs: impl IntoIterator<Item = io::Result<Input>>,
-    mut output: impl Write,
-    mut invoke: impl FnMut(&Call) -> Observation,
+    output: impl Write,
+    invoke: impl FnMut(&Call) -> Observation,
 ) -> io::Result<()> {
+    serve_with_private(profile,mode,inputs,output,invoke, |_| None)
+}
+
+/// Private native Claude owner path; no public MethodSpec was added.
+pub(in crate::adapters) fn serve_owned_claude_stream(
+    profile:&Profile<'_>, inputs:impl IntoIterator<Item=io::Result<Input>>,
+    output:impl Write, invoke:impl FnMut(&Call)->Observation,
+    private:impl FnMut(&[u8])->Option<Value>,
+)->io::Result<()>{
+    serve_with_private(profile,Delivery::Push,inputs,output,invoke,private)
+}
+
+fn serve_with_private(
+    profile:&Profile<'_>, mode:Delivery, inputs:impl IntoIterator<Item=io::Result<Input>>,
+    mut output:impl Write, mut invoke:impl FnMut(&Call)->Observation,
+    mut private:impl FnMut(&[u8])->Option<Value>,
+)->io::Result<()>{
     let mut connection = Connection::new(mode);
     for input in inputs {
         let input = input?;
         if matches!(&input,Input::Request(line) if line.len()>MAX as usize) {
             return Err(io::ErrorKind::InvalidData.into());
+        }
+        if connection.private_owner_ready() && let Input::Request(line)=&input
+            && let Some(frame)=private(line) {
+            write_frame(&mut output,frame)?;
+            continue;
         }
         let frame = match connection.step(profile, input) {
             Step::Ignore => continue,

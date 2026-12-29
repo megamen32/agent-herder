@@ -9,6 +9,7 @@ use std::{
 
 #[derive(Clone)]
 pub(super) struct Live {
+    pub(super) allow_owner_question_events:bool,
     pub(super) config: AhapConfig,
     pub(super) methods: HashSet<String>,
     pub(super) capabilities: Arc<Value>,
