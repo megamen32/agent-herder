@@ -7,6 +7,7 @@ use std::{
     io::{Read, Write},
     os::{fd::AsRawFd, unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt}},
     path::{Path, PathBuf},
+    collections::BTreeMap,
 };
 
 const RECEIPT_ERROR: &str = "RAG receipt unavailable";
@@ -22,41 +23,31 @@ pub(super) fn count_response(status: u16, body: &Value) -> Option<usize> {
     usize::try_from(body["result"]["count"].as_u64()?).ok()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Entry { pub id: String, pub hash: String }
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Pending { pub entries: Vec<Entry>, pub fingerprint: String }
+pub(super) type Points = BTreeMap<String,String>;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct State {
     version: u8,
     pub scope: String,
-    pub committed: Vec<Entry>,
-    pub pending: Option<Pending>,
+    pub committed: Points,
+    pub pending: Option<Points>,
 }
 impl State {
     pub fn new(scope: &str) -> Self {
-        Self { version: 2, scope: scope.into(), committed: vec![], pending: None }
-    }
-    pub fn require_prefix(&self, entries: &[Entry]) -> Result<(), &'static str> {
-        if self.version != 2 || !entries.starts_with(&self.committed) ||
-            self.pending.as_ref().is_some_and(|p|
-                !entries[self.committed.len()..].starts_with(&p.entries))
-        { return Err(RECONCILE); }
-        Ok(())
-    }
-    pub fn complete(&mut self) -> Result<(), &'static str> {
-        let pending = self.pending.take().ok_or(RECONCILE)?;
-        self.committed.extend(pending.entries);
-        Ok(())
+        Self { version: 3, scope: scope.into(), committed: Points::new(), pending: None }
     }
 }
 
-pub(super) struct Legacy { pub fingerprint: String, pub count: usize, pub completed: bool }
+/// An unresolved recipient can contain either exact old or intended values
+/// for each known ID. No foreign value, disappearance of an unchanged point,
+/// or other point identity may be accepted, even when the total count agrees.
+pub(super) fn valid_intermediate(old:&Points,target:&Points,observed:&Points)->bool {
+    old.keys().chain(target.keys()).all(|id| {
+        let (before,after,actual)=(old.get(id),target.get(id),observed.get(id));
+        actual==before||actual==after
+    }) && observed.keys().all(|id|old.contains_key(id)||target.contains_key(id))
+}
 
 fn private_file(file: &File) -> Result<(), &'static str> {
     let m = file.metadata().map_err(|_| RECEIPT_ERROR)?;
@@ -81,7 +72,6 @@ fn read_private(path: &Path) -> Result<Option<Vec<u8>>, &'static str> {
 pub(super) struct Checkpoint {
     dir: PathBuf,
     path: PathBuf,
-    legacy: PathBuf,
     _lock: File,
 }
 impl Checkpoint {
@@ -103,31 +93,13 @@ impl Checkpoint {
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err("RAG source indexing already active");
         }
-        Ok(Self{dir:dir.into(),path:dir.join(format!("{key}.v2.json")),
-            legacy:dir.join(format!("{key}.jsonl")),_lock:lock})
+        Ok(Self{dir:dir.into(),path:dir.join(format!("{key}.checkpoint.json")),_lock:lock})
     }
-    pub fn load(&self, scope: &str) -> Result<State, &'static str> {
-        let Some(bytes) = read_private(&self.path)? else {return Ok(State::new(scope));};
+    pub fn load(&self, scope: &str) -> Result<(State,bool), &'static str> {
+        let Some(bytes) = read_private(&self.path)? else {return Ok((State::new(scope),false));};
         let state: State = serde_json::from_slice(&bytes).map_err(|_| RECEIPT_ERROR)?;
-        if state.version != 2 || state.scope != scope {return Err(RECONCILE);}
-        Ok(state)
-    }
-    pub fn legacy(&self) -> Result<Option<Legacy>, &'static str> {
-        // Read old marker's exact fingerprint only. Never delete or bypass it
-        // until current prefix and authoritative vector count agree.
-        if read_private(&self.path)?.is_some() {return Ok(None);}
-        let Some(bytes)=read_private(&self.legacy)? else {return Ok(None);};
-        let mut lines=bytes.split(|b|*b==b'\n').filter(|l| !l.is_empty());
-        let first: Value=serde_json::from_slice(lines.next().ok_or(RECONCILE)?).map_err(|_| RECONCILE)?;
-        let fingerprint=first["source_fingerprint"].as_str().ok_or(RECONCILE)?.to_owned();
-        let count=usize::try_from(first["points"].as_u64().ok_or(RECONCILE)?).map_err(|_|RECONCILE)?;
-        if first["state"]!="pending" || count==0 || fingerprint.len()!=64 {return Err(RECONCILE);}
-        let completed=if let Some(line)=lines.next() {
-            let end: Value=serde_json::from_slice(line).map_err(|_|RECONCILE)?;
-            if end["state"]!="completed" || end["points"].as_u64()!=Some(count as u64) || lines.next().is_some(){return Err(RECONCILE);}
-            true
-        } else {false};
-        Ok(Some(Legacy{fingerprint,count,completed}))
+        if state.version != 3 || state.scope != scope {return Err(RECONCILE);}
+        Ok((state,true))
     }
     pub fn save(&self, state: &State) -> Result<(), &'static str> {
         let bytes=serde_json::to_vec(state).map_err(|_|RECEIPT_ERROR)?;
@@ -154,50 +126,29 @@ mod tests {
         assert!(completed_response(200,&json!({"status":"ok","result":{"status":"completed"}})));
         assert_eq!(count_response(200,&json!({"status":"ok","result":{"count":3}})),Some(3));
     }
-    fn entry(id:&str) -> Entry {Entry{id:id.into(),hash:id.into()}}
+
     #[test]
-    fn durable_pending_restart_and_append_only_progression() {
+    fn durable_pending_restart_retains_exact_old_and_new_identities() {
         let tmp=tempfile::tempdir().unwrap();
         let dir=tmp.path().join("receipts");
         let key="a".repeat(64);
         let lock=Checkpoint::open(&dir,&key).unwrap();
-        let mut state=lock.load("scope").unwrap();
-        state.pending=Some(Pending{entries:vec![entry("a")],fingerprint:"fp".into()});
+        let (mut state,exists)=lock.load("scope").unwrap();
+        assert!(!exists);
+        state.committed=Points::from([("a".into(),"old".into()),("b".into(),"same".into())]);
+        state.pending=Some(Points::from([("a".into(),"edited".into()),("c".into(),"new".into())]));
         lock.save(&state).unwrap();
         assert!(Checkpoint::open(&dir,&key).is_err());
         drop(lock);
         let lock=Checkpoint::open(&dir,&key).unwrap();
-        let mut state=lock.load("scope").unwrap();
-        assert!(state.require_prefix(&[entry("a"),entry("b")]).is_ok());
-        assert!(state.require_prefix(&[entry("b")]).is_err());
-        assert!(lock.load("other").is_err());
-        state.complete().unwrap();
-        lock.save(&state).unwrap();
-        drop(lock);
-        let lock=Checkpoint::open(&dir,&key).unwrap();
-        let state=lock.load("scope").unwrap();
-        assert_eq!(state.committed,vec![entry("a")]);
-        assert!(state.pending.is_none());
-        assert!(state.require_prefix(&[entry("a"),entry("b")]).is_ok());
+        let (state,exists)=lock.load("scope").unwrap();
+        assert!(exists);
+        assert!(lock.load("different").is_err());
+        let target=state.pending.unwrap();
+        assert!(valid_intermediate(&state.committed,&target,&Points::from([("a".into(),"edited".into()),("b".into(),"same".into())])));
+        assert!(valid_intermediate(&state.committed,&target,&target));
+        assert!(!valid_intermediate(&state.committed,&target,&Points::from([("a".into(),"foreign".into())])));
+        assert!(!valid_intermediate(&state.committed,&target,&Points::new()));
+        assert!(!valid_intermediate(&state.committed,&target,&Points::from([("a".into(),"old".into()),("unknown".into(),"x".into())])));
     }
-    #[test]
-    fn legacy_pending_and_completed_have_distinct_recovery_claims() {
-        let tmp=tempfile::tempdir().unwrap();
-        let dir=tmp.path().join("receipts");
-        let key="b".repeat(64);
-        let lock=Checkpoint::open(&dir,&key).unwrap();
-        let mut old=OpenOptions::new().create_new(true).write(true).mode(0o600)
-            .open(dir.join(format!("{key}.jsonl"))).unwrap();
-        let fingerprint="c".repeat(64);
-        writeln!(old,"{}",json!({"state":"pending","points":2,"source_fingerprint":fingerprint})).unwrap();
-        old.sync_all().unwrap();
-        let pending=lock.legacy().unwrap().unwrap();
-        assert_eq!(pending.count,2);
-        assert_eq!(pending.fingerprint,fingerprint);
-        assert!(!pending.completed);
-        writeln!(old,"{}",json!({"state":"completed","points":2})).unwrap();
-        old.sync_all().unwrap();
-        assert!(lock.legacy().unwrap().unwrap().completed);
-    }
-
 }

@@ -1,7 +1,7 @@
 //! Scoped incremental indexing into the versioned vector collection.
 use super::*;
 use sha2::{Digest, Sha256};
-use index_receipt::{Checkpoint, Entry, Pending};
+use index_receipt::{Checkpoint, Points, valid_intermediate};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub struct Document<'a> {
@@ -99,49 +99,35 @@ fn active(permit: &scope::SourcePermit, harness: &str) -> Result<(), &'static st
     }
     permit.recheck()
 }
-/// Pure count filter (functional core): identity in, filter out. Counts belong
-/// to the owning source: unrelated sources sharing a session id must not
-/// collide, while fingerprint keeps the per-source replay protection exact.
-fn source_count_filter(
-    harness: &str,
-    session_id: &str,
-    source_scope: &str,
-    source_fingerprint: Option<&str>,
-) -> Value {
-    let mut must = vec![
-        json!({"key":"harness","match":{"value":harness}}),
-        json!({"key":"session_id","match":{"value":session_id}}),
-        json!({"key":"source_scope","match":{"value":source_scope}}),
-    ];
-    if let Some(fingerprint) = source_fingerprint {
-        must.push(json!({"key":"source_fingerprint","match":{"value":fingerprint}}));
-    }
-    json!({"filter":{"must":must},"exact":true})
-}
-fn entry(row: &Value) -> Entry {
-    Entry { id: row["id"].as_str().expect("point id").into(),
-        hash: fingerprint(std::slice::from_ref(row)) }
-}
+const RECONCILE:&str="RAG source reconciliation required";
 
-/// Exact native point receipt. Reject unexpected/duplicate IDs, altered
-/// payload, and partial/malformed protocol responses rather than accepting a
-/// count as evidence for unrelated points.
-fn readback_matches(rows: &[Value], body: &Value, exact_fingerprint: bool) -> Result<BTreeSet<String>, &'static str> {
-    let mismatch = "RAG source reconciliation required";
-    if body["status"] != "ok" { return Err(mismatch); }
-    let returned = body["result"].as_array().ok_or(mismatch)?;
-    let expected: BTreeMap<_,_> = rows.iter().map(|r|(r["id"].as_str().expect("point id"),r)).collect();
-    let mut found = BTreeSet::new();
-    for row in returned {
-        let id = row["id"].as_str().ok_or(mismatch)?;
-        let wanted = expected.get(id).ok_or(mismatch)?;
-        let mut actual = row["payload"].clone();
-        let mut requested = wanted["payload"].clone();
-        if !exact_fingerprint {
-            actual.as_object_mut().ok_or(mismatch)?.remove("source_fingerprint");
-            requested.as_object_mut().ok_or(mismatch)?.remove("source_fingerprint");
-        }
-        if actual != requested || !found.insert(id.to_owned()) { return Err(mismatch); }
+fn point_entries(rows:&[Value])->Points {
+    rows.iter().map(|row|(row["id"].as_str().expect("point id").to_owned(),
+        fingerprint(std::slice::from_ref(row)))).collect()
+}
+fn source_count_filter(doc:&Document<'_>,owner:&str,scope:&str)->Value {
+    json!({"filter":{"must":[
+        {"key":"harness","match":{"value":doc.harness}},
+        {"key":"session_id","match":{"value":doc.id}},
+        {"key":"source_scope","match":{"value":scope}},
+        {"key":"owner_scope","match":{"value":owner}},
+        {"key":"embedding_model","match":{"value":MODEL}},
+        {"key":"embedding_dimensions","match":{"value":DIMENSIONS}},
+    ]},"exact":true})
+}
+fn known_ids(a:&Points,b:&Points,c:&Points)->BTreeSet<String> {
+    a.keys().chain(b.keys()).chain(c.keys()).cloned().collect()
+}
+/// Recipient projection retains only exact ID/payload hashes; no transcript
+/// content, broad delete filter or inferred identity enters the receipt.
+fn readback_points(ids:&[String],body:&Value)->Result<Points,&'static str> {
+    if body["status"]!="ok" {return Err(RECONCILE);}
+    let mut found=Points::new();
+    for row in body["result"].as_array().ok_or(RECONCILE)? {
+        let id=row["id"].as_str().ok_or(RECONCILE)?;
+        if !ids.iter().any(|value|value==id)||!row["payload"].is_object() {return Err(RECONCILE);}
+        let exact=json!({"id":id,"payload":row["payload"]});
+        if found.insert(id.to_owned(),fingerprint(&[exact])).is_some() {return Err(RECONCILE);}
     }
     Ok(found)
 }
@@ -151,158 +137,128 @@ impl VectorIndex {
         &self, permit: &scope::SourcePermit, doc: &Document<'_>,
         messages: impl IntoIterator<Item = Message>,
         limiter: &mut super::background::Limiter,
-    ) -> Result<usize, &'static str> {
-        permit.require(doc.harness, doc.source, doc.id, doc.directory)?;
+    )->Result<usize,&'static str> {
+        permit.require(doc.harness,doc.source,doc.id,doc.directory)?;
         active(permit,doc.harness)?;
-        let owner = permit.owner_scope();
-        let scope = permit.source_scope();
-        let rows = points(doc, &owner, &scope, messages)?;
-        let entries: Vec<_> = rows.iter().map(entry).collect();
-        let checkpoint = Checkpoint::open(permit.receipts(), &permit.attempt_scope())?;
-        let mut state = checkpoint.load(&scope)?;
-        state.require_prefix(&entries)?;
-        let legacy = checkpoint.legacy()?;
-        if legacy.is_none() && state.pending.is_none() && state.committed.len() == entries.len() {
-            return Ok(0); // unchanged: no embedding, external reads or writes
-        }
-        let collection = self.qdrant(self.qdrant_client.get(&self.collection)).send().await
-            .map_err(|_| "Qdrant unavailable")?;
-        if collection.status() != reqwest::StatusCode::OK {return Err("collection unavailable");}
+        let owner=permit.owner_scope();
+        let scope=permit.source_scope();
+        let rows=points(doc,&owner,&scope,messages)?;
+        let desired=point_entries(&rows);
+        let checkpoint=Checkpoint::open(permit.receipts(),&permit.checkpoint_scope())?;
+        let (mut state,exists)=checkpoint.load(&scope)?;
+        if exists&&state.pending.is_none()&&state.committed==desired {return Ok(0);}
+        let collection=self.qdrant(self.qdrant_client.get(&self.collection)).send().await
+            .map_err(|_|"Qdrant unavailable")?;
+        if collection.status()!=reqwest::StatusCode::OK {return Err("collection unavailable");}
         let info=collection.json::<Value>().await.map_err(|_|"invalid collection")?;
         if !collection_contract::collection_compatible(200,&info) {return Err("incompatible collection");}
-        active(permit,doc.harness)?;
-        // Adopt old completed/unknown markers only when current prefix and
-        // exact recipient-side readback independently prove all old points.
-        if let Some(legacy)=legacy {
-            let prefix=rows.get(..legacy.count).ok_or("RAG source reconciliation required")?;
-            if fingerprint(prefix)!=legacy.fingerprint {return Err("RAG source reconciliation required");}
-            let mut expected=prefix.to_vec();
-            for row in &mut expected { row["payload"]["source_fingerprint"]=json!(legacy.fingerprint); }
-            let found=self.readback(permit,doc,&expected,true).await?;
-            // A completed legacy receipt promises every point; a pending
-            // marker only promises the exact attempted identities. A matching
-            // subset (including none) is recoverable by the same native
-            // idempotent upsert/readback path as a newly pending v2 round.
-            // Never adopt unrelated extras or repair a broken completed claim.
-            if self.source_count(doc,&owner,&scope,None).await?!=found.len() ||
-                (legacy.completed && found.len()!=legacy.count) {
-                return Err("RAG source reconciliation required");
-            }
-            if found.len()==legacy.count {
-                state.committed=entries[..legacy.count].to_vec();
-            } else {
-                state.pending=Some(Pending{entries:entries[..legacy.count].to_vec(),fingerprint:legacy.fingerprint});
-            }
-            active(permit,doc.harness)?;
-            checkpoint.save(&state)?;
-        }
-        let mut count=self.source_count(doc,&owner,&scope,None).await?;
-        // Bootstrap an existing compatible corpus with no local marker only
-        // from an exact, contiguous prefix, never merely a nonempty count.
-        if state.committed.is_empty() && state.pending.is_none() && count!=0 {
-            let found=self.readback(permit,doc,&rows,false).await?;
-            if found.len()!=count || rows.get(..count).is_none() ||
-                rows[..count].iter().any(|r|!found.contains(r["id"].as_str().unwrap())) {
-                return Err("RAG source reconciliation required");
-            }
-            state.committed=entries[..count].to_vec();
-            active(permit,doc.harness)?;
-            checkpoint.save(&state)?;
-        }
-        let mut written=0;
-        loop {
-            let offset=state.committed.len();
-            if offset==rows.len() {
-                if count!=offset || state.pending.is_some() {return Err("RAG source reconciliation required");}
-                return Ok(written);
-            }
-            let existing_pending=state.pending.is_some();
-            let pending=state.pending.clone().unwrap_or_else(||Pending {
-                entries:entries[offset..].to_vec(),fingerprint:fingerprint(&rows[offset..]),
-            });
-            let end=offset+pending.entries.len();
-            let mut expected=rows.get(offset..end).ok_or("RAG source reconciliation required")?.to_vec();
-            if fingerprint(&expected)!=pending.fingerprint {return Err("RAG source reconciliation required");}
-            for row in &mut expected {row["payload"]["source_fingerprint"]=json!(pending.fingerprint);}
-            // Check exact IDs even for first writes: a wrong-scope point with
-            // the same ID cannot be hidden behind a zero scoped count.
-            // A restart re-applies only authoritatively absent deterministic
-            // IDs, never a blind retry of the previous request.
-            let found=self.readback(permit,doc,&expected,true).await?;
-            if !existing_pending && !found.is_empty() {
-                return Err("RAG source reconciliation required");
-            }
-            if count!=offset+found.len() {return Err("RAG source reconciliation required");}
-            let mut missing: Vec<_>=expected.iter().filter(|r|!found.contains(r["id"].as_str().unwrap())).cloned().collect();
-            // Validate every embedding batch before any mutation in this round.
-            let batch_size=limiter.batch_size().clamp(1,16);
-            for batch in missing.chunks_mut(batch_size) {
+        let ids=known_ids(&state.committed,state.pending.as_ref().unwrap_or(&state.committed),&desired);
+        let observed=self.readback(permit,doc,&ids).await?;
+        if self.source_count(doc,&owner,&scope).await?!=observed.len() {return Err(RECONCILE);}
+        if let Some(target)=state.pending.take() {
+            if !valid_intermediate(&state.committed,&target,&observed) {return Err(RECONCILE);}
+            if observed==target {
+                // Exact recipient receipt after a dropped ACK; advance before
+                // planning further edits. Never rewrite an already-applied ID.
+                state.committed=target;
                 active(permit,doc.harness)?;
-                limiter.acquire(doc.harness).await?;
-                active(permit,doc.harness)?;
-                let inputs:Vec<_>=batch.iter().map(|r|r["payload"]["text"].as_str().unwrap().to_owned()).collect();
-                let vectors=self.embed(&inputs).await.map_err(|_|"embeddings unavailable")?;
-                if vectors.len()!=batch.len() {return Err("embeddings unavailable");}
-                for (point,vector) in batch.iter_mut().zip(vectors) {point["vector"]=json!(vector);}
-            }
-            active(permit,doc.harness)?;
-            if !existing_pending {
-                state.pending=Some(pending.clone());
                 checkpoint.save(&state)?;
+            } else {
+                // An unresolved earlier write must not overwrite a newer
+                // edit/deletion. Only the exact same target can be retried.
+                if target!=desired {return Err(RECONCILE);}
+                state.pending=Some(target);
             }
-            if self.source_count(doc,&owner,&scope,None).await?!=count {return Err("RAG source reconciliation required");}
-            for batch in missing.chunks(16) {
-                active(permit,doc.harness)?;
-                let response=self.qdrant(self.qdrant_client.put(format!("{}/points?wait=true",self.collection)))
-                    .json(&json!({"points":batch})).send().await.map_err(|_|"upsert outcome unknown; reconciliation required")?;
-                let status=response.status().as_u16();
-                if !index_receipt::completed_response(status,&response.json::<Value>().await.map_err(|_|"upsert outcome unknown; reconciliation required")?) {
-                    return Err("upsert outcome unknown; reconciliation required");
-                }
-            }
-            if self.source_count(doc,&owner,&scope,Some(&pending.fingerprint)).await?!=expected.len() {
-                return Err("RAG source reconciliation required");
-            }
-            // Exact ID/payload readback covers both ACKed and recovered rows.
-            if self.readback(permit,doc,&expected,true).await?.len()!=expected.len() ||
-                self.source_count(doc,&owner,&scope,None).await?!=end {
-                return Err("RAG source reconciliation required");
-            }
-            active(permit,doc.harness)?;
-            state.complete()?;
-            checkpoint.save(&state)?;
-            written+=missing.len();
-            count=end;
+        } else if observed!=state.committed {
+            // New collection starts empty. No legacy marker adoption and no
+            // nonempty source without its own durable checkpoint.
+            return Err(RECONCILE);
         }
-    }
-
-    async fn source_count(&self,doc:&Document<'_>,owner:&str,source_scope:&str,
-        source_fingerprint:Option<&str>) -> Result<usize,&'static str> {
-        let mut filter=source_count_filter(doc.harness,doc.id,source_scope,source_fingerprint);
-        filter["filter"]["must"].as_array_mut().unwrap().extend([
-            json!({"key":"owner_scope","match":{"value":owner}}),
-            json!({"key":"embedding_model","match":{"value":MODEL}}),
-            json!({"key":"embedding_dimensions","match":{"value":DIMENSIONS}}),
-        ]);
-        let response=self.qdrant(self.qdrant_client.post(format!("{}/points/count",self.collection)))
-            .json(&filter).send().await.map_err(|_|"RAG source reconciliation required")?;
-        let status=response.status().as_u16();
-        let body=response.json::<Value>().await.map_err(|_|"RAG source reconciliation required")?;
-        index_receipt::count_response(status,&body).ok_or("RAG source reconciliation required")
-    }
-
-    async fn readback(&self,permit:&scope::SourcePermit,doc:&Document<'_>,rows:&[Value],exact_fingerprint:bool)
-        -> Result<BTreeSet<String>,&'static str> {
-        let mut found=BTreeSet::new();
-        for batch in rows.chunks(128) {
+        if state.committed==desired&&state.pending.is_none() {
+            if !exists {active(permit,doc.harness)?;checkpoint.save(&state)?;}
+            return Ok(0);
+        }
+        let mut changed:Vec<_>=rows.into_iter().filter(|row| {
+            let id=row["id"].as_str().unwrap();
+            observed.get(id)!=desired.get(id)
+        }).collect();
+        let deleted:Vec<_>=observed.keys().filter(|id|!desired.contains_key(*id)).cloned().collect();
+        for batch in changed.chunks_mut(limiter.batch_size()) {
             active(permit,doc.harness)?;
-            let ids:Vec<_>=batch.iter().map(|r|r["id"].clone()).collect();
+            limiter.acquire(doc.harness).await?;
+            if let Err(error)=active(permit,doc.harness) {limiter.completed();return Err(error);}
+            let inputs:Vec<_>=batch.iter().map(|r|r["payload"]["text"].as_str().unwrap().to_owned()).collect();
+            let result=self.embed(&inputs).await;
+            limiter.completed();
+            let vectors=result.map_err(|_|"embeddings unavailable")?;
+            if vectors.len()!=batch.len(){return Err("embeddings unavailable");}
+            for (point,vector) in batch.iter_mut().zip(vectors){point["vector"]=json!(vector);}
+        }
+        // Verify the current authorized source snapshot again before effects.
+        // SQLite readers return a complete transaction snapshot; a new
+        // committed edit between initial read and embedding cannot authorize
+        // an obsolete deletion/overwrite.
+        let fresh=super::source::read(permit).map_err(|_|"RAG source changed during read")?;
+        if fresh.id!=doc.id||fresh.cwd!=doc.directory||fresh.title!=doc.title||
+            point_entries(&points(doc,&owner,&scope,fresh.messages)?)!=desired {
+            return Err("RAG source changed during read");
+        }
+        active(permit,doc.harness)?;
+        if state.pending.is_none(){
+            state.pending=Some(desired.clone());
+            checkpoint.save(&state)?;
+        }
+        if self.readback(permit,doc,&ids).await?!=observed || self.source_count(doc,&owner,&scope).await?!=observed.len(){
+            return Err(RECONCILE);
+        }
+        for batch in changed.chunks(16) {
+            active(permit,doc.harness)?;
+            let response=self.qdrant(self.qdrant_client.put(format!("{}/points?wait=true",self.collection)))
+                .json(&json!({"points":batch})).send().await.map_err(|_|"upsert outcome unknown; reconciliation required")?;
+            let status=response.status().as_u16();
+            if !index_receipt::completed_response(status,&response.json::<Value>().await.map_err(|_|"upsert outcome unknown; reconciliation required")?) {
+                return Err("upsert outcome unknown; reconciliation required");
+            }
+        }
+        for batch in deleted.chunks(16) {
+            active(permit,doc.harness)?;
+            let exact: BTreeSet<_>=batch.iter().cloned().collect();
+            let expected:Points=batch.iter().map(|id|(id.clone(),observed[id].clone())).collect();
+            if self.readback(permit,doc,&exact).await?!=expected {return Err(RECONCILE);}
+            // Source-owned exact IDs only, never a broad source filter.
+            let response=self.qdrant(self.qdrant_client.post(format!("{}/points/delete?wait=true",self.collection)))
+                .json(&json!({"points":batch})).send().await.map_err(|_|"delete outcome unknown; reconciliation required")?;
+            let status=response.status().as_u16();
+            if !index_receipt::completed_response(status,&response.json::<Value>().await.map_err(|_|"delete outcome unknown; reconciliation required")?) {
+                return Err("delete outcome unknown; reconciliation required");
+            }
+        }
+        if self.readback(permit,doc,&ids).await?!=desired||self.source_count(doc,&owner,&scope).await?!=desired.len(){return Err(RECONCILE);}
+        active(permit,doc.harness)?;
+        state.committed=desired;
+        state.pending=None;
+        checkpoint.save(&state)?;
+        Ok(changed.len()+deleted.len())
+    }
+
+    async fn source_count(&self,doc:&Document<'_>,owner:&str,scope:&str)->Result<usize,&'static str> {
+        let response=self.qdrant(self.qdrant_client.post(format!("{}/points/count",self.collection)))
+            .json(&source_count_filter(doc,owner,scope)).send().await.map_err(|_|RECONCILE)?;
+        let status=response.status().as_u16();
+        let body=response.json::<Value>().await.map_err(|_|RECONCILE)?;
+        index_receipt::count_response(status,&body).ok_or(RECONCILE)
+    }
+
+    async fn readback(&self,permit:&scope::SourcePermit,doc:&Document<'_>,ids:&BTreeSet<String>)->Result<Points,&'static str>{
+        let ids:Vec<_>=ids.iter().cloned().collect();
+        let mut found=Points::new();
+        for batch in ids.chunks(128) {
+            active(permit,doc.harness)?;
             let response=self.qdrant(self.qdrant_client.post(format!("{}/points?consistency=all",self.collection)))
-                .json(&json!({"ids":ids,"with_payload":true,"with_vector":false}))
-                .send().await.map_err(|_|"RAG source reconciliation required")?;
-            if response.status()!=reqwest::StatusCode::OK {return Err("RAG source reconciliation required");}
-            let body=response.json::<Value>().await.map_err(|_|"RAG source reconciliation required")?;
-            found.extend(readback_matches(batch,&body,exact_fingerprint)?);
+                .json(&json!({"ids":batch,"with_payload":true,"with_vector":false}))
+                .send().await.map_err(|_|RECONCILE)?;
+            if response.status()!=reqwest::StatusCode::OK{return Err(RECONCILE);}
+            found.extend(readback_points(batch,&response.json::<Value>().await.map_err(|_|RECONCILE)?)?);
         }
         Ok(found)
     }
@@ -311,75 +267,23 @@ impl VectorIndex {
 mod tests {
     use super::*;
     #[test]
-    fn source_count_filter_scopes_counts_to_the_owning_source() {
-        let filter = source_count_filter("codex", "same", "owner-a/sessions_v1", None);
-        let must = filter["filter"]["must"].as_array().unwrap();
-        assert!(must.contains(&json!({"key":"source_scope","match":{"value":"owner-a/sessions_v1"}})));
-        assert!(!serde_json::to_string(&filter).unwrap().contains("source_fingerprint"));
-        // Two authorized sources sharing a native session id never share a count filter.
-        let other = source_count_filter("codex", "same", "owner-b/sessions_v1", None);
-        assert_ne!(filter, other);
-        let scoped = source_count_filter("codex", "same", "owner-a/sessions_v1", Some("fp1"));
-        let must = scoped["filter"]["must"].as_array().unwrap();
-        assert!(must.contains(&json!({"key":"source_fingerprint","match":{"value":"fp1"}})));
+    fn exact_message_point_identity_survives_edit_and_delete() {
+        let doc=Document{harness:"codex",source:"fixture",id:"same",title:"fixture",directory:"/fixture"};
+        let message=|id:&str,text:&str|Message{id:id.into(),role:"user".into(),text:text.into(),timestamp_ms:1};
+        let old=points(&doc,"owner-a","scope-a",[message("a","Synthetic old message sufficiently long"),message("b","Synthetic other message sufficiently long")]).unwrap();
+        let new=points(&doc,"owner-a","scope-a",[message("a","Synthetic edited message sufficiently long")]).unwrap();
+        assert_eq!(old[0]["id"],new[0]["id"]);
+        let before=point_entries(&old);let after=point_entries(&new);
+        assert_ne!(before,after);
+        assert_eq!(after.len(),1);
+        let other=points(&doc,"owner-b","scope-b",[message("a","Synthetic edited message sufficiently long")]).unwrap();
+        assert_ne!(new[0]["id"],other[0]["id"]);
+        let ids:Vec<_>=before.keys().cloned().collect();
+        let found=readback_points(&ids,&json!({"status":"ok","result":new})).unwrap();
+        assert_eq!(found,after);
+        assert!(valid_intermediate(&before,&after,&found));
+        assert!(readback_points(&ids,&json!({"status":"ok","result":other})).is_err());
+        assert!(readback_points(&ids,&json!({"result":[]})).is_err());
+        assert_ne!(source_count_filter(&doc,"owner-a","scope-a"),source_count_filter(&doc,"owner-b","scope-b"));
     }
-    #[test]
-    fn source_address_and_fingerprint_separate_equal_native_ids_and_changed_contents() {
-        let doc = Document {
-            harness: "fixture",
-            source: "fixture-source",
-            id: "same",
-            title: "fixture",
-            directory: "/fixture",
-        };
-        let message = |text: &str| Message {
-            id: "same-message".into(),
-            role: "user".into(),
-            text: text.into(),
-            timestamp_ms: 1,
-        };
-        let a = points(
-            &doc,
-            "owner-a",
-            "scope-a",
-            [message("Synthetic content long enough for a chunk")],
-        )
-        .unwrap();
-        let b = points(
-            &doc,
-            "owner-b",
-            "scope-b",
-            [message("Synthetic content long enough for a chunk")],
-        )
-        .unwrap();
-        let changed = points(
-            &doc,
-            "owner-a",
-            "scope-a",
-            [message("Different synthetic content for a chunk")],
-        )
-        .unwrap();
-        assert_ne!(a[0]["id"], b[0]["id"]);
-        assert_ne!(fingerprint(&a), fingerprint(&changed));
-    }
-    #[test]
-    fn stable_message_points_and_exact_remote_readback() {
-        let doc=Document{harness:"codex",source:"fixture",id:"session",title:"test",directory:"/fixture"};
-        let msg=|id:&str|Message{id:id.into(),role:"user".into(),text:format!("Synthetic sufficiently long message {id}"),timestamp_ms:1};
-        let first=points(&doc,"owner","scope",[msg("one")]).unwrap();
-        let grown=points(&doc,"owner","scope",[msg("one"),msg("two")]).unwrap();
-        assert_eq!(entry(&first[0]),entry(&grown[0]));
-        assert_ne!(entry(&grown[0]),entry(&grown[1]));
-        assert!(points(&doc,"owner","scope",[msg("one"),msg("one")]).is_err());
-        let reply=json!({"status":"ok","result":[grown[0].clone()]});
-        let found=readback_matches(&grown,&reply,true).unwrap();
-        assert_eq!(found.len(),1);
-        let mut bad=reply.clone();
-        bad["result"][0]["payload"]["owner_scope"]=json!("foreign");
-        assert!(readback_matches(&grown,&bad,true).is_err());
-        let duplicate=json!({"status":"ok","result":[grown[0].clone(),grown[0].clone()]});
-        assert!(readback_matches(&grown,&duplicate,true).is_err());
-        assert!(readback_matches(&grown,&json!({"result":[]}),true).is_err());
-    }
-
 }
