@@ -262,7 +262,7 @@ struct Prepared {
 }
 
 fn prepare(steps: &[Step], prices: &BTreeMap<String, Tokens>) -> Prepared {
-    let priced: Vec<(f64, f64, BTreeMap<String, f64>)> = steps
+    let priced: Vec<(f64, f64, BTreeMap<String, f64>, bool)> = steps
         .iter()
         .map(|s| {
             let row = s
@@ -270,23 +270,24 @@ fn prepare(steps: &[Step], prices: &BTreeMap<String, Tokens>) -> Prepared {
                 .iter()
                 .filter_map(|(m, t)| prices.get(m).map(|p| (m.clone(), dollars(t, p))))
                 .collect();
-            (finite(s.percent), finite(s.hours), row)
+            let has_unpriced = s.tokens.keys().any(|m| !prices.contains_key(m));
+            (finite(s.percent), finite(s.hours), row, has_unpriced)
         })
         .collect();
-    let all_percent: f64 = priced.iter().map(|(p, _, _)| p).sum();
+    let all_percent: f64 = priced.iter().map(|(p, _, _, _)| p).sum();
     let has_dollars = |row: &BTreeMap<String, f64>| row.values().sum::<f64>() > 0.0;
     let tokenless_percent = priced
         .iter()
-        .filter(|(_, _, r)| !has_dollars(r))
-        .map(|(p, _, _)| p)
+        .filter(|(_, _, r, unpriced)| *unpriced || !has_dollars(r))
+        .map(|(p, _, _, _)| p)
         .sum();
     let used: Vec<_> = priced
         .into_iter()
-        .filter(|(_, _, r)| has_dollars(r))
+        .filter(|(_, _, r, unpriced)| !unpriced && has_dollars(r))
         .collect();
     let spent_on = |m: &String| {
         used.iter()
-            .map(|(_, _, r)| r.get(m).copied().unwrap_or(0.0))
+            .map(|(_, _, r, _)| r.get(m).copied().unwrap_or(0.0))
             .sum::<f64>()
     };
     let totals_dollars: BTreeMap<String, f64> = steps
@@ -296,7 +297,7 @@ fn prepare(steps: &[Step], prices: &BTreeMap<String, Tokens>) -> Prepared {
         .map(|m| (m.clone(), spent_on(m)))
         .collect();
     let all_dollars: f64 = totals_dollars.values().sum();
-    let used_percent: f64 = used.iter().map(|(p, _, _)| p).sum();
+    let used_percent: f64 = used.iter().map(|(p, _, _, _)| p).sum();
     let common = if all_dollars > 0.0 {
         used_percent / all_dollars
     } else {
@@ -315,7 +316,7 @@ fn prepare(steps: &[Step], prices: &BTreeMap<String, Tokens>) -> Prepared {
         .collect();
     let target = used
         .iter()
-        .map(|(p, _, r)| {
+        .map(|(p, _, r, _)| {
             p - common
                 * minor
                     .iter()
@@ -326,9 +327,9 @@ fn prepare(steps: &[Step], prices: &BTreeMap<String, Tokens>) -> Prepared {
     Prepared {
         fitted,
         minor,
-        percent: used.iter().map(|(p, _, _)| *p).collect(),
-        hours: used.iter().map(|(_, h, _)| *h).collect(),
-        rows: used.into_iter().map(|(_, _, r)| r).collect(),
+        percent: used.iter().map(|(p, _, _, _)| *p).collect(),
+        hours: used.iter().map(|(_, h, _, _)| *h).collect(),
+        rows: used.into_iter().map(|(_, _, r, _)| r).collect(),
         target,
         all_percent,
         tokenless_percent,

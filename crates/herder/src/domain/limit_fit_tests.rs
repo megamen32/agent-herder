@@ -288,3 +288,28 @@ fn unpriced_models_and_tokenless_steps_are_outside_use() {
     assert_eq!(fit.account.unpriced, vec!["mystery".to_string()]);
     assert!(near(rate(&fit, "a").percent_per_dollar, 0.1, 0.05));
 }
+
+#[test]
+fn mixed_priced_and_unpriced_steps_count_as_outside_use() {
+    let mixed = Step {
+        percent: 4.0,
+        hours: 0.5,
+        tokens: [
+            ("a".to_string(), [1e6, 0.0, 0.0, 0.0]),
+            ("mystery".to_string(), [1e6, 1e5, 0.0, 0.0]),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    let steps = synthetic(7, 600, 0.1, 0.045, 0.0, false)
+        .into_iter()
+        .chain([mixed])
+        .collect::<Vec<_>>();
+    let fit = fit(&steps, &ab_prices(), 1);
+    assert!(
+        fit.account.outside_use >= 4.0 / fit.account.percent_covered - 1e-9,
+        "{:?}",
+        fit.account
+    );
+    assert!(near(rate(&fit, "a").percent_per_dollar, 0.1, 0.05));
+}
