@@ -1,0 +1,139 @@
+//! Reads and rewrites the files of a Codex or ZCode instance on this host.
+//!
+//! A file is replaced whole through a temporary file next to it, and only if nobody edited it
+//! meanwhile (`opencode::extension_files::Files`), so a worker never reads half a config.
+use super::{
+    FileHarness, capabilities,
+    plan::{self, Seen, Step},
+};
+use crate::{
+    adapters::{
+        ahap_contract::{Extension, ExtensionReceipt},
+        opencode::extension_files::Files,
+    },
+    domain::{
+        extension_change::{ExtensionChange, plan_change},
+        extensions::{ExtensionCaps, ExtensionKind, ExtensionScope},
+    },
+};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+
+/// One change of files at a time in this process; edits by others are caught on replace.
+static WRITER: Mutex<()> = Mutex::new(());
+const SKILL_LIMIT: u64 = 256 * 1024;
+
+fn read(path: &Path) -> Result<Option<String>, &'static str> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("config_unreadable"),
+    }
+}
+
+/// `SKILL.md` files of the folders, in their order; unreadable ones are left out.
+fn skills(roots: &[PathBuf]) -> Vec<(PathBuf, String)> {
+    let mut found = Vec::new();
+    for root in roots {
+        let Ok(entries) = fs::read_dir(root) else { continue };
+        let mut paths: Vec<PathBuf> =
+            entries.filter_map(Result::ok).map(|entry| entry.path().join("SKILL.md")).collect();
+        paths.sort();
+        for path in paths {
+            let small = fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() <= SKILL_LIMIT);
+            if let Some(text) = small.then(|| fs::read_to_string(&path).ok()).flatten() {
+                found.push((path, text));
+            }
+        }
+    }
+    found
+}
+
+fn seen(files: &FileHarness, project: Option<&str>) -> Result<Seen, &'static str> {
+    let config = plan::config_path(files, project);
+    Ok(Seen { text: read(&config)?, config, skills: skills(&plan::skill_roots(files, project)) })
+}
+
+fn project_folder(project: Option<&str>) -> Result<(), &'static str> {
+    match project {
+        Some(project) if !Path::new(project).is_dir() => Err("project_not_found"),
+        _ => Ok(()),
+    }
+}
+
+/// The user's entries, and the project's when a project is named.
+pub fn list(
+    files: &FileHarness,
+    kinds: &[ExtensionKind],
+    project: Option<&str>,
+) -> Result<Vec<Extension>, &'static str> {
+    project_folder(project)?;
+    let mut rows = plan::rows(files.harness, ExtensionScope::Global, &seen(files, None)?, kinds)?;
+    if let Some(project) = project {
+        rows.extend(plan::rows(files.harness, ExtensionScope::Project, &seen(files, Some(project))?, kinds)?);
+    }
+    Ok(rows)
+}
+
+fn unwritable(error: io::Error) -> &'static str {
+    match error.kind() {
+        io::ErrorKind::ResourceBusy => "config_changed_meanwhile",
+        _ => "files_not_writable",
+    }
+}
+
+/// An error means that nothing was changed.
+pub fn apply(files: &FileHarness, change: &ExtensionChange) -> Result<ExtensionReceipt, &'static str> {
+    // Whoever calls, a name never leads out of the skills folder.
+    plan_change(&ExtensionCaps::declared(&capabilities(files.harness)), change)?;
+    let project = change.project.as_deref();
+    project_folder(project)?;
+    let home = files.home.to_str().filter(|_| files.home.is_dir()).ok_or("config_folder_unknown")?;
+    let backups = Files::new(home);
+    let _writer = WRITER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let step = match change.kind {
+        ExtensionKind::Mcp => {
+            let config = plan::config_path(files, project);
+            plan::server_step(files.harness, &config, read(&config)?.as_deref(), change)?
+        }
+        ExtensionKind::Skill => {
+            let roots = plan::skill_roots(files, project);
+            let found = roots
+                .iter()
+                .map(|root| root.join(&change.name).join("SKILL.md"))
+                .find(|path| path.is_file())
+                .map(|path| read(&path).map(|text| (path, text.unwrap_or_default())))
+                .transpose()
+                .map_err(|_| "skill_unreadable")?;
+            plan::skill_step(&roots, found.as_ref().map(|(path, text)| (path.as_path(), text.as_str())), change)?
+        }
+    };
+    let written = match step {
+        Step::Nothing => None,
+        Step::Write { path, previous, next } => {
+            backups.write(&path, previous.as_deref(), &next).map_err(unwritable)?;
+            Some(path)
+        }
+        Step::PutAway(folder) => {
+            backups.put_away(&folder).map_err(unwritable)?;
+            Some(folder.join("SKILL.md"))
+        }
+    };
+    let rows = match project {
+        Some(project) => {
+            plan::rows(files.harness, ExtensionScope::Project, &seen(files, Some(project))?, &[change.kind])
+        }
+        None => plan::rows(files.harness, ExtensionScope::Global, &seen(files, None)?, &[change.kind]),
+    }
+    // The change is made; a listing that fails now only leaves it unconfirmed.
+    .unwrap_or_default();
+    let changed = written.is_some();
+    Ok(plan::receipt(change, changed, &rows, written.map(|path| path.to_string_lossy().into_owned())))
+}
+
+#[cfg(test)]
+#[path = "apply_tests.rs"]
+mod tests;

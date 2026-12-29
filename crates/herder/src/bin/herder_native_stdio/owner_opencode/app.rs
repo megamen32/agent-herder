@@ -137,12 +137,22 @@ impl ApplicationPort for App {
             if let Some(result) = self.models.call(identity, &request, &self.policy).await {
                 return Some(result);
             }
+            let (extension_caps, extension_source) = match &self.extension_files {
+                Some(files) => (
+                    std::sync::Arc::new(herder::adapters::harness_files::capabilities(files.harness)),
+                    super::super::owner_policy::extensions::Source::Files(files),
+                ),
+                None => (
+                    self.adapter.capabilities(),
+                    super::super::owner_policy::extensions::Source::Ahap(&self.adapter),
+                ),
+            };
             if let Some(result) = super::super::owner_policy::extensions::call(
                 identity,
                 &request,
                 &self.policy,
-                &self.adapter.capabilities(),
-                super::super::owner_policy::extensions::Source::Ahap(&self.adapter),
+                &extension_caps,
+                extension_source,
             )
             .await
             {
