@@ -24,6 +24,8 @@ mod evidence;
 mod schedule;
 #[path = "owner_callbacks/read_backoff.rs"]
 mod read_backoff;
+#[path = "owner_callbacks/turn_end.rs"]
+mod turn_end;
 #[path = "owner_callbacks/stopping.rs"]
 pub(super) mod stopping;
 #[path = "owner_callbacks/delivery.rs"]
@@ -48,6 +50,9 @@ mod tests;
 #[cfg(test)]
 #[path = "owner_callbacks/scan_outer_tests.rs"]
 mod scan_outer_tests;
+#[cfg(test)]
+#[path = "owner_callbacks/turn_end_outer_tests.rs"]
+mod turn_end_outer_tests;
 use retry::{CallbackStamp, busy_stamp, callback_stamp, unchanged};
 use herder::{
     application::{

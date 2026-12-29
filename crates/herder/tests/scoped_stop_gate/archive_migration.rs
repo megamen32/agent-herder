@@ -217,11 +217,22 @@ fn archive_preserves_unknown_and_respects_stop() {
         .authority()
         .stop(&identity(), &grants(), "global", "test", "t")
         .unwrap();
+    // A stopped session can be put away; the stop stays and still refuses
+    // bringing it back out.
     assert_eq!(
         stopped
             .authority()
-            .archive_session(&identity(), &grants(), &s, &i, "held", |_| Ok(
-                json!({"ok":true,"sessionId":"native-root"})
+            .archive_session(&identity(), &grants(), &s, &i, "held", |id| Ok(
+                json!({"ok":true,"sessionId":id})
+            ))
+            .unwrap()["effect"],
+        "confirmed"
+    );
+    assert_eq!(
+        stopped
+            .authority()
+            .set_archived(&identity(), &grants(), &s, &i, "held-back", false, |_| panic!(
+                "a stopped session is not brought back"
             ))
             .unwrap()["code"],
         "human_stop"
