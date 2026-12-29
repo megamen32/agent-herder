@@ -87,3 +87,13 @@ fn the_proxy_decides_the_account_and_the_session_the_project() {
     let unknown = report(&facts, &Ask { account: "pro100", plan_size: None, ..ask }, None, price);
     assert!(unknown["counted"].get("percentOfWeek").is_none());
 }
+
+#[test]
+fn a_brief_keeps_the_ten_largest_and_says_how_many_there_are() {
+    let rows = |n: usize| (0..n).map(|i| json!({"project":format!("p{i}")})).collect::<Vec<_>>();
+    let full = json!({"account":"maha","limit":{"usedPercent":15},"projects":rows(12),"sessions":rows(25),"sessionsTotal":207,"refused":[],"notes":["n"]});
+    let brief = brief(&full);
+    assert_eq!((&brief["projects"], &brief["projectsTotal"]), (&json!(rows(10)), &json!(12)));
+    assert_eq!((&brief["sessions"], &brief["sessionsTotal"]), (&json!(rows(10)), &json!(207)));
+    assert_eq!((&brief["limit"], &brief["notes"]), (&full["limit"], &full["notes"]));
+}
