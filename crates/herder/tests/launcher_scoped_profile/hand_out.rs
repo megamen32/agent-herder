@@ -208,3 +208,21 @@ fn a_silent_dot_gives_the_item_to_the_next_place() {
     let item = call("goal_list", json!({"topic":"plan"}))["tasks"][0].clone();
     assert_eq!((&item["state"], &item["assignee"]), (&json!("blocked"), &json!("lead")), "{item}");
 }
+
+#[test]
+fn shared_item_title_round_trips_through_goal_set_and_goal_list() {
+    let f = Fixture::new_in(&std::env::temp_dir());
+    let (_server, mut owner, _) = start_opencode_fixture(&f);
+    let mut call = |name: &str, args| call_opencode_fixture(&mut owner.0, name, args);
+    call("goal_set", json!({"me":"lead","topic":"plan","id":"new","text":"Worker text","title":"Починить доску","state":"open"}));
+    call("goal_set", json!({"me":"lead","topic":"plan","id":"old","text":"Legacy text","state":"open"}));
+    call("goal_set", json!({"me":"lead","topic":"plan","id":"new","note":"Progress"}));
+    let list = call("goal_list", json!({"topic":"plan"}));
+    let tasks = list["tasks"].as_array().unwrap();
+    let new = tasks.iter().find(|t| t["id"] == "new").unwrap();
+    let old = tasks.iter().find(|t| t["id"] == "old").unwrap();
+    assert_eq!(new["title"], "Починить доску");
+    assert_eq!(new["text"], "Worker text");
+    assert!(old.get("title").is_none());
+    assert_eq!(old["text"], "Legacy text");
+}
