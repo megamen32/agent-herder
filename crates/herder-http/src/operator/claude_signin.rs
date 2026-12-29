@@ -6,8 +6,10 @@ use axum::{
     body::Bytes,
     extract::State,
     http::{HeaderMap, StatusCode},
+    middleware::from_fn_with_state,
     routing::{get, post},
 };
+use crate::{oauth::OAuthService, panel::human_question_owner};
 use herder::adapters::claude::signin::{self, CodeError, Signins, StartError};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -93,13 +95,18 @@ async fn cancel(State(signins): State<Arc<Signins>>, headers: HeaderMap, body: B
     }
 }
 
-pub(super) fn routes(signins: Arc<Signins>) -> Router {
-    Router::new()
-        .route("/api/settings/claude-signin", get(list))
+/// Changes also need the owner's own web sign-in: the headers above can be
+/// written by any client, a delegated reader or a tool's token among them.
+pub(super) fn routes(signins: Arc<Signins>, sso: Option<Arc<OAuthService>>) -> Router {
+    let changes = Router::new()
         .route("/api/settings/claude-signin/start", post(start))
         .route("/api/settings/claude-signin/code", post(code))
-        .route("/api/settings/claude-signin/cancel", post(cancel))
-        .with_state(signins)
+        .route("/api/settings/claude-signin/cancel", post(cancel));
+    let changes = match sso {
+        Some(sso) => changes.route_layer(from_fn_with_state(sso, human_question_owner)),
+        None => changes,
+    };
+    changes.route("/api/settings/claude-signin", get(list)).with_state(signins)
 }
 
 #[cfg(test)]
@@ -127,6 +134,27 @@ mod tests {
         assert_eq!(fields(b"not json"), None);
     }
 
+    #[tokio::test]
+    async fn headers_of_a_browser_do_not_replace_the_owners_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let sso = Arc::new(OAuthService::new(
+            dir.path().join("oauth.json"),
+            "https://agent.example".into(),
+            "https://agent.example/mcp".into(),
+        ));
+        let app = routes(Signins::new(signin::Settings::from_env()), Some(sso));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/api/settings/claude-signin", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for change in ["start", "code", "cancel"] {
+            let response = client.post(format!("{base}/{change}")).header("sec-fetch-site", "same-origin")
+                .body(r#"{"id":"no-such-profile","code":"c"}"#).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{change}");
+        }
+        server.abort();
+    }
+
     /// A live page for pictures and a hand check: the real routes, the built
     /// web UI and whatever `claude` HERDER_CLAUDE_WEB_CLI names (a fake one).
     #[tokio::test]
@@ -134,7 +162,7 @@ mod tests {
     async fn demo_server() {
         let web = std::env::var("HERDER_SIGNIN_DEMO_WEB").unwrap();
         let port = std::env::var("HERDER_SIGNIN_DEMO_PORT").unwrap();
-        let app = routes(Signins::new(herder::adapters::claude::signin::Settings::from_env()))
+        let app = routes(Signins::new(herder::adapters::claude::signin::Settings::from_env()), None)
             .fallback_service(tower_http::services::ServeDir::new(web));
         let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}")).await.unwrap();
         axum::serve(listener, app).await.unwrap();

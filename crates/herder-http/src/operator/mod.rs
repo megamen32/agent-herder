@@ -30,6 +30,7 @@ pub fn routes(
     host: String,
     server: Primary,
     harness: String,
+    sso: Option<std::sync::Arc<crate::oauth::OAuthService>>,
 ) -> Router {
     let indexing_path = std::env::var_os("AGENT_HERDER_INDEXING_SETTINGS")
         .filter(|value| !value.is_empty())
@@ -52,7 +53,7 @@ pub fn routes(
         ))
         .merge(claude_signin::routes(herder::adapters::claude::signin::Signins::new(
             herder::adapters::claude::signin::Settings::from_env(),
-        )))
+        ), sso))
         .merge(connection_settings::routes(home.clone(), host.clone()))
         .merge(hooks::routes(home.clone(), host.clone()))
         .merge(jobs::routes(home.clone(), host.clone(), server.clone()))
