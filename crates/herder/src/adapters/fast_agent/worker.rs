@@ -1,6 +1,6 @@
 //! FastAgent as a coding worker: the shared durable runner starts one `go` per turn.
 use crate::adapters::claude::worker::{
-    Driver, Outcome, TASK, ended, now, prompt, record_process, serve_driver, supervise, uuid,
+    Driver, Outcome, TASK, ended, now, prompt, record_process, serve_driver, uuid,
 };
 use serde_json::{Value, json};
 use std::{
@@ -10,6 +10,8 @@ use std::{
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    thread,
+    time::Duration,
 };
 
 pub const HARNESS: &str = "fast-agent";
@@ -53,6 +55,42 @@ fn native_id(trace: &Value, previous: Option<&str>) -> Option<String> {
             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
         && previous.is_none_or(|old| old == id))
     .then(|| id.to_owned())
+}
+
+const MARKER_PREFIX: &str = "<!-- herder-fast-agent-turn:";
+
+fn marker(turn: &str) -> String {
+    format!("{MARKER_PREFIX}{turn} -->")
+}
+
+/// A session is ours only when Fast Agent persisted both our correlation marker
+/// and the workspace.  The marker is deliberately in the first 200 characters,
+/// Fast Agent's persisted metadata limit.
+fn session_candidate(meta: &Value, cwd: &str, marker: &str, previous: Option<&str>) -> Option<String> {
+    let id = meta["session_id"].as_str()?;
+    if id.is_empty()
+        || id.starts_with('-')
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        || previous.is_some_and(|old| old != id)
+        || meta["continuation"]["cwd"].as_str() != Some(cwd)
+        || !meta["metadata"]["last_user_prompt"].as_str().is_some_and(|prompt| prompt.contains(marker))
+    {
+        return None;
+    }
+    Some(id.to_owned())
+}
+
+fn find_session(home: &Path, cwd: &str, marker: &str) -> Option<String> {
+    let entries = fs::read_dir(home.join("sessions")).ok()?;
+    let mut found = None;
+    for entry in entries.flatten() {
+        let path = entry.path().join("session.json");
+        let Ok(meta) = load(&path) else { continue };
+        let Some(id) = session_candidate(&meta, cwd, marker, None) else { continue };
+        if found.is_some() { return None; }
+        found = Some(id);
+    }
+    found
 }
 
 fn failure(stderr: &str) -> Outcome {
@@ -188,6 +226,28 @@ fn load(path: &Path) -> io::Result<Value> {
     Ok(serde_json::from_reader(File::open(path)?)?)
 }
 
+fn supervise_and_discover(
+    child: &mut std::process::Child,
+    stop: &Path,
+    home: &Path,
+    cwd: &str,
+    marker: &str,
+    row: &mut Value,
+    dir: &Path,
+) -> io::Result<std::process::ExitStatus> {
+    while !stop.exists() && !crate::process::child_exited_without_reap(child.id())? {
+        if row["nativeId"].as_str().is_none()
+            && let Some(id) = find_session(home, cwd, marker)
+        {
+            row["nativeId"] = json!(id);
+            crate::adapters::claude::atomic(&dir.join("session"), row)?;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); }
+    child.wait()
+}
+
 fn execute(
     dir: &Path,
     row: &mut Value,
@@ -201,8 +261,14 @@ fn execute(
     let home = PathBuf::from(env::var_os("FAST_AGENT_HOME").unwrap());
     let cwd = row["info"]["cwd"].as_str().unwrap();
     let spec = row["info"]["model"].as_str().unwrap();
-    let previous = row["nativeId"].as_str();
+    let previous = row["nativeId"].as_str().map(str::to_owned);
     let text = prompt(row);
+    let correlation = marker(row["turn"].as_str().unwrap());
+    let text = if previous.is_none() {
+        format!("{correlation}\n{text}")
+    } else {
+        text.to_owned()
+    };
     // Non-JSON prompt files are templates with role and resource delimiters.
     let prompt = tempfile::Builder::new().suffix(".json").tempfile_in(dir)?;
     serde_json::to_writer(
@@ -230,7 +296,7 @@ fn execute(
         .arg(&trajectory)
         .arg("--prompt-file")
         .arg(prompt.path());
-    if let Some(id) = previous {
+    if let Some(id) = previous.as_deref() {
         cmd.args(["--resume", id]);
     }
     let mut child = cmd
@@ -240,13 +306,15 @@ fn execute(
         .stderr(stderr.try_clone()?)
         .spawn()?;
     record_process(dir, row, &mut child)?;
-    let status = supervise(&mut child, &stop)?;
+    let status = supervise_and_discover(
+        &mut child, &stop, &home, cwd, &correlation, row, dir,
+    )?;
     stdout.rewind()?;
     let mut answer = String::new();
     stdout.read_to_string(&mut answer)?;
     let trace = load(&trajectory).unwrap_or_default();
     let _ = fs::remove_file(trajectory);
-    let native = native_id(&trace, previous).and_then(|id| {
+    let native = native_id(&trace, previous.as_deref()).and_then(|id| {
         let session = load(&home.join("sessions").join(&id).join("session.json")).ok()?;
         (session["session_id"] == id).then_some((id, session))
     });
@@ -287,6 +355,21 @@ fn execute(
     } else {
         Outcome::Unknown
     })
+}
+
+#[test]
+fn session_proof_requires_our_marker_and_workspace() {
+    assert_eq!(marker("turn-1"), "<!-- herder-fast-agent-turn:turn-1 -->");
+    let good = json!({"session_id":"native-one","continuation":{"cwd":"/work"},
+        "metadata":{"last_user_prompt":"<!-- marker --> task"}});
+    assert_eq!(session_candidate(&good, "/work", "<!-- marker -->", None), Some("native-one".into()));
+    for (cwd, prompt) in [("/other", "<!-- marker --> task"), ("/work", "other task")] {
+        let mut candidate = good.clone();
+        candidate["continuation"]["cwd"] = json!(cwd);
+        candidate["metadata"]["last_user_prompt"] = json!(prompt);
+        assert!(session_candidate(&candidate, "/work", "<!-- marker -->", None).is_none());
+    }
+    assert!(session_candidate(&good, "/work", "<!-- marker -->", Some("native-two")).is_none());
 }
 
 #[test]

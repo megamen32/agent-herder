@@ -62,11 +62,16 @@ home=pathlib.Path(arg('--home'))
 assert pathlib.Path(arg('--workspace'))==home
 p=pathlib.Path(arg('--prompt-file'))
 assert p.stat().st_mode & 0o077 == 0
-msg=json.loads(p.read_text())['messages'][0]['content']['text']
+raw=json.loads(p.read_text())['messages'][0]['content']['text']
+msg=raw.split('\\n',1)[1] if raw.startswith('<!-- herder-fast-agent-turn:') else raw
 with open('calls','a') as f: print(msg[:8],file=f)
+def write_session(sid):
+ d=home/'sessions'/sid;d.mkdir(parents=True,exist_ok=True)
+ (d/'session.json').write_text(json.dumps(dict(session_id=sid,continuation=dict(cwd=str(home)),metadata=dict(last_user_prompt=raw))))
 if msg in ('firstcut','latercut'):
  assert ('--resume' in args)==(msg=='latercut')
  if msg=='latercut': assert arg('--resume')=='native-one'
+ if msg=='firstcut': write_session('native-one')
  for _ in range(500):
   if json.loads((p.parent/'session').read_text()).get('process'): break
   time.sleep(.01)
@@ -85,9 +90,11 @@ if msg in ('termcut','cutlimit'):
   if json.loads((p.parent/'session').read_text()).get('process'): break
   time.sleep(.01)
  os.kill(os.getpid(),signal.SIGTERM)
+ if '--resume' not in args: sys.exit(1)
 if msg in ('one','two'):
  assert '--resume' not in args
  sid='native-'+msg
+ write_session(sid)
  while not (home/'release').exists(): time.sleep(.01)
 else:
  sid=arg('--resume')
@@ -110,7 +117,8 @@ print('ok')
     let a = rpc("createSession", create.clone())["id"].clone();
     let b = rpc("createSession", create.clone())["id"].clone();
     assert_eq!(rpc("getSession", json!({"id":a}))["harness"], "fast-agent");
-    let cut = rpc("createSession", create)["id"].clone();
+    let cut = rpc("createSession", create.clone())["id"].clone();
+    let pre_session_cut = rpc("createSession", create)["id"].clone();
     let send = |id: &Value, msg: &str| json!({"id":id,"options":{"inputId":&msg[..msg.len().min(8)],"message":msg}});
     let receipt = rpc("sendMessage", send(&a, "one"));
     assert_eq!(receipt["ok"], true);
@@ -125,8 +133,9 @@ print('ok')
         (&a, "", "idle"),
         (&b, "", "idle"),
         (&b, "second", "idle"),
-        (&cut, "firstcut", "failed"),
+        (&cut, "firstcut", "idle"),
         (&a, "latercut", "idle"),
+        (&pre_session_cut, "termcut", "failed"),
         (&a, "termcut", "idle"),
         (&a, long.as_str(), "idle"),
         (&a, "limit", "failed"),
@@ -164,7 +173,11 @@ print('ok')
         }
         assert_eq!(row["status"], status, "{row}");
         if msg == "firstcut" {
-            assert!(row["failure"].as_str().unwrap().contains("native session"));
+            assert_eq!(row["nativeId"], "native-one");
+        }
+        if matches!(msg, "one" | "two") {
+            let expected = format!("native-{msg}");
+            assert_eq!(row["nativeId"].as_str(), Some(expected.as_str()));
         }
         if msg == "mismatch" {
             assert_ne!(rpc("sendMessage", send(id, msg))["admitted"], true);
@@ -186,7 +199,7 @@ print('ok')
         1
     );
     let calls = fs::read_to_string(root.join("calls")).unwrap();
-    for (prompt, count) in [("firstcut", 1), ("latercut", 1), ("termcut", 1), ("Your tur", 3)] {
+    for (prompt, count) in [("firstcut", 1), ("latercut", 1), ("termcut", 1), ("Your tur", 4)] {
         assert_eq!(
             calls.lines().filter(|line| *line == prompt).count(),
             count,

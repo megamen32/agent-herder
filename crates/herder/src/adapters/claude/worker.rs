@@ -64,7 +64,7 @@ fn valid_id(id: &str) -> bool {
 fn read(dir: &Path) -> io::Result<Value> {
     Ok(serde_json::from_reader(File::open(dir.join("session"))?)?)
 }
-fn atomic(path: &Path, value: &Value) -> io::Result<()> {
+pub(in crate::adapters) fn atomic(path: &Path, value: &Value) -> io::Result<()> {
     let tmp = path.with_extension(uuid()?);
     let mut file = File::create_new(&tmp)?;
     serde_json::to_writer(&mut file, value)?;
