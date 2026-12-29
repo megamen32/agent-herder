@@ -2,6 +2,32 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn two_projects_share_one_subscription_across_models() {
+    let f = Fixture::new_in(&std::env::temp_dir());
+    let dir = f.root.join("channels");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("worker-models.json"), json!({
+        "accountParallel":{"shared":1,"other":1},
+        "sizes":{"S":["A","C"],"M":[["B","C"]]},
+        "places":{"A":{"instance":"fake","model":"p/a"},"B":{"instance":"fake","model":"p/b"},
+                  "C":{"instance":"fake","model":"q/c"}}
+    }).to_string()).unwrap();
+    fs::write(dir.join("worker-limits.json"), json!({"limits":{
+        "p/a":{"accounts":{"shared":{}}},"p/b":{"accounts":{"shared":{}}},"q/c":{"accounts":{"other":{}}}
+    }}).to_string()).unwrap();
+    let (_server, mut owner, _) = start_opencode_fixture(&f);
+    let mut call = |name: &str, args| call_opencode_fixture(&mut owner.0, name, args);
+    for (topic, size) in [("alpha", "S"), ("beta", "M")] {
+        call("goal_set", json!({"me":"lead","topic":topic,"cwd":f.root,"id":"one","text":"do it","size":size,"state":"open"}));
+    }
+    let list = call("goal_list", json!({"start":100}));
+    let starts = list["start"].as_array().unwrap();
+    assert_eq!(starts.len(), 2, "{list}");
+    assert!(matches!(starts[0]["route"][0]["model"].as_str(), Some("p/a" | "p/b")), "{list}");
+    assert_eq!(starts[1]["route"][0]["model"], "q/c", "{list}");
+}
+
+#[test]
 fn starting_a_local_item_lists_its_project_once_and_survives_settings_errors() {
     let f = Fixture::new();
     let worktree = f.root.join("linked");
