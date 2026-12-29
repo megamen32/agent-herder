@@ -67,9 +67,9 @@ fn pending_ids(value:&Value)->Vec<String>{
     ids.sort();ids.dedup();ids
 }
 fn topic(id:&str)->String {
-    use std::hash::{Hash,Hasher};
-    let mut hasher=std::collections::hash_map::DefaultHasher::new();id.hash(&mut hasher);
-    URL_SAFE_NO_PAD.encode(hasher.finish().to_be_bytes())
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(id.as_bytes());
+    URL_SAFE_NO_PAD.encode(&digest[..16])
 }
 
 #[derive(Debug,PartialEq,Eq)]
@@ -372,6 +372,21 @@ pub fn routes(panel:Panel,sso:Option<Arc<crate::oauth::OAuthService>>,owner:Stri
         .route("/api/human-questions/push/trial",post(trial))
         .route("/api/human-questions/push/subscriptions",post(subscribe).delete(unsubscribe)).with_state(push);
     match sso{Some(oauth)=>routes.route_layer(middleware::from_fn_with_state(oauth,human_question_owner)),None=>routes}
+}
+
+#[cfg(test)]
+mod stable_topic_tests {
+    use super::topic;
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn topic_is_stable_for_the_same_id_across_restarts() {
+        let id = "codex:question-42";
+        let expected = URL_SAFE_NO_PAD.encode(&Sha256::digest(id.as_bytes())[..16]);
+        assert_eq!(topic(id), expected);
+        assert_eq!(topic(id), topic(id));
+    }
 }
 
 #[cfg(test)]
