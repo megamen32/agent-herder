@@ -123,7 +123,7 @@ impl Sessions {
             retired_releases: Vec::new(),
             retired_release_failed: false,
             accepted: Default::default(),
-            text_runs: Default::default(),
+            text_runs: text_runs::restore(config),
         })
     }
 

@@ -465,8 +465,7 @@ function App() {
   const [stopSending, setStopSending] = React.useState(false);
   const [stopError, setStopError] = React.useState<string>();
   const creation = useCreateSession(api);
-  const {showCreateSession, setShowCreateSession, createHarness, setCreateCwd, setCreateSessionError, setCreateServiceTier,
-    loadCreateAdapters, loadCreateModels, loadCwdSuggestions} = creation;
+  const {showCreateSession, setShowCreateSession} = creation;
   // чип модели в композере: список моделей харнесса и результат смены
   const [harnessAdapters, setHarnessAdapters] = React.useState<CabinetAdapter[]>([]);
   const [modelMenuOpen, setModelMenuOpen] = React.useState(false);
@@ -851,13 +850,9 @@ function App() {
   React.useEffect(() => { if (automationSettings) void loadRuntimeModels(); }, [automationSettings, loadRuntimeModels]);
   const toggleGlobalContinuation = () => automation.toggleGlobalContinuation(activeSession && AUTOCONTINUE_HARNESSES.has(activeSession.harness) ? refreshSessionAutostart : undefined);
   const openCreateSession = () => {
-    if(selectedCreationHostId && selectedCreationHostId !== directory.localHostId){setFleetCreationMode(true);setShowFleet(true);setAutomationSettings(undefined);return;}
-    const cwd = listSettings.cwd || activeSession?.cwd || "/home/roomhacker";
-    setCreateCwd(cwd);
-    setCreateSessionError(undefined);
+    void creation.prepare(directory.rows, selectedCreationHostId, listSettings.cwd);
     setShowJobs(false);
     setWorkSection(undefined);
-    setCreateServiceTier("normal");
     setShowStatistics(false);
     setShowQuota(false);
     setAutomationSettings(undefined);
@@ -865,14 +860,11 @@ function App() {
     setShowFleet(false);
     setRemoteSelection(undefined);
     setShowCreateSession(true);
-    void loadCreateAdapters();
-    void loadCreateModels(createHarness);
-    void loadCwdSuggestions(cwd.endsWith("/") ? cwd : `${cwd}/`);
   };
-  const createNewSession = () => creation.createNewSession((harness, sessionId) => {
+  const createNewSession = () => creation.createNewSession((harness, sessionId, hostId) => {
     setListSettings((current) => ({ ...current, harness, cwd: "", sort: current.sort, showAll: true }));
     const key = `${harness}:${sessionId}`;
-    selectSession(key);
+    selectSession(key, hostId);
     setMobileView("chat");
     // The active-key effect loads this exact chat while the list refreshes.
     // A slow unrelated adapter must not leave the user in the old chat.
