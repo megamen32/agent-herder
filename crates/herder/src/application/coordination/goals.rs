@@ -92,7 +92,9 @@ struct ListArgs {
     /// The hand-out asks which member of a place of the mail is free.
     hand: Option<HandArgs>,
     /// The hand-out asks what an item given to a member says now.
-    watch: Option<WatchArgs>,
+    watch: Option<WatchArgs>,    /// The page «Сколько стоили дела» asks what each model did with the items.
+    #[serde(default)]
+    results: bool,
 }
 
 #[cfg(unix)]
@@ -432,6 +434,10 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 None => store.topics().map_err(io)?,
             };
             let key = |id: &str| id.trim().to_lowercase();
+            if args.results {
+                let jobs = jobs.ok_or("coordination_unavailable")?;
+                return Ok(json!({"results": super::model_results_read::read(store, jobs)}));
+            }
             if let Some(hand) = args.hand {
                 let mut channels = Vec::new();
                 for topic in store.topics().map_err(io)? {

@@ -443,6 +443,9 @@ pub(super) struct GoalList {
     /// For the hand-out: what an item given to a member says now.
     /// {topic, id, member, givenMs, letterTopic, letterSeq?, takeMs?, quietMs?}
     watch: Option<serde_json::Value>,
+    /// What each model did with the items of the hand-out, per size: the
+    /// table of the page «Сколько стоили дела».
+    results: Option<bool>,
 }
 
 pub(super) fn coordination_schema(name: &str) -> Option<serde_json::Value> {

@@ -1,0 +1,137 @@
+//! Brings `model_results` its inputs: the asks of the hand-out from the live
+//! workflow runs and, bit by bit from a saved offset, from the file of finished
+//! runs; the sizes from the item events; the prices from the reader of
+//! «Сколько стоили дела».
+
+use super::channel::Size;
+use super::channel_store::ChannelStore;
+use super::model_results::{Dispatch, Sized, attempts, dispatches, session_costs, table};
+use crate::application::automation_jobs::{JobRecord, JobRegistry};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{BufRead, BufReader, Seek, SeekFrom},
+    path::Path,
+};
+
+/// One request reads at most this much of the file of finished runs; the next goes on.
+const MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Cursor {
+    offset: u64,
+    runs: BTreeMap<String, Vec<Dispatch>>,
+}
+
+fn asks_of(job: &JobRecord) -> Vec<Dispatch> {
+    if job.kind != "workflow" {
+        return Vec::new();
+    }
+    let ended = job.state.terminal();
+    let has = |v: &&Value| v["dispatch"].is_object();
+    let saved = if ended { job.metadata.as_ref().filter(has).or(job.result.as_ref().filter(has)) } else { job.result.as_ref().filter(has) };
+    saved.map(|saved| dispatches(&job.id, saved, ended)).unwrap_or_default()
+}
+
+/// New complete lines of the history from the saved offset; false when more is left.
+fn read_history(path: &Path, cursor: &mut Cursor) -> std::io::Result<bool> {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    let size = file.metadata()?.len();
+    if size < cursor.offset {
+        *cursor = Cursor::default();
+    }
+    file.seek(SeekFrom::Start(cursor.offset))?;
+    let mut reader = BufReader::with_capacity(1 << 16, file);
+    let (mut line, mut read) = (Vec::new(), 0u64);
+    while read < MAX_BYTES {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line)? as u64;
+        if line.last() != Some(&b'\n') {
+            return Ok(true);
+        }
+        // The last line of a job wins; lines without an ask of the hand-out are skipped unparsed.
+        if line.windows(13).any(|w| w == b"hand_out_item")
+            && let Ok(job) = serde_json::from_slice::<JobRecord>(&line)
+        {
+            let asks = asks_of(&job);
+            if asks.is_empty() {
+                cursor.runs.remove(&job.id);
+            } else {
+                cursor.runs.insert(job.id, asks);
+            }
+        }
+        cursor.offset += n;
+        read += n;
+    }
+    Ok(cursor.offset >= size)
+}
+
+#[derive(Deserialize)]
+struct Event {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    id: Option<String>,
+    at: Option<String>,
+    size: Option<Size>,
+}
+
+fn sizes_of(store: &ChannelStore, topic: &str, items: &BTreeSet<String>) -> Vec<Sized> {
+    let Some(path) = store.topic_path(topic) else { return Vec::new() };
+    let Ok(file) = fs::File::open(path) else { return Vec::new() };
+    let mut out = Vec::new();
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        if !line.contains("\"size\"") {
+            continue;
+        }
+        let Ok(Event { kind: Some(kind), id: Some(id), at: Some(at), size: Some(size) }) = serde_json::from_str(&line) else { continue };
+        let id = id.trim().to_lowercase();
+        let Ok(at) = chrono::DateTime::parse_from_rfc3339(&at) else { continue };
+        if kind == "task" && items.contains(&id) {
+            out.push(Sized { topic: topic.into(), item: id, at_ms: at.timestamp_millis().max(0) as u64, size });
+        }
+    }
+    out
+}
+
+/// The table of results per model, with what could not be read.
+pub fn read(store: &ChannelStore, jobs: &JobRegistry) -> Value {
+    let mut issues = Vec::new();
+    let file = store.root().join("model-results.json");
+    let lock = fs::OpenOptions::new().create(true).append(true).open(store.root().join("model-results.lock"));
+    let locked = lock.as_ref().is_ok_and(|lock| lock.try_lock().is_ok());
+    let mut cursor: Cursor = fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    if locked {
+        match read_history(&jobs.history_path(), &mut cursor) {
+            Ok(true) => {}
+            Ok(false) => issues.push("Прочитаны не все завершённые запуски, «Обновить» читает дальше."),
+            Err(_) => issues.push("Завершённые запуски не прочитались."),
+        }
+        crate::adapters::worker_usage::save(&file, &json!(cursor));
+    }
+    let mut runs = cursor.runs;
+    match jobs.live() {
+        Ok(live) => runs.extend(live.iter().map(|job| (job.id.clone(), asks_of(job)))),
+        Err(_) => issues.push("Идущие запуски не прочитались."),
+    }
+    let mut asks: Vec<Dispatch> = runs.into_values().flatten().collect();
+    let mut items = BTreeMap::<String, BTreeSet<String>>::new();
+    for ask in &mut asks {
+        ask.item = ask.item.trim().to_lowercase();
+        items.entry(ask.topic.clone()).or_default().insert(ask.item.clone());
+    }
+    let sizes: Vec<Sized> = items.iter().flat_map(|(topic, ids)| sizes_of(store, topic, ids)).collect();
+    let rows = attempts(&asks, &sizes);
+    let sessions: Vec<String> = rows.iter().flat_map(|r| r.sessions.iter().cloned()).collect::<BTreeSet<_>>().into_iter().collect();
+    let report = if sessions.is_empty() { json!({}) } else { crate::adapters::worker_usage::jobs::for_sessions(store, &sessions) };
+    if report["error"].is_string() {
+        issues.push("Цены сейчас не прочитались, попробуйте «Обновить».");
+    }
+    json!({"cells": table(&rows, &session_costs(&report)).cells, "issues": issues})
+}
