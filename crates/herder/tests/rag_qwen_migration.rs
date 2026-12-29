@@ -244,14 +244,17 @@ impl Fixture {
     fn cli(&self) -> Command {
         self.cli_for(&self.profile, &self.harness, NATIVE)
     }
-    fn mark_hidden(&self) {
+    fn revoke_registration_proof(&self) {
         let opened = scoped_profile::open_owner(&self.profile).unwrap();
         let (_guard, mut writer) = opened.authority.lock_bounded(Duration::from_secs(1)).unwrap();
-        writer.connection_mut().execute(
-            "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at) VALUES (?1,?2,?3,1,'fixture')",
-            rusqlite::params![json!(["registry-archive-v1", PRINCIPAL]).to_string(),
-                self.session_ref.as_ref().unwrap(), json!({"archived":true,"reason":"operator"}).to_string()],
+        // In the disposable test authority, remove precisely the durable
+        // registration receipt. The native session and binding remain, but
+        // the canonical word-search membership proof is now absent.
+        let removed = writer.connection_mut().execute(
+            "DELETE FROM intents WHERE principal=?1 AND payload_hash LIKE 'register-v1:%' AND json_extract(native_receipt,'$.session_ref')=?2",
+            rusqlite::params![PRINCIPAL, self.session_ref.as_ref().unwrap()],
         ).unwrap();
+        assert_eq!(removed, 1);
     }
 }
 /// Isolated fixture process exercises the exact shared parser and bounded index,
@@ -317,13 +320,15 @@ fn assert_failure(output: Output, reason: &str) {
     );
 }
 #[test]
-fn unregistered_hidden_or_wrong_profile_denied_before_source_body() {
+fn unregistered_revoked_or_wrong_profile_denied_before_source_body() {
+    // Owner-local unregistered history may be eligible for dated word
+    // search; it does not grant the registered-only semantic source permit.
     let f = Fixture::with_registration("codex", false);
     fs::write(&f.source, b"not a transcript").unwrap();
     assert_failure(f.cli().output().unwrap(), "RAG scope denied");
 
     let f = Fixture::new("codex");
-    f.mark_hidden();
+    f.revoke_registration_proof();
     fs::write(&f.source, b"not a transcript").unwrap();
     assert_failure(f.cli().output().unwrap(), "RAG scope denied");
 
