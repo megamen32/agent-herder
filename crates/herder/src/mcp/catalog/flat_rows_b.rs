@@ -68,7 +68,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "wait_register",
         tool: "wait",
         action: Some("register"),
-        description: "Register a durable wake for a session and end the turn.",
+        description: "Register a durable wake: session dependencies await the running turn or, if idle, the next turn (explicit turn bindings join that turn); end your turn.",
         read_only: false,
     },
     Flat {

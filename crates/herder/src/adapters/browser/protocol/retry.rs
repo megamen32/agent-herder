@@ -48,6 +48,7 @@ impl Runner {
                         result = Box::pin(self.dispatch_once(method, params)).await;
                         if let Some(reader) = self.sessions.take() {
                             reader.close().await;
+                            self.resume_kept();
                         }
                     }
                     Ok(None) => (),
