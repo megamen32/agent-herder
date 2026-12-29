@@ -19,7 +19,7 @@ const MAX_DOUBLINGS: u32 = 4;
 const TRIES: u32 = 3;
 const BUDGET: Duration = Duration::from_secs(12);
 
-const SCRIPT: &str = r#"async ({id, scope, archived}) => {
+const SCRIPT: &str = r#"async ({id, scope, archived}, loadAgain) => {
     if (location.origin !== 'https://chatgpt.com') return {state:'refused', status:0};
     const options = {credentials:'same-origin', redirect:'error', cache:'no-store', signal:AbortSignal.timeout(8000)};
     const refused = r => r.status === 429 ? {state:'limited', status:429} : {state:'refused', status:r.status};
@@ -37,7 +37,7 @@ const SCRIPT: &str = r#"async ({id, scope, archived}) => {
     if (response.status === 404) return {state:'done', status:404};
     if (!response.ok) return refused(response);
     // A page that was loaded while the chat was archived has no message box.
-    if (!archived && location.pathname === '/c/' + id && !document.querySelector('#prompt-textarea')) setTimeout(() => location.reload(), 50);
+    if (!archived) loadAgain(id);
     return {state:'done', status:response.status};
 }"#;
 
@@ -152,7 +152,7 @@ fn now_ms() -> u64 { chrono::Utc::now().timestamp_millis().max(0) as u64 }
 /// Asks the site on the tab the runner has, else on any tab of ours; no tab is opened for it.
 async fn ask(config: &Config, sessions: Option<&mut Sessions>, chat: &str, archive: bool) -> Answer {
     let args = json!({"id":chat,"scope":config.scope,"archived":archive});
-    let script = format!("/* herder.chatgpt.archive */\n({SCRIPT})({args})");
+    let script = format!("/* herder.chatgpt.archive */\n({SCRIPT})({args}, {})", crate::adapters::chatgpt::reload::boxless_reload_js());
     let work = async {
         if let Some(sessions) = sessions { return sessions.anchor.connection().evaluate(&script).await.unwrap_or(Value::Null); }
         let page = match super::completed::attach_showing(config, chat).await { Some(page) => Ok(page), None => tab_open::existing_anchor(config).await };
