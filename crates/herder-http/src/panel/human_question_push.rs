@@ -16,6 +16,7 @@ const HISTORY_SECONDS: i64 = 30*24*60*60;
 
 mod message;
 mod decide;
+mod relay;
 use message::{push_message,valid_question};
 use decide::{Decision,Memory,Read,decide,silent};
 /// Safety net above the per-source limit inside the snapshot.
@@ -78,7 +79,8 @@ fn topic(id:&str)->String {
 
 #[derive(Debug,PartialEq,Eq)]
 enum Save { Saved, Limit, ForeignEndpoint }
-struct Store(Connection);
+/// The bool is on when subscriptions are passed on to Notice Place.
+struct Store(Connection,bool);
 impl Store {
     fn new(db:Connection)->rusqlite::Result<Self>{
         db.execute_batch("PRAGMA foreign_keys=ON;
@@ -96,9 +98,21 @@ impl Store {
           CREATE TABLE IF NOT EXISTS question_push_seen(owner TEXT NOT NULL,question_id TEXT NOT NULL,first_seen INTEGER NOT NULL,PRIMARY KEY(owner,question_id));
           CREATE TABLE IF NOT EXISTS question_push_baseline(owner TEXT NOT NULL,source TEXT NOT NULL,taken INTEGER NOT NULL,PRIMARY KEY(owner,source));
           CREATE TABLE IF NOT EXISTS question_push_failing(owner TEXT NOT NULL,source TEXT NOT NULL,since INTEGER NOT NULL,PRIMARY KEY(owner,source));")?;
-        Ok(Self(db))
+        db.execute_batch(relay::SCHEMA)?;
+        Ok(Self(db,false))
+    }
+    fn relaying(self,on:bool)->Self{Self(self.0,on)}
+    /// Pass on every current device, as at start or when the setting appears.
+    fn relay_all(&self,owner:&str,key_id:&str)->rusqlite::Result<()>{
+        if !self.1{return Ok(());}
+        let tx=self.0.unchecked_transaction()?;
+        for sub in self.subscriptions(owner,key_id)?{
+            relay::enqueue(&tx,&sub.endpoint,"POST",&relay::post_body(&sub.name,&sub.endpoint,None,&sub.keys.p256dh,&sub.keys.auth))?;
+        }
+        tx.commit()
     }
     fn save(&mut self,owner:&str,key_id:&str,sub:&Subscription,time:i64)->rusqlite::Result<Save>{
+        let relaying=self.1;
         let tx=self.0.transaction()?;
         let foreign:i64=tx.query_row("SELECT COUNT(*) FROM question_push_subscriptions WHERE endpoint=?1 AND owner!=?2",params![sub.endpoint,owner],|r|r.get(0))?;
         if foreign!=0{return Ok(Save::ForeignEndpoint);}
@@ -113,10 +127,16 @@ impl Store {
         tx.execute("INSERT OR REPLACE INTO question_push_names VALUES(?1,?2)",params![sub.endpoint,sub.name])?;
         // A device only hears questions first seen after it subscribed.
         tx.execute("INSERT OR IGNORE INTO question_push_since VALUES(?1,?2)",params![sub.endpoint,time])?;
+        if relaying{
+            relay::enqueue(&tx,&sub.endpoint,"POST",&relay::post_body(&sub.name,&sub.endpoint,sub.expiration_time,&sub.keys.p256dh,&sub.keys.auth))?;
+        }
         tx.commit()?;Ok(Save::Saved)
     }
     fn remove(&self,owner:&str,endpoint:&str)->rusqlite::Result<()>{
-        self.0.execute("DELETE FROM question_push_subscriptions WHERE owner=?1 AND endpoint=?2",params![owner,endpoint])?;Ok(())
+        let tx=self.0.unchecked_transaction()?;
+        let removed=tx.execute("DELETE FROM question_push_subscriptions WHERE owner=?1 AND endpoint=?2",params![owner,endpoint])?;
+        if removed>0 && self.1{relay::enqueue(&tx,endpoint,"DELETE",&relay::delete_body(endpoint))?;}
+        tx.commit()
     }
     fn subscriptions(&self,owner:&str,key_id:&str)->rusqlite::Result<Vec<Subscription>>{
         let mut stmt=self.0.prepare("SELECT endpoint,p256dh,auth,coalesce(nullif(name,''),'Браузер') FROM question_push_subscriptions LEFT JOIN question_push_names USING(endpoint) WHERE owner=?1 AND key_id=?2 ORDER BY endpoint LIMIT ?3")?;
@@ -281,7 +301,7 @@ fn private_file(path:&Path)->bool{
 fn private_file(_: &Path)->bool{false}
 
 impl Push {
-    fn open(owner:String,dir:PathBuf,subject:String)->Option<Self>{
+    fn open(owner:String,dir:PathBuf,subject:String,relaying:bool)->Option<Self>{
         if owner.is_empty() || !protected(&dir){return None;}
         let key=load_or_create_key(&dir)?;
         let public_key=URL_SAFE_NO_PAD.encode(key.public_key().public_key().to_bytes_uncompressed());
@@ -295,7 +315,9 @@ impl Push {
         }
         if !private_file(&database){return None;}
         let db=Connection::open(database).ok()?;
-        let store=Store::new(db).ok()?;
+        let store=Store::new(db).ok()?.relaying(relaying);
+        // Nothing is lost if this fails: the next start passes them on again.
+        let _=store.relay_all(&owner,&public_key);
         let http=reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy()
             .connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(8)).build().ok()?;
         Some(Self{owner,key,public_key,subject,store:Mutex::new(store),http})
@@ -332,6 +354,14 @@ impl Push {
             return response.status().is_success();
         }
         false
+    }
+    /// Pass due subscription changes on to Notice Place, one at a time.
+    async fn relay(&self,http:&reqwest::Client,target:&relay::Target){
+        let Some(jobs)=self.store.lock().ok().and_then(|store|relay::due(&store.0,now()).ok())else{return;};
+        for job in jobs{
+            let ok=relay::send(http,target,&job).await;
+            if let Ok(store)=self.store.lock(){let _=relay::record(&store.0,&job,ok,now());}
+        }
     }
     async fn tick(&self,panel:&Panel){
         let Some(subs)=self.store.lock().ok().and_then(|store|store.subscriptions(&self.owner,&self.public_key).ok())else{return;};
@@ -412,12 +442,20 @@ async fn unsubscribe(State(push):State<PushState>,Json(value):Json<Remove>)->Res
 /// Attach inside the existing protected cabinet router. OAuth also uses the
 /// exact owner SSO gate, never the delegated read-only observer exception.
 pub fn routes(panel:Panel,sso:Option<Arc<crate::oauth::OAuthService>>,owner:String)->Router{
-    let push=configured().and_then(|(dir,subject)|Push::open(owner,dir,subject)).map(Arc::new);
+    let notice_place=relay::configured();
+    let push=configured().and_then(|(dir,subject)|Push::open(owner,dir,subject,notice_place.is_some())).map(Arc::new);
     if let Some(worker)=push.clone(){
         tokio::spawn(async move{
             let mut tick=tokio::time::interval(Duration::from_secs(20));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop{tick.tick().await;worker.tick(&panel).await;}
+        });
+    }
+    if let (Some(worker),Some(target),Some(http))=(push.clone(),notice_place,relay::client()){
+        tokio::spawn(async move{
+            let mut tick=tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop{tick.tick().await;worker.relay(&http,&target).await;}
         });
     }
     let routes=Router::new().route("/api/human-questions/push",get(config))
