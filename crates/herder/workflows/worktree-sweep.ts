@@ -26,7 +26,7 @@ type Kept = { [path: string]: { until: number; why: string } };
 export function decide(row: Row): Verdict {
   const keep = (why: string): Verdict => ({ act: "keep", why });
   if (row.locked) return keep("locked");
-  if (row.error) return keep("git cannot read it");
+  if (row.error) return keep(`cannot be read: ${row.error.slice(0, 120)}`);
   if (row.used) return keep("in use");
   if (row.quietH < quietDays * 24) return keep("still in work");
   if (row.inner) return keep("another repository inside");
@@ -233,9 +233,11 @@ def look(row, all_paths, said):
             if os.path.isdir(row["entry"] + "/modules"):
                 row["submodules"] = git(path, "submodule", "foreach", "--quiet", "--recursive",
                     'test -z "$(git status --porcelain)$(git rev-list -n1 HEAD --not --remotes)" || echo "$sm_path"').strip()[:200]
+        if len(row["extras"]) > 200:  # the answer of a process is cut at 64 KiB, and one folder must not stop all
+            raise RuntimeError("more than 200 files that git ignores")
         row["quietH"] = int((time.time() - last) / 3600)
     except Exception as error:
-        row["error"], row["quietH"] = str(error)[:200], row.get("quietH", 0)
+        row["error"], row["quietH"], row["extras"] = str(error)[:200], row.get("quietH", 0), []
     return row
 
 def repositories():

@@ -24,7 +24,7 @@ test.each([
   ["a clone inside", { inner: "/h/w/x" }, "keep", "another repository inside"],
   ["a submodule with own work", { submodules: "lib" }, "keep", "unsaved work in a submodule"],
   ["too much outside git", { changed: 1, extraBytes: 1e9 }, "keep", "large files outside git"],
-  ["unreadable", { error: "x" }, "keep", "git cannot read it"],
+  ["unreadable", { error: "x" }, "keep", "cannot be read: x"],
 ] as [string, Partial<Row>, string, string][])("%s", (_, over, act, why) => expect(decide({ ...row, ...over })).toEqual({ act, why }));
 
 test("a kept one is looked at again later", () => {
