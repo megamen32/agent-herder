@@ -1,6 +1,6 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { NAVIGATION_GROUPS, createApi, readAgainAfter, PHONE_NAVIGATION, SECTIONS, phoneMenuSections, pageFromSearch, readProblem, screensOf, sectionHref, sectionOfPage, type HerderPage, type SectionId } from "../src/web-ui/codex-navigation.js";
+import { NAVIGATION_GROUPS, createApi, readAgainAfter, PHONE_NAVIGATION, SECTIONS, phoneMenuSections, pageFromLocation, pageFromSearch, pagePath, readProblem, screensOf, sectionHref, sectionOfPage, type HerderPage, type SectionId } from "../src/web-ui/codex-navigation.js";
 
 const root = new URL("../src/web-ui/", import.meta.url);
 const sheets = readdirSync(root, { recursive: true }).map(String).filter(file => file.endsWith(".css"))
@@ -19,7 +19,8 @@ describe("меню сайта", () => {
     const cases: [string, SectionId][] = [["chat", "chat"], ["quota", "quota"], ["logs", "logs"], ["hooks", "settings"], ["harnesses", "settings"], ["autopilot", "chat"]];
     for (const [page, section] of cases) expect(sectionOfPage(page)).toBe(section);
     expect(sectionHref("chat")).toBe("/");
-    expect(sectionHref("machines", "/ui/")).toBe("/ui/?page=machines");
+    expect(sectionHref("machines", "/ui/")).toBe("/machines");
+    expect(pagePath("quota")).toBe("/limits");
   });
   it("разбирает адреса всех экранов, включая ссылку на вопрос", () => {
     for (const page of [...Object.keys(SECTIONS), "harnesses", "hooks", "autopilot", "autocontinue", "launch-policy"] as HerderPage[])
@@ -27,6 +28,9 @@ describe("меню сайта", () => {
     expect(pageFromSearch("?page=questions&question=codex%3Afixture")).toBe("questions");
     expect(pageFromSearch("?page=unknown")).toBe("chat");
     expect(pageFromSearch("")).toBe("chat");
+    expect(pageFromLocation("/statistics", "")).toBe("statistics");
+    expect(pageFromLocation("/limits", "")).toBe("quota");
+    expect(pageFromLocation("/", "?page=questions&question=fixture")).toBe("questions");
   });
   it("открывает ровно один экран на каждом адресе, а в чатах ни одного", () => {
     const opened = (page: HerderPage) => Object.values(screensOf(page)).filter(Boolean).length;

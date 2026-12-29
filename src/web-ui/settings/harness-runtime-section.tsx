@@ -18,7 +18,7 @@ import React from "react";
  * requests on the next tick of its poller, and a silenced harness answers the
  * next run of its plugin with an empty decision. No restart, no redeploy.
  *
- * Each harness has a page of its own — ?page=harnesses&h=<id> — with its
+ * Each harness has a page of its own — /harnesses?h=<id> — with its
  * switches, its durable inventory and the exact requests it makes in each
  * state. The link opens anywhere: the address bar always names the page.
  */
@@ -142,19 +142,19 @@ function useHarnessRuntimeView() {
   return { view, busy, error, notice, reload, apply };
 }
 
-/** The harness page link: ?page=harnesses&h=<id>. */
+/** The harness page link: /harnesses?h=<id>. */
 export function harnessPageHref(harnessId: string): string {
   const url = new URL(window.location.href);
-  url.searchParams.set("page", "harnesses");
+  url.pathname = "/harnesses";
   url.searchParams.set("h", harnessId);
   url.hash = "";
   return `${url.pathname}${url.search}`;
 }
 
-/** The hub link: ?page=harnesses. */
+/** The hub link: /harnesses. */
 export function harnessHubHref(): string {
   const url = new URL(window.location.href);
-  url.searchParams.set("page", "harnesses");
+  url.pathname = "/harnesses";
   url.searchParams.delete("h");
   url.hash = "";
   return `${url.pathname}${url.search}`;
@@ -178,7 +178,7 @@ export function useHarnessFocus(): [string | null, (next: string | null) => void
   }, []);
   const open = React.useCallback((next: string | null) => {
     const url = new URL(window.location.href);
-    url.searchParams.set("page", "harnesses");
+    url.pathname = "/harnesses";
     if (next) url.searchParams.set("h", next);
     else url.searchParams.delete("h");
     url.hash = "";
@@ -583,7 +583,7 @@ function HarnessDetail({ harnessId, open }: { harnessId: string; open: (next: st
         <p className="herder-settings-hint">
           Переключатели конкретной сессии — панель сессии справа (АВТОПИЛОТ и
           АВТОПРОДОЛЖЕНИЕ). Общие настройки:{" "}
-          <a href="?page=autopilot">Автопилот</a> · <a href="?page=autocontinue">Автопродолжение</a>.
+          <a href="/autopilot">Автопилот</a> · <a href="/autocontinue">Автопродолжение</a>.
         </p>
       </section>
     </div>

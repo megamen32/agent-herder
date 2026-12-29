@@ -26,7 +26,7 @@ import "./codex-theme.css";
 import "./interface-polish.css";
 import "./projects-screen.css";
 import { HumanQuestionInbox } from "./human-question-inbox.js";
-import { CodexNavigation, createApi, PageFrame, SECTIONS, phoneMenuSections, pageFromSearch, readProblem, screensOf, sectionOfPage, type HerderPage } from "./codex-navigation.js";
+import { CodexNavigation, createApi, PageFrame, SECTIONS, phoneMenuSections, pageFromLocation, pageFromSearch, pagePath, readProblem, screensOf, sectionOfPage, type HerderPage } from "./codex-navigation.js";
 import { LogsConsole } from "./logs-console.js";
 import "./chat-empty.css";
 import {useFleetDirectory} from './fleet/use-directory.js';
@@ -75,7 +75,7 @@ const keyOf = sessionKey;
 // deep link: #/session/<harness>:<id> — восстанавливает выбор сессии из URL
 const readSessionFromHash = () => sessionTurnLinkFromHash(window.location.hash)?.sessionKey;
 const GROUP_THINKING_TOOLS_STORAGE_KEY = "agent-herder.group-thinking-tools";
-const readPage = (): HerderPage => pageFromSearch(window.location.search);
+const readPage = (): HerderPage => pageFromLocation(window.location.pathname, window.location.search);
 /** Разделы про общую работу: одновременно открыт один. */
 type WorkSection = ReturnType<typeof screensOf>["work"];
 const readTurnFromHash = (): string | undefined => sessionTurnLinkFromHash(window.location.hash)?.turnId;
@@ -885,11 +885,21 @@ function App() {
     if (pageRef.current === page) return;
     pageRef.current = page;
     const url = new URL(window.location.href);
-    if (page === "chat") url.searchParams.delete("page"); else url.searchParams.set("page", page);
+    url.pathname = pagePath(page);
+    url.searchParams.delete("page");
     if (page !== "questions") url.searchParams.delete("question");
     if (page !== "search") for (const key of ["q","harness","from","to","project"]) url.searchParams.delete(key);
     history.pushState(null, "", url);
   }, [page]);
+  React.useEffect(() => {
+    if (window.location.pathname !== "/") return;
+    const legacy = new URL(window.location.href);
+    const oldPage = legacy.searchParams.get("page");
+    if (!oldPage || pageFromSearch(legacy.search) === "chat") return;
+    legacy.pathname = pagePath(pageFromSearch(legacy.search));
+    legacy.searchParams.delete("page");
+    history.replaceState(null, "", legacy);
+  }, []);
   React.useEffect(() => {
     const followPage = () => {
       const next = readPage(); pageRef.current = next; goToRef.current(next);
@@ -1374,7 +1384,7 @@ function App() {
     ? (sessionAutostart?.enabled ?? false)
     : Boolean(runtimeSettingsDraft?.enabled);
 
-  const pageLink = (page: HerderPage): string => page === "chat" ? window.location.pathname : `${window.location.pathname}?page=${page}`;
+  const pageLink = (page: HerderPage): string => pagePath(page);
   // Один список настроек на весь экран: и меню чата, и шестерёнка в шапке
   // открывают один и тот же набор настроек.
   const menuLink = (page: HerderPage, label: string, note?: string) => <a className="quiet-button" key={page} href={pageLink(page)}

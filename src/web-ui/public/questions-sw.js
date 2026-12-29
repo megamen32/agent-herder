@@ -16,7 +16,7 @@ self.addEventListener('push', event => {
 self.addEventListener('notificationclick', event => {
   event.notification.close();
   const url = new URL('/', self.location.origin);
-  url.searchParams.set('page', 'questions');
+  url.pathname = '/questions';
   const id = questionId(event.notification.data?.id);
   if (id) url.searchParams.set('question', id);
   event.waitUntil((async () => {

@@ -2,7 +2,7 @@
   "id": "/",
   "name": "Agent Herder",
   "short_name": "Herder",
-  "start_url": "/?page=questions",
+  "start_url": "/questions",
   "scope": "/",
   "display": "standalone",
   "background_color": "#111827",
