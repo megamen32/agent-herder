@@ -1,5 +1,5 @@
-// Панель «Линза квоты»: окна Codex, расход по моделям и ключам, история основного окна.
-// Включается на сервере; когда панель выключена, ручки отдают enabled:false.
+// Страница «Лимиты»: все подписки с отметкой прошедшего времени, расход по моделям и ключам.
+// Линза расхода включается на сервере; когда она выключена, её ручки отдают enabled:false.
 import React from "react";
 export type ActivitySource={harness:'codex'|'opencode'|'zcode';state:'ready'|'unavailable'|'partial'|'pending';reason?:string};
 export type ActivityProgress={processed:number;total:number;harness:'codex'|'opencode'|'zcode'};
@@ -36,34 +36,11 @@ export type AgentActivityStatistics = ActivityNumbers & {
 type Summary = { model: string; provider: string; calls: number; tokens: number; keys: number; errors: number };
 type KeySummary = { key: string; calls: number; tokens: number };
 type Row = { timestamp: string; provider: string; model: string; api_key_name: string | null; status: number; tokens: number; request_type: string; path: string };
-type CodexCard = { primary_used?: number; secondary_used?: number; primary_window_seconds?: number; secondary_window_seconds?: number; limit_reached?: boolean; plan?: string; email?: string; primary_reset_s?: number; secondary_reset_s?: number; error?: string };
-export type QuotaSubscription = { name: string; plan?: string; windows: Array<{ name: string; remaining: number; resetAt?: number }> };
-export function subscriptionWindows(rows: QuotaSubscription[]): QuotaSubscription[] {
-  return rows.filter(row => row.windows.length > 0);
-}
-export function codexWindowLabel(seconds?: number): string {
-  return seconds != null && seconds >= 24 * 60 * 60 ? "На этой неделе" : "В коротком окне";
-}
 export function summarizeCostIssues(issues: string[]): { repeated: number; other: string[] } {
   const repeated = issues.filter(issue => issue.startsWith("Codex rollout missing")).length;
   return { repeated, other: issues.filter(issue => !issue.startsWith("Codex rollout missing")) };
 }
-type TimelinePoint = { ts: number; quota?: { primary?: number; secondary?: number; limit_reached?: boolean; reset_s?: number }; deltas?: { key: string; model: string; calls: number; tokens: number }[] };
-type Forecast = {
-  available?: boolean; reason?: string; pairs?: number; sigma_min?: number;
-  current_primary?: number; rate_primary_per_min?: number; exhausted?: boolean; eta_primary_min?: number | null;
-  current_secondary?: number | null; rate_secondary_per_min?: number; eta_secondary_min?: number | null;
-};
-
 const LOAD_ERROR_TEXT = "Не удалось загрузить данные квоты.";
-
-const fmtEta = (minutes: number | null | undefined): string => {
-  if (minutes == null || !Number.isFinite(minutes)) return "—";
-  if (minutes < 1) return "меньше минуты";
-  if (minutes < 90) return `~${Math.round(minutes)} мин`;
-  if (minutes < 48 * 60) return `~${(minutes / 60).toFixed(1)} ч`;
-  return `~${(minutes / 1440).toFixed(1)} дн`;
-};
 
 const fmt = (value: unknown) => Number(value ?? 0).toLocaleString("ru-RU");
 
@@ -79,9 +56,6 @@ const pluralRu = (count: number, one: string, few: string, many: string): string
 const tokensRu = (count: number): string => `${fmt(count)} ${pluralRu(count, "токен", "токена", "токенов")}`;
 const callsRu = (count: number): string => `${fmt(count)} ${pluralRu(count, "вызов", "вызова", "вызовов")}`;
 export const statisticsDurationSummary = (usual: string, longest: string): string => `Обычно ${usual}, самые долгие — ${longest}.`;
-
-const clockRu = (ts: number): string =>
-  new Date(ts < 1e12 ? ts * 1000 : ts).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
 
 const timestampRu = (iso: string): string => {
   const time = Date.parse(iso);
@@ -102,23 +76,73 @@ async function getJson<T>(path: string): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-function Bar({ percent }: { percent?: number }) {
-  const value = percent ?? 0;
-  const color = value >= 70 ? "var(--status-error)" : value >= 40 ? "var(--status-waiting)" : "var(--status-done)";
-  return (
-    <div className="qp-bar">
-      <div className="qp-bar-fill" style={{ width: `${value}%`, background: color }} />
+/** One bar's facts, decided in crates/herder/src/domain/limit_period.rs (mark). */
+export type LimitMark = { usedPercent: number; passedPercent?: number | null; tone?: "neutral" | "amber" | "red"; caption?: string | null; aria?: string | null };
+export type LimitWindow = LimitMark & { name: string; resetAt?: number | null };
+export type Subscription = { id: string; title: string; account?: string | null; plan?: string | null; known: boolean; windows: LimitWindow[] };
+/** The answer of /api/settings/worker-models/subscriptions (application/coordination/limit_board.rs). */
+export type LimitBoard = { headline: string; subscriptions: Subscription[]; checkedAt?: string | null };
+
+const WEEKDAY_IN = ["в воскресенье", "в понедельник", "во вторник", "в среду", "в четверг", "в пятницу", "в субботу"];
+/** «Обновится в среду, 00:00»; today and tomorrow by name, farther by date. */
+export function resetText(resetAt: number, now: Date): string {
+  const at = new Date(resetAt * 1000);
+  const time = at.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+  const day = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const days = Math.round((day(at) - day(now)) / 86_400_000);
+  if (days <= 0) return `Обновится сегодня в ${time}`;
+  if (days === 1) return `Обновится завтра в ${time}`;
+  if (days < 7) return `Обновится ${WEEKDAY_IN[at.getDay()]}, ${time}`;
+  return `Обновится ${at.toLocaleDateString("ru-RU", { day: "numeric", month: "long" })}, ${time}`;
+}
+export const subscriptionName = (s: Pick<Subscription, "title" | "account">): string => s.account ? `${s.title} · ${s.account}` : s.title;
+const share = (value: number) => Math.min(100, Math.max(0, value));
+
+/** A limit bar: the filled part is what was used, the thin line is how much of the period has passed. */
+export function LimitBar({ window: w, now = new Date() }: { window: LimitWindow; now?: Date }) {
+  const used = Math.round(w.usedPercent);
+  const passed = w.passedPercent == null ? undefined : share(w.passedPercent);
+  return <div className={`limit-bar tone-${w.tone ?? "neutral"}`}>
+    <div className="limit-bar-head"><span>{w.name}</span><b>использовано {used} %</b></div>
+    <div className="limit-bar-track">
+      <div className="limit-bar-fill" style={{ width: `${share(w.usedPercent)}%` }} />
+      {passed != null && <span className="limit-bar-mark" role="img" aria-label={w.aria || w.caption || `Прошло ${Math.round(passed)} % периода`} style={{ left: `${passed}%` }} />}
     </div>
-  );
+    {passed != null && w.caption && <small className="limit-bar-caption" aria-hidden="true" style={{ marginLeft: `${passed}%`, transform: `translateX(-${passed}%)` }}>{w.caption}</small>}
+    {w.resetAt ? <small className="limit-bar-reset">{resetText(w.resetAt, now)}</small> : null}
+  </div>;
+}
+
+export function SubscriptionLimits({ request }: { request: <T>(path: string) => Promise<T> }) {
+  const [board, setBoard] = React.useState<LimitBoard | null>();
+  React.useEffect(() => {
+    let active = true;
+    const load = () => request<LimitBoard>("/api/settings/worker-models/subscriptions")
+      .then(data => { if (active) setBoard(Array.isArray(data?.subscriptions) ? data : null); })
+      .catch(() => { if (active) setBoard(previous => previous ?? null); });
+    void load();
+    // The server reads the plans at most every 3 minutes.
+    const timer = setInterval(() => { void load(); }, 180_000);
+    return () => { active = false; clearInterval(timer); };
+  }, [request]);
+  return <section className="card limit-board">
+    <h2 className="section-title">Подписки</h2>
+    {board === undefined ? <p role="status">Читаю лимиты подписок…</p>
+      : !board ? <p className="empty">Лимиты подписок сейчас не прочитать. Страница попробует снова через 3 минуты.</p>
+      : <>
+        <p className="limit-headline">{board.headline}</p>
+        {board.subscriptions.map(s => <div className="limit-sub" key={s.id}>
+          <div className="row-top"><strong>{subscriptionName(s)}</strong>{s.plan && <span className="qp-muted">Тариф: {s.plan}</span>}</div>
+          {s.known && s.windows.length ? s.windows.map(w => <LimitBar key={w.name} window={w} />) : <span className="qp-muted">Остаток неизвестен</span>}
+        </div>)}
+      </>}
+  </section>;
 }
 
 export function QuotaPanel() {
-  const [codex, setCodex] = React.useState<CodexCard | null>(null);
   const [summary, setSummary] = React.useState<Summary[]>([]);
   const [keys, setKeys] = React.useState<KeySummary[]>([]);
   const [rows, setRows] = React.useState<Row[]>([]);
-  const [timeline, setTimeline] = React.useState<TimelinePoint[]>([]);
-  const [forecastData, setForecastData] = React.useState<Forecast | null>(null);
   const [model, setModel] = React.useState<string | null>(null);
   const [keyFilter, setKeyFilter] = React.useState<string | null>(null);
   const [days, setDays] = React.useState(7);
@@ -136,22 +160,16 @@ export function QuotaPanel() {
       const status = await getJson<{ enabled?: boolean }>("/api/quota-lens/status");
       if (status.enabled === false) { setEnabled(false); setError(""); return; }
       setEnabled(true);
-      const [summaryData, keyData, rowData, codexData, timelineData, forecastRaw] = await Promise.all([
+      const [summaryData, keyData, rowData] = await Promise.all([
         getJson<Summary[]>(`/api/quota-lens/summary?${params}`),
         getJson<KeySummary[]>(`/api/quota-lens/keys?days=${days}`),
         getJson<Row[]>(`/api/quota-lens/rows?${params}`),
-        getJson<CodexCard>("/api/quota-lens/codex"),
-        getJson<TimelinePoint[]>("/api/quota-lens/timeline?limit=120"),
-        getJson<Forecast>("/api/quota-lens/forecast").catch(() => null),
       ]);
       if (!Array.isArray(summaryData)) { setError(String((summaryData as any)?.error ?? "")); return; }
       setError("");
       setSummary(summaryData);
       setKeys(Array.isArray(keyData) ? keyData : []);
       setRows(Array.isArray(rowData) ? rowData : []);
-      setCodex(codexData);
-      setTimeline(Array.isArray(timelineData) ? timelineData : []);
-      setForecastData(forecastRaw);
       setHasLoaded(true);
     } catch (loadError) {
       setError(String((loadError as Error).message ?? ""));
@@ -175,17 +193,6 @@ export function QuotaPanel() {
 
   if (loading && !hasLoaded) return <div className="chat-scroll qp-page"><h3 className="qp-title">Общая квота · все сессии</h3><p role="status">Загружаю квоты и расход моделей…</p></div>;
 
-  const measuredTimeline = timeline.filter((point) => typeof point.quota?.primary === "number" && Number.isFinite(point.quota.primary));
-  const width = 560, height = 60, points = measuredTimeline.length;
-  const sparkPoints = measuredTimeline.map((point, index) => {
-    const x = points > 1 ? index * (width / (points - 1)) : 0;
-    const primary = point.quota?.primary ?? 0;
-    const y = height - 4 - (primary * (height - 8)) / 100;
-    return { x, y, primary, ts: point.ts };
-  });
-  const spark = sparkPoints.map((point) => `${point.x.toFixed(1)},${point.y.toFixed(1)}`).join(" ");
-  const latest = measuredTimeline[points - 1];
-
   return (
     <div className="chat-scroll qp-page">
       {loading && <p role="status">Обновляю данные квоты…</p>}
@@ -196,44 +203,6 @@ export function QuotaPanel() {
           <button className="quiet-button qp-retry" onClick={() => void load()}>Повторить</button>
         </div>
       ) : null}
-
-      <section className="card qp-subscriptions"><h2 className="section-title">Сколько осталось</h2>
-      {subscriptionWindows(codex ? [{ name: "Codex", plan: codex.plan, windows: [
-        ...(codex.primary_used == null ? [] : [{ name: codexWindowLabel(codex.primary_window_seconds), remaining: Math.max(0, 100 - codex.primary_used), resetAt: codex.primary_reset_s ? Date.now() + codex.primary_reset_s * 1000 : undefined }]),
-        ...(codex.secondary_used == null ? [] : [{ name: codexWindowLabel(codex.secondary_window_seconds), remaining: Math.max(0, 100 - codex.secondary_used), resetAt: codex.secondary_reset_s ? Date.now() + codex.secondary_reset_s * 1000 : undefined }]),
-      ] }] : []).map(subscription => <div className="qp-subscription" key={subscription.name}>
-        <div className="row-top"><strong>{subscription.name}</strong>{subscription.plan && <span className="qp-muted">{subscription.plan}</span>}</div>
-        {subscription.windows.map(window => <div className="qp-meter" key={window.name}><div className="qp-meter-head"><span>{window.name}</span><b>{window.remaining}% осталось</b></div><Bar percent={100-window.remaining}/>{window.resetAt && <small>Обновится {new Date(window.resetAt).toLocaleString("ru-RU", {hour:"2-digit",minute:"2-digit"})}</small>}</div>)}
-      </div>)}
-      {codex ? (
-        <small className="qp-muted">{codex.email || ""}</small>
-      ) : <p className="qp-muted">Codex · остаток пока неизвестен</p>}
-      </section>
-
-      <details className="qp-details"><summary>История лимита и прогноз</summary><h3 className="qp-title">История основного окна (шаг 5 минут)</h3>
-      {forecastData?.available && <p className="qp-forecast">{forecastData.exhausted ? "Окно исчерпано" : forecastData.eta_primary_min != null ? <>Основное окно закончится примерно через {fmtEta(forecastData.eta_primary_min)}</> : "Расход не обнаружен"}</p>}
-      {points > 0 ? (
-        <div className="qp-spark-block">
-          <svg className="qp-spark" width={width} height={height} role="img" aria-label="Заполнение основного окна, проценты">
-            <polyline points={spark} fill="none" stroke="#e94b4b" strokeWidth="2" />
-            <line x1={0} y1={height - 4 - (90 * (height - 8)) / 100} x2={width} y2={height - 4 - (90 * (height - 8)) / 100} stroke="#e6a23c" strokeDasharray="4" />
-            {sparkPoints.map((point, index) => (
-              <circle key={index} cx={point.x.toFixed(1)} cy={point.y.toFixed(1)} r="3" fill="#e94b4b">
-                <title>{`${clockRu(point.ts)} · ${fmt(point.primary)} %`}</title>
-              </circle>
-            ))}
-          </svg>
-          <div className="qp-spark-caption">
-            <span>{sparkPoints.length ? clockRu(sparkPoints[0]!.ts) : ""}</span>
-            <span>{sparkPoints.length ? clockRu(sparkPoints[sparkPoints.length - 1]!.ts) : ""}</span>
-          </div>
-          {latest?.deltas?.length ? (
-            <div className="qp-deltas">
-              Изменения за последний шаг: {latest.deltas.map((delta) => `${delta.model} (${delta.key}): ${tokensRu(delta.tokens)} / ${callsRu(delta.calls)}`).join("; ")}
-            </div>
-          ) : null}
-        </div>
-      ) : <p><small className="qp-muted">Подтверждённых замеров пока нет</small></p>}</details>
 
       <details className="qp-details"><summary>Подробности расходов</summary><h3 className="qp-title">
         Модели
@@ -457,8 +426,10 @@ export function CostSection({ days, setDays, reload, report }: {
   const issues = summarizeCostIssues(report?.issues || []);
   return <section className="card cost-section">
     <h2 className="section-title">Расходы на дела</h2>
-    {[1, 7].map(n => <button key={n} style={target} aria-pressed={days === n} onClick={() => setDays(n)}>{n === 1 ? "Сегодня" : "7 дней"}</button>)}
-    <button className="btn" style={target} onClick={reload}>Обновить</button>
+    <div className="cost-toolbar">
+      <div className="tabs" role="group" aria-label="Период расходов">{[1, 7].map(n => <button key={n} className="pick" style={target} aria-pressed={days === n} onClick={() => setDays(n)}>{n === 1 ? "Сегодня" : "7 дней"}</button>)}</div>
+      <button className="btn" style={target} onClick={reload}>Обновить</button>
+    </div>
     <div role="status">{report === undefined ? "Считаем…" : !report ? "Расходы недоступны" : report.jobs.length ? "По тарифам API · UTC" : "Нет данных за период"}</div>
     {issues.repeated > 0 || issues.other.length > 0 ? <details className="qp-details"><summary>Подробности</summary>{issues.repeated > 0 && <p>По {issues.repeated} чатам расход неизвестен.</p>}{issues.other.map(issue => <p key={issue}>{issue}</p>)}</details> : null}
     {report?.jobs.map(job => <details key={job.root}>

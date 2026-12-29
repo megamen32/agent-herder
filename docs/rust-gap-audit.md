@@ -310,8 +310,6 @@ Literal API paths referenced by TS web server modules. Dynamic-prefix dispatch c
 - MISSING · `/api/quota-lens/rows` · `src/web/quota-lens.ts:320`
 - MISSING · `/api/quota-lens/codex` · `src/web/quota-lens.ts:323`
 - MISSING · `/api/quota-lens/fastagent` · `src/web/quota-lens.ts:324`
-- MISSING · `/api/quota-lens/timeline` · `src/web/quota-lens.ts:325`
-- MISSING · `/api/quota-lens/forecast` · `src/web/quota-lens.ts:326`
 - MISSING · `/api/automation/launch-policy` · `src/web/server.ts:1181`
 - MISSING · `/api/resources/s21-lease` · `src/web/server.ts:1838`
 - MISSING · `/api/codex-quota-guard` · `src/web/server.ts:1842`

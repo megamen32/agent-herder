@@ -31,7 +31,7 @@ fn tightest_plan_window_by_model() {
     assert!(model_limit("zai/glm", &short).is_none());
     let claude = json!([{"provider":"claude","windows":[{"window":"weekly","used_percent":75,"reset_at":42}]}]);
     for model in ["opus", "haiku", "sonnet", "claude-opus-4-6"] {
-        assert_eq!(model_limit(model, &claude).unwrap(), json!({"remainingPercent":25.0,"windowSize":1.0,"window":"weekly","resetAt":42}));
+        assert_eq!(model_limit(model, &claude).unwrap(), json!({"remainingPercent":25.0,"windowSize":1.0,"window":"weekly","resetAt":42,"periodSeconds":604800}));
     }
 }
 
@@ -42,6 +42,7 @@ use super::{
 use crate::{
     adapters::worker_usage::{self as inputs, Tokens, Usage},
     application::model_quotas::{model_plan, read_plans},
+    domain::limit_period::window_length,
 };
 use serde_json::{Value, json};
 use std::{
@@ -153,6 +154,8 @@ struct Pool {
     left: f64,
     size: f64,
     resets: Vec<i64>,
+    /// Length of the window in seconds, when the provider or its name tells it.
+    period: Option<u64>,
 }
 
 fn measured(plan: &Value) -> usize {
@@ -217,6 +220,7 @@ fn pools(
         for (name, (used, w)) in windows {
             if name == "weekly" {
                 accounts[id]["weekLeft"] = json!((100. - used).max(0.));
+                accounts[id]["weekReset"] = w["reset_at"].clone();
             }
             let weight = settings
                 .plan_sizes
@@ -230,6 +234,7 @@ fn pools(
             pool.left += (100. - used).max(0.) * weight;
             pool.size += weight;
             pool.estimated |= w["estimated"] == true;
+            pool.period = pool.period.or(window_length(w));
             if let Some(reset) = w["reset_at"].as_i64() {
                 pool.resets.push(reset);
             }
@@ -265,7 +270,7 @@ fn tightest(pools: &BTreeMap<String, Pool>) -> Option<Value> {
     let (name, pool) = pools
         .iter()
         .min_by(|(_, a), (_, b)| (a.left / a.size).total_cmp(&(b.left / b.size)))?;
-    Some(json!({"remainingPercent":pool.left,"windowSize":pool.size,"window":name,"resetAt":pool.resets.iter().min()}))
+    Some(json!({"remainingPercent":pool.left,"windowSize":pool.size,"window":name,"resetAt":pool.resets.iter().min(),"periodSeconds":pool.period}))
 }
 
 #[cfg(test)]
@@ -283,6 +288,7 @@ fn include_share(limit: &mut Value, week: &Pool, old: &Value, measured: Option<(
     limit["weekLeft"] = json!(week.left);
     limit["weekEstimated"] = json!(week.estimated);
     limit["weekSize"] = json!(week.size);
+    limit["weekPeriodSeconds"] = json!(week.period);
     let previous = old["baseItemPercent"].as_f64().filter(|_| {
         reset.is_some()
             && old["weekReset"] == limit["weekReset"]
@@ -320,8 +326,12 @@ const TTL: u64 = 180;
 
 pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
     let file = root.join(CACHE);
-    if inputs::fresh(&file, TTL) {
-        return inputs::load(&file);
+    // A file from before the plans were kept serves the ranking, not the page.
+    let cached = |file: &Path| Some(inputs::load(file)).filter(|v| v.get("plans").is_some());
+    if inputs::fresh(&file, TTL)
+        && let Some(snapshot) = cached(&file)
+    {
+        return snapshot;
     }
     static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = REFRESH.lock().await;
@@ -339,6 +349,7 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
     );
     let root = root.to_owned();
     let models = models.clone();
+    let kept = plans.clone();
     let result = tokio::task::spawn_blocking(move || {
         let routes = inputs::Routes::read();
         let mut history = BTreeMap::new();
@@ -379,7 +390,7 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
             }
         }
         let now: chrono::DateTime<chrono::Utc> = SystemTime::now().into();
-        json!({"checkedAt":now.to_rfc3339(),"limits":limits})
+        json!({"checkedAt":now.to_rfc3339(),"limits":limits,"plans":kept})
     })
     .await
     .unwrap_or_default();

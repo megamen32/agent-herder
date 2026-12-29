@@ -229,6 +229,7 @@ pub mod domain {
     pub mod extensions;
     pub mod harness_caps;
     pub mod lease_holder;
+    pub mod limit_period;
     pub mod recovery;
     pub mod resource;
     pub mod stall_watchdog;
