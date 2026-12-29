@@ -289,7 +289,7 @@ fn archive_scenario(lost: bool, mine: bool, reopen: bool) {
                             .append(true)
                             .open(&plan)
                             .unwrap()
-                            .write_all(b"{\"type\":\"task\",\"id\":\"one\",\"from\":\"lead\",\"state\":\"active\"}\n")
+                            .write_all(b"{\"type\":\"task\",\"id\":\"one\",\"from\":\"lead\",\"state\":\"blocked\"}\n")
                             .unwrap();
                     }
                     *reached = true;
@@ -326,9 +326,12 @@ fn archive_scenario(lost: bool, mine: bool, reopen: bool) {
     } else {
         assert!(archived_by_ask(&mut owner.0, ask, &archives).is_empty());
     }
+    // A blocked item may hold a question about its chat: nothing is even listed.
+    let blocked = json!({"me":"lead","topic":"plan","id":"one","state":"blocked","note":"a question"});
+    call_opencode_fixture(&mut owner.0, "goal_set", blocked);
     *phase.lock().unwrap() = "active";
     thread::sleep(Duration::from_secs(12));
-    assert_eq!(*lists.lock().unwrap(), 0, "no archive list for an active item");
+    assert_eq!(*lists.lock().unwrap(), 0, "no archive list for a blocked item");
     assert!(archives.lock().unwrap().is_empty());
     *phase.lock().unwrap() = "busy";
     let closed = call_opencode_fixture(
@@ -354,7 +357,7 @@ fn archive_scenario(lost: bool, mine: bool, reopen: bool) {
         use herder::application::coordination::{channel::GoalState, channel_store::ChannelStore};
         let store = ChannelStore::new(f.root.join("channels"));
         let channel = store.read(&store.topic_path("plan").unwrap()).unwrap();
-        assert_eq!(channel.tasks["one"].goal.state, GoalState::Active);
+        assert_eq!(channel.tasks["one"].goal.state, GoalState::Blocked);
         assert!(
             archive_rx.recv_timeout(Duration::from_secs(5)).is_err(),
             "a chat whose hand-out item reopened during history must stay open"
@@ -402,6 +405,56 @@ fn archive_scenario(lost: bool, mine: bool, reopen: bool) {
             &archives.lock().unwrap()[1..],
             &[r#"ses_Child {"archived":false}"#, r#"ses_Child {"archived":true}"#]
         );
+    }
+}
+
+/// Server-100, 29.12: a worker whose turn failed, and one whose item went on with a repair
+/// in a new chat, stayed in the owner's list for days.
+#[test]
+fn an_ended_chat_of_an_item_that_goes_on_is_archived_also_after_an_error() {
+    for failed in [false, true] {
+        let f = Fixture::new();
+        fs::create_dir_all(f.root.join("channels")).unwrap();
+        fs::write(f.root.join("channels/worker-models.json"), r#"{"archiveAfterMinutes":1}"#).unwrap();
+        let archives = Archives::default();
+        let seen = archives.clone();
+        let quiet = Arc::new(Mutex::new(false));
+        let ended = quiet.clone();
+        let mut sent = None;
+        let port = fake_opencode::start(move |request| {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+            // The answer comes now; for the archive the same chat is long quiet.
+            let at = if *ended.lock().unwrap() { 2000 } else { sent.unwrap_or(now) };
+            let mut child = fake_opencode::session("ses_Child");
+            child["time"]["updated"] = json!(at + 2);
+            if failed && *ended.lock().unwrap() {
+                child["outcome"] = json!("failed");
+            }
+            match (request.method.as_str(), request.target.split('?').next().unwrap()) {
+                ("POST", "/api/session") => Some((200, json!({"data":{"id":"ses_Child"}}))),
+                ("POST", "/api/session/ses_Child/prompt") => {
+                    sent = Some(now);
+                    Some((200, json!({"data":{"id":"msg_Prompt","sessionID":"ses_Child","delivery":"queue"}})))
+                }
+                ("GET", "/api/session") => Some((200, json!({"data":[child],"cursor":{"next":null}}))),
+                ("GET", "/api/session/ses_Child") => Some((200, json!({"data":child}))),
+                ("GET", "/api/session/ses_Child/message") if sent.is_some() => Some((200, json!({"data":[
+                    {"type":"assistant","id":"msg_Answer","content":[{"type":"text","text":"child answer"}],
+                     "finish":"stop","time":{"created":at + 1,"completed":at + 1}},
+                    {"type":"user","id":"msg_Prompt","text":"work","time":{"created":at}}]}))),
+                _ => archive(request, &seen),
+            }
+        });
+        let (mut owner, _) = start_opencode_owner(&f, fake_opencode::SESSION, port);
+        call_opencode_fixture(&mut owner.0, "goal_set", json!({"me":"lead","topic":"plan","id":"one","text":"work","state":"active"}));
+        let ask = r#"ask('one: you do this one item of the shared list "plan".\n\nwork')"#;
+        assert!(archived_by_ask(&mut owner.0, ask, &archives).is_empty());
+        *quiet.lock().unwrap() = true;
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while Instant::now() < deadline && archives.lock().unwrap().is_empty() {
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(*archives.lock().unwrap(), [r#"ses_Child {"archived":true}"#], "failed={failed}");
     }
 }
 
