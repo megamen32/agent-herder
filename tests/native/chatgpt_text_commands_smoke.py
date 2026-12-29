@@ -2,7 +2,8 @@
 """A chat that works through commands it writes. A message `@run <host>:<folder>` gets an answer that ends with one
 ```run block; herder runs it once, sends its output as the next message, and the answer without a block ends the turn.
 The same with the runner stopped while the block runs: the new runner reads the outcome and sends it, the block still ran
-once. The host is a local shell of the stand (AGENT_HERDER_TEXT_RUN_LOCAL_SHELL); GPT Admin is not called.
+once. A new `@run` message after the end is judged only by a page that shows it, however long the page stays old.
+The host is a local shell of the stand (AGENT_HERDER_TEXT_RUN_LOCAL_SHELL); GPT Admin is not called.
 """
 import sys
 
