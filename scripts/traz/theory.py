@@ -187,7 +187,7 @@ def write(root, name, jobs):
 def main(step, root, *more):
     load = lambda name: json.load(open(os.path.join(root, name)))
     text = lambda name: open(os.path.join(root, name)).read()
-    parts, index, readings = load('split.json'), {s['key']: s for s in load('s/index.json')}, answers(root, 'read')
+    parts, index, readings = load('split.json'), {s['id']: s for s in load('s/index.json')}, answers(root, 'read')
     learn, held = cases(parts, readings, index, ('both', 'opus', 'sonnet')), cases(parts, readings, index, ('held',))
     models = more[0].split(',') if more else ['sonnet', 'opus']
     if step == 'compare': write(root, step, compare(parts, readings, {k: text(f's/{k}.txt') for k in parts['both']}))

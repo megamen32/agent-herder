@@ -55,7 +55,7 @@ def jobs(parts, texts):
 
 
 def main(root):
-    keys = [s['key'] for s in json.load(open(os.path.join(root, 's/index.json')))]
+    keys = [s['id'] for s in json.load(open(os.path.join(root, 's/index.json')))]
     parts = split(keys)
     json.dump(parts, open(os.path.join(root, 'split.json'), 'w'))
     texts = {k: open(os.path.join(root, 's', k + '.txt')).read() for k in keys}
