@@ -263,8 +263,10 @@ def run(stack, bins, root):
     save(40, len(ledger()))
     time.sleep(3)  # the core hands the limits to the runner every second
     sent = len(world.rows('send'))
-    refused, _ = owner_task(rpc, 'deliver_message', {'session_ref': session, 'mode': 'current',
-                                                    'message': 'Сверх лимита.', 'request_key': 'over-pace'})
+    # A pre-press pace refusal is returned synchronously: there is no task to wait for
+    # because the page never received the message.
+    refused = rpc_tool(rpc, 'deliver_message', {'session_ref': session, 'mode': 'current',
+                                                'message': 'Сверх лимита.', 'request_key': 'over-pace'})
     said = json.dumps(refused, ensure_ascii=False)
     check('deepseek_pace' in said and 'retry after' in said and 'outcome_unknown' not in said and 'admissionUnknown' not in said,
           f'a send over the limit is plainly not sent, with when to retry: {said[:1500]}')
