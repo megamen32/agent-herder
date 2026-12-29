@@ -19,6 +19,10 @@ class HarnessBench(unittest.TestCase):
         self.assertEqual(bench.fastagent_usage({"final_metrics": metrics}), dict(prompt=50, cached=40, output=7, calls=3))
         self.assertEqual(bench.fastagent_usage({})["prompt"], None)
 
+    def test_a_commit_without_tests_is_refused(self):
+        self.assertEqual(bench.test_files(["a.py", "tests/a_test.py"], "abc"), ["tests/a_test.py"])
+        with self.assertRaises(ValueError): bench.test_files(["a.py"], "abc")
+
     def test_test_command_follows_the_file_kind(self):
         self.assertEqual(bench.test_command("a/test_x.py"), ["python3", "a/test_x.py"])
         self.assertEqual(bench.test_command("a/x.test.mjs")[:2], ["node", "--test"])

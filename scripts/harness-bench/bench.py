@@ -44,6 +44,13 @@ def prompt(title, files, tests):
             "no running of services or deploy scripts against this machine. Run the tests yourself and finish with a short summary.")
 
 
+def test_files(changed, task):
+    """A task without tests cannot be judged, so it is refused instead of passing unchecked."""
+    tests = [f for f in changed if "test" in f.lower()]
+    if not tests: raise ValueError(f"{task}: the commit changes no tests")
+    return tests
+
+
 def test_command(path):
     if path.endswith(".py"): return ["python3", path]
     if path.endswith(".mjs"): return ["node", "--test", path]
@@ -100,7 +107,7 @@ def judge(work, tests):
 
 def one(repo, out, harness, model, task, n, limit):
     title, files = TASKS[task]
-    tests = [f for f in sh(["git", "diff", "--name-only", task + "^", task], repo).stdout.split() if "test" in f.lower()]
+    tests = test_files(sh(["git", "diff", "--name-only", task + "^", task], repo).stdout.split(), task)
     log = out / f"{harness}-{model}-{task}-{n}"
     work = Path(str(log) + ".work")
     shutil.rmtree(work, ignore_errors=True)
