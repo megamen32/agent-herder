@@ -49,8 +49,7 @@ async fn a_followed_pr_read_interrupted_by_restart_is_retried_and_finishes() {
     drop(app);
 
     let restarted = hosted(directory.path(), child);
-    restarted.advance_with_cursor(run.id.clone(), compiled, journal, None).await;
-    let finished = restarted.jobs.get(&run.id).unwrap().unwrap();
+    let finished = terminal_with_ticks(&restarted, &run.id).await;
     assert_eq!((finished.state, finished.result.as_ref().and_then(|result| result["result"].as_i64()), finished.error),
         (JobState::Completed, Some(42), None));
 }
