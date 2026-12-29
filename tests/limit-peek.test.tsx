@@ -1,0 +1,38 @@
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { expect, it } from "vitest";
+import { LimitPeekBody, peekPlace, peekReset, ringLimit, type LimitBoard, type Subscription } from "../src/web-ui/quota-panel.js";
+
+const sub = (title: string, account: string | null, ...used: number[]): Subscription => ({
+  id: `${title}${account}`, title, account, known: used.length > 0,
+  windows: used.map((usedPercent, index) => ({ name: index ? "Неделя" : "Окно 5 ч", usedPercent, passedPercent: 50, resetAt: 1_798_600_000 })),
+});
+const subs = [sub("ChatGPT", "maha", 15, 20), sub("ChatGPT", "pro100", 65), sub("Claude", null, 5, 2), sub("GLM", null)];
+
+it("the ring shows the fullest window of the chat's own provider, else of all", () => {
+  for (const [model, title, used] of [["openai/gpt-6.3-astra", "ChatGPT", 65], ["claude-opus-5-6", "Claude", 5], ["glm-5.4", "ChatGPT", 65], [undefined, "ChatGPT", 65]] as const) {
+    const ring = ringLimit(subs, model);
+    expect([ring?.sub.title, ring?.window.usedPercent]).toEqual([title, used]);
+  }
+  expect(ringLimit([sub("GLM", null)])).toBeUndefined();
+});
+
+it("the reset fits in a word or two", () => {
+  const now = new Date(2026, 11, 30, 1, 0);
+  const at = (day: number, hour: number) => new Date(2026, 11, day, hour, 30).getTime() / 1000;
+  expect([at(30, 5), at(31, 5), at(33, 14), at(39, 14)].map(reset => peekReset(reset, now))).toEqual(["сброс в 05:30", "сброс завтра в 05:30", "сброс в сб, 14:30", "сброс 8 янв., 14:30"]);
+});
+
+it("the panel stays on the screen", () => {
+  const view = { width: 1000, height: 800 }, size = { width: 360, height: 400 };
+  expect(peekPlace({ left: 10, top: 700, right: 200, bottom: 740 }, size, view, "right")).toEqual({ left: 208, top: 388 });
+  expect(peekPlace({ left: 900, top: 700, right: 930, bottom: 730 }, size, view, "top")).toEqual({ left: 570, top: 292 });
+  expect(peekPlace({ left: 20, top: 100, right: 50, bottom: 130 }, size, { width: 390, height: 800 }, "top")).toEqual({ left: 12, top: 138 });
+});
+
+it("names every account with its windows, and says when one is unknown", () => {
+  const board: LimitBoard = { headline: "ChatGPT · pro100 опережает время", subscriptions: subs };
+  const html = renderToStaticMarkup(<LimitPeekBody board={board} now={new Date(2026, 11, 30, 1, 0)} />).replace(/<!-- -->/g, "");
+  for (const text of ["ChatGPT · maha", "ChatGPT · pro100", "Claude", "GLM", "65 %", "сброс", "Остаток неизвестен"]) expect(html).toContain(text);
+  expect(renderToStaticMarkup(<LimitPeekBody board={null} />)).toContain("не прочитать");
+});
