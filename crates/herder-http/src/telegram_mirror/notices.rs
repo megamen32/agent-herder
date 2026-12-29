@@ -231,7 +231,13 @@ pub(super) async fn worker(bot: &Bot, settings: &Settings) -> io::Result<()> {
             if !keyboard.is_empty() {
                 args["reply_markup"] = json!({"inline_keyboard":keyboard});
             }
-            let _ = bot.call("sendMessage", args).await;
+            if bot.call("sendMessage", args).await.is_err() {
+                let _ = store.release_delivery(
+                    &notice.id,
+                    "telegram",
+                    &bot.token.split(':').next().unwrap_or("bot"),
+                )?;
+            }
         }
         sleep(Duration::from_secs(settings.poll_seconds.max(1))).await;
     }
