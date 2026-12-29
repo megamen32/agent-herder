@@ -62,6 +62,7 @@ fn poll_returns_only_events_received_after_subscribe() {
 
 /// Writer methods join the observer profile only with queue and steer delivery; the
 /// read-only profile advertises neither.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn writer_methods_join_the_profile_with_queue_and_steer_delivery() {
     use crate::adapters::zcode::write_serve;
@@ -94,4 +95,23 @@ fn writer_methods_join_the_profile_with_queue_and_steer_delivery() {
         assert!(methods.contains(&json!(method)), "{method}");
     }
     assert!(methods.contains(&json!("listSessions")));
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn unsupported_writer_profile_keeps_reads_but_rejects_effect_capabilities() {
+    let profile = profile(true, &["createSession", "sendMessage", "cancelTurn", "getMessageAdmission"]).initialize_result();
+    let caps = &profile["capabilities"];
+    let methods = caps["methods"].as_array().unwrap();
+    for read in ["listSessions", "getSessionMessages", "getPermissionState", "subscribeEvents"] {
+        assert!(methods.contains(&json!(read)));
+        assert!(!requires_local_writer(read));
+    }
+    for effect in ["createSession", "sendMessage", "cancelTurn", "getMessageAdmission",
+        "archiveSession", "respondPermission", "setPermissions", "getQueuedContinuationState"] {
+        assert!(!methods.contains(&json!(effect)), "{effect}");
+        assert!(requires_local_writer(effect));
+    }
+    assert!(caps.get("deliveryModes").is_none());
+    assert_eq!(caps["nativeAutomaticContinuation"], "unsupported-no-idle-admission-v1");
 }

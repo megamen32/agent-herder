@@ -229,12 +229,27 @@ fn summary(
     Some(turn)
 }
 
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn requires_local_writer(method: &str) -> bool {
+    matches!(method, "archiveSession" | "respondPermission" | "setPermissions" |
+        "getQueuedContinuationState" | "createSession" | "sendMessage" |
+        "cancelTurn" | "getMessageAdmission")
+}
+
 impl Observer {
     async fn invoke(
         &self,
         call: &Call,
         lifecycle: &impl Fn(&str) -> Option<(AgentStatus, i64)>,
     ) -> Reply {
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        if requires_local_writer(call.method()) {
+            return Err(Fault {
+                code: -32000,
+                message: "ZCode local writer authority is unavailable on this platform",
+                data: None,
+            });
+        }
         match call.method() {
             "init"
                 if self.window_ms <= 0

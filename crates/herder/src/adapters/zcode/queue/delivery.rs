@@ -45,9 +45,7 @@ fn qualifies(c: &Crash, b: &Value, now: u64) -> bool {
         && id(&b["userMessageId"]).is_some()
 }
 
-/// The send options the queued write understands. Any other key is refused before the send.
-pub(crate) const WRITER_OPTIONS: [&str; 7] =
-    ["message", "inputId", "origin", "queue", "steer", "recoveryBoundary", "images"];
+use super::WRITER_OPTIONS;
 
 fn envelope(o: &Value, sid: &str, initial: bool, now: u64) -> Option<Value> {
     let input = id(&o["inputId"])?;

@@ -106,6 +106,7 @@ pub mod adapters {
         pub mod send_plan;
         pub mod send_sync;
         pub mod write_route;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         pub mod write_serve;
         pub mod cold_read;
         pub mod app_server;

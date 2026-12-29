@@ -3,7 +3,9 @@
 use super::*;
 use crate::adapters::ahap_dispatch::connection::{Delivery, Input, Observation};
 use crate::adapters::ahap_dispatch::{stdio, stdio::serve_stream};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::adapters::zcode::connection::queue::delivery::Drafts;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::adapters::zcode::write_serve::{self, Writes};
 use crate::adapters::zcode::{events, events_edge};
 use std::sync::mpsc;
@@ -32,7 +34,14 @@ pub(super) const METHODS: &[&str] = &[
 /// method is absent and the continuation capability reports unsupported. The
 /// writer methods come with synthetic queue delivery (`queue`, `steer`).
 pub(super) fn profile(cold: bool, writes: &[&'static str]) -> Profile<'static> {
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let (cold, writes) = {
+        let _ = (cold, writes);
+        (false, &[] as &[&'static str])
+    };
     let mut methods = METHODS.to_vec();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    methods.retain(|method| !requires_local_writer(method));
     if cold {
         methods.push("getQueuedContinuationState");
     }
@@ -46,8 +55,7 @@ pub(super) fn profile(cold: bool, writes: &[&'static str]) -> Profile<'static> {
     } else {
         profile.with_delivery_modes(&["queue", "sync", "steer"]).with_quota_wait()
     };
-    profile
-        .with_launcher_caps(&[
+    let caps: &[&str] = if cfg!(any(target_os = "linux", target_os = "macos")) { &[
             "quickSnapshot",
             "quickDirectFirst",
             "noSessionConvert",
@@ -62,27 +70,45 @@ pub(super) fn profile(cold: bool, writes: &[&'static str]) -> Profile<'static> {
             "inventory",
             "nativeInventory",
             "reconcileInventory",
-        ])
+        ] } else {
+            &["quickSnapshot", "inventory", "nativeInventory", "reconcileInventory"]
+        };
+    profile.with_launcher_caps(caps)
         .with_native_continuation(cold_continuation::native_continuation(cold))
 }
 
 impl Observer {
     pub fn serve(&self, lifecycle: impl Fn(&str) -> Option<(AgentStatus, i64)>) -> io::Result<()> {
-        self.serve_with(None, lifecycle)
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        { self.serve_with(None, lifecycle) }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        { self.serve_inner(lifecycle) }
     }
 
     /// One stdio loop for reads and, when `writes` is set, for the Writer methods.
     /// Writer calls go to the Writer first; every other method is an observer read.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn serve_with(
         &self,
         writes: Option<&Writes>,
         lifecycle: impl Fn(&str) -> Option<(AgentStatus, i64)>,
     ) -> io::Result<()> {
+        self.serve_inner(writes, lifecycle)
+    }
+
+    fn serve_inner(
+        &self,
+        #[cfg(any(target_os = "linux", target_os = "macos"))] writes: Option<&Writes>,
+        lifecycle: impl Fn(&str) -> Option<(AgentStatus, i64)>,
+    ) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let writer_methods: &[&'static str] = if writes.is_some() {
             write_serve::METHODS
         } else {
             &[]
         };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let writer_methods: &[&'static str] = &[];
         let profile = profile(self.cold_queue.is_some(), writer_methods);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -91,18 +117,20 @@ impl Observer {
         pump_stdin(tx.clone());
         let inputs = std::iter::from_fn(move || rx.recv().ok().flatten());
         let mode = Delivery::from_setting(std::env::var("AHAP_EVENT_DELIVERY").ok().as_deref());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let mut drafts = Drafts::new();
-        let mut registrar: Option<events_edge::Registrar> = None;
+        let mut _registrar: Option<events_edge::Registrar> = None;
         serve_stream(&profile, mode, inputs, io::stdout().lock(), |call| {
             if call.method() == "subscribeEvents" {
                 let (reply, edge) = self.subscribe(call, &lifecycle, &tx);
-                registrar = Some(edge);
+                _registrar = Some(edge);
                 return Observation::Reply(reply);
             }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if let Some(writer) = writes.filter(|w| w.handles(call.method())) {
                 // A session that became active after subscribe gets its listener before
                 // the native send, so the turn's first events are not lost.
-                if let (Some(edge), Some(session)) = (&registrar, call.params.id.as_deref())
+                if let (Some(edge), Some(session)) = (&_registrar, call.params.id.as_deref())
                     && call.method() == "sendMessage"
                 {
                     edge.ensure(session);

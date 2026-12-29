@@ -2,7 +2,7 @@
 //! Reads the options as TS `SendMessageOptions` does and decides the route; the
 //! Writer and the sync edge only sequence the native calls.
 use super::cold_send;
-use super::connection::queue::delivery::WRITER_OPTIONS;
+use super::connection::queue::WRITER_OPTIONS;
 use super::send_plan::{self, Admitted, Refusal, Request, Route};
 use super::send_sync::{OTHER_SESSION, OUTCOME_UNKNOWN, Outcome};
 use crate::adapters::external_registry::Backend;

@@ -16,6 +16,9 @@ const LIMIT: Duration = Duration::from_secs(5);
 const MAX_SAFE: u64 = (1 << 53) - 1;
 const MAX_BYTES: usize = 16 << 20;
 const AGENT: &str = "zcode-agent";
+/// The send options the queued write understands. Any other key is refused before the send.
+pub(crate) const WRITER_OPTIONS: [&str; 7] =
+    ["message", "inputId", "origin", "queue", "steer", "recoveryBoundary", "images"];
 mod decision;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod create;

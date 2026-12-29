@@ -103,8 +103,9 @@ pub fn profile(name: &str) -> AdapterProfile {
             session_keys: true,
             registration: true,
             jobs: true,
-            native_queue: true,
+            native_queue: cfg!(any(target_os = "linux", target_os = "macos")),
             model_at_create: true,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             lease_writer: Some(LeaseWriter {
                 journal_instance: crate::adapters::zcode::ahap_config::INSTANCE_ID,
                 host_env: "AHAP_HOST_ID",
@@ -322,7 +323,13 @@ fn adapter_contracts() {
 
 #[test]
 fn only_the_zcode_runner_declares_a_writer_lease() {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     assert_eq!(profile("zcode").lease_writer.map(|w| w.journal_instance), Some(crate::adapters::zcode::ahap_config::INSTANCE_ID));
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        assert!(profile("zcode").lease_writer.is_none());
+        assert!(!profile("zcode").native_queue);
+    }
     for name in ["codex", "opencode", "claude", "chatgpt", "unknown"] {
         assert_eq!(profile(name).lease_writer, None, "{name}");
     }

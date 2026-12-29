@@ -1,25 +1,36 @@
 //! Edge for the official supervisor's read-only control socket and the native
 //! lineage read. It sends, reads and queries; every decision lives in
 //! `official_running`.
-use super::official_running::{self as decide, Lineage, Running, Task, Unavailable};
+use super::official_running::{Running, Unavailable};
+#[cfg(unix)]
+use super::official_running::{self as decide, Lineage, Task};
 use chrono::Utc;
+#[cfg(unix)]
 use rusqlite::{Connection, OpenFlags};
+#[cfg(unix)]
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::io::{ErrorKind, Read, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+#[cfg(unix)]
 use std::sync::mpsc;
+#[cfg(unix)]
 use std::time::{Duration, Instant, SystemTime};
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 
 /// One absolute budget for the whole request: connect, write and read.
+#[cfg(unix)]
 const DEADLINE: Duration = Duration::from_millis(1500);
+#[cfg(unix)]
 const LIMIT: usize = 1024 * 1024;
 
 /// Reads the proven running tasks of the ready official runtime under `server_root`.
 /// Any failure is `Err`, and the caller keeps the observed rows unchanged.
+#[cfg(unix)]
 pub fn read(server_root: &Path, native: &Path) -> Result<Running, Unavailable> {
     let socket = server_root.join("run").join("control.sock");
     let before = call(&socket, "status")?;
@@ -31,10 +42,18 @@ pub fn read(server_root: &Path, native: &Path) -> Result<Running, Unavailable> {
     decide::decide(proof, tasks, &after, &lineage, now_ms())
 }
 
+#[cfg(not(unix))]
+pub fn read(_: &Path, _: &Path) -> Result<Running, Unavailable> {
+    // No verified native control-socket transport on this platform. The
+    // existing caller keeps actual observed rows without a running overlay.
+    Err(Unavailable::Transport)
+}
+
 pub fn now_ms() -> i64 {
     Utc::now().timestamp_millis()
 }
 
+#[cfg(unix)]
 fn call(socket: &Path, command: &str) -> Result<Value, Unavailable> {
     let id = format!(
         "{}-{}",
@@ -54,6 +73,7 @@ fn call(socket: &Path, command: &str) -> Result<Value, Unavailable> {
 }
 
 /// Time left until `deadline`, or `None` once it has passed.
+#[cfg(unix)]
 fn budget(deadline: Instant, now: Instant) -> Option<Duration> {
     deadline
         .checked_duration_since(now)
@@ -61,6 +81,7 @@ fn budget(deadline: Instant, now: Instant) -> Option<Duration> {
 }
 
 /// The bytes through the first newline, or `None` while the line is incomplete.
+#[cfg(unix)]
 fn framed(buffer: &[u8]) -> Option<&[u8]> {
     buffer
         .iter()
@@ -71,6 +92,7 @@ fn framed(buffer: &[u8]) -> Option<&[u8]> {
 /// `connect` has no timeout of its own, so it runs on a helper thread and the
 /// caller stops waiting at the deadline. A connect that outlives the deadline
 /// drops its stream when it finally completes.
+#[cfg(unix)]
 fn connect_by(socket: &Path, deadline: Instant) -> Result<UnixStream, Unavailable> {
     let left = budget(deadline, Instant::now()).ok_or(Unavailable::Transport)?;
     let (tx, rx) = mpsc::channel();
@@ -83,6 +105,7 @@ fn connect_by(socket: &Path, deadline: Instant) -> Result<UnixStream, Unavailabl
         .map_err(|_| Unavailable::Transport)
 }
 
+#[cfg(unix)]
 fn write_by(stream: &UnixStream, bytes: &[u8], deadline: Instant) -> Result<(), Unavailable> {
     let mut sent = 0;
     while sent < bytes.len() {
@@ -102,6 +125,7 @@ fn write_by(stream: &UnixStream, bytes: &[u8], deadline: Instant) -> Result<(), 
 
 /// Reads until a newline arrives, the size limit is hit, or the deadline passes.
 /// Each read is bounded by what is left, so a slow trickle cannot extend it.
+#[cfg(unix)]
 fn read_line_by(stream: &UnixStream, deadline: Instant) -> Result<Vec<u8>, Unavailable> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -125,6 +149,7 @@ fn read_line_by(stream: &UnixStream, deadline: Instant) -> Result<Vec<u8>, Unava
 
 /// Native lineage for the listed tasks. Missing or unreadable lineage is empty:
 /// it marks the parent unknown and never erases the running proof.
+#[cfg(unix)]
 fn lineage(native: &Path, tasks: &[Task]) -> Vec<Lineage> {
     if tasks.is_empty() {
         return vec![];
@@ -145,4 +170,11 @@ fn lineage(native: &Path, tasks: &[Task]) -> Vec<Lineage> {
         rows.collect()
     };
     query().unwrap_or_default()
+}
+
+#[cfg(all(test, not(unix)))]
+#[test]
+fn absent_control_transport_does_not_fabricate_running_tasks() {
+    assert_eq!(read(Path::new("not-a-socket"), Path::new("not-a-database")).err(),
+        Some(Unavailable::Transport));
 }
