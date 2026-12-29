@@ -4,7 +4,7 @@ import {
   canStart,
   pollDelay,
   profileName,
-  standingView,
+  profileView,
   type SigninProfile,
 } from "./claude-signin-model.mjs";
 
@@ -48,7 +48,7 @@ function CodeForm({ id, link, onSent }: { id: string; link: string; onSent: (err
 }
 
 function ProfileRow({ profile, now, onChange }: { profile: SigninProfile; now: number; onChange: (error: string | null) => void }) {
-  const state = standingView(profile.standing, now);
+  const { state, limits, action } = profileView(profile, now);
   const step = attemptView(profile.attempt);
   const start = () => void send("start", { id: profile.id }).then(onChange);
   return <li>
@@ -56,13 +56,13 @@ function ProfileRow({ profile, now, onChange }: { profile: SigninProfile; now: n
       <strong>{profileName(profile.id)}</strong>
       <span className={`state ${state.tone}`}>{state.text}</span>
     </div>
+    {limits && <p className="row-sub">{limits.text}</p>}
+    {limits?.last && <p className="row-sub">{limits.last}</p>}
     {step.step === "code" && <CodeForm id={profile.id} link={step.link} onSent={onChange} />}
     {(step.step === "starting" || step.step === "checking") && <p className="row-sub">{step.text}</p>}
     {step.step === "result" && <p className={`notice ${step.tone === "ok" ? "" : step.tone}`.trim()}>{step.text}</p>}
     {canStart(profile.attempt) && <div className="claude-signin-actions">
-      <button className={`btn${profile.standing.state === "needs_sign_in" ? " main" : ""}`} type="button" onClick={start}>
-        {profile.standing.state === "needs_sign_in" ? "Войти" : "Войти заново"}
-      </button>
+      <button className={`btn${action.main ? " main" : ""}`} type="button" onClick={start}>{action.text}</button>
     </div>}
   </li>;
 }

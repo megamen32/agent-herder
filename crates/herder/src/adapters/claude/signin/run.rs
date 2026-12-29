@@ -100,12 +100,14 @@ fn fingerprint(dir: &Path) -> Option<Vec<u8>> {
     std::fs::read(dir.join(".credentials.json")).ok().map(|bytes| Sha256::digest(bytes).to_vec())
 }
 
+/// The profile's credentials file; kept in memory only for the decision.
+pub fn read_credentials(dir: &Path) -> Option<serde_json::Value> {
+    std::fs::read(dir.join(".credentials.json")).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok())
+}
+
 /// The profile's state, read from its credentials file.
 pub fn read_standing(dir: &Path, now_ms: i64) -> Standing {
-    let credentials = std::fs::read(dir.join(".credentials.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    standing(credentials.as_ref(), now_ms)
+    standing(read_credentials(dir).as_ref(), now_ms)
 }
 
 fn command(cli: &Path, dir: &Path) -> Command {

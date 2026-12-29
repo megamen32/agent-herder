@@ -22,6 +22,34 @@ export function standingView(standing, now) {
     : { tone: "ok", text: `Вход есть до ${day(standing.until)}` };
 }
 
+const percent = meter => `${Math.round(meter.used)}%`;
+
+/**
+ * Limits of a signed-in profile whose short access token ran out. Claude Code
+ * renews it at its next start, so this is never a reason to sign in.
+ */
+export function limitsView(limits) {
+  if (!limits) return null;
+  const text = "Лимиты сейчас не известны: Claude Code сам обновит доступ при следующем запуске. Входить заново не нужно.";
+  const usage = limits.last?.usage ?? {};
+  const figures = [
+    usage.session && `пятичасовой лимит ${percent(usage.session)}`,
+    usage.weekly && `недельный ${percent(usage.weekly)}`,
+  ].filter(Boolean);
+  const last = figures.length ? `Последние данные на ${day(limits.last.at_ms)}: ${figures.join(", ")}` : null;
+  return { text, last };
+}
+
+/** Everything one profile row says, and its button. */
+export function profileView(profile, now) {
+  const needs = profile.standing.state === "needs_sign_in";
+  return {
+    state: standingView(profile.standing, now),
+    limits: needs ? null : limitsView(profile.limits),
+    action: needs ? { text: "Войти", main: true } : { text: "Войти заново", main: false },
+  };
+}
+
 const RESULTS = {
   signed_in: { tone: "ok", text: "Вход выполнен." },
   wrong_code: { tone: "bad", text: "Код не подошёл. Начните вход заново и вставьте новый код целиком." },

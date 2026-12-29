@@ -7,17 +7,34 @@ mod run;
 mod tests;
 
 pub use decide::{Outcome, Phase, Standing};
-pub use run::{CodeError, Settings, Signins, StartError, read_standing};
+pub use run::{CodeError, Settings, Signins, StartError, read_credentials, read_standing};
+use crate::application::limit_resets::{journal::Journal, usage::Known};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
 /// One Claude profile as the page shows it. Carries no secret.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Profile {
     /// The folder name; the page sends it back to name the profile.
     pub id: String,
     pub standing: Standing,
     pub attempt: Option<Phase>,
+    /// Present while signed in with a run-out access token: limits are not
+    /// known right now. Never a reason to sign in.
+    pub limits: Option<Limits>,
+}
+
+/// Limits not known right now, and the last figures that were, if any.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Limits {
+    pub last: Option<Known>,
+}
+
+/// Pure: the last figures the limit journal read for a profile. The journal
+/// names a Claude account by its folder, as `claude_logins` does.
+pub fn last_known(journal: &Journal, id: &str) -> Option<Known> {
+    let label = format!("Claude ({})", id.trim_start_matches('.'));
+    journal.accounts.values().find(|account| account.provider == "claude" && account.label == label)?.look.last.clone()
 }
 
 /// Pure: the name of a profile folder.
@@ -48,8 +65,17 @@ pub fn find_dir<'a>(dirs: &'a [PathBuf], id: &str) -> Option<&'a Path> {
     dirs.iter().find(|dir| profile_id(dir) == id).map(PathBuf::as_path)
 }
 
-pub fn profiles(signins: &Signins, dirs: &[PathBuf], now_ms: i64) -> Vec<Profile> {
+pub fn profiles(signins: &Signins, dirs: &[PathBuf], journal: &Journal, now_ms: i64) -> Vec<Profile> {
     dirs.iter()
-        .map(|dir| Profile { id: profile_id(dir), standing: read_standing(dir, now_ms), attempt: signins.phase(dir) })
+        .map(|dir| {
+            let (id, credentials) = (profile_id(dir), read_credentials(dir));
+            let unknown = decide::access_ran_out(credentials.as_ref(), now_ms);
+            Profile {
+                limits: unknown.then(|| Limits { last: last_known(journal, &id) }),
+                standing: decide::standing(credentials.as_ref(), now_ms),
+                attempt: signins.phase(dir),
+                id,
+            }
+        })
         .collect()
 }

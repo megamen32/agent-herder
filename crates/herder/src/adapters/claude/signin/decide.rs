@@ -51,6 +51,16 @@ pub fn standing(credentials: Option<&Value>, now_ms: i64) -> Standing {
     Standing::NeedsSignIn { ended_by_time }
 }
 
+/// Signed in, but the short access token ran out (or was cleared): limits cannot
+/// be read right now. Claude Code renews the token by itself at its next start;
+/// nobody else may, since two holders of one refresh token end the sign-in.
+pub fn access_ran_out(credentials: Option<&Value>, now_ms: i64) -> bool {
+    let Some(oauth) = credentials.map(|value| &value["claudeAiOauth"]) else { return false };
+    let signed_in = matches!(standing(credentials, now_ms), Standing::SignedIn { .. });
+    let usable = text(&oauth["accessToken"]).is_some() && !moment(&oauth["expiresAt"]).is_some_and(|at| at <= now_ms);
+    signed_in && text(&oauth["refreshToken"]).is_some() && !usable
+}
+
 /// Drops terminal colour and cursor sequences (`ESC [ ... letter`, `ESC ] ... BEL`).
 fn plain(output: &str) -> String {
     let mut out = String::with_capacity(output.len());
@@ -200,6 +210,21 @@ mod tests {
         assert_eq!(standing(Some(&cleared), NOW), Standing::NeedsSignIn { ended_by_time: true });
         let revoked = oauth(json!({"accessToken":"","refreshToken":"","expiresAt":0}));
         assert_eq!(standing(Some(&revoked), NOW), Standing::NeedsSignIn { ended_by_time: false });
+    }
+
+    #[test]
+    fn limits_are_unknown_only_while_signed_in_with_a_run_out_access_token() {
+        for (case, fields, expected) in [
+            ("access ran out, refresh good", json!({"accessToken":"a","refreshToken":"r","expiresAt":NOW,"refreshTokenExpiresAt":NOW + 9}), true),
+            ("access cleared, refresh good", json!({"accessToken":"","refreshToken":"r"}), true),
+            ("both live", json!({"accessToken":"a","refreshToken":"r","expiresAt":NOW + 1}), false),
+            ("refresh ran out", json!({"accessToken":"a","refreshToken":"r","expiresAt":NOW - 1,"refreshTokenExpiresAt":NOW}), false),
+            ("no refresh, access ran out", json!({"accessToken":"a","expiresAt":NOW - 1}), false),
+            ("long-lived token", json!({"accessToken":"a"}), false),
+        ] {
+            assert_eq!(access_ran_out(Some(&oauth(fields)), NOW), expected, "{case}");
+        }
+        assert!(!access_ran_out(None, NOW));
     }
 
     #[test]

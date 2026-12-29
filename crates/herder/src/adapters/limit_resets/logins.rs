@@ -82,15 +82,23 @@ fn claude_org(credentials: &Value) -> Option<&str> {
         .filter(|org| !org.is_empty() && org.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
 }
 
+/// Pure. Whether the sign-in is lost is decided by the same `standing` as the
+/// sign-in card: only the end of the refresh token is. An access token that ran
+/// out while the refresh token is good is `access_renewing`: signed in, limits
+/// not known right now; Claude Code renews it by itself at its next start, and
+/// herder never renews it, since two holders of one refresh token end the sign-in.
 fn claude_access(credentials: &Value, dir: &Path, now: i64) -> Result<Access, Failure> {
-    let login = &credentials["claudeAiOauth"];
-    let token = login["accessToken"].as_str().filter(|token| !token.is_empty());
-    let (Some(token), Some(org)) = (token, claude_org(credentials)) else {
-        return Err(Failure::new("login_required"));
-    };
-    if login["expiresAt"].as_i64().is_some_and(|at| at <= now) {
-        return Err(Failure::new("login_expired"));
+    use crate::adapters::claude::signin::{Standing, decide::{access_ran_out, standing}};
+    match standing(Some(credentials), now) {
+        Standing::NeedsSignIn { ended_by_time: true } => return Err(Failure::new("login_expired")),
+        Standing::NeedsSignIn { ended_by_time: false } => return Err(Failure::new("login_required")),
+        Standing::SignedIn { .. } => {}
     }
+    let Some(org) = claude_org(credentials) else { return Err(Failure::new("login_required")) };
+    if access_ran_out(Some(credentials), now) {
+        return Err(Failure::new("access_renewing"));
+    }
+    let token = credentials["claudeAiOauth"]["accessToken"].as_str().unwrap_or_default();
     Ok(Access::Claude { token: token.into(), org: org.into(), dir: dir.into() })
 }
 
@@ -299,14 +307,36 @@ mod tests {
         assert_eq!(labels, ["Z.AI (OpenCode)", "Z.AI (OmniRoute 92e0c5d1)"]);
     }
 
+    /// Only the end of the refresh token is a lost sign-in. An access token that
+    /// ran out is renewed by Claude Code itself at its next start.
+    #[test]
+    fn a_claude_sign_in_is_lost_only_with_its_refresh_token() {
+        const NOW: i64 = 2_000_000;
+        let dir = Path::new("/h/.claude-web");
+        let reason = |oauth: Value| {
+            claude_access(&json!({"organizationUuid": "9c", "claudeAiOauth": oauth}), dir, NOW).err().map(|f| f.reason)
+        };
+        for (case, oauth, expected) in [
+            ("both live", json!({"accessToken":"a","refreshToken":"r","expiresAt":NOW+1,"refreshTokenExpiresAt":NOW+9}), None),
+            ("access ran out, refresh good", json!({"accessToken":"a","refreshToken":"r","expiresAt":NOW,"refreshTokenExpiresAt":NOW+9}), Some("access_renewing")),
+            ("access ran out, refresh end unknown", json!({"accessToken":"a","refreshToken":"r","expiresAt":NOW-1}), Some("access_renewing")),
+            ("access cleared, refresh good", json!({"accessToken":"","refreshToken":"r","refreshTokenExpiresAt":NOW+9}), Some("access_renewing")),
+            ("refresh ran out", json!({"accessToken":"a","refreshToken":"r","expiresAt":NOW+1,"refreshTokenExpiresAt":NOW}), Some("login_expired")),
+            ("no refresh, access ran out", json!({"accessToken":"a","expiresAt":NOW-1}), Some("login_expired")),
+            ("cleared at the time limit", json!({"accessToken":"","refreshToken":"","loginEnded":"time_limit"}), Some("login_expired")),
+            ("cleared otherwise", json!({"accessToken":"","refreshToken":""}), Some("login_required")),
+            ("long-lived token", json!({"accessToken":"a"}), None),
+        ] {
+            assert_eq!(reason(oauth).as_deref(), expected, "{case}");
+        }
+        let no_org = json!({"claudeAiOauth": {"accessToken":"a","refreshToken":"r","expiresAt":NOW+1}});
+        assert_eq!(claude_access(&no_org, dir, NOW).err().map(|f| f.reason).as_deref(), Some("login_required"));
+        assert_eq!(claude_access(&Value::Null, dir, NOW).err().map(|f| f.reason).as_deref(), Some("login_required"));
+    }
+
     #[test]
     fn a_dead_sign_in_is_named_before_any_request() {
         let reason = |access: Result<Access, Failure>| access.err().map(|failure| failure.reason);
-        let dir = Path::new("/h/.claude");
-        let claude = |at: i64| json!({"organizationUuid": "9c", "claudeAiOauth": {"accessToken": "t", "expiresAt": at}});
-        assert_eq!(reason(claude_access(&claude(5), dir, 5)).as_deref(), Some("login_expired"));
-        assert_eq!(reason(claude_access(&claude(6), dir, 5)), None);
-        assert_eq!(reason(claude_access(&Value::Null, dir, 5)).as_deref(), Some("login_required"));
         let minimax = |at: i64| json!({"records": {"a": {"accessToken": "t", "expiresAtMs": at}}});
         assert_eq!(reason(minimax_access(None, 5)).as_deref(), Some("login_required"));
         assert_eq!(reason(minimax_access(Some(&minimax(5)), 5)).as_deref(), Some("login_expired"));

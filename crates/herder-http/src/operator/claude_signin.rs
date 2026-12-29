@@ -40,7 +40,11 @@ fn fields(body: &[u8]) -> Option<(String, Option<String>)> {
 async fn list(State(signins): State<Arc<Signins>>) -> Reply {
     let dirs = signin::known_dirs();
     let now = chrono::Utc::now().timestamp_millis();
-    let profiles = signin::profiles(&signins, &dirs, now);
+    // The last figures only; an unreadable journal shows none.
+    let journal = herder::application::limit_resets::journal::path()
+        .and_then(|path| herder::application::limit_resets::journal::load(&path).ok())
+        .unwrap_or_default();
+    let profiles = signin::profiles(&signins, &dirs, &journal, now);
     (StatusCode::OK, Json(json!({"ok": true, "now": now, "profiles": profiles})))
 }
 

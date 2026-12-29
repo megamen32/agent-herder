@@ -58,4 +58,10 @@ Checked on server-100 on 29.12.2026 (dates only, no secrets read out):
 - herder itself counted an expired access token as «login_expired» in the
   limits (`limit_resets::logins::claude_access`), after one renewal try through
   `claude mcp list`. So a profile nobody used looked signed out every few hours
-  even with a good refresh token. The card no longer does that.
+  even with a good refresh token. Fixed: `claude_access` now asks the same
+  `signin::decide::standing` as the card. A run-out access token with a good
+  refresh token is `access_renewing` («вход есть, лимиты сейчас не известны»):
+  the card shows it with the last known figures and their time, the owner gets
+  no notice, and only a run-out or missing refresh token is `login_expired` /
+  `login_required`. herder still never renews a token itself; Claude Code does
+  at its next start.

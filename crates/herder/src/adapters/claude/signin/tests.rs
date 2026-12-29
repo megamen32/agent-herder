@@ -102,7 +102,9 @@ async fn the_link_is_shown_and_the_right_code_signs_in() {
     assert_eq!(read_standing(&dir, 5), Standing::SignedIn { until: Some(99_999_999_999_999) });
     assert!(gone(&dir).await);
 
-    let view = serde_json::to_string(&profiles(&signins, std::slice::from_ref(&dir), 5)).unwrap();
+    let listed = profiles(&signins, std::slice::from_ref(&dir), &Journal::default(), 5);
+    assert_eq!(listed[0].limits, Some(Limits { last: None }), "signed in, limits not known right now");
+    let view = serde_json::to_string(&listed).unwrap();
     assert_no_secret(&view);
     assert_no_secret(&format!("{:?}", signins.phase(&dir)));
     // A finished attempt lets a new one start.
@@ -207,4 +209,19 @@ async fn herder_killed_leaves_no_process_behind() {
     helper.kill().unwrap();
     helper.wait().unwrap();
     assert!(gone(&dir).await, "the CLI outlived a killed herder");
+}
+
+#[test]
+fn the_last_figures_of_a_profile_come_from_the_limit_journal() {
+    use crate::application::limit_resets::{journal::Account, usage::{Look, Meter, Usage}};
+    let usage = Usage { weekly: Some(Meter { used: 40., resets_at_ms: None }), session: None };
+    let look = Look::after(&Look::after(&Look::default(), Ok(usage.clone()), 7), Err("access_renewing".into()), 9);
+    let mut journal = Journal::default();
+    for (id, provider, label) in [("a", "claude", "Claude (claude-web)"), ("b", "codex", "Claude (claude-rc2)")] {
+        let account = Account { provider: provider.into(), label: label.into(), look: look.clone(), ..Account::default() };
+        journal.accounts.insert(id.into(), account);
+    }
+    assert_eq!(last_known(&journal, ".claude-web"), Some(Known { at_ms: 7, usage }));
+    assert_eq!(last_known(&journal, ".claude-rc2"), None, "another provider");
+    assert_eq!(last_known(&journal, ".claude"), None);
 }
