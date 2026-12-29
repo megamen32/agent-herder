@@ -280,7 +280,7 @@ fn by_meaning(value: &mut Value, policy: &OwnerPolicy, input: &IndexedSearch, wi
     let bindings = visible.iter().map(|(id, (session, _))| (*id, session.0.as_str())).collect();
     let mut meaning = json!({"hits":[]});
     stages.combine(&mut meaning, bindings, &policy.harness, 0, 0, |id, row| {
-        visible.get(id).is_some_and(|(session, address)| super::super::owner_rag::scoped_payload(&db, session, address, row))
+        visible.get(id).is_some_and(|(session, address)| super::super::owner_rag::scoped_payload(&db, session, address, policy, row))
     });
     join(value, &meaning, only_meaning);
     Ok(())

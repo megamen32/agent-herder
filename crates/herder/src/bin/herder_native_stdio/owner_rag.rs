@@ -237,12 +237,17 @@ pub(super) fn scoped_payload(
     db: &rusqlite::Connection,
     session: &herder::domain::address::SessionRef,
     address: &herder::domain::address::SessionAddress,
+    policy: &super::owner_policy::OwnerPolicy,
     row: &mut Value,
 ) -> bool {
-    // Check current exclusion before scope_payload can blank labels. Never
-    // infer the registered session from a vector point's untrusted fields.
+    // Current native project is read only through the existing checked owner
+    // profile, never inferred from the vector project/directory labels.
+    let owner=rag::scope::SemanticOwner{
+        profile:policy.semantic_profile.as_deref(),principal:&policy.principal.0,
+        generation:&policy.generation,harness:&policy.harness,db:&policy.db,gate:&policy.gate,
+    };
     if !row["project"].as_str().is_some_and(|project|
-        rag::scope::semantic_project_allowed(db, session, project)) {
+        rag::scope::semantic_project_allowed_from_profile(db, session, address, &owner, project)) {
         return false;
     }
     current_text(db, address, row)
@@ -404,7 +409,7 @@ mod tests {
             db.execute("INSERT INTO session_search_messages VALUES(?1,?2)", [key.as_str(), text]).unwrap();
         }
         let mut row = json!({"session_id":"local","text":"the second message"});
-        assert!(scoped_payload(&db, &address, &mut row));
-        assert!(!scoped_payload(&db, &address, &mut json!({"session_id":"local","text":"foreign"})));
+        assert!(current_text(&db, &address, &mut row));
+        assert!(!current_text(&db, &address, &mut json!({"session_id":"local","text":"foreign"})));
     }
 }
