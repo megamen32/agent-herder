@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import main, { after, attachments, call, controls, dense, fresh, listenUntil, opening, requested, said, utf8 } from "../crates/herder/workflows/bezbrowser-chat.js";
+import main, { after, attachments, call, controls, dense, fresh, listenUntil, opening, requested, said, sameView, utf8 } from "../crates/herder/workflows/bezbrowser-chat.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -109,4 +109,22 @@ test("a page that is still loading after a click is read again", async () => {
   const { calls } = world(['{"actions":[{"do":"click","n":1}],"reply":""}', '{"actions":[],"reply":"ок"}'], 2);
   expect(await main({ browsers: ["b"], listenMs: 60000 })).toEqual(["ок"]);
   expect(calls.find(c => c.name === "deliver_message").args.message).toContain("text of the page");
+});
+
+test.each([
+  [["type", "type", "click"], 3, 0],
+  [["type", "press", "click"], 2, 1],
+  [["click", "click", "type"], 1, 2],
+  [["scroll", "read"], 2, 0],
+  [[], 0, 0],
+])("%j: only what fits the page seen is done", (dos, now, later) => {
+  const got = sameView((dos as string[]).map(d => ({ do: d })));
+  expect([got.now.length, got.later]).toEqual([now, later]);
+});
+
+test("a second click waits for a new look at the page", async () => {
+  const { calls } = world(['{"actions":[{"do":"click","n":1},{"do":"click","n":1}],"reply":""}', '{"actions":[],"reply":"ок"}']);
+  await main({ browsers: ["b"], listenMs: 60000 });
+  expect(calls.filter(c => c.name === "browser_locator")).toHaveLength(1);
+  expect(calls.find(c => c.name === "deliver_message").args.message).toContain("1 more not done");
 });
