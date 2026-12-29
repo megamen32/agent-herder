@@ -28,7 +28,7 @@ export type Pull = {
   committedMs: number; updatedMs: number; checkedMs: number; checks: Check[];
 };
 export type Thread = { resolved: boolean; outdated: boolean; author: string; last: string; url: string; body: string };
-type Item = { id: string; state: string; from?: string; topic?: string; text?: string; note?: string };
+type Item = { id: string; state: string; at?: string; from?: string; topic?: string; text?: string; note?: string };
 type Counts = { [key: string]: number };
 
 export const keyOf = (p: Pull) => `${p.repo}#${p.number}`;
@@ -101,9 +101,11 @@ export const halves = <T>(all: T[]): T[][] => [all.slice(0, Math.ceil(all.length
 export const banned = (body: string) => /^[\s>*_#-]*(do not|don'?t) merge\b/im.test(body);
 
 // Pure: what to do about a PR that cannot be merged as it is.
-export function repairStep(p: Pull, items: Item[], tries: Counts, reruns: Counts): "leave" | "rerun" | "repair" | "stuck" {
+export function repairStep(p: Pull, items: Item[], tries: Counts, reruns: Counts, time: number): "leave" | "rerun" | "repair" | "stuck" {
   const id = itemOf(p), item = items.find(known => known.id === id);
-  if (item && !["done", "cancelled"].includes(item.state)) return "leave";
+  // A blocked repair lost its worker: after two hours nobody is at it any more and the next try is due.
+  const lost = item?.state === "blocked" && time - Date.parse(item.at ?? "") > 2 * 3600000;
+  if (item && !lost && !["done", "cancelled"].includes(item.state)) return "leave";
   if (p.mergeable !== "CONFLICTING" && failed(p).some(check => check.run) && !reruns[`${keyOf(p)}@${p.head}`]) return "rerun";
   if ((tries[keyOf(p)] ?? 0) < 2) return "repair";
   return items.some(known => known.id === `${id}-stuck`) ? "leave" : "stuck";
@@ -268,14 +270,15 @@ export default async function main() {
       });
       return;
     }
-    let step = repairStep(p, items, tries, reruns);
+    let step = repairStep(p, items, tries, reruns, time);
     if (step === "rerun") {
       reruns[`${key}@${p.head}`] = time;
       const runs = [...new Set(failed(p).filter(one => one.run).map(one => String(one.run)))];
       await attempt(key, async () => { await shell(rerun, p.repo, ...runs); return "rerun"; });
       if (told[key] === "rerun") return;
-      step = repairStep(p, items, tries, reruns); // GitHub refuses to repeat it
+      step = repairStep(p, items, tries, reruns, time); // GitHub refuses to repeat it
     }
+    if (step === "leave") (waiting["a repair of ours has it"] ??= []).push(key);
     if (step === "leave" || started === perRun) return;
     started++;
     await attempt(key, async () => {
