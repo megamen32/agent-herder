@@ -254,7 +254,11 @@ impl Fixture {
         let metadata=fs::metadata(&opened.gate).unwrap();
         let _guard=herder::application::target_gate::acquire_pinned(&opened.gate,metadata.dev(),metadata.ino()).unwrap();
         let db=rusqlite::Connection::open(&opened.database).unwrap();
-        db.create_scalar_function("herder_writer_version",0,rusqlite::functions::FunctionFlags::SQLITE_UTF8,|_|Ok(4)).unwrap();
+        // owner_state::create provisions v3; the disposable direct writer must
+        // match that schema, just like the production store writer.
+        let schema_version: i32 = db.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(schema_version, 3);
+        db.create_scalar_function("herder_writer_version",0,rusqlite::functions::FunctionFlags::SQLITE_UTF8,|_|Ok(3)).unwrap();
         // In the disposable test authority, remove precisely the durable
         // registration receipt. The native session and binding remain, but
         // the canonical word-search membership proof is now absent.
