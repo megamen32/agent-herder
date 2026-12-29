@@ -1,5 +1,32 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RequestDecision {
+    Acquire,
+    Status,
+    Check,
+    Renew,
+    Release,
+    Guard,
+    Invalid,
+}
+
+/// Select the normal bridge action before performing ledger or claim effects.
+pub(super) fn request_route(request: &BridgeRequest) -> RequestDecision {
+    if request.cleanup {
+        return RequestDecision::Invalid;
+    }
+    match request.action {
+        BridgeAction::Acquire => RequestDecision::Acquire,
+        BridgeAction::Status => RequestDecision::Status,
+        BridgeAction::Check => RequestDecision::Check,
+        BridgeAction::Renew => RequestDecision::Renew,
+        BridgeAction::Release => RequestDecision::Release,
+        BridgeAction::Guard => RequestDecision::Guard,
+        BridgeAction::Finished => RequestDecision::Invalid,
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum DisabledGuardDecision {
     Reject,
