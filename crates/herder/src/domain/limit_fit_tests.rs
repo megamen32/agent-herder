@@ -290,7 +290,7 @@ fn unpriced_models_and_tokenless_steps_are_outside_use() {
 }
 
 #[test]
-fn mixed_priced_and_unpriced_steps_count_as_outside_use() {
+fn mixed_priced_and_unpriced_steps_are_excluded_but_covered() {
     let mixed = Step {
         percent: 4.0,
         hours: 0.5,
@@ -306,10 +306,7 @@ fn mixed_priced_and_unpriced_steps_count_as_outside_use() {
         .chain([mixed])
         .collect::<Vec<_>>();
     let fit = fit(&steps, &ab_prices(), 1);
-    assert!(
-        fit.account.outside_use >= 4.0 / fit.account.percent_covered - 1e-9,
-        "{:?}",
-        fit.account
-    );
+    assert_eq!(fit.account.excluded_steps, 1);
+    assert!(fit.account.outside_use < 4.0 / fit.account.percent_covered);
     assert!(near(rate(&fit, "a").percent_per_dollar, 0.1, 0.05));
 }

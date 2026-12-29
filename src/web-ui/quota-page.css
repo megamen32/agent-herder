@@ -16,3 +16,15 @@
 .limit-bar-mark { position: absolute; top: -4px; bottom: -4px; width: 2px; margin-left: -1px; border-radius: 1px; background: var(--text); }
 .limit-bar-caption { justify-self: start; white-space: nowrap; font-size: var(--text-xs); color: var(--text-2); }
 .limit-bar-reset { font-size: var(--text-xs); color: var(--muted); }
+.qp-model-limits { display: grid; gap: var(--space-3); padding-top: var(--space-4); }
+.qp-model-limit-account { display: grid; gap: var(--space-2); padding-top: var(--space-3); border-top: 1px solid var(--border); min-width: 0; }
+.qp-model-limit-row { display: grid; gap: var(--space-1); min-width: 0; }
+.qp-model-limit-row p { margin: 0; overflow-wrap: anywhere; }
+.qp-rate-details { margin-top: var(--space-1); color: var(--text-2); }
+.qp-rate-details summary { min-height: 44px; cursor: pointer; display: flex; align-items: center; }
+.qp-rate-details p { margin: var(--space-1) 0; }
+.qp-rate-timeline { display: grid; gap: var(--space-1); padding-top: var(--space-2); color: var(--text-2); font-size: var(--text-xs); }
+.qp-rate-window { display: grid; grid-template-columns: minmax(70px, auto) 1fr; align-items: center; gap: var(--space-2); min-width: 0; }
+.qp-rate-window svg { width: 100%; height: 28px; overflow: visible; }
+.qp-rate-window line { stroke: var(--border); stroke-width: 1; }
+.qp-rate-window polyline { fill: none; stroke: var(--accent); stroke-width: 2; vector-effect: non-scaling-stroke; }

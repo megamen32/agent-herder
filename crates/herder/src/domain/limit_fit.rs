@@ -38,7 +38,7 @@ pub struct Step {
     pub tokens: BTreeMap<String, Tokens>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Level {
     Good,
@@ -69,9 +69,12 @@ pub struct ModelRate {
     pub level: Level,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Account {
     pub steps: usize,
+    /// Steps containing both priced and unpriced models are covered by the
+    /// readings but excluded from the fit, because their split is unknowable.
+    pub excluded_steps: usize,
     /// Sum of percent over all steps: how much of the limit the data spans.
     pub percent_covered: f64,
     /// Share of the percent explained by use no log shows; 0 when none was found.
@@ -258,6 +261,7 @@ struct Prepared {
     target: Vec<f64>,
     all_percent: f64,
     tokenless_percent: f64,
+    excluded_steps: usize,
     totals_dollars: BTreeMap<String, f64>,
 }
 
@@ -278,9 +282,10 @@ fn prepare(steps: &[Step], prices: &BTreeMap<String, Tokens>) -> Prepared {
     let has_dollars = |row: &BTreeMap<String, f64>| row.values().sum::<f64>() > 0.0;
     let tokenless_percent = priced
         .iter()
-        .filter(|(_, _, r, unpriced)| *unpriced || !has_dollars(r))
+        .filter(|(_, _, r, unpriced)| !*unpriced && !has_dollars(r))
         .map(|(p, _, _, _)| p)
         .sum();
+    let excluded_steps = priced.iter().filter(|(_, _, _, unpriced)| *unpriced).count();
     let used: Vec<_> = priced
         .into_iter()
         .filter(|(_, _, r, unpriced)| !unpriced && has_dollars(r))
@@ -333,6 +338,7 @@ fn prepare(steps: &[Step], prices: &BTreeMap<String, Tokens>) -> Prepared {
         target,
         all_percent,
         tokenless_percent,
+        excluded_steps,
         totals_dollars,
     }
 }
@@ -528,6 +534,7 @@ pub fn fit(steps: &[Step], prices: &BTreeMap<String, Tokens>, seed: u64) -> Fit 
     Fit {
         account: Account {
             steps: steps.len(),
+            excluded_steps: prep.excluded_steps,
             percent_covered: prep.all_percent,
             outside_use,
             unpriced: unpriced.into_iter().collect(),

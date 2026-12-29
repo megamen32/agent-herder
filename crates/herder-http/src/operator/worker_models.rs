@@ -43,6 +43,7 @@ pub(super) fn routes(store: Store) -> Router {
         .route("/api/settings/worker-models", get(read).put(write))
         .route("/api/settings/worker-models/limits", get(limits))
         .route("/api/settings/worker-models/subscriptions", get(subscriptions))
+        .route("/api/settings/worker-models/model-rates", get(model_rates))
         .route("/api/settings/worker-models/lessons", get(lessons))
         .with_state(store)
 }
@@ -110,7 +111,15 @@ async fn subscriptions(State(store): State<Store>) -> Answer {
     let now = unix_now();
     let mut board = limit_board::board(&snapshot["plans"], &snapshot["limits"], &models.account_plans, now);
     board["checkedAt"] = snapshot["checkedAt"].clone();
+    board["modelRates"] = snapshot["modelRates"].clone();
     Ok(Json(board))
+}
+
+async fn model_rates(State(store): State<Store>) -> Answer {
+    let store = store.ok_or_else(unavailable)?;
+    let (models, _) = file::read(&store);
+    let snapshot = worker_limits::snapshot(store.root(), &models).await;
+    Ok(Json(json!({"accounts":snapshot["modelRates"],"checkedAt":snapshot["checkedAt"]})))
 }
 
 /// Every lesson with the items that were given it and those that were not.
