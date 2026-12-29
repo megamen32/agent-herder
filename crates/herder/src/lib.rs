@@ -197,6 +197,10 @@ pub mod application {
     pub mod lease_announce;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod lease_turn;
+    // Installed process-owner registry/lease application requires the same
+    // canonical bindings and private owner store as its native runtime.
+    // OS process identity/telemetry cannot establish a resource claim.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod process_resources;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod project_release_bridge;

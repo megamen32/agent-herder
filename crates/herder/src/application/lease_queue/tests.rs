@@ -331,6 +331,7 @@ fn wait_to_offer_survives_exact_disk_reopen_and_renewal_without_claiming_resume(
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn lease_release_json_checks_the_current_lease_and_preserves_legacy_callers() {
     use crate::{

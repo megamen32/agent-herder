@@ -172,6 +172,7 @@ impl ApplicationPort for FakeApp {
             if matches!(
                 request,
                 catalog::Request::Discover(catalog::Discover::Instances { .. })
+                    | catalog::Request::Resource(catalog::Resource::Status { .. })
             ) {
                 return None;
             }
@@ -205,6 +206,9 @@ async fn wire_injected_app_rejects_before_effect() {
     old["io.modelcontextprotocol/protocolVersion"] = json!("2025-06-18");
     requests.push(json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"_meta":old,"name":"discover_nodes","arguments":{}}}));
     requests.push(json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"_meta":meta,"name":"discover_instances","arguments":{}}}));
+    // An unconnected owner resource registry is not an empty/healthy resource
+    // list and must not manufacture a claim or a successful observation.
+    requests.push(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"_meta":meta,"name":"resource_status","arguments":{}}}));
     for (index, request) in requests.iter().enumerate() {
         write
             .write_all(format!("{request}\n").as_bytes())
@@ -228,7 +232,7 @@ async fn wire_injected_app_rejects_before_effect() {
                 assert_eq!(response["result"]["isError"], true);
                 assert_eq!(response["result"]["structuredContent"]["effect"], "none");
             }
-            5 => {
+            5 | 6 => {
                 assert_eq!(response["result"]["isError"], true);
                 assert_eq!(
                     response["result"]["structuredContent"]["code"],
