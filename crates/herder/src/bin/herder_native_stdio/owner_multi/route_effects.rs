@@ -43,7 +43,15 @@ impl MultiOwner {
             .unwrap_or_else(|_| json!({"error":"records_unavailable"}));
             return Ok(CallToolResult::structured(answer).into());
         }
-        Ok(CallToolResult::structured(herder::application::model_quotas::read().await).into())
+        let (mut quotas, used) = tokio::join!(
+            herder::application::model_quotas::read(),
+            tokio::task::spawn_blocking(herder::application::account_use::week),
+        );
+        // ChatGPT keeps a tool list for days and drops arguments it does not know.
+        if let (Some(quotas), Ok(used @ Value::Object(_))) = (quotas.as_object_mut(), used) {
+            quotas.insert("accountUse".into(), used);
+        }
+        Ok(CallToolResult::structured(quotas).into())
     }
 
     /// Owner of a session by its exact grant. Missing or ambiguous is denied.

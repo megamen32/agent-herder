@@ -82,6 +82,7 @@ async fn fake_claude_gets_one_copy() {
         let trace = attempts.clone();
         let mut waker = Waker::default().experiment(Trial {
             look: unchanged(),
+            status: unchanged(),
             settings: Arc::new(move || json!({"hand_over":{"share":share,"members":"*"}})),
             create: Arc::new(move |_, _, prompt| {
                 trace.lock().unwrap().push(prompt);
@@ -180,6 +181,7 @@ async fn one_daily_slot_across_topics_and_restarts() {
         let fresh = trace.clone();
         let mut waker = Waker::default().experiment(Trial {
             look: unchanged(),
+            status: unchanged(),
             settings: Arc::new(|| json!({"hand_over":{"members":["b"],"share":100,"per_day":1}})),
             create: Arc::new(move |_, _, _| {
                 fresh.lock().unwrap().push("fresh");
@@ -212,17 +214,20 @@ async fn one_daily_slot_across_topics_and_restarts() {
 async fn a_fresh_chat_gets_the_old_one_as_it_is_now() {
     let cfg = || json!({"share":100,"members":"*"});
     let hours_ago = |now: i64, hours: i64| now - hours * 3600000;
-    for (case, seen, idle_hours, expected) in [
-        ("still cold", true, 2, vec!["fresh"]),
-        ("warm again", true, 0, vec!["old"]),
-        ("cannot be read", false, 2, vec!["old"]),
+    for (case, stored, seen, idle_hours, expected, looks) in [
+        ("still cold", true, true, 2, vec!["fresh"], 1),
+        ("warm again", true, true, 0, vec!["old"], 1),
+        ("cannot be read", true, false, 2, vec!["old"], 1),
+        // 29.12, live: nothing stored, so a chat quiet for two hours was woken unasked.
+        ("never seen, cold", false, true, 2, vec!["fresh"], 1),
+        ("never seen, warm", false, true, 0, vec!["old"], 0),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let store = ChannelStore::new(dir.path().join("mail"));
         let now = Context::now("test".into()).unwrap().now_ms;
         let session = "claude-web:session_Test";
-        let observe = move |store: &ChannelStore, cut: &str, last: i64| {
-            let row = json!({"status":"idle","model":"opus-5-6","lastActivityAt":last,
+        let observe = move |store: &ChannelStore, status: &str, cut: &str, last: i64| {
+            let row = json!({"status":status,"model":"opus-5-6","lastActivityAt":last,
                 "meta":{"contextTokens":300000,"cut":cut}});
             remember(store, &cfg(), session, &row).unwrap();
         };
@@ -244,14 +249,25 @@ async fn a_fresh_chat_gets_the_old_one_as_it_is_now() {
             )
             .unwrap();
         }
-        observe(&store, "before the last turn", hours_ago(now, 5));
+        // Seen while it still worked on the previous letter, as nearly always.
+        if stored {
+            observe(&store, "running", "before the last turn", hours_ago(now, 5));
+        }
+        let looked = Arc::new(Mutex::new(0));
+        let count = looked.clone();
         let (went, prompts) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
         let (to_fresh, given, mail) = (went.clone(), prompts.clone(), store.clone());
         let mut waker = Waker::default().experiment(Trial {
             settings: Arc::new(move || json!({"hand_over":cfg()})),
+            status: Arc::new(move |_| {
+                Box::pin(async move {
+                    Some(json!({"status":"idle","model":"opus-5-6","lastActivityAt":hours_ago(now, idle_hours)}))
+                })
+            }),
             look: Arc::new(move |_| {
+                *count.lock().unwrap() += 1;
                 if seen {
-                    observe(&mail, "after the last turn", hours_ago(now, idle_hours));
+                    observe(&mail, "idle", "after the last turn", hours_ago(now, idle_hours));
                 }
                 Box::pin(async move { seen.then_some(Value::Null) })
             }),
@@ -273,6 +289,7 @@ async fn a_fresh_chat_gets_the_old_one_as_it_is_now() {
             .unwrap();
         while waker.settle(&store).await.unwrap() {}
         assert_eq!(*went.lock().unwrap(), expected, "{case}");
+        assert_eq!(*looked.lock().unwrap(), looks, "{case}");
         for prompt in prompts.lock().unwrap().iter() {
             assert!(prompt.contains("after the last turn"), "{case}");
             assert!(!prompt.contains("before the last turn"), "{case}");

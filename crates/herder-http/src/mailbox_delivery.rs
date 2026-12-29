@@ -26,7 +26,7 @@ impl Owners {
     }
 
     /// `session_status` of a session; nothing when it gave no answer in time.
-    async fn status(self: Arc<Self>, address: String, args: Value) -> Option<Value> {
+    pub(super) async fn status(self: Arc<Self>, address: String, args: Value) -> Option<Value> {
         tokio::time::timeout(OBSERVE, self.read("session_status", &address, args))
             .await
             .ok()

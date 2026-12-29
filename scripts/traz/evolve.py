@@ -50,9 +50,17 @@ def scored(verdicts, rows, tag, count):
     for r in rows:
         order = theory.shuffled(range(count), f"{r['case']}{tag}")
         scores = ((verdicts.get(f"judge.{r['case']}.{tag}") or {}).get('value') or {}).get('scores') or []
-        if len(scores) == count and all(isinstance(s, (int, float)) for s in scores):
+        if len(scores) == count and all(type(s) is int and 0 <= s <= 2 for s in scores):
             for version, value in zip(order, scores): out[version][r['case']] = value
     return out
+
+
+def edits(answer):
+    """What the editor wrote: the pattern and the versions, None where the answer has no usable version."""
+    value = (answer or {}).get('value')
+    versions = value.get('versions') if isinstance(value, dict) else None
+    versions = [v.strip() + '\n\n' for v in versions if isinstance(v, str) and v.strip()] if isinstance(versions, list) else []
+    return (value.get('pattern'), versions) if versions else None
 
 
 class Lab:
@@ -73,10 +81,14 @@ class Lab:
         ask.main(path, os.path.join(self.root, name), '10')
         return theory.answers(self.root, name)
 
+    def forget(self, name, job_id):
+        path = os.path.join(self.root, name, job_id + '.json')
+        if os.path.exists(path): os.replace(path, path + '.old')
+
     def trial(self, tag, rows, versions):
         jobs = [theory.job(f"try.{r['case']}.{n}", self.agent, theory.WORKER, theory.GO_ON % {'help': v, 'record': self.records[r['case']]}) for r in rows for n, v in enumerate(versions)]
         got = self.run(tag + '-try', jobs)
-        moves = [{r['case']: got[f"try.{r['case']}.{n}"]['value'].get('move') for r in rows if f"try.{r['case']}.{n}" in got} for n in range(len(versions))]
+        moves = [{r['case']: move for r in rows if (move := theory.proposed(got, f"try.{r['case']}.{n}"))} for n in range(len(versions))]
         asks = []
         for r in rows:
             order = theory.shuffled(range(len(versions)), f"{r['case']}{tag}")
@@ -91,12 +103,15 @@ def main(root, rounds='3', agent='gpt-6-luna', judge='gpt-6.1-terra', editor='op
     for n, (seen, check) in enumerate(batches([r for r, _ in lab.learn], int(rounds), 40, 80)):
         moves, scores = lab.trial(f'r{n}a', seen, [best])
         prompt = EDIT % {'method': best, 'misses': examples(seen, moves[0], scores[0], (0,), 14), 'hits': examples(seen, moves[0], scores[0], (2,), 5), 'limit': 1400}
-        edited = lab.run(f'r{n}edit', [theory.job('edit', editor, theory.FOUNDER, prompt, 'high')])['edit']['value']
-        versions = [best] + [v.strip() + '\n\n' for v in edited['versions']]
+        edited = edits(lab.run(f'r{n}edit', [theory.job('edit', editor, theory.FOUNDER, prompt, 'high')]).get('edit'))
+        if not edited:
+            lab.forget(f'r{n}edit', 'edit'); print(json.dumps({'round': n, 'stopped': 'the editor gave no usable version; run again to ask it anew'}), flush=True)
+            break
+        pattern, versions = edited[0], [best] + edited[1]
         _, scores = lab.trial(f'r{n}b', check, versions)
         whole = [c for c in scores[0] if all(c in s for s in scores)]
         totals = [[s[c] for c in whole] for s in scores]; won = winner(totals)
-        print(json.dumps({'round': n, 'cases': len(whole), 'means': [round(sum(t) / max(len(t), 1), 3) for t in totals], 'won': won, 'pattern': edited['pattern']}, ensure_ascii=False), flush=True)
+        print(json.dumps({'round': n, 'cases': len(whole), 'means': [round(sum(t) / max(len(t), 1), 3) for t in totals], 'won': won, 'pattern': pattern}, ensure_ascii=False), flush=True)
         best = versions[won]
         with open(os.path.join(lab.root, f'best{n}.md'), 'w') as f: f.write(best)
     held = [r for r, _ in lab.held]
