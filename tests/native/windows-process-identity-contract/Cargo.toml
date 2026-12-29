@@ -14,3 +14,9 @@ serde = { version = "=1.0.229", features = ["derive"] }
 
 [dev-dependencies]
 serde_json = "=1.0.157"
+
+# The exact existing shared private filesystem witness now also uses the
+# already-locked serde marker schema. No copied source or new dependency.
+[[test]]
+name = "windows_private_fs"
+path = "../../../crates/herder-http/src/windows_private_leaf.rs"
