@@ -6,6 +6,60 @@ use std::collections::BTreeMap;
 pub(in crate::application::coordination) struct Slots {
     limits: Value,
     left: BTreeMap<String, usize>,
+    refused: Vec<Refused>,
+}
+
+/// How long a place whose provider refused the sign-in is passed over.
+pub(in crate::application::coordination) const REFUSED_MS: u64 = 3_600_000;
+
+/// A place whose provider refused the sign-in within the last hour: the first refusal, its item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::application::coordination) struct Refused {
+    pub instance: Option<String>,
+    pub model: String,
+    pub topic: Option<String>,
+    pub item: Option<String>,
+    pub since_ms: u64,
+}
+
+impl Refused {
+    fn holds(&self, place: &Place) -> bool {
+        place.model.as_deref() == Some(self.model.as_str())
+            && self.instance.as_deref().is_none_or(|instance| instance == place.instance)
+    }
+
+    /// How the owner names the place: its instance and model.
+    pub fn place(&self) -> String {
+        self.instance.as_ref().map_or_else(|| self.model.clone(), |instance| format!("{instance}/{}", self.model))
+    }
+}
+
+/// Pure: the places that refused the sign-in in the last `REFUSED_MS` before `now_ms`, each once,
+/// with its first refusal. Asks record when they failed and why (workflows/app_ask_fail.rs).
+pub(in crate::application::coordination) fn refused<'a>(runs: impl Iterator<Item = &'a Value>, now_ms: u64) -> Vec<Refused> {
+    let mut places: BTreeMap<(Option<&str>, &str), Refused> = BTreeMap::new();
+    let rows = runs.flat_map(|run| run["dispatch"].as_object().into_iter().flat_map(|rows| rows.values()));
+    for row in rows {
+        let (Some(error), Some(model), Some(at)) = (row["last_error"].as_str(), row["model"].as_str(), row["failed_at"].as_u64()) else {
+            continue;
+        };
+        if now_ms.saturating_sub(at) >= REFUSED_MS || !workflows_core::provider_error::sign_in_refused(error) {
+            continue;
+        }
+        let instance = row["instance"].as_str().filter(|instance| !instance.is_empty());
+        let refusal = Refused {
+            instance: instance.map(str::to_owned),
+            model: model.to_owned(),
+            topic: row["hand_out_item"][0].as_str().map(str::to_owned),
+            item: row["hand_out_item"][1].as_str().map(str::to_owned),
+            since_ms: at,
+        };
+        let entry = places.entry((instance, model)).or_insert_with(|| refusal.clone());
+        if at < entry.since_ms {
+            *entry = refusal;
+        }
+    }
+    places.into_values().collect()
 }
 
 // A retry can leave several dispatches for the same item, even across models.
@@ -50,7 +104,22 @@ impl Slots {
             .iter()
             .map(|(id, n)| (id.clone(), n.get()))
             .collect();
-        Self { limits, left }
+        Self { limits, left, refused: Vec::new() }
+    }
+
+    /// Reads which places refused the sign-in lately; `fitting` passes them over.
+    #[cfg(unix)]
+    pub(in crate::application::coordination) fn read_refused(
+        &mut self,
+        jobs: Option<&crate::application::automation_jobs::JobRegistry>,
+        now: i64,
+    ) -> std::io::Result<&[Refused]> {
+        if let Some(jobs) = jobs {
+            let live = jobs.live()?;
+            let runs = live.iter().filter(|job| job.kind == "workflow").filter_map(|job| job.result.as_ref());
+            self.refused = refused(runs, u64::try_from(now).unwrap_or_default());
+        }
+        Ok(&self.refused)
     }
 
     #[cfg(unix)]
@@ -94,8 +163,8 @@ impl Slots {
         Ok(slots)
     }
 
-    /// The places whose account has room, in their order. Members of the mail have
-    /// no account, but may all be busy, so models of full accounts alone hold the item back.
+    /// The places whose account has room and whose sign-in was not refused lately, in their order.
+    /// Members of the mail have no account, but may all be busy, so models alone hold the item back.
     pub(in crate::application::coordination) fn fitting(&self, route: Vec<Place>) -> Option<Vec<Place>> {
         let modelled = |route: &[Place]| route.iter().any(|place| place.members.is_empty());
         let had = modelled(&route);
@@ -103,6 +172,7 @@ impl Slots {
             .into_iter()
             .filter(|place| {
                 keys(&self.limits, place.model.as_deref()).all(|id| self.left.get(id) != Some(&0))
+                    && !self.refused.iter().any(|refusal| refusal.holds(place))
             })
             .collect();
         (!left.is_empty() && (modelled(&left) || !had)).then_some(left)
@@ -159,6 +229,40 @@ mod tests {
         }
         slots.take(&places(&["@dot", "q/c"]));
         assert_eq!(slots.fitting(places(&["@dot", "q/c"])), None);
+    }
+
+    #[test]
+    fn a_place_that_refused_the_sign_in_is_passed_over_for_an_hour() {
+        let auth = r#"OpenCode turn reported an error: {"cause":"auth","httpStatus":401}"#;
+        let row = |model: &str, instance: Value, error: &str, at: u64, item: &str| {
+            json!({"model":model,"instance":instance,"last_error":error,"failed_at":at,"hand_out_item":["t",item]})
+        };
+        let run = json!({"dispatch":{
+            "a":row("p/a", json!("fixture"), auth, 5_000, "late"),
+            "b":row("p/a", json!("fixture"), auth, 2_000, "first"),
+            "c":row("p/b", json!(null), "invalid_request 400", 4_000, "bad"),
+            "d":row("p/c", json!(null), auth, 0, "old"),
+            "e":{"model":"p/d","last_error":auth,"hand_out_item":["t","unstamped"]},
+        }});
+        let now = REFUSED_MS + 1_000;
+        let found = refused(std::iter::once(&run), now);
+        assert_eq!(found, vec![Refused {
+            instance: Some("fixture".into()), model: "p/a".into(), topic: Some("t".into()),
+            item: Some("first".into()), since_ms: 2_000,
+        }]);
+        assert_eq!(found[0].place(), "fixture/p/a");
+        let slots = Slots { refused: found, ..Slots::default() };
+        for (route, wanted) in [
+            (vec!["p/a", "p/b"], Some(vec!["p/b"])),
+            (vec!["p/a"], None),
+            (vec!["@dot", "p/a"], None),
+            (vec!["p/c", "p/d"], Some(vec!["p/c", "p/d"])),
+        ] {
+            assert_eq!(slots.fitting(places(&route)), wanted.map(|w| places(&w)), "{route:?}");
+        }
+        let other = Place { instance: "elsewhere".into(), model: Some("p/a".into()), members: vec![] };
+        assert_eq!(slots.fitting(vec![other.clone()]), Some(vec![other]));
+        assert!(refused(std::iter::once(&run), 2_000 + REFUSED_MS + 5_000).is_empty());
     }
 
     fn places(names: &[&str]) -> Vec<Place> {

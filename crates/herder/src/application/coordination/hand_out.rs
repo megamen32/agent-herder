@@ -10,10 +10,38 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 
 mod accounts;
-pub(super) use accounts::Slots;
+pub(super) use accounts::{Refused, Slots};
 
 /// Every start has its own id, so a second run cannot take over an item.
 const HANDS: &str = "herder-hands-";
+/// The one writer of the letters about refused sign-ins, so that a letter repeated by the next run is written once.
+const REFUSALS: &str = "herder-hands-sign-in";
+
+/// A letter the workflow posts as it is.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Letter {
+    pub topic: String,
+    pub me: String,
+    pub to: Vec<String>,
+    pub text: String,
+    pub nonce: String,
+}
+
+/// Pure: the one letter about a place that refused the sign-in, to the coordinator of the topic that met it first.
+pub(super) fn refusal_letter(refusal: &Refused) -> Option<Letter> {
+    let topic = refusal.topic.clone()?;
+    let place = refusal.place();
+    let item = refusal.item.as_deref().map_or_else(String::new, |id| format!(" (first at the item {id})"));
+    Some(Letter {
+        topic,
+        me: REFUSALS.into(),
+        to: vec![super::channel::address::COORDINATOR.into()],
+        text: format!(
+            "{place}: sign-in refused{item}. Its provider refused the sign-in, so the hand-out gives the items to the next model of the same size and passes {place} over for an hour. Renew the sign-in of {place} to have it back."
+        ),
+        nonce: format!("sign-in-refused-{place}-{}", refusal.since_ms),
+    })
+}
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Start {
@@ -363,6 +391,26 @@ mod tests {
         let title = child_title("hand-out", None, &start.prompt);
         for word in ["relay", "off", "reason"] {
             assert!(title.contains(word), "{title}: {word}");
+        }
+    }
+
+    #[test]
+    fn one_letter_per_refused_place_to_the_coordinator() {
+        let refusal = |topic: Option<&str>, item: Option<&str>| Refused {
+            instance: Some("oc".into()), model: "p/flash".into(), topic: topic.map(str::to_owned),
+            item: item.map(str::to_owned), since_ms: 7,
+        };
+        for (given, wanted) in [
+            (refusal(Some("t"), Some("a")), Some(("t", "oc/p/flash: sign-in refused (first at the item a).", "sign-in-refused-oc/p/flash-7"))),
+            (refusal(Some("t"), None), Some(("t", "oc/p/flash: sign-in refused.", "sign-in-refused-oc/p/flash-7"))),
+            (refusal(None, Some("a")), None),
+        ] {
+            let letter = refusal_letter(&given);
+            assert_eq!(letter.as_ref().map(|l| l.topic.as_str()), wanted.map(|w| w.0));
+            if let (Some(letter), Some((_, start, nonce))) = (letter, wanted) {
+                assert!(letter.text.starts_with(start), "{}", letter.text);
+                assert_eq!((letter.me.as_str(), letter.to, letter.nonce.as_str()), (REFUSALS, vec!["coordinator".to_owned()], nonce));
+            }
         }
     }
 
