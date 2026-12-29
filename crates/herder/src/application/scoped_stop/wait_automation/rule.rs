@@ -70,16 +70,9 @@ impl WaitState {
             wake_message: None,
             completed_at: None,
             webhook_token: None,
-            completed_dependencies: rule
-                .dependencies
-                .iter()
-                .filter_map(|p| {
-                    p.native_turn
-                        .as_ref()
-                        .filter(|t| t.status.terminal())
-                        .map(|t| (p.session_ref.clone(), t.clone()))
-                })
-                .collect(),
+            // A terminal turn at registration is the baseline for the next
+            // turn, not proof that this wait has already fired.
+            completed_dependencies: BTreeMap::new(),
         }
     }
     pub(super) fn settled(&self) -> bool {

@@ -29,6 +29,10 @@ impl Registry {
         Self{turns:Mutex::new(BTreeMap::new()),invalidate}
     }
 
+    pub(super) fn has_turn(&self,native:&str,turn:&str)->io::Result<bool>{
+        Ok(self.turns.lock().map_err(|_|io::ErrorKind::Other)?.contains_key(&(native.into(),turn.into())))
+    }
+
     pub(in crate::adapters::claude) fn register(&self, native:String, turn:String, channel:OwnerChannel) -> io::Result<()> {
         let mut turns=self.turns.lock().map_err(|_|io::ErrorKind::Other)?;
         // Preserve exact recently resolved receipts after child EOF. Only

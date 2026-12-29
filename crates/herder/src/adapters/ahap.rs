@@ -330,6 +330,9 @@ fn rpc(
                 browser_send_unconfirmed(harness, method, &object["error"])
             {
                 AhapError::BrowserSendUnconfirmed(diagnostic)
+            } else if method == "createSession"
+                && object["error"]["data"]["outcome"] == "not_created" {
+                AhapError::NotSubmitted("Adapter confirmed no creation".into())
             } else if let Some(reason) = not_submitted_reason(&object["error"]) {
                 AhapError::NotSubmitted(reason)
             } else {

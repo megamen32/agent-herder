@@ -13,6 +13,9 @@ use std::{
 pub(super) mod turn;
 pub(super) mod registry;
 mod private_stdio;
+mod recovery;
+use recovery::{mark_unknown, reconcile, snapshot};
+use super::owner_ipc::SpawnFailure;
 pub(in crate::adapters) use turn::cached_plan;
 
 const MODE: &str = "CLAUDE_WORKER_PERMISSION_MODE";
@@ -57,38 +60,6 @@ fn create_dir_with(dir: &Path, write: impl FnOnce(&Path) -> io::Result<()>) -> i
     write(&dir.join("session")).inspect_err(|_| {
         let _ = fs::remove_dir_all(dir);
     })
-}
-
-fn reconcile(dir: &Path, _guard: &File) -> io::Result<Value> {
-    let mut row = read(dir)?;
-    if row["info"]["status"] == "running" {
-        row["info"]["status"] = json!("unknown");
-        row["info"]["nativeLastTurn"] = Value::Null;
-        mark_unknown(&mut row);
-        atomic(&dir.join("session"), &row)?;
-    }
-    Ok(row)
-}
-
-fn mark_unknown(row: &mut Value) {
-    let turn = row["turn"].clone();
-    if let Some(message) = row["messages"]
-        .as_array_mut()
-        .and_then(|ms| ms.iter_mut().find(|m| m["id"] == turn))
-    {
-        message["unknown"] = json!(true);
-    }
-}
-
-fn snapshot(dir: &Path) -> io::Result<Value> {
-    let mut row = read(dir)?;
-    if row["info"]["status"] == "running" {
-        let guard = lock(dir)?;
-        if guard.try_lock().is_ok() {
-            row = reconcile(dir, &guard)?;
-        }
-    }
-    Ok(row)
 }
 
 pub(super) fn serve() -> io::Result<()> {
@@ -149,11 +120,13 @@ fn serve_bound(root:PathBuf,mode:&str,question_owner:Option<super::owner_binding
 }
 
 fn run_detached(dir:&Path,id:&str,mode:&str,question_owner:Option<&super::owner_binding::OwnerLaunchBinding>)->io::Result<()> {
+    let row=read(dir)?;
     let owner=if env::var_os(super::owner_ipc::FD_ENV).is_some(){
         let launch=question_owner.ok_or(io::ErrorKind::PermissionDenied)?;
-        let row=read(dir)?;
         let turn=row["turn"].as_str().ok_or(io::ErrorKind::InvalidData)?;
-        if row["info"]["id"]!=id { return Err(io::ErrorKind::PermissionDenied.into()); }
+        if row["info"]["id"]!=id || row["questionOwner"]!=serde_json::to_value(launch)? {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let generation=env::var(super::owner_ipc::GENERATION_ENV).map_err(|_|io::ErrorKind::PermissionDenied)?;
         // Only detached invocation of our own authenticated launch may
         // adopt the anonymous inherited descriptor.
@@ -162,7 +135,10 @@ fn run_detached(dir:&Path,id:&str,mode:&str,question_owner:Option<&super::owner_
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         Some(channel)
-    }else{None};
+    }else{
+        if !row["questionOwner"].is_null(){return Err(io::ErrorKind::PermissionDenied.into());}
+        None
+    };
     turn::run(dir, mode, owner)
 }
 
@@ -195,7 +171,7 @@ fn invoke(root: &Path, call: &Call,question_owner:Option<&super::owner_binding::
             for entry in fs::read_dir(root)? {
                 let entry = entry?;
                 if valid_id(&entry.file_name().to_string_lossy()) {
-                    let Ok(row) = snapshot(&entry.path()) else {
+                    let Ok(row) = snapshot(&entry.path(),question_owner,registry) else {
                         continue;
                     };
                     if opts["cwd"].is_null() || row["info"]["cwd"] == opts["cwd"] {
@@ -212,7 +188,11 @@ fn invoke(root: &Path, call: &Call,question_owner:Option<&super::owner_binding::
         return Ok(Value::Null);
     }
     let dir = root.join(id);
-    let mut row = snapshot(&dir)?;
+    let mut row = if call.method() == "stopSession" {
+        read(&dir)?
+    } else {
+        snapshot(&dir,question_owner,registry)?
+    };
     match call.method() {
         "getSession" => Ok(row["info"].take()),
         "getCoordinationActiveTurnId" if row["info"]["status"] == "running" => {
@@ -250,7 +230,7 @@ fn send_with(
     let guard = lock(dir)?;
     let acquired = guard.try_lock().is_ok();
     let mut row = if acquired {
-        reconcile(dir, &guard)?
+        reconcile(dir,&guard,question_owner,registry)?
     } else {
         read(dir)?
     };
@@ -295,11 +275,37 @@ fn send_with(
     }));
     row["info"]["nativeLastTurn"] = json!({"turnId":mid,"status":"running"});
     row["turn"] = mid.clone();
+    row["resumed"] = json!(false);
+    row["process"] = Value::Null;
+    // Only compare this inert binding with a fresh, protected launch after
+    // a restart. It is not a credential or an answer authorization.
+    row["questionOwner"]=serde_json::to_value(question_owner.filter(|_|registry.is_some()))?;
     row["info"]["status"] = json!("running");
     row["info"]["event"] = Value::Null;
     row["info"]["lastActivity"] = json!(at);
-    // The helper inherits the locked file on stdin. No pipes to the runner survive exec.
-    let mut cmd = Command::new(executable()?);
+    let exe = executable()?;
+    let path = dir.join("session");
+    atomic(&path, &row)?;
+    match launch(exe,id,mid.as_str().expect("UUID turn"),&guard,question_owner,registry) {
+        Ok(())=>Ok(receipt(&mid)),
+        Err(SpawnFailure::BeforeSpawn(error))=>{
+            atomic(&path,&original)?;
+            Err(error)
+        }
+        // A post-spawn IPC failure is not proof that native work did not
+        // start. Never roll back the already admitted turn in that case.
+        Err(SpawnFailure::AfterSpawn(error))=>Err(error),
+    }
+}
+
+fn launch(
+    exe:PathBuf,id:&str,turn:&str,guard:&File,
+    question_owner:Option<&super::owner_binding::OwnerLaunchBinding>,
+    registry:Option<&registry::Registry>,
+)->Result<(),SpawnFailure>{
+    // The detached helper inherits the locked file and, only on a verified
+    // private launch, its fresh anonymous question channel.
+    let mut cmd = Command::new(exe);
     crate::child_env::strip_owner_credentials(&mut cmd);
     cmd.env_remove(super::owner_binding::OWNER_BINDING_ENV);
     cmd.env_remove(super::owner_ipc::FD_ENV).env_remove(super::owner_ipc::GENERATION_ENV);
@@ -307,54 +313,27 @@ fn send_with(
         binding.forward_to_detached(&mut cmd).map_err(io::Error::other)?;
     }
     cmd.args(env::args_os().skip(1))
-        .env(TASK, id)
+        .env(TASK,id)
         .process_group(0)
         .stdin(guard.try_clone()?)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let path = dir.join("session");
-    let generation=if question_owner.is_some() && registry.is_some(){Some(uuid()?)}else{None};
-    atomic(&path, &row)?;
-    let mut child = match (question_owner,registry) {
+    let mut child=match (question_owner,registry){
         (Some(launch),Some(registry))=>{
-            let generation=generation.as_deref().expect("owned generation");
-            let turn=mid.as_str().expect("UUID turn");
-            match super::owner_ipc::OwnerChannel::spawn_for_launch(cmd,launch,id,turn,generation) {
-                Ok((channel,mut child))=>{
-                    if let Err(error)=registry.register(id.into(),turn.into(),channel){
-                        // Registry rejection dropped the channel. The actual
-                        // detached worker observes EOF and reaps its own native
-                        // process; do not kill a supervisor and orphan its CLI.
-                        thread::spawn(move||{let _=child.wait();});
-                        // Native execution may already have crossed stdin.
-                        // Preserve the durable admission; snapshot observes
-                        // unknown after the owned lock is released.
-                        return Err(error);
-                    }
-                    child
-                }
-                Err(super::owner_ipc::SpawnFailure::BeforeSpawn(error))=>{
-                    atomic(&path,&original)?;
-                    return Err(error);
-                }
-                Err(super::owner_ipc::SpawnFailure::AfterSpawn(error))=>{
-                    // A failed post-spawn handshake is not proof of no effect.
-                    return Err(error);
-                }
+            let generation=uuid()?;
+            let (channel,mut child)=super::owner_ipc::OwnerChannel::spawn_for_launch(cmd,launch,id,turn,&generation)?;
+            if let Err(error)=registry.register(id.into(),turn.into(),channel){
+                // Registry rejection drops the channel. The actual child
+                // observes EOF and reaps its CLI; preserve the admission.
+                thread::spawn(move||{let _=child.wait();});
+                return Err(SpawnFailure::AfterSpawn(error));
             }
+            child
         }
-        _=>match cmd.spawn() {
-            Ok(child) => child,
-            Err(error) => {
-                atomic(&path, &original)?;
-                return Err(error);
-            }
-        }
+        _=>cmd.spawn()?,
     };
-    thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(receipt(&mid))
+    thread::spawn(move||{let _=child.wait();});
+    Ok(())
 }
 
 #[test]
