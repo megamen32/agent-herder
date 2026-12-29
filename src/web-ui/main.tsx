@@ -500,7 +500,7 @@ function App() {
   const shouldFollowRef = React.useRef(true);
   const [chatPage,setChatPage]=React.useState<ChatPage>();
   const [chatError,setChatError]=React.useState("");
-  const params=new URLSearchParams({scope,status:listStatusFilter,host:listSettings.hostId||"",folder:listSettings.cwd,project:listSettings.project,harness:listSettings.harness,sort:listSettings.sort,includeFinished:listSettings.showAll?"1":"0",search:sessionSearch});
+  const params=new URLSearchParams({scope,status:listStatusFilter,host:listSettings.hostId||"",folder:listSettings.cwd,project:listSettings.project,harness:listSettings.harness,sort:listSettings.sort,includeFinished:listSettings.showAll?"1":"0",search:sessionSearch,startedBy:sessionSearch.trim()?"":listSettings.startedBy??"mine"});
   for(const pin of sessionPins.pins)params.append("pin",pin);
   const query=params.toString();
   const question=React.useRef(query);
@@ -840,7 +840,7 @@ function App() {
   React.useEffect(() => { if (automationSettings) void loadRuntimeModels(); }, [automationSettings, loadRuntimeModels]);
   const toggleGlobalContinuation = () => automation.toggleGlobalContinuation(activeSession && AUTOCONTINUE_HARNESSES.has(activeSession.harness) ? refreshSessionAutostart : undefined);
   const openCreateSession = () => {
-    void creation.prepare(directory.rows, selectedCreationHostId, listSettings.cwd);
+    void creation.prepare(sessions, selectedCreationHostId, listSettings.cwd);
     setShowJobs(false);
     setWorkSection(undefined);
     setShowStatistics(false);
@@ -1393,7 +1393,7 @@ function App() {
 
   const clearSessionFilters = () => {
     setSessionSearch("");
-    setListSettings({hostId:"",cwd:"",project:"",harness:"",sort:"activity",showAll:true});
+    setListSettings({hostId:"",cwd:"",project:"",harness:"",sort:"activity",showAll:true,startedBy:""});
     setScope("all");
     setListStatusFilter("all");
   };
@@ -1471,8 +1471,8 @@ function App() {
         onWheel={event=>{if(event.deltaY<0&&event.currentTarget.scrollTop===0)readOlderLocalPage();}}>
         <div className="message-column" role="log" aria-busy={detailsHydrating} aria-live="polite" aria-relevant="additions text" aria-label="Переписка">
           {!details && detailsError && <ChatOpenProblem error={detailsError} onRetry={()=>linkedLocalKey ? void loadDetails(linkedLocalKey) : void loadSessions()}/>}
-          {!details && !detailsError && (activeKey || loading) && <ChatRead key={activeKey} retry={()=>linkedLocalKey ? void loadDetails(linkedLocalKey) : void loadSessions()}/>}
-          {!details && !detailsError && !activeKey && !loading && <ChatWelcome entries={visibleSessionEntries} total={currentPage?.total} filtered={hasSessionFilters} onCreate={openCreateSession} onShowAll={clearSessionFilters} onOpen={openListed}/>}
+          {!details && !detailsError && activeKey && <ChatRead key={activeKey} retry={()=>linkedLocalKey ? void loadDetails(linkedLocalKey) : void loadSessions()}/>}
+          {!details && !detailsError && !activeKey && <ChatWelcome entries={visibleSessionEntries} total={currentPage?.total} filtered={hasSessionFilters} onCreate={openCreateSession} onShowAll={clearSessionFilters} onOpen={openListed}/>}
           {detailsHydrating && details && !details.messages.length && activeKey && <ChatRead retry={()=>void loadDetails(activeKey)}/>}
           {!detailsLoading&&!detailsHydrating&&!cachedDetails&&!detailsFullVerified&&detailsVerified&&activeKey&&detailTarget&&sameLocalDetail(details,pinnedHost(detailPin.current,activeKey,directory.scope),detailTarget.harness,detailTarget.id)&&!currentLocalTranscript&&<p role="status" className="cached-view-notice">История загружена не полностью. <button type="button" onClick={()=>void loadDetails(activeKey)}>Повторить</button></p>}
           {currentLocalTranscript?.order==="latest"&&currentLocalTranscript.nextCursor&&<button type="button" className="quiet-button" disabled={localTranscriptLoading} onClick={()=>readOlderLocalPage()}>Загрузить более ранние события</button>}
