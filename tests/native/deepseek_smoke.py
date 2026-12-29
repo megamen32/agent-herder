@@ -220,6 +220,9 @@ def run(stack, bins, root):
         exact(wait_for(lambda: texts(rpc, paused)[-1:] == ['Нашёл: server-100.'], 40), True, 'owner cleared page')
         exact(len(notices), n, 'owner request was not repeated')
 
+    # Earlier turns are outside this scenario: keep the one-minute limit check
+    # from inheriting their recent sends and appearing to leave a stale wait.
+    (runner / state / 'deepseek-fixture-user.json').unlink(missing_ok=True)
     world.flag('slow')
     many = mutate(rpc, 'session_create', {'instance_ref': INSTANCE, 'request_key': 'many',
         'prompt': '@mcp Пятнадцать'})['create']['session_ref']
