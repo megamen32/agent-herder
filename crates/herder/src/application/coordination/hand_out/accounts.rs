@@ -11,7 +11,7 @@ pub(in crate::application::coordination) struct Slots {
 // A retry can leave several dispatches for the same item, even across models.
 fn current<'a>(
     runs: impl Iterator<Item = &'a Value>,
-) -> BTreeMap<(&'a str, &'a str), (u64, Option<&'a str>)> {
+) -> BTreeMap<(&'a str, &'a str), (u64, Option<&'a str>, bool)> {
     let mut items = BTreeMap::new();
     for run in runs {
         for row in run["dispatch"]
@@ -27,9 +27,13 @@ fn current<'a>(
                 .as_u64()
                 .or_else(|| row["started_at"].as_u64())
                 .unwrap_or_default();
-            let entry = items.entry((topic, id)).or_insert((0, None));
+            let entry = items.entry((topic, id)).or_insert((0, None, true));
             if at >= entry.0 {
-                *entry = (at, row["model"].as_str());
+                // A completed worker turn may leave the workflow alive while it
+                // waits for PR checks. Such a queued check does not consume an
+                // account slot; an in-flight delivery still does.
+                let awaiting = row["awaiting_receipt"].as_bool().unwrap_or(true);
+                *entry = (at, row["model"].as_str(), awaiting);
             }
         }
     }
@@ -71,7 +75,10 @@ impl Slots {
             .filter(|job| job.kind == "workflow" && !job.state.terminal())
             .filter_map(|job| job.result.as_ref());
         let mut channels = BTreeMap::new();
-        for ((topic, id), (_, model)) in current(runs) {
+        for ((topic, id), (_, model, awaiting)) in current(runs) {
+            if !awaiting {
+                continue;
+            }
             let Some(path) = store.topic_path(topic) else {
                 continue;
             };
@@ -142,9 +149,17 @@ mod tests {
             "p/b":{"accounts":{"shared":{}}},"p-herder-side/a":{"accounts":{"second":{}}},
             "q/c":{"accounts":{"second":{}}}}),
         );
-        for (_, model) in current(std::iter::once(&run)).into_values() {
-            slots.charge(model);
+        for (_, model, awaiting) in current(std::iter::once(&run)).into_values() {
+            if awaiting {
+                slots.charge(model);
+            }
         }
+
+        let waiting = json!({"dispatch":{
+            "queued":{"hand_out_item":["a","waiting"],"model":"p/b","dispatched_at":10,"awaiting_receipt":false}
+        }});
+        let waiting_current = current(std::iter::once(&waiting));
+        assert_eq!(waiting_current[&("a", "waiting")].2, false);
         for (route, wanted) in [
             (vec!["p/a", "p/b"], None),
             (vec!["p/a", "q/c"], Some(vec!["q/c"])),
