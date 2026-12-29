@@ -31,7 +31,6 @@ fn asked(route: &Value) -> Vec<String> {
     }
     panic!("the hand-out does not end");
 }
-
 /// Server-100, 29.12 20:27: an item for Opus, then a Dot, then GPT waited for the reset of Claude's limit.
 #[test]
 fn a_model_out_of_quota_is_followed_by_the_models_after_a_dot() {
@@ -43,5 +42,72 @@ fn a_model_out_of_quota_is_followed_by_the_models_after_a_dot() {
         (json!([dot]), vec![]),
     ] {
         assert_eq!(asked(&route), expected, "{route}");
+    }
+}
+
+#[test]
+fn the_last_quota_model_holds_a_long_reset_but_waits_for_a_short_one() {
+    for (action, expected_due) in [("fallback", true), ("retry", false)] {
+        let source = compile_workflow(include_str!("../../../workflows/hand-out.ts")).unwrap();
+        let start = json!({
+            "id": "one",
+            "topic": "plan",
+            "me": "herder-hands-job",
+            "folder": "/",
+            "prompt": "do it",
+            "route": [{"instance": "i", "model": "opus"}]
+        });
+        let (mut journal, mut sets) = (Journal::new(), vec![]);
+        let mut asks = 0;
+        for _ in 0..8 {
+            let calls = match run_step(&source, &journal, &json!({})) {
+                StepResult::Completed(_) => break,
+                StepResult::Suspended(calls) => calls,
+                other => panic!("{other:?}"),
+            };
+            for call in calls {
+                let answer = match (call.kind.as_str(), call.args["tool"].as_str()) {
+                    ("agent.ask", _) => {
+                        asks += 1;
+                        Err(format!(
+                            "workflow_ask:{}",
+                            json!({
+                                "action": action,
+                                "error": "quota exhausted",
+                                "unsent": false,
+                                "busy": false,
+                                "resetsAt": 4102444800000u64
+                            })
+                        ))
+                    }
+                    (_, Some("goal_list")) => Ok(json!({"start": [start], "held": []})),
+                    (_, Some("goal_set")) => {
+                        sets.push(call.args["args"].clone());
+                        Ok(json!({}))
+                    }
+                    _ => Ok(json!({})),
+                };
+                journal.insert(call.key, match answer {
+                    Ok(value) => JournalValue::Ok { ok: true, value, issued_rev: 0, rev: 0 },
+                    Err(error) => JournalValue::Err { ok: false, error, issued_rev: 0, rev: 0 },
+                });
+            }
+            if !expected_due && asks >= 2 {
+                break;
+            }
+        }
+
+        if expected_due {
+            let due = "2100-01-01T00:00:00.000Z";
+            assert!(sets.iter().any(|args| {
+                args["state"] == "open"
+                    && args["assignee"] == ""
+                    && args["due"] == due
+                    && args["note"].as_str().is_some_and(|note| note.contains("opus"))
+            }), "{sets:?}");
+        } else {
+            assert!(sets.iter().all(|args| args["state"] != "open"));
+            assert!(asks >= 2);
+        }
     }
 }

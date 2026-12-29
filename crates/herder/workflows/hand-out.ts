@@ -32,13 +32,36 @@ type Move =
 
 const finish = (base: string, note: string, outcome = "done"): Move => ({ move: "finish", outcome, result: `${base}${note}` });
 
+function isoTime(until: number): string {
+  const days = Math.floor(until / 86_400_000);
+  let remainder = until - days * 86_400_000;
+  let z = days + 719_468;
+  const era = Math.floor(z / 146_097);
+  const doe = z - era * 146_097;
+  const yoe = Math.floor((doe - Math.floor(doe / 1_460) + Math.floor(doe / 36_524) - Math.floor(doe / 146_096)) / 365);
+  let year = yoe + era * 400;
+  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+  const monthIndex = Math.floor((5 * doy + 2) / 153);
+  const day = doy - Math.floor((153 * monthIndex + 2) / 5) + 1;
+  const month = monthIndex + (monthIndex < 10 ? 3 : -9);
+  year += month <= 2 ? 1 : 0;
+  const hour = Math.floor(remainder / 3_600_000);
+  remainder -= hour * 3_600_000;
+  const minute = Math.floor(remainder / 60_000);
+  remainder -= minute * 60_000;
+  const second = Math.floor(remainder / 1_000);
+  const millisecond = remainder - second * 1_000;
+  const two = (value: number) => String(value).padStart(2, "0");
+  const three = (value: number) => String(value).padStart(3, "0");
+  return `${String(year).padStart(4, "0")}-${two(month)}-${two(day)}T${two(hour)}:${two(minute)}:${two(second)}.${three(millisecond)}Z`;
+}
+
 function quotaHold(error: unknown, route: any[]): { until: number; note: string } | undefined {
   const until = (error as { resetsAt?: unknown })?.resetsAt;
-  if (typeof until !== "number" || !Number.isFinite(until)) return undefined;
+  if (typeof until !== "number" || !Number.isSafeInteger(until)) return undefined;
   const models = route.filter(place => place.model).map(place => String(place.model));
   const names = models.length ? models.join(", ") : "the configured route";
-  const label = new Date(until).toISOString();
-  return { until, note: `Quota hold for ${names} until ${label}` };
+  return { until, note: `Quota hold for ${names} until ${isoTime(until)}` };
 }
 
 // Pure: what a follower does next after the clock moved, a check read or the
@@ -208,7 +231,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     } catch (error) {
       const hold = quotaHold(error, start.route);
       if (hold) {
-        await call("goal_set", { ...item, state: "open", assignee: "", due: new Date(hold.until).toISOString(), note: hold.note });
+        await call("goal_set", { ...item, state: "open", assignee: "", due: isoTime(hold.until), note: hold.note });
         return { id: start.id, outcome: "quota_wait", until: hold.until };
       }
       // Herder proved that nothing was sent (the node stayed busy): the item is open for the next run.

@@ -36,7 +36,7 @@ async fn workflow_long_quota_release_passes_the_reset_to_the_guest() {
     let run = application
         .start_run(
             "long-quota".into(),
-            "async function main() { try { return await ask('work', { route: [{ model: 'sol' }], releaseLongQuota: true }); } catch (error) { return { resetsAt: error.resetsAt }; } }".into(),
+            "async function main() { try { return await ask('work', { route: [{ model: 'sol' }], releaseLongQuota: true }); } catch (error) { return { resetsAt: (error as any).resetsAt }; } }".into(),
             Value::Null,
         )
         .unwrap();

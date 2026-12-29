@@ -108,10 +108,7 @@ mod tests {
                 "reset={reset}"
             );
         }
-        let other_workflow = PendingCall {
-            args: json!({"attempt":1,"backoff_ms":100}),
-            ..call
-        };
+        let other_workflow = PendingCall { args: json!({"attempt":1,"backoff_ms":100}), ..call };
         assert_eq!(
             retry_at(
                 &other_workflow,
