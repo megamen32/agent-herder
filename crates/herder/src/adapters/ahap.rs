@@ -323,6 +323,9 @@ fn rpc(
                 browser_send_unconfirmed(harness, method, &object["error"])
             {
                 AhapError::BrowserSendUnconfirmed(diagnostic)
+            } else if harness == "claude" && method == "createSession"
+                && object["error"]["data"]["outcome"] == "not_created" {
+                AhapError::NotSubmitted("Claude Web confirmed no creation".into())
             } else if let Some(reason) = not_submitted_reason(&object["error"]) {
                 AhapError::NotSubmitted(reason)
             } else {

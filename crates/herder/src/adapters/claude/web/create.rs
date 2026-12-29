@@ -214,6 +214,10 @@ async fn run(
         else {
             continue;
         };
+        // Reuse the ownership lookup: the source may have resumed since the mail observation.
+        if options["parent"].is_string() && row["connection_status"] == "connected" {
+            return Err(refused("Source session is running"));
+        }
         let repo = contract::source(&row)
             .ok_or_else(|| refused("Expected exactly one GitHub repository source"))?;
         let folder = config

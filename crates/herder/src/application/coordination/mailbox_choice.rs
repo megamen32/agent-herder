@@ -1,4 +1,5 @@
-//! Shadow estimates only. No delivery operation consumes the decision.
+//! Cost estimates and the opt-in mail experiment.
+pub mod live;
 use super::mailbox_cold;
 use crate::{application::session_children::activity_ms, workflows::autopilot::failure_text::sanitize};
 use Action::*;

@@ -48,6 +48,13 @@ impl Web {
         let mut limit = observation(&page, now);
         if limit["status"] == "unknown" { limit["warning"] = json!("No usable Claude limit observation"); }
         row["meta"]["limit"] = limit;
+        use crate::application::coordination::{channel_store::ChannelStore, mailbox_choice::live};
+        let store = ChannelStore::from_env().filter(|_| web_id(id));
+        let session = format!("claude-web:{id}");
+        if let Some(store) = &store {
+            // A page without usage invalidates the preceding estimate.
+            let _ = live::remember(store,&session,&json!({}));
+        }
         if let Some(events) = page.get_mut("data").and_then(Value::as_array_mut) {
             row["meta"]["turnTimes"] = json!(events.iter().take(100)
                 .filter(|e| matches!(e["payload"]["type"].as_str(), Some("result" | "assistant")))
@@ -58,7 +65,13 @@ impl Web {
                 if !row["model"].is_string() { row["model"] = last["payload"]["message"]["model"].clone(); }
             }
             events.reverse();
-            row["meta"]["cutChars"] = json!(cut(events).chars().count());
+            let summary = cut(events);
+            row["meta"]["cutChars"] = json!(summary.chars().count());
+            if let Some(store) = store {
+                let seen = json!({"status":row["status"],"model":row["model"],"lastActivityAt":row["lastActivity"],
+                    "meta":{"contextTokens":tokens,"cut":summary}});
+                let _ = live::remember(&store,&session,&seen);
+            }
         }
         Ok(row)
     }
