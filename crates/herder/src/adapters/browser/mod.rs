@@ -321,12 +321,8 @@ impl Config {
         if !self.has_session_waits() { return None; }
         let mut wait = crate::adapters::deepseek::pause::status(&self.scope, chat)?;
         if wait["readsPaused"] == true {
-            let origin = self.provider.origin();
-            let url = match wait["chat"].as_str().filter(|id| !id.is_empty()) {
-                Some(id) => format!("{origin}{}", self.provider.route_path(id)),
-                None => origin.to_owned(),
-            };
-            wait["url"] = serde_json::json!(url);
+            // The account challenge may move between tabs during a redraw.
+            wait["url"] = serde_json::json!(self.provider.origin());
             wait["hostId"] = serde_json::json!(self.identity.node_id);
         }
         Some(wait)

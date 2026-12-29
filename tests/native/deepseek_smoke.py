@@ -208,7 +208,7 @@ def run(stack, bins, root):
         check(time.monotonic() - started < 5, 'sibling reads remain available')
         for method in ('session_status', 'session_messages'):
             wait = tool(rpc, method, session_ref=paused)['wait']
-            check(wait['url'] in message and wait['hostId'] == 'stand', 'notice identifies the paused page')
+            check(wait['url'] in message and wait['hostId'] == 'stand', f'{method}: {wait} vs {message}')
             exact(wait['reason'], 'captcha' if flag == 'captcha' else 'sign_in', 'owner wait reason')
             check(wait['since'] > 0 and wait['until'] is None, 'until owner clears the page')
         exact(wait_for(lambda: len(world.rows('call')) > 2+n, 8), False, 'no press during owner wait')
