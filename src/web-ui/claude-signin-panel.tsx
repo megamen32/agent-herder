@@ -6,7 +6,7 @@ import {
   profileName,
   standingView,
   type SigninProfile,
-} from "./claude-signin-model.js";
+} from "./claude-signin-model.mjs";
 
 const ENDPOINT = "/api/settings/claude-signin";
 

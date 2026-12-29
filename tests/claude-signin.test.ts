@@ -6,7 +6,7 @@ import {
   profileName,
   standingView,
   type SigninProfile,
-} from "../src/web-ui/claude-signin-model.js";
+} from "../src/web-ui/claude-signin-model.mjs";
 
 const NOW = Date.UTC(2026, 11, 29, 10, 0);
 const DAY = 86_400_000;
