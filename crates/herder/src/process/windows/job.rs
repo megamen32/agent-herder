@@ -390,9 +390,14 @@ mod tests {
     use std::{process::{Child, Command}, thread, time::{Duration, Instant}};
     use std::os::windows::process::CommandExt;
 
+    fn fixture_name(leaf: &str) -> String {
+        let path = module_path!().split_once("::").map(|(_, p)| p).unwrap_or("");
+        format!("{path}::{leaf}")
+    }
     fn start_fixture(job: &mut OwnedJob, name: &str) -> OwnedChild {
         let exe = std::env::current_exe().unwrap();
-        job.start(&exe, &[OsStr::new("--ignored"), OsStr::new("--exact"), OsStr::new(name)]).unwrap()
+        let name = fixture_name(name);
+        job.start(&exe, &[OsStr::new("--ignored"), OsStr::new("--exact"), OsStr::new(&name)]).unwrap()
     }
     fn await_members(job: &OwnedJob, count: u32) {
         let deadline = Instant::now() + Duration::from_secs(8);
@@ -414,7 +419,7 @@ mod tests {
     #[ignore]
     fn fixture_parent() {
         let mut grandchild = Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "tests::fixture_leaf"]).spawn().unwrap();
+            .args(["--ignored", "--exact"]).arg(fixture_name("fixture_leaf")).spawn().unwrap();
         assert!(grandchild.wait().unwrap().success());
     }
 
@@ -423,7 +428,7 @@ mod tests {
     fn fixture_breakaway() {
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
         match Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "tests::fixture_leaf"])
+            .args(["--ignored", "--exact"]).arg(fixture_name("fixture_leaf"))
             .creation_flags(CREATE_BREAKAWAY_FROM_JOB).spawn()
         {
             Err(error) => assert_eq!(error.raw_os_error(), Some(5)),
@@ -448,10 +453,10 @@ mod tests {
     fn same_job_retains_child_and_grandchild_and_does_not_stop_outside_process() {
         let exe = std::env::current_exe().unwrap();
         let mut outside = Outside(Command::new(&exe)
-            .args(["--ignored", "--exact", "tests::fixture_leaf"]).spawn().unwrap());
+            .args(["--ignored", "--exact"]).arg(fixture_name("fixture_leaf")).spawn().unwrap());
         let mut job = OwnedJob::new().unwrap();
         assert_eq!(job.active_processes().unwrap(), 0);
-        let child = start_fixture(&mut job, "tests::fixture_parent");
+        let child = start_fixture(&mut job, "fixture_parent");
         assert!(job.contains(child.handle.as_raw_handle()).unwrap());
         assert!(!job.contains(outside.0.as_raw_handle()).unwrap());
         await_members(&job, 2);
@@ -466,7 +471,7 @@ mod tests {
         let child;
         {
             let mut job = OwnedJob::new().unwrap();
-            child = start_fixture(&mut job, "tests::fixture_leaf");
+            child = start_fixture(&mut job, "fixture_leaf");
             await_members(&job, 1);
             assert!(child.wait_exit(0).unwrap().is_none());
         } // non-inherited last job handle closes; kernel enforces kill-on-close
@@ -476,7 +481,7 @@ mod tests {
     #[test]
     fn breakaway_is_rejected_by_native_job() {
         let mut job = OwnedJob::new().unwrap();
-        let child = start_fixture(&mut job, "tests::fixture_breakaway");
+        let child = start_fixture(&mut job, "fixture_breakaway");
         assert_eq!(child.wait_exit(8000).unwrap(), Some(0));
         await_members(&job, 0);
     }
@@ -485,7 +490,7 @@ mod tests {
     fn no_second_launch_after_attempt() {
         let mut job = OwnedJob::new().unwrap();
         let exe = std::env::current_exe().unwrap();
-        let child = start_fixture(&mut job, "tests::fixture_leaf");
+        let child = start_fixture(&mut job, "fixture_leaf");
         let err = job.start(&exe, &[]).err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         job.terminate().unwrap();
