@@ -15,6 +15,36 @@ sys.path.insert(0,str(ROOT/'scripts'))
 import release_channel as release
 
 
+class WindowsLauncherSourceContract(unittest.TestCase):
+    """Source-order guard only; actual Windows ACL behavior is tested by the PowerShell fixture."""
+    def test_native_owner_metadata_is_created_protected(self):
+        source=(ROOT/'scripts/start-local.ps1').read_text()
+        writer=source.split('function Write-PrivateJsonOnce',1)[1].split('function ',1)[0]
+        self.assertIn('SetAccessRuleProtection($true,$false)',writer)
+        self.assertIn('[IO.FileMode]::CreateNew',writer)
+        self.assertIn('[IO.FileSystemAclExtensions]::Create',writer)
+        self.assertIn('[IO.FileStream]::new',writer)
+        self.assertNotIn('[IO.File]::Open(',writer)
+        self.assertNotIn('Set-Acl',writer)
+        reader=source.split('function Read-SmallJson',1)[1].split('function ',1)[0]
+        self.assertIn('AreAccessRulesProtected',reader)
+        self.assertIn('IsInherited',reader)
+
+    def test_native_gate_precedes_profile_creation_and_profile_is_revalidated(self):
+        source=(ROOT/'scripts/start-local.ps1').read_text()
+        body=source.split('function Local-OwnerProfile',1)[1].split('function ',1)[0]
+        self.assertLess(body.index('Assert-NativeAuthorityBinding'),body.index('Write-PrivateJsonOnce'))
+        self.assertLess(body.index('Read-SmallJson $profilePath'),body.index('Assert-LocalProfileBinding'))
+        self.assertIn('--check-windows-authority',source)
+        self.assertIn('authority_binding_verified',source)
+        self.assertIn('gate_lock_verified',source)
+
+    def test_direct_launcher_rechecks_os_profile_before_side_effects(self):
+        source=(ROOT/'scripts/start-local.ps1').read_text()
+        main=source.split('function Start-LocalMain',1)[1]
+        self.assertLess(main.index('Assert-InstallRootPath $InstallRoot'),main.index('New-PrivateDir'))
+
+
 @unittest.skipUnless(sys.platform=='linux' and os.uname().machine=='x86_64','Linux package')
 class LocalInstall(unittest.TestCase):
     def test_install_start_health_and_preserve_profile(self):

@@ -79,6 +79,37 @@ try {
     # Native readiness proof against a disposable known child only. It is not
     # a simulation of Herder's owner bootstrap or a production release.
     $local=Join-Path $root 'fixture-local';New-PrivateDir $local
+    # The actual owner profile writer supplies the protected DACL at creation,
+    # refuses replacement, and accepts only the same explicit policy on readback.
+    $metadata=Join-Path $local 'profile.json'
+    Write-PrivateJsonOnce $metadata @{generation='first'}
+    $metadataAcl=Get-Acl -LiteralPath $metadata
+    Check $metadataAcl.AreAccessRulesProtected 'Profile DACL was inherited, not protected at creation'
+    Check ((Read-SmallJson $metadata).generation -eq 'first') 'Protected profile readback failed'
+    $metadataHash=(Get-FileHash -LiteralPath $metadata).Hash
+    $metadataSddl=$metadataAcl.Sddl
+    Expect-Failure {Write-PrivateJsonOnce $metadata @{generation='replacement'}} 'Existing profile was overwritten'
+    Check ((Get-FileHash -LiteralPath $metadata).Hash -eq $metadataHash) 'Profile collision changed bytes'
+    Check ((Get-Acl -LiteralPath $metadata).Sddl -eq $metadataSddl) 'Profile collision changed ACL'
+    $inherited=Join-Path $local 'inherited.json'
+    [IO.File]::WriteAllText($inherited,'{"generation":"inherited"}')
+    $inheritedSddl=(Get-Acl -LiteralPath $inherited).Sddl
+    Expect-Failure {Read-SmallJson $inherited} 'Unprotected inherited profile was admitted'
+    Check ((Get-Acl -LiteralPath $inherited).Sddl -eq $inheritedSddl) 'Readback repaired existing ACL'
+
+    $codex=Join-Path $local 'codex-fixture.exe'
+    [IO.File]::WriteAllBytes($codex,(Test-PE ([UInt16]0x8664)))
+    $database=Join-Path $local 'db'; $gate=Join-Path $local 'gate'
+    $codeHome=Join-Path $local 'codex-home'; $workspace=Join-Path $local 'workspace'
+    $profile=[pscustomobject]@{database=$database;gate=$gate;generation='fixture-generation';
+        owner=[pscustomobject]@{kind='codex';principal=("local-"+(Owner-Sid).Value);node=[Environment]::MachineName;
+            instance='local-00000000000000000000000000000001';executable=$codex;code_home=$codeHome;cwd=$workspace;restrict_cwd=$true}}
+    Assert-LocalProfileBinding $profile $database $gate 'fixture-generation' $codeHome $workspace
+    $profile.owner.cwd=$local
+    Expect-Failure {Assert-LocalProfileBinding $profile $database $gate 'fixture-generation' $codeHome $workspace} 'Foreign local workspace accepted'
+    $profile.owner.cwd=$workspace; $profile.owner.restrict_cwd=$false
+    Expect-Failure {Assert-LocalProfileBinding $profile $database $gate 'fixture-generation' $codeHome $workspace} 'Unrestricted profile accepted'
+    Expect-Failure {Assert-InstallRootPath $local} 'Arbitrary temp directory accepted as installed OS profile'
     $emptyLog=Join-Path $local 'empty.log';[IO.File]::WriteAllBytes($emptyLog,[byte[]]::new(0))
     Check ((Read-LogTail $emptyLog) -eq '') 'empty initial child log should not fail readiness'
     $fake=Join-Path $local 'health-fixture.ps1'

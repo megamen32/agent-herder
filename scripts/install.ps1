@@ -75,7 +75,7 @@ function New-PrivateDir([string]$Path) {
     }
     Assert-PrivateDir $Path
 }
-function Resolve-Home {
+function Assert-InstallRootPath([string]$InstallRoot) {
     $local = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
     if (-not $local) { throw 'Windows did not provide LocalApplicationData.' }
     $local = [IO.Path]::GetFullPath($local)
@@ -90,9 +90,17 @@ function Resolve-Home {
             $rule.IdentityReference.Value -notin @($owner,'S-1-5-18','S-1-5-32-544') -and
             ($rule.FileSystemRights -band $writeMask) -ne 0) { throw 'LocalApplicationData has a foreign write grant; permissions were not changed.' }
     }
-    $InstallRoot = if ($env:AGENT_HERDER_HOME) { [IO.Path]::GetFullPath($env:AGENT_HERDER_HOME) } else { Join-Path $local 'agent-herder' }
-    # Keep a dedicated immediate child of this user's known folder, not an arbitrary existing tree.
-    if ([IO.Directory]::GetParent($InstallRoot).FullName -ne $local) { throw 'AGENT_HERDER_HOME must be a dedicated child of LocalApplicationData.' }
+    # Both installer and direct launcher must use this same OS-profile edge.
+    $parent=[IO.Directory]::GetParent($InstallRoot)
+    if ([IO.Path]::GetFullPath($InstallRoot) -ne $InstallRoot -or -not $parent -or $parent.FullName -ne $local) {
+        throw 'AGENT_HERDER_HOME must be a dedicated child of LocalApplicationData.'
+    }
+}
+function Resolve-Home {
+    $local=[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+    if (-not $local) { throw 'Windows did not provide LocalApplicationData.' }
+    $InstallRoot=if ($env:AGENT_HERDER_HOME) { [IO.Path]::GetFullPath($env:AGENT_HERDER_HOME) } else { Join-Path $local 'agent-herder' }
+    Assert-InstallRootPath $InstallRoot
     New-PrivateDir $InstallRoot
     return $InstallRoot
 }

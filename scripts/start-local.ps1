@@ -10,20 +10,78 @@ $ErrorActionPreference='Stop'
 
 function Read-SmallJson([string]$Path) {
     Assert-NoReparse $Path
-    $acl=Get-Acl -LiteralPath $Path
-    $owner=(Owner-Sid).Value
-    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $owner) { throw "Different owner metadata UID/SID: $Path" }
-    foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
-        if ($rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow -and
-            $rule.IdentityReference.Value -notin @($owner,'S-1-5-18')) { throw "Foreign allow ACE in owner metadata: $Path"; }
-    }
-    if ((Get-Item -LiteralPath $Path).Length -gt 65536) { throw "Oversized owner metadata: $Path" }
-    return ([IO.File]::ReadAllText($Path) | ConvertFrom-Json)
+    # Inspect the same opened file that supplies the bounded JSON. The native
+    # authority and eventual owner runtime still verify retained OS handles.
+    $stream=[IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+    try {
+        $acl=if ($PSVersionTable.PSEdition -eq 'Desktop') { $stream.GetAccessControl() }
+            else { [IO.FileSystemAclExtensions]::GetAccessControl($stream) }
+        $owner=(Owner-Sid).Value
+        if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $owner -or -not $acl.AreAccessRulesProtected) {
+            throw "Unprotected or different owner metadata: $Path (unchanged)"
+        }
+        $ownAllow=$false
+        foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
+            if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or
+                $rule.IsInherited -or $rule.InheritanceFlags -ne [Security.AccessControl.InheritanceFlags]::None -or
+                $rule.PropagationFlags -ne [Security.AccessControl.PropagationFlags]::None -or
+                $rule.IdentityReference.Value -notin @($owner,'S-1-5-18')) {
+                throw "Foreign or unexpected ACE in owner metadata: $Path (unchanged)"
+            }
+            if ($rule.IdentityReference.Value -eq $owner) { $ownAllow=$true }
+        }
+        if (-not $ownAllow -or $stream.Length -gt 65536) { throw "Invalid private owner metadata: $Path" }
+        $reader=[IO.StreamReader]::new($stream,[Text.Encoding]::UTF8,$true,4096,$true)
+        try { return ($reader.ReadToEnd() | ConvertFrom-Json) } finally { $reader.Dispose() }
+    } finally { $stream.Dispose() }
 }
 function Write-PrivateJsonOnce([string]$Path,$Value) {
-    $stream=[IO.File]::Open($Path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
-    try { $bytes=[Text.Encoding]::UTF8.GetBytes(($Value|ConvertTo-Json -Depth 8 -Compress)); $stream.Write($bytes,0,$bytes.Length); $stream.Flush($true) }
+    Assert-PrivateDir ([IO.Path]::GetDirectoryName($Path))
+    $bytes=[Text.Encoding]::UTF8.GetBytes(($Value|ConvertTo-Json -Depth 8 -Compress))
+    if ($bytes.Length -gt 65536) { throw 'Oversized owner metadata.' }
+    $owner=Owner-Sid
+    $security=[Security.AccessControl.FileSecurity]::new()
+    $security.SetOwner($owner)
+    $security.SetAccessRuleProtection($true,$false)
+    foreach ($sid in @($owner,[Security.Principal.SecurityIdentifier]::new('S-1-5-18'))) {
+        $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,
+            [Security.AccessControl.FileSystemRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow))
+    }
+    # Match the native private leaf policy: explicit owner/SYSTEM DACL at
+    # CreateNew, never an inherited ACL or a post-create permission repair.
+    $mode=[IO.FileMode]::CreateNew; $rights=[Security.AccessControl.FileSystemRights]::Write
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        $stream=[IO.FileStream]::new($Path,$mode,$rights,[IO.FileShare]::None,4096,[IO.FileOptions]::WriteThrough,$security)
+    } else {
+        $stream=[IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($Path),$mode,$rights,[IO.FileShare]::None,4096,[IO.FileOptions]::WriteThrough,$security)
+    }
+    try { $stream.Write($bytes,0,$bytes.Length); $stream.Flush($true) }
     finally { $stream.Dispose() }
+}
+function Assert-NativeAuthorityBinding([string]$Cabinet,[string]$OwnerDir) {
+    Assert-X64Exe $Cabinet
+    $result=@(& $Cabinet '--check-windows-authority' $OwnerDir)
+    if ($LASTEXITCODE -ne 0) { throw 'Native Windows authority binding check refused; existing authority was preserved.' }
+    $proof=($result -join [Environment]::NewLine) | ConvertFrom-Json
+    if ($proof.authority_binding_verified -isnot [bool] -or -not $proof.authority_binding_verified -or
+        $proof.gate_lock_verified -isnot [bool] -or -not $proof.gate_lock_verified) {
+        throw 'Native Windows authority did not prove the exact binding and gate.'
+    }
+    # This read-only receipt is not runtime owner/writer admission or HTTP readiness.
+}
+function Assert-LocalProfileBinding($Profile,[string]$Database,[string]$Gate,[string]$Generation,[string]$CodeHome,[string]$Workspace) {
+    $owner=$Profile.owner
+    if ($Profile.database -ne $Database -or $Profile.gate -ne $Gate -or $Profile.generation -cne $Generation -or
+        $owner.kind -cne 'codex' -or $owner.principal -cne ("local-"+(Owner-Sid).Value) -or
+        $owner.node -ne [Environment]::MachineName -or $owner.instance -cnotmatch '^local-[0-9a-f]{32}$' -or
+        $owner.code_home -ne $CodeHome -or $owner.cwd -ne $Workspace -or
+        $owner.restrict_cwd -isnot [bool] -or -not $owner.restrict_cwd) {
+        throw 'Existing local owner profile has different authority or owner/workspace binding; it was not changed.'
+    }
+    if ($owner.executable -isnot [string] -or $owner.executable -notmatch '^[A-Za-z]:\\' -or
+        [IO.Path]::GetFullPath($owner.executable) -ne $owner.executable) { throw 'Invalid stored Codex executable path.' }
+    Assert-PlainAncestors $owner.executable
+    Assert-X64Exe $owner.executable
 }
 function Local-OwnerProfile([string]$Release,[string]$Local) {
     $ownerDir=Join-Path $Local 'herder-owner-home'; New-PrivateDir $ownerDir
@@ -57,6 +115,7 @@ function Local-OwnerProfile([string]$Release,[string]$Local) {
     }
     Assert-NoReparse $database; Assert-NoReparse $gate
     if (-not [IO.File]::Exists($database) -or -not [IO.File]::Exists($gate)) { throw 'Incomplete owner authority; preserved.' }
+    Assert-NativeAuthorityBinding (Join-Path $Release 'bin\herder-http.exe') $ownerDir
     if (-not [IO.File]::Exists($profilePath)) {
         if (Test-Path -LiteralPath $profilePath) { throw 'Unexpected owner profile path; preserved.' }
         Write-PrivateJsonOnce $profilePath @{database=$database;gate=$gate;generation=$seed.generation;
@@ -64,9 +123,7 @@ function Local-OwnerProfile([string]$Release,[string]$Local) {
                 instance=('local-'+[Guid]::NewGuid().ToString('N'));executable=$codex;code_home=$codeHome;cwd=$workspace;restrict_cwd=$true}}
     }
     $profile=Read-SmallJson $profilePath
-    if ($profile.database -ne $database -or $profile.gate -ne $gate -or $profile.generation -ne $seed.generation) {
-        throw 'Existing local owner profile refers to a different authority; it was not changed.'
-    }
+    Assert-LocalProfileBinding $profile $database $gate $seed.generation $codeHome $workspace
     return @{profile=$profilePath;code_home=$codeHome;workspace=$workspace}
 }
 function Quote-ChildArg([string]$Value) {
@@ -157,6 +214,7 @@ function Start-VerifiedCabinet([string]$Executable,[string[]]$Arguments,[hashtab
 }
 function Start-LocalMain {
     Require-WindowsX64
+    Assert-InstallRootPath $InstallRoot
     Assert-PrivateDir $InstallRoot
     $current=Read-Current $InstallRoot
     if (-not $current -or $Release -ne (Join-Path (Join-Path $InstallRoot 'releases') $current.version)) {
