@@ -44,11 +44,11 @@ class Traz(unittest.TestCase):
         self.assertEqual(len(theory.testable(rows)), 1)
 
     def test_scores_go_back_to_the_help_they_belong_to(self):
-        row = self.row(); names = [f'try.s1-0.opus.{k}' for k in theory.HELP]
+        kinds = ['none', 'theory', 'general']; row = self.row(); names = [f'try.s1-0.opus.{k}' for k in kinds]
         order = theory.shuffled(names, 's1-0opus')
         verdict = {'judge.s1-0.opus': {'value': {'scores': [2 if n.endswith('theory') else 0 for n in order]}}}
-        got = theory.score([row], verdict, ['opus'])['opus']
-        self.assertEqual(got['mean'], {'none': 0, 'theory': 2, 'general': 0} | {}); self.assertEqual(got['theory_against']['none'], {'better': 1, 'worse': 0})
+        got = theory.score([row], verdict, ['opus'], kinds)['opus']
+        self.assertEqual(got['mean'], {'none': 0, 'theory': 2, 'general': 0}); self.assertEqual(got['pairs']['theory against none'], {'better': 1, 'worse': 0})
 
     def test_the_catalogue_shows_no_case_ids(self):
         self.assertNotIn('s7-1', theory.shown([{'id': 'e', 'moves': [{'do': 'go', 'cases': ['s7-1']}], 'fails': [{'do': 'no', 'cases': ['s7-1']}]}]))
@@ -80,6 +80,21 @@ class Traz(unittest.TestCase):
     def test_the_text_for_the_agent(self):
         entry = {'name': 'Stale build', 'plain': True, 'signs': ['fix has no effect'], 'must': '', 'but': '', 'moves': [{'do': 'Hash it.'}], 'fails': [{'do': 'Read code.'}]}
         self.assertEqual(theory.render([entry]), '## Stale build\nSigns: fix has no effect\nMoves:\n1. Hash it.\nDoes not work:\n- Read code.\n')
+
+    def test_the_record_breaks_off_inside_the_difficulty(self):
+        record = 'head\n' + '\n'.join(f'[{n}] +0min AGENT: step {n}\nmore' for n in range(1, 21))
+        cut = theory.broken_off(record, [9, 18])
+        self.assertIn('step 12', cut); self.assertNotIn('step 13', cut)
+        self.assertIsNone(theory.broken_off(record, [20, 20]))
+
+    def test_a_raw_record_is_asked_with_every_help(self):
+        record = 'head\n' + '\n'.join(f'[{n}] AGENT: 100% {n}' for n in range(1, 21))
+        jobs = theory.continuations([self.row(steps=[9, 18]), self.row('s1-1', steps=[1])], {'s1': record}, {'short': 'SHORT 5%'}, ['haiku'])
+        self.assertEqual([j['id'] for j in jobs], ['try.s1-0.haiku.none', 'try.s1-0.haiku.short'])
+        self.assertIn('SHORT 5%', jobs[1]['prompt'])
+
+    def test_the_brief_names_sign_and_move(self):
+        self.assertEqual(theory.brief([{'name': 'N', 'signs': ['s', 't'], 'moves': [{'do': 'M.'}]}]), '- N. If: s. Then: M.\n')
 
 
 if __name__ == '__main__': unittest.main()
