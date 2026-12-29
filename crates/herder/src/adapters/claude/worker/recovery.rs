@@ -132,6 +132,18 @@ pub(super) fn mark_unknown(row: &mut Value) {
     }
 }
 
+/// Look after the turns that run when a runner starts until each has ended, so
+/// that a cut one goes on even if nobody asks about its session.
+pub(super) fn follow(root:&Path,look:impl Fn(&Path)->io::Result<Value>+Send+'static){
+    let running=|row:io::Result<Value>|row.is_ok_and(|row|row["info"]["status"]=="running");
+    let mut turns:Vec<PathBuf>=fs::read_dir(root).into_iter().flatten().flatten()
+        .map(|entry|entry.path()).filter(|dir|running(read(dir))).collect();
+    thread::spawn(move||while !turns.is_empty(){
+        turns.retain(|dir|running(look(dir)));
+        thread::sleep(std::time::Duration::from_millis(SETTLE_MS as u64));
+    });
+}
+
 pub(super) fn snapshot(
     resume_error: super::ResumeError, dir:&Path,question_owner:Option<&OwnerLaunchBinding>,registry:Option<&registry::Registry>,
 )->io::Result<Value>{
