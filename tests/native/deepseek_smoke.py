@@ -248,7 +248,8 @@ def run(stack, bins, root):
         return until == expected or (until is not None and expected is not None and abs(until - expected) <= 1_000)
     exact(wait_for(follows_raised_limit, 5), True, 'raising the live limit moves the pace wait to the new limit')
     exact(wait_for(lambda: texts(rpc, many)[-1:] == ['Нашёл: server-100.'], 320), True, 'paced answer')
-    exact(sum(row['text'] == '@mcp Пятнадцать' for row in world.rows('send')), 1,
+    # A message with tools goes out with the tool instructions between "@mcp" and the question.
+    exact(sum(row['text'].startswith('@mcp') and row['text'].endswith('Пятнадцать') for row in world.rows('send')), 1,
           'the paced message is sent exactly once')
     exact(len(world.rows('call')), 20, 'fifteen calls')
     exact(world.rows('over-rate'), [], 'no rate refusals')
