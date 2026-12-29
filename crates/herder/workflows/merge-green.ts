@@ -1,6 +1,8 @@
 // Merges the owner's finished pull requests by itself: no model looks, merges or decides. What stands
 // in the way (conflict, red check, unanswered P0/P1 review) becomes an item for the cheap models of
 // the topic `ci-repair` (worker-models.json). It never rolls anything out.
+// When many PRs of one repository wait for GitHub's machines, they go through the checks together as one
+// batch: a PR of its own whose branch merge-batch/… holds the heads of its members (owner, 27.12.2026).
 // Save as merge-green on opencode-noticeplace-local. Needs trusted exec with a signed-in gh.
 // Off for one PR: draft, or "do not merge" in its title or a label. Off for a repository: put its full
 // name into the list `off` of the workflow state (it replaces the list below).
@@ -16,6 +18,8 @@ const quiet = 60 * minute;   // whoever opened it may be repairing it
 const stale = day;           // checks older than this are run again on top of the present base
 const old = 3 * day;         // older heads are sorted by somebody who reads them
 const perRun = 2;            // new repairs in one look
+const many = 8;              // more PRs than this waiting for a machine make a batch
+const most = 20;             // members of one batch
 
 export type Check = { name: string; app: string; state: string; run: number | null };
 export type Pull = {
@@ -32,22 +36,30 @@ export const itemOf = (p: Pull) => `pr-${p.repo.split("/")[1]}-${p.number}`.toLo
 const urlOf = (p: Pull) => `https://github.com/${p.repo}/pull/${p.number}`;
 const forbids = /\b(do[ -]not|don'?t|no)[ -]?merge\b|\bwip\b|не (сливать|вливать|мерж)/i;
 const bad = ["FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "CANCELLED", "ERROR"];
+const batchBranch = "merge-batch/";
 const going = ["PENDING", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED", "EXPECTED"];
 export const failed = (p: Pull) => p.checks.filter(check => bad.includes(check.state));
+
+const withdrawn = (p: Pull) => p.draft || forbids.test([p.title, ...p.labels].join("\n")) || p.labels.some(label => /\bhold\b/i.test(label));
+
+// Pure: the PRs that a batch carries; its title names them.
+export const members = (p: Pull) => p.branch.startsWith(batchBranch) ? [...p.title.matchAll(/#(\d+)/g)].map(found => Number(found[1])) : [];
 
 // Pure: what the list alone says about one PR. "ready" still has to be read for reviews.
 export function look(p: Pull, all: Pull[], off: string[], time: number): "ready" | "conflict" | "red" | string {
   if (off.includes(p.repo)) return "repository is off";
   if (p.author !== owner || p.fork) return "not the owner's";
+  if (all.some(other => other.repo === p.repo && members(other).includes(p.number))) return "in a batch";
   if (p.draft) return "draft";
-  if (forbids.test([p.title, ...p.labels].join("\n")) || p.labels.some(label => /\bhold\b/i.test(label))) return "do not merge";
+  if (withdrawn(p)) return "do not merge";
   if (p.branch.startsWith("ci-repair/")) return "ci-repair merges it";
   if (all.some(other => other.repo === p.repo && other.branch === p.base)) return "waits for the PR below it";
   if (p.committedMs < time - old) return "old";
   const since = time - Math.max(p.updatedMs, p.checkedMs, p.committedMs);
-  if (p.mergeable === "CONFLICTING") return since < quiet ? "settling" : "conflict";
+  const patience = members(p).length ? settle : quiet; // nobody repairs a batch by hand
+  if (p.mergeable === "CONFLICTING") return since < patience ? "settling" : "conflict";
   if (p.checks.some(check => going.includes(check.state))) return "checks are running";
-  if (failed(p).length) return since < quiet ? "settling" : "red";
+  if (failed(p).length) return since < patience ? "settling" : "red";
   // A review bot's own status is no test, and neither is a run that skipped everything.
   if (!p.checks.some(check => check.app === "github-actions" && check.state === "SUCCESS")) return "no checks";
   if (p.rollup !== "SUCCESS" || p.mergeable !== "MERGEABLE") return "GitHub is still counting";
@@ -65,6 +77,25 @@ export const serious = (threads: Thread[]) => threads.filter(thread => !thread.r
 // the PR looks green without it (#1716 was refreshed in the middle of its macOS checks).
 export const readyNow = (pulls: Pull[], off: string[], time: number): { [key: string]: string } =>
   Object.fromEntries(pulls.filter(p => look(p, pulls, off, time) === "ready").map(p => [keyOf(p), p.head]));
+
+// Pure: the PRs of one repository and base that all wait for a machine, when there are many of them. One batch
+// (and its halves) at a time; a PR that a batch gave back proves itself alone.
+export function batches(pulls: Pull[], off: string[], time: number, reruns: Counts): Pull[][] {
+  const waits = pulls.filter(p => {
+    const open = p.checks.filter(check => going.includes(check.state));
+    return look(p, pulls, off, time) === "checks are running" && !members(p).length && !failed(p).length && p.mergeable === "MERGEABLE"
+      && time - p.committedMs >= 2 * settle && open.every(check => check.state !== "IN_PROGRESS") && !reruns[aloneKey(p)]
+      && !pulls.some(other => other.repo === p.repo && members(other).length);
+  });
+  const queues = new Map<string, Pull[]>();
+  for (const p of waits) queues.set(`${p.repo} ${p.base}`, [...queues.get(`${p.repo} ${p.base}`) ?? [], p]);
+  return [...queues.values()].filter(queue => queue.length > many)
+    .map(queue => queue.sort((a, b) => a.committedMs - b.committedMs).slice(0, most));
+}
+const aloneKey = (p: Pull) => `${keyOf(p)}@alone@${p.head}`;
+
+// Pure: a red batch goes on as its two halves, so one bad PR does not hold up the rest.
+export const halves = <T>(all: T[]): T[][] => [all.slice(0, Math.ceil(all.length / 2)), all.slice(Math.ceil(all.length / 2))].filter(half => half.length);
 
 // Pure: a line of the description that begins with a ban counts, a mention in a sentence does not.
 export const banned = (body: string) => /^[\s>*_#-]*(do not|don'?t) merge\b/im.test(body);
@@ -129,17 +160,66 @@ const read = `gh api graphql -f owner="\${1%/*}" -f name="\${1#*/}" -F number="$
 // The files of the PR, and what its base changed since the PR left it.
 const files = `ours=$(gh api "repos/$1/pulls/$2/files?per_page=100" --jq '[.[].filename]') && theirs=$(gh api "repos/$1/compare/$3...$4" --jq '[.files[].filename]') && echo "{\\"ours\\":$ours,\\"theirs\\":$theirs}"`;
 
+const rerun = `repo=$1; shift; for run in "$@"; do gh run rerun "$run" -R "$repo" --failed || exit 1; done`;
+
 async function shell(script: string, ...args: string[]) {
   // exec starts without HOME, and gh keeps its sign-in there.
-  const r = await exec({ argv: ["bash", "-c", `export HOME=~\n${script}`, me, ...args] });
+  const r = await exec({ argv: ["bash", "-c", `export HOME=~\n${script}`, me, ...args], timeoutMs: 10 * minute });
   if (r.exitCode !== 0 || r.timedOut || r.truncated) throw Error(`exit ${r.exitCode}: ${r.stderr.trim().split("\n").pop()}`);
   return r.stdout;
 }
 
+const press = (p: Pull, how: "squash" | "merge") =>
+  shell(`gh api -X PUT "repos/$1/pulls/$2/merge" -f merge_method="$4" -f sha="$3" --silent`, p.repo, String(p.number), p.head, how);
+const aboveOf = (p: Pull, all: Pull[]) => all.filter(other => other.repo === p.repo && other.base === p.branch && !other.fork).map(other => String(other.number));
+
+// The heads are merged on GitHub itself, so no clone is needed. It prints the numbers that fit together; a
+// repository that takes no merge commits gets none, because only they make GitHub close the members.
+const join = `# batch
+repo=$1 base=$2 branch=$3; shift 3
+[ "$(gh api "repos/$repo" --jq .allow_merge_commit)" = true ] || exit 0
+start=$(gh api "repos/$repo/git/ref/heads/$base" --jq .object.sha) && gh api "repos/$repo/git/refs" -f ref="refs/heads/$branch" -f sha="$start" --silent || exit 1
+for one in "$@"; do
+  gh api "repos/$repo/merges" -f base="$branch" -f head="\${one#*:}" -f commit_message="Merge #\${one%%:*}" --silent 2>/dev/null && echo "\${one%%:*}"
+done; true`;
+const open = `# open
+gh api "repos/$1/pulls" -f base="$2" -f head="$3" -f title="$4" -f body="$5" --jq .html_url || { gh api -X DELETE "repos/$1/git/refs/heads/$3" --silent; exit 1; }`;
+const cancel = `# cancel
+repo=$1; shift; for run in "$@"; do gh api -X POST "repos/$repo/actions/runs/$run/cancel" --silent 2>/dev/null; done; true`;
+// A member with a commit newer than the batch stays open; its branch goes only once GitHub calls it merged.
+const landed = `# landed
+repo=$1 base=$2 batch=$3; shift 3
+gh api -X DELETE "repos/$repo/git/refs/heads/$batch" --silent 2>/dev/null
+for one in "$@"; do
+  IFS=: read -r number branch above <<< "$one"
+  for wait in 1 2 3 4; do merged=$(gh api "repos/$repo/pulls/$number" --jq .merged); [ "$merged" = true ] && break; sleep 3; done
+  [ "$merged" = true ] || continue
+  moved=true; for other in \${above//,/ }; do gh api -X PATCH "repos/$repo/pulls/$other" -f base="$base" --silent || moved=false; done
+  [ $moved = true ] && gh api -X DELETE "repos/$repo/git/refs/heads/$branch" --silent 2>/dev/null
+done; true`;
+const close = `# close
+gh api -X PATCH "repos/$1/pulls/$2" -f state=closed --silent && gh api -X DELETE "repos/$1/git/refs/heads/$3" --silent`;
+
+// One PR for all that fit together; what it leaves out comes back.
+async function makeBatch(all: Pull[], branch: string): Promise<{ joined: Pull[]; left: Pull[] }> {
+  const { repo, base } = all[0];
+  const fit = (await shell(join, repo, base, branch, ...all.map(p => `${p.number}:${p.head}`))).split("\n").map(Number);
+  const joined = all.filter(p => fit.includes(p.number));
+  if (joined.length < 2) {
+    if (joined.length) await shell(`gh api -X DELETE "repos/$1/git/refs/heads/$2" --silent`, repo, branch);
+    return { joined: [], left: all };
+  }
+  await shell(open, repo, base, branch, `Batch of ${joined.length} PRs: ${joined.map(p => `#${p.number}`).join(" ")}`,
+    `Requested by the owner on 27.12.2026: finished PRs go through the checks together instead of queueing one by one. The workflow merge-green made this batch, merges it when it is green and splits it when it is red. Do not push here: change the PR itself.\n\n${joined.map(p => `- #${p.number} at ${p.head}`).join("\n")}`);
+  const runs = joined.flatMap(p => p.checks.filter(check => check.run && going.includes(check.state)).map(check => String(check.run)));
+  if (runs.length) await shell(cancel, repo, ...new Set(runs));
+  return { joined, left: all.filter(p => !joined.includes(p)) };
+}
+
 // The merge names the head that was judged. PRs built on this branch move to its base before the branch goes.
 async function merge(p: Pull, all: Pull[]) {
-  await shell(`gh api -X PUT "repos/$1/pulls/$2/merge" -f merge_method=squash -f sha="$3" --silent`, p.repo, String(p.number), p.head);
-  const above = all.filter(other => other.repo === p.repo && other.base === p.branch && !other.fork).map(other => String(other.number));
+  await press(p, "squash");
+  const above = aboveOf(p, all);
   await shell(`repo=$1 base=$2 branch=$3; shift 3
 for number in "$@"; do gh api -X PATCH "repos/$repo/pulls/$number" -f base="$base" --silent || exit 0; done
 gh api -X DELETE "repos/$repo/git/refs/heads/$branch" --silent 2>/dev/null || true`, p.repo, p.base, p.branch, ...above);
@@ -183,7 +263,7 @@ export default async function main() {
     if (step === "rerun") {
       reruns[`${key}@${p.head}`] = time;
       const runs = [...new Set(failed(p).filter(one => one.run).map(one => String(one.run)))];
-      await attempt(key, async () => { await shell(`repo=$1; shift; for run in "$@"; do gh run rerun "$run" -R "$repo" --failed || exit 1; done`, p.repo, ...runs); return "rerun"; });
+      await attempt(key, async () => { await shell(rerun, p.repo, ...runs); return "rerun"; });
       if (told[key] === "rerun") return;
       step = repairStep(p, items, tries, reruns); // GitHub refuses to repeat it
     }
@@ -200,18 +280,69 @@ export default async function main() {
     });
   };
 
+  // Those of our PRs that nobody holds: their text and their reviews are read again before a batch takes or merges them.
+  const fit = async (all: Pull[]) => {
+    const good: Pull[] = [];
+    for (const p of all.filter(one => !withdrawn(one))) {
+      const text: { body: string; threads: Thread[] } = JSON.parse(await shell(read, p.repo, String(p.number)));
+      if (!banned(text.body) && !serious(text.threads).length) good.push(p);
+    }
+    return good;
+  };
+  const alone = async (p: Pull) => {
+    reruns[aloneKey(p)] = time;
+    const runs = [...new Set(failed(p).filter(check => check.run).map(check => String(check.run)))];
+    if (runs.length) await shell(rerun, p.repo, ...runs).catch(() => ""); // an hour later the red one is run again anyway
+  };
+  // The batch goes, its parts are built anew on the present base; whoever ends up single gets its own checks back.
+  const rebuild = async (batch: Pull, parts: Pull[][]) => {
+    await shell(close, batch.repo, String(batch.number), batch.branch);
+    const said: string[] = [];
+    for (const [n, part] of parts.entries()) {
+      const { joined, left } = part.length > 1 ? await makeBatch(part, `${batchBranch}${time}-${batch.number}-${n}`) : { joined: [], left: part };
+      if (joined.length) said.push(`together: ${joined.map(p => `#${p.number}`).join(" ")}`);
+      for (const p of left) { await alone(p); said.push(`alone: #${p.number}`); }
+    }
+    return said.join("; ");
+  };
+  const land = async (batch: Pull, said: string) => {
+    const inside = pulls.filter(p => p.repo === batch.repo && members(batch).includes(p.number));
+    if (said === "red" && !reruns[`${keyOf(batch)}@${batch.head}`]) {
+      reruns[`${keyOf(batch)}@${batch.head}`] = time;
+      await shell(rerun, batch.repo, ...new Set(failed(batch).filter(check => check.run).map(check => String(check.run))));
+      return "rerun";
+    }
+    const good = await fit(inside);
+    if (said === "ready" && good.length === members(batch).length) {
+      await press(batch, "merge");
+      await shell(landed, batch.repo, batch.base, batch.branch, ...inside.map(p => `${p.number}:${p.branch}:${aboveOf(p, pulls).join(",")}`));
+      return `merged ${inside.length} PRs`;
+    }
+    for (const p of inside.filter(one => !good.includes(one) && !one.draft)) await alone(p);
+    return rebuild(batch, said === "red" ? halves(good) : [good].filter(part => part.length));
+  };
+
   for (const id of over(items, pulls)) await attempt(id, async () => {
     await herder("goal_set", { topic, me, id, state: "done", note: "The PR is merged or closed." });
     return "PR is gone";
   });
   // One merge or update a repository in one look: the next PR is judged against the new base.
   const touched: string[] = [];
+  for (const all of batches(pulls, off, time, reruns)) await attempt(`${all[0].repo} batch`, async () => {
+    const good = await fit(all);
+    if (good.length < 2) return "too few without open remarks";
+    const { joined, left } = await makeBatch(good, `${batchBranch}${time}`);
+    if (joined.length) touched.push(all[0].repo); // one push to the base less while it runs
+    return joined.length ? `together: ${joined.map(p => `#${p.number}`).join(" ")}` : `nothing fits together: ${left.length}`;
+  });
   for (const p of [...pulls].sort((a, b) => a.committedMs - b.committedMs)) {
     const key = keyOf(p), said = look(p, pulls, off, time);
+    if (members(p).length && ["conflict", "red"].includes(said)) { await attempt(key, () => land(p, said)); continue; }
     if (said === "conflict") { await repair(p, `It conflicts with ${p.base}.`); continue; }
     if (said === "red") { await repair(p, `Failed checks: ${failed(p).map(check => check.name).join(", ")}.`); continue; }
     if (said !== "ready" || touched.includes(p.repo)) { (waiting[said === "ready" ? "next look" : said] ??= []).push(key); continue; }
     if (seen[key] !== p.head) { (waiting["ready, one more look"] ??= []).push(key); continue; }
+    if (members(p).length) { touched.push(p.repo); await attempt(key, () => land(p, said)); continue; }
     await attempt(key, async () => {
       const text: { body: string; threads: Thread[] } = JSON.parse(await shell(read, p.repo, String(p.number)));
       if (banned(text.body)) return "its description says do not merge";
