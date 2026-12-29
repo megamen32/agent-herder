@@ -87,3 +87,13 @@ test("a branch of the plan is never stuck and an item under a cancelled one is n
   assert.deepEqual(seen.rest.map(r => [r.id, r.why]), [["plan", "план"], ["idle", "нужно решение"]]);
   assert.deepEqual([seen.stuck, seen.queue], [[], []]);
 });
+
+test("Russian titles replace the worker text on the board, old items keep their first line", () => {
+  const titled = task("new", { title: "Починить доску", text: "Fix board\nDetails", size: "S" });
+  const legacy = task("old", { text: "Old goal\nDetails", size: "S" });
+  const rows = page.view([titled, legacy], [], [], [], now, "").queue;
+  assert.deepEqual(rows.map(r => [r.id, r.topic, r.title, r.what]),
+    [["new", "t", "Починить доску", ""], ["old", "t", undefined, "Old goal"]]);
+  const done = page.doneToday([{ ...titled, state: "done" }, { ...legacy, state: "done" }], now - 864e5);
+  assert.deepEqual(done.map(r => [r.title, r.what]), [["Починить доску", ""], [undefined, "Old goal"]]);
+});

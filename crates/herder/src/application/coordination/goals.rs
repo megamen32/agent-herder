@@ -60,6 +60,7 @@ struct SetArgs {
     todos: Option<Vec<Todo>>,
     session: Option<String>,
     id: Option<String>,
+    title: Option<String>,
     area: Option<String>,
     assignee: Option<String>,
     needs_owner: Option<bool>,
@@ -366,6 +367,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let caller = Context { session: own_session.or(ctx.session.clone()), ..ctx.clone() };
                 let line = TaskLine {
                     id: args.id.unwrap_or_default(),
+                    title: args.title,
                     parent: args.parent,
                     level: args.level,
                     lead: args.lead,

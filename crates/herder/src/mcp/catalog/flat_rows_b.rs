@@ -250,7 +250,7 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "goal_set",
         tool: "goal_set",
         action: None,
-        description: "Personal goal: me, topic (or cwd), text, check, todos at start/on change. Updates only supplied fields; todos replaces the list, new text starts a new goal; no wake. Shared item: me, topic, state open, text, check and area (notifies its member); add due for later. Take id/state active; finish state done + proof in note. Wait via follow:true on an item (or new one with assignee); closing wakes registered followers. Hand-out: goal_list first; size S/M/L, after dependencies. Final item: no size, assignee=me, follow:true, check wake.on. Plan tree: parent, level goal/direction, lead, measure (docs/goal-tree.md). Read skill://via-herder/SKILL.md.",
+        description: "Personal goal: me, topic (or cwd), text, check, todos at start/on change. Updates only supplied fields; todos replaces the list, new text starts a new goal; no wake. Shared item: me, topic, state open, text, check and area (notifies its member); whenever filing an item include title (plain Russian, one line, up to 80 characters for the owner); add due for later. Take id/state active; finish state done + proof in note. Wait via follow:true on an item (or new one with assignee); closing wakes registered followers. Hand-out: goal_list first; size S/M/L, after dependencies. Final item: no size, assignee=me, follow:true, check wake.on. Plan tree: parent, level goal/direction, lead, measure; put off with until (docs/goal-tree.md). Read skill://via-herder/SKILL.md.",
         read_only: false,
     },
     Flat {
