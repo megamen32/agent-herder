@@ -1,4 +1,18 @@
 use super::*;
+use crate::mcp::catalog::DeliveryPeer;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AttributionRecord {
+    #[serde(default)]
+    pub callback_disabled: bool,
+    pub created_by_session: Option<DeliveryPeer>,
+    pub parent_session: Option<DeliveryPeer>,
+    pub first_delivered_by_session: Option<DeliveryPeer>,
+    /// Fallback for a trusted, non-session caller such as an authenticated client.
+    pub created_by_label: Option<String>,
+}
+
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallbackRoute {
@@ -104,7 +118,6 @@ pub fn callback_descriptor(
     child: &str,
     delivery_task: Option<&str>,
 ) -> Option<Value> {
-    use crate::application::scoped_stop::attribution::AttributionRecord;
     use rusqlite::{OptionalExtension, params};
     let setting = |scope: String, key: &str| -> Option<String> {
         connection
@@ -192,4 +205,15 @@ pub(super) fn ready_records(
         }
     }
     Ok(pending)
+}
+
+#[cfg(test)]
+#[test]
+fn attribution_descriptor_wire_record_stays_strict_and_compatible() {
+    let record: AttributionRecord = serde_json::from_value(json!({
+        "created_by_session":null,"parent_session":null,"first_delivered_by_session":null,"created_by_label":"fixture"
+    })).unwrap();
+    assert!(!record.callback_disabled);
+    assert_eq!(record.created_by_label.as_deref(),Some("fixture"));
+    assert!(serde_json::from_value::<AttributionRecord>(json!({"unexpected_field":true})).is_err());
 }

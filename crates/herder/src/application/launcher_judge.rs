@@ -1,4 +1,7 @@
-use super::{launcher_identity::SessionKeys, scoped_stop::session_autopilot::judge};
+use super::launcher_identity::SessionKeys;
+#[path = "launcher_judge_transport.rs"]
+pub(crate) mod transport;
+use transport as judge;
 use serde_json::{Value, json};
 use std::{collections::HashSet, time::Duration};
 use tokio::time::{Instant, sleep};
@@ -290,7 +293,7 @@ impl Request<'_> {
     fn build(&self, client: &reqwest::Client) -> Result<reqwest::RequestBuilder, Failure> {
         let anthropic = self.format == Format::Anthropic;
         let path = if anthropic { "v1/messages" } else { "chat/completions" };
-        let url = judge::JudgeConfig::provider_endpoint(self.base, path).ok_or(Failure::Invalid)?;
+        let url = judge::provider_endpoint(self.base, path).ok_or(Failure::Invalid)?;
         let mut req = client.post(url).json(&body(self.format, self.task, self.model, self.system, self.payload, self.tokens, self.effort));
         if anthropic {
             req = req.header("anthropic-version", "2023-06-01");

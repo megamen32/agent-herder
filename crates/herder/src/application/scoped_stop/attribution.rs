@@ -7,7 +7,6 @@ use crate::{
     mcp::catalog::DeliveryPeer,
 };
 use rusqlite::{OptionalExtension, params};
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashSet, VecDeque};
 
@@ -15,17 +14,7 @@ const CREATE_KEY: &str = "created_by";
 const DELIVER_KEY: &str = "first_delivered_by";
 pub const MAX_SESSIONS: usize = 512;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct AttributionRecord {
-    #[serde(default)]
-    pub callback_disabled: bool,
-    pub created_by_session: Option<DeliveryPeer>,
-    pub parent_session: Option<DeliveryPeer>,
-    pub first_delivered_by_session: Option<DeliveryPeer>,
-    /// Fallback for a trusted, non-session caller such as an authenticated client.
-    pub created_by_label: Option<String>,
-}
+pub use crate::application::completion::AttributionRecord;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {

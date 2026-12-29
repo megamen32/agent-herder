@@ -13,6 +13,7 @@ pub trait OutboxStore {
     fn settle<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str>;
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl OutboxStore for crate::application::scoped_stop::ScopedAuthority {
     #[track_caller]
     fn look<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str> {
