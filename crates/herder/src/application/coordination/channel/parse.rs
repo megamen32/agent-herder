@@ -56,7 +56,8 @@ pub fn parse_line(line: &str) -> Parsed {
             !member.from.trim().is_empty()
                 && check_areas(member.areas.as_deref().unwrap_or_default()).is_ok()
         }
-        Entry::Read { from, .. }
+        Entry::Handover { from, .. }
+        | Entry::Read { from, .. }
         | Entry::Wake { from, .. }
         | Entry::Later { from, .. }
         | Entry::Edit(super::model::Edit { from, .. })
@@ -119,6 +120,7 @@ fn post_by<'a>(channel: &'a mut Channel, id: &str, author: Option<&str>) -> Opti
 
 fn apply(channel: &mut Channel, entry: Entry) -> bool {
     match entry {
+        Entry::Handover { .. } => {}
         Entry::Post(mut post) => {
             channel.last_seq += 1;
             post.seq = channel.last_seq;

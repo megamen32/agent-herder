@@ -131,7 +131,7 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
             info["model"].as_str().unwrap(),
             "--permission-mode",
             mode,
-            if messages.len() == 1 {
+            if messages.len() == 1 && row["resumed"] != true {
                 "--session-id"
             } else {
                 "--resume"
@@ -151,6 +151,14 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
+    // Record the CLI before giving it work: the helper can die first.
+    let mut running = row.clone();
+    running["process"] = json!(crate::process::capture_process(child.id(), "local")?);
+    if let Err(error) = atomic(&dir.join("session"), &running) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
     let stdout = child.stdout.take().unwrap();
     let session = id.to_owned();
     let usage = dir.join("usage.jsonl");
@@ -171,7 +179,9 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
                 let mut models = v["modelUsage"].clone();
                 for (_, u) in models.as_object_mut().into_iter().flatten() {
                     if let Some(fields) = u.as_object_mut() {
-                        fields.retain(|k,v| v.is_number() && (k.ends_with("Tokens") || k == "costUSD"));
+                        fields.retain(|k, v| {
+                            v.is_number() && (k.ends_with("Tokens") || k == "costUSD")
+                        });
                     }
                 }
                 let record = json!({"timestamp":now(),"type":v["type"],"message":{"model":m["model"],"id":m["id"]},
@@ -186,10 +196,12 @@ fn execute(dir: &Path, row: &Value, mode: &str) -> io::Result<Outcome> {
         outcome
     });
     let mut input = child.stdin.take().unwrap();
-    let prompt = messages.last().unwrap()["text"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let prompt = if row["resumed"] == true {
+        "Your turn was cut off by a Herder restart. Continue where you left off."
+    } else {
+        messages.last().unwrap()["text"].as_str().unwrap()
+    }
+    .to_owned();
     thread::spawn(move || {
         let _ = input.write_all(prompt.as_bytes());
     });
@@ -233,6 +245,7 @@ pub(super) fn run(dir: &Path, mode: &str) -> io::Result<()> {
             row["info"]["event"] = json!("completed");
             "idle"
         }
+        Outcome::Unknown | Outcome::Quota(_) if row["resumed"] == true => "failed",
         Outcome::Quota(reset) => {
             row["info"]["failure"] =
                 json!(json!({"message":"quota exhausted","resetsAt":reset}).to_string());

@@ -155,6 +155,17 @@ fn created(id: &str) -> Value {
 const SEND: &str = r##"{"options":{"message":"hi","inputId":"k"}}"##;
 
 #[test]
+fn create_from_session_outlasts_reconciliation() {
+    let dir = Dir::new();
+    let script = runner("slow", &[])
+        .replace("'runner':NAME", "'runner':NAME,'createFromSession':True")
+        .replace("if False: sys.exit(0)", "time.sleep(0.2)");
+    let (exe, path) = dir.runner("slow-py", &script);
+    let client = open(&dir, &exe, &path, Duration::from_millis(150), false);
+    assert_eq!(client.call("createSession", json!({})).unwrap(), created("slow"));
+}
+
+#[test]
 fn after_the_swap_the_new_runner_answers_and_the_old_process_is_gone() {
     let dir = Dir::new();
     let (old_exe, old) = dir.runner("old-py", &runner("old", &[]));
