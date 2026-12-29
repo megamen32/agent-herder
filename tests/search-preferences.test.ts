@@ -7,6 +7,7 @@ import {
   readSessionSearchPreferences,
   writeAdvancedSearchPreferences,
   writeSessionSearchPreferences,
+  highlightSearchText,
 } from "../src/web-ui/search-preferences.js";
 
 function memoryStorage() {
@@ -19,6 +20,14 @@ function memoryStorage() {
 }
 
 describe("search preferences", () => {
+  it("highlights literal query terms without interpreting them as a pattern", () => {
+    expect(highlightSearchText("reconnect after reconnect", "reconnect")).toEqual([
+      { text: "reconnect", match: true }, { text: " after ", match: false }, { text: "reconnect", match: true },
+    ]);
+    expect(highlightSearchText("a.b [x]", "a.b [x]")).toEqual([
+      { text: "a.b", match: true }, { text: " ", match: false }, { text: "[x]", match: true },
+    ]);
+  });
   it("restores the ordinary session query after reload", () => {
     const storage = memoryStorage();
     writeSessionSearchPreferences(storage, { query: "zcode reconnect" });

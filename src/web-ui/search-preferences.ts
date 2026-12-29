@@ -27,6 +27,22 @@ export const DEFAULT_ADVANCED_SEARCH_PREFERENCES: AdvancedSearchPreferences = {
   to: "",
 };
 
+export function highlightSearchText(text: string, query: string): { text: string; match: boolean }[] {
+  const terms = query.trim().split(/\s+/).filter(Boolean).sort((a, b) => b.length - a.length);
+  if (!terms.length) return [{ text, match: false }];
+  const pattern = new RegExp(terms.map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "ig");
+  const pieces: { text: string; match: boolean }[] = [];
+  let end = 0;
+  for (const match of text.matchAll(pattern)) {
+    const index = match.index ?? 0;
+    if (index > end) pieces.push({ text: text.slice(end, index), match: false });
+    pieces.push({ text: match[0], match: true });
+    end = index + match[0].length;
+  }
+  if (end < text.length) pieces.push({ text: text.slice(end), match: false });
+  return pieces.length ? pieces : [{ text, match: false }];
+}
+
 function parseRecord(storage: Storage, key: string): RecordValue | undefined {
   try {
     const raw = storage.getItem(key);
