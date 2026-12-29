@@ -11,7 +11,6 @@ use std::{
     thread,
 };
 mod turn;
-pub(in crate::adapters) use turn::cached_plan;
 
 const MODE: &str = "CLAUDE_WORKER_PERMISSION_MODE";
 const TASK: &str = "HERDER_CLAUDE_TURN";

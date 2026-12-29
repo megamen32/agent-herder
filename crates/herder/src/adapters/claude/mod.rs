@@ -5,10 +5,13 @@ mod channels;
 pub mod inventory;
 pub(crate) mod login;
 pub(super) mod native;
+mod quota_cache;
 mod span;
 mod times;
 mod web;
+#[cfg(unix)]
 pub(super) mod worker;
+pub(in crate::adapters) use quota_cache::cached_plan;
 #[cfg(test)]
 pub(crate) use web::limit::observation as limit_observation;
 pub(crate) use web::{cost_pages, web_dirs};
@@ -26,10 +29,32 @@ pub async fn serve() -> std::io::Result<()> {
         ));
     }
     if std::env::var_os("CLAUDE_WORKER_PERMISSION_MODE").is_some() {
-        return worker::serve();
+        return serve_detached_worker();
     }
     super::qoder_port::serve_claude().await
 }
+// Detached mode depends on Unix process-group containment and lock inheritance.
+// Do not silently substitute another runner when the owner requested this mode.
+#[cfg(unix)]
+fn serve_detached_worker() -> std::io::Result<()> {
+    worker::serve()
+}
+
+#[cfg(not(unix))]
+fn serve_detached_worker() -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Claude detached worker requires proven process containment and inherited ownership",
+    ))
+}
+
+#[cfg(all(test, not(unix)))]
+#[test]
+fn detached_worker_requires_native_containment() {
+    let error = serve_detached_worker().unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+}
+
 #[cfg(test)]
 mod native_tests;
 pub const HARNESS: &str = "claude";
