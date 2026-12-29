@@ -1,3 +1,4 @@
+use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{json, Value};
 
 const EXCERPT_LIMIT: usize = 400;
@@ -12,7 +13,23 @@ const HIT_FIELDS: [&str; 7] = [
 ];
 
 /// Keep the public MCP answer compact; panel callers still receive the full internal result.
-pub(super) fn compact_transcript_search_answer(answer: &mut Value) {
+pub(super) fn compact_transcript_search_answer(result: &mut CallToolResult) {
+    let Some(answer) = result.structured_content.as_mut() else {
+        return;
+    };
+    let original = answer.to_string();
+    compact_answer(answer);
+    let compacted = answer.to_string();
+    for content in &mut result.content {
+        if let ContentBlock::Text(text) = content
+            && text.text == original
+        {
+            text.text = compacted.clone();
+        }
+    }
+}
+
+fn compact_answer(answer: &mut Value) {
     let Some(rows) = answer.get("results").and_then(Value::as_array).cloned() else {
         return;
     };
@@ -76,6 +93,7 @@ fn source_reason(source: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::compact_transcript_search_answer;
+    use rmcp::model::CallToolResult;
     use serde_json::json;
 
     #[test]
@@ -103,9 +121,11 @@ mod tests {
             ],
         });
 
-        compact_transcript_search_answer(&mut answer);
+        let mut result = CallToolResult::structured(answer);
+        compact_transcript_search_answer(&mut result);
 
-        let encoded = serde_json::to_string(&answer).unwrap();
+        let answer = result.structured_content.as_ref().unwrap();
+        let encoded = serde_json::to_string(answer).unwrap();
         assert!(encoded.len() < 6_000, "{} bytes", encoded.len());
         assert!(answer.get("results").is_none());
         assert_eq!(answer["hits"].as_array().unwrap().len(), 5);
@@ -124,5 +144,6 @@ mod tests {
             answer["sources"],
             json!([{"instance_ref":"failed","reason":"timeout"}])
         );
+        assert_eq!(result.content[0].as_text().unwrap().text, encoded);
     }
 }

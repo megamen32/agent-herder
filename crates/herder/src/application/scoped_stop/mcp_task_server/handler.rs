@@ -131,9 +131,9 @@ impl ServerHandler for ScopedTaskServer {
         if is_transcript_search
             && let CallToolResponse::Complete(result) = &mut response
             && result.is_error != Some(true)
-            && let Some(content) = result.structured_content.as_mut()
+            && result.structured_content.is_some()
         {
-            compact_transcript_search_answer(content);
+            compact_transcript_search_answer(result);
         }
         let CallToolResponse::Complete(result) = &response else {
             return Ok(response);
