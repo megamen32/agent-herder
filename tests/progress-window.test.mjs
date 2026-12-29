@@ -72,3 +72,11 @@ test("a run named by two hosts is one run", () => {
 test("numbers agree with their nouns", () => {
   assert.deepEqual([1, 2, 5, 11, 21].map(n => page.plural(n, "дело", "дела", "дел")), ["1 дело", "2 дела", "5 дел", "11 дел", "21 дело"]);
 });
+
+test("a branch of the plan is never stuck and an item under a cancelled one is not shown", () => {
+  const tasks = [task("plan", { level: "goal", state: "blocked", standing: "branch", need: "moving" }),
+    task("idle", { level: "direction", standing: "decide", need: "decide" }), task("off", { standing: "closed", size: "S" })];
+  const seen = page.view(tasks, [], [], [], now, "t");
+  assert.deepEqual(seen.rest.map(r => [r.id, r.why]), [["plan", "план"], ["idle", "нужно решение"]]);
+  assert.deepEqual([seen.stuck, seen.queue], [[], []]);
+});

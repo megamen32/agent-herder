@@ -84,6 +84,11 @@ function view(tasks, waiting, running, failed, now, project) {
     const dealt = held || t.size || arr(t.models).length || arr(t.after).length || t.needsOwner;
     if (!out.topics.includes(t.topic)) out.topics.push(t.topic);
     if (project && t.topic !== project) continue;
+    if (t.standing === "closed") continue;
+    if (["branch", "decide"].includes(t.standing) && !t.question?.text) {
+      out.rest.push({ ...row(t), why: t.standing === "decide" ? "нужно решение" : t.need === "later" ? "отложено" : "план" });
+      continue;
+    }
     if (!dealt && t.state !== "blocked") {
       const who = t.assignee, why = !who ? "исполнителя нет" : t.standing === "later" ? "отложил " + who : t.state === "active" ? "делает " + who : "предложено " + who;
       if (t.state === "active" || t.state === "open") out.rest.push({ ...row(t), why });

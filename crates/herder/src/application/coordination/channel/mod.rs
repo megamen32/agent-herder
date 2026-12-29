@@ -24,6 +24,8 @@ mod plan;
 pub mod session;
 mod tag;
 mod task;
+mod measure;
+pub mod tree;
 mod trial;
 mod wake;
 
@@ -42,8 +44,9 @@ pub use model::{
 };
 pub use address::{AddressKind, AddressLine, RoleStatus, TERM_MS, decide_aliases, decide_role, find_project, renewal};
 pub use tag::{TAGS, Tag};
+pub use measure::Measure;
 pub use plan::{Gain, Size, chains, gains, plan_hint};
-pub use task::{Clock, Task, TaskLine, decide_task};
+pub use task::{Clock, Task, TaskLine, decide_task, task_key};
 pub use trial::Trial;
 pub use owner_ask::{Choice, OwnerAsk, owner_hint};
 pub use parse::{Parsed, fold, line_id, parse_line, render_entry};

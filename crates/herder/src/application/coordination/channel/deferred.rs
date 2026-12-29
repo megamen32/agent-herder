@@ -23,6 +23,8 @@ pub(super) const HERDER: &str = "herder";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Standing {
+    Branch,
+    Decide,
     /// Put off to a later time.
     Later,
     /// Other items have to be closed first.
@@ -62,6 +64,19 @@ pub fn quiet_for(task: &Task, now_ms: i64) -> i64 {
 }
 
 pub fn standing(channel: &Channel, task: &Task, now_ms: i64) -> Standing {
+    if !task.goal.state.open() || super::tree::cancelled(channel, task) {
+        return Standing::Closed;
+    }
+    if super::tree::branch(channel, task) {
+        return match super::tree::need(channel, task, now_ms) {
+            super::tree::Need::Decide { .. } => Standing::Decide,
+            _ => Standing::Branch,
+        };
+    }
+    leaf(channel, task, now_ms)
+}
+
+pub(super) fn leaf(channel: &Channel, task: &Task, now_ms: i64) -> Standing {
     match task.goal.state {
         GoalState::Done | GoalState::Cancelled => Standing::Closed,
         _ if task.needs_owner => Standing::Waits,

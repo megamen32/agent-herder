@@ -1,4 +1,5 @@
 use super::*;
+mod tree_calls { include!("goal_tree_calls.rs"); }
 use crate::application::coordination::channel::fold;
 
 fn ctx(id: &str) -> Context {
