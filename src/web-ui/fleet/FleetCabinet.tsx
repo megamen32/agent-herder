@@ -197,6 +197,8 @@ export function parseCacheIdentity(value:unknown):CacheIdentity|undefined{
 export function useCacheIdentity(cache:SessionViewCache){
  const [identity,setIdentity]=useState<CacheIdentity>(),[generation,revise]=useState(0);
  useEffect(()=>{
+  // No cached view is readable until the current owner SSO scope is verified.
+  cache.authorize('');
   let current:CacheIdentity|undefined,request:AbortController|undefined;
   const notify=(scope:string)=>{
    try { localStorage.setItem(identityNotice,scope); } catch { /* no cross-tab signal */ }
