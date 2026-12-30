@@ -7,11 +7,12 @@
 // lost-reply (the site takes the question and answers it, but the page's request fails: Failed to fetch),
 // drop-notice (and the bridge says that it dropped events), drop-output-answer (the answer to a block output, and later
 // nudges, never appears),
+// empty-chat (the next load of a chat's page gets 429 for its conversation, once: the page stays empty, live 30.12),
 // long-turn (seconds the first words of an answer take: the page's query cache has nothing of a new chat until the turn ends),
 // stale (the page's query cache no longer gets new turns), old-reads (N: after the next send into a chat, the next N reads of its
 // data, the page's own and herder's, still give the messages from before that send, as the live site did 29.12), cut / cut-half (the site cuts the stream of an answer after
 // its last line or in the middle, and nothing names the end of the turn), busy (tab ids another program holds), offline (Chrome is closed). stdin: {"tab":103,"js":"..."} evaluates in a tab,
-// {"open":url} opens a tab nobody leases, {"close":103} closes one, {"close_chat":id} the tabs of a chat, {"only":[id]} every other tab,
+// {"open":url} opens a tab nobody leases, {"close":103} closes one, {"close_chat":id} the tabs of a chat, {"reload_chat":id} loads them again, {"only":[id]} every other tab,
 // {"fill":20} opens
 // old chats until the browser has that many tabs,
 // {"lease_over":103} the script of the tab belongs to a lease that is over (another process read the chat).
@@ -193,7 +194,8 @@ function pageMain(initial, sidebar, account, hydrate, newMarkup, rendered, unans
   };
 }
 function render(id) {
-  const args = JSON.stringify([id && chats.has(id) ? conversation(id) : null, inventory(), account, flag("hydrate") ? Number(readFileSync(join(dir, "hydrate"), "utf8")) || 3000 : 0, flag("new-markup"), flag("rendered-prompt"), flag("drop-output-answer")]).replaceAll("<", "\\u003c");
+  const refused = id && flag("empty-chat"); if (refused) { rmSync(join(dir, "empty-chat")); log("empty-chat", { chat: id }); }
+  const args = JSON.stringify([id && !refused && chats.has(id) ? conversation(id) : null, inventory(), account, flag("hydrate") ? Number(readFileSync(join(dir, "hydrate"), "utf8")) || 3000 : 0, flag("new-markup"), flag("rendered-prompt"), flag("drop-output-answer")]).replaceAll("<", "\\u003c");
   return `<!doctype html><html data-theme-account-id="${account}" data-theme-user-id="${user}"><meta charset="utf-8"><title>Fixture</title><main></main>
   <form><div id="prompt-textarea" contenteditable="true" role="textbox" data-composer-markdown style="min-height:20px;white-space:pre-wrap"></div>
   <input id="upload-files" type="file" multiple hidden><button id="composer-submit-button" data-testid="send-button" aria-label="Send message" type="submit">Send</button>
@@ -418,6 +420,7 @@ createInterface({ input: process.stdin }).on("line", async l => { const m = JSON
   if (m.socket_end) return console.log(JSON.stringify(socketEnd(m.socket_end.chat, m.socket_end.answer, m.socket_end.previous === true)));
   if (m.open) { const t = await addTab(await context.newPage()); await t.page.goto(m.open); return console.log(JSON.stringify(t.id)); } // a tab somebody else opened
   if (m.lease_over) { const own = scripts.get(`herder-chatgpt-network-${m.lease_over}`); own.scope.leaseId = "over"; tabs.get(m.lease_over).lease = null; return console.log("true"); }
+  if (m.reload_chat) { const own = [...tabs.values()].filter(t => t.page.url().endsWith("/c/" + m.reload_chat)); for (const t of own) await t.page.reload(); return console.log(own.length); }
   if (m.close_chat) { const own = [...tabs.values()].filter(t => t.page.url().endsWith("/c/" + m.close_chat)); for (const t of own) await t.page.close(); return console.log(own.length); }
   if (m.only) { for (const t of [...tabs.values()]) if (!m.only.some(id => t.page.url().endsWith("/c/" + id))) await t.page.close().catch(() => {}); return console.log("true"); }
   if (m.fill) { while (tabs.size < m.fill) { const t = await addTab(await context.newPage()); await t.page.goto("https://${HOST}/c/" + randomUUID()); } return console.log(tabs.size); }

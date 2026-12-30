@@ -47,6 +47,7 @@ pub(in crate::adapters::browser) struct TextRun {
     job: Option<(String, tokio::task::JoinHandle<Result<Reply, String>>)>,
     failures: u32,
     waiting: Option<Waiting>,
+    pub(super) blank: Option<text_blank::Blank>,
 }
 
 /// The last message the turn waits on.
@@ -145,7 +146,7 @@ fn kept(config: &Config) -> std::collections::BTreeMap<String, (String, u64)> {
 pub(super) fn restore(config: &Config) -> std::collections::HashMap<String, TextRun> {
     let next_look = Instant::now();
     kept(config).into_iter().map(|(remote, (session, read_s))| {
-        (remote, TextRun { session, read_s, next_look, job: None, failures: 0, waiting: None })
+        (remote, TextRun { session, read_s, next_look, job: None, failures: 0, waiting: None, blank: None })
     }).collect()
 }
 
@@ -165,7 +166,7 @@ impl Sessions {
     fn keep_text_run(&mut self, config: &Config, remote: &str, session: &str, delay: Duration) {
         let read_s = now_s();
         let run = self.text_runs.entry(remote.to_owned()).or_insert_with(|| TextRun {
-            session: session.to_owned(), read_s, next_look: Instant::now() + delay, job: None, failures: 0, waiting: None,
+            session: session.to_owned(), read_s, next_look: Instant::now() + delay, job: None, failures: 0, waiting: None, blank: None,
         });
         run.read_s = read_s;
         let path = ledger_path(config);
@@ -328,7 +329,14 @@ impl Sessions {
             }
         }
         let session = run.session.clone();
-        let rows = self.read_messages_for_remote(config, (remote, remote), &session, turn::READ_LIMIT).await?;
+        let read = self.read_messages_for_remote(config, (remote, remote), &session, turn::READ_LIMIT).await;
+        if read.as_ref().map_or(true, |rows| rows.as_array().is_none_or(Vec::is_empty)) {
+            self.step_blank_page(config, settings.stall_s, remote).await;
+            self.look_later(remote, LOOK);
+            return read.map(|_| ());
+        }
+        if let Some(run) = self.text_runs.get_mut(remote) { run.blank = None; }
+        let rows = read?;
         match self.current_rows(config, settings.stall_s, path, remote, &session, rows).await {
             Some(rows) => self.advance_text_run(config, settings, path, remote, &session, &rows).await,
             None => self.look_later(remote, LOOK),

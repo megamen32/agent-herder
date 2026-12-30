@@ -8,6 +8,7 @@
 //! with `pace::gate`.
 
 pub mod ask;
+pub mod blank;
 pub mod block;
 pub mod ledger;
 pub mod nudge;
