@@ -196,18 +196,9 @@ async fn run(profiles: Vec<PathBuf>, stop: Arc<AtomicBool>, wake: Arc<tokio::syn
     }
 }
 
-/// Pure: the order in which due sources are indexed, each with the number of
-/// its owner profile. The profiles take turns, so the newest sessions of every
-/// one come before the backlog of any.
-fn turns<T>(queues: Vec<Vec<T>>) -> Vec<(usize, T)> {
-    let mut queues: Vec<_> = queues.into_iter().map(Vec::into_iter).collect();
-    let mut order = Vec::new();
-    loop {
-        let before = order.len();
-        order.extend(queues.iter_mut().enumerate().filter_map(|(owner, queue)| queue.next().map(|item| (owner, item))));
-        if order.len() == before { return order; }
-    }
-}
+#[path = "background_turns.rs"]
+mod turn_order;
+use turn_order::turns;
 
 static COVERAGE: std::sync::Mutex<Option<super::coverage::Coverage>> = std::sync::Mutex::new(None);
 
@@ -319,7 +310,7 @@ mod tests {
 
     #[test]
     fn every_profile_gets_its_newest_sources_before_any_backlog() {
-        let order = turns(vec![vec!["codex new", "codex old", "codex older"], vec![], vec!["claude new", "claude old"]]);
+        let order: Vec<_> = turns(vec![vec!["codex new", "codex old", "codex older"], vec![], vec!["claude new", "claude old"]]).collect();
         assert_eq!(order, [(0, "codex new"), (2, "claude new"), (0, "codex old"), (2, "claude old"), (0, "codex older")]);
     }
     #[test]
