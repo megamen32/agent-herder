@@ -44,7 +44,7 @@ pub(super) async fn create(
     if peer.metadata().await.is_err() {
         return Ok(reject("native_preflight_read_failed"));
     }
-    let mut args = json!({"instance_ref":peer.instance,"name":request["name"],"cwd":cwd});
+    let mut args = json!({"instance_ref":peer.instance,"name":request["name"],"cwd":cwd,"request_key":id});
     for field in ["model", "reasoningEffort", "serviceTier"] {
         if let Some(value) = request.get(field) {
             args[field] = value.clone();
