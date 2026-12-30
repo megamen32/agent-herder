@@ -1,4 +1,30 @@
 use super::*;
+use herder::application::coordination::{
+    callback_follow::CallbackFollows, channel_store::ChannelStore, mailbox_home,
+};
+use rusqlite::OptionalExtension;
+
+fn read_follows() -> Result<CallbackFollows, ()> {
+    // A remote mail home cannot be surveyed from a local topic directory.
+    if std::env::var_os(mailbox_home::VARIABLE).is_some_and(|home| !home.is_empty()) {
+        return Err(());
+    }
+    ChannelStore::from_env().map_or_else(
+        || Ok(CallbackFollows::default()),
+        |store| CallbackFollows::read(&store).map_err(|_| ()),
+    )
+}
+
+fn follows_child(follows: &CallbackFollows, item: &OutboxItem, db: &rusqlite::Connection) -> bool {
+    let child_native = db.query_row(
+        "SELECT native_session_id FROM session_bindings WHERE session_ref=?1",
+        [&item.child.0],
+        |row| row.get::<_, String>(0),
+    ).optional();
+    let Ok(child_native) = child_native else { return true; };
+    let parent_native = item.payload["parent_peer"]["nativeSessionId"].as_str().unwrap_or(&item.parent.0);
+    follows.contains(&item.parent.0, parent_native, &item.child.0, child_native.as_deref().unwrap_or(&item.child.0))
+}
 
 /// One attempt for one leased row.
 pub(super) fn send_callback(
@@ -128,6 +154,7 @@ pub(super) fn callback_retry_admission(
 }
 
 pub(super) fn deliver_pending(bindings: &[std::sync::Arc<BoundOwner>], runtime: &tokio::runtime::Handle) -> usize {
+    let follows = std::cell::OnceCell::new();
     let mut authorities = HashSet::new();
     let mut sent = 0usize;
     for owner in bindings
@@ -142,7 +169,7 @@ pub(super) fn deliver_pending(bindings: &[std::sync::Arc<BoundOwner>], runtime: 
         ) else {
             continue;
         };
-        sent += completion::deliver_due_if(
+        sent += completion::deliver_due_with_follows(
             &authority,
             now,
             |item, connection| {
@@ -164,6 +191,8 @@ pub(super) fn deliver_pending(bindings: &[std::sync::Arc<BoundOwner>], runtime: 
                     }
                 }
             },
+            |item, db| follows.get_or_init(read_follows).as_ref()
+                .map_or(true, |snapshot| follows_child(snapshot, item, db)),
             |item| send_callback(bindings, item, runtime),
             |line| herder::application::log_queue::line(format!("{line}")),
         );

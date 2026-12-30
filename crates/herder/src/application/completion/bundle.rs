@@ -19,6 +19,7 @@ struct Manifest {
 pub(super) struct Plan {
     pub(super) items: Vec<OutboxItem>,
     stamp: Option<String>,
+    pub(super) late: bool,
 }
 
 pub(super) struct Dispatch {
@@ -33,10 +34,11 @@ pub(super) enum Claim {
     Missing(bool),
 }
 
-fn eligible(record: &Record) -> bool {
+pub(super) fn eligible(record: &Record, late: bool) -> bool {
     record.bundle_key.is_none()
         && record.cloud_dispatch_unsettled != Some(true)
-        && !cloud_callback(record)
+        && (late || !cloud_callback(record))
+        && !record.attempt_log.last().is_some_and(|a| a.finished_at.is_none())
         && record.item.payload["parent_peer"].is_object()
         && record.item.payload["message"].is_string()
         && (record.item.payload["kind"].is_null()
@@ -61,8 +63,21 @@ fn fits(rows: &[&Record], next: &Record) -> bool {
         && serde_json::to_string(&next.item.payload["parent_peer"]).is_ok_and(|s| s.len() <= 4096)
 }
 
+#[cfg(test)]
 pub(super) fn plans(ready: &[Record]) -> Vec<Plan> {
-    let mut remaining: Vec<_> = ready.iter().collect();
+    plan_rows(ready.iter().collect(), false, 0)
+}
+
+pub(super) fn ready_plans(ready: &[Record], now: u64) -> Vec<Plan> {
+    let (late, normal): (Vec<_>, Vec<_>) = ready.iter().partition(|row|
+        expiry::old(row, now) && eligible(row, true)
+    );
+    let mut plans = plan_rows(normal, false, now);
+    plans.extend(plan_rows(late, true, now));
+    plans
+}
+
+fn plan_rows(mut remaining: Vec<&Record>, late: bool, now: u64) -> Vec<Plan> {
     remaining.sort_by(|a,b| {
         (a.bundle_key.is_none(), a.created_at.unwrap_or(0), &a.item.request_key)
             .cmp(&(b.bundle_key.is_none(), b.created_at.unwrap_or(0), &b.item.request_key))
@@ -75,8 +90,8 @@ pub(super) fn plans(ready: &[Record]) -> Vec<Plan> {
         remaining.retain(|candidate| {
             let join = if let Some(stamp) = &first.bundle_key {
                 candidate.bundle_key.as_ref() == Some(stamp)
-            } else if eligible(first) && same_route(&first.item, &candidate.item) && !full {
-                let fits = eligible(candidate) && fits(&rows, candidate);
+            } else if eligible(first, late) && same_route(&first.item, &candidate.item) && !full {
+                let fits = eligible(candidate, late) && if late { rows.len() < MAX_ROWS } else { fits(&rows, candidate) };
                 full = !fits;
                 fits
             } else {
@@ -85,7 +100,9 @@ pub(super) fn plans(ready: &[Record]) -> Vec<Plan> {
             if join { rows.push(*candidate); }
             !join
         });
-        plans.push(Plan { items: rows.into_iter().map(|r| r.item.clone()).collect(), stamp: first.bundle_key.clone() });
+        if !late || expiry::collection_elapsed(&rows, now) {
+            plans.push(Plan { items: rows.into_iter().map(|r| r.item.clone()).collect(), stamp: first.bundle_key.clone(), late });
+        }
     }
     plans
 }
@@ -104,20 +121,37 @@ fn checksum(members: &[String], transport: &OutboxItem) -> String {
     sha256_hex(&serde_json::to_vec(&(members, transport)).expect("serializable bundle"))
 }
 
-fn manifest(leases: &[Lease]) -> Manifest {
+fn manifest(leases: &[Lease], late: bool) -> Manifest {
     let members: Vec<_> = leases.iter().map(|l| l.item.request_key.clone()).collect();
     let real: HashSet<_> = leases.iter().filter(|l| l.item.payload["kind"] != "callback_delivery_failure")
         .map(|l| (&l.item.child, l.item.request_key.as_str())).collect();
-    let text = leases.iter().filter(|l| {
+    let text = if late { late_message(leases) } else { leases.iter().filter(|l| {
         l.item.payload["kind"] != "callback_delivery_failure"
             || !l.item.event_id.strip_prefix("delivery-failure:").is_some_and(|key| real.contains(&(&l.item.child, key)))
-    }).map(|l| l.item.payload["message"].as_str().unwrap_or("")).collect::<Vec<_>>().join("\n\n");
+    }).map(|l| l.item.payload["message"].as_str().unwrap_or("")).collect::<Vec<_>>().join("\n\n") };
     let mut transport = leases[0].item.clone();
     transport.request_key = bundle_key(&members);
     transport.payload = json!({"message":text,"parent_peer":transport.payload["parent_peer"].clone()});
+    if late {
+        transport.payload["late_bundle"] = json!(true);
+    }
     let checksum = checksum(&members, &transport);
     let resends = leases.iter().map(|l| l.record.resends).max().unwrap_or(0);
     Manifest { members, transport, checksum, resends }
+}
+
+fn late_message(leases: &[Lease]) -> String {
+    use std::fmt::Write as _;
+    let mut message = format!(
+        "Завершения с опозданием ({}). Подробности — в списке колбэков каждой сессии:",
+        leases.len()
+    );
+    for lease in leases {
+        let child: String = lease.item.child.0.chars().take(128).collect();
+        let event: String = lease.item.event_id.chars().take(128).collect();
+        let _ = write!(message, "\n- {child} / {event}");
+    }
+    message
 }
 
 fn valid_manifest(m: &Manifest, key: &str, plan: &Plan) -> bool {
@@ -177,7 +211,11 @@ impl<F: Fn() -> u64> CompletionCore<F> {
 
     pub(super) fn claim(&mut self, plan: &Plan, ttl: u64,
         allowed: &mut impl FnMut(&OutboxItem, &rusqlite::Connection) -> bool,
+        followed: bool,
     ) -> Result<Claim, OutboxError> {
+        if plan.late {
+            return self.claim_late(plan, ttl, allowed, followed);
+        }
         if plan.stamp.is_none() && plan.items.len() == 1 {
             let item = &plan.items[0];
             if !allowed(item,self.writer.connection()) || !self.load(&item.request_key)?
@@ -226,7 +264,7 @@ impl<F: Fn() -> u64> CompletionCore<F> {
             let mut leases = Vec::new();
             for item in &plan.items {
                 if allowed(item,core.writer.connection()) && core.load(&item.request_key)?
-                    .is_some_and(|(_,r)| eligible(&r) && same_route(item,&r.item)) {
+                    .is_some_and(|(_,r)| eligible(&r, false) && same_route(item,&r.item)) {
                     if let Ok(lease) = core.acquire_lease(&event(item),ttl) { leases.push(lease); }
                 }
             }
@@ -234,9 +272,58 @@ impl<F: Fn() -> u64> CompletionCore<F> {
             if leases.len() == 1 {
                 return Ok(Claim::Ready(Dispatch {item:sent_as(&leases[0].item,leases[0].record.resends),leases,manifest:None}));
             }
-            let m = manifest(&leases);
+            let m = manifest(&leases, false);
             core.persist_manifest(&m)?;
             for lease in &mut leases { core.set_stamp(lease,&m.transport.request_key)?; }
+            Ok(Claim::Ready(Dispatch {item:sent_as(&m.transport,m.resends),leases,manifest:Some(m)}))
+        })
+    }
+
+    fn claim_late(&mut self, plan: &Plan, ttl: u64,
+        allowed: &mut impl FnMut(&OutboxItem, &rusqlite::Connection) -> bool,
+        followed: bool,
+    ) -> Result<Claim, OutboxError> {
+        self.atomic(|core| {
+            let now = (core.clock)();
+            let mut rows = Vec::new();
+            for item in &plan.items {
+                if let Some((revision, row)) = core.load(&item.request_key)?
+                    && !row.finished && row.ready_at <= now && eligible(&row, true)
+                    && expiry::old(&row, now) && same_route(item, &row.item)
+                    && allowed(&row.item, core.writer.connection())
+                {
+                    rows.push((revision, row));
+                }
+            }
+            if rows.is_empty() {
+                return Ok(Claim::Skip);
+            }
+            let waited = followed || rows.iter().any(|(_, row)| {
+                crate::application::scoped_stop::wait_automation::callback_has_open_wait(
+                    core.writer.connection(), &row.item.parent.0, &row.item.child.0,
+                    &row.item.payload["parent_peer"],
+                ).unwrap_or(true)
+            });
+            if !waited {
+                for (revision, mut row) in rows {
+                    row.finished = true;
+                    row.receipt = Some(json!({"outcome":expiry::EXPIRED,"code":expiry::REASON}));
+                    if !core.update(&row.item.request_key, revision, &row)? {
+                        return Err(OutboxError::LeaseUnavailable);
+                    }
+                }
+                return Ok(Claim::Skip);
+            }
+            let mut leases = Vec::new();
+            for (_, row) in rows {
+                leases.push(core.acquire_lease(&event(&row.item), ttl)?);
+            }
+            if leases.len() == 1 {
+                return Ok(Claim::Ready(Dispatch {item:sent_as(&leases[0].item,leases[0].record.resends),leases,manifest:None}));
+            }
+            let m = manifest(&leases, true);
+            core.persist_manifest(&m)?;
+            for lease in &mut leases { core.set_stamp(lease, &m.transport.request_key)?; }
             Ok(Claim::Ready(Dispatch {item:sent_as(&m.transport,m.resends),leases,manifest:Some(m)}))
         })
     }
@@ -244,12 +331,23 @@ impl<F: Fn() -> u64> CompletionCore<F> {
     pub(super) fn settle_dispatch(&mut self, dispatch: Dispatch, attempted: &Result<Option<Value>,ParentSinkError>) -> Result<bool,OutboxError> {
         let grouped = dispatch.manifest.is_some();
         let settle = |core: &mut Self| {
+            let late_bundle = dispatch.item.payload["late_bundle"] == true;
             let clear = attempted.is_ok() || attempted.as_ref().is_err_and(|e| matches!(e.code, PARENT_BUSY | "delivery_refused_not_sent" | STORED_SEND_REFUSED) || super::deliver::FINAL_CALLBACK_ERRORS.contains(&e.code));
             for mut lease in dispatch.leases {
                 if clear { lease.record.bundle_key = None; lease.record.bundle_missing = false; }
                 let event = event(&lease.item);
                 let changed = match attempted {
-                    Ok(receipt) => core.complete(&event,lease,receipt.clone()),
+                    Ok(receipt) => {
+                        let mut receipt = receipt.clone();
+                        if late_bundle {
+                            let value = receipt.get_or_insert_with(|| json!({}));
+                            if !value.is_object() {
+                                *value = json!({"transport_receipt": value.clone()});
+                            }
+                            value["late_bundle"] = json!(true);
+                        }
+                        core.complete(&event, lease, receipt)
+                    },
                     Err(error) if super::deliver::FINAL_CALLBACK_ERRORS.contains(&error.code) => core.complete(&event,lease,Some(json!({"outcome":"unsupported","code":error.code,"message":error.message}))),
                     Err(error) => core.release(&event,lease,error),
                 }?;

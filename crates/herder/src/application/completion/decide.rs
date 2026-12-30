@@ -26,6 +26,9 @@ pub(super) fn callback_state(
     receipt: Option<&str>,
 ) -> &'static str {
     if finished {
+        if receipt == Some(expiry::EXPIRED) {
+            return expiry::EXPIRED;
+        }
         if completed_outcome(receipt) == "failed"
             || matches!(receipt, Some("unsupported" | "closed"))
         {
@@ -76,6 +79,8 @@ pub(super) fn needs_overdue_notice(record: &Record, now: u64, timeout: u64) -> b
     let failed = record.receipt.as_ref().is_some_and(|receipt| receipt["outcome"] == "unsupported");
     let created = record.created_at.or_else(|| record.attempt_log.first().map(|attempt| attempt.started_at));
     !only_busy
+        && !(expiry::old(record, now)
+            && (record.bundle_key.is_some() || super::bundle::eligible(record, true)))
         && !record.bundle_missing
         && (!record.finished || failed)
         && record.item.payload["kind"] != "callback_delivery_failure"

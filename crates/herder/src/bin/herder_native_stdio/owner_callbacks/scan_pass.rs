@@ -376,6 +376,7 @@ fn execute_work(child_owner: &BoundOwner, work: Work) -> WorkResult {
                     "message": format!("{prefix}{body}"),
                     "parent_peer": parent,
                     "title": turn.title,
+                    "event_at_ms": turn.completed_at_ms,
                 }),
             )
         });

@@ -52,6 +52,7 @@ impl Owner {
             address,
             turn: Mutex::new(Some(NativeTurn {
                 turn_id: format!("turn-{label}"),
+                completed_at_ms: None,
                 status: NativeTurnStatus::Running,
                 failure: None,
                 last_assistant: None,

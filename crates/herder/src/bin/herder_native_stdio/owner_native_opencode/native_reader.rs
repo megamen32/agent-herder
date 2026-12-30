@@ -300,6 +300,9 @@ pub(super) fn opencode_native_turn(
         .map(opencode_failure);
     Some(NativeTurn {
         turn_id: user.id.clone(),
+        completed_at_ms: terminal.and_then(|reply| reply.completed)
+            .filter(|at| at.is_finite() && *at > 0.0)
+            .map(|at| at as u64),
         status,
         last_assistant: terminal
             .map(|message| message.text.trim().to_owned())

@@ -72,6 +72,7 @@ impl Native {
     pub(super) fn set(&self, id: &str, status: NativeTurnStatus) {
         *self.turn.lock().unwrap() = Some(NativeTurn {
             turn_id: id.into(),
+            completed_at_ms: None,
             status,
             failure: None,
             last_assistant: None,
@@ -100,6 +101,7 @@ impl NativeTurnReader for Native {
         assert_eq!(target, &self.address);
         Ok(Some(NativeTurn {
             turn_id: turn_id.into(),
+            completed_at_ms: None,
             status: NativeTurnStatus::Completed,
             failure: None,
             last_assistant: Some("done".into()),

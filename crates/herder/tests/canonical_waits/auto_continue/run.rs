@@ -527,6 +527,7 @@ pub(super) async fn run(case: Case) {
         Case::Flaps => {
             *o.native.turn.lock().unwrap() = Some(NativeTurn {
                 turn_id: "fixture-first".into(),
+                completed_at_ms: None,
                 status:
                     herder::application::scoped_stop::wait_automation::NativeTurnStatus::Completed,
                 failure: None,

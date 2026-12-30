@@ -1,6 +1,6 @@
 use super::*;
 use std::collections::HashSet;
-use super::bundle::{Claim, plans};
+use super::bundle::{Claim, ready_plans};
 
 /// Every owner that could serve the parent refused it for good; the message
 /// names each owner and its reason.
@@ -50,7 +50,21 @@ pub fn deliver_due<S: OutboxStore>(
 pub fn deliver_due_if<S: OutboxStore>(
     store: &S,
     now: impl Fn() -> u64,
+    allowed: impl FnMut(&OutboxItem, &rusqlite::Connection) -> bool,
+    send: impl FnMut(&OutboxItem) -> Result<Option<Value>, ParentSinkError>,
+    note: impl FnMut(String),
+) -> usize {
+    deliver_due_with_follows(store, now, allowed, |_, _| false, send, note)
+}
+
+/// Look for shared-list follows only for a late group and outside the writer
+/// gate. Canonical waits are re-read inside the claim. Unknown evidence must
+/// be treated as an open follow, not proof nobody waits.
+pub fn deliver_due_with_follows<S: OutboxStore>(
+    store: &S,
+    now: impl Fn() -> u64,
     mut allowed: impl FnMut(&OutboxItem, &rusqlite::Connection) -> bool,
+    mut following: impl FnMut(&OutboxItem, &rusqlite::Connection) -> bool,
     mut send: impl FnMut(&OutboxItem) -> Result<Option<Value>, ParentSinkError>,
     mut note: impl FnMut(String),
 ) -> usize {
@@ -69,7 +83,7 @@ pub fn deliver_due_if<S: OutboxStore>(
         .collect();
     let mut sent = 0;
     let mut busy_parents = HashSet::new();
-    for plan in plans(&ready) {
+    for plan in ready_plans(&ready, now()) {
         let item = &plan.items[0];
         if busy_parents.contains(&item.parent) {
             continue;
@@ -79,8 +93,10 @@ pub fn deliver_due_if<S: OutboxStore>(
         } else {
             120_000
         };
+        let followed = plan.late && store.look(|writer| plan.items.iter()
+            .any(|item| following(item, writer.connection()))).unwrap_or(true);
         let dispatch = match store.read(|writer| {
-            CompletionCore::new(writer, &now).claim(&plan, lease_ms, &mut allowed)
+            CompletionCore::new(writer, &now).claim(&plan, lease_ms, &mut allowed, followed)
         }) {
             Ok(Ok(Claim::Ready(dispatch))) => dispatch,
             Ok(Ok(Claim::Missing(true))) => {
@@ -213,11 +229,12 @@ pub(super) fn enqueue_overdue_notices<F: Fn() -> u64>(
 ) -> Result<(), OutboxError> {
     let mut core = CompletionCore::new(writer, now);
     for item in items {
-        match core.load(&item.request_key) {
-            Ok(Some((_, record))) if needs_overdue_notice(&record, now(), timeout) => {}
+        let observed_at = match core.load(&item.request_key) {
+            Ok(Some((_, record))) if needs_overdue_notice(&record, now(), timeout) =>
+                expiry::event_at(&record.item).or(record.created_at),
             Ok(_) | Err(OutboxError::InvalidRecord) => continue,
             Err(error) => return Err(error),
-        }
+        };
         let event = ChildCompletion {
             event_id: notice_event_id(&item),
             child: item.child.clone(),
@@ -230,6 +247,7 @@ pub(super) fn enqueue_overdue_notices<F: Fn() -> u64>(
             return Err(OutboxError::StoreUnavailable);
         }
         payload["kind"] = json!("callback_delivery_failure");
+        payload["event_at_ms"] = json!(observed_at);
         payload["sender_kind"] = json!("service");
         payload["message"] = json!(format!(
             "[herder callback] Delivery of a child completion notification could not be confirmed. Check its callback status. Child: {}",
@@ -276,6 +294,15 @@ pub fn outbox_status(connection: &rusqlite::Connection, key: &str) -> Option<Val
             record.receipt.as_ref().filter(|_| state == "failed").and_then(|receipt| receipt["message"].as_str())
         }),
     });
+    if state == expiry::EXPIRED {
+        value["last_error"] = json!(expiry::REASON);
+    }
+    if let Some(at) = expiry::event_at(&record.item) {
+        value["event_at_ms"] = json!(at);
+    }
+    if state == expiry::EXPIRED || record.receipt.as_ref().is_some_and(|r| r["late_bundle"] == true) {
+        value["message"] = record.item.payload["message"].clone();
+    }
     if !record.finished && record.bundle_missing {
         value["last_error"] = json!("bundle_manifest_missing");
     }
