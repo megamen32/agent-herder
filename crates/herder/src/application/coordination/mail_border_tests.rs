@@ -78,3 +78,20 @@ fn working_in_a_project_shows_in_its_topic() {
 "#);
     assert!(works_in(&own, "worker"), "its goal and the item it filed");
 }
+
+#[test]
+fn only_a_project_with_a_rule_bans_and_the_warning_names_everyone_held() {
+    let models = models();
+    assert_eq!((bans(&models.projects["films"]), bans(&models.projects["free"]), bans(&models.projects["dotless"])), (true, false, true));
+    let held = vec![
+        (facts(&models, "astra-maha", None), Verdict::Banned { project: "films".into(), model: false }),
+        (facts(&models, "stranger", None), Verdict::Unknown(vec!["account", "model"])),
+    ];
+    let warning = Border { held, none: true }.warning();
+    assert_eq!((warning["sent"].as_bool(), warning["code"].as_str(), warning["effect"].as_str()), (Some(false), Some(CODE), Some("none")), "{warning}");
+    let message = warning["message"].as_str().unwrap();
+    assert!(message.starts_with("owner_consent_needed: not sent to astra-maha: project films does not take gpt maha; stranger: herder does not know the account or model of stranger."), "{message}");
+    assert!(message.contains("Ask the owner first") && message.contains("ownerSaid") && !message.contains("the others got it"), "{message}");
+    assert_eq!(warning["refused"][1]["reason"], "herder does not know the account or model of stranger");
+    assert_eq!(warning["pass"]["ownerSaid"], "<what the owner said, in quotes, after you asked them>");
+}
