@@ -60,9 +60,24 @@ fn settings_for_path(legacy: &std::path::Path) -> Value {
 fn activation_problem() -> Option<&'static str> {
     let versioned = qwen_state_path(&path("AGENT_HERDER_RAG_STATE", ".local/state/agent-herder/rag.json"));
     match fs::symlink_metadata(&versioned) {
-        Ok(_) => scope::read_private_activation(&versioned).err(),
+        Ok(_) => match scope::read_private_activation(&versioned) {
+            Err(reason) => Some(reason),
+            Ok(bytes) => activation_json_problem(&bytes),
+        },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => Some("RAG activation unavailable"),
+    }
+}
+fn activation_json_problem(bytes: &[u8]) -> Option<&'static str> {
+    serde_json::from_slice::<Value>(bytes).err().map(|_| "RAG activation invalid JSON")
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn malformed_activation_is_named() {
+        assert_eq!(activation_json_problem(b"{"), Some("RAG activation invalid JSON"));
+        assert_eq!(activation_json_problem(br#"{"options":{}}"#), None);
     }
 }
 pub fn payload_matches_embedding(payload: &Value) -> bool {

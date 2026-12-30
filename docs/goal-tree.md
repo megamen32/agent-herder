@@ -19,8 +19,8 @@ An item is a **branch** when it has a `level` or an item under it. A branch is n
 
 `tree.rs` (pure) says for every open branch what it needs, from the items and the clock; nothing about it is stored.
 
-1. **Moving**: something under it is being done, can start, or waits for its time. Leave it alone.
-2. **Needs a decision**: it has no item under it that moves, or nothing below has changed for a day, and nobody has decided on the branch since. A branch put off with `due` waits for that time.
+1. **Moving**: something under it is being done or can start, or the branch was itself decided after its last change below and only put-off items wait under it. Leave it alone.
+2. **Needs a decision**: it has no item under it that moves, or nothing below has changed for a day, and nobody has decided on the branch since. Put-off work moves nothing: items waiting for their time (`due`, `until`) do not move a direction, so a direction with only put-off items under it needs a decision, unless its own line was decided after its last change below. A branch put off itself with `due` waits for that time.
 3. **Waits for the owner**: it has a `question`.
 
 A branch that needs a decision is offered to its `lead` by one letter. After an hour without an answer (no lead: at once) the hand-out starts a planner, the way it starts a worker for a free item, on the models of size L. So the plan goes on although every chat sleeps.
@@ -37,19 +37,27 @@ Its answer becomes the note of the branch, which stays open unless the planner c
 
 ## On the board
 
-The progress board shows a section «План» above «Сейчас в работе» when the project has a branch: the goal, its directions folded, inside them items and subitems. Each branch says its title, its measure as «было → сейчас → цель», one status (движется, решается следующий шаг, ждёт вас, отложено до …, цель достигнута), «в работе, в очереди, готово» and the last decision. Never a percentage of closed items. «Сказать своё» passes the owner's word to a branch: `goal_set` with `say`, accepted only with `me: "owner"` and only on a branch. The branch then needs a decision at once, and its lead gets the words marked as the owner's.
+The progress board shows a section «План» above «Сейчас в работе» when the project has a branch: the goal, its directions folded, inside them items and subitems. It is drawn as a tree: the goal, a card for each direction with a bar for how far its measure has come from start to target, and one mark per item (ждёт вас, застряло, в работе, в очереди, отложено, готово); the words come on a press. Two views, remembered: directions in a row under the goal (wide screens) or in a column (phones). `/unfinished?plan=<topic>` opens the plan of one project; `goal_set` and the brief `goal_list` answer this link as `plan`, and the agent gives it to the owner. Each branch says its title, its measure as «было → сейчас → цель», one status (движется, решается следующий шаг, ждёт вас, отложено до …, цель достигнута), «в работе, в очереди, готово» and the last decision. Never a percentage of closed items. «Сказать своё» passes the owner's word to a branch: `goal_set` with `say`, accepted only with `me: "owner"` and only on a branch. The branch then needs a decision at once, and its lead gets the words marked as the owner's.
 
 ## Put-off work
 
 Put off means open, with a reason in `note` and what brings it back: a date (`due`), another item (`after`), or a condition in words (`until`, one short sentence, for example "when there are more limits"; an empty string clears it).
 
-An item or branch with `until` is **Later** and nobody is offered it. It comes up for a look on its `due` when that was set after its last change, else 7 days after its last change. Then it needs a decision, like a branch: its lead gets one letter, or a planner starts. The planner's prompt names the condition and the reason; it starts the work (`until: ""`, state open, no assignee), puts it off again with a fresh reason (the next look is again a week later, or on the new `due`), or asks the owner if only the owner can know. Every change resets the look, so one state brings one letter. The planner's answer on such an item is a decision, never its proof of work. Put-off items under a branch are listed in each decision prompt of that branch with their conditions (`Put off … until: …`).
+Put-off work always has a date, so that nothing is put off for ever: `until` or `remind` without a `due` that is still ahead gets one a week later, at 10:00 in Moscow (`remind.rs`). The answer of `goal_set` and the board show it («отложено до …»), and `due` changes it.
+
+**What the owner put off** (`remind: true`) comes back to the owner. On its day herder writes the question «Вы откладывали: … Что делаем?» on the item, once; from then on it is an ordinary question of the board, and nobody starts the item meanwhile. «Делаем сейчас» frees it for the hand-out, «Напомнить через неделю» moves the date, «Больше не нужно» cancels it. Words of the owner's own go to whoever filed it, and until those are acted on the owner is asked again the next day. Whoever starts the item ends the reminder.
+
+**What an agent put off** with `until` is **Later** and nobody is offered it until its `due`. Then it needs a decision, like a branch: its lead gets one letter, or a planner starts. The planner's prompt names the condition and the reason; it starts the work (`until: ""`, state open, no assignee), puts it off again with a fresh reason (a week later, or on the new `due`), or asks the owner if only the owner can know. An older item without a date is looked at 7 days after its last change. The planner's answer on such an item is a decision, never its proof of work. Put-off items under a branch are listed in each decision prompt of that branch with their conditions (`Put off … until: …`).
 
 An agent that joins a topic with a goal (`mailbox_join`), or calls `goal_list {topic, me}` there first, gets `tree`: two lines, the goal and the direction its own items serve, or the ids of the open directions when it has none. Once per agent and topic (marked in `tree-told.jsonl` beside the topics).
 
 At the end of a turn the Stop hook keeps its question about unfinished items and adds one line only when the session holds an open item without a parent in a topic that has a goal. Still one question per session end, never two turns. Whether the owner told the session to put something off and it filed nothing cannot be seen without a model, so herder does not ask about it.
 
-The server instructions say in one line that what the owner wants or puts off goes into the tree and `WISHES.md` in the same turn, without being told. None of this wakes a chat.
+The server instructions say in one line that what the owner wants or puts off goes into the tree in the same turn, without being told. None of this wakes a chat.
+
+## Wishes
+
+The tree replaces the files `WISHES.md` (owner, 30.12.2026). What the files did better is kept as a rule for the item: the first line of `text` is the owner's own words with the date and, where there is one, the link to the message; `gain: owner` is only for what the owner asked for. An agent's own idea begins with «Предложение агента <name>» and is never shown as the owner's wish. A standing requirement ("always do it so") is not work: it goes into the project's `AGENTS.md`.
 
 ## Above the projects
 

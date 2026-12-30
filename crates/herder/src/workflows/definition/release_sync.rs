@@ -127,7 +127,7 @@ impl WorkflowRepository {
             BTreeMap::new()
         });
         let saved = match self.read() {
-            Ok(file) => file.workflows,
+            Ok(file) => file.workflows.clone(),
             Err(error) => {
                 lines.push(format!("attention: saved workflows were not compared with the release: {error}"));
                 return lines;

@@ -231,6 +231,9 @@ pub struct Channel {
     pub read: BTreeMap<String, u64>,
     /// Last wake of each member: newest letter covered and when.
     pub woken: BTreeMap<String, (u64, i64)>,
+    /// When a notice last surely arrived in each member's session.
+    #[serde(skip)]
+    pub told: BTreeMap<String, i64>,
     /// Members whose session did not take the last letter.
     pub refused: BTreeMap<String, Refusal>,
     /// Letters sent to each member in full inside a notice, and whether that

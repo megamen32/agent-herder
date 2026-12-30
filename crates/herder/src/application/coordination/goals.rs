@@ -70,12 +70,20 @@ struct SetArgs {
     due: Option<String>,
     after: Option<Vec<String>>,
     until: Option<String>,
+    remind: Option<bool>,
     size: Option<Size>,
     gain: Option<Gain>,
     parent: Option<String>,
     level: Option<String>,
     lead: Option<String>,
     measure: Option<Measure>,
+    kind: Option<String>,
+    #[serde(rename = "kindBy")]
+    kind_by: Option<String>,
+    #[serde(rename = "kindReason")]
+    kind_reason: Option<String>,
+    #[serde(rename = "kindAnswer")]
+    kind_answer: Option<String>,
     #[serde(default, deserialize_with = "yes_or_no")]
     follow: Option<bool>,
     answer: Option<hand_out::Answer>,
@@ -106,7 +114,9 @@ struct ListArgs {
     /// The hand-out asks which member of a place of the mail is free.
     hand: Option<HandArgs>,
     /// The hand-out asks what an item given to a member says now.
-    watch: Option<WatchArgs>,
+    watch: Option<WatchArgs>,    /// The page «Сколько стоили дела» asks what each model did with the items.
+    #[serde(default)]
+    results: bool,
 }
 
 #[cfg(unix)]
@@ -177,7 +187,7 @@ fn task_json(channel: &Channel, topic: &str, task: &Task, now_ms: i64) -> Value 
 #[cfg(unix)]
 fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerModels, topic: &str, task: &Task, slots: &hand_out::Slots) -> Value {
     if let Some(size) = task.size.filter(|_| task.goal.state.open()) {
-        let names = worker_models::for_item(models, topic, size);
+        let names = hand_out::names(models, topic, task, size);
         let route = worker_models::project_route(models, topic, &names);
         value["route"] = json!(route);
         value["models"] = json!(names);
@@ -186,10 +196,12 @@ fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerMod
         if value["standing"] == "free" {
             let enabled = models.projects.get(topic).is_none_or(|p| p.hand_out);
             let exists = folder.is_some_and(|path| std::path::Path::new(path).is_dir());
-            if let Some(reason) = hand_out::reason(enabled, folder, exists, !route.is_empty()) {
+            if task.without_gpt && route.is_empty() && enabled {
+                value["notStarted"] = json!("GPT refused it (cyber_policy); it waits for a model that is not GPT.");
+            } else if let Some(reason) = hand_out::reason(enabled, folder, exists, !route.is_empty()) {
                 value["notStarted"] = json!(reason);
             } else if slots.fitting(route).is_none() {
-                value["notStarted"] = json!("All accounts on this route are at their parallel limit. Waiting for a slot.");
+                value["notStarted"] = json!("All accounts on this route are at their parallel limit or have nearly used their short window. Waiting for a slot or the reset.");
             }
         }
     }
@@ -220,7 +232,8 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
     let change = hand_out::change(task, answer);
     let trial = task.trial.as_ref().map(|trial| lessons::end(trial, hand_out::tried(answer, &change), answer.again, now_ms));
     let goal = GoalLine { state: Some(change.state), note: Some(change.note), ..line.goal };
-    TaskLine { size: change.size, assignee: change.assignee, trial, goal, ..line }
+    let without_gpt = answer.gpt_refused.then_some(true).or(line.without_gpt);
+    TaskLine { size: change.size, assignee: change.assignee, trial, without_gpt, goal, ..line }
 }
 
 /// Shared items: what waits for the owner, then what nobody works on, then the
@@ -306,7 +319,8 @@ pub fn goals_text(topic: &str, link: &str, channel: &Channel, all: bool, harness
             let waits = if task.needs_owner { ", waits for the owner" } else { "" };
             let due = task.due.as_ref().map_or(String::new(), |due| format!(", not before {}", due.replace('\n', " ")));
             let after = if task.after.is_empty() { String::new() } else { format!(", after {}", task.after.join(", ")) };
-            entry(&format!("{} ({who}{waits}{due}{after})", task.id), &task.goal)
+            let kind = task.kind.as_ref().map_or(String::new(), |kind| format!(", kind {kind}{}", task.kind_reason.as_ref().map_or(String::new(), |reason| format!(": {reason}"))));
+            entry(&format!("{} ({who}{waits}{due}{after}{kind})", task.id), &task.goal)
         })
         .collect();
     let tasks = if tasks.is_empty() {
@@ -373,6 +387,14 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let waits = follows || args.question.is_some();
                 // The caller knows its session better than the connection does.
                 let caller = Context { session: own_session.or(ctx.session.clone()), ..ctx.clone() };
+                let judged = args.kind_answer.as_deref().and_then(|answer| {
+                    let (models, _) = worker_models::file::read(store);
+                    hand_out::router_kind(&models, answer)
+                });
+                let (kind, kind_by, kind_reason) = match args.kind {
+                    Some(kind) => (Some(kind), args.kind_by, args.kind_reason),
+                    None => judged.map_or((None, None, None), |(kind, reason)| (Some(kind), Some(args.kind_by.unwrap_or_else(|| "router".into())), Some(reason))),
+                };
                 let line = TaskLine {
                     id: args.id.unwrap_or_default(),
                     parent: args.parent,
@@ -389,11 +411,16 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     due: args.due,
                     after: args.after,
                     until: args.until,
+                    remind: args.remind,
                     cwd: args.cwd.filter(|path| std::path::Path::new(path).is_absolute()),
                     size: args.size,
                     gain: args.gain,
+                    kind,
+                    kind_by,
+                    kind_reason,
                     follow: args.follow,
                     trial: None,
+                    without_gpt: None,
                     goal: line,
                 };
                 let clock = Clock {
@@ -439,10 +466,11 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     "heldBy": decided.held_by,
                     "asked": decided.asked,
                     "released": decided.released,
+                    "plan": super::goal_tree::link_of(&ctx.public_base, &topic, &decided.task),
                     "file": path,
                 }));
             }
-            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.after.is_some() || args.until.is_some() || args.size.is_some() || args.gain.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() {
+            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.after.is_some() || args.until.is_some() || args.remind.is_some() || args.size.is_some() || args.gain.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() || args.kind.is_some() || args.kind_by.is_some() || args.kind_reason.is_some() || args.kind_answer.is_some() {
                 return Err("id_required");
             }
             let (goal, changed) = store
@@ -464,7 +492,8 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             let picked = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?;
             let asks = args.start.is_some() || args.hand.is_some() || args.watch.is_some();
             if super::goal_brief::wants_brief(picked.is_some(), args.id.is_some(), args.brief, asks) {
-                return super::goal_brief::read(store, picked.as_deref(), args.id.as_deref(), ctx.now_ms);
+                return super::goal_brief::read(store, picked.as_deref(), args.id.as_deref(), ctx.now_ms)
+                    .map(|brief| super::goal_tree::with_link(brief, &ctx.public_base, picked.as_deref()));
             }
             let folders = hand_out::Folders::default();
             let topics = match &picked {
@@ -472,6 +501,10 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 None => store.topics().map_err(io)?,
             };
             let key = |id: &str| id.trim().to_lowercase();
+            if args.results {
+                let jobs = jobs.ok_or("coordination_unavailable")?;
+                return Ok(json!({"results": super::model_results_read::read(store, jobs)}));
+            }
             if let Some(hand) = args.hand {
                 let mut channels = Vec::new();
                 for topic in store.topics().map_err(io)? {

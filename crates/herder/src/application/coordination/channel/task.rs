@@ -8,7 +8,7 @@ use super::decide::{Code, PostDecision, PostInput, decide_post, validate_member}
 use super::follow;
 use super::gather::{self, About};
 use super::goal::{Goal, GoalLine, GoalState, check_goal_line, next_goal};
-use super::owner_ask::{self, Choice, OwnerAsk};
+use super::owner_ask::{self, Answered, Choice, OwnerAsk};
 use super::model::{Channel, Entry, Kind};
 use super::parse::{line_id, render_entry};
 use super::plan::{Gain, Size, released, results, starter, waited_for};
@@ -67,6 +67,9 @@ pub struct TaskLine {
     /// string clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<String>,
+    /// The owner put it off: on its day herder asks the owner; see remind.rs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remind: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<Size>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -79,6 +82,17 @@ pub struct TaskLine {
     /// Written by the hand-out only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial: Option<Trial>,
+    /// A GPT model refused it as `cyber_policy`: it never goes to a GPT place again.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "withoutGPT")]
+    pub without_gpt: Option<bool>,
+    /// The router's last classification; `none` means no configured kind fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// The model that classified the item. Missing means the filer set `kind`.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "kindBy")]
+    pub kind_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "kindReason")]
+    pub kind_reason: Option<String>,
     #[serde(flatten)]
     pub goal: GoalLine,
 }
@@ -107,6 +121,8 @@ pub struct Task {
     /// What the owner is asked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub question: Option<OwnerAsk>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answered: Option<Answered>,
     /// The owner's own word to a branch, until somebody decides on it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_said: Option<String>,
@@ -117,6 +133,8 @@ pub struct Task {
     /// A condition in words; its branch's planner looks at it again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub until: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub remind: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<Size>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -129,6 +147,15 @@ pub struct Task {
     /// For the comparison of lessons, not for agents.
     #[serde(skip)]
     pub trial: Option<Trial>,
+    /// GPT refused it as `cyber_policy`; the hand-out leaves out every GPT place.
+    #[serde(skip_serializing_if = "std::ops::Not::not", rename = "withoutGPT")]
+    pub without_gpt: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "kindBy")]
+    pub kind_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "kindReason")]
+    pub kind_reason: Option<String>,
     #[serde(flatten)]
     pub goal: Goal,
 }
@@ -199,6 +226,12 @@ fn given(value: &Option<String>) -> Option<&str> {
 pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     let from = line.goal.from.clone();
     let asked = line.goal.state;
+    let text_changed = current.is_some_and(|task| {
+        line.goal
+            .text
+            .as_ref()
+            .is_some_and(|text| text != &task.goal.text)
+    });
     let followers = follow::followers(current, &line);
     let owner_said = super::owner_say::next(current, &line);
     if let Some(task) = current.filter(|_| follow::only_follows(&line)) {
@@ -242,6 +275,16 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     let waits = current.is_some_and(|task| task.needs_owner);
     let needs_owner =
         goal.state.open() && line.needs_owner.unwrap_or(waits && asked != Some(GoalState::Active));
+    let kind_set = line.kind.is_some();
+    let new_kind = line.kind.clone().or_else(|| current.and_then(|task| {
+        (!text_changed || task.kind_by.is_none()).then(|| task.kind.clone()).flatten()
+    }));
+    let new_kind_by = if kind_set { line.kind_by.clone() } else { line.kind_by.clone().or_else(|| current.and_then(|task| {
+        (!text_changed || task.kind_by.is_none()).then(|| task.kind_by.clone()).flatten()
+    })) };
+    let new_kind_reason = if kind_set { line.kind_reason.clone() } else { line.kind_reason.clone().or_else(|| current.and_then(|task| {
+        (!text_changed || task.kind_by.is_none()).then(|| task.kind_reason.clone()).flatten()
+    })) };
     Some(Task {
         id: current.map_or(line.id, |task| task.id.clone()),
         title: kept(&line.title, current.and_then(|task| task.title.clone())),
@@ -254,12 +297,18 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         due: kept(&line.due, current.and_then(|task| task.due.clone())),
         after: line.after.unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone())),
         until: kept(&line.until, current.and_then(|task| task.until.clone())),
+        remind: goal.state == GoalState::Open && line.remind.unwrap_or(current.is_some_and(|task| task.remind)),
         cwd: line.cwd.or_else(|| current.and_then(|task| task.cwd.clone())),
         size: line.size.or(current.and_then(|task| task.size)),
         gain: line.gain.or(current.and_then(|task| task.gain)),
         followers,
         trial: line.trial.or_else(|| current.and_then(|task| task.trial.clone())),
+        without_gpt: line.without_gpt.unwrap_or_else(|| current.is_some_and(|task| task.without_gpt)),
+        kind: new_kind,
+        kind_by: new_kind_by,
+        kind_reason: new_kind_reason,
         needs_owner,
+        answered: owner_ask::answered(current, goal.note.as_deref(), needs_owner, goal.state.open()),
         question: owner_ask::question(current, line.question, needs_owner),
         owner_said,
         goal,
@@ -340,7 +389,7 @@ fn letter(topic: &str, task: &Task, to: &str) -> String {
         .as_ref()
         .map_or(String::new(), |check| format!("\nDone when: {}", start_of(check)));
     format!(
-        "Shared list \"{topic}\", item {id} is for you:\n{text}{check}\n\nTake it: goal_set {{\"topic\":\"{topic}\",\"me\":\"{to}\",\"id\":\"{id}\",\"state\":\"active\"}}. Then keep todos up to date there, and close it with state done and the proof in note. Cannot take it: state open, and the reason in note.{how}",
+        "Shared list \"{topic}\", item {id} is for you:\n{text}{check}\n\nTake it: goal_set {{\"topic\":\"{topic}\",\"me\":\"{to}\",\"id\":\"{id}\",\"state\":\"active\"}}. Cannot take it: state open, and the reason in note.{how}",
         how = follow::how_to_tell(topic, task, to),
         id = task.id,
         text = start_of(&task.goal.text),
@@ -382,10 +431,11 @@ pub fn decide_task(
     let late = owner_ask::too_late(current, &line);
     // A follower's call changes nothing else, but one that asks or answers does.
     let mut line = if line.question.is_some() || line.choice.is_some() {
-        owner_ask::settled(current, line)
+        owner_ask::settled(current, line, clock.now_ms)
     } else {
         follow::as_follower(current, line)
     };
+    line = super::remind::dated(current, line, clock.now_ms);
     // An answer became the note, which has the limit of any other text.
     check_goal_line(&line.goal)?;
     let unchanged = |held_by: Option<&str>| {
