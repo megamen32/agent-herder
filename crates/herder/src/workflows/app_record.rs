@@ -96,20 +96,16 @@ impl WorkflowApplication {
                         if call.kind != "exec" {
                             return call.clone();
                         }
-                        let hash = previous
+                        let saved_args = previous
                             .and_then(|result| result["pending"].as_array())
-                            .and_then(|calls| {
-                                calls.iter().find(|saved| {
-                                    saved["key"] == call.key && saved["kind"] == "exec"
-                                })
-                            })
-                            .and_then(|saved| saved["args"]["optionsHash"].as_str())
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| native_exec::options_hash(&call.args));
+                            .and_then(|calls| calls.iter().find(|saved| {
+                                saved["key"] == call.key && saved["kind"] == "exec"
+                            }))
+                            .map(|saved| &saved["args"]);
                         PendingCall {
                             key: call.key.clone(),
                             kind: call.kind.clone(),
-                            args: json!({"optionsHash":hash}),
+                            args: native_exec::pending_exec_args(&call.args, saved_args),
                             issued_rev: call.issued_rev,
                         }
                     })

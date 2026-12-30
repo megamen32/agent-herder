@@ -257,6 +257,12 @@ impl ExecutionStore {
         atomic_json(&dir.join("record.json"), &record)
     }
 
+    /// Reports whether all recorded identities of a lost local start are gone.
+    /// This does not provide an exit status or release the capacity reservation.
+    pub(crate) fn lost_recorded_processes_gone(&self, snapshot: &ExecutionSnapshot) -> bool {
+        lost_recorded_processes_gone(&snapshot.record, snapshot.worker_lock_held, platform::observe_process)
+    }
+
     pub fn cancel(&self, execution_ref: &str) -> io::Result<ExecutionSnapshot> {
         let record = self.load_record(execution_ref)?;
         if matches!(record.request, ExecutionRequest::Attach(_)) {
