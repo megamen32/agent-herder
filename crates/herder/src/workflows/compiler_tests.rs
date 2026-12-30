@@ -96,3 +96,8 @@ fn the_worktree_sweep_workflow_compiles_and_looks_every_hour() {
 fn the_nightly_live_path_workflow_compiles() {
     compile_workflow(include_str!("../../workflows/nightly-live-path.ts")).unwrap();
 }
+
+#[test]
+fn the_unfinished_review_workflow_compiles() {
+    compile_workflow(include_str!("../../workflows/unfinished-review.ts")).unwrap();
+}
