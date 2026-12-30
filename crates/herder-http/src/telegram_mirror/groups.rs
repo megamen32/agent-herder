@@ -128,6 +128,37 @@ fn created(answer: &Value) -> Option<&str> {
     answer["create"]["session_ref"].as_str().or(answer["session_ref"].as_str()).filter(|id| !id.is_empty())
 }
 
+/// Shows the sessions a group can be connected to. The tap on one is `connect`.
+async fn offer(bot: &Bot, store: &Store, s: &Settings, p: Place, text: &str) -> io::Result<()> {
+    let buttons: Vec<_> = s
+        .sessions
+        .iter()
+        .enumerate()
+        .map(|(i, x)| json!([{"text":x.title,"callback_data":format!("mirror:{i}")}]))
+        .collect();
+    let args = json!({"chat_id":p.chat,"message_thread_id":p.topic,"text":text,"reply_markup":{"inline_keyboard":buttons}});
+    if let Ok(v) = bot.call("sendMessage", args).await
+        && let Some(message) = v["message_id"].as_i64()
+    {
+        store.save(|st| {
+            st.menus.retain(|v| v.place != p);
+            st.menus.push(Menu {
+                place: p,
+                message,
+                parents: s.sessions.iter().map(|x| x.session_ref.clone()).collect(),
+            });
+        })?;
+    }
+    Ok(())
+}
+
+/// The bot came into the chat with this update; a change of its rights is not that.
+fn joined(member: &Value) -> bool {
+    let status = |side: &str| member[side]["status"].as_str().unwrap_or("left").to_owned();
+    let inside = |v: &str| matches!(v, "member" | "administrator");
+    inside(&status("new_chat_member")) && !inside(&status("old_chat_member"))
+}
+
 /// The first message of a group's chain. A room does not show its member that a later
 /// message belongs to a chain: without the word where to answer, the group hears nothing.
 fn opening(title: &str) -> String {
@@ -223,6 +254,12 @@ where
         if let Some(status) = member["new_chat_member"]["status"].as_str() {
             pause(store, |v| v.chat == p.chat, matches!(status, "kicked" | "left"))?;
         }
+        if joined(member)
+            && allowed(p, member, s.owner, Access::Manage)
+            && !store.get().groups.iter().any(|g| g.place.chat == p.chat)
+        {
+            offer(bot, store, s, p, "Здравствуйте! Кто будет отвечать в этой группе? Нажмите кнопку.").await?;
+        }
         return Ok(None);
     }
     let m = &u["message"];
@@ -290,25 +327,7 @@ where
             say(bot, p, "Группа уже подключена. Отключить: /disconnect").await;
             return Ok(None);
         }
-        let buttons: Vec<_> = s
-            .sessions
-            .iter()
-            .enumerate()
-            .map(|(i, x)| json!([{"text":x.title,"callback_data":format!("mirror:{i}")}]))
-            .collect();
-        let args = json!({"chat_id":p.chat,"message_thread_id":p.topic,"text":"Выберите сессию","reply_markup":{"inline_keyboard":buttons}});
-        if let Ok(v) = bot.call("sendMessage", args).await
-            && let Some(message) = v["message_id"].as_i64()
-        {
-            store.save(|st| {
-                st.menus.retain(|v| v.place != p);
-                st.menus.push(Menu {
-                    place: p,
-                    message,
-                    parents: s.sessions.iter().map(|x| x.session_ref.clone()).collect(),
-                });
-            })?;
-        }
+        offer(bot, store, s, p, "Выберите сессию").await?;
         return Ok(None);
     }
     if cmd == "/disconnect" {
@@ -369,6 +388,21 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_coming_into_the_chat_is_joining() {
+        let cases = [
+            ("left", "member", true),
+            ("kicked", "administrator", true),
+            ("member", "administrator", false),
+            ("administrator", "member", false),
+            ("member", "left", false),
+        ];
+        for (old, new, expected) in cases {
+            let update = serde_json::json!({"old_chat_member":{"status":old},"new_chat_member":{"status":new}});
+            assert_eq!(super::joined(&update), expected, "{old} -> {new}");
+        }
+    }
+
     #[test]
     fn a_chain_opens_with_its_group_and_where_to_answer() {
         let text = super::opening("Клуб");
