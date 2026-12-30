@@ -13,7 +13,7 @@ describe("composer goal command", () => {
 describe("the Rust goal-control replacement", () => {
   it("renders a real unfinished-work link, not an unavailable action editor", () => {
     const markup = renderToStaticMarkup(createElement(AutopilotGoalPanel, {}));
-    expect(markup).toContain('href="/?page=unfinished"');
+    expect(markup).toContain('href="/unfinished"');
     expect(markup).toContain("Незавершённая работа");
     expect(markup).not.toContain("<textarea");
     expect(markup).not.toContain("Поставить цель");
@@ -21,10 +21,10 @@ describe("the Rust goal-control replacement", () => {
     expect(markup).toContain('target="_blank"');
     const command = renderToStaticMarkup(createElement(AutopilotGoalPanel, {commandUnavailable:true}));
     expect(command).toContain("сообщение не отправлено");
-    expect(command).toContain('href="/?page=unfinished"');
+    expect(command).toContain('href="/unfinished"');
     const menu = renderToStaticMarkup(createElement(UnfinishedGoalLink, {menuItem:true}));
     expect(menu).toContain('role="menuitem"');
-    expect(menu).toContain('href="/?page=unfinished"');
+    expect(menu).toContain('href="/unfinished"');
   });
 });
 
