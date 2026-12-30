@@ -75,6 +75,13 @@ impl Coverage {
         self.partial += usize::from(partial);
         add(&mut self.waiting_reasons, QUEUED);
     }
+    /// A discovered source deferred before it is queued. It is not current.
+    pub(super) fn defer(&mut self, partial: bool, reason: &str) {
+        self.seen += 1;
+        self.waiting += 1;
+        self.partial += usize::from(partial);
+        add(&mut self.waiting_reasons, reason);
+    }
     /// Moves one queued source to where its attempt left it.
     pub(super) fn settle(&mut self, outcome: Outcome) {
         if !take(&mut self.waiting_reasons, QUEUED) { return; }
@@ -109,6 +116,14 @@ mod tests {
             ("no text in the word index yet".into(), 2),
             ("owner profile: RAG scope not private".into(), 1),
         ]));
+    }
+    #[test]
+    fn deferred_quiet_candidate_is_waiting_not_indexed_and_not_queued() {
+        let mut coverage = Coverage::default();
+        coverage.defer(true, "RAG source quiet period");
+        coverage.settle(Outcome::Indexed); // no queued source
+        assert_eq!((coverage.seen, coverage.indexed, coverage.partial, coverage.waiting), (1, 0, 1, 1));
+        assert_eq!(coverage.waiting_reasons, BTreeMap::from([("RAG source quiet period".into(), 1)]));
     }
     #[test]
     fn a_changed_revision_stays_waiting_after_an_old_batch_finishes() {

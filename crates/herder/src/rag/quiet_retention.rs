@@ -97,7 +97,7 @@ impl Retention {
         }
     }
 
-    fn advance(&mut self, now: Duration) {
+    pub(in super::super) fn advance(&mut self, now: Duration) {
         if self.last_now.is_some_and(|last| now < last) {
             // All prior elapsed-time observations belong to the old clock.
             self.clear();
@@ -116,6 +116,13 @@ impl Retention {
                     break;
                 }
             }
+        }
+    }
+
+    /// Not-due/disabled candidates must not consume retention capacity.
+    pub(in super::super) fn forget(&mut self, source: &DiscoveredSource) {
+        if let Some(key) = Key::from_source(source) {
+            self.take(key);
         }
     }
 
