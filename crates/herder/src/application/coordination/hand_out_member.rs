@@ -9,10 +9,10 @@ use super::take;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-/// Twenty minutes to take an item, then 90 without
+/// Ten minutes to take an item, then 45 without
 /// any movement. A run may pass shorter ones (tests).
-pub const TAKE_MS: i64 = 20 * 60_000;
-pub const QUIET_MS: i64 = 90 * 60_000;
+pub const TAKE_MS: i64 = 10 * 60_000;
+pub const QUIET_MS: i64 = 45 * 60_000;
 
 /// What herder knows of one member of a place.
 #[derive(Debug, PartialEq, Eq, Serialize)]
