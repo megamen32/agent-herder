@@ -354,6 +354,7 @@ impl LiveOwners {
         self.check_add(&binding.policy.principal.0, &binding.instance.instance_id)?;
         self.admit_new(&mut binding, &list_config)?;
         self.roster.push(binding);
+        self.waker.roster_changed();
         publish_running_source(source);
         super::port::FleetPort::attach(&self.roster);
         Ok(())
@@ -469,6 +470,7 @@ impl LiveOwners {
         );
         self.waker.admit(&binding);
         self.roster.replace_at(index, binding);
+        self.waker.roster_changed();
         publish_running_source(source);
         super::port::FleetPort::attach(&self.roster);
         Ok(())
