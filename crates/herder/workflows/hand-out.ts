@@ -130,6 +130,51 @@ export function letterNonce(id: string, givenMs: number, suffix: string): string
   return `${id.replace(/[^\x21-\x7e]/g, "_").slice(0, 128 - tail.length - mark.length)}${mark}${tail}`;
 }
 
+export function dotActionExport(context: any, actions: any[], result: any): { id: string; markdown: string } {
+  const safe = (value: unknown) => String(value ?? "unknown").replace(/[^A-Za-z0-9_.-]+/g, "_").slice(0, 80);
+  const clip = (value: unknown, limit = 12000) => {
+    const text = String(value ?? "");
+    return text.length <= limit ? text : `${text.slice(0, limit)}\n[… clipped …]`;
+  };
+  const id = `dot-actions-${safe(context.topic)}-${safe(context.item)}-${safe(context.member)}-${safe(context.attempt)}`;
+  const rows = actions.map((action, index) =>
+    `${index + 1}. **${clip(action.kind, 80)}**${action.atMs == null ? "" : ` (at ${action.atMs})`}\n   ${clip(action.detail, 4000)}`);
+  const markdown = [
+    "# Dot action export",
+    "",
+    `> Input for Dot improvement analysis. Export id: \`${id}\``,
+    "",
+    "## Context",
+    "",
+    `- Topic: \`${clip(context.topic, 200)}\``,
+    `- Item: \`${clip(context.item, 200)}\``,
+    `- Dot: \`${clip(context.member, 200)}\``,
+    `- Dot session: \`${clip(context.session, 400)}\``,
+    `- Folder: \`${clip(context.folder, 400)}\``,
+    "",
+    "### Assignment",
+    "",
+    "```text",
+    clip(context.prompt),
+    "```",
+    "",
+    "## Actions",
+    "",
+    rows.length ? rows.join("\n") : "_No recorded actions._",
+    "",
+    "## Dot result",
+    "",
+    `<a id="dot-result"></a>`,
+    `- Outcome: **${clip(result.outcome, 80)}**`,
+    `- Result: ${clip(result.result)}`,
+    result.pr ? `- PR: ${clip(result.pr, 400)}` : "",
+    "",
+    "The result above is the outcome of the Dot session named in this export.",
+    "",
+  ].filter(Boolean).join("\n");
+  return { id, markdown };
+}
+
 type Part = { members: string[] } | { models: any[] };
 
 // The route in parts: a place of members of the mail alone, all models from the first one on together, so that a
@@ -200,29 +245,59 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       if (!chosen.pick) return { back: true, note: `No member of ${members.join(", ")} was free: ${chosen.seen.map((s: any) => `${s.id} ${s.why}`).join("; ")}.` };
       const member = chosen.pick.id;
       asked += 1;
+      const actions: any[] = [];
+      const record = (kind: string, detail: unknown, atMs?: number) => actions.push({ kind, detail: String(detail ?? ""), atMs });
       // Written in the member's name, so that herder sends no letter of its own: the one below is the only one.
       await call("goal_set", { topic, me: member, id: start.id, state: "open", assignee: member });
+      record("goal_set active", `item=${start.id}; assignee=${member}`);
       const givenMs = await now();
       let reminded = false;
       const sent = await call("mailbox_post", { topic: chosen.pick.topic, me: start.me, to: [member], tag: "important", text: chosen.letter, nonce: letterNonce(start.id, givenMs, "") });
+      record("mailbox_post assignment", chosen.letter, givenMs);
+      const exportResult = async (result: any) => {
+        const exported = dotActionExport({
+          topic,
+          item: start.id,
+          member,
+          attempt: asked,
+          session: chosen.pick.session,
+          folder: start.folder,
+          prompt,
+        }, actions, result);
+        try {
+          await artifact(exported.id, exported.markdown, {
+            title: `Dot actions: ${start.id}`,
+            description: "Input for Dot improvement analysis; the Dot result is included below the action trace.",
+            kind: "markdown",
+            primary: false,
+          });
+        } catch (error) {
+          await log(`dot action export ${exported.id} was not saved: ${String(error).slice(0, 180)}`);
+        }
+        return { ...result, dotActionExport: exported.id, dotSession: chosen.pick.session };
+      };
       const watch = { topic, id: start.id, member, givenMs, letterTopic: chosen.pick.topic, letterSeq: sent.post?.seq, takeMs: args.takeMs, quietMs: args.quietMs };
       for (;;) {
         await sleep(args.lookMs ?? 60000);
         const seen = (await call("goal_list", { watch: { ...watch, reminded } })).watch;
         if (seen.step === "remind") {
           await call("mailbox_post", { topic: chosen.pick.topic, me: start.me, to: [member], tag: "important", text: seen.text, nonce: letterNonce(start.id, givenMs, "remind") });
+          record("mailbox_post reminder", seen.text, await now());
           reminded = true;
           continue;
         }
         if (seen.step === "wait") continue;
         if (seen.step === "gone") return { gone: true };
+        record(`goal_list ${seen.step}`, seen.note);
         await call("goal_set", { ...item, state: "active", assignee: start.me, note: seen.note });
-        if (seen.step === "done") return { outcome: "done", result: seen.note, pr: seen.pr, member };
+        if (seen.step === "done") return exportResult({ outcome: "done", result: seen.note, pr: seen.pr, member });
         await call("mailbox_post", { topic: chosen.pick.topic, me: start.me, to: [member], tag: "log", text: seen.late, nonce: letterNonce(start.id, givenMs, "late") });
-        return { back: true, note: seen.note };
+        record("mailbox_post hand-back", seen.late, await now());
+        return { back: true, note: seen.note, ...(await exportResult({ outcome: "not_done", result: seen.note, member })) };
       }
     };
     let answer: any;
+    let dotActionExports: string[] = [];
     let prompt = start.prompt;
     // A GPT `cyber_policy` refusal: the item goes at once to the places that are not GPT (`start.away`),
     // and herder keeps the mark, so no later start, repair or GPT account is asked again.
@@ -233,6 +308,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
         const part = all[n];
         if ("members" in part) {
           const said = await give(part.members, prompt);
+          if (said.dotActionExport) dotActionExports.push(said.dotActionExport);
           if (said.gone) return "gone";
           if (said.back) { prompt += `\n\nA member of the mail had this item before you: ${said.note}`; continue; }
           answer = said;
@@ -242,12 +318,19 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
           const repair = async (text: string) => {
             repairs += 1;
             const again = repairs === 1 ? await give([said.member], text) : { back: true };
+            if (again.dotActionExport) dotActionExports.push(again.dotActionExport);
             if (again.gone) throw new Error("the item was given to somebody else");
             if (!again.back) return again;
             if (!after.length) return { outcome: "not_done", result: again.note ?? "no place left for the repair" };
             return run(text, after);
           };
-          if (answer.pr) answer = await followChecks(answer, prompt, repair);
+          if (answer.pr) {
+            const checked = await followChecks(answer, prompt, repair);
+            answer = {
+              ...checked,
+              ...(dotActionExports.length ? { dotActionExport: dotActionExports[dotActionExports.length - 1], dotSession: said.dotSession } : {}),
+            };
+          }
         } else {
           answer = await run(prompt, part.models);
           if (!start.planner && answer.outcome !== "done") answer = await run(prompt + "\n\nThe previous try did not finish it: " + answer.result, part.models);
@@ -276,7 +359,12 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     }
     const told = { outcome: answer.outcome, result: answer.result, again: Math.max(0, asked - 1), ...(refused ? { gptRefused: true } : {}) };
     await call("goal_set", { ...item, answer: told });
-    return { id: start.id, outcome: answer.outcome };
+    return {
+      id: start.id,
+      outcome: answer.outcome,
+      ...(dotActionExports.length ? { dotActionExports } : {}),
+      ...(answer.dotActionExport ? { dotActionExport: answer.dotActionExport, dotSession: answer.dotSession } : {}),
+    };
   };
   const list = await call("goal_list", { start: 100, followsChecks: true });
   // A place whose sign-in was refused is passed over for an hour; its coordinator gets one letter (same nonce, one letter).

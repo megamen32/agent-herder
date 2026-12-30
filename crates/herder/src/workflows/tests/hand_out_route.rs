@@ -34,6 +34,14 @@ fn asked(route: &Value) -> Vec<String> {
 
 /// Server-100, 29.12 20:27: an item for Opus, then a Dot, then GPT waited for the reset of Claude's limit.
 #[test]
+fn a_dot_run_exports_context_and_links_the_result() {
+    let source = include_str!("../../../workflows/hand-out.ts");
+    assert!(source.contains("dotActionExport"), "the Dot result must name its action export");
+    assert!(source.contains("artifact("), "the Dot action export must be readable as a workflow artifact");
+    assert!(source.contains("Input for Dot improvement analysis"), "the artifact must be handed to improvement analysis");
+}
+
+#[test]
 fn a_model_out_of_quota_is_followed_by_the_models_after_a_dot() {
     let (model, dot) = (|name: &str| json!({"instance": "i", "model": name}), json!({"members": ["dot"]}));
     for (route, expected) in [
