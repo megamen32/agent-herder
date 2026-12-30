@@ -327,14 +327,13 @@ pub fn ready<'a>(links: &'a [Link]) -> Vec<&'a Link> {
 /// can use this topology result to apply them.
 pub fn longest_chain(links: &[Link]) -> BTreeMap<String, usize> {
     let known = ByKey::new(links);
-    let mut result: BTreeMap<String, usize> = links
-        .iter()
-        .filter(|link| !link.closed)
+    // Relative to the lookup, only the last node for each normalized ID
+    // exists. Using shadowed nodes here could reintroduce a dependency cycle.
+    let open = || known.0.values().copied().filter(|link| !link.closed);
+    let mut result: BTreeMap<String, usize> = open()
         .map(|link| (key(&link.id).into_owned(), 1))
         .collect();
-    let edges: Vec<(String, String)> = links
-        .iter()
-        .filter(|link| !link.closed)
+    let edges: Vec<(String, String)> = open()
         .flat_map(|link| {
             unmet(&known, link)
                 .into_iter()

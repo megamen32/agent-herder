@@ -46,6 +46,29 @@ fn ids(links: Vec<&Link>) -> Vec<&str> {
 }
 
 #[test]
+fn link_new_preserves_id_and_starts_open_without_links() {
+    let node = Link::new(" Item ");
+    assert_eq!(node.id(), " Item ");
+    assert_eq!(node.parent(), None);
+    assert!(node.after().is_empty());
+    assert!(node.is_open());
+}
+
+#[test]
+fn longest_chain_ignores_links_from_shadowed_nodes() {
+    let links = [
+        link("A", None, &["b"], false),
+        link("B", None, &["a"], false),
+        Link::new("a"),
+        Link::new("b"),
+    ];
+    assert_eq!(
+        longest_chain(&links),
+        BTreeMap::from([("a".into(), 1), ("b".into(), 1)])
+    );
+}
+
+#[test]
 fn keys_normalize_without_copying_already_normalized_ids() {
     assert!(matches!(key(" stable-id "), Cow::Borrowed("stable-id")));
     assert_eq!(key(" MiXeD-Ä "), "mixed-ä");
