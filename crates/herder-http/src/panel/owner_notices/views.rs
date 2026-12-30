@@ -199,7 +199,7 @@ pub(crate) fn question_notice(question: &Value, rows: &[Value], facts: &Question
     };
     let line = first_line(body, 200);
     Some(Notice {
-        address: format!("/?page=questions&question={id}"),
+        address: format!("/questions?question={id}"),
         id,
         kind: Kind::Question,
         session: question_token(question),

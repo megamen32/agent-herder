@@ -170,7 +170,7 @@ mod tests {
     fn notice(id: &str, kind: Kind, text: &str) -> Notice {
         Notice {
             id: id.into(), kind, session: "s".into(), title: "Release review".into(), text: text.into(),
-            address: "/?page=questions&notice=x".into(), at: 1_798_527_600, state: State::Open, whose: Whose::Owner,
+            address: "/questions?notice=x".into(), at: 1_798_527_600, state: State::Open, whose: Whose::Owner,
             project: Some("agent-herder".into()), ring_at: Some(0), options: vec![], chosen: None,
         }
     }

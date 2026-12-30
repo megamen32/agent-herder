@@ -48,7 +48,7 @@ test('an unconfirmed or failed button reply opens the exact question instead', a
   const f=fixture(fetchImpl);
   await tap(f);
   assert.equal(f.calls[0][0],'navigate');
-  assert.equal(f.calls[0][1],'https://herder.example/?page=questions&question=opencode%3Aaa%3Aform');
+  assert.equal(f.calls[0][1],'https://herder.example/questions?question=opencode%3Aaa%3Aform');
  }
  const requests=[];const f=fixture(async(...a)=>{requests.push(a);return json({status:'answered'})});
  await f.call('notificationclick',{action:'7',notification:{data:{id:'workflow:r:q',reply:{field:'answer',labels:['A']}},close(){}}});
@@ -60,7 +60,7 @@ test('the worker writes the asked time as local time and sets timestamp', async(
  const old=new Date(2026,11,28,23,5);
  for(const [at,suffix] of [[today.toISOString(),' · 07:01'],[old.toISOString(),' · 28.12 23:05'],['garbage',''],[undefined,'']]){
   const f=fixture();
-  await f.call('push',{data:{json:()=>({web_push:8030,kind:'question',id:'goal:x',asked_at:at,notification:{title:'Release',body:'Ship?',navigate:'/?page=questions&question=goal:x'}})}});
+  await f.call('push',{data:{json:()=>({web_push:8030,kind:'question',id:'goal:x',asked_at:at,notification:{title:'Release',body:'Ship?',navigate:'/questions?question=goal:x'}})}});
   const options=f.calls[0][2];
   assert.equal(options.body,'Ship?'+suffix);
   assert.equal(options.timestamp,suffix?Date.parse(at):undefined);
@@ -69,11 +69,11 @@ test('the worker writes the asked time as local time and sets timestamp', async(
 
 test('declarative question notification opens exact inbox URL without worker state', async()=>{
  const f=fixture();
- await f.call('push',{data:{json:()=>({web_push:8030,kind:'question',id:'workflow:r:q',notification:{title:'Build session',body:'Choose a release',navigate:'/?page=questions&question=workflow%3Ar%3Aq',actions:[{action:'0',title:'Ship',navigate:'/?page=questions'}]},reply:{field:'answer',labels:['Ship']}})}});
+ await f.call('push',{data:{json:()=>({web_push:8030,kind:'question',id:'workflow:r:q',notification:{title:'Build session',body:'Choose a release',navigate:'/questions?question=workflow%3Ar%3Aq',actions:[{action:'0',title:'Ship',navigate:'/questions'}]},reply:{field:'answer',labels:['Ship']}})}});
  const [,title,options]=f.calls[0];
  assert.equal(title,'Build session');
  assert.equal(options.body,'Choose a release');
- assert.equal(options.data.url,'https://herder.example/?page=questions&question=workflow%3Ar%3Aq');
+ assert.equal(options.data.url,'https://herder.example/questions?question=workflow%3Ar%3Aq');
  assert.equal(options.tag,'herder-question-workflow:r:q');
  assert.equal(JSON.stringify(options.actions),JSON.stringify([{action:'0',title:'Ship'}]));
  assert.equal(JSON.stringify(options.data.reply),JSON.stringify({field:'answer',labels:['Ship']}));
@@ -82,10 +82,10 @@ test('declarative question notification opens exact inbox URL without worker sta
 test('same origin deep link only; malformed IDs go to question inbox', async()=>{
  const f=fixture();
  await f.call('notificationclick',{notification:{data:{id:'q_123'},close(){}}});
- assert.equal(f.calls[0][1],'https://herder.example/?page=questions&question=q_123');
+ assert.equal(f.calls[0][1],'https://herder.example/questions?question=q_123');
  assert.equal(f.calls[1][0],'focus');
  await f.call('notificationclick',{notification:{data:{id:'https://evil.example/'},close(){}}});
- assert.equal(f.calls[2][1],'https://herder.example/?page=questions');
+ assert.equal(f.calls[2][1],'https://herder.example/questions');
 });
 
 test('malformed push payload still shows generic safe notification',async()=>{
@@ -169,7 +169,7 @@ test('an answer on another device closes the shown notice; a close never shows a
 
 test('the end of a session opens its notice on the page, not a missing question', async()=>{
  const f=fixture();
- await f.call('push',{data:{json:()=>({web_push:8030,kind:'finished',id:'notice:abc',notification:{title:'Release review · agent-herder',body:'Merged.',navigate:'/?page=questions&notice=finished:s1:2'}})}});
+ await f.call('push',{data:{json:()=>({web_push:8030,kind:'finished',id:'notice:abc',notification:{title:'Release review · agent-herder',body:'Merged.',navigate:'/questions?notice=finished:s1:2'}})}});
  const [,title,options]=f.calls[0];
  assert.equal(title,'Release review · agent-herder');
  assert.equal(options.data.kind,'finished');

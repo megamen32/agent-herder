@@ -14,7 +14,7 @@ const when = (seconds: number) => {
   const time = `${two(at.getHours())}:${two(at.getMinutes())}`;
   return at.toDateString() === now.toDateString() ? time : `${two(at.getDate())}.${two(at.getMonth() + 1)} ${time}`;
 };
-const link = (t?: Target) => t ? window.location.pathname + sessionAddress(`${t.harness}:${t.sessionId}`, t.hostId) : undefined;
+const link = (t?: Target) => t ? "/" + sessionAddress(`${t.harness}:${t.sessionId}`, t.hostId) : undefined;
 const head = (n: Notice) => [n.project, when(n.at)].filter(Boolean).join(" · ");
 
 /** Both kinds of the owner's notices under the open questions: «Моя» / «Не моя»

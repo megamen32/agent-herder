@@ -91,8 +91,9 @@ self.addEventListener('notificationclick', event => {
     event.waitUntil(self.clients.openWindow(target));
     return;
   }
-  const url = new URL(event.notification.data?.url || '/', self.location.origin);
-  url.searchParams.set('page', 'questions');
+  const url = new URL(event.notification.data?.url || '/questions', self.location.origin);
+  url.pathname = '/questions';
+  url.searchParams.delete('page');
   const finished = event.notification.data?.kind === 'finished';
   const id = finished ? null : questionId(event.notification.data?.id);
   if (id) url.searchParams.set('question', id);

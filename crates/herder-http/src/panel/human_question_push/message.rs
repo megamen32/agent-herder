@@ -60,7 +60,7 @@ fn one_tap(row: &Value) -> Option<(&str, Vec<&str>)> {
 
 pub(super) fn push_message(row: &Value, details: bool) -> Option<(String, Value)> {
     let id = row["id"].as_str().filter(|id| valid_question(id))?.to_owned();
-    let url = format!("/?page=questions&question={id}");
+    let url = format!("/questions?question={id}");
     if !details || row["kind"] != "user" {
         let neutral = json!({"kind":"question","web_push":8030,"id":id,
             "notification":{"title":"Пастух","body":NEUTRAL,"navigate":url}});
@@ -83,7 +83,7 @@ pub(super) fn push_message(row: &Value, details: bool) -> Option<(String, Value)
             .iter()
             .enumerate()
             // Without a service worker (declarative only) a button just opens Questions.
-            .map(|(i, label)| json!({"action":i.to_string(),"title":cut(label,ACTION_CHARS),"navigate":"/?page=questions"}))
+            .map(|(i, label)| json!({"action":i.to_string(),"title":cut(label,ACTION_CHARS),"navigate":"/questions"}))
             .collect();
         with["reply"] = json!({"field":field,"labels":labels});
         // Buttons are dropped first when the whole message would not fit.

@@ -457,7 +457,7 @@ async fn trial(State(push):State<PushState>,Json(value):Json<Remove>)->Result<Js
         }
         sub
     };
-    let payload=json!({"web_push":8030,"kind":"trial","notification":{"title":"Пастух","body":"Пробное уведомление","navigate":"/?page=questions"}});
+    let payload=json!({"web_push":8030,"kind":"trial","notification":{"title":"Пастух","body":"Пробное уведомление","navigate":"/questions"}});
     if !push.deliver(&sub,"trial",&payload).await{return Err(unavailable());}
     Ok(Json(json!({"ok":true})))
 }

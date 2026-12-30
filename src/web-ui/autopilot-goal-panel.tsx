@@ -26,7 +26,7 @@ export function prefillComposerGoal(text: string): string {
  * not a goal editor or a claim that the selected session has no goal.
  * Open separately so the current composer draft remains in the chat. */
 export function UnfinishedGoalLink({ menuItem, onClick }: { menuItem?: boolean; onClick?: () => void } = {}) {
-  return <a href="/?page=unfinished" target="_blank" rel="noopener" role={menuItem ? "menuitem" : undefined} onClick={onClick}>
+  return <a href="/unfinished" target="_blank" rel="noopener" role={menuItem ? "menuitem" : undefined} onClick={onClick}>
     Незавершённая работа ↗
   </a>;
 }

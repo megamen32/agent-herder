@@ -14,7 +14,7 @@ const assert=require('node:assert/strict');
       page.on('pageerror',console.error);
       await page.route('**/*',route=>route.request().resourceType()==='document' ? route.fulfill({contentType:'text/html',body:`<div id="root"></div>`}):route.continue());
       await page.route('**/session-sidebar.*',r=>r.fulfill({contentType:'text/javascript',body:'export const sessionAddress=()=>""'}));
-      await page.goto(server.resolvedUrls.local[0]+'?page=questions&question=workflow:r:q');
+      await page.goto(server.resolvedUrls.local[0]+'questions?question=workflow:r:q');
       await page.evaluate(async()=>{
         // Rows in the common shape GET /api/human-questions returns.
         const field=(id,question,options,extra={})=>({id,question,options,multi:false,allow_free_text:false,...extra});

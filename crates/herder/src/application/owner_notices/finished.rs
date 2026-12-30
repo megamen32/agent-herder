@@ -99,7 +99,7 @@ pub fn owner_session_finished(
     };
     let id = notice_id(&view.session, &end.turn);
     Finished::Notice(Notice {
-        address: format!("/?page=questions&notice={id}"),
+        address: format!("/questions?notice={id}"),
         id,
         kind: Kind::Finished,
         session: view.session.clone(),

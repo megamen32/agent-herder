@@ -257,7 +257,7 @@ async fn fake_push_service_decrypts_title_question_and_buttons_for_every_source(
         let response=push.http.execute(reqwest::Request::try_from(request).unwrap()).await.unwrap();
         let decoded:Value=serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
         let notice=&decoded["notification"];
-        assert_eq!(notice["navigate"],format!("/?page=questions&question={id}"));
+        assert_eq!(notice["navigate"],format!("/questions?question={id}"));
         if row["kind"]=="secret"{
             assert_eq!(notice["title"],"Пастух");
             assert_eq!(notice["body"],"Агент ждёт вашего решения.");

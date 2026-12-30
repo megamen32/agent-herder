@@ -14,8 +14,8 @@ const names = {goal:"Общее дело",workflow:"Процесс",human_reques
 // The cabinet imports this module even while the composer is active.
 navigator.serviceWorker?.addEventListener('message',event=>{
   if(event.data?.type!=='herder-open-question'||typeof event.data.id!=='string')return;
-  const url=new URL('/',location.origin);
-  url.searchParams.set('page','questions');url.searchParams.set('question',event.data.id);
+  const url=new URL("/questions",location.origin);
+  url.searchParams.set('question',event.data.id);
   history.pushState(null,'',url);
   window.dispatchEvent(new PopStateEvent('popstate'));
 });
@@ -68,7 +68,7 @@ export function HumanQuestionInbox({request}: {request: Request}) {
       const session=q.session;
       const web=claudeWebLink(q);
       const link=web ?? (session?.hostId && session.harness && session.nativeSessionId
-        ? window.location.pathname+sessionAddress(session.harness+":"+session.nativeSessionId,session.hostId) : undefined);
+        ? "/"+sessionAddress(session.harness+":"+session.nativeSessionId,session.hostId) : undefined);
       return <article className={`question-card${selected===q.id?" question-selected":""}`} id={"question-"+q.id} key={q.id}>
         <div className="question-source">{names[q.source]}{session ? ` · ${session.hostId}` : ""}</div>
         {q.title && <h3>{q.title}</h3>}

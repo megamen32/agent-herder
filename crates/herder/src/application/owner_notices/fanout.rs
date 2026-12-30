@@ -160,7 +160,7 @@ mod tests {
             session: "s".into(),
             title: "Release".into(),
             text: "Ship it?".into(),
-            address: "/?page=questions".into(),
+            address: "/questions".into(),
             at: 100,
             state: State::Open,
             whose: Whose::Owner,
