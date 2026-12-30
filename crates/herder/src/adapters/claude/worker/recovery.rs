@@ -14,6 +14,15 @@ enum Recovery {
 /// at it. A turn resumed in that moment is cut again and has no attempt left.
 const SETTLE_MS: i64 = 5_000;
 
+fn activity_timestamp(value: &Value) -> Option<i64> {
+    value.as_i64().or_else(|| {
+        value
+            .as_str()
+            .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+            .map(|timestamp| timestamp.timestamp_millis())
+    })
+}
+
 fn recovery(
     stopped: bool, gone: bool, resumed: bool, dead_ms: i64,
     resume_deaths: u8, advanced_since_resume: bool,
@@ -75,7 +84,7 @@ fn reconcile_with(
         let resumed = row["resumed"] == true;
         let resume_deaths = row["resumeDeaths"].as_u64().unwrap_or(0).min(u8::MAX as u64) as u8;
         let advanced_since_resume = row["resumeAt"].as_i64().is_some_and(|resume_at|
-            row["info"]["lastActivity"].as_i64().is_some_and(|activity| activity > resume_at));
+            activity_timestamp(&row["info"]["lastActivity"]).is_some_and(|activity| activity > resume_at));
         let status = match (
             recovery(stopped, gone, resumed, dead_ms, resume_deaths, advanced_since_resume),
             resume_error(&row),
@@ -209,6 +218,16 @@ mod tests{
                 "nativeLastTurn":{"turnId":turn,"status":"running"}},
             "turn":turn,"resumed":false,"deadSince":1,"process":process,"questionOwner":owner,
             "messages":[{"id":turn,"nativeMessageId":turn,"role":"user","text":"original prompt","inputId":"original-input"}]})
+    }
+
+    #[test]
+    fn parses_last_activity_as_epoch_or_rfc3339() {
+        assert_eq!(activity_timestamp(&json!(1_700_000_000_123_i64)), Some(1_700_000_000_123));
+        assert_eq!(
+            activity_timestamp(&json!("2023-11-14T22:13:20.123Z")),
+            Some(1_700_000_000_123)
+        );
+        assert_eq!(activity_timestamp(&json!("not-a-timestamp")), None);
     }
 
     #[test]
