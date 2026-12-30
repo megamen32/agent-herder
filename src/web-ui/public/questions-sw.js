@@ -92,9 +92,8 @@ self.addEventListener('notificationclick', event => {
     return;
   }
   const url = new URL(event.notification.data?.url || '/questions', self.location.origin);
-  url.pathname = '/questions';
-  url.searchParams.delete('page');
   const finished = event.notification.data?.kind === 'finished';
+  if (!finished || !url.hash.startsWith('#/session/')) { url.pathname = '/questions'; url.searchParams.delete('page'); }
   const id = finished ? null : questionId(event.notification.data?.id);
   if (id) url.searchParams.set('question', id);
   event.waitUntil((async () => {

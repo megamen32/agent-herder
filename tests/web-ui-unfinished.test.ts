@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import {
-  NO_PROJECT, UnfinishedList, countBy, degradedText, filterItems, progressText, readUnfinished, sessionHref, stateLabel,
+  NO_PROJECT, UnfinishedList, countBy, degradedText, filterItems, progressText, readUnfinished, stateLabel,
   type UnfinishedAnswer, type UnfinishedItem,
 } from "../src/web-ui/session-metadata.js";
 
@@ -35,9 +35,6 @@ describe("unfinished work decisions", () => {
     expect(stateLabel("blocked")).toBe("Заблокирована");
     expect(stateLabel("new_state")).toBe("Не закончена");
   });
-  it("links to the exact session", () => {
-    expect(sessionHref({ harness: "opencode", id: "ses_1" })).toBe("/#/session/opencode%3Ases_1");
-  });
 });
 
 describe("unfinished work screen", () => {
@@ -50,9 +47,9 @@ describe("unfinished work screen", () => {
     expect(html).not.toContain('href="/#/session/');
   });
   it("shows the goal, the harness, the project and what is left", () => {
-    const html = render({ items: [item({ remaining: ["Оплата"], openCount: 3, doneCount: 1 })] });
+    const html = render({ items: [item({ link: { label: "codex/t1", url: "/#/session/codex%3At1" }, remaining: ["Оплата"], openCount: 3, doneCount: 1 })] });
     expect(html).toContain('href="/#/session/codex%3At1"');
-    for (const text of ["Запустить магазин", "Codex", "shop", "Заблокирована", "Осталось 3, сделано 1", "Оплата", "и ещё 2"]) expect(html).toContain(text);
+    for (const text of ["Запустить магазин", "codex/t1", "Codex", "shop", "Заблокирована", "Осталось 3, сделано 1", "Оплата", "и ещё 2"]) expect(html).toContain(text);
   });
   it("keeps the other harnesses on the screen when one cannot be read", () => {
     const degraded = [{ harness: "zcode", error: "store_unreadable", lastReadAtMs: null }];

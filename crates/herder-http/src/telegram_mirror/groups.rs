@@ -299,6 +299,8 @@ where
         }
         sleep(Duration::from_secs(s.poll_seconds)).await;
     };
+    let display = timeout(ATTEMPT, call("session_display", json!({"session_ref":child})))
+        .await.ok().and_then(Result::ok).and_then(session_button);
     let st = store.get();
     if s.sessions.iter().any(|x| x.session_ref == child)
         || st.topics.iter().any(|t| t.session_ref == child)
@@ -322,7 +324,12 @@ where
         });
     })?;
     store.wake.notify_waiters();
-    say(bot, p, &format!("Группа подключена: {}. Пишите /ask и вопрос, упоминайте бота или отвечайте на его сообщения.", chosen.title)).await;
+    let mut args = json!({"chat_id":p.chat,"text":"Группа подключена. Пишите /ask и вопрос, упоминайте бота или отвечайте на его сообщения."});
+    if let Some(topic) = p.topic { args["message_thread_id"] = json!(topic); }
+    if let Some(button) = display {
+        args["reply_markup"] = json!({"inline_keyboard":[[button]]});
+    }
+    let _ = bot.call("sendMessage", args).await;
     Ok(())
 }
 

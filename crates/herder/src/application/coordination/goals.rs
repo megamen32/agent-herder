@@ -589,7 +589,15 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let items = shown_tasks(&channel, args.all);
                 closed += channel.goals.len() - shown.len() + channel.tasks.len() - items.len();
                 tasks.extend(items.into_iter().map(|task| {
-                    with_models(&folders, task_json(&channel, topic, task, ctx.now_ms), &models, topic, task, &slots)
+                    let mut row = task_json(&channel, topic, task, ctx.now_ms);
+                    let link = |name| crate::session_link::named_session_link(&ctx.public_base, name);
+                    if let Some(link) = task.assignee.as_deref().and_then(|name| {
+                        channel.members.get(name).and_then(|member| member.session.as_deref()).and_then(link)
+                            .or_else(|| link(name))
+                    }) {
+                        row["assigneeLink"] = json!(link);
+                    }
+                    with_models(&folders, row, &models, topic, task, &slots)
                 }));
                 areas.extend(areas_json(topic, &channel));
                 goals.extend(shown.into_iter().map(|goal| goal_json(topic, goal)));

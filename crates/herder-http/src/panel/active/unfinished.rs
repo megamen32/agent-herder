@@ -53,7 +53,15 @@ fn body(good: &Good, busy: &HashSet<(String, String)>, degraded: Vec<Failed>, no
         .flat_map(|(_, rows)| rows.iter().cloned())
         .filter(|r| !busy.contains(&(r.harness.clone(), r.id.clone())))
         .collect();
-    json!({"items": newest_first(rows), "degraded": degraded, "readAtMs": now_ms})
+    let items: Vec<_> = newest_first(rows).into_iter().map(|row| {
+        let link = (row.harness != "openchamber").then(|| herder::session_link::session_link(
+            "", &row.harness, &row.id, herder::session_link::SessionRoute::Native { id: &row.id, host: None },
+        )).flatten();
+        let mut value = json!(row);
+        value["link"] = json!(link);
+        value
+    }).collect();
+    json!({"items": items, "degraded": degraded, "readAtMs": now_ms})
 }
 
 /// The sessions of the panel's list that run or wait for an answer.

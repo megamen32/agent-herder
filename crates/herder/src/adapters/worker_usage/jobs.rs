@@ -54,6 +54,7 @@ impl Cursor {
 struct Node {
     parent: Option<String>,
     title: String,
+    link: Option<crate::session_link::SessionLink>,
     missing: BTreeSet<String>,
     models: BTreeMap<String, Sum>,
 }
@@ -112,6 +113,7 @@ fn merge(a: &mut Amount, b: &Amount) {
 #[serde(rename_all = "camelCase")]
 struct Job {
     root: String,
+    root_link: Option<crate::session_link::SessionLink>,
     title: String,
     calls: u64,
     api_usd: f64,
@@ -153,6 +155,7 @@ fn summarize(nodes: &Nodes, prices: &Value, rates: &Value) -> Vec<Job> {
         let node = &nodes[&id];
         let job = jobs.entry(root.clone()).or_insert_with(|| Job {
             title: nodes[&root].title.clone(),
+            root_link: nodes[&root].link.clone(),
             root,
             ..Default::default()
         });
@@ -185,7 +188,9 @@ fn summarize(nodes: &Nodes, prices: &Value, rates: &Value) -> Vec<Job> {
             merge(job.models.entry(model.clone()).or_default(), &a);
             branch.insert(model, a);
         }
-        job.branches.push(json!({"session":id,"parent":node.parent.as_ref().filter(|p|nodes.contains_key(*p)),"models":branch,"missing":node.missing}));
+        let parent = node.parent.as_ref().and_then(|p| nodes.get(p));
+        job.branches.push(json!({"session":id,"parent":node.parent.as_ref().filter(|_|parent.is_some()),
+            "link":node.link,"parentLink":parent.and_then(|p|p.link.as_ref()),"models":branch,"missing":node.missing}));
     }
     let mut result: Vec<_> = jobs
         .into_values()

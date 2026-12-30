@@ -17,6 +17,7 @@ pub(super) struct Rendered {
     pub text: String,
     pub buttons: Vec<Button>,
     pub secret: bool,
+    pub session: Option<herder::session_link::SessionLink>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -53,7 +54,7 @@ struct Body {
     #[serde(default)]
     title: String,
     #[serde(default)]
-    link: String,
+    session: String,
 }
 
 fn body(notice: &Notice) -> Body {
@@ -77,6 +78,7 @@ pub(super) fn render_notice(notice: &Notice) -> Option<Rendered> {
         return None;
     }
     let body = body(notice);
+    let session = herder::session_link::named_session_link("https://agent.bezrabotnyi.com", &body.session);
     match notice.kind {
         NoticeKind::Question => {
             let secret = body.secret;
@@ -103,6 +105,7 @@ pub(super) fn render_notice(notice: &Notice) -> Option<Rendered> {
                 text,
                 buttons,
                 secret,
+                session: if secret { None } else { session },
             })
         }
         NoticeKind::FinishedSession => {
@@ -115,14 +118,11 @@ pub(super) fn render_notice(notice: &Notice) -> Option<Rendered> {
                 text.push('\n');
                 text.push_str(&body.question);
             }
-            if !body.link.is_empty() {
-                text.push('\n');
-                text.push_str(&body.link);
-            }
             Some(Rendered {
                 text,
                 buttons: Vec::new(),
                 secret: false,
+                session,
             })
         }
     }
@@ -175,6 +175,15 @@ mod tests {
             .iter()
             .all(|button| button.callback_data.len() <= 64));
     }
+    #[test]
+    fn session_button_uses_the_canonical_label_and_keeps_secret_notices_generic() {
+        let rendered = render_notice(&question(r#"{"session":"fast_agent:thread","question":"Продолжить?"}"#)).unwrap();
+        let button = super::super::session_button(serde_json::json!(rendered.session)).unwrap();
+        assert_eq!(button["text"], "fast_agent/thread");
+        assert_eq!(button["url"], "https://agent.bezrabotnyi.com/#/session/fast_agent%3Athread");
+        assert!(render_notice(&question(r#"{"session":"fast_agent:thread","secret":true}"#)).unwrap().session.is_none());
+    }
+
     #[test]
     fn foreign_callback_is_ignored_and_known_choice_answers_once() {
         let notice = question(r#"{"question":"Продолжать?","options":["Да","Нет"]}"#);
@@ -240,13 +249,16 @@ pub(super) async fn worker(bot: &Bot, settings: &Settings) -> io::Result<()> {
             )? {
                 continue;
             }
-            let keyboard: Vec<Vec<Value>> = rendered
+            let mut keyboard: Vec<Vec<Value>> = rendered
                 .buttons
                 .iter()
                 .map(|button| {
                     vec![json!({"text":button.text,"callback_data":button.callback_data})]
                 })
                 .collect();
+            if let Some(button) = rendered.session.and_then(|link| super::session_button(json!(link))) {
+                keyboard.push(vec![button]);
+            }
             let mut args = json!({"chat_id":settings.owner,"text":rendered.text});
             if !keyboard.is_empty() {
                 args["reply_markup"] = json!({"inline_keyboard":keyboard});

@@ -37,7 +37,7 @@ function waitItems(tasks, going, lost, now) {
     /* Ждёт словами («пока не выйдет версия») и подписан на дело: ждёт его. */
     const heard = t.until && !t.due && t.state === "open" && t.assignee ? live.filter(o => o !== t && arr(o.followers).includes(t.assignee)).map(o => keyOf(o.topic, o.id)) : [];
     const hours = Math.floor((now - Date.parse(t.at)) / 36e5);
-    return { key, id: t.id, topic: t.topic, title: t.title || short(titleOf(t)) || t.id, note: firstLine(t.note), who: String(t.assignee || "").startsWith(HANDS) ? "исполнитель пастуха" : t.assignee || "",
+    return { key, id: t.id, topic: t.topic, title: t.title || short(titleOf(t)) || t.id, note: firstLine(t.note), session: t.assigneeLink, who: String(t.assignee || "").startsWith(HANDS) ? "исполнитель пастуха" : t.assigneeLink ? "" : t.assignee || "",
       kind: t.needsOwner ? "ask" : stuck ? "stuck" : t.state === "active" ? "active" : t.standing === "later" && t.due ? "later" : "open",
       said: broken ? "работа оборвалась" : dead ? "ждёт дела, которого нет" : t.standing === "later" && dateOf(t.due) ? "отложено до " + dateOf(t.due) : "",
       still: (t.state === "active" || t.state === "blocked") && hours >= 12 ? "без новостей " + (hours < 48 ? hours + " ч" : Math.floor(hours / 24) + " дн") : "",
@@ -119,7 +119,7 @@ function placeWaits(boxes, high, gap = 12) {
 }
 /* pure:end */
 /* Рисует карту в box. ui: el, mark и opened доски, phone — узкий экран, answer — перейти к вопросу. */
-function drawWaits(box, map, { el, mark, opened, phone, answer }) {
+function drawWaits(box, map, { el, mark, opened, appendSession, phone, answer }) {
   const LEAF = 168, ROOT = 210, GAP = 28, later = [];
   const line = (i, root, holds, also) => {
     const row = el("span", "line"), words = el("span", "", i.title);
@@ -133,6 +133,7 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
     const part = el("div");
     if (b.items.length > 1) part.append(el("p", "", i.title));
     [i.topic && [i.topic, i.who && (i.kind === "active" ? "делает " : "за ") + i.who].filter(Boolean).join(" · "), i.question, i.until && "Пока не: " + i.until, i.note].filter(Boolean).forEach(t => part.append(el("p", "what", t)));
+    if (i.session) appendSession(part, i.session);
     if (i.kind === "ask" && i.question) { const go = el("button", "", "Ответить"); go.type = "button"; go.addEventListener("click", answer); part.append(go); }
     return part;
   };

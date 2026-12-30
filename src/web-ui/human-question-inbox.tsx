@@ -5,7 +5,7 @@ import { claudeWebLink, pendingQuestions, silentSources, type HumanQuestion } fr
 import { AnsweredRow, QuestionForm, readInbox, usePolled, type Answered, type Request } from "./human-question-card.js";
 import { WebQuestion } from "./session-questions.js";
 import { readProblem } from "./codex-navigation.js";
-import { sessionAddress } from "./session-sidebar.js";
+import { SessionLink } from "./session-link.js";
 import "./human-question-inbox.css";
 
 const currentQuestion = () => new URLSearchParams(window.location.search).get("question");
@@ -67,12 +67,10 @@ export function HumanQuestionInbox({request}: {request: Request}) {
     {[...open].sort((a,b)=>Number(b.id===selected)-Number(a.id===selected)).map(q=>{
       const session=q.session;
       const web=claudeWebLink(q);
-      const link=web ?? (session?.hostId && session.harness && session.nativeSessionId
-        ? "/"+sessionAddress(session.harness+":"+session.nativeSessionId,session.hostId) : undefined);
       return <article className={`question-card${selected===q.id?" question-selected":""}`} id={"question-"+q.id} key={q.id}>
         <div className="question-source">{names[q.source]}{session ? ` · ${session.hostId}` : ""}</div>
         {q.title && <h3>{q.title}</h3>}
-        {link && !web && <a className="quiet-button" href={link}>Открыть чат</a>}
+        <SessionLink link={q.sessionLink}/>
         {q.source==="chatgpt_dot" && q.url && <a className="quiet-button" href={q.url} target="_blank" rel="noreferrer">Ответить в Dot</a>}
         {web ? <WebQuestion q={q} link={web}/>
           : <QuestionForm q={q} request={request} disabled={!!error}

@@ -27,11 +27,11 @@ pub(super) fn project(row: &mut Value) {
     if !row["asked_at"].is_string() && row["created_at"].is_string() {
         row["asked_at"] = row["created_at"].clone();
     }
-    if !row["title"].is_string() {
-        row["title"] = row["session"]["nativeSessionId"]
-            .as_str()
-            .or_else(|| row["run_id"].as_str())
-            .map_or_else(|| row["source"].clone(), Value::from);
+    if let Some(link) = herder::session_link::inventory_link(&row["session"]) {
+        row["sessionLink"] = json!(link);
+    }
+    if !row["title"].is_string() || row["title"] == row["session"]["nativeSessionId"] {
+        row["title"] = row["run_id"].as_str().map_or_else(|| row["source"].clone(), Value::from);
     }
     if !row["fields"].is_array() {
         row["fields"] = if row["kind"] == "secret" {

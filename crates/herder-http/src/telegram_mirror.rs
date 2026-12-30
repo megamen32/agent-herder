@@ -148,6 +148,9 @@ pub fn spawn(owners: Owners) {
             async move {
                 if tool == "deliver_message" {
                     owners.deliver(args).await
+                } else if tool == "session_display" {
+                    let reference = args["session_ref"].as_str().unwrap_or_default();
+                    Ok(json!(owners.session_display(reference).await))
                 } else if tool == "session_create" {
                     owners.create_child(args).await
                 } else {
@@ -311,6 +314,11 @@ async fn poll(bot: &Bot, store: &Store, s: &Settings) -> io::Result<()> {
             store.wake.notify_waiters();
         }
     }
+}
+
+fn session_button(link: Value) -> Option<Value> {
+    let (label, url) = (link["label"].as_str()?, link["url"].as_str()?);
+    Some(json!({"text":label,"url":url}))
 }
 
 async fn open_topic(bot: &Bot, s: &Settings, x: &Session) -> Place {

@@ -34,6 +34,12 @@ pub(crate) fn session_target(token: &str) -> Option<(String, String, String)> {
     Some((host, harness, id))
 }
 
+pub(crate) fn notice_session_link(token: &str) -> Option<herder::session_link::SessionLink> {
+    let (host, harness, id) = session_target(token)?;
+    herder::session_link::session_link("", &harness, &id,
+        herder::session_link::SessionRoute::Native { id: &id, host: Some(&host) })
+}
+
 fn text(row: &Value, key: &str) -> Option<String> {
     row[key].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
 }

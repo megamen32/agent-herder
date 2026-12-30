@@ -1,3 +1,4 @@
+import { SessionLink, type SessionLinkData } from "./session-link.js";
 // Страница «Лимиты»: все подписки с отметкой прошедшего времени, расход по моделям и ключам.
 // Линза расхода включается на сервере; когда она выключена, её ручки отдают enabled:false.
 import React from "react";
@@ -645,8 +646,8 @@ export function StatisticsView({ statistics, loading, error, days, onDays, onRef
 }
 
 type Amount = { calls: number; subagentCalls: number; apiUsd: number; unpriced: boolean };
-type Branch = { session: string; parent?: string; models: Record<string, Amount> };
-type Job = { root: string; line: string; apiUsd: number; branches: Branch[] };
+type Branch = { session: string; link?: SessionLinkData; parentLink?: SessionLinkData; models: Record<string, Amount> };
+type Job = { root: string; rootLink?: SessionLinkData; line: string; apiUsd: number; branches: Branch[] };
 type Report = { jobs: Job[]; issues: string[] };
 const target = { minHeight: 44, minWidth: 44, cursor: "pointer", whiteSpace: "normal" } as const;
 
@@ -678,9 +679,9 @@ export function CostSection({ days, setDays, reload, report }: {
     <div role="status">{report === undefined ? "Считаем…" : !report ? "Расходы недоступны" : report.jobs.length ? "По тарифам API · UTC" : "Нет данных за период"}</div>
     {issues.repeated > 0 || issues.other.length > 0 ? <details className="qp-details"><summary>Подробности</summary>{issues.repeated > 0 && <p>По {issues.repeated} чатам расход неизвестен.</p>}{issues.other.map(issue => <p key={issue}>{issue}</p>)}</details> : null}
     {report?.jobs.map(job => <details key={job.root}>
-      <summary style={target}>${job.apiUsd.toFixed(4)} · {job.line}</summary>
+      <summary style={target}>${job.apiUsd.toFixed(4)} · {job.line} <SessionLink link={job.rootLink}/></summary>
       {job.branches.map(b => <div key={b.session} style={{ padding: "6px 12px" }}>
-        <strong>{b.parent ? `${b.parent} → ` : ""}{b.session}</strong>
+        <strong>{b.parentLink && <><SessionLink link={b.parentLink}/> → </>}<SessionLink link={b.link}/></strong>
         {Object.entries(b.models).map(([model, a]) => <div key={model} title={model}>{humanModelName(model)} · {a.unpriced ? "нет цены" : `$${a.apiUsd.toFixed(4)}`} · вызовов: {a.calls - a.subagentCalls}, у подагентов: {a.subagentCalls}</div>)}
       </div>)}
     </details>)}

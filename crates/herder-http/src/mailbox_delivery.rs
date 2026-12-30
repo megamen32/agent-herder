@@ -70,6 +70,23 @@ impl Owners {
         Ok(answer.structured_content.unwrap_or(Value::Null))
     }
 
+    /// Resolve a Telegram display reference with the same read authorization
+    /// as the owner's session list. Never register or open a session to name it.
+    pub(crate) async fn session_display(&self, reference: &str) -> Option<herder::session_link::SessionLink> {
+        let owners = self.all();
+        let i = unique(owners.iter().map(|o| o.server.knows_session(&o.instance, reference)))?;
+        let owner = &owners[i];
+        let request = crate::panel::listing::whole(
+            catalog::dispatch("session_list", json!({"instance_ref":owner.instance.instance_id})).ok()?,
+        );
+        let page = owner.server.panel_call(request).await?.structured_content?;
+        let row = page["sessions"].as_array()?.iter().find(|row| row["session_ref"] == reference)?;
+        let id = row.pointer("/address/native_session_id").and_then(Value::as_str).or_else(||row["id"].as_str())?;
+        let base = std::env::var("AGENT_HERDER_PUBLIC_URL").unwrap_or_else(|_| "https://agent.bezrabotnyi.com".into());
+        use herder::session_link::{SessionRoute, session_link};
+        session_link(&base, &owner.harness, id, SessionRoute::Reference(reference))
+    }
+
     /// What a reading tool says about one session.
     pub async fn read(
         self: Arc<Self>,

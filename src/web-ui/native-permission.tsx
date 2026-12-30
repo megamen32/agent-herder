@@ -1,3 +1,4 @@
+import { SessionLink, type SessionLinkData } from "./session-link.js";
 import * as React from 'react';
 import './native-permission.css';
 import type { HarnessPermissionState } from '../types/index.js';
@@ -132,7 +133,7 @@ function approveOnce(target:NativePermissionTarget,response:NativePermissionResp
   return approve(target,response);
 }
 
-export function NativePermissionStrip({session,onRefresh}:{session:{id:string;harness:string;hostId?:string;permissionDetails?:{id:string;toolName?:string;description:string;details?:string};meta?:Record<string,unknown>};onRefresh:()=>void}){
+export function NativePermissionStrip({session,onRefresh}:{session:{id:string;harness:string;hostId?:string;link?:SessionLinkData;permissionDetails?:{id:string;toolName?:string;description:string;details?:string};meta?:Record<string,unknown>};onRefresh:()=>void}){
   const [expanded,setExpanded]=React.useState(false);
   const [attempts,setAttempts]=React.useState<Record<string,{requestId:string;detailHash:string;result?:Approval}>>({});
   const [permissionState,setPermissionState]=React.useState<unknown>(null),[checking,setChecking]=React.useState(true),[readError,setReadError]=React.useState<string>();
@@ -212,7 +213,7 @@ export function NativePermissionStrip({session,onRefresh}:{session:{id:string;ha
     {expanded&&<div className="native-permission-details">
       <p role={actionability==='actionable'?'note':'status'}>{actionabilityText}</p>
       {detail&&<>{detail.detail.toolName&&<p>Инструмент: {detail.detail.toolName}</p>}{detail.detail.reason&&<pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{detail.detail.reason}</pre>}{detail.detail.command&&<pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{detail.detail.command}</pre>}{detail.detail.resources&&<pre aria-label="Точные ресурсы полностью" style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{JSON.stringify(detail.detail.resources,null,2)}</pre>}</>}
-      <p>{session.hostId} · {session.harness} · {session.id}<br/>Запрос: {requestId||'идентификатор недоступен'}{typeof session.meta?.activityObservedAt==='string'&&<><br/>Проверено: {session.meta.activityObservedAt}</>}</p>
+      <p>{session.hostId} · <SessionLink link={session.link}/><br/>Запрос: {requestId||'идентификатор недоступен'}{typeof session.meta?.activityObservedAt==='string'&&<><br/>Проверено: {session.meta.activityObservedAt}</>}</p>
       {result?.error&&<p role="status">{result.error}</p>}
     </div>}
   </div>;
