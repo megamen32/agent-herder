@@ -81,6 +81,8 @@ fn instance(owner:&scoped_profile::OpenedOwner)->InstanceRef {
 pub(in super::super) struct Discovery {
     pub(in super::super) sources:Vec<DiscoveredSource>,
     pub(in super::super) refused:Vec<&'static str>,
+    /// More candidates exist beyond the bounded registry snapshot.
+    pub(in super::super) truncated:bool,
 }
 
 /// One current bounded registration snapshot per owner, read in one
@@ -95,9 +97,9 @@ pub(super) fn discovered_sources(path:&Path,denied:&[PathBuf])->Result<Discovery
     let store=owner.authority.read_snapshot().map_err(|_|"scope_unavailable")?;
     let db=store.connection();
     db.execute_batch("BEGIN").map_err(|_|"scope_unavailable")?;
-    let (visible,_)=registered_visible(db,&owner.owner.principal,&instance(&owner),&owner.generation,harness,REGISTRY_LIMIT)?;
+    let (visible,truncated)=registered_visible(db,&owner.owner.principal,&instance(&owner),&owner.generation,harness,REGISTRY_LIMIT)?;
     corpus::schema_ready(db)?;
-    let mut found=Discovery::default();
+    let mut found=Discovery{truncated,..Discovery::default()};
     let mut seen=BTreeSet::new();
     let mut rejected=BTreeSet::new();
     let mut selected=Vec::new();

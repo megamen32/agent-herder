@@ -102,6 +102,14 @@ describe("доказательство завершения потока пои�
 });
 
 describe("покрытие поиска по смыслу", () => {
+  it("предупреждает о невидимых старых сессиях даже после завершения обхода", () => {
+    expect(ragCoverageRu({ seen: 2048, indexed: 2048, waiting: 0, refused: 0,
+      truncated_profiles: 1, complete: true, waiting_reasons: {}, refused_reasons: {} })).toEqual([
+      "Сессий видно: 2048, в индексе: 2048, ждут: 0, не взято: 0.",
+      "Охват неполный: достигнут предел просмотра сессий у профилей: 1. Более старые сессии не учтены.",
+    ]);
+  });
+
   it("называет сколько сессий видно, в индексе, ждут и не взято, с причинами", () => {
     expect(ragCoverageRu(null)).toEqual([]);
     expect(ragCoverageRu({ seen: 5, indexed: 2, waiting: 1, refused: 2, complete: false,

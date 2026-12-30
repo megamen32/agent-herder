@@ -20,8 +20,11 @@ pub struct Coverage {
     /// Sessions (or whole owner profiles) refused, by reason.
     pub refused: usize,
     pub refused_profiles: usize,
+    /// Owner profiles with additional, unexamined registry candidates.
+    /// Their session count is unknown, not a refused or indexed count.
+    pub truncated_profiles: usize,
     pub refused_reasons: BTreeMap<String, usize>,
-    /// The sweep has looked at every owner profile.
+    /// The sweep has finished processing the bounded observations.
     pub complete: bool,
 }
 
@@ -63,6 +66,9 @@ impl Coverage {
     pub(super) fn refuse_profile(&mut self, reason: &str) {
         self.refused_profiles += 1;
         add(&mut self.refused_reasons, &format!("owner profile: {reason}"));
+    }
+    pub(super) fn observe_registry_limit(&mut self, truncated: bool) {
+        self.truncated_profiles += usize::from(truncated);
     }
     pub(super) fn current(&mut self, partial: bool) {
         self.seen += 1;
@@ -109,6 +115,18 @@ mod tests {
             ("no text in the word index yet".into(), 2),
             ("owner profile: RAG scope not private".into(), 1),
         ]));
+    }
+    #[test]
+    fn finishing_a_bounded_sweep_does_not_count_unknown_sessions_as_indexed() {
+        let mut coverage = Coverage::default();
+        coverage.observe_registry_limit(true);
+        coverage.observe_registry_limit(false);
+        coverage.current(false);
+        coverage.complete = true;
+        assert_eq!((coverage.seen, coverage.indexed, coverage.refused), (1, 1, 0));
+        assert_eq!(coverage.truncated_profiles, 1);
+        assert!(coverage.complete); // work done, not proof of full corpus coverage
+        assert_eq!(serde_json::to_value(&coverage).unwrap()["truncated_profiles"], 1);
     }
     #[test]
     fn a_changed_revision_stays_waiting_after_an_old_batch_finishes() {

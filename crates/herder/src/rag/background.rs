@@ -233,10 +233,11 @@ async fn sweep(profiles: &[PathBuf], limit: &mut Limiter, stop: &Arc<AtomicBool>
                 let due=indexing::enabled(&row.source.harness) && indexing::should_prepare(&row,now).unwrap_or(true);
                 (row.source,due,row.partial)
             }).collect::<Vec<_>>();
-            Ok::<_,&'static str>((sources,found.refused))
+            Ok::<_,&'static str>((sources,found.refused,found.truncated))
         }).await.unwrap_or(Err("discovery stopped"));
         let sources = match discovered {
-            Ok((sources, refused)) => {
+            Ok((sources, refused, truncated)) => {
+                coverage.observe_registry_limit(truncated);
                 refused.into_iter().for_each(|reason| coverage.refuse(reason));
                 sources.iter().for_each(|(_, due, partial)| if *due { coverage.due(*partial) } else { coverage.current(*partial) });
                 sources.into_iter().filter_map(|(source, due, _)| due.then_some(source)).collect::<Vec<_>>()
