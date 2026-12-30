@@ -16,3 +16,13 @@
 .limit-bar-mark { position: absolute; top: -4px; bottom: -4px; width: 2px; margin-left: -1px; border-radius: 1px; background: var(--text); }
 .limit-bar-caption { justify-self: start; white-space: nowrap; font-size: var(--text-xs); color: var(--text-2); }
 .limit-bar-reset { font-size: var(--text-xs); color: var(--muted); }
+
+/* «Вход в Claude» card */
+.claude-signin { display: grid; gap: 12px; }
+.claude-signin-code { display: grid; gap: 10px; margin-top: 6px; }
+.claude-signin-code input { width: 100%; box-sizing: border-box; }
+.claude-signin-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.claude-signin .btn { min-height: 44px; }
+.claude-signin .row-top { flex-wrap: wrap; }
+.claude-signin .row-top > .state { white-space: normal; }
+.claude-signin-code > .btn { justify-self: start; }

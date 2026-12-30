@@ -26,6 +26,8 @@ fn a_call_goes_to_the_machine_that_owns_what_it_names() {
         ("sessions", json!({"action":"list"}), Plan::Join("sessions")),
         ("discover_nodes", json!({}), Plan::Join("nodes")),
         ("discover_instances", json!({}), Plan::Join("instances")),
+        ("discover_instances", json!({"kind":"nodes"}), Plan::Join("nodes")),
+        ("session_messages", json!({"session_ref":"s-c","last_assistant":true}), Plan::Forward(1, "session_messages")),
         ("session_list", json!({"node_ref":"here"}), Plan::Local),
         ("session_list", json!({"node_ref":"c"}), Plan::Only("sessions", 1)),
         ("session_list", json!({"node_ref":"nowhere"}), Plan::Local),
