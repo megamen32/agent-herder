@@ -61,6 +61,7 @@ mod account_limit;
 #[cfg(test)] mod account_limit_tests;
 mod authority_create;
 mod authority_handoff;
+#[cfg(test)] mod repeatable_claim_tests;
 mod turn_failed;
 #[cfg(test)] mod turn_failed_handoff_tests;
 mod authority_scope;
