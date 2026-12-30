@@ -326,6 +326,32 @@ mod tests {
     }
 
     #[test]
+    fn worker_start_401_pauses_the_instance_until_an_authenticated_answer_or_timeout() {
+        let auth = r#"Error: {"kind":"auth","message":"sign-in refused: 401"}"#;
+        let mut run = json!({"dispatch": {
+            "refused": {"instance":"fixture","model":"p/a","last_error":auth,
+                        "failed_at":200,"hand_out_item":["t","first"]},
+            "other_failure": {"instance":"fixture","model":"p/b","dispatched_at":240,
+                              "failed_at":250,"last_error":"quota"},
+            "old_answer": {"instance":"fixture","model":"p/b","dispatched_at":100}
+        }, "journal": {
+            "old_answer":{"ok":true,"value":"done"},
+            "other_failure":{"ok":false,"error":"quota"}
+        }});
+        let paused = |run, now| Slots { refused: refused(std::iter::once(run), now), ..Slots::default() };
+        let alternate = Place { instance: "alternate".into(), model: Some("p/a".into()), members: vec![] };
+        let mut route = places(&["p/a", "p/b"]);
+        route.push(alternate.clone());
+        assert_eq!(paused(&run, 300).fitting(route.clone()), Some(vec![alternate]));
+        assert_eq!(paused(&run, 300).fitting(places(&["p/b"])), None);
+        assert_eq!(paused(&run, 200 + REFUSED_MS).fitting(route.clone()), Some(route.clone()));
+
+        run["dispatch"]["recovered"] = json!({"instance":"fixture","model":"p/b","dispatched_at":260});
+        run["journal"]["recovered"] = json!({"ok":true,"value":"done"});
+        assert_eq!(paused(&run, 300).fitting(route.clone()), Some(route));
+    }
+
+    #[test]
     fn an_answered_ask_is_told_from_one_still_at_work() {
         let ok = json!({"ok": true, "value": {"outcome": "done"}});
         let failed = json!({"ok": false, "error": "quota"});
