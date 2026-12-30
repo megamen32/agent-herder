@@ -38,3 +38,25 @@ it("the shared page rows keep a real zero distinct from invalid and missing esti
   expect(renderToStaticMarkup(<LimitTokensLeft sub={{ ...sub, left: undefined }} scale={1} />)).toContain("Нет оценки");
   expect(renderToStaticMarkup(<LimitTokensLeft sub={{ ...sub, known: false }} scale={1} />)).toBe("");
 });
+
+it("the page model section compares remaining tokens, leaving rate prose inside closed details", () => {
+  const subscriptions: Subscription[] = [
+    { id: "first", accountId: "fixture:first", title: "Первый", known: true, windows: [], left: [{ model: "gpt-6.2-sol", tokens: 80e6 }, { model: "gpt-6.3-astra", tokens: 40e6 }] },
+    { id: "second", accountId: "fixture:second", title: "Второй", known: true, windows: [], left: [{ model: "claude-opus-5-6", tokens: 20e6 }] },
+    { id: "third", accountId: "fixture:third", title: "Третий", known: true, windows: [] },
+  ];
+  const html = renderToStaticMarkup(<ModelLimitSection subscriptions={subscriptions} accounts={[{ ...account, accountId: "fixture:first", title: "Первый" }]} />).replace(/<!-- -->/g, "");
+  const visible = html.replace(/<details\b[^>]*>[\s\S]*?<\/details>/g, "");
+  expect(visible.match(/class="limit-left-fill" style="width:[^"]+"/g)).toEqual([100,50,25].map(width => `class="limit-left-fill" style="width:${width}%"`));
+  expect(visible).toContain("Нет оценки"); expect(visible).not.toContain("1 % недели"); expect(visible).not.toContain("За те же токены");
+  expect(html).toContain("1 % недели = 74 млн токенов"); expect(html).toContain("Подробности");
+  expect(html.match(/>Первый</g)).toHaveLength(1);
+});
+
+it("a positive subtoken estimate never masquerades as exhausted", () => {
+  const sub: Subscription = { id: "fraction", title: "Первый", known: true, windows: [], left: [{ model: "gpt-6.2-sol", tokens: 0.4 }, { model: "gpt-6.3-astra", tokens: 0 }] };
+  expect(leftScale([sub])).toBe(0.4);
+  const html = renderToStaticMarkup(<LimitTokensLeft sub={sub} scale={leftScale([sub])} />).replace(/<!-- -->/g, "");
+  expect(html).toContain("&lt; 1 токена"); expect(html).toContain("width:100%"); expect(html).toContain("0 токенов");
+  expect(html).toContain('aria-label="GPT-6.2 Sol: примерно &lt; 1');
+});
