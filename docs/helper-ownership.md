@@ -97,6 +97,15 @@ helper-capable releases change the program without reenabling a helper that
 was switched off. Rollback to a release before helpers leaves their last
 installed version and state intact.
 
+For a cabinet deployed by a separate rollout mechanism, do not switch its
+binary with `install.sh`. Verify and extract the matching Linux release
+under a durable `releases/<version>` directory, then run its
+`install.sh --helpers-from <release-directory>` in the cabinet user's
+session. This uses the same registration step, without moving the cabinet's
+current or previous links. Repeat with the previous helper-capable release
+to undo a helper payload update. `--enable-helper <id>` still requires
+configuration and an explicit cutover; registration alone starts nothing.
+
 The machines page shows only the **local** installer-managed units of the
 cabinet serving it. To transfer a legacy helper, compare settings, record
 the before state, arrange the cutover of the old schedule, and enable the
