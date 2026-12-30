@@ -111,17 +111,24 @@ where
                         now: &now,
                         retain_until: &retain,
                     };
-                    if decide::should_attempt_named_create(recover_only)
-                        && let crate::application::target::CreateResult::Created(session) = authority.create_bound_root(
-                            &identity,
-                            &grants,
-                            creator.as_ref(),
-                            issuer.as_ref(),
-                            generations.as_ref(),
-                            &request.into_payload_request(),
-                            &options,
-                        )?
-                    {
+                    use crate::application::target::CreateResult;
+                    let created = decide::should_attempt_named_create(recover_only).then(|| authority.create_bound_root(
+                        &identity,
+                        &grants,
+                        creator.as_ref(),
+                        issuer.as_ref(),
+                        generations.as_ref(),
+                        &request.into_payload_request(),
+                        &options,
+                    )).transpose()?;
+                    // A refusal before the durable intent leaves no record to recover it from.
+                    if let Some(CreateResult::DefinitelyNotSent { reason }) = &created {
+                        return Ok(super::super::create_recovery::RecoveredCreate::DefinitelyNotSent {
+                            task_id: String::new(),
+                            diagnostic: Some(json!({"reason": reason}).to_string()),
+                        });
+                    }
+                    if let Some(CreateResult::Created(session)) = created {
                         // Who asked: a workflow or the owner in the web panel. Attribution only.
                         let _ = authority.record_attribution(
                             &session.0,
