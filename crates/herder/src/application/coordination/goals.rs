@@ -2,7 +2,7 @@
 //! is left. Goals live in the topic file next to the letters but are read
 //! separately.
 
-use super::channel::{Channel, Goal, GoalState, Task, TodoState, gains, plan_hint, standing};
+use super::channel::{Channel, Goal, GoalState, Standing, Task, TodoState, gains, plan_hint, standing};
 #[cfg(unix)]
 use super::harness_lists::lists_json;
 use super::harness_lists::lists_text;
@@ -177,7 +177,16 @@ fn task_json(channel: &Channel, topic: &str, task: &Task, now_ms: i64) -> Value 
     let mut value = serde_json::to_value(task).expect("task serializes");
     value["topic"] = json!(topic);
     value["left"] = json!(left(&task.goal));
-    value["standing"] = json!(standing(channel, task, now_ms));
+    let standing = standing(channel, task, now_ms);
+    value["standing"] = json!(standing);
+    let pull_wait = match standing {
+        Standing::Pull => super::channel::pull_wait::current(task),
+        Standing::Later => super::channel::pull_wait::draft_check(task, now_ms),
+        _ => None,
+    };
+    if let Some(wait) = pull_wait {
+        value["pullWait"] = json!(wait);
+    }
     super::goal_tree::annotate(channel, task, now_ms, &mut value);
     value
 }
@@ -231,11 +240,20 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
         }
         return TaskLine { goal, assignee: Some(String::new()), without_gpt, ..line };
     }
-    let change = hand_out::change(task, answer, now_ms);
+    let pull_wait = (answer.outcome == hand_out::Ended::Done)
+        .then(|| super::channel::pull_wait::delivery(&answer.result)).flatten();
+    let mut change = hand_out::change(task, answer, now_ms);
+    if pull_wait.is_some() {
+        // PR delivery is a worker result, not live acceptance. Do not retain
+        // a slot or the temporary draft CI timer from an older hand-out.
+        change.state = GoalState::Open;
+        change.assignee = Some(String::new());
+        change.due = Some(String::new());
+    }
     let trial = task.trial.as_ref().map(|trial| lessons::end(trial, hand_out::tried(answer, &change), answer.again, now_ms));
     let goal = GoalLine { state: Some(change.state), note: Some(change.note), ..line.goal };
     let due = change.due.or(line.due);
-    TaskLine { size: change.size, assignee: change.assignee, due, trial, tries: change.tries, without_gpt, goal, ..line }
+    TaskLine { size: change.size, assignee: change.assignee, due, trial, tries: change.tries, without_gpt, pull_wait, goal, ..line }
 }
 
 /// Shared items: what waits for the owner, then what nobody works on, then the
@@ -419,6 +437,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     follow: args.follow,
                     trial: None, tries: None,
                     without_gpt: None,
+                    pull_wait: None,
                     goal: line,
                 };
                 let clock = Clock {

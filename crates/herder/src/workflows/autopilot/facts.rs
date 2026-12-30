@@ -22,7 +22,7 @@ pub struct Named {
 }
 
 /// Pure: `https://github.com/<owner>/<repo>/pull/<number>` without what follows the number.
-fn pull_url(word: &str) -> Option<String> {
+pub(crate) fn pull_url(word: &str) -> Option<String> {
     let start = word.find("https://github.com/")?;
     let mut parts = word[start + "https://github.com/".len()..].split('/');
     let (owner, repo, kind, number) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
@@ -104,7 +104,7 @@ fn pull_fact(url: &str, answer: &Value) -> Value {
         "mergeable": answer["mergeable"],
         "conflict": if answer["mergeable"] == "CONFLICTING" || answer["mergeStateStatus"] == "DIRTY" { json!(true) }
             else if answer["mergeable"] == "MERGEABLE" { json!(false) } else { Value::Null },
-        "base": answer["baseRefName"], "checks": {"passed": passed, "failed": failed, "pending": pending},
+        "base": answer["baseRefName"], "mergeState": answer["mergeStateStatus"], "mergeCommit": answer["mergeCommit"]["oid"], "checks": {"passed": passed, "failed": failed, "pending": pending},
     })
 }
 

@@ -23,7 +23,7 @@ fn day_after(now_ms: i64, days: i64) -> String {
 
 /// The owner put it off and its day has come.
 pub(super) fn come(task: &Task, now_ms: i64) -> bool {
-    task.remind && task.goal.state == GoalState::Open && !waits_for_time(task, now_ms)
+    task.remind && task.goal.state == GoalState::Open && super::pull_wait::current(task).is_none() && !waits_for_time(task, now_ms)
 }
 
 /// The line with a day when it puts work off without one that is still ahead.

@@ -309,7 +309,7 @@ test("a finished PR awaiting merge is not stuck; deferral names its author, not 
   assert.equal(seen.queue[0].pr, pr);
   for (const [by, label] of [["owner", "владелец"], ["herder", "пастух"], ["planner", "агент planner"]]) {
     const off = task("off", { standing: "later", due: "2027-01-06", deferredBy: by, assignee: "worker" });
-    assert.equal(tree.statusOf(off), `отложено до 06.01 · отложил ${label}`);
+    assert.equal(tree.statusOf(off), `отложено до 06.01.2027 · отложил ${label}`);
   }
 });
 

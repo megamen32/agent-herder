@@ -120,9 +120,11 @@ Do not write code or open PRs. You may call goal_set on this branch and its desc
                 continue
             }
             Standing::Closed => "Closed",
+            Standing::Pull => "Waiting for PR",
             _ if t.until.is_some() => "Put off",
             Standing::Later => "Put off",
-            Standing::Waits | Standing::After => "Stuck",
+            Standing::Waits => "Stuck",
+            Standing::After => "Waiting for prerequisite items",
             _ => "Open",
         };
         let until = t.until.as_deref().map_or(String::new(), |until| format!(" until: {until}"));

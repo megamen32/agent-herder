@@ -46,7 +46,8 @@ button:disabled{cursor:default;opacity:.4}.picked,.picked:disabled{background:va
 .mark.k-think{border-color:var(--wait);background:var(--wait)}.mark.k-think::after{content:"…"}
 .mark.k-stuck{background:var(--bad);border-color:var(--bad);border-radius:3px}.mark.k-stuck::after{content:"!"}
 .mark.k-ask{background:var(--hot);border-color:var(--hot)}.mark.k-ask::after{content:"?"}
-.mark.k-later{border-style:dashed}
+.mark.k-later{border-style:dashed}.mark.k-pull{border-color:var(--wait)}.k-pull{--k:var(--wait)}
+.leaf:has(.wait-label){flex-wrap:wrap}.leaf .wait-label{flex-basis:100%;padding-left:24px;font-size:13px}
 @keyframes beat{50%{box-shadow:0 0 0 4px color-mix(in srgb,var(--ok) 25%,transparent)}}
 .gauge{margin-top:8px;font-size:13px;color:var(--dim)}.gauge .what{font-size:13px}
 .bar{position:relative;height:6px;margin:9px 6px 5px 0;border-radius:3px;background:var(--line)}.bar i{position:absolute;inset:0 auto 0 0;border-radius:3px;background:var(--ok)}
@@ -161,6 +162,7 @@ function view(tasks, waiting, running, failed, now, project) {
     if (project && t.topic !== project) continue;
     if (t.standing === "closed") continue;
     if (t.answered?.text && now - Date.parse(t.at) < 864e5) out.answered.push({ ...row(t), question: t.answered.text, options: arr(t.answered.options), answer: t.answered.answer, known: true });
+    if (t.pullWait && !t.needsOwner) { out.queue.push({ ...row(t), why: statusOf(t), pr: t.pullWait.url }); continue; }
     if (t.state === "blocked" && t.blockedHandler) {
       const item = { ...row(t), note: "", plain: true };
       if (t.blockedHandler.kind === "owner" && t.question?.text) out.asks.push({ ...item, question: t.question.text, options: arr(t.question.options) });
@@ -170,7 +172,7 @@ function view(tasks, waiting, running, failed, now, project) {
     /* Ветки плана показаны в «Плане»; вопрос ветки остаётся в «Ждёт вашего решения», работа планировщика — в «Сейчас в работе». */
     if ((t.level || t.need || ["branch", "decide"].includes(t.standing)) && !t.question?.text && !(held && asks.has(t.topic + "/" + t.id))) continue;
     if (!dealt && t.state !== "blocked") {
-      const who = t.assignee, why = !who ? "исполнителя нет" : t.standing === "later" ? "отложил " + who : t.state === "active" ? "делает " + who : "предложено " + who;
+      const who = t.assignee, why = t.standing === "later" ? (t.deferredBy ? later(t) : who ? "отложил " + who : later(t)) : !who ? "исполнителя нет" : t.state === "active" ? "делает " + who : "предложено " + who;
       if (t.state === "active" || t.state === "open") out.rest.push({ ...row(t), why });
     } else if (held && !t.needsOwner) {
       const ask = asks.get(t.topic + "/" + t.id);
@@ -183,7 +185,7 @@ function view(tasks, waiting, running, failed, now, project) {
     else if (t.state === "blocked") out.stuck.push({ ...row(t), why: "вернулось без результата" });
     else if (t.state === "open") {
       const before = arr(t.after).filter(id => open.has(t.topic + "/" + id));
-      const why = t.standing === "later" ? "отложено" : before.length ? "после: " + before.join(", ")
+      const why = t.standing === "later" ? later(t) : before.length ? "после: " + before.join(", ")
         : reasonOf(t.notStarted) || (t.size ? "следующее свободное место" : "ждёт " + (t.assignee || "исполнителя"));
       out.queue.push({ ...row(t), why });
     }
@@ -198,8 +200,12 @@ const keyed = tasks => new Map(arr(tasks).map(t => [keyOf(t.topic, t.id), t]));
 const titleOf = t => t ? String(t.title || "").trim() || firstLine(t.text) : "";
 const dateOf = due => { const m = /^(\d{4})-(\d\d)-(\d\d)/.exec(String(due || "")); return m ? m[3] + "." + m[2] + "." + m[1] : ""; };
 const NEED = { owner: "ждёт вас", decide: "решается следующий шаг", moving: "движется", closed: "цель достигнута" };
-const later = t => dateOf(t.due) ? "отложено до " + dateOf(t.due) : "отложено";
+const deferred = t => !t.deferredBy ? "" : " · отложил " + ({ owner: "владелец", herder: "пастух" }[t.deferredBy] || "агент " + t.deferredBy);
+const later = t => (dateOf(t.due) ? "отложено до " + dateOf(t.due) : "отложено") + deferred(t);
+const PULL_STATUS = { unknown: "ждёт сведений о PR", checks: "ждёт проверок PR", review: "ждёт готовности PR к слиянию", merge: "ждёт слияния PR", rollout: "ждёт выкладки PR" };
+const isPull = status => Object.values(PULL_STATUS).includes(status);
 function statusOf(t) {
+  if (t.pullWait && !t.needsOwner) return (PULL_STATUS[t.pullWait.stage] || PULL_STATUS.unknown) + deferred(t);
   if (t.blockedHandler) return t.blockedHandler.kind === "owner" ? "ждёт вас" : "застряло";
   if (t.need === "later") return later(t);
   if (t.need) return t.state === "cancelled" ? "остановлено" : NEED[t.need] || NEED.moving;
@@ -211,7 +217,7 @@ function statusOf(t) {
 }
 /* Сначала ждёт владельца, потом застрявшее, потом то, что движется, потом отложенное. */
 const RANK = { "ждёт вас": 0, "решается следующий шаг": 1, "застряло": 1, "движется": 2, "в работе": 2, "в очереди": 2 };
-const rankOf = status => status in RANK ? RANK[status] : status.startsWith("отложено") ? 3 : 4;
+const rankOf = status => status in RANK ? RANK[status] : status.startsWith("отложено") || isPull(status.split(" · ")[0]) ? 3 : 4;
 function measureText(m) {
   if (!m || !["what", "start", "now", "target"].some(k => m[k])) return "";
   const part = k => String(m[k] || "").trim() || "?";
@@ -238,8 +244,8 @@ function gauge(m) {
   return { what: String(m.what || "").trim(), start: brief(m.start), now: brief(m.now), target: brief(m.target), at };
 }
 const KIND = { "ждёт вас": "ask", "застряло": "stuck", "решается следующий шаг": "think", "движется": "active", "в работе": "active", "готово": "done", "цель достигнута": "done" };
-const kindOf = status => KIND[status] || (status.startsWith("отложено") || status === "остановлено" ? "later" : "open");
-const WORDS = { ask: "ждёт вас", stuck: "застряло", active: "в работе", open: "в очереди", later: "отложено", done: "готово" };
+const kindOf = status => KIND[status] || (isPull(status.split(" · ")[0]) ? "pull" : status.startsWith("отложено") || status === "остановлено" ? "later" : "open");
+const WORDS = { ask: "ждёт вас", stuck: "застряло", active: "в работе", open: "в очереди", later: "отложено", pull: "ждёт PR", done: "готово" };
 /* Дела под веткой на любой глубине; сами направления не дела. */
 const itemsOf = n => n.kids.flatMap(k => [...(k.limb ? [] : [k]), ...itemsOf(k)]);
 const doneOf = n => n.done + n.kids.reduce((sum, k) => sum + doneOf(k), 0);
@@ -279,7 +285,7 @@ function plan(tasks, project) {
     const key = keyOf(t.topic, t.id), status = statusOf(t);
     const kids = (under.get(key) || []).map(node).sort((a, b) => a.rank - b.rank);
     return { key, id: t.id, topic: t.topic, title: titleOf(t), status, rank: rankOf(status), branch: !!(t.level || t.need || kids.length),
-      limb: !!(t.level || t.need), kind: kindOf(status), gauge: gauge(t.measure), done: Number(t.children?.done) || 0, measure: measureText(t.measure), counts: countsText(t.children), note: t.blockedHandler ? blockedText(t) : firstLine(t.note), kids };
+      limb: !!(t.level || t.need), kind: kindOf(status), gauge: gauge(t.measure), done: Number(t.children?.done) || 0, measure: measureText(t.measure), counts: countsText(t.children), note: t.blockedHandler ? blockedText(t) : firstLine(t.note), pr: t.pullWait?.url, kids };
   };
   const roots = shown.filter(t => (t.level || t.need || under.has(keyOf(t.topic, t.id))) && !parentOf(t)).map(node).sort((a, b) => a.rank - b.rank);
   return roots.length ? roots : null;
@@ -295,7 +301,9 @@ function settle(v, picks) {
 function headline(v) {
   const parts = v.asks.length ? [plural(v.asks.length, "решение", "решения", "решений") + " за вами"] : [];
   parts.push(plural(v.work.length, "дело", "дела", "дел") + " в работе");
-  if (v.queue.length) parts.push(v.queue.length + " в очереди");
+  const pulls = v.queue.filter(r => r.pr).length, queue = v.queue.length - pulls;
+  if (queue) parts.push(queue + " в очереди");
+  if (pulls) parts.push(plural(pulls, "ждёт PR", "ждут PR", "ждут PR"));
   if (v.stuck.length) parts.push(plural(v.stuck.length, "застряло", "застряли", "застряли"));
   return parts.join(", ");
 }
@@ -496,6 +504,8 @@ const knot = (n, cls, onOpen = () => {}) => {
   const box = el("div", "knot k-" + n.kind + cls), face = el("button", "face"), more = el("div", "more"), { did, rest } = dotsOf(n);
   face.append(mark(n.kind), el("b", "", n.title), el("span", "sr", n.status));
   box.append(face);
+  if (["later", "pull"].includes(n.kind)) box.append(el("small", "dim", n.status));
+  if (n.pr) more.append(link(n.pr));
   if (n.gauge) box.append(gaugeOf(n.gauge));
   if (cls !== " goal" && did + rest.length) {
     const dots = el("div", "dots"); dots.setAttribute("aria-hidden", "true");
@@ -513,7 +523,8 @@ const twigs = (key, kids) => {
   const ul = el("ul", "twigs"), rest = [];
   kids.forEach((k, i) => {
     const li = el("li"), face = el("button", "leaf"), note = el("p", "what", k.status + (k.note ? ". " + k.note : ""));
-    face.append(mark(k.kind), el("span", "", k.title), el("span", ["ask", "stuck"].includes(k.kind) ? "warn" : "sr", k.status));
+    face.append(mark(k.kind), el("span", "", k.title), el("span", ["ask", "stuck"].includes(k.kind) ? "warn" : ["later", "pull"].includes(k.kind) ? "wait-label dim" : "sr", k.status));
+    if (k.pr) note.append(" · ", link(k.pr));
     toggles(face, k.key, open => { note.hidden = !open; });
     li.append(face, note); if (k.kids.length) li.append(twigs(k.key, k.kids));
     if (i >= SHOWN && kids.length > SHOWN + 1) rest.push(li);
@@ -588,9 +599,10 @@ function draw() {
     }
     return li;
   }, "Агенты доводят эти дела сами, от вас ничего не нужно.");
-  section(box, "Застряло", v.stuck, r => { const li = line(r, r.topic + " · " + r.age); li.append(el("p", r.plain ? "dim" : "warn", r.why)); if (r.note) li.append(el("p", "what", r.note)); return li; });
-  const waiting = r => { const li = line(r, r.topic); li.append(el("p", "dim", r.why)); return li; };
-  folded(box, "В очереди", v.queue, waiting);
+  section(box, "Застряло", v.stuck, r => { const li = line(r, r.topic + " · " + r.age); li.append(el("p", r.plain ? "dim" : "warn", r.why)); if (r.note) li.append(el("p", "what", r.note)); return li; }, "Агенты разбирают эти дела сами. Ваше решение нужно только там, где есть вопрос.");
+  const waiting = r => { const li = line(r, r.topic); li.append(el("p", "dim", r.why)); if (r.pr) li.append(link(r.pr)); return li; };
+  section(box, "Ждут PR", v.queue.filter(r => r.pr), waiting);
+  folded(box, "В очереди", v.queue.filter(r => !r.pr), waiting);
   folded(box, "Агенты ведут сами", v.rest, waiting);
   section(box, "Другие рабочие процессы", v.others, r => line(r, "идёт " + r.age));
   section(box, "Сбои за сутки", v.failed, r => { const li = line(r, r.age + " назад"); if (r.error) li.append(el("p", "what", r.error)); return li; });
