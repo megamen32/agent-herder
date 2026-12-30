@@ -37,5 +37,5 @@ jobs:
           echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
       - name: Decision tables
         run: cargo test --locked --bin shared-rollout
-      - name: Ship a broken Compose release, kill the caller, and verify rollback
-        run: cargo test --locked --test compose_drill -- --ignored --nocapture
+      - name: Drill rollback after a broken release, interrupted Compose recreate, and systemd StartLimit
+        run: cargo test --locked --test compose_drill --test folder_drill -- --ignored --nocapture

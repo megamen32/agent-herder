@@ -3,7 +3,7 @@ use crate::{
     io::{self, Result},
     model::{self, Carrier, Snapshot},
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -67,7 +67,7 @@ impl Target<'_> {
         };
         match self.carrier {
             Carrier::Compose { file, service, .. } => {
-                compose::switch(self.run, file, service, saved, restoring)
+                compose::switch(self.run, file, service, saved, self.id, restoring)
             }
             Carrier::K3s {
                 deployment,
@@ -78,8 +78,15 @@ impl Target<'_> {
                 // if the old image is already present) invalidates an in-flight
                 // candidate request whose client lost its acknowledgement.
                 let attempts = if restoring { 3 } else { 1 };
-                for _ in 0..attempts {
-                    let observed = self.kube_image(deployment, container, READ)?;
+                for attempt in 0..attempts {
+                    if attempt > 0 {
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                    let observed = match self.kube_image(deployment, container, READ) {
+                        Ok(observed) => observed,
+                        Err(_) if attempt + 1 < attempts => continue,
+                        Err(reason) => return Err(reason),
+                    };
                     if observed.uid != saved.scope || !model::owns_slot(&observed.image, saved) {
                         return Err("deployment changed outside this rollout");
                     }
@@ -119,7 +126,17 @@ impl Target<'_> {
                     _ => return Err("cannot safely reuse staged release link"),
                 }
                 fs::rename(&scratch, current).map_err(|_| "cannot switch release link")?;
-                io::effect(&systemctl("restart", unit), SWITCH)
+                let synced = fs::File::open(parent)
+                    .and_then(|dir| dir.sync_all())
+                    .map_err(|_| "cannot make release link durable");
+                if restoring {
+                    // StartLimit applies to manual restarts too. Attempt the old
+                    // release even if clearing the counters or fsync failed.
+                    let _ = io::effect(&systemctl("reset-failed", unit), READ);
+                } else {
+                    synced?;
+                }
+                io::effect(&systemctl("restart", unit), SWITCH).and(synced)
             }
         }
     }
@@ -170,8 +187,7 @@ impl Target<'_> {
         };
         let mut cmd = Command::new("kubectl");
         cmd.arg("--kubeconfig").arg(kubeconfig).args([
-            "--context",
-            context,
+            &format!("--context={context}"),
             "--namespace",
             namespace,
             "--request-timeout=6s",

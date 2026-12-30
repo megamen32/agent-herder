@@ -2,6 +2,7 @@ use crate::{
     io::{self, Result},
     model::{self, Snapshot},
 };
+use serde::Deserialize;
 use serde_json::Value;
 use std::{
     path::Path,
@@ -45,7 +46,9 @@ pub fn prepare(file: &Path, run: &Path) -> Result<()> {
     io::write(&run.join("compose.json"), &value)
 }
 
-fn model(value: &Value, service: &str, image: &str) -> Result<(String, Value)> {
+const ROLLOUT_LABEL: &str = "io.agent-herder.shared-rollout";
+
+fn model(value: &Value, service: &str, image: &str, rollout: &str) -> Result<(String, Value)> {
     let project = value["name"]
         .as_str()
         .filter(|s| model::name(s))
@@ -58,16 +61,33 @@ fn model(value: &Value, service: &str, image: &str) -> Result<(String, Value)> {
         .ok_or("missing Compose service")?;
     target.remove("build");
     target.insert("image".into(), Value::String(image.into()));
+    target
+        .entry("labels")
+        .or_insert_with(|| Value::Object(Default::default()))
+        .as_object_mut()
+        .ok_or("invalid Compose service labels")?
+        .insert(ROLLOUT_LABEL.into(), Value::String(rollout.into()));
     Ok((project.into(), value))
 }
 
-fn container(
+#[derive(Debug, Deserialize)]
+struct Container {
+    id: String,
+    name: String,
+    image: String,
+    state: String,
+    number: String,
+    replace: String,
+    rollout: String,
+}
+
+fn containers(
     run: &Path,
     home: &Path,
     project: &str,
     service: &str,
     ttl: Duration,
-) -> Result<Option<(String, bool)>> {
+) -> Result<Vec<Container>> {
     let deadline = Instant::now() + ttl;
     let ps = io::text(
         compose(home, &run.join("compose.json"), Some(project))
@@ -75,42 +95,89 @@ fn container(
         ttl,
     )?;
     let ids: Vec<_> = ps.split_whitespace().collect();
-    let id = match ids.as_slice() {
-        [] => return Ok(None),
-        [id] => id,
-        _ => return Err("Compose carrier needs exactly one replica"),
-    };
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    if ids.len() > 2 {
+        return Err("Compose carrier needs exactly one replica");
+    }
+    // Read only identity/Compose labels, never the container environment.
+    let format = concat!(
+        r#"{"id":{{json .Id}},"name":{{json .Name}},"image":{{json .Image}},"state":{{json .State.Status}},"#,
+        r#""number":{{json (index .Config.Labels "com.docker.compose.container-number")}},"#,
+        r#""replace":{{json (index .Config.Labels "com.docker.compose.replace")}},"#,
+        r#""rollout":{{json (index .Config.Labels "io.agent-herder.shared-rollout")}}}"#,
+    );
     let info = io::text(
-        docker().args([
-            "inspect",
-            "--type",
-            "container",
-            "--format",
-            "{{.Image}} {{.State.Status}}",
-            id,
-        ]),
+        docker()
+            .args(["inspect", "--type", "container", "--format", format])
+            .args(&ids),
         deadline.saturating_duration_since(Instant::now()),
     )?;
-    let (image, state) = info
-        .trim()
-        .split_once(' ')
-        .ok_or("invalid container identity")?;
-    if !model::image_id(image) {
-        return Err("invalid container image ID");
+    let observed: Vec<Container> = info
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|_| "invalid container identity")?;
+    if observed.len() != ids.len() || observed.iter().any(|c| !model::image_id(&c.image)) {
+        return Err("invalid container identity");
     }
-    Ok(Some((image.into(), state == "running")))
+    Ok(observed)
+}
+
+// Compose v2 creates "<predecessor ID prefix>_<final name>" before stopping the
+// predecessor. Only discard a never-started replacement from this run of the
+// same replica. An additional real or unrelated container is not ours to change.
+fn replacement_of(old: &Container, temp: &Container, service: &str, id: &str) -> bool {
+    let Some((prefix, final_name)) = temp.name.strip_prefix('/').and_then(|s| s.split_once('_'))
+    else {
+        return false;
+    };
+    let old_name = old.name.strip_prefix('/');
+    // A previous interruption may have left the survivor under its temp name.
+    let old_temp_name = (old.rollout == id)
+        .then(|| old_name.and_then(|s| s.get(12..)?.strip_prefix('_')))
+        .flatten();
+    old.id.get(..12) == Some(prefix)
+        && (old_name == Some(final_name) || old_temp_name == Some(final_name))
+        && temp.state == "created"
+        && temp.rollout == id
+        && temp.number == old.number
+        && temp.number.parse::<u32>().is_ok_and(|n| n > 0)
+        && (temp.replace == final_name || temp.replace == format!("{service}-{}", temp.number))
+}
+
+fn extra_to_remove<'a>(
+    observed: &'a [Container],
+    saved: &Snapshot,
+    service: &str,
+    id: &str,
+    restoring: bool,
+) -> Result<Option<&'a str>> {
+    if observed.iter().any(|c| !model::owns_slot(&c.image, saved)) {
+        return Err("Compose service changed outside this rollout");
+    }
+    match observed {
+        [] | [_] => Ok(None),
+        [a, b] if restoring && replacement_of(a, b, service, id) => Ok(Some(&b.id)),
+        [a, b] if restoring && replacement_of(b, a, service, id) => Ok(Some(&a.id)),
+        _ => Err("Compose carrier needs exactly one replica; no matching interrupted recreate"),
+    }
 }
 
 pub fn snapshot(run: &Path, file: &Path, service: &str, image: &str, id: &str) -> Result<Snapshot> {
     let config: Value = io::read(&run.join("compose.json"))?;
-    let (project, candidate) = model(&config, service, image)?;
+    let (project, candidate) = model(&config, service, image, id)?;
     let home = file.parent().ok_or("invalid Compose file path")?;
-    let (old, running) =
-        container(run, home, &project, service, READ)?.ok_or("no Compose predecessor")?;
-    if !running {
+    let observed = containers(run, home, &project, service, READ)?;
+    let [old] = observed.as_slice() else {
+        return Err("Compose carrier needs exactly one predecessor");
+    };
+    if old.state != "running" {
         return Err("Compose predecessor is not running");
     }
-    let (_, previous) = model(&config, service, &old)?;
+    let old = &old.image;
+    let (_, previous) = model(&config, service, old, id)?;
     for (phase, reference, manifest) in [
         ("previous", old.as_str(), &previous),
         ("candidate", image, &candidate),
@@ -121,7 +188,7 @@ pub fn snapshot(run: &Path, file: &Path, service: &str, image: &str, id: &str) -
         io::write(&run.join(format!("{phase}.json")), manifest)?;
     }
     Ok(Snapshot {
-        previous: old,
+        previous: old.clone(),
         candidate: image.into(),
         scope: project,
     })
@@ -132,13 +199,15 @@ pub fn switch(
     file: &Path,
     service: &str,
     saved: &Snapshot,
+    id: &str,
     restoring: bool,
 ) -> Result<()> {
     let home = file.parent().ok_or("invalid Compose file path")?;
-    if let Some((observed, _)) = container(run, home, &saved.scope, service, READ)?
-        && !model::owns_slot(&observed, saved)
-    {
-        return Err("Compose service changed outside this rollout");
+    let observed = containers(run, home, &saved.scope, service, READ)?;
+    if let Some(extra) = extra_to_remove(&observed, saved, service, id, restoring)? {
+        // Do not force removal (it may have started since the read), and keep
+        // all volumes. The subsequent Compose recreate inherits the survivor's.
+        io::effect(docker().args(["container", "rm", extra]), READ)?;
     }
     let phase = if restoring {
         "previous.json"
@@ -171,13 +240,113 @@ pub fn ready(
     let Some(home) = file.parent() else {
         return false;
     };
-    matches!(container(run, home, &saved.scope, service, ttl), Ok(Some((id, true))) if id == expected)
+    containers(run, home, &saved.scope, service, ttl).is_ok_and(|observed| {
+        matches!(observed.as_slice(), [c] if c.image == expected && c.state == "running")
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_removes_this_runs_interrupted_replacement_during_recovery() {
+        let saved = Snapshot {
+            previous: "old".into(),
+            candidate: "new".into(),
+            scope: "project".into(),
+        };
+        for (case, expected) in [
+            ("interrupted", Ok(Some("staged"))),
+            ("reverse_order", Ok(Some("staged"))),
+            ("interrupted_again", Ok(Some("staged"))),
+            ("custom_name", Ok(Some("staged"))),
+            ("interrupted_restore", Ok(Some("staged"))),
+            ("alone", Ok(None)),
+            ("empty", Ok(None)),
+            (
+                "forward",
+                Err("Compose carrier needs exactly one replica; no matching interrupted recreate"),
+            ),
+            (
+                "running_extra",
+                Err("Compose carrier needs exactly one replica; no matching interrupted recreate"),
+            ),
+            (
+                "scaled",
+                Err("Compose carrier needs exactly one replica; no matching interrupted recreate"),
+            ),
+            (
+                "wrong_id",
+                Err("Compose carrier needs exactly one replica; no matching interrupted recreate"),
+            ),
+            (
+                "wrong_replace",
+                Err("Compose carrier needs exactly one replica; no matching interrupted recreate"),
+            ),
+            (
+                "wrong_run",
+                Err("Compose carrier needs exactly one replica; no matching interrupted recreate"),
+            ),
+            (
+                "unrelated_image",
+                Err("Compose service changed outside this rollout"),
+            ),
+        ] {
+            let mut old = Container {
+                id: "0123456789ab0123456789ab".into(),
+                name: "/project-app-1".into(),
+                image: "old".into(),
+                state: "running".into(),
+                number: "1".into(),
+                replace: String::new(),
+                rollout: String::new(),
+            };
+            let mut temp = Container {
+                id: "staged".into(),
+                name: "/0123456789ab_project-app-1".into(),
+                image: "new".into(),
+                state: "created".into(),
+                number: "1".into(),
+                replace: "app-1".into(),
+                rollout: "run-1".into(),
+            };
+            match case {
+                "interrupted_again" => {
+                    old.name = "/bbbbbbbbbbbb_project-app-1".into();
+                    old.rollout = "run-1".into();
+                }
+                "custom_name" => {
+                    old.name = "/custom".into();
+                    temp.name = "/0123456789ab_custom".into();
+                    temp.replace = "custom".into();
+                }
+                "interrupted_restore" => {
+                    old.image = "new".into();
+                    temp.image = "old".into();
+                }
+                "running_extra" => temp.state = "running".into(),
+                "scaled" => temp.number = "2".into(),
+                "wrong_id" => temp.name = "/344444444444_project-app-1".into(),
+                "wrong_replace" => temp.replace = "another-app".into(),
+                "wrong_run" => temp.rollout = "someone-else".into(),
+                "unrelated_image" => temp.image = "third".into(),
+                _ => {}
+            }
+            let containers = match case {
+                "reverse_order" => vec![temp, old],
+                "alone" => vec![old],
+                "empty" => vec![],
+                _ => vec![old, temp],
+            };
+            assert_eq!(
+                extra_to_remove(&containers, &saved, "app", "run-1", case != "forward"),
+                expected,
+                "{case}"
+            );
+        }
+    }
 
     #[test]
     fn model_replaces_only_the_requested_service_image() {
@@ -190,13 +359,14 @@ mod tests {
             (config.clone(), "missing", false),
             (json!({"name":"--flag","services":{"app":{}}}), "app", false),
         ] {
-            let got = model(&value, service, "sha256:fixture");
+            let got = model(&value, service, "sha256:fixture", "run-1");
             assert_eq!(got.is_ok(), works);
             if let Ok((project, got)) = got {
                 assert_eq!(project, "fixture");
                 assert_eq!(
                     got["services"]["app"],
-                    json!({"image":"sha256:fixture","env_file":["/secret/.env"]})
+                    json!({"image":"sha256:fixture","env_file":["/secret/.env"],
+                    "labels":{"io.agent-herder.shared-rollout":"run-1"}})
                 );
                 assert_eq!(got["services"]["db"], value["services"]["db"]);
                 assert_eq!(value["services"]["app"]["image"], "mutable");

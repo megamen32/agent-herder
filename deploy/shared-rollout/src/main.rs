@@ -89,7 +89,7 @@ fn launch(run: &Path, recover: bool) -> Result<i32> {
     }
     println!("rollout receipt: {}", run.display());
     let path = std::env::var("PATH").map_err(|_| "PATH is unavailable")?;
-    let _ = Command::new("systemd-run")
+    let launcher = Command::new("systemd-run")
         .args([
             "--user",
             "--wait",
@@ -109,8 +109,15 @@ fn launch(run: &Path, recover: bool) -> Result<i32> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
-    status(run)
+        .spawn();
+    let launch = match launcher {
+        Err(_) => Launcher::NotInvoked,
+        Ok(mut child) => match child.wait() {
+            Ok(exit) => Launcher::Exited(exit.code()),
+            Err(_) => Launcher::WaitFailed,
+        },
+    };
+    status_after_launch(run, Some(launch))
 }
 
 fn run_id(run: &Path) -> Result<&str> {
@@ -136,7 +143,37 @@ fn code(outcome: Outcome) -> i32 {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Launcher {
+    NotInvoked,
+    WaitFailed,
+    Exited(Option<i32>),
+}
+
+fn no_receipt(launch: Option<Launcher>) -> (&'static str, i32) {
+    match launch {
+        Some(Launcher::NotInvoked) => ("cannot execute systemd-run; this attempt did not start a watcher", 2),
+        Some(Launcher::WaitFailed | Launcher::Exited(None)) => (
+            "watcher launch unconfirmed: systemd-run wait was interrupted; check status for this run, not a second deploy",
+            4,
+        ),
+        Some(Launcher::Exited(Some(0))) => (
+            "systemd-run exited without a terminal receipt; check status for this run, not a second deploy",
+            4,
+        ),
+        Some(Launcher::Exited(Some(_))) => (
+            "systemd-run failed without a terminal receipt; check the user manager and status for this run, not a second deploy",
+            4,
+        ),
+        None => ("no terminal receipt yet; check status for this run, not a second deploy", 4),
+    }
+}
+
 fn status(run: &Path) -> Result<i32> {
+    status_after_launch(run, None)
+}
+
+fn status_after_launch(run: &Path, launch: Option<Launcher>) -> Result<i32> {
     run_id(run)?;
     if let Ok(report) = fs::read_to_string(run.join("report")) {
         print!("{report}");
@@ -145,8 +182,9 @@ fn status(run: &Path) -> Result<i32> {
         println!("result: {result:?}");
         return Ok(code(result));
     }
-    eprintln!("no terminal receipt yet; check status for this run, not a second deploy");
-    Ok(4)
+    let (message, code) = no_receipt(launch);
+    eprintln!("{message}");
+    Ok(code)
 }
 
 fn event(run: &Path, line: &str) {
@@ -289,18 +327,39 @@ fn verify(target: &Target<'_>, job: &Job, saved: &Snapshot, release: &str) -> At
     }
     let mut cmd = Command::new(&job.check[0]);
     cmd.args(&job.check[1..]).current_dir(&job.cwd);
-    match io::bounded(&cmd, remaining, false) {
-        Ok(out) if out.status.success() && Instant::now() <= deadline => Attempt::Passed,
-        Ok(out) if Instant::now() >= deadline || matches!(out.status.code(), Some(124 | 137)) => {
-            Attempt::TimedOut
-        }
-        _ => Attempt::Failed,
-    }
+    let observed = io::bounded(&cmd, remaining, false)
+        .ok()
+        .map(|out| out.status);
+    model::probe_attempt(observed, Instant::now().cmp(&deadline))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_receipt_distinguishes_uninvoked_launcher_from_ambiguous_exit() {
+        for (launch, code, message) in [
+            (None, 4, "no terminal receipt"),
+            (Some(Launcher::NotInvoked), 2, "cannot execute systemd-run"),
+            (Some(Launcher::WaitFailed), 4, "wait was interrupted"),
+            (Some(Launcher::Exited(None)), 4, "wait was interrupted"),
+            (
+                Some(Launcher::Exited(Some(0))),
+                4,
+                "exited without a terminal receipt",
+            ),
+            (
+                Some(Launcher::Exited(Some(1))),
+                4,
+                "failed without a terminal receipt",
+            ),
+        ] {
+            let (got_message, got_code) = no_receipt(launch);
+            assert_eq!(got_code, code);
+            assert!(got_message.contains(message));
+        }
+    }
+
     #[test]
     fn public_receipt_contract() {
         for (result, expected) in [

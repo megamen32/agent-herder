@@ -50,9 +50,7 @@ impl Drop for Fixture {
     }
 }
 
-#[test]
-#[ignore = "isolated Docker/systemd proof; run on the dedicated GitHub runner"]
-fn broken_compose_release_survives_caller_exit_and_rolls_back() {
+fn setup() -> (Fixture, Vec<String>) {
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -105,6 +103,13 @@ CMD ["httpd","-f","-p","8080","-h","/www"]
             .compose()
             .args(["up", "--detach", "--pull", "never"]),
     );
+    (fixture, images)
+}
+
+#[test]
+#[ignore = "isolated Docker/systemd proof; run on the dedicated GitHub runner"]
+fn broken_compose_release_survives_caller_exit_and_rolls_back() {
+    let (fixture, images) = setup();
     let initial = fixture.container();
     let initial_response = checked(Command::new("curl").args([
         "--retry",
@@ -235,4 +240,101 @@ esac
         images[0]
     );
     println!("{report}old digest restored and independently observed over outside HTTP");
+}
+
+#[test]
+#[ignore = "isolated Docker/systemd proof; run on the dedicated GitHub runner"]
+fn interrupted_compose_recreate_restores_previous_image() {
+    let (fixture, images) = setup();
+    let state = fixture.root.join("state");
+    let predecessor = fixture.container();
+    // Reproduce Compose's create-before-remove boundary with Docker, then
+    // return a failed switch. Recovery uses real Compose.
+    let shim = fixture.root.join("shim");
+    fs::create_dir(&shim).unwrap();
+    let real_docker = checked(Command::new("sh").args(["-c", "command -v docker"]));
+    let docker = shim.join("docker");
+    fs::write(
+        &docker,
+        format!(
+            r#"#!/bin/sh
+set -eu
+for arg do
+    case "$arg" in
+    */candidate.json)
+        run=${{arg%/*}}
+        "{real_docker}" create \
+            --name "{prefix}_{project}-app-1" \
+            --label "com.docker.compose.project={project}" \
+            --label "com.docker.compose.service=app" \
+            --label "com.docker.compose.config-hash=interrupted" \
+            --label "com.docker.compose.container-number=1" \
+            --label "com.docker.compose.oneoff=False" \
+            --label "com.docker.compose.replace=app-1" \
+            --label "io.agent-herder.shared-rollout=${{run##*/}}" \
+            "{candidate}" >/dev/null
+        ids=$("{real_docker}" compose -f "{dir}/compose.yml" ps --all --quiet app)
+        set -- $ids
+        [ "$#" -eq 2 ]
+        printf 'two containers\n' > "{dir}/interrupted"
+        exit 1
+        ;;
+    esac
+done
+exec "{real_docker}" "$@"
+"#,
+            dir = fixture.root.display(),
+            project = fixture.project,
+            prefix = &predecessor[..12],
+            candidate = images[1],
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
+    let http_probe = fixture.root.join("http-probe");
+    fs::write(
+        &http_probe,
+        r#"#!/bin/sh
+set -eu
+port="$(docker compose -f "$1" port app 8080)"
+reply="$(curl --retry 6 --retry-all-errors --retry-delay 1 --max-time 3 --fail --silent "http://$port/")"
+[ "$reply" = good ]
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&http_probe, fs::Permissions::from_mode(0o700)).unwrap();
+    let recovered = Command::new(env!("CARGO_BIN_EXE_shared-rollout"))
+        .env(
+            "PATH",
+            format!("{}:{}", shim.display(), std::env::var("PATH").unwrap()),
+        )
+        .arg(&state)
+        .args(["15", "compose"])
+        .arg(fixture.root.join("compose.yml"))
+        .args(["app", &images[1], "--"])
+        .arg(&http_probe)
+        .arg(fixture.root.join("compose.yml"))
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&recovered.stdout);
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("interrupted"))
+            .ok()
+            .as_deref(),
+        Some("two containers\n"),
+        "{report}"
+    );
+    println!("interrupted Compose recreate: both predecessor and temporary replacement observed");
+    assert_eq!(recovered.status.code(), Some(1), "{report}");
+    assert!(
+        report.contains("candidate: SwitchFailed") && report.contains("previous: Passed"),
+        "{report}"
+    );
+    let restored = checked(fixture.compose().args(["ps", "--all", "--quiet", "app"]));
+    assert_ne!(restored, predecessor);
+    assert_eq!(
+        checked(Command::new("docker").args(["inspect", "--format", "{{.Image}}", &restored])),
+        images[0]
+    );
+    println!("{report}one container remains, with the old digest and working outside HTTP");
 }

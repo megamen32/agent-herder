@@ -35,6 +35,8 @@ shared-rollout "$state" 120 folder /opt/app/current /opt/app/releases/new app.se
   inputs are private; referenced env files and mounts must remain in place.
   The watcher reads the running Docker image ID, tags both IDs locally, and
   recreates only the named service with `--no-build --pull never --no-deps`.
+  On interrupted recreate it removes only a never-started replacement marked
+  as part of this rollout and the same replica, without removing volumes.
   Retain the `shared-rollout-hold` tags; don't prune during a rollout. An old
   image cannot undo changed proxy files, environment, or database migrations.
 - **k3s**: one named container in an existing Deployment, pinned by registry
@@ -44,7 +46,8 @@ shared-rollout "$state" 120 folder /opt/app/current /opt/app/releases/new app.se
   Ingress, CRD, StatefulSet or systemd-to-k3s migration transaction.
 - **Folder**: sibling immutable release directories, a `current` symlink, and
   an existing user unit that starts from it. The watcher swaps the symlink
-  by rename and restarts only that unit. Keep both folders usable and keep
+  by rename and restarts only that unit. During recovery it resets the unit's
+  start-rate limit before restart. Keep both folders usable and keep
   unit configuration and data compatible. Do not use the watcher unit as the
   application unit.
 
@@ -62,9 +65,11 @@ tree and keep the installation and state on storage outside the service.
 
 **Isolated broken-release drill.** Use a disposable Linux VM with Docker,
 a lingering user manager and no live service, or the **Shared rollout drill**
-GitHub workflow. Run `cargo test --locked --test compose_drill -- --ignored
---nocapture`. The fixture builds two tiny tagged HTTP releases in a unique
-Compose project with a loopback-only random port. The outside HTTP probe
-observes the broken release; the test kills the calling session, releases the
-probe failure, verifies the prior response and checks the restored image ID
-and terminal receipt. It never reads project secrets or targets a live deploy.
+GitHub workflow. Run `cargo test --locked --test compose_drill --test
+folder_drill -- --ignored --nocapture`. The Compose drill ships a broken
+HTTP release on a random loopback port, kills the calling session and checks
+the prior response, image ID and receipt. It also reproduces an interrupted
+recreate with two containers; recovery restores one container with the old
+image and verifies HTTP. The folder drill uses a transient unit to exhaust
+the start-rate limit and checks that the old release becomes active again.
+The drills never read project secrets or target a live deploy.

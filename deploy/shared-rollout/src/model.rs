@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{cmp::Ordering, path::PathBuf, process::ExitStatus};
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Carrier {
@@ -61,6 +61,16 @@ pub enum Attempt {
     TimedOut,
     Unavailable,
     SwitchFailed,
+}
+
+pub fn probe_attempt(result: Option<ExitStatus>, finished: Ordering) -> Attempt {
+    match result {
+        Some(status) if status.success() && finished != Ordering::Greater => Attempt::Passed,
+        Some(status) if finished != Ordering::Less || matches!(status.code(), Some(124 | 137)) => {
+            Attempt::TimedOut
+        }
+        _ => Attempt::Failed,
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -128,6 +138,20 @@ pub fn name(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+fn kube_context(value: &str) -> bool {
+    !value.trim().is_empty() && !value.chars().any(char::is_control)
+}
+
+fn systemd_service(value: &str) -> bool {
+    let Some(stem) = value.strip_suffix(".service") else {
+        return false;
+    };
+    match stem.split_once('@') {
+        Some((template, instance)) => name(template) && name(instance),
+        None => name(stem),
+    }
+}
+
 pub fn parse(args: &[String], cwd: PathBuf) -> Option<Job> {
     let (release, check) = args.split_at(args.iter().position(|a| a == "--")?);
     let [_, executable, ..] = check else {
@@ -153,9 +177,8 @@ pub fn parse(args: &[String], cwd: PathBuf) -> Option<Job> {
         }
         ("k3s", [kubeconfig, context, namespace, deployment, container, image])
             if absolute(kubeconfig)
-                && [context, namespace, deployment, container]
-                    .iter()
-                    .all(|x| name(x))
+                && kube_context(context)
+                && [namespace, deployment, container].iter().all(|x| name(x))
                 && registry_digest(image) =>
         {
             Carrier::K3s {
@@ -168,10 +191,7 @@ pub fn parse(args: &[String], cwd: PathBuf) -> Option<Job> {
             }
         }
         ("folder", [current, release, unit])
-            if absolute(current)
-                && absolute(release)
-                && name(unit)
-                && unit.ends_with(".service") =>
+            if absolute(current) && absolute(release) && systemd_service(unit) =>
         {
             Carrier::Folder {
                 current: current.into(),
@@ -192,6 +212,50 @@ pub fn parse(args: &[String], cwd: PathBuf) -> Option<Job> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_probe_verdicts() {
+        use std::os::unix::process::ExitStatusExt;
+        use Ordering::{Equal, Greater, Less};
+        for (exit, finished, expected) in [
+            (Some(0), Less, Attempt::Passed),
+            (Some(0), Equal, Attempt::Passed),
+            (Some(0), Greater, Attempt::TimedOut),
+            (Some(124 << 8), Less, Attempt::TimedOut),
+            (Some(137 << 8), Less, Attempt::TimedOut),
+            (Some(1 << 8), Less, Attempt::Failed),
+            (Some(1 << 8), Equal, Attempt::TimedOut),
+            (Some(15), Less, Attempt::Failed),
+            (None, Less, Attempt::Failed),
+        ] {
+            assert_eq!(
+                probe_attempt(exit.map(ExitStatus::from_raw), finished),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn carrier_specific_names() {
+        for (value, valid) in [
+            ("cluster", true),
+            ("admin@pilot", true),
+            ("", false),
+            ("bad\\ncontext", false),
+        ] {
+            assert_eq!(kube_context(value), valid);
+        }
+        for (value, valid) in [
+            ("app.service", true),
+            ("app@blue.service", true),
+            ("app@*.service", false),
+            ("--flag.service", false),
+            ("app@.service", false),
+            ("app.socket", false),
+        ] {
+            assert_eq!(systemd_service(value), valid);
+        }
+    }
 
     #[test]
     fn transitions() {
@@ -307,7 +371,16 @@ mod tests {
             ),
             (
                 vec![
-                    "120", "k3s", "/cfg", "context", "ns", "web", "app", &repo, "--", "/check",
+                    "120",
+                    "k3s",
+                    "/cfg",
+                    "admin@pilot",
+                    "ns",
+                    "web",
+                    "app",
+                    &repo,
+                    "--",
+                    "/check",
                 ],
                 true,
             ),
@@ -317,7 +390,7 @@ mod tests {
                     "folder",
                     "/p/current",
                     "/p/releases/abc",
-                    "web.service",
+                    "app@blue.service",
                     "--",
                     "/check",
                 ],
