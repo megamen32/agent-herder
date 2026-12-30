@@ -70,7 +70,7 @@ fn origin<'a>(messages: &[Message<'a>], remembered: Option<&RememberedAsk>) -> R
             return asked(message.text).map(|asked| (asked.target, rounds, is_reminder(last.text) || is_nudge(last.text))).ok_or(Next::Off);
         }
     }
-    if let Some(ask) = remembered && messages.iter().filter(|m| m.author == Author::User).all(|m| is_output(m.text) || is_reminder(m.text)) {
+    if let Some(ask) = remembered && messages.iter().filter(|m| m.author == Author::User).all(|m| is_output(m.text) || is_reminder(m.text) || is_nudge(m.text)) {
         return Ok((ask.target.clone(), ask.rounds.max(rounds), is_reminder(last.text) || is_nudge(last.text)));
     }
     Err(Next::Incomplete)

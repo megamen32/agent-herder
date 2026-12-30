@@ -26,7 +26,7 @@ fn is_herder(text: &str) -> bool {
 }
 
 /// Pure: decide only after loaded pages repeatedly showed the same herder message without an answer.
-pub fn decide(messages: &[Message<'_>], reloads: u32) -> Decision<'_> {
+pub fn decide<'a>(messages: &[Message<'a>], reloads: u32) -> Decision<'a> {
     if reloads < AFTER_RELOADS {
         return Decision::None;
     }
