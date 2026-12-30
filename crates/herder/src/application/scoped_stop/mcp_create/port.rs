@@ -24,6 +24,9 @@ use super::super::callback_warning::{EnrollmentOperation, enrollment_warning};
 mod named_recovery;
 use named_recovery::named_create_recovery_response;
 
+#[path = "port/decide.rs"]
+mod decide;
+
 impl<C, I, G, R, D, P> ApplicationPort for ScopedCreateApplication<C, I, G, R, D, P>
 where
     C: BoundedFreshRootCreate + Send + Sync + 'static,
@@ -51,14 +54,13 @@ where
             }) = &request
             {
                 let recover_only = *recover_only;
-                let invalid_target = instance_ref != &self.instance_ref
-                    || self
-                        .named_cwd
-                        .as_deref()
-                        .is_some_and(|path| path != std::path::Path::new(cwd))
-                    || name.is_empty()
-                    || !std::path::Path::new(cwd).is_absolute();
-                if invalid_target {
+                let target_valid = decide::named_target_valid(
+                    instance_ref == &self.instance_ref,
+                    self.named_cwd.as_deref().is_none_or(|path| path == std::path::Path::new(cwd)),
+                    name,
+                    cwd,
+                );
+                if !target_valid {
                     return Some(CallToolResult::structured_error(
                         json!({"code":"invalid_named_target","effect":"none"}),
                     ));
@@ -109,7 +111,7 @@ where
                         now: &now,
                         retain_until: &retain,
                     };
-                    if !recover_only
+                    if decide::should_attempt_named_create(recover_only)
                         && let crate::application::target::CreateResult::Created(session) = authority.create_bound_root(
                             &identity,
                             &grants,
@@ -202,7 +204,7 @@ where
                 .owner
                 .as_ref()
                 .filter(|(id, _, _)| id == &principal.id.0);
-            if project_ref.is_some() && !matches!(owner, Some((_, false, _))) {
+            if !decide::project_ref_supported(project_ref.is_some(), matches!(owner, Some((_, false, _)))) {
                 return Some(input_error(
                     "project_unsupported",
                     "project_ref",
@@ -211,12 +213,7 @@ where
                     "Omit project_ref and retry, or select an application that supports project-scoped creation.",
                 ));
             }
-            if project_ref.as_ref().is_some_and(|p| {
-                !std::path::Path::new(p).is_absolute()
-                    || p.len() > 4096
-                    || p.chars().any(char::is_control)
-                    || p.split('/').any(|s| s == "..")
-            }) {
+            if project_ref.as_deref().is_some_and(decide::invalid_project_ref) {
                 return Some(input_error(
                     "invalid_cwd",
                     "project_ref",
@@ -257,10 +254,7 @@ where
                     return Some(super::helpers::unknown_effort_error());
                 }
             }
-            if service_tier
-                .as_deref()
-                .is_some_and(|s| owner.is_none() || !matches!(s, "normal" | "fast"))
-            {
+            if !decide::valid_service_tier(owner.is_some(), service_tier.as_deref()) {
                 return Some(input_error(
                     "invalid_service_tier",
                     "serviceTier",
@@ -269,11 +263,11 @@ where
                     "Choose a supported tier for the Codex owner.",
                 ));
             }
-            if parent.is_some() && !self.creator.supports_child_create() {
+            if !decide::child_create_supported(parent.is_some(), self.creator.supports_child_create()) {
                 return Some(CallToolResult::structured_error(json!({"effect":"none","code":"parent_unsupported",
                     "reason":"This adapter cannot create a chat inside another session"})));
             }
-            if parent.is_some() && (attachments.as_ref().is_some_and(|a| !a.is_empty()) || prompt.trim().is_empty()) {
+            if !decide::child_prompt_supported(parent.is_some(), attachments.as_ref().is_some_and(|a| !a.is_empty()), &prompt) {
                 return Some(CallToolResult::structured_error(json!({"effect":"none","code":"child_requires_text_only"})));
             }
             let options = super::super::CodexCreateOptions {
@@ -285,11 +279,10 @@ where
                 reasoning_effort,
                 service_tier,
             };
-            if let Some(peer) = sender
-                .as_ref()
-                .filter(|peer| !crate::application::claude_web_parent::is_claude_web(peer))
-                && !super::super::attribution::valid_parent(peer)
-            {
+            if sender.as_ref().is_some_and(|peer| !decide::sender_supported(
+                crate::application::claude_web_parent::is_claude_web(peer),
+                super::super::attribution::valid_parent(peer),
+            )) {
                 return Some(input_error(
                     "invalid_sender",
                     "sender",
@@ -299,7 +292,7 @@ where
                 ));
             }
             let attachments = attachments.unwrap_or_default();
-            if prompt.is_empty() && attachments.is_empty() {
+            if !decide::prompt_present(&prompt, !attachments.is_empty()) {
                 return Some(input_error(
                     "prompt_required",
                     "prompt",
@@ -308,10 +301,7 @@ where
                     "Provide the intended prompt or an attachment and retry.",
                 ));
             }
-            if request_key.is_empty()
-                || request_key.len() > 4096
-                || request_key.chars().any(char::is_control)
-            {
+            if !decide::valid_request_key(&request_key) {
                 return Some(input_error(
                     "request_key_invalid",
                     "request_key",
@@ -380,7 +370,7 @@ where
                 let reservation = admission.reserve(
                     intent.clone(),
                     options.payload_hash(&instance, payload),
-                    deadline.is_none(),
+                    decide::queue_waits_for_slot(deadline.is_some()),
                     || {
                         authority.record_create_task(
                             &identity,
@@ -399,22 +389,24 @@ where
                 match reservation {
                     Ok((task, Some(reservation))) => Some((admission, task, reservation, deadline)),
                     Ok((task, None)) => return pending_reply(task),
-                    Err("idempotency_conflict") => {
-                        return Some(CallToolResult::structured_error(
+                    Err(code) => return Some(match decide::admission_failure(code) {
+                        decide::AdmissionFailure::IdempotencyConflict => CallToolResult::structured_error(
                             json!({"code":"idempotency_conflict","effect":"none","retry":"forbidden"}),
-                        ));
-                    }
-                    Err(code) => {
-                        return Some(CallToolResult::structured_error(
+                        ),
+                        decide::AdmissionFailure::Unavailable => CallToolResult::structured_error(
                             json!({"code":code,"effect":"none"}),
-                        ));
-                    }
+                        ),
+                    }),
                 }
             } else {
                 None
             };
-            let queued = pending.is_some();
-            let inline = matches!(&pending, Some((_, _, _, Some(_))));
+            let execution_path = decide::execution_path(
+                pending.is_some(),
+                pending.as_ref().is_some_and(|(_, _, _, deadline)| deadline.is_some()),
+            );
+            let queued = execution_path != decide::ExecutionPath::Synchronous;
+            let inline = execution_path == decide::ExecutionPath::DeadlineBound;
             let mut task_warnings = model_warnings.clone();
             let execute = move || {
                 let payload = SendPayload::new(&prompt, &attachments)
@@ -473,27 +465,14 @@ where
                         retain_until: &retain,
                     },
                     &options,
-                    on_complete == Some(catalog::OnComplete::None),
+                    decide::opted_out(on_complete.as_ref()),
                     // Every sender is the parent; a claude.ai one keeps its
                     // explicit enrollment and is not the creator the scan notifies.
                     sender.as_ref(),
                 )) {
                     Ok(outcome) => outcome,
                     Err(error) if queued => {
-                        let (code, effect, reason) = match &error {
-                            GateError::InvalidAttachments(reason) => {
-                                ("invalid_attachments", "none", Some(json!(reason)))
-                            }
-                            GateError::SettingsUnsupported(body) => (
-                                "turn_settings_unsupported",
-                                "none",
-                                Some(body.clone()),
-                            ),
-                            GateError::AttachmentsUnsupported(reason) => {
-                                ("attachments_unsupported", "none", Some(json!(reason)))
-                            }
-                            _ => ("create_outcome_unknown", "unknown", None),
-                        };
+                        let (code, effect, reason) = decide::queued_failure(&error);
                         let recorded = record(CreatePromptOutcome::CreateQueueFailed {
                             code, effect, reason,
                         }, task_warnings);
@@ -507,7 +486,7 @@ where
                     recovered,
                 } = &outcome
                 {
-                    let opted_out = on_complete == Some(catalog::OnComplete::None);
+                    let opted_out = decide::opted_out(on_complete.as_ref());
                     let stored = (*recovered && !opted_out && sender.is_none())
                         .then(|| authority.read_attribution(&identity, &principal_id, &session.0).ok())
                         .flatten()
