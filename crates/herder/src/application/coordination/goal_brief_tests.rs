@@ -140,3 +140,31 @@ fn the_title_for_the_owner_wins_over_the_text() {
     let node = node(&channel, channel.tasks.values().next().unwrap(), NOW);
     assert_eq!(node["title"], "Вырасти впятеро");
 }
+
+#[test]
+fn without_a_topic_the_brief_view_is_the_default() {
+    // (topic, id, brief, hand-out question) → brief
+    for (topic, id, brief, asks, expected) in [
+        (false, false, None, false, true),
+        (false, false, Some(false), false, false),
+        (false, false, None, true, false),
+        (true, false, None, false, false),
+        (true, false, Some(true), false, true),
+        (true, true, None, false, true),
+    ] {
+        assert_eq!(wants_brief(topic, id, brief, asks), expected, "{topic} {id} {brief:?} {asks}");
+    }
+}
+
+#[test]
+fn a_plan_comes_with_the_link_the_owner_opens() {
+    use crate::application::coordination::goal_tree::{link_of, with_link};
+    let planned = fold(&format!("{}{}{}", line("g", json!({"level":"goal"})), line("x", json!({"parent":"g"})), line("alone", json!({}))));
+    let link = |id: &str| link_of("https://h/", "t", &planned.tasks[id]);
+    assert_eq!(link("g").as_deref(), Some("https://h/unfinished?plan=t"));
+    assert_eq!((link("x"), link("alone")), (link("g"), None));
+    assert_eq!(with_link(topic("t", &planned, 0), "https://h", Some("t"))["plan"], "https://h/unfinished?plan=t");
+    assert_eq!(with_link(topic("t", &planned, 0), "https://h", None)["plan"], "https://h/unfinished?plan=<topic>");
+    let flat = fold(&line("alone", json!({})));
+    assert!(with_link(topic("t", &flat, 0), "https://h", Some("t")).get("plan").is_none());
+}

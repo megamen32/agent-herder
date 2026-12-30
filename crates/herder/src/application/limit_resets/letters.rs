@@ -74,6 +74,7 @@ pub fn pending(journal: &Journal, settings: &Settings, now: i64) -> Vec<Letter> 
         });
         if let (true, Some(why), Some(since)) = (holds, &account.look.failure, account.look.failing_since_ms)
             && now - since >= HOUR
+            && !renews_by_itself(why)
         {
             add(
                 format!("unmeasured:{id}"),
@@ -81,7 +82,7 @@ pub fn pending(journal: &Journal, settings: &Settings, now: i64) -> Vec<Letter> 
                 format!("{who}: не вижу, сколько лимита потрачено ({}). Если он кончится раньше срока, сброс нужно применить вручную.", reason(why)),
             );
         }
-        let Some(failure) = &account.failure else { continue };
+        let Some(failure) = account.failure.as_ref().filter(|failure| !renews_by_itself(failure)) else { continue };
         let burning = units.iter().filter(|unit| {
             unit.expires_ms > now
                 && unit.expires_ms - now < 2 * DAY
@@ -120,6 +121,7 @@ pub fn pending(journal: &Journal, settings: &Settings, now: i64) -> Vec<Letter> 
 fn reason(code: &str) -> &str {
     match code {
         "auth" | "login_expired" => "вход устарел, нужно войти заново",
+        "access_renewing" => "вход есть, лимиты сейчас не известны: Claude Code обновит доступ сам при следующем запуске",
         "login_required" => "нет входа в аккаунт",
         "login_missing" => "вход пропал с этого сервера",
         "rate_limited" => "провайдер просит подождать",
@@ -135,6 +137,12 @@ fn reason(code: &str) -> &str {
 /// A sign-in only the owner can renew is worth saying at once.
 fn needs_owner(failure: &str) -> bool {
     matches!(failure, "login_expired" | "login_required" | "auth")
+}
+
+/// Signed in, only the short access token ran out: Claude Code renews it at its
+/// next start, so the owner is never told about it.
+pub(crate) fn renews_by_itself(failure: &str) -> bool {
+    failure == "access_renewing"
 }
 
 #[cfg(test)]

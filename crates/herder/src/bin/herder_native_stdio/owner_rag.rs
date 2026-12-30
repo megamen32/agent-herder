@@ -18,10 +18,12 @@ pub(super) const QUERY_LIMIT: usize = 1024;
 
 /// Why the vector index has nothing to say about this harness, if so.
 fn semantic_refusal(options: &Value, harness: &str) -> Option<&'static str> {
-    match &options["harnesses"][harness] {
-        Value::Null => Some(NOT_INDEXED),
-        chosen if options["enabled"] == true && *chosen == true => None,
-        _ => Some("semantic search disabled"),
+    if !rag::scope::supports_semantic(harness) {
+        Some(NOT_INDEXED)
+    } else if rag::scope::switched_on(options, harness) {
+        None
+    } else {
+        Some("semantic search disabled")
     }
 }
 /// The harness never had vectors: its exact hits are the whole answer, and the
@@ -173,6 +175,8 @@ impl Stages {
             output["searchError"] = json!(reason);
         }
         let mut seen = std::collections::HashSet::new();
+        // The same text copied into many sessions counts once.
+        let mut texts = std::collections::HashSet::new();
         for hit in self.semantic.into_iter().flatten() {
             let mut row = hit.payload;
             let Some(id) = row["session_id"].as_str().map(str::to_owned) else {
@@ -182,10 +186,11 @@ impl Stages {
                 continue;
             };
             if row["harness"] != harness || !rag::payload_matches_embedding(&row)
-                || seen.contains(&id) || !verify(&id, &mut row) {
+                || seen.contains(&id) || texts.contains(&same_text(&row)) || !verify(&id, &mut row) {
                 continue;
             }
             seen.insert(id);
+            texts.insert(same_text(&row));
             row["session_ref"] = json!(reference);
             row["source"] = json!("semantic");
             row["score"] = json!(hit.score);
@@ -220,6 +225,11 @@ impl Stages {
         );
         output["results"] = json!(results);
     }
+}
+
+/// Pure: a hit's text with spacing and letter case set aside.
+fn same_text(row: &Value) -> String {
+    row["text"].as_str().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
 /// The texts the index holds for a session: one document in v4, a row per message in v5.
@@ -370,11 +380,23 @@ mod tests {
     }
 
     #[test]
+    fn one_text_copied_into_many_sessions_is_one_hit() {
+        let hit = |id: &str, text: &str| rag::Hit { score: 0.9, payload: json!({"harness":"codex","session_id":id,"text":text,
+            "embedding_model":rag::MODEL,"embedding_dimensions":rag::DIMENSIONS}) };
+        let mut output = json!({"hits":[]});
+        Stages { mode: SearchMode::Semantic, limit: 5, semantic: Ok(vec![hit("a", "Same  rules"), hit("b", "same rules"), hit("c", "other")]) }
+            .combine(&mut output, BTreeMap::from([("a", "ra"), ("b", "rb"), ("c", "rc")]), "codex", 1, 2, |_, _| true);
+        let found: Vec<_> = output["results"].as_array().unwrap().iter().map(|r| r["session_id"].as_str().unwrap()).collect();
+        assert_eq!(found, ["a", "c"]);
+    }
+
+    #[test]
     fn a_harness_without_vectors_is_told_apart_from_an_outage() {
         let options = json!({"enabled":true,"harnesses":{"codex":true,"zcode":false}});
         assert_eq!(semantic_refusal(&options, "codex"), None);
         assert_eq!(semantic_refusal(&options, "zcode"), Some("semantic search disabled"));
-        assert_eq!(semantic_refusal(&options, "chatgpt"), Some(NOT_INDEXED));
+        assert_eq!(semantic_refusal(&options, "chatgpt"), None);
+        assert_eq!(semantic_refusal(&options, "qoder"), Some(NOT_INDEXED));
         let off = json!({"enabled":false,"harnesses":{"codex":true}});
         assert_eq!(semantic_refusal(&off, "codex"), Some("semantic search disabled"));
 

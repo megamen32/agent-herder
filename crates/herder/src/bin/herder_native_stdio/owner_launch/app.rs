@@ -1,6 +1,5 @@
 use super::*;
 use super::super::owner_policy::extensions;
-use serde_json::Value;
 
 pub(crate) struct OwnerApp {
     pub(crate) models: super::super::owner_policy::models::Reader,
@@ -24,6 +23,16 @@ pub(crate) struct OwnerApp {
     pub(crate) autopilot: Option<Arc<SessionAutopilot>>,
     pub(crate) workflows: Arc<WorkflowApplication>,
 }
+impl OwnerApp {
+    /// Codex keeps MCP servers and skills only in its files: `CODEX_HOME` and the project's.
+    async fn extensions(&self, identity: &ConnectionIdentity, request: &catalog::Request) -> Option<rmcp::model::CallToolResult> {
+        use herder::adapters::harness_files::{FileHarness, Harness, capabilities};
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+        let files = FileHarness::codex(self.code_home.clone(), home);
+        extensions::call(identity, request, &self.policy, &capabilities(Harness::Codex), extensions::Source::Files(&files)).await
+    }
+}
+
 impl ApplicationPort for OwnerApp {
     fn call<'a>(
         &'a self,
@@ -221,9 +230,7 @@ impl ApplicationPort for OwnerApp {
                 return Some(result);
             }
             if matches!(routing::specialized(routing::SpecializedStage::Extensions, request.diagnostic_group(), &request), routing::SpecializedRoute::Handle)
-                && let Some(result) =
-                extensions::call(identity, &request, &self.policy, &Value::Null, extensions::Source::None).await
-            {
+                && let Some(result) = self.extensions(identity, &request).await {
                 return Some(result);
             }
             if matches!(
