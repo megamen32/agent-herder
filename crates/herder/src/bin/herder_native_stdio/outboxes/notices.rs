@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+#[derive(Clone)]
 pub(super) struct Item {
     key: String,
     field: &'static str,
