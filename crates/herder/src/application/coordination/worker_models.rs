@@ -38,8 +38,15 @@ impl Level {
 pub struct WorkerModels {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planner: Option<bool>,
+    /// Model prefix for shared providers; exact quota backend ID for dedicated providers.
     #[serde(default)]
     pub accounts: BTreeMap<String, BTreeMap<String, String>>,
+    /// Optional OpenCode provider keys for an account. The outer account and
+    /// inner logical provider match `accounts`; the value is the provider key
+    /// in `opencode.jsonc`. Legacy accounts keep their model-id prefix in
+    /// `accounts` and need no entry here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", rename = "accountProviders")]
+    pub account_providers: BTreeMap<String, BTreeMap<String, String>>,
     /// The places of each account, written `service/name`: an instance, or an
     /// instance and the start of a model id, or a member of the mail.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", rename = "accountPlaces")]
@@ -173,7 +180,7 @@ impl Default for WorkerModels {
             (Size::M, list(&["ChatGPT Dot", "ChatGPT Instant", "GPT Astra", "GPT Luna", "GLM 5.4", "Claude Sonnet", "GPT Terra"])),
             (Size::L, list(&["GPT Astra", "MiniMax M4", "Claude Sonnet"])),
         ];
-        Self { planner: None, accounts: BTreeMap::new(), account_places: BTreeMap::new(), account_parallel: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new(), notes: BTreeMap::new(), router: None, standings: BTreeMap::new() }
+        Self { planner: None, accounts: BTreeMap::new(), account_providers: BTreeMap::new(), account_places: BTreeMap::new(), account_parallel: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new(), notes: BTreeMap::new(), router: None, standings: BTreeMap::new() }
     }
 }
 
@@ -254,7 +261,7 @@ pub fn tidy(models: WorkerModels) -> WorkerModels {
             (!kind.is_empty() && !about.is_empty()).then_some((kind, RouterKind { about, without }))
         }).collect(),
     });
-    WorkerModels { planner: models.planner, accounts: models.accounts, account_places: models.account_places.into_iter().map(|(account, places)| (one_line(&account), names(places))).collect(), account_parallel: models.account_parallel, archive_after_minutes: models.archive_after_minutes, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes), router, standings: BTreeMap::new() }
+    WorkerModels { planner: models.planner, accounts: models.accounts, account_providers: models.account_providers, account_places: models.account_places.into_iter().map(|(account, places)| (one_line(&account), names(places))).collect(), account_parallel: models.account_parallel, archive_after_minutes: models.archive_after_minutes, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes), router, standings: BTreeMap::new() }
 }
 
 /// Whether a place runs on a GPT account: one that a `gpt/...` account names,

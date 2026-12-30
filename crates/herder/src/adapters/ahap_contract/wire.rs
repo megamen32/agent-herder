@@ -404,10 +404,13 @@ dto!(ListExtensions {;options:ListExtensionsOptions});
 dto!(ListExtensionsOptions {;kind:ExtensionKind,cwd:String});
 // Never headers, environment, command arguments or a full URL: `target` is a program name or an origin.
 dto!(Extension {kind:ExtensionKind,name:String,scope:ExtensionScope,status:String;
-    error:String,transport:String,target:String,source:String,description:String});
+    error:String,transport:String,target:String,source:String,description:String,project:String});
 dto!(ApplyExtension {options:ExtensionChange;});
 choices!(ExtensionOutcome, "snake_case", Working, NeedsLogin, NotConnected, Disabled, Removed, NotConfirmed);
 // What the harness itself shows after the change; `changed:false` means it was already so.
 dto!(ExtensionReceipt {outcome:ExtensionOutcome,changed:bool,scope:ExtensionScope;status:String,error:String,source:String,login:ExtensionLogin});
+dto!(ApplySkillSwitch {options:SkillSwitchOptions;});
+dto!(SkillSwitchOptions {changes:Vec<ExtensionChange>;});
+dto!(SkillSwitchResult {name:String;receipt:ExtensionReceipt,code:String});
 // The tab that waits for a person's or an agent's login: the page without its query, never a password.
 dto!(ExtensionLogin {url:String,browser_id:String,tab_id:u64;});

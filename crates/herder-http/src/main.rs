@@ -127,11 +127,15 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         println!("{}", herder::application::lease_announce::named_lease(request));
         return Ok(());
     }
-    if let [_, flag] = raw_args.as_slice()
-        && flag == "--hook"
+    if herder::adapters::hook_profiles::cli::handle(&raw_args).await? {
+        return Ok(());
+    }
+    if let [_, flag, days] = raw_args.as_slice()
+        && flag == "--skill-review"
     {
         let input = std::io::read_to_string(std::io::stdin().lock())?;
-        println!("{}", herder::application::harness_hook::run(&input));
+        let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+        println!("{}", herder::adapters::skill_review::run(&input, days, Path::new(&home))?);
         return Ok(());
     }
     let arg_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
@@ -430,7 +434,8 @@ async fn serve_http<S: ServerHandler + 'static>(
         {
             // The owners are read anew for every request: a listed owner may join a running herder.
             let (node, instance, launched, readers) = (node.clone(), fleet.profile.clone(), fleet.sender.is_some(), readers.clone());
-            move || Ok(neighbour_tools::Fleet::new(Arc::new(make_handler()), (&node, &instance), launched, &readers(), questions.clone()))
+            let fleet = fleet.clone();
+            move || Ok(neighbour_tools::Fleet::new(Arc::new(make_handler()), (&node, &instance), launched, &readers(), questions.clone(), fleet.clone()))
         },
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default()
@@ -444,13 +449,14 @@ async fn serve_http<S: ServerHandler + 'static>(
         .merge(panel::question_push_routes(panel.clone(), workflow_sso.clone(), owner.principal.clone()))
         .nest_service("/mcp", service)
         .merge(preflight::routes(fleet.clone(), readers, production))
-        .merge(fleet_api::cabinet(fleet))
+        .merge(fleet_api::cabinet(fleet.clone()))
         .merge(operator::routes(
             home,
             node.clone(),
             server.clone(),
             harness,
             workflow_sso.clone(),
+            fleet,
         ).layer(axum::Extension(panel::SessionStopRead::new(panel.clone(),guard_sessions,workflow_sso.clone()))))
         .merge(panel::routes(
             panel,

@@ -70,6 +70,26 @@ pub(super) fn idle_for(browser: &str, tab: u64) -> Duration {
     unused_for(last_used(browser, tab), started(), Instant::now())
 }
 
+/// The sweep looked at this tab and it had to stay (typed text, a running turn, not ours): the others get their turn first.
+/// Live 30.12: the sweep began with the same two kept tabs every minute, 589 of the last 600 decisions, and reached no other.
+pub(super) fn kept(browser: &str, tab: u64) {
+    if let Ok(mut map) = looked().lock() {
+        map.retain(|_, at| at.elapsed() < IDLE);
+        map.insert((browser.to_owned(), tab), Instant::now());
+    }
+}
+
+fn looked() -> &'static Mutex<Used> {
+    static LOOKED: OnceLock<Mutex<Used>> = OnceLock::new();
+    LOOKED.get_or_init(Default::default)
+}
+
+/// For how long the sweep has had no reason to pass the tab over: neither a use of it nor a look that kept it.
+pub(super) fn due_for(browser: &str, tab: u64) -> Duration {
+    let seen = looked().lock().ok().and_then(|map| map.get(&(browser.to_owned(), tab)).map(Instant::elapsed));
+    seen.map_or(Duration::MAX, |ago| ago).min(idle_for(browser, tab))
+}
+
 fn last_used(browser: &str, tab: u64) -> Option<Instant> {
     used().lock().ok().and_then(|map| map.get(&(browser.to_owned(), tab)).copied())
 }

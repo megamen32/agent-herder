@@ -90,7 +90,7 @@ fn autopilot_last_stop_record_without_the_field_reads_as_none() {
 fn autopilot_last_stop_an_old_copy_of_the_chat_does_not_end_the_run() {
     let message = |id: &str| {
         let answer = id.starts_with('r');
-        NormalizedMessage {
+        NormalizedMessage { question: None,
             id: id.into(), text: id.into(), role: if answer { Role::Assistant } else { Role::User }, attachments: vec![],
             create_time: None, model: None, phase: None,
             completion_status: answer.then(|| "finished_successfully".into()), end_turn: answer.then_some(true), tools: None, effort: None,
@@ -120,7 +120,7 @@ fn autopilot_last_stop_an_old_copy_of_the_chat_does_not_end_the_run() {
 #[test]
 fn a_run_whose_answer_broke_off_goes_on_instead_of_timing_out() {
     use crate::adapters::chatgpt::BROKE_OFF;
-    let row = |id: &str, role: Role, status: Option<&str>| NormalizedMessage {
+    let row = |id: &str, role: Role, status: Option<&str>| NormalizedMessage { question: None,
         id: id.into(), role, text: id.into(), attachments: vec![], create_time: None, model: None, phase: None, completion_status: status.map(str::to_owned), end_turn: None, tools: None, effort: None,
     };
     let roles = Reservation { worker: "p/c".into(), summarizer: "s".into(), leader: "l".into() };

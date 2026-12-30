@@ -150,3 +150,35 @@ fn only_proof_says_that_nothing_changed() {
         assert_eq!(adapter_refusal(error), Refusal { code: code.into(), effect });
     }
 }
+
+
+#[test]
+fn batches_require_names_and_keep_each_name_once() {
+    let extra = ["other".to_owned(), "plug:one".to_owned(), "other".to_owned()];
+    assert_eq!(
+        switch_names(Some("plug:one"), Some(&extra), ExtensionAction::Disable),
+        Ok(vec!["plug:one", "other"]),
+    );
+    assert_eq!(switch_names(None, Some(&extra), ExtensionAction::Add), Err("invalid_names"));
+    assert_eq!(switch_names(None, None, ExtensionAction::Enable), Err("names_required"));
+    let max: Vec<_> = (0..256).map(|name| format!("name-{name}")).collect();
+    assert_eq!(switch_names(None, Some(&max), ExtensionAction::Enable).unwrap().len(), 256);
+    assert_eq!(switch_names(Some("extra"), Some(&max), ExtensionAction::Enable), Err("too_many_names"));
+}
+
+#[test]
+fn targets_match_kind_and_name_and_are_independent_of_copies() {
+    let changes = changes(&Request::Discover(serde_json::from_value(json!({
+        "action":"set_extension","kind":"skill","change":"disable","names":["one","two"]
+    })).unwrap())).unwrap().unwrap();
+    let rows = json!([
+        {"kind":"skill","name":"one","scope":"global"},
+        {"kind":"skill","name":"one","scope":"project"},
+        {"kind":"mcp","name":"two"},
+    ]);
+    assert_eq!(present_names(&changes, &rows), vec![&changes[0]]);
+    let reply = json!([{"name":"one","receipt":{"changed":false}},{"name":"two","code":"not_present"}]);
+    let results = skill_switch_results(&changes, &reply);
+    assert_eq!(results[0], Ok(json!({"changed":false})));
+    assert_eq!(results[1], Err(Refusal::nothing_changed("not_present")));
+}

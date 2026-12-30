@@ -1,0 +1,213 @@
+{
+  "codex": [
+    {
+      "session_id": "00000000-0000-4000-8000-000000000001",
+      "transcript_path": "/fixture/config/sessions/2026/12/30/rollout-2026-12-30T07-05-35-00000000-0000-4000-8000-000000000001.jsonl",
+      "cwd": "/fixture/work",
+      "hook_event_name": "SessionStart",
+      "model": "gpt-5.5",
+      "permission_mode": "bypassPermissions",
+      "source": "startup"
+    },
+    {
+      "session_id": "00000000-0000-4000-8000-000000000001",
+      "turn_id": "00000000-0000-4000-8000-000000000002",
+      "transcript_path": "/fixture/config/sessions/2026/12/30/rollout-2026-12-30T07-05-35-00000000-0000-4000-8000-000000000001.jsonl",
+      "cwd": "/fixture/work",
+      "hook_event_name": "UserPromptSubmit",
+      "model": "gpt-5.5",
+      "permission_mode": "bypassPermissions",
+      "prompt": "Fixture capture."
+    },
+    {
+      "session_id": "00000000-0000-4000-8000-000000000001",
+      "turn_id": "00000000-0000-4000-8000-000000000002",
+      "transcript_path": "/fixture/config/sessions/2026/12/30/rollout-2026-12-30T07-05-35-00000000-0000-4000-8000-000000000001.jsonl",
+      "cwd": "/fixture/work",
+      "hook_event_name": "PreToolUse",
+      "model": "gpt-5.5",
+      "permission_mode": "bypassPermissions",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "printf fixture"
+      },
+      "tool_use_id": "fixture_shell"
+    },
+    {
+      "session_id": "00000000-0000-4000-8000-000000000001",
+      "turn_id": "00000000-0000-4000-8000-000000000002",
+      "transcript_path": "/fixture/config/sessions/2026/12/30/rollout-2026-12-30T07-05-35-00000000-0000-4000-8000-000000000001.jsonl",
+      "cwd": "/fixture/work",
+      "hook_event_name": "PostToolUse",
+      "model": "gpt-5.5",
+      "permission_mode": "bypassPermissions",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "printf fixture"
+      },
+      "tool_response": "fixture",
+      "tool_use_id": "fixture_shell"
+    },
+    {
+      "session_id": "00000000-0000-4000-8000-000000000001",
+      "turn_id": "00000000-0000-4000-8000-000000000002",
+      "transcript_path": "/fixture/config/sessions/2026/12/30/rollout-2026-12-30T07-05-36-00000000-0000-4000-8000-000000000003.jsonl",
+      "cwd": "/fixture/work",
+      "hook_event_name": "SubagentStart",
+      "model": "gpt-5.5",
+      "permission_mode": "bypassPermissions",
+      "agent_id": "00000000-0000-4000-8000-000000000003",
+      "agent_type": "default"
+    },
+    {
+      "session_id": "00000000-0000-4000-8000-000000000001",
+      "turn_id": "00000000-0000-4000-8000-000000000002",
+      "transcript_path": "/fixture/config/sessions/2026/12/30/rollout-2026-12-30T07-05-35-00000000-0000-4000-8000-000000000001.jsonl",
+      "agent_transcript_path": "/fixture/config/sessions/2026/12/30/rollout-2026-12-30T07-05-36-00000000-0000-4000-8000-000000000003.jsonl",
+      "cwd": "/fixture/work",
+      "hook_event_name": "SubagentStop",
+      "model": "gpt-5.5",
+      "permission_mode": "bypassPermissions",
+      "stop_hook_active": false,
+      "agent_id": "00000000-0000-4000-8000-000000000003",
+      "agent_type": "default",
+      "last_assistant_message": "HERDER_TEST_MODEL_OK"
+    },
+    {
+      "session_id": "00000000-0000-4000-8000-000000000001",
+      "turn_id": "00000000-0000-4000-8000-000000000002",
+      "transcript_path": "/fixture/config/sessions/2026/12/30/rollout-2026-12-30T07-05-35-00000000-0000-4000-8000-000000000001.jsonl",
+      "cwd": "/fixture/work",
+      "hook_event_name": "Stop",
+      "model": "gpt-5.5",
+      "permission_mode": "bypassPermissions",
+      "stop_hook_active": false,
+      "last_assistant_message": "HERDER_TEST_MODEL_OK"
+    },
+    {
+      "session_id": "00000000-0000-4000-8000-000000000001",
+      "transcript_path": "/fixture/config/sessions/2026/12/30/rollout-2026-12-30T07-05-35-00000000-0000-4000-8000-000000000001.jsonl",
+      "cwd": "/fixture/work",
+      "hook_event_name": "SessionEnd",
+      "reason": "other"
+    }
+  ],
+  "claude": [
+    {
+      "session_id": "00000000-0000-4000-8000-000000000001",
+      "transcript_path": "/fixture/config/projects/-fixture-work/00000000-0000-4000-8000-000000000001.jsonl",
+      "cwd": "/fixture/work",
+      "hook_event_name": "SessionStart",
+      "source": "startup"
+    },
+    {
+      "session_id": "00000000-0000-4000-8000-000000000001",
+      "transcript_path": "/fixture/config/projects/-fixture-work/00000000-0000-4000-8000-000000000001.jsonl",
+      "cwd": "/fixture/work",
+      "prompt_id": "00000000-0000-4000-8000-000000000002",
+      "permission_mode": "default",
+      "hook_event_name": "UserPromptSubmit",
+      "prompt": "Fixture capture."
+    },
+    {
+      "session_id": "00000000-0000-4000-8000-000000000001",
+      "transcript_path": "/fixture/config/projects/-fixture-work/00000000-0000-4000-8000-000000000001.jsonl",
+      "cwd": "/fixture/work",
+      "prompt_id": "00000000-0000-4000-8000-000000000002",
+      "permission_mode": "default",
+      "effort": {
+        "level": "high"
+      },
+      "hook_event_name": "PreToolUse",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "printf fixture",
+        "description": "Print fixture"
+      },
+      "tool_use_id": "toolu_fixture_bash"
+    },
+    {
+      "session_id": "00000000-0000-4000-8000-000000000001",
+      "transcript_path": "/fixture/config/projects/-fixture-work/00000000-0000-4000-8000-000000000001.jsonl",
+      "cwd": "/fixture/work",
+      "prompt_id": "00000000-0000-4000-8000-000000000002",
+      "permission_mode": "default",
+      "effort": {
+        "level": "high"
+      },
+      "hook_event_name": "PostToolUse",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "printf fixture",
+        "description": "Print fixture"
+      },
+      "tool_response": {
+        "stdout": "fixture",
+        "stderr": "",
+        "interrupted": false,
+        "isImage": false,
+        "noOutputExpected": false
+      },
+      "tool_use_id": "toolu_fixture_bash",
+      "duration_ms": 192
+    },
+    {
+      "session_id": "00000000-0000-4000-8000-000000000001",
+      "transcript_path": "/fixture/config/projects/-fixture-work/00000000-0000-4000-8000-000000000001.jsonl",
+      "cwd": "/fixture/work",
+      "prompt_id": "00000000-0000-4000-8000-000000000002",
+      "agent_id": "a00941cb871af0068",
+      "agent_type": "general-purpose",
+      "hook_event_name": "SubagentStart"
+    },
+    {
+      "session_id": "00000000-0000-4000-8000-000000000001",
+      "transcript_path": "/fixture/config/projects/-fixture-work/00000000-0000-4000-8000-000000000001.jsonl",
+      "cwd": "/fixture/work",
+      "prompt_id": "00000000-0000-4000-8000-000000000002",
+      "permission_mode": "default",
+      "agent_id": "a00941cb871af0068",
+      "agent_type": "general-purpose",
+      "effort": {
+        "level": "high"
+      },
+      "hook_event_name": "SubagentStop",
+      "stop_hook_active": false,
+      "agent_transcript_path": "/fixture/config/projects/-fixture-work/00000000-0000-4000-8000-000000000001/subagents/fixture-agent.jsonl",
+      "last_assistant_message": "Fixture.",
+      "background_tasks": [
+        {
+          "id": "a00941cb871af0068",
+          "type": "subagent",
+          "status": "running",
+          "description": "Fixture agent",
+          "agent_type": "general-purpose"
+        }
+      ],
+      "session_crons": []
+    },
+    {
+      "session_id": "00000000-0000-4000-8000-000000000001",
+      "transcript_path": "/fixture/config/projects/-fixture-work/00000000-0000-4000-8000-000000000001.jsonl",
+      "cwd": "/fixture/work",
+      "prompt_id": "00000000-0000-4000-8000-000000000002",
+      "permission_mode": "default",
+      "effort": {
+        "level": "high"
+      },
+      "hook_event_name": "Stop",
+      "stop_hook_active": false,
+      "last_assistant_message": "Fixture.",
+      "background_tasks": [],
+      "session_crons": []
+    },
+    {
+      "session_id": "00000000-0000-4000-8000-000000000001",
+      "transcript_path": "/fixture/config/projects/-fixture-work/00000000-0000-4000-8000-000000000001.jsonl",
+      "cwd": "/fixture/work",
+      "prompt_id": "00000000-0000-4000-8000-000000000002",
+      "hook_event_name": "SessionEnd",
+      "reason": "other"
+    }
+  ]
+}

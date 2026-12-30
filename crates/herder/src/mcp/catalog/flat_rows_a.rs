@@ -33,7 +33,7 @@ pub(super) const FLAT_ROWS_A: &[Flat] = &[
         name: "extension_set",
         tool: "discover",
         action: Some("set_extension"),
-        description: "Attach, detach, enable or disable one MCP server or skill of a harness instance, globally or for one project. Runs at once, without asking the person. `outcome` is what the harness shows afterwards: working, needs_login, not_connected, disabled, removed or not_confirmed. needs_login with `login` {url, browserId, tabId}: that browser tab shows the server's own login page; log in there (bezbrowser browser_login with a password saved through gptadmin secret_request, only on the server it was saved for), then repeat the same call to confirm. Calling it again with the same arguments is safe.",
+        description: "Attach, detach, enable or disable MCP servers or skills. `project_only` makes a skill available only in the absolute `project` folder; `enable` without a project restores the previous settings. Pass `names` beside `name` for per-name receipts (up to 256 total). Omit `instance_ref` to switch across supporting instances. Safe to repeat.",
         read_only: false,
     },
     Flat {

@@ -155,9 +155,48 @@ fn refusals_change_nothing() {
     escape.name = "../x".into();
     assert_eq!(apply(&files, &escape), Err("invalid_name"));
     let switch = change(ExtensionAction::Disable, ExtensionKind::Skill, None);
-    assert_eq!(apply(&files, &switch), Err("action_unsupported"));
+    assert_eq!(apply(&files, &switch).unwrap().changed, true);
     assert_eq!(fs::read_to_string(t.project.join(".codex/config.toml")).unwrap(), PROJECT_CONFIG);
     fs::write(t.home.join(".codex/config.toml"), "broken = [").unwrap();
     assert_eq!(apply(&files, &change(ExtensionAction::Add, ExtensionKind::Mcp, None)), Err("config_unreadable"));
     assert_eq!(fs::read_to_string(t.home.join(".codex/config.toml")).unwrap(), "broken = [");
+}
+
+#[test]
+fn codex_skill_batch_switch_lists_disabled_and_restores_skill_entries() {
+    let t = trial();
+    let files = FileHarness::codex(t.home.join(".codex"), t.home.clone());
+    let config = t.home.join(".codex/config.toml");
+    let original = "# keep\nmodel = \"gpt-5\"\n\n[[skills.config]]\nname = \"one\"\n\n[[skills.config]]\nname = \"two\"\nenabled = true\n";
+    fs::write(&config, original).unwrap();
+    let changes = ["one", "two"].map(|name| ExtensionChange {
+        change: ExtensionAction::Disable,
+        kind: ExtensionKind::Skill,
+        name: name.into(),
+        project: None,
+        server: None,
+        content: None,
+        force: false,
+    });
+    for name in ["one", "two"] {
+        let folder = t.home.join(".agents/skills").join(name);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("SKILL.md"), format!("---\nname: {name}\ndescription: Trial skill\n---\n")).unwrap();
+    }
+    let receipts = apply_many(&files, &changes).unwrap();
+    assert!(receipts.iter().all(|receipt| receipt.changed));
+    let listed = list(&files, &[ExtensionKind::Skill], None).unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().all(|row| row.status == "disabled"));
+    assert!(apply_many(&files, &changes).unwrap().iter().all(|receipt| !receipt.changed));
+    let enabled = changes.map(|mut change| { change.change = ExtensionAction::Enable; change });
+    apply_many(&files, &enabled).unwrap();
+    let current = fs::read_to_string(config).unwrap();
+    assert!(current.starts_with("# keep\nmodel = \"gpt-5\""));
+    let doc: toml_edit::DocumentMut = current.parse().unwrap();
+    let entries = doc["skills"]["config"].as_array_of_tables().unwrap();
+    assert_eq!(entries.len(), 2);
+    let skill = |name| entries.iter().find(|table| table["name"].as_str() == Some(name)).unwrap();
+    assert!(skill("one").get("enabled").is_none());
+    assert_eq!(skill("two")["enabled"].as_bool(), Some(true));
 }

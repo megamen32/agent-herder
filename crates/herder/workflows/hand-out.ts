@@ -43,6 +43,17 @@ type Move =
 const finish = (base: string, note: string, outcome = "done"): Move => ({ move: "finish", outcome, result: `${base}${note}` });
 const neverFinished = "the checks never finished: still pending after 24 hours";
 
+// Pure: the last model of the route is out of quota for long: herder puts the item off until the reset.
+// `before` is what this run already has, so that the next worker goes on with its PR and opens no second one.
+export function quotaAnswer(error: unknown, route: any[], before?: { result?: string; pr?: string }): { outcome: "quota"; result: string; until: number } | undefined {
+  const until = (error as { resetsAt?: unknown })?.resetsAt;
+  if (typeof until !== "number" || !Number.isSafeInteger(until)) return undefined;
+  const names = route.filter(place => place.model).map(place => String(place.model)).join(", ") || "the configured route";
+  const pr = before?.pr ? ` Its PR is open, go on with it: ${before.pr}` : "";
+  const earlier = before ? `. Work was begun: ${String(before.result ?? "").slice(0, 600)}${pr}` : "";
+  return { outcome: "quota", result: names + earlier, until };
+}
+
 // Pure: what a follower does next after the clock moved, a check read or the
 // worker's repair. followChecks below only runs the returned action.
 export function advance(f: Follower, seen: Seen): Move {
@@ -282,6 +293,13 @@ export function parts(route: any[]): Part[] {
   return [...before.map(place => ({ members: place.members })), ...(models.length ? [{ models }] : [])];
 }
 
+// Pure: the kind of an item only takes places away. The order, the chosen account included, is that of the start.
+export function keptPlaces(route: any[], judged: any[]): any[] {
+  const key = (place: any) => JSON.stringify([place.instance ?? null, place.model ?? null, place.members ?? null]);
+  const allowed = new Set(judged.map(key));
+  return route.filter(place => allowed.has(key(place)));
+}
+
 // `args` may shorten the member limits and the look interval (tests); herder keeps the usual ones.
 export default async function main(args: { takeMs?: number; quietMs?: number; lookMs?: number } = {}) {
   const call = (tool: string, args: unknown): Promise<any> => retry(5, async (attempt) => {
@@ -313,8 +331,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
         if (typeof saved.task?.kind !== "string" || !Array.isArray(judgedRoute)) {
           await log(`router: ${start.id}: unknown kind; using usual route`);
         } else {
-          const same = (a: any, b: any) => a.instance === b.instance && a.model === b.model && JSON.stringify(a.members) === JSON.stringify(b.members);
-          route = judgedRoute.filter((place: any) => start.route.some((original: any) => same(original, place)));
+          route = keptPlaces(start.route, judgedRoute);
           if (!route.length) {
             await call("goal_set", { ...item, state: "open", assignee: "", note: "Router kind has no free place; the next pass tries again." });
             return { id: start.id, outcome: "open" };
@@ -325,10 +342,11 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       }
     }
     let asked = 0;
+    // Any change of a branch counts as its planner's decision, so a planner waits for the reset in its run.
     const run = (prompt: string, places: any[]) => {
       asked += 1;
       const route = places.map((place: any) => ({ ...place, cwd: start.folder, retries: 2 }));
-      return ask<any>(prompt, { route, schema: SCHEMA, maxMs: 6 * 3600000, questions: false });
+      return ask<any>(prompt, { route, schema: SCHEMA, maxMs: 6 * 3600000, questions: false, releaseLongQuota: !start.planner });
     };
     // A member of the mail gets the item and one letter; herder decides who and what its answers mean.
     const give = async (members: string[], prompt: string): Promise<any> => {
@@ -453,9 +471,9 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     } catch (error) {
       // Herder proved that nothing was sent (the node stayed busy): the item is open for the next run.
       const busy = (error as any)?.unsent === true && (error as any)?.busy === true;
-      answer = { outcome: busy ? "unsent" : "lost", result: String(error).slice(0, 600) };
+      answer = quotaAnswer(error, refused ? start.away ?? [] : route, answer) ?? { outcome: busy ? "unsent" : "lost", result: String(error).slice(0, 600) };
     }
-    const told = { outcome: answer.outcome, result: answer.result, again: Math.max(0, asked - 1), ...(refused ? { gptRefused: true } : {}) };
+    const told = { outcome: answer.outcome, result: answer.result, again: Math.max(0, asked - 1), ...(refused ? { gptRefused: true } : {}), ...(answer.until ? { until: answer.until } : {}) };
     await call("goal_set", { ...item, answer: told });
     return {
       id: start.id,
