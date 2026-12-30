@@ -9,6 +9,7 @@ mod helpers;
 pub mod listing;
 mod mcp;
 mod ops;
+mod owner_outages;
 mod registry;
 mod runs;
 mod store_cache;

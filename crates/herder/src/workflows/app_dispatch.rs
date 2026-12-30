@@ -263,8 +263,25 @@ impl WorkflowApplication {
                 };
                 content = resolved;
             }
-            let Some((session_ref, native_id)) = session_ref_from_create_content(&content) else {
-                let error = create_error_text(&content)
+            let outage = super::owner_outage::refusal(&content);
+            let session = session_ref_from_create_content(&content);
+            if let Some((topic, item)) = archive_policy::item(original)
+                && (outage.is_some() || session.is_some())
+            {
+                let observation = super::owner_outage::Observation {
+                    instance: instance.to_owned(),
+                    at: unix_ms(),
+                    reason: outage.map(|reason| reason.chars().take(240).collect()),
+                    topic: topic.to_owned(),
+                    item: item.to_owned(),
+                };
+                if let Err(error) = self.jobs.observe_owner_start(observation) {
+                    crate::qlog!("cannot record hand-out owner outage observation: {error}");
+                }
+            }
+            let Some((session_ref, native_id)) = session else {
+                let error = outage.map(|reason| format!("code: {}; reason: {reason}", super::owner_outage::CODE))
+                    .or_else(|| create_error_text(&content))
                     .unwrap_or_else(|| "create session returned no session_ref".into());
                 // A missing create receipt is ambiguous. A new journal key would authorize another create.
                 if create_effect_is_none(&content) {

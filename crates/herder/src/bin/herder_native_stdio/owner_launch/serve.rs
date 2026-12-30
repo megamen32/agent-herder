@@ -11,7 +11,7 @@ pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>
     // exact native executable/profile binding is now consumed directly by the
     // Rust app-server adapter. Both forms of browser runner use the AHAP port.
     if !opened.owner.has_native_codex_binding() && opened.owner.has_ahap_runner() {
-        return super::super::owner_opencode::serve(opened).await;
+        return super::super::owner_multi::serve(vec![opened]).await;
     }
     let registry = Arc::new(DependencyRegistry::new());
     let fallback = opened.clone();

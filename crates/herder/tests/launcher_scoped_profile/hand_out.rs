@@ -164,8 +164,37 @@ fn hand_out_passes_over_owners_that_failed_to_start() {
     let dead = [Fixture::new(), Fixture::new()];
     for (i, fixture) in dead.iter().enumerate() {
         fixture.migrate_v4();
-        let script = fixture.root.join("unavailable.py");
-        fs::write(&script, "raise SystemExit(1)\n").unwrap();
+        let script = fixture.root.join("worker.py");
+        fs::write(&script, r##"import json,os,sys
+from pathlib import Path
+home=Path(os.environ['HOME']); harness=os.environ['AHAP_HARNESS']
+rows=home/'transcript'; cut=home/'cut'
+for line in sys.stdin:
+ r=json.loads(line); m=r['method']; p=r.get('params',{})
+ chat={'id':'fixture-worker','harness':harness,'status':'idle','cwd':str(home)}
+ if m=='initialize':
+  if not (home/'ready').exists(): sys.exit(1)
+  v={'harness':harness,'capabilities':{'methods':['init','createSession','getSession','listSessions','getSessionMessages','sendMessage'],'deliveryModes':['queue']}}
+ elif m=='init':v=None
+ elif m=='createSession':v=chat
+ elif m=='getSession':v=chat
+ elif m=='listSessions':v=[chat]
+ elif m=='getSessionMessages':
+  if rows.exists() and not cut.exists():
+   cut.touch()
+   sys.exit(1)
+  v=json.loads(rows.read_text()) if rows.exists() else []
+ elif m=='sendMessage':
+  o=p['options']
+  with (home/'sent').open('a') as log:log.write('send\n')
+  rows.write_text(json.dumps([
+   {'id':'msg_Input','role':'user','text':o['message']},
+   {'id':'msg_Answer','role':'assistant','endTurn':True,'completionStatus':'finished_successfully',
+    'text':'{"outcome":"done","result":"checked by fixture","checked":"no_code"}'}]))
+  v={'ok':True,'admitted':True,'nativeInputMessageId':'msg_Input','inputId':o['inputId']}
+ else:raise AssertionError(m)
+ print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':v}),flush=True)
+"##).unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(&fixture.profile, json!({
             "database":fixture.db,"gate":fixture.gate,"generation":"generation","owner":{
@@ -179,7 +208,7 @@ fn hand_out_passes_over_owners_that_failed_to_start() {
     fs::create_dir(&channels).unwrap();
     fs::write(channels.join("worker-models.json"), json!({
         "sizes":{"S":["First","Second"]},
-        "places":{"First":{"instance":"dead-0","model":"test/a"},"Second":{"instance":"dead-1","model":"test/b"}}
+        "places":{"First":{"instance":"dead-0","model":"test/a"},"Second":{"instance":"dead-1"}}
     }).to_string()).unwrap();
     let (_server, mut owner, _) =
         start_opencode_fixture_with_owners(&host, "ses_Interrupted", &[&dead[0], &dead[1]]);
@@ -191,10 +220,42 @@ fn hand_out_passes_over_owners_that_failed_to_start() {
     let list = call("goal_list", json!({"topic":"plan"}));
     let item = &list["tasks"][0];
     assert_eq!(item["state"], "open", "{item}");
-    let journal = fs::read_to_string(channels.join("topics/plan.jsonl")).unwrap();
-    for place in ["dead-0/test/a", "dead-1/test/b"] {
+    assert_eq!(item["resting"].as_array().unwrap().len(), 2, "{item}");
+    let log = channels.join("topics/plan.jsonl");
+    let journal = fs::read_to_string(&log).unwrap();
+    for place in ["dead-0/test/a", "dead-1"] {
         assert!(journal.contains(place), "the route did not reach {place}: {journal}");
     }
+    for pass in 1..=2 {
+        let run = run_hand_out(&mut call, json!({"lookMs":100 + pass}), |_| {});
+        assert_eq!(run["result"], json!([]), "{run}");
+    }
+    let journal = fs::read_to_string(&log).unwrap();
+    for instance in ["dead-0", "dead-1"] {
+        let letters = journal.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|row| row["tag"] == "important" && row["text"].as_str().is_some_and(|text|
+                text.starts_with(&format!("{instance}: adapter unavailable")))).count();
+        assert_eq!(letters, 1, "{journal}");
+    }
+
+    // Only the second place recovers. Observe route admission, rather than
+    // assuming a particular scheduler tick or restarting herder.
+    fs::write(dead[1].root.join("ready"), "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(200);
+    loop {
+        let list = call("goal_list", json!({"topic":"plan","start":100}));
+        if list["start"].as_array().is_some_and(|rows| !rows.is_empty()) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the route never left its rest window: {list}");
+        thread::sleep(Duration::from_millis(500));
+    }
+    let run = run_hand_out(&mut call, json!({"lookMs":111}), |_| {});
+    assert_eq!(run["result"], json!([{"id":"one","outcome":"done"}]), "{run}");
+    assert!(dead[1].root.join("cut").exists());
+    let sent = fs::read_to_string(dead[1].root.join("sent")).unwrap();
+    assert_eq!(sent.lines().count(), 1, "{sent}");
+
 }
 
 /// A route of one Dot (a member of the mail bound in "roadmap"), then a model

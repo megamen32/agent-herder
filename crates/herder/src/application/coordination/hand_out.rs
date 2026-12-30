@@ -11,6 +11,7 @@ use std::cmp::Reverse;
 
 mod accounts;
 mod ladder;
+mod outage;
 mod pace;
 pub(super) use pace::fair;
 pub(super) use accounts::{Refused, Slots};
@@ -326,6 +327,8 @@ pub enum Ended {
     Refused,
     /// Herder proved that nothing was sent (the node stayed busy): no worker started.
     Unsent,
+    /// A later read confirmed the worker or its unfinished turn is gone.
+    WorkerGone,
     /// Its PR is a draft that was compiled at GitHub and does not pass.
     Broken,
     /// Its PR is a draft of which nothing was compiled or tested, and GitHub gave no answer either.
@@ -396,7 +399,8 @@ pub fn change(task: &Task, answer: &Answer, now_ms: i64) -> Change {
         // No place answered, so it says nothing about the item and is not counted.
         (Ended::Unchecked, _) => Change { due: time(now_ms + NO_BUILDS_PAUSE_MS), tries: None, ..free(format!("Not compiled and not tested anywhere yet; go on in its draft PR: {result}")) },
         (Ended::Refused, _) => Change { state: GoalState::Open, size: None, assignee: None, note: format!("Waits for a model that is not GPT: {result}"), due: None, tries: None },
-        (Ended::Unsent, _) => Change { state: GoalState::Open, size: None, assignee: None, note: format!("Not started, the place stayed busy; the next run tries again: {result}"), due: None, tries: None },
+        (Ended::Unsent, _) => free(format!("Not started; the next run tries again: {result}")),
+        (Ended::WorkerGone, _) => free(format!("The previous worker is gone and left no answer. Check for its work before continuing: {result}")),
         // Nobody holds it: with a `due` and no word about the assignee it would stay with the worker.
         (Ended::Quota, _) => Change { state: GoalState::Open, size: None, assignee: Some(String::new()), note: format!("No model had quota until {}: {result}", due.as_deref().unwrap_or("an unknown time")), due, tries: None },
     }
@@ -406,7 +410,7 @@ pub fn change(task: &Task, answer: &Answer, now_ms: i64) -> Change {
 pub fn tried(answer: &Answer, change: &Change) -> Try {
     match (answer.outcome, change.state) {
         (Ended::Done, _) => Try::Done,
-        (Ended::Lost | Ended::Broken | Ended::Unchecked | Ended::Refused | Ended::Unsent | Ended::Quota, _) => Try::Lost,
+        (Ended::Lost | Ended::Broken | Ended::Unchecked | Ended::Refused | Ended::Unsent | Ended::WorkerGone | Ended::Quota, _) => Try::Lost,
         (Ended::NotDone, GoalState::Open) if change.size.is_some() => Try::Raised,
         (Ended::NotDone, _) => Try::GaveUp,
     }
@@ -712,7 +716,8 @@ mod tests {
             ("M", Ended::NotDone, GoalState::Open, Some(Size::L), None, Try::Raised),
             ("L", Ended::NotDone, GoalState::Open, None, Some(""), Try::GaveUp),
             ("S", Ended::Lost, GoalState::Open, None, Some(""), Try::Lost),
-            ("S", Ended::Unsent, GoalState::Open, None, None, Try::Lost),
+            ("S", Ended::Unsent, GoalState::Open, None, Some(""), Try::Lost),
+            ("S", Ended::WorkerGone, GoalState::Open, None, Some(""), Try::Lost),
             ("M", Ended::Broken, GoalState::Open, None, Some(""), Try::Lost),
             ("M", Ended::Unchecked, GoalState::Open, None, Some(""), Try::Lost),
             ("L", Ended::Quota, GoalState::Open, None, Some(""), Try::Lost),
