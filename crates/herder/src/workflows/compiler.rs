@@ -20,6 +20,8 @@ const options = {
   target: ts.ScriptTarget.ES2020,
   module: ts.ModuleKind.ESNext,
   lib: ['lib.es2020.d.ts'],
+  // Nothing from the machine: installed @types would let newer language in.
+  types: [],
   noEmit: true,
   skipLibCheck: true,
 };

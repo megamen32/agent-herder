@@ -21,3 +21,49 @@ export function CodexQuotaSettings(){
    <div className="qp-muted">{state?.lastDenial&&<small>Последний отказ: {state.lastDenial.operation}, {state.lastDenial.decision.reason}.</small>}</div>
   </details>;
 }
+
+/** Whose account, as crates/herder-http/src/panel/account_names.rs tells its owner; nobody else gets an answer. */
+export type AccountName = { id: string; title: string; name?: string | null; alias?: string | null; email?: string | null };
+const nameStore: { accounts: readonly AccountName[]; at: number; tell: Set<() => void> } = { accounts: [], at: 0, tell: new Set() };
+function readNames(again = false) {
+  if (!again && Date.now() - nameStore.at < 180_000) return;
+  nameStore.at = Date.now();
+  void fetch("/api/account-names").then(async response => {
+    const data = response.ok ? await response.json() as { accounts?: AccountName[] } : undefined;
+    if (!Array.isArray(data?.accounts)) return;
+    nameStore.accounts = data.accounts;
+    nameStore.tell.forEach(tell => tell());
+  }).catch(() => { /* The names of the board stay. */ });
+}
+export function useAccountNames(): readonly AccountName[] {
+  React.useEffect(() => { readNames(); }, []);
+  return React.useSyncExternalStore(tell => { nameStore.tell.add(tell); return () => nameStore.tell.delete(tell); }, () => nameStore.accounts, () => nameStore.accounts);
+}
+export const accountMail = (accounts: readonly AccountName[], id?: string): string | undefined => accounts.find(account => account.id === id)?.email || undefined;
+
+/** E-mail of an account and the owner's own name for it. */
+export function AccountOwner({ account, onSaved }: { account?: AccountName; onSaved: () => void }) {
+  const [draft, setDraft] = React.useState<string>();
+  const [error, setError] = React.useState("");
+  if (!account) return null;
+  const save = async (event: React.FormEvent) => {
+    event.preventDefault();
+    try {
+      const response = await fetch("/api/account-names", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: account.id, alias: draft ?? "" }) });
+      if (!response.ok) throw new Error((await response.json().catch(() => undefined))?.error);
+      setDraft(undefined); setError(""); readNames(true); onSaved();
+    } catch (problem) {
+      const text = problem instanceof Error ? problem.message : "";
+      setError(/[а-яё]/i.test(text) ? text : "Имя не сохранилось. Попробуйте ещё раз.");
+    }
+  };
+  return <div className="account-owner">
+    <span className="qp-muted">{account.email ?? "Почта неизвестна"}</span>
+    {draft === undefined ? <button type="button" className="quiet-button" onClick={() => setDraft(account.alias ?? "")}>{account.alias ? "Переименовать" : "Назвать"}</button>
+      : <form onSubmit={event => void save(event)}>
+        <input autoFocus value={draft} maxLength={40} placeholder={account.name ?? "Своё имя"} aria-label={`Своё имя аккаунта ${account.title}`} onChange={event => setDraft(event.target.value)} onKeyDown={event => { if (event.key === "Escape") setDraft(undefined); }} />
+        <button type="submit" className="btn">Сохранить</button><button type="button" className="quiet-button" onClick={() => setDraft(undefined)}>Отмена</button>
+      </form>}
+    {error && <span role="alert">{error}</span>}
+  </div>;
+}

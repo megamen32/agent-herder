@@ -1,5 +1,6 @@
 """One-command native startup over fake release and local HTTP, never a real harness."""
 import os
+import json
 from pathlib import Path
 import select
 import shlex
@@ -34,8 +35,9 @@ seed={'database':str(authority/'state.db'),'gate':str(authority/'gate'),'generat
 print(json.dumps(seed))
 """)
             (binary/'herder-http').write_text("""#!/usr/bin/env python3
-import http.server,sys
+import http.server,json,os,pathlib,sys
 args=sys.argv; addr=args[args.index('--listen')+1]
+pathlib.Path(os.environ['AGENT_HERDER_MESHD_SERVICE_SOCKET']).write_text(json.dumps({key:os.environ.get(key) for key in ('CODEX_HOME','AGENT_HERDER_MESHD_SOCKET','AGENT_HERDER_MESHD_SERVICE_SOCKET','AGENT_HERDER_MESHD_ALLOWED_PEERS','AGENT_HERDER_MAIL_HOME')}))
 assert addr.startswith('127.0.0.1:')
 class Handler(http.server.BaseHTTPRequestHandler):
  def do_GET(self):
@@ -49,7 +51,12 @@ server.serve_forever()
             release.pack(binary,web,'dev-fixture','a'*40,out)
             target=root/'releases/download/dev';target.parent.mkdir(parents=True);target.symlink_to(out)
             sock=socket.socket();sock.bind(('127.0.0.1',0));port=sock.getsockname()[1];sock.close()
+            receipt=root/'herder-env.json'
             env={**os.environ,'AGENT_HERDER_HOME':str(home),'AGENT_HERDER_RELEASES_URL':f'file://{root}/releases',
+                 'AGENT_HERDER_MESHD_SOCKET':'/tmp/mesh.sock',
+                 'AGENT_HERDER_MESHD_SERVICE_SOCKET':str(receipt),
+                 'AGENT_HERDER_MESHD_ALLOWED_PEERS':'a'*64,
+                 'AGENT_HERDER_MAIL_HOME':'b'*64,
                  'AGENT_HERDER_LOCAL_PORT':str(port),'AGENT_HERDER_CODEX_EXECUTABLE':str(fixture)}
             cmd=['sh',str(ROOT/'scripts/install.sh'),'--channel','dev','--start-local']
             snapshots=[]
@@ -73,9 +80,9 @@ server.serve_forever()
                     self.assertIn('Healthy local cabinet:', ''.join(lines))
                     # Read the next line, exactly as an owner would copy it.
                     login=proc.stdout.readline().strip()
-                    self.assertEqual(login,f'For first Codex sign-in: CODEX_HOME={shlex.quote(str(home/"local/codex-home"))} codex login')
+                    self.assertEqual(login,f'For first Codex sign-in: CODEX_HOME={shlex.quote(str(Path.home()/".codex"))} codex login')
                     self.assertEqual(shlex.split(login.split('For first Codex sign-in: ',1)[1]),
-                                     [f'CODEX_HOME={home}/local/codex-home','codex','login'])
+                                      [f'CODEX_HOME={Path.home()}/.codex','codex','login'])
 
                     auth=home/'local/herder-owner-home/authority'
                     snapshots.append({p.name:p.read_bytes() for p in auth.iterdir() if p.is_file()})
@@ -88,6 +95,17 @@ server.serve_forever()
             self.assertEqual(snapshots[0],snapshots[1])
             self.assertEqual((home/'current/VERSION').read_text().strip(),'dev-fixture-2')
             self.assertEqual(os.readlink(home/'previous'),'releases/dev-fixture')
+            profile=json.loads((home/'local/herder-owner-home/authority/profile.json').read_text())
+            self.assertEqual(profile['owner']['code_home'],str(Path.home()/'.codex'))
+            self.assertFalse(profile['owner']['restrict_cwd'])
+            self.assertTrue(profile['owner']['codex_metadata_inventory'])
+            self.assertEqual(json.loads(receipt.read_text()), {
+                'CODEX_HOME':str(Path.home()/'.codex'),
+                'AGENT_HERDER_MESHD_SOCKET':'/tmp/mesh.sock',
+                'AGENT_HERDER_MESHD_SERVICE_SOCKET':str(receipt),
+                'AGENT_HERDER_MESHD_ALLOWED_PEERS':'a'*64,
+                'AGENT_HERDER_MAIL_HOME':'b'*64,
+            })
             # An unrelated listener must never be treated as our healthy
             # cabinet, restarted, or killed.
             with socket.socket() as other:

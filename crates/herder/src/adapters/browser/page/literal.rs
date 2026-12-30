@@ -9,9 +9,14 @@ const PIECE_UNITS: usize = 4_000;
 
 /// Pastes the pieces into the focused editor. `false` when it takes no paste (it leaves the event alone): nothing was typed, and
 /// the caller may type another way. A later piece that did not arrive is found by the check of the whole text before the click.
+/// The ticket of a send is pasted once while the box holds that paste: the bridge can run the script and still answer
+/// `LEASE_LOST` (live 30.12), and the command is then repeated under the new lease. A box emptied since (the runner takes
+/// out text the page did not take) is written again.
 const PASTE: &str = r"((ticket, pieces) => {
   const editor = document.activeElement;
   if (globalThis.__herderCdpInsertTextTicket !== ticket || !editor?.isContentEditable) return false;
+  const pasted = Symbol.for('agent-herder.chatgpt.pastedTicket');
+  if (globalThis[pasted] === ticket && editor.textContent.trim()) return true;
   const paste = piece => {
     const clipboardData = new DataTransfer();
     clipboardData.setData('text/plain', piece);
@@ -19,6 +24,7 @@ const PASTE: &str = r"((ticket, pieces) => {
   };
   const [first, ...rest] = pieces;
   if (!paste(first)) return false;
+  globalThis[pasted] = ticket;
   rest.forEach(paste);
   return true;
 })";

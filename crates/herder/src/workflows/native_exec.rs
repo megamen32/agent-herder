@@ -111,6 +111,7 @@ pub(super) fn finish_cancellation(job: &mut super::JobRecord) {
                 job.state = state;
                 job.progress = 100;
                 job.error = None;
+                retain_terminal_journal(job);
                 job.result = result;
                 job.status_message = Some("workflow completed".into());
                 return;
@@ -118,6 +119,7 @@ pub(super) fn finish_cancellation(job: &mut super::JobRecord) {
             super::JobState::Failed => {
                 job.state = state;
                 job.error = error;
+                retain_terminal_journal(job);
                 if let Some(result) = result {
                     job.result = Some(result);
                 } else if let Some(result) = job.result.as_mut() {
@@ -134,8 +136,19 @@ pub(super) fn finish_cancellation(job: &mut super::JobRecord) {
             }
         }
     }
+    retain_terminal_journal(job);
     job.state = super::JobState::Cancelled;
     job.status_message = Some("workflow cancelled".into());
+}
+
+/// Older cancelling runs already have a terminal snapshot; do not replace it.
+fn retain_terminal_journal(job: &mut super::JobRecord) {
+    if let Some(journal) = job.result.as_ref().and_then(|result| result.get("journal")) {
+        let metadata = job.metadata.get_or_insert_with(|| json!({}));
+        if metadata.get("journal").is_none() {
+            metadata["journal"] = journal.clone();
+        }
+    }
 }
 
 pub fn principal(identity: &ConnectionIdentity) -> Option<&str> {

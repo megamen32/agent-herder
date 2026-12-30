@@ -9,8 +9,9 @@ pub(super) fn is_leased(error: &ParentSinkError) -> bool {
     error.code == "browser_chat_tool_error" && error.message == "TAB_LEASED"
 }
 
-/// Pure: the bridge says the lease of the command is not the tab's current one (released, replaced or expired). The command
-/// was rejected before it ran, so claiming the tab again and repeating it once is safe, a send included.
+/// Pure: the bridge says the lease of the command is not the tab's current one (released, replaced or expired). The tab is
+/// claimed again and the command repeated once. The command may have run all the same (live 30.12: a paste ran, and
+/// `LEASE_LOST` came 66 ms later), so a script with an effect must know its own repeat: `literal::PASTE`, the witness of a click.
 pub(super) fn is_lease_lost(error: &ParentSinkError) -> bool {
     error.code == "browser_chat_tool_error" && matches!(error.message.as_str(), "LEASE_REQUIRED" | "LEASE_EXPIRED" | "LEASE_INVALID" | "LEASE_LOST")
 }

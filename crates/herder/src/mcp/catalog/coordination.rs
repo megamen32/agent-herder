@@ -416,6 +416,8 @@ pub(super) enum GoalTodoState {
 struct ProgressShow {
     /// Show this project (topic) first; omitted: all of them.
     topic: Option<String>,
+    /// `waits`: a map of who waits for whom over all projects; omitted: the items.
+    view: Option<String>,
 }
 #[derive(JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

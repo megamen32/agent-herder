@@ -342,7 +342,8 @@
         })).await.unwrap();
         assert_ne!(graph.is_error, Some(true));
         let response = app.call(&principal(), catalog::Request::Workflow(catalog::Workflow::Runs {
-            instance_ref:None, name:Some("sample".into()), state:None, limit:Some(1)
+            instance_ref:None, name:Some("sample".into()), state:None, limit:Some(1),
+            updated_since_ms:None, updated_until_ms:None, created_since_ms:None, newest_by_creation:None, view:None,
         })).await.unwrap().structured_content.unwrap();
         assert_eq!(response["runs"].as_array().unwrap().len(), 1);
         assert_eq!(response["runs"][0]["id"], allowed.id);

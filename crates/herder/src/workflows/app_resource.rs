@@ -224,7 +224,9 @@ impl WorkflowApplication {
                     result["dispatch"][&key]["last_message_id"] = json!(cursor);
                 }
                 if let Some(metadata) = &mut job.metadata {
-                    metadata["journal"] = result["journal"].clone();
+                    if let Some(object) = metadata.as_object_mut() {
+                        object.remove("journal"); // Older waiting runs may still carry both copies.
+                    }
                     metadata["dispatch"] = result["dispatch"].clone();
                 }
             }
@@ -281,6 +283,9 @@ impl WorkflowApplication {
                     json!({"source": source, "pending": [], "dispatch": {}})
                 });
                 result["journal"] = json!(journal);
+                if let Some(object) = job.metadata.as_mut().and_then(Value::as_object_mut) {
+                    object.remove("journal");
+                }
                 job.status_message = Some("workflow running".into());
                 return true;
             }

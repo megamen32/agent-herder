@@ -92,6 +92,7 @@ main.wide{max-width:none}.plan>.top{align-items:center;margin:24px 0 8px}.plan h
 <header><div><h1 id="head" aria-live="polite">Спрашиваю пастуха…</h1><p class="dim" id="fresh"></p></div>
 <select id="project" aria-label="Проект"><option value="">Все проекты</option></select></header>
 <p id="problem" class="warn" role="status"></p>
+<div class="views modes" id="modes" role="group" aria-label="Что показать"><button type="button" data-mode="">Дела</button><button type="button" data-mode="waits">Кто кого ждёт</button></div>
 <div id="board"></div>
 <section id="done"><button id="showDone" type="button">Показать готовое за сегодня</button><p class="dim" id="doneSaid" role="status"></p><div id="doneList"></div></section>
 </main>
@@ -291,6 +292,13 @@ function doneToday(tasks, midnight) {
     .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
     .map(t => ({ id: t.id, topic: t.topic, ...itemLabel(t), pr: prOf(t.note), at: Date.parse(t.at) }));
 }
+/* Один промах чтения ничего не меняет для человека: говорим, только когда данные правда устарели. */
+function trouble(failed, stamp, now) {
+  if (!failed) return "";
+  if (!stamp) return "Пастух пока не отвечает. Дела появятся сами, обновлять страницу не нужно.";
+  const minutes = Math.floor((now - stamp) / 60000);
+  return minutes < 5 ? "" : `Пастух не отвечает уже ${plural(minutes, "минуту", "минуты", "минут")}. Показаны последние данные, страница спрашивает снова сама.`;
+}
 /* Несколько хозяев сценариев: пастух не выбирает сам, а называет их в отказе. */
 const hostsOf = answer => arr(answer?.candidates).map(c => c.instance_ref).filter(Boolean);
 /* Один запуск могут назвать оба хозяина. */
@@ -301,6 +309,8 @@ function dataOf(result) {
   const text = arr(result?.content).find(c => c.type === "text")?.text;
   try { return JSON.parse(text); } catch { return { message: text }; }
 }
+/* Список дел читается за секунду, запуски десятки секунд: показываем после каждого шага. */
+async function pass(list, runs, show) { await list(); show(); await runs(); show(); }
 /* pure:end */
 </script>
 <script>
@@ -309,17 +319,17 @@ const EVERY = 60000;
 const $ = id => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 const got = {}, bad = {};
-let home = false, project = "", everywhere = [], stamp = 0, hosts = null;
+let home = false, waits = false, project = "", everywhere = [], stamp = 0, hosts = null;
 
 /* Мост MCP Apps (io.modelcontextprotocol/ui, 2026-01-26): JSON-RPC с чатом через postMessage. */
 let nextId = 1;
-const waits = new Map();
+const calls = new Map();
 const send = message => window.parent.postMessage({ jsonrpc: "2.0", ...message }, "*");
 const notify = (method, params = {}) => send({ method, params });
 const ask = (method, params) => new Promise((resolve, reject) => {
   const id = nextId++;
-  const timer = setTimeout(() => { waits.delete(id); reject(new Error("нет ответа 45 секунд")); }, 45000);
-  waits.set(id, { resolve, reject, timer });
+  const timer = setTimeout(() => { calls.delete(id); reject(new Error("нет ответа 45 секунд")); }, 45000);
+  calls.set(id, { resolve, reject, timer });
   send({ id, method, params });
 });
 const paint = context => {
@@ -331,7 +341,7 @@ const paint = context => {
   }
 };
 const HEARD = {
-  "ui/notifications/tool-input": p => { project = String(p.arguments?.topic || ""); chosenView = String(p.arguments?.view || chosenView); draw(); },
+  "ui/notifications/tool-input": p => { project = String(p.arguments?.topic || ""); waits = p.arguments?.view === "waits"; if (!waits) chosenView = String(p.arguments?.view || chosenView); draw(); if (waits) refresh(); },
   "ui/notifications/host-context-changed": paint,
 };
 window.addEventListener("message", event => {
@@ -346,9 +356,9 @@ window.addEventListener("message", event => {
     }
     return;
   }
-  const wait = waits.get(id);
+  const wait = calls.get(id);
   if (!wait) return;
-  waits.delete(id); clearTimeout(wait.timer);
+  calls.delete(id); clearTimeout(wait.timer);
   if (error) wait.reject(new Error(error.message || "ошибка")); else wait.resolve(result);
 });
 /* Отказ инструмента остаётся данными: в нём названы хозяева сценариев. */
@@ -522,7 +532,7 @@ const viewsOf = () => {
   });
   return box;
 };
-const tellHome = () => { if (home) notify("herder/plan", { topic: project, view: chosenView }); };
+const tellHome = () => { if (home) notify("herder/plan", { topic: project, view: chosenView, waits }); };
 window.matchMedia("(min-width:760px)").addEventListener("change", () => draw());
 const planned = (box, nodes) => arr(nodes).forEach((n, i) => {
   const part = el("section", "plan"), legend = el("div", "legend"), top = el("div", "top");
@@ -542,6 +552,8 @@ function draw() {
   /* Пока владелец пишет ответ, доска стоит: иначе поле потеряет курсор. */
   if (!got.tasks || ($("board").contains(document.activeElement) && document.activeElement.tagName === "INPUT")) return;
   const v = settle(view(got.tasks, got.waiting, got.running, got.failed, Date.now(), project), picks);
+  document.querySelectorAll("#modes button").forEach(b => b.setAttribute("aria-pressed", String((b.dataset.mode === "waits") === waits)));
+  $("done").hidden = waits;
   $("head").textContent = headline(v);
   const pick = $("project"), names = [...new Set([...v.topics, ...(project ? [project] : [])])].sort();
   if (pick.dataset.names !== names.join()) {
@@ -550,6 +562,7 @@ function draw() {
   }
   pick.value = project;
   const box = el("div");
+  if (waits) return drawMap(box, v);
   const noRuns = !got.waiting;
   section(box, "Ждёт вашего решения", v.asks, decide);
   section(box, "Вы ответили", v.answered, told);
@@ -574,48 +587,75 @@ function draw() {
   document.querySelector("main").classList.toggle("wide", !!box.querySelector(".tree.row:not(.bare)"));
   $("board").replaceChildren(box);
   $("board").querySelectorAll(".row").forEach((x, i) => { x.scrollLeft = slid[i] || 0; });
+  fresh();
+}
+function fresh() {
   $("fresh").textContent = "Данные на " + new Date(stamp).toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" }) + ". Обновляется само раз в минуту, модель не тратится.";
 }
+/* «Кто кого ждёт» рисует waits.html; места карточек считаются, когда они уже на странице. */
+function drawMap(box, v) {
+  const lost = new Set(got.waiting ? v.work.filter(r => r.warn).map(r => keyOf(r.topic, r.id)) : []);
+  const map = waitMap(waitItems(got.tasks, goingOf(got.merges), lost, Date.now()), project);
+  $("head").textContent = map.waiting ? plural(map.waiting, "дело ждёт", "дела ждут", "дел ждут") + " других" : "Никто никого не ждёт";
+  const place = drawWaits(box, map, { el, mark, opened, phone: innerWidth < 760, answer: () => mode(false) });
+  const slid = [...$("board").querySelectorAll(".map")].map(x => x.scrollLeft);
+  document.querySelector("main").classList.add("wide");
+  $("board").replaceChildren(box); place();
+  $("board").querySelectorAll(".map").forEach((x, i) => { x.scrollLeft = slid[i] || 0; });
+  fresh();
+}
+function mode(on) { waits = on; tellHome(); draw(); if (on) refresh(); }
+$("modes").addEventListener("click", e => { const b = e.target.closest("button"); if (b) mode(b.dataset.mode === "waits"); });
 async function read(name, tool, input, take) {
   try {
     const { failed, data } = await call(tool, input);
     if (failed) throw new Error(data?.message || data?.code || "отказ");
     got[name] = arr(data?.[take]); delete bad[name];
     if (tool === "goal_list") everywhere = arr(data.topics);
-  } catch (e) { bad[name] = "Пастух не ответил: " + e.message + ". Показаны последние данные, окошко попробует ещё раз."; }
+  } catch (e) { bad[name] = e.message; }
 }
 async function findHosts() {
   try {
     const { data } = await call("workflow_runs", { state: "waiting", limit: 1 });
     hosts = hostsOf(data);
     if (!hosts.length) hosts = [null];
-  } catch (e) { bad.runs = "Пастух не ответил: " + e.message; }
+  } catch (e) { bad.runs = e.message; }
 }
 /* Запросы идут по одному: окошко не занимает очередь пастуха. */
-async function runs(state, limit) {
+async function runs(state, limit, more = {}) {
   const rows = [];
   let answered = false;
   for (const host of hosts || []) {
     const name = state + "/" + (host || "");
-    await read(name, "workflow_runs", { ...(host ? { instance_ref: host } : {}), state, limit }, "runs");
+    await read(name, "workflow_runs", { ...(host ? { instance_ref: host } : {}), state, limit, ...more }, "runs");
     if (got[name]) { answered = true; rows.push(...got[name]); }
   }
   if (answered) got[state] = once(rows);
 }
-let busy = false;
+let busy = false, again;
 async function refresh() {
   if (busy || document.hidden) return;
   busy = true;
-  try {
+  const list = async () => {
     await read("tasks", "goal_list", { brief: false }, "tasks");
     if (!bad.tasks) stamp = Date.now();
     else if (!got.tasks) $("head").textContent = "Прогресс пастуха";
+  };
+  const slow = async () => {
     delete bad.runs;
     if (!hosts) await findHosts();
     await runs("waiting", 60); await runs("running", 20); await runs("failed", 5);
-  } finally { busy = false; }
-  $("problem").textContent = Object.values(bad)[0] || "";
-  draw();
+    if (waits) await runs("merges", 1, { name: "merge-green", state: "completed" });
+  };
+  const show = () => {
+    const why = Object.values(bad)[0] || "";
+    $("problem").textContent = trouble(why, stamp, Date.now());
+    $("problem").title = why;
+    draw();
+  };
+  try { await pass(list, slow, show); } finally { busy = false; }
+  /* Отказ пастуха длится секунды: спрашиваем снова раньше, чем через минуту. */
+  if (Object.values(bad)[0]) { clearTimeout(again); again = setTimeout(refresh, 15000); }
 }
 $("project").addEventListener("change", e => { project = e.target.value; tellHome(); draw(); $("doneList").replaceChildren(); $("doneSaid").textContent = ""; });
 $("showDone").addEventListener("click", async () => {
@@ -649,4 +689,4 @@ document.addEventListener("visibilitychange", refresh);
   refresh();
 })();
 }
-</script></body></html>
+</script>
