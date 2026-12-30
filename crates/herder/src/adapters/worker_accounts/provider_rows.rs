@@ -24,7 +24,6 @@ pub(super) fn rows(
             .then_some(alias.as_str())
         })
         .collect();
-    let aliases: Vec<_> = accounts.clone();
     let made = |key: &str, row: &Value| {
         key.split_once('/').is_some_and(|(alias, _)| {
             accounts.contains(&alias)
@@ -40,19 +39,16 @@ pub(super) fn rows(
         let name = row["name"].as_str().unwrap_or(key);
         for alias in &accounts {
             let mut row = row.clone();
-            row["name"] = json!(titled(name, alias, &aliases));
-            row["modelID"] = if models.accounts[*alias][logical].starts_with("key-") {
-                json!(id)
-            } else {
-                json!(format!("{target}/{id}"))
-            };
+            row["name"] = json!(titled(name, alias, &accounts));
+            row["modelID"] = json!(id);
             wanted.push((format!("{alias}/{key}"), Some(row)));
         }
     }
-    let gone = current
+    let gone: Vec<_> = current
         .iter()
         .filter(|(key, row)| made(key, row) && !wanted.iter().any(|(kept, _)| kept == *key))
-        .map(|(key, _)| (key.clone(), None));
+        .map(|(key, _)| (key.clone(), None))
+        .collect();
     wanted.extend(gone);
     Ok(wanted)
 }

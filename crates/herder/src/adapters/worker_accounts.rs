@@ -712,33 +712,27 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let global = tmp.path().join("global.jsonc");
         fs::write(&global, r#"{"providers":{
-            "zai-coding-plan":{"models":{"glm-5.3-flash":{"name":"GLM Flash","modelID":"glm-5.3-flash"}}},
-            "zhipuai-coding-plan":{"models":{"glm-5.3-flash":{"name":"GLM Flash","modelID":"glm-5.3-flash"}}}
+            "glm":{"models":{"flash":{"name":"GLM Flash","modelID":"flash"}}},
+            "glm-herder-one":{"models":{"flash":{"name":"GLM Flash","modelID":"flash"}}},
+            "glm-herder-two":{"models":{"flash":{"name":"GLM Flash","modelID":"flash"}}}
         }}"#).unwrap();
         let models: WorkerModels = serde_json::from_value(json!({
-            "accounts": {
-                "zai": {"zai-coding-plan": "zai-coding-plan"},
-                "zhipu": {"zai-coding-plan": "key-side"},
-                "same": {"zai-coding-plan": "zai-coding-plan"}
-            },
-            "accountProviders": {
-                "zai": {"zai-coding-plan": "zai-coding-plan"},
-                "zhipu": {"zai-coding-plan": "zhipuai-coding-plan"},
-                "same": {"zai-coding-plan": "zai-coding-plan"}
-            },
-            "accountPlaces": {
-                "glm/zai": ["oc/zai-coding-plan"],
-                "glm/zhipu": ["oc/zai-coding-plan"],
-                "glm/same": ["oc/zai-coding-plan"]
-            }
+            "accounts": {"one": {"glm": "key-one"}, "two": {"glm": "key-two"}},
+            "accountProviders": {"one": {"glm": "glm-herder-one"}, "two": {"glm": "glm-herder-two"}},
         })).unwrap();
         assert!(sync(&global, &models, &Value::Null).is_none());
-        let config = value(&global);
-        assert_eq!(config["providers"]["zai-coding-plan"]["models"]["glm-5.3-flash"]["modelID"], "glm-5.3-flash");
-        assert_eq!(config["providers"]["zai-coding-plan"]["models"]["same/glm-5.3-flash"]["modelID"], "zai-coding-plan/glm-5.3-flash");
-        assert_eq!(config["providers"]["zai-coding-plan"]["models"]["same/glm-5.3-flash"]["name"], "GLM Flash · same");
-        assert_eq!(config["providers"]["zhipuai-coding-plan"]["models"]["zhipu/glm-5.3-flash"]["modelID"], "glm-5.3-flash");
-        assert_eq!(config["providers"]["zhipuai-coding-plan"]["models"]["zhipu/glm-5.3-flash"]["name"], "GLM Flash · zhipu");
+        let first = value(&global);
+        let ids = |provider: &str| -> Vec<(String, String, String)> {
+            first["providers"][provider]["models"].as_object().unwrap().iter()
+                .map(|(key, row)| (key.clone(), row["name"].as_str().unwrap().to_owned(), row["modelID"].as_str().unwrap_or_default().to_owned())).collect()
+        };
+        let row = |key: &str, name: &str| (key.to_owned(), name.to_owned(), "flash".to_owned());
+        assert_eq!(ids("glm"), [row("flash", "GLM Flash")], "the shared login stays as it is");
+        assert!(ids("glm-herder-one").contains(&row("one/flash", "GLM Flash · one")));
+        assert!(!ids("glm-herder-one").iter().any(|(key, _, _)| key.starts_with("two/")));
+        assert!(ids("glm-herder-two").contains(&row("two/flash", "GLM Flash · two")));
+        assert!(sync(&global, &models, &Value::Null).is_none());
+        assert_eq!(value(&global), first, "a second pass changes nothing");
     }
 
     #[test]

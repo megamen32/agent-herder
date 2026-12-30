@@ -38,8 +38,9 @@ fn every_subscription_by_a_name_a_person_understands() {
         .iter()
         .map(|s| (s["title"].as_str().unwrap(), s["account"].as_str(), s["known"].as_bool().unwrap()))
         .collect();
-    // The closed GLM account without a plan is left out; the unread Codex account stays.
+    // A refused GLM key stays with its reason; the unread Codex account stays too.
     assert_eq!(rows, [
+        ("GLM", None, false),
         ("MiniMax", None, true),
         ("ChatGPT", Some("maha"), true),
         ("ChatGPT", None, false),
@@ -47,16 +48,17 @@ fn every_subscription_by_a_name_a_person_understands() {
     ]);
     let text = serde_json::to_string(&subs).unwrap();
     assert!(!text.contains("key-"), "no backend ids on the page: {text}");
-    let minimax = &subs[0]["windows"];
+    assert_eq!(subs[0]["unavailable"], "auth");
+    let minimax = &subs[1]["windows"];
     assert_eq!(minimax[0]["name"], "Окно 5 ч");
     assert_eq!(minimax[1]["name"], "Неделя");
     assert_eq!(minimax[1]["usedPercent"], 51.);
-    let codex = &subs[1];
+    let codex = &subs[2];
     assert_eq!(codex["plan"], "pro");
     assert_eq!(codex["windows"][0]["periodSeconds"], 18000);
     assert_eq!(codex["windows"][1]["passedPercent"], 85.7);
     assert_eq!(codex["windows"][1]["caption"], "Сейчас: 7-й день из 7");
-    assert!(subs[2]["windows"].as_array().unwrap().is_empty());
+    assert!(subs[3]["windows"].as_array().unwrap().is_empty());
 }
 
 #[test]
