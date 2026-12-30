@@ -300,12 +300,12 @@ pub(super) async fn get_config(
     peer: &OpenCodeConnection,
     project: Option<&str>,
 ) -> Result<Config, ExtensionReadError> {
-    let body = get_response(peer, "/api/config", project)
+    let bytes = get_response(peer, "/api/config", project)
         .await?
         .bytes()
         .await
         .map_err(|_| ExtensionReadError::Unavailable)?;
-    let text = std::str::from_utf8(&body).map_err(|_| ExtensionReadError::Unavailable)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| ExtensionReadError::Unavailable)?;
     let value = serde_json::from_str(text).map_err(|_| ExtensionReadError::Unavailable)?;
     Ok(Config {
         value,
