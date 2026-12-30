@@ -137,6 +137,14 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
         println!("{}", herder::application::harness_hook::run(&input));
         return Ok(());
     }
+    if let [_, flag, days] = raw_args.as_slice()
+        && flag == "--skill-review"
+    {
+        let input = std::io::read_to_string(std::io::stdin().lock())?;
+        let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+        println!("{}", herder::adapters::skill_review::run(&input, days, Path::new(&home))?);
+        return Ok(());
+    }
     let arg_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
     let mut args = raw_args.iter().skip(1);
     let (mut config, mut web, mut insecure) = (None, None, false);
