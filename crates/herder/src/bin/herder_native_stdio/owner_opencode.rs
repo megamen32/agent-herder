@@ -56,6 +56,7 @@ struct App {
     zcode_store: Option<super::owner_zcode::Store>,
     /// ZCode keeps MCP servers and skills in its own files.
     extension_files: Option<herder::adapters::harness_files::FileHarness>,
+    claude_hooks: Option<herder::adapters::hook_profiles::inventory::ClaudeProfile>,
     registration_probe: RegistrationProbe,
     authority: Arc<ScopedAuthority>,
     instance: InstanceRef,

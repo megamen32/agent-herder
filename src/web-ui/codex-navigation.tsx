@@ -17,7 +17,7 @@ export const SECTIONS: Record<SectionId, { label: string; lead: string }> = {
   quota: { label: "Лимиты", lead: "Сколько осталось у подписок и на что ушло." },
   logs: { label: "Журнал", lead: "Что происходит внутри пастуха прямо сейчас." },
   projects: { label: "Проекты", lead: "Какие модели и среды можно запускать в каждом проекте." },
-  skills: { label: "Скиллы", lead: "Что умеют агенты в OpenCode и Codex. Лишнее выключается сразу везде." },
+  skills: { label: "Расширения", lead: "Хуки, скиллы и MCP-серверы на одной странице." },
   settings: { label: "Настройки", lead: "Как пастух раздаёт дела и что ему разрешено." },
 };
 
@@ -72,7 +72,6 @@ export const PAGE_PATHS = {
   projects: "/projects",
   settings: "/settings",
   harnesses: "/harnesses",
-  hooks: "/hooks",
   skills: "/skills",
   autopilot: "/autopilot",
   autocontinue: "/autocontinue",
@@ -84,21 +83,24 @@ export const pagePath = (page: HerderPage): string => PAGE_PATHS[page];
 /** Какой пункт меню подсветить для адреса страницы. */
 export function sectionOfPage(page: string): SectionId {
   if (page in SECTIONS) return page as SectionId;
-  return ["harnesses", "hooks"].includes(page) ? "settings" : "chat";
+  if (page === "hooks") return "skills";
+  return page === "harnesses" ? "settings" : "chat";
 }
 export const sectionHref = (id: SectionId, _path = "/"): string => pagePath(id);
 
-export const SETTINGS_TABS = ["projects", "settings", "harnesses", "skills", "hooks"] as const;
+export const SETTINGS_TABS = ["projects", "settings", "harnesses", "skills"] as const;
 export const AUTOMATION_PAGES = ["autocontinue", "autopilot", "launch-policy"] as const;
 export type HerderPage = SectionId | (typeof SETTINGS_TABS)[number] | (typeof AUTOMATION_PAGES)[number];
 
 export const pageFromSearch = (search: string): HerderPage => {
   const page = new URLSearchParams(search).get("page");
-  return ["statistics","search","machines","projects","settings","harnesses","skills","hooks","jobs","workflows","unfinished","questions","autopilot","autocontinue","launch-policy","logs","quota"].includes(page || "") ? page as HerderPage : "chat";
+  if (page === "hooks") return "skills";
+  return ["statistics","search","machines","projects","settings","harnesses","skills","jobs","workflows","unfinished","questions","autopilot","autocontinue","launch-policy","logs","quota"].includes(page || "") ? page as HerderPage : "chat";
 };
 
 export const pageFromLocation = (pathname: string, search: string): HerderPage => {
   if (pathname === "/") return pageFromSearch(search);
+  if (pathname === "/hooks") return "skills";
   const entry = (Object.entries(PAGE_PATHS) as [HerderPage, string][]).find(([, path]) => path === pathname);
   return entry?.[0] ?? "chat";
 };

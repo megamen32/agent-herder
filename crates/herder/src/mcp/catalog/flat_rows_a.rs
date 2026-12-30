@@ -26,7 +26,7 @@ pub(super) const FLAT_ROWS_A: &[Flat] = &[
         name: "extension_list",
         tool: "discover",
         action: Some("extensions"),
-        description: "List MCP servers and skills attached to a harness instance, globally or for one project. `support` says what the instance can do; a harness that declares nothing answers supported=false.",
+        description: "List MCP servers and skills attached to a harness instance, globally or for one project. With hook_inventory=true, read only hook installation and approvals. `support` says what the instance can do; a harness that declares nothing answers supported=false.",
         read_only: true,
     },
     Flat {

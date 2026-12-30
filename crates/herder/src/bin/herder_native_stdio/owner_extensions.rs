@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 
 pub enum Source<'a> {
     OpenCode(&'a OpenCodeConnection),
-    Ahap(&'a Arc<AhapOpenCode>),
+    Ahap(&'a Arc<AhapOpenCode>, Option<&'a herder::adapters::hook_profiles::inventory::ClaudeProfile>),
     Codex(&'a FileHarness, &'a Arc<Mutex<CodexReader>>),
     /// A harness whose only list is its own files on this host.
     Files(&'a FileHarness),
@@ -45,7 +45,7 @@ impl Source<'_> {
                     ExtensionReadError::ProjectNotFound => "project_not_found",
                     ExtensionReadError::Unavailable => "source_unavailable",
                 }),
-            Self::Ahap(adapter) => {
+            Self::Ahap(adapter, _) => {
                 let calls: Vec<Value> = kinds
                     .iter()
                     .map(|kind| ahap_params(*kind, project))
@@ -115,7 +115,7 @@ impl Source<'_> {
                     .map(|_| Err(Refusal::nothing_changed(code)))
                     .collect(),
             },
-            Self::Ahap(adapter)
+            Self::Ahap(adapter, _)
                 if changes[0].kind == ExtensionKind::Skill
                     && matches!(
                         changes[0].change,
@@ -151,7 +151,7 @@ impl Source<'_> {
                         .collect(),
                 }
             }
-            Self::Ahap(adapter) => {
+            Self::Ahap(adapter, _) => {
                 let adapter = Arc::clone(adapter);
                 let values = changes.to_vec();
                 let admission = herder::mcp::transport::retain_admission();
@@ -242,9 +242,9 @@ impl Source<'_> {
 }
 
 /// File work stays off the async workers; a task that never ends counts as unavailable.
-async fn blocking(
-    work: impl FnOnce() -> Result<Value, &'static str> + Send + 'static,
-) -> Result<Value, &'static str> {
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, &'static str> + Send + 'static,
+) -> Result<T, &'static str> {
     let admission = herder::mcp::transport::retain_admission();
     tokio::task::spawn_blocking(move || {
         let _admission = admission;
@@ -571,9 +571,26 @@ pub async fn call(
             Err(code) => refuse(code).unwrap(),
         });
     }
-    let Request::Discover(Discover::Extensions { kind, project, .. }) = request else {
+    let Request::Discover(Discover::Extensions { kind, project, hook_inventory, .. }) = request else {
         return None;
     };
+    if *hook_inventory == Some(true) {
+        use herder::adapters::hook_profiles::inventory;
+        let hooks = match source {
+            Source::Codex(_, reader) => {
+                let reader = Arc::clone(reader);
+                blocking(move || {
+                    let listed = reader.lock().ok().and_then(|mut reader| reader.hooks().ok());
+                    Ok(listed.as_ref().and_then(inventory::read_codex))
+                }).await.ok().flatten()
+            }
+            Source::Ahap(_, Some(profile)) => profile.read().await,
+            _ => None,
+        };
+        return Some(CallToolResult::structured(json!({
+            "instance_ref":policy.instance.instance_id, "hookInventory":hooks
+        })));
+    }
     let project = project.as_deref();
     if project.is_some_and(|project| !valid_project(project)) {
         return refuse("project_must_be_an_absolute_directory");

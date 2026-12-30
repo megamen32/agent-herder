@@ -29,6 +29,7 @@ async fn ask(principal: &str, instance: &str, project: Option<&str>, caps: Value
     );
     let request = Request::Discover(Discover::Extensions {
         instance_ref: instance.into(),
+        hook_inventory: None,
         kind: Some(ExtensionKind::Mcp),
         project: project.map(str::to_owned),
     });
@@ -134,7 +135,7 @@ fn a_request_becomes_one_change_of_the_contract() {
     assert_eq!(change.project.as_deref(), Some("/p"));
     let params = json!({"options":change});
     assert!(jsonschema::is_valid(&by_name("applyExtension").unwrap().params_schema(), &params), "{params}");
-    let list = Request::Discover(Discover::Extensions { instance_ref: "one".into(), kind: None, project: None });
+    let list = Request::Discover(Discover::Extensions { instance_ref: "one".into(), hook_inventory: None, kind: None, project: None });
     assert_eq!(super::change(&list), None);
 }
 

@@ -1,5 +1,5 @@
-use super::{EVENTS, Profile};
-use serde_json::{Value, json};
+use super::{Profile, EVENTS};
+use serde_json::{json, Value};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -11,7 +11,7 @@ use tokio::{
     process::Command,
 };
 
-const PLUGIN: &str = "agent-herder@agent-herder";
+pub(in crate::adapters::hook_profiles) const PLUGIN: &str = "agent-herder@agent-herder";
 const SCRIPT: &str = "scripts/agent-herder-hook.sh";
 const MANIFEST: &str = include_str!("../../../../../../plugins/agent-herder/hooks/hooks.json");
 
@@ -23,19 +23,9 @@ pub async fn ready(profile: Profile) -> Result<(), Box<dyn std::error::Error>> {
                 .ok_or("Подтвердите все хуки пастуха через /hooks в Codex; файл не изменён.")?
         }
         Profile::Claude => {
-            let output = tokio::time::timeout(
-                Duration::from_secs(12),
-                Command::new("claude")
-                    .args(["plugin", "list", "--json"])
-                    .kill_on_drop(true)
-                    .stderr(Stdio::null())
-                    .output(),
-            )
-            .await??;
-            if !output.status.success() {
-                return Err("Claude Code plugin list failed".into());
-            }
-            let listing = serde_json::from_slice(&output.stdout)?;
+            let listing = claude_list(&mut Command::new("claude"))
+                .await
+                .map_err(|error| error.to_string())?;
             let roots = claude_roots(&listing);
             let mut ready = roots.into_iter().filter(|root| same_manifest(root));
             let root = ready
@@ -70,6 +60,24 @@ pub async fn ready(profile: Profile) -> Result<(), Box<dyn std::error::Error>> {
         return Err("Служба пастуха не отвечает новой версией хука; файл не изменён.".into());
     }
     Ok(())
+}
+
+pub(in crate::adapters::hook_profiles) async fn claude_list(
+    command: &mut Command,
+) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(8),
+        command
+            .args(["plugin", "list", "--json"])
+            .kill_on_drop(true)
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await??;
+    if !output.status.success() {
+        return Err("Claude Code plugin list failed".into());
+    }
+    Ok(serde_json::from_slice(&output.stdout)?)
 }
 
 async fn codex_list() -> Result<Value, Box<dyn std::error::Error>> {
@@ -128,7 +136,7 @@ async fn response(
     Err("Codex app-server did not answer".into())
 }
 
-fn codex_root(listing: &Value) -> Option<PathBuf> {
+pub(in crate::adapters::hook_profiles) fn codex_root(listing: &Value) -> Option<PathBuf> {
     let [entry] = listing["data"].as_array()?.as_slice() else {
         return None;
     };
@@ -182,7 +190,7 @@ fn claude_roots(listing: &Value) -> Vec<PathBuf> {
         .collect()
 }
 
-fn same_manifest(root: &Path) -> bool {
+pub(in crate::adapters::hook_profiles) fn same_manifest(root: &Path) -> bool {
     fs_value(root.join("hooks/hooks.json")).is_some_and(|local| {
         serde_json::from_str::<Value>(MANIFEST).is_ok_and(|manifest| local == manifest)
     })

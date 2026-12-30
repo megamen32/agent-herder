@@ -229,7 +229,7 @@ async fn mounted_owner_settings() {
             .any(|v| v["key"] == "NOTIFY_CENTER_TOKEN")
     );
     drop(server);
-    let (_server, addr) = start(root.path());
+    let (restarted, addr) = start(root.path());
     let origin = format!("http://{addr}");
     let endpoint = format!("{origin}/api/settings");
     let rollback = client
@@ -243,6 +243,103 @@ async fn mounted_owner_settings() {
     let view = rollback.json::<serde_json::Value>().await.unwrap();
     assert_eq!(
         view["environment"]["values"]["NOTIFY_CENTER_PROJECT"]["present"],
+        false
+    );
+    check_hook_switch(root.path(), restarted, &origin, &client).await;
+}
+
+async fn check_hook_switch(home: &Path, server: Server, origin: &str, client: &reqwest::Client) {
+    use serde_json::{json, Value};
+
+    let dir = herder::application::harness_hook::settings::directory(home);
+    fs::create_dir_all(&dir).unwrap();
+    let part = |id| {
+        json!({"id":id,"title":"Test","description":"Runs at chat start.",
+        "events":["SessionStart"],"timeoutMs":800,"command":["/bin/echo","{}"]})
+    };
+    fs::write(
+        dir.join("settings.json"),
+        json!({"external":[part("test-a"),part("test-b")]}).to_string(),
+    )
+    .unwrap();
+    let event = || {
+        use std::io::Write;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_herder-http"))
+            .arg("--hook")
+            .env_clear()
+            .env("HOME", home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                br#"{"hook_event_name":"SessionStart","transcript_path":"/tmp/projects/test"}"#,
+            )
+            .unwrap();
+        assert!(child.wait_with_output().unwrap().status.success());
+    };
+    let read = |origin: &str| {
+        let request = client.get(format!("{origin}/api/hooks/parts"));
+        async move {
+            request
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    fn part_view(panel: &Value, id: &str) -> Value {
+        panel["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap()
+            .clone()
+    }
+
+    event();
+    let first = read(origin).await;
+    assert_eq!(first["parts"].as_array().unwrap().len(), 6);
+    assert_eq!(part_view(&first, "test-a")["enabled"], true);
+    assert!(part_view(&first, "test-a")["lastRun"]["at"].is_string());
+    assert!(part_view(&first, "test-b")["lastRun"]["at"].is_string());
+
+    let reply: Value = client
+        .post(format!("{origin}/api/hooks/parts/test-a"))
+        .header("Origin", origin)
+        .json(&json!({"source":"owner","enabled":false}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reply, json!({"ok":true,"id":"test-a","enabled":false}));
+    fs::remove_file(dir.join("last/test-b")).unwrap();
+    event();
+    let next = read(origin).await;
+    assert_eq!(
+        part_view(&next, "test-a")["lastRun"],
+        part_view(&first, "test-a")["lastRun"]
+    );
+    assert_eq!(part_view(&next, "test-b")["enabled"], true);
+    assert!(part_view(&next, "test-b")["lastRun"]["at"].is_string());
+
+    drop(server);
+    let (_restarted, addr) = start(home);
+    assert_eq!(
+        part_view(&read(&format!("http://{addr}")).await, "test-a")["enabled"],
         false
     );
 }

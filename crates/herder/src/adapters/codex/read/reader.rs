@@ -84,6 +84,15 @@ impl CodexReader {
         )?)
     }
 
+    /// Read native approval and ownership metadata for this instance's configured directory.
+    pub fn hooks(&mut self) -> Result<Value, CodexReadError> {
+        Ok(self.connection.request(
+            "hooks/list",
+            json!({"cwds":[self.instance.cwd]}),
+            self.timeout,
+        )?)
+    }
+
     #[cfg(test)] pub(crate) fn set_test_timeout(&mut self, timeout: Duration) { self.timeout = timeout; }
     pub fn reopen(&mut self) -> Result<(), CodexReadError> {
         self.reopen_with_deadline(None)

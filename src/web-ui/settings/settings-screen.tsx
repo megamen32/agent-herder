@@ -18,8 +18,7 @@ import {
 } from "./settings-client.js";
 import { StopControl } from "./stop-control.js";
 import { OwnerNoticesSection } from "./owner-notices-section.js";
-import { HooksSection } from "../hooks-section.js";
-import { HooksRuntimeSwitch } from "../hooks-runtime-switch.js";
+import { ExtensionHooks } from "./extension-hooks.js";
 import { ConnectionsSection } from "./connections-section.js";
 import { McpConnectionSection } from "./mcp-connection-section.js";
 import { DeepSeekPace, IndexingSection } from "./indexing-section.js";
@@ -47,7 +46,7 @@ import "./settings-polish.css";
  * contour; the herder does not touch it, it only gives it a place.
  */
 
-export type SettingsTab = "settings" | "harnesses" | "skills" | "projects" | "hooks";
+export type SettingsTab = "settings" | "harnesses" | "skills" | "projects";
 
 /**
  * The one line that says how the state of a setting is in effect.
@@ -102,13 +101,20 @@ export function SettingsScreen({
   const [connecting, setConnecting] = React.useState(false);
   React.useEffect(() => { if (tab !== "settings") setConnecting(false); }, [tab]);
   const current = connecting && tab === "settings" ? "connection" : tab;
-  if (tab === "skills") return <PageFrame section="skills"><SkillsSection /></PageFrame>;
+  if (tab === "skills") return <PageFrame section="skills">
+    <nav className="page-actions" aria-label="На этой странице">
+      <a className="btn" href="#extension-hooks">Хуки</a>
+      <a className="btn" href="#extension-skills">Скиллы и MCP-серверы</a>
+    </nav>
+    <ExtensionHooks />
+    <div id="extension-skills" className="extension-stack"><SkillsSection /></div>
+  </PageFrame>;
   return (
     <PageFrame section={tab === "projects" ? "projects" : "settings"}>
     {tab === "projects" ? <ProjectsSettings onOpenLaunchSettings={onOpenLaunchSettings} /> :
     <section className="herder-settings-page" aria-label="Настройки">
       <div className="tabs" role="tablist" aria-label="Разделы настроек">
-        {([['settings', 'Раздача дел'], ['harnesses', 'Среды'], ['hooks', 'События'], ['connection', 'Подключение']] as const).map(([key, label]) =>
+        {([['settings', 'Раздача дел'], ['harnesses', 'Среды'], ['connection', 'Подключение']] as const).map(([key, label]) =>
           <button key={key} type="button" role="tab" aria-selected={current === key} onClick={() => {
             setConnecting(key === 'connection');
             onTabChange(key === 'connection' ? 'settings' : key);
@@ -117,7 +123,6 @@ export function SettingsScreen({
       <div className="herder-settings-panel" role="tabpanel">
         {current === 'harnesses' && <HarnessRuntimeSection />}
         {current === 'connection' && <McpConnectionSection />}
-        {current === 'hooks' && <><HooksRuntimeSwitch /><HooksSection /></>}
         {current === 'settings' && <>
           <WorkerModelsSection />
           <div className="herder-settings-actions">

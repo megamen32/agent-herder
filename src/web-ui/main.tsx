@@ -889,7 +889,7 @@ function App() {
     if (page !== "search") for (const key of ["q","harness","from","to","project"]) url.searchParams.delete(key);
     history.pushState(null, "", url);
   }, [page]);
-  React.useEffect(() => { const path = window.location.pathname === "/" ? legacyPagePath(window.location.search) : undefined; if (!path) return; const url = new URL(window.location.href); url.pathname = path; url.searchParams.delete("page"); history.replaceState(null, "", url); }, []);
+  React.useEffect(() => { const path = window.location.pathname === "/hooks" ? pagePath("skills") : window.location.pathname === "/" ? legacyPagePath(window.location.search) : undefined; if (!path) return; const url = new URL(window.location.href); url.pathname = path; url.searchParams.delete("page"); history.replaceState(null, "", url); }, []);
   React.useEffect(() => {
     const followPage = () => {
       const next = readPage(); pageRef.current = next; goToRef.current(next);
