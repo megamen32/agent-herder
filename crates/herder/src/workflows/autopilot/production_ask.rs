@@ -91,7 +91,7 @@ pub async fn reconcile_ask(
         return Ok(());
     };
 
-    let answer = super::unknown_ask::answer(page, &ask.prompt);
+    let answer = super::unknown_ask::answer(page, &status, &ask.prompt);
     let prior = super::unknown_ask::look_state(&view.result);
     let decision = super::unknown_ask::decide(
         ask_run::attempt_of(&view),

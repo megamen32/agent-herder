@@ -43,7 +43,7 @@ pub fn chat_state(page: &Value, prompt: &str) -> ChatState {
 }
 
 /// An answer after the last exact prompt, and only from a finished assistant message.
-pub fn answer(page: &Value, prompt: &str) -> Option<String> {
+pub fn answer(page: &Value, status: &Value, prompt: &str) -> Option<String> {
     if page["omitted"] == true {
         return None;
     }
@@ -52,11 +52,13 @@ pub fn answer(page: &Value, prompt: &str) -> Option<String> {
         message["role"].as_str() == Some("user") && message["text"].as_str() == Some(prompt)
     })?;
     messages[prompt_index + 1..].iter().find_map(|message| {
-        let meta = &message["_herder_index"];
-        let finished = message["partial"] != true
-            && meta["completionStatus"] == "finished_successfully"
-            && meta["endTurn"] == true
-            && (meta["phase"].is_null() || meta["phase"] == "final");
+        let translated = super::session_source::translate("role", page, status);
+        let finished = translated.snapshot.messages.iter().any(|row| {
+            row.role == super::Role::Assistant
+                && row.text == message["text"].as_str().unwrap_or_default()
+                && row.completion_status.as_deref() == Some("finished_successfully")
+                && row.end_turn == Some(true)
+        });
         if message["role"].as_str() == Some("assistant") && finished {
             message["text"]
                 .as_str()
@@ -266,26 +268,26 @@ mod tests {
         let page = json!({"messages": [
             {"role": "user", "text": "DONE"},
             {"role": "assistant", "text": "   "},
-            {"role": "assistant", "text": "answer", "_herder_index": {"completionStatus": "finished_successfully", "endTurn": true, "phase": "final"}}
+            {"role": "assistant", "text": "answer", "created": 2.0, "completed": true, "phase": "stop"}
         ]});
         assert_eq!(chat_state(&page, "DONE"), ChatState::Present);
-        assert_eq!(answer(&page, "DONE").as_deref(), Some("answer"));
+        assert_eq!(answer(&page, &json!({"status":"stopped"}), "DONE").as_deref(), Some("answer"));
         let partial = json!({"messages": [
             {"role":"user", "text":"DONE"},
-            {"role":"assistant", "text":"partial verdict"},
-            {"role":"assistant", "text":"finished verdict", "_herder_index":{"completionStatus":"finished_successfully", "endTurn":true, "phase":"final"}}
+            {"role":"assistant", "text":"partial verdict", "created": 2.0, "completed": null, "phase":"continue"},
+            {"role":"assistant", "text":"finished verdict", "created": 3.0, "completed": true, "phase":"stop"}
         ]});
         assert_eq!(
-            answer(&partial, "DONE").as_deref(),
+            answer(&partial, &json!({"status":"stopped"}), "DONE").as_deref(),
             Some("finished verdict")
         );
         let last_prompt = json!({"messages": [
             {"role":"user", "text":"DONE"},
-            {"role":"assistant", "text":"stale result", "_herder_index":{"completionStatus":"finished_successfully", "endTurn":true}},
+            {"role":"assistant", "text":"stale result", "created": 2.0, "completed": true, "phase":"stop"},
             {"role":"user", "text":"DONE"},
-            {"role":"assistant", "text":"unfinished newest", "_herder_index":{"completionStatus":"in_progress"}}
+            {"role":"assistant", "text":"unfinished newest", "created": 4.0, "completed": true, "phase":"stop"}
         ]});
-        assert_eq!(answer(&last_prompt, "DONE"), None);
+        assert_eq!(answer(&last_prompt, &json!({"status":"running"}), "DONE"), None);
         assert_eq!(
             chat_state(
                 &json!({"messages": [{"role": "user", "text": "other"}]}),
