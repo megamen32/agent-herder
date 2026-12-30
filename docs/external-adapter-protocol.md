@@ -277,7 +277,7 @@ reread target state. A JSON-RPC ID is not a deduplication key.
 | `sendMessage` | id, options:SendMessageOptions | SendMessageResult | R | once |
 | `sendActiveMessage` | id, options:ActiveOptions | ControlResult | O | once |
 | `stopSession` | id, inputId? | ControlResult | R | once |
-| `cancelTurn` | id, inputId?, inputMessageId? (Claude) | ControlResult or ClaudeCancellation | O | once |
+| `cancelTurn` | id, inputId?, inputMessageId? (required with `cancelByInput`) | ControlResult or `{sessionId, inputMessageId, cancelled}` | O | once |
 | `stopTurn` | id | ControlResult (turn cancellation alias) | O | once |
 | `detach` | id | ControlResult | O | once |
 | `terminate` | id | ControlResult | O | once |
@@ -319,6 +319,10 @@ The TS active-turn route accepts optional `queue:false`, `steer:true`,
 `activeTurnOnly:true`, model, task settings and `origin:"automation"` where
 supported. It rejects internal delivery claims, attachments and human bypass
 fields. OpenCode automation must use the existing synthetic queue instead.
+A runner that declares `cancelByInput: true` stops a turn only when `inputMessageId` names
+the input running now; herder's `session_stop` uses it. Without it (and without a native
+browser's `cancelTurn` control) `session_stop` only holds further messages.
+
 Claude SDK's legacy `cancelTurn` additionally requires `inputMessageId` (UUID)
 and returns `{sessionId,inputMessageId,cancelled}`; it is not `stopTurn`.
 

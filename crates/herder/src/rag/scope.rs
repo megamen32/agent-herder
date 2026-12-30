@@ -1,6 +1,12 @@
 //! Canonical owner-visible session scope for semantic indexing. The text of a
 //! session comes from herder's own word index, never a native transcript.
 mod authority;
+// Bounded metadata traversal only; not wired into indexing/source permits.
+#[allow(dead_code)]
+mod metadata_paging;
+// Private bounded snapshot traversal; no background/index activation.
+#[allow(dead_code)]
+mod metadata_sweep;
 mod corpus;
 mod injected;
 mod paths;
@@ -198,15 +204,23 @@ fn record_source_scope(record:&Record,generation:&str)->String {
 /// The word index revision is the whole change witness; it has no quiet
 /// period of its own because it moves only after herder stored a change.
 fn corpus_witness(record:&Record,generation:&str,revision:&str)->Result<super::source::SourceFingerprint,&'static str> {
-    let fields=vec!["rag-source-word-index-v2".into(),revision.into(),record_source_scope(record,generation),
+    corpus_witness_for_scope(record,&record_source_scope(record,generation),revision)
+}
+fn corpus_witness_for_scope(record:&Record,source_scope:&str,revision:&str)->Result<super::source::SourceFingerprint,&'static str> {
+    let fields=vec!["rag-source-word-index-v2".into(),revision.into(),source_scope.into(),
         record.project.to_str().ok_or("RAG source identity mismatch")?.into()];
     Ok(super::source::SourceFingerprint{digest:digest(&fields),last_changed_ms:0})
 }
-fn discovered(record:Record,generation:&str,fingerprint:Option<super::source::SourceFingerprint>,partial:bool)->Result<DiscoveredSource,&'static str> {
+fn discovered(record:Record,generation:&str,revision:&str,partial:bool)->Result<DiscoveredSource,&'static str> {
+    // Same immutable record and revision from this discovery snapshot. Hash
+    // its source scope once for both the fingerprint and scheduler key; fresh
+    // SourcePermit checks still independently recompute their own witness.
+    let source_scope=record_source_scope(&record,generation);
+    let fingerprint=Some(corpus_witness_for_scope(&record,&source_scope,revision)?);
     Ok(DiscoveredSource{
         source:IndexSource{harness:record.harness.clone(),source:record.source.clone()},
         fingerprint, checkpoint_scope:checkpoint_scope(&record.principal,&record.address,&record.harness),
-        source_scope:record_source_scope(&record,generation),
+        source_scope,
         checkpoints:record.owner_profile.parent().ok_or("RAG owner authority unavailable")?.join("rag-qwen1024-v1.checkpoints"),
         partial,
     })

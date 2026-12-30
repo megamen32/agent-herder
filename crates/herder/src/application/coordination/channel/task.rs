@@ -76,12 +76,18 @@ pub struct TaskLine {
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gain: Option<Gain>,
+    /// The owner wants it now: the hand-out does not wait for the time mark of a limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub urgent: Option<bool>,
     /// `from` wants the news of it, or no more of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow: Option<bool>,
     /// Written by the hand-out only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial: Option<Trial>,
+    /// Runs of the hand-out that ended without a result; written by the hand-out only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tries: Option<u32>,
     /// A GPT model refused it as `cyber_policy`: it never goes to a GPT place again.
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "withoutGPT")]
     pub without_gpt: Option<bool>,
@@ -95,6 +101,10 @@ pub struct TaskLine {
     pub kind_reason: Option<String>,
     #[serde(flatten)]
     pub goal: GoalLine,
+}
+
+fn none_yet(tries: &u32) -> bool {
+    *tries == 0
 }
 
 /// `goal.from` is who filed it.
@@ -141,12 +151,17 @@ pub struct Task {
     pub cwd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gain: Option<Gain>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub urgent: bool,
     /// Who gets the news of it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub followers: Vec<String>,
     /// For the comparison of lessons, not for agents.
     #[serde(skip)]
     pub trial: Option<Trial>,
+    /// Runs without a result since a member last freed it.
+    #[serde(skip_serializing_if = "none_yet")]
+    pub tries: u32,
     /// GPT refused it as `cyber_policy`; the hand-out leaves out every GPT place.
     #[serde(skip_serializing_if = "std::ops::Not::not", rename = "withoutGPT")]
     pub without_gpt: bool,
@@ -226,6 +241,7 @@ fn given(value: &Option<String>) -> Option<&str> {
 pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     let from = line.goal.from.clone();
     let asked = line.goal.state;
+    let freed = asked == Some(GoalState::Open) && !super::super::hand_out::is_hands(&from);
     let text_changed = current.is_some_and(|task| {
         line.goal
             .text
@@ -234,8 +250,9 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     });
     let followers = follow::followers(current, &line);
     let owner_said = super::owner_say::next(current, &line);
-    if let Some(task) = current.filter(|_| follow::only_follows(&line)) {
-        return Some(Task { followers, ..task.clone() });
+    if let Some(task) = current.filter(|_| follow::no_news(&line)) {
+        let title = line.title.as_ref().map_or_else(|| task.title.clone(), |_| given(&line.title).map(Into::into));
+        return Some(Task { followers, title, ..task.clone() });
     }
     let goal = match current {
         None => next_goal(
@@ -268,6 +285,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         (None, Some(_)) => holder.or(Some(from)),
         (None, None) => holder,
     };
+    let tries = line.tries.unwrap_or(if freed { 0 } else { current.map_or(0, |task| task.tries) });
     let kept = |new: &Option<String>, old: Option<String>| match new {
         Some(_) => given(new).map(Into::into),
         None => old,
@@ -294,6 +312,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         lead: kept(&line.lead, current.and_then(|task| task.lead.clone())),
         measure: super::measure::next_measure(current, line.measure),
         assignee,
+        tries,
         due: kept(&line.due, current.and_then(|task| task.due.clone())),
         after: line.after.unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone())),
         until: kept(&line.until, current.and_then(|task| task.until.clone())),
@@ -301,6 +320,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         cwd: line.cwd.or_else(|| current.and_then(|task| task.cwd.clone())),
         size: line.size.or(current.and_then(|task| task.size)),
         gain: line.gain.or(current.and_then(|task| task.gain)),
+        urgent: line.urgent.unwrap_or_else(|| current.is_some_and(|task| task.urgent)),
         followers,
         trial: line.trial.or_else(|| current.and_then(|task| task.trial.clone())),
         without_gpt: line.without_gpt.unwrap_or_else(|| current.is_some_and(|task| task.without_gpt)),

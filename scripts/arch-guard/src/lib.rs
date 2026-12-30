@@ -20,11 +20,13 @@ pub fn violations(changes: &[Change<'_>]) -> Vec<String> {
             continue;
         }
         let new = matches!(change.status, Status::Added | Status::Renamed);
-        let ts = change.path.starts_with("src/")
-            && (change.path.ends_with(".ts") || change.path.ends_with(".tsx"));
-        if ts && new {
+        let ts = change.path.starts_with("src/") && change.path.ends_with(".ts");
+        let non_ui_tsx = change.path.starts_with("src/")
+            && change.path.ends_with(".tsx")
+            && !change.path.starts_with("src/web-ui/");
+        if new && (ts || non_ui_tsx) {
             result.push(format!("{}: new TypeScript file in src/", change.path));
-        } else if ts && change.path.ends_with(".ts") && change.head > change.base {
+        } else if ts && change.head > change.base {
             result.push(format!(
                 "{}: TypeScript file grew ({} -> {})",
                 change.path, change.base, change.head
@@ -64,6 +66,10 @@ mod tests {
         let cases = [
             ("src/new.ts", Status::Added, 0, 1, true),
             ("src/new.test.tsx", Status::Added, 0, 1, true),
+            ("src/web-ui/new.ts", Status::Added, 0, 1, true),
+            ("src/web-ui/new.tsx", Status::Added, 0, 1, false),
+            ("src/web-ui/new.tsx", Status::Added, 0, 801, true),
+            ("src/web-ui/renamed.tsx", Status::Renamed, 20, 25, false),
             ("src/a.ts", Status::Modified, 10, 11, true),
             ("src/a.tsx", Status::Modified, 10, 11, false),
             ("src/a.ts", Status::Modified, 10, 10, false),

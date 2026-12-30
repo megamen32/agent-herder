@@ -49,9 +49,14 @@ def has_platform_patch(patch):
     return any(PLATFORM.search(line) for line in changed_lines(patch))
 
 
+def forced(pr):
+    """Pure: a person asked for every Mac by the label. A batch of merge-green carries the label for its Linux tests
+    and asks for a Mac, of which GitHub gives few at once, only when its files need one."""
+    return (any(row.get('name')=='full-ci' for row in pr.get('labels',()))
+            and not (pr.get('head') or {}).get('ref','').startswith('merge-batch/'))
+
 def targets_for(event,ref,payload,*,intel=False):
-    if ref.startswith('refs/tags/') or (event=='pull_request' and any(
-            row.get('name')=='full-ci' for row in payload.get('pull_request',{}).get('labels',()))):
+    if ref.startswith('refs/tags/') or (event=='pull_request' and forced(payload.get('pull_request',{}))):
         return [ARM,X86]
     if event=='schedule':
         return [X86] if payload.get('schedule')==WEEKLY_INTEL else [ARM]
@@ -88,10 +93,15 @@ def git(*args, cwd=None):
 def plan(event, ref, payload, *, cwd=None):
     if event in ('schedule','workflow_dispatch') or ref.startswith('refs/tags/'):
         return FULL,targets_for(event,ref,payload)
+    # Every dev release must have an exact-source arm64 archive. The dev
+    # publisher follows every successful main build, so platform selection
+    # cannot skip ordinary main pushes.
+    if event == 'push' and ref == 'refs/heads/main':
+        return FULL,[ARM]
     try:
         if event == 'pull_request':
             pr = payload['pull_request']
-            if any(label['name']=='full-ci' for label in pr.get('labels',())):
+            if forced(pr):
                 return FULL,targets_for(event,ref,payload)
             base, head = pr['base']['sha'], pr['head']['sha']
         elif event == 'push':

@@ -13,6 +13,8 @@ mod bundle;
 mod decide;
 mod deliver;
 mod engine;
+mod index;
+pub(crate) use index::index_outbox;
 mod lease;
 mod routes;
 mod recorded;
