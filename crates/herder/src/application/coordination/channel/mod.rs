@@ -16,6 +16,7 @@ mod decide;
 mod deferred;
 mod follow;
 mod goal;
+mod known;
 mod memory;
 mod model;
 mod owner_ask;
@@ -39,6 +40,7 @@ pub use decide::{
 };
 pub use deferred::{HOLD_MS, Standing, busy, due_lines, offers, parse_due, quiet_for, standing};
 pub use follow::follow_hint;
+pub use known::{Way, taught, way};
 pub use goal::{Goal, GoalLine, GoalState, Todo, TodoState, decide_goal};
 pub use memory::{Anchor, Bound, Memory, MemoryKind, MemoryLine, decide_memory};
 pub use model::{
