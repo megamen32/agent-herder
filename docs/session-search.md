@@ -42,10 +42,10 @@ A known session without indexed message rows returns `index_empty`; an unknown
 or unavailable session returns `session_unavailable`. A valid query that has no
 match in a nonempty index returns an empty match list.
 
-### session_last_assistant
+### session_messages with last_assistant (formerly session_last_assistant)
 
 ```json
-{"session_ref":"session:example"}
+{"session_ref":"session:example","last_assistant":true}
 ```
 
 Returns `{message_no, text, finished_at}` for the latest indexed, completed final

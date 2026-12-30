@@ -63,3 +63,19 @@ fn an_unreadable_account_is_reported_when_it_matters() {
     assert!(has(&journal(Some("login_required"), now, None), now, "unread:acc:login_required"));
     assert!(has(&journal(Some("rate_limited"), END - DAY, None), END - DAY, "blind:acc/a#1"));
 }
+
+/// The CLI renews a Claude access token by itself at its next start: the owner
+/// has nothing to do, so nothing is sent, however long it lasts.
+#[test]
+fn a_sign_in_the_cli_renews_by_itself_is_never_a_letter() {
+    let now = END - 10 * DAY;
+    let mut renewing = journal(Some("access_renewing"), now - 3 * BLIND, None);
+    renewing.accounts.get_mut("acc").unwrap().look =
+        crate::application::limit_resets::usage::Look::after(&Default::default(), Err("access_renewing".into()), now - 2 * HOUR);
+    for at in [now, END - DAY] {
+        let sent: Vec<_> = keys(&renewing, at).into_iter().filter(|(key, _)| !key.starts_with("found:")).collect();
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+    assert!(!needs_owner("access_renewing"));
+    assert!(!reason("access_renewing").contains("войти"));
+}

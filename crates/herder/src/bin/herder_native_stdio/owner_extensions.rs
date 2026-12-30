@@ -4,6 +4,7 @@ use herder::{
     adapters::{
         ahap::AhapError,
         ahap_opencode::AhapOpenCode,
+        harness_files::{self, FileHarness},
         opencode::{
             connection::OpenCodeConnection,
             extension_set,
@@ -22,6 +23,8 @@ use std::sync::Arc;
 pub enum Source<'a> {
     OpenCode(&'a OpenCodeConnection),
     Ahap(&'a Arc<AhapOpenCode>),
+    /// A harness whose only list is its own files on this host: Codex, ZCode.
+    Files(&'a FileHarness),
     /// The owner has no way to ask its harness yet.
     None,
 }
@@ -62,6 +65,12 @@ impl Source<'_> {
                 .await
                 .unwrap_or(Err("source_unavailable"))
             }
+            Self::Files(files) => {
+                let (files, kinds) = ((*files).clone(), kinds.to_vec());
+                let project = project.map(str::to_owned);
+                blocking(move || harness_files::apply::list(&files, &kinds, project.as_deref()).map(|rows| json!(rows)))
+                    .await
+            }
             Self::None => Err("source_unavailable"),
         }
     }
@@ -83,9 +92,26 @@ impl Source<'_> {
                 .await
                 .unwrap_or_else(|_| Err(adapter_refusal(AhapError::OutcomeUnknown)))
             }
+            Self::Files(files) => {
+                let (files, change) = ((*files).clone(), change.clone());
+                blocking(move || harness_files::apply::apply(&files, &change).map(|receipt| json!(receipt)))
+                    .await
+                    .map_err(Refusal::nothing_changed)
+            }
             Self::None => Err(Refusal::nothing_changed("source_unavailable")),
         }
     }
+}
+
+/// File work stays off the async workers; a task that never ends counts as unavailable.
+async fn blocking(work: impl FnOnce() -> Result<Value, &'static str> + Send + 'static) -> Result<Value, &'static str> {
+    let admission = herder::mcp::transport::retain_admission();
+    tokio::task::spawn_blocking(move || {
+        let _admission = admission;
+        work()
+    })
+    .await
+    .unwrap_or(Err("source_unavailable"))
 }
 
 #[derive(Debug, PartialEq)]
