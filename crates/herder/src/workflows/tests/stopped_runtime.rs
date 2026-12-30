@@ -31,7 +31,7 @@ impl ApplicationPort for GoalReadBack {
 }
 
 fn attach_reads(app: &Arc<WorkflowApplication>, reads: Arc<GoalReadBack>) {
-    app.host.as_ref().unwrap().reads.set(reads).unwrap();
+    let _ = app.host.as_ref().unwrap().reads.set(reads);
 }
 
 /// herder stops by dropping its runtime. From then on tokio cancels every new blocking task,
