@@ -69,6 +69,14 @@ pager, advances from the last examined candidate even when no member passes,
 and refuses missing or mismatched cursors. The end of a snapshot is not a
 claim of complete corpus coverage.
 
+The private sweep driver has hard limits of four pages and four times the
+2048-plus-lookahead candidate row bound. It reserves a lookahead before every
+query, counts returned candidate rows including that witness, separately
+counts member/project-qualified metadata, and distinguishes snapshot tail,
+page-budget exhaustion, candidate-budget exhaustion and unavailable/missing
+continuation. Candidate counts are not visible or indexed-session counts;
+a snapshot tail is not complete corpus coverage.
+
 This component does not change background indexing, lexical/search scope or
 source permits. Beyond-page metadata must not become searchable until the
 existing exact registration/address and revision checks can be preserved on

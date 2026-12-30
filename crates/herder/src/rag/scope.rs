@@ -4,6 +4,9 @@ mod authority;
 // Bounded metadata traversal only; not wired into indexing/source permits.
 #[allow(dead_code)]
 mod metadata_paging;
+// Private bounded snapshot traversal; no background/index activation.
+#[allow(dead_code)]
+mod metadata_sweep;
 mod corpus;
 mod injected;
 mod paths;

@@ -55,6 +55,8 @@ pub(super) struct MetadataPage<'p, 'a> {
     pub(super) examined: usize,
     /// Member/project-qualified metadata only, never permission to read text.
     pub(super) members: Vec<(SessionRef, SessionAddress)>,
+    /// Explicit lookahead witness; a missing continuation must not look like the tail.
+    pub(super) has_more: bool,
     /// None means tail of this snapshot only, not complete corpus coverage.
     pub(super) next: Option<RegistrationCursor<'p, 'a>>,
 }
@@ -143,6 +145,7 @@ impl<'a> MetadataPager<'a> {
         Ok(MetadataPage {
             examined,
             members,
+            has_more: more,
             next,
         })
     }

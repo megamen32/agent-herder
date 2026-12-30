@@ -128,3 +128,136 @@ fn exact_existing_key_range_and_duplicate_lookahead_refusal() {
         Err(INVALID_CURSOR)
     ));
 }
+
+#[test]
+fn actual_bounded_sweep_tracks_empty_pages_tail_and_lookahead_budget() {
+    use super::super::metadata_sweep::{sweep, SweepBudget, SweepEnd};
+    let db = fixture();
+    let tx = db.unchecked_transaction().unwrap();
+    let instance = instance();
+    let pager = MetadataPager::new(&tx, "owner", &instance, "g", "codex", &[]).unwrap();
+    let base = SweepBudget {
+        page_size: 2,
+        max_pages: 3,
+        max_candidate_rows: 8,
+    };
+    let full = sweep(&pager, base);
+    assert_eq!(full.end, SweepEnd::SnapshotTail);
+    assert_eq!(
+        (
+            full.pages_attempted,
+            full.candidate_rows,
+            full.examined,
+            full.members
+        ),
+        (3, 7, 5, 0)
+    );
+
+    let by_pages = sweep(
+        &pager,
+        SweepBudget {
+            max_pages: 2,
+            ..base
+        },
+    );
+    assert_eq!(by_pages.end, SweepEnd::IncompletePageBudget);
+    assert_eq!(
+        (
+            by_pages.pages_attempted,
+            by_pages.candidate_rows,
+            by_pages.examined,
+            by_pages.members
+        ),
+        (2, 6, 4, 0)
+    );
+
+    let by_rows = sweep(
+        &pager,
+        SweepBudget {
+            max_candidate_rows: 5,
+            ..base
+        },
+    );
+    assert_eq!(by_rows.end, SweepEnd::IncompleteCandidateBudget);
+    assert_eq!(
+        (
+            by_rows.pages_attempted,
+            by_rows.candidate_rows,
+            by_rows.examined,
+            by_rows.members
+        ),
+        (2, 5, 3, 0)
+    );
+
+    let exact = sweep(
+        &pager,
+        SweepBudget {
+            page_size: 5,
+            max_pages: 1,
+            max_candidate_rows: 6,
+        },
+    );
+    assert_eq!(exact.end, SweepEnd::SnapshotTail);
+    assert_eq!(
+        (
+            exact.pages_attempted,
+            exact.candidate_rows,
+            exact.examined,
+            exact.members
+        ),
+        (1, 5, 5, 0)
+    );
+
+    // Can't reserve a lookahead, so never issue a query or claim tail.
+    let one = sweep(
+        &pager,
+        SweepBudget {
+            max_candidate_rows: 1,
+            ..base
+        },
+    );
+    assert_eq!(one.end, SweepEnd::IncompleteCandidateBudget);
+    assert_eq!(one.pages_attempted, 0);
+    assert!(matches!(
+        sweep(
+            &pager,
+            SweepBudget {
+                max_pages: 5,
+                ..base
+            }
+        )
+        .end,
+        SweepEnd::Unavailable(_)
+    ));
+}
+
+#[test]
+fn actual_lookahead_without_cursor_is_not_a_tail_or_count() {
+    use super::super::metadata_sweep::{sweep, SweepBudget};
+    let db = fixture();
+    let tx = db.unchecked_transaction().unwrap();
+    let instance = instance();
+    let pager = MetadataPager::new(&tx, "owner", &instance, "g", "codex", &[]).unwrap();
+    // Establish the lookahead using the real pager, then remove its cursor
+    // in the disposable test only. The driver shares this page validation.
+    let mut page = pager.page(PageRequest::First, 2).unwrap();
+    assert!(page.has_more && page.next.is_some());
+    page.next = None;
+    let mut report = sweep(
+        &pager,
+        SweepBudget {
+            page_size: 2,
+            max_pages: 1,
+            max_candidate_rows: 1,
+        },
+    );
+    assert!(report.account_page(&page, 2, 3).is_err());
+    assert!(matches!(
+        report.end,
+        super::super::metadata_sweep::SweepEnd::Unavailable(_)
+    ));
+    assert_eq!(
+        (report.candidate_rows, report.examined, report.members),
+        (0, 0, 0)
+    );
+}
