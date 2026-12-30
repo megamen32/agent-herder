@@ -285,10 +285,11 @@ def run(stack, bins, root):
     time.sleep(3)  # the core hands the limits to the runner every second
     sent = len(world.rows('send'))
     # A pre-press pace refusal is returned synchronously: there is no task to wait for
-    # because the page never received the message.
+    # because the page never received the message. The runner tries the pace for up to 18 s before it
+    # refuses (submit_message), so the call must wait longer than the default 15 s of rpc_tool.
     pace_request = {'session_ref': old, 'mode': 'current',
                     'message': 'Сверх лимита.', 'request_key': 'over-pace'}
-    refused = rpc_tool(rpc, 'deliver_message', pace_request)
+    refused = rpc_tool(rpc, 'deliver_message', pace_request, timeout=60)
     said = json.dumps(refused, ensure_ascii=False)
     check('deepseek_pace' in said and 'retry after' in said and 'outcome_unknown' not in said and 'admissionUnknown' not in said,
           f'a send over the limit is plainly not sent, with when to retry: {said[:1500]}')
