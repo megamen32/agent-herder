@@ -609,12 +609,15 @@ async fn resource_status_includes_running_and_waiting_builds_from_the_book() {
     f.initialize();
     f.register().await;
     let pid = std::process::id();
+    let stat = fs::read_to_string("/proc/self/stat").unwrap();
+    // Same on-disk value as build_lease.py's born(pid).
+    let born = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap();
     let book = json!({
         "running": [
-            {"pid": pid, "host": "server-100", "place": 1, "what": "cargo test", "since": 100, "started": 105, "gb": 8, "used": 3.5, "cores": 4, "used_cores": 2},
+            {"pid": pid, "born": born, "host": "server-100", "place": 1, "what": "cargo test", "since": 100, "started": 105, "gb": 8, "used": 3.5, "cores": 4, "used_cores": 2},
             {"pid": pid, "born": "wrong-start", "host": "server-100", "place": 2, "what": "dead"}
         ],
-        "waiting": [{"pid": pid, "host": "server-100", "place": 1, "what": "cargo check", "since": 110, "gb": 4, "cores": 2}],
+        "waiting": [{"pid": pid, "born": born, "host": "server-100", "place": 1, "what": "cargo check", "since": 110, "gb": 4, "cores": 2}],
         "learned": {"cargo check": [{"gb": 3, "cores": 2}]}
     }).to_string();
     let path = f.root.join("book.json");

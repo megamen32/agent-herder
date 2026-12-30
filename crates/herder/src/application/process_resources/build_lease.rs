@@ -82,8 +82,10 @@ fn live_stat(stat: &str, born: Option<&str>) -> bool {
         return false;
     };
     let mut fields = tail.split_whitespace();
-    !matches!(fields.next(), None | Some("Z" | "X" | "x"))
-        && fields.nth(18).is_some_and(|start| born.is_none_or(|expected| start == expected))
+    let state = fields.clone().next();
+    // The tail begins at field 3 (state); field 22 (starttime) is at index 19.
+    !matches!(state, None | Some("Z" | "X" | "x"))
+        && fields.nth(19).is_some_and(|start| born.is_none_or(|expected| start == expected))
 }
 
 #[cfg(test)]
@@ -123,7 +125,7 @@ mod tests {
     fn stat_parsing_rejects_recycled_and_zombie_pids() {
         let stat = "123 (build (runner)) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 98765 23";
         assert!(live_stat(stat, Some("98765")));
-        assert!(!live_stat(stat, Some("98764")));
+        assert!(!live_stat(stat, Some("18"))); // field 21, not the start time
         assert!(!live_stat(&stat.replace(" S ", " Z "), Some("98765")));
         assert!(!live_stat("not a proc stat", None));
     }
