@@ -64,7 +64,8 @@ fn rows(models: &WorkerModels, provider: &str, base: &Value) -> io::Result<Vec<(
     }
     let accounts: Vec<_> = models.accounts.iter().filter_map(|(alias, map)| {
         map.get(provider)
-            .filter(|_| models.account_providers.get(alias).and_then(|providers| providers.get(provider)).is_none())
+            .filter(|_| models.account_providers.get(alias).and_then(|providers| providers.get(provider))
+                .is_none_or(|target| target == provider))
             .map(|prefix| (alias.as_str(), prefix.as_str()))
     }).collect();
     let aliases: Vec<_> = accounts.iter().map(|(alias, _)| *alias).collect();
@@ -716,20 +717,25 @@ mod tests {
         let models: WorkerModels = serde_json::from_value(json!({
             "accounts": {
                 "zai": {"zai-coding-plan": "zai-coding-plan"},
-                "zhipu": {"zai-coding-plan": "zhipuai-coding-plan"}
+                "zhipu": {"zai-coding-plan": "zhipuai-coding-plan"},
+                "same": {"zai-coding-plan": "zai-coding-plan"}
             },
             "accountProviders": {
                 "zai": {"zai-coding-plan": "zai-coding-plan"},
-                "zhipu": {"zai-coding-plan": "zhipuai-coding-plan"}
+                "zhipu": {"zai-coding-plan": "zhipuai-coding-plan"},
+                "same": {"zai-coding-plan": "zai-coding-plan"}
             },
             "accountPlaces": {
                 "glm/zai": ["oc/zai-coding-plan"],
-                "glm/zhipu": ["oc/zai-coding-plan"]
+                "glm/zhipu": ["oc/zai-coding-plan"],
+                "glm/same": ["oc/zai-coding-plan"]
             }
         })).unwrap();
         assert!(sync(&global, &models, &Value::Null).is_none());
         let config = value(&global);
         assert_eq!(config["providers"]["zai-coding-plan"]["models"]["glm-5.3-flash"]["modelID"], "glm-5.3-flash");
+        assert_eq!(config["providers"]["zai-coding-plan"]["models"]["same/glm-5.3-flash"]["modelID"], "zai-coding-plan/glm-5.3-flash");
+        assert_eq!(config["providers"]["zai-coding-plan"]["models"]["same/glm-5.3-flash"]["name"], "GLM Flash · same");
         assert_eq!(config["providers"]["zhipuai-coding-plan"]["models"]["zhipu/glm-5.3-flash"]["modelID"], "zhipuai-coding-plan/glm-5.3-flash");
         assert_eq!(config["providers"]["zhipuai-coding-plan"]["models"]["zhipu/glm-5.3-flash"]["name"], "GLM Flash · zhipu");
     }
