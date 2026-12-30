@@ -8,7 +8,9 @@ use super::address::COORDINATOR;
 use super::attend::coordinator;
 use super::decide::Code;
 use super::goal::{GoalLine, GoalState};
+use super::deferred::HERDER;
 use super::model::Channel;
+use super::remind;
 use super::task::{Task, TaskLine, start_of};
 use serde::{Deserialize, Serialize};
 
@@ -97,8 +99,10 @@ pub(super) fn too_late(current: Option<&Task>, line: &TaskLine) -> bool {
 /// The line as it is written: a question marks the item, and an answer becomes
 /// its note, takes the mark away and lets a stuck item move on. An item with a
 /// size is handed out again, any other stays with whoever had it.
-pub(super) fn settled(current: Option<&Task>, line: TaskLine) -> TaskLine {
+pub(super) fn settled(current: Option<&Task>, line: TaskLine, now_ms: i64) -> TaskLine {
     let line = match line.question {
+        // Herder asks in the name of whoever filed the put-off item.
+        Some(ask) if line.goal.from == HERDER => TaskLine { needs_owner: Some(true), question: Some(ask), ..line },
         Some(ask) => TaskLine { needs_owner: Some(true), question: Some(OwnerAsk { by: line.goal.from.clone(), ..ask }), ..line },
         None => line,
     };
@@ -107,7 +111,8 @@ pub(super) fn settled(current: Option<&Task>, line: TaskLine) -> TaskLine {
     let changed = changes(task, &choice);
     let ask = task.question.as_ref().or(task.answered.as_ref().filter(|_| changed).map(|known| &known.ask));
     let asked = ask.map_or(String::new(), asked_words);
-    TaskLine {
+    let reminded = ask.is_some_and(remind::is_ask);
+    let line = TaskLine {
         choice: None,
         needs_owner: Some(false),
         // Named here, whoever is at it keeps it, and the owner's word passes the hold of a hand-out worker.
@@ -118,7 +123,8 @@ pub(super) fn settled(current: Option<&Task>, line: TaskLine) -> TaskLine {
             ..line.goal
         },
         ..line
-    }
+    };
+    if reminded { remind::chosen(&choice.answer, line, now_ms) } else { line }
 }
 
 /// The question of an item after a line; it goes with the mark.
@@ -138,9 +144,13 @@ fn to_coordinator(topic: &str, task: &Task, to: &str) -> String {
             start_of(&task.goal.text),
         );
     };
+    let told = format!("They answer in the progress window (progress_show) or to you; then pass their own words on: goal_set {{\"topic\":\"{topic}\",\"me\":\"{to}\",\"id\":\"{id}\",\"choice\":{{\"answer\":\"…\"}}}}.");
+    if remind::is_ask(ask) {
+        return format!("The owner put off \"{id}\" in the shared list \"{topic}\" and its day has come. Only the owner decides: tell them once, with a notification on the phone.\nQuestion: {}\nOptions: {}\n\n{told}", ask.text, ask.options.join(" | "));
+    }
     let options = if ask.options.is_empty() { String::new() } else { format!("\nOptions: {}", ask.options.join(" | ")) };
     format!(
-        "{} asks the owner about \"{id}\" in the shared list \"{topic}\".\nQuestion: {}{options}\n\n{settle} Otherwise tell the owner once, with a notification on the phone: this question and its options. They answer in the progress window (progress_show) or to you; then pass their own words on: goal_set {{\"topic\":\"{topic}\",\"me\":\"{to}\",\"id\":\"{id}\",\"choice\":{{\"answer\":\"…\"}}}}.",
+        "{} asks the owner about \"{id}\" in the shared list \"{topic}\".\nQuestion: {}{options}\n\n{settle} Otherwise tell the owner once, with a notification on the phone: this question and its options. {told}",
         ask.by, ask.text,
     )
 }
@@ -165,14 +175,22 @@ fn begins(channel: &Channel, topic: &str, before: Option<&Task>, after: &Task, b
 fn ends(topic: &str, before: Option<&Task>, after: &Task, by: &str, told: &[String]) -> Option<(Vec<String>, String)> {
     let before = before.filter(|task| task.needs_owner && !after.needs_owner && after.goal.state.open())?;
     let asked = before.question.as_ref();
+    // Put off again: nobody has anything to do.
+    if after.remind && after.answered.as_ref().is_some_and(|known| known.answer == remind::AGAIN) {
+        return None;
+    }
     let asker = asked.map_or(before.goal.from.clone(), |ask| ask.by.clone());
     let mut to = vec![asker];
     to.extend(before.assignee.clone().filter(|who| !to.contains(who)));
     to.retain(|who| who != by && !told.contains(who));
     let question = asked.map_or(String::new(), |ask| format!("\nYou asked: {}", ask.text));
     let note = after.goal.note.as_deref().map_or(String::new(), |note| format!("\n{}", start_of(note)));
+    let next = match after.due.as_deref().filter(|_| after.remind) {
+        Some(due) => format!("Do what these words say: goal_set with a new due, or due \"\" and remind false to start it. Until then the owner is asked again on {due}."),
+        None => "Go on with it.".into(),
+    };
     (!to.is_empty()).then(|| {
-        (to, format!("\"{}\" in the shared list \"{topic}\" no longer waits for the owner.{question}{note}\n\nGo on with it.", after.id))
+        (to, format!("\"{}\" in the shared list \"{topic}\" no longer waits for the owner.{question}{note}\n\n{next}", after.id))
     })
 }
 

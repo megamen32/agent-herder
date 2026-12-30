@@ -190,7 +190,7 @@ fn stuck_or_deciding(channel: &Channel, child: &Task, now_ms: i64) -> (bool, boo
         return (need == Need::Owner, matches!(need, Need::Decide { .. }));
     }
     // The same as `leaf(..)` without reading the others.
-    let waits = child.needs_owner || child.goal.state == GoalState::Blocked;
+    let waits = child.needs_owner || super::remind::come(child, now_ms) || child.goal.state == GoalState::Blocked;
     let look = child.goal.state == GoalState::Open && look_at(child).is_some_and(|at| at <= now_ms);
     (waits, look && !waits)
 }
@@ -204,7 +204,7 @@ pub fn need(channel: &Channel, task: &Task, now_ms: i64) -> Need {
     if task.goal.state == GoalState::Active && task.assignee.as_deref().is_some_and(super::super::hand_out::is_hands) {
         return Need::Moving;
     }
-    if task.needs_owner {
+    if task.needs_owner || super::remind::come(task, now_ms) {
         return Need::Owner;
     }
     if task.owner_said.is_some() {

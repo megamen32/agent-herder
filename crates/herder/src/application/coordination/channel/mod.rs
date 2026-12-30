@@ -24,6 +24,7 @@ mod owner_say;
 mod parse;
 mod plan;
 pub mod planner;
+mod remind;
 pub mod session;
 mod tag;
 mod task;
