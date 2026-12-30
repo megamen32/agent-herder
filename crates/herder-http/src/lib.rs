@@ -274,3 +274,29 @@ pub fn router(
             authorize,
         ))
 }
+
+#[cfg(test)]
+mod dispatch_error_tests {
+    use super::dispatch_error_message;
+    use herder::mcp::catalog::DispatchError;
+
+    #[test]
+    fn dispatch_errors_name_the_tool_and_reason() {
+        let cases = [
+            (DispatchError::UnknownTool, format!("unknown tool {}missing{}", char::from(96), char::from(96))),
+            (DispatchError::InvalidArguments("tool x does not accept action".into()), "tool x does not accept action".to_owned()),
+            (DispatchError::UnclassifiedAction, format!("invalid arguments for {}missing{}: action is missing or unsupported", char::from(96), char::from(96))),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(dispatch_error_message("missing", &error), expected);
+        }
+    }
+
+    #[test]
+    fn serde_input_errors_keep_the_parser_reason() {
+        let error = serde_json::from_str::<u64>("\"text\"").unwrap_err();
+        let message = dispatch_error_message("job_get", &DispatchError::InvalidInput(error));
+        assert!(message.starts_with("invalid arguments for"));
+        assert!(message.contains("invalid type"));
+    }
+}
