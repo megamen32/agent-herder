@@ -20,6 +20,8 @@ mod hand_out_nonce;
 mod daily_check;
 mod journal_store;
 mod hand_out_route;
+#[cfg(unix)]
+mod hand_out_revision;
 mod release_sync;
 mod remote_poll_writes;
 mod nightly_live_path;

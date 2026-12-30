@@ -51,6 +51,7 @@ pub(crate) fn poll_matches(job: &JobRecord, key: &str, expected: &Value) -> bool
     // this session. Do not apply a stale native or observational read to it.
     let observed = super::ask_accepted::reconcile::observation_present;
     if observed(expected) || observed(current)
+        || expected["revised_brief"].is_string() || current["revised_brief"].is_string()
         || expected["ask_delivery_baseline"].is_object() || current["ask_delivery_baseline"].is_object() {
         return expected["delivery_key"] == current["delivery_key"]
             && expected["observed_delivery"] == current["observed_delivery"]

@@ -48,6 +48,10 @@ impl WorkflowApplication {
             self.fail_ask_with_retry(id, source, journal, call, &error, true, Some(dispatch));
             return;
         }
+        let brief = self.check_hand_out_brief(id, journal, call, dispatch, completion, &host).await;
+        let super::hand_out_revision::BriefCheck::Accept(brief) = brief else {
+            return;
+        };
         if empty_plain_answer(dispatch, &completion.text) {
             self.fail_ask_with_retry(
                 id, source, journal, call, "model answered with an empty text", true, Some(dispatch),
@@ -214,6 +218,9 @@ impl WorkflowApplication {
         let _ = self.jobs.update(id, |job| {
             if !poll_matches(job, &call.key, dispatch) {
                 return;
+            }
+            if let Some(ref brief) = brief {
+                job.metadata.get_or_insert_with(|| json!({}))["hand_out_answers"][&brief.topic][&brief.item] = json!(brief.revision);
             }
             if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
                 let dispatch = &mut result["dispatch"][&call.key];

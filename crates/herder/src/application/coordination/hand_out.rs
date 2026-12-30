@@ -51,6 +51,9 @@ pub struct Start {
     pub id: String,
     pub me: String,
     pub prompt: String,
+    /// Version of the instructions in `prompt`, not of notes or other item state.
+    #[serde(rename = "briefRevision")]
+    pub brief_revision: String,
     pub route: Vec<Place>,
     /// The places of the route that are not GPT: where the item goes at once when GPT
     /// refuses it as `cyber_policy`.
@@ -225,6 +228,7 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
             id: task.id.clone(),
             me: format!("{HANDS}{run}"),
             prompt: if planner { planner::prompt(channel, topic, task, now_ms) } else { prompt(channel, topic, task, follows_checks, &lessons::advice(topic, task, fitting)) },
+            brief_revision: brief_revision(&task.goal.text, task.goal.check.as_deref()),
             route,
             away,
             router,
@@ -232,6 +236,19 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         })
     };
     free.into_iter().filter_map(start).take(parallel.saturating_sub(busy)).collect()
+}
+
+/// The text and check are the only parts whose edits invalidate a worker answer.
+pub(crate) fn brief_revision(text: &str, check: Option<&str>) -> String {
+    workflows_core::digest::digest(json!([text, check.unwrap_or_default()]).to_string().as_bytes())
+}
+
+#[test]
+fn the_brief_version_covers_both_instructions() {
+    let original = brief_revision("work", Some("check"));
+    assert_ne!(original, brief_revision("changed work", Some("check")));
+    assert_ne!(original, brief_revision("work", Some("changed check")));
+    assert_eq!(brief_revision("work", None), brief_revision("work", Some("")));
 }
 
 /// Parts of every worker's prompt that a member of the mail is told otherwise.

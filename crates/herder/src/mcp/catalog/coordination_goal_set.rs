@@ -83,4 +83,6 @@ pub(super) struct GoalSet {
     /// Shared item started from `goal_list {start}`: what the worker answered.
     /// herder closes it, gives it to stronger models or returns it to its author.
     answer: Option<GoalAnswer>,
+    /// Hand-out only: the revision of the text/check the worker answered.
+    answer_revision: Option<String>,
 }

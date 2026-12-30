@@ -42,9 +42,26 @@ fn an_answer_counts_only_from_the_worker_that_holds_the_item() {
     for (assignee, raised) in [(r#","assignee":"w1""#, true), (r#","assignee":"w2""#, false), ("", false)] {
         let channel = fold(&format!(r#"{{"type":"task","id":"a","from":"lead","text":"do","size":"S"{assignee}}}"#));
         let line: TaskLine = serde_json::from_value(json!({"id":"a","from":"w1"})).unwrap();
-        let got = answered(&channel, line, Some(&answer), 0);
+        let got = answered(&channel, line, Some(&answer), None, 0);
         assert_eq!((got.size, got.goal.state.is_some()), (raised.then_some(Size::M), raised), "{assignee}");
     }
+}
+
+#[test]
+fn an_answer_for_a_previous_brief_releases_instead_of_closing() {
+    let file = r#"{"type":"task","id":"a","from":"lead","assignee":"w1","state":"active","size":"S","text":"do","check":"new check","note":"previous progress"}"#;
+    let channel = fold(file);
+    let version = hand_out::brief_revision("do", Some("old check"));
+    let answer = hand_out::Answer { outcome: hand_out::Ended::Done, result: "proof for the old check".into(), again: 0, gpt_refused: false, until: None };
+    let line: TaskLine = serde_json::from_value(json!({"id":"a","from":"w1"})).unwrap();
+    let line = answered(&channel, line, Some(&answer), Some(&version), 0);
+    let updated = fold(&format!("{file}\n{}", super::super::channel::render_entry(&super::super::channel::Entry::Task(line))));
+    let task = &updated.tasks["a"];
+    assert_eq!(task.goal.state, GoalState::Open);
+    assert_eq!(task.goal.check.as_deref(), Some("new check"));
+    assert_eq!(task.goal.note.as_deref(), Some("previous progress"));
+    assert_eq!(task.assignee, None);
+    assert_eq!(task.size, Some(Size::S));
 }
 
 /// Through a reread of the file: nobody holds the item, it starts after the reset, and a GPT refusal is kept.
@@ -55,7 +72,7 @@ fn a_quota_answer_frees_the_item_until_the_reset_unless_somebody_else_has_it() {
     for (holder, freed) in [("herder-hands-r0", true), ("dot", false)] {
         let file = format!(r#"{{"type":"task","id":"a","from":"lead","text":"do","size":"S","state":"active","assignee":"{holder}","at":"1970-01-01T00:00:00Z"}}"#) + "\n";
         let line: TaskLine = serde_json::from_value(json!({"id": "a", "from": "herder-hands-r0"})).unwrap();
-        let line = answered(&fold(&file), line, Some(&answer), 0);
+        let line = answered(&fold(&file), line, Some(&answer), None, 0);
         assert_eq!((line.goal.state.is_some(), line.due.is_some(), line.assignee.is_some()), (freed, freed, freed));
         if !freed { continue }
         let channel = fold(&(file + &super::super::channel::render_entry(&super::super::channel::Entry::Task(line)) + "\n"));
@@ -74,7 +91,7 @@ fn a_gpt_refusal_is_kept_on_planned_items_too() {
             let file = format!(r#"{{"type":"task","id":"a","from":"lead","text":"do","state":"active","assignee":"{holder}",{planned}}}"#) + "\n";
             let answer = hand_out::Answer { outcome: hand_out::Ended::Done, result: "why".into(), again: 0, gpt_refused: refused, until: None };
             let line: TaskLine = serde_json::from_value(json!({"id": "a", "from": "herder-hands-r0"})).unwrap();
-            let line = answered(&fold(&file), line, Some(&answer), 0);
+            let line = answered(&fold(&file), line, Some(&answer), None, 0);
             let channel = fold(&(file + &super::super::channel::render_entry(&super::super::channel::Entry::Task(line)) + "\n"));
             assert_eq!(channel.tasks["a"].without_gpt, kept, "{planned} {refused} {holder}");
         }
@@ -99,7 +116,7 @@ fn a_cyber_policy_refusal_keeps_the_item_away_from_every_gpt_account_after_a_rer
     assert_eq!(json!(before.away), json!([{"instance": "oc", "model": "zai/glm"}]), "the places to move to at once");
     let answer = hand_out::Answer { outcome: hand_out::Ended::Refused, result: "cyber_policy".into(), again: 0, gpt_refused: true, until: None };
     let line: TaskLine = serde_json::from_value(json!({"id": "a", "from": "herder-hands-r0"})).unwrap();
-    let line = answered(&fold(&file), line, Some(&answer), 0);
+    let line = answered(&fold(&file), line, Some(&answer), None, 0);
     let reread = file + &super::super::channel::render_entry(&super::super::channel::Entry::Task(line)) + "\n";
     let after = starts(&reread);
     assert_eq!(after.len(), 1, "the item is free again: {reread}");
