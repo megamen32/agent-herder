@@ -114,6 +114,8 @@ def run(home):
     bundle=(home/'current').resolve(strict=True)
     if bundle.parent != home/'releases':
         fail("Installed release does not belong to this installation.")
+    # The executed binaries: an older install left releases/ 775 as well.
+    trusted_dir(bundle)
     local=private_dir(home/'local')
     with os.fdopen(os.open(local/'start.lock',os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW,0o600),'a') as lock:
         try:

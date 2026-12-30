@@ -160,17 +160,22 @@ class LocalInstall(unittest.TestCase):
             self.assertEqual(os.stat(home).st_mode & 0o022,0)
             self.assertEqual(os.stat(home/'releases').st_mode & 0o022,0)
             # A home left 775 by an older install still starts: start-local
-            # tightens its own directory and says so.
-            os.chmod(home,0o775)
+            # tightens its own directories and says so. That covers the
+            # directories of the binaries it executes, not home alone.
+            release_dir=(home/'current').resolve()
+            chain=(home,home/'releases',release_dir)
+            for folder in chain:os.chmod(folder,0o775)
             old=start()
             self.assertIn('Healthy local cabinet:',old)
-            self.assertIn('group write',old)
-            self.assertEqual(os.stat(home).st_mode & 0o020,0)
+            for folder in chain:
+                self.assertIn(f'Removed group write from {folder}.',old)
+                self.assertEqual(os.stat(folder).st_mode & 0o020,0)
             # A world-writable chain directory is still refused, naming the
             # exact fix (a foreign-owned one fails the same way with g-w).
-            os.chmod(home,0o777)
-            refused=subprocess.run(cmd,env=env,capture_output=True,text=True,timeout=30)
-            self.assertNotEqual(refused.returncode,0)
-            self.assertNotIn('Healthy local cabinet:',refused.stdout+refused.stderr)
-            self.assertIn('chmod go-w',refused.stdout+refused.stderr)
-            self.assertIn(shlex.quote(str(home)),refused.stdout+refused.stderr)
+            for folder in (home/'releases',home):
+                os.chmod(folder,0o777)
+                refused=subprocess.run(cmd,env=env,capture_output=True,text=True,timeout=30)
+                self.assertNotEqual(refused.returncode,0)
+                self.assertNotIn('Healthy local cabinet:',refused.stdout+refused.stderr)
+                self.assertIn(f'chmod go-w {shlex.quote(str(folder))}',refused.stdout+refused.stderr)
+                os.chmod(folder,0o755)
