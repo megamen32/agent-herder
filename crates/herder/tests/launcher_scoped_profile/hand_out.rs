@@ -157,6 +157,46 @@ fn the_hand_out_works_on_the_shared_list_itself() {
     assert_eq!((&item["state"], &item["assignee"]), (&json!("blocked"), &json!("lead")), "{list}");
 }
 
+/// A real owner rejects initialize before it can create a session or send.
+#[test]
+fn hand_out_passes_over_owners_that_failed_to_start() {
+    let host = Fixture::new();
+    let dead = [Fixture::new(), Fixture::new()];
+    for (i, fixture) in dead.iter().enumerate() {
+        fixture.migrate_v4();
+        let script = fixture.root.join("unavailable.py");
+        fs::write(&script, "raise SystemExit(1)\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&fixture.profile, json!({
+            "database":fixture.db,"gate":fixture.gate,"generation":"generation","owner":{
+                "kind":"codex","principal":"owner","node":"local","instance":format!("dead-{i}"),
+                "executable":fs::canonicalize("/usr/bin/python3").unwrap(),"ahap_script":script,
+                "code_home":fixture.root,"cwd":fixture.root
+            }
+        }).to_string()).unwrap();
+    }
+    let channels = host.root.join("channels");
+    fs::create_dir(&channels).unwrap();
+    fs::write(channels.join("worker-models.json"), json!({
+        "sizes":{"S":["First","Second"]},
+        "places":{"First":{"instance":"dead-0","model":"test/a"},"Second":{"instance":"dead-1","model":"test/b"}}
+    }).to_string()).unwrap();
+    let (_server, mut owner, _) =
+        start_opencode_fixture_with_owners(&host, "ses_Interrupted", &[&dead[0], &dead[1]]);
+    let mut call = |name: &str, args| call_opencode_fixture(&mut owner.0, name, args);
+    call("goal_set", json!({"me":"lead","topic":"plan","cwd":host.root,
+        "id":"one","text":"do it","size":"S","state":"open"}));
+    let run = run_hand_out(&mut call, json!({}), |_| {});
+    assert_eq!(run["result"], json!([{"id":"one","outcome":"unsent"}]), "{run}");
+    let list = call("goal_list", json!({"topic":"plan"}));
+    let item = &list["tasks"][0];
+    assert_eq!(item["state"], "open", "{item}");
+    let journal = fs::read_to_string(channels.join("topics/plan.jsonl")).unwrap();
+    for place in ["dead-0/test/a", "dead-1/test/b"] {
+        assert!(journal.contains(place), "the route did not reach {place}: {journal}");
+    }
+}
+
 /// A route of one Dot (a member of the mail bound in "roadmap"), then a model
 /// place that does not exist. Short member limits come as named run args.
 fn with_a_dot(f: &Fixture) {
