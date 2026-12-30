@@ -230,7 +230,7 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
         }
         return TaskLine { goal, assignee: Some(String::new()), without_gpt, ..line };
     }
-    let change = hand_out::change(task, answer);
+    let change = hand_out::change(task, answer, now_ms);
     let trial = task.trial.as_ref().map(|trial| lessons::end(trial, hand_out::tried(answer, &change), answer.again, now_ms));
     let goal = GoalLine { state: Some(change.state), note: Some(change.note), ..line.goal };
     let due = change.due.or(line.due);
@@ -536,7 +536,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             if let Some(requested) = args.start {
                 // A place that refused the sign-in is passed over; its coordinator hears it once.
                 let letters: Vec<_> = slots.read_refused(jobs, ctx.now_ms).map_err(io)?
-                    .iter().filter_map(hand_out::refusal_letter).collect();
+                    .iter().filter_map(|refusal| hand_out::refusal_letter(refusal, &models)).collect();
                 let common = lessons::read(lessons::COMMON);
                 let mut start = Vec::new();
                 let mut held = Vec::new();

@@ -28,19 +28,25 @@ pub struct Letter {
 }
 
 /// Pure: the one letter about a place that refused the sign-in, to the coordinator of the topic that met it first.
-pub(super) fn refusal_letter(refusal: &Refused) -> Option<Letter> {
+pub(super) fn refusal_letter(refusal: &Refused, models: &WorkerModels) -> Option<Letter> {
     // Too many requests pass by themselves: nobody has to do anything.
     let topic = refusal.topic.clone().filter(|_| !refusal.rate)?;
-    let place = refusal.place();
+    // The local place is kept without its instance; the settings name it when one place has the model.
+    let instances: Vec<&str> = models.places.values()
+        .filter(|place| place.model.as_deref() == Some(refusal.model.as_str()))
+        .map(|place| place.instance.as_str())
+        .collect();
+    let instance = refusal.instance.as_deref().or_else(|| (instances.len() == 1 && !instances[0].is_empty()).then_some(instances[0]));
+    let shown = instance.map_or_else(|| refusal.model.clone(), |instance| format!("{instance}/{}", refusal.model));
     let item = refusal.item.as_deref().map_or_else(String::new, |id| format!(" (first at the item {id})"));
     Some(Letter {
         topic,
         me: REFUSALS.into(),
         to: vec![super::channel::address::COORDINATOR.into()],
         text: format!(
-            "{place}: sign-in refused{item}. Its provider refused the sign-in, so the hand-out gives the items to the next model of the same size and passes {place} over for an hour. Renew the sign-in of {place} to have it back."
+            "{shown}: sign-in refused{item}. Its provider refused the sign-in, so the hand-out passes {shown} over for an hour: an item goes to the next model of its size, or back to the list when there is none. Renew the sign-in of {shown} to have it back."
         ),
-        nonce: format!("sign-in-refused-{place}-{}", refusal.since_ms),
+        nonce: format!("sign-in-refused-{}-{}", refusal.place(), refusal.since_ms),
     })
 }
 
@@ -274,6 +280,9 @@ pub enum Ended {
     Unsent,
     /// The last model of the route is out of quota until `until`: the item waits in the list, no run does.
     Quota,
+    /// The last place of the route refused the sign-in: nobody is at it, so the item goes back to
+    /// the list, and `result` names the place as its instance and model.
+    SignInRefused,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -303,7 +312,7 @@ pub struct Change {
 }
 
 /// Closed, given to stronger models, or back to whoever filed it.
-pub fn change(task: &Task, answer: &Answer) -> Change {
+pub fn change(task: &Task, answer: &Answer, now_ms: i64) -> Change {
     let result = &answer.result;
     let stronger = match task.size {
         Some(Size::S) => Some(Size::M),
@@ -311,7 +320,10 @@ pub fn change(task: &Task, answer: &Answer) -> Change {
         Some(Size::L) | None => None,
     };
     let back = |note| Change { state: GoalState::Blocked, size: None, assignee: Some(task.goal.from.clone()), note, due: None };
-    let due = answer.until.and_then(chrono::DateTime::from_timestamp_millis).map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    let moment = |ms| chrono::DateTime::from_timestamp_millis(ms).map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    let due = answer.until.and_then(moment);
+    // The refused place is passed over an hour: the item waits as long, or the next run asks it there again.
+    let passed = now_ms.saturating_add(accounts::REFUSED_MS as i64).and_then(moment);
     match (answer.outcome, stronger) {
         (Ended::Done, _) => Change { state: GoalState::Done, size: None, assignee: None, note: result.clone(), due: None },
         (Ended::NotDone, Some(size)) => Change { state: GoalState::Open, size: Some(size), assignee: None, note: format!("Not finished: {result}"), due: None },
@@ -321,6 +333,11 @@ pub fn change(task: &Task, answer: &Answer) -> Change {
         (Ended::Unsent, _) => Change { state: GoalState::Open, size: None, assignee: None, note: format!("Not started, the place stayed busy; the next run tries again: {result}"), due: None },
         // Nobody holds it: with a `due` and no word about the assignee it would stay with the worker.
         (Ended::Quota, _) => Change { state: GoalState::Open, size: None, assignee: Some(String::new()), note: format!("No model had quota until {}: {result}", due.as_deref().unwrap_or("an unknown time")), due },
+        (Ended::SignInRefused, _) => Change {
+            state: GoalState::Open, size: None, assignee: Some(String::new()),
+            note: format!("Sign-in refused, nobody is at it; the place is passed over until {} and the item waits here: {result}", passed.as_deref().unwrap_or("an unknown time")),
+            due: passed,
+        },
     }
 }
 
@@ -328,7 +345,7 @@ pub fn change(task: &Task, answer: &Answer) -> Change {
 pub fn tried(answer: &Answer, change: &Change) -> Try {
     match (answer.outcome, change.state) {
         (Ended::Done, _) => Try::Done,
-        (Ended::Lost | Ended::Refused | Ended::Unsent | Ended::Quota, _) => Try::Lost,
+        (Ended::Lost | Ended::Refused | Ended::Unsent | Ended::Quota | Ended::SignInRefused, _) => Try::Lost,
         (Ended::NotDone, GoalState::Open) => Try::Raised,
         (Ended::NotDone, _) => Try::GaveUp,
     }
@@ -569,20 +586,27 @@ mod tests {
 
     #[test]
     fn one_letter_per_refused_place_to_the_coordinator() {
-        let refusal = |topic: Option<&str>, item: Option<&str>| Refused {
-            instance: Some("oc".into()), model: "p/flash".into(), topic: topic.map(str::to_owned),
+        let refusal = |instance: Option<&str>, topic: Option<&str>, item: Option<&str>| Refused {
+            instance: instance.map(str::to_owned), model: "p/flash".into(), topic: topic.map(str::to_owned),
             item: item.map(str::to_owned), since_ms: 7, rate: false,
         };
-        for (given, wanted) in [
-            (refusal(Some("t"), Some("a")), Some(("t", "oc/p/flash: sign-in refused (first at the item a).", "sign-in-refused-oc/p/flash-7"))),
-            (refusal(Some("t"), None), Some(("t", "oc/p/flash: sign-in refused.", "sign-in-refused-oc/p/flash-7"))),
-            (refusal(None, Some("a")), None),
-            (Refused { rate: true, ..refusal(Some("t"), Some("a")) }, None),
+        // A local place is kept without its instance; the settings name it when one place has the model.
+        let usual = models();
+        let named: WorkerModels = serde_json::from_value(json!({"places": {"Flash": {"instance": "oc", "model": "p/flash"}}})).unwrap();
+        let twice: WorkerModels = serde_json::from_value(json!({"places": {"Flash": {"instance": "oc", "model": "p/flash"}, "Other": {"instance": "far", "model": "p/flash"}}})).unwrap();
+        for (given, set, wanted) in [
+            (refusal(Some("oc"), Some("t"), Some("a")), &usual, Some(("t", "oc/p/flash: sign-in refused (first at the item a).", "sign-in-refused-oc/p/flash-7"))),
+            (refusal(Some("oc"), Some("t"), None), &usual, Some(("t", "oc/p/flash: sign-in refused.", "sign-in-refused-oc/p/flash-7"))),
+            (refusal(None, Some("t"), Some("a")), &named, Some(("t", "oc/p/flash: sign-in refused (first at the item a).", "sign-in-refused-p/flash-7"))),
+            (refusal(None, Some("t"), Some("a")), &twice, Some(("t", "p/flash: sign-in refused (first at the item a).", "sign-in-refused-p/flash-7"))),
+            (refusal(None, None, Some("a")), &named, None),
+            (Refused { rate: true, ..refusal(Some("oc"), Some("t"), Some("a")) }, &usual, None),
         ] {
-            let letter = refusal_letter(&given);
+            let letter = refusal_letter(&given, set);
             assert_eq!(letter.as_ref().map(|l| l.topic.as_str()), wanted.map(|w| w.0));
             if let (Some(letter), Some((_, start, nonce))) = (letter, wanted) {
                 assert!(letter.text.starts_with(start), "{}", letter.text);
+                assert!(letter.text.contains("Renew the sign-in of") && letter.text.contains("or back to the list"), "{}", letter.text);
                 assert_eq!((letter.me.as_str(), letter.to, letter.nonce.as_str()), (REFUSALS, vec!["coordinator".to_owned()], nonce));
             }
         }
@@ -598,14 +622,16 @@ mod tests {
             ("S", Ended::Lost, GoalState::Blocked, None, Some("lead"), Try::Lost),
             ("S", Ended::Unsent, GoalState::Open, None, None, Try::Lost),
             ("L", Ended::Quota, GoalState::Open, None, Some(""), Try::Lost),
+            ("S", Ended::SignInRefused, GoalState::Open, None, Some(""), Try::Lost),
         ] {
             let channel = fold(&item("a", &format!(r#","size":"{size}""#)));
             let answer = Answer { outcome, result: "why".into(), again: 0, gpt_refused: false, until: (outcome == Ended::Quota).then_some(1_798_941_982_000) };
-            let got = change(&channel.tasks["a"], &answer);
+            let got = change(&channel.tasks["a"], &answer, 1_798_938_382_000);
             assert_eq!(tried(&answer, &got), expected);
             assert_eq!((got.state, got.size, got.assignee.as_deref()), (state, next, assignee), "{size} {outcome:?}");
             assert!(got.note.contains("why"));
-            assert_eq!(got.due.as_deref(), (outcome == Ended::Quota).then_some("2027-01-03T02:06:22.000Z"));
+            // The hour the refused place is passed over, like the wait for the quota.
+            assert_eq!(got.due.as_deref(), matches!(outcome, Ended::Quota | Ended::SignInRefused).then_some("2027-01-03T02:06:22.000Z"));
         }
     }
 }

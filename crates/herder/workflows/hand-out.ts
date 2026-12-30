@@ -54,6 +54,18 @@ export function quotaAnswer(error: unknown, route: any[], before?: { result?: st
   return { outcome: "quota", result: names + earlier, until };
 }
 
+// Pure: what herder is told when no model finished the item. Herder proved that nothing was sent
+// (the node stayed busy): the item is open for the next run. The provider of the last place refused
+// the sign-in: nobody is at it, so herder gives the item back to the list and passes the place over.
+export function failureAnswer(error: unknown, before?: { result?: string; pr?: string }): { outcome: "unsent" | "lost" | "sign_in_refused"; result: string } {
+  const said = String(error).slice(0, 600);
+  const failure = error as { unsent?: boolean; busy?: boolean; signInRefused?: boolean; place?: string } | null;
+  if (failure?.signInRefused !== true) return { outcome: failure?.unsent === true && failure?.busy === true ? "unsent" : "lost", result: said };
+  const pr = before?.pr ? ` Its PR is open, go on with it: ${before.pr}` : "";
+  const earlier = before ? `. Work was begun: ${String(before.result ?? "").slice(0, 600)}${pr}` : "";
+  return { outcome: "sign_in_refused", result: `${failure.place}: ${said}${earlier}` };
+}
+
 // Pure: what a follower does next after the clock moved, a check read or the
 // worker's repair. followChecks below only runs the returned action.
 export function advance(f: Follower, seen: Seen): Move {
@@ -469,9 +481,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       }
       if (!answer) answer = { outcome: "not_done", result: prompt.slice(start.prompt.length).trim() };
     } catch (error) {
-      // Herder proved that nothing was sent (the node stayed busy): the item is open for the next run.
-      const busy = (error as any)?.unsent === true && (error as any)?.busy === true;
-      answer = quotaAnswer(error, refused ? start.away ?? [] : route, answer) ?? { outcome: busy ? "unsent" : "lost", result: String(error).slice(0, 600) };
+      answer = quotaAnswer(error, refused ? start.away ?? [] : route, answer) ?? failureAnswer(error, answer);
     }
     const told = { outcome: answer.outcome, result: answer.result, again: Math.max(0, asked - 1), ...(refused ? { gptRefused: true } : {}), ...(answer.until ? { until: answer.until } : {}) };
     await call("goal_set", { ...item, answer: told });

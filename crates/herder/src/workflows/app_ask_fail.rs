@@ -144,8 +144,10 @@ impl WorkflowApplication {
         if saved.is_err() || !active {
             return;
         }
+        // `class`: the guest tells a refused sign-in apart from a worker that may still be at it.
         let mut failure = json!({
             "action": action,
+            "class": class,
             "error": error,
             "unsent": unsent,
             "busy": unsent && busy.is_some(),

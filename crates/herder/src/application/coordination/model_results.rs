@@ -30,7 +30,7 @@ pub enum Said {
 pub enum End {
     Done,
     NotDone,
-    /// `lost`, `unsent`, `gone` or `quota`: not the model's failure.
+    /// `lost`, `unsent`, `gone`, `quota` or `sign_in_refused`: not the model's failure.
     Cut,
     /// The run still goes on.
     Pending,
@@ -54,7 +54,7 @@ pub fn end_of(finals: Option<&Value>, ended: bool, item: &str) -> End {
     match entry.and_then(|entry| entry["outcome"].as_str()) {
         Some("done") => End::Done,
         Some("not_done") => End::NotDone,
-        Some("lost" | "unsent" | "gone" | "quota") => End::Cut,
+        Some("lost" | "unsent" | "gone" | "quota" | "sign_in_refused") => End::Cut,
         _ => End::Unknown,
     }
 }
