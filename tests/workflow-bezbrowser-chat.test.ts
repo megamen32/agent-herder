@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import main, { after, attachments, call, controls, dense, fresh, listenUntil, opening, requested, said, sameView, seated, utf8 } from "../crates/herder/workflows/bezbrowser-chat.js";
+import main, { after, attachments, call, controls, dense, failed, fresh, listenUntil, opening, requested, said, sameView, seated, utf8 } from "../crates/herder/workflows/bezbrowser-chat.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -89,7 +89,7 @@ function world(answers: string[], loading = 0) {
   vi.stubGlobal("log", async () => {});
   vi.stubGlobal("state", { get: async (key: string) => kept.get(key) ?? null, set: async (key: string, value: any, options?: any) => {
     if (options?.expectedRevision === 0 && kept.has(key)) throw Error("conflict"); kept.set(key, value); } });
-  vi.stubGlobal("mcp", async (target: string, name: string, args: any) => { calls.push({ target, name, args }); return tools[name](args); });
+  vi.stubGlobal("mcp", async (target: string, name: string, args: any, options?: any) => { calls.push({ target, name, args, onCut: options?.onCut }); return tools[name](args); });
   tools.session_messages = () => ({ page: { ended_message_ids: [`a${sent}`], messages: [{ id: `a${sent}`, role: "assistant", text: answers[sent - 1] }] } });
   return { calls, kept };
 }
@@ -136,6 +136,23 @@ test("a conversation begun on an account no longer used goes on in a new chat on
   expect(calls.filter(c => c.name === "deliver_message")).toEqual([]);
   expect(new Set(calls.filter(c => c.name === "session_create").map(c => c.args.instance_ref))).toEqual(new Set(["chatgpt-pro100-srv"]));
 });
+
+test("a step on the page cut by a restart is not repeated: the model looks and goes on, and reads may be asked again", async () => {
+  const { calls } = world(['{"actions":[{"do":"click","n":1}],"reply":""}', '{"actions":[],"reply":"уже открыто"}']);
+  const plain = (globalThis as any).mcp;
+  vi.stubGlobal("mcp", async (target: string, name: string, args: any, options?: any) => {
+    const got = await plain(target, name, args, options);
+    if (name === "browser_locator") throw "workflow_call_cut: herder stopped";
+    return got;
+  });
+  expect(await main({ browsers: ["b"], listenMs: 60000 })).toEqual(["уже открыто"]);
+  expect(calls.filter(c => c.name === "browser_locator").map(c => c.onCut)).toEqual(["throw"]);
+  expect(calls.find(c => c.name === "deliver_message").args.message).toContain("it may have happened or not");
+  const reads = calls.filter(c => ["browser_chat", "browser_dom_snapshot", "browser_content"].includes(c.name));
+  expect(new Set(reads.map(c => c.onCut))).toEqual(new Set(["repeat"]));
+});
+
+test("a step that failed keeps its reason", () => expect(failed("no element")).toBe("did not work, no element"));
 
 test("a kept chat counts only on an account in use", () => {
   const kept = { session: "s", account: "a" };
