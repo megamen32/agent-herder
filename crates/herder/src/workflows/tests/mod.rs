@@ -19,6 +19,7 @@ mod handover_branch;
 mod hand_out_nonce;
 mod hand_out_follow;
 mod daily_check;
+mod journal_store;
 mod hand_out_route;
 mod release_sync;
 mod remote_poll_writes;
