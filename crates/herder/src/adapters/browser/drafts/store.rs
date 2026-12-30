@@ -10,6 +10,21 @@ pub(in super::super) struct DraftStore {
     pub(in super::super) reset_owner: OnceLock<String>,
 }
 
+/// One parsed record kept across `list()` calls; `mtime` and `size` re-validate it against the file.
+struct Cached {
+    mtime: SystemTime,
+    size: u64,
+    record: Record,
+}
+
+/// Parsed records per account directory, shared by every `DraftStore` of this process: `list()` opens
+/// only the files whose mtime or size changed since the last pass (an account of ~1000 drafts was re-read
+/// whole on every call). Writers never touch this cache: a save changes the file's mtime, which drops it.
+fn record_cache() -> &'static Mutex<HashMap<PathBuf, HashMap<String, Cached>>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, HashMap<String, Cached>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// The draft root of one herder home: the `AGENT_HERDER_BROWSER_DRAFT_ROOT` override when it is set,
 /// otherwise the default root under `home`.
 pub(in super::super) fn root_in(home: &Path) -> PathBuf {
@@ -158,9 +173,14 @@ impl DraftStore {
             result => result?,
         };
         guard.lock_shared()?;
+        // A stat per file instead of a read: the parsed record is reused while its mtime and size are unchanged.
+        let mut cache = record_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let cached = cache.entry(dir.clone()).or_default();
         let mut newest = BTreeMap::new();
+        let mut seen = HashSet::new();
         for entry in fs::read_dir(&dir)? {
-            let name = entry?.file_name();
+            let entry = entry?;
+            let name = entry.file_name();
             let Some(suffix) = name
                 .to_str()
                 .and_then(|s| s.strip_suffix(".json"))
@@ -169,14 +189,40 @@ impl DraftStore {
                 continue;
             };
             let id = format!("draft:{suffix}");
-            let record = match read_record(&dir, provider, &id) {
-                Err(e)
-                    if matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::NotFound)
-                        || e.raw_os_error() == Some(libc::ELOOP) =>
-                {
-                    continue;
+            seen.insert(id.clone());
+            let meta = entry.metadata();
+            let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+            let size = meta.as_ref().map_or(0, |m| m.len());
+            let cached_hit = mtime.as_ref().is_some_and(|mtime| {
+                cached
+                    .get(&id)
+                    .is_some_and(|hit| hit.mtime == *mtime && hit.size == size)
+            });
+            let record = if cached_hit {
+                cached.get(&id).unwrap().record.clone()
+            } else {
+                match read_record(&dir, provider, &id) {
+                    Err(e)
+                        if matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::NotFound)
+                            || e.raw_os_error() == Some(libc::ELOOP) =>
+                    {
+                        continue;
+                    }
+                    result => {
+                        let record = result?;
+                        if let Some(mtime) = mtime {
+                            cached.insert(
+                                id.clone(),
+                                Cached {
+                                    mtime,
+                                    size,
+                                    record: record.clone(),
+                                },
+                            );
+                        }
+                        record
+                    }
                 }
-                result => result?,
             };
             let created = DateTime::parse_from_rfc3339(&record.created_at).ok();
             newest.insert(
@@ -188,6 +234,7 @@ impl DraftStore {
                 ),
             );
         }
+        cached.retain(|id, _| seen.contains(id));
         Ok(newest.into_values().rev().collect())
     }
 
