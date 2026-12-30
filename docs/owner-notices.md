@@ -87,10 +87,12 @@ The notice loop looks every 20 s. One question snapshot is shared between the
 loop and open pages: a snapshot younger than 15 s is handed out as it is, and
 an answer forgets it so the page never shows a question just answered
 (`shared.rs`, test `an_idle_minute_reads_the_sources_far_less_often`: 7 looks
-of an idle minute, at most 4 reads). The folder planner (`look::plan`, reread
-only folders whose sessions moved, a full look every 5 minutes; core test
-`an_idle_minute_costs_few_requests`, 57 requests down to 15) is not yet called
-inside the OpenCode source read: that is the next step.
+of an idle minute, at most 4 reads). OpenCode lists running sessions and only
+rereads forms in folders whose active session IDs or update stamps changed. A
+full look at active folders runs every five minutes. Failed folder reads retry
+on the next look; answering forces a fresh read of that source. The fake
+OpenCode adapter test counts 12 requests before and 9 after in one idle minute,
+including the running-session status and listing pages.
 
 ## In herder-http
 
@@ -146,7 +148,6 @@ failing device holds up only itself.
 
 ## Left
 
-- Call the folder planner inside the OpenCode source read.
 - `waiting` of a session view is read from a `waiting` field of the row; no
   owner fills it yet.
 - An index that lags may give the answer before the last one as the line of an

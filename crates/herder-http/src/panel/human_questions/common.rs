@@ -150,6 +150,14 @@ pub(crate) async fn answer(
     // Serialize competing phone/web replies through the fresh source read.
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = LOCK.lock().await;
+    if id.starts_with("opencode:") {
+        for source in panel.sources().iter().filter(|s| s.server.panel_forms().is_some()) {
+            let scope = digest(json!([source.host, source.instance]));
+            if id.starts_with(&format!("opencode:{scope}:")) {
+                *source.form_cache.lock().await = Default::default();
+            }
+        }
+    }
     let data = snapshot(panel, std::time::Duration::from_secs(super::SOURCE_SECONDS)).await?;
     let Some(row) = data["questions"]
         .as_array()
@@ -195,9 +203,15 @@ pub(crate) async fn answer(
             let body=native(&row["fields"],&answers).ok_or_else(invalid)?;
             let target=session()?;
             let sources=panel.sources();
-            let Some(reader)=sources.iter().find(|s|s.host==target.host_id&&row["_instance"]==s.instance.as_str()).and_then(|s|s.server.panel_forms()) else{return Ok("unconfirmed")};
-            return Ok(match reader.reply_owner_form(&target.native_session_id,row["_form"].as_str().ok_or_else(invalid)?,body).await{
-                Some(204)=>"answered",Some(404|409)=>"already_closed",_=>"unconfirmed"
+            let Some(source) = sources.iter().find(|s| s.host == target.host_id && row["_instance"] == s.instance.as_str()) else {
+                return Ok("unconfirmed");
+            };
+            let Some(reader) = source.server.panel_forms() else { return Ok("unconfirmed"); };
+            let mut cache = source.form_cache.lock().await;
+            let response = reader.reply_owner_form(&target.native_session_id, row["_form"].as_str().ok_or_else(invalid)?, body).await;
+            *cache = Default::default();
+            return Ok(match response {
+                Some(204) => "answered", Some(404 | 409) => "already_closed", _ => "unconfirmed"
             });
         }
         Some("human_request")=>{

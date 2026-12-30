@@ -156,6 +156,7 @@ pub struct Source {
     // starts with true; a source whose access cannot be re-checked may set false.
     cache_on_failure: bool,
     state: Arc<Mutex<State>>,
+    pub(super) form_cache: Arc<Mutex<super::human_questions::forms::Cache>>,
 }
 
 fn project(value: &Value, harness: &str, host: &str) -> Snapshot {
@@ -192,6 +193,7 @@ impl Source {
             server,
             cache_on_failure: true,
             state: Arc::default(),
+            form_cache: Arc::default(),
         }
     }
 

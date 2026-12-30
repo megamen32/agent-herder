@@ -10,10 +10,10 @@ pub const FULL_EVERY_SECONDS: i64 = 5 * 60;
 pub const SHARE_SECONDS: i64 = 15;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Memory {
+pub struct Memory<T = i64> {
     pub last_full: Option<i64>,
-    /// Folder -> the latest session change seen in it at the last look.
-    pub seen: BTreeMap<String, i64>,
+    /// Folder -> the session changes seen in it at the last look.
+    pub seen: BTreeMap<String, T>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,9 +24,9 @@ pub enum Look {
     Folders(Vec<String>),
 }
 
-/// `moved` is folder -> the latest session change in it, from the cheap
-/// listing. A folder rereads when it is new or its time moved.
-pub fn plan(moved: &BTreeMap<String, i64>, memory: &Memory, now: i64) -> Look {
+/// `moved` is folder -> the session change signature from the cheap listing.
+/// A folder rereads when it is new or its signature changed.
+pub fn plan<T: PartialEq>(moved: &BTreeMap<String, T>, memory: &Memory<T>, now: i64) -> Look {
     let due = memory
         .last_full
         .is_none_or(|t| now.saturating_sub(t) >= FULL_EVERY_SECONDS);
@@ -43,7 +43,7 @@ pub fn plan(moved: &BTreeMap<String, i64>, memory: &Memory, now: i64) -> Look {
 }
 
 /// The memory after a look of `look` with the listing `moved`.
-pub fn remember(memory: &Memory, look: &Look, moved: &BTreeMap<String, i64>, now: i64) -> Memory {
+pub fn remember<T: Clone>(memory: &Memory<T>, look: &Look, moved: &BTreeMap<String, T>, now: i64) -> Memory<T> {
     Memory {
         last_full: if *look == Look::Full {
             Some(now)

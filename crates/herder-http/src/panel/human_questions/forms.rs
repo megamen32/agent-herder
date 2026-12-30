@@ -2,6 +2,7 @@ use super::*;
 use crate::panel::Source;
 use futures_util::{StreamExt, stream};
 use herder::adapters::opencode::read::OpenCodeSessionReader;
+use herder::application::owner_notices::look::{self, Look};
 use std::future::Future;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -106,14 +107,20 @@ impl Forms for OpenCodeSessionReader {
     }
 }
 
-/// The open question forms, each with its session's title.
-async fn open_forms(reader: &impl Forms) -> (Vec<(Value, String)>, bool) {
-    let cutoff = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as f64
-        - 14. * 86400000.;
-    let mut folders = BTreeMap::<String, BTreeMap<String, String>>::new();
+/// A folder changes if any active session is new, leaves, or gets an update.
+type Folder = BTreeMap<String, (i64, String)>;
+
+#[derive(Default)]
+pub(in crate::panel) struct Cache {
+    memory: look::Memory<Folder>,
+    forms: BTreeMap<String, Vec<Value>>,
+}
+
+/// The open question forms, each with its session's title. Failed folders are
+/// reread at the next look; they are not reported as freshly observed.
+async fn open_forms(reader: &impl Forms, cache: &mut Cache, now: i64) -> (Vec<(Value, String)>, bool) {
+    let cutoff = now.saturating_sub(14 * 86400) as f64 * 1000.;
+    let mut folders = BTreeMap::<String, Folder>::new();
     // A form waits inside a running turn, so only running sessions can hold one. Asking
     // every folder of two weeks (hundreds) never fitted into the source's time limit.
     let Some(mut wanted) = reader.running().await else {
@@ -130,7 +137,7 @@ async fn open_forms(reader: &impl Forms) -> (Vec<(Value, String)>, bool) {
         let old = !page.is_empty() && page.iter().all(|s| s.updated < cutoff);
         for s in page {
             if wanted.remove(&s.id) {
-                folders.entry(s.directory).or_default().insert(s.id, s.title);
+                folders.entry(s.directory).or_default().insert(s.id, (s.updated as i64, s.title));
             }
         }
         let Some(next) = next else { break };
@@ -143,23 +150,41 @@ async fn open_forms(reader: &impl Forms) -> (Vec<(Value, String)>, bool) {
         }
         cursor = Some(next);
     }
-    let mut rows = vec![];
-    let mut reads = stream::iter(folders)
-        .map(|(dir, sessions)| async move { (sessions, reader.forms(&dir).await) })
+    if failed {
+        return (vec![], true);
+    }
+    let look = look::plan(&folders, &cache.memory, now);
+    let planned = match &look {
+        Look::Full => folders.keys().cloned().collect(),
+        Look::Folders(folders) => folders.clone(),
+    };
+    cache.forms.retain(|dir, _| folders.contains_key(dir));
+    let mut reads = stream::iter(planned)
+        .map(|dir| async move {
+            let forms = reader.forms(&dir).await;
+            (dir, forms)
+        })
         .buffer_unordered(8);
-    while let Some((sessions, forms)) = reads.next().await {
-        let Some(forms) = forms else {
+    while let Some((dir, forms)) = reads.next().await {
+        if let Some(forms) = forms {
+            cache.forms.insert(dir, forms);
+        } else {
             failed = true;
-            continue;
-        };
-        for form in forms.into_iter().filter(|f| f["metadata"]["kind"] == "question") {
-            let Some(title) = form["sessionID"].as_str().and_then(|id| sessions.get(id)) else {
+            cache.forms.remove(&dir);
+        }
+    }
+    let mut rows = vec![];
+    for (dir, sessions) in &folders {
+        for form in cache.forms.get(dir).into_iter().flatten().filter(|f| f["metadata"]["kind"] == "question") {
+            let Some((_, title)) = form["sessionID"].as_str().and_then(|id| sessions.get(id)) else {
                 continue;
             };
             let title = if title.is_empty() { form["title"].as_str().unwrap_or("OpenCode").to_owned() } else { title.clone() };
-            rows.push((form, title));
+            rows.push((form.clone(), title));
         }
     }
+    folders.retain(|dir, _| cache.forms.contains_key(dir));
+    cache.memory = look::remember(&cache.memory, &look, &folders, now);
     (rows, failed)
 }
 
@@ -167,7 +192,9 @@ async fn scan(source: &Source) -> (Vec<Value>, bool) {
     let Some(reader) = source.server.panel_forms() else {
         return (vec![], false);
     };
-    let (forms, mut failed) = open_forms(reader).await;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    let mut cache = source.form_cache.lock().await;
+    let (forms, mut failed) = open_forms(reader, &mut cache, now).await;
     let mut rows = vec![];
     for (form, title) in forms {
         match card(source, &form, &title) {
@@ -184,19 +211,23 @@ mod scan_tests {
     use std::sync::Mutex;
 
     /// 3000 recent sessions in 300 folders, one of them running with an open form.
+    #[derive(Default)]
     struct Busy {
         asked: Mutex<Vec<String>>,
         pages: Mutex<usize>,
+        statuses: Mutex<usize>,
+        updated: std::sync::atomic::AtomicI64,
     }
 
     impl Forms for Busy {
         async fn running(&self) -> Option<BTreeSet<String>> {
+            *self.statuses.lock().unwrap() += 1;
             Some(["ses_105".to_owned()].into())
         }
         async fn recent(&self, cursor: Option<&str>) -> Option<(Vec<Listed>, Option<String>)> {
             *self.pages.lock().unwrap() += 1;
             let page: usize = cursor.map_or(0, |c| c.parse().unwrap());
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as f64;
+            let now = self.updated.load(std::sync::atomic::Ordering::Relaxed) as f64;
             let listed = (page * 100..page * 100 + 100)
                 .map(|i| Listed { id: format!("ses_{i}"), directory: format!("/d{}", i % 300), title: "T".into(), updated: now })
                 .collect();
@@ -214,8 +245,9 @@ mod scan_tests {
 
     #[tokio::test]
     async fn only_folders_of_running_sessions_are_asked() {
-        let reader = Busy { asked: Mutex::default(), pages: Mutex::default() };
-        let (forms, failed) = open_forms(&reader).await;
+        let reader = Busy::default();
+        let mut cache = Cache::default();
+        let (forms, failed) = open_forms(&reader, &mut cache, 1000).await;
         assert_eq!((forms.len(), failed), (1, false));
         assert_eq!(*reader.asked.lock().unwrap(), ["/d105"]);
         assert_eq!(*reader.pages.lock().unwrap(), 2, "stops once every running session is found");
@@ -223,19 +255,26 @@ mod scan_tests {
 
     #[tokio::test]
     async fn an_idle_minute_reuses_unchanged_folder_forms() {
-        let reader = Busy { asked: Mutex::default(), pages: Mutex::default() };
-        assert_eq!(open_forms(&reader).await.0.len(), 1);
+        let reader = Busy::default();
+        let mut cache = Cache::default();
+        assert_eq!(open_forms(&reader, &mut cache, 1000).await.0.len(), 1);
         reader.asked.lock().unwrap().clear();
         *reader.pages.lock().unwrap() = 0;
-        for _ in 0..3 {
-            let (forms, failed) = open_forms(&reader).await;
+        *reader.statuses.lock().unwrap() = 0;
+        for now in [1020, 1040, 1060] {
+            let (forms, failed) = open_forms(&reader, &mut cache, now).await;
             assert_eq!((forms.len(), failed), (1, false));
         }
         let pages = *reader.pages.lock().unwrap();
         let forms = reader.asked.lock().unwrap().len();
-        let running_status_reads = 3;
+        let running_status_reads = *reader.statuses.lock().unwrap();
         assert_eq!(running_status_reads + pages + 3, 12, "before: a form read on each look");
         assert_eq!(running_status_reads + pages + forms, 9, "after: only status and listing");
+        reader.updated.store(1, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(open_forms(&reader, &mut cache, 1080).await.0.len(), 1);
+        assert_eq!(*reader.asked.lock().unwrap(), ["/d105"], "movement triggers a read");
+        assert_eq!(open_forms(&reader, &mut cache, 1300).await.0.len(), 1);
+        assert_eq!(*reader.asked.lock().unwrap(), ["/d105", "/d105"], "full refresh still runs");
     }
 }
 
