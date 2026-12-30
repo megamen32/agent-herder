@@ -169,7 +169,7 @@ function RateDetails({ account }: { account: AccountRates }) {
 }
 export function ModelLimitSection({ accounts, subscriptions = [] }: { accounts?: AccountRates[]; subscriptions?: Subscription[] }) {
   const shown = accounts?.filter(account => account.models?.length) ?? [], subs = subscriptions.filter(sub => sub.known), scale = leftScale(subs);
-  const attached = (a: AccountRates) => !!a.accountId && shown.filter(r => r.accountId === a.accountId).length === 1 && subs.filter(s => s.accountId === a.accountId).length === 1;
+  const attached = (a: AccountRates) => !!a.accountId && shown.filter(r => r.accountId === a.accountId).length === 1 && subscriptions.filter(s => s.accountId === a.accountId).length === 1 && subs.some(s => s.accountId === a.accountId);
   if (!shown.length && !subs.length) return null;
   return <div className="qp-model-limits">
     <h2 className="section-title">Остаток токенов по моделям</h2>

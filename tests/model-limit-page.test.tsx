@@ -60,3 +60,17 @@ it("a positive subtoken estimate never masquerades as exhausted", () => {
   expect(html).toContain("&lt; 1 токена"); expect(html).toContain("width:100%"); expect(html).toContain("0 токенов");
   expect(html).toContain('aria-label="GPT-6.2 Sol: примерно &lt; 1');
 });
+
+it("does not attach a rate to a known subscription sharing an ID with an unread one", () => {
+  const subscriptions: Subscription[] = [
+    { id: "read", accountId: "fixture:duplicate", title: "Текущий", known: true, windows: [] },
+    { id: "unread", accountId: "fixture:duplicate", title: "Непрочитанный", known: false, windows: [] },
+  ];
+  const html = renderToStaticMarkup(<ModelLimitSection subscriptions={subscriptions}
+    accounts={[{ ...account, accountId: "fixture:duplicate", title: "Отдельная история" }]} />);
+  // The rate details remain visible as their own account, never attached to
+  // either of two indistinguishable subscription identities.
+  expect(html).toContain("<strong>Отдельная история</strong>");
+  expect(html).toContain("Подробности");
+  expect(html).not.toContain("class=\"limit-left-fill\"");
+});
