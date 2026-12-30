@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 env:
-  CANDIDATE: 559beaeb1c0f70e082c6957b570e7fc9676c0b4c
+  CANDIDATE: 1a0088b29f5f2507813f8a0d86311119b23c3933
   BASELINE: 03b5666dc12c3d463275005ca0decf0b90668fe6
 
 jobs:
