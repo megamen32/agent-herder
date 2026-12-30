@@ -145,7 +145,9 @@ interface GitBranch {
   worktree_path: string | null;
 }
 /** Local reads under the caller's rights, plus goal_set, mailbox_join and mailbox_post with a nonce. One call is limited to 20 s. */
-declare function herder(tool: string, args: { [key: string]: unknown }, options?: CutOptions): Promise<any>;
+/** Select fields of a successful read before journaling; [selection] maps over arrays. */
+type WorkflowReadSelection = true | { [field: string]: WorkflowReadSelection } | [WorkflowReadSelection];
+declare function herder(tool: string, args: { [key: string]: unknown }, options?: CutOptions & { select?: WorkflowReadSelection }): Promise<any>;
 type WorkflowSecretValue = string | { secretRef: string };
 interface WorkflowHttpRequest {
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS";
