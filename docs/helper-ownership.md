@@ -105,9 +105,23 @@ legacy scheduler state. Do not remove any unit file, cron entry, log, or
 private integration, or run both the cron and the timer for account-guard
 copy.
 
-## Live acceptance
+## Live observations and remaining acceptance
+
+On 30 December a Linux release was built from this checkout and installed
+under a clean home with a separate systemd user manager and session bus.
+`--enable-helper cargo-target-sweep` produced `UnitFileState=enabled` and
+`ActiveState=active` for the timer. Starting its preview against an empty
+fixture directory gave `Result=success` and
+`ExecMainStartTimestamp=Wed 2026-12-30 07:07:15 MSK`. There were ten installed
+services and seven timers, with no unit commands using `/tmp`. Disabling the
+timer and installing a second release left it at `UnitFileState=disabled`
+and `ActiveState=inactive`. No network helper or production schedule ran
+in the fixture.
 
 The production `own-links-watch` invocation from the old working copy was
 not stopped. Its next invocation is configured to start from the durable
-location. A machines-page off/on round trip checked with `systemctl` has
-**not** been verified on the owner's path.
+location. The HTTP boundary test is included for GitHub Checks, not run on
+server-100. A machines-page off/on round trip checked with `systemctl` has
+**not** been verified on the owner's path. Record the actual helper, the
+off and on systemctl readings, and the durable watcher PID after cutover
+before closing the item.
