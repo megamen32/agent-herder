@@ -108,7 +108,10 @@ fn locked(path: &Path, sent: &[Item], deferred: &[(Item, u64)]) -> io::Result<Va
     let result = (|| {
         writeln!(guard, "{}", std::process::id())?;
         let mut store: Value = serde_json::from_slice(&fs::read(path)?)?;
-        if clear(&mut store, sent) || defer(&mut store, deferred) {
+        // Not `||`: one write carries both the cleared and the deferred items.
+        let cleared = clear(&mut store, sent);
+        let marked = defer(&mut store, deferred);
+        if cleared || marked {
             let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
             herder::json_file::to_writer(&mut tmp, &store)?;
             tmp.as_file().sync_all()?;
