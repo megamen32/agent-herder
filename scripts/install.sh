@@ -119,6 +119,11 @@ main() {
         fi
     fi
     [ -d "$home/releases/$version" ] || mv "$tmp/agent-herder" "$home/releases/$version"
+    # Helpers are part of the release, but remain separate programs. Install
+    # them after the atomic release directory is complete.
+    if [ -x "$home/releases/$version/scripts/install-helpers.sh" ]; then
+        "$home/releases/$version/scripts/install-helpers.sh" "$home/releases/$version" "$home"
+    fi
     echo "$channel" > "$home/channel"
     now=$(readlink "$home/current" 2>/dev/null || true)
     if [ "$now" = "releases/$version" ]; then
