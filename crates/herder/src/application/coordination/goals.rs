@@ -70,6 +70,7 @@ struct SetArgs {
     due: Option<String>,
     after: Option<Vec<String>>,
     until: Option<String>,
+    remind: Option<bool>,
     size: Option<Size>,
     gain: Option<Gain>,
     parent: Option<String>,
@@ -103,7 +104,8 @@ struct ListArgs {
     /// The calling workflow follows the PR checks itself, so workers may answer
     /// the PR address instead of waiting for CI.
     follows_checks: Option<bool>,
-    /// Branches only, in brief (goal_brief.rs).
+    /// Branches only, in brief (goal_brief.rs). Without a topic this is the
+    /// default; `false` asks for every item of every topic.
     brief: Option<bool>,
     /// One item of the topic with its path and children.
     id: Option<String>,
@@ -409,6 +411,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     due: args.due,
                     after: args.after,
                     until: args.until,
+                    remind: args.remind,
                     cwd: args.cwd.filter(|path| std::path::Path::new(path).is_absolute()),
                     size: args.size,
                     gain: args.gain,
@@ -419,7 +422,6 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     trial: None,
                     without_gpt: None,
                     goal: line,
-                    ..TaskLine::default()
                 };
                 let clock = Clock {
                     now_ms: ctx.now_ms,
@@ -464,10 +466,11 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     "heldBy": decided.held_by,
                     "asked": decided.asked,
                     "released": decided.released,
+                    "plan": super::goal_tree::link_of(&ctx.public_base, &topic, &decided.task),
                     "file": path,
                 }));
             }
-            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.after.is_some() || args.until.is_some() || args.size.is_some() || args.gain.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() || args.kind.is_some() || args.kind_by.is_some() || args.kind_reason.is_some() || args.kind_answer.is_some() {
+            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.after.is_some() || args.until.is_some() || args.remind.is_some() || args.size.is_some() || args.gain.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() || args.kind.is_some() || args.kind_by.is_some() || args.kind_reason.is_some() || args.kind_answer.is_some() {
                 return Err("id_required");
             }
             let (goal, changed) = store
@@ -487,8 +490,10 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
         "goal_list" => {
             let args: ListArgs = decode(args)?;
             let picked = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?;
-            if args.id.is_some() || args.brief == Some(true) {
-                return super::goal_brief::read(store, picked.as_deref(), args.id.as_deref(), ctx.now_ms);
+            let asks = args.start.is_some() || args.hand.is_some() || args.watch.is_some();
+            if super::goal_brief::wants_brief(picked.is_some(), args.id.is_some(), args.brief, asks) {
+                return super::goal_brief::read(store, picked.as_deref(), args.id.as_deref(), ctx.now_ms)
+                    .map(|brief| super::goal_tree::with_link(brief, &ctx.public_base, picked.as_deref()));
             }
             let folders = hand_out::Folders::default();
             let topics = match &picked {

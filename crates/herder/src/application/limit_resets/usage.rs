@@ -23,6 +23,13 @@ pub struct Usage {
     pub weekly: Option<Meter>,
 }
 
+/// Figures that were true at `at_ms`; shown to a person, never used to decide.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Known {
+    pub at_ms: i64,
+    pub usage: Usage,
+}
+
 /// The last look at an account's limits.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -31,17 +38,25 @@ pub struct Look {
     pub usage: Option<Usage>,
     pub failure: Option<String>,
     pub failing_since_ms: Option<i64>,
+    /// The last figures that were read, kept through failed looks.
+    pub last: Option<Known>,
 }
 
 impl Look {
     pub fn after(previous: &Look, answer: Result<Usage, String>, now: i64) -> Look {
         match answer {
-            Ok(usage) => Look { at_ms: now, usage: Some(usage), ..Look::default() },
+            Ok(usage) => Look {
+                at_ms: now,
+                last: Some(Known { at_ms: now, usage: usage.clone() }),
+                usage: Some(usage),
+                ..Look::default()
+            },
             Err(failure) => Look {
                 at_ms: now,
                 usage: None,
                 failure: Some(failure),
                 failing_since_ms: Some(previous.failing_since_ms.unwrap_or(now)),
+                last: previous.last.clone(),
             },
         }
     }
@@ -120,5 +135,16 @@ mod tests {
         let second = Look::after(&first, Err("auth".into()), NOW + HOUR);
         assert_eq!((second.at_ms, second.failing_since_ms), (NOW + HOUR, Some(NOW)));
         assert_eq!(Look::after(&second, Ok(Usage::default()), NOW).failing_since_ms, None);
+    }
+
+    #[test]
+    fn a_failed_look_keeps_the_last_figures_for_the_page_but_decides_nothing_with_them() {
+        let good = look(0., 100., DAY);
+        let blind = Look::after(&good, Err("access_renewing".into()), NOW + HOUR);
+        let known = blind.last.as_ref().expect("the last figures stay");
+        assert_eq!((known.at_ms, known.usage.weekly.as_ref().map(|meter| meter.used)), (NOW, Some(100.)));
+        assert_eq!(Look::after(&blind, Err("access_renewing".into()), NOW + 2 * HOUR).last, blind.last);
+        assert!(!exhausted("weekly", NOW + 9 * DAY, &blind, NOW + HOUR));
+        assert_eq!(Look::after(&Look::default(), Err("auth".into()), NOW).last, None);
     }
 }

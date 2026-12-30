@@ -6,8 +6,9 @@
 use super::deferred::{ANSWER_MS, Standing, parse_due, quiet_for, standing};
 use super::decide::{Code, PostDecision, PostInput, decide_post, validate_member};
 use super::follow;
+use super::gather::{self, About};
 use super::goal::{Goal, GoalLine, GoalState, check_goal_line, next_goal};
-use super::owner_ask::{self, Choice, OwnerAsk};
+use super::owner_ask::{self, Answered, Choice, OwnerAsk};
 use super::model::{Channel, Entry, Kind};
 use super::parse::{line_id, render_entry};
 use super::plan::{Gain, Size, released, results, starter, waited_for};
@@ -120,6 +121,8 @@ pub struct Task {
     /// What the owner is asked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub question: Option<OwnerAsk>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answered: Option<Answered>,
     /// The owner's own word to a branch, until somebody decides on it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_said: Option<String>,
@@ -305,6 +308,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         kind_by: new_kind_by,
         kind_reason: new_kind_reason,
         needs_owner,
+        answered: owner_ask::answered(current, goal.note.as_deref(), needs_owner, goal.state.open()),
         question: owner_ask::question(current, line.question, needs_owner),
         owner_said,
         goal,
@@ -427,10 +431,11 @@ pub fn decide_task(
     let late = owner_ask::too_late(current, &line);
     // A follower's call changes nothing else, but one that asks or answers does.
     let mut line = if line.question.is_some() || line.choice.is_some() {
-        owner_ask::settled(current, line)
+        owner_ask::settled(current, line, clock.now_ms)
     } else {
         follow::as_follower(current, line)
     };
+    line = super::remind::dated(current, line, clock.now_ms);
     // An answer became the note, which has the limit of any other text.
     check_goal_line(&line.goal)?;
     let unchanged = |held_by: Option<&str>| {
@@ -518,7 +523,8 @@ pub fn decide_task(
         Some(task) => released(channel, &task.id, clock.now_ms),
         None => vec![],
     };
-    let write = |to: Vec<String>, tag: Tag, text: &str, new_id: &str| {
+    // Herder's news about an item waits for other such news (`gather`).
+    let write_about = |to: Vec<String>, tag: Tag, text: &str, new_id: &str, about: Option<About>| {
         let input = PostInput {
             from: &from,
             text,
@@ -532,27 +538,35 @@ pub fn decide_task(
             via: line.goal.via.as_deref(),
             verified: false,
         };
-        match decide_post(channel, input, clock.now_ms, clock.at, new_id) {
-            Ok(PostDecision::Append { line, .. }) => Some(line),
+        match (decide_post(channel, input, clock.now_ms, clock.at, new_id), about) {
+            (Ok(decision), Some(about)) => gather::marked(decision, about),
+            (Ok(PostDecision::Append { line, .. }), None) => Some(line),
             // The item matters more than the notice about it.
             _ => None,
         }
     };
-    let post = mail.and_then(|(to, text)| write(vec![to], Tag::Important, &text, clock.new_id));
+    let write = |to: Vec<String>, tag: Tag, text: &str, new_id: &str| {
+        write_about(to, tag, text, new_id, None)
+    };
+    let about = |task: &Task, open: bool| Some(About::of(&task.id, open));
+    // An offer says that the item is open; who does it or who closed it, not.
+    let offered = asked.is_some() && !doing;
+    let post = mail.and_then(|(to, text)| write_about(vec![to], Tag::Important, &text, clock.new_id, about(&next, offered)));
     // Whoever closed the item reads in the answer what it released.
     let starts = free.iter().enumerate().filter_map(|(n, task)| {
         let to = starter(channel, task).filter(|to| *to != from)?;
         let text = format!("{}{}", letter(topic, task, &to), results(channel, task, &next));
-        write(vec![to], Tag::Important, &text, &format!("{}-{n}", clock.new_id))
+        write_about(vec![to], Tag::Important, &text, &format!("{}-{n}", clock.new_id), about(task, true))
     });
     let starts: Vec<String> = starts.collect();
     let owner = owner_ask::mail(channel, topic, (current, &next), &from, &told, clock.now_ms)
         .or_else(|| super::owner_say::mail(topic, current, &next));
     let owner = owner.and_then(|(to, text)| write(to, Tag::Important, &text, &format!("{}-owner", clock.new_id)));
-    let news = news.and_then(|(to, text)| write(to, Tag::Important, &text, &format!("{}-news", clock.new_id)));
+    let open = next.goal.state == GoalState::Open;
+    let news = news.and_then(|(to, text)| write_about(to, Tag::Important, &text, &format!("{}-news", clock.new_id), about(&next, open)));
     // The worker is at it already; this can wait until its chat is awake.
     let first = follow::first_follower(topic, current, &next).filter(|(to, _)| post.is_none() && *to != from);
-    let first = first.and_then(|(to, text)| write(vec![to], Tag::Report, &text, &format!("{}-first", clock.new_id)));
+    let first = first.and_then(|(to, text)| write_about(vec![to], Tag::Report, &text, &format!("{}-first", clock.new_id), about(&next, false)));
     let asked = asked.filter(|_| post.is_some());
     let written = render_entry(&Entry::Task(line.clone()));
     let released = free.iter().map(|task| task.id.clone()).collect();
