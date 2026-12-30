@@ -4,6 +4,7 @@
 
 #[cfg(test)]
 mod declaration_tests;
+mod build_lease;
 mod declarations;
 mod declare;
 mod snapshot;

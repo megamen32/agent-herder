@@ -164,7 +164,7 @@ impl Document {
                     .into_iter()
                     .flat_map(|m| m.keys().map(String::as_str)),
             )
-            .chain(["AGENT_HERDER_CHAT_INTRO_TOKEN"])
+            .chain(["AGENT_HERDER_CHAT_INTRO_TOKEN", "BUILD_LEASE_ENABLED"])
             .collect();
         for k in keys {
             let v = self.effective(k, &env, &vault);

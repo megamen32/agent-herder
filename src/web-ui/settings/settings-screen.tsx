@@ -294,7 +294,17 @@ export function HerderSettings({ onOpenLaunchSettings }: { onOpenLaunchSettings:
                     </details>
                   </td>
                   <td>
-                    {secret ? (
+                    {key === "BUILD_LEASE_ENABLED" ? (
+                      <label className="herder-settings-switch">
+                        <input
+                          type="checkbox"
+                          checked={(drafts[key] ?? recordValue(record) ?? "1").toLowerCase() !== "0"}
+                          onChange={(event) => setDrafts((previous) => ({ ...previous, [key]: event.target.checked ? "1" : "0" }))}
+                          aria-label={`${record.humanName}: включено`}
+                        />
+                        {((drafts[key] ?? recordValue(record) ?? "1").toLowerCase() !== "0") ? "включено" : "выключено"}
+                      </label>
+                    ) : secret ? (
                       <span className="herder-settings-secret">
                         {record.desired.fingerprint ? `задан · ${record.desired.fingerprint}` : "не задан"}
                       </span>

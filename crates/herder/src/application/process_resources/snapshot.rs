@@ -81,7 +81,7 @@ impl ProcessResourceApplication {
             io::ErrorKind::NotFound => Ok(Vec::new()),
             _ => Err(error),
         });
-        let warnings: Vec<_> = [("registered resources", registered.as_ref().err()), ("who holds what", held.as_ref().err())]
+        let mut warnings: Vec<_> = [("registered resources", registered.as_ref().err()), ("who holds what", held.as_ref().err())]
             .into_iter()
             .filter_map(|(what, error)| error.map(|error| format!("{what}: unreadable, {error}")))
             .collect();
@@ -96,7 +96,13 @@ impl ProcessResourceApplication {
             .into_iter()
             .filter_map(|resource| lease_queue::peek(leases, &resource, now).map(|lease| (resource, lease)))
             .collect();
-        let mut answer = json!({"resources": lease_queue::overview(known, live)});
+        let mut resources = lease_queue::overview(known, live);
+        match super::build_lease::read(&super::build_lease::book_path(), Path::new("/proc")) {
+            Ok(builds) => resources.extend(builds),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => warnings.push(format!("build book: unreadable, {error}")),
+        }
+        let mut answer = json!({"resources": resources});
         if !warnings.is_empty() {
             answer["warnings"] = json!(warnings);
         }

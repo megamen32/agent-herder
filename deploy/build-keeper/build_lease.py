@@ -37,6 +37,7 @@ RUNS = 10  # so many earlier runs are remembered
 
 
 # ---- pure ----
+# BUILD_LEASE_OWNER=agent-herder
 
 def command(tool, args):
     """Index of the tool's own command, or None: `+stable --locked test` gives 2."""
@@ -180,6 +181,18 @@ def real(name):
         if os.access(path, os.X_OK) and os.path.realpath(path) != here:
             return path
     sys.exit(f"build lease: no {name} in PATH")
+
+
+def enabled():
+    """The herder setting is read at command time, so turning it off is immediate."""
+    path = os.environ.get("BUILD_LEASE_SETTINGS") or os.path.expanduser("~/.config/agent-herder/herder.env")
+    try:
+        with open(path) as stream:
+            values = [line.split("=", 1)[1].strip().strip('"').strip("'")
+                      for line in stream if line.lstrip().startswith("BUILD_LEASE_ENABLED=")]
+    except OSError:
+        return True
+    return not values or values[-1].lower() not in {"0", "false", "no", "off"}
 
 
 def repository(folder):
@@ -327,6 +340,7 @@ def run(argv, env, book, me, host):
                 for one in b["running"]:
                     if one["pid"] == me["pid"]:
                         one["used"] = most
+                        one["used_cores"] = round(last["cpu"] / max(1, now - started), 1) if last else 0
                 youngest = max(b["running"], key=lambda one: one["started"], default=me)["pid"] == me["pid"]
             since = (since or now) if lacks and youngest else None
             move = relief(lacks, youngest, now - since if since else 0, last["gb"] if last else 0) if apart else "go"
@@ -346,7 +360,7 @@ def run(argv, env, book, me, host):
 
 def main(name, args):
     tool, program = TOOLS[name], real(name)
-    if os.environ.get(HELD) or not heavy(tool, args):
+    if os.environ.get(HELD) or not enabled() or not heavy(tool, args):
         os.execv(program, [program, *args])
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))
@@ -355,7 +369,7 @@ def main(name, args):
     book = Book(os.path.expanduser(os.environ.get("BUILD_LEASE_BOOK") or "~/.local/state/build-lease/book.json"))
     env = {"XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}", "CARGO_BUILD_JOBS": "8", "GOMAXPROCS": "8", **os.environ, HELD: "1"}
     compiled, code = build_of_run(name, tool, args), None
-    me = {"pid": os.getpid(), "born": born(os.getpid()), "since": time.time(), "what": what}
+    me = {"pid": os.getpid(), "born": born(os.getpid()), "since": time.time(), "what": what, "host": host}
     try:
         while code is None:
             with book.open() as b:
