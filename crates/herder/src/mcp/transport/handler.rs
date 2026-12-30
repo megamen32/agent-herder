@@ -257,6 +257,8 @@ impl ServerHandler for NativeServer {
         if matches!(&parsed.request, catalog::Request::Coordination { name, .. } if *name == window::TOOL) {
             return Ok(window::opened().into());
         }
+        let projects_read =
+            matches!(&parsed.request, catalog::Request::Discover(catalog::Discover::Projects { .. }));
         if let Some(application) = &self.application {
             if parsed.access == catalog::Access::Mutate
                 && !matches!(server.identity.caller(), Caller::Principal(_))
@@ -279,6 +281,16 @@ impl ServerHandler for NativeServer {
                 }
                 return Ok(deprecated_result(result, deprecated).into());
             }
+        }
+        // A projects read with nothing behind it still names its cause and the
+        // call that helps, instead of a bare refusal (2026-12-27 owner wish).
+        if projects_read {
+            return Ok(CallToolResult::structured(
+                crate::application::fleet::meshd::fanout::projects_unavailable(
+                    "No project is shown because this instance has no connected native source right now.",
+                ),
+            )
+            .into());
         }
         Ok(CallToolResult::structured_error(
             json!({"code":"unsupported", "effect":"none", "message":"operation is not connected"}),
