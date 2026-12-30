@@ -35,3 +35,32 @@ GLM and MiniMax are read with every key in OpenCode's table `credential`; the on
 3. herder keeps single requests for 15 days in `limit-history.sqlite`. Files are read from where the last pass stopped; delete old ones when they are 15 days old.
 
 `discover_model_quotas` with `account` answers from this (without it, `accountUse` holds the same in brief for every named account, because ChatGPT keeps an old tool list for days and drops arguments that are new): projects, sessions, models, how the work was started, refusals and the share of the week. That share is worked out from API prices: 1 % of the week of the 20x plan is $22.1 of GPT-6.3 Astra or $10.3 of GPT-6.2 Sol (measured 28.12.2026, 29 steps); other models are counted like Astra and named in `notes`.
+
+## Подписки GLM в OpenCode
+
+OpenCode не перебирает сохранённые ключи одного провайдера по остатку. Не меняйте
+его активный ключ ради раздачи: отдельный `provider` ID позволяет выбрать
+аккаунт моделью, не затрагивая открытые сессии.
+
+1. Прочитайте квоты ключей отдельно. Herder читает GLM из таблицы
+   `credential` OpenCode без изменений хранилища и сворачивает одинаковые ключи.
+   Аккаунт из настроек, чей ключ отклонён или остался без подписки, дел не получает,
+   а в настройках раздачи написано почему; ключ не удаляется.
+2. Перед изменением сделайте закрытые копии обоих файлов: `opencode.jsonc`
+   и `worker-models.json`. Для каждой действующей подписки добавьте в
+   `opencode.jsonc` запись в `providers` с собственным ID вида
+   `zai-coding-plan-herder-<метка>` (или `zhipuai-coding-plan-herder-<метка>`).
+   Укажите её модели с настоящими upstream ID, совместимый пакет и адрес
+   Coding Plan своего региона. В `settings.apiKey` укажите только
+   `{file:/absolute/path/to/key}`: сам ключ храните в отдельном файле с
+   правами 0600, не в репозитории и не в журнале.
+3. В `worker-models.json` для логического провайдера места (например,
+   `zai-coding-plan`) задайте `accounts[имя][провайдер]` равным непрозрачному
+   `backend_id` этого ключа из ответа квот. В
+   `accountProviders[имя][провайдер]` задайте отдельный ID OpenCode.
+   В `accountPlaces["glm/имя"]` задайте `экземпляр/отдельный-ID`.
+   Если нужны два одновременных дела на разных ключах, задайте
+   `accountParallel[имя]: 1` для каждого.
+4. Место GLM остаётся логическим. Herder выбирает конкретный аккаунт по общей
+   рисочке, без запасного перехода на активный ключ. При откате восстановите
+   обе копии; состояние активных ключей OpenCode менять не надо.

@@ -17,6 +17,7 @@ use std::{
     process::Command,
 };
 
+mod provider_rows;
 mod worktrees;
 pub(crate) use worktrees::decode_worktree_path;
 use worktrees::worktrees;
@@ -61,7 +62,12 @@ fn rows(models: &WorkerModels, provider: &str, base: &Value) -> io::Result<Vec<(
     if current.values().any(|row| !row.is_object()) {
         return Err(invalid());
     }
-    let accounts: Vec<_> = models.accounts.iter().filter_map(|(alias, map)| Some((alias.as_str(), map.get(provider)?.as_str()))).collect();
+    let accounts: Vec<_> = models.accounts.iter().filter_map(|(alias, map)| {
+        map.get(provider)
+            .filter(|_| models.account_providers.get(alias).and_then(|providers| providers.get(provider))
+                .is_none_or(|target| target == provider))
+            .map(|prefix| (alias.as_str(), prefix.as_str()))
+    }).collect();
     let aliases: Vec<_> = accounts.iter().map(|(alias, _)| *alias).collect();
     let owners: Vec<_> = accounts.iter().map(|(_, prefix)| *prefix).chain(["main"]).collect();
     let usual = pick::plain(models, provider);
@@ -96,7 +102,9 @@ fn rows(models: &WorkerModels, provider: &str, base: &Value) -> io::Result<Vec<(
 /// switched off, and if the usual model is one of them, the same model on an
 /// account it takes stands in.
 fn hidden(models: &WorkerModels, topics: &[String], config: &Value) -> Option<Value> {
-    let served: BTreeSet<_> = models.accounts.values().flat_map(|map| map.keys()).collect();
+    let served: BTreeSet<_> = models.accounts.values().flat_map(|map| map.keys())
+        .chain(models.account_providers.values().flat_map(|map| map.values()))
+        .collect();
     let refused = |model: &str| topics.iter().any(|topic| allowed::refused_model(models, topic, model));
     let mut tree = json!({});
     for provider in served {
@@ -301,7 +309,8 @@ fn providers(global: &Path, models: &WorkerModels, problems: &mut Vec<String>) -
     let plain = |s: &String| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
     for (alias, map) in &models.accounts {
         for (provider, _) in map.iter().filter(|(provider, prefix)| {
-            ![alias, provider, prefix].into_iter().all(plain) || !config["providers"][provider.as_str()]["models"].is_object()
+            let target = models.account_providers.get(alias).and_then(|map| map.get(*provider)).unwrap_or(provider);
+            ![alias, provider, prefix, target].into_iter().all(plain) || !config["providers"][target.as_str()]["models"].is_object()
         }) {
             problems.push(format!("{alias}: провайдер {provider} не настроен"));
         }
@@ -314,6 +323,21 @@ fn providers(global: &Path, models: &WorkerModels, problems: &mut Vec<String>) -
             continue;
         };
         for (key, row) in rows(models, provider, &config["providers"][provider])? {
+            match row {
+                Some(row) => put(&target, &key, &row),
+                None => target.get(&key).into_iter().for_each(|prop| prop.remove()),
+            }
+        }
+    }
+    let explicit: BTreeSet<_> = models.account_providers.values().flat_map(|map| map.iter())
+        .filter_map(|(logical, target)| (logical != target).then_some((logical.as_str(), target.as_str())))
+        .collect();
+    for (logical, provider) in explicit {
+        let Some(target) = providers.object_value(provider).and_then(|provider| provider.object_value("models")) else {
+            problems.push(format!("{logical}: провайдер {provider} не настроен"));
+            continue;
+        };
+        for (key, row) in provider_rows::rows(models, logical, provider, &config["providers"][provider])? {
             match row {
                 Some(row) => put(&target, &key, &row),
                 None => target.get(&key).into_iter().for_each(|prop| prop.remove()),

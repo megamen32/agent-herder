@@ -162,6 +162,11 @@ pub fn known_name<'a>(provider: &str, row: &Value, names: &'a [(String, i64)]) -
     (title(provider) == Some("ChatGPT")).then(|| same_week(reset, names.iter().map(|(n, end)| (n.as_str(), *end)))).flatten()
 }
 
+/// A definitive denial, not a transient failure to read a limit.
+pub(super) fn unavailable_reason(row: &Value) -> Option<&str> {
+    row["error_class"].as_str().filter(|reason| matches!(*reason, "auth" | "no_active_plan" | "insufficient_balance"))
+}
+
 /// Why the bars of an account are missing, for its owner.
 fn reason(row: &Value) -> &'static str {
     match row["error_class"].as_str().unwrap_or_default() {

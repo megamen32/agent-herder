@@ -173,3 +173,10 @@ fn one_account_that_fails_keeps_its_last_reading_beside_the_others() {
     assert_eq!(filed[0]["accounts"][0]["observed_ms"], json!((NOW - 3000) * 1000));
     assert_eq!(filed[0]["accounts"][1]["observed_ms"], json!(NOW * 1000));
 }
+
+#[test]
+fn only_definitive_denials_exclude_an_account() {
+    for (reason, denied) in [("auth", true), ("no_active_plan", true), ("insufficient_balance", true), ("timeout", false)] {
+        assert_eq!(unavailable_reason(&json!({"error_class":reason})).is_some(), denied);
+    }
+}

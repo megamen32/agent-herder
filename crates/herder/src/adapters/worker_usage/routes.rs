@@ -1,7 +1,7 @@
 //! Resolve OpenCode model aliases before pricing or selecting reachable accounts.
 use super::{backend_id, model_plan, path};
 use crate::adapters::{opencode_auth, quota_providers};
-use crate::application::coordination::worker_models::WorkerModels;
+use crate::application::coordination::worker_models::{WorkerModels, pick};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -41,6 +41,31 @@ fn pins_and_prices_follow_model_id() {
         assert_eq!(selected["accounts"].as_array().unwrap().len(), 1);
         assert_eq!(selected["accounts"][0]["backend_id"], expected);
     }
+}
+
+#[test]
+fn a_distinct_provider_key_keeps_its_named_account_in_quota_reads() {
+    let routes = Routes::with_config(json!({"providers": {
+        "zhipuai-coding-plan": {"models": {
+            "zhipu/glm-5.3-flash": {"modelID": "glm-5.3-flash"}
+        }}
+    }}));
+    let plan = json!({"provider":"glm","accounts":[
+        {"backend_id":"key-other","plan_type":"Pro","windows":[{"window":"weekly","used_percent":20}]},
+        {"backend_id":"key-pinned","plan_type":"Pro","windows":[{"window":"weekly","used_percent":10}]}
+    ]});
+    let settings: WorkerModels = serde_json::from_value(json!({
+        "accounts": {"zhipu": {"zai-coding-plan": "key-pinned"}},
+        "accountProviders": {"zhipu": {"zai-coding-plan": "zhipuai-coding-plan"}},
+        "accountPlans": {"zhipu": "pro"}
+    })).unwrap();
+    let selected = routes.reachable(&plan, "zhipuai-coding-plan/zhipu/glm-5.3-flash", &BTreeMap::new(), &settings);
+    assert_eq!(selected["accounts"][0]["backend_id"], "zhipu");
+    assert_eq!(selected["accounts"][0]["windows"][0]["used_percent"], 10);
+    let absent = routes.reachable(&json!({"provider":"glm"}), "zhipuai-coding-plan/zhipu/glm-5.3-flash", &BTreeMap::new(), &settings);
+    assert_eq!(absent["accounts"][0]["backend_id"], "zhipu");
+    assert!(absent["accounts"][0]["windows"].is_null());
+    assert_eq!(selected["accounts"].as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -182,8 +207,9 @@ impl Routes {
             .or_else(|| entry["id"].as_str())
             .unwrap_or(listed);
         let (prefix, real) = resolved.rsplit_once('/').unwrap_or(("", resolved));
-        let provider = provider.split("-herder-").next().unwrap_or(provider);
-        (prefix.to_owned(), format!("{provider}/{real}"))
+        let (family, account) = provider.split_once("-herder-").unwrap_or((provider, ""));
+        let prefix = if !account.is_empty() && prefix.is_empty() { provider } else { prefix };
+        (prefix.to_owned(), format!("{family}/{real}"))
     }
 
     /// The effort OpenCode starts this model with, from its own settings or
@@ -213,6 +239,14 @@ impl Routes {
         reported: &BTreeMap<String, String>,
         settings: &WorkerModels,
     ) -> Value {
+        if let Some((alias, key)) = pick::quota_account(settings, model) {
+            let is_key = |row: &&Value| row["backend_id"].as_str() == Some(key);
+            let found = plan["accounts"].as_array().and_then(|rows| rows.iter().find(is_key))
+                .or_else(|| Some(plan).filter(is_key));
+            let mut row = found.cloned().unwrap_or_else(|| json!({}));
+            row["backend_id"] = json!(alias);
+            return json!({"provider":plan["provider"], "accounts":[row]});
+        }
         let provider = model_plan(model);
         let (prefix, _) = self.resolve(model);
         let base = model
@@ -225,7 +259,13 @@ impl Routes {
         let pinned = settings
             .accounts
             .iter()
-            .find(|(_, map)| !prefix.is_empty() && map.get(base) == Some(&prefix))
+            .find(|(alias, map)| {
+                !prefix.is_empty()
+                    && (map.get(base) == Some(&prefix)
+                        || settings.account_providers.get(*alias).is_some_and(|providers| {
+                            providers.values().any(|target| target == &prefix)
+                        }))
+            })
             .and_then(|(alias, _)| Some((alias, settings.account_plans.get(alias)?.as_str())))
             .filter(|(_, plan)| !plan.is_empty());
         let mut result = plan.clone();

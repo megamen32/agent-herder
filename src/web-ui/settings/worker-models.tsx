@@ -15,6 +15,7 @@ type Project = { sizes: Lists; folder?: string; handOut?: boolean; planner?: boo
 type Place = { instance?: string; model?: string; members?: string[] };
 type Models = {
   accounts?: Record<string, Record<string, string>>;
+  accountProviders?: Record<string, Record<string, string>>;
   accountPlaces?: Record<string, string[]>;
   accountParallel?: Record<string, number>;
   sizes: Lists; off?: string[]; parallel?: number; archiveAfterMinutes?: number; planner?: boolean;
@@ -22,8 +23,8 @@ type Models = {
   projects: Record<string, Project>; places: Record<string, Place>;
   notes?: Record<string, string>;
 };
-type Account = { name?: string; reported: boolean; options: string[]; weekLeft?: number; weekReset?: number; weekMark?: LimitMark };
-type Limit = { remainingPercent: number; window: string; resetAt?: number; itemPercent?: number; estimated?: boolean; weekEstimated?: boolean; accounts?: Record<string, Account> };
+type Account = { unavailable?: Limit["accountUnavailable"]; name?: string; reported: boolean; options: string[]; weekLeft?: number; weekReset?: number; weekMark?: LimitMark };
+type Limit = { accountUnavailable?: "auth" | "no_active_plan" | "insufficient_balance" | null; remainingPercent: number; window: string; resetAt?: number; itemPercent?: number; estimated?: boolean; weekEstimated?: boolean; accounts?: Record<string, Account> };
 type Strength = { rank: number; of: number; effort?: string | null; ours?: string | null };
 type KnownProjects = Record<string, { folder?: string | null; openSized: number }>;
 type Props = { knownProjects?: KnownProjects; models: Models; limits: Record<string, Limit>; strength?: Record<string, Strength>; change: (next: Models) => void };
@@ -240,7 +241,7 @@ export function accountRows(limits: Record<string, Limit>, limited: string[]): {
     const [alias, name] = key.includes("/") ? [key.slice(0, key.indexOf("/")), key.slice(key.indexOf("/") + 1)] : ["", key];
     for (const [id, account] of Object.entries(limit.accounts ?? {})) {
       const row = seen.get(id) ?? { families: new Set<string>(), aliases: new Set<string>() };
-      row.account = account;
+      row.account = { ...account, unavailable: limit.accountUnavailable ?? row.account?.unavailable };
       if (name) row.families.add(name.split(" ")[0]);
       if (alias) row.aliases.add(alias);
       seen.set(id, row);
@@ -319,7 +320,10 @@ export function Editor(props: Props) {
   const { models, change, knownProjects = {} } = props;
   const { projects, places } = models;
   const all = { ...knownProjects, ...projects };
-  const accounts = accountRows(props.limits, Object.keys(models.accountParallel ?? {}));
+  const accounts = accountRows(props.limits, [
+    ...Object.keys(models.accountParallel ?? {}),
+    ...Object.keys(models.accounts ?? {}),
+  ]);
   return <>
     <Cards {...props} />
     {accounts.length > 0 && <section className="card">
@@ -331,7 +335,9 @@ export function Editor(props: Props) {
           {plan && <span>Тариф: {plan}</span>}
           {account?.weekLeft != null
             ? <LimitBar window={{ ...(account.weekMark ?? { usedPercent: 100 - account.weekLeft }), name: "Неделя", resetAt: account.weekReset }} />
-            : <span>Остаток неизвестен</span>}
+            : account?.unavailable ? <span>Не получает дела: {{
+              auth: "провайдер отклонил ключ", no_active_plan: "нет действующей подписки", insufficient_balance: "недостаточно средств",
+            }[account.unavailable]}</span> : <span>Остаток неизвестен</span>}
           <label>Одновременно дел <input type="number" min="1" step="1" placeholder="Без ограничения"
             aria-label={`Одновременно дел: ${title}`} defaultValue={models.accountParallel?.[id] ?? ""}
             onChange={event => {
