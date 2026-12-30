@@ -7,7 +7,7 @@ use crate::{
     domain::address::SessionAddress,
 };
 use std::{
-    collections::{BTreeMap,BTreeSet},
+    collections::{BTreeMap,BTreeSet,VecDeque},
     io,
     sync::{Arc,Mutex},
     thread,
@@ -19,15 +19,16 @@ struct Turn {
     resolved: BTreeSet<String>,
 }
 type Shared = Arc<Mutex<Turn>>;
+const MAX_REGISTRY_ENTRIES: usize = 128;
 
 pub(in crate::adapters::claude) struct Registry {
     turns: Mutex<BTreeMap<(String,String),Shared>>,
-    resumed: Mutex<BTreeSet<(String,String)>>,
+    resumed: Mutex<VecDeque<(String,String)>>,
     invalidate: Arc<dyn Fn()+Send+Sync>,
 }
 impl Registry {
     pub(in crate::adapters::claude) fn new(invalidate: Arc<dyn Fn()+Send+Sync>) -> Self {
-        Self{turns:Mutex::new(BTreeMap::new()),resumed:Mutex::new(BTreeSet::new()),invalidate}
+        Self{turns:Mutex::new(BTreeMap::new()),resumed:Mutex::new(VecDeque::new()),invalidate}
     }
 
     /// The one recovery decision about a turn's entry. A helper channel that
@@ -45,15 +46,20 @@ impl Registry {
     /// False means the caller must not start a second process.
     pub(in crate::adapters::claude) fn claim_resume(&self,native:&str,turn:&str,row_resumed:bool)->io::Result<bool>{
         let key=(native.to_owned(),turn.to_owned());
-        let resumed_here=self.resumed.lock().map_err(|_|io::ErrorKind::Other)?.contains(&key);
+        let mut resumed=self.resumed.lock().map_err(|_|io::ErrorKind::Other)?;
+        let resumed_here=resumed.contains(&key);
         let mut turns=self.turns.lock().map_err(|_|io::ErrorKind::Other)?;
         let has_entry=turns.contains_key(&key);
         let entry_closed=turns.get(&key).is_some_and(|entry|
             entry.lock().map(|row|row.channel.is_closed()).unwrap_or(false));
         if !Self::resumable(resumed_here,row_resumed,has_entry,entry_closed){return Ok(false);}
         turns.remove(&key);
-        drop(turns);
-        self.resumed.lock().map_err(|_|io::ErrorKind::Other)?.insert(key);
+        // Keep only recent stale-row guards, as with closed channel entries.
+        resumed.retain(|entry| entry != &key);
+        if resumed.len() == MAX_REGISTRY_ENTRIES {
+            resumed.pop_front();
+        }
+        resumed.push_back(key);
         Ok(true)
     }
 
@@ -61,13 +67,13 @@ impl Registry {
         let mut turns=self.turns.lock().map_err(|_|io::ErrorKind::Other)?;
         // Preserve exact recently resolved receipts after child EOF. Only
         // evict closed entries at the bounded registry capacity.
-        if turns.len()>=128 {
+        if turns.len()>=MAX_REGISTRY_ENTRIES {
             if let Some(key)=turns.iter().find_map(|(key,entry)|
                 entry.lock().ok().filter(|row|row.channel.is_closed()).map(|_|key.clone())){
                 turns.remove(&key);
             }
         }
-        if turns.len()>=128 || turns.contains_key(&(native.clone(),turn.clone())){
+        if turns.len()>=MAX_REGISTRY_ENTRIES || turns.contains_key(&(native.clone(),turn.clone())){
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         let entry=Arc::new(Mutex::new(Turn{channel,resolved:BTreeSet::new()}));
@@ -182,6 +188,20 @@ impl Drop for Registry {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn resumed_claims_retain_only_the_most_recent_turns() {
+        let registry = Registry::new(Arc::new(|| {}));
+        for index in 0..MAX_REGISTRY_ENTRIES {
+            assert!(registry.claim_resume("native", &format!("turn-{index}"), false).unwrap());
+        }
+        assert!(registry.claim_resume("native", "turn-0", true).unwrap());
+        assert!(registry.claim_resume("native", "new", false).unwrap());
+        assert_eq!(registry.resumed.lock().unwrap().len(), MAX_REGISTRY_ENTRIES);
+        assert!(!registry.claim_resume("native", "turn-0", false).unwrap());
+        assert!(!registry.claim_resume("native", "new", false).unwrap());
+        assert!(registry.claim_resume("native", "turn-1", false).unwrap());
+    }
+
     #[test]
     fn only_a_dead_process_entry_yields_a_resume(){
         for (resumed,row_resumed,entry,closed,expected) in [

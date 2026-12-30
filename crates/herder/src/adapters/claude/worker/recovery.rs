@@ -41,10 +41,13 @@ fn recovery(
     if stopped { return (Recovery::Stop, streak); }
     if !gone { return (Recovery::Wait, streak); }
     if dead_ms < SETTLE_MS { return (Recovery::Wait, streak); }
-    let Some((streak, progressed, lived_ms)) = attempts else {
+    let Some((streak, progressed, since_resume_ms)) = attempts else {
         return (Recovery::Resume, 0);
     };
-    if progressed || lived_ms >= AT_ONCE_MS { return (Recovery::Resume, 0); }
+    // Time already known dead (including the settle wait) was not lived time.
+    if progressed || since_resume_ms.saturating_sub(dead_ms) >= AT_ONCE_MS {
+        return (Recovery::Resume, 0);
+    }
     let streak = streak + 1;
     if streak >= AT_ONCE_LIMIT { return (Recovery::Fail, streak); }
     (Recovery::Resume, streak)
@@ -59,7 +62,8 @@ fn recovery_resumes_a_moving_turn_and_fails_one_that_dies_at_once(){
         (false,true,SETTLE_MS-1,None,Recovery::Wait,0),
         (false,true,SETTLE_MS,None,Recovery::Resume,0),
         (false,true,SETTLE_MS,attempts(2,true,0),Recovery::Resume,0),
-        (false,true,SETTLE_MS,attempts(2,false,AT_ONCE_MS),Recovery::Resume,0),
+        (false,true,SETTLE_MS,attempts(2,false,AT_ONCE_MS + SETTLE_MS),Recovery::Resume,0),
+        (false,true,SETTLE_MS,attempts(2,false,AT_ONCE_MS + SETTLE_MS - 1),Recovery::Fail,3),
         (false,true,SETTLE_MS,attempts(0,false,0),Recovery::Resume,1),
         (false,true,SETTLE_MS,attempts(1,false,1),Recovery::Resume,2),
         (false,true,SETTLE_MS,attempts(2,false,1),Recovery::Fail,3),
