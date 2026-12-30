@@ -115,7 +115,7 @@ pub fn explain(code: &str) -> &'static str {
 mod tests {
     use super::*;
 
-    #[derive(serde::Deserialize)]
+    #[derive(serde::Deserialize, Debug)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Sample {
         topic: String,
