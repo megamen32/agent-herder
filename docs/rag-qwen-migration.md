@@ -57,6 +57,24 @@ and how many are refused, with the reason for each kind of refusal, for
 example "no text in the word index yet". `activationProblem` names why an
 existing activation file is not used.
 
+## Bounded registration metadata pages
+
+The private metadata pager implements exclusive native-session-ID keyset
+paging within one pinned owner read transaction, using the existing immutable
+unique binding key. The owner/node/instance/generation predicates remain in
+every query; the existing membership proofs are loaded once, and the same
+workspace exclusion check applies to proved members. Each page examines at
+most 2048 candidates plus one lookahead. Continuation belongs to the exact
+pager, advances from the last examined candidate even when no member passes,
+and refuses missing or mismatched cursors. The end of a snapshot is not a
+claim of complete corpus coverage.
+
+This component does not change background indexing, lexical/search scope or
+source permits. Beyond-page metadata must not become searchable until the
+existing exact registration/address and revision checks can be preserved on
+both discovery and fresh content-read/mutation paths. No transcript is read
+by the pager.
+
 ## Model and mutation receipts
 
 Use only the shared canonical HTTPS embedding endpoint (loopback HTTP is for
