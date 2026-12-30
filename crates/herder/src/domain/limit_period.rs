@@ -29,6 +29,22 @@ pub fn window_length(window: &Value) -> Option<u64> {
     )
 }
 
+/// Whose week ends at `reset`: weeks of one account end at the same moment of
+/// the week, seconds apart between answers. Names without a moment never fit.
+pub fn same_week<'a>(reset: i64, names: impl IntoIterator<Item = (&'a str, i64)>) -> Option<&'a str> {
+    const WEEK: i64 = WEEK_SECONDS as i64;
+    names
+        .into_iter()
+        .filter(|(_, end)| *end > 0)
+        .map(|(name, end)| {
+            let apart = (reset - end).rem_euclid(WEEK);
+            (apart.min(WEEK - apart), name)
+        })
+        .filter(|(apart, _)| *apart <= 60)
+        .min_by_key(|(apart, _)| *apart)
+        .map(|(_, name)| name)
+}
+
 /// Share of the period passed, 0..=1. A reset in the past, a missing reset or
 /// an unknown length gives None.
 pub fn passed_share(reset_at: Option<i64>, length_seconds: Option<u64>, now: i64) -> Option<f64> {
@@ -219,6 +235,21 @@ mod tests {
         assert_eq!(m["aria"], "Прошло 93 % недели. Сейчас: 7-й день из 7");
         let unknown = mark(50., None, Some(WEEK_SECONDS), NOW);
         assert!(unknown["passedPercent"].is_null() && unknown["caption"].is_null());
+    }
+
+    #[test]
+    fn an_account_is_known_by_the_end_of_its_week() {
+        let names = [("maha", NOW), ("pro100", NOW + 151), ("new", 0)];
+        let week = WEEK_SECONDS as i64;
+        for (reset, whose) in [
+            (NOW, Some("maha")),
+            (NOW - 3 * week + 60, Some("maha")),
+            (NOW + week + 150, Some("pro100")),
+            (NOW + 75, None),
+            (0, None),
+        ] {
+            assert_eq!(same_week(reset, names), whose, "{reset}");
+        }
     }
 
     #[test]

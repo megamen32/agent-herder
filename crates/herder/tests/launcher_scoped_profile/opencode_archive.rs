@@ -438,13 +438,14 @@ fn an_opencode_session_is_archived_and_restored_by_its_own_api() {
 }
 
 #[test]
-fn project_provider_survives_a_location_change() {
+fn project_account_survives_a_location_change() {
     use herder::application::coordination::worker_models::{project_route, WorkerModels};
     let models: WorkerModels = serde_json::from_value(json!({
-        "accounts":{"pro100":{"fixture":"p4a08eb"}},"projects":{"app":{"account":"pro100"}},
+        "accounts":{"pro100":{"fixture":"p4a08eb"}},"accountPlaces":{"gpt/usual":[format!("{ENGINE}/fixture")]},
+        "projects":{"app":{"onlyAccounts":["gpt/pro100"]}},
         "places":{"GPT":{"instance":ENGINE,"model":"fixture/main"}}
     })).unwrap();
-    for (topic, provider) in [("app", "fixture-herder-pro100"), ("usual", "fixture")] {
+    for (topic, id) in [("app", "pro100/main"), ("usual", "main")] {
         let f = Fixture::new();
         let archives = Archives::default();
         let seen = archives.clone();
@@ -467,6 +468,6 @@ fn project_provider_survives_a_location_change() {
                 .json(&json!({"location":{"directory":"/worktrees/app"}})).send().await.unwrap().json::<Value>().await.unwrap()
         });
         assert_eq!(moved["data"]["location"]["directory"], "/worktrees/app");
-        assert_eq!(moved["data"]["model"], json!({"providerID":provider,"id":"main"}));
+        assert_eq!(moved["data"]["model"], json!({"providerID":"fixture","id":id}));
     }
 }

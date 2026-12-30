@@ -5,6 +5,7 @@ mod descriptor;
 mod headers;
 mod helpers;
 mod link;
+mod running;
 mod sse;
 mod transport;
 mod types;

@@ -33,7 +33,7 @@ pub(super) const FLAT_ROWS_A: &[Flat] = &[
         name: "discover_model_quotas",
         tool: "discover",
         action: Some("model_quotas"),
-        description: "Read account plan windows and model quota observations. With `account`: what ran on that subscription account since its weekly reset (or `since`): projects, sessions, models, how it was started, share of the week, refusals of the provider.",
+        description: "Read account plan windows and model quota observations. With `account`: what ran on that subscription account since its weekly reset (or `since`): projects, sessions, models, how it was started, share of the week, refusals of the provider. Without it `accountUse` holds the same in brief for every named account.",
         read_only: true,
     },
     Flat {

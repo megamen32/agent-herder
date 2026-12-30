@@ -288,8 +288,10 @@ impl<W: Write> QuestionDispatcher<W> {
             }
             return Ok(ControlEvent::Other);
         }
-        if value["type"] == "result" && value["session_id"].as_str() == Some(self.scope.session.as_str()) {
+        if value["type"] == "result" && value["session_id"].as_str() == Some(self.scope.session.as_str())
+            && !lost_jobs_report(value) {
             // Terminal native turn observation cancels the stale UI forms.
+            // The report of jobs lost with a former process is not one.
             self.close();
             return Ok(ControlEvent::Closed);
         }
@@ -421,6 +423,13 @@ impl<W: Write> QuestionDispatcher<W> {
         self.pending.clear();
         self.submitted.clear();
     }
+}
+
+/// On `--resume` a CLI whose former process left background jobs first reports
+/// them as an empty result of its own (Claude Code 2.1.333). It is not the end
+/// of our turn: a second system/init and the real answer follow.
+pub(crate) fn lost_jobs_report(frame: &Value) -> bool {
+    frame["type"] == "result" && frame["origin"]["kind"] == "task-notification"
 }
 
 #[cfg(test)]
