@@ -33,6 +33,7 @@ export interface WorkflowStateVariable {
   lastWriter: string;
   lastWrittenAt: string;
 }
+export type WorkflowChildSession = { reference: string; label: string; url?: string };
 export interface WorkflowExecution {
   id: string;
   workflowName: string; pendingStep?: string; prompts?: string[];
@@ -41,6 +42,7 @@ export interface WorkflowExecution {
   startedAt: string; updatedAtMs?: number;
   finishedAt?: string;
   steps: WorkflowStep[];
+  childSessions?: WorkflowChildSession[];
   state: WorkflowStateVariable[];
   error?: string;
   inspectionLoading?: boolean;
@@ -58,6 +60,7 @@ export interface WorkflowOverview {
 export type WorkflowStartReceipt = { run_id: string; status: WorkflowRunStatus };
 export interface WorkflowClient { archive?(): Promise<WorkflowDefinitionSummary[]>; keep?(item: WorkflowDefinitionSummary): Promise<unknown>;
   list(selectedRunId?: string, onPartial?: (overview: WorkflowOverview) => void): Promise<WorkflowOverview>;
+  inspectRun(id: string): Promise<WorkflowExecution>;
   getDefinition(name: string): Promise<WorkflowDefinition>;
   createDefinition(input: { name: string; source: string }): Promise<WorkflowDefinition>;
   updateDefinition(name: string, input: { source: string; expectedRevision: number }): Promise<WorkflowDefinition>;
@@ -87,11 +90,23 @@ const automationView = (value: RuntimeAutomation): WorkflowAutomation => ({
   updatedAt: date(value.updated_at_ms), nextRunAt: value.next_fire_at_ms == null ? undefined : date(value.next_fire_at_ms),
   diagnostic: value.diagnostic ?? undefined,
 });
-const runView = (value: RuntimeRun, nodes: RuntimeNode[] = [], state: RuntimeState[] = []): WorkflowExecution => ({
+type RuntimeChild = { session_ref: string; native_session_id?: string; harness?: string; remote?: boolean };
+type RuntimeGraph = { run_id?: string; workflow?: string; status?: WorkflowRunStatus; nodes: RuntimeNode[]; child_sessions?: RuntimeChild[] };
+const runStatuses = new Set<WorkflowRunStatus>(["queued", "running", "waiting", "cancelling", "completed", "failed", "cancelled", "interrupted"]);
+const traceView = (graph?: RuntimeGraph): Pick<WorkflowExecution, "steps" | "childSessions"> => ({
+  steps: (graph?.nodes ?? []).map((node) => ({ id: node.id, kind: operationKind(node.kind), label: node.kind, status: (["pending", "running", "waiting", "completed", "failed", "skipped"].includes(node.status ?? "") ? node.status : "unknown") as WorkflowStepStatus, session: node.session ?? (node.remote === false && node.harness && node.native_session_id ? { label: node.native_session_id, url: sessionUrl({ harness: node.harness, id: node.native_session_id }) } : undefined) })),
+  childSessions: graph?.child_sessions?.map(child => ({
+    reference: child.session_ref,
+    label: child.remote === false && child.native_session_id ? child.native_session_id : child.session_ref,
+    url: child.remote === false && child.harness && child.native_session_id
+      ? sessionUrl({ harness: child.harness, id: child.native_session_id }) : undefined,
+  })),
+});
+const runView = (value: RuntimeRun, graph?: RuntimeGraph, state: RuntimeState[] = []): WorkflowExecution => ({
   id: value.id, pendingStep:value.metadata?.pending?.[0]?.kind, prompts:(value.metadata?.pending ?? []).map(step => step.args?.prompt).filter((prompt): prompt is string => typeof prompt === "string"), workflowName: value.metadata?.workflow ?? "", status: value.state, trigger: "Manual / automation",
   startedAt: date(value.created_at_ms), updatedAtMs: value.updated_at_ms, finishedAt: ["completed", "failed", "cancelled", "interrupted"].includes(value.state) ? date(value.updated_at_ms) : undefined,
   error: value.error ?? undefined,
-  steps: nodes.map((node) => ({ id: node.id, kind: operationKind(node.kind), label: node.kind, status: (["pending", "running", "waiting", "completed", "failed", "skipped"].includes(node.status ?? "") ? node.status : "unknown") as WorkflowStepStatus, session: node.session ?? (node.remote === false && node.harness && node.native_session_id ? { label: node.native_session_id, url: sessionUrl({ harness: node.harness, id: node.native_session_id }) } : undefined) })),
+  ...traceView(graph),
   state: state.map((item) => ({ key: item.key, redactedValue: item.secret || item.redacted || item.secret === undefined || item.redacted === undefined ? "••••••••" : JSON.stringify(item.value) ?? "null", revision: item.revision, lastWriter: item.last_writer_run ?? "—", lastWrittenAt: date(item.last_writer_at_ms) })),
 });
 export const workflowReadRetryDelay = (error: unknown, attempt: number): number | undefined =>
@@ -137,7 +152,23 @@ export function createWorkflowClient(fetchImpl: typeof fetch = fetch): WorkflowC
     requireAddressableName(name);
     return "/api/workflows/" + encodeURIComponent(name);
   };
+  const readGraph = async (id: string) => {
+    requireAddressableName(id);
+    const { graph } = await read<{ graph: RuntimeGraph }>(`/api/workflow-runs/${encodeURIComponent(id)}/graph`);
+    if (!graph || !Array.isArray(graph.nodes) || (graph.run_id !== undefined && graph.run_id !== id)) {
+      throw new Error("Получена неверная трасса запуска");
+    }
+    return graph;
+  };
   return {
+    inspectRun: async (id) => {
+      const graph = await readGraph(id);
+      if (!graph.status || !runStatuses.has(graph.status)) throw new Error("Сервер не вернул статус запуска");
+      return {
+        id, workflowName: graph.workflow ?? "", status: graph.status, trigger: "", startedAt: "", state: [],
+        ...traceView(graph),
+      };
+    },
     archive: async () => (await read<{ workflows: RuntimeDefinition[] }>("/api/workflows?archived=true")).workflows.map(definitionView),
     keep: item => request(definitionPath(item.name), { method: "PATCH", body: JSON.stringify({keepDays:0, expectedRevision:item.revision}) }),
     list: async (selectedRunId, onPartial) => {
@@ -172,10 +203,10 @@ export function createWorkflowClient(fetchImpl: typeof fetch = fetch): WorkflowC
           const views = await Promise.all(ordered.map(async (run) => {
             if (run.id !== selected?.id) return runView(run);
             const [graph, state] = await Promise.allSettled([
-              read<{ graph: { nodes: RuntimeNode[] } }>(`/api/workflow-runs/${encodeURIComponent(run.id)}/graph`),
+              readGraph(run.id),
               Promise.resolve().then(() => run.metadata?.workflow ? read<{ state: RuntimeState[] }>(`${definitionPath(run.metadata.workflow)}/state`) : { state: [] }),
             ]);
-            const view = runView(run, graph.status === "fulfilled" ? graph.value.graph.nodes : [], state.status === "fulfilled" ? state.value.state : []);
+            const view = runView(run, graph.status === "fulfilled" ? graph.value : undefined, state.status === "fulfilled" ? state.value.state : []);
             const message = (reason: unknown) => reason instanceof Error ? reason.message : String(reason);
             view.inspectionErrors = { graph: graph.status === "rejected" ? message(graph.reason) : undefined, state: state.status === "rejected" ? message(state.reason) : undefined };
             return view;
