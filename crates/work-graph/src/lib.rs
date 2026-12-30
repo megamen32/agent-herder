@@ -16,12 +16,13 @@ pub trait Node {
 pub trait Lookup {
     type Node: Node;
 
+    /// Borrow the canonical node for this key from the index.
     fn get(&self, key: &str) -> Option<&Self::Node>;
 }
 
 /// Look up the written reverse links (which may include invalid parent edges).
 pub trait Tree: Lookup {
-    /// Direct child candidates in the caller's preferred order.
+    /// Nodes naming `parent_key` as their parent, in the caller's preferred order.
     fn child_candidates(&self, parent_key: &str) -> impl Iterator<Item = &Self::Node>;
 }
 
@@ -121,11 +122,24 @@ pub fn parent_of<'a, G: Lookup>(graph: &'a G, node: &G::Node) -> Option<&'a G::N
 
 /// The ancestors of `node`, from the root down to its direct parent.
 pub fn path<'a, G: Lookup>(graph: &'a G, node: &G::Node) -> Vec<&'a G::Node> {
-    let mut up = Vec::new();
-    let mut next = parent_of(graph, node);
+    let Some(parent) = written_parent(graph, node) else {
+        return Vec::new();
+    };
+    let origin = graph.get(&key(node.id()));
+    let mut up: Vec<&G::Node> = Vec::new();
+    let mut next = Some(parent);
     while let Some(parent) = next {
+        if origin.is_some_and(|origin| std::ptr::eq(origin, parent)) {
+            return Vec::new();
+        }
+        // Lookups borrow the same node each time. If the chain enters a
+        // cycle, the first member is visible but its own parent is not.
+        if let Some(entry) = up.iter().position(|&seen| std::ptr::eq(seen, parent)) {
+            up.truncate(entry + 1);
+            break;
+        }
         up.push(parent);
-        next = parent_of(graph, parent);
+        next = written_parent(graph, parent);
     }
     up.reverse();
     up
@@ -133,10 +147,24 @@ pub fn path<'a, G: Lookup>(graph: &'a G, node: &G::Node) -> Vec<&'a G::Node> {
 
 /// The direct children with a valid parent, in reverse-index order.
 pub fn children<'a, G: Tree>(graph: &'a G, id: &str) -> Vec<&'a G::Node> {
-    graph
-        .child_candidates(&key(id))
-        .filter(|child| parent_of(graph, child).is_some())
-        .collect()
+    let id = key(id);
+    if id.is_empty() {
+        return Vec::new();
+    }
+    let mut children = graph.child_candidates(&id).peekable();
+    if children.peek().is_none() {
+        return Vec::new();
+    }
+    let Some(parent) = graph.get(&id) else {
+        return Vec::new();
+    };
+    // A child's edge can only lead back to that child if the named parent
+    // itself belongs to a cycle. Check the shared chain once in the normal case.
+    if parent.parent().is_some() && parent_of(graph, parent).is_none() {
+        children.filter(|child| parent_of(graph, child).is_some()).collect()
+    } else {
+        children.collect()
+    }
 }
 
 /// Every descendant, visiting the last indexed child first (depth first).

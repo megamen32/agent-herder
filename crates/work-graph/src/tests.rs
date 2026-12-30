@@ -58,7 +58,10 @@ fn children_follow_the_reverse_index_and_ignore_invalid_parent_edges() {
         link("b", Some("a"), &[], false),
         link("tail", Some("b"), &[], false),
         link("orphan", Some("missing"), &[], false),
+        link("farther", Some("tail"), &[], false),
         link("self", Some("self"), &[], false),
+        link("", None, &[], false),
+        link("blank-parent", Some(" "), &[], false),
     ];
     let graph = index(&links);
     assert_eq!(
@@ -66,12 +69,15 @@ fn children_follow_the_reverse_index_and_ignore_invalid_parent_edges() {
         BTreeSet::from(["a".into(), "b".into(), "self".into()])
     );
     assert!(children(&graph, "missing").is_empty());
+    assert!(children(&graph, "").is_empty());
     assert!(children(&graph, "self").is_empty());
     assert!(children(&graph, "a").is_empty());
     assert!(path(&graph, &links[3]).is_empty());
     assert_eq!(ids(children(&graph, "b")), ["tail"]);
-    assert_eq!(ids(below(&graph, "b")), ["tail"]);
+    assert_eq!(ids(below(&graph, "b")), ["tail", "farther"]);
+    assert!(path(&graph, &links[0]).is_empty());
     assert_eq!(ids(path(&graph, &links[2])), ["b"]);
+    assert_eq!(ids(path(&graph, &links[4])), ["b", "tail"]);
 }
 
 #[test]
