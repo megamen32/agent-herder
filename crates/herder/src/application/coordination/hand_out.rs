@@ -29,7 +29,8 @@ pub struct Letter {
 
 /// Pure: the one letter about a place that refused the sign-in, to the coordinator of the topic that met it first.
 pub(super) fn refusal_letter(refusal: &Refused) -> Option<Letter> {
-    let topic = refusal.topic.clone()?;
+    // Too many requests pass by themselves: nobody has to do anything.
+    let topic = refusal.topic.clone().filter(|_| !refusal.rate)?;
     let place = refusal.place();
     let item = refusal.item.as_deref().map_or_else(String::new, |id| format!(" (first at the item {id})"));
     Some(Letter {
@@ -546,12 +547,13 @@ mod tests {
     fn one_letter_per_refused_place_to_the_coordinator() {
         let refusal = |topic: Option<&str>, item: Option<&str>| Refused {
             instance: Some("oc".into()), model: "p/flash".into(), topic: topic.map(str::to_owned),
-            item: item.map(str::to_owned), since_ms: 7,
+            item: item.map(str::to_owned), since_ms: 7, rate: false,
         };
         for (given, wanted) in [
             (refusal(Some("t"), Some("a")), Some(("t", "oc/p/flash: sign-in refused (first at the item a).", "sign-in-refused-oc/p/flash-7"))),
             (refusal(Some("t"), None), Some(("t", "oc/p/flash: sign-in refused.", "sign-in-refused-oc/p/flash-7"))),
             (refusal(None, Some("a")), None),
+            (Refused { rate: true, ..refusal(Some("t"), Some("a")) }, None),
         ] {
             let letter = refusal_letter(&given);
             assert_eq!(letter.as_ref().map(|l| l.topic.as_str()), wanted.map(|w| w.0));
