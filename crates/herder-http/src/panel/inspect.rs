@@ -73,8 +73,8 @@ async fn load(panel: Panel, harness: &str, host: Option<&str>, id: &str) -> Resu
         .pointer("/page/messages")
         .or_else(|| result.get("messages"))
         .and_then(Value::as_array)
-        .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid messages"))?
-        .clone();
+        .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid messages"))?;
+    let messages = super::transcript::without_keys(messages);
     let complete = result.pointer("/page/complete") == Some(&Value::Bool(true));
     Ok(Loaded {
         session,

@@ -12,12 +12,12 @@ def jobs_without_guard(text: str) -> list:
     conditions = {job.split(":", 1)[0]: re.search(r"^    if: (.+)$", job, re.M) for job in jobs}
     return [name for name, found in conditions.items()
             if not found or not (NOT_BY_HAND_ON_MAIN in found[1]
-                                 or found[1].startswith("github.event_name == 'pull_request' &&"))]
+                                 or re.match(r"github\.event_name == 'pull_request'( &&|$)", found[1]))]
 
 
 def test_rule():
     text = "on: x\n\njobs:\n  a:\n    runs-on: u\n\n  b:\n    if: github.event_name != 'x'\n\n  c:\n    if: " \
-        + NOT_BY_HAND_ON_MAIN + "\n\n  d:\n    if: github.event_name == 'pull_request' && y\n"
+        + NOT_BY_HAND_ON_MAIN + "\n\n  d:\n    if: github.event_name == 'pull_request' && y\n\n  e:\n    if: github.event_name == 'pull_request'\n"
     assert jobs_without_guard(text) == ["a", "b"]
 
 

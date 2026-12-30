@@ -49,7 +49,7 @@ impl ApplicationPort for OwnerApp {
                 });
             }
             if matches!(routing::early(request.diagnostic_group(), &request), routing::EarlyRoute::HumanRequest)
-                && let catalog::Request::HumanRequest(op @ (catalog::HumanRequest::Get { .. } | catalog::HumanRequest::ListForPanel { .. })) = request
+                && let catalog::Request::HumanRequest(op @ (catalog::HumanRequest::Get { .. } | catalog::HumanRequest::ListForPanel { .. } | catalog::HumanRequest::DeliverKeptForPanel { .. } | catalog::HumanRequest::AnswerForPanel { .. })) = request
             {
                 return Some(
                     super::super::owner_opencode::human_request::call(

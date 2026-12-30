@@ -18,3 +18,5 @@
 .composer-queue-edit button { margin-left: auto; padding: 2px 6px; background: transparent; color: var(--text-2); }
 .composer-queue-edit-error { padding: 2px 12px; color: var(--status-waiting); font-size: var(--text-xs); }
 @media(max-width:600px) { .composer-queue-steer { padding-inline: 7px; } .composer-queue-steer span:last-child { display: none; } .composer-queue-preview { font-size: var(--text-xs); } }
+.composer-queue-trouble { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin: 0; padding: 0 10px 8px 38px; color: var(--status-waiting); font-size: 13px; }
+.composer-queue-trouble button { padding: 4px 0; background: transparent; color: var(--accent); }

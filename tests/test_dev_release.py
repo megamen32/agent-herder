@@ -1,6 +1,7 @@
 import importlib.util
 import io
 import json
+import re
 from contextlib import redirect_stdout
 from pathlib import Path
 import tempfile
@@ -72,6 +73,14 @@ class DevReleaseTests(unittest.TestCase):
     def test_stop_without_apply_is_plan_only(self):
         with tempfile.TemporaryDirectory() as raw:
             self.assertEqual(MODULE.main(["--state-dir", raw, "stop"]), 0)
+
+    def test_documented_rollback_command_parses(self):
+        doc = (ROOT / "docs/dev-release.md").read_text()
+        arrays = re.findall(r'"rollback":\[(.*?)\]', doc, re.S)
+        self.assertTrue(arrays)
+        for entry in arrays:
+            argv = [item.strip('" ') for item in entry.split(",")]
+            MODULE.parser().parse_args(argv[2:])
 
 
 if __name__ == "__main__": unittest.main()

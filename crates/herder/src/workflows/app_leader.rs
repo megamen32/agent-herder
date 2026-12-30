@@ -117,6 +117,7 @@ impl WorkflowApplication {
                 };
                 let _ = application.jobs.update(&id, |job| {
                     let metadata = job.metadata.get_or_insert_with(|| json!({}));
+                    metadata["leader"]["created_child"] = json!(true);
                     metadata["leader"]["session_ref"] = json!(session_ref);
                     metadata["leader"]["native_session_id"] = json!(native);
                 });
