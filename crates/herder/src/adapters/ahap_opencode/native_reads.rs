@@ -25,13 +25,13 @@ impl crate::application::scoped_stop::wait_automation::NativeTurnReader for Ahap
             return Ok(active.as_str().and_then(|id| native_turn(id, "running")));
         }
         let turn = exact_native_turn(&session, &target.native_session_id, &self.policy.harness);
-        Ok(turn.filter(|turn| {
+        Ok(self.with_answer(target, turn.filter(|turn| {
             if busy {
                 turn.status == NativeTurnStatus::Running
             } else {
                 turn.status.terminal()
             }
-        }))
+        })))
     }
     fn observed_turn(
         &self,
@@ -46,10 +46,57 @@ impl crate::application::scoped_stop::wait_automation::NativeTurnReader for Ahap
             return chatgpt_callback::read(self, &target.native_session_id, turn_id);
         }
         let session = self.raw_call("getSession", json!({"id":target.native_session_id}))?;
-        Ok(
+        Ok(self.with_answer(
+            target,
             exact_native_turn(&session, &target.native_session_id, &self.policy.harness)
                 .filter(|t| t.turn_id == turn_id),
-        )
+        ))
+    }
+}
+
+impl AhapOpenCode {
+    /// A finished turn carries the answer it ended with, so its callback can quote it. The session
+    /// row of ZCode has no assistant text (live 29.12), so the answer is read from the messages.
+    fn with_answer(
+        &self,
+        target: &SessionAddress,
+        turn: Option<crate::application::scoped_stop::wait_automation::NativeTurn>,
+    ) -> Option<crate::application::scoped_stop::wait_automation::NativeTurn> {
+        let mut turn = turn?;
+        if turn.status.terminal() && turn.last_assistant.is_none() {
+            turn.last_assistant = self
+                .raw_call("getSessionMessages", json!({"id":target.native_session_id,"limit":50}))
+                .ok()
+                .and_then(|rows| turn_answer(&rows));
+        }
+        Some(turn)
+    }
+}
+
+/// Pure: the answer that ended the last turn: the last assistant text after the last user message.
+pub(super) fn turn_answer(rows: &Value) -> Option<String> {
+    let rows = rows.as_array().or_else(|| rows.get("messages").and_then(Value::as_array))?;
+    let start = rows.iter().rposition(|row| row["role"] == "user").map_or(0, |at| at + 1);
+    rows[start..]
+        .iter()
+        .rev()
+        .filter(|row| row["role"] == "assistant")
+        .find_map(|row| row["text"].as_str().filter(|text| !text.trim().is_empty()))
+        .map(str::to_owned)
+}
+
+#[test]
+fn a_finished_turn_is_quoted_with_its_own_answer() {
+    let user = |text: &str| json!({"role":"user","text":text});
+    let assistant = |text: &str| json!({"role":"assistant","text":text});
+    for (rows, expected) in [
+        (json!([user("do it"), assistant("working"), assistant("DONE-zc-oc-r2")]), Some("DONE-zc-oc-r2")),
+        (json!({"messages":[user("a"), assistant("first"), user("b"), assistant("second"), assistant(" ")]}), Some("second")),
+        (json!([user("a"), assistant("old answer"), user("new question")]), None),
+        (json!([assistant("only")]), Some("only")),
+        (json!({"rows":[]}), None),
+    ] {
+        assert_eq!(turn_answer(&rows).as_deref(), expected, "{rows}");
     }
 }
 pub(super) fn exact_native_session(session: &Value, session_id: &str, harness: &str) -> bool {
