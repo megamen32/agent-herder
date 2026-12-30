@@ -55,6 +55,12 @@ fn reconcile_with(
         && row["info"]["nativeLastTurn"]["turnId"] == row["turn"]
         && row["info"]["nativeLastTurn"]["status"] == "running"
     {
+        // A terminal receipt from the worker is stronger than a dead PID
+        // or a stop request that arrived after the outcome was captured.
+        if let Some(settled) = turn::receipt::recover(dir, &row)? {
+            atomic(&dir.join("session"), &settled)?;
+            return Ok(settled);
+        }
         let stopped = dir
             .join(format!("stop-{}", row["turn"].as_str().unwrap()))
             .try_exists()?;
@@ -314,11 +320,15 @@ os.execv({},[{},"--exact","adapters::claude::worker::owned_spawn_fixture_child",
         let row=read(&dir).unwrap();
         assert_eq!(row["info"]["status"],"idle");
         assert_eq!(row["messages"][0],original["messages"][0]);
-        // A retained old registry entry cannot be reused even if a stale row
-        // happens to be observed again. No second process is spawned.
+        // Without terminal evidence, a retained old registry entry cannot
+        // authorize a second process even if a stale row is observed again.
+        fs::remove_file(dir.join(turn::receipt::FILE)).unwrap();
         atomic(&dir.join("session"),&original).unwrap();
         let row=reconcile_with(|_|None,&dir,&guard,Some(&launch),Some(&registry),
             ||->io::Result<PathBuf>{panic!("old registry must not replay")}).unwrap();
         assert_eq!(row["info"]["status"],"unknown");
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod rare_turn;

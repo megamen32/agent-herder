@@ -1,7 +1,11 @@
 use super::*;
 use crate::adapters::claude::own_limit;
 use std::os::unix::process::ExitStatusExt;
+mod idle;
 pub(super) mod owned;
+pub(super) mod receipt;
+pub(in crate::adapters) use idle::{CliExit, IdleLimit, supervise};
+use idle::OutputPulse;
 use std::{
     io::{BufRead, BufReader},
     time::Duration,
@@ -75,7 +79,7 @@ fn publish(line: &str) -> io::Result<()> {
     Ok(())
 }
 
-#[derive(Default, Debug, PartialEq)]
+#[derive(Default, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 pub(in crate::adapters) enum Outcome {
     #[default]
     Unknown,
@@ -262,17 +266,6 @@ pub(in crate::adapters) fn record_process(dir: &Path, row: &Value, child: &mut s
     observed
 }
 
-/// Wait for the end or a stop, then take the CLI's whole process group down.
-pub(in crate::adapters) fn supervise(child: &mut std::process::Child, stop: &Path) -> io::Result<std::process::ExitStatus> {
-    while !stop.exists() && !crate::process::child_exited_without_reap(child.id())? {
-        thread::sleep(Duration::from_millis(50));
-    }
-    unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
-    }
-    child.wait()
-}
-
 pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<super::super::owner_ipc::ChildChannel>) -> io::Result<Outcome> {
     let info = &row["info"];
     let id = info["id"].as_str().unwrap();
@@ -368,9 +361,14 @@ pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<sup
     if let Some(owner) = owner {
         return owned::drive(child, stdout, owner, prompt, &session, &usage, &stop);
     }
-    let reader = thread::spawn(move || {
+    let pulse = OutputPulse::default();
+    let stdout = pulse.reader(stdout);
+    let (result_send, result_receive) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut result_send = Some(result_send);
         let mut outcome = Outcome::Unknown;
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let Some(send) = result_send.as_ref() else { continue };
             let Ok(v) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
@@ -380,29 +378,33 @@ pub(super) fn execute(dir: &Path, row: &mut Value, mode: &str, owner: Option<sup
                 && v["session_id"].as_str().is_none_or(|s| s == session)
                 && !only_lost_jobs(&outcome, &v)
             {
-                break;
+                let _ = send.send(std::mem::take(&mut outcome));
+                result_send = None;
             }
         }
-        outcome
+        if let Some(send) = result_send {
+            let _ = send.send(outcome);
+        }
     });
     let mut input = child.stdin.take().unwrap();
     thread::spawn(move || {
         let _ = input.write_all(prompt.as_bytes());
     });
-    let status = supervise(&mut child, &stop)?;
+    let limit = IdleLimit::configured();
+    let status = match supervise(&mut child, &stop, limit, || pulse.take())? {
+        CliExit::Exited(status) => status,
+        CliExit::Stopped => return Ok(Outcome::Stopped),
+        CliExit::Idle => return Ok(limit.failure()),
+    };
     // A detached descendant may still hold the pipe after a crash.
-    let deadline = std::time::Instant::now() + Duration::from_secs(1);
-    while !reader.is_finished() && !stop.exists() {
-        if std::time::Instant::now() >= deadline {
-            return Ok(Outcome::Unknown);
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
+    let result = result_receive.recv_timeout(Duration::from_secs(1));
     if stop.exists() {
         return Ok(Outcome::Stopped);
     }
-    let result = reader.join().unwrap_or_default();
-    Ok(ended(result, status))
+    Ok(match result {
+        Ok(outcome) => ended(outcome, status),
+        Err(_) => Outcome::Unknown,
+    })
 }
 
 /// Pure: the status of a turn that ended without an answer, with its failure
@@ -434,6 +436,16 @@ fn settle(row: &mut Value, outcome: Outcome) -> &'static str {
 
 type Execute = fn(&Path, &mut Value, &str, Option<super::super::owner_ipc::ChildChannel>) -> io::Result<Outcome>;
 pub(super) fn run(execute: Execute, dir: &Path, mode: &str, owner: Option<super::super::owner_ipc::ChildChannel>) -> io::Result<()> {
+    run_with(execute, dir, mode, owner, atomic)
+}
+
+pub(super) fn run_with(
+    execute: Execute,
+    dir: &Path,
+    mode: &str,
+    owner: Option<super::super::owner_ipc::ChildChannel>,
+    store: impl FnOnce(&Path, &Value) -> io::Result<()>,
+) -> io::Result<()> {
     let mut row = read(dir)?;
     if row["info"]["status"] != "running" {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -443,24 +455,20 @@ pub(super) fn run(execute: Execute, dir: &Path, mode: &str, owner: Option<super:
         // The session stays running with a dead process: recovery takes it from here.
         return Ok(());
     }
-    let at = now();
-    let status = match outcome {
-        Outcome::Answer(text) => {
-            let message = json!({"id":uuid()?,"sessionId":row["info"]["id"],"role":"assistant","text":text,"timestamp":at,"endTurn":true,"completionStatus":"finished_successfully"});
-            row["messages"].as_array_mut().unwrap().push(message);
-            row["info"]["event"] = json!("completed");
-            "idle"
-        }
-        other => settle(&mut row, other),
+    // Checkpoint the validated CLI outcome before publishing the session.
+    // Recovery can finish this turn even if the helper dies during publication.
+    let reply_id = if matches!(outcome, Outcome::Answer(_)) {
+        uuid()?
+    } else {
+        String::new()
     };
-    row["info"]["lastActivity"] = json!(at);
-    row["info"]["nativeLastTurn"]["status"] = json!(match status {
-        "idle" => "completed",
-        "stopped" => "interrupted",
-        other => other,
-    });
-    row["info"]["status"] = json!(status);
-    atomic(&dir.join("session"), &row)
+    let receipt = receipt::Receipt::new(&row, outcome, now(), reply_id)?;
+    if let Err(error) = receipt.save(dir) {
+        // The session write can still succeed, e.g. if only the receipt path
+        // is blocked. Do not lose the answer just because the backup failed.
+        crate::adapters::chatgpt::diag_emit(&format!("Durable worker could not checkpoint result: {error}"));
+    }
+    store(&dir.join("session"), &receipt::apply(row, receipt))
 }
 
 #[test]

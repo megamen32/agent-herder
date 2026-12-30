@@ -1,6 +1,6 @@
 //! FastAgent as a coding worker: the shared durable runner starts one `go` per turn.
 use crate::adapters::claude::worker::{
-    Driver, Outcome, TASK, ended, now, prompt, record_process, serve_driver, supervise, uuid,
+    CliExit, Driver, IdleLimit, Outcome, TASK, ended, now, prompt, record_process, serve_driver, supervise, uuid,
 };
 use serde_json::{Value, json};
 use std::{
@@ -240,10 +240,19 @@ fn execute(
         .stderr(stderr.try_clone()?)
         .spawn()?;
     record_process(dir, row, &mut child)?;
-    let status = supervise(&mut child, &stop)?;
-    stdout.rewind()?;
-    let mut answer = String::new();
-    stdout.read_to_string(&mut answer)?;
+    let limit = IdleLimit::configured();
+    let mut previous_output = None;
+    let exit = supervise(&mut child, &stop, limit, || {
+        let stamp = |meta: io::Result<fs::Metadata>| {
+            meta.ok().map(|m| (m.len(), m.modified().ok()))
+        };
+        let current = (
+            stamp(stdout.metadata()),
+            stamp(stderr.metadata()),
+            stamp(fs::metadata(&trajectory)),
+        );
+        previous_output.replace(current) != Some(current)
+    })?;
     let trace = load(&trajectory).unwrap_or_default();
     let _ = fs::remove_file(trajectory);
     let native = native_id(&trace, previous).and_then(|id| {
@@ -264,12 +273,17 @@ fn execute(
         }
         row["nativeId"] = json!(id);
     }
-    if stop.exists() {
-        return Ok(Outcome::Stopped);
-    }
+    let status = match exit {
+        CliExit::Exited(status) if !stop.exists() => status,
+        CliExit::Exited(_) | CliExit::Stopped => return Ok(Outcome::Stopped),
+        CliExit::Idle => return Ok(limit.failure()),
+    };
     if ended(Outcome::Unknown, status) == Outcome::Cut {
         return Ok(Outcome::Cut);
     }
+    stdout.rewind()?;
+    let mut answer = String::new();
+    stdout.read_to_string(&mut answer)?;
     if !status.success() || answer.trim().is_empty() {
         let start = stderr.metadata()?.len().saturating_sub(8192);
         stderr.seek(SeekFrom::Start(start))?;
