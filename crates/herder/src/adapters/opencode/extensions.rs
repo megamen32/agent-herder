@@ -58,7 +58,10 @@ pub(super) fn scope(path: &str, place: &Place) -> ExtensionScope {
     let personal = place.home.is_some_and(|home| {
         within(home, base) || within(base, &format!("{}/.config", home.trim_end_matches('/')))
     });
-    if base.is_empty() || personal || !(within(place.directory, base) || within(base, place.directory)) {
+    if base.is_empty()
+        || personal
+        || !(within(place.directory, base) || within(base, place.directory))
+    {
         ExtensionScope::Global
     } else {
         ExtensionScope::Project
@@ -86,7 +89,10 @@ fn public_error(text: &str, server: Option<&Value>) -> String {
         return "details are only in OpenCode: this server is not in its config".to_owned();
     };
     // Arguments may be written as `{env:NAME}` in the config, so cut by position first.
-    let text = match server["command"][0].as_str().filter(|program| !program.is_empty()) {
+    let text = match server["command"][0]
+        .as_str()
+        .filter(|program| !program.is_empty())
+    {
         Some(program) => match text.find(program) {
             Some(at) => format!("{} […]", &text[..at + program.len()]),
             None => text.to_owned(),
@@ -214,7 +220,9 @@ fn mcp_rows(mcp: &Value, config: &Value, place: &Place) -> Vec<Extension> {
             Extension {
                 kind: ExtensionKind::Mcp,
                 name: name.to_owned(),
-                scope: row.as_ref().map_or(ExtensionScope::Runtime, |row| row.scope),
+                scope: row
+                    .as_ref()
+                    .map_or(ExtensionScope::Runtime, |row| row.scope),
                 status: status
                     .and_then(|status| status["status"].as_str())
                     .unwrap_or(if server.is_some_and(disabled) {
@@ -242,7 +250,53 @@ fn mcp_rows(mcp: &Value, config: &Value, place: &Place) -> Vec<Extension> {
         .collect()
 }
 
-fn skill_rows(skills: &Value, place: &Place) -> Vec<Extension> {
+fn skill_effect(value: &Value, name: &str) -> Option<bool> {
+    let mut decision = None;
+    if let Some(object) = value.as_object() {
+        if let Some(skill) = object
+            .get("permission")
+            .and_then(|permission| permission.get("skill"))
+        {
+            if let Some(rules) = skill.as_object() {
+                decision = rules
+                    .get(name)
+                    .or_else(|| rules.get("*"))
+                    .and_then(Value::as_str)
+                    .and_then(|effect| {
+                        matches!(effect, "allow" | "deny").then_some(effect == "deny")
+                    });
+            }
+        }
+        if let Some(rules) = object.get("permissions").and_then(Value::as_array) {
+            for rule in rules {
+                if rule["action"] == "skill"
+                    && (rule["resource"] == name || rule["resource"] == "*")
+                    && matches!(rule["effect"].as_str(), Some("allow" | "deny"))
+                {
+                    decision = rule["effect"].as_str().map(|effect| effect == "deny");
+                }
+            }
+        }
+        for child in object.values() {
+            if let Some(next) = skill_effect(child, name) {
+                decision = Some(next);
+            }
+        }
+    } else if let Some(array) = value.as_array() {
+        for child in array {
+            if let Some(next) = skill_effect(child, name) {
+                decision = Some(next);
+            }
+        }
+    }
+    decision
+}
+
+fn skill_disabled_from_config(config: &Value, name: &str) -> bool {
+    skill_effect(config, name) == Some(true)
+}
+
+fn skill_rows(skills: &Value, place: &Place, config: &Value) -> Vec<Extension> {
     let rows = skills["data"].as_array().into_iter().flatten();
     rows.filter_map(|row| {
         let name = row["id"].as_str().or_else(|| row["name"].as_str())?;
@@ -255,7 +309,12 @@ fn skill_rows(skills: &Value, place: &Place) -> Vec<Extension> {
                 Some(_) => ExtensionScope::Builtin,
                 None => ExtensionScope::Runtime,
             },
-            status: "loaded".to_owned(),
+            status: if skill_disabled_from_config(config, name) {
+                "disabled"
+            } else {
+                "loaded"
+            }
+            .to_owned(),
             error: None,
             transport: None,
             target: None,
@@ -329,7 +388,7 @@ fn rows(now: &Snapshot, config: &Value, project: Option<&str>) -> Vec<Extension>
     let skills = now
         .skills
         .iter()
-        .flat_map(|skills| skill_rows(skills, &place(skills, config, project)));
+        .flat_map(|skills| skill_rows(skills, &place(skills, config, project), config));
     // Without a project the listing covers what every project gets.
     servers
         .chain(skills)
@@ -367,7 +426,11 @@ pub async fn list(
     }
 }
 
-pub(super) fn place<'a>(answer: &'a Value, config: &'a Value, project: Option<&'a str>) -> Place<'a> {
+pub(super) fn place<'a>(
+    answer: &'a Value,
+    config: &'a Value,
+    project: Option<&'a str>,
+) -> Place<'a> {
     Place {
         directory: project
             .or_else(|| answer["location"]["directory"].as_str())

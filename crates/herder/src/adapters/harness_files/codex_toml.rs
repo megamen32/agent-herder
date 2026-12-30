@@ -2,13 +2,13 @@
 //!
 //! People keep comments and settings herder does not know in this file, so only the
 //! one server changes; every other byte stays where it was.
-use super::{Server, env_reference, shape};
+use super::{env_reference, shape, Server};
 use crate::{
     adapters::opencode::extension_edit::{Edit, EditError},
     domain::extension_change::McpServer,
 };
-use serde_json::{Map, Value, json};
-use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike};
+use serde_json::{json, Map, Value};
+use toml_edit::{ArrayOfTables, DocumentMut, InlineTable, Item, Table, TableLike};
 
 const SERVERS: &str = "mcp_servers";
 
@@ -22,7 +22,11 @@ fn pairs(server: &McpServer) -> Result<Vec<(&'static str, Value)>, &'static str>
             let (mut plain, mut from_env) = (Map::new(), Map::new());
             for (header, value) in &server.headers {
                 let bearer = value.strip_prefix("Bearer ").and_then(env_reference);
-                match (header.eq_ignore_ascii_case("authorization"), bearer, env_reference(value)) {
+                match (
+                    header.eq_ignore_ascii_case("authorization"),
+                    bearer,
+                    env_reference(value),
+                ) {
                     (true, Some(name), _) => pairs.push(("bearer_token_env_var", json!(name))),
                     (_, _, Some(name)) => drop(from_env.insert(header.clone(), json!(name))),
                     _ => drop(plain.insert(header.clone(), json!(value))),
@@ -36,7 +40,10 @@ fn pairs(server: &McpServer) -> Result<Vec<(&'static str, Value)>, &'static str>
             }
         }
         None => {
-            let (program, args) = server.command.split_first().ok_or("server_needs_url_or_command")?;
+            let (program, args) = server
+                .command
+                .split_first()
+                .ok_or("server_needs_url_or_command")?;
             pairs.push(("command", json!(program)));
             if !args.is_empty() {
                 pairs.push(("args", json!(args)));
@@ -66,7 +73,13 @@ fn pairs(server: &McpServer) -> Result<Vec<(&'static str, Value)>, &'static str>
 
 /// What the file will hold for this server, for comparison with what it holds now.
 pub fn server_json(server: &McpServer) -> Value {
-    Value::Object(pairs(server).unwrap_or_default().into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
+    Value::Object(
+        pairs(server)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect(),
+    )
 }
 
 /// Refuses a server that Codex cannot express without a secret in the file.
@@ -83,7 +96,10 @@ fn toml_value(value: &Value) -> toml_edit::Value {
         },
         Value::Array(items) => toml_edit::Value::Array(items.iter().map(toml_value).collect()),
         Value::Object(fields) => toml_edit::Value::InlineTable(
-            fields.iter().map(|(key, value)| (key.as_str(), toml_value(value))).collect::<InlineTable>(),
+            fields
+                .iter()
+                .map(|(key, value)| (key.as_str(), toml_value(value)))
+                .collect::<InlineTable>(),
         ),
         Value::String(text) => text.as_str().into(),
         Value::Null => "".into(),
@@ -98,9 +114,12 @@ fn json_value(value: &toml_edit::Value) -> Value {
         toml_edit::Value::Boolean(flag) => json!(flag.value()),
         toml_edit::Value::Datetime(time) => json!(time.value().to_string()),
         toml_edit::Value::Array(items) => Value::Array(items.iter().map(json_value).collect()),
-        toml_edit::Value::InlineTable(table) => {
-            Value::Object(table.iter().map(|(key, value)| (key.to_owned(), json_value(value))).collect())
-        }
+        toml_edit::Value::InlineTable(table) => Value::Object(
+            table
+                .iter()
+                .map(|(key, value)| (key.to_owned(), json_value(value)))
+                .collect(),
+        ),
     }
 }
 
@@ -108,17 +127,24 @@ fn json_item(item: &Item) -> Value {
     match item {
         Item::None => Value::Null,
         Item::Value(value) => json_value(value),
-        Item::Table(table) => {
-            Value::Object(table.iter().map(|(key, item)| (key.to_owned(), json_item(item))).collect())
-        }
-        Item::ArrayOfTables(tables) => {
-            Value::Array(tables.iter().map(|table| json_item(&Item::Table(table.clone()))).collect())
-        }
+        Item::Table(table) => Value::Object(
+            table
+                .iter()
+                .map(|(key, item)| (key.to_owned(), json_item(item)))
+                .collect(),
+        ),
+        Item::ArrayOfTables(tables) => Value::Array(
+            tables
+                .iter()
+                .map(|table| json_item(&Item::Table(table.clone())))
+                .collect(),
+        ),
     }
 }
 
 fn parse(text: &str) -> Result<DocumentMut, EditError> {
-    text.parse::<DocumentMut>().map_err(|_| EditError::Unreadable)
+    text.parse::<DocumentMut>()
+        .map_err(|_| EditError::Unreadable)
 }
 
 /// The servers a file declares, reduced to what may be shown to anyone.
@@ -139,7 +165,115 @@ pub fn servers(text: &str) -> Result<Vec<Server>, EditError> {
         .collect())
 }
 
-fn servers_mut(document: &mut DocumentMut, create: bool) -> Result<Option<&mut dyn TableLike>, EditError> {
+fn skill_matches(table: &Table, name: &str) -> bool {
+    table.get("name").and_then(Item::as_str) == Some(name)
+        || table
+            .get("path")
+            .and_then(Item::as_str)
+            .is_some_and(|path| {
+                path.trim_end_matches('/').ends_with(&format!("/{name}")) || path == name
+            })
+}
+
+/// Effective disabled state from Codex's own `[[skills.config]]` entries.
+pub fn skill_disabled(text: &str, name: &str) -> Result<bool, EditError> {
+    let document = parse(text)?;
+    let Some(skills) = document.get("skills").and_then(Item::as_table_like) else {
+        return Ok(false);
+    };
+    let Some(Item::ArrayOfTables(config)) = skills.get("config") else {
+        return Ok(false);
+    };
+    Ok(config.iter().any(|table| {
+        skill_matches(table, name) && table.get("enabled").and_then(Item::as_bool) == Some(false)
+    }))
+}
+
+/// Switch several skills in the single Codex user config text.
+pub fn edit_skill_states(
+    text: &str,
+    names: &[String],
+    enabled: bool,
+) -> Result<Option<String>, EditError> {
+    let mut document = parse(text)?;
+    if enabled {
+        let Some(skills) = document.get_mut("skills").and_then(Item::as_table_like_mut) else {
+            return Ok(None);
+        };
+        let Some(Item::ArrayOfTables(config)) = skills.get_mut("config") else {
+            return Ok(None);
+        };
+        let mut removed = false;
+        for index in (0..config.len()).rev() {
+            if let Some(table) = config.get(index)
+                && names.iter().any(|name| skill_matches(table, name))
+                && table.get("enabled").and_then(Item::as_bool) == Some(false)
+            {
+                config.remove(index);
+                removed = true;
+            }
+        }
+        if !removed {
+            return Ok(None);
+        }
+        if config.is_empty() {
+            skills.remove("config");
+            if skills.is_empty() {
+                document.as_table_mut().remove("skills");
+            }
+        }
+        return Ok(Some(document.to_string()));
+    }
+
+    let skills = match document.get_mut("skills") {
+        Some(Item::Table(table)) => table,
+        Some(_) => return Err(EditError::Unreadable),
+        None => {
+            document.insert("skills", Item::Table(Table::new()));
+            document
+                .get_mut("skills")
+                .and_then(Item::as_table_mut)
+                .ok_or(EditError::Unreadable)?
+        }
+    };
+    let config = match skills.get_mut("config") {
+        Some(Item::ArrayOfTables(config)) => config,
+        Some(_) => return Err(EditError::Unreadable),
+        None => {
+            skills.insert("config", Item::ArrayOfTables(ArrayOfTables::new()));
+            skills
+                .get_mut("config")
+                .and_then(Item::as_array_of_tables_mut)
+                .ok_or(EditError::Unreadable)?
+        }
+    };
+    let mut changed = false;
+    for name in names {
+        let mut found = false;
+        for table in config.iter_mut() {
+            if skill_matches(table, name) {
+                found = true;
+                if table.get("enabled").and_then(Item::as_bool) != Some(false) {
+                    table.insert("enabled", Item::Value(false.into()));
+                    changed = true;
+                }
+            }
+        }
+        if !found {
+            let mut table = Table::new();
+            table.insert("name", Item::Value(name.as_str().into()));
+            table.insert("enabled", Item::Value(false.into()));
+            config.push(table);
+            changed = true;
+        }
+    }
+    Ok(changed.then(|| document.to_string()))
+}
+
+fn servers_mut(
+    document: &mut DocumentMut,
+    create: bool,
+) -> Result<Option<&mut dyn TableLike>, EditError> {
     if document.get(SERVERS).is_none() {
         if !create {
             return Ok(None);
@@ -149,7 +283,9 @@ fn servers_mut(document: &mut DocumentMut, create: bool) -> Result<Option<&mut d
         document.insert(SERVERS, Item::Table(table));
     }
     let item = document.get_mut(SERVERS).ok_or(EditError::Unreadable)?;
-    item.as_table_like_mut().map(Some).ok_or(EditError::Unreadable)
+    item.as_table_like_mut()
+        .map(Some)
+        .ok_or(EditError::Unreadable)
 }
 
 /// `None`: the file already says so.
@@ -183,13 +319,18 @@ pub fn edit(text: &str, name: &str, edit: Edit) -> Result<Option<String>, EditEr
             } else {
                 Item::Table(table)
             };
-            servers_mut(&mut document, true)?.ok_or(EditError::Unreadable)?.insert(name, item);
+            servers_mut(&mut document, true)?
+                .ok_or(EditError::Unreadable)?
+                .insert(name, item);
         }
         (Edit::Remove, false) => return Ok(None),
         (Edit::Remove, true) => drop(servers.remove(name)),
         (Edit::Enabled(_), false) => return Err(EditError::NotFound),
         (Edit::Enabled(on), true) => {
-            let server = servers.get_mut(name).and_then(Item::as_table_like_mut).ok_or(EditError::Unreadable)?;
+            let server = servers
+                .get_mut(name)
+                .and_then(Item::as_table_like_mut)
+                .ok_or(EditError::Unreadable)?;
             match (on, server.get("enabled").and_then(Item::as_bool)) {
                 (true, Some(false)) => drop(server.remove("enabled")),
                 (false, Some(false)) | (true, None | Some(true)) => {}
@@ -218,8 +359,16 @@ fn ordered(fields: &Map<String, Value>) -> Vec<(&str, &Value)> {
         "http_headers",
         "env_http_headers",
     ];
-    let rank = |key: &str| ORDER.iter().position(|known| *known == key).unwrap_or(ORDER.len());
-    let mut fields: Vec<_> = fields.iter().map(|(key, value)| (key.as_str(), value)).collect();
+    let rank = |key: &str| {
+        ORDER
+            .iter()
+            .position(|known| *known == key)
+            .unwrap_or(ORDER.len())
+    };
+    let mut fields: Vec<_> = fields
+        .iter()
+        .map(|(key, value)| (key.as_str(), value))
+        .collect();
     fields.sort_by_key(|(key, _)| rank(key));
     fields
 }

@@ -12,12 +12,12 @@ use herder::{
         },
     },
     auth::identity::{Caller, ConnectionIdentity},
-    domain::extension_change::{ExtensionChange, plan_change},
-    domain::extensions::{ExtensionCaps, ExtensionKind, ListPlan, plan_list, valid_project},
+    domain::extension_change::{plan_change, ExtensionChange},
+    domain::extensions::{plan_list, valid_project, ExtensionCaps, ExtensionKind, ListPlan},
     mcp::catalog::{Discover, Request},
 };
 use rmcp::model::CallToolResult;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::sync::Arc;
 
 pub enum Source<'a> {
@@ -68,43 +68,81 @@ impl Source<'_> {
             Self::Files(files) => {
                 let (files, kinds) = ((*files).clone(), kinds.to_vec());
                 let project = project.map(str::to_owned);
-                blocking(move || harness_files::apply::list(&files, &kinds, project.as_deref()).map(|rows| json!(rows)))
+                blocking(move || {
+                    harness_files::apply::list(&files, &kinds, project.as_deref())
+                        .map(|rows| json!(rows))
+                })
                     .await
             }
             Self::None => Err("source_unavailable"),
         }
     }
 
-    async fn apply(&self, change: &ExtensionChange) -> Result<Value, Refusal> {
+    async fn apply_many(&self, changes: &[ExtensionChange]) -> Vec<Result<Value, Refusal>> {
         match self {
-            Self::OpenCode(peer) => extension_set::apply(peer, change)
-                .await
-                .map(|receipt| json!(receipt))
-                .map_err(Refusal::nothing_changed),
+            Self::OpenCode(peer) => match extension_set::apply_many(peer, changes).await {
+                Ok(receipts) => receipts
+                    .into_iter()
+                    .map(|receipt| Ok(json!(receipt)))
+                    .collect(),
+                Err(code) => changes
+                    .iter()
+                    .map(|_| Err(Refusal::nothing_changed(code)))
+                    .collect(),
+            },
             Self::Ahap(adapter) => {
                 let adapter = Arc::clone(adapter);
-                let params = json!({"options":change});
+                let values = changes.to_vec();
                 let admission = herder::mcp::transport::retain_admission();
-                tokio::task::spawn_blocking(move || {
+                match tokio::task::spawn_blocking(move || {
                     let _admission = admission;
-                    adapter.owner_read("applyExtension", params).map_err(adapter_refusal)
+                    values
+                        .iter()
+                        .map(|change| {
+                            adapter
+                                .owner_read("applyExtension", json!({"options":change}))
+                                .map_err(adapter_refusal)
+                        })
+                        .collect::<Vec<_>>()
                 })
                 .await
-                .unwrap_or_else(|_| Err(adapter_refusal(AhapError::OutcomeUnknown)))
+                {
+                    Ok(results) => results,
+                    Err(_) => changes
+                        .iter()
+                        .map(|_| Err(adapter_refusal(AhapError::OutcomeUnknown)))
+                        .collect(),
+                }
             }
             Self::Files(files) => {
-                let (files, change) = ((*files).clone(), change.clone());
-                blocking(move || harness_files::apply::apply(&files, &change).map(|receipt| json!(receipt)))
+                let (files, changes) = ((*files).clone(), changes.to_vec());
+                let for_write = changes.clone();
+                match blocking(move || {
+                    harness_files::apply::apply_many(&files, &for_write).map(|receipts| {
+                        receipts.into_iter().map(|receipt| json!(receipt)).collect()
+                    })
+                })
                     .await
-                    .map_err(Refusal::nothing_changed)
+                {
+                    Ok(values) => values.into_iter().map(Ok).collect(),
+                    Err(code) => changes
+                        .iter()
+                        .map(|_| Err(Refusal::nothing_changed(code)))
+                        .collect(),
             }
-            Self::None => Err(Refusal::nothing_changed("source_unavailable")),
+            }
+            Self::None => changes
+                .iter()
+                .map(|_| Err(Refusal::nothing_changed("source_unavailable")))
+                .collect(),
         }
     }
 }
 
 /// File work stays off the async workers; a task that never ends counts as unavailable.
-async fn blocking(work: impl FnOnce() -> Result<Value, &'static str> + Send + 'static) -> Result<Value, &'static str> {
+async fn blocking(
+    work: impl FnOnce() -> Result<Value, &'static str> + Send + 'static,
+) -> Result<Value, &'static str> {
     let admission = herder::mcp::transport::retain_admission();
     tokio::task::spawn_blocking(move || {
         let _admission = admission;
@@ -122,7 +160,10 @@ struct Refusal {
 
 impl Refusal {
     fn nothing_changed(code: impl Into<String>) -> Self {
-        Self { code: code.into(), effect: "none" }
+        Self {
+            code: code.into(),
+            effect: "none",
+        }
     }
 }
 
@@ -132,7 +173,10 @@ fn adapter_refusal(error: AhapError) -> Refusal {
         AhapError::NotSubmitted(code) => Refusal::nothing_changed(code),
         AhapError::Unsupported => Refusal::nothing_changed("method_not_advertised"),
         AhapError::BeforeSend => Refusal::nothing_changed("source_unavailable"),
-        _ => Refusal { code: "outcome_unknown".to_owned(), effect: "unknown" },
+        _ => Refusal {
+            code: "outcome_unknown".to_owned(),
+            effect: "unknown",
+        },
     }
 }
 
@@ -145,12 +189,7 @@ fn ahap_params(kind: ExtensionKind, project: Option<&str>) -> Value {
 }
 
 /// Every row names its instance: a fleet-wide listing merges rows of all owners into one array.
-fn answer(
-    policy: &OwnerPolicy,
-    plan: &ListPlan,
-    project: Option<&str>,
-    mut rows: Value,
-) -> Value {
+fn answer(policy: &OwnerPolicy, plan: &ListPlan, project: Option<&str>, mut rows: Value) -> Value {
     for row in rows.as_array_mut().into_iter().flatten() {
         row["instance_ref"] = json!(policy.instance.instance_id);
     }
@@ -165,28 +204,68 @@ fn answer(
     })
 }
 
-fn change(request: &Request) -> Option<ExtensionChange> {
-    let Request::Discover(Discover::SetExtension { change, kind, name, project, server, content, force, .. }) = request
+fn changes(request: &Request) -> Option<Result<Vec<ExtensionChange>, &'static str>> {
+    let Request::Discover(Discover::SetExtension {
+        change,
+        kind,
+        name,
+        project,
+        server,
+        content,
+        force,
+        ..
+    }) = request
     else {
         return None;
     };
-    Some(ExtensionChange {
+    let mut names = vec![name.clone()];
+    if let Request::Discover(Discover::SetExtension {
+        names: Some(extra), ..
+    }) = request
+    {
+        names.extend(extra.iter().cloned());
+    }
+    names.dedup();
+    if names.len() > 256 {
+        return Some(Err("too_many_names"));
+    }
+    Some(Ok(names
+        .into_iter()
+        .map(|name| ExtensionChange {
         change: *change,
         kind: *kind,
-        name: name.clone(),
+            name,
         project: project.clone(),
         server: server.clone(),
         content: content.clone(),
         force: force.unwrap_or(false),
     })
+        .collect()))
 }
 
-async fn set(policy: &OwnerPolicy, capabilities: &Value, source: Source<'_>, change: &ExtensionChange) -> CallToolResult {
-    let applied = match plan_change(&ExtensionCaps::declared(capabilities), change) {
-        Ok(()) => source.apply(change).await,
-        Err(code) => Err(Refusal::nothing_changed(code)),
+fn change(request: &Request) -> Option<ExtensionChange> {
+    changes(request)?.ok()?.into_iter().next()
+}
+
+async fn set(
+    policy: &OwnerPolicy,
+    capabilities: &Value,
+    source: Source<'_>,
+    changes: &[ExtensionChange],
+) -> CallToolResult {
+    let caps = ExtensionCaps::declared(capabilities);
+    let applied = if let Some(code) = changes
+        .iter()
+        .find_map(|change| plan_change(&caps, change).err())
+    {
+        changes
+            .iter()
+            .map(|_| Err(Refusal::nothing_changed(code)))
+            .collect()
+    } else {
+        source.apply_many(changes).await
     };
-    let named = |mut value: Value| {
+    let named = |mut value: Value, change: &ExtensionChange| {
         value["instance_ref"] = json!(policy.instance.instance_id);
         value["harness"] = json!(policy.harness);
         value["kind"] = json!(change.kind);
@@ -194,11 +273,25 @@ async fn set(policy: &OwnerPolicy, capabilities: &Value, source: Source<'_>, cha
         value["project"] = json!(change.project);
         value
     };
-    match applied {
-        Ok(receipt) => CallToolResult::structured(named(receipt)),
-        Err(refusal) => {
-            CallToolResult::structured_error(named(json!({"code":refusal.code,"effect":refusal.effect})))
+    let results: Vec<Value> = applied
+        .into_iter()
+        .zip(changes)
+        .map(|(result, change)| match result {
+            Ok(receipt) => named(receipt, change),
+            Err(refusal) => named(json!({"code":refusal.code,"effect":refusal.effect}), change),
+        })
+        .collect();
+    if results.len() == 1 {
+        let result = results.into_iter().next().unwrap();
+        if result.get("code").is_some() {
+            CallToolResult::structured_error(result)
+        } else {
+            CallToolResult::structured(result)
         }
+    } else {
+        CallToolResult::structured(
+            json!({"instance_ref":policy.instance.instance_id,"harness":policy.harness,"results":results}),
+        )
     }
 }
 
@@ -210,9 +303,8 @@ pub async fn call(
     source: Source<'_>,
 ) -> Option<CallToolResult> {
     let instance_ref = match request {
-        Request::Discover(
-            Discover::Extensions { instance_ref, .. } | Discover::SetExtension { instance_ref, .. },
-        ) => instance_ref,
+        Request::Discover(Discover::Extensions { instance_ref, .. }) => Some(instance_ref.as_str()),
+        Request::Discover(Discover::SetExtension { instance_ref, .. }) => instance_ref.as_deref(),
         _ => return None,
     };
     let refuse = |code: &str| {
@@ -223,11 +315,14 @@ pub async fn call(
     if !matches!(identity.caller(), Caller::Principal(p) if p.id == policy.principal) {
         return refuse("unauthorized");
     }
-    if instance_ref != &policy.instance.instance_id {
+    if instance_ref.is_some_and(|instance| instance != policy.instance.instance_id) {
         return refuse("owner_profile_mismatch");
     }
-    if let Some(change) = change(request) {
-        return Some(set(policy, capabilities, source, &change).await);
+    if let Some(changes) = changes(request) {
+        return Some(match changes {
+            Ok(changes) => set(policy, capabilities, source, &changes).await,
+            Err(code) => refuse(code).unwrap(),
+        });
     }
     let Request::Discover(Discover::Extensions { kind, project, .. }) = request else {
         return None;

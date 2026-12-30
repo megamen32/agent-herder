@@ -93,6 +93,7 @@ impl MultiOwner {
             Branch::SelfBindingRequired => Ok(self_binding_required()),
             Branch::AmbiguousListing(candidates) => Ok(ambiguous_listing(&views, &candidates)),
             Branch::Fanout(plan) => self.fanout(plan, &args, request, ctx).await,
+            Branch::SwitchAll(targets) => self.switch_all(targets, request, ctx).await,
         }
     }
 }

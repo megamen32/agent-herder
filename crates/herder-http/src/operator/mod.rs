@@ -6,19 +6,20 @@ mod common;
 mod connection_settings;
 mod connections;
 mod diagnostics;
-pub(crate) use diagnostics::{LEASE_TOOL, local_lease_status};
+pub(crate) use diagnostics::{local_lease_status, LEASE_TOOL};
 mod document;
+mod extensions;
 mod hooks;
 mod jobs;
 mod settings;
 mod worker_models;
 use axum::{
-    Json, Router,
     extract::Request,
-    http::{HeaderMap, Method, StatusCode, Uri, header},
+    http::{header, HeaderMap, Method, StatusCode, Uri},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
+    Json, Router,
 };
 use std::path::PathBuf;
 
@@ -42,8 +43,14 @@ pub fn routes(
             get(settings::get).put(settings::set),
         )
         .with_state(indexing_path)
-        .merge(Router::new().route("/api/settings/deepseek-pace", get(settings::pace_get).put(settings::pace_set))
-            .with_state(herder::adapters::deepseek::pace::settings(&home)))
+        .merge(
+            Router::new()
+                .route(
+                    "/api/settings/deepseek-pace",
+                    get(settings::pace_get).put(settings::pace_set),
+                )
+                .with_state(herder::adapters::deepseek::pace::settings(&home)),
+        )
         .merge(worker_models::routes(ChannelStore::from_env()))
         .merge(automation::routes(
             home.clone(),
@@ -51,9 +58,12 @@ pub fn routes(
             server.clone(),
             harness,
         ))
-        .merge(claude_signin::routes(herder::adapters::claude::signin::Signins::new(
+        .merge(claude_signin::routes(
+            herder::adapters::claude::signin::Signins::new(
             herder::adapters::claude::signin::Settings::from_env(),
-        ), sso))
+            ),
+            sso,
+        ))
         .merge(connection_settings::routes(home.clone(), host.clone()))
         .merge(hooks::routes(home.clone(), host.clone()))
         .merge(jobs::routes(home.clone(), host.clone(), server.clone()))
@@ -101,7 +111,8 @@ async fn mutation_origin(request: Request, next: Next) -> Response {
     if matches!(
         *request.method(),
         Method::PUT | Method::POST | Method::PATCH | Method::DELETE
-    ) && ((requires_origin && !same_origin(request.headers())) || native_runtime_write)
+    ) && (((requires_origin || path == "/api/extensions") && !same_origin(request.headers()))
+        || native_runtime_write)
     {
         return (
             StatusCode::FORBIDDEN,

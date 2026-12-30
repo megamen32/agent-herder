@@ -1,5 +1,5 @@
 //! Which file holds what, what a listing shows and what a change writes. Text in, text out.
-use super::{FileHarness, Harness, Server, clipped, codex_toml, zcode_json};
+use super::{clipped, codex_toml, zcode_json, FileHarness, Harness, Server};
 use crate::{
     adapters::{
         ahap_contract::{Extension, ExtensionOutcome, ExtensionReceipt},
@@ -28,8 +28,13 @@ pub fn skill_roots(files: &FileHarness, project: Option<&str>) -> Vec<PathBuf> {
     match (files.harness, project) {
         (Harness::Codex, Some(project)) => vec![shared(Path::new(project))],
         (Harness::Codex, None) => vec![files.config_home.join("skills"), shared(&files.home)],
-        (Harness::Zcode, Some(project)) => vec![Path::new(project).join(".zcode/skills"), shared(Path::new(project))],
-        (Harness::Zcode, None) => vec![files.config_home.join(".zcode/skills"), shared(&files.home)],
+        (Harness::Zcode, Some(project)) => vec![
+            Path::new(project).join(".zcode/skills"),
+            shared(Path::new(project)),
+        ],
+        (Harness::Zcode, None) => {
+            vec![files.config_home.join(".zcode/skills"), shared(&files.home)]
+        }
     }
 }
 
@@ -66,34 +71,54 @@ pub fn rows(
 ) -> Result<Vec<Extension>, &'static str> {
     let mut rows = Vec::new();
     if kinds.contains(&ExtensionKind::Mcp) {
-        let declared = servers(harness, seen.text.as_deref().unwrap_or_default()).map_err(|_| "config_unreadable")?;
+        let declared = servers(harness, seen.text.as_deref().unwrap_or_default())
+            .map_err(|_| "config_unreadable")?;
         let source = seen.config.to_string_lossy();
-        rows.extend(declared.into_iter().map(|server| Extension {
+        rows.extend(declared.into_iter().map(|server| {
+            Extension {
             kind: ExtensionKind::Mcp,
             name: server.name,
             scope,
-            status: if server.enabled { "configured" } else { "disabled" }.to_owned(),
+                status: if server.enabled {
+                    "configured"
+                } else {
+                    "disabled"
+                }
+                .to_owned(),
             error: None,
             transport: Some(server.transport.to_owned()),
             target: server.target,
             source: Some(source.clone().into_owned()),
             description: None,
+            }
         }));
     }
     if kinds.contains(&ExtensionKind::Skill) {
         for (path, text) in &seen.skills {
-            let Some(name) = path.parent().and_then(Path::file_name).map(|name| name.to_string_lossy()) else {
+            let Some(name) = path
+                .parent()
+                .and_then(Path::file_name)
+                .map(|name| name.to_string_lossy())
+            else {
                 continue;
             };
-            if rows.iter().any(|row: &Extension| row.kind == ExtensionKind::Skill && row.name.as_str() == name.as_ref())
-            {
+            if rows.iter().any(|row: &Extension| {
+                row.kind == ExtensionKind::Skill && row.name.as_str() == name.as_ref()
+            }) {
                 continue;
             }
             rows.push(Extension {
                 kind: ExtensionKind::Skill,
                 name: name.into_owned(),
                 scope,
-                status: "installed".to_owned(),
+                status: if seen.text.as_deref().is_some_and(|text| {
+                    codex_toml::skill_disabled(text, name.as_ref()).unwrap_or(false)
+                }) {
+                    "disabled"
+                } else {
+                    "installed"
+                }
+                .to_owned(),
                 error: None,
                 transport: None,
                 target: None,
@@ -122,6 +147,7 @@ fn refusal(error: EditError) -> &'static str {
         EditError::Unreadable => "config_unreadable",
         EditError::NameTaken => "name_taken",
         EditError::NotFound => "not_found_in_scope",
+        EditError::PermissionRuleUnoverridable => "permission_rule_unoverridable",
     }
 }
 
@@ -141,7 +167,10 @@ pub fn server_step(
         (_, None) => None,
     };
     let edit = match (change.change, &server) {
-        (ExtensionAction::Add, Some(server)) => Edit::Put { server, force: change.force },
+        (ExtensionAction::Add, Some(server)) => Edit::Put {
+            server,
+            force: change.force,
+        },
         (ExtensionAction::Add, None) => return Err("server_required"),
         (ExtensionAction::Remove, _) => Edit::Remove,
         (ExtensionAction::Enable, _) => Edit::Enabled(true),
@@ -153,7 +182,11 @@ pub fn server_step(
     }
     .map_err(refusal)?;
     Ok(match next {
-        Some(next) => Step::Write { path: config.to_owned(), previous: text.map(str::to_owned), next },
+        Some(next) => Step::Write {
+            path: config.to_owned(),
+            previous: text.map(str::to_owned),
+            next,
+        },
         None => Step::Nothing,
     })
 }
@@ -171,9 +204,11 @@ pub fn skill_step(
             match found {
                 Some((_, text)) if text == content => Ok(Step::Nothing),
                 Some(_) if !change.force => Err("name_taken"),
-                Some((path, text)) => {
-                    Ok(Step::Write { path: path.to_owned(), previous: Some(text.to_owned()), next: content.to_owned() })
-                }
+                Some((path, text)) => Ok(Step::Write {
+                    path: path.to_owned(),
+                    previous: Some(text.to_owned()),
+                    next: content.to_owned(),
+                }),
                 None => Ok(Step::Write {
                     path: first.join(&change.name).join("SKILL.md"),
                     previous: None,
@@ -186,9 +221,10 @@ pub fn skill_step(
         (ExtensionAction::Remove, Some((path, _))) if !path.starts_with(first) && !change.force => {
             Err("shared_with_other_harnesses")
         }
-        (ExtensionAction::Remove, Some((path, _))) => {
-            path.parent().map(|folder| Step::PutAway(folder.to_owned())).ok_or("skill_folder_not_recognized")
-        }
+        (ExtensionAction::Remove, Some((path, _))) => path
+            .parent()
+            .map(|folder| Step::PutAway(folder.to_owned()))
+            .ok_or("skill_folder_not_recognized"),
         _ => Err("action_unsupported"),
     }
 }
@@ -202,10 +238,14 @@ pub fn receipt(
     written: Option<String>,
 ) -> ExtensionReceipt {
     let scope = change.scope();
-    let row = rows.iter().find(|row| row.kind == change.kind && row.name == change.name && row.scope == scope);
+    let row = rows
+        .iter()
+        .find(|row| row.kind == change.kind && row.name == change.name && row.scope == scope);
     let outcome = match (change.change, row) {
         (ExtensionAction::Remove, None) => ExtensionOutcome::Removed,
-        (ExtensionAction::Disable, Some(row)) if row.status == "disabled" => ExtensionOutcome::Disabled,
+        (ExtensionAction::Disable, Some(row)) if row.status == "disabled" => {
+            ExtensionOutcome::Disabled
+        }
         _ => ExtensionOutcome::NotConfirmed,
     };
     ExtensionReceipt {

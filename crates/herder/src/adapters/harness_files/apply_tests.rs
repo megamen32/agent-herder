@@ -155,9 +155,34 @@ fn refusals_change_nothing() {
     escape.name = "../x".into();
     assert_eq!(apply(&files, &escape), Err("invalid_name"));
     let switch = change(ExtensionAction::Disable, ExtensionKind::Skill, None);
-    assert_eq!(apply(&files, &switch), Err("action_unsupported"));
+    assert_eq!(apply(&files, &switch).unwrap().changed, true);
     assert_eq!(fs::read_to_string(t.project.join(".codex/config.toml")).unwrap(), PROJECT_CONFIG);
     fs::write(t.home.join(".codex/config.toml"), "broken = [").unwrap();
     assert_eq!(apply(&files, &change(ExtensionAction::Add, ExtensionKind::Mcp, None)), Err("config_unreadable"));
     assert_eq!(fs::read_to_string(t.home.join(".codex/config.toml")).unwrap(), "broken = [");
+}
+
+#[test]
+fn codex_skill_batch_switch_lists_disabled_and_restores_config() {
+    let t = trial();
+    let files = FileHarness::codex(t.home.join(".codex"), t.home.clone());
+    let config = t.home.join(".codex/config.toml");
+    let original = "# keep\nmodel = \"gpt-5\"\n\n[[skills.config]]\nname = \"one\"\n\n[[skills.config]]\nname = \"two\"\nenabled = true\n";
+    fs::write(&config, original).unwrap();
+    let changes = ["one", "two"].map(|name| ExtensionChange {
+        change: ExtensionAction::Disable,
+        kind: ExtensionKind::Skill,
+        name: name.into(),
+        project: None,
+        server: None,
+        content: None,
+        force: false,
+    });
+    let receipts = apply_many(&files, &changes).unwrap();
+    assert!(receipts.iter().all(|receipt| receipt.changed));
+    assert!(list(&files, &[ExtensionKind::Skill], None).unwrap().iter().all(|row| row.status == "disabled"));
+    assert!(apply_many(&files, &changes).unwrap().iter().all(|receipt| !receipt.changed));
+    let enabled = changes.map(|mut change| { change.change = ExtensionAction::Enable; change });
+    apply_many(&files, &enabled).unwrap();
+    assert_eq!(fs::read_to_string(config).unwrap(), original);
 }

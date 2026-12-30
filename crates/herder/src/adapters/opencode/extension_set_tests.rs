@@ -219,3 +219,22 @@ fn files_follow_the_decisions() {
     assert_eq!(set_skill(&remove, folder, path.to_str(), &files), Ok(Some(path.clone())));
     assert_eq!(files.read(&path).unwrap(), None);
 }
+
+#[test]
+fn a_skill_batch_switch_restores_the_opencode_config_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    let files = Files::new(root.path().to_str().unwrap());
+    let config = root.path().join("opencode.jsonc");
+    let original = "{\n  // keep\n  \"model\": \"a/b\",\n}\n";
+    std::fs::write(&config, original).unwrap();
+    let mut text = original.to_owned();
+    for name in ["one", "two"] {
+        text = super::super::extension_edit::edit_skill_permission(&text, name, false).unwrap().unwrap();
+    }
+    files.write(&config, Some(original), &text).unwrap();
+    assert!(super::super::extension_edit::skill_denied(&text, "one").unwrap());
+    for name in ["one", "two"] {
+        text = super::super::extension_edit::edit_skill_permission(&text, name, true).unwrap().unwrap();
+    }
+    assert_eq!(text, original);
+}

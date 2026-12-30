@@ -34,7 +34,7 @@ actions!(Discover {
     Nodes {},
     Instances { node_ref: Option<String> },
     Models {
-        instance_ref: String,
+        instance_ref: Option<String>,
         /// Search all model IDs by case-insensitive substring.
         name: Option<String>,
         /// Include routed models outside the native catalog.
@@ -53,11 +53,13 @@ actions!(Discover {
         project: Option<String>,
     },
     SetExtension {
-        instance_ref: String,
+        instance_ref: Option<String>,
         change: ExtensionAction,
         kind: ExtensionKind,
         /// Name of the MCP server or skill inside the harness.
         name: String,
+        /// Additional names switched in the same adapter read/write cycle (maximum 256 total).
+        names: Option<Vec<String>>,
         /// Absolute project directory on the instance's host; omitted: attach globally.
         project: Option<String>,
         /// The MCP server to add: `url` for a remote one or `command` for a local one.
