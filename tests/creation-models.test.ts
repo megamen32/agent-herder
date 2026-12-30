@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
+import { FleetClientError } from "../src/web-ui/fleet/client.js";
 import { creationModels } from "../src/web-ui/creation-models.js";
-import { creationPreset, projectName, availableHosts, creationHost, creationSummary, recentProjects, whyNotStart } from '../src/web-ui/composer-queue.js';
+import { queueTrouble, creationPreset, projectName, availableHosts, creationHost, creationSummary, recentProjects, startFailure, whyNotStart } from '../src/web-ui/composer-queue.js';
 it('offers only live machines with creation and shows a human-readable preset',()=>{
   const host={hostId:'roomhacker-server-100',label:'local',state:'ready' as const,expiresAt:12,createHarnesses:['opencode' as const],fetchedAt:1,generation:null};
   expect(availableHosts([{...host,state:'offline'},{...host,expiresAt:10},{...host,createHarnesses:[]},host],10)).toEqual([host]);
@@ -10,6 +11,8 @@ it('uses only available agents and remembers an explicit project',()=>{
   expect(creationPreset(['opencode','codex'],['/work/a','/work/b'],{harness:'codex',cwd:'/work/b'})).toEqual({harness:'codex',cwd:'/work/b'});
   expect(creationPreset(['opencode'],['/work/a'],{harness:'codex',cwd:'/gone'})).toEqual({harness:'opencode',cwd:'/work/a'});
   expect(creationPreset([],[]).harness).toBeUndefined();
+  expect(creationPreset(['zcode','codex','opencode'],[]).harness).toBe('opencode');
+  expect(creationPreset(['codex','opencode','zcode'],[]).harness).toBe('opencode');
   expect(projectName('/work/a/')).toBe('a');
 });
 it('starts on the machine the person just picked, then the remembered one, then the default one',()=>{
@@ -28,13 +31,17 @@ it('offers the real folders of one machine, the last used first, without scratch
   expect(recentProjects([{cwd:'/home/me/site'}],'b','a')).toEqual([]);
 });
 it('says beside a grey button what is still missing, one thing at a time',()=>{
-  const ready={loading:false,host:true,cwd:'/work/a',task:'x',busy:false,locked:false};
+  const ready={loading:false,host:true,cwd:'/work/a',task:'x',busy:false};
   expect(whyNotStart(ready)).toBeUndefined();
   expect(whyNotStart({...ready,cwd:'',task:''})).toContain('Выберите проект');
   expect(whyNotStart({...ready,task:'  '})).toBe('Напишите, что нужно сделать.');
   expect(whyNotStart({...ready,host:false,loading:true})).toBe('Ищу свободного агента…');
   expect(whyNotStart({...ready,host:false})).toBeUndefined();
   expect(whyNotStart({...ready,cwd:'',busy:true})).toBeUndefined();
+});
+it('tells a refused start from an answer that never came, and never asks to copy the text',()=>{
+  expect(startFailure(new FleetClientError('forbidden',403))).toMatch(/^Чат не создан, задача не начата\./);
+  for(const problem of [new FleetClientError('x',502),new TypeError('Failed to fetch')]) expect(startFailure(problem)).toMatch(/^Ответ не пришёл, задача не отправлена\./);
 });
 describe("native new-session model choices", () => {
   it("offers the required ZCode reasoning selection instead of its rejected alias", () => {
@@ -67,5 +74,15 @@ describe("local session creation request", () => {
       });
     }
     expect(creationPayload({harness:"codex",cwd:" ",model:"m",serviceTier:"normal"},now,uuid)).toBeUndefined();
+  });
+});
+
+describe("a message that did not get through", () => {
+  it("says so in the row, in plain words", () => {
+    expect(queueTrouble({ status: "failed", error: "owner_sso_required" })).toBe("Не отправлено: писать в чаты может только владелец.");
+    expect(queueTrouble({ status: "failed", error: "сессия занята" })).toBe("Не отправлено: сессия занята");
+    expect(queueTrouble({ status: "failed", error: "HTTP 500" })).toBe("Не отправлено: сервер не принял сообщение.");
+    expect(queueTrouble({ status: "unknown" })).toBe("Дошло ли сообщение, неизвестно.");
+    expect(queueTrouble({ status: "delivered" })).toBeUndefined();
   });
 });

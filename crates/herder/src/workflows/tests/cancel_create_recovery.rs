@@ -550,14 +550,19 @@ enum BeforeRestart {
     Prepared,
     /// Its supervisor was lost; `alive` says whether its recorded process still runs.
     SupervisorLost { alive: bool },
+    /// Recorded PIDs are gone, but the owned scope cannot be proven empty.
+    UnprovenScope,
 }
 
-/// A durable explicit STOP is distinct from automatic guest finalization.
-/// Cancel, restart, tick.
+/// Live 29.12 (server-100): cancelled runs whose exec lost its supervisor in a
+/// herder restart stayed `cancelling` for hours. Cancel, restart, tick.
 #[cfg(target_os = "linux")]
 async fn cancelled_run_after_restart(before: BeforeRestart) -> JobRecord {
     use crate::application::process_bindings::ProcessRuntimeConfig;
-    use crate::process::{ExecutionState, ExecutionStore, ProcessIdentity, capture_process};
+    use crate::process::{
+        ExecutionState, ExecutionStore, LinuxCgroupScope, ProcessIdentity, ProcessTreeScope,
+        capture_process,
+    };
     use native_policy::{NativeExecConfig, NativeExecPolicy};
 
     let directory = tempfile::tempdir().unwrap();
@@ -585,9 +590,10 @@ async fn cancelled_run_after_restart(before: BeforeRestart) -> JobRecord {
     let app = Arc::new(app.with_native_exec(executor.clone()));
     let job = app.jobs.start("workflow", "prepared-restart", None).unwrap();
     let prepared = executor.prepare("owner", &job.id, "0:exec", &json!({"argv":["/bin/sleep","30"]})).unwrap();
-    if let BeforeRestart::SupervisorLost { alive } = before {
-        // The same record a restart leaves behind: launched, no receipt, no
-        // kernel scope, and a supervisor that is no longer there.
+    if !matches!(before, BeforeRestart::Prepared) {
+        let alive = matches!(before, BeforeRestart::SupervisorLost { alive: true });
+        // The same record a restart leaves behind: launched, no receipt,
+        // and no working supervisor lock.
         let store = ExecutionStore::from_existing_root(&runtime.execution_root).unwrap();
         let mut record = store.load_record(&prepared.execution_id).unwrap();
         let own = capture_process(std::process::id(), "test-node").unwrap();
@@ -596,6 +602,14 @@ async fn cancelled_run_after_restart(before: BeforeRestart) -> JobRecord {
         record.started_at_unix_ms = Some(record.created_at_unix_ms);
         record.worker = Some(identity.clone());
         record.process = Some(identity.clone());
+        if matches!(before, BeforeRestart::UnprovenScope) {
+            record.tree_scope = Some(ProcessTreeScope::LinuxCgroup(LinuxCgroupScope {
+                cgroup_path: directory.path().join("unavailable-cgroup"),
+                device: 1,
+                inode: 2,
+                boot_id: identity.boot_id.clone(),
+            }));
+        }
         record.observed_members = vec![identity];
         store.save_record(&record).unwrap();
     }
@@ -613,8 +627,11 @@ async fn cancelled_run_after_restart(before: BeforeRestart) -> JobRecord {
     let app = hosted(directory.path(), port);
     let Ok(app) = Arc::try_unwrap(app) else { panic!("fixture has a unique application"); };
     let app = Arc::new(app.with_native_exec(make_executor(ExecutionStore::from_existing_root(&runtime.execution_root).unwrap())));
-    if matches!(before, BeforeRestart::SupervisorLost { .. }) {
-        app.tick();
+    if matches!(before, BeforeRestart::SupervisorLost { alive: true } | BeforeRestart::UnprovenScope) {
+        for _ in 0..20 {
+            app.tick();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         return app.jobs.get(&job.id).unwrap().unwrap();
     }
     terminal_with_ticks(&app, &job.id).await
@@ -628,10 +645,23 @@ async fn cancelling_prepared_exec_survives_owner_restart() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn explicit_stop_does_not_treat_a_lost_process_snapshot_as_a_stop_receipt() {
-    for alive in [false, true] {
-        let job = cancelled_run_after_restart(BeforeRestart::SupervisorLost { alive }).await;
-        assert_eq!(job.state, JobState::Cancelling);
-        assert_eq!(job.result.unwrap()["dispatch"]["0:exec"]["status"]["error"]["code"], "exec_reconcile_required");
-    }
+async fn cancelled_run_ends_after_restart_when_its_lost_process_is_gone() {
+    let job = cancelled_run_after_restart(BeforeRestart::SupervisorLost { alive: false }).await;
+    assert_eq!(job.state, JobState::Cancelled);
+    let answer = &job.result.as_ref().unwrap()["journal"]["0:exec"];
+    assert!(answer.to_string().contains("exec_reconcile_required"), "the lost outcome stays an error: {answer}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancelled_run_waits_while_its_lost_process_still_runs() {
+    let job = cancelled_run_after_restart(BeforeRestart::SupervisorLost { alive: true }).await;
+    assert_eq!(job.state, JobState::Cancelling);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancelled_run_waits_when_its_lost_process_scope_is_unproven() {
+    let job = cancelled_run_after_restart(BeforeRestart::UnprovenScope).await;
+    assert_eq!(job.state, JobState::Cancelling);
 }

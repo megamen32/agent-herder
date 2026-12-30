@@ -75,13 +75,14 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
   const route = mutating ? steps.slice(0, 1) : steps;
   let previous = null;
   let lastError;
+  let resetsAt;
   const guarded = options.onlyUnsent === true;
   // Every failure so far proven not sent (the engine says so): the caller may start it again.
   // `busy`: and the last place was given up because its node stayed busy.
   let everyUnsent = true;
   let lastBusy = false;
   const failed = () => Object.assign(new Error(lastError), guarded || everyUnsent ? {unsent:true} : {},
-    everyUnsent && lastBusy ? {busy:true} : {});
+    everyUnsent && lastBusy ? {busy:true} : {}, resetsAt === undefined ? {} : {resetsAt});
   const legacyErrors = [];
   for (const [index, step] of route.entries()) {
     for (let attempt = 1; ; attempt++) {
@@ -98,6 +99,7 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
           schema_retries: step.schemaRetries ?? options.schemaRetries ?? 2,
           retries: step.retries ?? options.retries ?? null, backoff_ms: step.backoffMs ?? options.backoffMs ?? null,
           attempt, has_fallback: index + 1 < route.length, continue_key: previous,
+          release_long_quota: options.releaseLongQuota === true,
           ...(mutating ? { mutating: true } : {}),
           ...(options.session ? { session: options.session } : {})
         }, key);
@@ -110,6 +112,7 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
         if (lastError.startsWith("workflow_ask:")) {
           const failure = JSON.parse(lastError.slice("workflow_ask:".length));
           lastError = failure.error;
+          resetsAt = failure.resetsAt;
           everyUnsent = everyUnsent && failure.unsent === true;
           lastBusy = failure.busy === true;
           if (mutating) throw new Error(lastError);
