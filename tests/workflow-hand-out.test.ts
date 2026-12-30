@@ -18,8 +18,8 @@ test.each([
   [{}, { kind: "woke", nowMs: 5400000 }, { move: "read", next: base }],
   [{}, { kind: "woke", nowMs: day }, { move: "read", next: { ...base, last: true } }],
   [{ last: true }, { kind: "read", pull: { ...empty, checks: { ...empty.checks, pending: ["lint"] } } }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nthe checks never finished: still pending after 24 hours` }],
-  [{ last: true }, { kind: "read", pull: empty }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nthe checks never finished: still pending after 24 hours` }],
-  [{ last: true }, { kind: "read", pull: { ...empty, conflict: null } }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nthe checks never finished: still pending after 24 hours` }],
+  [{ last: true }, { kind: "read", pull: empty }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nno checks run on this PR` }],
+  [{ last: true }, { kind: "read", pull: { ...empty, conflict: null } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nno checks run on this PR` }],
   [{ last: true }, { kind: "read", error: "offline" }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nthe checks never finished: still pending after 24 hours` }],
   [{ last: true }, { kind: "read", pull: good }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nall checks green` }],
   [{ last: true }, { kind: "read", pull: { ...empty, state: "MERGED" } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nall checks green` }],
@@ -28,22 +28,22 @@ test.each([
   [{ last: true }, { kind: "read", pull: { ...good, conflict: true, base: "main" } }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nPR conflicts with main` }],
   [{}, { kind: "read", error: "not found" }, { move: "sleep", next: { ...base, errors: 1, delayMs: 180000 } }],
   [{ errors: 2 }, { kind: "read", error: "HTTP 403" }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nchecks were not followed: HTTP 403` }],
-  [{}, { kind: "read", pull: empty }, { move: "sleep", next: { ...base, delayMs: 600000 } }],
-  [{ delayMs: 2400000 }, { kind: "read", pull: empty }, { move: "sleep", next: { ...base, delayMs: 3600000 } }],
-  [{ delayMs: 3600000 }, { kind: "read", pull: empty }, { move: "sleep", next: { ...base, delayMs: 3600000 } }],
+  [{}, { kind: "read", pull: empty }, { move: "sleep", next: { ...base, plain: 1, delayMs: 180000 } }],
+  [{ delayMs: 2400000 }, { kind: "read", pull: empty }, { move: "sleep", next: { ...base, plain: 1, delayMs: 180000 } }],
+  [{ delayMs: 3600000 }, { kind: "read", pull: empty }, { move: "sleep", next: { ...base, plain: 1, delayMs: 180000 } }],
   [{}, { kind: "read", pull: { ...bad, state: "MERGED" } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nall checks green` }],
   [{}, { kind: "read", pull: { ...empty, state: "CLOSED" } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nthe PR was closed` }],
   [{}, { kind: "read", pull: bad }, { move: "repair", note: failure, next: base }],
   [{}, { kind: "read", pull: { ...empty, conflict: true, base: "main" } }, { move: "repair", note: "The PR conflicts with main: merge origin/main into the branch, keep both sides, push", next: base }],
   [{}, { kind: "read", pull: { ...good, conflict: true, base: "main" } }, { move: "repair", note: "The PR conflicts with main: merge origin/main into the branch, keep both sides, push", next: base }],
-  [{}, { kind: "read", pull: { ...empty, conflict: null, base: "main" } }, { move: "sleep", next: { ...base, delayMs: 180000 } }],
+  [{}, { kind: "read", pull: { ...empty, conflict: null, base: "main" } }, { move: "sleep", next: { ...base, plain: 1, delayMs: 180000 } }],
   [{ repairs: 2 }, { kind: "read", pull: { ...empty, conflict: true, base: "main" } }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nPR conflicts with main` }],
   [{}, { kind: "read", pull: { ...neutral, conflict: true, base: "main" } }, { move: "repair", note: "The PR conflicts with main: merge origin/main into the branch, keep both sides, push", next: base }],
-  [{}, { kind: "read", pull: neutral }, { move: "sleep", next: { ...base, delayMs: 600000 } }],
+  [{}, { kind: "read", pull: neutral }, { move: "sleep", next: { ...base, plain: 1, delayMs: 180000 } }],
   [{}, { kind: "read", pull: { ...neutral, checks: { ...neutral.checks, passed: 1 } } }, { move: "finish", outcome: "done", result: `pushed\n${pr}\nall checks green` }],
   [{ repairs: 2 }, { kind: "read", pull: bad }, { move: "finish", outcome: "not_done", result: `pushed\n${pr}\nFailed checks:\n${failure}` }],
   [{}, { kind: "repaired", outcome: "not_done", result: "tests fail" }, { move: "finish", outcome: "not_done", result: "tests fail" }],
-  [{}, { kind: "repaired", outcome: "done", result: "again" }, { move: "sleep", next: { ...base, repairs: 1, delayMs: 180000 } }],
+  [{}, { kind: "repaired", outcome: "done", result: "again" }, { move: "sleep", next: { ...base, repairs: 1, plain: 0, delayMs: 180000 } }],
 ] as [Partial<typeof base>, any, any][])("what the follower decides %#", (over, seen, expected) => {
   expect(advance({ ...base, ...over }, seen)).toEqual(expected);
 });
@@ -65,7 +65,7 @@ async function follow(looks: unknown[], answers = [done]) {
 test("two looks use one worker and one pull read each", async () => {
   const { answer, asked, git, sleep } = await follow([empty, good]);
   expect(asked).toHaveLength(1);
-  expect(sleep.mock.calls).toEqual([[300000], [600000]]);
+  expect(sleep.mock.calls).toEqual([[300000], [180000]]);
   expect(git).toHaveBeenCalledTimes(2);
   expect(git).toHaveBeenCalledWith({ op: "pull", url: pr });
   expect(answer).toMatchObject({ outcome: "done", result: expect.stringContaining("all checks green") });
@@ -201,11 +201,11 @@ test("next pass reopens only a failed hand-out run and records its error and PR"
     { topic: "p", id: "live", me: "herder-hands-live-run", run_id: "live-run" },
     { topic: "p", id: "person", me: "owner", run_id: "someone" },
   ];
+  vi.stubGlobal("now", async () => 0);
   const { sets } = await run([], [], undefined, held, {
     "dead-run": { state: "failed", error: "workflow read broke", result: "https://github.com/team/project/pull/8" },
     "live-run": { state: "running" },
-  });
-  expect(sets).toEqual([{
+  });  expect(sets).toEqual([{
     topic: "p", id: "dead", me: "herder-hands-dead-run", state: "open",
     note: "Hand-out run dead-run ended failed: workflow read broke; PR https://github.com/team/project/pull/8",
   }]);
@@ -228,6 +228,7 @@ test("an unknown holder status does not stop the pass or release that item", asy
     throw new Error(`unexpected ${tool}`);
   });
   vi.stubGlobal("ask", async () => ({ outcome: "done", result: "finished" }));
+  vi.stubGlobal("now", async () => 0);
   await main();
   expect(order).toEqual(["set:new:active", "status:no-record", "status:dead", "set:dead:open", "set:new:undefined"]);
 });

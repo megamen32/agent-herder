@@ -37,7 +37,7 @@ export default async function main() {
     foreign: deadRunNote({ ...item, me: "herder-hands-r2" }, { state: "failed" }, 0),
   };
 }
-"#;
+"#
 }
 
 /// A repository without checks kept five items held for half a day (30.12.2026, telegramauto):
