@@ -292,7 +292,7 @@ async fn relay_exec_rejection_is_distinct_from_job_nested_error_and_lost_respons
             );
         }
         if matches!(reply, Reply::ProposedWait) {
-            assert_eq!(requests[1]["params"]["arguments"], json!({"id":"ot1.owned.t1","detail":"full"}));
+            assert_eq!(requests[1]["params"]["arguments"], json!({"id":"ot1.owned.t1","detail":"full","owner_target":"shell:receipt-owner"}));
         }
         let expected = match reply {
             Reply::Rejected => RelayCallFailure::BeforeAdmission(legacy),
