@@ -102,8 +102,11 @@ fn session_id(filename: &str) -> Option<&str> {
     }
     // A nested path or truncated ID can share the readable prefix.
     use sha2::{Digest, Sha256};
-    let expected = format!("{:x}", Sha256::digest(id.as_bytes()));
-    (hash == &expected[..12]).then_some(id)
+    let expected: String = Sha256::digest(id.as_bytes())[..6]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    (hash == expected).then_some(id)
 }
 
 fn find_session(sessions: &Path, pid: u32, started: DateTime<Utc>, host: &str) -> Option<PathBuf> {
