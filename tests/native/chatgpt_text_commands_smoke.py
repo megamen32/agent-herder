@@ -9,6 +9,7 @@ The host is a local shell of the stand (AGENT_HERDER_TEXT_RUN_LOCAL_SHELL); GPT 
 """
 import json
 import sys
+import time
 from contextlib import ExitStack
 
 from ahap_opencode_stand import RpcProcess
@@ -47,19 +48,30 @@ def finished(world, folder, before):
 
 
 def checks_scene(bins, root):
-    """Only the check reader works while the chat is busy, even across a restart."""
+    """Only the check reader works while the chat is busy, even across a restart. Herder's own process has no GitHub
+    login (live 30.12: its HOME is the home of its instance, so its `gh` refuses): the checks are read on the host of
+    the chat, with the `gh` of the user there, as its blocks are. A host that cannot read either is told so after five
+    reads: the chat is not held for three hours and not told the checks did not finish."""
     root.mkdir(mode=0o700)
     with ExitStack() as stack:
         world = World(root)
         stack.callback(world.close)
         home = root / "home"
         home.mkdir(mode=0o700)
-        fake = root / "gh"
+        # The home of the user the host runs as: logged in to GitHub, as herder's home is not.
+        host = root / "host-home"
+        (host / ".config" / "gh").mkdir(parents=True, mode=0o700)
+        (host / ".config" / "gh" / "hosts.yml").write_text("")
+        fake = root / "bin" / "gh"
+        fake.parent.mkdir()
+        # As the real gh: without a login of the user it runs as, it refuses.
         fake.write_text(
             '#!/bin/sh\n'
+            'test -f "$HOME/.config/gh/hosts.yml" || { echo refused >> "$(dirname "$0")/../gh-refused"; '
+            'echo "To get started with GitHub CLI, please run:  gh auth login" >&2; exit 4; }\n'
             'test "$1 $2 $3" = "pr view https://github.com/fixture/repo/pull/1931" || exit 2\n'
-            'echo read >> "$(dirname "$0")/gh-reads"\n'
-            'cat "$(dirname "$0")/gh-result.json"\n'
+            'echo read >> "$(dirname "$0")/../gh-reads"\n'
+            'cat "$(dirname "$0")/../gh-result.json"\n'
         )
         fake.chmod(0o700)
         state = root / "gh-result.json"
@@ -73,20 +85,24 @@ def checks_scene(bins, root):
             pending.replace(state)
 
         report("IN_PROGRESS", "")
+        shell = root / "host-shell"
+        shell.write_text(f'#!/bin/sh\nexec env HOME={host} {HERE}/chatgpt_stand/text_shell.py "$@"\n')
+        shell.chmod(0o700)
         env = base_env(home)
-        env.update(AGENT_HERDER_TEXT_RUN_GH=str(fake), AGENT_HERDER_TEXT_RUN_GAP_S="1",
-                   AGENT_HERDER_TEXT_RUN_LOCAL_SHELL="/bin/false")
+        env.update(PATH=f"{fake.parent}:{env['PATH']}", AGENT_HERDER_TEXT_RUN_GAP_S="1",
+                   AGENT_HERDER_TEXT_RUN_LOCAL_SHELL=str(shell))
         profile = owner_profiles(bins, home, world, bridge_config(root, world), env)["chatgpt"]
         rpc = RpcProcess(bins["herder_native_stdio"], profile, env)
         stack.callback(rpc.close)
         rpc.preflight()
+        pull = "https://github.com/fixture/repo/pull/1931"
         session = ask(rpc, "checks", root, "Дождись проверок PR.")
         check(wait_for(lambda: lines(root / "gh-reads"), 30),
-              f"WAIT is read by herder, not answered with a reminder: {world.rows('send')}")
+              f"the checks are read on the host, where its user is logged in: {world.rows('send')}")
         book = next((home / ".local/state/agent-herder/text-runs").glob("chatgpt-*.json"))
         saved = list(json.loads(book.read_text())["checks"].values())
-        exact([wait["url"] for wait in saved], ["https://github.com/fixture/repo/pull/1931"],
-              "a pending wait was saved before querying GitHub")
+        exact([wait["url"] for wait in saved], [pull], "a pending wait was saved before querying GitHub")
+        exact(saved[0]["target"], {"host": "stand", "folder": str(root)}, "the wait is read on the host of the ask")
         exact(status(rpc, session), "running", "pending checks keep the chat busy")
         exact(len(world.rows("send")), 1, "pending checks send no message")
         check("WAIT: checks megamen32/agent-herder#1931" in texts(rpc, session)[0],
@@ -105,11 +121,28 @@ def checks_scene(bins, root):
         check(output.startswith("[Output of your block]\nGitHub checks for ")
               and f"smoke: FAILURE {url}" in output and "build:" not in output,
               f"only red checks are returned, with conclusion and link: {output}")
+
+        # The host is not logged in either: what herder could not tell from its own state for three hours.
+        (host / ".config" / "gh" / "hosts.yml").unlink()
+        before, began = len(world.rows("send")), time.monotonic()
+        session = ask(again, "blind", root, "Дождись проверок PR.")
+        check(wait_for(lambda: len(world.rows("send")) > before + 1, 200),
+              f"failed reads end the wait with a message, not three hours: {lines(root / 'gh-refused')} refused")
+        took = round(time.monotonic() - began)
+        output = world.rows("send")[-1]["text"]
+        exact(output, f"[Output of your block]\nGitHub checks for {pull}:\nherder cannot read the checks: "
+                      "gh pr view failed (exit 4): To get started with GitHub CLI, please run:  gh auth login; "
+                      "read them yourself", "the chat gets the first line of the error and reads by itself")
+        exact(len(lines(root / "gh-refused")), 5, "one message after five failed reads, then no more")
+        exact(wait_for(lambda: status(again, session) == "idle", 30), True, "DONE ends the second chat too")
+        diag = [line for found in home.rglob("native-diag.log") for line in found.read_text().splitlines()]
+        exact(sum("cannot read the checks" in line for line in diag), 1, f"the error is logged once: {diag[-3:]}")
         exact(world.rows("unexpected"), [], "the stand receives no unexpected requests")
+        return {"unreadable_checks": f"told after {took} s"}
 
 
 def run(stack, bins, root):
-    checks_scene(bins, root / "checks")
+    told = checks_scene(bins, root / "checks")
     world = World(root)
     stack.callback(world.close)
     home = root / "home"
@@ -186,7 +219,7 @@ def run(stack, bins, root):
     paste_of_a_lost_lease(world, third, root / "pasted")
     unanswered_nudge(world, third, root / "nudge")
     page_left_empty(world, third, root / "empty")
-    return {"turns": 11, "wait_for_checks": "passed"}
+    return {"turns": 11, "wait_for_checks": "passed", **told}
 
 
 def page_left_empty(world, rpc, folder):
