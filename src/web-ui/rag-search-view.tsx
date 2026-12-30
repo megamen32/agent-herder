@@ -51,12 +51,28 @@ export function ragIndexNoticeRu(run: RagIndexRun | undefined): RagIndexNotice |
 
 export type RagCoverage = { seen: number; indexed: number; waiting: number; refused: number; waiting_reasons: Record<string, number>; refused_reasons: Record<string, number>; complete: boolean };
 
+function waitingReasonRu(reason: string): string {
+  switch (reason) {
+    case "RAG source quiet period": return "ожидание неизменной ревизии (10 минут)";
+    case "RAG quiet observation unavailable": return "стабильность ревизии не подтверждена";
+    case "queued for indexing": return "в очереди на индексацию";
+    case "indexing paused": return "индексация приостановлена";
+    default: return reason;
+  }
+}
+
 /** Сколько сессий индекс видит, держит, ждёт и не берёт — и почему. */
 export function ragCoverageRu(coverage: RagCoverage | null | undefined): string[] {
   if (!coverage) return [];
-  const reasons = (map: Record<string, number>) => Object.entries(map).map(([reason, count]) => `${reason}: ${count}`).join("; ");
+  const reasons = (map: Record<string, number>, label = (reason: string) => reason) => Object.entries(map).map(([reason, count]) => `${label(reason)}: ${count}`).join("; ");
   const lines = [`Сессий видно: ${coverage.seen}, в индексе: ${coverage.indexed}, ждут: ${coverage.waiting}, не взято: ${coverage.refused}${coverage.complete ? "" : " (обход идёт)"}.`];
-  if (coverage.waiting > 0) lines.push(`Ждут — ${reasons(coverage.waiting_reasons)}.`);
+  if (coverage.waiting > 0) {
+    lines.push(`Ждут — ${reasons(coverage.waiting_reasons, waitingReasonRu)}.`);
+    if ((coverage.waiting_reasons["RAG source quiet period"] ?? 0) > 0 ||
+        (coverage.waiting_reasons["RAG quiet observation unavailable"] ?? 0) > 0) {
+      lines.push("Текущие ревизии ожидающих стабильности сессий ещё не проиндексированы.");
+    }
+  }
   if (coverage.refused > 0) lines.push(`Не взято — ${reasons(coverage.refused_reasons)}.`);
   return lines;
 }

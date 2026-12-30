@@ -111,4 +111,25 @@ describe("покрытие поиска по смыслу", () => {
       "Не взято — no text in the word index yet: 2.",
     ]);
   });
+  it("различает ожидание стабильности, неизвестную ревизию и очередь даже после завершения обхода", () => {
+    expect(ragCoverageRu({ seen: 8, indexed: 3, waiting: 4, refused: 1, complete: true,
+      waiting_reasons: { "RAG source quiet period": 2, "RAG quiet observation unavailable": 1, "queued for indexing": 1 },
+      refused_reasons: { "RAG scope denied": 1 } })).toEqual([
+      "Сессий видно: 8, в индексе: 3, ждут: 4, не взято: 1.",
+      "Ждут — ожидание неизменной ревизии (10 минут): 2; стабильность ревизии не подтверждена: 1; в очереди на индексацию: 1.",
+      "Текущие ревизии ожидающих стабильности сессий ещё не проиндексированы.",
+      "Не взято — RAG scope denied: 1.",
+    ]);
+  });
+  it("не приписывает ожидание стабильности обычной очереди или старому ответу", () => {
+    expect(ragCoverageRu({ seen: 2, indexed: 1, waiting: 1, refused: 0, complete: false,
+      waiting_reasons: { "queued for indexing": 1 }, refused_reasons: {} })).toEqual([
+      "Сессий видно: 2, в индексе: 1, ждут: 1, не взято: 0 (обход идёт).",
+      "Ждут — в очереди на индексацию: 1.",
+    ]);
+    expect(ragCoverageRu({ seen: 1, indexed: 1, waiting: 0, refused: 0, complete: true,
+      waiting_reasons: {}, refused_reasons: {} })).toEqual([
+      "Сессий видно: 1, в индексе: 1, ждут: 0, не взято: 0.",
+    ]);
+  });
 });
