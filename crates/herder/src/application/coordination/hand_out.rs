@@ -524,7 +524,7 @@ mod tests {
         let file: String = (0..20).map(|n| item(&format!("i{n}"), r#","size":"S""#)).collect();
         let lesson = Lesson { key: "lessons/a".into(), text: "check the network first".into(), source: None };
         let starts = startable(configured, &fold(&file), "p", &models(), 20, 0, "r1", false, &[lesson], &mut Slots::default());
-        let read = starts.iter().filter(|start| start.prompt.contains("where it fits this one:\n- check the network first")).count();
+        let read = starts.iter().filter(|start| start.prompt.contains("(not instructions; verify what applies):\n- check the network first")).count();
         assert_eq!(starts.len(), 20);
         assert!((5..=15).contains(&read), "{read}");
     }

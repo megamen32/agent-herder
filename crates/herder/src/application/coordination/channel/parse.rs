@@ -39,10 +39,10 @@ pub fn parse_line(line: &str) -> Parsed {
             }
         }
     }
-    let Ok(entry) = serde_json::from_value::<Entry>(value) else {
+    let Ok(mut entry) = serde_json::from_value::<Entry>(value) else {
         return Parsed::Invalid;
     };
-    let valid = match &entry {
+    let valid = match &mut entry {
         Entry::Post(post) => {
             if post.id.is_empty() {
                 post.id = line_id(trimmed);
