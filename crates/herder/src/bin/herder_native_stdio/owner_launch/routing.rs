@@ -178,7 +178,7 @@ mod tests {
             (SpecializedStage::Extensions,"discover",&models,SpecializedRoute::Continue),
             (SpecializedStage::Extensions,"discover",&extensions,SpecializedRoute::Handle),
             (SpecializedStage::Extensions,"discover",&R::Discover(catalog::Discover::SetExtension {
-                instance_ref:"i".into(),change:catalog::ExtensionAction::Add,kind:catalog::ExtensionKind::Mcp,
+                instance_ref:"i".into(),change:crate::domain::extension_change::ExtensionAction::Add,kind:crate::domain::extensions::ExtensionKind::Mcp,
                 name:"x".into(),project:None,server:None,content:None,force:None
             }),SpecializedRoute::Handle),
             (SpecializedStage::Discovery,"discover",&extensions,SpecializedRoute::Continue),
