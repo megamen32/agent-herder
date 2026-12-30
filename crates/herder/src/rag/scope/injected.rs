@@ -109,6 +109,7 @@ mod tests {
         assert_eq!(owner_request_talk("Mail in herder (пастух), topic x"), "");
         assert_eq!(owner_request_talk("Coordinator relay: owner said x"), "");
         assert_eq!(owner_request_talk("\n  Coordinator relay: owner said x"), "");
+        assert_eq!(owner_request_talk("\u{00a0}Coordinator relay: owner said x"), "");
     }
 
     #[test]
