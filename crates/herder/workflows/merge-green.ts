@@ -8,10 +8,10 @@
 // name into the list `off` of the workflow state (it replaces the list below).
 export const on = { cron: "*/5 * * * *" };
 
-const topic = "ci-repair", me = "merge-green", owner = "megamen32";
+const topic = "ci-repair", me = "merge-green", owners = ["megamen32", "bezrabot"];
 // Merging stays with the agents of these: a merge changes live services, or the checks of a PR prove too
 // little (the full check of bezhands runs once per set of PRs, and its releases install themselves).
-const offByDefault = ["ServersAdministartion", "bezhands", "gptadmin", "mesh-core"].map(name => `${owner}/${name}`);
+const offByDefault = ["ServersAdministartion", "bezhands", "gptadmin", "mesh-core"].flatMap(name => owners.map(o => `${o}/${name}`));
 const minute = 60000, day = 1440 * minute;
 const settle = 5 * minute;   // reviewers answer a few minutes after the checks; the second look comes 5 later
 const quiet = 60 * minute;   // whoever opened it may be repairing it
@@ -48,7 +48,7 @@ export const members = (p: Pull) => p.branch.startsWith(batchBranch) ? [...p.tit
 // Pure: what the list alone says about one PR. "ready" still has to be read for reviews.
 export function look(p: Pull, all: Pull[], off: string[], time: number): "ready" | "conflict" | "red" | string {
   if (off.includes(p.repo)) return "repository is off";
-  if (p.author !== owner || p.fork) return "not the owner's";
+  if (!owners.includes(p.author) || p.fork) return "not the owner's";
   if (all.some(other => other.repo === p.repo && members(other).includes(p.number))) return "in a batch";
   if (p.draft) return "draft";
   if (withdrawn(p)) return "do not merge";
@@ -69,7 +69,7 @@ export function look(p: Pull, all: Pull[], off: string[], time: number): "ready"
 
 // Pure: review remarks that hold a green PR. An answer of ours, a resolved thread or changed lines end it.
 export const serious = (threads: Thread[]) => threads.filter(thread => !thread.resolved && !thread.outdated
-  && thread.author !== owner && thread.last !== owner
+  && !owners.includes(thread.author) && !owners.includes(thread.last)
   && /\bP[01] Badge\b|(?<![A-Za-z])(Critical|Major)(?![A-Za-z])/.test(thread.body.slice(0, 1500)));
 
 // Pure: the PRs that this look finds ready, with their heads. A PR is touched only when the look before
@@ -151,7 +151,7 @@ export function apart(ours: string[], theirs: string[]) {
 export const requested = (body: string) => /requested|по чьей просьбе\s+(?!<!--|##)\S|claude\.ai\/code|session_|goal_set|item [\w-]+\/[\w-]+/i.test(body);
 
 // One page at a time: herder cuts the output of a process at 64 KiB, and GitHub gives up after 10 seconds. The first line names the next page.
-const scan = `gh api graphql \${1:+-f after="$1"} -f query='query($after:String){search(query:"is:pr is:open user:${owner} archived:false",type:ISSUE,first:25,after:$after){pageInfo{hasNextPage endCursor} nodes{... on PullRequest{
+const scan = `gh api graphql \${1:+-f after="$1"} -f query='query($after:String){search(query:"is:pr is:open user:${owners.join(" user:")} archived:false",type:ISSUE,first:25,after:$after){pageInfo{hasNextPage endCursor} nodes{... on PullRequest{
 number title isDraft mergeable mergeStateStatus isCrossRepository updatedAt headRefName headRefOid baseRefName author{login} repository{nameWithOwner} labels(first:20){nodes{name}}
 commits(last:1){nodes{commit{committedDate statusCheckRollup{state contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion completedAt checkSuite{app{slug} workflowRun{databaseId}}} ... on StatusContext{context state createdAt}}}}}}}}}}}' --jq 'def ms: if . then fromdate*1000 else 0 end; {next:(.data.search.pageInfo|if .hasNextPage then .endCursor else null end)},(.data.search.nodes[]|.commits.nodes[0].commit as $c|($c.statusCheckRollup.contexts.nodes//[]) as $k|{repo:.repository.nameWithOwner,number,title,labels:[.labels.nodes[].name],author:(.author.login//""),fork:.isCrossRepository,draft:.isDraft,head:.headRefOid,branch:.headRefName,base:.baseRefName,mergeable,merge:.mergeStateStatus,rollup:$c.statusCheckRollup.state,committedMs:($c.committedDate|ms),updatedMs:(.updatedAt|ms),checkedMs:([$k[]|(.completedAt//.createdAt)|ms]|max//0),checks:[$k[]|{name:(.name//.context),app:(.checkSuite.app.slug//"status"),state:(if .conclusion then .conclusion elif .status then .status else .state end),run:.checkSuite.workflowRun.databaseId}|select(.state|IN("SKIPPED","NEUTRAL")|not)|if .state=="SUCCESS" then {name:"",app,state,run:null} else . end]|unique})'`;
 

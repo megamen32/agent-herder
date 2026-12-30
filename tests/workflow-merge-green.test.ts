@@ -13,7 +13,9 @@ const conflict = { ...pull, mergeable: "CONFLICTING" }, broken = { ...pull, chec
 
 test.each([
   ["a finished PR", {}, "ready"],
+  ["a green PR of the second owner", { repo: "bezrabot/exmanager-core" }, "ready"],
   ["a stranger's PR", { author: "someone" }, "not the owner's"],
+  ["a stranger's PR in the second owner's repository", { repo: "bezrabot/exmanager-core", author: "someone" }, "not the owner's"],
   ["a PR from a fork", { fork: true }, "not the owner's"],
   ["a draft", { draft: true }, "draft"],
   ["a ban in the title", { title: "[trial, do not merge] x" }, "do not merge"],
@@ -118,6 +120,12 @@ test("a finished PR is merged at the judged head without a model, PRs above it m
   expect((await main()).told).toEqual({ "megamen32/App#9": "merged" });
   expect(calls).toEqual([["/merge", "megamen32/App", "9", "abc", "squash"], ["refs/heads", "megamen32/App", "main", "feature", "10"]]);
   expect(sets).toEqual([]);
+});
+
+test("a green PR in the second owner's repository is merged the same way", async () => {
+  const { calls } = world([{ ...pull, repo: "bezrabot/exmanager-core", number: 6, branch: "occasion-store" }]);
+  expect((await main()).told).toEqual({ "bezrabot/exmanager-core#6": "merged" });
+  expect(calls[0]).toEqual(["/merge", "bezrabot/exmanager-core", "6", "abc", "squash"]);
 });
 
 test("one merge a repository in one look, the oldest first", async () => {
