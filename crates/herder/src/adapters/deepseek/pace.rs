@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Limits {
     minute: NonZeroU32,
     hour: NonZeroU32,
@@ -71,7 +71,8 @@ pub(super) fn path(account: &str) -> io::Result<PathBuf> {
 }
 
 // Keep each account's owner setting separate when a runner serves more than one profile.
-static LIVE: std::sync::RwLock<HashMap<String, Limits>> = std::sync::RwLock::new(HashMap::new());
+static LIVE: std::sync::LazyLock<std::sync::RwLock<HashMap<String, Limits>>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
 
 fn limits_for(account: &str, configured: &HashMap<String, Limits>) -> Limits {
     configured.get(account).copied().unwrap_or_default()
@@ -94,7 +95,8 @@ pub(super) fn reserve(account: &str) -> io::Result<Option<u64>> {
         .append(true)
         .open(path.with_extension("lock"))?;
     lock.try_lock().map_err(io::Error::other)?;
-    let limits = limits_for(account, &LIVE.read().map_err(|_| io::ErrorKind::Other)?);
+    let configured = LIVE.read().map_err(|_| io::ErrorKind::Other)?;
+    let limits = limits_for(account, &configured);
     let mut times: Vec<u64> = match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
