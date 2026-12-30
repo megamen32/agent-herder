@@ -69,8 +69,21 @@ fn without_agents_block(text: &str) -> String {
 
 /// Owner text in Claude exports is explicitly attributed. Mail/coordination
 /// envelopes are user-role rows too, but are not the owner's utterance.
+fn starts_with_envelope(text: &str, marker: &str) -> bool {
+    let Some(rest) = text.trim_start().strip_prefix(marker) else {
+        return false;
+    };
+    rest.is_empty()
+        || rest
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_whitespace() || !ch.is_alphanumeric())
+}
+
 pub(super) fn owner_request_talk(text: &str) -> String {
-    if text.contains("Mail in herder (пастух)") || text.starts_with("Coordinator relay:") {
+    if starts_with_envelope(text, "Mail in herder (пастух), topic ")
+        || starts_with_envelope(text, "Coordinator relay:")
+    {
         return String::new();
     }
     let mut picked = Vec::new();
@@ -106,8 +119,47 @@ mod tests {
             owner_request_talk("<cited author=\"user\">quoted owner words</cited>"),
             "quoted owner words"
         );
-        assert_eq!(owner_request_talk("Mail in herder (пастух), topic x"), "");
-        assert_eq!(owner_request_talk("Coordinator relay: owner said x"), "");
+        for (label, text, expected) in [
+            ("mail_plain", "Mail in herder (пастух), topic x", ""),
+            ("mail_indented", "\n\tMail in herder (пастух), topic x", ""),
+            (
+                "mail_lowercase_is_owner_text",
+                "mail in herder (пастух), owner said x",
+                "mail in herder (пастух), owner said x",
+            ),
+            (
+                "mail_mentioned_inside_owner_text",
+                "owner said Mail in herder (пастух) was useful",
+                "owner said Mail in herder (пастух) was useful",
+            ),
+            (
+                "mail_marker_word_boundary",
+                "Mail in herder (пастух)ology, owner said x",
+                "Mail in herder (пастух)ology, owner said x",
+            ),
+            (
+                "mail_marker_wrong_suffix",
+                "Mail in herder (пастух), owner said x",
+                "Mail in herder (пастух), owner said x",
+            ),
+        ] {
+            assert_eq!(owner_request_talk(text), expected, "{label}");
+        }
+        for (label, text, expected) in [
+            ("plain", "Coordinator relay: owner said x", ""),
+            ("newline", "\n  Coordinator relay: owner said x", ""),
+            ("tab", "\tCoordinator relay: owner said x", ""),
+            ("nbsp", "\u{00a0}Coordinator relay: owner said x", ""),
+            ("unicode_punctuation", "Coordinator relay:— owner said x", ""),
+            ("lookalike_word", "Coordinator relay:ish owner said x", "Coordinator relay:ish owner said x"),
+            (
+                "case-sensitive",
+                "coordinator relay: owner said x",
+                "coordinator relay: owner said x",
+            ),
+        ] {
+            assert_eq!(owner_request_talk(text), expected, "{label}");
+        }
     }
 
     #[test]
