@@ -368,7 +368,8 @@ export default async function main() {
         if (time - Math.max(p.updatedMs, p.checkedMs) >= quiet) await repair(p, `Unanswered review remarks:\n${remarks.map(thread => thread.url).join("\n")}`);
         return told[key] ?? "unanswered review remarks";
       }
-      const batch = pulls.find(other => other.repo === p.repo && other.base === p.base && members(other).length);
+      const batch = pulls.find(other => other.repo === p.repo && other.base === p.base && (members(other).length
+        || (other !== p && other.joins?.length && ["checks are running", "settling", "ready"].includes(look(other, pulls, off, time)))));
       if (batch && await sameFiles(batch, p)) return `waits for the batch #${batch.number}, which changes the same files`;
       touched.push(p.repo);
       const beside = async () => {

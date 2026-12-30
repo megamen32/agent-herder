@@ -357,6 +357,16 @@ test("a red batch whose culprit was made a draft goes on at once and whole witho
   expect(script(calls, "open").map(call => call[3])).toEqual(["Batch of 3 PRs: #1 #2 #3"]);
 });
 
+test("a PR joined by hand holds others back from its files only while it is on its way", async () => {
+  const joined = { ...pull, number: 60, branch: "joined", joins: [1, 2], checks: [queued] }, one = { ...pull, number: 20, branch: "b20" };
+  const touches = { 60: ["src/b.ts"], 20: ["src/b.ts"] };
+  const going = world([joined, one], { touches });
+  expect((await main()).told["megamen32/App#20"]).toBe("waits for the batch #60, which changes the same files");
+  expect(going.calls).toEqual([]);
+  world([{ ...joined, checks: [red] }, one], { touches });
+  expect((await main()).told["megamen32/App#20"]).toBe("merged");
+});
+
 const cancelled = (p: Pull) => ({ ...p, checks: [{ ...p.checks[0], state: "CANCELLED" }] });
 
 test("a red batch runs once more, then goes on in halves; a single one gets its own checks back", async () => {
