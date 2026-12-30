@@ -93,7 +93,7 @@ fn a_cyber_policy_refusal_keeps_the_item_away_from_every_gpt_account_after_a_rer
     })).unwrap();
     let file = r#"{"type":"task","id":"a","from":"lead","text":"do a","size":"S","state":"active","assignee":"herder-hands-r0","at":"1970-01-01T00:00:00Z"}"#.to_owned() + "\n";
     let folder = |_: &WorkerModels, _: &str, _: &Task| Some("/srv/p".to_owned());
-    let starts = |file: &str| hand_out::startable(folder, &fold(file), "p", &models, 5, 0, "r1", false, &[], &mut hand_out::Slots::default());
+    let starts = |file: &str| hand_out::startable(folder, &fold(file), "p", &models, 5, 0, "r1", &[], &mut hand_out::Slots::default());
     let free = file.replace(r#","state":"active","assignee":"herder-hands-r0""#, "");
     let before = &starts(&free)[0];
     assert_eq!(json!(before.away), json!([{"instance": "oc", "model": "zai/glm"}]), "the places to move to at once");
@@ -106,7 +106,7 @@ fn a_cyber_policy_refusal_keeps_the_item_away_from_every_gpt_account_after_a_rer
     assert_eq!(json!(after[0].route), json!([{"instance": "oc", "model": "zai/glm"}]), "no GPT account and no Dot");
     let none: WorkerModels = serde_json::from_value(json!({"sizes": {"S": ["Luna pro100", "Luna maha"]}, "projects": models.projects,
         "accountPlaces": models.account_places, "places": models.places})).unwrap();
-    let waits = hand_out::startable(folder, &fold(&reread), "p", &none, 5, 0, "r1", false, &[], &mut hand_out::Slots::default());
+    let waits = hand_out::startable(folder, &fold(&reread), "p", &none, 5, 0, "r1", &[], &mut hand_out::Slots::default());
     assert!(waits.is_empty(), "with no other model the item waits: {waits:?}");
 }
 
@@ -123,7 +123,7 @@ fn another_account_of_gpt_is_still_a_gpt_place_for_the_away_route() {
     let file = r#"{"type":"task","id":"a","from":"lead","text":"do a","size":"S"}
 "#;
     let folder = |_: &WorkerModels, _: &str, _: &Task| Some("/srv/p".to_owned());
-    let starts = hand_out::startable(folder, &fold(file), "p", &models, 5, 0, "r1", false, &[], &mut hand_out::Slots::default());
+    let starts = hand_out::startable(folder, &fold(file), "p", &models, 5, 0, "r1", &[], &mut hand_out::Slots::default());
     assert_eq!(starts[0].route.len(), 2, "the project does not take the account of Haiku: {:?}", starts[0].route);
     assert_eq!(starts[0].route[0].model.as_deref(), Some("openai/project/luna"));
     assert_eq!(json!(starts[0].away), json!([{"instance": "oc", "model": "zai/glm"}]));
