@@ -10,6 +10,7 @@
 pub mod ask;
 pub mod block;
 pub mod ledger;
+pub mod nudge;
 pub mod output;
 pub mod pace;
 pub mod sent;

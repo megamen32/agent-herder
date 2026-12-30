@@ -5,7 +5,8 @@
 // drop-start (the start of a turn is lost: the chat and the prompt),
 // net-error (the next page of the site does not load, once: Chrome shows its own error page),
 // lost-reply (the site takes the question and answers it, but the page's request fails: Failed to fetch),
-// drop-notice (and the bridge says that it dropped events),
+// drop-notice (and the bridge says that it dropped events), drop-output-answer (the answer to a block output, and later
+// nudges, never appears),
 // long-turn (seconds the first words of an answer take: the page's query cache has nothing of a new chat until the turn ends),
 // stale (the page's query cache no longer gets new turns), old-reads (N: after the next send into a chat, the next N reads of its
 // data, the page's own and herder's, still give the messages from before that send, as the live site did 29.12), cut / cut-half (the site cuts the stream of an answer after
@@ -83,7 +84,7 @@ function conversation(id) {
 const inventory = () => ({ offset: 0, total: chats.size, items: [...chats].map(([id, rows]) => ({ id, title: "Fixture " + id.slice(0, 4), create_time: rows[0].time, update_time: rows.at(-1).time, async_status: 0 })).reverse() });
 
 // ---- the page (runs in Chrome)
-function pageMain(initial, sidebar, account, hydrate, newMarkup, rendered) {
+function pageMain(initial, sidebar, account, hydrate, newMarkup, rendered, unanswered) {
   const form = document.querySelector("form"), main = document.querySelector("main");
   let box = document.querySelector("#prompt-textarea");
   const send = form.querySelector("[data-testid=send-button]"), stop = form.querySelector("[data-stop]");
@@ -91,6 +92,9 @@ function pageMain(initial, sidebar, account, hydrate, newMarkup, rendered) {
   const running = on => { stop.hidden = !on; if (on) form.append(stop); else stop.remove(); }; running(false);
   const chatId = () => location.pathname.split("/")[2] || null;
   // The page's query cache: filled when the chat loads, NOT when a turn arrives (as the live held tab did).
+  // Like the site (live 30.12): a chat whose last message has no answer shows Stop for a while after each load.
+  const gives_up = () => { running(true); setTimeout(() => running(false), 3000); };
+  if (unanswered && initial?.mapping[initial.current_node]?.message?.author.role === "user") gives_up();
   let cached = initial ? { data: initial, at: Date.now() } : null;
   const client = { getQueryCache: () => ({ getAll: () => cached ? [{ queryKey: ["chatgpt-conversation", cached.data.conversation_id], isActive: () => true, state: { status: "success", fetchStatus: "idle", isInvalidated: false, dataUpdatedAt: cached.at, data: cached.data } }] : [] }) };
   main["__reactFiber$fixture"] = { memoizedProps: { client }, return: null };
@@ -184,11 +188,12 @@ function pageMain(initial, sidebar, account, hydrate, newMarkup, rendered) {
     try { for await (const part of response.body.pipeThrough(new TextDecoderStream())) { body += part; if (named() && !chatId()) history.replaceState({}, "", "/c/" + named()); } } catch {}
     const fixture = body.split("\n").filter(l => l.includes('"type":"fixture"')).map(l => JSON.parse(l.slice(6)))[0];
     const answer = fixture.fixture_answer; if (fixture.fresh) cached = { data: fixture.fresh, at: Date.now() };
+    if (!answer) return gives_up();
     append("assistant", answer.id, answer.text); running(false);
   };
 }
 function render(id) {
-  const args = JSON.stringify([id && chats.has(id) ? conversation(id) : null, inventory(), account, flag("hydrate") ? Number(readFileSync(join(dir, "hydrate"), "utf8")) || 3000 : 0, flag("new-markup"), flag("rendered-prompt")]).replaceAll("<", "\\u003c");
+  const args = JSON.stringify([id && chats.has(id) ? conversation(id) : null, inventory(), account, flag("hydrate") ? Number(readFileSync(join(dir, "hydrate"), "utf8")) || 3000 : 0, flag("new-markup"), flag("rendered-prompt"), flag("drop-output-answer")]).replaceAll("<", "\\u003c");
   return `<!doctype html><html data-theme-account-id="${account}" data-theme-user-id="${user}"><meta charset="utf-8"><title>Fixture</title><main></main>
   <form><div id="prompt-textarea" contenteditable="true" role="textbox" data-composer-markdown style="min-height:20px;white-space:pre-wrap"></div>
   <input id="upload-files" type="file" multiple hidden><button id="composer-submit-button" data-testid="send-button" aria-label="Send message" type="submit">Send</button>
@@ -227,12 +232,19 @@ async function serve(q, s) {
     const answer = { id: randomUUID(), text: reply(text) };
     log("send", { chat: id, message: m.id, answer: answer.id, text: text.slice(0, 600), reply: answer.text.slice(0, 90) });
     chats.get(id).push({ id: m.id, role: "user", text, time: Date.now() / 1000 });
+    s.writeHead(200, { "content-type": "text/event-stream" });
+    const line = d => s.write("data: " + (typeof d === "string" ? d : JSON.stringify(d)) + "\n\n");
+    if (flag("drop-output-answer") && (text.startsWith("[Output of your block]") || text.startsWith("[No answer to the message above."))) {
+      line({ type: "resume_conversation_token", conversation_id: id });
+      line({ type: "input_message", input_message: { id: m.id }, conversation_id: id });
+      line({ type: "fixture", fixture_answer: null, fresh: conversation(id) }); // the page's data have the question
+      line("[DONE]");
+      return s.end();
+    }
     if (flag("lost-reply")) {
       chats.get(id).push({ id: answer.id, role: "assistant", text: answer.text, time: Date.now() / 1000 });
       return q.socket.end(BROKEN);
     }
-    s.writeHead(200, { "content-type": "text/event-stream" });
-    const line = d => s.write("data: " + (typeof d === "string" ? d : JSON.stringify(d)) + "\n\n");
     line({ type: "resume_conversation_token", conversation_id: id });
     line({ type: "input_message", input_message: { id: m.id }, conversation_id: id });
     const message = { id: answer.id, author: { role: "assistant" }, channel: "final", status: "in_progress", end_turn: null, content: { content_type: "text", parts: [""] } };
