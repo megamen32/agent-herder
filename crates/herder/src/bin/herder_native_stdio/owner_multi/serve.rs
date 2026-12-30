@@ -74,11 +74,14 @@ fn list_configs(profiles: &[OpenedOwner]) -> HashMap<String, serde_json::Value> 
         .collect()
 }
 
+use herder::application::scoped_stop::mcp_task_server::node_list_slots::{NODE_READ_SLOTS, NODE_SLOTS};
+
 /// Node-wide limits shared by every owner of one canonical host, so an owner
 /// added later draws from the same semaphores as the owners at start.
 #[derive(Default)]
 pub(super) struct NodeLimits {
     slots: HashMap<String, Arc<tokio::sync::Semaphore>>,
+    read_slots: HashMap<String, Arc<tokio::sync::Semaphore>>,
     list_slots: HashMap<String, Arc<tokio::sync::Semaphore>>,
 }
 
@@ -92,7 +95,12 @@ impl NodeLimits {
         let slots = self
             .slots
             .entry(host.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(8)))
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(NODE_SLOTS)))
+            .clone();
+        let read_slots = self
+            .read_slots
+            .entry(host.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(NODE_READ_SLOTS)))
             .clone();
         let list_slots = self
             .list_slots
@@ -104,6 +112,7 @@ impl NodeLimits {
             })
             .clone();
         binding.server.set_node_slots(slots);
+        binding.server.set_node_read_slots(read_slots);
         binding.server.set_node_list_slots(list_slots);
     }
 }

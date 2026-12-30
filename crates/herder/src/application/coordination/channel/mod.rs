@@ -51,7 +51,6 @@ pub use address::{AddressKind, AddressLine, RoleStatus, TERM_MS, decide_aliases,
 pub use tag::{TAGS, Tag};
 pub use measure::Measure;
 pub use plan::{Gain, Size, chains, gains, plan_hint, unmet, waited_for};
-pub(super) use model::Entry;
 pub(super) use task::next_task;
 pub use task::{Clock, Task, TaskLine, decide_task, task_key};
 pub use trial::Trial;

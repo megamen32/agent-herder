@@ -113,6 +113,8 @@ pub fn routes<S: ServerHandler + 'static>(
     sso: Option<Arc<crate::oauth::OAuthService>>,
 ) -> Router {
     let answering = mcp.clone();
+    #[cfg(unix)]
+    let settings_require_sign_in = sso.is_some();
     let route = get(move |headers: HeaderMap, Query(read): Query<Read>| async move {
         let request = read_call(&read).ok_or_else(|| error(StatusCode::BAD_REQUEST, "progress_call_unknown"))?;
         call(mcp, headers, request).await
@@ -120,6 +122,9 @@ pub fn routes<S: ServerHandler + 'static>(
     .post(move |headers: HeaderMap, Json(answer): Json<Answer>| async move {
         #[cfg(unix)]
         if let Some(settings) = answer.settings {
+            if !settings_require_sign_in {
+                return Err(error(StatusCode::UNAUTHORIZED, "owner_sign_in_required"));
+            }
             if answer.choice.is_some() || answer.say.is_some() {
                 return Err(error(StatusCode::BAD_REQUEST, "progress_answer_unknown"));
             }

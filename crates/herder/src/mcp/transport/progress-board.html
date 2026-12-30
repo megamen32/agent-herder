@@ -51,15 +51,18 @@ const call = async (name, args) => { const r = await ask("tools/call", { name, a
 
 const inspector = createItemInspector(el, $("item-inspector"), call, () => refresh());
 const showSettings = (item, trigger) => inspector.open(item, trigger);
+const bindSettings = (button, item) => {
+  button.type = "button";
+  button.title = "Открыть настройки задачи";
+  button.addEventListener("click", () => showSettings(item, button));
+  return button;
+};
+const settingsFace = (item, title) => home && item.topic && item.id
+  ? bindSettings(el("button", "item-settings-link", title), item)
+  : el("b", "", title);
 const line = (r, right) => {
   const li = el("li"), top = el("div", "top");
-  const title = r.title || r.id || r.name;
-  const face = home && r.topic && r.id && !r.finished ? el("button", "item-settings-link", title) : el("b", "", title);
-  if (face.tagName === "BUTTON") {
-    face.type = "button";
-    face.title = "Открыть настройки задачи";
-    face.addEventListener("click", () => showSettings(r, face));
-  }
+  const face = settingsFace(r, r.title || r.id || r.name);
   top.append(face, el("span", "dim", r.title ? [right, r.id].filter(Boolean).join(" · ") : right));
   li.append(top);
   if (r.what) { const w = el("div", "what two", r.what); w.title = r.what; li.append(w); }
@@ -112,7 +115,7 @@ const decide = r => {
   const key = JSON.stringify([r.topic, r.id, r.title, r.question, r.options]);
   if (forms.has(key)) return forms.get(key);
   const li = el("li");
-  if (r.title) li.append(el("b", "", r.title), el("p", "dim", r.topic + " · ждёт " + r.age), el("p", "ask", r.question));
+  if (r.topic && r.id) li.append(settingsFace(r, r.title || r.id), el("p", "dim", r.topic + " · ждёт " + r.age), el("p", "ask", r.question));
   else li.append(el("p", "ask", r.question), el("p", "dim", about(r)));
   choices(li, r);
   forms.set(key, li);
@@ -121,6 +124,7 @@ const decide = r => {
 const told = r => {
   const key = askKey(r), li = el("li"), top = el("div", "told"), open = changing.has(key);
   if (open && forms.has(key)) return forms.get(key);
+  if (r.topic && r.id) li.append(settingsFace(r, r.title || r.id));
   top.append(el("span", "", r.question), el("b", "", "✓ " + r.answer));
   if (r.known) { const b = el("button", "", open ? "Оставить как есть" : "Изменить"); b.type = "button"; b.addEventListener("click", () => { if (!changing.delete(key)) changing.add(key); forms.delete(key); draw(); }); top.append(b); }
   li.append(top);
@@ -188,11 +192,10 @@ const knot = (n, cls, onOpen = () => {}) => {
   [n.status[0].toUpperCase() + n.status.slice(1) + (n.counts ? ": " + n.counts : ""), n.measure, n.note && "Решение: " + n.note].filter(Boolean).forEach(text => more.append(el("p", "what", text)));
   more.append(sayTo(n)); box.append(more);
   if (home && !n.branch) {
-    face.type = "button";
-    face.title = "Открыть настройки задачи";
-    face.addEventListener("click", () => showSettings(n, face));
+    bindSettings(face, n);
     more.hidden = true;
   } else {
+    if (home) box.append(settingsFace(n, "Настройки задачи"));
     toggles(face, n.key, open => { more.hidden = !open; box.classList.toggle("open", open); onOpen(open); });
   }
   return box;
@@ -204,14 +207,14 @@ const twigs = (key, kids) => {
     const li = el("li"), face = el("button", "leaf"), note = el("p", "what", k.status + (k.note ? ". " + k.note : ""));
     face.append(mark(k.kind), el("span", "", k.title), el("span", ["ask", "stuck"].includes(k.kind) ? "warn" : "sr", k.status));
     if (home && !k.branch) {
-      face.type = "button";
-      face.title = "Открыть настройки задачи";
-      face.addEventListener("click", () => showSettings(k, face));
+      bindSettings(face, k);
     } else {
       toggles(face, k.key, open => { note.hidden = !open; });
     }
     if (home && !k.branch) note.hidden = true;
-    li.append(face, note); if (k.kids.length) li.append(twigs(k.key, k.kids));
+    li.append(face);
+    if (home && k.branch) li.append(settingsFace(k, "Настройки задачи"));
+    li.append(note); if (k.kids.length) li.append(twigs(k.key, k.kids));
     if (i >= SHOWN && kids.length > SHOWN + 1) rest.push(li);
     ul.append(li);
   });
@@ -284,7 +287,7 @@ function draw() {
     }
     return li;
   }, "Агенты доводят эти дела сами, от вас ничего не нужно.");
-  section(box, "Застряло", v.stuck, r => { const li = line({ ...r, finished: true }, r.topic + " · " + r.age); li.append(el("p", "warn", r.why)); if (r.note) li.append(el("p", "what", r.note)); return li; });
+  section(box, "Застряло", v.stuck, r => { const li = line(r, r.topic + " · " + r.age); li.append(el("p", "warn", r.why)); if (r.note) li.append(el("p", "what", r.note)); return li; });
   const waiting = r => { const li = line(r, r.topic); li.append(el("p", "dim", r.why)); return li; };
   folded(box, "В очереди", v.queue, waiting);
   folded(box, "Агенты ведут сами", v.rest, waiting);
@@ -305,7 +308,7 @@ function drawMap(box, v) {
   const lost = new Set(got.waiting ? v.work.filter(r => r.warn).map(r => keyOf(r.topic, r.id)) : []);
   const map = waitMap(waitItems(got.tasks, goingOf(got.merges), lost, Date.now()), project);
   $("head").textContent = map.waiting ? plural(map.waiting, "дело ждёт", "дела ждут", "дел ждут") + " других" : "Никто никого не ждёт";
-  const place = drawWaits(box, map, { el, mark, opened, phone: innerWidth < 760, answer: () => mode(false) });
+  const place = drawWaits(box, map, { el, mark, opened, phone: innerWidth < 760, answer: () => mode(false), settings: home ? showSettings : null });
   const slid = [...$("board").querySelectorAll(".map")].map(x => x.scrollLeft);
   document.querySelector("main").classList.add("wide");
   $("board").replaceChildren(box); place();
@@ -377,7 +380,7 @@ $("showDone").addEventListener("click", async () => {
   }
   rows.sort((a, b) => b.at - a.at);
   const box = el("div");
-  section(box, "Готово сегодня: " + rows.length, rows, r => { const li = line({ ...r, finished: true }, r.topic + " · " + new Date(r.at).toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" })); if (r.pr.startsWith("https://")) li.append(link(r.pr)); return li; });
+  section(box, "Готово сегодня: " + rows.length, rows, r => { const li = line(r, r.topic + " · " + new Date(r.at).toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" })); if (r.pr.startsWith("https://")) li.append(link(r.pr)); return li; });
   $("doneList").replaceChildren(box);
   $("doneSaid").textContent = missed.length ? "Не удалось прочитать: " + missed.join(", ") : rows.length ? "" : "Сегодня пока ничего не закрыто.";
   button.disabled = false; button.textContent = "Обновить готовое за сегодня";

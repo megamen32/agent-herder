@@ -21,7 +21,7 @@ use super::mailbox_session::{canonical, wake_json};
 #[cfg(unix)]
 use super::offers::missing_context;
 #[cfg(unix)]
-use super::worker_models;
+use super::worker_models::{self, WorkerModels};
 #[cfg(unix)]
 use super::{hand_out, hand_out_member, lessons};
 use serde::Deserialize;

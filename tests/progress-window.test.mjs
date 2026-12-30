@@ -247,7 +247,7 @@ test("the web item's settings display allowed models and save the selected model
   const part = readFileSync(new URL("../crates/herder/src/mcp/transport/item-inspector.html", import.meta.url), "utf8");
   const inspector = new Function(part.split("<script>")[1].split("</script>")[0] + ";return createItemInspector")();
   function el(tag, cls, text) {
-    return { tag, cls, textContent: text, children: [], events: {},
+    return { tag, cls, tagName: tag.toUpperCase(), textContent: text, children: [], events: {},
       append(...nodes) { this.children.push(...nodes); },
       replaceChildren(...nodes) { this.children = nodes; },
       setAttribute() {}, focus() {}, scrollIntoView() {},
@@ -262,8 +262,23 @@ test("the web item's settings display allowed models and save the selected model
     observed = { ...observed, ...args.settings };
     return { data: { saved: true, running: observed.running } };
   };
-  await inspector(el, mount, call, () => {}).open(task);
+  const controller = inspector(el, mount, call, () => {});
+  const board = readFileSync(new URL("../crates/herder/src/mcp/transport/progress-board.html", import.meta.url), "utf8");
+  const rows = board.slice(board.indexOf("const showSettings"), board.indexOf("const link"));
+  const plan = board.slice(board.indexOf("const knot"), board.indexOf("const treeOf"));
+  const render = new Function("el", "inspector", `
+    const home = true, mark = () => "", dotsOf = () => ({ did: 0, rest: [] });
+    const sayTo = () => "", toggles = () => {};
+    ${rows}${plan}
+    return { line, knot, twigs };
+  `)(el, controller);
   const all = node => typeof node === "object" ? [node, ...node.children.flatMap(all)] : [];
+  const open = card => all(card).find(n => n.title === "Открыть настройки задачи");
+  const n = { ...task, kind: "open", status: "в очереди", kids: [] };
+  for (const card of [render.knot(n, ""), render.twigs("p", [n]), render.knot({ ...n, branch: true }, " goal")]) {
+    assert.equal(typeof open(card)?.events.click, "function");
+  }
+  await open(render.line({ ...task, finished: true }, "")).events.click();
   const nodes = all(mount);
   assert.match(nodes.map(n => n.textContent).join(" "), /отметку времени/);
   assert.match(nodes.map(n => n.textContent).join(" "), /следующего запуска/);
