@@ -23,6 +23,12 @@ pub fn fresh(found: Vec<Finding>, known: &mut BTreeSet<String>) -> Vec<Finding> 
     found.into_iter().filter(|f| known.insert(format!("{}|{}|{}|{}", f.repo, f.what, f.id, f.public))).collect()
 }
 
+/// What a fork reports: a look-alike that the parent project already has was not leaked by the owner.
+/// A stored secret is always kept.
+pub fn own(found: Vec<Finding>, mut in_parent: impl FnMut(&str) -> bool) -> Vec<Finding> {
+    found.into_iter().filter(|f| f.stored || !in_parent(&f.commit)).collect()
+}
+
 /// The owner is told about anything in a public place and about stored secrets anywhere.
 pub fn worth_telling(f: &Finding) -> bool {
     f.public || f.stored
@@ -57,6 +63,13 @@ pub fn text(found: &[Finding]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fork_drops_only_look_alikes_that_the_parent_has() {
+        let f = |stored, commit: &str| Finding { repo: "me/fork".into(), public: true, what: "k".into(), stored, path: "p".into(), commit: commit.into(), id: "1".into() };
+        let found = vec![f(false, "theirs"), f(false, "mine"), f(true, "theirs")];
+        assert_eq!(own(found, |c| c == "theirs"), [f(false, "mine"), f(true, "theirs")]);
+    }
 
     #[test]
     fn only_a_look_alike_in_a_private_place_is_kept_quiet() {

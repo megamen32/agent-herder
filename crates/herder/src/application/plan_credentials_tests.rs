@@ -5,31 +5,20 @@ fn entry(id: &str, token: Option<&str>) -> Entry {
     Entry {
         id: id.into(),
         token: token.map(str::to_owned),
-        account: None,
+        ..Entry::default()
     }
+}
+
+fn credential(id: &str, token: &str, primary: bool) -> Credential {
+    Credential { backend_id: id.into(), token: token.into(), account: None, primary, label: None, email: None }
 }
 
 #[test]
 fn dedupe_keeps_the_first_source_of_each_token() {
     let rows = dedupe(vec![
-        Credential {
-            backend_id: "key-1".into(),
-            token: "t1".into(),
-            account: None,
-            primary: true,
-        },
-        Credential {
-            backend_id: "key-2".into(),
-            token: "t1".into(),
-            account: None,
-            primary: false,
-        },
-        Credential {
-            backend_id: "key-3".into(),
-            token: "t2".into(),
-            account: None,
-            primary: false,
-        },
+        credential("key-1", "t1", true),
+        credential("key-2", "t1", false),
+        credential("key-3", "t2", false),
     ]);
     assert_eq!(rows.len(), 2);
     assert!(rows[0].primary);
@@ -40,12 +29,7 @@ fn dedupe_keeps_the_first_source_of_each_token() {
 
 #[test]
 fn the_pool_is_capped_and_never_loses_the_primary() {
-    let rows = dedupe((0..MAX_ACCOUNTS + 4).map(|i| Credential {
-        backend_id: format!("key-{i}"),
-        token: format!("t{i}"),
-        account: None,
-        primary: i == 0,
-    }).collect());
+    let rows = dedupe((0..MAX_ACCOUNTS + 4).map(|i| credential(&format!("key-{i}"), &format!("t{i}"), i == 0)).collect());
     assert_eq!(rows.len(), MAX_ACCOUNTS);
     assert!(rows[0].primary);
 }
@@ -95,37 +79,31 @@ fn chatgpt_account_comes_from_the_jwt_claims() {
 fn missing_account_ids_are_filled_from_the_token() {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     let payload = URL_SAFE_NO_PAD
-        .encode(br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acc-9"}}"#);
-    let rows = with_chatgpt_accounts(vec![Credential {
-        backend_id: "key-1".into(),
-        token: format!("h.{payload}.s"),
-        account: None,
-        primary: true,
-    }]);
-    assert_eq!(rows[0].account.as_deref(), Some("acc-9"));
-    let kept = with_chatgpt_accounts(vec![Credential {
-        backend_id: "key-2".into(),
-        token: "t".into(),
-        account: Some("already".into()),
-        primary: false,
-    }]);
+        .encode(br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acc-9"},"https://api.openai.com/profile":{"email":"me@mail.example"}}"#);
+    let rows = with_chatgpt_accounts(vec![credential("key-1", &format!("h.{payload}.s"), true)]);
+    assert_eq!((rows[0].account.as_deref(), rows[0].email.as_deref()), (Some("acc-9"), Some("me@mail.example")));
+    let kept = with_chatgpt_accounts(vec![Credential { account: Some("already".into()), ..credential("key-2", "t", false) }]);
     assert_eq!(kept[0].account.as_deref(), Some("already"));
 }
 
 #[test]
-fn glm_pool_puts_the_herder_key_first_and_dedupes_store_keys() {
-    let rows = collect_glm(
-        Some("own".into()),
-        vec![entry("o1", Some("own")), entry("o2", Some("store-2"))],
-    );
-    assert_eq!(rows.len(), 2);
-    assert!(rows[0].primary);
-    assert_eq!(rows[1].backend_id, backend_id("key", "store-2"));
-    assert!(rows.iter().all(|r| r.account.is_none()));
-    // No herder key: every store account is a non-primary pool member.
-    let rows = collect_glm(None, vec![entry("o1", Some("s1")), entry("o2", Some("s2"))]);
-    assert_eq!(rows.len(), 2);
-    assert!(rows.iter().all(|r| !r.primary));
+fn every_key_of_opencode_is_an_account_under_its_name() {
+    let stored = |label: &str, key: &str, active: bool| Stored { integration: "zai-coding-plan".into(), label: label.into(), key: key.into(), active };
+    let opencode = [stored("max", "k1", true), stored("me@mail.example", "k2", false)];
+    for own in [None, Some("k1".to_owned())] {
+        let rows = collect_keys(own, &opencode, vec![entry("o1", Some("k2")), entry("o2", Some("k3"))]);
+        let seen: Vec<_> = rows.iter().map(|r| (r.token.as_str(), r.primary, r.label.as_deref(), r.email.as_deref())).collect();
+        assert_eq!(seen, [("k1", true, Some("max"), None), ("k2", false, None, Some("me@mail.example")), ("k3", false, None, None)]);
+    }
+    let rows = collect_keys(Some("own".into()), &opencode[..1], vec![]);
+    assert_eq!((rows[0].primary, rows[1].primary, rows[1].label.as_deref()), (true, false, Some("max")));
+    assert!(collect_keys(None, &[], vec![]).is_empty());
+}
+
+#[test]
+fn a_key_the_router_keeps_encrypted_is_no_key() {
+    let row = |api: &str| ("a".to_owned(), None, Some(api.to_owned()));
+    assert_eq!(omni_entries(&[row("enc:v1:abc"), row("plain")]).len(), 1);
 }
 
 #[test]
@@ -135,6 +113,7 @@ fn codex_pool_chains_cli_then_routers_and_skips_empty_entries() {
             id: "cli".into(),
             token: Some("cli-tok".into()),
             account: Some("acc-cli".into()),
+            ..Entry::default()
         }),
         vec![entry("o1", Some("omni-tok")), entry("o2", None)],
         ocx_entries(&json!({

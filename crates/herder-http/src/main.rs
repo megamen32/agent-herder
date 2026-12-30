@@ -85,6 +85,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         herder::process::worker_cli::worker_main();
         return Ok(());
     }
+    if let Some(result) = herder::application::coordination::memory_cli::run(std::env::args_os().skip(1)) {
+        return Ok(result?);
+    }
     // Before the runtime starts its threads.
     herder::process::arenas::limit_arenas();
     let mut ownership = production::Ownership::default();
@@ -129,6 +132,14 @@ async fn run(ownership: &mut production::Ownership) -> Result<(), Box<dyn std::e
     {
         let input = std::io::read_to_string(std::io::stdin().lock())?;
         println!("{}", herder::application::harness_hook::run(&input));
+        return Ok(());
+    }
+    if let [_, flag, days] = raw_args.as_slice()
+        && flag == "--skill-review"
+    {
+        let input = std::io::read_to_string(std::io::stdin().lock())?;
+        let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+        println!("{}", herder::adapters::skill_review::run(&input, days, Path::new(&home))?);
         return Ok(());
     }
     let arg_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
