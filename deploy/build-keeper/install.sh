@@ -41,7 +41,7 @@ owned() {
   resolved=$(readlink -f "$1" 2>/dev/null || true)
   case "$resolved" in
     "$root"/*/build_lease.py|"$here"/build_lease.py) return 0;;
-    */deploy/build-keeper/build_lease.py) return 0;;
+    */deploy/build-keeper/build_lease.py|*/agents-projects/build-keeper/build_lease.py) return 0;;
     *) return 1;;
   esac
 }

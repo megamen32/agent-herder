@@ -98,7 +98,7 @@ impl ProcessResourceApplication {
             .collect();
         let mut resources = lease_queue::overview(known, live);
         match super::build_lease::read(&super::build_lease::book_path(), Path::new("/proc")) {
-            Ok(builds) => resources.extend(builds),
+            Ok(builds) => super::build_lease::merge_resources(&mut resources, builds),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => warnings.push(format!("build book: unreadable, {error}")),
         }

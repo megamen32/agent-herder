@@ -63,12 +63,24 @@ fn build_row(entry: &Value, status: &str, pid: u64) -> Value {
     row
 }
 
+pub(super) fn merge_resources(resources: &mut Vec<Value>, builds: Vec<Value>) {
+    for build in builds {
+        if let Some(existing) = resources.iter_mut().find(|row| row["resource_ref"] == build["resource_ref"]) {
+            for field in ["what", "status", "since", "holder", "waiting", "memory", "cores"] {
+                if !build[field].is_null() { existing[field] = build[field].clone(); }
+            }
+        } else {
+            resources.push(build);
+        }
+    }
+}
+
 fn process_is_live(proc_root: &Path, pid: u64, born: Option<&str>) -> bool {
     let stat = proc_root.join(pid.to_string()).join("stat");
     let Ok(stat) = fs::read_to_string(stat) else {
         return false;
     };
-    let Some(tail) = stat.rsplit(')').nth(1) else {
+    let Some(tail) = stat.rsplit(')').next() else {
         return false;
     };
     if tail.split_whitespace().next() == Some("Z") {
@@ -106,6 +118,26 @@ mod tests {
         let rows = rows(&book, |pid, _| pid == 11);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["what"], "live");
+    }
+
+    #[test]
+    fn matching_resource_ref_is_joined_not_duplicated() {
+        let mut shared = vec![json!({"resource_ref":"build:server-100/1", "what":"lease", "holder":"agent"})];
+        merge_resources(&mut shared, vec![json!({"resource_ref":"build:server-100/1", "what":"cargo", "status":"running", "memory":{"expected_gb":8}})]);
+        assert_eq!(shared.len(), 1);
+        assert_eq!(shared[0]["what"], "cargo");
+        assert_eq!(shared[0]["memory"]["expected_gb"], 8);
+    }
+
+    #[test]
+    fn real_proc_stat_line_with_born_is_visible() {
+        let directory = tempfile::tempdir().unwrap();
+        let proc = directory.path().join("123");
+        fs::create_dir_all(&proc).unwrap();
+        // /proc/PID/stat: command may itself contain closing parentheses; field 22 is starttime.
+        fs::write(proc.join("stat"), "123 (build (runner)) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 98765 23\n").unwrap();
+        assert!(process_is_live(directory.path(), 123, Some("98765")));
+        assert!(!process_is_live(directory.path(), 123, Some("98764")));
     }
 
     #[test]

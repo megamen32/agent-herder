@@ -6,25 +6,7 @@ pub enum ItemState {
     Blocked,
     Failed,
     Active,
-    /// The item goes on, but nobody waits for this chat any more: a repair starts a new one.
-    Over,
     NotHandedOut,
-}
-
-/// What the item of a chat means for the chat itself. `over`: its ask has an answer or an
-/// error, or its run has ended. A blocked item may hold a question about this very chat.
-pub fn chat_state(item: Option<ItemState>, over: bool) -> ItemState {
-    match (item, over) {
-        (None, true) => ItemState::NotHandedOut,
-        (None, false) => ItemState::AwaitingAnswer,
-        (Some(ItemState::Active | ItemState::Failed), true) => ItemState::Over,
-        (Some(state), _) => state,
-    }
-}
-
-/// A chat that ended with an error rests as well as one that ended well.
-pub fn at_rest(status: &Value) -> bool {
-    matches!(status.as_str(), Some("idle" | "completed" | "failed" | "interrupted" | "aborted" | "stopped"))
 }
 
 /// A chat opened for one answer has nothing to wait for.
@@ -47,7 +29,7 @@ pub fn should_archive(
     after_minutes > 0
         && !busy
         && !owner_wrote_after_answer
-        && matches!(state, ItemState::Done | ItemState::Cancelled | ItemState::Over | ItemState::NotHandedOut)
+        && matches!(state, ItemState::Done | ItemState::Cancelled | ItemState::NotHandedOut)
         && now_ms.saturating_sub(last_movement_ms) >= wait_minutes(state, after_minutes).saturating_mul(60_000)
 }
 
@@ -71,8 +53,6 @@ mod tests {
             (ItemState::Blocked, 100_000, false, false, after, false),
             (ItemState::Failed, 100_000, false, false, after, false),
             (ItemState::Active, 100_000, false, false, after, false),
-            (ItemState::Over, 100_000, false, false, after, true),
-            (ItemState::Over, 3_400_000, false, false, after, false),
             (ItemState::Done, 3_650_001, false, false, after, false),
             (ItemState::Done, 100_000, true, false, after, false),
             (ItemState::Done, 100_000, false, true, after, false),
@@ -84,32 +64,6 @@ mod tests {
                 "{state:?}, {movement}, busy={busy}, owner={owner}, minutes={minutes}"
             );
         }
-    }
-
-    #[test]
-    fn a_chat_nobody_waits_for_is_over_while_its_item_goes_on() {
-        use ItemState::*;
-        for (item, over, expected) in [
-            (Some(Active), true, Over),
-            (Some(Active), false, Active),
-            (Some(Failed), true, Over),
-            (Some(Failed), false, Failed),
-            (Some(Blocked), true, Blocked),
-            (Some(Done), false, Done),
-            (None, true, NotHandedOut),
-            (None, false, AwaitingAnswer),
-        ] {
-            assert_eq!(chat_state(item, over), expected, "{item:?} {over}");
-        }
-    }
-
-    /// Server-100, 29.12: chats whose turn failed (401 of an account) stayed for days.
-    #[test]
-    fn a_failed_chat_rests_and_a_working_or_unknown_one_does_not() {
-        for (status, expected) in [("idle", true), ("failed", true), ("completed", true), ("running", false), ("busy", false), ("unknown", false)] {
-            assert_eq!(at_rest(&serde_json::json!(status)), expected, "{status}");
-        }
-        assert!(!at_rest(&Value::Null));
     }
 
     #[test]
