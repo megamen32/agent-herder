@@ -45,7 +45,7 @@ shared-rollout "$state" 120 folder /opt/app/current /opt/app/releases/new app.se
   Deployment UID, container name and current image. This is not a Helm,
   Ingress, CRD, StatefulSet or systemd-to-k3s migration transaction.
 - **Folder**: sibling immutable release directories, a `current` symlink, and
-  an existing user unit that starts from it. The watcher swaps the symlink
+  an installed user unit that starts from it. The watcher swaps the symlink
   by rename and restarts only that unit. During recovery it resets the unit's
   start-rate limit before restart. Keep both folders usable and keep
   unit configuration and data compatible. Do not use the watcher unit as the
@@ -70,6 +70,6 @@ folder_drill -- --ignored --nocapture`. The Compose drill ships a broken
 HTTP release on a random loopback port, kills the calling session and checks
 the prior response, image ID and receipt. It also reproduces an interrupted
 recreate with two containers; recovery restores one container with the old
-image and verifies HTTP. The folder drill uses a transient unit to exhaust
+image and verifies HTTP. The folder drill uses a runtime-linked unit to exhaust
 the start-rate limit and checks that the old release becomes active again.
 The drills never read project secrets or target a live deploy.

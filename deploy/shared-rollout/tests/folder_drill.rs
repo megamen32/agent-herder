@@ -1,4 +1,4 @@
-//! Real StartLimit regression in a uniquely named transient user unit.
+//! Real StartLimit regression in a uniquely named runtime-linked user unit.
 use std::fs;
 use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
@@ -19,6 +19,11 @@ impl Drop for Fixture {
                 .stderr(Stdio::null())
                 .status();
         }
+        let _ = Command::new("systemctl")
+            .args(["--user", "disable", "--runtime", &self.unit])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -53,25 +58,45 @@ fn folder_rollback_restores_service_after_start_limit() {
         fs::write(&start, script).unwrap();
         fs::set_permissions(start, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let started = Command::new("systemd-run")
-        .args([
-            "--user",
-            "--quiet",
-            "--service-type=exec",
-            "--property=Restart=on-failure",
-            "--property=RestartSec=100ms",
-            "--property=StartLimitIntervalSec=5min",
-            "--property=StartLimitBurst=2",
-            "--unit",
-            &fixture.unit,
-        ])
-        .arg(current.join("start"))
-        .arg(&crashed)
+    // A transient unit without references can be garbage-collected when
+    // reset-failed makes it inactive. Link an actual unit file at runtime,
+    // just as an installed folder-backed unit has a persistent definition.
+    let definition = fixture.root.join(&fixture.unit);
+    fs::write(
+        &definition,
+        format!(
+            r#"[Unit]
+StartLimitIntervalSec=5min
+StartLimitBurst=2
+
+[Service]
+Type=exec
+Restart=on-failure
+RestartSec=100ms
+ExecStart="{}" "{}"
+"#,
+            current.join("start").display(),
+            crashed.display(),
+        ),
+    )
+    .unwrap();
+    let linked = Command::new("systemctl")
+        .args(["--user", "link", "--runtime"])
+        .arg(&definition)
+        .output()
+        .unwrap();
+    assert!(
+        linked.status.success(),
+        "link fixture unit: {}",
+        String::from_utf8_lossy(&linked.stderr)
+    );
+    let started = Command::new("systemctl")
+        .args(["--user", "start", &fixture.unit])
         .output()
         .unwrap();
     assert!(
         started.status.success(),
-        "transient fixture: {}",
+        "start fixture unit: {}",
         String::from_utf8_lossy(&started.stderr)
     );
 
