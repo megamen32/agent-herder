@@ -7,7 +7,9 @@ that hangs is stopped by the wrapper at its limit (short here: AGENT_HERDER_TEXT
 comes back with exit 124.
 The host is a local shell of the stand (AGENT_HERDER_TEXT_RUN_LOCAL_SHELL); GPT Admin is not called.
 """
+import json
 import sys
+from contextlib import ExitStack
 
 from ahap_opencode_stand import RpcProcess
 from bezbrowser_smoke import mutate
@@ -44,7 +46,70 @@ def finished(world, folder, before):
             and sends[1]["answer"] in lines(world.dir / "block-answers"))
 
 
+def checks_scene(bins, root):
+    """Only the check reader works while the chat is busy, even across a restart."""
+    root.mkdir(mode=0o700)
+    with ExitStack() as stack:
+        world = World(root)
+        stack.callback(world.close)
+        home = root / "home"
+        home.mkdir(mode=0o700)
+        fake = root / "gh"
+        fake.write_text(
+            '#!/bin/sh\n'
+            'test "$1 $2 $3" = "pr view https://github.com/fixture/repo/pull/1931" || exit 2\n'
+            'echo read >> "$(dirname "$0")/gh-reads"\n'
+            'cat "$(dirname "$0")/gh-result.json"\n'
+        )
+        fake.chmod(0o700)
+        state = root / "gh-result.json"
+        url = "https://github.com/fixture/repo/actions/runs/50/job/100"
+        def report(status, conclusion):
+            pending = state.with_suffix(".tmp")
+            pending.write_text(json.dumps({"state": "OPEN", "headRefOid": "abcd", "statusCheckRollup": [
+                {"name": "build", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"name": "smoke", "status": status, "conclusion": conclusion, "detailsUrl": url},
+            ]}))
+            pending.replace(state)
+
+        report("IN_PROGRESS", "")
+        env = base_env(home)
+        env.update(PATH=f"{root}:{env['PATH']}", AGENT_HERDER_TEXT_RUN_GAP_S="1",
+                   AGENT_HERDER_TEXT_RUN_LOCAL_SHELL="/bin/false")
+        profile = owner_profiles(bins, home, world, bridge_config(root, world), env)["chatgpt"]
+        rpc = RpcProcess(bins["herder_native_stdio"], profile, env)
+        stack.callback(rpc.close)
+        rpc.preflight()
+        session = ask(rpc, "checks", root, "Дождись проверок PR.")
+        check(wait_for(lambda: lines(root / "gh-reads"), 30),
+              f"WAIT is read by herder, not answered with a reminder: {world.rows('send')}")
+        book = next((home / ".local/state/agent-herder/text-runs").glob("chatgpt-*.json"))
+        saved = list(json.loads(book.read_text())["checks"].values())
+        exact([wait["url"] for wait in saved], ["https://github.com/fixture/repo/pull/1931"],
+              "a pending wait was saved before querying GitHub")
+        exact(status(rpc, session), "running", "pending checks keep the chat busy")
+        exact(len(world.rows("send")), 1, "pending checks send no message")
+        check("WAIT: checks megamen32/agent-herder#1931" in texts(rpc, session)[0],
+              "the instruction explains the plain wait line")
+        rpc.close()
+
+        report("COMPLETED", "FAILURE")
+        again = RpcProcess(bins["herder_native_stdio"], profile, env)
+        stack.callback(again.close)
+        again.preflight()
+        check(wait_for(lambda: len(world.rows("send")) > 1, 100),
+              "the restarted runner returns the check result without reading the chat on request")
+        exact(wait_for(lambda: status(again, session) == "idle", 30), True, "DONE ends the chat")
+        exact(len(world.rows("send")), 2, "one output after the restart")
+        output = world.rows("send")[1]["text"]
+        check(output.startswith("[Output of your block]\nGitHub checks for ")
+              and f"smoke: FAILURE {url}" in output and "build:" not in output,
+              f"only red checks are returned, with conclusion and link: {output}")
+        exact(world.rows("unexpected"), [], "the stand receives no unexpected requests")
+
+
 def run(stack, bins, root):
+    checks_scene(bins, root / "checks")
     world = World(root)
     stack.callback(world.close)
     home = root / "home"
@@ -118,7 +183,7 @@ def run(stack, bins, root):
     world.flag("seven-rounds", on=False)
     old_page(world, third, root / "again")
     hanging_block(world, third, root / "hang")
-    return {"turns": 7}
+    return {"turns": 8, "wait_for_checks": "passed"}
 
 
 def old_page(world, rpc, folder):

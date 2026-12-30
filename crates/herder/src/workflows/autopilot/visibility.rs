@@ -154,6 +154,7 @@ pub fn phase_warning(chat: &str, record: &ChatRecord, now_s: u64, ask_open: bool
         Phase::Reviewing { .. } => Some(format!(
             "chat {chat}: reviewing the result, no ask open, {idle} min since last progress; {tail}"
         )),
+        Phase::Waiting if super::text_runs::waiting_on_checks(record, now_s) => None,
         Phase::Waiting if idle_s >= WAITING_NOTICE_S => Some(format!(
             "chat {chat}: waiting for the assistant's reply, {idle} min since last progress; {tail}"
         )),

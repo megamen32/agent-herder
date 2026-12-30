@@ -18,6 +18,9 @@ use crate::application::text_commands::{
 };
 use std::path::{Path, PathBuf};
 
+#[path = "text_check_wait.rs"]
+mod check_wait;
+
 /// How often a chat whose model still writes is looked at.
 const LOOK: Duration = Duration::from_secs(2);
 /// How long after a send whose outcome is unknown the chat is read before the result may go again.
@@ -45,6 +48,7 @@ pub(in crate::adapters::browser) struct TextRun {
     next_look: Instant,
     job: Option<(String, tokio::task::JoinHandle<Result<Reply, String>>)>,
     failures: u32,
+    check_job: Option<check_wait::Read>,
     /// The last message the turn waits on, since when (or since the last reload of its tab), and how many reloads.
     waiting: Option<(String, Instant, u32)>,
 }
@@ -136,7 +140,7 @@ fn kept(config: &Config) -> std::collections::BTreeMap<String, (String, u64)> {
 pub(super) fn restore(config: &Config) -> std::collections::HashMap<String, TextRun> {
     let next_look = Instant::now();
     kept(config).into_iter().map(|(remote, (session, read_s))| {
-        (remote, TextRun { session, read_s, next_look, job: None, failures: 0, waiting: None })
+        (remote, TextRun { session, read_s, next_look, job: None, failures: 0, waiting: None, check_job: None })
     }).collect()
 }
 
@@ -156,7 +160,7 @@ impl Sessions {
     fn keep_text_run(&mut self, config: &Config, remote: &str, session: &str, delay: Duration) {
         let read_s = now_s();
         let run = self.text_runs.entry(remote.to_owned()).or_insert_with(|| TextRun {
-            session: session.to_owned(), read_s, next_look: Instant::now() + delay, job: None, failures: 0, waiting: None,
+            session: session.to_owned(), read_s, next_look: Instant::now() + delay, job: None, failures: 0, waiting: None, check_job: None,
         });
         run.read_s = read_s;
         let path = ledger_path(config);
@@ -173,6 +177,7 @@ impl Sessions {
         let mut ledger = text_run::load(&path);
         ledger.working.remove(remote);
         ledger.asks.remove(remote);
+        ledger.checks.remove(remote);
         ledger.sent.remove(remote);
         save_working(&path, &ledger);
     }
@@ -233,6 +238,7 @@ impl Sessions {
         let mut ledger = text_run::load(&path);
         let replaces = ledger.asks.get(remote).map(|ask| ask.id.clone());
         let message = message.filter(|id| !id.trim().is_empty()).map(str::to_owned);
+        if ask && (message.is_none() || message != replaces) { ledger.checks.remove(remote); }
         ledger.sent.insert(remote.to_owned(), Awaited { message, replaces, at_s: now_s(), reloads: 0 });
         save_working(&path, &ledger);
         if running {
@@ -294,8 +300,9 @@ impl Sessions {
     }
 
     async fn step_text_run(&mut self, config: &Config, settings: &Settings, path: &Path, remote: &str) -> Result<(), RpcError> {
+        if self.poll_check_wait(path, remote).await { return Ok(()); }
         let Some(run) = self.text_runs.get_mut(remote) else { return Ok(()) };
-        if Ledger::expired(run.read_s, now_s()) {
+        if Ledger::expired(run.read_s, now_s()) && !text_run::load(path).checks.contains_key(remote) {
             self.forget_text_run(config, remote, "no useful read for a day");
             return Ok(());
         }
@@ -366,6 +373,9 @@ impl Sessions {
         let messages = messages(rows);
         let mut ledger = text_run::load(path).trimmed(now_s());
         let next = turn::next(&messages, ledger.asks.get(remote));
+        if matches!(next, Next::Run { .. } | Next::Remind) && ledger.checks.remove(remote).is_some() {
+            save_working(path, &ledger);
+        }
         match next {
             Next::Run { key, script, target } => match book::action(ledger.blocks.get(key)) {
                 action @ (Action::Start | Action::Read { .. }) => {
@@ -394,6 +404,7 @@ impl Sessions {
                 }
                 Action::Nothing => self.look_later(remote, LOOK),
             },
+            Next::Checks { key, url } => self.watch_checks(config, settings, path, ledger, remote, session, key, url).await,
             Next::Remind => {
                 let answer = messages.last().map_or_else(String::new, |m| m.id.to_owned());
                 if ledger.reminded.contains(&answer) {
@@ -489,7 +500,7 @@ impl Sessions {
         if outcome == Sent::Delivered {
             ledger.sent_s.push(now);
             ledger.stopped = None;
-            if reminder.is_none() {
+            if output::is_block_output(message) {
                 if let Some(ask) = ledger.asks.get_mut(remote) {
                     ask.rounds += 1;
                 }
