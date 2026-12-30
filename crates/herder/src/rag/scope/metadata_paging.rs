@@ -194,6 +194,10 @@ fn read_candidates(
     Ok((rows, more))
 }
 
+// Exact key metadata lookup reuses the pinned scope and proofs.
+#[path = "metadata_exact.rs"]
+pub(super) mod exact;
+
 #[cfg(test)]
 #[path = "metadata_paging_tests.rs"]
 mod tests;

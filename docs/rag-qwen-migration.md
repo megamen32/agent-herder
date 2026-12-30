@@ -77,6 +77,14 @@ page-budget exhaustion, candidate-budget exhaustion and unavailable/missing
 continuation. Candidate counts are not visible or indexed-session counts;
 a snapshot tail is not complete corpus coverage.
 
+The same private pager also supports exact metadata lookup by the immutable
+native-session ID key. It uses indexed equality rather than another candidate
+page, reuses the already-loaded membership proofs and workspace exclusions,
+and checks the reverse immutable binding before returning the declared
+project. Missing/unproved keys are not matches; ambiguous or malformed
+identity refuses. This result is metadata only and has no corpus revision
+witness; it is not a SourcePermit or a replacement for fresh Writer::resolve.
+
 This component does not change background indexing, lexical/search scope or
 source permits. Beyond-page metadata must not become searchable until the
 existing exact registration/address and revision checks can be preserved on
