@@ -203,6 +203,11 @@ fn an_account_refused_now_keeps_its_bars_but_gets_no_work() {
     assert_eq!(unavailable_reason(&account(&beside)), Some("auth"));
 }
 
+fn weekly_tokens_for_display(sub: &Value, rates: &Value, now: i64) -> Option<Value> {
+    let (used, _) = weekly_bar(sub["windows"].as_array()?, now)?;
+    weekly_tokens(sub, rates, now, used)
+}
+
 fn measured_rate(model: &str, rate: f64) -> Value {
     json!({"model":model,"level":"good","estimated":false,"tokensPerPercent":rate})
 }
@@ -245,18 +250,18 @@ fn token_estimate_omits_missing_expired_thin_and_overflow_but_keeps_real_zero() 
     let account = |used: Value, reset: Value| json!({"accountId":"fixture:one","known":true,
         "windows":[{"periodSeconds":18000,"usedPercent":1,"resetAt":NOW+1},
                    {"periodSeconds":604800,"usedPercent":used,"resetAt":reset}]});
-    assert_eq!(weekly_tokens(&account(json!(0),json!(NOW+DAY)), &rates, NOW).unwrap(),
+    assert_eq!(weekly_tokens_for_display(&account(json!(0),json!(NOW+DAY)), &rates, NOW).unwrap(),
         json!([{"model":"valid-1","tokens":100000.},{"model":"rough-2","tokens":10000.}]));
-    assert_eq!(weekly_tokens(&account(json!(100),json!(NOW+DAY)), &rates, NOW).unwrap(),
+    assert_eq!(weekly_tokens_for_display(&account(json!(100),json!(NOW+DAY)), &rates, NOW).unwrap(),
         json!([{"model":"valid-1","tokens":0.},{"model":"rough-2","tokens":0.},
                {"model":"overflows","tokens":0.}]));
     for sub in [account(json!(0),json!(NOW)), account(json!(0),Value::Null),
                 account(Value::Null,json!(NOW+DAY)), account(json!(-1),json!(NOW+DAY)),
                 json!({"accountId":"fixture:one","known":true,"windows":[{"periodSeconds":18000,"usedPercent":1,"resetAt":NOW+1}]}),
                 json!({"accountId":"fixture:two","known":true,"windows":[{"periodSeconds":604800,"usedPercent":1,"resetAt":NOW+1}]})] {
-        assert!(weekly_tokens(&sub, &rates, NOW).is_none());
+        assert!(weekly_tokens_for_display(&sub, &rates, NOW).is_none());
     }
-    assert!(weekly_tokens(&account(json!(0),json!(NOW+DAY)),
+    assert!(weekly_tokens_for_display(&account(json!(0),json!(NOW+DAY)),
         &json!([rates[0].clone(),rates[0].clone()]), NOW).is_none());
     assert_eq!(round_two_significant(0.012345), Some(0.012));
     assert_eq!(round_two_significant(999.), Some(1000.));
@@ -310,4 +315,39 @@ fn raw_invalid_week_does_not_invent_an_estimate_from_clamped_bars() {
         {"window":"weekly","used_percent":100,"reset_at":NOW+DAY},
     ]}]);
     assert_eq!(read_weekly(&valid, NOW)[0]["usedPercent"], 100.);
+}
+
+
+#[test]
+fn raw_weekly_exhaustion_and_underflow_are_distinct_from_display_rounding() {
+    let source = |used: f64| json!([{"provider":"claude","windows":[
+        {"window":"weekly","used_percent":used,"reset_at":NOW+DAY},
+    ]}]);
+    let near = source(99.96);
+    let reading = read_weekly(&near, NOW);
+    assert_eq!(reading[0]["usedPercent"], 100.);
+    assert_eq!(reading[0]["rawUsedPercent"], 99.96);
+    let bars = windows(&near[0], NOW);
+    assert_eq!(same_read_week(&reading, "claude", "claude", &near[0], &bars, NOW), Some(99.96));
+
+    let account = json!({"accountId":"fixture:one","known":true,"windows":bars});
+    let rates = json!([{"accountId":"fixture:one","models":[
+        measured_rate("normal",1000.), measured_rate("underflow",f64::from_bits(1)),
+    ]}]);
+    assert_eq!(weekly_tokens(&account, &rates, NOW, 99.96),
+        Some(json!([{"model":"normal","tokens":40.}])));
+    assert_eq!(weekly_tokens(&account, &rates, NOW, 100.),
+        Some(json!([{"model":"normal","tokens":0.},{"model":"underflow","tokens":0.}])));
+    assert!(same_read_week(&reading, "claude", "claude", &source(100.)[0],
+        &windows(&source(100.)[0], NOW), NOW).is_none());
+    let mut old_witness=reading.clone();
+    old_witness[0].as_object_mut().unwrap().remove("rawUsedPercent");
+    assert!(same_read_week(&old_witness, "claude", "claude", &near[0], account["windows"].as_array().unwrap(), NOW).is_none());
+    let mut exhausted=near.clone();
+    exhausted[0]["windows"][0]["limit_reached"]=json!(true);
+    assert_eq!(read_weekly(&exhausted, NOW)[0]["rawUsedPercent"], 100.);
+    let mut duplicate=near.clone();
+    duplicate[0]["windows"].as_array_mut().unwrap().push(
+        json!({"window":"weekly","used_percent":40.,"reset_at":NOW+DAY}));
+    assert_eq!(read_weekly(&duplicate, NOW), json!([]));
 }

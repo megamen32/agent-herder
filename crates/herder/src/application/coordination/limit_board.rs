@@ -192,17 +192,25 @@ fn weekly_bar(bars: &[Value], now: i64) -> Option<(f64, i64)> {
     (used.is_finite() && (0.0..=100.0).contains(&used) && reset > now).then_some((used, reset))
 }
 
-// The existing display clamps malformed percentages. Such a bar may stay
-// visible, but it does not supply a measured token estimate.
-fn raw_week_valid(row: &Value, now: i64) -> bool {
+// The display deliberately clamps and rounds percentages and selects a
+// tightest window by kind. For a token estimate require one unambiguous,
+// currently open raw weekly reading; model-specific duplicate windows do
+// not establish a single account-wide remaining percentage.
+fn raw_week(row: &Value, now: i64) -> Option<(f64, i64)> {
     let mut weekly = raw_windows(row).into_iter().flatten().filter(|window| {
         kind(window).as_deref() == Some("weekly")
             || window_length(window) == Some(crate::domain::limit_period::WEEK_SECONDS)
-    }).peekable();
-    weekly.peek().is_some() && weekly.all(|window| {
-        window["used_percent"].as_f64().is_some_and(|p| p.is_finite() && (0.0..=100.0).contains(&p))
-            && window["reset_at"].as_i64().is_some_and(|reset| reset > now)
-    })
+    });
+    let window = weekly.next()?;
+    if weekly.next().is_some() {
+        return None;
+    }
+    let used = window["used_percent"].as_f64()?;
+    let reset = window["reset_at"].as_i64()?;
+    if !used.is_finite() || !(0.0..=100.0).contains(&used) || reset <= now {
+        return None;
+    }
+    Some((if window["limit_reached"] == true { 100. } else { used }, reset))
 }
 
 /// Private snapshot provenance, taken from this read before last-known bars
@@ -217,26 +225,32 @@ pub fn read_weekly(plans: &Value, now: i64) -> Value {
         for row in plan_rows(plan) {
             let id = row["backend_id"].as_str().unwrap_or(provider);
             if id.is_empty() || row["error_class"].as_str().is_some_and(|s| !s.is_empty())
-                || row["refused"].as_str().is_some_and(|s| !s.is_empty())
-                || !raw_week_valid(row, now) {
+                || row["refused"].as_str().is_some_and(|s| !s.is_empty()) {
                 continue;
             }
-            if let Some((used, reset)) = weekly_bar(&windows(row, now), now) {
-                read.push(json!({"provider":provider,"backendId":id,"usedPercent":used,"resetAt":reset}));
+            if let Some((raw, raw_reset)) = raw_week(row, now)
+                && let Some((used, reset)) = weekly_bar(&windows(row, now), now)
+                && reset == raw_reset
+            {
+                read.push(json!({"provider":provider,"backendId":id,"usedPercent":used,
+                    "rawUsedPercent":raw,"resetAt":reset}));
             }
         }
     }
     json!(read)
 }
 
-fn same_read_week(read: &Value, provider: &str, id: &str, bars: &[Value], now: i64) -> bool {
-    let Some((used, reset)) = weekly_bar(bars, now) else { return false; };
+fn same_read_week(read: &Value, provider: &str, id: &str, source: &Value, bars: &[Value], now: i64) -> Option<f64> {
+    let (used, reset) = weekly_bar(bars, now)?;
+    let (raw, raw_reset) = raw_week(source, now)?;
     let mut matching = read.as_array().into_iter().flatten()
         .filter(|row| row["provider"] == provider && row["backendId"] == id);
-    let Some(row) = matching.next() else { return false; };
-    matching.next().is_none()
+    let row = matching.next()?;
+    (matching.next().is_none()
+        && raw_reset == reset
         && row["usedPercent"].as_f64() == Some(used)
-        && row["resetAt"].as_i64() == Some(reset)
+        && row["rawUsedPercent"].as_f64() == Some(raw)
+        && row["resetAt"].as_i64() == Some(reset)).then_some(raw)
 }
 
 fn round_two_significant(value: f64) -> Option<f64> {
@@ -253,12 +267,17 @@ fn round_two_significant(value: f64) -> Option<f64> {
 
 /// The measured weekly estimate for one already identified subscription.
 /// Never infer a missing rate, join by display name, or merge model versions.
-fn weekly_tokens(sub: &Value, rates: &Value, now: i64) -> Option<Value> {
+fn weekly_tokens(sub: &Value, rates: &Value, now: i64, raw_used: f64) -> Option<Value> {
     if sub["known"] != true {
         return None;
     }
     let account = sub["accountId"].as_str().filter(|id| !id.is_empty())?;
-    let (used, _) = weekly_bar(sub["windows"].as_array()?, now)?;
+    let (shown, reset) = weekly_bar(sub["windows"].as_array()?, now)?;
+    if !raw_used.is_finite() || !(0.0..=100.0).contains(&raw_used)
+        || mark(raw_used, Some(reset), Some(crate::domain::limit_period::WEEK_SECONDS), now)["usedPercent"].as_f64() != Some(shown) {
+        return None;
+    }
+    let remaining = 100. - raw_used;
     let mut matching = rates.as_array()?.iter().filter(|row| row["accountId"] == account);
     let rate = matching.next()?;
     if matching.next().is_some() {
@@ -277,7 +296,13 @@ fn weekly_tokens(sub: &Value, rates: &Value, now: i64) -> Option<Value> {
             return None;
         }
         let rate = model["tokensPerPercent"].as_f64().filter(|rate| rate.is_finite() && *rate > 0.)?;
-        let tokens = round_two_significant(rate * (100. - used))?;
+        let value = rate * remaining;
+        // A numeric zero means exhausted, not a positive estimate lost
+        // through floating-point underflow.
+        if remaining > 0. && value == 0. {
+            return None;
+        }
+        let tokens = round_two_significant(value)?;
         Some(json!({"model":name,"tokens":tokens}))
     }).collect();
     (!estimates.is_empty()).then(|| json!(estimates))
@@ -359,8 +384,8 @@ fn entries_with_rates(
                 entry["reason"] = json!(reason(row));
             } else if let Some((rates, read)) = estimates {
                 if unavailable_reason(row).is_none()
-                    && same_read_week(read, provider, id, &bars, now)
-                    && let Some(left) = weekly_tokens(&entry, rates, now)
+                    && let Some(raw) = same_read_week(read, provider, id, row, &bars, now)
+                    && let Some(left) = weekly_tokens(&entry, rates, now, raw)
                 {
                     entry["left"] = left;
                 }
