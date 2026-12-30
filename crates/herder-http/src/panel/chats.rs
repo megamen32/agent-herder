@@ -1,12 +1,13 @@
-use super::{Error, Panel};
+use super::{Error, Panel, actions::labels};
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Query, State},
 };
+use herder::application::started_by::{By, chosen};
 use serde_json::{Value, json};
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     time::SystemTime,
 };
 
@@ -102,6 +103,29 @@ fn compare(a: &Value, b: &Value, sort: &str) -> Ordering {
     order.then_with(|| key(a).cmp(&key(b)))
 }
 
+fn label_key(row: &Value) -> String {
+    labels::address_key(field(row, "hostId"), field(row, "harness"), field(row, "id"))
+}
+
+/// Pure: the owner's choice by hand on a row wins over the rule's answer.
+fn with_choices(rows: &mut [Value], choices: &HashMap<String, By>) {
+    for row in rows {
+        if let Some(answer) = choices.get(&label_key(row)).copied().and_then(chosen) {
+            row["startedBy"] = json!(answer);
+        }
+    }
+}
+
+/// «Мои» keeps whatever is not an agent's: an unknown start may be the owner's.
+fn started_mismatch(selected: &str, row: &Value) -> bool {
+    let agent = row["startedBy"]["by"] == "agent";
+    match selected {
+        "mine" => agent,
+        "agents" => !agent,
+        _ => false,
+    }
+}
+
 fn page(rows: &[Value], params: &Params, host: &str, now: i64) -> Value {
     let param = |name: &str| {
         params
@@ -161,6 +185,10 @@ fn page(rows: &[Value], params: &Params, host: &str, now: i64) -> Value {
         _ => "recent",
     };
     let show_all = param("includeFinished") != "0";
+    let started = match param("startedBy") {
+        v @ ("mine" | "agents") => v,
+        _ => "",
+    };
     let search = param("search").trim();
     let needle = search.to_lowercase();
     let pins: BTreeMap<_, _> = params
@@ -183,6 +211,7 @@ fn page(rows: &[Value], params: &Params, host: &str, now: i64) -> Value {
             !selected.is_empty() && !actual.is_empty() && selected != actual
         };
         if mismatch(host_id, field(r, "hostId"))
+            || started_mismatch(started, r)
             || mismatch(cwd, field(r, "cwd"))
             || (!field(r, "cwd").is_empty() && mismatch(selected_project, project(r, &index)))
             || (!show_all && matches!(state, "completed" | "error" | "stopped"))
@@ -237,7 +266,7 @@ fn page(rows: &[Value], params: &Params, host: &str, now: i64) -> Value {
     }
     let next = offset + count;
     json!({"sessions":filtered[offset..next],"total":filtered.len(),"nextCursor":(next<filtered.len()).then(||next.to_string()),
-      "applied":{"hostId":host_id,"cwd":cwd,"project":selected_project,"harness":harness,"search":search,"sort":sort,"scope":scope,"status":status,"showAll":show_all},
+      "applied":{"hostId":host_id,"cwd":cwd,"project":selected_project,"harness":harness,"search":search,"sort":sort,"scope":scope,"status":status,"showAll":show_all,"startedBy":started},
       "options":{"cwds":cwds,"projects":projects,"harnesses":harnesses,"hosts":hosts.into_iter().map(|(id,label)|json!({"hostId":id,"label":label})).collect::<Vec<_>>()},
       "counts":{"working":working,"waiting":waiting,"total":total,"byHarness":by_harness.into_iter().map(|(h,n)|json!({"harness":h,"count":n})).collect::<Vec<_>>()}})
 }
@@ -245,13 +274,22 @@ fn page(rows: &[Value], params: &Params, host: &str, now: i64) -> Value {
 pub(super) async fn list(
     State(panel): State<Panel>,
     Query(params): Query<Params>,
+    dir: Option<Extension<labels::LabelDirectory>>,
 ) -> Result<Json<Value>, Error> {
     let listing = panel.listing().await;
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64;
-    let mut result = page(&listing.rows, &params, &panel.host, now);
+    let mut rows = listing.rows.clone();
+    let keys: Vec<String> = rows.iter().map(label_key).collect();
+    let dir = dir.map(|d| d.0.0.clone()).or_else(labels::default_directory);
+    let choices = match dir {
+        Some(dir) => tokio::task::spawn_blocking(move || labels::choices(&dir, &keys)).await.unwrap_or_default(),
+        None => HashMap::new(),
+    };
+    with_choices(&mut rows, &choices);
+    let mut result = page(&rows, &params, &panel.host, now);
     result["warming"] = json!(listing.warming);
     result["partial"] = json!(!listing.degraded.is_empty());
     result["degraded"] = json!(listing.degraded);
@@ -293,6 +331,26 @@ mod tests {
         }
         r
     }
+    #[test]
+    fn a_choice_by_hand_wins_and_the_filter_splits_mine_from_agents() {
+        let mut rows = vec![
+            json!({"id":"w","hostId":"h","harness":"opencode","status":"idle","startedBy":{"by":"agent","reason":"workflow"}}),
+            json!({"id":"t","hostId":"h","harness":"claude","status":"idle","startedBy":{"by":"owner","reason":"project_thread"}}),
+            json!({"id":"s","hostId":"h","harness":"opencode","status":"idle","startedBy":{"by":"unknown","reason":"unknown"}}),
+        ];
+        let choices = HashMap::from([(label_key(&rows[2]), By::Agent), (label_key(&rows[0]), By::Unknown)]);
+        with_choices(&mut rows, &choices);
+        assert_eq!(rows[2]["startedBy"], json!({"by":"agent","reason":"owner_choice"}));
+        assert_eq!(rows[0]["startedBy"]["reason"], "workflow", "an unknown choice is no choice");
+        let ids = |started: &str| {
+            let params = vec![("startedBy".to_owned(), started.to_owned()), ("scope".to_owned(), "all".to_owned())];
+            page(&rows, &params, "h", 0)["sessions"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_owned()).collect::<BTreeSet<_>>()
+        };
+        assert_eq!(ids("mine"), BTreeSet::from(["t".to_owned()]));
+        assert_eq!(ids("agents"), BTreeSet::from(["w".to_owned(), "s".to_owned()]));
+        assert_eq!(ids("").len(), 3);
+    }
+
     #[test]
     fn activity_order_is_total_when_some_rows_have_no_activity() {
         let rows = [Some(5), None, Some(9), None, Some(1)].map(|at| with_activity(&format!("{at:?}"), at));

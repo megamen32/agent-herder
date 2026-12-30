@@ -42,10 +42,18 @@ pub(in super::super) fn owned_directory(
 }
 
 pub(super) fn read_record(dir: &Path, provider: Provider, id: &str) -> io::Result<Record> {
+    let bytes = read_owned(&dir.join(filename(id)?))?;
+    let record: Record = serde_json::from_slice(&bytes).map_err(|_| invalid_record())?;
+    record.validate(provider, id)?;
+    Ok(record)
+}
+
+/// The bytes of a small private file of this user; a link, a shared or a large file is refused.
+pub(super) fn read_owned(path: &Path) -> io::Result<Vec<u8>> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(dir.join(filename(id)?))?;
+        .open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file()
         || meta.nlink() > 1
@@ -60,14 +68,16 @@ pub(super) fn read_record(dir: &Path, provider: Provider, id: &str) -> io::Resul
     if bytes.len() > MAX_BYTES {
         return Err(invalid_record());
     }
-    let record: Record = serde_json::from_slice(&bytes).map_err(|_| invalid_record())?;
-    record.validate(provider, id)?;
-    Ok(record)
+    Ok(bytes)
 }
 
 pub(super) fn save(dir: &Path, guard: &File, record: &Record) -> io::Result<()> {
-    let path = dir.join(filename(&record.id)?);
     let bytes = serde_json::to_vec(record).map_err(io::Error::other)?;
+    write_atomic(dir, guard, &dir.join(filename(&record.id)?), &bytes)
+}
+
+/// Writes a whole small file through a private temporary one, then syncs it and the directory.
+pub(super) fn write_atomic(dir: &Path, guard: &File, path: &Path, bytes: &[u8]) -> io::Result<()> {
     if bytes.len() > MAX_BYTES {
         return Err(invalid_record());
     }
@@ -78,7 +88,7 @@ pub(super) fn save(dir: &Path, guard: &File, record: &Record) -> io::Result<()> 
         .mode(0o600)
         .open(&temp)?;
     let result = (|| {
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&temp, path)?;
         guard.sync_all()

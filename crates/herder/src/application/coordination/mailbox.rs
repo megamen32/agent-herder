@@ -116,7 +116,7 @@ const MAY_WAIT: &str = "this letter wakes nobody: it comes with the reader's nex
 letter. Only if something the reader uses is broken, tag it important; only if your work stands still without the answer, tag it question";
 
 const MAY_BE_JUDGED: &str = "a free model first looks whether the reader has to see this now; if not, it comes with the reader's next letter or in a \
-few hours. If that is wrong, send it again as important with replyTo set to this letter: that wakes the reader";
+few hours. If that is wrong, send it again as important with replyTo set to this letter: herder will try to wake the reader";
 
 /// How to use the mailbox, for tool results and link pages alike.
 pub fn guide(topic: &str, link: Option<&str>, file: &str) -> String {
@@ -138,6 +138,9 @@ pub fn guide(topic: &str, link: Option<&str>, file: &str) -> String {
     text.push_str(&format!(
         ".\n- Tag every letter: {TAGS}. Only important, question and the answer to your question (replyTo) wake their reader; the rest comes with its next such letter, or in a few hours"
     ));
+    text.push_str(
+        ".\n- Answer: `mailbox_post` with `replyTo` the letter's number, or, after a notice, a line `Answer <topic>#<number>: …` as the last words of your turn (before a tool call they are lost)",
+    );
     text.push_str(
         ".\n- Few letters, each complete: waking a chat is what costs, not the length, so put the whole context into one letter. What can be undone (merge, rollout, restart) you do at once, without asking or announcing it. No agent can forbid another one something or make it wait: only the owner's quoted words or a taken resource (`resource_acquire`) count.\n- Letters wake you while you have work in hand: an open item or goal (`goal_set`) that moved within a day. Close it when you are done; what comes later goes to whoever leads the work",
     );
@@ -217,7 +220,7 @@ fn decode<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, Code> {
     serde_json::from_value(args).map_err(|_| "invalid_arguments")
 }
 
-/// Whom herder will notify about this letter. The others see it only when
+/// Whom herder will try to notify about this letter. The others see it only when
 /// they open the mailbox.
 fn woken_by<'a>(channel: &'a Channel, post: &Post) -> Vec<&'a str> {
     channel
@@ -262,6 +265,7 @@ pub fn post_outcome(
             let may_wait = wakes.iter().any(|id| can_wait(channel, id, &post));
             let mut sent = json!({
                 "wakes": &wakes,
+                "wakesMeaning": "wakes lists members herder will try to wake; delivery is not confirmed.",
                 "post": post_json(&post),
                 "duplicate": false,
             });
@@ -536,6 +540,9 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
                     let channel = store.read(&path).ok();
                     if let Some(channel) = channel.as_ref().filter(|_| joined["role"]["status"] == "taken") {
                         joined["wake"] = wake_json(channel, &args.topic, &me);
+                    }
+                    if let Some(lines) = channel.as_ref().and_then(|channel| super::goal_tree::tell_once(store, &args.topic, &me, channel)) {
+                        joined["tree"] = json!(lines);
                     }
                     let work = channel.and_then(|channel| free_work(&channel, &args.topic, &me, ctx.now_ms, ON_JOIN));
                     if let Some(work) = work {

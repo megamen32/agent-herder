@@ -41,6 +41,10 @@ pub(super) struct GoalSet {
     /// Shared item: the owner's own answer to its question, never your guess.
     /// It becomes the note and wakes whoever asked.
     choice: Option<OwnerChoice>,
+    /// Branch of the plan: the owner's own word to it from the progress board,
+    /// with `me: "owner"` only. The branch then needs a decision at once and its
+    /// lead is told. Agents never pass it: an owner's answer to a question is choice.
+    say: Option<String>,
     /// Shared item to do later, e.g. `2026-12-25T09:00:00+03:00` or a date. At
     /// that time herder asks you first; without an answer within an hour any
     /// agent of the project may take it. Empty string: no time.
@@ -49,6 +53,11 @@ pub(super) struct GoalSet {
     /// then its assignee gets a letter with their results. Name only items
     /// whose result it needs or that touch the same files.
     after: Option<Vec<String>>,
+    /// Shared item put off until a condition in words that no clock can see,
+    /// e.g. `when there are more limits`; give the reason in note. The planner
+    /// of its branch looks at it again on due, or a week after its last
+    /// change. Empty string: no condition.
+    until: Option<String>,
     /// Shared item: S routine, M clear but real work, L hard or unclear.
     /// Join jobs of a few minutes into one item: every worker pays for its start.
     size: Option<GoalSize>,
@@ -56,6 +65,14 @@ pub(super) struct GoalSet {
     /// owner notices the result. upkeep (the default): herder keeps working.
     /// tidy: only the code or its tests and texts look better, e.g. a file split.
     gain: Option<GoalGain>,
+    /// Shared item: id of the item it serves, in this topic; any depth. Empty string: none.
+    parent: Option<String>,
+    /// Shared item: goal (what the owner wants) or direction (a way there).
+    /// Such an item, or one with items under it, is planned, never handed out.
+    level: Option<GoalLevel>,
+    /// Shared item: who answers for the branch for good, a member or a role.
+    lead: Option<String>,
+    measure: Option<GoalMeasure>,
     /// Shared item as an event: true, and you are woken with the news of it;
     /// false ends that. No item yet: pass a clear id, text (what will be true),
     /// and in assignee whoever is doing it; that one is told how to tell you.

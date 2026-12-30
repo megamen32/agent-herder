@@ -1,0 +1,119 @@
+//! The account limit of a project at the outer boundary: a create and a
+//! further turn are refused before the adapter is asked to do anything.
+use super::*;
+use crate::{
+    application::{
+        coordination::channel_store::ChannelStore,
+        target::{CreateRequest, CreateResult, RegistryUnavailable, SessionRefIssuer},
+    },
+    auth::identity::{PrincipalId, VerifiedPrincipal},
+    domain::{
+        adapter::{NativeReceipt, SendMode},
+        address::{InstanceRef, NodeRef, SessionAddress},
+    },
+    store::{slow_disk::owner_store, v4_fixture},
+};
+use std::cell::Cell;
+
+fn address() -> SessionAddress {
+    SessionAddress {
+        instance: InstanceRef { node: NodeRef("node".into()), instance_id: "any-harness".into() },
+        native_session_id: "native".into(),
+    }
+}
+
+struct Native {
+    instance: InstanceRef,
+    folder: Option<String>,
+    calls: Cell<usize>,
+}
+impl BoundedFreshRootCreate for Native {
+    fn instance(&self) -> &InstanceRef {
+        &self.instance
+    }
+    fn create_root_with_options(&self, key: &str, text: &str, _: &CodexCreateOptions) -> Result<SessionAddress, SubmitError> {
+        self.create_root_bounded(key, text)
+    }
+    fn create_root_bounded(&self, _: &str, _: &str) -> Result<SessionAddress, SubmitError> {
+        self.calls.set(self.calls.get() + 1);
+        Ok(address())
+    }
+}
+impl BoundedNativeHandoff for Native {
+    fn session_place(&self, _: &SessionAddress) -> SessionPlace {
+        SessionPlace { folder: self.folder.clone(), model: None }
+    }
+    fn submit_bounded(&self, plan: DispatchPlan, _: &str, _: &RequestKey) -> Result<Admission, SubmitError> {
+        self.calls.set(self.calls.get() + 1);
+        Ok(Admission::from(NativeReceipt { target: plan.target, native_id: "receipt".into() }))
+    }
+}
+impl SessionRefIssuer for Native {
+    fn issue(&self) -> Result<SessionRef, RegistryUnavailable> {
+        Ok(SessionRef("session".into()))
+    }
+}
+impl ScopeGenerationIssuer for Native {
+    fn issue(&self) -> Result<String, ()> {
+        Ok("scope".into())
+    }
+}
+
+#[test]
+fn a_project_refuses_a_foreign_account_at_create_and_at_every_turn() {
+    let (_root, path, gate) = v4_fixture();
+    drop(gate);
+    owner_store(&path);
+    let dir = tempfile::tempdir().unwrap();
+    // A worktree elsewhere belongs to the project of its repository.
+    let tree = dir.path().join("tree");
+    std::fs::create_dir_all(tree.join("src")).unwrap();
+    std::fs::write(tree.join(".git"), "gitdir: /w/films/.git/worktrees/tree\n").unwrap();
+    let inside = tree.join("src").to_string_lossy().into_owned();
+    std::fs::write(dir.path().join("worker-models.json"), serde_json::json!({
+        "accountPlaces": {"gpt/one": ["any-harness"], "gpt/two": ["other"]},
+        "projects": {"films": {"onlyAccounts": ["gpt/two"]}},
+    }).to_string()).unwrap();
+
+    let authority = ScopedAuthority::new(path.clone(), path.with_file_name("gate"), "v5-fixture".into())
+        .unwrap()
+        .with_account_limits(Some(ChannelStore::new(dir.path())));
+    let alice = PrincipalId("alice".into());
+    let identity = ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal { id: alice.clone() }), None);
+    let instance = serde_json::to_string(&address().instance).unwrap();
+    let grant = |resource| Grant { principal: alice.clone(), resource, action: Action::Write };
+    let grants = [
+        grant(PrivateResource::Session(SessionRef("session".into()))),
+        grant(PrivateResource::Resource(format!("instance:{instance}"))),
+    ];
+    let native = |folder: Option<&str>| Native { instance: address().instance, folder: folder.map(str::to_owned), calls: Cell::new(0) };
+    let expected = "account_not_allowed: project films takes only gpt two, this session runs on gpt one";
+
+    let create = |key: &str, folder: &str, control: &Native| {
+        let intent = format!("create-{key}");
+        let task = format!("task-{key}");
+        let request = CreateRequest { intent_id: &intent, task_id: &task, request_key: key, specification: "text", now: "now", retain_until: "later" };
+        let options = CodexCreateOptions { cwd: Some(folder.into()), ..Default::default() };
+        authority.create_bound_root(&identity, &grants, control, control, control, &request.into_payload_request(), &options).unwrap()
+    };
+    let control = native(None);
+    assert!(matches!(create("a", &inside, &control), CreateResult::DefinitelyNotSent { reason } if reason == expected));
+    assert_eq!(control.calls.get(), 0, "nothing reaches the adapter");
+    assert!(matches!(create("b", "/w/free", &control), CreateResult::Created(_)));
+
+    let turn = |key: &str, control: &Native| {
+        let target = address();
+        let plan = || DispatchPlan { target: address(), mode: SendMode::Start, expected_turn: None };
+        let binding = ReceiptBinding { intent_id: key, principal: "alice", target_ref: "session", request_key: key, address: &target };
+        authority.prepare(&identity, &grants, &binding, "scope", &plan(), "message", &format!("turn-{key}"), "now", "later").unwrap().unwrap();
+        assert!(authority.claim(&identity, &grants, &binding, "scope", &plan(), "message", "now").unwrap());
+        let result = authority.handoff(&identity, &grants, &binding, "scope", plan(), "message", "now", control).unwrap();
+        (result, control.calls.get())
+    };
+    let (refused, calls) = turn("t1", &native(Some(&inside)));
+    assert!(matches!(&refused, DurableDispatch::DefinitelyNotSent(Some(reason)) if reason == expected), "{refused:?}");
+    assert_eq!(calls, 0);
+    // Another project and a folder nobody can tell go on.
+    assert_eq!(turn("t2", &native(Some("/w/free"))).1, 1);
+    assert_eq!(turn("t3", &native(None)).1, 1);
+}

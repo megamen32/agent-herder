@@ -187,6 +187,11 @@ impl crate::application::scoped_stop::BoundedNativeHandoff for CodexControl {
         None
     }
 
+    fn session_place(&self, address: &crate::domain::address::SessionAddress) -> crate::application::scoped_stop::SessionPlace {
+        let folder = self.read_snapshot_thread(address).ok().and_then(|thread| thread["cwd"].as_str().map(str::to_owned));
+        crate::application::scoped_stop::SessionPlace { folder, model: None }
+    }
+
     fn codex_turn_settings(&self) -> bool {
         true
     }

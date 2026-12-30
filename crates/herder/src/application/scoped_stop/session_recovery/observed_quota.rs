@@ -117,7 +117,7 @@ mod tests {
     fn missing_grant_cannot_read_projection() {
         use crate::{auth::identity::VerifiedPrincipal, domain::address::NodeRef};
         let authority = ScopedAuthority { db:"/nonexistent/quota-fixture.db".into(), gate:"/nonexistent/quota-fixture.gate".into(),
-            generation:"g".into(), migration_epoch:None, caller_session:None };
+            generation:"g".into(), migration_epoch:None, caller_session:None,account_limits:None };
         let principal = PrincipalId("p".into());
         let identity = ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal { id:principal.clone() }), None);
         let address = SessionAddress { instance: InstanceRef { node:NodeRef("h".into()),instance_id:"i".into() },native_session_id:"n".into() };

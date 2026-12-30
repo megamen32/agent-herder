@@ -170,6 +170,11 @@ fn project(value: &Value, harness: &str, host: &str) -> Snapshot {
 }
 
 impl Source {
+    pub(super) fn cached_title(&self, native:&str)->Option<String>{
+        let state=self.state.try_lock().ok()?;
+        let (_,rows)=state.cache.as_ref()?;
+        rows.iter().find(|row|row["id"]==native)?["title"].as_str().map(str::to_owned)
+    }
     pub fn new(instance: &str, host: &str, harness: &str, server: Arc<ScopedTaskServer>) -> Self {
         Self {
             instance: instance.into(),

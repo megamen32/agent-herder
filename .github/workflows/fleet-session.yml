@@ -221,7 +221,7 @@ jobs:
           AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
         run: cargo test --locked --manifest-path crates/herder-http/Cargo.toml --target-dir target-rust-core --bin herder-http --test ui_api_routes
       - name: Mailbox, second owner, and exact permission reply over HTTP
-        run: umask 077 && cargo test --locked --manifest-path crates/herder-http/Cargo.toml --target-dir target-rust-core --test mailbox_http --test mailbox_events --test mailbox_reports --test mailbox_first --test mailbox_limit --test mailbox_finished --test turn_end --test lease_hold --test panel_secondary --test permission_respond_blackbox
+        run: umask 077 && cargo test --locked --manifest-path crates/herder-http/Cargo.toml --target-dir target-rust-core --test mailbox_http --test mailbox_events --test mailbox_reports --test mailbox_first --test mailbox_limit --test mailbox_finished --test turn_end --test lease_hold --test panel_secondary --test permission_respond_blackbox --test launcher
       - name: CD updater core unit and contract tests
         run: cargo test --locked --manifest-path crates/cd-updater-core/Cargo.toml --target-dir target-rust-core
       - name: workflows-core unit tests
@@ -244,7 +244,7 @@ jobs:
           cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core \
             --test workflow_native_mcp native_mcp_bash_defaults_to_service_user_without_exec_configuration
           cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core \
-            --test launcher_scoped_profile -- owner_exec_cwd trusted_owner_other_ahap_types
+            --test launcher_scoped_profile -- owner_exec_cwd trusted_owner_other_ahap_types wait_next_turn::idle_codex_wait_survives_restart_and_wakes_once_for_next_turn
 
   rust-fast:
     # Fast tier for PRs: debug check + unit tests only for crates the diff touches
@@ -305,7 +305,7 @@ jobs:
             if [ "$c" = herder ] && [ "${{ matrix.part }}" = herder ]; then
               cargo test --locked --manifest-path "$m" --lib --bins --test ahap_opencode_lifecycle --test qoder_ahap --no-fail-fast
               # The watchdog and auto-continue scenarios live in an integration target that no other job runs.
-              cargo test --locked --manifest-path "$m" --test canonical_waits --test claude_worker
+              cargo test --locked --manifest-path "$m" --test canonical_waits --test claude_worker --test fast_agent_worker
               cargo test --locked --manifest-path "$m" --test zcode_owner_first_message running_app_session_overrides_completed_index_and_accepts_one_queue_input
               cargo test --locked --manifest-path "$m" --test process_diagnostics --test workflow_native_exec --test project_release_bridge --test rag_qwen_migration
               cargo build --locked --manifest-path crates/herder-compat/Cargo.toml --bin herder-compat
@@ -321,7 +321,7 @@ jobs:
               cargo test --locked --manifest-path "$m" --test meshd_fleet
               # Runs unprivileged (GitHub runner user): root skips default native exec.
               cargo test --locked --manifest-path "$m" --test workflow_native_mcp native_mcp_bash_defaults_to_service_user_without_exec_configuration -- --exact
-              cargo test --locked --manifest-path "$m" --test launcher_scoped_profile -- owner_exec_cwd trusted_owner_other_ahap_types codex_links::native_codex_owner_ codex_links::native_codex_workspace_handoff_ opencode_archive::a_reopened_item_is_rechecked_after_the_last_history_page
+              cargo test --locked --manifest-path "$m" --test launcher_scoped_profile -- owner_exec_cwd trusted_owner_other_ahap_types codex_links::native_codex_owner_ codex_links::native_codex_workspace_handoff_ opencode_archive::a_reopened_item_is_rechecked_after_the_last_history_page wait_next_turn::idle_codex_wait_survives_restart_and_wakes_once_for_next_turn
               # Parity with the removed TS ZCode runner (zcode_ts_parity).
               cargo test --locked --manifest-path "$m" --test zcode_ts_parity
               cargo test --locked --manifest-path "$m" --test zcode_create_stdio

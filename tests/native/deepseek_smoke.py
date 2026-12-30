@@ -39,6 +39,11 @@ def notice_sink(stack, home, env):
     attempts = []
 
     class Sink(BaseHTTPRequestHandler):
+        # A client that dies mid-POST must not hold the single-threaded server forever:
+        # the fixture once hung past its own receipt on exactly that (and CI run
+        # 52425192685 failed its notice wait on a POST that never completed).
+        timeout = 30
+
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             if self.path != '/v1/human-requests' or self.headers.get('Authorization') != 'Bearer fixture' or body['project'] != 'fixture':
@@ -128,7 +133,7 @@ def run(stack, bins, root):
 
     # Chrome is restarted under a running herder: its tabs are gone, the chat is not.
     world.flag("offline")
-    world.ask({"only": [0]})
+    exact(world.ask({"only": [0]}), True, "every tab but the keeper is closed")
     texts(rpc, session)
     world.flag("offline", on=False)
     exact(wait_for(lambda: texts(rpc, session) == asked, 30), True, "the chat is read after Chrome came back")
@@ -215,7 +220,20 @@ def run(stack, bins, root):
         exact(len(world.rows('send')), sent, 'no send during owner wait')
         world.flag(flag, on=False)
         if flag == 'login':
-            world.ask({'sign_in_elsewhere': True})
+            world.flag('unanswered-extra')
+            for attempt in range(20):
+                probe = world.ask({'open': 'https://chat.deepseek.com/fixture-probe'})
+                world.page(probe, "localStorage.removeItem('__appKit_userInfo')")
+                world.ask({'close': probe})
+                exact(world.ask({'sign_in_elsewhere': True}), True, f'sign-in elsewhere attempt {attempt + 1}')
+                signed_in = world.ask({'open': 'https://chat.deepseek.com/fixture-probe'})
+                exact(
+                    world.page(signed_in, 'localStorage.getItem("__appKit_userInfo")'),
+                    '{"value":"fixture-user","__version":"0"}',
+                    f'sign-in value visible in a second page attempt {attempt + 1}',
+                )
+                world.ask({'close': signed_in})
+            world.flag('unanswered-extra', on=False)
         world.flag('slow', on=False)
         exact(wait_for(lambda: texts(rpc, paused)[-1:] == ['Нашёл: server-100.'], 40), True, 'owner cleared page')
         exact(len(notices), n, 'owner request was not repeated')
@@ -242,7 +260,7 @@ def run(stack, bins, root):
     exact(len({notice['request_id'] for notice in notices}), 3, 'each distinct wait has its own request')
     letters(3)
     rpc.close()
-    world.ask({'only': [0]})
+    exact(world.ask({'only': [0]}), True, 'every tab is closed for the restart')
     again = RpcProcess(bins["herder_native_stdio"], profile, env)
     stack.callback(again.close)
     again.preflight()

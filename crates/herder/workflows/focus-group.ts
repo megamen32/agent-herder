@@ -25,7 +25,7 @@ export type Problem = { title: string; why: string; fix: string; weight: 1 | 2 |
 
 const minute = 60000, home = "agents-projects/focus-group", worker = "opencode-noticeplace-local";
 const folder = `/home/roomhacker/${home}`;
-const instant: AskStep[] = [{ instance: "chatgpt-pro100-srv", retries: 1 }, { instance: "chatgpt-maha-srv", retries: 1 }];
+const instant: AskStep[] = [{ instance: "chatgpt-pro100-srv", retries: 1 }];
 const luna: AskStep = { instance: worker, model: "opencodex/gpt-6-luna", cwd: folder, retries: 2 };
 
 export const people: Person[] = [
