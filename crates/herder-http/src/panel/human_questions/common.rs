@@ -18,7 +18,7 @@ pub(super) fn goal(task: &Value) -> Option<Value> {
     Some(
         json!({"id":format!("goal:{id}"),"source":"goal","title":task["text"].as_str().unwrap_or(topic),
         "kind":"user","status":"pending","read_only":false,"question":text,"options":ask["options"],
-        "asked_at":task["at"],"_topic":topic,"_item":item}),
+        "asked_at":task["at"],"reminder":task["remind"]==true,"_topic":topic,"_item":item}),
     )
 }
 

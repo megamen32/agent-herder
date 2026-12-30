@@ -28,6 +28,8 @@ open | answered | closed, whose, project, ring_at, options, chosen}`
 | started by the owner | at once |
 | unknown | at once, once, marked «Чья сессия, неизвестно»; buttons «Моя» / «Не моя»; after «Не моя» never again (`Store::silence`) |
 | an agent's, lead known | after `agent_minutes` (default 60), if still open |
+| a shared item's (`goal_list`), the coordinator hears of it first | after `agent_minutes`, if still open |
+| herder's reminder of a put-off item (`remind: true`) | at once |
 | an agent's, lead unknown | never; stands on the page |
 | a child of a workflow or the hand-out | never at once; as an agent's |
 

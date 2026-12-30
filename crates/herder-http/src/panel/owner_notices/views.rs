@@ -157,18 +157,23 @@ pub(crate) fn question_token(question: &Value) -> String {
 }
 
 /// Who asked and how soon it may ring. A question without a session is put
-/// to the owner directly (an item, a form): it is the owner's.
+/// to the owner directly (a form, herder's reminder of put-off work): it is the
+/// owner's. The question of any other shared item goes to the project's
+/// coordinator first, so it waits like an agent's.
 pub(crate) fn question_facts(question: &Value, rows: &[Value], silenced: bool, asked_at: i64) -> QuestionFacts {
     let has_session = question["session"]["nativeSessionId"].is_string();
     let row = question_session(question, rows);
+    let coordinator_first = question["source"] == "goal" && question["reminder"] != true;
     let whose = match (has_session, row) {
+        (false, _) if coordinator_first => Whose::Agent,
         (false, _) => Whose::Owner,
         (true, Some(row)) => whose(row),
         (true, None) => Whose::Unknown,
     };
     let lead_known = row
         .and_then(parent)
-        .is_some_and(|p| rows.iter().any(|r| child_key(r) == p));
+        .is_some_and(|p| rows.iter().any(|r| child_key(r) == p))
+        || coordinator_first;
     QuestionFacts {
         whose: Some(whose),
         lead_known,
@@ -284,6 +289,7 @@ mod tests {
         let rows = vec![row("p", "idle", "owner", "terminal"), child, orphan,
             row("w", "idle", "agent", "workflow"), row("u", "idle", "unknown", "unknown")];
         let q = |native: Option<&str>| match native {
+            Some("reminder") => json!({"id":"goal:r","source":"goal","title":"Item","reminder":true}),
             Some(n) => json!({"id":"q1","source":"codex","title":"Release?","session":{"hostId":"h","harness":"codex","nativeSessionId":n}}),
             None => json!({"id":"goal:x","source":"goal","title":"Item\nwhole text"}),
         };
@@ -291,7 +297,8 @@ mod tests {
         let hour = 1000 + 3600;
         for (case, native, silenced, want) in [
             ("owner's session at once", Some("p"), false, Ring::At { time: 1000, marked: false }),
-            ("an item for the owner at once", None, false, Ring::At { time: 1000, marked: false }),
+            ("a reminder of put-off work at once", Some("reminder"), false, Ring::At { time: 1000, marked: false }),
+            ("another item's question: its coordinator first", None, false, Ring::At { time: hour, marked: false }),
             ("unknown at once with the mark", Some("u"), false, Ring::At { time: 1000, marked: true }),
             ("unknown after «Не моя» never", Some("u"), true, Ring::Never),
             ("agent with a known lead after an hour", Some("c"), false, Ring::At { time: hour, marked: false }),
