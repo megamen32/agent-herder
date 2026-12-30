@@ -10,8 +10,16 @@ use herder::{
     mcp::transport::{self, ConfigApplication, NativeServer},
 };
 
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(unix)]
+    if let Some(result) = herder::application::coordination::memory_cli::run(env::args_os().skip(1)) {
+        return Ok(result?);
+    }
+    run_stdio()
+}
+
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn run_stdio() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if herder::process::worker_cli::is_local_worker_invocation() {
         herder::process::worker_cli::worker_main();
