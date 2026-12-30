@@ -154,9 +154,12 @@ async fn offer(bot: &Bot, store: &Store, s: &Settings, p: Place, text: &str) -> 
 
 /// The bot came into the chat with this update; a change of its rights is not that.
 fn joined(member: &Value) -> bool {
-    let status = |side: &str| member[side]["status"].as_str().unwrap_or("left").to_owned();
-    let inside = |v: &str| matches!(v, "member" | "administrator");
-    inside(&status("new_chat_member")) && !inside(&status("old_chat_member"))
+    let inside = |side: &str| match member[side]["status"].as_str() {
+        Some("member" | "administrator") => true,
+        Some("restricted") => member[side]["is_member"] == true,
+        _ => false,
+    };
+    inside("new_chat_member") && !inside("old_chat_member")
 }
 
 /// The first message of a group's chain. A room does not show its member that a later
@@ -396,9 +399,11 @@ mod tests {
             ("member", "administrator", false),
             ("administrator", "member", false),
             ("member", "left", false),
+            ("left", "restricted", true),
+            ("restricted", "member", false),
         ];
         for (old, new, expected) in cases {
-            let update = serde_json::json!({"old_chat_member":{"status":old},"new_chat_member":{"status":new}});
+            let update = serde_json::json!({"old_chat_member":{"status":old,"is_member":true},"new_chat_member":{"status":new,"is_member":true}});
             assert_eq!(super::joined(&update), expected, "{old} -> {new}");
         }
     }
