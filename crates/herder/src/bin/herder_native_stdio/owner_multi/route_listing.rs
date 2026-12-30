@@ -142,6 +142,9 @@ impl MultiOwner {
                             }
                             PageFailure::ReturnToolError => return Ok(result.into()),
                             PageFailure::ReturnUnavailable => return Err(unavailable()),
+                            PageFailure::PropagateTransport => {
+                                unreachable!("tool error cannot be a transport failure")
+                            }
                         }
                     }
                     let next = result.structured_content;
