@@ -32,11 +32,11 @@ impl Target<'_> {
                 image,
                 ..
             } => {
-                let (scope, _, previous) = self.kube_image(deployment, container, READ)?;
+                let observed = self.kube_image(deployment, container, READ)?;
                 Ok(Snapshot {
-                    previous,
+                    previous: observed.image,
                     candidate: image.clone(),
-                    scope,
+                    scope: observed.uid,
                 })
             }
             Carrier::Folder {
@@ -74,25 +74,33 @@ impl Target<'_> {
                 container,
                 ..
             } => {
-                let (uid, at, observed) = self.kube_image(deployment, container, READ)?;
-                if uid != saved.scope || !model::owns_slot(&observed, saved) {
-                    return Err("deployment changed outside this rollout");
+                // Re-read before each recovery attempt. A metadata fence (even
+                // if the old image is already present) invalidates an in-flight
+                // candidate request whose client lost its acknowledgement.
+                let attempts = if restoring { 3 } else { 1 };
+                for _ in 0..attempts {
+                    let observed = self.kube_image(deployment, container, READ)?;
+                    if observed.uid != saved.scope || !model::owns_slot(&observed.image, saved) {
+                        return Err("deployment changed outside this rollout");
+                    }
+                    let patch = patch(&observed, container, desired, restoring.then_some(self.id));
+                    if io::effect(
+                        self.kube()?.args([
+                            "patch",
+                            "deployment",
+                            deployment,
+                            "--type=json",
+                            "--patch",
+                            &patch.to_string(),
+                        ]),
+                        READ,
+                    )
+                    .is_ok()
+                    {
+                        return Ok(());
+                    }
                 }
-                if observed == *desired {
-                    return Ok(());
-                }
-                let patch = patch(&uid, at, container, &observed, desired);
-                io::effect(
-                    self.kube()?.args([
-                        "patch",
-                        "deployment",
-                        deployment,
-                        "--type=json",
-                        "--patch",
-                        &patch.to_string(),
-                    ]),
-                    SWITCH,
-                )
+                Err("Kubernetes switch failed or timed out")
             }
             Carrier::Folder { current, unit, .. } => {
                 if !model::owns_slot(&link_target(current)?, saved) {
@@ -128,7 +136,7 @@ impl Target<'_> {
             } => {
                 let deadline = std::time::Instant::now() + ttl;
                 matches!(self.kube_image(deployment, container, ttl),
-                    Ok((uid, _, image)) if uid == saved.scope && image == desired)
+                    Ok(observed) if observed.uid == saved.scope && observed.image == desired)
                     && self.kube().is_ok_and(|mut cmd| {
                         io::effect(
                             cmd.args([
@@ -171,12 +179,7 @@ impl Target<'_> {
         Ok(cmd)
     }
 
-    fn kube_image(
-        &self,
-        deployment: &str,
-        container: &str,
-        ttl: Duration,
-    ) -> Result<(String, usize, String)> {
+    fn kube_image(&self, deployment: &str, container: &str, ttl: Duration) -> Result<Deployment> {
         let value: Value = serde_json::from_str(&io::text(
             self.kube()?
                 .args(["get", "deployment", deployment, "-o", "json"]),
@@ -211,10 +214,22 @@ fn link_target(path: &Path) -> Result<String> {
     folder(path)
 }
 
-fn deployment_image(value: &Value, container: &str) -> Option<(String, usize, String)> {
+#[derive(Debug, PartialEq, Eq)]
+struct Deployment {
+    uid: String,
+    version: String,
+    at: usize,
+    image: String,
+    has_annotations: bool,
+}
+
+fn deployment_image(value: &Value, container: &str) -> Option<Deployment> {
     let uid = value["metadata"]["uid"]
         .as_str()
         .filter(|s| model::name(s))?;
+    let version = value["metadata"]["resourceVersion"]
+        .as_str()
+        .filter(|s| !s.is_empty())?;
     let (at, spec) = value["spec"]["template"]["spec"]["containers"]
         .as_array()?
         .iter()
@@ -223,17 +238,32 @@ fn deployment_image(value: &Value, container: &str) -> Option<(String, usize, St
     let image = spec["image"]
         .as_str()
         .filter(|s| model::registry_digest(s))?;
-    Some((uid.into(), at, image.into()))
+    Some(Deployment {
+        uid: uid.into(),
+        version: version.into(),
+        at,
+        image: image.into(),
+        has_annotations: value["metadata"]["annotations"].is_object(),
+    })
 }
 
-fn patch(uid: &str, at: usize, container: &str, from: &str, to: &str) -> Value {
-    let base = format!("/spec/template/spec/containers/{at}");
-    json!([
-        {"op":"test","path":"/metadata/uid","value":uid},
-        {"op":"test","path":format!("{base}/name"),"value":container},
-        {"op":"test","path":format!("{base}/image"),"value":from},
-        {"op":"replace","path":format!("{base}/image"),"value":to}
-    ])
+fn patch(observed: &Deployment, container: &str, to: &str, fence: Option<&str>) -> Value {
+    let base = format!("/spec/template/spec/containers/{}", observed.at);
+    let mut ops = vec![
+        json!({"op":"test","path":"/metadata/uid","value":observed.uid}),
+        json!({"op":"test","path":"/metadata/resourceVersion","value":observed.version}),
+        json!({"op":"test","path":format!("{base}/name"),"value":container}),
+        json!({"op":"test","path":format!("{base}/image"),"value":observed.image}),
+        json!({"op":"replace","path":format!("{base}/image"),"value":to}),
+    ];
+    if let Some(id) = fence {
+        if observed.has_annotations {
+            ops.push(json!({"op":"add","path":"/metadata/annotations/shared-rollout.agent-herder~1restored","value":id}));
+        } else {
+            ops.push(json!({"op":"add","path":"/metadata/annotations","value":{"shared-rollout.agent-herder/restored":id}}));
+        }
+    }
+    Value::Array(ops)
 }
 
 #[cfg(test)]
@@ -243,29 +273,49 @@ mod tests {
     #[test]
     fn kubernetes_observations_and_guarded_patch() {
         let good = format!("repo/web@sha256:{}", "a".repeat(64));
-        for (uid, named, image, valid) in [
-            ("deploy-1", "web", &good[..], true),
-            ("", "web", &good, false),
-            ("deploy-1", "sidecar", &good, false),
-            ("deploy-1", "web", "repo/web:latest", false),
+        for (uid, named, image, version, valid) in [
+            ("deploy-1", "web", &good[..], "12", true),
+            ("", "web", &good, "12", false),
+            ("deploy-1", "sidecar", &good, "12", false),
+            ("deploy-1", "web", &good, "", false),
+            ("deploy-1", "web", "repo/web:latest", "12", false),
         ] {
-            let value = json!({"metadata":{"uid":uid},"spec":{"template":{"spec":{"containers":[
+            let value = json!({"metadata":{"uid":uid,"resourceVersion":version},
+            "spec":{"template":{"spec":{"containers":[
                 {"name":"metrics", "image":"unrelated"}, {"name":named, "image":image}
             ]}}}});
             let observed = deployment_image(&value, "web");
             assert_eq!(observed.is_some(), valid);
-            if let Some((uid, at, image)) = observed {
-                assert_eq!((at, image.as_str()), (1, good.as_str()));
-                let patch = patch(&uid, at, "web", &image, "repo/web@other");
+            if let Some(mut observed) = observed {
+                assert_eq!((observed.at, observed.image.as_str()), (1, good.as_str()));
+                let candidate = patch(&observed, "web", "repo/web@other", None);
                 assert_eq!(
-                    patch,
+                    candidate,
                     json!([
                         {"op":"test","path":"/metadata/uid","value":"deploy-1"},
+                        {"op":"test","path":"/metadata/resourceVersion","value":"12"},
                         {"op":"test","path":"/spec/template/spec/containers/1/name","value":"web"},
                         {"op":"test","path":"/spec/template/spec/containers/1/image","value":good},
                         {"op":"replace","path":"/spec/template/spec/containers/1/image","value":"repo/web@other"}
                     ])
                 );
+                for (exists, path, value) in [
+                    (
+                        false,
+                        "/metadata/annotations",
+                        json!({"shared-rollout.agent-herder/restored":"42"}),
+                    ),
+                    (
+                        true,
+                        "/metadata/annotations/shared-rollout.agent-herder~1restored",
+                        json!("42"),
+                    ),
+                ] {
+                    observed.has_annotations = exists;
+                    let restore = patch(&observed, "web", &good, Some("42"));
+                    assert_eq!(restore[4]["value"], good);
+                    assert_eq!(restore[5], json!({"op":"add","path":path,"value":value}));
+                }
             }
         }
     }

@@ -142,6 +142,7 @@ fn status(run: &Path) -> Result<i32> {
         print!("{report}");
     }
     if let Some(result) = io::optional::<Outcome>(&run.join("result.json"))? {
+        println!("result: {result:?}");
         return Ok(code(result));
     }
     eprintln!("no terminal receipt yet; check status for this run, not a second deploy");
@@ -161,7 +162,6 @@ fn event(run: &Path, line: &str) {
 
 fn finish(run: &Path, outcome: Outcome) -> Result<i32> {
     io::write(&run.join("result.json"), &outcome)?;
-    event(run, &format!("result: {outcome:?}"));
     Ok(code(outcome))
 }
 
