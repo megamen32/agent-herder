@@ -450,6 +450,7 @@ async fn serve_http<S: ServerHandler + 'static>(
             node.clone(),
             server.clone(),
             harness,
+            workflow_sso.clone(),
         ).layer(axum::Extension(panel::SessionStopRead::new(panel.clone(),guard_sessions,workflow_sso.clone()))))
         .merge(panel::routes(
             panel,

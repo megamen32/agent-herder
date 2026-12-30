@@ -55,9 +55,12 @@ pub(super) struct GoalSet {
     after: Option<Vec<String>>,
     /// Shared item put off until a condition in words that no clock can see,
     /// e.g. `when there are more limits`; give the reason in note. The planner
-    /// of its branch looks at it again on due, or a week after its last
-    /// change. Empty string: no condition.
+    /// of its branch looks at it again on due; without due that is a week
+    /// later. Empty string: no condition.
     until: Option<String>,
+    /// Shared item: true when the owner puts it off. On due (default: a week
+    /// later) herder asks the owner: do it now, put it off again or drop it.
+    remind: Option<bool>,
     /// Shared item: S routine, M clear but real work, L hard or unclear.
     /// Join jobs of a few minutes into one item: every worker pays for its start.
     size: Option<GoalSize>,

@@ -97,7 +97,7 @@ Do not write code or open PRs. You may call goal_set on this branch and its desc
 2. Close the branch with proof only if its own check holds. Closed children alone prove nothing.
 3. Otherwise file one to five items with parent, size, check and gain. Drop obsolete work. If items closed without progress, change approach.
 4. Decide reversible matters yourself. Ask the owner only before deleting data, spending money, changing keys or messaging real customers. Use question in plain Russian on the item that needs it.
-5. Or defer with due, or until a condition in words (until), and explain why. As lead, record your decision in the branch note. As planner answer outcome done with the decision in result, or not_done with the reason."#
+5. Or defer with due, or until a condition in words (until), and explain why. As lead, record your decision in the branch note. As planner answer outcome done with the decision in result, or not_done with the reason. The decision (the note, or the result) begins with one plain Russian sentence for the owner, no ids or code names; details may follow after a line break, in English."#
     );
     let mut rows = tree::below(c, task);
     if task.level.as_deref() == Some("goal") {

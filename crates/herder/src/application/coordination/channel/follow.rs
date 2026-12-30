@@ -5,6 +5,7 @@
 //! got another note. Todos stay silent.
 
 use super::deferred::{HOLD_MS, parse_due, quiet_for};
+use super::gather::About;
 use super::goal::{GoalLine, GoalState};
 use super::model::Channel;
 use super::parse::line_id;
@@ -170,8 +171,8 @@ pub fn follow_hint(task: &Task) -> Option<String> {
 }
 
 /// A worker that said nothing for a day may be gone: those who wait are told
-/// once, and so is the worker. Addressee, text and nonce.
-pub(super) fn silent(channel: &Channel, topic: &str, clock: &Clock<'_>) -> Vec<(Vec<String>, String, String)> {
+/// once, and so is the worker. Addressee, text, nonce and the item.
+pub(super) fn silent(channel: &Channel, topic: &str, clock: &Clock<'_>) -> Vec<(Vec<String>, String, String, About)> {
     let quiet = |task: &&Task| {
         task.goal.state == GoalState::Active && !task.needs_owner && !task.followers.is_empty() && quiet_for(task, clock.now_ms) >= HOLD_MS
     };
@@ -186,7 +187,7 @@ pub(super) fn silent(channel: &Channel, topic: &str, clock: &Clock<'_>) -> Vec<(
             text = start_of(&task.goal.text),
         );
         let nonce = format!("silent-{}", line_id(&format!("{}|{at}", task_key(&task.id))));
-        Some((to, text, nonce))
+        Some((to, text, nonce, About::of(&task.id, false)))
     };
     channel.tasks.values().filter(quiet).filter_map(letter).collect()
 }

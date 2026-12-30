@@ -30,7 +30,7 @@ mod tests;
 pub use decide::outbox_key;
 pub use recorded::{recorded_key,recorded_keys};
 use recorded::{decode_record,record_matches_key};
-pub use deliver::{OutboxStore, deliver_due, deliver_due_if, outbox_for_child, outbox_status};
+pub use deliver::{CALLBACK_ROUTE_REFUSED, OutboxStore, deliver_due, deliver_due_if, outbox_for_child, outbox_status};
 pub use stale::{
     STALE_REASON, StaleClose, StalePlan, StalePolicy, StaleReason, StaleRow, plan_stale,
     read_rows, stale_report,
@@ -38,7 +38,8 @@ pub use stale::{
 pub use stale_apply::{ApplyPolicy, ApplyTally, CloseOutcome, apply_plan};
 pub use routes::{
     CallbackRoute, callback_descriptor, callback_message_prefix, callback_route,
-    configure_callback_delivery, extend_callback_delivery, harness_serves, pending,
+    configure_callback_delivery, configure_parent_probe, extend_callback_delivery, harness_serves,
+    owner_checked, pending, ParentProbe,
 };
 pub use types::{
     Admission, CompletionCore, Lease, OutboxError, OutboxItem, ParentSink, ParentSinkError,

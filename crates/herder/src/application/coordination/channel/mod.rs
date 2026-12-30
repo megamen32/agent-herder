@@ -15,6 +15,7 @@ mod attend;
 mod decide;
 mod deferred;
 mod follow;
+mod gather;
 mod goal;
 mod known;
 mod model;
@@ -23,6 +24,7 @@ mod owner_say;
 mod parse;
 mod plan;
 pub mod planner;
+mod remind;
 pub mod session;
 mod tag;
 mod task;
@@ -39,6 +41,7 @@ pub use decide::{
 };
 pub use deferred::{HOLD_MS, Standing, busy, due_lines, offers, parse_due, quiet_for, standing};
 pub use follow::follow_hint;
+pub use gather::About;
 pub use known::{Way, taught, way};
 pub use goal::{Goal, GoalLine, GoalState, Todo, TodoState, decide_goal};
 pub use model::{
