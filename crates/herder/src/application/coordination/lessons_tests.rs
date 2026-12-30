@@ -17,11 +17,16 @@ fn finished(with: &[&str], without: &[&str], again: u32, worked_ms: i64) -> Tria
 
 #[test]
 fn a_project_gets_its_own_lessons_and_the_common_ones() {
-    let record = |id: &str, kind: &str| format!(r#"{{"type":"memory","from":"a","id":"{id}","text":"rule {id}","kind":"{kind}","source":"s"}}"#);
-    let channel = fold(&[record("own", "lesson"), record("limit", "fact")].join("\n"));
+    let records = [
+        Memory { id: "own".into(), kind: MemoryKind::Lesson, ..Memory::default() },
+        Memory { id: "limit".into(), kind: MemoryKind::Fact, ..Memory::default() },
+    ];
     let keys = |topic: &str| -> Vec<String> {
-        fitting(topic, &channel, &[lesson("all")]).into_iter().map(|lesson| lesson.key).collect()
+        fitting(topic, lessons(topic, &records), &[lesson("all")]).into_iter().map(|lesson| lesson.key).collect()
     };
+    assert_eq!(memory_project(COMMON), "common");
+    assert_eq!(memory_project("p"), "p");
+    assert_eq!(lessons("common", &records)[0].key, "lessons/own");
     assert_eq!(keys("p"), ["p/own", "lessons/all"]);
     assert_eq!(keys(COMMON), ["lessons/all"], "the common topic does not count twice");
 }
