@@ -9,6 +9,10 @@ use std::collections::BTreeMap;
 
 pub mod allowed;
 #[cfg(unix)]
+pub mod coding_rating;
+#[cfg(unix)]
+mod daily_rating;
+#[cfg(unix)]
 mod newer;
 pub mod pick;
 #[cfg(unix)]
@@ -75,6 +79,9 @@ pub struct WorkerModels {
     /// What the owner says about a name without a place, shown on its row.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub notes: BTreeMap<String, String>,
+    /// Owner corrections by exact model ID, never by a mutable place name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", rename = "codingRatingOverrides")]
+    pub coding_rating_overrides: BTreeMap<String, serde_json::Number>,
     /// Free models that classify an item before it is handed out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub router: Option<Router>,
@@ -180,7 +187,7 @@ impl Default for WorkerModels {
             (Size::M, list(&["ChatGPT Dot", "ChatGPT Instant", "GPT Astra", "GPT Luna", "GLM 5.4", "Claude Sonnet", "GPT Terra"])),
             (Size::L, list(&["GPT Astra", "MiniMax M4", "Claude Sonnet"])),
         ];
-        Self { planner: None, accounts: BTreeMap::new(), account_providers: BTreeMap::new(), account_places: BTreeMap::new(), account_parallel: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new(), notes: BTreeMap::new(), router: None, standings: BTreeMap::new() }
+        Self { planner: None, accounts: BTreeMap::new(), account_providers: BTreeMap::new(), account_places: BTreeMap::new(), account_parallel: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new(), notes: BTreeMap::new(), coding_rating_overrides: BTreeMap::new(), router: None, standings: BTreeMap::new() }
     }
 }
 
@@ -261,7 +268,7 @@ pub fn tidy(models: WorkerModels) -> WorkerModels {
             (!kind.is_empty() && !about.is_empty()).then_some((kind, RouterKind { about, without }))
         }).collect(),
     });
-    WorkerModels { planner: models.planner, accounts: models.accounts, account_providers: models.account_providers, account_places: models.account_places.into_iter().map(|(account, places)| (one_line(&account), names(places))).collect(), account_parallel: models.account_parallel, archive_after_minutes: models.archive_after_minutes, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes), router, standings: BTreeMap::new() }
+    WorkerModels { planner: models.planner, accounts: models.accounts, account_providers: models.account_providers, account_places: models.account_places.into_iter().map(|(account, places)| (one_line(&account), names(places))).collect(), account_parallel: models.account_parallel, archive_after_minutes: models.archive_after_minutes, off: names(models.off), parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes), coding_rating_overrides: models.coding_rating_overrides, router, standings: BTreeMap::new() }
 }
 
 /// Whether a place runs on a GPT account: one that a `gpt/...` account names,

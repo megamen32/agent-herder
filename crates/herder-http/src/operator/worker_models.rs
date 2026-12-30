@@ -10,7 +10,7 @@ use herder::application::{
     coordination::{
         channel_store::ChannelStore,
         limit_board, worker_limits,
-        worker_models::{file, strength, WorkerModels},
+        worker_models::{coding_rating, file, strength, WorkerModels},
     },
     limit_history,
 };
@@ -79,9 +79,9 @@ async fn limits(State(store): State<Store>) -> Answer {
     let (models, _) = file::read(&store);
     let snapshot = worker_limits::snapshot(store.root(), &models).await;
     let (root, draft) = (store.root().to_owned(), models.clone());
-    let strength = tokio::task::spawn_blocking(move || strength::read(&root, &draft))
-        .await
-        .unwrap_or_default();
+    let (strength, coding) = tokio::task::spawn_blocking(move || {
+        (strength::read(&root, &draft), Some(coding_rating::read(&root, &draft)))
+    }).await.unwrap_or_default();
     let now = unix_now();
     let mut limits = json!({});
     for (name, model) in herder::application::coordination::worker_models::variants(&models) {
@@ -101,7 +101,7 @@ async fn limits(State(store): State<Store>) -> Answer {
         }
     }
     Ok(Json(
-        json!({"limits":limits,"strength":strength,"checkedAt":snapshot["checkedAt"]}),
+        json!({"limits":limits,"strength":strength,"codingRating":coding,"checkedAt":snapshot["checkedAt"]}),
     ))
 }
 
