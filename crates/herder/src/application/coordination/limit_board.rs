@@ -57,11 +57,17 @@ fn measured(row: &Value) -> bool {
     row["windows"].as_array().is_some_and(|w| !w.is_empty())
 }
 
+/// When its windows were read; the oldest one counts.
+fn windows_read_at(row: &Value) -> Option<i64> {
+    row["windows"].as_array().into_iter().flatten().filter_map(|w| w["observed_ms"].as_i64()).min()
+}
+
 /// Notes when every reading was made, so that a later look can tell its age.
+/// A reading that names its own time (limit files do) keeps it.
 pub fn stamped(mut plans: Value, now: i64) -> Value {
     let stamp = |row: &mut Value| {
         if measured(row) && row["observed_ms"].is_null() {
-            row["observed_ms"] = json!(now * 1000);
+            row["observed_ms"] = json!(windows_read_at(row).unwrap_or(now * 1000));
         }
     };
     for plan in plans.as_array_mut().into_iter().flatten() {

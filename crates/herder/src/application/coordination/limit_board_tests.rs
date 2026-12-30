@@ -146,4 +146,10 @@ fn one_account_that_fails_keeps_its_last_reading_beside_the_others() {
     let kept = with_last_known(stamped(plans(vec![refused.clone(), side()]), NOW), &old(NOW - 3000, NOW + DAY), NOW);
     let later = with_last_known(stamped(plans(vec![refused, side()]), NOW + 900), &kept, NOW + 900);
     assert_eq!(used(&later), vec![main(None), other]);
+    // A window that names its own time keeps it: limit files can be old already.
+    let mut filed = row("main", "pro", 3, NOW + DAY);
+    filed["windows"][0]["observed_ms"] = json!((NOW - 3000) * 1000);
+    let filed = stamped(plans(vec![filed, side()]), NOW);
+    assert_eq!(filed[0]["accounts"][0]["observed_ms"], json!((NOW - 3000) * 1000));
+    assert_eq!(filed[0]["accounts"][1]["observed_ms"], json!(NOW * 1000));
 }
