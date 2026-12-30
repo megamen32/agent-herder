@@ -49,7 +49,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tower_http::services::ServeDir;
+use tower_http::services::{ServeDir, ServeFile};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use caller::has_local_opencode_caller;
 
@@ -458,8 +458,18 @@ async fn serve_http<S: ServerHandler + 'static>(
         routes = routes.merge(judge.routes().route_layer(middleware::from_fn_with_state(oauth.clone(), panel::human_question_owner)));
     }
     if let Some(root) = web {
-        if !root.join("index.html").is_file() {
+        let index = root.join("index.html");
+        if !index.is_file() {
             return Err("web root must contain built index.html".into());
+        }
+        // The UI is a small client-side app. Only its known page paths get the
+        // shell; API, MCP and unknown paths keep their existing routes/404s.
+        for path in [
+            "/unfinished", "/questions", "/workflows", "/jobs", "/search", "/machines",
+            "/statistics", "/limits", "/logs", "/projects", "/settings", "/harnesses",
+            "/hooks", "/autopilot", "/autocontinue", "/launch-policy",
+        ] {
+            routes = routes.route_service(path, ServeFile::new(index.clone()));
         }
         routes = routes.fallback_service(ServeDir::new(root));
     }
