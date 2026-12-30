@@ -470,8 +470,13 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       if (!answer) answer = { outcome: "not_done", result: prompt.slice(start.prompt.length).trim() };
     } catch (error) {
       // Herder proved that nothing was sent (the node stayed busy): the item is open for the next run.
-      const busy = (error as any)?.unsent === true && (error as any)?.busy === true;
-      answer = quotaAnswer(error, refused ? start.away ?? [] : route, answer) ?? { outcome: busy ? "unsent" : "lost", result: String(error).slice(0, 600) };
+      const details = error as any;
+      const busy = details?.unsent === true && details?.busy === true;
+      const refusedBeforeSend = details?.code === "delivery_refused" && details?.effect === "none";
+      answer = quotaAnswer(error, refused ? start.away ?? [] : route, answer) ?? {
+        outcome: busy || refusedBeforeSend ? "unsent" : "lost",
+        result: String(error).slice(0, 600),
+      };
     }
     const told = { outcome: answer.outcome, result: answer.result, again: Math.max(0, asked - 1), ...(refused ? { gptRefused: true } : {}), ...(answer.until ? { until: answer.until } : {}) };
     await call("goal_set", { ...item, answer: told });
