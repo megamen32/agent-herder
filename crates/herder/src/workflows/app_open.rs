@@ -149,9 +149,11 @@ impl WorkflowApplication {
         let application = Arc::clone(self);
         tokio::spawn(async move {
             let mut sweep = archive_sweep::Sweep::default();
+            let mut orphan_files = orphan_file_sweep::OrphanFileSweep::default();
             loop {
                 application.tick();
                 sweep.tick(&application);
+                orphan_files.tick(&application);
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
         });
