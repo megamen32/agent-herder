@@ -406,8 +406,8 @@ async fn keyed_create_and_delivery_survive_a_slow_neighbour_once() {
     fs::remove_file(b.path("delay")).unwrap();
     assert_eq!(sent["outcome"], "confirmed", "{sent}");
 
-    let page = a.chats_when(|page| hosts(page) == ["machine-a", "machine-b"]).await;
-    assert_eq!(hosts(&page), ["machine-a", "machine-b"]);
+    // Each machine has its first chat, and the slow call made exactly one more.
+    a.chats_when(|page| hosts(page) == ["machine-a", "machine-b", "machine-b"]).await;
 }
 
 /// Live, the roster held machines without a herder: each listing names them,
