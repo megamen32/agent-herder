@@ -1,16 +1,16 @@
 //! Lessons of earlier items. One half of the fitting items of the hand-out
 //! gets a lesson and the other half does not, so that the difference shows
 //! whether it helps. A lesson is a record of kind `lesson` in the memory of a
-//! project, or of the topic `lessons` for all projects; removing the record
-//! retires it. Decisions only; reading the topics is at the end.
+//! project, or in `common/` for all projects; removing the record retires it.
 
-use super::channel::{Channel, GoalState, MemoryKind, Task, TaskLine, Trial};
+use super::channel::{Channel, GoalState, Task, TaskLine, Trial};
+use super::memory_record::{Memory, MemoryKind};
 use super::hand_out::is_hands;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-/// The topic whose lessons are for every project.
+/// The public topic and stable key prefix of the lessons in `common/`.
 pub const COMMON: &str = "lessons";
 /// More advice than this is not read.
 const MAX_LESSONS: usize = 5;
@@ -30,16 +30,22 @@ pub struct Lesson {
     pub source: Option<String>,
 }
 
-pub fn lessons(topic: &str, channel: &Channel) -> Vec<Lesson> {
-    let of_kind = channel.memory.values().filter(|memory| memory.kind == MemoryKind::Lesson);
-    of_kind
+pub(super) fn memory_project(topic: &str) -> &str {
+    if topic == COMMON { "common" } else { topic }
+}
+
+fn lessons(topic: &str, records: &[Memory]) -> Vec<Lesson> {
+    let topic = if topic == "common" { COMMON } else { topic };
+    records.iter().filter(|memory| memory.kind == MemoryKind::Lesson)
         .map(|memory| Lesson { key: format!("{topic}/{}", memory.id), text: memory.text.clone(), source: memory.source.clone() })
         .collect()
 }
 
-/// The lessons of a project with the common ones.
-pub fn fitting(topic: &str, channel: &Channel, common: &[Lesson]) -> Vec<Lesson> {
-    let own = if topic == COMMON { vec![] } else { lessons(topic, channel) };
+/// The lessons of a project with the common ones, without duplicates.
+pub(super) fn fitting(topic: &str, own: Vec<Lesson>, common: &[Lesson]) -> Vec<Lesson> {
+    if memory_project(topic) == "common" {
+        return common.to_vec();
+    }
     own.into_iter().chain(common.iter().cloned()).collect()
 }
 
@@ -82,10 +88,10 @@ pub fn begin(topic: &str, task: &Task, fitting: &[Lesson], now_ms: i64) -> Optio
 }
 
 /// A worker that takes an item writes down which lessons it was given.
-pub fn taken(channel: &Channel, topic: &str, line: TaskLine, common: &[Lesson], now_ms: i64) -> TaskLine {
+pub fn taken(channel: &Channel, topic: &str, line: TaskLine, fitting: &[Lesson], now_ms: i64) -> TaskLine {
     let takes = line.goal.state == Some(GoalState::Active) && is_hands(&line.goal.from);
     let task = channel.tasks.get(&line.id.trim().to_lowercase()).filter(|task| takes && task.assignee.as_ref() != Some(&line.goal.from));
-    let trial = task.and_then(|task| begin(topic, task, &fitting(topic, channel, common), now_ms));
+    let trial = task.and_then(|task| begin(topic, task, fitting, now_ms));
     TaskLine { trial, ..line }
 }
 
@@ -201,21 +207,31 @@ pub fn compare<'a>(lessons: &[Lesson], trials: impl IntoIterator<Item = &'a Tria
     halves.into_iter().map(row).collect()
 }
 
-/// The common lessons. Without them the work goes on.
+/// Read the shared files at the I/O boundary. Missing memory never stops hand-out.
 #[cfg(unix)]
-pub fn common(store: &super::channel_store::ChannelStore) -> Vec<Lesson> {
-    let channel = store.topic_path(COMMON).and_then(|path| store.read(&path).ok());
-    channel.map_or(vec![], |channel| lessons(COMMON, &channel))
+pub(super) fn read(topic: &str) -> Vec<Lesson> {
+    lessons(topic, &super::memory_files::records(topic))
 }
 
 /// The comparison over all projects for the owner's page.
 #[cfg(unix)]
 pub fn comparison(store: &super::channel_store::ChannelStore) -> std::io::Result<Vec<Compared>> {
     let mut known = Vec::new();
+    if let Ok(root) = super::memory_files::root()
+        && let Ok(entries) = std::fs::read_dir(root)
+    {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && let Ok(project) = entry.file_name().into_string()
+                && project != COMMON
+            {
+                known.extend(read(&project));
+            }
+        }
+    }
     let mut trials = Vec::new();
     for topic in store.topics()? {
         let Some(channel) = store.topic_path(&topic).and_then(|path| store.read(&path).ok()) else { continue };
-        known.extend(lessons(&topic, &channel));
         trials.extend(channel.tasks.into_values().filter_map(|task| task.trial));
     }
     Ok(compare(&known, &trials))
