@@ -28,7 +28,8 @@ fn two_projects_share_one_subscription_across_models() {
 }
 
 /// 29.12: Claude is 39 points behind its week and GPT 2, but Claude's 5-hour
-/// window is at 75 %: that is kept for the owner's chats, so Astra gets it.
+/// window is at 75 %: that is kept for the owner's chats, so similarly
+/// rated Astra gets the item.
 /// The ordering is not saved: the owner's file stays byte for byte.
 #[test]
 fn of_equals_the_hand_out_takes_the_week_furthest_behind_and_saves_nothing() {
@@ -38,6 +39,11 @@ fn of_equals_the_hand_out_takes_the_week_furthest_behind_and_saves_nothing() {
     let settings = json!({"sizes":{"M":[["Opus","Astra"]]},
         "places":{"Opus":{"instance":"fake","model":"c/opus"},"Astra":{"instance":"fake","model":"p/astra"}}}).to_string();
     fs::write(dir.join("worker-models.json"), &settings).unwrap();
+    fs::write(dir.join("worker-prices.json"), json!({"models":{
+        "anthropic/opus":{"arena_agent":{"rank":1,"of":3,"score":1.0}},
+        "openai/astra":{"arena_agent":{"rank":2,"of":3,"score":0.94}},
+        "other/baseline":{"arena_agent":{"rank":3,"of":3,"score":0.0}}
+    }}).to_string()).unwrap();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
     let week = 604_800_f64;
     let limit = |gone: f64, used: f64| json!({"remainingPercent":100. - used,"windowSize":1,"weekLeft":100. - used,"weekSize":1,

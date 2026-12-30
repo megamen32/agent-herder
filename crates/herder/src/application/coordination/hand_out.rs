@@ -10,7 +10,13 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 
 mod accounts;
+#[cfg(unix)]
+mod routing_preview;
+#[cfg(unix)]
+pub use routing_preview::previews;
 pub(super) use accounts::{Refused, Slots};
+#[cfg(unix)]
+pub(super) use routing_preview::load_scores;
 
 /// Every start has its own id, so a second run cannot take over an item.
 const HANDS: &str = "herder-hands-";
@@ -201,15 +207,14 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
     free.sort_by_cached_key(|(key, _, _)| (gains.get(*key).copied(), Reverse(chains.get(*key).copied())));
     let start = |(_, task, planner): (&String, &Task, bool)| {
         if planner && planning { return None; }
-        let names = names(models, topic, task, if planner { Size::L } else { task.size? });
-        let mut route = worker_models::project_route(models, topic, &names);
-        if planner { route.retain(|place| place.members.is_empty()); }
+        let size = if planner { Size::L } else { task.size? };
+        let names = names(models, topic, task, size);
+        let route = slots.plan(models, topic, size, &names, planner).route;
         if route.is_empty() { return None; }
         let folder = resolve(models, topic, task)?;
-        let route = slots.fitting(route)?;
-        slots.take(&route);
         planning |= planner;
         let away = route.iter().filter(|place| !worker_models::gpt(models, place)).cloned().collect();
+        slots.take(&route);
         let router = if !planner && task.kind.is_none() {
             let prompt = router_prompt(models, task);
             let configured = models.router.as_ref();

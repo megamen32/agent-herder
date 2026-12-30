@@ -376,9 +376,6 @@
   .worker-models :is(input, select, button) { min-height: 44px; min-width: 44px; font-size: 16px; }
 }
 
-.worker-models li:is([data-joined], [data-next]) { border-inline: 2px solid var(--accent); }
-.worker-models li[data-next]:not([data-joined]) { border-top: 2px solid var(--accent); }
-.worker-models li[data-joined]:not([data-next]) { border-bottom: 2px solid var(--accent); }
 .worker-models li label { font-size: var(--text-xs); flex-wrap: nowrap; cursor: pointer; }
 .worker-models li span { overflow-wrap: anywhere; }
 .worker-models li .model-meters { grid-column: 2 / -1; }

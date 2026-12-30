@@ -1,6 +1,4 @@
-//! How strong the model of a place is: its place in Arena's agent rating,
-//! measured at the effort nearest to the one our workers really use. It only
-//! informs the owner; nothing reorders the lists by it.
+//! Arena Agent strength at the effort nearest to the one our workers use.
 
 use super::WorkerModels;
 use crate::adapters::worker_usage::{entry, model_id};
@@ -14,6 +12,8 @@ const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 pub struct Strength {
     pub rank: u64,
     pub of: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coding: Option<u32>,
     /// The effort Arena measured the chosen variant at, when it names one.
     pub effort: Option<String>,
     /// The effort our workers use, when it is known.
@@ -41,22 +41,36 @@ fn rating<'a>(prices: &'a Value, model: &str) -> Option<&'a Value> {
     })
 }
 
+fn variants(rating: &Value) -> &[Value] {
+    rating["variants"].as_array().filter(|rows| !rows.is_empty())
+        .map_or_else(|| std::slice::from_ref(rating), Vec::as_slice)
+}
+
+/// Normalize against the whole saved Agent board, not the current shortlist.
+/// It contains Arena Agent's native scores, not the raw text leaderboard Elo.
+fn index(prices: &Value, score: f64) -> Option<u32> {
+    let (low, high) = prices["models"].as_object()?.values()
+        .filter_map(|row| row.get("arena_agent"))
+        .flat_map(variants).filter_map(|row| row["score"].as_f64())
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), score| (low.min(score), high.max(score)));
+    let span = high - low;
+    (span.is_finite() && span > 0.).then(|| (10_000. * ((score - low) / span).clamp(0., 1.)).round() as u32)
+}
+
 /// The variant whose effort is nearest to ours; a tie goes to the lower
 /// effort, and without our effort the lowest measured one stands in.
 pub fn strength(prices: &Value, model: &str, ours: Option<&str>) -> Option<Strength> {
     let rating = rating(prices, model)?;
     let of = rating["of"].as_u64()?;
     let ours = level(ours);
-    let variants = rating["variants"].as_array().filter(|rows| !rows.is_empty());
-    let rows: Vec<&Value> = variants.map_or_else(|| vec![rating], |rows| rows.iter().collect());
     let distance = |row: &&Value| match (level(row["effort"].as_str()), ours) {
         (Some(at), Some(ours)) => (0, at.abs_diff(ours), at),
         (Some(at), None) => (0, 0, at),
         (None, _) => (1, 0, 0),
     };
-    let chosen = rows.into_iter().filter(|row| row["rank"].is_u64()).min_by_key(distance)?;
+    let chosen = variants(rating).iter().filter(|row| row["rank"].is_u64()).min_by_key(distance)?;
     let name = |at: Option<usize>| at.map(|at| EFFORTS[at].to_owned());
-    Some(Strength { rank: chosen["rank"].as_u64()?, of, effort: name(level(chosen["effort"].as_str())), ours: name(ours) })
+    Some(Strength { rank: chosen["rank"].as_u64()?, of, coding: chosen["score"].as_f64().and_then(|score| index(prices, score)), effort: name(level(chosen["effort"].as_str())), ours: name(ours) })
 }
 
 /// Every place with a rating. `look` gives the real model id of a place's
@@ -105,7 +119,7 @@ mod tests {
     fn the_variant_nearest_to_our_effort_is_taken() {
         let prices = prices();
         let row = |rank, effort: Option<&str>, ours: Option<&str>| Some(Strength {
-            rank, of: 81, effort: effort.map(str::to_owned), ours: ours.map(str::to_owned),
+            rank, of: 81, coding: None, effort: effort.map(str::to_owned), ours: ours.map(str::to_owned),
         });
         for (model, ours, expected) in [
             ("opencodex/gpt-6.3-astra", Some("medium"), row(8, Some("medium"), Some("medium"))),
@@ -120,13 +134,27 @@ mod tests {
             ("minimax-coding-plan/MiniMax-M4", Some("low"), row(22, None, Some("low"))),
             ("zai-coding-plan/glm-5.4", None, row(34, Some("max"), None)),
             ("omniroute/zhipuai/glm-5.4", Some("max"), row(34, Some("max"), Some("max"))),
-            ("opencode/deepseek-v4.1-flash-free", None, Some(Strength { rank: 30, of: 82, effort: Some("max".to_owned()), ours: None })),
+            ("opencode/deepseek-v4.1-flash-free", None, Some(Strength { rank: 30, of: 82, coding: None, effort: Some("max".to_owned()), ours: None })),
             ("opencodex/gpt-tie", Some("medium"), row(9, Some("low"), Some("medium"))),
             ("opencodex/priced-only", Some("low"), None),
             ("opencodex/unknown", Some("low"), None),
         ] {
-            assert_eq!(strength(&prices, model, ours), expected, "{model} {ours:?}");
+            assert_eq!(strength(&prices, model, ours).map(|row| Strength { coding: None, ..row }), expected, "{model} {ours:?}");
         }
+    }
+
+    #[test]
+    fn coding_index_uses_the_full_board_and_the_selected_effort() {
+        let prices = prices();
+        let at = |effort| strength(&prices, "opencodex/gpt-6.3-astra", Some(effort)).unwrap().coding;
+        assert_eq!(at("max"), Some(10_000));
+        assert_eq!(at("medium"), Some(7640));
+        assert_eq!(strength(&prices, "opencodex/gpt-tie", Some("low")).unwrap().coding, None);
+        assert!(index(&json!({"models":{"single":{"arena_agent":{"score":1500}}}}), 1500.).is_none());
+        let elo_like = json!({"models":{"low":{"arena_agent":{"score":1400}},
+            "top":{"arena_agent":{"score":1793}},"seventh":{"arena_agent":{"score":1658}}}});
+        assert_eq!(index(&elo_like, 1793.), Some(10_000));
+        assert!(index(&elo_like, 1658.).unwrap() < 9000);
     }
 
     #[test]
@@ -140,6 +168,6 @@ mod tests {
             other => (other.to_owned(), None),
         };
         let found = all(&prices(), &models, look);
-        assert_eq!(json!(found), json!({"GPT Astra":{"rank":8,"of":81,"effort":"medium","ours":"low"}}));
+        assert_eq!(json!(found), json!({"GPT Astra":{"rank":8,"of":81,"coding":7640,"effort":"medium","ours":"low"}}));
     }
 }

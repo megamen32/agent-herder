@@ -293,11 +293,11 @@ export function parts(route: any[]): Part[] {
   return [...before.map(place => ({ members: place.members })), ...(models.length ? [{ models }] : [])];
 }
 
-// Pure: the kind of an item only takes places away. The order, the chosen account included, is that of the start.
+// Keep the reservation's places, in the order herder decided for the classified item.
 export function keptPlaces(route: any[], judged: any[]): any[] {
   const key = (place: any) => JSON.stringify([place.instance ?? null, place.model ?? null, place.members ?? null]);
-  const allowed = new Set(judged.map(key));
-  return route.filter(place => allowed.has(key(place)));
+  const reserved = new Map(route.map(place => [key(place), place]));
+  return judged.flatMap(place => reserved.has(key(place)) ? [reserved.get(key(place))] : []);
 }
 
 // `args` may shorten the member limits and the look interval (tests); herder keeps the usual ones.

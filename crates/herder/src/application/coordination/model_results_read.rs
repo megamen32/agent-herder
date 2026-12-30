@@ -5,7 +5,8 @@
 
 use super::channel::Size;
 use super::channel_store::ChannelStore;
-use super::model_results::{Dispatch, Sized, attempts, dispatches, session_costs, table};
+use super::model_results::{Dispatch, Row, Sized, attempts, dispatches, session_costs, table};
+use super::worker_models::levels::{BenchRow, Quality};
 use crate::application::automation_jobs::{JobRecord, JobRegistry};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -108,8 +109,7 @@ fn sizes_of(store: &ChannelStore, topic: &str, items: &BTreeSet<String>) -> Vec<
     out
 }
 
-/// The table of results per model, with what could not be read.
-pub fn read(store: &ChannelStore, jobs: &JobRegistry) -> Value {
+fn read_rows(store: &ChannelStore, jobs: &JobRegistry) -> (Vec<Row>, Vec<&'static str>) {
     let mut issues = Vec::new();
     let file = store.root().join("model-results.json");
     let lock = fs::OpenOptions::new().create(true).append(true).open(store.root().join("model-results.lock"));
@@ -139,7 +139,38 @@ pub fn read(store: &ChannelStore, jobs: &JobRegistry) -> Value {
         items.entry(ask.topic.clone()).or_default().insert(ask.item.clone());
     }
     let sizes: Vec<Sized> = items.iter().flat_map(|(topic, ids)| sizes_of(store, topic, ids)).collect();
-    let rows = attempts(&asks, &sizes);
+    (attempts(&asks, &sizes), issues)
+}
+
+const QUALITY_FILE: &str = "model-results-quality.json";
+
+pub(super) fn cached_quality(root: &Path) -> Vec<BenchRow> {
+    serde_json::from_value(crate::adapters::worker_usage::load(&root.join(QUALITY_FILE))).unwrap_or_default()
+}
+
+/// Refresh at most hourly on the start path, without fetching prices or plans.
+/// The results page and the start path share the same bounded history reader.
+pub(super) fn quality(store: &ChannelStore, jobs: Option<&JobRegistry>) -> Vec<BenchRow> {
+    use crate::adapters::worker_usage::{fresh, save};
+    let root = store.root();
+    let file = root.join(QUALITY_FILE);
+    let Some(jobs) = jobs.filter(|_| !fresh(&file, 3600)) else { return cached_quality(root); };
+    let lock = fs::OpenOptions::new().create(true).append(true).open(root.join("model-results-quality.lock"));
+    let Ok(lock) = lock else { return cached_quality(root); };
+    if lock.try_lock().is_err() || fresh(&file, 3600) { return cached_quality(root); }
+    let (rows, _) = read_rows(store, jobs);
+    let summary: Vec<_> = table(&rows, &BTreeMap::new()).cells.into_iter().map(|cell| BenchRow {
+        model: cell.model,
+        size: cell.size,
+        quality: Quality { samples: cell.given - cell.cut, finished: cell.first + cell.repaired },
+    }).collect();
+    save(&file, &json!(summary));
+    summary
+}
+
+/// The table of results per model, with what could not be read.
+pub fn read(store: &ChannelStore, jobs: &JobRegistry) -> Value {
+    let (rows, mut issues) = read_rows(store, jobs);
     let sessions: Vec<String> = rows.iter().flat_map(|r| r.sessions.iter().cloned()).collect::<BTreeSet<_>>().into_iter().collect();
     let report = if sessions.is_empty() { json!({}) } else { crate::adapters::worker_usage::jobs::for_sessions(store, &sessions) };
     if report["error"].is_string() {

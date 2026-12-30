@@ -188,20 +188,21 @@ fn task_json(channel: &Channel, topic: &str, task: &Task, now_ms: i64) -> Value 
 fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerModels, topic: &str, task: &Task, slots: &hand_out::Slots) -> Value {
     if let Some(size) = task.size.filter(|_| task.goal.state.open()) {
         let names = hand_out::names(models, topic, task, size);
-        let route = worker_models::project_route(models, topic, &names);
-        value["route"] = json!(route);
+        let plan = slots.plan(models, topic, size, &names, false);
+        value["route"] = json!(plan.route);
+        value["modelChoice"] = json!(plan);
         value["models"] = json!(names);
         let folder = folders.find(models, topic, task.cwd.as_deref());
         value["folder"] = json!(folder);
         if value["standing"] == "free" {
             let enabled = models.projects.get(topic).is_none_or(|p| p.hand_out);
             let exists = folder.is_some_and(|path| std::path::Path::new(path).is_dir());
-            if task.without_gpt && route.is_empty() && enabled {
+            if task.without_gpt && plan.levels.is_empty() && enabled {
                 value["notStarted"] = json!("GPT refused it (cyber_policy); it waits for a model that is not GPT.");
-            } else if let Some(reason) = hand_out::reason(enabled, folder, exists, !route.is_empty()) {
+            } else if let Some(reason) = hand_out::reason(enabled, folder, exists, !plan.levels.is_empty()) {
                 value["notStarted"] = json!(reason);
-            } else if slots.fitting(route).is_none() {
-                value["notStarted"] = json!("All accounts on this route are at their parallel limit or have nearly used their short window. Waiting for a slot or the reset.");
+            } else if plan.route.is_empty() {
+                value["notStarted"] = json!("All allowed places are busy, out of quota or past their time mark. Waiting for room.");
             }
         }
     }
@@ -456,7 +457,11 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     let _ = super::mailbox::bind_caller(store, &path, &me, &caller, true);
                 }
                 let task = if decided.task.size.is_some() && decided.task.goal.state.open() {
-                    with_models(&Default::default(), task, &worker_models::file::read(store).0, &topic, &decided.task, &Default::default())
+                    let models = worker_models::file::read(store).0;
+                    let (models, limits) = super::worker_limits::cached_for_route(store, models, ctx.now_ms / 1000);
+                    let mut slots = hand_out::Slots::read(&models, limits, store, None, ctx.now_ms).map_err(io)?;
+                    slots.scores = hand_out::load_scores(store, &models, None);
+                    with_models(&Default::default(), task, &models, &topic, &decided.task, &slots)
                 } else { task };
                 let hint = follow_hint(&decided.task).filter(|_| follows);
                 let wake = follows.then(|| store.read(&path).ok()).flatten().map(|channel| wake_json(&channel, &topic, &me));
@@ -531,8 +536,9 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             let (models, _) = worker_models::file::read(store);
             let (models, limits) = if args.start.is_some() || !models.account_parallel.is_empty() {
                 super::worker_limits::for_start(store, models, ctx.now_ms / 1000)
-            } else { (models, Value::Null) };
+            } else { super::worker_limits::cached_for_route(store, models, ctx.now_ms / 1000) };
             let mut slots = hand_out::Slots::read(&models, limits, store, jobs, ctx.now_ms).map_err(io)?;
+            slots.scores = hand_out::load_scores(store, &models, jobs.filter(|_| args.start.is_some()));
             if let Some(requested) = args.start {
                 // A place that refused the sign-in is passed over; its coordinator hears it once.
                 let letters: Vec<_> = slots.read_refused(jobs, ctx.now_ms).map_err(io)?

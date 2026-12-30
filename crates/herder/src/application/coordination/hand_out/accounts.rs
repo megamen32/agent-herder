@@ -1,4 +1,5 @@
-use super::{Place, Task, WorkerModels};
+use super::{Place, Task, WorkerModels, worker_models::{levels, pick}};
+use crate::application::coordination::channel::Size;
 use crate::workflows::JournalValue;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -6,12 +7,13 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Default)]
 pub(in crate::application::coordination) struct Slots {
     limits: Value,
+    pub(in crate::application::coordination) scores: levels::Scores,
     left: BTreeMap<String, usize>,
     refused: Vec<Refused>,
     /// Topic and key of the items whose worker has answered: only the checks of the PR are awaited.
     answered: BTreeSet<(String, String)>,
     /// Unix seconds of the decision.
-    now: i64,
+    pub(super) now: i64,
 }
 
 /// Over this share of its short (5 h) window an account takes no new item, so that the work
@@ -166,13 +168,13 @@ fn keys<'a>(limits: &'a Value, model: Option<&str>) -> impl Iterator<Item = &'a 
 }
 
 impl Slots {
-    fn new(models: &WorkerModels, limits: Value) -> Self {
+    pub(super) fn new(models: &WorkerModels, limits: Value) -> Self {
         let left = models
             .account_parallel
             .iter()
             .map(|(id, n)| (id.clone(), n.get()))
             .collect();
-        Self { limits, left, refused: Vec::new(), answered: BTreeSet::new(), now: 0 }
+        Self { limits, scores: levels::Scores::default(), left, refused: Vec::new(), answered: BTreeSet::new(), now: 0 }
     }
 
     /// Reads which places refused the sign-in lately; `fitting` passes them over.
@@ -251,27 +253,28 @@ impl Slots {
         Ok(slots)
     }
 
-    /// The places whose account has room and refused neither the sign-in nor a request too many
-    /// lately, in their order.
-    /// An account at its parallel limit or with a nearly used short window has no room. Members of
-    /// the mail have no account, but may all be busy, so models alone hold the item back.
-    pub(in crate::application::coordination) fn fitting(&self, route: Vec<Place>) -> Option<Vec<Place>> {
-        let modelled = |route: &[Place]| route.iter().any(|place| place.members.is_empty());
-        let had = modelled(&route);
-        let left: Vec<Place> = route
-            .into_iter()
-            .filter(|place| {
-                let model = place.model.as_deref();
-                let room = |id: &String| {
-                    let account = &self.limits[model.unwrap_or_default()]["accounts"][id];
-                    self.left.get(id) != Some(&0) && !nearly_used(account, self.now)
-                };
-                self.limits[model.unwrap_or_default()]["accountUnavailable"].is_null()
-                    && keys(&self.limits, model).all(room)
-                    && !self.refused.iter().any(|refusal| refusal.holds(place, &self.limits))
-            })
-            .collect();
-        (!left.is_empty() && (modelled(&left) || !had)).then_some(left)
+    pub(super) fn available(&self, place: &Place) -> bool {
+        let model = place.model.as_deref();
+        let limit = &self.limits[model.unwrap_or_default()];
+        let room = |id: &String| self.left.get(id) != Some(&0)
+            && !nearly_used(&limit["accounts"][id], self.now);
+        limit["accountUnavailable"].is_null()
+            && keys(&self.limits, model).all(room)
+            && !self.refused.iter().any(|refusal| refusal.holds(place, &self.limits))
+    }
+
+    pub(in crate::application::coordination) fn plan(
+        &self, models: &WorkerModels, topic: &str, size: Size, names: &[String], planner: bool,
+    ) -> levels::Plan {
+        let status = |place: &Place| {
+            let model = place.model.as_deref().unwrap_or_default();
+            levels::status(pick::standing(models, model), self.available(place))
+        };
+        let metered = |place: &Place| place.model.as_deref().is_some_and(|model| {
+            self.limits[model].is_object()
+                || matches!(crate::application::model_quotas::model_plan(model), "codex" | "glm" | "minimax" | "claude")
+        });
+        levels::plan(models, &self.scores, topic, size, names, planner, status, metered)
     }
 
     /// A start takes a slot of the first model it can reach, also behind members of the mail.
@@ -293,6 +296,11 @@ impl Slots {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn fitting(slots: &Slots, route: Vec<Place>) -> Option<Vec<Place>> {
+        let ready: Vec<_> = route.into_iter().filter(|place| slots.available(place)).collect();
+        (!ready.is_empty()).then_some(ready)
+    }
 
     #[test]
     fn only_the_current_model_counts_once() {
@@ -318,13 +326,13 @@ mod tests {
             (vec!["p/side/a"], Some(vec!["p/side/a"])),
             (vec!["unknown"], Some(vec!["unknown"])),
             (vec!["@dot"], Some(vec!["@dot"])),
-            (vec!["@dot", "p/a"], None),
+            (vec!["@dot", "p/a"], Some(vec!["@dot"])),
             (vec!["@dot", "p/a", "q/c"], Some(vec!["@dot", "q/c"])),
         ] {
-            assert_eq!(slots.fitting(places(&route)), wanted.map(|w| places(&w)), "{route:?}");
+            assert_eq!(fitting(&slots, places(&route)), wanted.map(|w| places(&w)), "{route:?}");
         }
         slots.take(&places(&["@dot", "q/c"]));
-        assert_eq!(slots.fitting(places(&["@dot", "q/c"])), None);
+        assert_eq!(fitting(&slots, places(&["@dot", "q/c"])), Some(places(&["@dot"])));
     }
 
     #[test]
@@ -336,10 +344,10 @@ mod tests {
             "dedicated/two/g":{"accounts":{"two":{}}},
         }));
         let route = || places(&["dedicated/old/g", "dedicated/one/g", "dedicated/two/g"]);
-        let first = slots.fitting(route()).unwrap();
+        let first = fitting(&slots, route()).unwrap();
         assert_eq!(first, places(&["dedicated/one/g", "dedicated/two/g"]));
         slots.take(&first);
-        assert_eq!(slots.fitting(route()), Some(places(&["dedicated/two/g"])));
+        assert_eq!(fitting(&slots, route()), Some(places(&["dedicated/two/g"])));
     }
 
     #[test]
@@ -366,13 +374,13 @@ mod tests {
         for (route, wanted) in [
             (vec!["p/a", "p/b"], Some(vec!["p/b"])),
             (vec!["p/a"], None),
-            (vec!["@dot", "p/a"], None),
+            (vec!["@dot", "p/a"], Some(vec!["@dot"])),
             (vec!["p/c", "p/d"], Some(vec!["p/c", "p/d"])),
         ] {
-            assert_eq!(slots.fitting(places(&route)), wanted.map(|w| places(&w)), "{route:?}");
+            assert_eq!(fitting(&slots, places(&route)), wanted.map(|w| places(&w)), "{route:?}");
         }
         let other = Place { instance: "elsewhere".into(), model: Some("p/a".into()), members: vec![] };
-        assert_eq!(slots.fitting(vec![other.clone()]), Some(vec![other]));
+        assert_eq!(fitting(&slots, vec![other.clone()]), Some(vec![other]));
         assert!(refused(std::iter::once(&run), 2_000 + REFUSED_MS + 5_000).is_empty());
     }
 
@@ -390,12 +398,12 @@ mod tests {
             let now = 10 * RATE_MS;
             let run = json!({"dispatch":{"one":{"model":"p/a","instance":"fixture","last_error":error,"failed_at":now - age}}});
             let slots = Slots { refused: refused(std::iter::once(&run), now), limits: limits.clone(), ..Slots::default() };
-            assert_eq!(slots.fitting(route()), Some(places(&wanted)), "{error} {age}");
+            assert_eq!(fitting(&slots, route()), Some(places(&wanted)), "{error} {age}");
         }
         // Without known accounts only the place itself is passed over.
         let run = json!({"dispatch":{"one":{"model":"p/a","last_error":full,"failed_at":9}}});
         let slots = Slots { refused: refused(std::iter::once(&run), 10), ..Slots::default() };
-        assert_eq!(slots.fitting(route()), Some(places(&["p/b", "p/main/a"])));
+        assert_eq!(fitting(&slots, route()), Some(places(&["p/b", "p/main/a"])));
     }
 
     #[test]
@@ -473,7 +481,7 @@ mod tests {
         ] {
             let limits = json!({"p/a": {"accounts": {"one": first}}, "q/b": {"accounts": {"two": second}}});
             let slots = Slots { limits, now, ..Slots::default() };
-            assert_eq!(slots.fitting(places(&route)), wanted.map(|w| places(&w)), "{name}");
+            assert_eq!(fitting(&slots, places(&route)), wanted.map(|w| places(&w)), "{name}");
         }
     }
 

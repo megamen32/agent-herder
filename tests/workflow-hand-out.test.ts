@@ -275,8 +275,8 @@ test("the free router keeps security away from GPT and leaves plain work on GPT"
   });
   await main();
   const worker = asked.filter((call) => call.prompt !== "security?" && call.prompt !== "plain?");
-  // The start chose the account by its limits; the answer to the kind does not know them.
-  expect(worker.map((call) => call.route.map((place: any) => place.model))).toEqual([["glm"], ["side/gpt", "gpt", "glm"]]);
+  // Use the order that Rust recomputes for each classified item.
+  expect(worker.map((call) => call.route.map((place: any) => place.model))).toEqual([["glm"], ["gpt", "side/gpt", "glm"]]);
   expect(sets.filter((set) => set.kindAnswer).map((set) => set.kindBy)).toEqual(["Free", "Free"]);
 });
 
@@ -459,11 +459,11 @@ const maha = { instance: "fast", model: "gpt/maha" };
 const pro = { instance: "fast", model: "gpt/pro" };
 const dot = { members: ["dot"] };
 test.each([
-  ["the order of the start wins", [maha, pro], [pro, maha], [maha, pro]],
-  ["a place the kind refuses is gone", [maha, dot, pro], [pro, dot], [dot, pro]],
+  ["Rust recalculates the order for the classified item", [maha, pro], [pro, maha], [pro, maha]],
+  ["a place the kind refuses is gone", [maha, dot, pro], [pro, dot], [pro, dot]],
   ["null fields equal missing ones", [dot], [{ instance: null, model: null, members: ["dot"] }], [dot]],
   ["other members are another place", [dot], [{ members: ["other"] }], []],
-  ["a repeated place stays as often as the start has it", [maha, maha], [maha], [maha, maha]],
+  ["the classified route cannot add an unreserved account", [maha], [pro, maha], [maha]],
   ["nothing in common", [maha], [pro], []],
 ])("kept places: %s", (_name, route, judged, kept) => {
   expect(keptPlaces(route, judged)).toEqual(kept);

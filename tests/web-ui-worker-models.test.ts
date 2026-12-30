@@ -34,8 +34,8 @@ function find(tree: React.ReactNode, label: string): any {
 
 test.each([
   { name: 'A', y: 125, expected: ['B', 'C', 'A'] },
-  { name: 'C', y: 75, expected: [['A', 'C', 'B']] },
-])('drag $name preserves unrelated levels', ({ name, y, expected }) => {
+  { name: 'C', y: 75, expected: ['A', 'C', 'B'] },
+])('drag $name preserves the fallback order from old nested lists', ({ name, y, expected }) => {
   const change = vi.fn();
   const draft = { ...models, sizes: { S: [['A', 'B'], 'C'] } };
   const handle = find(Cards({ models: draft, change, limits: {} }), `Переместить ${name}`);
@@ -46,21 +46,23 @@ test.each([
   expect(change.mock.calls[0][0].sizes.S).toEqual(expected);
 });
 
-test("join and split adjacent models", () => {
+test("the project can turn equality off; the page explains the server's chosen peer", () => {
   const change = vi.fn();
-  const click = (draft: typeof models) => find(Cards({ models: draft, change, limits: {} }), "B наравне с предыдущей").onChange();
-  click(models);
-  expect(change.mock.calls[0][0].sizes.S).toEqual([["A", "B"]]);
-  click(change.mock.calls[0][0]);
-  expect(change.mock.calls[1][0]).toEqual(models);
-});
-
-test("only a list with equal models says what decides between them", () => {
-  const rule = "Из равных берётся та, чья подписка сильнее отстаёт по времени";
-  const page = (sizes: object) => renderToStaticMarkup(Cards({ models: { ...models, sizes }, change: vi.fn(), limits: {} }));
-  expect(page({ S: [["A", "B"]], M: ["C"] }).split(rule)).toHaveLength(2);
-  expect(page({ S: ["A", "B"], M: ["C"] })).not.toContain(rule);
-  expect(renderToStaticMarkup(Editor({ models, change: vi.fn(), limits: {} }))).not.toContain("больше запаса");
+  const status = { reason: "ready", room: 4500 } as const;
+  const routing = { "": { S: {
+    percent: 10,
+    levels: [[{ name: "A", rating: { arena: 9500, score: 9500, samples: 0 }, status: { reason: "pastMark" } as const },
+      { name: "B", rating: { arena: 9000, score: 9000, samples: 0 }, status }]],
+    winner: { name: "B", model: "pool/b", level: 1, status },
+  } } };
+  const page = renderToStaticMarkup(Cards({ models, change, limits: {}, routing }));
+  expect(page).toContain("Уровни силы · допуск 10%");
+  expect(page).toContain("Равные:");
+  expect(page).toContain("Наибольший известный запас в этом уровне");
+  expect(page).toContain("pool/b");
+  const input = find(Editor({ models, change, limits: {} }), "Допуск равенства моделей: app");
+  input.onChange({ target: { validity: { valid: true }, value: "0", valueAsNumber: 0 } });
+  expect(change.mock.calls[0][0].projects.app.equalPercent).toBe(0);
 });
 
 test("pointer drag, arrows, global switch and inherited project list", () => {
