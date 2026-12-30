@@ -7,8 +7,7 @@ use super::goal::GoalState;
 use super::model::Channel;
 use super::task::{Task, member_for, start_of, task_key};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
-use work_graph::Link;
+use std::collections::BTreeMap;
 
 /// How hard an item is for whoever does it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -46,34 +45,10 @@ fn open<'a>(channel: &'a Channel, id: &str) -> Option<&'a Task> {
     channel.tasks.get(&task_key(id)).filter(|task| task.goal.state.open())
 }
 
-/// Whether `from` waits, directly or through others, for the item `key`.
-fn waits_for(channel: &Channel, from: &str, key: &str) -> bool {
-    let mut seen = BTreeSet::new();
-    let mut next = vec![task_key(from)];
-    while let Some(id) = next.pop() {
-        if id == key {
-            return true;
-        }
-        if seen.insert(id.clone())
-            && let Some(task) = open(channel, &id)
-        {
-            next.extend(task.after.iter().map(|id| task_key(id)));
-        }
-    }
-    false
-}
-
 /// The open items that `task` waits for. An unknown id and a circle hold
 /// nothing: a mistake in the plan must not stop the work.
 pub fn unmet<'a>(channel: &'a Channel, task: &Task) -> Vec<&'a Task> {
-    let links: Vec<Link> = channel.tasks.values().map(|candidate| Link {
-        id: task_key(&candidate.id),
-        parent: None,
-        after: candidate.after.iter().map(|id| task_key(id)).collect(),
-        closed: !candidate.goal.state.open(),
-    }).collect();
-    let unmet = work_graph::unmet(&links, &task_key(&task.id));
-    unmet.into_iter().filter_map(|link| channel.tasks.get(&task_key(&link.id))).collect()
+    work_graph::unmet(channel, task)
 }
 
 /// Whether an open item waits for this one.
@@ -90,12 +65,11 @@ pub fn closed_before<'a>(channel: &'a Channel, task: &'a Task) -> impl Iterator<
 
 /// What is wrong with the `after` of an item, for whoever wrote it.
 pub fn plan_hint(channel: &Channel, task: &Task) -> Option<String> {
-    let key = task_key(&task.id);
     let named = |wrong: &dyn Fn(&str) -> bool| -> Vec<&str> {
         task.after.iter().map(String::as_str).filter(|id| wrong(id)).collect()
     };
     let unknown = named(&|id| !channel.tasks.contains_key(&task_key(id)));
-    let circle = named(&|id| open(channel, id).is_some() && waits_for(channel, id, &key));
+    let circle = named(&|id| open(channel, id).is_some_and(|before| work_graph::waits_for(channel, before, &task.id)));
     let told = |ids: Vec<&str>, why: &str| (!ids.is_empty()).then(|| format!("{}: {why}.", ids.join(", ")));
     let parts = [
         told(unknown, "no such item yet, so nothing waits for it"),

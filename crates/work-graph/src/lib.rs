@@ -1,13 +1,41 @@
-//! Pure operations over a work graph.
-//!
-//! [`Link`] deliberately contains no project-specific model. Unknown references
-//! are ignored, and cyclic references never make an operation loop forever.
-//! Callers can therefore use these functions while replaying an incomplete
-//! or still-being-edited plan.
+//! Pure operations over a work graph. Single-item queries borrow nodes from
+//! the caller's indexes and visit only the relevant links.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The graph facts needed by this crate.
+/// The graph facts borrowed from a node.
+pub trait Node {
+    fn id(&self) -> &str;
+    fn parent(&self) -> Option<&str>;
+    fn after(&self) -> &[String];
+    fn is_open(&self) -> bool;
+}
+
+/// Look up nodes by a normalized [`key`].
+pub trait Lookup {
+    type Node: Node;
+
+    fn get(&self, key: &str) -> Option<&Self::Node>;
+}
+
+/// Look up the written reverse links (which may include invalid parent edges).
+pub trait Tree: Lookup {
+    /// Direct child candidates in the caller's preferred order.
+    fn child_candidates(&self, parent_key: &str) -> impl Iterator<Item = &Self::Node>;
+}
+
+/// Item IDs are case-insensitive and ignore surrounding whitespace.
+pub fn key(id: &str) -> Cow<'_, str> {
+    let id = id.trim();
+    if id.is_ascii() && !id.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Borrowed(id)
+    } else {
+        Cow::Owned(id.to_lowercase())
+    }
+}
+
+/// A plain node for callers that don't have their own model.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Link {
     pub id: String,
@@ -27,76 +55,99 @@ impl Link {
     }
 }
 
-fn key(id: &str) -> String {
-    id.trim().to_ascii_lowercase()
-}
-
-fn by_key<'a>(links: &'a [Link]) -> BTreeMap<String, &'a Link> {
-    links.iter().map(|link| (key(&link.id), link)).collect()
-}
-
-/// The ancestors of `id`, from the root down to its direct parent.
-pub fn path<'a>(links: &'a [Link], id: &str) -> Vec<&'a Link> {
-    let known = by_key(links);
-    let mut result: Vec<&'a Link> = Vec::new();
-    let mut current = key(id);
-    let mut seen = BTreeSet::new();
-    while let Some(link) = known.get(&current) {
-        if !seen.insert(current.clone()) {
-            return Vec::new();
-        }
-        let Some(parent) = link
-            .parent
-            .as_deref()
-            .filter(|parent| !parent.trim().is_empty())
-        else {
-            break;
-        };
-        let parent_key = key(parent);
-        let Some(parent_link) = known.get(&parent_key) else {
-            break;
-        };
-        if seen.contains(&parent_key) {
-            return Vec::new();
-        }
-        result.push(*parent_link);
-        current = parent_key;
+impl Node for Link {
+    fn id(&self) -> &str {
+        &self.id
     }
-    result.reverse();
-    result
+    fn parent(&self) -> Option<&str> {
+        self.parent.as_deref()
+    }
+    fn after(&self) -> &[String] {
+        &self.after
+    }
+    fn is_open(&self) -> bool {
+        !self.closed
+    }
 }
 
-/// The direct children of `id`, in input order.
-pub fn children<'a>(links: &'a [Link], id: &str) -> Vec<&'a Link> {
-    let wanted = key(id);
-    let circles = circles(links);
-    links
-        .iter()
-        .filter(|link| {
-            !circles.contains(&key(&link.id))
-                && link.parent
-                    .as_deref()
-                    .is_some_and(|parent| key(parent) == wanted)
-                && path(links, &link.id)
-                    .last()
-                    .is_some_and(|parent| key(&parent.id) == wanted)
-        })
+struct ByKey<'a>(BTreeMap<Cow<'a, str>, &'a Link>);
+
+impl<'a> ByKey<'a> {
+    fn new(links: &'a [Link]) -> Self {
+        Self(links.iter().map(|link| (key(&link.id), link)).collect())
+    }
+}
+
+impl Lookup for ByKey<'_> {
+    type Node = Link;
+
+    fn get(&self, id: &str) -> Option<&Link> {
+        self.0.get(id).copied()
+    }
+}
+
+fn written_parent<'a, G: Lookup>(graph: &'a G, node: &G::Node) -> Option<&'a G::Node> {
+    let id = key(node.parent()?);
+    if id.is_empty() {
+        return None;
+    }
+    graph.get(&id)
+}
+
+fn reaches_parent<G: Lookup>(graph: &G, start: &G::Node, wanted: &str) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut next = Some(start);
+    while let Some(node) = next {
+        let id = key(node.id());
+        if id == wanted {
+            return true;
+        }
+        if !seen.insert(id) {
+            return false;
+        }
+        next = written_parent(graph, node);
+    }
+    false
+}
+
+/// The known parent, unless its chain leads back to the given node.
+pub fn parent_of<'a, G: Lookup>(graph: &'a G, node: &G::Node) -> Option<&'a G::Node> {
+    let parent = written_parent(graph, node)?;
+    if parent.parent().is_none() {
+        return Some(parent);
+    }
+    (!reaches_parent(graph, parent, &key(node.id()))).then_some(parent)
+}
+
+/// The ancestors of `node`, from the root down to its direct parent.
+pub fn path<'a, G: Lookup>(graph: &'a G, node: &G::Node) -> Vec<&'a G::Node> {
+    let mut up = Vec::new();
+    let mut next = parent_of(graph, node);
+    while let Some(parent) = next {
+        up.push(parent);
+        next = parent_of(graph, parent);
+    }
+    up.reverse();
+    up
+}
+
+/// The direct children with a valid parent, in reverse-index order.
+pub fn children<'a, G: Tree>(graph: &'a G, id: &str) -> Vec<&'a G::Node> {
+    graph
+        .child_candidates(&key(id))
+        .filter(|child| parent_of(graph, child).is_some())
         .collect()
 }
 
-/// Every descendant of `id`, breadth-first, in input order within each level.
-pub fn below<'a>(links: &'a [Link], id: &str) -> Vec<&'a Link> {
-    let mut result = Vec::new();
-    let mut frontier = children(links, id);
-    while !frontier.is_empty() {
-        let mut next = Vec::new();
-        for child in frontier {
-            next.extend(children(links, &child.id));
-            result.push(child);
-        }
-        frontier = next;
+/// Every descendant, visiting the last indexed child first (depth first).
+pub fn below<'a, G: Tree>(graph: &'a G, id: &str) -> Vec<&'a G::Node> {
+    let mut all = Vec::new();
+    let mut next = children(graph, id);
+    while let Some(child) = next.pop() {
+        next.extend(children(graph, child.id()));
+        all.push(child);
     }
-    result
+    all
 }
 
 /// IDs participating in a parent or dependency cycle.
@@ -104,28 +155,39 @@ pub fn below<'a>(links: &'a [Link], id: &str) -> Vec<&'a Link> {
 /// Parent and dependency links are checked independently. A malformed cycle is
 /// reported, but it never makes the traversal functions loop.
 pub fn circles(links: &[Link]) -> BTreeSet<String> {
-    let known = by_key(links);
+    let known = ByKey::new(links);
     let mut result = BTreeSet::new();
     for link in links {
         for dependency in [false, true] {
             let starts: Vec<&Link> = if dependency {
-                link.after.iter().filter_map(|item| known.get(&key(item)).copied()).collect()
+                link.after
+                    .iter()
+                    .filter_map(|item| known.get(&key(item)))
+                    .collect()
             } else {
-                link.parent.as_deref().and_then(|item| known.get(&key(item))).into_iter().copied().collect()
+                link.parent
+                    .as_deref()
+                    .and_then(|item| known.get(&key(item)))
+                    .into_iter()
+                    .copied()
+                    .collect()
             };
             for mut current in starts {
                 let mut seen = vec![key(&link.id)];
                 loop {
                     let id = key(&current.id);
                     if let Some(start) = seen.iter().position(|item| item == &id) {
-                        result.extend(seen[start..].iter().cloned());
+                        result.extend(seen[start..].iter().map(|id| id.to_string()));
                         break;
                     }
                     seen.push(id);
                     let next = if dependency {
                         current.after.first().and_then(|item| known.get(&key(item)))
                     } else {
-                        current.parent.as_deref().and_then(|item| known.get(&key(item)))
+                        current
+                            .parent
+                            .as_deref()
+                            .and_then(|item| known.get(&key(item)))
                     };
                     let Some(next) = next else { break };
                     current = next;
@@ -136,39 +198,47 @@ pub fn circles(links: &[Link]) -> BTreeSet<String> {
     result
 }
 
-fn waits_for(known: &BTreeMap<String, &Link>, start: &str, wanted: &str) -> bool {
+/// Whether an open dependency chain from `start` reaches the named item.
+pub fn waits_for<G: Lookup>(graph: &G, start: &G::Node, wanted: &str) -> bool {
+    reaches_dependency(graph, start, &key(wanted))
+}
+
+fn reaches_dependency<G: Lookup>(graph: &G, start: &G::Node, wanted: &str) -> bool {
+    if key(start.id()) == wanted {
+        return true;
+    }
+    if !start.is_open() || start.after().is_empty() {
+        return false;
+    }
+
     let mut seen = BTreeSet::new();
-    let mut next = vec![key(start)];
+    let mut next: Vec<_> = start.after().iter().collect();
     while let Some(id) = next.pop() {
-        if id == key(wanted) {
+        let id = key(id);
+        if id == wanted {
             return true;
         }
-        if !seen.insert(id.clone()) {
-            continue;
-        }
-        if let Some(link) = known.get(&id) {
-            next.extend(link.after.iter().map(|item| key(item)));
+        let node = graph.get(&id).filter(|node| node.is_open());
+        if seen.insert(id)
+            && let Some(node) = node
+        {
+            next.extend(node.after());
         }
     }
     false
 }
 
-/// Open, known prerequisites that still block `id`.
-///
-/// An edge that would make a dependency cycle is ignored, as is an unknown
-/// reference. This is intentional: a malformed plan must not stop unrelated
-/// work or cause replay to loop.
-pub fn unmet<'a>(links: &'a [Link], id: &str) -> Vec<&'a Link> {
-    let known = by_key(links);
-    let wanted = key(id);
-    let Some(task) = known.get(&wanted) else {
+/// Open, known prerequisites that still block `node`. Unknown prerequisites
+/// and edges that would make a cycle through open work are ignored.
+pub fn unmet<'a, G: Lookup>(graph: &'a G, node: &G::Node) -> Vec<&'a G::Node> {
+    if node.after().is_empty() {
         return Vec::new();
-    };
-    task.after
+    }
+    let wanted = key(node.id());
+    node.after()
         .iter()
-        .filter_map(|after| known.get(&key(after)).copied())
-        .filter(|before| !before.closed)
-        .filter(|before| !waits_for(&known, &before.id, &wanted))
+        .filter_map(|id| graph.get(&key(id)).filter(|before| before.is_open()))
+        .filter(|before| !reaches_dependency(graph, *before, &wanted))
         .collect()
 }
 
@@ -176,9 +246,10 @@ pub fn unmet<'a>(links: &'a [Link], id: &str) -> Vec<&'a Link> {
 /// not block). Cyclic dependency edges are treated like the other malformed
 /// edges and do not block.
 pub fn ready<'a>(links: &'a [Link]) -> Vec<&'a Link> {
+    let known = ByKey::new(links);
     links
         .iter()
-        .filter(|link| !link.closed && unmet(links, &link.id).is_empty())
+        .filter(|link| !link.closed && unmet(&known, *link).is_empty())
         .collect()
 }
 
@@ -186,18 +257,19 @@ pub fn ready<'a>(links: &'a [Link]) -> Vec<&'a Link> {
 /// link. Every link has unit weight; callers that need domain-specific weights
 /// can use this topology result to apply them.
 pub fn longest_chain(links: &[Link]) -> BTreeMap<String, usize> {
+    let known = ByKey::new(links);
     let mut result: BTreeMap<String, usize> = links
         .iter()
         .filter(|link| !link.closed)
-        .map(|link| (key(&link.id), 1))
+        .map(|link| (key(&link.id).into_owned(), 1))
         .collect();
     let edges: Vec<(String, String)> = links
         .iter()
         .filter(|link| !link.closed)
         .flat_map(|link| {
-            unmet(links, &link.id)
+            unmet(&known, link)
                 .into_iter()
-                .map(move |before| (key(&before.id), key(&link.id)))
+                .map(move |before| (key(&before.id).into_owned(), key(&link.id).into_owned()))
         })
         .collect();
     loop {
@@ -216,86 +288,4 @@ pub fn longest_chain(links: &[Link]) -> BTreeMap<String, usize> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn link(id: &str, parent: Option<&str>, after: &[&str], closed: bool) -> Link {
-        Link {
-            id: id.into(),
-            parent: parent.map(str::to_owned),
-            after: after.iter().map(|id| (*id).into()).collect(),
-            closed,
-        }
-    }
-
-    #[test]
-    fn circles_reports_parent_cycles_and_unknown_parents_are_not_cycles() {
-        let links = vec![
-            link("a", Some("b"), &[], false),
-            link("b", Some("a"), &[], false),
-            link("orphan", Some("missing"), &[], false),
-        ];
-        assert_eq!(circles(&links), BTreeSet::from(["a".into(), "b".into()]));
-        assert!(path(&links, "orphan").is_empty());
-
-        let dependencies = vec![
-            link("first", None, &["second"], false),
-            link("second", None, &["first"], false),
-        ];
-        assert_eq!(circles(&dependencies), BTreeSet::from(["first".into(), "second".into()]));
-    }
-
-    #[test]
-    fn unknown_ids_do_not_block_ready_work() {
-        let links = vec![
-            link("done", None, &[], true),
-            link("next", None, &["done", "missing"], false),
-            link("other", None, &[], false),
-        ];
-        assert_eq!(
-            unmet(&links, "next")
-                .iter()
-                .map(|link| link.id.as_str())
-                .collect::<Vec<_>>(),
-            Vec::<&str>::new()
-        );
-        assert_eq!(
-            ready(&links)
-                .iter()
-                .map(|link| link.id.as_str())
-                .collect::<Vec<_>>(),
-            ["next", "other"]
-        );
-    }
-
-    #[test]
-    fn parent_tree_and_longest_chain_are_deterministic() {
-        let links = vec![
-            link("root", None, &[], false),
-            link("child", Some("root"), &[], false),
-            link("leaf", Some("child"), &["child"], false),
-        ];
-        assert_eq!(
-            path(&links, "leaf")
-                .iter()
-                .map(|link| link.id.as_str())
-                .collect::<Vec<_>>(),
-            ["root", "child"]
-        );
-        assert_eq!(
-            children(&links, "root")
-                .iter()
-                .map(|link| link.id.as_str())
-                .collect::<Vec<_>>(),
-            ["child"]
-        );
-        assert_eq!(
-            below(&links, "root")
-                .iter()
-                .map(|link| link.id.as_str())
-                .collect::<Vec<_>>(),
-            ["child", "leaf"]
-        );
-        assert_eq!(longest_chain(&links)["child"], 2);
-    }
-}
+mod tests;

@@ -17,6 +17,7 @@ mod deferred;
 mod follow;
 mod gather;
 mod goal;
+mod graph;
 mod known;
 mod model;
 mod owner_ask;
