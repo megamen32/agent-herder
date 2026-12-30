@@ -220,6 +220,23 @@ mod scan_tests {
         assert_eq!(*reader.asked.lock().unwrap(), ["/d105"]);
         assert_eq!(*reader.pages.lock().unwrap(), 2, "stops once every running session is found");
     }
+
+    #[tokio::test]
+    async fn an_idle_minute_reuses_unchanged_folder_forms() {
+        let reader = Busy { asked: Mutex::default(), pages: Mutex::default() };
+        assert_eq!(open_forms(&reader).await.0.len(), 1);
+        reader.asked.lock().unwrap().clear();
+        *reader.pages.lock().unwrap() = 0;
+        for _ in 0..3 {
+            let (forms, failed) = open_forms(&reader).await;
+            assert_eq!((forms.len(), failed), (1, false));
+        }
+        let pages = *reader.pages.lock().unwrap();
+        let forms = reader.asked.lock().unwrap().len();
+        let running_status_reads = 3;
+        assert_eq!(running_status_reads + pages + 3, 12, "before: a form read on each look");
+        assert_eq!(running_status_reads + pages + forms, 9, "after: only status and listing");
+    }
 }
 
 pub(super) async fn list(sources: &[Source]) -> Vec<(String, Vec<Value>, bool)> {
