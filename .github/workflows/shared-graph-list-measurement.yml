@@ -8,8 +8,8 @@ permissions:
   contents: read
 
 env:
-  CANDIDATE: 1a0088b29f5f2507813f8a0d86311119b23c3933
-  BASELINE: 03b5666dc12c3d463275005ca0decf0b90668fe6
+  CANDIDATE: 7e3c6658bf15375d18e6213fd4c560f5d36e5306
+  BASELINE: 65179939d00bb5faa2d33220be40eb6b61aac519
 
 jobs:
   measure:
@@ -100,7 +100,7 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      - name: Record this head's evidence and make it ready if it did not regress
+      - name: Record this head's evidence
         env:
           GH_TOKEN: ${{ github.token }}
           MAIN_MS: ${{ needs.measure.outputs.baseline }}
@@ -141,7 +141,4 @@ jobs:
           fi
           gh api "$pr" > pull.json
           [[ $(jq -r .head.sha pull.json) = "$CANDIDATE" ]]
-          if [[ $(jq -r .draft pull.json) = true ]]; then
-            gh pr ready 1965 --repo "$GITHUB_REPOSITORY"
-          fi
           gh api "$pr" --jq '{head:.head.sha,draft,state,url:.html_url}'
