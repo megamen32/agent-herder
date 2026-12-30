@@ -20,6 +20,7 @@ mod hand_out_nonce;
 mod daily_check;
 mod journal_store;
 mod hand_out_route;
+mod np_repair;
 mod release_sync;
 mod remote_poll_writes;
 mod nightly_live_path;

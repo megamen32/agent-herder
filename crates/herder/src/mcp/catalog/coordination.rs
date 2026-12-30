@@ -438,6 +438,7 @@ pub(super) struct GoalList {
     /// what did not fit per topic.
     brief: Option<bool>,
     /// With topic: one item with its full text, path and direct children.
+    /// Add brief=false for its current hand-out route and settings.
     id: Option<String>,
     /// For the hand-out: which of these members of the mail is free, and the
     /// one letter for it. {topic, id, members, rooms?, prompt, folder}

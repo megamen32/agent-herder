@@ -99,7 +99,7 @@ pub(super) fn leaf(channel: &Channel, task: &Task, now_ms: i64) -> Standing {
         GoalState::Done | GoalState::Cancelled => Standing::Closed,
         _ if task.needs_owner || super::remind::come(task, now_ms) => Standing::Waits,
         GoalState::Blocked => Standing::Waits,
-        GoalState::Active if quiet_for(task, now_ms) >= HOLD_MS => Standing::Free,
+        GoalState::Active if !task.native_only && quiet_for(task, now_ms) >= HOLD_MS => Standing::Free,
         GoalState::Active => Standing::Held,
         // A condition no clock can see: its planner looks again, nobody starts it.
         GoalState::Open if look_at(task).is_some() => {

@@ -47,6 +47,12 @@ fn yes_or_no<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<bool>,
 }
 
 #[cfg(unix)]
+#[path = "goal_write_guard.rs"]
+mod goal_write_guard;
+#[cfg(unix)]
+use goal_write_guard::Guard;
+
+#[cfg(unix)]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SetArgs {
@@ -87,6 +93,8 @@ struct SetArgs {
     #[serde(default, deserialize_with = "yes_or_no")]
     follow: Option<bool>,
     answer: Option<hand_out::Answer>,
+    native_only: Option<bool>,
+    guard: Option<Guard>,
 }
 
 #[cfg(unix)]
@@ -186,21 +194,26 @@ fn task_json(channel: &Channel, topic: &str, task: &Task, now_ms: i64) -> Value 
 /// can be started and in which folder.
 #[cfg(unix)]
 fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerModels, topic: &str, task: &Task, slots: &hand_out::Slots) -> Value {
-    if let Some(size) = task.size.filter(|_| task.goal.state.open()) {
+    if let Some(size) = task.size {
         let names = hand_out::names(models, topic, task, size);
-        let route = worker_models::project_route(models, topic, &names);
+        let route = hand_out::route(models, topic, task, &names);
         value["route"] = json!(route);
         value["models"] = json!(names);
         let folder = folders.find(models, topic, task.cwd.as_deref());
         value["folder"] = json!(folder);
+        let enabled = models.projects.get(topic).is_none_or(|p| p.hand_out);
+        value["handOut"] = json!(enabled);
+        let available = slots.fitting(route.clone());
+        if task.native_only {
+            value["availableRoute"] = json!(available.as_deref().unwrap_or_default());
+        }
         if value["standing"] == "free" {
-            let enabled = models.projects.get(topic).is_none_or(|p| p.hand_out);
             let exists = folder.is_some_and(|path| std::path::Path::new(path).is_dir());
             if task.without_gpt && route.is_empty() && enabled {
                 value["notStarted"] = json!("GPT refused it (cyber_policy); it waits for a model that is not GPT.");
             } else if let Some(reason) = hand_out::reason(enabled, folder, exists, !route.is_empty()) {
                 value["notStarted"] = json!(reason);
-            } else if slots.fitting(route).is_none() {
+            } else if available.is_none() {
                 value["notStarted"] = json!("All accounts on this route are at their parallel limit or have nearly used their short window. Waiting for a slot or the reset.");
             }
         }
@@ -363,6 +376,9 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             let topic = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?
                 .ok_or("topic_or_cwd_required")?;
             let path = store.topic_path(&topic).ok_or("invalid_topic")?;
+            if args.guard.is_some() && args.id.as_ref().is_none_or(|id| id.trim().is_empty()) {
+                return Err("id_required");
+            }
             // An id, or a state nobody's own goal has, means a shared item.
             let shared = args.id.is_some() || args.follow.is_some() || args.state == Some(GoalState::Open);
             let own_session = args.session.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(canonical);
@@ -422,6 +438,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     follow: args.follow,
                     trial: None,
                     without_gpt: None,
+                    native_only: args.native_only,
                     goal: line,
                 };
                 let clock = Clock {
@@ -434,13 +451,23 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 } else { vec![] };
                 let (task, plan, decided) = store
                     .transact(&path, |channel| {
+                        if let Some(guard) = args.guard {
+                            let current = channel.tasks.get(&super::channel::task_key(&line.id));
+                            match guard.allows(current, &line) {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    return Outcome { line: None, result: Ok((Value::Null, None, None)) };
+                                }
+                                Err(code) => return Outcome { line: None, result: Err(code) },
+                            }
+                        }
                         let line = lessons::taken(channel, &topic, line.clone(), &fitting, ctx.now_ms);
                         let line = answered(channel, line, args.answer.as_ref(), ctx.now_ms);
                         match decide_task(channel, &topic, line, &clock) {
                             Ok(decision) => {
                                 let now = super::goal_tree::after(channel, &decision.task);
                                 let hint = super::goal_tree::with_hint(&now, &decision.task, plan_hint(channel, &decision.task));
-                                Outcome { line: decision.line.clone(), result: Ok((task_json(&now, &topic, &decision.task, ctx.now_ms), hint, decision)) }
+                                Outcome { line: decision.line.clone(), result: Ok((task_json(&now, &topic, &decision.task, ctx.now_ms), hint, Some(decision))) }
                             }
                             Err(code) => Outcome {
                                 line: None,
@@ -449,6 +476,9 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                         }
                     })
                     .map_err(io)??;
+                let Some(decided) = decided else {
+                    return Ok(json!({"guardedOut": true, "changed": false}));
+                };
                 let unbound = |channel: Channel| channel.members.get(&me).is_none_or(|member| member.session.is_none());
                 if waits && store.read(&path).is_ok_and(unbound) {
                     // News is worth nothing to a session that herder cannot
@@ -473,7 +503,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     "file": path,
                 }));
             }
-            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.after.is_some() || args.until.is_some() || args.remind.is_some() || args.size.is_some() || args.gain.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() || args.kind.is_some() || args.kind_by.is_some() || args.kind_reason.is_some() || args.kind_answer.is_some() {
+            if args.native_only.is_some() || args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.after.is_some() || args.until.is_some() || args.remind.is_some() || args.size.is_some() || args.gain.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() || args.kind.is_some() || args.kind_by.is_some() || args.kind_reason.is_some() || args.kind_answer.is_some() {
                 return Err("id_required");
             }
             let (goal, changed) = store
@@ -494,6 +524,24 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             let args: ListArgs = decode(args)?;
             let picked = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?;
             let asks = args.start.is_some() || args.hand.is_some() || args.watch.is_some();
+            // The one-item detail can expose the current route without scanning
+            // the entire topic (also after cancellation, for an external reserve).
+            if let (Some(topic), Some(id), Some(false)) = (picked.as_deref(), args.id.as_deref(), args.brief) {
+                let path = store.topic_path(topic).ok_or("invalid_topic")?;
+                let channel = store.read(&path).map_err(io)?;
+                let task = channel.tasks.get(&super::channel::task_key(id)).ok_or("task_not_found")?;
+                let mut one = super::goal_brief::item(topic, &channel, id, ctx.now_ms).ok_or("task_not_found")?;
+                let summary = task_json(&channel, topic, task, ctx.now_ms);
+                let (models, _) = worker_models::file::read(store);
+                let (models, slots) = if task.native_only {
+                    let (models, limits) = super::worker_limits::for_start(store, models, ctx.now_ms / 1000);
+                    let mut slots = hand_out::Slots::read(&models, limits, store, jobs, ctx.now_ms).map_err(io)?;
+                    slots.read_refused(jobs, ctx.now_ms).map_err(io)?;
+                    (models, slots)
+                } else { (models, Default::default()) };
+                one["item"] = with_models(&Default::default(), summary, &models, topic, task, &slots);
+                return Ok(super::goal_tree::with_link(one, &ctx.public_base, Some(topic)));
+            }
             if super::goal_brief::wants_brief(picked.is_some(), args.id.is_some(), args.brief, asks) {
                 return super::goal_brief::read(store, picked.as_deref(), args.id.as_deref(), ctx.now_ms)
                     .map(|brief| super::goal_tree::with_link(brief, &ctx.public_base, picked.as_deref()));
@@ -576,7 +624,8 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let items = shown_tasks(&channel, args.all);
                 closed += channel.goals.len() - shown.len() + channel.tasks.len() - items.len();
                 tasks.extend(items.into_iter().map(|task| {
-                    with_models(&folders, task_json(&channel, topic, task, ctx.now_ms), &models, topic, task, &slots)
+                    let summary = task_json(&channel, topic, task, ctx.now_ms);
+                    if task.goal.state.open() { with_models(&folders, summary, &models, topic, task, &slots) } else { summary }
                 }));
                 areas.extend(areas_json(topic, &channel));
                 goals.extend(shown.into_iter().map(|goal| goal_json(topic, goal)));

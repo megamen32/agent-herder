@@ -144,3 +144,47 @@ fn goal_list_without_a_topic_answers_under_20_kb_and_everything_on_demand() {
     let one = call(&store, "goal_list", json!({"topic":"topic-3"}), &ctx("read")).unwrap();
     assert_eq!(one["tasks"].as_array().unwrap().len(), 150);
 }
+
+#[test]
+fn the_reserve_and_hand_out_cannot_take_the_same_item() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path());
+    let cwd = dir.path().join("ServersAdministartion");
+    std::fs::create_dir(&cwd).unwrap();
+    std::fs::write(dir.path().join("worker-models.json"), json!({
+        "sizes":{"M":["Dot","Banned","Allowed"]},
+        "places":{
+            "Dot":{"members":["maha-dot"]},
+            "Banned":{"instance":"oc","model":"banned"},
+            "Allowed":{"instance":"oc","model":"allowed"}
+        },
+        "projects":{"serversadministartion":{"without":["Banned"]}}
+    }).to_string()).unwrap();
+    let invoke = |tool: &str, args: serde_json::Value| call(&store, tool, args, &ctx("np")).unwrap();
+    let file = |id| invoke("goal_set", json!({
+        "cwd":cwd,"id":id,"me":"producer","text":"Repair","size":"M","assignee":"",
+        "state":"open","nativeOnly":true,"guard":"file_once"
+    }));
+    let cancel = |id| invoke("goal_set", json!({
+        "cwd":cwd,"id":id,"me":"producer","state":"cancelled","note":"reserve","guard":"cancel_unheld"
+    }));
+    let read = |id| invoke("goal_list", json!({"cwd":cwd,"id":id,"brief":false}))["item"].clone();
+    let take = |id| invoke("goal_set", json!({"cwd":cwd,"id":id,"me":"herder-hands-one","state":"active"}));
+    file("cancel-first");
+    let start = invoke("goal_list", json!({"start":1}));
+    let start = &start["start"][0];
+    assert_eq!(start["id"], "cancel-first", "{start}");
+    assert_eq!(start["native_only"], true);
+    assert_eq!(start["route"], json!([{"instance":"oc","model":"allowed"}]));
+    assert_eq!(cancel("cancel-first")["task"]["state"], "cancelled");
+    assert_eq!(take("cancel-first")["heldBy"], "producer");
+    assert_eq!(file("cancel-first")["guardedOut"], true);
+    let reserved = read("cancel-first");
+    assert_eq!(reserved["state"], "cancelled");
+    assert_eq!(reserved["route"], start["route"]);
+
+    file("take-first");
+    assert_eq!(take("take-first")["task"]["state"], "active");
+    assert_eq!(cancel("take-first")["guardedOut"], true);
+    assert_eq!(read("take-first")["assignee"], "herder-hands-one");
+}

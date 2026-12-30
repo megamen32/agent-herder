@@ -185,6 +185,10 @@ impl ApplicationPort for WorkflowApplication {
                         if let Some(child) = super::run_view::only_child(job.result.as_ref(), job.metadata.as_ref()) {
                             run["child_session_ref"] = json!(child);
                         }
+                        let named = super::run_view::named_ask_sessions(job.result.as_ref(), job.metadata.as_ref());
+                        if named.as_object().is_some_and(|sessions| !sessions.is_empty()) {
+                            run["named_ask_sessions"] = named;
+                        }
                         run["armed_waits"] = waits;
                         run["executions"] = json!(executions);
                         run["last_report"] = report;

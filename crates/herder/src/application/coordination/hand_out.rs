@@ -47,6 +47,8 @@ pub(super) fn refusal_letter(refusal: &Refused) -> Option<Letter> {
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Start {
     pub planner: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub native_only: bool,
     pub topic: String,
     pub id: String,
     pub me: String,
@@ -69,6 +71,8 @@ pub struct RouterStart {
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Held {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub native_only: bool,
     pub topic: String,
     pub id: String,
     pub me: String,
@@ -82,6 +86,7 @@ pub fn held(channel: &Channel, topic: &str) -> Vec<Held> {
         let me = task.assignee.as_deref()?;
         let run_id = me.strip_prefix(HANDS)?;
         (task.goal.state == GoalState::Active && !run_id.is_empty()).then(|| Held {
+            native_only: task.native_only,
             topic: topic.into(), id: task.id.clone(), me: me.into(), run_id: run_id.into(),
         })
     }).collect()
@@ -155,6 +160,13 @@ pub(super) fn names(models: &WorkerModels, topic: &str, task: &Task, size: Size)
     names
 }
 
+/// The same project policy serves the automatic and the reserve routes.
+pub(super) fn route(models: &WorkerModels, topic: &str, task: &Task, names: &[String]) -> Vec<Place> {
+    let mut route = worker_models::project_route(models, topic, names);
+    if task.native_only { route.retain(|place| place.members.is_empty()); }
+    route
+}
+
 /// The free classifier's answer is deliberately tiny: one configured kind and
 /// a short reason. Unknown or malformed answers fail open and are not saved.
 pub fn router_kind(models: &WorkerModels, answer: &str) -> Option<(String, String)> {
@@ -202,7 +214,7 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
     let start = |(_, task, planner): (&String, &Task, bool)| {
         if planner && planning { return None; }
         let names = names(models, topic, task, if planner { Size::L } else { task.size? });
-        let mut route = worker_models::project_route(models, topic, &names);
+        let mut route = route(models, topic, task, &names);
         if planner { route.retain(|place| place.members.is_empty()); }
         if route.is_empty() { return None; }
         let folder = resolve(models, topic, task)?;
@@ -214,13 +226,15 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
             let prompt = router_prompt(models, task);
             let configured = models.router.as_ref();
             configured.zip(prompt).and_then(|(router, prompt)| {
-                let models = worker_models::router_route(models, topic);
+                let mut models = worker_models::router_route(models, topic);
+                if task.native_only { models.retain(|place| place.members.is_empty()); }
                 let by = router.models.iter().map(worker_models::router_name).collect::<Vec<_>>().join(" / ");
                 (!models.is_empty()).then_some(RouterStart { models, prompt, by })
             })
         } else { None };
         Some(Start {
             planner,
+            native_only: task.native_only,
             topic: topic.to_owned(),
             id: task.id.clone(),
             me: format!("{HANDS}{run}"),
@@ -314,6 +328,7 @@ pub fn change(task: &Task, answer: &Answer) -> Change {
     let due = answer.until.and_then(chrono::DateTime::from_timestamp_millis).map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
     match (answer.outcome, stronger) {
         (Ended::Done, _) => Change { state: GoalState::Done, size: None, assignee: None, note: result.clone(), due: None },
+        (Ended::NotDone, _) if task.native_only => back(result.clone()),
         (Ended::NotDone, Some(size)) => Change { state: GoalState::Open, size: Some(size), assignee: None, note: format!("Not finished: {result}"), due: None },
         (Ended::NotDone, None) => back(format!("Not finished by the strongest models: {result}")),
         (Ended::Lost, _) => back(format!("The worker did not answer and may still be at it, check before starting it again: {result}")),
@@ -513,7 +528,7 @@ mod tests {
             + &item("person", r#","size":"S","state":"active","assignee":"lead""#)
             + &item("open", r#","size":"S","assignee":"herder-hands-run-2""#);
         assert_eq!(held(&fold(&file), "p"), [Held {
-            topic: "p".into(), id: "dead".into(), me: "herder-hands-run-1".into(), run_id: "run-1".into(),
+            native_only: false, topic: "p".into(), id: "dead".into(), me: "herder-hands-run-1".into(), run_id: "run-1".into(),
         }]);
     }
 

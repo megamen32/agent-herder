@@ -85,6 +85,9 @@ pub struct TaskLine {
     /// A GPT model refused it as `cyber_policy`: it never goes to a GPT place again.
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "withoutGPT")]
     pub without_gpt: Option<bool>,
+    /// No mailbox members: this item requires a native session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_only: Option<bool>,
     /// The router's last classification; `none` means no configured kind fit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
@@ -150,6 +153,8 @@ pub struct Task {
     /// GPT refused it as `cyber_policy`; the hand-out leaves out every GPT place.
     #[serde(skip_serializing_if = "std::ops::Not::not", rename = "withoutGPT")]
     pub without_gpt: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_only: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "kindBy")]
@@ -305,6 +310,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         followers,
         trial: line.trial.or_else(|| current.and_then(|task| task.trial.clone())),
         without_gpt: line.without_gpt.unwrap_or_else(|| current.is_some_and(|task| task.without_gpt)),
+        native_only: line.native_only.unwrap_or_else(|| current.is_some_and(|task| task.native_only)),
         kind: new_kind,
         kind_by: new_kind_by,
         kind_reason: new_kind_reason,
@@ -462,6 +468,12 @@ pub fn decide_task(
         if standing(channel, branch, clock.now_ms) != Standing::Decide || !super::planner::ready(channel, topic, branch, clock.now_ms) {
             return Ok(unchanged(Some(&branch.goal.from)).unwrap());
         }
+    }
+    // A hand-out scan may have seen the item just before it was cancelled.
+    if super::super::hand_out::is_hands(&line.goal.from) && line.goal.state == Some(GoalState::Active)
+        && let Some(task) = current.filter(|task| !task.goal.state.open())
+    {
+        return Ok(unchanged(Some(&task.goal.from)).unwrap());
     }
     let holder = held_by(channel, current, &line, clock.now_ms);
     if (refiled || holder.is_some() || late || follow::missed(current, &line))
