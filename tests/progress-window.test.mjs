@@ -5,7 +5,7 @@ import test from "node:test";
 
 const html = readFileSync(new URL("../crates/herder/src/mcp/transport/progress.html", import.meta.url), "utf8");
 const pure = html.split("/* pure:start")[1].split("/* pure:end */")[0].replace(/^[^\n]*\n/, "");
-const page = new Function(`${pure};return{view,headline,doneToday,plural,ago,hostsOf,dataOf,once}`)();
+const page = new Function(`${pure};return{view,headline,doneToday,plural,ago,hostsOf,dataOf,once,trouble}`)();
 
 const now = Date.parse("2026-12-28T18:00:00Z");
 const at = "2026-12-28T17:30:00Z";
@@ -214,4 +214,25 @@ test("a long decision line is cut whole, between words", () => {
   assert.ok(line.length <= 220, "kept short: " + line.length);
   assert.ok(line.endsWith("слово"), "cut falls between words, not inside one: …" + line.slice(-20));
   assert.equal(tree.firstLine("Решили: ждать\ndetails"), "Решили: ждать");
+});
+
+test("one missed read stays quiet, old data is named in plain words", () => {
+  assert.equal(page.trouble("", now, now), "");
+  assert.equal(page.trouble("Owner read exceeded its response deadline", now - 60000, now), "");
+  assert.match(page.trouble("Owner reads are cooling down", now - 7 * 60000, now), /^Пастух не отвечает уже 7 минут\./);
+  assert.match(page.trouble("отказ", 0, now), /^Пастух пока не отвечает\./);
+});
+
+const { pass } = new Function(`${pure};return{pass}`)();
+
+test("the plan is shown as soon as the list is read, before the slow runs", async () => {
+  const seen = [];
+  let finishRuns;
+  const slow = new Promise(done => { finishRuns = done; });
+  const going = pass(async () => seen.push("list"), async () => { await slow; seen.push("runs"); }, () => seen.push("show"));
+  await new Promise(done => setImmediate(done));
+  assert.deepEqual(seen, ["list", "show"]);
+  finishRuns();
+  await going;
+  assert.deepEqual(seen, ["list", "show", "runs", "show"]);
 });

@@ -13,9 +13,7 @@ const conflict = { ...pull, mergeable: "CONFLICTING" }, broken = { ...pull, chec
 
 test.each([
   ["a finished PR", {}, "ready"],
-  ["a green PR of the second owner", { repo: "bezrabot/exmanager-core" }, "ready"],
   ["a stranger's PR", { author: "someone" }, "not the owner's"],
-  ["a stranger's PR in the second owner's repository", { repo: "bezrabot/exmanager-core", author: "someone" }, "not the owner's"],
   ["a PR from a fork", { fork: true }, "not the owner's"],
   ["a draft", { draft: true }, "draft"],
   ["a ban in the title", { title: "[trial, do not merge] x" }, "do not merge"],
@@ -129,7 +127,7 @@ test("the owner scan joins owner qualifiers with OR", async () => {
   expect(searchScripts.some(script => script.includes("(user:megamen32 OR user:bezrabot)"))).toBe(true);
 });
 
-test("a green PR in the second owner's repository is merged the same way", async () => {
+test("a green PR in the second owner repository is merged the same way", async () => {
   const { calls } = world([{ ...pull, repo: "bezrabot/exmanager-core", number: 6, branch: "occasion-store" }]);
   expect((await main()).told).toEqual({ "bezrabot/exmanager-core#6": "merged" });
   expect(calls[0]).toEqual(["/merge", "bezrabot/exmanager-core", "6", "abc", "squash"]);

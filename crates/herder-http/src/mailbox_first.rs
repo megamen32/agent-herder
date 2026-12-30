@@ -101,9 +101,12 @@ async fn try_all(store: &ChannelStore, due: &TopicWake, first: &FirstAnswer, edg
     let member = due.wake.member.as_str();
     let Some(Ok(channel)) = store.topic_path(&due.topic).map(|path| store.read(&path)) else { return false };
     let (models, limit) = (first.models.iter().collect::<Vec<_>>(), Duration::from_secs(first.timeout_seconds));
+    let topic = due.topic.clone();
+    let memory = tokio::task::spawn_blocking(move || herder::application::coordination::memory_files::records(&topic))
+        .await.unwrap_or_default();
     for question in open_questions(&channel, &due.wake) {
         let facts = facts(store, due, first, question, edges).await;
-        let text = prompt(&channel, &due.topic, member, question, &facts);
+        let text = prompt(&channel, &due.topic, member, question, &facts, &memory);
         let (by, said) = ask_any(&models, limit, &text, edges).await;
         let sent = match next(said.as_deref().map_err(String::as_str)) {
             Next::Send(text) => Context::now("first".into())
