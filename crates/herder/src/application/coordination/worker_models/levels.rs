@@ -97,6 +97,8 @@ impl Status {
         match self {
             Self::Ready(room) => Some((true, room)),
             Self::OwnerReserve(room) => Some((false, room)),
+            // Past-mark accounts remain a last-resort route when no ready place exists.
+            Self::PastMark => Some((false, None)),
             _ => None,
         }
     }
