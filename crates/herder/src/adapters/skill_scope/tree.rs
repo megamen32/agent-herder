@@ -2,6 +2,7 @@
 use super::{sync_folder, unwritable, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use crate::process::storage::hex;
 use std::{
     fs::{self, File},
     io::{self, Read},
@@ -150,7 +151,7 @@ fn fingerprint(folder: &Path) -> Result<Option<String>> {
     }
     let mut hash = Sha256::new();
     hash_tree(folder, &mut hash)?;
-    Ok(Some(format!("{:x}", hash.finalize())))
+    Ok(Some(hex(&hash.finalize())))
 }
 
 fn items(folder: &Path) -> Result<Vec<PathBuf>> {

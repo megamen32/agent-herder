@@ -4,6 +4,7 @@ mod files;
 mod tree;
 
 use crate::{
+    process::storage::hex,
     adapters::ahap_contract::{Extension, ExtensionOutcome, ExtensionReceipt},
     domain::extensions::{ExtensionKind, ExtensionScope},
 };
@@ -49,10 +50,7 @@ pub struct Store {
 
 impl Store {
     pub fn new(home: &Path, global_config: &Path) -> Self {
-        let id = format!(
-            "{:x}",
-            Sha256::digest(global_config.as_os_str().as_encoded_bytes())
-        );
+        let id = hex(&Sha256::digest(global_config.as_os_str().as_encoded_bytes()));
         Self {
             path: home
                 .join(".local/state/agent-herder/skill-scope-v2")

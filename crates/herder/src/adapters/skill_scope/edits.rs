@@ -74,7 +74,7 @@ impl Edit {
         };
         match &self.apply {
             Some(rule) => render(&restored, name, rule, Patch::Apply),
-            None if self.enable => {
+            None if self.enable && self.undo.is_none() => {
                 let rule = self
                     .undo
                     .as_ref()

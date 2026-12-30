@@ -157,11 +157,11 @@ pub fn edit_skill_permission(
             skill.append(name, CstInputValue::String("deny".into()));
         }
     } else {
-        if exact.as_deref() != Some("deny") {
-            return Ok(None);
-        }
         if wildcard.as_deref() == Some("deny") {
             return Err(EditError::PermissionRuleUnoverridable);
+        }
+        if exact.as_deref() != Some("deny") {
+            return Ok(None);
         }
         skill.get(name).ok_or(EditError::Unreadable)?.remove();
         if skill.properties().is_empty() {

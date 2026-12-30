@@ -128,7 +128,9 @@ fn matches(item: &Table, name: &str, rule: &Rule) -> bool {
     match rule {
         Rule::DenyName => path == Path::new(name) || path.ends_with(name),
         Rule::DenyPaths { paths, keep } => {
-            path == keep.as_path() || paths.iter().any(|global| global.as_path() == path)
+            item.get("name").and_then(Item::as_str) == Some(name)
+                || path == keep.as_path()
+                || paths.iter().any(|global| global.as_path() == path)
         }
         Rule::Allow => false,
     }
@@ -270,6 +272,7 @@ fn render(text: &str, name: &str, rule: &Rule, patch: Patch<'_>) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::codex_toml;
 
     #[test]
     fn project_rule_replaces_name_and_only_manages_its_own_paths() {
