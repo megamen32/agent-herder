@@ -65,6 +65,27 @@ fn effort_follows_the_model_settings_and_its_variant() {
 }
 
 #[test]
+fn an_effort_in_the_name_keeps_the_account_and_the_price_of_the_model() {
+    let config = json!({"providers":{"opencodex":{"models":{
+        "maha/terra":{"modelID":"main/terra","settings":{"reasoningEffort":"low"}},
+        "terra":{"modelID":"p4a08eb/terra"},
+        "sol-high":{"modelID":"p4a08eb/sol","settings":{"reasoningEffort":"max"}},
+        "sol":{"modelID":"main/sol"}}}}});
+    let routes = Routes { config, ..Default::default() };
+    for (model, prefix, real, effort) in [
+        ("opencodex/maha/terra-high", "main", "opencodex/terra", Some("high")),
+        ("opencodex/terra-medium", "p4a08eb", "opencodex/terra", Some("medium")),
+        ("opencodex/terra", "p4a08eb", "opencodex/terra", None),
+        ("opencodex/sol-high", "p4a08eb", "opencodex/sol", Some("max")),
+        ("opencodex/terra-fast", "", "opencodex/terra-fast", None),
+        ("opencodex/luna-high", "", "opencodex/luna-high", None),
+    ] {
+        assert_eq!(routes.resolve(model), (prefix.to_owned(), real.to_owned()), "{model}");
+        assert_eq!(routes.effort(model).as_deref(), effort, "{model}");
+    }
+}
+
+#[test]
 fn reported_tiers_use_their_provider_scale() {
     for (provider, name, weight) in [
         ("codex", "Pro", 20.),
@@ -91,6 +112,8 @@ pub(crate) fn tier(provider: &str, name: &str) -> Option<String> {
         .max_by_key(|k| k.len())
         .cloned()
 }
+
+const EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
 
 #[derive(Default)]
 pub(crate) struct Routes {
@@ -132,18 +155,32 @@ impl Routes {
         Self { config, direct }
     }
 
+    /// The settings of a model, the id they are listed under and the effort its name adds.
+    /// FastAgent takes `gpt-6.1-terra-high` without an entry of its own: it is `gpt-6.1-terra`.
+    fn entry<'a>(&'a self, provider: &str, id: &'a str) -> (&'a Value, &'a str, Option<&'a str>) {
+        let find = |id: &str| {
+            let own = |section: &str| self.config[section][provider]["models"].get(id);
+            own("providers").or_else(|| own("provider"))
+        };
+        if let Some(entry) = find(id) {
+            return (entry, id, None);
+        }
+        id.rsplit_once('-')
+            .filter(|(_, effort)| EFFORTS.contains(effort))
+            .and_then(|(base, effort)| Some((find(base)?, base, Some(effort))))
+            .unwrap_or((&Value::Null, id, None))
+    }
+
     pub(crate) fn resolve(&self, model: &str) -> (String, String) {
         let Some((provider, id)) = model.split_once('/') else {
             return (String::new(), model.to_owned());
         };
         let id = id.split('#').next().unwrap_or(id);
-        let entry = self.config["providers"][provider]["models"]
-            .get(id)
-            .unwrap_or(&self.config["provider"][provider]["models"][id]);
+        let (entry, listed, _) = self.entry(provider, id);
         let resolved = entry["modelID"]
             .as_str()
             .or_else(|| entry["id"].as_str())
-            .unwrap_or(id);
+            .unwrap_or(listed);
         let (prefix, real) = resolved.rsplit_once('/').unwrap_or(("", resolved));
         let provider = provider.split("-herder-").next().unwrap_or(provider);
         (prefix.to_owned(), format!("{provider}/{real}"))
@@ -154,9 +191,10 @@ impl Routes {
     pub(crate) fn effort(&self, model: &str) -> Option<String> {
         let (provider, id) = model.split_once('/')?;
         let (id, variant) = id.split_once('#').map_or((id, None), |(id, v)| (id, Some(v)));
-        let entry = self.config["providers"][provider]["models"]
-            .get(id)
-            .unwrap_or(&self.config["provider"][provider]["models"][id]);
+        let (entry, _, named) = self.entry(provider, id);
+        if named.is_some() {
+            return named.map(str::to_owned);
+        }
         let own = |entry: &Value| {
             let settings = if entry["settings"].is_object() { &entry["settings"] } else { &entry["options"] };
             settings["reasoningEffort"].as_str().or_else(|| entry["reasoningEffort"].as_str()).map(str::to_owned)
