@@ -80,6 +80,7 @@ def test_decide_pure_conservative_edges():
         {"name": "multi-project", "description": "", "source": "multi"},
         {"name": "unknown-folder", "description": "", "source": "unknown-folder"},
         {"name": "project-deploy", "description": "Claude app alpha deploy", "source": "project-deploy"},
+        {"name": "already-off", "description": "", "source": "already-off", "enabled": False},
     ]
     stats = {
         "uses": {"multi-project": 3, "unknown-folder": 3},
@@ -95,7 +96,7 @@ def test_decide_pure_conservative_edges():
     proposal_names = {item["skills"][0] for item in proposals}
     kept_names = {item["name"] for item in kept}
     assert "project-deploy" in proposal_names and next(item for item in proposals if item["skills"] == ["project-deploy"])["do"] == "project"
-    assert {"recent", "messages", "multi-project", "unknown-folder"} <= kept_names
+    assert {"recent", "messages", "multi-project", "unknown-folder", "already-off"} <= kept_names
 
 
 def make_opencode(root, now):

@@ -104,6 +104,9 @@ def decide(data: dict, stats: dict, sources: dict[str, dict], readable: bool, da
 
     for skill in skills:
         name = skill["name"]
+        if skill.get("enabled") is False:
+            kept.append({"name": name, "reason": "Уже выключен"})
+            continue
         source = sources.get(name, {})
         source_text = source.get("text", "")
         chat_set = set(stats["chats"].get(name, set()))
