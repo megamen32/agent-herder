@@ -21,8 +21,14 @@ export type RagIndexNotice = { text: string; tone: "status" | "warning" };
  * Статус индекса поиска — по-русски и без сырых счётчиков: пустой индекс
  * называется прямо, иначе владелец не понимает, ищет панель или нет.
  */
-export function ragIndexNoticeRu(run: RagIndexRun | undefined): RagIndexNotice | undefined {
+export function ragIndexNoticeRu(run: RagIndexRun | undefined, coverage?: RagCoverage | null): RagIndexNotice | undefined {
   if (!run) return undefined;
+  // A background response carries coverage independently of the old run
+  // counters. Null means no snapshot yet, not an empty vector collection.
+  if (coverage !== undefined && (run.status === "running" || run.status === "idle")) {
+    const status = run.status === "running" ? "Идёт фоновый обход индекса поиска." : "Сейчас фоновый обход индекса не выполняется.";
+    return { tone: "status", text: coverage === null ? status + " Сведения об охвате ещё не получены." : status };
+  }
   const processed = typeof run.processed === "number" && Number.isFinite(run.processed) ? Math.max(0, Math.floor(run.processed)) : 0;
   const indexed = typeof run.indexed === "number" && Number.isFinite(run.indexed) ? Math.max(0, Math.floor(run.indexed)) : 0;
   if (run.status === "running") {
@@ -254,6 +260,6 @@ export function RagSearchView({ initialQuery, onInitialQueryApplied, onOpenSessi
       </form>
       {(busy || timings || searchEvidence) ? <div className="rag-results" aria-live="polite">{exactPending ? <p className="empty">Ищу совпадения в чатах…</p> : exactResults.length ? renderHits(exactResults) : searchEvidence?.exact ? <p className="empty">Ничего не найдено. Попробуйте другие слова.</p> : null}{semanticResults.length > 0 && <section><h2 className="section-title">Похожие по смыслу</h2>{renderHits(semanticResults)}</section>}</div> : <div className="rag-examples"><p>Попробуйте найти:</p>{["как исправили ошибку", "подключение ZCode", "последний запуск процесса"].map((example) => <button className="btn" key={example} onClick={() => setQuery(example)}>{example}</button>)}</div>}
     {error && <p className="rag-index-error" role="alert">{error}</p>}
-    {settings?.enabled && <details className="rag-search-footer"><summary>Подробности</summary><p>Поиск по смыслу включён.</p>{ragIndexNoticeRu(settings.run)?.text}{settings.run?.status === "error" && <p title={settings.run.error || ""}>Не удалось обновить поиск по смыслу. Поиск по словам работает.</p>}{ragCoverageRu(settings.coverage).map((line) => <p key={line}>{line}</p>)}</details>}
+    {settings?.enabled && <details className="rag-search-footer"><summary>Подробности</summary><p>Поиск по смыслу включён.</p>{ragIndexNoticeRu(settings.run, settings.coverage)?.text}{settings.run?.status === "error" && <p title={settings.run.error || ""}>Не удалось обновить поиск по смыслу. Поиск по словам работает.</p>}{ragCoverageRu(settings.coverage).map((line) => <p key={line}>{line}</p>)}</details>}
   </section>;
 }

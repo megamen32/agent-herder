@@ -40,6 +40,30 @@ describe("статус индекса поиска", () => {
     expect(failure?.text).not.toContain("ECONNREFUSED");
   });
 
+  const coverage = { seen: 3, indexed: 2, waiting: 1, refused: 0, complete: false,
+    waiting_reasons: { "queued for indexing": 1 }, refused_reasons: {} };
+
+  it("не считает индекс пустым по старым счётчикам при актуальном охвате", () => {
+    expect(ragIndexNoticeRu({ status: "running", processed: 0, indexed: 0 }, coverage)).toEqual({
+      tone: "status", text: "Идёт фоновый обход индекса поиска.",
+    });
+    expect(ragIndexNoticeRu({ status: "running", processed: 12, indexed: 40 }, coverage)?.text).not.toContain("40");
+  });
+
+  it("не выдаёт отсутствие первого отчёта за пустой индекс", () => {
+    expect(ragIndexNoticeRu({ status: "running", processed: 0, indexed: 0 }, null)).toEqual({
+      tone: "status", text: "Идёт фоновый обход индекса поиска. Сведения об охвате ещё не получены.",
+    });
+  });
+
+  it("отличает паузу между фоновыми обходами от готовности индекса", () => {
+    expect(ragIndexNoticeRu({ status: "idle", processed: 12, indexed: 40 }, coverage)).toEqual({
+      tone: "status", text: "Сейчас фоновый обход индекса не выполняется.",
+    });
+    expect(ragIndexNoticeRu({ status: "idle" }, null)?.text).toContain("Сведения об охвате ещё не получены");
+    expect(rag).toContain("ragIndexNoticeRu(settings.run, settings.coverage)");
+  });
+
   it("не выдумывает статус, которого нет", () => {
     expect(ragIndexNoticeRu(undefined)).toBeUndefined();
     expect(ragIndexNoticeRu({ status: "paused" })).toBeUndefined();
