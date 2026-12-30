@@ -35,6 +35,8 @@ fn rating<'a>(prices: &'a Value, model: &str) -> Option<&'a Value> {
     let found = |row: &'a Value| Some(&row["arena_agent"]).filter(|rating| rating.is_object());
     entry(prices, model).and_then(found).or_else(|| {
         let id = last(model_id(prices, model)?);
+        // OpenCode offers the same model for nothing under an id with this ending.
+        let id = id.strip_suffix("-free").unwrap_or(id);
         prices["models"].as_object()?.iter().filter(|(key, _)| last(key) == id).find_map(|(_, row)| found(row))
     })
 }
@@ -91,6 +93,8 @@ mod tests {
             "minimax/MiniMax-M4":{"arena_agent":{"rank":22,"of":81,"score":0.114,"effort":null,"variants":[
                 {"effort":null,"rank":22,"score":0.114}]}},
             "zhipuai/glm-5.4":{"arena_agent":{"rank":34,"of":81,"score":0.032,"effort":"Max","variants":[]}},
+            "deepseek/deepseek-v4.1-flash":{"arena_agent":{"rank":30,"of":82,"score":0.055,"effort":"Max","variants":[
+                {"effort":"Max","rank":30,"score":0.055}]}},
             "openai/gpt-tie":{"arena_agent":{"rank":3,"of":81,"effort":"High","variants":[
                 {"effort":"High","rank":3},{"effort":"Low","rank":9}]}},
             "openai/priced-only":{"models_dev":{"model":{"cost":{"input":1,"output":2}}}}
@@ -116,6 +120,7 @@ mod tests {
             ("minimax-coding-plan/MiniMax-M4", Some("low"), row(22, None, Some("low"))),
             ("zai-coding-plan/glm-5.4", None, row(34, Some("max"), None)),
             ("omniroute/zhipuai/glm-5.4", Some("max"), row(34, Some("max"), Some("max"))),
+            ("opencode/deepseek-v4.1-flash-free", None, Some(Strength { rank: 30, of: 82, effort: Some("max".to_owned()), ours: None })),
             ("opencodex/gpt-tie", Some("medium"), row(9, Some("low"), Some("medium"))),
             ("opencodex/priced-only", Some("low"), None),
             ("opencodex/unknown", Some("low"), None),

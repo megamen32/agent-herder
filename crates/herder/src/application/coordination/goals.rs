@@ -70,6 +70,7 @@ struct SetArgs {
     due: Option<String>,
     after: Option<Vec<String>>,
     until: Option<String>,
+    remind: Option<bool>,
     size: Option<Size>,
     gain: Option<Gain>,
     parent: Option<String>,
@@ -103,7 +104,8 @@ struct ListArgs {
     /// The calling workflow follows the PR checks itself, so workers may answer
     /// the PR address instead of waiting for CI.
     follows_checks: Option<bool>,
-    /// Branches only, in brief (goal_brief.rs).
+    /// Branches only, in brief (goal_brief.rs). Without a topic this is the
+    /// default; `false` asks for every item of every topic.
     brief: Option<bool>,
     /// One item of the topic with its path and children.
     id: Option<String>,
@@ -213,6 +215,7 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
     let mine = |task: &&Task| task.assignee.as_deref() == Some(line.goal.from.as_str());
     let task = channel.tasks.get(&line.id.trim().to_lowercase()).filter(mine);
     let Some((task, answer)) = task.zip(answer) else { return line };
+    let without_gpt = answer.gpt_refused.then_some(true).or(line.without_gpt);
     // An item put off `until` a condition is planned like a branch: the
     // planner's answer is a decision about it, not its proof.
     if super::channel::tree::branch(channel, task) || task.until.is_some() {
@@ -225,13 +228,13 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
                 goal.note = Some(answer.result.clone());
             }
         }
-        return TaskLine { goal, assignee: Some(String::new()), ..line };
+        return TaskLine { goal, assignee: Some(String::new()), without_gpt, ..line };
     }
     let change = hand_out::change(task, answer);
     let trial = task.trial.as_ref().map(|trial| lessons::end(trial, hand_out::tried(answer, &change), answer.again, now_ms));
     let goal = GoalLine { state: Some(change.state), note: Some(change.note), ..line.goal };
-    let without_gpt = answer.gpt_refused.then_some(true).or(line.without_gpt);
-    TaskLine { size: change.size, assignee: change.assignee, trial, without_gpt, goal, ..line }
+    let due = change.due.or(line.due);
+    TaskLine { size: change.size, assignee: change.assignee, due, trial, without_gpt, goal, ..line }
 }
 
 /// Shared items: what waits for the owner, then what nobody works on, then the
@@ -409,6 +412,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     due: args.due,
                     after: args.after,
                     until: args.until,
+                    remind: args.remind,
                     cwd: args.cwd.filter(|path| std::path::Path::new(path).is_absolute()),
                     size: args.size,
                     gain: args.gain,
@@ -425,10 +429,12 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     at: &ctx.at,
                     new_id: &ctx.new_id,
                 };
-                let common = if hand_out::is_hands(&me) { lessons::common(store) } else { vec![] };
+                let fitting = if hand_out::is_hands(&me) {
+                    lessons::fitting(&topic, lessons::read(&topic), &lessons::read(lessons::COMMON))
+                } else { vec![] };
                 let (task, plan, decided) = store
                     .transact(&path, |channel| {
-                        let line = lessons::taken(channel, &topic, line.clone(), &common, ctx.now_ms);
+                        let line = lessons::taken(channel, &topic, line.clone(), &fitting, ctx.now_ms);
                         let line = answered(channel, line, args.answer.as_ref(), ctx.now_ms);
                         match decide_task(channel, &topic, line, &clock) {
                             Ok(decision) => {
@@ -463,10 +469,11 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     "heldBy": decided.held_by,
                     "asked": decided.asked,
                     "released": decided.released,
+                    "plan": super::goal_tree::link_of(&ctx.public_base, &topic, &decided.task),
                     "file": path,
                 }));
             }
-            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.after.is_some() || args.until.is_some() || args.size.is_some() || args.gain.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() || args.kind.is_some() || args.kind_by.is_some() || args.kind_reason.is_some() || args.kind_answer.is_some() {
+            if args.answer.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.after.is_some() || args.until.is_some() || args.remind.is_some() || args.size.is_some() || args.gain.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() || args.kind.is_some() || args.kind_by.is_some() || args.kind_reason.is_some() || args.kind_answer.is_some() {
                 return Err("id_required");
             }
             let (goal, changed) = store
@@ -486,8 +493,10 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
         "goal_list" => {
             let args: ListArgs = decode(args)?;
             let picked = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?;
-            if args.id.is_some() || args.brief == Some(true) {
-                return super::goal_brief::read(store, picked.as_deref(), args.id.as_deref(), ctx.now_ms);
+            let asks = args.start.is_some() || args.hand.is_some() || args.watch.is_some();
+            if super::goal_brief::wants_brief(picked.is_some(), args.id.is_some(), args.brief, asks) {
+                return super::goal_brief::read(store, picked.as_deref(), args.id.as_deref(), ctx.now_ms)
+                    .map(|brief| super::goal_tree::with_link(brief, &ctx.public_base, picked.as_deref()));
             }
             let folders = hand_out::Folders::default();
             let topics = match &picked {
@@ -528,7 +537,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 // A place that refused the sign-in is passed over; its coordinator hears it once.
                 let letters: Vec<_> = slots.read_refused(jobs, ctx.now_ms).map_err(io)?
                     .iter().filter_map(hand_out::refusal_letter).collect();
-                let common = lessons::common(store);
+                let common = lessons::read(lessons::COMMON);
                 let mut start = Vec::new();
                 let mut held = Vec::new();
                 for topic in &topics {
@@ -545,8 +554,9 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                         folders.find(models, topic, task.cwd.as_deref())
                             .filter(|path| std::path::Path::new(path).is_dir()).map(str::to_owned)
                     };
+                    let fitting = lessons::fitting(topic, lessons::read(topic), &common);
                     start.extend(hand_out::startable(resolve, &channel, topic, &models, parallel,
-                        ctx.now_ms, args.run_id.as_deref().unwrap_or(&ctx.new_id), args.follows_checks.unwrap_or(false), &common, &mut slots));
+                        ctx.now_ms, args.run_id.as_deref().unwrap_or(&ctx.new_id), args.follows_checks.unwrap_or(false), &fitting, &mut slots));
                 }
                 return Ok(json!({"start": start, "held": held, "letters": letters}));
             }

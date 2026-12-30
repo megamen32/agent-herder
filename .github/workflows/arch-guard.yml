@@ -1,7 +1,7 @@
 name: Architecture guard
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
 
 # A newer commit ends the check of the older one instead of queueing behind it.
 concurrency:
@@ -10,6 +10,8 @@ concurrency:
 
 jobs:
   arch-guard:
+    # A draft is only compiled (fleet-session.yml); this begins when it is marked ready, or with the label full-ci.
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'full-ci'))
     name: Architecture guard
     runs-on: ubuntu-latest
     steps:
@@ -26,5 +28,5 @@ jobs:
           REMOVE_AFTER_OK: ${{ contains(github.event.pull_request.labels.*.name, 'expired-ok') && '1' || '0' }}
         run: |
           python3 -m pip install --quiet pytest
-          python3 -m pytest -q tests/native/test_check_remove_after.py tests/native/test_session_copy.py tests/native/test_pr_concurrency.py tests/native/test_full_build_once.py tests/native/test_traz.py
+          python3 -m pytest -q tests/native/test_check_remove_after.py tests/native/test_session_copy.py tests/native/test_pr_concurrency.py tests/native/test_full_build_once.py tests/native/test_tested_tree.py tests/native/test_traz.py
           python3 scripts/check_remove_after.py

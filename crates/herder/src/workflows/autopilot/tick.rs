@@ -214,7 +214,7 @@ fn decide(chat: &mut ChatRecord, observation: Observation<'_>, review: Review, n
         // established cursor, and the next read would lose the fresh rule (`baseline::unaccepted`).
         let fresh = baseline::fresh_read(chat.cursor.as_deref(), entry_cursor.as_deref());
         let visible = text_runs::view(snapshot);
-        text_runs::note_progress(chat.runtime.run.as_mut(), snapshot, &visible, at);
+        text_runs::note_progress(chat, snapshot, &visible, at);
         let entered = with_entry(chat, entry_cursor.clone());
         let snapshot = visible.as_ref();
         let Ok(next) = apply_complete_snapshot(&entered, snapshot, fresh, &chat.runtime.own_ids) else {

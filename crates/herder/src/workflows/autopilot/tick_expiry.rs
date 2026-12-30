@@ -10,6 +10,7 @@ pub(super) fn expiry(chat: &mut ChatRecord, at: u64, review: Review) -> Option<V
     } else if let Review::Failed(reason) = review {
         return Some(stop(chat, reason.into()));
     } else if review == Review::Pending
+        || super::text_runs::waiting_on_checks(chat, at)
         || at.saturating_sub(state.last_progress_at) < PROGRESS_TIMEOUT_S
     {
         return None;

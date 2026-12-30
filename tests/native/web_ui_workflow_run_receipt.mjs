@@ -232,11 +232,13 @@ try {
    });
    await page.goto(origin+'/?page=workflows');await page.locator('.workflow-run-row').first().waitFor();
    await page.getByRole('button',{name:/^Запуски$/}).click();const active=page.locator('section[aria-label="Активные запуски"],section[aria-label="Ждут ответа"]'),aRow=active.locator('.workflow-run-row').filter({hasText:'Selected A'}),bRow=active.locator('.workflow-run-row').filter({hasText:'Other B'});
-   // The click may paint late: wait for the read it starts, or the inspector is compared before its inspection began.
+   // The trace is shown directly in the run panel once the selected graph loads.
    const inspected=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/workflow-runs/selected-a/graph');
-   await aRow.click();await (await inspected).finished();await page.waitForFunction(()=>!document.body.textContent.includes('Загружаю инспекцию…'));assert.equal(await aRow.getAttribute('aria-pressed'),'true');
-   await page.locator('.wf-detail > details > summary').click();
-   const inspector=page.getByRole('complementary',{name:'Инспекция workflow'}),before=await inspector.innerText(),readCount=reads;
+   await aRow.click();await (await inspected).finished();
+   const inspector=page.locator('.wf-detail').getByRole('complementary',{name:'Инспекция workflow'});
+   await inspector.getByRole('heading',{name:'Трасса запуска',exact:true}).waitFor();
+   assert.equal(await aRow.getAttribute('aria-pressed'),'true');
+   const before=await inspector.innerText(),readCount=reads;
    const refreshed=page.waitForResponse(response=>response.request().method()==='GET'&&new URL(response.url()).pathname==='/api/workflow-runs');
    await active.getByRole('button',{name:'Остановить запуск Other B (other-b)',exact:true}).click();
    const listResponse=await refreshed;await listResponse.finished();assert.equal(listResponse.status(),failRead?503:200);assert.ok(reads>readCount);

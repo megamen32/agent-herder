@@ -1,6 +1,28 @@
 use super::*;
 use std::fs;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn one_step_does_not_write_thirty_other_large_runs() {
+    fn written() -> u64 {
+        fs::read_to_string("/proc/thread-self/io").unwrap().lines()
+            .find_map(|line| line.strip_prefix("wchar: ")).unwrap().parse().unwrap()
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("state.workflow-jobs.json");
+    let jobs = registry(&path);
+    for i in 0..30 {
+        jobs.admit("workflow", i.to_string(), None, Some("x".repeat(65536).into()), |_| false).unwrap();
+    }
+    let id = jobs.start("workflow", "active", None).unwrap().id;
+    let before = written();
+    jobs.update(&id, |job| job.progress = 42).unwrap();
+    let bytes = written() - before;
+    eprintln!("one workflow step wrote {bytes} bytes");
+    assert!(bytes < 65536, "one step wrote {bytes} bytes");
+    assert_eq!(registry(&path).get(&id).unwrap().unwrap().progress, 42);
+}
+
 fn parses(registry: &JobRegistry) -> usize {
     registry.shared.store.lock().unwrap().parses
 }
@@ -48,7 +70,12 @@ fn owners_of_one_file_in_a_process_parse_it_once_together() {
 #[test]
 fn a_change_by_another_process_is_seen_and_kept() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("jobs.json");
+    for name in ["jobs.json", "state.workflow-jobs.json"] {
+        check_independent_caches(directory.path().join(name));
+    }
+}
+
+fn check_independent_caches(path: std::path::PathBuf) {
     let (one, mut two) = (registry(&path), registry(&path));
     two.shared = Default::default();
     let (first, second) = (one.start("a", "1", None).unwrap(), two.start("a", "2", None).unwrap());
