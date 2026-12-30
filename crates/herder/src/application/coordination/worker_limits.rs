@@ -480,13 +480,15 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
     );
     let root = root.to_owned();
     let models = models.clone();
-    let kept = plans.clone();
     let result = tokio::task::spawn_blocking(move || {
         let routes = inputs::Routes::read();
         let now_seconds = SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |duration| duration.as_secs() as i64);
         let rates = limit_rates::build(root.parent().unwrap_or(&root), &plans, &prices, now_seconds * 1000);
+        let read_now = plans.clone();
+        // One look that fails must not make an account unknown: the choice would then go to another one.
+        let plans = super::limit_board::with_last_known(super::limit_board::stamped(plans, now_seconds), &old["plans"], now_seconds);
         let mut history = BTreeMap::new();
         let mut limits = json!({});
         for plan in plans.as_array().into_iter().flatten() {
@@ -529,8 +531,8 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
         json!({
             "checkedAt": now.to_rfc3339(),
             "limits": limits,
-            "plans": super::limit_board::with_last_known(kept, &old["plans"], now_seconds),
-            "modelRates": limit_rates::with_unread(rates.accounts, &old["modelRates"], &plans),
+            "plans": plans,
+            "modelRates": limit_rates::with_unread(rates.accounts, &old["modelRates"], &read_now),
         })
     })
     .await

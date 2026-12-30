@@ -137,3 +137,39 @@ fn every_named_key_is_listed_and_only_its_owner_sees_the_mail() {
     assert!(!page.to_string().contains('@'));
     assert_eq!(accounts(&plans, &[], &own, NOW)[0], json!({"id":"glm:key-1","title":"GLM","name":"big","alias":"Главный","email":"me@mail.example"}));
 }
+
+#[test]
+fn one_account_that_fails_keeps_its_last_reading_beside_the_others() {
+    let row = |id: &str, plan: &str, used: i64, reset: i64| json!({"backend_id":id,"plan_type":plan,
+        "windows":[{"window":"weekly","used_percent":used,"reset_at":reset}]});
+    let plans = |rows: Vec<Value>| json!([{"provider":"codex","accounts":rows}]);
+    let side = || row("side", "prolite", 10, NOW + DAY);
+    let refused = json!({"backend_id":"main","plan_type":null,"error_class":"auth","windows":[]});
+    let old = |at: i64, reset: i64| stamped(plans(vec![row("main", "pro", 3, reset), side()]), at);
+    let used = |plans: &Value| -> Vec<(String, Option<i64>)> {
+        plans[0]["accounts"].as_array().unwrap().iter()
+            .map(|a| (a["backend_id"].as_str().unwrap().to_owned(), a["windows"][0]["used_percent"].as_i64())).collect()
+    };
+    let main = |used| ("main".to_owned(), used);
+    let other = ("side".to_owned(), Some(10));
+    for (new, old, expected, why) in [
+        (vec![refused.clone(), side()], old(NOW - 180, NOW + DAY), vec![main(Some(3)), other.clone()], "refused"),
+        (vec![side()], old(NOW - 180, NOW + DAY), vec![other.clone(), main(Some(3))], "missing"),
+        (vec![row("main", "pro", 4, NOW + DAY), side()], old(NOW - 180, NOW + DAY), vec![main(Some(4)), other.clone()], "answered"),
+        (vec![refused.clone(), side()], old(NOW - 3700, NOW + DAY), vec![main(None), other.clone()], "too long ago"),
+        (vec![refused.clone(), side()], old(NOW - 180, NOW - 1), vec![main(None), other.clone()], "a new period has begun"),
+        (vec![row("new", "pro", 5, NOW + DAY), side()], old(NOW - 180, NOW + DAY), vec![("new".into(), Some(5)), other.clone()], "another id of the same plan"),
+    ] {
+        assert_eq!(used(&with_last_known(stamped(plans(new), NOW), &old, NOW)), expected, "{why}");
+    }
+    // The age counts from the reading itself, not from the look that kept it.
+    let kept = with_last_known(stamped(plans(vec![refused.clone(), side()]), NOW), &old(NOW - 3000, NOW + DAY), NOW);
+    let later = with_last_known(stamped(plans(vec![refused, side()]), NOW + 900), &kept, NOW + 900);
+    assert_eq!(used(&later), vec![main(None), other]);
+    // A window that names its own time keeps it: limit files can be old already.
+    let mut filed = row("main", "pro", 3, NOW + DAY);
+    filed["windows"][0]["observed_ms"] = json!((NOW - 3000) * 1000);
+    let filed = stamped(plans(vec![filed, side()]), NOW);
+    assert_eq!(filed[0]["accounts"][0]["observed_ms"], json!((NOW - 3000) * 1000));
+    assert_eq!(filed[0]["accounts"][1]["observed_ms"], json!(NOW * 1000));
+}

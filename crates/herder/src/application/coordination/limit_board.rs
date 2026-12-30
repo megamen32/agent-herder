@@ -59,22 +59,57 @@ fn measured(row: &Value) -> bool {
     row["windows"].as_array().is_some_and(|w| !w.is_empty())
 }
 
-/// A provider that did not answer this time shows what it said last, until
-/// that is an hour old or its period has ended.
+/// When its windows were read; the oldest one counts.
+fn windows_read_at(row: &Value) -> Option<i64> {
+    row["windows"].as_array().into_iter().flatten().filter_map(|w| w["observed_ms"].as_i64()).min()
+}
+
+/// Notes when every reading was made, so that a later look can tell its age.
+/// A reading that names its own time (limit files do) keeps it.
+pub fn stamped(mut plans: Value, now: i64) -> Value {
+    let stamp = |row: &mut Value| {
+        if measured(row) && row["observed_ms"].is_null() {
+            row["observed_ms"] = json!(windows_read_at(row).unwrap_or(now * 1000));
+        }
+    };
+    for plan in plans.as_array_mut().into_iter().flatten() {
+        stamp(plan);
+        plan["accounts"].as_array_mut().into_iter().flatten().for_each(stamp);
+    }
+    plans
+}
+
+fn still_holds(row: &Value, now: i64) -> bool {
+    measured(row)
+        && row["observed_ms"].as_i64().is_some_and(|at| now * 1000 - at < LAST_KNOWN_MS)
+        && row["windows"].as_array().into_iter().flatten().all(|w| w["reset_at"].as_i64().is_none_or(|r| r > now))
+}
+
+/// A provider or one account of it that did not answer this time shows what it
+/// said last, until that is an hour old or its period has ended.
 pub fn with_last_known(mut plans: Value, old: &Value, now: i64) -> Value {
     for plan in plans.as_array_mut().into_iter().flatten() {
-        let rows = plan["accounts"].as_array().into_iter().flatten();
-        if measured(plan) || rows.clone().any(measured) {
+        let Some(last) = old.as_array().into_iter().flatten().find(|o| o["provider"] == plan["provider"]) else {
+            continue;
+        };
+        let answered = |plan: &Value| measured(plan) || plan["accounts"].as_array().into_iter().flatten().any(measured);
+        if !answered(plan) {
+            if still_holds(last, now) {
+                *plan = last.clone();
+            }
             continue;
         }
-        let last = old.as_array().into_iter().flatten().find(|o| {
-            o["provider"] == plan["provider"]
-                && measured(o)
-                && o["observed_ms"].as_i64().is_some_and(|at| now * 1000 - at < LAST_KNOWN_MS)
-                && o["windows"].as_array().into_iter().flatten().all(|w| w["reset_at"].as_i64().is_none_or(|r| r > now))
-        });
-        if let Some(last) = last {
-            *plan = last.clone();
+        let Some(rows) = plan["accounts"].as_array_mut().filter(|rows| !rows.is_empty()) else {
+            continue;
+        };
+        for known in last["accounts"].as_array().into_iter().flatten().filter(|row| still_holds(row, now)) {
+            match rows.iter().position(|row| row["backend_id"] == known["backend_id"]) {
+                Some(at) if !measured(&rows[at]) => rows[at] = known.clone(),
+                Some(_) => {}
+                // The same subscription may answer under another id: its plan is there then.
+                None if rows.iter().any(|row| measured(row) && row["plan_type"] == known["plan_type"]) => {}
+                None => rows.push(known.clone()),
+            }
         }
     }
     plans
