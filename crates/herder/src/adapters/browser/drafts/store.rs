@@ -190,7 +190,7 @@ impl DraftStore {
             };
             let id = format!("draft:{suffix}");
             seen.insert(id.clone());
-            let meta = entry.metadata();
+            let meta = entry.metadata().ok();
             let mtime = meta.as_ref().and_then(|m| m.modified().ok());
             let size = meta.as_ref().map_or(0, |m| m.len());
             let cached_hit = mtime.as_ref().is_some_and(|mtime| {
