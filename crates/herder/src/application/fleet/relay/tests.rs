@@ -149,6 +149,8 @@ async fn relay_exec_rejection_is_distinct_from_job_nested_error_and_lost_respons
         Lost,
         Nested,
         Job,
+        /// A call the hub returns as it stands: the id stands only in the code it proposes (recorded 30.12).
+        ProposedWait,
         ForeignId,
         Rejected,
     }
@@ -159,6 +161,7 @@ async fn relay_exec_rejection_is_distinct_from_job_nested_error_and_lost_respons
         Reply::Lost,
         Reply::Nested,
         Reply::Job,
+        Reply::ProposedWait,
         Reply::ForeignId,
         Reply::Rejected,
     ]
@@ -173,7 +176,7 @@ async fn relay_exec_rejection_is_distinct_from_job_nested_error_and_lost_respons
         let address = listener.local_addr().unwrap();
         let mut server = tokio::spawn(async move {
             let mut requests = Vec::new();
-            let count = if matches!(reply, Reply::Job) { 2 } else { 1 };
+            let count = if matches!(reply, Reply::Job | Reply::ProposedWait) { 2 } else { 1 };
             for step in 0..count {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut bytes = Vec::new();
@@ -213,6 +216,12 @@ async fn relay_exec_rejection_is_distinct_from_job_nested_error_and_lost_respons
                 let response = match (reply, step) {
                     (Reply::Job, 0) => json!({"jsonrpc":"2.0","id":id,"result":{
                         "structuredContent":{"status":"queued","job_id":"owned-job","owner_target":"shell:receipt-owner"}
+                    }}),
+                    (Reply::ProposedWait, 0) => json!({"jsonrpc":"2.0","id":id,"result":{
+                        "structuredContent":{"calls":1,"status":"completed","result":{"status":"running","next_call":{
+                            "name":"ro",
+                            "arguments":{"code":"return await mcp.tasks.wait({\"owner_endpoint\":\"https://owner.example:19443\",\"owner_target\":\"shell:receipt-owner\",\"taskId\":\"ot1.owned.t1\"})"}
+                        }}}
                     }}),
                     (Reply::Nested, _) => json!({"jsonrpc":"2.0","id":id,"result":{
                         "error":{"code":-32601,"message":"unknown child tool"}
@@ -281,6 +290,9 @@ async fn relay_exec_rejection_is_distinct_from_job_nested_error_and_lost_respons
                     "id":"owned-job","detail":"full","owner_target":"shell:receipt-owner"
                 })
             );
+        }
+        if matches!(reply, Reply::ProposedWait) {
+            assert_eq!(requests[1]["params"]["arguments"], json!({"id":"ot1.owned.t1","detail":"full"}));
         }
         let expected = match reply {
             Reply::Rejected => RelayCallFailure::BeforeAdmission(legacy),
