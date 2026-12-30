@@ -38,13 +38,11 @@ const GOAL_ITEM_FIELDS: [&str; 10] =
 pub(super) fn goal_set_after_cut(args: &Value, before: Option<&Value>, now: Option<&Value>) -> GoalSetAfterCut {
     let (Some(before), Some(now)) = (before, now) else { return GoalSetAfterCut::Stop };
     let asked: Vec<_> = GOAL_ITEM_FIELDS.iter().filter_map(|field| Some((*field, args.get(*field).filter(|v| !v.is_null())?))).collect();
-    if asked.is_empty() {
-        return GoalSetAfterCut::Stop;
-    }
-    if asked.iter().all(|(field, value)| now.get(*field) == Some(value)) {
-        GoalSetAfterCut::Done
-    } else if before == now {
+    // An untouched item comes first: the call may change fields that no item shows, so matching fields prove nothing.
+    if before == now {
         GoalSetAfterCut::Repeat
+    } else if !asked.is_empty() && asked.iter().all(|(field, value)| now.get(*field) == Some(value)) {
+        GoalSetAfterCut::Done
     } else {
         GoalSetAfterCut::NewerChange
     }
@@ -177,7 +175,9 @@ mod tests {
             (&args, None, Some(&open), Stop, "no snapshot: unknown"),
             (&args, None, Some(&written), Stop, "no snapshot: unknown even if it looks written"),
             (&args, Some(&open), None, Stop, "no item now"),
-            (&json!({"id":"i","me":"m"}), Some(&open), Some(&open), Stop, "nothing to compare"),
+            (&json!({"id":"i","me":"m","parent":"p"}), Some(&open), Some(&open), Repeat, "only a field that is not compared, item unchanged"),
+            (&json!({"id":"i","me":"m","state":"open","gain":"owner"}), Some(&open), Some(&open), Repeat, "a compared field was already so, the other change is still missing"),
+            (&json!({"id":"i","me":"m","parent":"p"}), Some(&open), Some(&other), NewerChange, "only a field that is not compared, item changed"),
         ] {
             assert_eq!(goal_set_after_cut(args, before, now), expected, "{why}");
         }
