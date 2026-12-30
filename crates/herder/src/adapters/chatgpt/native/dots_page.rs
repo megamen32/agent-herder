@@ -359,7 +359,17 @@ async function chatGptDots(request, {get, fail, sameAccount, visible}) {
     const editor = editors(), send = sends();
     if (editor.length !== 1 || send.length !== 1) fail('preflight', 'composer');
     const squash = text => text.split(/\s+/).filter(Boolean).join(' ');
-    if (squash(editor[0].innerText || '') !== squash(request.text)) return {clicked: false, reason: 'text'};
+    const wanted = squash(request.text);
+    let actual = squash(editor[0].innerText || '');
+    // A focused contenteditable can lose an otherwise successful first insert under load.
+    // Retry only from an empty editor: a non-empty value may be somebody's draft and must not be overwritten.
+    if (actual !== wanted) {
+      if (actual) return {clicked: false, reason: 'text'};
+      editor[0].focus();
+      document.execCommand('insertText', false, request.text);
+      actual = squash(editor[0].innerText || '');
+      if (actual !== wanted) return {clicked: false, reason: 'text'};
+    }
     if (!request.task && (request.ticket ? !ready(owner()) : !!slot()?.children.length)) return {clicked:false, reason:'attachments'};
     if (send[0].disabled || send[0].getAttribute('aria-disabled') === 'true') return {clicked: false, reason: 'disabled'};
     send[0].click();
