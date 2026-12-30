@@ -285,6 +285,9 @@ pub struct Answer {
     /// A GPT model refused it as `cyber_policy`; the item keeps the mark.
     #[serde(default, rename = "gptRefused")]
     pub gpt_refused: bool,
+    /// The PR address the work ended in, when there is one.
+    #[serde(default)]
+    pub pr: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -305,13 +308,20 @@ pub fn change(task: &Task, answer: &Answer) -> Change {
     };
     let back = |note| Change { state: GoalState::Blocked, size: None, assignee: Some(task.goal.from.clone()), note };
     match (answer.outcome, stronger) {
-        (Ended::Done, _) => Change { state: GoalState::Done, size: None, assignee: None, note: result.clone() },
+        (Ended::Done, _) => Change { state: GoalState::Done, size: None, assignee: None, note: with_pr(result, answer.pr.as_deref()) },
         (Ended::NotDone, Some(size)) => Change { state: GoalState::Open, size: Some(size), assignee: None, note: format!("Not finished: {result}") },
         (Ended::NotDone, None) => back(format!("Not finished by the strongest models: {result}")),
         (Ended::Lost, _) => back(format!("The worker did not answer and may still be at it, check before starting it again: {result}")),
         (Ended::Refused, _) => Change { state: GoalState::Open, size: None, assignee: None, note: format!("Waits for a model that is not GPT: {result}") },
         (Ended::Unsent, _) => Change { state: GoalState::Open, size: None, assignee: None, note: format!("Not started, the place stayed busy; the next run tries again: {result}") },
     }
+}
+
+/// The PR address keeps its own line on the item, so the closing letter has it
+/// even when the result text leaves it out.
+fn with_pr(result: &str, pr: Option<&str>) -> String {
+    let pr = pr.map(str::trim).filter(|pr| !pr.is_empty() && !result.contains(pr));
+    pr.map_or_else(|| result.into(), |pr| format!("{result}\nPR: {pr}"))
 }
 
 /// What the answer says about the lessons the item tries.
@@ -573,11 +583,27 @@ mod tests {
             ("S", Ended::Unsent, GoalState::Open, None, None, Try::Lost),
         ] {
             let channel = fold(&item("a", &format!(r#","size":"{size}""#)));
-            let answer = Answer { outcome, result: "why".into(), again: 0, gpt_refused: false };
+            let answer = Answer { outcome, result: "why".into(), again: 0, gpt_refused: false, pr: None };
             let got = change(&channel.tasks["a"], &answer);
             assert_eq!(tried(&answer, &got), expected);
             assert_eq!((got.state, got.size, got.assignee.as_deref()), (state, next, assignee), "{size} {outcome:?}");
             assert!(got.note.contains("why"));
         }
+    }
+
+    /// The answer's PR address keeps its own line on the closed item, so the
+    /// closing letter has it even when the result text leaves it out.
+    #[test]
+    fn a_done_answer_keeps_the_pr_address_on_the_item() {
+        let channel = fold(&item("a", ""));
+        let pr = "https://github.com/megamen32/agent-herder/pull/1952";
+        let answer = |result: &str, pr: Option<&str>| Answer {
+            outcome: Ended::Done, result: result.into(), again: 0, gpt_refused: false,
+            pr: pr.map(str::to_owned),
+        };
+        let note = change(&channel.tasks["a"], &answer("merged", Some(pr))).note;
+        assert!(note.contains(&format!("PR: {pr}")), "{note}");
+        let again = change(&channel.tasks["a"], &answer(&format!("merged {pr}"), Some(pr))).note;
+        assert_eq!(again, format!("merged {pr}"), "the address is not doubled");
     }
 }

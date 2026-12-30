@@ -355,6 +355,8 @@ pub(super) struct GoalAnswer {
     result: String,
     /// How many times you had to ask the worker again.
     again: Option<u32>,
+    /// The PR address the work ended in; it goes on the item and into the closing letter.
+    pr: Option<String>,
 }
 #[derive(JsonSchema)]
 #[serde(rename_all = "snake_case")]

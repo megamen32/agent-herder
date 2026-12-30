@@ -274,7 +274,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       const busy = (error as any)?.unsent === true && (error as any)?.busy === true;
       answer = { outcome: busy ? "unsent" : "lost", result: String(error).slice(0, 600) };
     }
-    const told = { outcome: answer.outcome, result: answer.result, again: Math.max(0, asked - 1), ...(refused ? { gptRefused: true } : {}) };
+    const told = { outcome: answer.outcome, result: answer.result, again: Math.max(0, asked - 1), ...(answer.pr ? { pr: answer.pr } : {}), ...(refused ? { gptRefused: true } : {}) };
     await call("goal_set", { ...item, answer: told });
     return { id: start.id, outcome: answer.outcome };
   };

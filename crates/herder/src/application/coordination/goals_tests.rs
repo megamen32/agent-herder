@@ -38,7 +38,7 @@ fn page_quotes_what_agents_wrote() {
 
 #[test]
 fn an_answer_counts_only_from_the_worker_that_holds_the_item() {
-    let answer = hand_out::Answer { outcome: hand_out::Ended::NotDone, result: "why".into(), again: 1, gpt_refused: false };
+    let answer = hand_out::Answer { outcome: hand_out::Ended::NotDone, result: "why".into(), again: 1, gpt_refused: false, pr: None };
     for (assignee, raised) in [(r#","assignee":"w1""#, true), (r#","assignee":"w2""#, false), ("", false)] {
         let channel = fold(&format!(r#"{{"type":"task","id":"a","from":"lead","text":"do","size":"S"{assignee}}}"#));
         let line: TaskLine = serde_json::from_value(json!({"id":"a","from":"w1"})).unwrap();
@@ -63,7 +63,7 @@ fn a_cyber_policy_refusal_keeps_the_item_away_from_every_gpt_account_after_a_rer
     let free = file.replace(r#","state":"active","assignee":"herder-hands-r0""#, "");
     let before = &starts(&free)[0];
     assert_eq!(json!(before.away), json!([{"instance": "oc", "model": "zai/glm"}]), "the places to move to at once");
-    let answer = hand_out::Answer { outcome: hand_out::Ended::Refused, result: "cyber_policy".into(), again: 0, gpt_refused: true };
+    let answer = hand_out::Answer { outcome: hand_out::Ended::Refused, result: "cyber_policy".into(), again: 0, gpt_refused: true, pr: None };
     let line: TaskLine = serde_json::from_value(json!({"id": "a", "from": "herder-hands-r0"})).unwrap();
     let line = answered(&fold(&file), line, Some(&answer), 0);
     let reread = file + &super::super::channel::render_entry(&super::super::channel::Entry::Task(line)) + "\n";
