@@ -85,7 +85,8 @@ impl WorkflowApplication {
             "fallback"
         } else if error.starts_with("code: unsupported_model") {
             "model_fallback"
-        } else if class != AskError::Permanent || error.starts_with("schema") {
+        } else if class != AskError::Permanent || error.starts_with("schema") || error.contains("account_not_allowed") {
+            // An account the project does not take says nothing about the next place.
             "fallback"
         } else {
             "fail"
@@ -116,7 +117,8 @@ impl WorkflowApplication {
                     && dispatch["attempts"] == 1
                     && dispatch["create_check_at"].is_null()
                     && !super::ask_accepted::reconcile::armed(dispatch)
-                    && (dispatch["session_ref"].is_null() || call.args["session"] == dispatch["session_ref"]);
+                    // A session this ask made stays empty while its first letter waits for a busy node.
+                    && (busy.is_some() || dispatch["session_ref"].is_null() || call.args["session"] == dispatch["session_ref"]);
                 if has_status(error, "429")
                     && let Ok(key) = serde_json::from_value::<SlotKey>(dispatch["slot"].clone())
                 {
@@ -293,9 +295,8 @@ impl WorkflowApplication {
         tokio::spawn(async move {
             let read = port.call(&identity, request);
             let response = match deadline {
-                Some(deadline) if deadline <= unix_ms() => None,
                 Some(deadline) => tokio::time::timeout(
-                    Duration::from_millis(deadline.saturating_sub(unix_ms())),
+                    Duration::from_millis(receipt_look_ms(deadline, unix_ms())),
                     read,
                 )
                 .await
@@ -303,6 +304,7 @@ impl WorkflowApplication {
                 .flatten(),
                 None => read.await,
             };
+            let answered = response.is_some();
             let mut rejected_original = false;
             let original_baseline = idle_key.is_none() && expected_dispatch["ask_delivery_baseline"].is_object();
             if let Some(content) = response.filter(|result| !original_baseline || result.is_error != Some(true))
@@ -394,7 +396,7 @@ impl WorkflowApplication {
                     &receipt_key, &read_port, &identity).await;
             }
             if !rejected_original
-                && deadline.is_some_and(|deadline| unix_ms() >= deadline)
+                && deadline.is_some_and(|deadline| receipt_given_up(deadline, answered, unix_ms()))
                 && application.ask_pending(&id, &call.key)
                 && application
                     .jobs
