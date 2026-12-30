@@ -517,7 +517,9 @@ pub(super) fn for_start(store: &ChannelStore, models: WorkerModels, now: i64) ->
         }
     }
     // Account identities outlive the quota measurements used to rank peers.
-    let models = if inputs::fresh(&file, 900) { ranked(models, &limits, now) } else { models };
+    let plans = models.account_plans.clone();
+    let plan = |alias: &str, model: &str| inputs::defaults(model_plan(model))[plans.get(alias)?].as_f64();
+    let models = ranked(models, if inputs::fresh(&file, 900) { &limits } else { &Value::Null }, now, plan);
     (models, limits)
 }
 
