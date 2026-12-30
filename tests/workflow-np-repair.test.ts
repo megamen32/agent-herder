@@ -45,7 +45,7 @@ test("session, report and HTTP parsing", () => {
   expect(sessionOf("opencode-local:ses_1", "https://h")).toEqual({ harness: "opencode-local", id: "opencode-local:ses_1", base_url: "https://h" });
   expect(sessionOf(undefined, "https://h")).toBeUndefined();
   const options = [1, 2, 3, 4, 5].map(n => ({ id: `o${n}`, title: `T${n}` }));
-  const body = reportBody("k", { outcome: "needs_owner", summary: "x".repeat(900), options });
+  const body = reportBody("k", { outcome: "needs_owner", summary: "x".repeat(900), options }, job);
   expect(body.options).toHaveLength(4);
   expect(body.summary).toHaveLength(500);
   expect(body).not.toHaveProperty("session");
@@ -64,6 +64,37 @@ test("the worker brief holds the limits and keeps facts as data", () => {
   expect(text).toContain("Otherwise change nothing and answer needs_owner");
   expect(continuePrompt(job)).toContain("j1");
   expect(replyPrompt("yes")).toContain("yes");
+});
+
+const stopWatching = { id: "stop", title: "Снять с наблюдения", off_watch: true };
+const chosen: Job = { ...job, kind: "repair", plan: stopWatching };
+
+test("an option that stops monitoring keeps its mark, the others carry none", () => {
+  const { options } = reportBody("k", { outcome: "needs_owner", summary: "s", covers_all: false,
+    options: [{ id: "fix", title: "Починить", off_watch: false }, stopWatching] }, job);
+  expect(options).toEqual([{ id: "fix", title: "Починить" }, stopWatching]);
+});
+
+test("monitoring ends only by the plan the owner chose", () => {
+  const answer = { outcome: "off_watch" as const, summary: "s", covers_all: true, options: [] };
+  expect(reportBody("k", answer, chosen)).toMatchObject({ outcome: "off_watch", covers_all: true });
+  expect(reportBody("k", { ...answer, covers_all: false }, chosen)).not.toHaveProperty("covers_all");
+  // Anywhere else Notice Place refuses it, so the owner gets it as a choice instead of a lost report.
+  for (const other of [job, { ...chosen, plan: { id: "fix", title: "Починить" } }]) {
+    const body = reportBody("k", answer, other);
+    expect(body).toMatchObject({ outcome: "needs_owner", options: [{ off_watch: true }] });
+    expect(body).not.toHaveProperty("covers_all");
+  }
+  expect(reportBody("k", { ...answer, outcome: "done" }, chosen)).not.toHaveProperty("covers_all");
+});
+
+test("the brief says when monitoring may end", () => {
+  expect(workerPrompt(job)).toContain("off_watch true");
+  expect(workerPrompt(job)).not.toContain("covers_all true only");
+  expect(workerPrompt(chosen)).toContain("answer off_watch");
+  expect(workerPrompt(chosen)).toContain("covers_all true only");
+  expect(workerPrompt({ ...chosen, plan: { id: "fix", title: "Починить" } })).not.toContain("answer off_watch");
+  expect(answerFromText('ok {"outcome":"off_watch","summary":"s","options":[],"covers_all":true}')).toMatchObject({ outcome: "off_watch" });
 });
 
 // A fake Notice Place: the real HTTP shape of docs/repair-worker-pull-api.md.
