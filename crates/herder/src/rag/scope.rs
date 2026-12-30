@@ -2,6 +2,7 @@
 //! session comes from herder's own word index, never a native transcript.
 mod authority;
 mod corpus;
+mod injected;
 mod paths;
 
 use crate::domain::address::{InstanceRef, SessionAddress, SessionRef};
@@ -44,11 +45,16 @@ pub struct IndexScope {
     owner_profile: PathBuf,
 }
 
-/// Every harness whose sessions herder keeps in its word index and whose
-/// registrations prove visibility without explicit-owner enrollment.
+/// Every harness whose sessions herder keeps in its word index. Only public
+/// registrations prove visibility here: a session of the separate enrollment
+/// path is never a member.
 pub fn supports_semantic(harness: &str) -> bool {
-    let profile=crate::adapters::profiles::profile(harness);
-    profile.indexed_search && !profile.enroll
+    crate::adapters::profiles::profile(harness).indexed_search
+}
+
+/// Pure: a supported harness is indexed unless the settings switch it off.
+pub fn switched_on(options: &serde_json::Value, harness: &str) -> bool {
+    options["enabled"] == true && options["harnesses"][harness] != false
 }
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 4096 && !id.chars().any(char::is_control)
@@ -192,7 +198,7 @@ fn record_source_scope(record:&Record,generation:&str)->String {
 /// The word index revision is the whole change witness; it has no quiet
 /// period of its own because it moves only after herder stored a change.
 fn corpus_witness(record:&Record,generation:&str,revision:&str)->Result<super::source::SourceFingerprint,&'static str> {
-    let fields=vec!["rag-source-word-index-v1".into(),revision.into(),record_source_scope(record,generation),
+    let fields=vec!["rag-source-word-index-v2".into(),revision.into(),record_source_scope(record,generation),
         record.project.to_str().ok_or("RAG source identity mismatch")?.into()];
     Ok(super::source::SourceFingerprint{digest:digest(&fields),last_changed_ms:0})
 }

@@ -51,7 +51,10 @@ pub(super) fn rows(db: &Connection, key: &str) -> Result<Vec<Row>, &'static str>
 /// whole-transcript row migrated from the old word index keeps its own role.
 pub(super) fn messages(rows: Vec<Row>) -> Vec<Message> {
     rows.into_iter()
-        .filter(|row| matches!(row.role.as_str(), "user" | "assistant" | "legacy") && !row.text.trim().is_empty())
+        .filter(|row| matches!(row.role.as_str(), "user" | "assistant" | "legacy"))
+        // What an assistant says is its own; other rows may carry the harness's blocks.
+        .map(|row| Row { text: if row.role == "assistant" { row.text } else { super::injected::own_talk(&row.text) }, ..row })
+        .filter(|row| !row.text.trim().is_empty())
         .map(|row| Message { id: row.id, role: row.role, text: row.text, timestamp_ms: row.timestamp_ms.unwrap_or(0) })
         .collect()
 }
