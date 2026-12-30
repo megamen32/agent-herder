@@ -105,3 +105,5 @@ new session ID `herder-qdrant-gateway-canary-qwen1024-v1`. Do not run any live
 canary merely because mocked CLI fixtures pass.
 
 The word-index revision is opaque (random identifier; no change timestamp). A private monotonic observation predicate can defer an already-due candidate until the same exact owner/registration/revision witness is observed for ten minutes. Turnover, identity change or clock rewind resets its window; missing revision and actual timestamp retain the existing policies. This predicate is not wired to the worker or coverage yet: waiting must not be reported as indexed/current, retention must be bounded, and fresh authorization/revision checks remain mandatory.
+
+Private process-local quiet observation retention is capped at 8192 exact scoped candidates, expires 30 minutes after last observation, and evicts oldest-first with an exact-key tie break. Clock rewind or restart resets evidence, and eviction never makes a candidate current or indexed. Waiting, observed eligibility, missing revision, existing timestamp and unknown remain distinct. The worker is not wired to this retention yet.

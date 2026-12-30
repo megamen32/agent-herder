@@ -3,6 +3,9 @@
 use super::{indexing::STABLE_MS, scope::DiscoveredSource};
 use std::time::Duration;
 
+#[path = "quiet_retention.rs"]
+pub(super) mod retention;
+
 /// One previously observed candidate only; the future caller owns its
 /// retention budget. No map, global state, filesystem or durable assumption.
 #[derive(Debug, PartialEq, Eq)]
