@@ -135,6 +135,7 @@ class Live(unittest.TestCase):
         first.communicate(timeout=30)
 
     def test_without_room_in_time_ci_builds_it_where_there_is_ci(self):
+        self.learn("plain cargo test", 0.2 * os.cpu_count())
         self.start("build", NAP="30")
         self.until("start build")
         for cwd, answer in (("repo", "push your branch"), ("plain", "has no CI")):
@@ -151,6 +152,22 @@ class Live(unittest.TestCase):
         second = self.start("test")
         second.communicate(timeout=30)
         self.assertEqual((second.returncode, "end test" in self.lines(), "end build" in self.lines()), (0, True, False))
+
+    @unittest.skipUnless(subprocess.run(b.grouped(["true"]), capture_output=True).returncode == 0, "needs systemd user groups")
+    def test_a_short_server_pauses_the_youngest_then_queues_it_again(self):
+        script = f"""
+import sys, time
+sys.path.insert(0, {str(HERE)!r})
+import build_lease as b
+began, b.PATIENT = time.monotonic(), 3
+b.server = lambda: (1 if 2 < time.monotonic() - began < 9 else 90, 100, 0)
+b.measure = lambda folder: {{"gb": 5, "cpu": 1}}
+sys.exit(b.main("cargo", ["check"]))
+"""
+        one = subprocess.run([sys.executable, "-c", script], env={**self.env, "NAP": "5", "PATH": f"{self.folder}/real:{os.environ['PATH']}"},
+                             stderr=subprocess.PIPE, text=True, cwd=self.folder / "repo", timeout=50)
+        self.assertEqual((one.returncode, self.lines()), (0, ["start check", "start check", "end check"]), one.stderr)
+        self.assertLess(one.stderr.index("this build pauses"), one.stderr.index("in the queue again"))
 
     def test_the_exit_code_comes_back(self):
         one = self.start("test", CODE="3")
