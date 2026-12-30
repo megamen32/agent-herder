@@ -105,10 +105,12 @@ pub async fn reconcile_ask(
     } else {
         super::unknown_ask::observed(&view.result, state, now_ms)
     };
-    if answer.is_none() && decision == super::unknown_ask::Decision::AskAgain {
-        next_result["autopilot_unknown_recovery"]["state"] = json!("retry_ready");
-    } else if answer.is_none() && decision == super::unknown_ask::Decision::GiveUp {
-        next_result["autopilot_unknown_recovery"]["state"] = json!("gave_up");
+    if answer.is_none() && state == super::unknown_ask::ChatState::Absent {
+        if decision == super::unknown_ask::Decision::AskAgain {
+            next_result["autopilot_unknown_recovery"]["state"] = json!("retry_ready");
+        } else if decision == super::unknown_ask::Decision::GiveUp {
+            next_result["autopilot_unknown_recovery"]["state"] = json!("gave_up");
+        }
     }
 
     app.jobs
