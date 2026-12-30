@@ -11,7 +11,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
 
-from ahap_opencode_stand import RpcProcess, rpc_tool
+from ahap_opencode_stand import RpcProcess, rpc_tool, wait_task
 from bezbrowser_smoke import mutate, tool, transcript
 from browser_adapter_smoke import check, exact, owner_task
 from chatgpt_draft_smoke import main
@@ -284,15 +284,22 @@ def run(stack, bins, root):
     save(40, len(ledger()))
     time.sleep(3)  # the core hands the limits to the runner every second
     sent = len(world.rows('send'))
-    # A pre-press pace refusal is returned synchronously: there is no task to wait for
-    # because the page never received the message. The runner tries the pace for up to 18 s before it
-    # refuses (submit_message), so the call must wait longer than the default 15 s of rpc_tool.
+    # The runner can wait up to 18 s for pace before refusing. The MCP task still
+    # completes even when the page never receives a message; read its result.
     pace_request = {'session_ref': old, 'mode': 'current',
                     'message': 'Сверх лимита.', 'request_key': 'over-pace'}
-    refused = rpc_tool(rpc, 'deliver_message', pace_request, timeout=60)
-    said = json.dumps(refused, ensure_ascii=False)
-    check('deepseek_pace' in said and 'retry after' in said and 'outcome_unknown' not in said and 'admissionUnknown' not in said,
-          f'a send over the limit is plainly not sent, with when to retry: {said[:1500]}')
+    handle = rpc_tool(rpc, 'deliver_message', pace_request, timeout=60)
+    task_id = handle.get('taskId')
+    check(task_id, f'over-limit send missing task: {handle}')
+    task = wait_task(rpc, task_id)
+    exact(task.get('taskId'), task_id, 'over-limit task correlation')
+    exact(task.get('status'), 'completed', 'over-limit task status')
+    refused = task['result']
+    body = refused.get('structuredContent', {})
+    reason = body.get('reason') or ''
+    check(refused.get('isError') and body.get('effect') == 'none' and
+          'deepseek_pace' in reason and 'retry after' in reason,
+          f'a send over the limit is plainly not sent, with when to retry: {refused}')
     exact(len(world.rows('send')), sent, 'nothing is sent over the limit')
     exact(status(rpc, old), 'idle', 'a refused send does not leave the finished chat running')
     save(40)
