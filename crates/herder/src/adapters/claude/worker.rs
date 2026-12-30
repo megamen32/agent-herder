@@ -221,6 +221,9 @@ fn invoke(driver:&Driver,root: &Path, call: &Call,question_owner:Option<&super::
         return Ok(Value::Null);
     }
     let dir = root.join(id);
+    if call.method() == "sendMessage" {
+        return send_with(driver, &dir, id, opts, env::current_exe, question_owner, registry);
+    }
     let mut row = if call.method() == "stopSession" {
         read(&dir)?
     } else {
@@ -247,7 +250,6 @@ fn invoke(driver:&Driver,root: &Path, call: &Call,question_owner:Option<&super::
             )?;
             Ok(json!({"ok":true}))
         }
-        "sendMessage" => send_with(driver,&dir, id, opts, env::current_exe,question_owner,registry),
         _ => Ok(json!({"ok":false,"error":"No running turn"})),
     }
 }
