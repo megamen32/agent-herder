@@ -135,3 +135,22 @@ fn duplicate_result_events_keep_the_highest_per_event_usage() {
     assert_eq!(thread.read_page(&[higher, lower], start, start + 1), Ok(false));
     assert_eq!(thread.results.values().map(|r| r.output).sum::<u64>(), 80);
 }
+
+#[test]
+fn duplicate_equal_usage_keeps_the_latest_timestamp_independent_of_input_order() {
+    let start = 1_798_621_200_000;
+    let earlier = evt(
+        "2026-12-30T09:00:00.000Z",
+        json!({"type":"result","usage":{"output_tokens":80}}),
+    );
+    let later = evt(
+        "2026-12-30T09:00:00.001Z",
+        json!({"type":"result","usage":{"output_tokens":80}}),
+    );
+    let mut thread = Thread::new("chan_ABC".into(), start);
+    assert_eq!(thread.read_page(&[later, earlier], start, start + 1), Ok(false));
+    assert_eq!(thread.results["evt_1"].at, start + 1);
+    let mut reversed = Thread::new("chan_ABC".into(), start);
+    assert_eq!(reversed.read_page(&[earlier, later], start, start + 1), Ok(false));
+    assert_eq!(reversed.results["evt_1"].at, start + 1);
+}

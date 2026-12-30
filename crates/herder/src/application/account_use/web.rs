@@ -196,7 +196,7 @@ impl Thread {
                     let keep = self
                         .results
                         .get(id)
-                        .is_none_or(|old| output >= old.output);
+                        .is_none_or(|old| (output, at) > (old.output, old.at));
                     if keep {
                         self.results
                             .insert(id.to_owned(), ResultUsage { at, output });
