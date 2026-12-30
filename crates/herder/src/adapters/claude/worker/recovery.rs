@@ -23,13 +23,23 @@ fn activity_timestamp(value: &Value) -> Option<i64> {
     })
 }
 
+fn recovered_status(
+    event: Option<&str>, failure: bool, turn_ended: bool, activity_recent: bool,
+) -> &'static str {
+    if failure || event == Some("failed") { "failed" }
+    else if turn_ended || event == Some("completed") { "idle" }
+    else if activity_recent { "running" }
+    else { "unknown" }
+}
+
 fn recovery(
     stopped: bool, gone: bool, resumed: bool, dead_ms: i64,
-    resume_deaths: u8, advanced_since_resume: bool,
+    resume_deaths: u8, advanced_since_resume: bool, terminal_failure: bool,
 ) -> Recovery {
     match (stopped, gone) {
         (true, _) => Recovery::Stop,
         (_, false) => Recovery::Wait,
+        _ if terminal_failure => Recovery::Fail,
         _ if !resumed => if dead_ms < SETTLE_MS { Recovery::Wait } else { Recovery::Resume },
         _ if advanced_since_resume => Recovery::Resume,
         _ if dead_ms < SETTLE_MS => Recovery::Wait,
@@ -39,21 +49,36 @@ fn recovery(
 }
 
 #[test]
-fn recovery_requires_a_dead_worker_and_one_unused_attempt() {
-    for (stop, gone, tried, dead_ms, deaths, advanced, expected) in [
-        (true, true, false, 0, 0, false, Recovery::Stop),
-        (true, true, true, SETTLE_MS, 3, false, Recovery::Stop),
-        (false, false, false, SETTLE_MS, 0, false, Recovery::Wait),
-        (false, false, true, SETTLE_MS, 0, false, Recovery::Wait),
-        (false, true, false, SETTLE_MS - 1, 0, false, Recovery::Wait),
-        (false, true, false, SETTLE_MS, 0, false, Recovery::Resume),
-        (false, true, true, SETTLE_MS - 1, 0, false, Recovery::Wait),
-        (false, true, true, SETTLE_MS, 0, false, Recovery::Resume),
-        (false, true, true, SETTLE_MS, 2, false, Recovery::Resume),
-        (false, true, true, SETTLE_MS, 3, false, Recovery::Fail),
-        (false, true, true, 0, 3, true, Recovery::Resume),
+fn terminal_failure_wins_over_recent_activity() {
+    for (event, failure, ended, recent, expected) in [
+        (None, false, false, true, "running"),
+        (None, false, false, false, "unknown"),
+        (Some("failed"), false, false, true, "failed"),
+        (None, true, false, true, "failed"),
+        (Some("completed"), false, false, true, "idle"),
+        (None, false, true, true, "idle"),
     ] {
-        assert_eq!(recovery(stop, gone, tried, dead_ms, deaths, advanced), expected);
+        assert_eq!(recovered_status(event, failure, ended, recent), expected);
+    }
+}
+
+#[test]
+fn recovery_requires_a_dead_worker_and_one_unused_attempt() {
+    for (stop, gone, tried, dead_ms, deaths, advanced, terminal_failure, expected) in [
+        (true, true, false, 0, 0, false, false, Recovery::Stop),
+        (true, true, true, SETTLE_MS, 3, false, false, Recovery::Stop),
+        (false, false, false, SETTLE_MS, 0, false, false, Recovery::Wait),
+        (false, false, true, SETTLE_MS, 0, false, false, Recovery::Wait),
+        (false, true, false, SETTLE_MS - 1, 0, false, false, Recovery::Wait),
+        (false, true, false, SETTLE_MS, 0, false, false, Recovery::Resume),
+        (false, true, true, SETTLE_MS - 1, 0, false, false, Recovery::Wait),
+        (false, true, true, SETTLE_MS, 0, false, false, Recovery::Resume),
+        (false, true, true, SETTLE_MS, 2, false, false, Recovery::Resume),
+        (false, true, true, SETTLE_MS, 3, false, false, Recovery::Fail),
+        (false, true, true, 0, 3, true, false, Recovery::Resume),
+        (false, true, true, SETTLE_MS, 0, true, true, Recovery::Fail),
+    ] {
+        assert_eq!(recovery(stop, gone, tried, dead_ms, deaths, advanced, terminal_failure), expected);
     }
 }
 
@@ -83,10 +108,17 @@ fn reconcile_with(
         let dead_ms = row["deadSince"].as_i64().map_or(0, |since| at - since);
         let resumed = row["resumed"] == true;
         let resume_deaths = row["resumeDeaths"].as_u64().unwrap_or(0).min(u8::MAX as u64) as u8;
-        let advanced_since_resume = row["resumeAt"].as_i64().is_some_and(|resume_at|
+        let activity_recent = row["resumeAt"].as_i64().is_some_and(|resume_at|
             activity_timestamp(&row["info"]["lastActivity"]).is_some_and(|activity| activity > resume_at));
+        let prior_status = recovered_status(
+            row["info"]["event"].as_str(),
+            !row["info"]["failure"].is_null(),
+            row["info"]["nativeLastTurn"]["status"].as_str().is_some_and(|status| status != "running"),
+            activity_recent,
+        );
+        let terminal_failure = prior_status == "failed";
         let status = match (
-            recovery(stopped, gone, resumed, dead_ms, resume_deaths, advanced_since_resume),
+            recovery(stopped, gone, resumed, dead_ms, resume_deaths, activity_recent, terminal_failure),
             resume_error(&row),
         ) {
             (Recovery::Wait, _) => {
@@ -121,7 +153,7 @@ fn reconcile_with(
                 // process generation may produce new native question forms.
                 row["resumed"] = json!(true);
                 row["resumeAt"] = json!(at);
-                row["resumeDeaths"] = json!(if advanced_since_resume {
+                row["resumeDeaths"] = json!(if activity_recent {
                     0
                 } else if resumed {
                     resume_deaths.saturating_add(1)
