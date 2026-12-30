@@ -78,7 +78,7 @@ pub fn load() -> SwitchedOff {
     use crate::workflows::autopilot::settings::{document_path, read_section};
     document_path()
         .and_then(|path| read_section(&path, "off").ok())
-        .map_or_else(Self::default, |section| Self::read(Some(&section)))
+        .map_or_else(SwitchedOff::default, |section| SwitchedOff::read(Some(&section)))
 }
 
 #[cfg(test)]

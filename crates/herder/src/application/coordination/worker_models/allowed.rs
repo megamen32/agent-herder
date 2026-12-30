@@ -103,7 +103,7 @@ fn switched(models: &WorkerModels, instance: &str, account: Option<&str>) -> boo
     }
     let Some((service, name)) = account.and_then(|account| account.split_once('/')) else { return false };
     let provider = if service == "gpt" { "codex" } else { service };
-    let keys = std::iter::once(name).chain(models.accounts.get(name).into_iter().flatten().map(|(_, key)| key.as_str()).filter(|key| key.starts_with("key-")));
+    let mut keys = std::iter::once(name).chain(models.accounts.get(name).into_iter().flatten().map(|(_, key)| key.as_str()).filter(|key| key.starts_with("key-")));
     keys.any(|key| [provider, service].iter().any(|provider| models.switched_off.account(&format!("{provider}:{key}"))))
 }
 

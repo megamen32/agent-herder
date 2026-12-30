@@ -118,7 +118,9 @@ async fn subscriptions(State(store): State<Store>) -> Answer {
         .unwrap_or_default();
     let mut board = limit_board::board(&snapshot["plans"], &snapshot["limits"], &models.account_plans, &names, &own, &models.switched_off, now);
     board["checkedAt"] = snapshot["checkedAt"].clone();
-    board["modelRates"] = limit_board::named_rates(snapshot["modelRates"].clone(), &board["subscriptions"]);
+    // The measured rates of a switched-off account leave with its bars.
+    let rates: Vec<Value> = snapshot["modelRates"].as_array().into_iter().flatten().filter(|rate| !models.switched_off.account(rate["accountId"].as_str().unwrap_or_default())).cloned().collect();
+    board["modelRates"] = limit_board::named_rates(Value::Array(rates), &board["subscriptions"]);
     Ok(Json(board))
 }
 
