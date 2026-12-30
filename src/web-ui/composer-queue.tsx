@@ -16,6 +16,7 @@ import './composer-queue.css';
 import {LimitRing} from './quota-panel.js';
 import {createFleetClient, FleetClientError} from './fleet/client.js';
 import {readProblem} from './codex-navigation.js';
+import { WorkflowChatResult, workflowChatCommand } from './workflow-chat.js';
 import {machineName} from './session-sidebar.js';
 import {filterKnownProjectPaths} from './projects-settings.js';
 import type {FleetHost, FleetHarness} from '../mesh/fleet-contract.js';
@@ -609,7 +610,18 @@ export function ComposerStack({data}: {data: ComposerStackData}) {
     changeSessionModel, appendVoiceTranscript, stopError, stopSending, supportsSteer, canOfferSendMode, clickSendButton
   } = data;
   const {showCreateSession,setShowCreateSession} = creation;
+  const [workflowRead, setWorkflowRead] = React.useState<{ scope: string; runId?: string; serial: number }>();
+  const workflowScope = JSON.stringify([activeKey, activeSession?.hostId]);
+  const inspectWorkflow = () => {
+    if (!activeKey || readOnlySession || queueEdit || composerImages.length || imageUploading) return false;
+    const command = workflowChatCommand(composer);
+    if (!command) return false;
+    setWorkflowRead(previous => ({ scope: workflowScope, runId: command.runId, serial: (previous?.serial ?? 0) + 1 }));
+    setComposer("");
+    return true;
+  };
   return <div className="composer-stack">
+      {!showCreateSession && workflowRead?.scope === workflowScope && <WorkflowChatResult key={workflowRead.serial} runId={workflowRead.runId} onClose={() => setWorkflowRead(undefined)} />}
       {goalCommandUnavailable && <AutopilotGoalPanel commandUnavailable={goalCommandUnavailable} />}
       {!showCreateSession && activeSession?.hostId && <SessionQuestions key={`${activeSession.hostId}:${activeKey}`} target={{hostId:activeSession.hostId,harness:activeSession.harness,sessionId:activeSession.id}}/>}
       <UnaddressedQueue entries={outbox} onReviewed={dismissOutboxEntry} onCheck={checkOutboxEntry}/>
@@ -622,7 +634,7 @@ export function ComposerStack({data}: {data: ComposerStackData}) {
         {cachedDetails ? 'Сохранённая переписка. Отправка станет доступна после проверки соединения.' : archivedSession ? 'Чат в архиве.' : 'В этот чат нельзя писать.'}
         {!cachedDetails && <button type="button" className="quiet-button" onClick={openCreateSession}>Продолжить в новом чате</button>}
       </div>}
-      {((activeKey && !readOnlySession) || showCreateSession) && <form className="composer" data-creating={showCreateSession} onSubmit={(event) => { event.preventDefault(); if(showCreateSession){void createNewSession();return;} if (submitComposerGoal()) return; if (isResumeMode && !queueEdit) void runAction("resume"); else void sendMessage(); }}>
+      {((activeKey && !readOnlySession) || showCreateSession) && <form className="composer" data-creating={showCreateSession} onSubmit={(event) => { event.preventDefault(); if(showCreateSession){void createNewSession();return;} if (inspectWorkflow() || submitComposerGoal()) return; if (isResumeMode && !queueEdit) void runAction("resume"); else void sendMessage(); }}>
         {showCreateSession && <NewChat creation={creation}/>}
         {!showCreateSession && <><div className="composer-left">{supportsImages && !readOnlySession ? <input ref={imageInputRef} className="composer-file-input" type="file" disabled={Boolean(queueEdit)} accept="image/png,image/jpeg,image/webp" multiple aria-label="Прикрепить изображение" onChange={event => { setAttachmentMenuOpen(false); void uploadImages(event.target.files, "image"); }} /> : null}{supportsFiles && !readOnlySession ? <input ref={fileInputRef} className="composer-file-input" type="file" disabled={Boolean(queueEdit)} multiple aria-label="Прикрепить файл" onChange={event => { setAttachmentMenuOpen(false); void uploadImages(event.target.files, "file"); }} /> : null}{(goalAllowed || supportsImages || supportsFiles) && !readOnlySession ? <>
           <button type="button" className="composer-plus" aria-label="Добавить" title="Незавершённая работа и вложения" aria-haspopup="menu" aria-expanded={attachmentMenuOpen}
@@ -638,7 +650,7 @@ export function ComposerStack({data}: {data: ComposerStackData}) {
         {(composerImages.length > 0 || imageUploading || imageError) && <div className="composer-images">{composerImages.map(image => <div className="composer-image" key={image.id}>{image.kind === "file" ? <span className="composer-file-name">📎 {image.fileName}</span> : <img src={image.url} alt={image.fileName} />}{image.reducedPhotoBytes && <small>{photoReductionLabel(image.reducedPhotoBytes)}</small>}<button type="button" disabled={Boolean(queueEdit)} aria-label={`Убрать ${image.fileName}`} onClick={() => setComposerImages(current => current.filter(item => item.id !== image.id))}>×</button></div>)}{imageUploading && <span>Загружаю файл…</span>}{imageError && <span role="alert">{imageError}</span>}</div>}
           <textarea ref={composerTextareaRef} value={composer} onChange={(event) => setComposer(event.target.value)} placeholder={isResumeMode ? "Продолжите работу…" : activeKey ? "Работайте с агентом" : "Сначала выберите сессию"} disabled={!activeKey || readOnlySession} onKeyDown={(event) => {
             if (event.nativeEvent.isComposing) return;
-            if (event.key === "Enter" && !event.shiftKey && submitComposerGoal()) { event.preventDefault(); return; }
+            if (event.key === "Enter" && !event.shiftKey && (inspectWorkflow() || submitComposerGoal())) { event.preventDefault(); return; }
             if (!isComposerSubmitShortcut(event)) return;
             event.preventDefault();
             if (isResumeMode && !queueEdit) void runAction("resume"); else void sendMessage();
@@ -660,7 +672,7 @@ export function ComposerStack({data}: {data: ComposerStackData}) {
           {!showCreateSession && <LimitRing model={composerModel} />}
           <VoiceComposerControl key={activeKey??"no-session"} sessionKey={activeKey??""} disabled={!activeKey||readOnlySession} onTranscript={appendVoiceTranscript} />
           {stopError && <span className="composer-stop-error" role="alert">{stopError}</span>}
-          <ComposerSendControl className={isResumeMode?"resume-button":""} stop={(activeSession?.status === "running" || sending) ? { busy: stopSending, onStop: () => void runAction("stop") } : undefined} disabled={!activeKey||imageUploading||(!isResumeMode&&!composer.trim()&&!composerImages.length)} busy={false} supportsSteer={supportsSteer} allowModeChoice={canOfferSendMode} title={queueEdit?"Сохранить изменения в том же сообщении очереди":isResumeMode?"Возобновить работу в той же сессии":effectiveDeliveryMode==="queue"?"Отправить после ответа агента":"Передать в текущий ход агента"} label={queueEdit?"Сохранить сообщение очереди":isResumeMode?"Продолжить сессию":"Отправить сообщение"} icon={queueEdit?"↑":isResumeMode?<svg className="send-open-icon" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M8 3H3v11h11V9M9 3h5v5M14 3 8 9" /></svg>:"↑"} onSend={clickSendButton} />
+          <ComposerSendControl className={isResumeMode?"resume-button":""} stop={(activeSession?.status === "running" || sending) ? { busy: stopSending, onStop: () => void runAction("stop") } : undefined} disabled={!activeKey||imageUploading||(!isResumeMode&&!composer.trim()&&!composerImages.length)} busy={false} supportsSteer={supportsSteer} allowModeChoice={canOfferSendMode} title={queueEdit?"Сохранить изменения в том же сообщении очереди":isResumeMode?"Возобновить работу в той же сессии":effectiveDeliveryMode==="queue"?"Отправить после ответа агента":"Передать в текущий ход агента"} label={queueEdit?"Сохранить сообщение очереди":isResumeMode?"Продолжить сессию":"Отправить сообщение"} icon={queueEdit?"↑":isResumeMode?<svg className="send-open-icon" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M8 3H3v11h11V9M9 3h5v5M14 3 8 9" /></svg>:"↑"} onSend={mode => { if (!inspectWorkflow()) clickSendButton(mode); }} />
         </>}
       </form>}</div>;
 }
