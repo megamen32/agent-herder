@@ -59,7 +59,8 @@ const https = (url: unknown) => typeof url === "string" && /^https:\/\/[^\s/]+/.
 
 // Pure: settings that may be used, or why not. Off is not an error.
 export function checkConfig(raw: unknown): Config | string {
-  const c = (typeof raw === "string" ? JSON.parse(raw) : raw) as Config | null;
+  let c = raw as Config | null;
+  if (typeof raw === "string") try { c = JSON.parse(raw); } catch { return "invalid config"; }
   if (!c?.enabled) return "off";
   const folders = Object.entries(c.projects ?? {});
   if (!https(c.npUrl) || !https(c.herderUrl) || !c.tokenFile?.startsWith("/") || !folders.length
@@ -108,13 +109,27 @@ export function sessionOf(ref: string | undefined, herderUrl: string) {
 const mayStopWatching = (job: Job) => job.kind === "repair" && job.plan?.off_watch === true;
 const stopWatching: Option = { id: "off-watch", title: "Снять с наблюдения", off_watch: true };
 
+// Pure: at most `limit` characters, ending after a sentence, else after a word.
+export function clip(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const head = text.slice(0, limit);
+  const sentence = Math.max(...[". ", "! ", "? ", "\n"].map(end => head.lastIndexOf(end)));
+  if (sentence >= limit / 2) return head.slice(0, sentence + 1).trim();
+  const word = text.slice(0, limit).search(/\s\S*$/);
+  return `${head.slice(0, word > 0 ? word : limit - 1)}…`;
+}
+
+// Pure: whether a report needs no second try: Notice Place took it, or the job is no longer ours.
+// No answer, a wrong token or "too many requests" says nothing about the job: the next run sends it again.
+export const reportIsOver = (status: number) => status >= 200 && status < 500 && ![401, 403, 408, 429].includes(status);
+
 // Pure: a report Notice Place accepts, whatever the model wrote.
 export function reportBody(key: string, answer: Answer, job: Job, session?: ReturnType<typeof sessionOf>) {
   const asks = answer.outcome === "off_watch" && !mayStopWatching(job);
   const options = (asks ? [stopWatching] : answer.options ?? []).filter(o => o?.id && o?.title).slice(0, 4)
     .map(o => ({ id: String(o.id), title: String(o.title), ...(o.off_watch === true ? { off_watch: true } : {}) }));
   const outcome = asks ? "needs_owner" : answer.outcome;
-  return { request_key: key, outcome, summary: String(answer.summary || "no summary").slice(0, 500), options,
+  return { request_key: key, outcome, summary: clip(String(answer.summary || "no summary"), 900), options,
     ...(outcome === "off_watch" && answer.covers_all === true ? { covers_all: true } : {}), ...(session ? { session } : {}) };
 }
 
@@ -136,7 +151,7 @@ const facts = (job: Job) => JSON.stringify({ incident: job.incident ?? null, pla
 // Pure: the brief of the worker session.
 export function workerPrompt(job: Job): string {
   const task = job.kind === "diagnosis"
-    ? "Find the cause of this incident. If a repair is clearly safe, small and can be undone, do it now, check it yourself and answer done with empty options. Otherwise change nothing and answer needs_owner with up to 4 ways to repair it as options (short id, title in Russian for the owner)."
+    ? "Find the cause of this incident and repair it: choose the way yourself, check it yourself and answer done with empty options. Only when every way needs the owner (see the rules), change nothing and answer needs_owner with up to 4 ways to repair it as options (short id, title in Russian for the owner)."
     : job.kind === "repair"
       ? mayStopWatching(job)
         ? `The owner chose to stop monitoring: ${job.plan?.title}. Remove the thing from the source that measures it (its list of targets), check that the source no longer measures it, then answer off_watch. covers_all true only if you removed every thing named in the incident.`
@@ -147,6 +162,7 @@ ${task}
 Rules:
 - Work only on this incident. Before you change anything, take a way back first (a backup, a revertible commit or the old config saved) and say in the summary how to go back.
 - Never delete data, spend money, change or rotate keys, tokens or passwords, and never write to people.
+- Never ask the owner about a step that can be undone: do it, also when there are several ways. Ask only before deletion, spending, a key change, a message to people, stopping a shared service or ending the monitoring.
 - A question or a decision for the owner is not asked in a chat: answer outcome needs_owner with the question in summary and the choices as options; Notice Place shows them on the incident card.
 - If the thing is no longer needed, one option may be to stop monitoring it: mark that option off_watch true, every other option false. Never stop monitoring without the owner's choice.
 - outcome done: the repair (or the diagnosis) is finished; Notice Place then asks the source for its own check. not_done: you could not finish; say why.
@@ -155,7 +171,7 @@ Rules:
 ${job.prompt ? `Notice Place brief:\n${job.prompt}\n\n` : ""}Facts:
 ${facts(job)}
 
-Answer with summary (in Russian, at most 500 characters), options (empty when there is nothing to choose) and covers_all (false unless told otherwise).`;
+Answer with summary (in Russian, whole sentences, at most 500 characters), options (empty when there is nothing to choose) and covers_all (false unless told otherwise).`;
 }
 
 export const continuePrompt = (job: Job) =>
@@ -271,7 +287,7 @@ async function work(c: Config, folder: string, start: Row, save: (row: Row) => P
 async function finish(c: Config, row: Row, save: (row: Row) => Promise<void>) {
   const job = row.job!;
   const said = await np(c, `/v1/repair-jobs/${encodeURIComponent(job.job_id)}/report`, reportBody(row.key!, row.answer!, job, sessionOf(row.child, c.herderUrl)));
-  if (said.status === 0 || said.status >= 500) return `report failed: HTTP ${said.status}`; // the next run sends it again
+  if (!reportIsOver(said.status)) return `report failed: HTTP ${said.status}`; // the next run sends it again
   await save({ phase: "idle", seed: row.seed, n: row.n + 1 });
   return said.status === 200 ? `reported ${row.answer!.outcome}` : `report refused: HTTP ${said.status}`;
 }
