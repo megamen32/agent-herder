@@ -456,6 +456,9 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
                 let route = routes.reachable(plan, model, &reported, &models);
                 let (pools, accounts) = pools(&route, &models, &reported, now_seconds);
                 let mut reading = reading(&pools, seen(accounts, now_seconds));
+                if super::worker_models::pick::quota_account(&models, model).is_some() {
+                    reading["accountUnavailable"] = json!(super::limit_board::unavailable_reason(&route["accounts"][0]));
+                }
                 let week = pools.get("weekly").filter(|w| !w.resets.is_empty());
                 if let Some(w) = week {
                     let (prefix, real) = routes.resolve(model);

@@ -79,7 +79,7 @@ async function getJson<T>(path: string): Promise<T> {
 /** One bar's facts, decided in crates/herder/src/domain/limit_period.rs (mark). */
 export type LimitMark = { usedPercent: number; passedPercent?: number | null; tone?: "neutral" | "amber" | "red"; caption?: string | null; aria?: string | null };
 export type LimitWindow = LimitMark & { name: string; resetAt?: number | null };
-export type Subscription = { id: string; title: string; account?: string | null; plan?: string | null; known: boolean; windows: LimitWindow[] };
+export type Subscription = { id: string; title: string; account?: string | null; plan?: string | null; unavailable?: "auth" | "no_active_plan" | "insufficient_balance" | null; known: boolean; windows: LimitWindow[] };
 /** The answer of /api/settings/worker-models/subscriptions (application/coordination/limit_board.rs). */
 export type LimitBoard = { headline: string; subscriptions: Subscription[]; checkedAt?: string | null };
 
@@ -133,7 +133,10 @@ export function SubscriptionLimits({ request }: { request: <T>(path: string) => 
         <p className="limit-headline">{board.headline}</p>
         {board.subscriptions.map(s => <div className="limit-sub" key={s.id}>
           <div className="row-top"><strong>{subscriptionName(s)}</strong>{s.plan && <span className="qp-muted">Тариф: {s.plan}</span>}</div>
-          {s.known && s.windows.length ? s.windows.map(w => <LimitBar key={w.name} window={w} />) : <span className="qp-muted">Остаток неизвестен</span>}
+          {s.unavailable ? <span className="qp-muted">Не получает дела: {{
+            auth: "провайдер отклонил ключ", no_active_plan: "нет действующей подписки", insufficient_balance: "недостаточно средств",
+          }[s.unavailable] ?? "аккаунт недоступен"}</span>
+            : s.known && s.windows.length ? s.windows.map(w => <LimitBar key={w.name} window={w} />) : <span className="qp-muted">Остаток неизвестен</span>}
         </div>)}
       </>}
   </section>;

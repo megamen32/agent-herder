@@ -23,8 +23,8 @@ type Models = {
   projects: Record<string, Project>; places: Record<string, Place>;
   notes?: Record<string, string>;
 };
-type Account = { name?: string; reported: boolean; options: string[]; weekLeft?: number; weekReset?: number; weekMark?: LimitMark };
-type Limit = { remainingPercent: number; window: string; resetAt?: number; itemPercent?: number; estimated?: boolean; weekEstimated?: boolean; accounts?: Record<string, Account> };
+type Account = { unavailable?: Limit["accountUnavailable"]; name?: string; reported: boolean; options: string[]; weekLeft?: number; weekReset?: number; weekMark?: LimitMark };
+type Limit = { accountUnavailable?: "auth" | "no_active_plan" | "insufficient_balance" | null; remainingPercent: number; window: string; resetAt?: number; itemPercent?: number; estimated?: boolean; weekEstimated?: boolean; accounts?: Record<string, Account> };
 type Strength = { rank: number; of: number; effort?: string | null; ours?: string | null };
 type KnownProjects = Record<string, { folder?: string | null; openSized: number }>;
 type Props = { knownProjects?: KnownProjects; models: Models; limits: Record<string, Limit>; strength?: Record<string, Strength>; change: (next: Models) => void };
@@ -199,7 +199,7 @@ export function accountRows(limits: Record<string, Limit>, limited: string[]): {
     const [alias, name] = key.includes("/") ? [key.slice(0, key.indexOf("/")), key.slice(key.indexOf("/") + 1)] : ["", key];
     for (const [id, account] of Object.entries(limit.accounts ?? {})) {
       const row = seen.get(id) ?? { families: new Set<string>(), aliases: new Set<string>() };
-      row.account = account;
+      row.account = { ...account, unavailable: limit.accountUnavailable ?? row.account?.unavailable };
       if (name) row.families.add(name.split(" ")[0]);
       if (alias) row.aliases.add(alias);
       seen.set(id, row);
@@ -293,7 +293,9 @@ export function Editor(props: Props) {
           {plan && <span>Тариф: {plan}</span>}
           {account?.weekLeft != null
             ? <LimitBar window={{ ...(account.weekMark ?? { usedPercent: 100 - account.weekLeft }), name: "Неделя", resetAt: account.weekReset }} />
-            : <span>Остаток неизвестен</span>}
+            : account?.unavailable ? <span>Не получает дела: {{
+              auth: "провайдер отклонил ключ", no_active_plan: "нет действующей подписки", insufficient_balance: "недостаточно средств",
+            }[account.unavailable]}</span> : <span>Остаток неизвестен</span>}
           <label>Одновременно дел <input type="number" min="1" step="1" placeholder="Без ограничения"
             aria-label={`Одновременно дел: ${title}`} defaultValue={models.accountParallel?.[id] ?? ""}
             onChange={event => {

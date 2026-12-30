@@ -232,7 +232,9 @@ impl Slots {
                     let account = &self.limits[model.unwrap_or_default()]["accounts"][id];
                     self.left.get(id) != Some(&0) && !nearly_used(account, self.now)
                 };
-                keys(&self.limits, model).all(room) && !self.refused.iter().any(|refusal| refusal.holds(place))
+                self.limits[model.unwrap_or_default()]["accountUnavailable"].is_null()
+                    && keys(&self.limits, model).all(room)
+                    && !self.refused.iter().any(|refusal| refusal.holds(place))
             })
             .collect();
         (!left.is_empty() && (modelled(&left) || !had)).then_some(left)
@@ -289,6 +291,21 @@ mod tests {
         }
         slots.take(&places(&["@dot", "q/c"]));
         assert_eq!(slots.fitting(places(&["@dot", "q/c"])), None);
+    }
+
+    #[test]
+    fn dedicated_accounts_use_separate_slots_and_skip_a_denied_login() {
+        let models = serde_json::from_value(json!({"accountParallel":{"one":1,"two":1}})).unwrap();
+        let mut slots = Slots::new(&models, json!({
+            "dedicated/old/g":{"accountUnavailable":"auth","accounts":{"old":{}}},
+            "dedicated/one/g":{"accounts":{"one":{}}},
+            "dedicated/two/g":{"accounts":{"two":{}}},
+        }));
+        let route = || places(&["dedicated/old/g", "dedicated/one/g", "dedicated/two/g"]);
+        let first = slots.fitting(route()).unwrap();
+        assert_eq!(first, places(&["dedicated/one/g", "dedicated/two/g"]));
+        slots.take(&first);
+        assert_eq!(slots.fitting(route()), Some(places(&["dedicated/two/g"])));
     }
 
     #[test]

@@ -38,6 +38,7 @@ impl Level {
 pub struct WorkerModels {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planner: Option<bool>,
+    /// Model prefix for shared providers; exact quota backend ID for dedicated providers.
     #[serde(default)]
     pub accounts: BTreeMap<String, BTreeMap<String, String>>,
     /// Optional OpenCode provider keys for an account. The outer account and

@@ -41,7 +41,11 @@ pub(super) fn rows(
         for alias in &accounts {
             let mut row = row.clone();
             row["name"] = json!(titled(name, alias, &aliases));
-            row["modelID"] = json!(format!("{target}/{id}"));
+            row["modelID"] = if models.accounts[*alias][logical].starts_with("key-") {
+                json!(id)
+            } else {
+                json!(format!("{target}/{id}"))
+            };
             wanted.push((format!("{alias}/{key}"), Some(row)));
         }
     }

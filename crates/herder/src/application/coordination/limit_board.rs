@@ -118,6 +118,18 @@ fn closed(row: &Value) -> bool {
     matches!(row["error_class"].as_str(), Some("auth" | "insufficient_balance"))
 }
 
+/// A definitive denial, not a transient failure to read a limit.
+pub(super) fn unavailable_reason(row: &Value) -> Option<&str> {
+    row["error_class"].as_str().filter(|reason| matches!(*reason, "auth" | "no_active_plan" | "insufficient_balance"))
+}
+
+#[test]
+fn only_definitive_denials_exclude_an_account() {
+    for (reason, denied) in [("auth", true), ("no_active_plan", true), ("insufficient_balance", true), ("timeout", false)] {
+        assert_eq!(unavailable_reason(&json!({"error_class":reason})).is_some(), denied);
+    }
+}
+
 /// One entry per account (or per provider when no account is listed).
 pub fn subscriptions(
     plans: &Value,
@@ -133,7 +145,7 @@ pub fn subscriptions(
         let Some(title) = title(provider) else { continue };
         let rows = plan["accounts"]
             .as_array()
-            .filter(|rows| !rows.is_empty() && (!measured(plan) || rows.iter().any(measured)))
+            .filter(|rows| !rows.is_empty() && (provider == "glm" || !measured(plan) || rows.iter().any(measured)))
             .map(Vec::as_slice)
             .unwrap_or(std::slice::from_ref(plan));
         for row in rows {
@@ -145,14 +157,15 @@ pub fn subscriptions(
                 .cloned()
                 .or_else(|| row["plan_type"].as_str().map(str::to_lowercase))
                 .or_else(|| (rows.len() == 1).then(|| plan["plan_type"].as_str().map(str::to_lowercase)).flatten());
-            if bars.is_empty() && name.is_none() && closed(row) {
+            let reason = (provider == "glm").then(|| unavailable_reason(row)).flatten();
+            if bars.is_empty() && name.is_none() && closed(row) && reason.is_none() {
                 continue;
             }
             // Only GPT accounts are told apart by the moment their week ends.
             let week = bars.iter().find(|b| b["periodSeconds"] == WEEK_SECONDS).and_then(|b| b["resetAt"].as_i64());
             let account = week.filter(|_| title == "ChatGPT").and_then(|reset| same_week(reset, names.iter().map(|(n, end)| (n.as_str(), *end))));
             out.push(json!({"id":format!("{provider}-{}", out.len() + 1),"title":title,
-                "account":account,"plan":name,"known":!bars.is_empty(),"windows":bars}));
+                "account":account,"plan":name,"known":!bars.is_empty(),"windows":bars,"unavailable":reason}));
         }
     }
     out

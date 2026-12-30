@@ -29,19 +29,38 @@ pub(super) fn named<'a>(models: &WorkerModels, model: &'a str) -> Option<&'a str
         .then_some(alias)
 }
 
+/// A distinct OpenCode provider can pin an exact quota identity, not a plan tier.
+pub(crate) fn quota_account<'a>(models: &'a WorkerModels, model: &str) -> Option<(&'a str, &'a str)> {
+    let (provider, id) = model.split_once('/')?;
+    let (alias, _) = id.split_once('/')?;
+    let (alias, mappings) = models.account_providers.get_key_value(alias)?;
+    let (logical, _) = mappings.iter().find(|(logical, target)| logical != target && target.as_str() == provider)?;
+    let key = models.accounts.get(alias)?.get(logical)?;
+    key.starts_with("key-").then_some((alias, key))
+}
+
+/// The unqualified model is not a fallback when all configured accounts have
+/// separate provider keys: that would go back through OpenCode's active login.
+fn uses_plain(models: &WorkerModels, model: &str) -> bool {
+    let Some((logical, _)) = model.split_once('/') else { return true };
+    let mut configured = models.accounts.iter().filter(|(_, map)| map.contains_key(logical)).peekable();
+    configured.peek().is_none() || configured.any(|(alias, _)| {
+        models.account_providers.get(alias).and_then(|map| map.get(logical)).is_none_or(|target| target == logical)
+    })
+}
+
 /// The same model on another account, if that account has it under an own id.
 fn on(models: &WorkerModels, alias: &str, model: &str) -> Option<String> {
     let (provider, id) = model.split_once('/')?;
-    if !models.accounts.get(alias)?.contains_key(provider)
-        || plain(models, provider) == Some(alias)
-        || named(models, model).is_some()
-    {
+    if !models.accounts.get(alias)?.contains_key(provider) || named(models, model).is_some() {
         return None;
     }
-    if let Some(target) = models.account_providers.get(alias).and_then(|providers| providers.get(provider)) {
+    if let Some(target) = models.account_providers.get(alias).and_then(|providers| providers.get(provider))
+        && (target != provider || plain(models, provider) != Some(alias))
+    {
         return Some(format!("{target}/{alias}/{id}"));
     }
-    Some(format!("{provider}/{alias}/{id}"))
+    (plain(models, provider) != Some(alias)).then(|| format!("{provider}/{alias}/{id}"))
 }
 
 /// The other accounts of a model with their ids.
@@ -51,9 +70,15 @@ pub fn others<'a>(models: &'a WorkerModels, model: &'a str) -> impl Iterator<Ite
 
 /// The model on every account, the usual one first, from any of its ids.
 pub fn every(models: &WorkerModels, model: &str) -> Vec<String> {
-    let usual = named(models, model).map_or(model.to_owned(), |alias| model.replacen(&format!("/{alias}/"), "/", 1));
+    let usual = named(models, model).map_or(model.to_owned(), |alias| {
+        let (provider, id) = model.split_once('/').unwrap_or_default();
+        let logical = models.account_providers.get(alias)
+            .and_then(|map| map.iter().find(|(_, target)| target.as_str() == provider))
+            .map_or(provider, |(logical, _)| logical.as_str());
+        format!("{logical}/{}", id.split_once('/').unwrap_or_default().1)
+    });
     let others: Vec<_> = others(models, &usual).map(|(_, id)| id).collect();
-    std::iter::once(usual).chain(others).collect()
+    uses_plain(models, &usual).then_some(usual).into_iter().chain(others).collect()
 }
 
 /// The place on every account this project takes: first the one furthest behind
@@ -126,6 +151,23 @@ mod tests {
         assert_eq!(others(&set, "zai-coding-plan/glm-5.3-flash").collect::<Vec<_>>(),
             [("zhipu", "zhipuai-coding-plan/zhipu/glm-5.3-flash".to_owned())]);
         assert_eq!(named(&set, "zhipuai-coding-plan/zhipu/glm-5.3-flash"), Some("zhipu"));
+    }
+
+    #[test]
+    fn only_dedicated_routes_participate_and_the_mark_orders_them() {
+        let set = tidy(serde_json::from_value(json!({
+            "accounts": {"one": {"pool": "key-one"}, "two": {"pool": "key-two"}},
+            "accountProviders": {"one": {"pool": "pool-herder-a"}, "two": {"pool": "pool-herder-b"}},
+            "places": {"G": {"instance": "oc", "model": "pool/g"}}
+        })).unwrap());
+        let a = "pool-herder-a/one/g";
+        let b = "pool-herder-b/two/g";
+        assert_eq!(every(&set, b), [a, b]);
+        assert_eq!(quota_account(&set, a), Some(("one", "key-one")));
+        assert_eq!(quota_account(&set, "pool/g"), None);
+        let limits = json!({(a): week(50, 20., 1., None), (b): week(50, 40., 1., None)});
+        let set = ranked(set, &limits, 0, |_, _| None);
+        assert_eq!(route(&set, "app"), [a, b]);
     }
 
     #[test]

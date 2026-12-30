@@ -309,7 +309,8 @@ fn providers(global: &Path, models: &WorkerModels, problems: &mut Vec<String>) -
     let plain = |s: &String| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
     for (alias, map) in &models.accounts {
         for (provider, _) in map.iter().filter(|(provider, prefix)| {
-            ![alias, provider, prefix].into_iter().all(plain) || !config["providers"][provider.as_str()]["models"].is_object()
+            let target = models.account_providers.get(alias).and_then(|map| map.get(*provider)).unwrap_or(provider);
+            ![alias, provider, prefix, target].into_iter().all(plain) || !config["providers"][target.as_str()]["models"].is_object()
         }) {
             problems.push(format!("{alias}: провайдер {provider} не настроен"));
         }
@@ -717,7 +718,7 @@ mod tests {
         let models: WorkerModels = serde_json::from_value(json!({
             "accounts": {
                 "zai": {"zai-coding-plan": "zai-coding-plan"},
-                "zhipu": {"zai-coding-plan": "zhipuai-coding-plan"},
+                "zhipu": {"zai-coding-plan": "key-side"},
                 "same": {"zai-coding-plan": "zai-coding-plan"}
             },
             "accountProviders": {
@@ -736,7 +737,7 @@ mod tests {
         assert_eq!(config["providers"]["zai-coding-plan"]["models"]["glm-5.3-flash"]["modelID"], "glm-5.3-flash");
         assert_eq!(config["providers"]["zai-coding-plan"]["models"]["same/glm-5.3-flash"]["modelID"], "zai-coding-plan/glm-5.3-flash");
         assert_eq!(config["providers"]["zai-coding-plan"]["models"]["same/glm-5.3-flash"]["name"], "GLM Flash · same");
-        assert_eq!(config["providers"]["zhipuai-coding-plan"]["models"]["zhipu/glm-5.3-flash"]["modelID"], "zhipuai-coding-plan/glm-5.3-flash");
+        assert_eq!(config["providers"]["zhipuai-coding-plan"]["models"]["zhipu/glm-5.3-flash"]["modelID"], "glm-5.3-flash");
         assert_eq!(config["providers"]["zhipuai-coding-plan"]["models"]["zhipu/glm-5.3-flash"]["name"], "GLM Flash · zhipu");
     }
 
