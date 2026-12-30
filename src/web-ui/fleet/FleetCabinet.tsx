@@ -2,6 +2,7 @@ import {useEffect,useMemo,useRef,useState} from 'react';
 import type {FleetHost,FleetSession} from '../../mesh/fleet-contract.js';
 import {createFleetClient,FleetClientError,type FleetClient} from './client.js';
 import './fleet.css';
+import {MachineHelpers} from './MachineHelpers.js';
 import type {MeshAddress,MeshSession} from '../../mesh/protocol.js';
 export interface InventorySession extends MeshSession {parentAddress?:MeshAddress}
 export interface SessionInventoryPage {hostId:string;sessions:InventorySession[];nextCursor:string|null;observedAt:string|null;warming:boolean;partial:boolean;total:number;/** True when this page was served from the durable cache while one fresh read runs in the background. */stale?:boolean}
@@ -94,6 +95,7 @@ export function FleetCabinet({defaultHostId,onSelectedHostChange,onOpenChat,onNe
     <span className="row-top"><strong>{machineName(host)}</strong><span className={`state ${loaded?machineTone(host):''}`}>{loaded?machineStatus(host):'Проверяю…'}</span></span>
     <span className="row-sub">{loaded&&host.state!=='ready'?machineReason(host):machineCountsLabel(counts)}</span>
    </button></li>;})}</ul>
+  <MachineHelpers />
   {loaded&&<section className="fleet-chats" aria-label="Последние чаты">
    <div className="fleet-chats-head"><h2 className="section-title">{selected?`Чаты: ${machineName(selected)}`:'Последние чаты'}</h2>
     {selected&&<div className="page-actions"><button type="button" className="btn" onClick={()=>pick('')}>Все машины</button>{selected.createHarnesses.length>0&&<button type="button" className="btn main" onClick={onNewChat}>Новый чат здесь</button>}</div>}</div>
