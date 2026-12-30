@@ -9,6 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
+    time::{Duration, Instant},
 };
 pub(super) mod turn;
 pub(super) mod registry;
@@ -43,6 +44,11 @@ const CLAUDE: Driver = Driver {
 
 const MODE: &str = "CLAUDE_WORKER_PERMISSION_MODE";
 pub(in crate::adapters) const TASK: &str = "HERDER_CLAUDE_TURN";
+// A child forked by this process keeps a copy of the lock file's open file
+// description between its fork and exec, so a try_lock can fail while no
+// live turn holds the lock. That hold always clears within the exec window.
+const LOCK_RETRY: Duration = Duration::from_millis(600);
+const LOCK_RETRY_STEP: Duration = Duration::from_millis(10);
 pub(in crate::adapters) fn uuid() -> io::Result<String> {
     Ok(fs::read_to_string("/proc/sys/kernel/random/uuid")?
         .trim()
@@ -285,12 +291,29 @@ fn send_with(
     registry: Option<&registry::Registry>,
 ) -> io::Result<Value> {
     let guard = lock(dir)?;
-    let acquired = guard.try_lock().is_ok();
+    let mut acquired = guard.try_lock().is_ok();
     let mut row = if acquired {
         reconcile(driver.resume_error,dir,&guard,question_owner,registry)?
     } else {
         read(dir)?
     };
+    if !acquired
+        && !matches!(row["info"]["status"].as_str(), Some("running"))
+    {
+        // A row that is not running has no live turn that could hold the
+        // lock: the holder is a forked child's transient description copy,
+        // not a busy worker. Wait out the exec window before "not idle";
+        // a busy worker's row says running and is answered immediately.
+        let deadline = Instant::now() + LOCK_RETRY;
+        while Instant::now() < deadline {
+            thread::sleep(LOCK_RETRY_STEP);
+            if guard.try_lock().is_ok() {
+                acquired = true;
+                row = reconcile(driver.resume_error,dir,&guard,question_owner,registry)?;
+                break;
+            }
+        }
+    }
     let receipt = |mid: &Value| json!({"ok":true,"admitted":true,"nativeInputMessageId":mid,"sessionId":id,"harness":driver.harness});
     if opts["inputId"].is_string()
         && let Some(previous) = row["messages"]
@@ -422,6 +445,41 @@ fn failed_writes_and_launches_leave_no_admission() {
         );
         assert_eq!(read(&dir).unwrap(), original);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn forked_child_lock_copy_does_not_report_worker_not_idle() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("worker");
+    let original = json!({"info":{"status":"idle"},"messages":[]});
+    create_dir_with(&dir, |path| atomic(path, &original)).unwrap();
+    // A child forked by this process between fork and exec keeps a copy of
+    // the locked lock-file description, so the next send's try_lock fails
+    // while the row is idle. Hand a locked copy to a real child to hold the
+    // window open: the send must wait it out, never answer "Worker not idle".
+    let guard = lock(&dir).unwrap();
+    guard.lock().unwrap();
+    let mut child = Command::new("sleep")
+        .arg("0.3")
+        .stdin(Stdio::from(guard.try_clone().unwrap()))
+        .spawn()
+        .unwrap();
+    drop(guard);
+    assert!(
+        send_with(
+            &CLAUDE,
+            &dir,
+            "test",
+            &json!({"message":"test","inputId":"once"}),
+            || Ok(dir.join("missing")),
+            None,
+            None,
+        )
+        .is_err()
+    );
+    assert_eq!(read(&dir).unwrap(), original);
+    child.wait().unwrap();
 }
 
 #[test]
