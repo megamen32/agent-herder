@@ -181,10 +181,10 @@ pub(super) fn overdue_notice_items(
     timeout: u64,
 ) -> Result<Vec<OutboxItem>, OutboxError> {
     let mut statement = connection
-        .prepare("SELECT setting_key,value_json FROM settings WHERE scope=?1")
+        .prepare(super::index::LIVE_ROWS)
         .map_err(|_| OutboxError::StoreUnavailable)?;
     let rows = statement
-        .query_map([SCOPE], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))
+        .query_map([], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))
         .map_err(|_| OutboxError::StoreUnavailable)?;
     let mut overdue = Vec::new();
     for row in rows {
@@ -293,10 +293,8 @@ pub fn outbox_for_child(
     connection: &rusqlite::Connection,
     child: &str,
 ) -> rusqlite::Result<Vec<Value>> {
-    let mut statement = connection.prepare(
-        "SELECT setting_key FROM settings WHERE scope=?1 AND json_valid(value_json) AND json_extract(value_json, '$.item.child')=?2 ORDER BY updated_at DESC, setting_key",
-    )?;
-    let keys = statement.query_map(rusqlite::params![SCOPE, child], |row| {
+    let mut statement = connection.prepare(super::index::CHILD_KEYS)?;
+    let keys = statement.query_map([child], |row| {
         row.get::<_, String>(0)
     })?;
     let mut result = Vec::new();
