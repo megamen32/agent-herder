@@ -57,7 +57,7 @@ Each row gives the TS purpose, top-level argument names across overloads, and th
 | session_convert_async | yes | Start a Herder-owned background session conversion and return immediately with a pollable job resource. | sessionId, from, to, projectPath, searchPaths, ownerSessionId | — | MISSING / L | src/mcp/background-tools.ts:40 |
 | watch_url | yes | Read a configured URL revision or wait up to 50 seconds for it to change | url, revision, timeoutMs | — | MISSING / L | src/mcp/url-watch.ts:9 |
 | human_messages | yes | Read original accepted goal messages with citation identifiers, author and time | harness, sessionId, cwd / envelope | — | MISSING / M | src/mcp/coordinator-tools.ts:67 |
-| project_memory_read, project_memory_write | yes | Records of a project tied to code fragments, owner decisions or dates | see tool schema | — | Rust: `application/coordination/project_memory.rs` | topic file | coordination |
+| project_memory_read, project_memory_write | yes | Records of a project tied to code fragments, owner decisions or dates | see tool schema | — | Rust: `application/coordination/project_memory.rs` | shared Markdown files | coordination |
 | worker | yes | List project assignments, update their coordinator-declared state and PRs, resolve or reopen | project, action / project, harness, sessionId, action, state, prs / project, harness, sessionId, action | — | MISSING / M | src/mcp/coordinator-tools.ts:124 |
 | message_reaction | yes | Record or read acknowledgements for a worker message | project, harness, sessionId, messageId, ack | — | MISSING / M | src/mcp/coordinator-tools.ts:209 |
 | project_digest | yes | Hold project updates until human activity goes quiet | project, action, quietMs / project, action, id, text / project, action, batchId, send | — | MISSING / M | src/mcp/coordinator-tools.ts:245 |
@@ -310,8 +310,6 @@ Literal API paths referenced by TS web server modules. Dynamic-prefix dispatch c
 - MISSING · `/api/quota-lens/rows` · `src/web/quota-lens.ts:320`
 - MISSING · `/api/quota-lens/codex` · `src/web/quota-lens.ts:323`
 - MISSING · `/api/quota-lens/fastagent` · `src/web/quota-lens.ts:324`
-- MISSING · `/api/quota-lens/timeline` · `src/web/quota-lens.ts:325`
-- MISSING · `/api/quota-lens/forecast` · `src/web/quota-lens.ts:326`
 - MISSING · `/api/automation/launch-policy` · `src/web/server.ts:1181`
 - MISSING · `/api/resources/s21-lease` · `src/web/server.ts:1838`
 - MISSING · `/api/codex-quota-guard` · `src/web/server.ts:1842`

@@ -128,6 +128,14 @@ fn created(answer: &Value) -> Option<&str> {
     answer["create"]["session_ref"].as_str().or(answer["session_ref"].as_str()).filter(|id| !id.is_empty())
 }
 
+/// The first message of a group's chain. A room does not show its member that a later
+/// message belongs to a chain: without the word where to answer, the group hears nothing.
+fn opening(title: &str) -> String {
+    format!(
+        "Это группа Telegram «{title}». Здесь пишут друзья владельца. Каждая строка начинается с имени автора. Не рассказывай здесь ничего личного о владельце. На каждое сообщение в этой цепочке отвечай вложенным ответом (targeted reply) на это первое сообщение: ответ в общей комнате группа не увидит. На это сообщение отвечать не нужно."
+    )
+}
+
 async fn connect<F, R>(bot: &Bot, store: &Store, s: &Settings, call: &F, q: &Value) -> io::Result<()>
 where
     F: Fn(&'static str, Value) -> R,
@@ -160,10 +168,7 @@ where
     }
     let title = m["chat"]["title"].as_str().unwrap_or_default();
     let _ = bot.call("answerCallbackQuery", json!({"callback_query_id":q["id"]})).await;
-    let prompt = format!(
-        "Это группа Telegram «{title}». Здесь пишут друзья владельца. Каждая строка начинается с имени автора. Не рассказывай здесь ничего личного о владельце."
-    );
-    let args = json!({"parent":parent,"prompt":prompt,"on_complete":"none","request_key":format!("telegram-group-{}-{}-{}-{choice}",st.bot,p.chat,menu.message)});
+    let args = json!({"parent":parent,"prompt":opening(title),"on_complete":"none","request_key":format!("telegram-group-{}-{}-{}-{choice}",st.bot,p.chat,menu.message)});
     let answer = timeout(Duration::from_secs(180), call("session_create", args)).await;
     let answer = answer.ok().and_then(Result::ok).unwrap_or_default();
     let Some(child) = created(&answer) else {
@@ -250,7 +255,7 @@ where
     };
     let text = m[field].as_str().unwrap_or_default();
     if !m["message_id"].is_i64()
-        || (text.is_empty() && m["document"].is_null() && m["photo"].is_null())
+        || (text.is_empty() && m["document"].is_null() && m["photo"].is_null() && !api::has_transcription_media(m))
     {
         return Ok(None);
     }
@@ -349,7 +354,7 @@ where
     let mut message = m.clone();
     if cmd == "/ask" {
         let body = text.trim_start()[first.len()..].trim_start();
-        if body.is_empty() && m["photo"].is_null() && m["document"].is_null() {
+        if body.is_empty() && m["photo"].is_null() && m["document"].is_null() && !api::has_transcription_media(m) {
             return Ok(None);
         }
         message[field] = json!(body);
@@ -359,5 +364,16 @@ where
         session: g.child.clone(),
         message,
         started: false,
+        transcript: None,
+        transcript_echoed: false,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_chain_opens_with_its_group_and_where_to_answer() {
+        let text = super::opening("Клуб");
+        assert!(text.starts_with("Это группа Telegram «Клуб».") && text.contains("вложенным ответом"));
+    }
 }

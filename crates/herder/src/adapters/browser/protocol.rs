@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use options::send_options;
 use runner::Runner;
 const MAX_FRAME: usize = 4 * 1024 * 1024;
+mod admission;
 mod busy_read;
 mod capabilities;
 mod error;
@@ -22,6 +23,8 @@ mod stuck_turn;
 mod watchdog;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod admission_tests;
 
 pub(super) use error::RpcError;
 use methods::{limit, message_response};

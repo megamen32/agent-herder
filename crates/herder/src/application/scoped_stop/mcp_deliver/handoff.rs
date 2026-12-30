@@ -15,6 +15,9 @@ impl<C: BoundedNativeHandoff> BoundedNativeHandoff for KeyBoundHandoff<'_, C> {
     ) -> Result<crate::domain::turn_settings::TurnSettings, SubmitError> {
         self.inner.current_turn_settings(address)
     }
+    fn session_place(&self, address: &crate::domain::address::SessionAddress) -> crate::application::scoped_stop::SessionPlace {
+        self.inner.session_place(address)
+    }
     fn codex_turn_settings(&self) -> bool { self.inner.codex_turn_settings() }
     fn model_switch(&self) -> bool { self.inner.model_switch() }
     fn accepts_model_request(&self) -> bool { self.inner.accepts_model_request() }

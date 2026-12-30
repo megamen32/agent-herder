@@ -2,6 +2,8 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "support/fixture_root.rs"]
 mod fixture_root;
+#[path = "../src/application/lock_blip.rs"]
+mod lock_blip;
 #[path = "../src/application/target_gate.rs"]
 mod target_gate;
 use std::{

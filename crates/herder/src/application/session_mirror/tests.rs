@@ -142,6 +142,26 @@ fn only_a_busy_refusal_is_tried_again() {
     }
 }
 #[test]
+fn a_lost_message_is_found_after_the_cursor_only() {
+    let user = |id: &str, text: &str| json!({"id":id,"role":"user","text":text});
+    let page = json!({"messages":[user("1", "yes"), user("2", "yes "), json!({"id":"3","role":"assistant","text":"no"}), user("4", "yes")]});
+    for (last, taken, body, expected) in [
+        (Some("1"), None, "yes", Some("2")),
+        (Some("1"), Some("2"), "yes", Some("4")),
+        (Some("1"), None, "no", None),
+        (Some("4"), None, "yes", None),
+        (Some(""), None, "yes", Some("1")),
+        (Some("gone"), None, "yes", None),
+        (None, None, "yes", None),
+    ] {
+        let mut t = Topic { last: last.map(str::to_owned), ..Default::default() };
+        t.pairs.extend(taken.map(|id: &str| Pair { telegram: 1, native: Some(id.into()), text: None }));
+        assert_eq!(landed(&t, &page, body).as_deref(), expected, "{last:?} {taken:?} {body}");
+    }
+    assert!(keep_looking(std::time::Duration::from_secs(179)));
+    assert!(!keep_looking(std::time::Duration::from_secs(180)));
+}
+#[test]
 fn formatting() {
     for (source, expected) in [
         ("**a** *b* `<` [z](https://a) &", "<b>a</b> <i>b</i> <code>&lt;</code> <a href=\"https://a\">z</a> &amp;"),
@@ -167,4 +187,18 @@ fn long_texts_are_cut_between_lines_and_lose_nothing() {
     let code = chunks(&format!("```\n{}```", "let x = 1;\n".repeat(900)));
     assert!(code.len() > 1 && code.iter().all(|x| units(&x.0) <= 4096 && x.1.starts_with("<pre>") && x.1.ends_with("</pre>")));
     assert!(chunks(" \n ").is_empty());
+}
+
+#[test]
+fn voice_transcript_reaches_the_session_as_text() {
+    let t = Topic::default();
+    let voice = json!({"voice":{"file_id":"voice-1"},"transcript":"распознанный текст"});
+    assert_eq!(message(&t, &voice), "распознанный текст");
+}
+
+#[test]
+fn a_caption_precedes_a_voice_transcript() {
+    let t = Topic::default();
+    let voice = json!({"caption":"Слушай это","transcript":"распознанная фраза"});
+    assert_eq!(message(&t, &voice), "Слушай это\nраспознанная фраза");
 }

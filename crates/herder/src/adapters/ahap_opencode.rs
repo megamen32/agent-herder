@@ -11,7 +11,7 @@ use crate::{
     },
     application::{
         scoped_stop::{
-            BoundedFreshRootCreate, BoundedNativeHandoff, GateError,
+            BoundedFreshRootCreate, BoundedNativeHandoff, GateError, SessionPlace,
             session_recovery::{RecoveryListing, RecoveryPage},
         },
         target::RegistryUnavailable,

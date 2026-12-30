@@ -4,9 +4,11 @@
 //! when the lead writes back that only it can answer. Only `send` touches the
 //! disk.
 
+use std::collections::BTreeMap;
+
 use super::{
     channel::{
-        Channel, GoalState, Kind, Outcome, Post, PostDecision, PostInput, Wake, can_wait, coordinator, decide_post, session_key,
+        Channel, GoalState, Kind, Outcome, Post, PostDecision, PostInput, Tag, Wake, can_wait, coordinator, decide_post, session_key,
         session::canonical,
     },
     channel_store::ChannelStore,
@@ -17,14 +19,30 @@ use super::{
 /// Marks such a letter in the file; `via` is set by herder alone.
 pub const VIA: &str = "lead";
 
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
 fn nonce(seq: u64, me: &str) -> String {
     format!("lead-{seq}-{me}")
 }
 
-/// Whether a lead got this letter to `me`.
+/// So many old letters fit into one report whatever its writers are called.
+const ROWS: usize = 100;
+
+fn row(seq: u64) -> String {
+    format!("#{seq} ")
+}
+
+/// Whether a lead got this letter to `me`, either alone or as a row of a report.
 pub fn handed(channel: &Channel, me: &str, seq: u64) -> bool {
-    let nonce = nonce(seq, me);
-    channel.posts.iter().any(|post| post.via.as_deref() == Some(VIA) && post.nonce.as_ref() == Some(&nonce))
+    let (alone, row) = (nonce(seq, me), row(seq));
+    channel.posts.iter().filter(|post| post.via.as_deref() == Some(VIA)).any(|post| {
+        let reported = || post.from == me && post.tag == Some(Tag::Report) && post.text.lines().any(|line| line.starts_with(&row));
+        post.nonce.as_ref() == Some(&alone) || reported()
+    })
+}
+
+fn old(post: &Post, now_ms: i64) -> bool {
+    post.at.as_deref().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok()).is_some_and(|at| now_ms - at.timestamp_millis() >= DAY_MS)
 }
 
 /// Whether the lead asks the finished session after all.
@@ -69,12 +87,57 @@ asks. Only if nobody but {me} can know it, ask {me}: a question to it with reply
     quoted(&head, post)
 }
 
+fn old_text(me: &str, posts: &[&Post]) -> String {
+    let rows = posts.iter().map(|post| format!("{}{} {}", row(post.seq), post.from, post.at.as_deref().unwrap_or("unknown date"))).collect::<Vec<_>>().join("\n");
+    format!("{me} has finished its work and sleeps. {} letters to it are older than a day; most were probably settled. Read one with mailbox_read {{cursor: seq-1}} if it concerns you (tag report):\n{rows}", posts.len())
+}
+
 /// The lines for the letters of a wake that need somebody now, and whether a
 /// lead has them all then.
 pub fn hand_over(channel: &Channel, wake: &Wake, ctx: &Context) -> (Vec<String>, bool) {
-    let urgent = wake.letters.iter().filter(|post| !can_wait(channel, &wake.member, post));
-    let line = |post: &Post| {
-        let to = lead(channel, wake, post, ctx.now_ms).filter(|_| !asks_back(channel, post))?;
+    let pending: Vec<&Post> = wake.letters.iter().filter(|post| !handed(channel, &wake.member, post.seq) && !can_wait(channel, &wake.member, post)).collect();
+    let mut old_groups: BTreeMap<String, Vec<&Post>> = BTreeMap::new();
+    let mut fresh_posts = Vec::new();
+    let mut all = true;
+    for post in pending {
+        if !old(post, ctx.now_ms) {
+            fresh_posts.push(post);
+            continue;
+        }
+        let Some(to) = lead(channel, wake, post, ctx.now_ms).filter(|_| !asks_back(channel, post)) else {
+            all = false;
+            continue;
+        };
+        old_groups.entry(to).or_default().push(post);
+    }
+    let mut lines = Vec::new();
+    let reports = old_groups.iter().flat_map(|(to, posts)| posts.chunks(ROWS).map(move |posts| (to, posts)));
+    for (to, posts) in reports {
+        let first = posts[0].seq;
+        let input = PostInput {
+            from: &wake.member,
+            text: &old_text(&wake.member, posts),
+            kind: Kind::Message,
+            tag: Some(Tag::Report),
+            to: vec![to.clone()],
+            reply_to: None,
+            paths: vec![],
+            ttl_ms: None,
+            nonce: Some(&format!("lead-from-{first}-{}", wake.member)),
+            via: Some(VIA),
+            verified: false,
+        };
+        match decide_post(channel, input, ctx.now_ms, &ctx.at, &format!("{}-batch-{}", ctx.new_id, first)) {
+            Ok(PostDecision::Append { line, .. }) => lines.push(line),
+            Ok(PostDecision::Duplicate(_)) => {}
+            Err(_) => all = false,
+        }
+    }
+    for post in fresh_posts {
+        let Some(to) = lead(channel, wake, post, ctx.now_ms).filter(|_| !asks_back(channel, post)) else {
+            all = false;
+            continue;
+        };
         let input = PostInput {
             from: &post.from,
             text: &text(wake, post),
@@ -89,13 +152,12 @@ pub fn hand_over(channel: &Channel, wake: &Wake, ctx: &Context) -> (Vec<String>,
             verified: false,
         };
         match decide_post(channel, input, ctx.now_ms, &ctx.at, &format!("{}-{}", ctx.new_id, post.seq)) {
-            Ok(PostDecision::Append { line, .. }) => Some(line),
-            _ => None,
+            Ok(PostDecision::Append { line, .. }) => lines.push(line),
+            Ok(PostDecision::Duplicate(_)) => {}
+            Err(_) => all = false,
         }
-    };
-    let lines: Vec<Option<String>> = urgent.map(line).collect();
-    let all = lines.iter().all(Option::is_some);
-    (lines.into_iter().flatten().collect(), all)
+    }
+    (lines, all)
 }
 
 /// Writes them; whether nobody needs to be woken any more.

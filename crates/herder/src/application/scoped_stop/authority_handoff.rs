@@ -256,7 +256,14 @@ impl ScopedAuthority {
         if let Err(error) = crate::store::durability::reach_disk(&self.db) {
             crate::application::log_queue::line(format!("authority operation=reach_disk error={error}"));
         }
-        let (decision, outcome) = if codex {
+        let refused = self.account_refusal(
+            &plan.target.instance,
+            message.settings.and_then(|settings| settings.model.as_deref()),
+            || control.session_place(&plan.target),
+        );
+        let (decision, outcome) = if let Some(reason) = refused {
+            (None, Err(SubmitError::DefinitelyNotSent { reason }))
+        } else if codex {
             match codex_settings::decide(control, &plan.target, message) {
                 Ok(decision) => {
                     let mut payload = message;

@@ -95,7 +95,7 @@ pub fn save_chat(repository: &WorkflowRepository, workflow: &str, record: &ChatR
     let key = key(&record.profile, &record.chat);
     let _guard = repository.lock.lock().map_err(crate::workflows::lock_error)?;
     let _file_guard = repository.lock_file()?;
-    let mut file = repository.read()?;
+    let mut file = repository.read_to_change()?;
     crate::workflows::check_state_lifetime(&file, workflow, definition_revision)?;
     let previous = file.state.iter().find(|state| state.workflow == workflow && state.key == key);
     let identity = serde_json::to_string(&(workflow, &key)).map_err(io::Error::other)?;

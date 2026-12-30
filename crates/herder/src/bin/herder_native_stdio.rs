@@ -10,8 +10,16 @@ use herder::{
     mcp::transport::{self, ConfigApplication, NativeServer},
 };
 
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(unix)]
+    if let Some(result) = herder::application::coordination::memory_cli::run(env::args_os().skip(1)) {
+        return Ok(result?);
+    }
+    run_stdio()
+}
+
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn run_stdio() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if herder::process::worker_cli::is_local_worker_invocation() {
         herder::process::worker_cli::worker_main();
@@ -23,6 +31,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(flag) if flag == "--harness" => {
             let rest: Vec<_> = std::iter::once(flag).chain(args).collect();
             let text: Vec<String> = rest.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            if herder::adapters::fast_agent_worker::runner_args(&text) {
+                return Ok(herder::adapters::fast_agent_worker::serve()?);
+            }
             if herder::adapters::claude::runner_args(&text) {
                 return Ok(herder::adapters::claude::serve().await?);
             }

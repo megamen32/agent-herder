@@ -338,6 +338,7 @@ pub(in super::super) fn project_registered_listing(
             "pendingRemoteCreation":native["meta"]["pendingRemoteCreation"],
             "cwd":native.get("cwd"),
             "parent":native.get("parentThreadId"),
+            "startedBy":super::owner_started_by::read(db, &reference.0, &native),
             "lastAssistant":snippet, "session_ref":reference.0, "needsPermission":native["needsPermission"], "human_stop":{"held":held}});
         if !compact {
             row.as_object_mut().unwrap().extend(json!({"address":address,"native":metadata,

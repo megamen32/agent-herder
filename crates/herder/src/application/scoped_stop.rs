@@ -57,6 +57,8 @@ use crate::{
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use std::{os::unix::fs::MetadataExt, path::PathBuf};
 mod storage;
+mod account_limit;
+#[cfg(test)] mod account_limit_tests;
 mod authority_create;
 mod authority_handoff;
 mod turn_failed;
@@ -65,6 +67,7 @@ mod authority_scope;
 mod authority_stop;
 mod types;
 pub use types::*;
+pub use account_limit::SessionPlace;
 
 #[cfg(test)]
 #[path = "scoped_stop/attachment_handoff_tests.rs"]
@@ -81,6 +84,8 @@ pub struct ScopedAuthority {
     migration_epoch: Option<String>,
     /// Trusted parent/caller from the protected launcher. Attribution only.
     caller_session: Option<crate::mcp::catalog::DeliveryPeer>,
+    /// Where the accounts of each project are set; without it nothing is refused.
+    account_limits: Option<crate::application::coordination::channel_store::ChannelStore>,
 }
 mod index_snapshot;
 pub mod watchlist;

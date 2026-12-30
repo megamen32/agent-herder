@@ -17,15 +17,38 @@ mod recovery;
 use recovery::{follow, mark_unknown, reconcile, snapshot};
 use super::owner_ipc::SpawnFailure;
 pub(in crate::adapters) use turn::cached_plan;
+pub(in crate::adapters) use turn::{Outcome, ended, prompt, record_process, supervise};
+type ResumeError = fn(&Value) -> Option<&'static str>;
+/// What differs between the command line workers that share this runner.
+pub(in crate::adapters) struct Driver {
+    pub harness: &'static str,
+    /// Variable that names the CLI's home; the sessions live below it.
+    pub home: &'static str,
+    pub default_model: &'static str,
+    /// Characters of a model name besides letters and digits.
+    pub punctuation: &'static [u8],
+    /// Why a cut turn must not be resumed, if so.
+    pub resume_error: ResumeError,
+    /// Run one turn: session folder, its row, permission mode, question channel.
+    pub execute: fn(&Path, &mut Value, &str, Option<super::owner_ipc::ChildChannel>) -> io::Result<Outcome>,
+}
+const CLAUDE: Driver = Driver {
+    harness: "claude",
+    home: "CLAUDE_CONFIG_DIR",
+    default_model: "sonnet",
+    punctuation: b"._-:",
+    resume_error: |_| None,
+    execute: turn::execute,
+};
 
 const MODE: &str = "CLAUDE_WORKER_PERMISSION_MODE";
-const TASK: &str = "HERDER_CLAUDE_TURN";
-fn uuid() -> io::Result<String> {
+pub(in crate::adapters) const TASK: &str = "HERDER_CLAUDE_TURN";
+pub(in crate::adapters) fn uuid() -> io::Result<String> {
     Ok(fs::read_to_string("/proc/sys/kernel/random/uuid")?
         .trim()
         .to_owned())
 }
-fn now() -> String {
+pub(in crate::adapters) fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 fn valid_id(id: &str) -> bool {
@@ -75,24 +98,28 @@ pub(super) fn serve() -> io::Result<()> {
             None
         }
     };
-    let root = env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute() && p.is_dir())
-        .ok_or(io::ErrorKind::InvalidInput)?
-        .join("herder-workers");
     let mode = env::var(MODE).map_err(|_| io::ErrorKind::InvalidInput)?;
     if !matches!(mode.as_str(), "dontAsk" | "acceptEdits") {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    serve_bound(root,&mode,question_owner,io::stdout().lock())
+    serve_driver(&CLAUDE,&mode,question_owner)
 }
 
-fn serve_bound(root:PathBuf,mode:&str,question_owner:Option<super::owner_binding::OwnerLaunchBinding>,output:impl Write)->io::Result<()>{
+pub(in crate::adapters) fn serve_driver(driver:&Driver,mode:&str,question_owner:Option<super::owner_binding::OwnerLaunchBinding>)->io::Result<()>{
+    let root = env::var_os(driver.home)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .ok_or(io::ErrorKind::InvalidInput)?
+        .join("herder-workers");
+    serve_bound(driver,root,mode,question_owner,io::stdout().lock())
+}
+
+fn serve_bound(driver:&Driver,root:PathBuf,mode:&str,question_owner:Option<super::owner_binding::OwnerLaunchBinding>,output:impl Write)->io::Result<()>{
     if let Ok(id) = env::var(TASK) {
         if !valid_id(&id) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        return run_detached(&root.join(&id), &id, mode, question_owner.as_ref());
+        return run_detached(driver,&root.join(&id), &id, mode, question_owner.as_ref());
     }
     fs::DirBuilder::new()
         .mode(0o700)
@@ -103,28 +130,29 @@ fn serve_bound(root:PathBuf,mode:&str,question_owner:Option<super::owner_binding
         "getSessionMessages","sendMessage","stopSession","getTranscript",
     ];
     if question_owner.is_some(){methods.push("subscribeEvents");}
-    let mut profile=Profile::new("claude",&methods).unwrap().with_delivery_modes(&["queue"]);
+    let mut profile=Profile::new(driver.harness,&methods).unwrap().with_delivery_modes(&["queue"]);
     if let Some(launch)=question_owner.as_ref(){
         profile=profile.with_launcher_caps(&["quotaFallback","statusFromSession","modelAtCreate",
             super::private_questions::CAPABILITY,super::private_questions::PRIVATE_CAPABILITY]);
-        let (dir,owner)=(root.clone(),launch.clone());
+        let (dir,owner,resume_error)=(root.clone(),launch.clone(),driver.resume_error);
         let watch=move|registry:std::sync::Arc<registry::Registry>,active:std::sync::Arc<std::sync::atomic::AtomicBool>|
-            follow(&dir,move|dir|snapshot(dir,Some(&owner),
+            follow(&dir,move|dir|snapshot(resume_error,dir,Some(&owner),
                 active.load(std::sync::atomic::Ordering::Acquire).then_some(&*registry)));
         return private_stdio::serve(&profile,launch,output,watch,|call,registry| {
-            invoke(&root,call,Some(launch),registry).map_err(|_|Fault{
-                code:-32000,message:"Claude worker state unavailable",data:None})
+            invoke(driver,&root,call,Some(launch),registry).map_err(|_|Fault{
+                code:-32000,message:"Worker state unavailable",data:None})
         });
     }
     profile=profile.with_launcher_caps(&["quotaFallback","statusFromSession","modelAtCreate"]);
-    follow(&root,|dir|snapshot(dir,None,None));
+    let resume_error=driver.resume_error;
+    follow(&root,move|dir|snapshot(resume_error,dir,None,None));
     stdio::serve(&profile,io::stdin().lock(),output,|call|{
-        invoke(&root,call,None,None).map_err(|_|Fault{
-            code:-32000,message:"Claude worker state unavailable",data:None})
+        invoke(driver,&root,call,None,None).map_err(|_|Fault{
+            code:-32000,message:"Worker state unavailable",data:None})
     })
 }
 
-fn run_detached(dir:&Path,id:&str,mode:&str,question_owner:Option<&super::owner_binding::OwnerLaunchBinding>)->io::Result<()> {
+fn run_detached(driver:&Driver,dir:&Path,id:&str,mode:&str,question_owner:Option<&super::owner_binding::OwnerLaunchBinding>)->io::Result<()> {
     let row=read(dir)?;
     let owner=if env::var_os(super::owner_ipc::FD_ENV).is_some(){
         let launch=question_owner.ok_or(io::ErrorKind::PermissionDenied)?;
@@ -144,28 +172,28 @@ fn run_detached(dir:&Path,id:&str,mode:&str,question_owner:Option<&super::owner_
         if !row["questionOwner"].is_null(){return Err(io::ErrorKind::PermissionDenied.into());}
         None
     };
-    turn::run(dir, mode, owner)
+    turn::run(driver.execute, dir, mode, owner)
 }
 
-fn invoke(root: &Path, call: &Call,question_owner:Option<&super::owner_binding::OwnerLaunchBinding>,registry:Option<&registry::Registry>) -> io::Result<Value> {
+fn invoke(driver:&Driver,root: &Path, call: &Call,question_owner:Option<&super::owner_binding::OwnerLaunchBinding>,registry:Option<&registry::Registry>) -> io::Result<Value> {
     let opts = call.params.options.as_ref().unwrap_or(&Value::Null);
     let id = call.params.id.as_deref().unwrap_or_default();
     match call.method() {
         "init" | "subscribeEvents" => return Ok(Value::Null),
         "createSession" => {
-            let model = opts["model"].as_str().unwrap_or("sonnet");
+            let model = opts["model"].as_str().unwrap_or(driver.default_model);
             if model.is_empty()
                 || model.starts_with('-')
                 || !model
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-:".contains(&b))
+                    .all(|b| b.is_ascii_alphanumeric() || driver.punctuation.contains(&b))
                 || !Path::new(opts["cwd"].as_str().unwrap_or_default()).is_dir()
             {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
             let id = uuid()?;
             let dir = root.join(&id);
-            let info = json!({"id":id,"harness":"claude","hostId":env::var("HERDER_HOST_ID").unwrap_or_else(|_|"local".into()),"title":opts["name"],"cwd":opts["cwd"],"model":model,"status":"idle","needsPermission":false,"lastActivity":now()});
+            let info = json!({"id":id,"harness":driver.harness,"hostId":env::var("HERDER_HOST_ID").unwrap_or_else(|_|"local".into()),"title":opts["name"],"cwd":opts["cwd"],"model":model,"status":"idle","needsPermission":false,"lastActivity":now()});
             create_dir_with(&dir, |path| {
                 atomic(path, &json!({"info":info,"messages":[]}))
             })?;
@@ -176,7 +204,7 @@ fn invoke(root: &Path, call: &Call,question_owner:Option<&super::owner_binding::
             for entry in fs::read_dir(root)? {
                 let entry = entry?;
                 if valid_id(&entry.file_name().to_string_lossy()) {
-                    let Ok(row) = snapshot(&entry.path(),question_owner,registry) else {
+                    let Ok(row) = snapshot(driver.resume_error,&entry.path(),question_owner,registry) else {
                         continue;
                     };
                     if opts["cwd"].is_null() || row["info"]["cwd"] == opts["cwd"] {
@@ -196,7 +224,7 @@ fn invoke(root: &Path, call: &Call,question_owner:Option<&super::owner_binding::
     let mut row = if call.method() == "stopSession" {
         read(&dir)?
     } else {
-        snapshot(&dir,question_owner,registry)?
+        snapshot(driver.resume_error,&dir,question_owner,registry)?
     };
     match call.method() {
         "getSession" => Ok(row["info"].take()),
@@ -219,12 +247,13 @@ fn invoke(root: &Path, call: &Call,question_owner:Option<&super::owner_binding::
             )?;
             Ok(json!({"ok":true}))
         }
-        "sendMessage" => send_with(&dir, id, opts, env::current_exe,question_owner,registry),
+        "sendMessage" => send_with(driver,&dir, id, opts, env::current_exe,question_owner,registry),
         _ => Ok(json!({"ok":false,"error":"No running turn"})),
     }
 }
 
 fn send_with(
+    driver:&Driver,
     dir: &Path,
     id: &str,
     opts: &Value,
@@ -235,11 +264,11 @@ fn send_with(
     let guard = lock(dir)?;
     let acquired = guard.try_lock().is_ok();
     let mut row = if acquired {
-        reconcile(dir,&guard,question_owner,registry)?
+        reconcile(driver.resume_error,dir,&guard,question_owner,registry)?
     } else {
         read(dir)?
     };
-    let receipt = |mid: &Value| json!({"ok":true,"admitted":true,"nativeInputMessageId":mid,"sessionId":id,"harness":"claude"});
+    let receipt = |mid: &Value| json!({"ok":true,"admitted":true,"nativeInputMessageId":mid,"sessionId":id,"harness":driver.harness});
     if opts["inputId"].is_string()
         && let Some(previous) = row["messages"]
             .as_array()
@@ -353,6 +382,7 @@ fn failed_writes_and_launches_leave_no_admission() {
     for _ in 0..2 {
         assert!(
             send_with(
+                &CLAUDE,
                 &dir,
                 "test",
                 &json!({"message":"test","inputId":"once"}),
@@ -402,7 +432,7 @@ pathlib.Path(__file__).with_name("observed").write_text(os.environ.get("{}", "mi
     install_verified_owner_metadata(&mut metadata,Some(&verified),&instance,true).unwrap();
     let launch_args=["--harness","claude","--node","fixture-host","--instance","fixture-instance"].map(str::to_owned);
     let binding=OwnerLaunchBinding::from_launch(Some(&metadata[0].1),&launch_args).unwrap().unwrap();
-    send_with(&dir,"fixture",&json!({"message":"fixture","inputId":"fixture"}),
+    send_with(&CLAUDE,&dir,"fixture",&json!({"message":"fixture","inputId":"fixture"}),
         ||Ok(exe.clone()),Some(&binding),None).unwrap();
     // The existing inherited ownership lock is our completion witness, not a
     // time sleep or a guess based on an output file appearing.
@@ -422,7 +452,7 @@ fn owned_spawn_fixture_child() {
     let raw=env::var(super::owner_binding::OWNER_BINDING_ENV).unwrap();
     let args=["--harness","claude","--node","fixture-host","--instance","fixture-instance"].map(str::to_owned);
     let binding=super::owner_binding::OwnerLaunchBinding::from_launch(Some(&raw),&args).unwrap().unwrap();
-    run_detached(Path::new(&dir),&id,"dontAsk",Some(&binding)).unwrap();
+    run_detached(&CLAUDE,Path::new(&dir),&id,"dontAsk",Some(&binding)).unwrap();
 }
 
 #[cfg(target_os = "linux")]
@@ -467,7 +497,7 @@ os.execv({},[{},"--exact","adapters::claude::worker::owned_spawn_fixture_child",
     let changes=Arc::new(AtomicUsize::new(0));
     let observed=Arc::clone(&changes);
     let registry=registry::Registry::new(Arc::new(move||{observed.fetch_add(1,Ordering::Relaxed);}));
-    let ack=send_with(&dir,&id,&json!({"message":"fixture prompt","inputId":"fixture-input"}),
+    let ack=send_with(&CLAUDE,&dir,&id,&json!({"message":"fixture prompt","inputId":"fixture-input"}),
         ||Ok(wrapper.clone()),Some(&binding),Some(&registry)).unwrap();
     assert_eq!(ack["admitted"],true);
     let turn=ack["nativeInputMessageId"].as_str().unwrap();
@@ -509,7 +539,7 @@ fn owned_ahap_fixture_child(){
     let args=["--harness","claude","--node","fixture-host","--instance","fixture-instance"].map(str::to_owned);
     let binding=super::owner_binding::OwnerLaunchBinding::from_launch(Some(&raw),&args).unwrap().unwrap();
     if env::var_os(TASK).is_some(){
-        serve_bound(PathBuf::from(root).join("herder-workers"),"dontAsk",Some(binding),io::sink()).unwrap();
+        serve_bound(&CLAUDE,PathBuf::from(root).join("herder-workers"),"dontAsk",Some(binding),io::sink()).unwrap();
     }else{
         // Fixture wrapper transfers protocol stdout to FD 3; libtest writes
         // human progress to stderr, never to the actual AHAP frame stream.
@@ -517,7 +547,7 @@ fn owned_ahap_fixture_child(){
         let flags=unsafe{libc::fcntl(3,libc::F_GETFD)};
         assert!(flags>=0&&unsafe{libc::fcntl(3,libc::F_SETFD,flags|libc::FD_CLOEXEC)}>=0);
         let output=unsafe{File::from_raw_fd(3)};
-        let _=serve_bound(PathBuf::from(root).join("herder-workers"),"dontAsk",Some(binding),output);
+        let _=serve_bound(&CLAUDE,PathBuf::from(root).join("herder-workers"),"dontAsk",Some(binding),output);
     }
 }
 
