@@ -11,6 +11,8 @@ pub(crate) struct PlaceFacts {
     pub(crate) worker: Option<ProcessObservation>,
     pub(crate) process: Option<ProcessObservation>,
     pub(crate) members: Vec<ProcessObservation>,
+    /// None means no recorded scope; Some(false) includes an unreadable scope.
+    pub(crate) scope_empty: Option<bool>,
 }
 
 /// A supervisor killed by a restart leaves no receipt, ever. The outcome stays
@@ -21,13 +23,26 @@ pub(crate) fn holds_place(facts: &PlaceFacts) -> bool {
     if facts.ended {
         return false;
     }
-    if !facts.started_here || !facts.worker.iter().chain(&facts.members).all(gone) {
+    if !facts.started_here
+        || !facts.worker.iter().chain(&facts.members).all(gone)
+        || facts.scope_empty == Some(false)
+    {
         return true;
     }
     match (&facts.worker, &facts.process) {
         (Some(_), Some(process)) => !gone(process),
         _ => !facts.past_deadline,
     }
+}
+
+/// A cancel without a receipt requires proof for a recorded worker and root.
+/// Unlike admission, it cannot fall back to a deadline if either is missing.
+pub(crate) fn lost_tree_gone(facts: &PlaceFacts, worker_lock_held: bool) -> bool {
+    !worker_lock_held
+        && !facts.ended
+        && facts.worker.is_some()
+        && facts.process.is_some()
+        && !holds_place(facts)
 }
 
 pub(crate) fn place_facts(record: &ExecutionRecord, now_ms: u64) -> PlaceFacts {
@@ -44,6 +59,7 @@ pub(crate) fn place_facts(record: &ExecutionRecord, now_ms: u64) -> PlaceFacts {
         worker: record.worker.as_ref().map(look),
         process: record.process.as_ref().map(look),
         members: record.observed_members.iter().map(look).collect(),
+        scope_empty: record.tree_scope.as_ref().map(platform::scope_proven_empty),
     }
 }
 
@@ -61,9 +77,13 @@ mod tests {
             worker: Some(Gone),
             process: Some(Gone),
             members: vec![Gone],
+            scope_empty: None,
         };
         for (name, facts, holds) in [
             ("everything is gone", lost(), false),
+            ("scope proven empty", PlaceFacts { scope_empty: Some(true), ..lost() }, false),
+            ("scope occupied or unproven", PlaceFacts { scope_empty: Some(false), ..lost() }, true),
+            ("deadline cannot override a scope", PlaceFacts { process: None, scope_empty: Some(false), past_deadline: true, ..lost() }, true),
             ("ended with a receipt", PlaceFacts { ended: true, worker: Some(Alive), ..lost() }, false),
             ("the supervisor lives", PlaceFacts { worker: Some(Alive), ..lost() }, true),
             ("the command lives", PlaceFacts { process: Some(Alive), ..lost() }, true),
@@ -77,6 +97,31 @@ mod tests {
             ("no supervisor noted, past its deadline", PlaceFacts { worker: None, process: None, members: vec![], past_deadline: true, ..lost() }, false),
         ] {
             assert_eq!(holds_place(&facts), holds, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_stop_requires_proof_that_the_recorded_tree_is_gone() {
+        let gone = || PlaceFacts {
+            ended: false,
+            started_here: true,
+            past_deadline: true,
+            worker: Some(Gone),
+            process: Some(Gone),
+            members: vec![Gone],
+            scope_empty: None,
+        };
+        for (name, facts, locked, expected) in [
+            ("no scope and everything gone", gone(), false, true),
+            ("owned scope proven empty", PlaceFacts { scope_empty: Some(true), ..gone() }, false, true),
+            ("owned scope may still have children", PlaceFacts { scope_empty: Some(false), ..gone() }, false, false),
+            ("live observed child", PlaceFacts { members: vec![Alive], ..gone() }, false, false),
+            ("no worker identity", PlaceFacts { worker: None, ..gone() }, false, false),
+            ("no root identity", PlaceFacts { process: None, ..gone() }, false, false),
+            ("worker holds its lock", gone(), true, false),
+            ("has a receipt", PlaceFacts { ended: true, ..gone() }, false, false),
+        ] {
+            assert_eq!(lost_tree_gone(&facts, locked), expected, "{name}");
         }
     }
 }

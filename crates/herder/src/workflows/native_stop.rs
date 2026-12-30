@@ -111,7 +111,8 @@ impl NativeExec {
                 }
             }
         };
-        let status = status_value(descriptor, &snapshot.record, super::super::unix_ms());
+        let now_ms = super::super::unix_ms();
+        let status = status_value(descriptor, &snapshot.record, now_ms);
         if snapshot
             .record
             .receipt
@@ -119,9 +120,7 @@ impl NativeExec {
             .is_some_and(|receipt| receipt.tree_complete && !receipt.process_may_be_running)
         {
             Ok(ExecCancellation::Stopped(status))
-        } else if snapshot.record.state == ExecutionState::Unknown
-            && self.store.lost_tree_gone(&snapshot)
-        {
+        } else if self.store.lost_tree_gone(&snapshot, now_ms) {
             // Nobody is left to stop. The status stays reconcile_required, so the
             // journal keeps an error for this step and nothing is restarted.
             Ok(ExecCancellation::Stopped(status))

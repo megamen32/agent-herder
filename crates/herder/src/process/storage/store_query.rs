@@ -258,8 +258,9 @@ impl ExecutionStore {
     }
 
     /// A stop of a run may end when nothing of a lost local start is left.
-    pub fn lost_tree_gone(&self, snapshot: &ExecutionSnapshot) -> bool {
-        lost_tree_gone(&snapshot.record, snapshot.worker_lock_held, platform::observe_process)
+    pub fn lost_tree_gone(&self, snapshot: &ExecutionSnapshot, now_ms: u64) -> bool {
+        snapshot.record.state == ExecutionState::Unknown
+            && lost_tree_gone(&place_facts(&snapshot.record, now_ms), snapshot.worker_lock_held)
     }
 
     pub fn cancel(&self, execution_ref: &str) -> io::Result<ExecutionSnapshot> {
