@@ -279,7 +279,8 @@ def run(stack, bins, root):
     # limit was raised. Now the send is plainly not sent, the chat stays idle, and a raised limit frees it at once.
     # A chat nobody stopped: `session` above carries a person's stop, which holds every later send (not_claimed).
     old = many
-    exact(status(rpc, old), 'idle', 'the old chat is finished')
+    # The answer text can be readable a moment before the runner reports the turn finished.
+    exact(wait_for(lambda: status(rpc, old) == 'idle', 30), True, 'the old chat is finished')
     save(40, len(ledger()))
     time.sleep(3)  # the core hands the limits to the runner every second
     sent = len(world.rows('send'))
