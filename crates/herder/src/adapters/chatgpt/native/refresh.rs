@@ -82,6 +82,16 @@ impl ChatGptReader {
         self.cdp.reload_guarded(why).await
     }
 
+    /// Load the page of `chat` again when it draws no message: with its empty message box, or with none at all.
+    pub(crate) async fn reload_empty(&mut self, chat: &str) -> bool {
+        use super::super::reload;
+        if self.cdp.evaluate(reload::EMPTY_JS).await.ok() != Some(Value::Bool(true)) {
+            return false;
+        }
+        let boxless = format!("{}({})", reload::boxless_reload_js(), Value::from(chat));
+        self.reload_page("the page shows no message").await || self.cdp.evaluate(&boxless).await.is_ok_and(|value| value == true)
+    }
+
     /// The baseline once the page has loaded the chat it could not open at first; none when it does not.
     async fn baseline_after_press(&mut self, args: &Value) -> Option<Value> {
         for pause in AFTER_RELOAD_MS {

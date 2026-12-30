@@ -404,7 +404,7 @@ async fn keyed_create_and_delivery_survive_a_slow_neighbour_once() {
         )
         .await;
     fs::remove_file(b.path("delay")).unwrap();
-    assert_eq!(sent["effect"], "confirmed", "{sent}");
+    assert_eq!(sent["outcome"], "confirmed", "{sent}");
 
     let page = a.chats_when(|page| hosts(page) == ["machine-a", "machine-b"]).await;
     assert_eq!(hosts(&page), ["machine-a", "machine-b"]);

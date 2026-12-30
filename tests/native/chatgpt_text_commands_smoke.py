@@ -185,7 +185,24 @@ def run(stack, bins, root):
     hanging_block(world, third, root / "hang")
     paste_of_a_lost_lease(world, third, root / "pasted")
     unanswered_nudge(world, third, root / "nudge")
-    return {"turns": 10, "wait_for_checks": "passed"}
+    page_left_empty(world, third, root / "empty")
+    return {"turns": 11, "wait_for_checks": "passed"}
+
+
+def page_left_empty(world, rpc, folder):
+    """While the block ran the tab was loaded again, the site answered 429 and the page stayed without a message (live 30.12,
+    05:44): every look of the runner failed, nobody loaded the page again, and the chat stood for hours."""
+    folder.mkdir()
+    before = len(world.rows("send"))
+    session = ask(rpc, "empty", folder, "Скажи медленно, где ты.")
+    check(wait_for(lambda: lines(folder / "began.txt"), 60), "the block began")
+    world.flag("empty-chat")
+    exact(world.ask({"reload_chat": world.rows("send")[-1]["chat"]}), 1, "the chat's tab was loaded again")
+    exact(len(world.rows("empty-chat")), 1, "and its page stayed empty")
+    check(wait_for(lambda: len(world.rows("send")) == before + 2, 60),
+          f"the page is loaded again and the output goes: {world.rows('send')[before:]}")
+    exact(wait_for(lambda: status(rpc, session) == "idle", 60), True, "the turn ends")
+    exact(lines(folder / "runs.txt"), ["ran"], "the block ran once")
 
 
 def paste_of_a_lost_lease(world, rpc, folder):
