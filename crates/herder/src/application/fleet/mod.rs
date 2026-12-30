@@ -137,7 +137,10 @@ pub fn project_session(
     let native = &row["native"];
     let activity = match row["lastActivity"].as_i64() {
         Some(ms) => chrono::DateTime::from_timestamp_millis(ms).map(|v| v.to_rfc3339()),
-        None => row["lastActivity"].as_str().map(str::to_owned),
+        None => row["lastActivity"]
+            .as_str()
+            .filter(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok())
+            .map(str::to_owned),
     };
     let mut session = json!({"address":{"hostId":host,"harness":harness,"nativeSessionId":id},
         "project":{"launchCwd":native["cwd"],"currentCwd":row["workspace"]["path"],
@@ -202,5 +205,27 @@ mod tests {
         });
         let (_, projected) = project_session("peer-a", "opencode-a", "opencode", &row).unwrap();
         assert_eq!(projected["lastActivity"], "2026-12-30T08:00:00Z");
+    }
+
+    #[test]
+    fn project_session_handles_epoch_null_and_malformed_activity() {
+        for (last_activity, expected) in [
+            (json!(0_i64), "1970-01-01T00:00:00+00:00"),
+            (json!("2026-12-30T08:00:00Z"), "2026-12-30T08:00:00Z"),
+            (Value::Null, ""),
+            (json!("not-a-timestamp"), ""),
+        ] {
+            let row = json!({
+                "session_ref": "session-1",
+                "id": "session-1",
+                "lastActivity": last_activity,
+                "native": {"cwd": "/launch"},
+                "workspace": {},
+                "status": "running",
+                "title": "fixture",
+            });
+            let (_, projected) = project_session("peer-a", "opencode-a", "opencode", &row).unwrap();
+            assert_eq!(projected["lastActivity"], expected);
+        }
     }
 }
