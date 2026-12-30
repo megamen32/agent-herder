@@ -411,7 +411,15 @@ where
         {
             let m = &p.message;
             let id = m["message_id"].as_i64().unwrap();
-            let body = if t.place.private {message(&t,m)} else {groups::body(&t,m)};
+            let mut enriched = m.clone();
+            if m["voice"].is_object() {
+                match bot.voice_text(m).await {
+                    Ok(Some(text)) => enriched["transcript"] = json!(text),
+                    Ok(None) => {}
+                    Err(reason) => herder::qlog!("telegram mirror: voice transcription failed: {reason}"),
+                }
+            }
+            let body = if t.place.private {message(&t,&enriched)} else {groups::body(&t,&enriched)};
             let body = if body.is_empty() {"📎".to_owned()} else {body};
             let outcome = hand_over(bot, store, &t, &p, &body, call).await;
             let notice = match outcome {

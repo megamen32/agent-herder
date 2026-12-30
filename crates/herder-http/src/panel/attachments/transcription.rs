@@ -95,6 +95,7 @@ impl Audio {
         match self.mime {
             "audio/webm" => "recording.webm",
             "audio/mp4" => "recording.m4a",
+            "audio/ogg" => "recording.ogg",
             _ => "recording.wav",
         }
     }
@@ -128,6 +129,7 @@ pub fn normalize_audio_mime(raw: &str) -> Option<&'static str> {
             codecs_ok.then_some("audio/webm")
         }
         "audio/mp4" => Some("audio/mp4"),
+        "audio/ogg" | "audio/opus" => Some("audio/ogg"),
         "audio/wav" | "audio/x-wav" => Some("audio/wav"),
         _ => None,
     }
@@ -223,7 +225,7 @@ pub fn parse_audio(boundary: &str, body: &[u8]) -> Result<Audio, Failure> {
     }
     let mime = normalize_audio_mime(&part.content_type).ok_or(fail(
         415,
-        "Поддерживаются записи WebM/Opus, MP4/AAC и WAV.",
+        "Поддерживаются записи WebM/Opus, OGG/Opus, MP4/AAC и WAV.",
     ))?;
     Ok(Audio {
         bytes: part.bytes,
@@ -386,6 +388,8 @@ mod tests {
             ("audio/webm; codecs=\"opus\"", Some("audio/webm")),
             ("audio/webm; codecs=vp9", None),
             ("audio/mp4", Some("audio/mp4")),
+            ("audio/ogg", Some("audio/ogg")),
+            ("audio/opus", Some("audio/ogg")),
             ("audio/x-wav", Some("audio/wav")),
             ("image/png", None),
             ("", None),
@@ -410,7 +414,7 @@ mod tests {
             (multipart("B", "other", Some("v.webm"), "audio/webm", b"x"), 400, ONE_FIELD),
             (multipart("B", "audio", None, "audio/webm", b"x"), 400, ONE_FIELD),
             (multipart("B", "audio", Some("v.webm"), "audio/webm", b""), 400, "Аудиозапись пуста."),
-            (multipart("B", "audio", Some("v.txt"), "text/plain", b"x"), 415, "Поддерживаются записи WebM/Opus, MP4/AAC и WAV."),
+            (multipart("B", "audio", Some("v.txt"), "text/plain", b"x"), 415, "Поддерживаются записи WebM/Opus, OGG/Opus, MP4/AAC и WAV."),
         ];
         for (body, status, message) in cases {
             let failure = parse_audio("B", &body).unwrap_err();

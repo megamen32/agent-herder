@@ -136,4 +136,37 @@ impl Bot {
             json!({"name":name,"mime_type":mime,"data_base64":STANDARD.encode(data)}),
         ])
     }
+
+    /// Transcribe a Telegram voice note using Herder's single global Whisper setting.
+    pub async fn voice_text(&self, m: &Value) -> Result<Option<String>, String> {
+        let voice = &m["voice"];
+        if !voice.is_object() {
+            return Ok(None);
+        }
+        let mut document = m.clone();
+        document["document"] = json!({
+            "file_id": voice["file_id"],
+            "file_size": voice["file_size"],
+            "file_name": "voice.ogg",
+            "mime_type": "audio/ogg",
+        });
+        let files = self.files(&document).await.map_err(str::to_owned)?;
+        let encoded = files
+            .first()
+            .and_then(|file| file["data_base64"].as_str())
+            .ok_or_else(|| "Не удалось получить голосовое сообщение.".to_owned())?;
+        let bytes = STANDARD
+            .decode(encoded)
+            .map_err(|_| "Не удалось декодировать голосовое сообщение.".to_owned())?;
+        let config = crate::panel::attachments::transcription::config_from_env()
+            .ok_or_else(|| crate::panel::attachments::transcription::NOT_CONFIGURED.to_owned())?;
+        let audio = crate::panel::attachments::transcription::Audio {
+            bytes,
+            mime: "audio/ogg",
+        };
+        crate::panel::attachments::transcription::transcribe(&config, audio)
+            .await
+            .map(Some)
+            .map_err(|failure| failure.message.to_owned())
+    }
 }

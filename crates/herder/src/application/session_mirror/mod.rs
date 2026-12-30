@@ -94,8 +94,9 @@ impl Topic {
 
 pub fn message(t: &Topic, m: &Value) -> String {
     let text = |v: &Value| {
-        v["text"]
+        v["transcript"]
             .as_str()
+            .or(v["text"].as_str())
             .or(v["caption"].as_str())
             .unwrap_or_default()
             .to_owned()

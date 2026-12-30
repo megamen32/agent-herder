@@ -5,7 +5,7 @@
 //! the edge.
 mod owner;
 mod store;
-mod transcription;
+pub(crate) mod transcription;
 mod upload;
 
 use super::*;
