@@ -74,7 +74,7 @@ class PlatformCI(unittest.TestCase):
         self.assertIn("native_herder:",routing)
         self.assertIn("python3 -m unittest discover -s tests/native -p test_macos_release_receipt.py",routing)
         pack=routing.index("python3 scripts/package_macos.py")
-        native=routing.index("cargo test --profile "$PROFILE" --locked --target",pack)
+        native=routing.index('cargo test --profile "$PROFILE" --locked --target',pack)
         upload=routing.index("uses: actions/upload-artifact@v4",native)
         self.assertLess(pack,native)
         verify = routing.index("name: Verify native macOS release tests",pack)
