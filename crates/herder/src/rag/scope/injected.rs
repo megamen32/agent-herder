@@ -69,8 +69,21 @@ fn without_agents_block(text: &str) -> String {
 
 /// Owner text in Claude exports is explicitly attributed. Mail/coordination
 /// envelopes are user-role rows too, but are not the owner's utterance.
+fn starts_with_envelope(text: &str, marker: &str) -> bool {
+    let rest = text.trim_start().strip_prefix(marker);
+    rest.is_some_and(|rest| {
+        rest.is_empty()
+            || rest
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_whitespace() || ch.is_ascii_punctuation())
+    })
+}
+
 pub(super) fn owner_request_talk(text: &str) -> String {
-    if text.trim_start().starts_with("Mail in herder (пастух)") || text.trim_start().starts_with("Coordinator relay:") {
+    if starts_with_envelope(text, "Mail in herder (пастух)")
+        || starts_with_envelope(text, "Coordinator relay:")
+    {
         return String::new();
     }
     let mut picked = Vec::new();
