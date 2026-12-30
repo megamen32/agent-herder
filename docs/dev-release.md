@@ -28,7 +28,7 @@ live-сервисе.
 {"targets":[{"name":"server-100",
   "promote":["python3","deploy/fleet/dev-release.py","--catalog","/path/to/catalog","promote","--sha","{sha}","--apply"],
   "verify":["/path/to/read-live-revision","{sha}"],
-  "rollback":["python3","deploy/fleet/dev-release.py","--catalog","/path/to/catalog","rollback","--apply","--sha","{sha}"]}]}
+  "rollback":["python3","deploy/fleet/dev-release.py","--catalog","/path/to/catalog","rollback","--apply"]}]}
 ```
 
 `{sha}` обязателен в `promote` и `verify` (rollback использует текущий receipt).
