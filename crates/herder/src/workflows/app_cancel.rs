@@ -440,7 +440,6 @@ impl WorkflowApplication {
                 let Some(journal) = immediate_receipt_journal(result, call, answer, stable_exec_order) else { return; };
                 result["journal"] = json!(journal);
                 let metadata = job.metadata.get_or_insert_with(|| json!({}));
-                metadata["journal"] = json!(journal);
                 let receipts = serde_json::from_value::<Journal>(metadata["immediate_confirmed_receipts"].clone()).unwrap_or_default();
                 let intents = serde_json::from_value::<BTreeMap<String, String>>(metadata["immediate_effect_intents"].clone()).unwrap_or_default();
                 metadata["immediate_confirmed_receipts"] = json!(immediate_receipts::merge_confirmed(&intents, &receipts, &journal));

@@ -154,7 +154,9 @@ const makeFacade = call => {
     catch (_) { return Promise.reject(Object.assign(new Error("exec options must be JSON values"), { code: "exec_invalid_arguments" })); }
   };
   facade.git = operation => call("git", operation);
-  facade.herder = (tool, args, options) => call("herder", { tool, args, ...__onCut(options) });
+  facade.herder = (tool, args, options) => call("herder", {
+    tool, args, ...__onCut(options), ...(options?.select === undefined ? {} : { select: options.select }),
+  });
   facade.http = request => call("http", request);
   facade.browser = (target, tool, args) => call("browser", { target, tool, args });
   facade.state = {
