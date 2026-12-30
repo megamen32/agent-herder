@@ -9,6 +9,7 @@ import {machineName,machineStatus,machineReason} from './machine-labels.js';
 import {fleetSessionStatus} from './session-labels.js';
 import {harnessLabel} from '../session-list-quick-filters.js';
 import {failedSessionSnapshot,type FleetSessionSnapshot} from './session-snapshot.js';
+import {helperEnabled,helperInventory,helperStorageKey,flipHelper} from './helper-inventory.js';
 import {activeActivityIndex,type ActiveActivityRow} from '../active-activity.js';
 type HelperStatus={name:string;label:string;lastRun:string;fault:string;enabled:boolean};
 const helperInventory:readonly HelperStatus[]=[
