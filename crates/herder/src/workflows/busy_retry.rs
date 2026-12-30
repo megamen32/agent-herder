@@ -1,5 +1,5 @@
-//! A start refused at admission, before any worker session exists, sent nothing.
-//! It is waited out and the same start is tried again; an unknown outcome is not.
+//! A delivery refused with an explicit no-effect busy result sent nothing.
+//! It is waited out and the same session delivery is tried again; an unknown outcome is not.
 
 use serde_json::Value;
 

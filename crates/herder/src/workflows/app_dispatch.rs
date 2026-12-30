@@ -455,7 +455,7 @@ impl WorkflowApplication {
                 "deliver failed: {}",
                 result.structured_content.unwrap_or_default()
             );
-            if role_session && no_effect { unsent(&error); } else { fail(&error); }
+            if no_effect { unsent(&error); } else { fail(&error); }
             return;
         }
         let turn_id = native_delivery_id(&result);
