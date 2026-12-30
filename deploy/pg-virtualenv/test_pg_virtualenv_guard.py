@@ -31,6 +31,34 @@ class Decisions(unittest.TestCase):
         self.assertTrue(guard.must_end(caller_gone=True, age=10, limit=20))
         self.assertTrue(guard.must_end(caller_gone=False, age=20, limit=20))
 
+    def test_a_run_is_asked_once_and_killed_only_after_the_grace_time(self):
+        for ending, asked_ago, expected in [
+            (False, None, None), (True, None, signal.SIGTERM), (True, 0, None),
+            (True, guard.GRACE, None), (True, guard.GRACE + 1, signal.SIGKILL),
+        ]:
+            self.assertEqual(guard.ending_signal(ending, asked_ago), expected, (ending, asked_ago))
+
+    def test_only_servers_of_a_test_run_are_picked(self):
+        own = ["postgres", "-D", "/tmp/pg_virtualenv.aB3xY9/data"]
+        found = guard.server_folders({1: own, 2: ["bash"], 3: [], 4: ["postgres", "-D", "/var/lib/x"]})
+        self.assertEqual(found, {1: "/tmp/pg_virtualenv.aB3xY9"})
+
+
+class Install(unittest.TestCase):
+    def test_remove_takes_only_the_link_of_this_script(self):
+        script = Path(__file__).with_name("install.sh")
+        with tempfile.TemporaryDirectory() as home:
+            link = Path(home, ".local/bin/pg_virtualenv")
+            run = lambda *args: subprocess.run(["sh", script, *args], env={**os.environ, "HOME": home}, check=True)
+            run()
+            self.assertEqual(link.resolve(), Path(COMMAND).resolve())
+            run("remove")
+            self.assertFalse(link.is_symlink())
+            run("remove")
+            link.symlink_to("/bin/true")
+            run("remove")
+            self.assertTrue(link.is_symlink())
+
 
 def alive(pid):
     try:

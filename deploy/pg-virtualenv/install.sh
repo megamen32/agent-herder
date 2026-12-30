@@ -5,7 +5,7 @@ set -eu
 link="$HOME/.local/bin/pg_virtualenv"
 here=$(cd "$(dirname "$0")" && pwd)
 if [ "${1:-}" = remove ]; then
-    [ ! -L "$link" ] || rm "$link"
+    [ "$(readlink "$link" || true)" != "$here/pg_virtualenv_guard.py" ] || rm "$link"
     exit 0
 fi
 [ ! -e "$link" ] || [ -L "$link" ] || { echo "$link exists and is not ours" >&2; exit 1; }

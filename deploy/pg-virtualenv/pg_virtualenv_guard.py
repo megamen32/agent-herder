@@ -43,6 +43,19 @@ def must_end(caller_gone, age, limit):
     return caller_gone or age >= limit
 
 
+def ending_signal(ending, asked_ago):
+    """The signal a run gets now: asked once to end, killed when it does not."""
+    if asked_ago is None:
+        return signal.SIGTERM if ending else None
+    return signal.SIGKILL if asked_ago > GRACE else None
+
+
+def server_folders(arguments_of):
+    """{pid: folder} of the Postgres servers among {pid: arguments}."""
+    found = {pid: run_folder(argv) for pid, argv in arguments_of.items()}
+    return {pid: folder for pid, folder in found.items() if folder}
+
+
 def real_program():
     own = os.path.realpath(__file__)
     for folder in os.environ.get("PATH", os.defpath).split(os.pathsep) + ["/usr/bin"]:
@@ -81,8 +94,7 @@ def send(pid, sig, group=False):
 def servers():
     """{pid: folder} of the servers below this guard, not their helpers."""
     below = descendants(parents_now(), os.getpid())
-    found = {pid: run_folder(arguments(pid)) for pid in below}
-    return {pid: folder for pid, folder in found.items() if folder}
+    return server_folders({pid: arguments(pid) for pid in below})
 
 
 def reap(child):
@@ -120,6 +132,10 @@ def guard(program, argv, caller, limit):
         os.setpgid(0, 0)
         os.close(caller)
         os.execv(program, [program, *argv])
+    try:
+        os.setpgid(child, child)  # both sides set it: a signal may be due before the child runs
+    except (PermissionError, ProcessLookupError):
+        pass  # the child was first
     started = time.monotonic()
     gone, asked, code = False, None, None
     while code is None:
@@ -129,11 +145,10 @@ def guard(program, argv, caller, limit):
             for sig in order:
                 send(child, sig, group=True)
         now = time.monotonic()
-        if asked is None and must_end(gone, now - started, limit):
-            asked = now
-            send(child, signal.SIGTERM, group=True)
-        elif asked is not None and now - asked > GRACE:
-            send(child, signal.SIGKILL, group=True)
+        due = ending_signal(must_end(gone, now - started, limit), asked and now - asked)
+        if due:
+            asked = asked or now
+            send(child, due, group=True)
         code = reap(child)
     drop_servers()
     return code if code >= 0 else 128 - code
