@@ -50,6 +50,14 @@ fn named_step_callback_without_proven_body_is_diagnosed() {
     }
 }
 
+/// Type packages that happen to be installed beside TypeScript would widen the
+/// language here and not on another machine (#1883 was red only on GitHub).
+#[test]
+fn a_workflow_sees_only_its_own_language_wherever_it_compiles() {
+    let error = validate_source(r#"async function main() { return ["a"].at(-1); }"#).unwrap_err().to_string();
+    assert!(error.contains("'at' does not exist"), "{error}");
+}
+
 #[test]
 fn the_hand_out_workflow_compiles_and_asks_to_run_every_minute() {
     let source = include_str!("../../workflows/hand-out.ts");

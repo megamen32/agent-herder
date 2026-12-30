@@ -43,7 +43,7 @@ const bad = ["FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "CANC
 const batchBranch = "merge-batch/";
 // Pure: the same checks are red on the base itself, so the PR is not to blame. A check of a called workflow has the
 // caller's name in front on one of the two sides: "Browser fixture (full tier) / Browser fixture".
-const last = (name: string) => name.split(" / ").at(-1)!;
+const last = (name: string) => name.split(" / ").slice(-1)[0]!;
 export const inherited = (red: string[], base: string[]) => red.length > 0 && red.every(name => base.some(one => last(one) === last(name)));
 const going = ["PENDING", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED", "EXPECTED"];
 export const failed = (p: Pull) => p.checks.filter(check => bad.includes(check.state));
