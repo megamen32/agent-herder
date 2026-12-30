@@ -8,8 +8,8 @@ permissions:
   contents: read
 
 env:
-  CANDIDATE: e9f546b865aea46e9a8b2e33f28616e0b7fa2df1
-  BASELINE: 420c0375533c623084911b1f8fa7393cb202661f
+  CANDIDATE: b7eadc930e4aa004832bc72932bc2953612184a9
+  BASELINE: 03b5666dc12c3d463275005ca0decf0b90668fe6
 
 jobs:
   measure:
@@ -119,7 +119,7 @@ jobs:
           fi
           cat > evidence.md <<EOF
           <!-- shared-work-graph-crate-benchmark:$CANDIDATE -->
-          **2,000-item full \\`goal_list\\`** ([GitHub Checks]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)) — 40 branches, 1,960 work items, identical JSON output. Median of 125 warm calls per revision, in alternating order on one Ubuntu runner:
+          **2,000-item full \`goal_list\`** ([GitHub Checks]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)) — 40 branches, 1,960 work items, identical JSON output. Median of 125 warm calls per revision, in alternating order on one Ubuntu runner:
 
           | Revision | Time per list |
           | --- | ---: |
