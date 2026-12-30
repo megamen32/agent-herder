@@ -9,6 +9,7 @@
 
 pub mod ask;
 pub mod block;
+pub mod checks;
 pub mod ledger;
 pub mod output;
 pub mod pace;

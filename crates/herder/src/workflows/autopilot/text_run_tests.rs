@@ -50,7 +50,7 @@ fn page(rows: &[(&str, &str)], tail: Option<&str>) -> ConversationSnapshot {
 #[test]
 fn the_kept_ask_table() {
     const ONE: &str = "@run h:/w\none";
-    let ask = |id: &str, before: Option<&str>| Some(KeptAsk { message: msg(id, ONE), before: before.map(Into::into) });
+    let ask = |id: &str, before: Option<&str>| Some(KeptAsk { message: msg(id, ONE), before: before.map(Into::into), check_wait: None });
     for (name, rows, old, expected) in [
         ("nothing seen", vec![("r1", "hi")], None, None),
         ("the first ask", vec![("u1", ONE), ("r1", "a")], None, ask("u1", None)),
@@ -62,7 +62,7 @@ fn the_kept_ask_table() {
         assert_eq!(text_runs::kept(&page(&rows, None), old), expected, "{name}");
     }
     let old = || ask("u1", None);
-    let new = Some(KeptAsk { message: msg("u2", "@run h:/w\ntwo"), before: Some("r1".into()) });
+    let new = Some(KeptAsk { message: msg("u2", "@run h:/w\ntwo"), before: Some("r1".into()), check_wait: None });
     for (name, old, text, id, expected) in [
         ("a correction", old(), "@run h:/w\ntwo", "u2", new),
         ("the same again", old(), "@run h:/w\ntwo", "u1", old()),
@@ -84,6 +84,40 @@ fn the_kept_ask_table() {
         let shown = text_runs::with_ask(&short, kept.as_ref());
         assert_eq!((shown.messages[0].id.as_str(), shown.contiguous_tail_start.as_deref()), (first, tail_after), "{name}");
     }
+}
+
+#[test]
+fn the_same_check_wait_is_not_a_stall() {
+    let mut page = vec![msg("cmd", "/autopilot\n@run h:/w\nbuild"), msg("r0", "DONE: build")];
+    let (chat, _) = step(record(), &page, None, 1_000);
+    let ack = reply(&chat, "build");
+    let (chat, _) = step(chat, &page, ack, 2_000);
+    let ack = reply(&chat, FIX);
+    let (chat, effects) = step(chat, &page, ack, 3_000);
+    let [Effect::SendCorrection { text, .. }] = &effects[..] else { panic!("{effects:?}") };
+    let ack = reply(&chat, "sent");
+    let (chat, _) = step(chat, &page, ack, 4_000);
+    page.extend([msg("sent", text), msg("r1", "WAIT: checks owner/repo#12")]);
+    let (chat, _) = step(chat, &page, None, 5_000);
+    assert!(text_runs::waiting_on_checks(&chat, 5));
+    assert!(!text_runs::waiting_on_checks(&chat, 5 + 3 * 60 * 60));
+    let late = PROGRESS_TIMEOUT_S + 20;
+    assert_eq!(super::super::stale_active::idle_seconds(&chat, late), Some(0));
+    assert!(super::super::visibility::phase_warning("chat", &chat, late, false).is_none());
+    let (mut chat, effects) = tick(chat, Observation::Missing, late * 1_000);
+    assert!(effects.is_empty(), "{effects:?}");
+    for seconds in [PROGRESS_TIMEOUT_S + 21, 3 * 60 * 60 - 1] {
+        let (next, effects) = step(chat, &page, None, seconds * 1_000);
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(next.runtime.run.as_ref().unwrap().state.last_progress_at, seconds);
+        chat = next;
+    }
+    page.extend([
+        msg("out", "[Output of your block]\nGitHub checks for https://github.com/owner/repo/pull/12:\nall green"),
+        msg("r2", "DONE: all green"),
+    ]);
+    let (_, effects) = step(chat, &page, None, 3 * 60 * 60 * 1_000);
+    assert!(matches!(&effects[..], [Effect::AskLeader { result_id, .. }] if result_id == "r2"), "{effects:?}");
 }
 
 /// Live 29.12: after a reload the page holds the last ten messages, and the ask is not among them.

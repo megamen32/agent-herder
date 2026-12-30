@@ -149,6 +149,9 @@ pub(crate) struct Ledger {
     #[serde(default)]
     pub sent: BTreeMap<String, Awaited>,
     pub blocks: BTreeMap<String, Record>,
+    /// Pending PR checks, by remote chat. A finished wait uses the normal result records in `blocks`.
+    #[serde(default)]
+    pub checks: BTreeMap<String, crate::application::text_commands::checks::Wait>,
     /// The ids of answers that were reminded.
     #[serde(default)]
     pub reminded: Vec<String>,
@@ -166,7 +169,7 @@ impl Ledger {
     }
 
     pub(crate) fn expire(&mut self, now: u64) {
-        self.working.retain(|_, (_, at)| !Self::expired(*at, now));
+        self.working.retain(|chat, (_, at)| self.checks.contains_key(chat) || !Self::expired(*at, now));
         // A chat that is no longer worked on waits for no message either.
         let working = &self.working;
         self.sent.retain(|chat, _| working.contains_key(chat));
@@ -266,6 +269,18 @@ mod tests {
             assert_eq!(ledger.working.contains_key("chat"), kept, "{now}");
             assert_eq!(ledger.sent.contains_key("chat"), kept, "{now}: nothing is awaited in a chat nobody works on");
         }
+    }
+
+    #[test]
+    fn a_check_wait_keeps_its_chat_even_after_a_day_offline() {
+        let mut ledger = Ledger::default();
+        ledger.working.insert("chat".into(), ("session".into(), 5));
+        let wait = crate::application::text_commands::checks::Wait::new("checks:a".into(), "url".into(), 5);
+        ledger.checks.insert("chat".into(), wait.clone());
+        let mut restored: Ledger = serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
+        restored.expire(100_000);
+        assert!(restored.working.contains_key("chat"));
+        assert_eq!(restored.checks["chat"], wait);
     }
 
     #[test]

@@ -83,6 +83,10 @@ def checks_scene(bins, root):
         session = ask(rpc, "checks", root, "Дождись проверок PR.")
         check(wait_for(lambda: lines(root / "gh-reads"), 30),
               f"WAIT is read by herder, not answered with a reminder: {world.rows('send')}")
+        book = next((home / ".local/state/agent-herder/text-runs").glob("chatgpt-*.json"))
+        saved = list(json.loads(book.read_text())["checks"].values())
+        exact([wait["url"] for wait in saved], ["https://github.com/fixture/repo/pull/1931"],
+              "a pending wait was saved before querying GitHub")
         exact(status(rpc, session), "running", "pending checks keep the chat busy")
         exact(len(world.rows("send")), 1, "pending checks send no message")
         check("WAIT: checks megamen32/agent-herder#1931" in texts(rpc, session)[0],
