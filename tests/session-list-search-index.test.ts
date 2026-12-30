@@ -110,6 +110,25 @@ describe("покрытие поиска по смыслу", () => {
     ]);
   });
 
+  it("показывает непроверенный профиль даже без известных отказанных сессий", () => {
+    expect(ragCoverageRu({ seen: 1, indexed: 1, waiting: 0, refused: 0, refused_profiles: 1,
+      complete: true, waiting_reasons: {}, refused_reasons: { "owner profile: RAG scope unavailable": 1 } })).toEqual([
+      "Сессий видно: 1, в индексе: 1, ждут: 0, не взято: 0.",
+      "Охват неполный. Не проверено профилей: 1. Число сессий в них неизвестно.",
+      "Причины отказов: owner profile: RAG scope unavailable: 1.",
+    ]);
+  });
+  it("различает отказанные сессии, непроверенные профили и предел регистраций", () => {
+    expect(ragCoverageRu({ seen: 2, indexed: 1, waiting: 0, refused: 1, refused_profiles: 1,
+      truncated_profiles: 1, complete: true, waiting_reasons: {}, refused_reasons: {
+        "no text in the word index yet": 1, "owner profile: RAG scope unavailable": 1 } })).toEqual([
+      "Сессий видно: 2, в индексе: 1, ждут: 0, не взято: 1.",
+      "Охват неполный. Не проверено профилей: 1. Число сессий в них неизвестно.",
+      "Причины отказов: no text in the word index yet: 1; owner profile: RAG scope unavailable: 1.",
+      "Охват неполный: достигнут предел просмотра регистраций у профилей: 1. Есть непроверенные регистрации за пределами лимита.",
+    ]);
+  });
+
   it("называет сколько сессий видно, в индексе, ждут и не взято, с причинами", () => {
     expect(ragCoverageRu(null)).toEqual([]);
     expect(ragCoverageRu({ seen: 5, indexed: 2, waiting: 1, refused: 2, complete: false,
