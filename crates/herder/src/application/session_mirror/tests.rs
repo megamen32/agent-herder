@@ -188,3 +188,17 @@ fn long_texts_are_cut_between_lines_and_lose_nothing() {
     assert!(code.len() > 1 && code.iter().all(|x| units(&x.0) <= 4096 && x.1.starts_with("<pre>") && x.1.ends_with("</pre>")));
     assert!(chunks(" \n ").is_empty());
 }
+
+#[test]
+fn voice_transcript_reaches_the_session_as_text() {
+    let t = Topic::default();
+    let voice = json!({"voice":{"file_id":"voice-1"},"transcript":"распознанный текст"});
+    assert_eq!(message(&t, &voice), "распознанный текст");
+}
+
+#[test]
+fn a_caption_precedes_a_voice_transcript() {
+    let t = Topic::default();
+    let voice = json!({"caption":"Слушай это","transcript":"распознанная фраза"});
+    assert_eq!(message(&t, &voice), "Слушай это\nраспознанная фраза");
+}

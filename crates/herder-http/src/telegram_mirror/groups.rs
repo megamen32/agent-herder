@@ -255,7 +255,7 @@ where
     };
     let text = m[field].as_str().unwrap_or_default();
     if !m["message_id"].is_i64()
-        || (text.is_empty() && m["document"].is_null() && m["photo"].is_null())
+        || (text.is_empty() && m["document"].is_null() && m["photo"].is_null() && !api::has_transcription_media(m))
     {
         return Ok(None);
     }
@@ -354,7 +354,7 @@ where
     let mut message = m.clone();
     if cmd == "/ask" {
         let body = text.trim_start()[first.len()..].trim_start();
-        if body.is_empty() && m["photo"].is_null() && m["document"].is_null() {
+        if body.is_empty() && m["photo"].is_null() && m["document"].is_null() && !api::has_transcription_media(m) {
             return Ok(None);
         }
         message[field] = json!(body);
@@ -364,6 +364,8 @@ where
         session: g.child.clone(),
         message,
         started: false,
+        transcript: None,
+        transcript_echoed: false,
     }))
 }
 
