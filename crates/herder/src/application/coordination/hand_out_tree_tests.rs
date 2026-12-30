@@ -63,3 +63,19 @@ fn only_leaf_starts_and_cancellation_is_reversible() {
     assert!(ids(&cancelled,"p",4).is_empty());
     assert_eq!(ids(&(cancelled + r#"{"type":"task","from":"lead","id":"plan","state":"open"}"#),"p",4),["leaf"]);
 }
+
+#[test]
+fn what_a_free_member_takes_costs_the_project_no_number() {
+    let models: WorkerModels = serde_json::from_value(json!({"sizes":{"M":["Dot","GLM"]},"projects":{"p":{"folder":"/srv/p"}},
+        "places":{"Dot":{"members":["pro100-dot"]},"GLM":{"instance":"oc","model":"glm"}}})).unwrap();
+    let models = crate::application::coordination::worker_models::tidy(models);
+    let item = |id: &str, more: &str| format!("{{\"type\":\"task\",\"id\":\"{id}\",\"from\":\"lead\",\"text\":\"do\",\"size\":\"M\"{more}}}\n");
+    let file = item("held", r#","assignee":"pro100-dot","state":"active""#) + &item("a", "") + &item("b", "") + &item("c", "");
+    let ids = |room: usize| {
+        let mut slots = Slots::default();
+        slots.free_members(room);
+        startable(configured, &fold(&file), "p", &models, 1, 0, "r1", &[], &mut slots).len()
+    };
+    assert_eq!(ids(0), 1, "the held item of a member takes no number, one start is left");
+    assert_eq!(ids(2), 3, "two go to the member, one to the model");
+}

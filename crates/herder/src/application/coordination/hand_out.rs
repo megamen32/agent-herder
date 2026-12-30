@@ -216,13 +216,15 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
     // An item given to a member of the mail counts as well, asked or taken.
     let members: Vec<&String> = models.places.values().flat_map(|place| &place.members).collect();
     let ours = |task: &&Task| task.assignee.as_deref().is_some_and(|who| is_hands(who) || members.iter().any(|m| *m == who));
+    // Members have their own room, so what they hold takes none of the project's number.
+    let is_busy = |task: &&Task| task.assignee.as_deref().is_some_and(is_hands);
     let mut planning = false;
     let mut busy = 0;
     let mut free = Vec::new();
     for (key, task) in &channel.tasks {
         match standing(channel, task, now_ms) {
             Standing::Branch if task.goal.state == GoalState::Active && ours(&task) => { planning = true; busy += 1; }
-            Standing::Held | Standing::Asked if ours(&task) && !slots.only_waits(topic, task) => busy += 1,
+            Standing::Held | Standing::Asked if is_busy(&task) && !slots.only_waits(topic, task) => busy += 1,
             Standing::Free => free.push((key, task, false)),
             Standing::Decide if enabled && planner::ready(channel, topic, task, now_ms) => free.push((key, task, true)),
             _ => (),
@@ -230,7 +232,8 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
     }
     let (chains, gains) = (chains(channel), gains(channel));
     free.sort_by_cached_key(|(key, task, _)| (!task.urgent, gains.get(*key).copied(), Reverse(chains.get(*key).copied())));
-    let mut start = |(_, task, planner): (&String, &Task, bool)| {
+    let members_free = slots.members_free();
+    let mut start = |(_, task, planner): (&String, &Task, bool), full: bool| {
         if planner && planning { return None; }
         let names = names(models, topic, task, if planner { Size::L } else { task.size? });
         let steps = if planner { vec![] } else { steps(models, topic, task) };
@@ -239,6 +242,8 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         if route.is_empty() { return None; }
         let folder = resolve(models, topic, task)?;
         let route = slots.fitting(in_folder(models, route, &folder), task.urgent)?;
+        let by_member = slots.by_member(&route);
+        if full && !by_member { return None; }
         slots.take(&route);
         let steps = steps.iter().map(|name| {
             let places = worker_models::project_route(models, topic, std::slice::from_ref(name));
@@ -255,7 +260,7 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
                 (!models.is_empty()).then_some(RouterStart { models, prompt, by })
             })
         } else { None };
-        Some(Start {
+        Some((by_member, Start {
             planner,
             topic: topic.to_owned(),
             id: task.id.clone(),
@@ -267,14 +272,15 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
             router,
             folder,
             awaited: super::channel::waited_for(channel, &task.id),
-        })
+        }))
     };
     // An urgent item begins above the number of the project as well.
     let mut room = parallel.saturating_sub(busy);
     free.into_iter().filter_map(|item| {
-        if !item.1.urgent && room == 0 { return None; }
-        let started = start(item)?;
-        room = room.saturating_sub(1);
+        let full = !item.1.urgent && room == 0;
+        if full && !members_free { return None; }
+        let (by_member, started) = start(item, full)?;
+        if !by_member { room = room.saturating_sub(1); }
         Some(started)
     }).collect()
 }
@@ -634,17 +640,6 @@ mod tests {
         assert_eq!(held(&fold(&file), "p"), [Held {
             topic: "p".into(), id: "dead".into(), me: "herder-hands-run-1".into(), run_id: "run-1".into(),
         }]);
-    }
-
-    #[test]
-    fn an_item_given_to_a_member_of_the_mail_counts_in_parallel() {
-        let set: WorkerModels = serde_json::from_value(json!({"sizes":{"S":["Dot","GLM"]},"projects":{"p":{"folder":"/srv/p"}},
-            "places":{"Dot":{"members":["pro100-dot","maha-dot"]},"GLM":{"instance":"oc","model":"glm"}}})).unwrap();
-        let given = item("given", r#","size":"S","assignee":"maha-dot","at":"1970-01-01T00:00:00Z""#);
-        let file = item("a", r#","size":"S""#) + &item("b", r#","size":"S""#) + &given;
-        let starts = startable(configured, &fold(&file), "p", &set, 2, 0, "r1", &[], &mut Slots::default());
-        assert_eq!(starts.len(), 1, "{starts:?}");
-        assert_eq!(json!(starts[0].route), json!([{"members":["pro100-dot","maha-dot"]},{"instance":"oc","model":"glm"}]));
     }
 
     #[test]

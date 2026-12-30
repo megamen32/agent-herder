@@ -508,15 +508,19 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let jobs = jobs.ok_or("coordination_unavailable")?;
                 return Ok(json!({"results": super::model_results_read::read(store, jobs)}));
             }
-            if let Some(hand) = args.hand {
+            let all = || -> Result<Vec<_>, &'static str> {
                 let mut channels = Vec::new();
                 for topic in store.topics().map_err(io)? {
                     let Some(path) = store.topic_path(&topic) else { continue };
                     if let Ok(channel) = store.read(&path) { channels.push((topic, channel)); }
                 }
+                Ok(channels)
+            };
+            if let Some(hand) = args.hand {
+                let channels = all()?;
                 let seen = hand_out_member::seen(&hand.members, &channels, &hand.rooms, ctx.now_ms);
                 let task = channels.iter().find(|(topic, _)| *topic == hand.topic).and_then(|(_, channel)| channel.tasks.get(&key(&hand.id)));
-                let pick = seen.iter().find(|seen| seen.why.is_none());
+                let pick = hand_out_member::pick(&seen);
                 let letter = pick.zip(task).map(|(pick, task)| hand_out_member::letter(task, &hand.topic, &pick.id, &hand.prompt, &hand.folder));
                 return Ok(json!({"hand": {"seen": seen, "pick": pick, "letter": letter}}));
             }
@@ -538,6 +542,11 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             }
             let mut slots = hand_out::Slots::read(&models, limits, store, jobs, ctx.now_ms).map_err(io)?;
             if let Some(requested) = args.start {
+                let members: std::collections::BTreeSet<String> = models.places.values().flat_map(|place| place.members.clone()).collect();
+                if !members.is_empty() {
+                    let members: Vec<String> = members.into_iter().collect();
+                    slots.free_members(hand_out_member::room(&hand_out_member::seen(&members, &all()?, &Default::default(), ctx.now_ms)));
+                }
                 // A place that refused the sign-in is passed over; its coordinator hears it once.
                 let letters: Vec<_> = slots.read_refused(jobs, ctx.now_ms).map_err(io)?
                     .iter().filter_map(hand_out::refusal_letter).collect();
