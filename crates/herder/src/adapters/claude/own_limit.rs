@@ -4,6 +4,7 @@
 
 use crate::{adapters::limit_resets::usage, workflows::autopilot::settings};
 use serde_json::Value;
+use std::{collections::HashSet, sync::{Mutex, OnceLock}};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct OwnLimit {
@@ -18,9 +19,27 @@ pub(super) type Window = (&'static str, f64, i64);
 /// It needs an end in time, so a forgotten one never locks Claude for good.
 fn parse(section: &Value, now: i64) -> Option<OwnLimit> {
     let row = &section["claude"];
-    let until = chrono::DateTime::parse_from_rfc3339(row["until"].as_str()?).ok()?.timestamp_millis();
-    let percent = |name: &str| row[name].as_f64().filter(|p| *p > 0.0).unwrap_or(100.0);
-    (until > now).then(|| OwnLimit { session: percent("session"), weekly: percent("weekly"), until })
+    parse_setting(section, now).0
+}
+
+fn parse_setting(section: &Value, now: i64) -> (Option<OwnLimit>, Vec<(String, String)>) {
+    let row = &section["claude"];
+    if !row.is_object() { return (None, Vec::new()); }
+    let Some(value) = row.get("until") else { return (None, vec![("until".into(), "missing".into())]); };
+    let Some(until) = value.as_str().and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok()).map(|date| date.timestamp_millis()) else {
+        return (None, vec![("until".into(), value.to_string())]);
+    };
+    if until <= now { return (None, Vec::new()); }
+    let mut invalid = Vec::new();
+    let percent = |name: &str, invalid: &mut Vec<(String, String)>| {
+        let Some(value) = row.get(name) else { return 100.0 };
+        match value.as_f64().filter(|p| (1.0..=100.0).contains(p)) {
+            Some(percent) => percent,
+            None => { invalid.push((name.to_owned(), value.to_string())); 100.0 }
+        }
+    };
+    let limit = OwnLimit { session: percent("session", &mut invalid), weekly: percent("weekly", &mut invalid), until };
+    (Some(limit), invalid)
 }
 
 /// The window that holds work back longest, when one is used up to the own limit.
@@ -51,7 +70,16 @@ pub(super) fn of_plan(plan: &Value) -> Vec<Window> {
 pub(super) fn read(now: i64) -> Option<OwnLimit> {
     let path = settings::document_path()?;
     match settings::read_section(&path, "ownLimits") {
-        Ok(section) => parse(&section, now),
+        Ok(section) => {
+            let (limit, invalid) = parse_setting(&section, now);
+            static SAID: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+            let mut said = SAID.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap_or_else(|e| e.into_inner());
+            for (field, value) in invalid {
+                let line = format!("ownLimits.claude.{field}={value}");
+                if said.insert(line.clone()) { crate::qlog!("{line}: invalid; expected a percent from 1 to 100, or an RFC3339 date for until"); }
+            }
+            limit
+        }
         Err(error) => {
             eprintln!("own limits unreadable, none applied: {error}");
             None
@@ -76,6 +104,22 @@ mod tests {
         assert_eq!(parse(&row(json!("1970-01-01T03:00:02+03:00")), 1999), Some(OwnLimit { until: 2000, ..of(90.0, 100.0) }));
         for (section, now) in [(row(json!("1970-01-01T00:00:02Z")), 2000), (row(Value::Null), 0), (row(json!("soon")), 0), (Value::Null, 0)] {
             assert_eq!(parse(&section, now), None, "{section}");
+        }
+    }
+
+    #[test]
+    fn invalid_values_keep_the_other_window_and_expiry_is_silent() {
+        let row = |session: Value, weekly: Value, until: Value| json!({"claude":{"session":session,"weekly":weekly,"until":until}});
+        for (section, now, expected, issues) in [
+            (row(json!(0), json!(80), json!("1970-01-01T00:00:02Z")), 1999, Some(OwnLimit { until: 2000, ..of(100.0, 80.0) }), vec![("session".into(), "0".into())]),
+            (row(json!("90"), json!(80), json!("1970-01-01T00:00:02Z")), 1999, Some(OwnLimit { until: 2000, ..of(100.0, 80.0) }), vec![("session".into(), "\"90\"".into())]),
+            (row(json!(90), json!(101), json!("1970-01-01T00:00:02Z")), 1999, Some(OwnLimit { until: 2000, ..of(90.0, 100.0) }), vec![("weekly".into(), "101".into())]),
+            (row(json!(0), json!(80), json!("1970-01-01T00:00:01Z")), 1999, None, vec![]),
+            (row(json!(90), json!(80), Value::Null), 1999, None, vec![("until".into(), "null".into())]),
+        ] {
+            let (limit, invalid) = parse_setting(&section, now);
+            assert_eq!(limit, expected, "{section}");
+            assert_eq!(invalid, issues, "{section}");
         }
     }
 
