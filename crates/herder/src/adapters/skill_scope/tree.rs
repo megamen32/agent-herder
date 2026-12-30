@@ -1,5 +1,5 @@
 //! Stage a whole skill before publishing it. Never write into a foreign skill directory.
-use super::{Result, sync_folder, unwritable};
+use super::{sync_folder, unwritable, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -14,6 +14,10 @@ pub struct Copy {
     from: PathBuf,
     to: PathBuf,
     version: String,
+}
+
+pub(super) struct KeptCopy {
+    pub path: PathBuf,
 }
 
 impl Copy {
@@ -60,22 +64,31 @@ impl Copy {
         if fingerprint(&staged)?.as_ref() != Some(&self.version) {
             return Err("skill_source_changed_meanwhile");
         }
-        if fs::symlink_metadata(&self.to).is_ok() {
-            return Err("project_skill_has_other_content");
-        }
-        fs::rename(&staged, &self.to).map_err(unwritable)?;
+        rename_noreplace(&staged, &self.to).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                "project_skill_has_other_content"
+            } else {
+                unwritable(error)
+            }
+        })?;
         sync_folder(parent)
     }
 
-    pub fn retire(&self) -> Result<Option<&'static str>> {
+    pub(super) fn retire(&self) -> Result<Option<KeptCopy>> {
         match fingerprint(&self.to) {
             Ok(None) => return Ok(None),
             Ok(Some(version)) if version == self.version => {}
-            _ => return Ok(Some("project_skill_edited_copy_kept")),
+            _ => {
+                return Ok(Some(KeptCopy {
+                    path: self.to.clone(),
+                }))
+            }
         }
         let parent = self.to.parent().ok_or("skill_scope_invalid_path")?;
         if fs::canonicalize(parent).map_err(unwritable)? != parent {
-            return Ok(Some("project_skill_edited_copy_kept"));
+            return Ok(Some(KeptCopy {
+                path: self.to.clone(),
+            }));
         }
         let stage = tempfile::Builder::new()
             .prefix(".herder-skill-retired-")
@@ -85,12 +98,46 @@ impl Copy {
         fs::rename(&self.to, &retired).map_err(unwritable)?;
         if fingerprint(&retired).ok().flatten().as_ref() != Some(&self.version) {
             // A concurrent edit won. Keep it even if its original name is now taken.
-            let kept = stage.keep();
-            let _ = fs::rename(kept.join("skill"), &self.to);
-            return Ok(Some("project_skill_edited_copy_kept"));
+            let path = if rename_noreplace(&retired, &self.to).is_ok() {
+                self.to.clone()
+            } else {
+                stage.keep().join("skill")
+            };
+            sync_folder(parent)?;
+            return Ok(Some(KeptCopy { path }));
         }
         sync_folder(parent)?;
         Ok(None)
+    }
+}
+
+// A racing writer may have created even an empty folder; do not replace it.
+fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    #[cfg(target_os = "linux")]
+    let status = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let status = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    return Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "atomic no-replace unavailable",
+    ));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 

@@ -70,31 +70,33 @@ impl Settings {
             })
             .transpose()?;
         let off = change.change == ExtensionAction::Disable;
-        self.store().switch(
-            &change.name,
-            project.as_deref(),
-            off,
-            |_| {
-                let mut rules = BTreeMap::from([(self.global(), Rule::DenyName)]);
-                if let Some(project) = &project {
-                    let config = config_file(project, true);
-                    if rules.contains_key(&config)
-                        || (config.is_file()
-                            && fs::canonicalize(&config).ok()
-                                == fs::canonicalize(self.global()).ok())
-                    {
-                        return Err("project_config_overlaps_global_config");
+        self.store()
+            .switch(
+                &change.name,
+                project.as_deref(),
+                off,
+                || {
+                    let mut rules = BTreeMap::from([(self.global(), Rule::DenyName)]);
+                    if let Some(project) = &project {
+                        let config = config_file(project, true);
+                        if rules.contains_key(&config)
+                            || (config.is_file()
+                                && fs::canonicalize(&config).ok()
+                                    == fs::canonicalize(self.global()).ok())
+                        {
+                            return Err("project_config_overlaps_global_config");
+                        }
+                        rules.insert(config, Rule::Allow);
                     }
-                    rules.insert(config, Rule::Allow);
-                }
-                Ok(Policy {
-                    project: project.clone(),
-                    rules,
-                    copy: None,
-                })
-            },
-            render,
-        )
+                    Ok(Policy {
+                        project: project.clone(),
+                        rules,
+                        copy: None,
+                    })
+                },
+                extension_edit::SKILL_EDITOR,
+            )
+            .map(Some)
     }
 
     /// Global compatibility directories may not yet appear in the server's skill catalog.
@@ -170,20 +172,6 @@ fn config_file(folder: &Path, project: bool) -> PathBuf {
         .unwrap_or_else(|| folder.join("opencode.jsonc"))
 }
 
-fn render(text: &str, name: &str, rule: &Rule) -> Result<String> {
-    let allow = match rule {
-        Rule::DenyName => false,
-        Rule::Allow => true,
-        Rule::DenyPaths { .. } => return Err("action_unsupported"),
-    };
-    extension_edit::override_skill_permission(
-        if text.is_empty() { "{}\n" } else { text },
-        name,
-        allow,
-    )
-    .map_err(|_| "skill_permission_unoverridable")
-}
-
 pub(super) async fn switch(
     peer: &OpenCodeConnection,
     change: &ExtensionChange,
@@ -220,11 +208,23 @@ mod tests {
     #[test]
     fn override_wins_over_earlier_rules() {
         let legacy = r#"{"permission":{"skill":{"note":"deny","*":"deny"}}}"#;
-        let after = render(legacy, "note", &Rule::Allow).unwrap();
+        let after = (extension_edit::SKILL_EDITOR.render)(
+            legacy,
+            "note",
+            &Rule::Allow,
+            crate::adapters::skill_scope::Patch::Apply,
+        )
+        .unwrap();
         assert!(!extension_edit::skill_denied(&after, "note").unwrap());
         assert!(extension_edit::skill_denied(&after, "other").unwrap());
         let latest = r#"{"permissions":[{"action":"skill","resource":"*","effect":"deny"}]}"#;
-        let after = render(latest, "note", &Rule::Allow).unwrap();
+        let after = (extension_edit::SKILL_EDITOR.render)(
+            latest,
+            "note",
+            &Rule::Allow,
+            crate::adapters::skill_scope::Patch::Apply,
+        )
+        .unwrap();
         assert!(!extension_edit::skill_denied(&after, "note").unwrap());
         assert!(extension_edit::skill_denied(&after, "other").unwrap());
     }
@@ -253,10 +253,11 @@ mod tests {
             force: false,
         };
         assert!(settings.switch(&change).unwrap().unwrap().changed);
-        assert!(
-            extension_edit::skill_denied(&fs::read_to_string(settings.global()).unwrap(), "note")
-                .unwrap()
-        );
+        assert!(extension_edit::skill_denied(
+            &fs::read_to_string(settings.global()).unwrap(),
+            "note"
+        )
+        .unwrap());
         assert!(
             !extension_edit::skill_denied(&fs::read_to_string(&path).unwrap(), "note").unwrap()
         );
@@ -265,7 +266,72 @@ mod tests {
         change.change = ExtensionAction::Enable;
         change.project = None;
         assert!(settings.switch(&change).unwrap().unwrap().changed);
-        assert_eq!(fs::read_to_string(path).unwrap(), before);
-        assert!(!settings.global().exists());
+        let local = fs::read_to_string(path).unwrap();
+        let global = fs::read_to_string(settings.global()).unwrap();
+        assert!(local.contains("// project details"));
+        assert!(!local.contains("\"note\""));
+        assert!(!global.contains("\"note\""));
+    }
+
+    #[test]
+    fn switches_survive_live_config_edits_and_a_manual_name_deny() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let settings = Settings {
+            home: tmp.path().to_owned(),
+            folder: tmp.path().to_owned(),
+        };
+        let global = settings.global();
+        fs::write(&global, r#"{"permission":{"skill":{"note":"deny"}}}"#).unwrap();
+        let mut change = ExtensionChange {
+            change: ExtensionAction::ProjectOnly,
+            kind: ExtensionKind::Skill,
+            name: "note".into(),
+            project: Some(project.to_string_lossy().into_owned()),
+            server: None,
+            content: None,
+            force: false,
+        };
+        assert!(settings.switch(&change).unwrap().unwrap().changed);
+        let local = project.join("opencode.jsonc");
+        let text = fs::read_to_string(&local).unwrap();
+        assert!(!extension_edit::skill_denied(&text, "note").unwrap());
+        // Remove the project allow by hand and add settings in both files.
+        let outside = "{// unrelated global edit\n\"theme\": \"external\", \"permission\":{\"skill\":{\"note\":\"deny\"}}\n}";
+        let inside = "{// unrelated project edit\n\"model\": \"external/model\"\n}";
+        fs::write(&global, outside).unwrap();
+        fs::write(&local, inside).unwrap();
+
+        let mut other = change.clone();
+        other.name = "other".into();
+        other.change = ExtensionAction::Disable;
+        other.project = None;
+        assert!(settings.switch(&other).unwrap().unwrap().changed);
+        change.change = ExtensionAction::Enable;
+        change.project = None;
+        assert!(settings.switch(&change).unwrap().unwrap().changed);
+        assert!(!settings.switch(&change).unwrap().unwrap().changed);
+
+        assert_eq!(fs::read_to_string(&local).unwrap(), inside);
+        let text = fs::read_to_string(&global).unwrap();
+        assert!(text.contains("// unrelated global edit\n\"theme\": \"external\""));
+        assert!(!extension_edit::skill_denied(&text, "note").unwrap());
+        assert!(extension_edit::skill_denied(&text, "other").unwrap());
+
+        let manually_off = (extension_edit::SKILL_EDITOR.render)(
+            &text,
+            "manual",
+            &Rule::DenyName,
+            crate::adapters::skill_scope::Patch::Apply,
+        )
+        .unwrap();
+        fs::write(&global, manually_off).unwrap();
+        change.name = "manual".into();
+        assert!(settings.switch(&change).unwrap().unwrap().changed);
+        assert!(!settings.switch(&change).unwrap().unwrap().changed);
+        assert!(
+            !extension_edit::skill_denied(&fs::read_to_string(global).unwrap(), "manual").unwrap()
+        );
     }
 }

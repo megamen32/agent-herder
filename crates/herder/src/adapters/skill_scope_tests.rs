@@ -1,9 +1,32 @@
 use super::*;
+use std::fs;
 
 const BASE: &str = "settings unmodified\n";
 
-fn render(text: &str, name: &str, rule: &Rule) -> Result<String> {
-    Ok(format!("{text}{name} {rule:?}\n"))
+const EDITOR: Editor = Editor { capture, render };
+
+fn capture(text: &str, name: &str, _: &Rule) -> Result<Entries> {
+    Ok(serde_json::json!(text
+        .lines()
+        .filter(|line| line.starts_with(&format!("{name} ")))
+        .collect::<Vec<_>>()))
+}
+
+fn render(text: &str, name: &str, rule: &Rule, patch: Patch<'_>) -> Result<String> {
+    let own = format!("{name} ");
+    let mut lines: Vec<_> = text
+        .lines()
+        .filter(|line| !line.starts_with(&own))
+        .map(str::to_owned)
+        .collect();
+    match patch {
+        Patch::Apply => lines.push(format!("{name} {rule:?}")),
+        Patch::Restore(former) => {
+            lines.extend(serde_json::from_value::<Vec<String>>(former.clone()).unwrap())
+        }
+        Patch::Enable => return Ok(text.to_owned()),
+    }
+    Ok(lines.into_iter().map(|line| format!("{line}\n")).collect())
 }
 
 struct Fixture {
@@ -58,15 +81,13 @@ impl Fixture {
     }
 
     fn only(&self, copy: bool) -> Result<ExtensionReceipt> {
-        self.store
-            .switch(
-                "note",
-                Some(&self.project),
-                false,
-                |_| self.policy(copy),
-                render,
-            )
-            .map(Option::unwrap)
+        self.store.switch(
+            "note",
+            Some(&self.project),
+            false,
+            || self.policy(copy),
+            EDITOR,
+        )
     }
 
     fn restore(&self) -> ExtensionReceipt {
@@ -75,18 +96,10 @@ impl Fixture {
                 "note",
                 None,
                 false,
-                |_| panic!("restore does not build"),
-                render,
+                || panic!("restore does not build"),
+                EDITOR,
             )
             .unwrap()
-            .unwrap()
-    }
-
-    fn originals(&self) {
-        assert_eq!(fs::read_to_string(&self.global).unwrap(), BASE);
-        assert!(!self.local.exists());
-        assert!(!self.target.exists());
-        assert_eq!(fs::read(self.source.join("asset")).unwrap(), [0, 123, 255]);
     }
 
     fn managed(&self, copy: bool) {
@@ -104,43 +117,47 @@ impl Fixture {
 }
 
 #[test]
-fn plan_replays_active_rules_and_never_adopts_external_config_edits() {
-    let a = PathBuf::from("/home/settings");
-    let make = |rule| Policy {
-        project: None,
-        rules: BTreeMap::from([(a.clone(), rule)]),
+fn plans_restore_only_the_former_entry_into_the_latest_text() {
+    let path = PathBuf::from("/home/settings");
+    let policy = Policy {
+        project: Some(PathBuf::from("/project")),
+        rules: BTreeMap::from([(path.clone(), Rule::DenyName)]),
         copy: None,
     };
-    let mut current = BTreeMap::from([(a.clone(), Some(BASE.to_owned()))]);
-    let first = plan(
-        &Active::default(),
+    let original = format!("{BASE}a former\n");
+    let installed = plan(
+        &path,
         "a",
-        Some(make(Rule::DenyName)),
-        &current,
-        render,
+        None,
+        Some(policy),
+        &BTreeMap::from([(path.clone(), Some(original.clone()))]),
+        EDITOR,
     )
     .unwrap();
-    assert_eq!(first.edits[0].before.as_deref(), Some(BASE));
-    current.insert(a.clone(), first.edits[0].after.clone());
-    let second = plan(
-        &first.next,
-        "b",
-        Some(make(Rule::DenyName)),
-        &current,
-        render,
+    assert_eq!(
+        installed.edits[0].render(&original, "a", EDITOR).unwrap(),
+        format!("{BASE}a DenyName\n"),
+    );
+    let live = "a DenyName\nb DenyName\nexternal setting\n";
+    let undo = plan(
+        &path,
+        "a",
+        installed.next.as_ref(),
+        None,
+        &BTreeMap::from([(path.clone(), Some(live.to_owned()))]),
+        EDITOR,
     )
     .unwrap();
-    current.insert(a.clone(), second.edits[0].after.clone());
-    let remove = plan(&second.next, "a", None, &current, render).unwrap();
+    // Pending replay does not require the last output to still be present.
+    let live = "b DenyName\nexternal setting\nnewer edit\n";
     assert_eq!(
-        remove.edits[0].after.as_deref(),
-        Some("settings unmodified\nb DenyName\n")
+        undo.edits[0].render(live, "a", EDITOR).unwrap(),
+        format!("{live}a former\n"),
     );
-    current.insert(a.clone(), Some("foreign edit".into()));
-    assert_eq!(
-        plan(&second.next, "a", None, &current, render),
-        Err("skill_scope_config_changed_meanwhile")
-    );
+    let saved = serde_json::to_string(&installed).unwrap();
+    assert!(saved.contains("a former"));
+    assert!(!saved.contains("settings unmodified"));
+    assert!(!saved.contains("newer edit"));
 }
 
 #[test]
@@ -150,23 +167,22 @@ fn both_paths_recover_after_every_atomic_install_or_undo_step() {
     for copy in [false, true] {
         for prefix in 0..=2 + (copy as usize) {
             let f = Fixture::new();
-            let active = Active::default();
             let files = [(&f.global, Some(BASE.to_owned())), (&f.local, None)]
                 .into_iter()
                 .map(|(p, text)| (p.clone(), text))
                 .collect();
             let pending = plan(
-                &active,
+                &f.global,
                 "note",
+                None,
                 Some(f.policy(copy).unwrap()),
                 &files,
-                render,
+                EDITOR,
             )
             .unwrap();
-            drop(f.store.lock().unwrap());
             f.store
                 .save(&Journal {
-                    active,
+                    active: BTreeMap::new(),
                     pending: Some(pending.clone()),
                 })
                 .unwrap();
@@ -180,19 +196,19 @@ fn both_paths_recover_after_every_atomic_install_or_undo_step() {
                 .iter()
                 .take(prefix.saturating_sub(copy as usize))
             {
-                apply_edit(edit).unwrap();
+                files::apply(edit, "note", EDITOR).unwrap();
             }
             assert!(f.only(copy).unwrap().changed);
             f.managed(copy);
             assert!(!f.only(copy).unwrap().changed);
+
             let journal = f.store.read().unwrap();
-            let files = journal
-                .active
-                .configs
-                .keys()
-                .map(|p| (p.clone(), read(p).unwrap()))
+            let old = journal.active.get("note");
+            let files = Edit::paths(&f.global, old, None)
+                .into_iter()
+                .map(|p| (p.clone(), read(&p).unwrap()))
                 .collect();
-            let undo = plan(&journal.active, "note", None, &files, render).unwrap();
+            let undo = plan(&f.global, "note", old, None, &files, EDITOR).unwrap();
             f.store
                 .save(&Journal {
                     active: journal.active,
@@ -200,15 +216,28 @@ fn both_paths_recover_after_every_atomic_install_or_undo_step() {
                 })
                 .unwrap();
             for edit in undo.edits.iter().take(prefix) {
-                apply_edit(edit).unwrap();
+                files::apply(edit, "note", EDITOR).unwrap();
             }
             if let Some(retire) = &undo.retire
                 && prefix > undo.edits.len()
             {
                 retire.retire().unwrap();
             }
+            // Let a harness write another setting while the journal is pending.
+            use std::io::Write;
+            writeln!(
+                fs::OpenOptions::new().append(true).open(&f.global).unwrap(),
+                "external setting"
+            )
+            .unwrap();
             assert!(f.restore().changed);
-            f.originals();
+            assert_eq!(
+                fs::read_to_string(&f.global).unwrap(),
+                format!("{BASE}external setting\n")
+            );
+            assert_eq!(fs::read_to_string(&f.local).unwrap(), "");
+            assert!(!f.target.exists());
+            assert_eq!(fs::read(f.source.join("asset")).unwrap(), [0, 123, 255]);
             assert!(!f.restore().changed);
         }
     }
@@ -225,9 +254,14 @@ fn foreign_content_is_neither_written_nor_removed() {
     fs::remove_dir_all(&f.target).unwrap();
     assert!(f.only(true).unwrap().changed);
     fs::write(f.target.join("SKILL.md"), b"edited").unwrap();
+    let restored = f.restore();
     assert_eq!(
-        f.restore().error.as_deref(),
+        restored.error.as_deref(),
         Some("project_skill_edited_copy_kept")
+    );
+    assert_eq!(
+        restored.source.as_deref().map(Path::new),
+        Some(f.target.as_path())
     );
     assert_eq!(fs::read(f.target.join("SKILL.md")).unwrap(), b"edited");
     assert_eq!(fs::read_to_string(&f.global).unwrap(), BASE);
