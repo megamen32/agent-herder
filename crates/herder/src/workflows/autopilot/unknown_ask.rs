@@ -210,9 +210,10 @@ pub fn read_chat(
                     && page["ended_message_ids"]
                         .as_array()
                         .is_some_and(|ids| ids.iter().any(|id| id == &message.id));
+                // A native completed stop can be empty. An indexed browser
+                // row without text may simply be missing its visible body.
                 (message.role == super::Role::Assistant
-                    && !text.is_empty()
-                    && (finished || indexed))
+                    && (finished || (indexed && !text.is_empty())))
                     .then(|| Reading::Answer(text.to_owned()))
             })
             .last()
@@ -355,6 +356,20 @@ mod tests {
                 "idle",
                 2,
                 Reading::Answer("verdict".into()),
+            ),
+            (
+                "finished with empty text",
+                json!({"messages":[user,{"role":"assistant","created":4.0,"text":"","completed":4.0,"phase":"stop"}]}),
+                "idle",
+                2,
+                Reading::Answer(String::new()),
+            ),
+            (
+                "indexed browser row with missing text",
+                json!({"messages":[user,{"role":"assistant","id":"a","created":4.0}],"ended_message_ids":["a"]}),
+                "idle",
+                2,
+                Reading::Look(Look::Present),
             ),
             (
                 "partial",
