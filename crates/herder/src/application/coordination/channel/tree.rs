@@ -185,12 +185,17 @@ fn ms(at: &Option<String>) -> Option<i64> {
 /// Whether an open item right under a branch is stuck, and whether it is a
 /// branch that needs a decision of its own.
 fn stuck_or_deciding(channel: &Channel, child: &Task, now_ms: i64) -> (bool, bool) {
+    // A blocked item already has a reviewer (or a question on the
+    // board). Do not start a parallel planner for the same blockage.
+    if child.goal.state == GoalState::Blocked {
+        return (false, false);
+    }
     if branch(channel, child) {
         let need = need(channel, child, now_ms);
         return (need == Need::Owner, matches!(need, Need::Decide { .. }));
     }
     // The same as `leaf(..)` without reading the others.
-    let waits = child.needs_owner || super::remind::come(child, now_ms) || child.goal.state == GoalState::Blocked;
+    let waits = child.needs_owner || super::remind::come(child, now_ms);
     let look = child.goal.state == GoalState::Open && look_at(child).is_some_and(|at| at <= now_ms);
     (waits, look && !waits)
 }
@@ -241,7 +246,8 @@ pub fn need(channel: &Channel, task: &Task, now_ms: i64) -> Need {
     } else {
         None
     };
-    let quiet = own.max(last_below).is_some_and(|at| now_ms - at >= QUIET_MS);
+    let quiet = !open.iter().any(|child| child.goal.state == GoalState::Blocked)
+        && own.max(last_below).is_some_and(|at| now_ms - at >= QUIET_MS);
     match reason {
         Some(reason) if !decided => Need::Decide { reason },
         _ if quiet && !deciding => Need::Decide { reason: QUIET },
