@@ -1,7 +1,7 @@
 //! Whether a memory record still holds, from the present text of its files. Pure: nothing is stored, the
 //! doubt is worked out on every read, so edits made past herder are seen as well.
 
-use super::channel::Bound;
+use super::memory_record::Bound;
 use serde_json::{Value, json};
 
 /// Lines without indentation and blank lines: moving a block or reindenting it is not a change.
