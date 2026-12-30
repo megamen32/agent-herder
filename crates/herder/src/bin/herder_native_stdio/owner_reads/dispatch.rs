@@ -114,6 +114,7 @@ pub(in super::super) fn native_search(
     read: impl Fn(&SessionAddress) -> Result<(Vec<u8>, &'static str), ReadError>,
     metadata: impl Fn(&SessionAddress) -> Result<Value, ReadError>,
 ) -> Option<CallToolResult> {
+    use herder::search::deadline;
     if !matches!(request, catalog::Request::Search(_)) {
         return None;
     }
@@ -125,12 +126,14 @@ pub(in super::super) fn native_search(
         &policy.instance,
         workspace,
         &|method, params| {
+            deadline::checkpoint().map_err(|code| ReadError(code.into()))?;
             if method == "listSessions" {
                 let corpus = registered_corpus(identity, policy, &policy.instance)
                     .map_err(|code| ReadError(code.into()))?;
                 let mut rows = Vec::new();
                 let mut unavailable = None;
                 for (session, address) in corpus.sessions {
+                    deadline::checkpoint().map_err(|code| ReadError(code.into()))?;
                     if authorize(identity, policy, &policy.instance, &session)
                         .ok()
                         .as_ref()
@@ -163,6 +166,7 @@ pub(in super::super) fn native_search(
                 instance: policy.instance.clone(),
                 native_session_id: id.into(),
             })?;
+            deadline::checkpoint().map_err(|code| ReadError(code.into()))?;
             Ok(
                 json!({"bytes_base64":STANDARD.encode(bytes),"complete":true,"timestampCoverage":"native",
             "source":{"kind":"native","format":format,"location":id}}),

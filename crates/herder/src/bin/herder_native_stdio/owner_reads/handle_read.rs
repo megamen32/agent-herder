@@ -277,6 +277,8 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             })
         }),
         Request::Search(search) => {
+            use herder::search::deadline;
+            deadline::checkpoint()?;
             let (query, project_ref, cursor, rag) = match search {
                 Search::Search {
                     query,
@@ -303,7 +305,9 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 return Err("search_index_unavailable");
             }
             let observed = if project_ref.is_some() || rag.is_none() {
-                observe(&corpus, native)?
+                let rows = observe(&corpus, native);
+                deadline::checkpoint()?;
+                rows?
             } else {
                 BTreeMap::new()
             };
@@ -331,6 +335,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             let readable = search_refresh_count(harness.search_refresh, allowed_rows.len());
             let turn = RefreshTurn::new(&policy.db, &instance.instance_id, readable);
             for (session, address) in turn.map(|n| allowed_rows[n]) {
+                deadline::checkpoint()?;
                 // Recheck before each exact read, even though enumeration already
                 // authorized this immutable binding. No discovery ID is granted.
                 let outcome = (|| {
@@ -341,6 +346,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                     let revision = observation_revision(identity, policy, session)?;
                     let raw = native("getRawTranscript", json!({"id":address.native_session_id}))
                         .map_err(|_| "source_unavailable")?;
+                    deadline::checkpoint()?;
                     ingest(identity, policy, instance, session, &raw, Some(&revision))
                 })();
                 match outcome {
@@ -351,6 +357,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                     Err(code) => failures.push(json!({"session_ref":session.0,"code":code})),
                 }
             }
+            deadline::checkpoint()?;
             let stage_start = std::time::Instant::now();
             let stages = rag
                 .map(|input| {
@@ -381,6 +388,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
             let mut allowed = Vec::new();
             let grants = policy.list_grants(&db, identity, instance)?;
             for (session, address) in &allowed_rows {
+                deadline::checkpoint()?;
                 let has_grant = grants(session)?.is_some();
                 let exact = if has_grant {
                     db.prepare_cached(
@@ -421,7 +429,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 .unwrap(),
             )
             .or_else(|error| {
-                if !search_failure_policy(rag.is_some(), &error).retry_literal {
+                if deadline::expired() || !search_failure_policy(rag.is_some(), &error).retry_literal {
                     return Err(error);
                 }
                 let literal = search_index_query(query, true);
@@ -459,6 +467,7 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 }
                 let mut revisions = Vec::new();
                 for address in &allowed {
+                    deadline::checkpoint()?;
                     let key = serde_json::to_string(address).map_err(|_| "scope_unavailable")?;
                     let revision: Option<(String, bool)> = db.query_row(
                         "SELECT snapshot_id, content_truncated FROM session_search_state WHERE session_ref=?1",

@@ -115,6 +115,7 @@ async fn codex_session_search_deadline_releases_owner_and_node_slots() {
     struct CodexSearch {
         control: CodexControl,
         target: SessionAddress,
+        read_exits: Arc<AtomicUsize>,
     }
 
     impl ApplicationPort for CodexSearch {
@@ -127,6 +128,7 @@ async fn codex_session_search_deadline_releases_owner_and_node_slots() {
                 assert!(matches!(request, catalog::Request::Search(catalog::Search::Search { .. })));
                 let result = self.control.read_snapshot_thread(&self.target);
                 assert!(result.is_err(), "the fake Codex server never answers thread/read");
+                self.read_exits.fetch_add(1, Ordering::SeqCst);
                 Some(CallToolResult::structured(json!({"native_read_exited":true})))
             })
         }
@@ -161,9 +163,11 @@ for line in sys.stdin:
         Duration::from_secs(5),
     )
     .unwrap();
+    let read_exits = Arc::new(AtomicUsize::new(0));
     let app: Arc<dyn ApplicationPort> = Arc::new(CodexSearch {
         control,
         target: SessionAddress { instance, native_session_id: "thread-1".into() },
+        read_exits: read_exits.clone(),
     });
     let mut server = NativeServer::with_application(Caller::Unknown, app.clone());
     server.set_owner_request_limit(1);
@@ -182,6 +186,7 @@ for line in sys.stdin:
     })
     .await
     .expect("search_sessions kept admission slots after its deadline");
+    assert_eq!(read_exits.load(Ordering::SeqCst), 1, "admission ended before the native read");
 }
 
 #[tokio::test]

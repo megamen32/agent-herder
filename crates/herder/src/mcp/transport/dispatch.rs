@@ -181,6 +181,11 @@ impl NativeServer {
                 method: method.unwrap_or_else(|| internal_operation(&request.request)).to_owned(),
             },
         };
+        let read_deadline = started + read_timeout;
+        let session_search = matches!(
+            &request.request,
+            catalog::Request::Search(catalog::Search::Search { .. })
+        );
         let fresh_create = matches!(
             &request.request,
             catalog::Request::Create(catalog::Create::Create { .. })
@@ -294,9 +299,15 @@ impl NativeServer {
         let mut task = tokio::task::spawn_blocking(move || {
             // Keep admission until the actual work ends, even if its caller
             // times out: an adapter may be joining its own blocking worker.
-            let call =
-                ACTIVE_REQUEST.scope(active.clone(), application.call(&identity, request.request));
-            let result = if fresh_create {
+            let call = ACTIVE_REQUEST.scope(active.clone(), async {
+                application.call(&identity, request.request).await
+            });
+            let result = if session_search {
+                use crate::search::deadline;
+                runtime.block_on(deadline::SESSION_SEARCH.scope(read_deadline.into_std(), async {
+                    if deadline::expired() { None } else { call.await }
+                }))
+            } else if fresh_create {
                 let deadline = started + Duration::from_secs(35);
                 runtime.block_on(QUEUED_CREATE.scope((admission, Some(deadline)), call))
             } else {
@@ -313,12 +324,15 @@ impl NativeServer {
             result
         });
         let result = if read {
-            match tokio::time::timeout_at(started + read_timeout, task).await {
-                Ok(result) => result,
-                Err(_) => {
+            match tokio::time::timeout_at(read_deadline, &mut task).await {
+                Ok(result) if !session_search || tokio::time::Instant::now() < read_deadline => result,
+                _ => {
+                    if session_search {
+                        task.abort(); // Queued workers need not start after the deadline.
+                    }
                     *isolation.retry_after.lock().unwrap() =
                         Some(std::time::Instant::now() + isolation.read_timeout);
-                    return Some(failure("owner_read_timeout", isolation.read_timeout));
+                    return Some(failure(crate::search::deadline::TIMEOUT, isolation.read_timeout));
                 }
             }
         } else {
