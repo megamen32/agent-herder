@@ -202,7 +202,7 @@ fn execute(
     let cwd = row["info"]["cwd"].as_str().unwrap();
     let spec = row["info"]["model"].as_str().unwrap();
     let previous = row["nativeId"].as_str();
-    let text = prompt(row);
+    let text = prompt(row, false);
     // Non-JSON prompt files are templates with role and resource delimiters.
     let prompt = tempfile::Builder::new().suffix(".json").tempfile_in(dir)?;
     serde_json::to_writer(

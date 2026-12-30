@@ -20,8 +20,11 @@ pub struct Coverage {
     /// Sessions (or whole owner profiles) refused, by reason.
     pub refused: usize,
     pub refused_profiles: usize,
+    /// Owner profiles with additional, unexamined registry candidates.
+    /// Their session count is unknown, not a refused or indexed count.
+    pub truncated_profiles: usize,
     pub refused_reasons: BTreeMap<String, usize>,
-    /// The sweep has looked at every owner profile.
+    /// The sweep has finished processing the bounded observations.
     pub complete: bool,
 }
 
@@ -64,6 +67,9 @@ impl Coverage {
         self.refused_profiles += 1;
         add(&mut self.refused_reasons, &format!("owner profile: {reason}"));
     }
+    pub(super) fn observe_registry_limit(&mut self, truncated: bool) {
+        self.truncated_profiles += usize::from(truncated);
+    }
     pub(super) fn current(&mut self, partial: bool) {
         self.seen += 1;
         self.indexed += 1;
@@ -74,6 +80,13 @@ impl Coverage {
         self.waiting += 1;
         self.partial += usize::from(partial);
         add(&mut self.waiting_reasons, QUEUED);
+    }
+    /// A discovered source deferred before it is queued. It is not current.
+    pub(super) fn defer(&mut self, partial: bool, reason: &str) {
+        self.seen += 1;
+        self.waiting += 1;
+        self.partial += usize::from(partial);
+        add(&mut self.waiting_reasons, reason);
     }
     /// Moves one queued source to where its attempt left it.
     pub(super) fn settle(&mut self, outcome: Outcome) {
@@ -109,6 +122,46 @@ mod tests {
             ("no text in the word index yet".into(), 2),
             ("owner profile: RAG scope not private".into(), 1),
         ]));
+    }
+    #[test]
+    fn deferred_quiet_candidate_is_waiting_not_indexed_and_not_queued() {
+        let mut coverage = Coverage::default();
+        coverage.defer(true, "RAG source quiet period");
+        coverage.settle(Outcome::Indexed); // no queued source
+        assert_eq!((coverage.seen, coverage.indexed, coverage.partial, coverage.waiting), (1, 0, 1, 1));
+        assert_eq!(coverage.waiting_reasons, BTreeMap::from([("RAG source quiet period".into(), 1)]));
+    }
+    #[test]
+    fn finishing_a_bounded_sweep_does_not_count_unknown_sessions_as_indexed() {
+        let mut coverage = Coverage::default();
+        coverage.observe_registry_limit(true);
+        coverage.observe_registry_limit(false);
+        coverage.current(false);
+        coverage.complete = true;
+        assert_eq!((coverage.seen, coverage.indexed, coverage.refused), (1, 1, 0));
+        assert_eq!(coverage.truncated_profiles, 1);
+        assert!(coverage.complete); // work done, not proof of full corpus coverage
+        assert_eq!(serde_json::to_value(&coverage).unwrap()["truncated_profiles"], 1);
+    }
+    #[test]
+    fn truncated_profiles_and_deferred_revisions_remain_independent() {
+        let mut coverage = Coverage::default();
+        coverage.observe_registry_limit(true);
+        coverage.observe_registry_limit(false);
+        coverage.current(false);
+        coverage.defer(true, "RAG source quiet period");
+        coverage.due(false);
+        coverage.settle(Outcome::Indexed);
+        coverage.complete = true;
+        assert_eq!((coverage.seen, coverage.indexed, coverage.waiting, coverage.refused), (3, 2, 1, 0));
+        assert_eq!(coverage.truncated_profiles, 1);
+        assert_eq!(coverage.partial, 1);
+        assert_eq!(coverage.waiting_reasons, BTreeMap::from([("RAG source quiet period".into(), 1)]));
+        let serialized = serde_json::to_value(&coverage).unwrap();
+        assert_eq!(serialized["waiting"], 1);
+        assert_eq!(serialized["indexed"], 2);
+        assert_eq!(serialized["truncated_profiles"], 1);
+        assert_eq!(serialized["waiting_reasons"]["RAG source quiet period"], 1);
     }
     #[test]
     fn a_changed_revision_stays_waiting_after_an_old_batch_finishes() {

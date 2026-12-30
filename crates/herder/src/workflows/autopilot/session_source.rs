@@ -150,7 +150,7 @@ pub fn translate(session_ref: &str, page: &Value, status: &Value) -> Translation
             && message["phase"] == "stop";
         timed.push((
             created,
-            NormalizedMessage {
+            NormalizedMessage { question: None,
                 id,
                 role,
                 text: message["text"].as_str().unwrap_or_default().to_owned(),

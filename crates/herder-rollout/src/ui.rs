@@ -47,8 +47,7 @@ pub fn publish(place: &Place, sha: &str, files: &Path) -> Res<()> {
 fn install(files: &Path, ui: &Path, sha: &str) -> Res<()> {
     let built = listed(&files.join("assets"))?;
     let names: Vec<String> = built.iter().filter_map(|file| file.file_name()).map(|n| n.to_string_lossy().into()).collect();
-    let page = files.join("index.html");
-    let lost = lost(&edge::read(&page)?, &names).join(", ");
+    let lost = lost(&edge::read(&files.join("index.html"))?, &names).join(", ");
     if !lost.is_empty() {
         return Err(format!("the page needs {lost}, which CI did not build"));
     }
@@ -56,7 +55,9 @@ fn install(files: &Path, ui: &Path, sha: &str) -> Res<()> {
     let _ = fs::remove_dir_all(&part);
     folder(&part.join("assets"))?;
     folder(&part)?;
-    for file in built.into_iter().chain([page]) {
+    // Beside the page lie the other files of the root: the manifest and the service worker of the installable app.
+    let root = listed(files)?.into_iter().filter(|file| file.is_file());
+    for file in built.into_iter().chain(root) {
         let to = part.join(edge::at(&file, file.strip_prefix(files).map_err(std::io::Error::other))?);
         edge::at(&file, fs::copy(&file, &to))?;
         edge::at(&to, fs::set_permissions(&to, Permissions::from_mode(0o644)))?;
@@ -107,6 +108,22 @@ mod tests {
         assert_eq!(assets(page), ["a-1.js", "b-2.css", "c.png"]);
         assert!(lost(page, &["a-1.js".into(), "b-2.css".into(), "c.png".into()]).is_empty());
         assert_eq!(lost(page, &["b-2.css".into()]), ["a-1.js", "c.png"]);
+    }
+
+    /// The installable web app: the manifest and the service worker lie beside the page, not under `assets`.
+    #[test]
+    fn a_release_holds_the_files_beside_the_page() {
+        let root = tempfile::tempdir().unwrap();
+        let (files, ui) = (root.path().join("files"), root.path().join("ui"));
+        fs::create_dir_all(files.join("assets")).unwrap();
+        fs::create_dir_all(&ui).unwrap();
+        for name in ["index.html", "questions-sw.js", "manifest.webmanifest", "assets/a-1.js"] {
+            fs::write(files.join(name), "x").unwrap();
+        }
+        install(&files, &ui, "abc").unwrap();
+        for name in ["index.html", "questions-sw.js", "manifest.webmanifest", "assets/a-1.js"] {
+            assert!(ui.join("abc").join(name).is_file(), "{name} is missing");
+        }
     }
 
     #[test]

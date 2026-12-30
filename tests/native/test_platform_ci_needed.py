@@ -48,6 +48,12 @@ class PlatformCI(unittest.TestCase):
             with self.subTest(event=event,ref=ref):
                 self.assertEqual(m.decide(event,ref,payload),(True,True,True))
 
+    def test_a_batch_asks_for_a_mac_only_by_its_files(self):
+        label=[{'name':'full-ci'}]
+        for pr,wanted in [({'labels':label},True),({'labels':label,'head':{'ref':'x'}},True),({'labels':[]},False),
+                          ({'labels':label,'head':{'ref':'merge-batch/1'}},False)]:
+            self.assertEqual(m.forced(pr),wanted)
+
     def test_architecture_policy(self):
         self.assertEqual(m.targets_for('push','refs/heads/main',{}),[m.ARM])
         self.assertEqual(m.targets_for('push','refs/heads/main',{},intel=True),[m.ARM,m.X86])
@@ -68,7 +74,7 @@ class PlatformCI(unittest.TestCase):
         self.assertIn("native_herder:",routing)
         self.assertIn("python3 -m unittest discover -s tests/native -p test_macos_release_receipt.py",routing)
         pack=routing.index("python3 scripts/package_macos.py")
-        native=routing.index("cargo test --release --locked --target",pack)
+        native=routing.index('cargo test --profile "$PROFILE" --locked --target',pack)
         upload=routing.index("uses: actions/upload-artifact@v4",native)
         self.assertLess(pack,native)
         verify = routing.index("name: Verify native macOS release tests",pack)
@@ -80,6 +86,8 @@ class PlatformCI(unittest.TestCase):
         self.assertIn('test "$SOURCE_SHA" = "$(git rev-parse "$GITHUB_SHA^{commit}")"',routing[verify:upload])
         self.assertIn('CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-core',routing[verify:upload])
         self.assertIn("if-no-files-found: error",routing[upload:])
+        self.assertIn("inputs.macos_archive && 'release' || 'dev'",routing[verify:upload])
+        self.assertIn("macos_archive: ${{ github.event_name != 'pull_request' ||",mac)
         self.assertNotIn("continue-on-error:",routing)
         self.assertNotIn("gh release",routing)
         # Ordinary Linux caller supplies only os, so pack remains off.
@@ -100,7 +108,7 @@ class PlatformCI(unittest.TestCase):
             git('commit','-qam','ordinary')
             ordinary=git('rev-parse','HEAD')
             self.assertEqual(m.decide('push','refs/heads/main',{'before':base,'after':ordinary},cwd=repo),
-                             (False,False,False))
+                             (True,True,True))
             (repo/'src'/'ordinary.ts').write_text('const n = process.platform === "darwin";\n')
             git('commit','-qam','platform')
             affected=git('rev-parse','HEAD')
@@ -110,12 +118,12 @@ class PlatformCI(unittest.TestCase):
             git('commit','-qam','change in platform file')
             changed=git('rev-parse','HEAD')
             self.assertEqual(m.decide('push','refs/heads/main',{'before':affected,'after':changed},cwd=repo),
-                             (True,False,False))
+                             (True,True,True))
             affected=changed
             (repo/'src'/'ordinary.ts').write_text('const n = 2;\n')
             git('commit','-qam','remove platform code')
             self.assertEqual(m.decide('push','refs/heads/main',{'before':affected,'after':git('rev-parse','HEAD')},cwd=repo),
-                             (True,False,False))
+                             (True,True,True))
 
 
 if __name__=='__main__':

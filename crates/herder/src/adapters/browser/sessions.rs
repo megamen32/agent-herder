@@ -25,6 +25,7 @@ pub(super) use lifecycle::CloseProgress;
 mod messages;
 mod send;
 mod tool_pages;
+mod text_blank;
 mod text_runs;
 #[cfg(test)]
 mod branch_tests;
