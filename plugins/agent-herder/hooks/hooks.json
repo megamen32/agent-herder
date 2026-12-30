@@ -1,13 +1,38 @@
 {
-  "description": "Lets the herder of this machine answer the hooks of a session: at the end of a turn it asks once whether the item in work is finished.",
+  "description": "Пастух (Agent Herder): правила проекта, скрытые ключи, подсказки и другие части хуков.",
   "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/agent-herder-hook.sh\"",
+            "timeout": 10,
+            "statusMessage": "Пастух · Agent Herder"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/agent-herder-hook.sh\"",
+            "timeout": 10,
+            "statusMessage": "Пастух · Agent Herder"
+          }
+        ]
+      }
+    ],
     "PreToolUse": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\"",
-            "timeout": 10
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/agent-herder-hook.sh\"",
+            "timeout": 10,
+            "statusMessage": "Пастух · Agent Herder"
           }
         ]
       }
@@ -17,8 +42,33 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\"",
-            "timeout": 10
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/agent-herder-hook.sh\"",
+            "timeout": 10,
+            "statusMessage": "Пастух · Agent Herder"
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/agent-herder-hook.sh\"",
+            "timeout": 10,
+            "statusMessage": "Пастух · Agent Herder"
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/agent-herder-hook.sh\"",
+            "timeout": 10,
+            "statusMessage": "Пастух · Agent Herder"
           }
         ]
       }
@@ -28,8 +78,21 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/hook.sh\"",
-            "timeout": 10
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/agent-herder-hook.sh\"",
+            "timeout": 10,
+            "statusMessage": "Пастух · Agent Herder"
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/agent-herder-hook.sh\"",
+            "timeout": 3,
+            "statusMessage": "Пастух · Agent Herder"
           }
         ]
       }

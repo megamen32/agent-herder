@@ -1,0 +1,119 @@
+use super::*;
+
+const FIXTURES: &str = include_str!("fixtures.json");
+
+#[test]
+fn adapter_identifies_events_and_keeps_context_on_a_replaced_result() {
+    let fixtures: Value = serde_json::from_str(FIXTURES).unwrap();
+    for (name, profile) in [("codex", Profile::Codex), ("claude", Profile::Claude)] {
+        let cases = fixtures[name].as_array().unwrap();
+        assert_eq!(cases.len(), EVENTS.len());
+        for (input, event) in cases.iter().zip(EVENTS) {
+            assert_eq!(input["hook_event_name"], *event);
+            assert_eq!(profile_for(input, false, false), profile);
+            let mut input = input.clone();
+            let mut joined = Joined::default();
+            let first = json!({"hookSpecificOutput":{
+                "hookEventName":event,"additionalContext":"one"
+            }});
+            let mut second = json!({"hookSpecificOutput":{
+                "hookEventName":event,"additionalContext":"two"
+            }});
+            if *event == "PostToolUse" {
+                second["hookSpecificOutput"]["updatedToolOutput"] = json!("redacted");
+            }
+            joined.apply(&mut input, "One", first);
+            joined.apply(&mut input, "Two", second);
+            let answer = wire(joined, profile, event);
+            assert_eq!(
+                answer["hookSpecificOutput"]["additionalContext"],
+                "one\n\ntwo"
+            );
+            if *event == "PostToolUse" {
+                assert_eq!(input["tool_response"], "redacted");
+                if profile == Profile::Codex {
+                    assert_eq!(answer["decision"], "block");
+                    assert!(answer["reason"].as_str().unwrap().starts_with("redacted"));
+                } else {
+                    assert_eq!(
+                        answer["hookSpecificOutput"]["updatedToolOutput"],
+                        "redacted"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn account_refusal_names_the_part_and_unknown_place_passes() {
+    let models = serde_json::from_value(json!({
+        "accountPlaces":{"gpt/test":["work"]},
+        "projects":{"restricted":{"onlyAccounts":["gpt/other"]}}
+    }))
+    .unwrap();
+    let paths = [PathBuf::from("/home/test/restricted")];
+    let mut input = json!({});
+    let mut joined = Joined::default();
+    let title = &plan::builtins()
+        .into_iter()
+        .find(|p| p.id == "account-rule")
+        .unwrap()
+        .title;
+    joined.apply(&mut input, title, account_answer(&models, &paths, "work"));
+    let answer = wire(joined, Profile::Codex, "UserPromptSubmit");
+    assert_eq!(answer["decision"], "block");
+    assert!(
+        answer["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("Правило аккаунта: Проект «restricted»")
+    );
+    assert_eq!(account_answer(&models, &paths, "unknown"), json!({}));
+}
+
+#[test]
+fn transition_uses_legacy_loop_until_its_exact_old_entry_is_gone() {
+    let part = plan::builtins()
+        .into_iter()
+        .find(|p| p.id == "loop-guard")
+        .unwrap();
+    let home = Path::new("/test");
+    let config = home.join(".codex");
+    let old = json!({"hooks":{"PostToolUse":[{"hooks":[{"type":"command",
+        "command":"python3 /test/opensource/traz/traz/loop_guard.py"}]}]}});
+    assert!(legacy_active(&part, "PostToolUse", &[old], home, &config));
+    assert!(!legacy_active(&part, "PostToolUse", &[], home, &config));
+}
+
+#[tokio::test]
+async fn timed_out_and_disabled_parts_do_not_suppress_the_next_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut parts = settings::catalogue(serde_json::from_value(json!([
+        {"id":"slow","title":"Медленно","description":"Долго ждёт.","events":["SessionStart"],
+         "timeoutMs":40,"command":["/bin/sh","-c","sleep 30"]},
+        {"id":"off","title":"Выключено","description":"Не вызывается.","events":["SessionStart"],
+         "timeoutMs":100,"command":["/bin/sh","-c","echo invalid"]},
+        {"id":"memory-brief","title":"Память","description":"Даёт краткую справку.","events":["SessionStart"],
+         "timeoutMs":800,"command":["/bin/sh","-c","echo '{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"brief\"}}'"]}
+    ])).unwrap()).0;
+    assert!(!settings::set(dir.path(), "unknown", false).unwrap());
+    settings::atomic(&dir.path().join("enabled/off"), b"false").unwrap();
+    settings::configured(dir.path(), &mut parts);
+    let at = Instant::now();
+    let answer = route(
+        json!({"hook_event_name":"SessionStart"}),
+        dir.path(),
+        &parts,
+        Profile::Claude,
+        None,
+        |_, _| false,
+    )
+    .await;
+    assert_eq!(answer["hookSpecificOutput"]["additionalContext"], "brief");
+    assert!(at.elapsed() < Duration::from_secs(3));
+    assert!(!dir.path().join("last/off").exists());
+    let last: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("last/slow")).unwrap()).unwrap();
+    assert_eq!(last["fault"], "part timed out");
+}
