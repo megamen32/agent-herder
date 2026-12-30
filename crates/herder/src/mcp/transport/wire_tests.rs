@@ -123,6 +123,7 @@ async fn timed_out_owner_read_keeps_capacity_and_mutations_keep_their_outcome() 
         waiters: Arc::new(Semaphore::new(DEFAULT_OWNER_REQUEST_LIMIT)),
         create_preflights: Arc::new(Semaphore::new(DEFAULT_OWNER_REQUEST_LIMIT)),
         registry_reads: Arc::new(Semaphore::new(2)),
+        coordination_reads: Arc::new(Semaphore::new(2)),
         workflow_saves: Arc::new(Semaphore::new(1)),
         workflow_controls: Arc::new(Semaphore::new(4)),
         stop_holds: Arc::new(Semaphore::new(1)),
@@ -393,4 +394,74 @@ async fn shared_node_wakes_waiting_owner_without_permit_livelock() {
         .unwrap()
         .unwrap();
     release.notify_waiters();
+}
+
+
+struct SlowCoordinationRead;
+impl ApplicationPort for SlowCoordinationRead {
+    fn call<'a>(
+        &'a self,
+        _: &'a ConnectionIdentity,
+        request: catalog::Request,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            match request {
+                catalog::Request::Coordination {
+                    name: "goal_list", ..
+                } => std::thread::sleep(Duration::from_secs(5)),
+                catalog::Request::Discover(catalog::Discover::Projects { .. }) => {
+                    std::thread::sleep(Duration::from_millis(200))
+                }
+                _ => {}
+            }
+            Some(CallToolResult::structured(json!({"completed":true})))
+        })
+    }
+}
+
+#[tokio::test]
+async fn adapter_read_cooldown_does_not_refuse_coordination_reads() {
+    let app: Arc<dyn ApplicationPort> = Arc::new(SlowCoordinationRead);
+    let mut server =
+        NativeServer::with_application(Caller::Unknown, app.clone()).with_owner_isolation();
+    Arc::get_mut(server.isolation.as_mut().unwrap())
+        .unwrap()
+        .read_timeout = Duration::from_millis(20);
+
+    let timed_out = server
+        .call_application(
+            &app,
+            catalog::dispatch("discover_projects", json!({})).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        timed_out.structured_content.unwrap()["code"],
+        "owner_read_timeout"
+    );
+    let still_cooling = server
+        .call_application(
+            &app,
+            catalog::dispatch("discover_projects", json!({})).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        still_cooling.structured_content.unwrap()["code"],
+        "owner_read_cooling_down"
+    );
+
+    let started = std::time::Instant::now();
+    for request in [
+        catalog::dispatch("goal_list", json!({})).unwrap(),
+        catalog::dispatch("mailbox_read", json!({"topic":"fixture","limit":10})).unwrap(),
+    ] {
+        let result = server.call_application(&app, request).await.unwrap();
+        assert_ne!(
+            result.structured_content.as_ref().and_then(|value| value["code"].as_str()),
+            Some("owner_read_cooling_down")
+        );
+        assert_eq!(result.is_error, None);
+    }
+    assert!(started.elapsed() >= Duration::from_secs(5));
 }
