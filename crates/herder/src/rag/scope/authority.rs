@@ -85,6 +85,14 @@ pub(in super::super) struct Discovery {
     pub(in super::super) truncated:bool,
 }
 
+/// Preserve the candidate bound before membership filtering, even when none
+/// of the returned candidates are visible. This observation is not a grant.
+fn discovered_registrations(db:&Connection,principal:&str,instance:&InstanceRef,generation:&str,harness:&str,limit:usize)
+    ->Result<(Vec<(SessionRef,SessionAddress)>,Discovery),&'static str>{
+    let (visible,truncated)=registered_visible(db,principal,instance,generation,harness,limit)?;
+    Ok((visible,Discovery{truncated,..Discovery::default()}))
+}
+
 /// One current bounded registration snapshot per owner, read in one
 /// transaction together with the word index revisions. Only changed sources
 /// later acquire a full SourcePermit; these observations grant no content or
@@ -97,9 +105,8 @@ pub(super) fn discovered_sources(path:&Path,denied:&[PathBuf])->Result<Discovery
     let store=owner.authority.read_snapshot().map_err(|_|"scope_unavailable")?;
     let db=store.connection();
     db.execute_batch("BEGIN").map_err(|_|"scope_unavailable")?;
-    let (visible,truncated)=registered_visible(db,&owner.owner.principal,&instance(&owner),&owner.generation,harness,REGISTRY_LIMIT)?;
+    let (visible,mut found)=discovered_registrations(db,&owner.owner.principal,&instance(&owner),&owner.generation,harness,REGISTRY_LIMIT)?;
     corpus::schema_ready(db)?;
-    let mut found=Discovery{truncated,..Discovery::default()};
     let mut seen=BTreeSet::new();
     let mut rejected=BTreeSet::new();
     let mut selected=Vec::new();
@@ -173,4 +180,35 @@ pub(super) fn resolve_with<T>(path:&Path,harness:&str,source:&str,denied:&[PathB
     drop(store);
     Ok((Record{harness:harness.into(),source:source.into(),project,owner_profile:path.to_path_buf(),
         principal:owner.owner.principal,address,session_ref},owner.generation,revision,value))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registration_limit_is_reported_even_when_membership_filters_every_candidate() {
+        let db=Connection::open_in_memory().unwrap();
+        // Candidate metadata only. Empty intents means no member proof; never
+        // open a profile or read any native or word-index transcript.
+        db.execute_batch("CREATE TABLE session_bindings(session_ref TEXT,native_session_id TEXT,node_ref TEXT,instance_id TEXT);
+            CREATE TABLE lineage(session_ref TEXT,creator_ref TEXT);
+            CREATE TABLE humanstop_sessions(session_ref TEXT,authority_generation TEXT);
+            CREATE TABLE intents(request_key TEXT,native_receipt TEXT,payload_hash TEXT,principal TEXT,target TEXT,state TEXT);
+            INSERT INTO session_bindings VALUES('a','na','node','instance'),('b','nb','node','instance'),('c','nc','node','instance');
+            INSERT INTO lineage VALUES('a','owner'),('b','owner'),('c','owner');
+            INSERT INTO humanstop_sessions VALUES('a','g'),('b','g'),('c','g');").unwrap();
+        let instance=InstanceRef{node:NodeRef("node".into()),instance_id:"instance".into()};
+        let (candidates,truncated)=registered_candidates(&db,"owner",&instance,"g",2).unwrap();
+        assert_eq!(candidates.len(),2);
+        assert!(truncated);
+        for (limit,expected) in [(2,true),(3,false)] {
+            let (visible,found)=discovered_registrations(&db,"owner",&instance,"g","codex",limit).unwrap();
+            assert!(visible.is_empty());
+            assert!(found.sources.is_empty());
+            assert!(found.refused.is_empty());
+            assert_eq!(found.truncated,expected);
+        }
+    }
 }

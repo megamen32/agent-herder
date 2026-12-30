@@ -59,7 +59,7 @@ export function ragCoverageRu(coverage: RagCoverage | null | undefined): string[
   if (coverage.waiting > 0) lines.push(`Ждут — ${reasons(coverage.waiting_reasons)}.`);
   if (coverage.refused > 0) lines.push(`Не взято — ${reasons(coverage.refused_reasons)}.`);
   if ((coverage.truncated_profiles ?? 0) > 0) {
-    lines.push(`Охват неполный: достигнут предел просмотра сессий у профилей: ${coverage.truncated_profiles}. Более старые сессии не учтены.`);
+    lines.push(`Охват неполный: достигнут предел просмотра регистраций у профилей: ${coverage.truncated_profiles}. Есть непроверенные регистрации за пределами лимита.`);
   }
   return lines;
 }
