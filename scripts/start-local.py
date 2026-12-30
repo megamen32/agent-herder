@@ -25,8 +25,19 @@ def trusted_dir(path):
         fail(f"Not a canonical directory: {path}")
     for directory in (path, *path.parents):
         info = directory.stat()
-        if info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022:
+        if info.st_uid not in (0, os.geteuid()):
             fail(f"Owner directory has an untrusted ancestor: {directory}")
+        mode = stat.S_IMODE(info.st_mode)
+        if not mode & 0o022:
+            continue
+        if info.st_uid == os.geteuid() and not mode & 0o002:
+            # A user-private-group umask (Ubuntu default 0002) leaves the
+            # user's own directories 775; tighten ours instead of refusing.
+            os.chmod(directory, mode & ~0o020)
+            print(f"Removed group write from {directory}.", flush=True)
+            continue
+        bits = ('g' if mode & 0o020 else '') + ('o' if mode & 0o002 else '')
+        fail(f"Owner directory has an untrusted ancestor: {directory}; fix with: chmod {bits}-w {shlex.quote(str(directory))}")
 
 
 def private_dir(path):

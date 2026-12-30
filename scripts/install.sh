@@ -12,6 +12,9 @@
 # and the links `current` and `previous`; optional --start-local uses a separate persistent owner
 # directory. It never starts, stops or restarts any existing service.
 set -eu
+# Leave no group write behind even under a user-private-group umask
+# (Ubuntu default 0002): start-local refuses group-writable ancestors.
+umask 022
 
 fail() { echo "install.sh: $*" >&2; exit 1; }
 
