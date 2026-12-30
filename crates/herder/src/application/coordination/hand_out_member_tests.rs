@@ -115,10 +115,9 @@ fn the_taken_dot_is_reminded_once_and_then_handed_over_at_ninety() {
         ("90 of silence: handed over once, reminder or not", 100,
             Step::Back { note: "pro100-dot took it, then nothing moved for 90 minutes.".into(), late: late.clone() }),
     ] {
-        if matches!(wanted, Step::Remind { .. }) { reminded = true; }
         let given = Given { member: "pro100-dot", given_ms: 0, letter_seq: Some(1), take_ms: TAKE_MS, quiet_ms: QUIET_MS, reminded };
         let got = step(channel.tasks.get("a"), &letters, &given, now * MIN);
-        if matches!(got, Step::Remind { .. }) { reminds += 1; }
+        if matches!(got, Step::Remind { .. }) { reminds += 1; reminded = true; }
         assert_eq!(got, wanted, "{case}");
     }
     assert_eq!(reminds, 1, "exactly one reminder in the whole timeline");
