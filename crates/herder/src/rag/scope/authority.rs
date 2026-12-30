@@ -197,22 +197,99 @@ fn current_revision(db:&Connection,session:&SessionRef,address:&SessionAddress)-
     Ok(CurrentRevision{key,revision,partial,project})
 }
 
+// The exact selection variant is absent from production builds. Denied
+// paths are carried by either strategy, never supplied by a selection.
+enum ResolverStrategy<'a> {
+    Bounded { denied:&'a [PathBuf] },
+    #[cfg(test)]
+    Exact {
+        denied:&'a [PathBuf],
+        expected:&'a super::SemanticOwner<'a>,
+        pending:&'a super::metadata_paging::exact::PendingRegistrationCandidate,
+    },
+}
+
+impl ResolverStrategy<'_> {
+    fn denied(&self)->&[PathBuf] {
+        match self {
+            Self::Bounded{denied}=>denied,
+            #[cfg(test)]
+            Self::Exact{denied,..}=>denied,
+        }
+    }
+}
+
+fn read_selected<T>(db:&Connection,session_ref:SessionRef,address:SessionAddress,expected_project:Option<&Path>,
+    with:impl FnOnce(&Connection,&str)->Result<T,&'static str>)->Result<(SessionRef,SessionAddress,CurrentRevision,T),&'static str>{
+    let current=current_revision(db,&session_ref,&address)?;
+    if expected_project.is_some_and(|project| project!=current.project.as_path()) {
+        return Err("RAG scope changed");
+    }
+    let value=with(db,&current.key)?;
+    Ok((session_ref,address,current,value))
+}
+
 /// One exact current registration, its word index revision and whatever
 /// `with` reads, all from the same read transaction.
 pub(super) fn resolve_with<T>(path:&Path,harness:&str,source:&str,denied:&[PathBuf],
     with:impl FnOnce(&Connection,&str)->Result<T,&'static str>)->Result<(Record,String,String,T),&'static str>{
-    let owner=opened(path,denied)?;
+    resolve_strategy(path,harness,source,ResolverStrategy::Bounded{denied},with)
+}
+
+fn resolve_strategy<T>(path:&Path,harness:&str,source:&str,strategy:ResolverStrategy<'_>,
+    with:impl FnOnce(&Connection,&str)->Result<T,&'static str>)->Result<(Record,String,String,T),&'static str>{
+    let owner=opened(path,strategy.denied())?;
     check_request(&owner,harness,source)?;
+    #[cfg(test)]
+    if let ResolverStrategy::Exact{expected,pending,..}=&strategy {
+        let address=&pending.registration().address;
+        if expected.profile!=Some(path) || expected.harness!=harness || address.native_session_id!=source {
+            return Err("RAG scope denied");
+        }
+        opened_matches(&owner,expected,address)?;
+    }
     let instance=instance(&owner);
     let store=read_owner_store(&owner)?;
     let db=store.connection();
-    db.execute_batch("BEGIN").map_err(|_|"scope_unavailable")?;
-    let (session_ref,address)=bounded_candidate(db,&store,&owner.owner.principal,&instance,&owner.generation,harness,source,denied)?;
-    let CurrentRevision{key,revision,project,..}=current_revision(db,&session_ref,&address)?;
-    let value=with(db,&key)?;
+    let (session_ref,address,current,value)=match strategy {
+        ResolverStrategy::Bounded{denied}=>{
+            // Keep the production snapshot and bounded selection as before.
+            db.execute_batch("BEGIN").map_err(|_|"scope_unavailable")?;
+            let (session_ref,address)=bounded_candidate(db,&store,&owner.owner.principal,&instance,&owner.generation,harness,source,denied)?;
+            read_selected(db,session_ref,address,None,with)?
+        }
+        #[cfg(test)]
+        ResolverStrategy::Exact{denied,pending,..}=>{
+            use super::metadata_paging::{MetadataPager,exact::CandidatePreparation};
+            // Borrow this same fresh Writer snapshot, not an external
+            // metadata store. The callback remains inside its transaction.
+            let tx=db.unchecked_transaction().map_err(|_|"scope_unavailable")?;
+            let pager=MetadataPager::new(&tx,&owner.owner.principal,&instance,&owner.generation,harness,denied)?;
+            let fresh=match pager.prepare_candidate(source) {
+                CandidatePreparation::PendingFreshResolution(candidate)=>candidate,
+                CandidatePreparation::Denied=>return Err("RAG scope denied"),
+                CandidatePreparation::Unavailable(reason)=>return Err(reason),
+            };
+            if &fresh!=pending { return Err("RAG scope changed"); }
+            let metadata=fresh.registration();
+            verify_binding(&store,&metadata.session,&metadata.address)?;
+            read_selected(&tx,metadata.session.clone(),metadata.address.clone(),Some(metadata.project.as_path()),with)?
+        }
+    };
+    let CurrentRevision{revision,project,..}=current;
     drop(store);
     Ok((Record{harness:harness.into(),source:source.into(),project,owner_profile:path.to_path_buf(),
         principal:owner.owner.principal,address,session_ref},owner.generation,revision,value))
+}
+
+// Isolated test entry point only; no new permit or record assembly path.
+#[cfg(test)]
+fn resolve_exact_for_test<'a,T>(expected:&'a super::SemanticOwner<'a>,
+    pending:&'a super::metadata_paging::exact::PendingRegistrationCandidate,denied:&'a [PathBuf],
+    with:impl FnOnce(&Connection,&str)->Result<T,&'static str>)->Result<(Record,String,String,T),&'static str>{
+    let path=expected.profile.ok_or("RAG current project unavailable")?;
+    resolve_strategy(path,expected.harness,&pending.registration().address.native_session_id,
+        ResolverStrategy::Exact{denied,expected,pending},with)
 }
 
 

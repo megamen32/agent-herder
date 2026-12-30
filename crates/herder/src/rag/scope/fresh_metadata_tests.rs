@@ -1,5 +1,7 @@
 use super::super::super::{
-    authority::{bounded_candidate, registered_visible, resolve_with},
+    authority::{
+        bounded_candidate, read_selected, registered_visible, resolve_exact_for_test, resolve_with,
+    },
     corpus,
     metadata_paging::exact::tests::{fixture, instance},
     REGISTRY_LIMIT,
@@ -109,7 +111,7 @@ fn first_page_and_beyond_page_require_identical_revision_evidence() {
             !partial
         );
         // Fictional observed canonical binding, not a real Writer or profile.
-        // Production observe_exact obtains this from the real fresh Writer.
+        // The isolated full strategy obtains this from the real fresh Writer.
         let resolved = address(native);
         assert_eq!(
             observe_revision(&tx, metadata, Some(&resolved)),
@@ -140,8 +142,13 @@ fn first_page_and_beyond_page_require_identical_revision_evidence() {
             gate: Path::new("/fictional/gate"),
         };
         assert_eq!(
-            observe_exact(&missing_profile, &candidate, &[]),
-            Err("RAG current project unavailable")
+            resolve_exact_for_test(&missing_profile, &candidate, &[], |_, _| {
+                panic!("missing profile must not invoke callback");
+                #[allow(unreachable_code)]
+                Ok(())
+            })
+            .unwrap_err(),
+            "RAG current project unavailable"
         );
         // Both actual entry points reject the same fictional relative
         // protected profile before any store/read callback can run.
@@ -151,8 +158,13 @@ fn first_page_and_beyond_page_require_identical_revision_evidence() {
             ..missing_profile
         };
         assert_eq!(
-            observe_exact(&bad_profile, &candidate, &[]),
-            Err("RAG path not verified")
+            resolve_exact_for_test(&bad_profile, &candidate, &[], |_, _| {
+                panic!("invalid profile must not invoke exact callback");
+                #[allow(unreachable_code)]
+                Ok(())
+            })
+            .unwrap_err(),
+            "RAG path not verified"
         );
         let bounded_error = resolve_with(relative, "codex", native, &[], |_, _| {
             panic!("invalid profile must not invoke callback");
@@ -241,4 +253,18 @@ fn current_schema_and_exact_revision_are_mandatory_even_with_binding() {
         observe_revision(&tx, metadata, Some(&metadata.address)),
         Err(corpus::NO_TEXT)
     );
+    let missing_revision = read_selected(
+        &tx,
+        metadata.session.clone(),
+        metadata.address.clone(),
+        Some(metadata.project.as_path()),
+        |_, _| {
+            panic!("missing revision must not invoke the shared callback");
+            #[allow(unreachable_code)]
+            Ok(())
+        },
+    )
+    .err()
+    .unwrap();
+    assert_eq!(missing_revision, corpus::NO_TEXT);
 }
