@@ -234,8 +234,9 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     });
     let followers = follow::followers(current, &line);
     let owner_said = super::owner_say::next(current, &line);
-    if let Some(task) = current.filter(|_| follow::only_follows(&line)) {
-        return Some(Task { followers, ..task.clone() });
+    if let Some(task) = current.filter(|_| follow::no_news(&line)) {
+        let title = line.title.as_ref().map_or_else(|| task.title.clone(), |_| given(&line.title).map(Into::into));
+        return Some(Task { followers, title, ..task.clone() });
     }
     let goal = match current {
         None => next_goal(
@@ -449,12 +450,15 @@ pub fn decide_task(
         })
     };
     let refiled = filed && line.follow.is_none() && current.is_some_and(|task| task.goal.state.open());
-    // Two scans can pick different branches before either workflow takes the lock.
+    // Two scans can pick different planners before either workflow takes the lock.
+    // A free leaf can be reclaimed as ordinary work even if it still has \`until\`.
     if line.goal.state == Some(GoalState::Active) && super::super::hand_out::is_hands(&line.goal.from)
         && let Some(branch) = current.filter(|t| super::idle_plan::plannable(channel, t))
+        && standing(channel, branch, clock.now_ms) != Standing::Free
         && branch.assignee.as_ref() != Some(&line.goal.from) {
         let other = channel.tasks.values().find(|t| t.goal.state == GoalState::Active
-            && t.assignee.as_deref().is_some_and(super::super::hand_out::is_hands) && super::idle_plan::plannable(channel, t));
+            && t.assignee.as_deref().is_some_and(super::super::hand_out::is_hands)
+            && super::idle_plan::plannable(channel, t) && standing(channel, t, clock.now_ms) != Standing::Free);
         if let Some(holder) = other.and_then(|t| t.assignee.as_deref()) {
             return Ok(unchanged(Some(holder)).unwrap());
         }

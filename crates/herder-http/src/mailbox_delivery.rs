@@ -88,7 +88,9 @@ impl Owners {
 
     pub async fn create_child(&self, mut args: Value) -> Result<Value, String> {
         let address = args["parent"].as_str().ok_or("missing_parent")?;
-        let parent = self.resolve(&canonical(address), Use::Deliver).await?;
+        // A claude.ai address is delivered to as it is, but a chat is known by
+        // herder's own reference, which reading asks for.
+        let parent = self.resolve(&canonical(address), Use::Read).await?;
         let owners = self.all();
         let i = unique(owners.iter().map(|o| o.server.knows_session(&o.instance, &parent)))
             .ok_or("unknown_parent")?;

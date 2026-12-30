@@ -27,7 +27,13 @@ fn listens(line: &TaskLine) -> bool {
 
 /// Changes nothing but who follows, so it says nothing of how the work goes.
 pub(super) fn only_follows(line: &TaskLine) -> bool {
+    line.follow.is_some() && line.title.is_none() && no_news(line)
+}
+
+/// Only another name or follower: the item keeps the time of its last movement.
+pub(super) fn no_news(line: &TaskLine) -> bool {
     let bare = TaskLine {
+        title: line.title.clone(),
         cwd: line.cwd.clone(),
         id: line.id.clone(),
         follow: line.follow,
@@ -40,7 +46,7 @@ pub(super) fn only_follows(line: &TaskLine) -> bool {
         },
         ..TaskLine::default()
     };
-    line.follow.is_some() && *line == bare
+    (line.follow.is_some() || line.title.is_some()) && *line == bare
 }
 
 /// What a follower's call means. An open item keeps its words, its state and

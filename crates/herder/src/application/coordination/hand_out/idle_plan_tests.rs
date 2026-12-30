@@ -1,5 +1,7 @@
 use super::*;
-use crate::application::coordination::channel::{decide_task, Clock, GoalLine, TaskLine};
+use crate::application::coordination::channel::{
+    decide_task, Clock, GoalLine, TaskDecision, TaskLine,
+};
 
 const NOW: i64 = 12 * 60 * 60 * 1000;
 
@@ -151,27 +153,28 @@ fn regular_work_and_settings_take_precedence_over_the_review() {
     assert!(scan(&occupied, 4, &set).is_empty());
 }
 
-#[test]
-fn early_claim_is_checked_again_and_excludes_a_second_planner() {
-    let file = direction("plan", "") + &deferred("off", "plan", "");
-    let start = scan(&file, 4, &settings()).pop().unwrap();
+fn claim(file: &str, id: &str, me: &str) -> TaskDecision {
     let clock = Clock {
         at: "1970-01-01T12:00:00Z",
         now_ms: NOW,
         new_id: "test",
     };
-    let claim = |file: &str, id: &str, me: &str| {
-        let line = TaskLine {
-            id: id.into(),
-            goal: GoalLine {
-                from: me.into(),
-                state: Some(GoalState::Active),
-                ..GoalLine::default()
-            },
-            ..TaskLine::default()
-        };
-        decide_task(&fold(file), "p", line, &clock).unwrap()
+    let line = TaskLine {
+        id: id.into(),
+        goal: GoalLine {
+            from: me.into(),
+            state: Some(GoalState::Active),
+            ..GoalLine::default()
+        },
+        ..TaskLine::default()
     };
+    decide_task(&fold(file), "p", line, &clock).unwrap()
+}
+
+#[test]
+fn early_claim_is_checked_again_and_excludes_a_second_planner() {
+    let file = direction("plan", "") + &deferred("off", "plan", "");
+    let start = scan(&file, 4, &settings()).pop().unwrap();
     let first = claim(&file, &start.id, &start.me);
     assert!(first.held_by.is_none());
     assert_eq!(first.task.assignee.as_deref(), Some(start.me.as_str()));
@@ -188,4 +191,43 @@ fn early_claim_is_checked_again_and_excludes_a_second_planner() {
     let stale = claim(&finished, "plan", &start.me);
     assert!(stale.line.is_none());
     assert!(stale.held_by.is_some());
+}
+
+#[test]
+fn an_expired_leaf_with_a_condition_can_be_reclaimed_as_work() {
+    let file = item(
+        "work",
+        r#","state":"active","assignee":"herder-hands-old","size":"S","until":"a condition","at":"1969-12-31T12:00:00Z""#,
+    );
+    let start = scan(&file, 1, &settings()).pop().unwrap();
+    assert!(!start.planner);
+    let taken = claim(&file, &start.id, &start.me);
+    assert!(taken.held_by.is_none());
+    assert!(taken.line.is_some());
+    assert_eq!(taken.task.assignee.as_deref(), Some(start.me.as_str()));
+}
+
+#[test]
+fn tries_the_next_direction_if_the_first_has_no_folder() {
+    let file = direction("wide", "")
+        + &deferred("wide-first", "wide", "")
+        + &deferred("wide-second", "wide", "")
+        + &direction("runnable", "")
+        + &deferred("runnable-off", "runnable", r#","cwd":"/srv/other""#);
+    let starts = startable(
+        |_, _, task| task.cwd.clone(),
+        &fold(&file),
+        "p",
+        &settings(),
+        5,
+        NOW,
+        "r1",
+        false,
+        &[],
+        &mut Slots::default(),
+    );
+    assert_eq!(starts.len(), 1);
+    assert!(starts[0].planner);
+    assert_eq!(starts[0].id, "runnable");
+    assert_eq!(starts[0].folder, "/srv/other");
 }

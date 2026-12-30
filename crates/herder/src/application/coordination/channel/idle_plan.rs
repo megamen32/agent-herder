@@ -60,37 +60,22 @@ pub(super) fn candidates<'a>(channel: &'a Channel, direction: &Task, now_ms: i64
 pub(in crate::application::coordination) struct Review<'a> {
     pub direction: &'a Task,
     pub put_off: Vec<&'a Task>,
-    without_size: Vec<&'a Task>,
 }
 
-pub(in crate::application::coordination) fn choose(
+pub(in crate::application::coordination) fn ranked(
     channel: &Channel,
     now_ms: i64,
-) -> Option<Review<'_>> {
-    let (direction, put_off) = channel
+) -> Vec<Review<'_>> {
+    let mut reviews: Vec<_> = channel
         .tasks
         .values()
-        .filter_map(|task| {
-            let put_off = candidates(channel, task, now_ms);
-            (!put_off.is_empty()).then_some((task, put_off))
-        })
-        .min_by_key(|(_, put_off)| Reverse(put_off.len()))?;
-    let without_size = channel
-        .tasks
-        .values()
-        .filter(|task| {
-            task.size.is_none()
-                && task.assignee.is_none()
-                && !task.remind
-                && task.question.is_none()
-                && standing(channel, task, now_ms) == Standing::Free
+        .filter_map(|direction| {
+            let put_off = candidates(channel, direction, now_ms);
+            (!put_off.is_empty()).then_some(Review { direction, put_off })
         })
         .collect();
-    Some(Review {
-        direction,
-        put_off,
-        without_size,
-    })
+    reviews.sort_by_key(|review| Reverse(review.put_off.len()));
+    reviews
 }
 
 fn append_rows(text: &mut String, tasks: &[&Task], budget: usize, put_off: bool) {
@@ -125,7 +110,23 @@ fn append_rows(text: &mut String, tasks: &[&Task], budget: usize, put_off: bool)
 }
 
 impl Review<'_> {
-    pub(in crate::application::coordination) fn prompt(&self, topic: &str) -> String {
+    pub(in crate::application::coordination) fn prompt(
+        &self,
+        channel: &Channel,
+        topic: &str,
+        now_ms: i64,
+    ) -> String {
+        let without_size: Vec<_> = channel
+            .tasks
+            .values()
+            .filter(|task| {
+                task.size.is_none()
+                    && task.assignee.is_none()
+                    && !task.remind
+                    && task.question.is_none()
+                    && standing(channel, task, now_ms) == Standing::Free
+            })
+            .collect();
         let id = &self.direction.id;
         let mut text = format!(
             r#"{id}: review put-off work in the shared list "{topic}" — places are free.
@@ -142,21 +143,16 @@ Use goal_list to check the current state before changing any item. Use goal_set 
         let budget = MAX_TEXT_BYTES.saturating_sub(text.len() + off.len() + sizes.len());
         text.push_str(off);
         let before = text.len();
-        let off_budget = if self.without_size.is_empty() {
+        let off_budget = if without_size.is_empty() {
             budget
         } else {
             budget / 2
         };
         append_rows(&mut text, &self.put_off, off_budget, true);
         let used = text.len() - before;
-        if !self.without_size.is_empty() {
+        if !without_size.is_empty() {
             text.push_str(sizes);
-            append_rows(
-                &mut text,
-                &self.without_size,
-                budget.saturating_sub(used),
-                false,
-            );
+            append_rows(&mut text, &without_size, budget.saturating_sub(used), false);
         }
         text
     }

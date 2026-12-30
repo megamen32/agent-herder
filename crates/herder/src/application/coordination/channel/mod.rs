@@ -19,7 +19,6 @@ mod gather;
 mod goal;
 pub(super) mod idle_plan;
 mod known;
-mod memory;
 mod model;
 mod owner_ask;
 mod owner_say;
@@ -46,7 +45,6 @@ pub use follow::follow_hint;
 pub use gather::About;
 pub use known::{Way, taught, way};
 pub use goal::{Goal, GoalLine, GoalState, Todo, TodoState, decide_goal};
-pub use memory::{Anchor, Bound, Memory, MemoryKind, MemoryLine, decide_memory};
 pub use model::{
     Answer, Channel, Edit, Entry, Kind, MAX_TEXT_BYTES, Member, Post, Question, Target,
 };
