@@ -85,12 +85,13 @@ def checks_scene(bins, root):
             pending.replace(state)
 
         report("IN_PROGRESS", "")
+        # The host of the chat: the home of its user, logged in to GitHub, and the `gh` of that user in the PATH.
         shell = root / "host-shell"
-        shell.write_text(f'#!/bin/sh\nexec env HOME={host} {HERE}/chatgpt_stand/text_shell.py "$@"\n')
+        shell.write_text(f'#!/bin/sh\nexec env HOME={host} PATH={fake.parent}:"$PATH" '
+                         f'{HERE}/chatgpt_stand/text_shell.py "$@"\n')
         shell.chmod(0o700)
         env = base_env(home)
-        env.update(PATH=f"{fake.parent}:{env['PATH']}", AGENT_HERDER_TEXT_RUN_GAP_S="1",
-                   AGENT_HERDER_TEXT_RUN_LOCAL_SHELL=str(shell))
+        env.update(AGENT_HERDER_TEXT_RUN_GAP_S="1", AGENT_HERDER_TEXT_RUN_LOCAL_SHELL=str(shell))
         profile = owner_profiles(bins, home, world, bridge_config(root, world), env)["chatgpt"]
         rpc = RpcProcess(bins["herder_native_stdio"], profile, env)
         stack.callback(rpc.close)
