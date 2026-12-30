@@ -69,6 +69,15 @@ fn pct(v: &Value) -> Option<f64> {
 fn window(kind: &str, used: Option<f64>, reset: Option<i64>) -> Value {
     json!({"window":kind,"used_percent":used,"reset_at":reset})
 }
+/// Z.ai names a window's length as a unit (3 hours, 6 weeks) and a count.
+fn glm_window_seconds(row: &Value) -> Option<u64> {
+    let unit = match row["unit"].as_u64()? {
+        3 => 3600,
+        6 => 604_800,
+        _ => return None,
+    };
+    row["number"].as_u64()?.checked_mul(unit)
+}
 fn normalize(provider: &str, status: u16, body: &Value, now_ms: i64) -> Value {
     let mut result = unknown(provider);
     let data = body.get("data").unwrap_or(body);
@@ -156,6 +165,9 @@ fn normalize(provider: &str, status: u16, body: &Value, now_ms: i64) -> Value {
                     row["nextResetTime"].as_i64().map(|ms| ms / 1000),
                 );
                 observed["remaining"] = json!(remaining.into_iter().flatten().next());
+                if let Some(seconds) = glm_window_seconds(row) {
+                    observed["limit_window_seconds"] = json!(seconds);
+                }
                 for key in ["number", "currentValue", "usage"] {
                     if row[key].is_number() {
                         observed[key] = row[key].clone();
@@ -546,6 +558,16 @@ mod tests {
         );
         assert_eq!(m["used_percent"], 46.);
         assert_eq!(m["limit_reached"], true);
+    }
+    #[test]
+    fn glm_windows_say_how_long_they_are() {
+        let body = json!({"data":{"limits":[
+            {"type":"CREDIT_LIMIT","unit":3,"number":5,"percentage":17},
+            {"type":"CREDIT_LIMIT","unit":6,"number":1,"percentage":43},
+            {"type":"TOKENS_LIMIT","percentage":1}]}});
+        let windows = normalize("glm", 200, &body, 0)["windows"].clone();
+        let seconds: Vec<_> = windows.as_array().unwrap().iter().map(|w| w["limit_window_seconds"].as_u64()).collect();
+        assert_eq!(seconds, [Some(18000), Some(604800), None]);
     }
     #[test]
     fn absent_or_stale_telemetry_cannot_establish_allowance() {
