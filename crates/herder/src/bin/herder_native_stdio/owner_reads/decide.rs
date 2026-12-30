@@ -23,14 +23,7 @@ pub(in super::super) fn search_failure_policy(is_rag: bool, error: &rusqlite::Er
     let query_limit = matches!(error,
         rusqlite::Error::InvalidParameterName(code) if code == "search_query_limit_exceeded"
     );
-    SearchFailurePolicy {
-        retry_literal: !is_rag && !query_limit,
-        code: if query_limit {
-            "search_query_limit_exceeded"
-        } else {
-            "search_unavailable_or_invalid_query"
-        },
-    }
+    super::handle_read_decide::search_failure_decision(is_rag, query_limit)
 }
 
 pub(in super::super) fn index_enrichment_outcome(result: Result<usize, &str>) -> IndexEnrichment {

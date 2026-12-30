@@ -2,7 +2,8 @@
 """Codex hook: refuse a prompt in a project that does not take this account.
 
 herder refuses such sessions itself; this covers Codex started without it. The
-setting is the same `worker-models.json` (`accountPlaces`, `onlyAccounts`), read
+setting is the same `worker-models.json` (`accountPlaces`, `onlyAccounts`,
+`exceptAccounts`), read
 from herder's folder, else from a copy beside this file on a machine without
 herder. The rules are those of `worker_models/allowed.rs`.
 
@@ -35,8 +36,10 @@ def account_of(models, place):
     return next((account for account, known in places if place in known), None)
 
 
-def permits(allowed, account):
-    service = account.split("/")[0]
+def permits(project, account):
+    allowed, service = project.get("onlyAccounts", []), account.split("/")[0]
+    if account in project.get("exceptAccounts", []):
+        return False
     return account in allowed or all(name.split("/")[0] != service for name in allowed)
 
 
@@ -49,17 +52,19 @@ def refused(models, place, cwd, remote):
     for name, project in models.get("projects", {}).items():
         only, folder = project.get("onlyAccounts", []), project.get("folder")
         own = {topic(part) for part in [name, *project.get("parts", [])]}
-        if not permits(only, account) and (names & own or (folder and inside(cwd, folder))):
+        if not permits(project, account) and (names & own or (folder and inside(cwd, folder))):
             return name, account, [item for item in only if item.split("/")[0] == account.split("/")[0]]
     return None
 
 
 def refusal(project, account, allowed):
     allowed = ", ".join(allowed)
+    ru = f"работает только с аккаунтом {allowed}, а здесь {account}" if allowed else f"не работает с аккаунтом {account}, а он здесь"
+    en = f"takes only {allowed}" if allowed else f"does not take {account}"
     return (
-        f"Проект «{project}» работает только с аккаунтом {allowed}, а здесь {account}. "
+        f"Проект «{project}» {ru}. "
         "Запустите эту задачу там, где работает разрешённый аккаунт, например в OpenCode. "
-        f"(account_not_allowed: this project takes only {allowed}, Codex is signed in to {account}. "
+        f"(account_not_allowed: this project {en}, Codex is signed in to {account}. "
         "Run it where an allowed account works, e.g. in OpenCode.)"
     )
 

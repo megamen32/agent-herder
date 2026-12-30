@@ -27,6 +27,33 @@ fn two_projects_share_one_subscription_across_models() {
     assert_eq!(starts[1]["route"][0]["model"], "q/c", "{list}");
 }
 
+/// 29.12: Claude is 39 points behind its week and GPT 2, but Claude's 5-hour
+/// window is at 75 %: that is kept for the owner's chats, so Astra gets it.
+/// The ordering is not saved: the owner's file stays byte for byte.
+#[test]
+fn of_equals_the_hand_out_takes_the_week_furthest_behind_and_saves_nothing() {
+    let f = Fixture::new_in(&std::env::temp_dir());
+    let dir = f.root.join("channels");
+    fs::create_dir(&dir).unwrap();
+    let settings = json!({"sizes":{"M":[["Opus","Astra"]]},
+        "places":{"Opus":{"instance":"fake","model":"c/opus"},"Astra":{"instance":"fake","model":"p/astra"}}}).to_string();
+    fs::write(dir.join("worker-models.json"), &settings).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let week = 604_800_f64;
+    let limit = |gone: f64, used: f64| json!({"remainingPercent":100. - used,"windowSize":1,"weekLeft":100. - used,"weekSize":1,
+        "weekReset":now + ((1. - gone) * week) as i64,"weekPeriodSeconds":604_800});
+    let mut opus = limit(0.9, 51.);
+    opus["sessionUsed"] = json!(75.);
+    opus["sessionReset"] = json!(now + 3600);
+    fs::write(dir.join("worker-limits.json"), json!({"limits":{"c/opus":opus,"p/astra":limit(0.04, 2.)}}).to_string()).unwrap();
+    let (_server, mut owner, _) = start_opencode_fixture(&f);
+    let mut call = |name: &str, args| call_opencode_fixture(&mut owner.0, name, args);
+    call("goal_set", json!({"me":"lead","topic":"alpha","cwd":f.root,"id":"one","text":"do it","size":"M","state":"open"}));
+    let list = call("goal_list", json!({"start":1}));
+    assert_eq!(list["start"][0]["route"][0]["model"], "p/astra", "{list}");
+    assert_eq!(fs::read_to_string(dir.join("worker-models.json")).unwrap(), settings);
+}
+
 #[test]
 fn starting_a_local_item_lists_its_project_once_and_survives_settings_errors() {
     let f = Fixture::new();
@@ -207,6 +234,34 @@ fn a_silent_dot_gives_the_item_to_the_next_place() {
     assert_eq!((letters_to_the_dot(&f, "important"), letters_to_the_dot(&f, "log")), (1, 1), "the request, then that it went on");
     let item = call("goal_list", json!({"topic":"plan"}))["tasks"][0].clone();
     assert_eq!((&item["state"], &item["assignee"]), (&json!("blocked"), &json!("lead")), "{item}");
+}
+
+/// The run id of full length writes the letters and the item id is long: the
+/// Dot still gets its letter, its reminder and the letter that it went on.
+#[test]
+fn a_long_item_of_a_full_run_id_gets_letter_reminder_and_late_letter() {
+    let f = Fixture::new_in(&std::env::temp_dir());
+    with_a_dot(&f);
+    let (_server, mut owner, _) = start_opencode_fixture(&f);
+    let mut call = |name: &str, args| call_opencode_fixture(&mut owner.0, name, args);
+    call("mailbox_join", json!({"topic":"roadmap","me":"pro100-dot","session":"session:pro100-dot"}));
+    let id = format!("hand-out-letter-nonce-{}", "x".repeat(100));
+    call("goal_set", json!({"me":"lead","topic":"plan","cwd":f.root,"id":id,"text":"Fix hand_out.rs startable","size":"S","state":"open"}));
+    let mut took = false;
+    let run = run_hand_out(&mut call, json!({"quietMs":4000,"lookMs":100}), |call| {
+        let item = call("goal_list", json!({"topic":"plan"}))["tasks"][0].clone();
+        if took || item["assignee"] != "pro100-dot" { return; }
+        // The Dot takes the item, then says nothing more.
+        call("goal_set", json!({"me":"pro100-dot","topic":"plan","id":id,"state":"active"}));
+        took = true;
+    });
+    assert_eq!(run["result"], json!([{"id":id,"outcome":"lost"}]), "{run}");
+    let file = fs::read_to_string(f.root.join("channels/topics/roadmap.jsonl")).unwrap();
+    let writer = file.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|row| row["to"] == json!(["pro100-dot"])).expect(&file)["from"].as_str().unwrap().to_owned();
+    assert!(writer.starts_with("herder-hands-") && writer.len() >= 81, "a full run id writes: {writer}");
+    assert_eq!((letters_to_the_dot(&f, "important"), letters_to_the_dot(&f, "log")), (2, 1),
+        "the letter, its reminder and that it went on: {file}");
 }
 
 #[test]
