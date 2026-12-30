@@ -98,3 +98,15 @@ fn the_boundary_is_inclusive_and_measured_from_the_strongest() {
         assert_eq!(chosen.as_deref(), Some(first), "{percent}: {scores:?}");
     }
 }
+
+#[test]
+fn past_mark_is_a_fallback_when_no_ready_place_exists() {
+    let plan = choose(
+        10,
+        vec![
+            candidate("A", Some(10_000), Status::PastMark),
+            candidate("B", Some(9_000), Status::PastMark),
+        ],
+    );
+    assert_eq!(plan.route.first().map(|place| place.instance.as_str()), Some("A"));
+}
