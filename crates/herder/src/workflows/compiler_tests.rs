@@ -72,6 +72,13 @@ fn the_bezbrowser_chat_workflow_compiles_and_starts_every_ten_minutes() {
     assert_eq!(workflow_triggers_from_source(source).unwrap()[0].cron.as_deref(), Some("*/10 * * * *"));
 }
 #[test]
+fn the_web_chat_workflow_compiles_without_a_trigger() {
+    let source = include_str!("../../workflows/web-chat.ts");
+    compile_workflow(source).unwrap();
+    assert!(workflow_triggers_from_source(source).is_none());
+}
+
+#[test]
 fn the_focus_group_workflow_compiles() {
     compile_workflow(include_str!("../../workflows/focus-group.ts")).unwrap();
 }

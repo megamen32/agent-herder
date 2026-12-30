@@ -71,6 +71,9 @@ jobs:
       - name: Exercise the nightly live path against a fake herder
         if: steps.ts.outputs.run == 'true'
         run: node --experimental-strip-types --test tests/nightly-live-path.test.mjs
+      - name: Exercise the web-chat workflow against fixture pages
+        if: steps.ts.outputs.run == 'true'
+        run: node --test crates/herder/workflows/web-chat.test.mjs
       - name: Exercise daily-check fault detection against fake tools
         if: steps.ts.outputs.run == 'true'
         run: npx vitest run --root . --config vitest.config.ts tests/workflow-daily-check.test.ts tests/workflow-ci-repair.test.ts tests/workflow-merge-green.test.ts tests/workflow-worktree-sweep.test.ts tests/workflow-bezbrowser-chat.test.ts
