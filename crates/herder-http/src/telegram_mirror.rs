@@ -90,6 +90,10 @@ struct Pending {
     session: String,
     message: Value,
     started: bool,
+    #[serde(default)]
+    transcript: Option<String>,
+    #[serde(default)]
+    transcript_echoed: bool,
 }
 struct Store {
     path: PathBuf,
@@ -223,6 +227,7 @@ where
                     .timeout(Duration::from_secs(65))
                     .build()
                     .map_err(|_| io::ErrorKind::Other)?,
+                channels: root.clone(),
             };
             let jobs = settings
                 .sessions
@@ -281,6 +286,8 @@ where F:Fn(&'static str,Value)->R,R:Future<Output=Result<Value,String>> {
                         session: x.session_ref.clone(),
                         message: m.clone(),
                         started: false,
+                        transcript: None,
+                        transcript_echoed: false,
                     });
                 } else {
                     let names = s
@@ -411,12 +418,37 @@ where
         {
             let m = &p.message;
             let id = m["message_id"].as_i64().unwrap();
+            let mut p = p;
             let mut enriched = m.clone();
-            if m["voice"].is_object() {
-                match bot.voice_text(m).await {
-                    Ok(Some(text)) => enriched["transcript"] = json!(text),
-                    Ok(None) => {}
-                    Err(reason) => herder::qlog!("telegram mirror: voice transcription failed: {reason}"),
+            if api::has_transcription_media(m) {
+                let text = match p.transcript.clone() {
+                    Some(text) => Ok(text),
+                    None => bot.media_text(m).await.and_then(|text| text.ok_or_else(|| "Не удалось получить текст записи: попробуйте отправить её ещё раз.".to_owned())),
+                };
+                let text = match text {
+                    Ok(text) => text,
+                    Err(reason) => {
+                        store.save(|st| st.pending.retain(|item| item.id != p.id))?;
+                        let _ = bot.reply(t.place, &reason, Some(id)).await;
+                        continue;
+                    }
+                };
+                if p.transcript.is_none() {
+                    store.save(|st| {
+                        if let Some(item) = st.pending.iter_mut().find(|item| item.id == p.id) {
+                            item.transcript = Some(text.clone());
+                        }
+                    })?;
+                    p.transcript = Some(text.clone());
+                }
+                enriched["transcript"] = json!(text);
+                if !p.transcript_echoed {
+                    store.save(|st| {
+                        if let Some(item) = st.pending.iter_mut().find(|item| item.id == p.id) {
+                            item.transcript_echoed = true;
+                        }
+                    })?;
+                    let _ = bot.reply(t.place, &format!("Услышал: {text}"), Some(id)).await;
                 }
             }
             let body = if t.place.private {message(&t,&enriched)} else {groups::body(&t,&enriched)};
@@ -449,7 +481,11 @@ where
                 }
             })?;
             if let Some(text) = notice {
-                let _ = bot.send(t.place, &text).await;
+                if api::has_transcription_media(m) {
+                    let _ = bot.reply(t.place, &text, Some(id)).await;
+                } else {
+                    let _ = bot.send(t.place, &text).await;
+                }
             } else {
                 bot.react(t.place, id, "👌").await;
             }

@@ -94,12 +94,15 @@ impl Topic {
 
 pub fn message(t: &Topic, m: &Value) -> String {
     let text = |v: &Value| {
-        v["transcript"]
-            .as_str()
-            .or(v["text"].as_str())
-            .or(v["caption"].as_str())
-            .unwrap_or_default()
-            .to_owned()
+        let transcript = v["transcript"].as_str().unwrap_or_default();
+        let caption = v["caption"].as_str().unwrap_or_default();
+        if !caption.is_empty() && !transcript.is_empty() {
+            format!("{caption}\n{transcript}")
+        } else if !transcript.is_empty() {
+            transcript.to_owned()
+        } else {
+            v["text"].as_str().or((!caption.is_empty()).then_some(caption)).unwrap_or_default().to_owned()
+        }
     };
     let reply = &m["reply_to_message"];
     let body = text(m);
