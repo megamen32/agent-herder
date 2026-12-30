@@ -74,7 +74,7 @@ fn model_key(resolved: &str) -> String {
 fn project(cache: Daily<Snapshot>, models: &WorkerModels, resolve: impl Fn(&str) -> String) -> Ratings {
     let places = super::variants(models)
         .map(|(name, model)| (name, Some(model)))
-        .chain(models.places.iter().filter(|(_, place)| place.model.is_none()).map(|(name, _)| (name.clone(), None)))
+        .chain(models.places.iter().map(|(name, place)| (name.clone(), place.model.clone())))
         .map(|(name, model)| {
             let model = model.map(|id| model_key(&resolve(&id)));
             let measured = model.as_ref().and_then(|id| cache.good.as_ref()?.scores.get(id));
