@@ -118,12 +118,13 @@ fn the_index_and_the_readme_are_no_records_in_any_spelling() {
 
 #[test]
 fn an_unquoted_colon_in_a_hand_written_value_is_no_reason_to_skip_the_file() {
-    let front = "name: Mac M1: restart freely\ndescription: rule: ask nobody # really\ntags: [a, b]\nmetadata:\n  source: note: 7 \"quoted\" \\ back";
+    let front = "name: Mac M1: restart freely\ndescription: rule: ask nobody # really\ntags: [a, b]\nmetadata:\n  source: note: 7 \"quoted\" \\ back\ntype: project # note: kept a comment";
     let doc = parse_document(&format!("---\n{front}\n---\n\nbody\n")).unwrap();
     assert_eq!(value(&doc.fields, "name").unwrap().as_str(), Some("Mac M1: restart freely"));
     assert_eq!(value(&doc.fields, "description").unwrap().as_str(), Some("rule: ask nobody # really"));
     assert_eq!(value(&doc.fields, "source").unwrap().as_str(), Some("note: 7 \"quoted\" \\ back"));
     assert!(value(&doc.fields, "tags").unwrap().is_sequence());
+    assert_eq!(value(&doc.fields, "type").unwrap().as_str(), Some("project"));
     assert!(parse_document("---\n- a\n---").is_err());
     assert!(parse_document("---\na: [open\n---").is_err());
 }

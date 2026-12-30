@@ -87,10 +87,11 @@ fn quote_plain_value(line: &str) -> Option<String> {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
     let value = value.trim();
     let text = !value.starts_with(['"', '\'', '[', '{', '|', '>', '&', '*']);
-    let broken = value.contains(": ")
-        || value.contains(" #")
-        || value.ends_with(':')
-        || value.starts_with(['`', '@', '%']);
+    // A comment behind a value is valid YAML and stays one.
+    let before = value.split(" #").next().unwrap_or(value).trim_end();
+    let broken = before.contains(": ")
+        || before.ends_with(':')
+        || before.starts_with(['`', '@', '%']);
     let quoted = serde_json::to_string(value).ok()?;
     (plain_key && text && broken).then(|| format!("{key}: {quoted}"))
 }
