@@ -1,13 +1,18 @@
 //! Everything that talks to git and GitHub. No checkout: only new commits and new files are downloaded.
 
 use crate::fingerprint::{mac, Matcher};
-use crate::plan::{excluded, objects, split_known, tips, Repo};
-use crate::report::Finding;
+use crate::plan::{excluded, objects, reference_changes, split_known, tips, Repo};
+use crate::report::{own, Finding};
 use crate::shape::Shapes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, Error, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+/// Where a cache keeps the tips that were checked.
+const REFS: &str = "refs/leakwatch";
+/// Every check adds a pack or two, and git opens all of them for each look.
+const MOST_PACKS: usize = 50;
 
 /// One GitHub sign-in: a config folder of the `gh` program. Its token never passes through here.
 #[derive(Clone, Debug)]
@@ -47,6 +52,25 @@ pub fn list(account: &Account, all: bool) -> io::Result<Vec<Repo>> {
     Ok(found)
 }
 
+/// Leaves out the parent project's look-alikes. If GitHub does not answer, everything is reported.
+fn in_fork(account: &Account, repo: &str, found: Vec<Finding>) -> Vec<Finding> {
+    let ask = |path: String, filter: &str| {
+        let mut cmd = Command::new("gh");
+        cmd.env("GH_CONFIG_DIR", &account.0).args(["api", &path, "-q", filter]);
+        output(cmd, None).map(|out| out.trim().to_string()).unwrap_or_default()
+    };
+    let mut parent = None;
+    let mut seen = BTreeMap::new();
+    own(found, |commit| {
+        let parent = parent.get_or_insert_with(|| ask(format!("repos/{repo}"), ".parent.full_name//\"\""));
+        if parent.is_empty() || commit.is_empty() {
+            return false;
+        }
+        // Forks share objects on GitHub, so only "the parent's head is ahead of it" proves the parent has it.
+        *seen.entry(commit.to_string()).or_insert_with(|| matches!(ask(format!("repos/{parent}/compare/{commit}...HEAD?per_page=1"), ".status").as_str(), "ahead" | "identical"))
+    })
+}
+
 pub struct Checker<'a> {
     pub matcher: Matcher<'a>,
     pub shapes: Shapes,
@@ -84,13 +108,16 @@ impl Checker<'_> {
             return Ok((Vec::new(), now));
         }
         let fetch = ["fetch", "-q", "origin", "--no-tags", "--no-write-fetch-head", "--filter=blob:none", "--stdin"];
-        let get = |ids: &[&str]| self.git(&dir, account, &fetch, Some(&ids.join("\n")));
-        get(&new)?;
+        // The checked tips are references of the cache: GitHub learns from them what is already here.
+        // Without them every push brought the whole history of commits and folders once more.
+        let held: BTreeSet<String> = self.git(&dir, account, &["for-each-ref", "--format=%(objectname)", REFS], None)?.lines().map(str::to_string).collect();
+        let get = |ids: &[&str]| {
+            let ids: Vec<&str> = ids.iter().filter(|id| !held.contains(**id)).copied().collect();
+            if ids.is_empty() { Ok(String::new()) } else { self.git(&dir, account, &fetch, Some(&ids.join("\n"))) }
+        };
         let (kept, replaced) = split_known(before, &now);
-        if !kept.is_empty() {
-            get(&kept)?;
-        }
-        let in_one_go = replaced.is_empty() || get(&replaced).is_ok();
+        get(&[&new[..], &kept[..]].concat())?;
+        let in_one_go = get(&replaced).is_ok();
         let gone = replaced.iter().filter(|t| !in_one_go && get(&[t]).is_err()).copied().collect();
         let known = excluded(kept, replaced, &gone);
         let range = new.iter().map(|t| t.to_string()).chain(known.iter().map(|t| format!("^{t}"))).collect::<Vec<_>>().join("\n");
@@ -133,6 +160,13 @@ impl Checker<'_> {
                 f
             })
             .collect();
+        let findings = if repo.fork { in_fork(account, &repo.name, findings) } else { findings };
+        self.git(&dir, account, &["update-ref", "--stdin"], Some(&reference_changes(REFS, &held, &now)))?;
+        let packs = std::fs::read_dir(dir.join("objects/pack"))?.flatten().filter(|file| file.path().extension().is_some_and(|end| end == "pack")).count();
+        if packs > MOST_PACKS {
+            // The check itself is done; if this fails the next one tries again.
+            self.git(&dir, account, &["repack", "-a", "-d", "-q"], None).err().iter().for_each(|e| eprintln!("{}: {e}", repo.name));
+        }
         Ok((findings, now))
     }
 

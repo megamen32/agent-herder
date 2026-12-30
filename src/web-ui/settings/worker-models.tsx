@@ -1,5 +1,5 @@
 import React from "react";
-import { LimitBar, type LimitMark } from "../quota-panel.js";
+import { humanModelName, LimitBar, type LimitMark } from "../quota-panel.js";
 
 const endpoint = "/api/settings/worker-models";
 const titles = { S: "Рутина", M: "Понятная работа", L: "Сложная работа" };
@@ -15,6 +15,7 @@ type Project = { sizes: Lists; folder?: string; handOut?: boolean; planner?: boo
 type Place = { instance?: string; model?: string; members?: string[] };
 type Models = {
   accounts?: Record<string, Record<string, string>>;
+  accountProviders?: Record<string, Record<string, string>>;
   accountPlaces?: Record<string, string[]>;
   accountParallel?: Record<string, number>;
   sizes: Lists; off?: string[]; parallel?: number; archiveAfterMinutes?: number; planner?: boolean;
@@ -22,8 +23,8 @@ type Models = {
   projects: Record<string, Project>; places: Record<string, Place>;
   notes?: Record<string, string>;
 };
-type Account = { name?: string; reported: boolean; options: string[]; weekLeft?: number; weekReset?: number; weekMark?: LimitMark };
-type Limit = { remainingPercent: number; window: string; resetAt?: number; itemPercent?: number; estimated?: boolean; weekEstimated?: boolean; accounts?: Record<string, Account> };
+type Account = { unavailable?: Limit["accountUnavailable"]; name?: string; reported: boolean; options: string[]; weekLeft?: number; weekReset?: number; weekMark?: LimitMark };
+type Limit = { accountUnavailable?: "auth" | "no_active_plan" | "insufficient_balance" | null; remainingPercent: number; window: string; resetAt?: number; itemPercent?: number; estimated?: boolean; weekEstimated?: boolean; accounts?: Record<string, Account> };
 type Strength = { rank: number; of: number; effort?: string | null; ours?: string | null };
 type KnownProjects = Record<string, { folder?: string | null; openSized: number }>;
 type Props = { knownProjects?: KnownProjects; models: Models; limits: Record<string, Limit>; strength?: Record<string, Strength>; change: (next: Models) => void };
@@ -62,11 +63,49 @@ export function strengthText({ rank, of, effort, ours }: Strength) {
   return `Сила: ${rank}-е место из ${of}` + (differs ? ` (замер на ${efforts[effort] ?? effort}, у нас ${efforts[ours] ?? ours})` : "");
 }
 
+type Meter = { fill?: number; text: string; tone?: LimitMark["tone"] };
+
+/** Strength as a bar on one scale for all rows: the first place fills it, the last one leaves almost nothing. */
+export function strengthMeter(strength?: Strength): Meter {
+  if (!strength || !(strength.of > 0)) return { text: "нет оценки" };
+  const { rank, of } = strength;
+  return { fill: Math.min(100, Math.max(1, Math.round((of - rank + 1) / of * 100))), text: `${rank}-е место` };
+}
+
+/** What is left of the limit as a bar, and for how many items the week lasts. */
+export function leftMeter(limit?: Limit): Meter {
+  if (!limit || !Number.isFinite(limit.remainingPercent)) return { text: "неизвестно", tone: "neutral" };
+  const fill = Math.min(100, Math.max(0, Math.round(limit.remainingPercent)));
+  const items = limit.window === "weekly" && limit.itemPercent ? limit.remainingPercent / limit.itemPercent : 0;
+  return {
+    fill, tone: fill <= 5 ? "red" : fill <= 20 ? "amber" : "neutral",
+    text: `${fill} %${limit.window === "session" ? " сессии" : ""}` +
+      (items >= 1 ? `, ≈ ${items.toLocaleString("ru", { maximumSignificantDigits: 2 }).replace(/\s/g, " ")} дел` : ""),
+  };
+}
+
+function MeterRow({ label, meter, full }: { label: string; meter: Meter; full: string }) {
+  return <span className={`model-meter tone-${meter.tone ?? "neutral"}`} role="img" aria-label={full} title={full}>
+    <span>{label}</span>
+    <span className={meter.fill === undefined ? "model-meter-track model-meter-none" : "model-meter-track"}>
+      {meter.fill !== undefined && <span className="limit-bar-fill" style={{ width: `${meter.fill}%` }} />}
+    </span>
+    <span>{meter.text}</span>
+  </span>;
+}
+
 const placeless = "Дела не получает: не указано, где запускать";
 
 /** True when a model has no place to run and no note that explains why. */
 export function needsPlace(models: Pick<Models, "places" | "notes">, name: string): boolean {
   return !Object.hasOwn(models.places, name) && !models.notes?.[name];
+}
+
+/** What a list calls a model: its short name with the version that its place runs, «GPT Sol» is «GPT-6.2 Sol». A name of the owner's own stays. */
+export function versionedName(models: Pick<Models, "places">, name: string): string {
+  const full = humanModelName(models.places[name]?.model ?? "");
+  const words = (text: string) => text.toLowerCase().split(/[\s-]+/);
+  return words(name).every(word => words(full).includes(word)) ? full : name;
 }
 
 /** Open the field where the place of a model is named, after it is drawn. */
@@ -154,28 +193,32 @@ export function Cards({ models, limits, strength = {}, change, project }: Props 
             const target = rows.findIndex(row => event.clientY < row.getBoundingClientRect().bottom);
             reorder(index, target < 0 ? rows.length - 1 : target);
           }}>⠿</button>
-        <span>{index + 1}. {name}
-          {Object.hasOwn(models.places, name) ? <>
-            {limit && Number.isFinite(limit.remainingPercent) && <small>{limitText(limit)}</small>}
-            {strength[name] && <small>{strengthText(strength[name])}</small>}
-          </> : needsPlace(models, name) ? <small>{placeless} <button type="button" className="worker-place-set"
+        <span>{index + 1}. {versionedName(models, name)}
+          {Object.hasOwn(models.places, name) ? null : needsPlace(models, name) ? <small>{placeless} <button type="button" className="worker-place-set"
             onClick={() => { change({ ...models, places: { ...models.places, [name]: { instance: "" } } }); focusPlace(name); }}>Указать</button></small>
             : <small>{models.notes?.[name]}</small>}
         </span>
         <input type="checkbox" role="switch" aria-label={`${name} во всех списках`} title="Во всех списках"
           checked={!off.includes(name)} onChange={() => change({ ...models, off: toggle(off, name) })} />
         <details className="worker-options"><summary aria-label={`Действия: ${name}`}>⋯</summary>
+          {strength[name] && <small>{strengthText(strength[name])}</small>}
+          {limit && <small>{limitText(limit)}</small>}
           {index > 0 && <label><input type="checkbox" aria-label={`${name} наравне с предыдущей`}
             checked={positions[index] === positions[index - 1]} onChange={() => join(index)} />наравне с предыдущей</label>}
           <button type="button" aria-label={`Убрать ${name}`} onClick={() => update(pack(groups.map(group => remove(group, name))))}>× Убрать</button>
         </details>
+        {Object.hasOwn(models.places, name) && <div className="model-meters">
+          <MeterRow label="Сила" meter={strengthMeter(strength[name])}
+            full={strength[name] ? strengthText(strength[name]) : "Силу этой модели ещё не измеряли"} />
+          {limit && <MeterRow label="Осталось" meter={leftMeter(limit)} full={limitText(limit)} />}
+        </div>}
       </li>;
       })}</ol>
       {groups.some(group => group.length > 1) && <small>Из равных берётся та, чья подписка сильнее отстаёт по времени. Если все уже впереди него, решает порядок в списке</small>}
       <select aria-label={`Добавить модель: ${titles[size]}`} value="" disabled={!choices.length}
         onChange={event => update([...levels, event.target.value])}>
         <option value="" disabled>Добавить модель</option>
-        {choices.map(name => <option key={name}>{name}</option>)}
+        {choices.map(name => <option key={name} value={name}>{versionedName(models, name)}</option>)}
       </select>
     </div>;
   })}</div>;
@@ -198,7 +241,7 @@ export function accountRows(limits: Record<string, Limit>, limited: string[]): {
     const [alias, name] = key.includes("/") ? [key.slice(0, key.indexOf("/")), key.slice(key.indexOf("/") + 1)] : ["", key];
     for (const [id, account] of Object.entries(limit.accounts ?? {})) {
       const row = seen.get(id) ?? { families: new Set<string>(), aliases: new Set<string>() };
-      row.account = account;
+      row.account = { ...account, unavailable: limit.accountUnavailable ?? row.account?.unavailable };
       if (name) row.families.add(name.split(" ")[0]);
       if (alias) row.aliases.add(alias);
       seen.set(id, row);
@@ -277,7 +320,10 @@ export function Editor(props: Props) {
   const { models, change, knownProjects = {} } = props;
   const { projects, places } = models;
   const all = { ...knownProjects, ...projects };
-  const accounts = accountRows(props.limits, Object.keys(models.accountParallel ?? {}));
+  const accounts = accountRows(props.limits, [
+    ...Object.keys(models.accountParallel ?? {}),
+    ...Object.keys(models.accounts ?? {}),
+  ]);
   return <>
     <Cards {...props} />
     {accounts.length > 0 && <section className="card">
@@ -289,7 +335,9 @@ export function Editor(props: Props) {
           {plan && <span>Тариф: {plan}</span>}
           {account?.weekLeft != null
             ? <LimitBar window={{ ...(account.weekMark ?? { usedPercent: 100 - account.weekLeft }), name: "Неделя", resetAt: account.weekReset }} />
-            : <span>Остаток неизвестен</span>}
+            : account?.unavailable ? <span>Не получает дела: {{
+              auth: "провайдер отклонил ключ", no_active_plan: "нет действующей подписки", insufficient_balance: "недостаточно средств",
+            }[account.unavailable]}</span> : <span>Остаток неизвестен</span>}
           <label>Одновременно дел <input type="number" min="1" step="1" placeholder="Без ограничения"
             aria-label={`Одновременно дел: ${title}`} defaultValue={models.accountParallel?.[id] ?? ""}
             onChange={event => {
@@ -351,7 +399,7 @@ export function Editor(props: Props) {
       onBlur={event => { event.target.value = String(models.parallel ?? 5); }} /></label>
     <details><summary>Где запускать</summary>
       {Object.entries(places).map(([name, place]) => <div key={name} className="worker-line">
-        <strong>{name}</strong>
+        <strong>{versionedName(models, name)}</strong>
         {!place.members?.length && (["instance", "model"] as const).map(field => <label key={field}>{field === "instance" ? "Экземпляр" : "Модель"}
           <input id={field === "instance" ? `worker-place-${name}` : undefined} value={place[field] ?? ""} onChange={event => change({ ...models, places: {
             ...places, [name]: { ...place, [field]: event.target.value },
@@ -484,14 +532,26 @@ export function halfText({ items, trouble, minutes }: Half) {
   return `законченных дел ${items}, с трудностями ${trouble} (${Math.round(trouble / items * 100)} %), обычно ${minutes} мин`;
 }
 
+/** The items that went without trouble as a bar: longer is better, and both halves share one scale. */
+export function halfMeter({ items, trouble }: Half): Meter {
+  if (!items) return { text: "дел пока нет" };
+  const fill = Math.round((items - trouble) / items * 100);
+  return { fill, text: `${fill} % гладко` };
+}
+
 export function Lessons({ lessons }: { lessons: Lesson[] }) {
   if (!lessons.length) return <p>Уроков пока нет.</p>;
   return <>{lessons.map(lesson => <div className="worker-card" key={lesson.key}>
     <strong>{lesson.source ?? lesson.key}</strong>
-    <small>{lesson.text ?? "Урок снят, новым делам его не дают."}</small>
-    <div>С уроком: {halfText(lesson.with)}</div>
-    <div>Без урока: {halfText(lesson.without)}</div>
+    <div className="model-meters">
+      <MeterRow label="С уроком" meter={halfMeter(lesson.with)} full={`С уроком: ${halfText(lesson.with)}`} />
+      <MeterRow label="Без урока" meter={halfMeter(lesson.without)} full={`Без урока: ${halfText(lesson.without)}`} />
+    </div>
     <div>{verdicts[lesson.verdict] ?? lesson.verdict}</div>
+    {lesson.text ? <details><summary>Подробности</summary>
+      <small>С уроком: {halfText(lesson.with)}</small><small>Без урока: {halfText(lesson.without)}</small>
+      <small>Текст урока для агента: {lesson.text}</small></details>
+      : <small>Урок снят, новым делам его не дают.</small>}
   </div>)}</>;
 }
 
@@ -509,7 +569,7 @@ export function LessonsSection() {
   }, []);
   return <section className="worker-models" aria-label="Опыт прошлых дел">
     <h2>Опыт прошлых дел</h2>
-    <p>Половина дел получает урок, половина идёт без него. Трудность значит, что исполнителя пришлось просить ещё раз или дело осталось недоделанным.</p>
+    <p>Половина дел получает урок, половина идёт без него. Длиннее полоска: больше дел прошло гладко, без повторных просьб.</p>
     {failed ? <p role="alert">Не удалось загрузить уроки.</p> : lessons && <Lessons lessons={lessons} />}
   </section>;
 }

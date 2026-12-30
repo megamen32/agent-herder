@@ -46,22 +46,25 @@ fn rows(book: &Value, live: impl Fn(u64, Option<&str>) -> bool) -> Vec<Value> {
 
 fn build_row(entry: &Value, status: &str, pid: u64) -> Value {
     let host = entry["host"].as_str().unwrap_or("local");
-    let slot = entry["place"]
-        .as_u64()
-        .map(|place| place.to_string())
-        .unwrap_or_else(|| format!("waiting-{pid}"));
+    let running = status == "running";
+    let slot = if running {
+        entry["place"].as_u64().map_or_else(|| format!("running-{pid}"), |place| place.to_string())
+    } else {
+        format!("waiting-{pid}")
+    };
+    let since = if running && entry["started"].is_number() { &entry["started"] } else { &entry["since"] };
     let who = format!("build-{host}-{pid}");
     let mut row = json!({
         "resource_ref": format!("build:{host}/{slot}"),
         "kind": "build",
         "what": entry["what"],
         "status": status,
-        "since": entry["since"],
+        "since": since,
         "who": who,
         "memory": {"expected_gb": entry["gb"], "taken_gb": usage(entry, status, "used")},
         "cores": {"expected": entry["cores"], "taken": usage(entry, status, "used_cores")},
     });
-    if status == "running" {
+    if running {
         row["holder"] = Value::String(who);
     } else {
         row["waiting"] = Value::String(who);

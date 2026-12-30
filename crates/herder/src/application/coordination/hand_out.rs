@@ -29,7 +29,8 @@ pub struct Letter {
 
 /// Pure: the one letter about a place that refused the sign-in, to the coordinator of the topic that met it first.
 pub(super) fn refusal_letter(refusal: &Refused) -> Option<Letter> {
-    let topic = refusal.topic.clone()?;
+    // Too many requests pass by themselves: nobody has to do anything.
+    let topic = refusal.topic.clone().filter(|_| !refusal.rate)?;
     let place = refusal.place();
     let item = refusal.item.as_deref().map_or_else(String::new, |id| format!(" (first at the item {id})"));
     Some(Letter {
@@ -271,6 +272,8 @@ pub enum Ended {
     Refused,
     /// Herder proved that nothing was sent (the node stayed busy): no worker started.
     Unsent,
+    /// The last model of the route is out of quota until `until`: the item waits in the list, no run does.
+    Quota,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -284,6 +287,9 @@ pub struct Answer {
     /// A GPT model refused it as `cyber_policy`; the item keeps the mark.
     #[serde(default, rename = "gptRefused")]
     pub gpt_refused: bool,
+    /// With `quota`: when the provider lets the last model work again, in ms.
+    #[serde(default)]
+    pub until: Option<i64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -292,6 +298,8 @@ pub struct Change {
     pub size: Option<Size>,
     pub assignee: Option<String>,
     pub note: String,
+    /// Not started again before this.
+    pub due: Option<String>,
 }
 
 /// Closed, given to stronger models, or back to whoever filed it.
@@ -302,14 +310,17 @@ pub fn change(task: &Task, answer: &Answer) -> Change {
         Some(Size::M) => Some(Size::L),
         Some(Size::L) | None => None,
     };
-    let back = |note| Change { state: GoalState::Blocked, size: None, assignee: Some(task.goal.from.clone()), note };
+    let back = |note| Change { state: GoalState::Blocked, size: None, assignee: Some(task.goal.from.clone()), note, due: None };
+    let due = answer.until.and_then(chrono::DateTime::from_timestamp_millis).map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
     match (answer.outcome, stronger) {
-        (Ended::Done, _) => Change { state: GoalState::Done, size: None, assignee: None, note: result.clone() },
-        (Ended::NotDone, Some(size)) => Change { state: GoalState::Open, size: Some(size), assignee: None, note: format!("Not finished: {result}") },
+        (Ended::Done, _) => Change { state: GoalState::Done, size: None, assignee: None, note: result.clone(), due: None },
+        (Ended::NotDone, Some(size)) => Change { state: GoalState::Open, size: Some(size), assignee: None, note: format!("Not finished: {result}"), due: None },
         (Ended::NotDone, None) => back(format!("Not finished by the strongest models: {result}")),
         (Ended::Lost, _) => back(format!("The worker did not answer and may still be at it, check before starting it again: {result}")),
-        (Ended::Refused, _) => Change { state: GoalState::Open, size: None, assignee: None, note: format!("Waits for a model that is not GPT: {result}") },
-        (Ended::Unsent, _) => Change { state: GoalState::Open, size: None, assignee: None, note: format!("Not started, the place stayed busy; the next run tries again: {result}") },
+        (Ended::Refused, _) => Change { state: GoalState::Open, size: None, assignee: None, note: format!("Waits for a model that is not GPT: {result}"), due: None },
+        (Ended::Unsent, _) => Change { state: GoalState::Open, size: None, assignee: None, note: format!("Not started, the place stayed busy; the next run tries again: {result}"), due: None },
+        // Nobody holds it: with a `due` and no word about the assignee it would stay with the worker.
+        (Ended::Quota, _) => Change { state: GoalState::Open, size: None, assignee: Some(String::new()), note: format!("No model had quota until {}: {result}", due.as_deref().unwrap_or("an unknown time")), due },
     }
 }
 
@@ -317,7 +328,7 @@ pub fn change(task: &Task, answer: &Answer) -> Change {
 pub fn tried(answer: &Answer, change: &Change) -> Try {
     match (answer.outcome, change.state) {
         (Ended::Done, _) => Try::Done,
-        (Ended::Lost | Ended::Refused | Ended::Unsent, _) => Try::Lost,
+        (Ended::Lost | Ended::Refused | Ended::Unsent | Ended::Quota, _) => Try::Lost,
         (Ended::NotDone, GoalState::Open) => Try::Raised,
         (Ended::NotDone, _) => Try::GaveUp,
     }
@@ -473,6 +484,18 @@ mod tests {
     }
 
     #[test]
+    fn an_item_due_later_is_not_started_or_counted_against_parallel() {
+        let file = item("wait", r#","size":"S","due":"2099-01-05T02:06:22.000Z""#)
+            + &item("ready", r#","size":"S""#);
+        let channel = fold(&file);
+        assert_eq!(
+            standing(&channel, channel.tasks.get("wait").unwrap(), 0),
+            Standing::Later
+        );
+        assert_eq!(ids(&file, "p", 1), ["ready"]);
+    }
+
+    #[test]
     fn an_item_that_only_waits_for_its_checks_leaves_its_place_to_the_next() {
         let file = item("next", r#","size":"S""#) + &item("run", r#","size":"S","state":"active","assignee":"herder-hands-r0""#);
         let answer = json!({"ok": true, "value": {"outcome": "done"}});
@@ -548,12 +571,13 @@ mod tests {
     fn one_letter_per_refused_place_to_the_coordinator() {
         let refusal = |topic: Option<&str>, item: Option<&str>| Refused {
             instance: Some("oc".into()), model: "p/flash".into(), topic: topic.map(str::to_owned),
-            item: item.map(str::to_owned), since_ms: 7,
+            item: item.map(str::to_owned), since_ms: 7, rate: false,
         };
         for (given, wanted) in [
             (refusal(Some("t"), Some("a")), Some(("t", "oc/p/flash: sign-in refused (first at the item a).", "sign-in-refused-oc/p/flash-7"))),
             (refusal(Some("t"), None), Some(("t", "oc/p/flash: sign-in refused.", "sign-in-refused-oc/p/flash-7"))),
             (refusal(None, Some("a")), None),
+            (Refused { rate: true, ..refusal(Some("t"), Some("a")) }, None),
         ] {
             let letter = refusal_letter(&given);
             assert_eq!(letter.as_ref().map(|l| l.topic.as_str()), wanted.map(|w| w.0));
@@ -573,13 +597,15 @@ mod tests {
             ("L", Ended::NotDone, GoalState::Blocked, None, Some("lead"), Try::GaveUp),
             ("S", Ended::Lost, GoalState::Blocked, None, Some("lead"), Try::Lost),
             ("S", Ended::Unsent, GoalState::Open, None, None, Try::Lost),
+            ("L", Ended::Quota, GoalState::Open, None, Some(""), Try::Lost),
         ] {
             let channel = fold(&item("a", &format!(r#","size":"{size}""#)));
-            let answer = Answer { outcome, result: "why".into(), again: 0, gpt_refused: false };
+            let answer = Answer { outcome, result: "why".into(), again: 0, gpt_refused: false, until: (outcome == Ended::Quota).then_some(1_798_941_982_000) };
             let got = change(&channel.tasks["a"], &answer);
             assert_eq!(tried(&answer, &got), expected);
             assert_eq!((got.state, got.size, got.assignee.as_deref()), (state, next, assignee), "{size} {outcome:?}");
             assert!(got.note.contains("why"));
+            assert_eq!(got.due.as_deref(), (outcome == Ended::Quota).then_some("2027-01-03T02:06:22.000Z"));
         }
     }
 }

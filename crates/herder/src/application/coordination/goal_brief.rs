@@ -101,7 +101,7 @@ struct Branch<'a> {
 
 /// The open branches of every readable topic, with the branch each is under.
 fn branches<'a>(topics: &'a [(String, Option<Channel>)], now_ms: i64) -> BTreeMap<Key, Branch<'a>> {
-    let mut all = BTreeMap::new();
+    let mut all: BTreeMap<Key, Branch> = BTreeMap::new();
     for (topic, channel) in topics {
         let Some(channel) = channel else { continue };
         let open = |task: &&Task| task.goal.state.open() && !tree::cancelled(channel, task);
@@ -112,6 +112,11 @@ fn branches<'a>(topics: &'a [(String, Option<Channel>)], now_ms: i64) -> BTreeMa
             let value = node(channel, task, now_ms);
             all.insert(key, Branch { topic, task, channel, rank: rank(channel, task, now_ms), up, value });
         }
+    }
+    // Under a closed item an open branch stands as a root.
+    let known: BTreeSet<Key> = all.keys().cloned().collect();
+    for branch in all.values_mut() {
+        branch.up = branch.up.take().filter(|up| known.contains(up));
     }
     // Goals placed under a goal of another topic, unless that makes a circle.
     let cross: Vec<(Key, Key)> = all

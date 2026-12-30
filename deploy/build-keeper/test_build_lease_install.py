@@ -12,6 +12,7 @@ SHA = "a" * 40
 ROLLOUT = HERE.parent / "fleet/rollout-rust-http.py"
 
 
+@unittest.skipUnless(sys.platform == "linux", "the rollout installs Linux build wrappers only")
 class RolloutInstall(unittest.TestCase):
     def test_rollout_sets_links_leaves_foreign_files_and_switch_removes_own_links(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -79,10 +80,16 @@ class RolloutInstall(unittest.TestCase):
         for host in ("roomhacker-server-88", "server-44", "unlisted"):
             with self.subTest(host=host), tempfile.TemporaryDirectory() as folder:
                 home = Path(folder)
+                settings = home / ".config/agent-herder/herder.env"
+                settings.parent.mkdir(parents=True)
+                settings.write_text("BUILD_LEASE_ENABLED=1\n")
+                legacy = home / ".local/bin/cargo"
+                legacy.parent.mkdir(parents=True)
+                legacy.symlink_to(home / "agents-projects/build-keeper/build_lease.py")
                 env = {**os.environ, "HOME": str(home), "BUILD_LEASE_HOST": host}
                 env.pop("BUILD_LEASE_SETTINGS", None)
                 subprocess.run(["bash", str(HERE / "install.sh"), "deploy", SHA], env=env, check=True, capture_output=True, text=True)
-                self.assertFalse((home / ".local/bin/cargo").is_symlink())
+                self.assertFalse(legacy.is_symlink())
 
 
 if __name__ == "__main__":

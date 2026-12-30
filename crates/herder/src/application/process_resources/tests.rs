@@ -611,10 +611,10 @@ async fn resource_status_includes_running_and_waiting_builds_from_the_book() {
     let pid = std::process::id();
     let book = json!({
         "running": [
-            {"pid": pid, "host": "server-100", "place": 1, "what": "cargo test", "since": 100, "gb": 8, "used": 3.5, "cores": 4, "used_cores": 2},
+            {"pid": pid, "host": "server-100", "place": 1, "what": "cargo test", "since": 100, "started": 105, "gb": 8, "used": 3.5, "cores": 4, "used_cores": 2},
             {"pid": pid, "born": "wrong-start", "host": "server-100", "place": 2, "what": "dead"}
         ],
-        "waiting": [{"pid": pid, "host": "server-100", "what": "cargo check", "since": 110, "gb": 4, "cores": 2}],
+        "waiting": [{"pid": pid, "host": "server-100", "place": 1, "what": "cargo check", "since": 110, "gb": 4, "cores": 2}],
         "learned": {"cargo check": [{"gb": 3, "cores": 2}]}
     }).to_string();
     let path = f.root.join("book.json");
@@ -624,10 +624,12 @@ async fn resource_status_includes_running_and_waiting_builds_from_the_book() {
     assert_eq!(rows.len(), 3, "{answer}");
     assert_eq!(rows[0]["resource_ref"], "build-slot");
     assert_eq!(rows[1]["status"], "running");
-    assert_eq!(rows[1]["since"], 100);
+    assert_eq!(rows[1]["since"], 105);
     assert_eq!(rows[1]["memory"], json!({"expected_gb": 8, "taken_gb": 3.5}));
     assert_eq!(rows[1]["cores"], json!({"expected": 4, "taken": 2.0}));
     assert_eq!(rows[2]["status"], "waiting");
+    assert_eq!(rows[2]["resource_ref"], format!("build:server-100/waiting-{pid}"));
+    assert_eq!(rows[2]["since"], 110);
     assert_eq!(rows[2]["waiting"], format!("build-server-100-{pid}"));
     assert_eq!(fs::read_to_string(path).unwrap(), book);
 }
