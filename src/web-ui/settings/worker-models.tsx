@@ -526,14 +526,26 @@ export function halfText({ items, trouble, minutes }: Half) {
   return `законченных дел ${items}, с трудностями ${trouble} (${Math.round(trouble / items * 100)} %), обычно ${minutes} мин`;
 }
 
+/** The items that went without trouble as a bar: longer is better, and both halves share one scale. */
+export function halfMeter({ items, trouble }: Half): Meter {
+  if (!items) return { text: "дел пока нет" };
+  const fill = Math.round((items - trouble) / items * 100);
+  return { fill, text: `${fill} % гладко` };
+}
+
 export function Lessons({ lessons }: { lessons: Lesson[] }) {
   if (!lessons.length) return <p>Уроков пока нет.</p>;
   return <>{lessons.map(lesson => <div className="worker-card" key={lesson.key}>
     <strong>{lesson.source ?? lesson.key}</strong>
-    <small>{lesson.text ?? "Урок снят, новым делам его не дают."}</small>
-    <div>С уроком: {halfText(lesson.with)}</div>
-    <div>Без урока: {halfText(lesson.without)}</div>
+    <div className="model-meters">
+      <MeterRow label="С уроком" meter={halfMeter(lesson.with)} full={`С уроком: ${halfText(lesson.with)}`} />
+      <MeterRow label="Без урока" meter={halfMeter(lesson.without)} full={`Без урока: ${halfText(lesson.without)}`} />
+    </div>
     <div>{verdicts[lesson.verdict] ?? lesson.verdict}</div>
+    {lesson.text ? <details><summary>Подробности</summary>
+      <small>С уроком: {halfText(lesson.with)}</small><small>Без урока: {halfText(lesson.without)}</small>
+      <small>Текст урока для агента: {lesson.text}</small></details>
+      : <small>Урок снят, новым делам его не дают.</small>}
   </div>)}</>;
 }
 
@@ -551,7 +563,7 @@ export function LessonsSection() {
   }, []);
   return <section className="worker-models" aria-label="Опыт прошлых дел">
     <h2>Опыт прошлых дел</h2>
-    <p>Половина дел получает урок, половина идёт без него. Трудность значит, что исполнителя пришлось просить ещё раз или дело осталось недоделанным.</p>
+    <p>Половина дел получает урок, половина идёт без него. Длиннее полоска: больше дел прошло гладко, без повторных просьб.</p>
     {failed ? <p role="alert">Не удалось загрузить уроки.</p> : lessons && <Lessons lessons={lessons} />}
   </section>;
 }
