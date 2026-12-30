@@ -7,12 +7,18 @@
 export const on = { cron: "* * * * *" };
 
 const SCHEMA = {
-  type: "object", required: ["outcome", "result"], additionalProperties: false,
+  type: "object", required: ["outcome", "result", "checked"], additionalProperties: false,
   properties: {
-    outcome: { enum: ["done", "not_done"] }, result: { type: "string", minLength: 1 },
+    // What really ran on the last commit. A PR of which nothing ran is no finished work (PR 1955 did not compile).
+    checked: { enum: ["tests", "compiled", "no_code", "nothing"] },
+    outcome: { enum: ["done", "not_done", "waits"] }, result: { type: "string", minLength: 1 },
     pr: { type: "string", minLength: 1 },
   },
 };
+
+// What a worker must know whatever the item says (30.12: workers looked for server-100 over SSH, and items that only waited were taken again at once).
+const HERE = "\n\nYou already run on server-100: run its commands here, without SSH. If nothing is left for you to do and the item only waits for something outside your hands (checks in a queue, a merge or a rollout by somebody else, a date, another item), answer outcome waits, not not_done, and say in result what it waits for.";
+const waitsMs = 6 * 3600000;
 
 const ROUTER_SCHEMA = {
   type: "object",
@@ -20,28 +26,24 @@ const ROUTER_SCHEMA = {
   properties: { kind: { type: "string", minLength: 1 }, reason: { type: "string", minLength: 1 } },
 };
 
-const interval = 3 * 60000;
-// Queued checks are waited for up to a day, read twice as seldom each time, at least once an hour.
-const longestWait = 24 * 3600000;
-const rarest = 3600000;
+// A worker is done once its PR is pushed (owner, 30.12.2026): merge-green lands it, and what breaks later goes to a
+// fresh worker. Only an item that others wait for stays open until the merge; no model runs meanwhile.
+const firstLook = 5 * 60000;
+const rarest = 15 * 60000;
+const longestWait = 3 * 24 * 3600000;
 
-// `last`: the deadline has come, this read decides; nothing waits or repairs after it.
-type Follower = { deadlineMs: number; delayMs: number; errors: number; repairs: number; base: string; last?: boolean };
+type Waiting = { deadlineMs: number; delayMs: number; errors: number };
+type Look = { nowMs: number; state?: GitPull["state"]; error?: string };
 
-type Seen =
-  | { kind: "woke"; nowMs: number }
-  | { kind: "read"; pull: GitPull }
-  | { kind: "read"; error: string }
-  | { kind: "repaired"; outcome: string; result: string };
-
-type Move =
-  | { move: "read"; next: Follower }
-  | { move: "sleep"; next: Follower }
-  | { move: "repair"; note: string; next: Follower }
-  | { move: "finish"; outcome: string; result: string };
-
-const finish = (base: string, note: string, outcome = "done"): Move => ({ move: "finish", outcome, result: `${base}${note}` });
-const neverFinished = "the checks never finished: still pending after 24 hours";
+// Pure: how the wait for the merge goes on after a look at the PR; a note ends it.
+export function afterLook(w: Waiting, look: Look): Waiting | { note: string } {
+  if (look.state === "MERGED") return { note: "The PR is merged." };
+  if (look.state === "CLOSED") return { note: "The PR was closed without a merge." };
+  const errors = look.error ? w.errors + 1 : 0;
+  if (errors === 3) return { note: `The PR could not be read, so nobody knows whether it is merged: ${look.error}` };
+  if (look.nowMs >= w.deadlineMs) return { note: "The PR is not merged after three days: begin from its branch." };
+  return { ...w, errors, delayMs: Math.min(w.delayMs * 2, rarest) };
+}
 
 // Pure: the last model of the route is out of quota for long: herder puts the item off until the reset.
 // `before` is what this run already has, so that the next worker goes on with its PR and opens no second one.
@@ -54,42 +56,15 @@ export function quotaAnswer(error: unknown, route: any[], before?: { result?: st
   return { outcome: "quota", result: names + earlier, until };
 }
 
-// Pure: what a follower does next after the clock moved, a check read or the
-// worker's repair. followChecks below only runs the returned action.
-export function advance(f: Follower, seen: Seen): Move {
-  if (seen.kind === "woke") {
-    return { move: "read", next: seen.nowMs >= f.deadlineMs ? { ...f, last: true } : f };
-  }
-  if (seen.kind === "repaired") {
-    if (seen.outcome !== "done") return { move: "finish", outcome: seen.outcome, result: seen.result };
-    return { move: "sleep", next: { ...f, repairs: f.repairs + 1, delayMs: interval } };
-  }
-  if ("error" in seen) {
-    if (f.last) return finish(f.base, neverFinished, "not_done");
-    const errors = f.errors + 1;
-    if (errors === 3) return finish(f.base, `checks were not followed: ${seen.error}`);
-    return { move: "sleep", next: { ...f, errors, delayMs: interval } };
-  }
-  const { state, checks } = seen.pull;
-  if (state === "CLOSED") return finish(f.base, "the PR was closed");
-  if (state === "MERGED") return finish(f.base, "all checks green");
-  if (seen.pull.conflict === true) {
-    const decision = `The PR conflicts with ${seen.pull.base}: merge origin/${seen.pull.base} into the branch, keep both sides, push`;
-    if (f.repairs === 2 || f.last) return finish(f.base, `PR conflicts with ${seen.pull.base}`, "not_done");
-    return { move: "repair", note: decision, next: { ...f, errors: 0 } };
-  }
-  if (f.last && (seen.pull.conflict == null || checks.pending.length || (!checks.passed && !checks.failed.length))) {
-    return finish(f.base, neverFinished, "not_done");
-  }
-  if (seen.pull.conflict == null) return { move: "sleep", next: { ...f, errors: 0, delayMs: interval } };
-  if (checks.pending.length || (!checks.passed && !checks.failed.length)) {
-    return { move: "sleep", next: { ...f, errors: 0, delayMs: Math.min(Math.max(f.delayMs, interval) * 2, rarest) } };
-  }
-  if (!checks.failed.length) return finish(f.base, "all checks green");
-  const decision = checks.failed.map(check => `${check.name}: ${check.detailsUrl || "no link"}`).join("\n");
-  if (f.repairs === 2 || f.last) return finish(f.base, `Failed checks:\n${decision}`, "not_done");
-  return { move: "repair", note: decision, next: { ...f, errors: 0 } };
+// Pure: what the checks of a PR say about the model that made it; undefined while they run.
+export function verdict(pull: Pick<GitPull, "state" | "checks">): "green" | "red" | undefined {
+  if (pull.state === "MERGED") return "green";
+  if (pull.checks.failed.length) return "red";
+  return pull.state === "CLOSED" ? "red" : pull.checks.passed && !pull.checks.pending.length ? "green" : undefined;
 }
+
+// Pure: the places that a judge's answer or herder still allows, in the order of `route`.
+const AFRESH = "\n\nAn earlier try of another model did not solve this. Begin anew from the newest main branch in a fresh worktree; leave its branch and PR alone and do not read them.";
 
 type Held = { topic: string; id: string; me: string; run_id: string };
 export function deadRunNote(item: Held, run: any): string | undefined {
@@ -101,31 +76,49 @@ export function deadRunNote(item: Held, run: any): string | undefined {
   return `Hand-out run ${item.run_id} ended ${run.state}: ${error}${pr ? `; PR ${pr}` : ""}`;
 }
 
-async function followChecks(answer: any, prompt: string, run: (text: string) => Promise<any>) {
-  const pr = answer.pr;
-  const minute = 60000;
-  const started = await now();
-  let follower: Follower = { deadlineMs: started + longestWait, delayMs: 5 * minute, errors: 0, repairs: 0, base: `${answer.result}\n${pr}\n` };
+async function merged(url: string): Promise<string> {
+  let waiting: Waiting = { deadlineMs: await now() + longestWait, delayMs: firstLook, errors: 0 };
   for (;;) {
-    const remaining = follower.deadlineMs - await now();
-    if (remaining > 0) await sleep(Math.min(follower.delayMs, remaining));
-    let move = advance(follower, { kind: "woke", nowMs: await now() });
-    while (move.move !== "sleep") {
-      if (move.move === "finish") return { outcome: move.outcome, result: move.result };
-      if (move.move === "repair") {
-        const said = await run(`${prompt}\n\n${pr}\n${move.note.startsWith("The PR conflicts with ") ? "PR conflict:" : "Failed checks:"}\n${move.note}\nFix it on the same branch of the same PR, push, answer again.`);
-        move = advance(move.next, { kind: "repaired", outcome: said.outcome, result: said.result });
-      } else {
-        let seen: Seen;
-        try {
-          seen = { kind: "read", pull: await git({ op: "pull", url: pr }) };
-        } catch (error) {
-          seen = { kind: "read", error: error instanceof Error ? error.message : String(error) };
-        }
-        move = advance(move.next, seen);
-      }
+    await sleep(waiting.delayMs);
+    let read: { state?: GitPull["state"]; error?: string };
+    try { read = { state: (await git({ op: "pull", url })).state }; } catch (error) { read = { error: String((error as Error)?.message ?? error) }; }
+    const next = afterLook(waiting, { nowMs: await now(), ...read });
+    if ("note" in next) return next.note;
+    waiting = next;
+  }
+}
+
+const longestLook = 20 * 3600000; // below the day after which an item in work counts as left alone
+
+async function graded(url: string): Promise<"green" | "red" | undefined> {
+  const until = await now() + longestLook;
+  for (let delay = firstLook; await now() < until; delay = Math.min(delay * 2, rarest)) {
+    await sleep(delay);
+    try {
+      const pull = await git({ op: "pull", url }), said = verdict(pull);
+      if (said) return said;
+      // Checks are listed within minutes, even in a long queue: a repository without any gives no verdict.
+      if (delay > firstLook && !pull.checks.passed && !pull.checks.pending.length) return undefined;
+    } catch (_) { /* the next look reads it */ }
+  }
+  return undefined;
+}
+
+// The worker could compile nothing: its draft is compiled on one machine at GitHub (fleet-session.yml), without a model
+// and without a place in the hand-out. Green, it is marked ready and gets its full checks.
+async function compiled(url: string): Promise<{ outcome: "done" | "broken" | "unchecked"; note: string }> {
+  const said = await graded(url);
+  if (!said) return { outcome: "unchecked", note: "GitHub gave no answer either." };
+  try {
+    if (said === "red") {
+      const failed = (await git({ op: "pull", url })).checks.failed.map(check => `${check.name}: ${check.detailsUrl || "no link"}`);
+      return { outcome: "broken", note: `Failed checks:\n${failed.join("\n")}` };
     }
-    follower = move.next;
+    const r = await exec({ argv: ["bash", "-c", 'export HOME=~\ngh pr ready "$1"', "hand-out", url], timeoutMs: 60000 });
+    if (r.exitCode !== 0) throw Error(r.stderr.trim().slice(0, 300));
+    return { outcome: "done", note: "Compiled and tested at GitHub as a draft, then marked ready." };
+  } catch (error) {
+    return { outcome: "broken", note: `The draft is ${said} at GitHub, but the next step failed: ${String(error).slice(0, 300)}` };
   }
 }
 
@@ -184,6 +177,13 @@ export function dotActionExport(context: any, actions: any[], result: any): { id
     "",
   ].filter(Boolean).join("\n");
   return { id, markdown };
+}
+
+// Pure: the last error and, when several places were tried, what each of them answered.
+export function failure(error: any): string {
+  const last = String(error).slice(0, 600);
+  const tried: string[] = error?.tried ?? [];
+  return tried.length > 1 ? `${last}\nPlaces tried:\n${tried.map(line => `- ${line.slice(0, 240)}`).join("\n")}` : last;
 }
 
 type Part = { members: string[] } | { models: any[] };
@@ -312,6 +312,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     const taken = await call("goal_set", { ...item, state: "active" });
     if (taken.heldBy) return { id: start.id, heldBy: taken.heldBy };
     let route = start.route;
+    let steps: any[][] = start.steps ?? [];
     if (start.router) {
       try {
         const judged = await ask<any>(start.router.prompt, {
@@ -332,6 +333,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
           await log(`router: ${start.id}: unknown kind; using usual route`);
         } else {
           route = keptPlaces(start.route, judgedRoute);
+          steps = steps.map(step => keptPlaces(step, judgedRoute)).filter(step => step.length);
           if (!route.length) {
             await call("goal_set", { ...item, state: "open", assignee: "", note: "Router kind has no free place; the next pass tries again." });
             return { id: start.id, outcome: "open" };
@@ -346,7 +348,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     const run = (prompt: string, places: any[]) => {
       asked += 1;
       const route = places.map((place: any) => ({ ...place, cwd: start.folder, retries: 2 }));
-      return ask<any>(prompt, { route, schema: SCHEMA, maxMs: 6 * 3600000, questions: false, releaseLongQuota: !start.planner });
+      return ask<any>(prompt + HERE, { route, schema: SCHEMA, maxMs: 6 * 3600000, questions: false, releaseLongQuota: !start.planner });
     };
     // A member of the mail gets the item and one letter; herder decides who and what its answers mean.
     const give = async (members: string[], prompt: string): Promise<any> => {
@@ -416,7 +418,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     let dotActionExports: string[] = [];
     let prompt = start.prompt;
     // A GPT `cyber_policy` refusal: the item goes at once to the places that are not GPT (`start.away`),
-    // and herder keeps the mark, so no later start, repair or GPT account is asked again.
+    // and herder keeps the mark, so no later start or GPT account is asked again.
     let refused = false;
     const walk = async (route: any[]) => {
       const all = parts(route);
@@ -428,35 +430,24 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
           if (said.gone) return "gone";
           if (said.back) { prompt += `\n\nA member of the mail had this item before you: ${said.note}`; continue; }
           answer = said;
-          // One repair goes to the same member by the same way, the next ones to the models after it.
-          const after = all.slice(n + 1).flatMap(rest => "models" in rest ? rest.models : []);
-          let repairs = 0;
-          const repair = async (text: string) => {
-            repairs += 1;
-            const again = repairs === 1 ? await give([said.member], text) : { back: true };
-            if (again.dotActionExport) dotActionExports.push(again.dotActionExport);
-            if (again.gone) throw new Error("the item was given to somebody else");
-            if (!again.back) return again;
-            if (!after.length) return { outcome: "not_done", result: again.note ?? "no place left for the repair" };
-            return run(text, after);
-          };
-          if (answer.pr) {
-            const checked = await followChecks(answer, prompt, repair);
-            answer = {
-              ...checked,
-              ...(dotActionExports.length ? { dotActionExport: dotActionExports[dotActionExports.length - 1], dotSession: said.dotSession } : {}),
-            };
-          }
         } else {
           answer = await run(prompt, part.models);
-          if (!start.planner && answer.outcome !== "done") answer = await run(prompt + "\n\nThe previous try did not finish it: " + answer.result, part.models);
-          if (answer.outcome === "done" && answer.pr) answer = await followChecks(answer, prompt, text => run(text, part.models));
+          if (!start.planner && answer.outcome === "not_done") answer = await run(prompt + "\n\nThe previous try did not finish it: " + answer.result, part.models);
         }
       }
     };
     try {
       try {
-        if (await walk(route) === "gone") return { id: start.id, outcome: "gone" };
+        // One model and effort after the other, each from the same beginning, until one solves it.
+        for (const [n, step] of steps.entries()) {
+          const said = await run(prompt + (n ? AFRESH : ""), step);
+          if (said.outcome === "done") { answer = said; break; }
+        }
+        if (steps.length && !answer) {
+          route = route.filter((place: any) => !steps.some(step => keptPlaces([place], step).length));
+          prompt += AFRESH;
+        }
+        if (!answer && await walk(route) === "gone") return { id: start.id, outcome: "gone" };
       } catch (error) {
         if (refused || !/cyber_policy/i.test(String(error))) throw error;
         refused = true;
@@ -467,22 +458,42 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
         if (away.length && await walk(away) === "gone") return { id: start.id, outcome: "gone" };
         if (!away.length) answer = { outcome: "refused", result: `GPT refused it (cyber_policy) and no model that is not GPT has a place; it waits: ${said}` };
       }
+      if (answer?.outcome === "done" && answer.pr && answer.checked === "nothing") {
+        const rest = `${answer.result}\n${answer.pr}`;
+        // Nobody holds the item meanwhile; if this run dies, it falls due by itself.
+        await call("goal_set", { ...item, state: "open", assignee: "", due: new Date(await now() + longestLook + 3600000).toISOString(), note: `GitHub compiles its draft PR: ${rest}` });
+        const { outcome, note } = await compiled(answer.pr);
+        const back = await call("goal_set", { ...item, state: "active", assignee: start.me });
+        if (back.heldBy) return { id: start.id, heldBy: back.heldBy };
+        answer = { ...answer, outcome, result: `${rest}\n${note}`, pr: undefined };
+        if (outcome === "done" && start.awaited) answer.result += `\n${await merged(rest.split("\n").pop()!)}`;
+      } else if (answer?.outcome === "done" && answer.pr) {
+        const note = start.awaited ? `\n${await merged(answer.pr)}` : "";
+        answer = { ...answer, result: `${answer.result}\n${answer.pr}${note}` };
+      }
       if (!answer) answer = { outcome: "not_done", result: prompt.slice(start.prompt.length).trim() };
     } catch (error) {
       // Herder proved that nothing was sent (the node stayed busy): the item is open for the next run.
       const busy = (error as any)?.unsent === true && (error as any)?.busy === true;
-      answer = quotaAnswer(error, refused ? start.away ?? [] : route, answer) ?? { outcome: busy ? "unsent" : "lost", result: String(error).slice(0, 600) };
+      answer = quotaAnswer(error, refused ? start.away ?? [] : route, answer) ?? { outcome: busy ? "unsent" : "lost", result: failure(error) };
+    }
+    if (answer.outcome === "waits") {
+      await call("goal_set", { ...item, state: "open", assignee: "", due: new Date(await now() + waitsMs).toISOString(), note: `Waits, nothing to do until then: ${answer.result}` });
+      return { id: start.id, outcome: "waits" };
     }
     const told = { outcome: answer.outcome, result: answer.result, again: Math.max(0, asked - 1), ...(refused ? { gptRefused: true } : {}), ...(answer.until ? { until: answer.until } : {}) };
     await call("goal_set", { ...item, answer: told });
+    // The item is closed; the checks of its PR only say how good the model was.
+    const red = steps.length && answer.outcome === "done" && answer.pr && await graded(answer.pr) === "red";
     return {
       id: start.id,
       outcome: answer.outcome,
+      ...(red ? { red } : {}),
       ...(dotActionExports.length ? { dotActionExports } : {}),
       ...(answer.dotActionExport ? { dotActionExport: answer.dotActionExport, dotSession: answer.dotSession } : {}),
     };
   };
-  const list = await call("goal_list", { start: 100, followsChecks: true });
+  const list = await call("goal_list", { start: 100 });
   // A place whose sign-in was refused is passed over for an hour; its coordinator gets one letter (same nonce, one letter).
   for (const letter of list.letters ?? []) {
     try { await herder("mailbox_post", { ...letter, tag: "important" }); } catch (_) { /* the next run writes it */ }

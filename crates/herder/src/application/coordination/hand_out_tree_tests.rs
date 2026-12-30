@@ -4,7 +4,7 @@ use super::*;
 fn planner_hands_the_next_item_to_a_worker() {
     let mut models = models();
     models.sizes.insert(Size::L, vec![worker_models::Level::One("GLM".into())]);
-    let starts = |file: &str| startable(configured, &fold(file), "p", &models, 4, 0, "r1", false, &[], &mut Slots::default());
+    let starts = |file: &str| startable(configured, &fold(file), "p", &models, 4, 0, "r1", &[], &mut Slots::default());
     let file = item("plan", r#", "level":"direction""#) + &item("old", r#", "parent":"plan","state":"done","note":"verified""#);
     let batch = starts(&file);
     assert_eq!(batch.len(), 1);
@@ -20,7 +20,7 @@ fn planner_lead_gets_one_hour_and_can_decide() {
     use crate::application::coordination::channel::{Clock, due_lines};
     let mut models = models();
     models.sizes.insert(Size::L, vec![worker_models::Level::One("GLM".into())]);
-    let starts = |file: &str, now, settings: &WorkerModels| startable(configured, &fold(file), "p", settings, 4, now, "r1", false, &[], &mut Slots::default());
+    let starts = |file: &str, now, settings: &WorkerModels| startable(configured, &fold(file), "p", settings, 4, now, "r1", &[], &mut Slots::default());
     let plan = item("d", r#", "level":"direction","lead":"coordinator@p","at":"1970-01-01""#);
     assert_eq!(starts(&plan, 0, &models).len(), 1);
     let held = plan + "{\"type\":\"address\",\"from\":\"a\",\"name\":\"coordinator\",\"kind\":\"role\",\"holder\":\"bob\",\"untilMs\":99999999,\"atMs\":0}\n";
@@ -51,7 +51,7 @@ fn planner_walk_large_topic() {
     let models = models();
     let start = std::time::Instant::now();
     assert!(due_lines(&c, "p", &clock).is_empty());
-    assert_eq!(startable(configured, &c, "p", &models, 4, 0, "r1", false, &[], &mut Slots::default()).len(), 4);
+    assert_eq!(startable(configured, &c, "p", &models, 4, 0, "r1", &[], &mut Slots::default()).len(), 4);
     eprintln!("planner walk: {:?}", start.elapsed());
 }
 

@@ -54,6 +54,24 @@ fn a_model_out_of_quota_is_followed_by_the_models_after_a_dot() {
     }
 }
 
+/// The engine tells the workflow what each place answered.
+#[test]
+fn a_failed_item_names_every_place_that_was_tried() {
+    let source = compile_workflow("async function main() { try { await ask('x', { route: [{instance:'i',model:'a'},{instance:'i',model:'b'}] }); } catch (e) { return (e as any).tried; } }").unwrap();
+    let mut journal = Journal::new();
+    for _ in 0..4 {
+        match run_step(&source, &journal, &json!({})) {
+            StepResult::Completed(value) => return assert_eq!(json!(value), json!(["i/a: refused a", "i/b: refused b"])),
+            StepResult::Suspended(calls) => for call in calls {
+                let error = format!("workflow_ask:{}", json!({"action": "fallback", "error": format!("refused {}", call.args["model"].as_str().unwrap()), "unsent": true}));
+                journal.insert(call.key, JournalValue::Err { ok: false, error, issued_rev: 0, rev: 0 });
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+    panic!("the ask does not end");
+}
+
 /// What the free judge writes goes through the engine's own reader of structured answers,
 /// so an answer the engine cannot take shows here as a worker on the usual route.
 #[test]
