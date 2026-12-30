@@ -171,7 +171,7 @@ mod tests {
         assert!(valid_score(0.0));
     }
 
-    #[test]
+    #[test]\n    fn configured_places_with_explicit_models_receive_ratings() {\n        let good = source::snapshot(None, recorded()).unwrap();\n        let models = serde_json::from_value(json!({\n            "places": {\n                "custom": {"instance":"oc","model":"deepseek/deepseek-v4.1-flash-1017"}\n            }\n        })).unwrap();\n        let ratings = project(Daily { good: Some(good), ..Daily::default() }, &models, str::to_owned);\n        assert_eq!(ratings.score("custom"), Some(59.5));\n    }\n\n    #[test]
     fn broken_wrong_version_and_jump_keep_last_good_date_and_every_score() {
         let baseline = source::snapshot(None, recorded()).unwrap();
         let mut cache = Daily { good: Some(baseline.clone()), ..Daily::default() };
