@@ -102,8 +102,8 @@ fn the_same_check_wait_is_not_a_stall() {
     assert!(text_runs::waiting_on_checks(&chat, 5));
     assert!(!text_runs::waiting_on_checks(&chat, 5 + 3 * 60 * 60));
     let late = PROGRESS_TIMEOUT_S + 20;
-    assert_eq!(super::super::stale_active::idle_seconds(&chat, late), Some(0));
-    assert!(super::super::visibility::phase_warning("chat", &chat, late, false).is_none());
+    assert_eq!(crate::workflows::autopilot::stale_active::idle_seconds(&chat, late), Some(0));
+    assert!(crate::workflows::autopilot::visibility::phase_warning("chat", &chat, late, false).is_none());
     let (mut chat, effects) = tick(chat, Observation::Missing, late * 1_000);
     assert!(effects.is_empty(), "{effects:?}");
     for seconds in [PROGRESS_TIMEOUT_S + 21, 3 * 60 * 60 - 1] {
