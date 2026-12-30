@@ -180,45 +180,91 @@ pub fn below<'a, G: Tree>(graph: &'a G, id: &str) -> Vec<&'a G::Node> {
 
 /// IDs participating in a parent or dependency cycle.
 ///
-/// Parent and dependency links are checked independently. A malformed cycle is
-/// reported, but it never makes the traversal functions loop.
+/// Parent and dependency links are checked independently. Unlike scheduling,
+/// this topology check includes closed nodes.
 pub fn circles(links: &[Link]) -> BTreeSet<String> {
-    let known = ByKey::new(links);
-    let mut result = BTreeSet::new();
-    for link in links {
-        for dependency in [false, true] {
-            let starts: Vec<&Link> = if dependency {
-                link.after
-                    .iter()
-                    .filter_map(|item| known.get(&key(item)))
-                    .collect()
-            } else {
-                written_parent(&known, link).into_iter().collect()
-            };
-            for mut current in starts {
-                let mut seen = vec![key(&link.id)];
-                loop {
-                    let id = key(&current.id);
-                    if let Some(start) = seen.iter().position(|item| item == &id) {
-                        result.extend(seen[start..].iter().map(|id| id.to_string()));
-                        break;
-                    }
-                    seen.push(id);
-                    let next = if dependency {
-                        current.after.first().and_then(|item| known.get(&key(item)))
+    let known: BTreeMap<_, _> = links
+        .iter()
+        .enumerate()
+        .map(|(i, link)| (key(&link.id), i))
+        .collect();
+    let lookup = |id: &str| known.get(&key(id)).copied();
+    [false, true]
+        .into_iter()
+        .flat_map(|dependency| {
+            let edges: Vec<Vec<usize>> = links
+                .iter()
+                .map(|link| {
+                    if dependency {
+                        link.after.iter().filter_map(|id| lookup(id)).collect()
                     } else {
-                        current
-                            .parent
-                            .as_deref()
-                            .and_then(|item| known.get(&key(item)))
-                    };
-                    let Some(next) = next else { break };
-                    current = next;
+                        link.parent()
+                            .filter(|id| !id.trim().is_empty())
+                            .and_then(lookup)
+                            .into_iter()
+                            .collect()
+                    }
+                })
+                .collect();
+            cycle_members(&edges)
+        })
+        .map(|i| key(&links[i].id).into_owned())
+        .collect()
+}
+
+fn cycle_members(edges: &[Vec<usize>]) -> Vec<usize> {
+    let mut reverse = vec![Vec::new(); edges.len()];
+    for (from, targets) in edges.iter().enumerate() {
+        for &to in targets {
+            reverse[to].push(from);
+        }
+    }
+
+    // Strongly connected components: get finishing order in the forward
+    // graph, then walk the reverse graph in reverse finishing order.
+    let mut finished = Vec::with_capacity(edges.len());
+    let mut seen = vec![false; edges.len()];
+    let mut stack = Vec::new();
+    for start in 0..edges.len() {
+        if std::mem::replace(&mut seen[start], true) {
+            continue;
+        }
+        stack.push((start, edges[start].iter()));
+        while let Some((node, outgoing)) = stack.last_mut() {
+            if let Some(&next) = outgoing.next() {
+                if !std::mem::replace(&mut seen[next], true) {
+                    stack.push((next, edges[next].iter()));
                 }
+            } else {
+                finished.push(*node);
+                stack.pop();
             }
         }
     }
-    result
+
+    seen.fill(false);
+    let mut members = Vec::new();
+    let mut component = Vec::new();
+    let mut pending = Vec::new();
+    for start in finished.into_iter().rev() {
+        if std::mem::replace(&mut seen[start], true) {
+            continue;
+        }
+        pending.push(start);
+        while let Some(node) = pending.pop() {
+            component.push(node);
+            for &next in &reverse[node] {
+                if !std::mem::replace(&mut seen[next], true) {
+                    pending.push(next);
+                }
+            }
+        }
+        if component.len() > 1 || edges[start].contains(&start) {
+            members.extend_from_slice(&component);
+        }
+        component.clear();
+    }
+    members
 }
 
 /// Whether an open dependency chain from `start` reaches the named item.

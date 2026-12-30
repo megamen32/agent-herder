@@ -111,6 +111,24 @@ fn open_dependency_edges_cycle_only_through_open_work() {
 }
 
 #[test]
+fn circles_find_all_dependency_branches_without_including_tails_or_mixed_edges() {
+    let links = [
+        link("a", None, &["x", "extra", "sink"], false),
+        link("x", None, &["missing", "sink", " A "], false),
+        link("extra", None, &["x"], true),
+        link("sink", None, &[], false),
+        link("tail", None, &["a"], false),
+        link("self", None, &["sink", "self"], false),
+        link("one", Some("two"), &[], false),
+        link("two", None, &["one"], false),
+    ];
+    assert_eq!(
+        circles(&links),
+        BTreeSet::from(["a".into(), "extra".into(), "self".into(), "x".into()])
+    );
+}
+
+#[test]
 fn tree_and_longest_chain_preserve_order() {
     let links = [
         link("Root", None, &[], false),
