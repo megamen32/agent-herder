@@ -277,13 +277,11 @@ async fn list(State(units): State<Units>) -> Result<Json<Vec<Reading>>, StatusCo
     let helpers = units
         .helpers()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let rows = futures_util::future::join_all(
-        helpers
-            .iter()
-            .map(|helper| async { units.read(helper).await.reading }),
-    )
-    .await;
-    Ok(Json(rows))
+    let observed =
+        futures_util::future::join_all(helpers.iter().map(|helper| units.read(helper))).await;
+    Ok(Json(
+        observed.into_iter().map(|entry| entry.reading).collect(),
+    ))
 }
 
 async fn set(

@@ -50,7 +50,9 @@ server.serve_forever()
             target=root/'releases/download/dev';target.parent.mkdir(parents=True);target.symlink_to(out)
             sock=socket.socket();sock.bind(('127.0.0.1',0));port=sock.getsockname()[1];sock.close()
             env={**os.environ,'AGENT_HERDER_HOME':str(home),'AGENT_HERDER_RELEASES_URL':f'file://{root}/releases',
-                 'AGENT_HERDER_LOCAL_PORT':str(port),'AGENT_HERDER_CODEX_EXECUTABLE':str(fixture)}
+                 'AGENT_HERDER_LOCAL_PORT':str(port),'AGENT_HERDER_CODEX_EXECUTABLE':str(fixture),
+                 'XDG_CONFIG_HOME':str(root/'config'),'XDG_RUNTIME_DIR':str(root/'runtime'),
+                 'DBUS_SESSION_BUS_ADDRESS':f'unix:path={root}/fixture-bus'}
             cmd=['sh',str(ROOT/'scripts/install.sh'),'--channel','dev','--start-local']
             snapshots=[]
             for iteration in range(2):

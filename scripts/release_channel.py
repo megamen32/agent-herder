@@ -111,11 +111,13 @@ def pack_helpers(repo, root):
         "deploy/account-guard-copy/account-guard-copy",
         "deploy/build-keeper/build_keeper.py",
         "deploy/cargo-target-sweep/cargo-target-sweep.py",
+        "deploy/cargo-target-sweep/project-files-sweep.py",
         "deploy/fleet-agent-rules-sync/fleet-agent-rules-sync.py",
         "deploy/limit-readings/pull.sh",
         "deploy/limit-readings/remote.py",
         "deploy/limit-watch/watch.py",
         "scripts/main_compiles_mail.py",
+        "scripts/release_channel.py",
         "scripts/release_reliability.py",
         "scripts/session_copy/session_copy.py",
     ):

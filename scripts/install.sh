@@ -63,7 +63,7 @@ install_helpers() (
     umask 077
     mkdir -p "$units" "$settings"
     for src in "$release"/helpers/units/herder-helper-*; do
-        dest=$units/\${src##*/}
+        dest=$units/${src##*/}
         [ ! -L "$dest" ] || fail "not replacing local link: $dest"
         if [ -e "$dest" ]; then
             [ -f "$dest" ] && [ "$(head -n 1 "$dest")" = "$marker" ] ||
@@ -84,7 +84,7 @@ install_helpers() (
         (home=$settings; point release "$release/helpers")
     fi
     for src in "$release"/helpers/units/herder-helper-*; do
-        name=\${src##*/}
+        name=${src##*/}
         cmp -s "$src" "$units/$name" && continue
         cp "$src" "$stage/$name"
         mv -T "$stage/$name" "$units/$name"
