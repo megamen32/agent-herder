@@ -72,16 +72,22 @@ owned() {
   esac
 }
 
+occupied() {
+  [ -e "$1" ] || [ -L "$1" ]
+}
+
+pytest_local=$HOME/.local/bin/pytest
 for path in "$HOME"/.local/bin/{cargo,go,npm,pnpm,yarn,npx,pytest} "$HOME"/bin/pytest; do
   if owned "$path"; then
     if [ "$active" = yes ] && [ "$(readlink "$path")" = "$runner" ]; then continue; fi
     rm -- "$path"
-  elif [ -e "$path" ] || [ -L "$path" ]; then
+  elif occupied "$path"; then
     [ "$active" = no ] || echo "left alone, not ours: $path"
     continue
   elif [ "$path" = "$HOME/bin/pytest" ]; then
-    # Migrate this old location if present, but install new wrappers only in .local/bin.
-    continue
+    # With a user-installed pytest in .local/bin, keep it as the real command.
+    # A PATH with ~/bin first can use a managed wrapper there instead.
+    if ! occupied "$pytest_local" || owned "$pytest_local"; then continue; fi
   fi
   if [ "$active" = yes ]; then
     mkdir -p "$(dirname "$path")"

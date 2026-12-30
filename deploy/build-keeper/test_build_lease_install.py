@@ -72,9 +72,24 @@ class RolloutInstall(unittest.TestCase):
             self.assertFalse((bin_dir / "pytest").is_symlink())
             self.assertTrue(foreign.is_symlink())
             self.assertEqual(regular.read_text(), "not herder")
+
+            # Server-100 also has a user-installed pytest, with ~/bin available
+            # for the wrapper. Turning the switch back on must not replace it.
+            pytest = bin_dir / "pytest"
+            pytest.write_text("#!/bin/sh\nprintf 'real pytest\\n'\n")
+            pytest.chmod(0o755)
+            legacy_pytest = home / "bin/pytest"
+            env["PATH"] = os.pathsep.join((str(legacy_pytest.parent), str(bin_dir), env["PATH"]))
             settings.write_text("BUILD_LEASE_ENABLED=1\n")
             run(installed / "install.sh", "sync")
             self.assertEqual(cargo.resolve(), target.resolve())
+            self.assertEqual(legacy_pytest.resolve(), target.resolve())
+            self.assertFalse(pytest.is_symlink())
+
+            settings.write_text("BUILD_LEASE_ENABLED=0\n")
+            run(installed / "install.sh", "sync")
+            self.assertFalse(legacy_pytest.is_symlink())
+            self.assertEqual(subprocess.check_output(["pytest"], env=env, text=True), "real pytest\n")
 
     def test_machine_data_keeps_k3s_and_unknown_hosts_off(self):
         for host in ("roomhacker-server-88", "server-44", "unlisted"):
