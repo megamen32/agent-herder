@@ -116,10 +116,10 @@ pub fn askable(channel: &Channel, letters: &[&Post], can_wait: impl Fn(&Post) ->
 
 /// Everything the model is told about one question. `facts` are lines that
 /// herder found for it (`first_facts`), the most telling first.
-pub fn prompt(channel: &Channel, topic: &str, member: &str, question: &Post, facts: &Facts) -> String {
+pub fn prompt(channel: &Channel, topic: &str, member: &str, question: &Post, facts: &Facts, memory: &[super::memory_record::Memory]) -> String {
     let about = channel.members.get(member).and_then(|member| member.about.as_deref()).unwrap_or("unknown");
     let notes: Vec<String> =
-        channel.memory.values().take(NOTES).map(|note| format!("- {}", short(&note.text, NOTE_CHARS))).collect();
+        memory.iter().take(NOTES).map(|note| format!("- {}", short(&note.text, NOTE_CHARS))).collect();
     let earlier: Vec<&Post> = channel
         .posts
         .iter()
@@ -249,8 +249,14 @@ mod tests {
     use serde_json::json;
 
     const TOPIC: &str = r#"{"type":"join","from":"b","session":"s-1","about":"deploys herder"}
-{"type":"memory","from":"b","id":"m","text":"herder listens on 18787"}
 {"from":"a","text":"which port?","to":["b"],"tag":"question","at":"1970-01-01T00:00:02Z"}"#;
+
+    fn notes() -> Vec<super::super::memory_record::Memory> {
+        vec![super::super::memory_record::Memory {
+            text: "Example project note".into(),
+            ..Default::default()
+        }]
+    }
 
     fn wake(lines: &str) -> Wake {
         due_wakes(&fold(lines), 5000).remove(0)
@@ -294,8 +300,8 @@ mod tests {
     fn the_prompt_holds_what_is_known() {
         let channel = fold(TOPIC);
         let facts = Facts { items: vec!["- t/x [done]: rolled out".into()], said: vec!["- port".into()], code: vec!["a.rs:1:x".into()] };
-        let text = prompt(&channel, "t", "b", &channel.posts[0], &facts);
-        for part in ["`b` (deploys herder)", "- herder listens on 18787", "#1 from a:\n  which port?", "PASS", "- t/x [done]", "- port", "a.rs:1:x"] {
+        let text = prompt(&channel, "t", "b", &channel.posts[0], &facts, &notes());
+        for part in ["`b` (deploys herder)", "- Example project note", "#1 from a:\n  which port?", "PASS", "- t/x [done]", "- port", "a.rs:1:x"] {
             assert!(text.contains(part), "{part}: {text}");
         }
     }
@@ -315,7 +321,7 @@ mod tests {
         let facts = Facts { items: many.clone(), said: many.clone(), code: many };
         let long = TOPIC.replace("which port?", &"щ".repeat(8000));
         let channel = fold(&long);
-        let text = prompt(&channel, "t", "b", &channel.posts[0], &facts);
+        let text = prompt(&channel, "t", "b", &channel.posts[0], &facts, &notes());
         assert!(text.chars().count() <= PROMPT_CHARS && text.chars().count() > PROMPT_CHARS * 9 / 10);
         for title in ["What it worked on last", "What was said", "Project notes", "Lines of the code"] {
             assert!(text.contains(title), "{title}");
