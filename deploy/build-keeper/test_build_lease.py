@@ -71,6 +71,7 @@ class Pure(unittest.TestCase):
                          "needs about 8 GB and 8 cores, free for builds 0 GB and 5 cores; running: p cargo test")
 
 
+@unittest.skipUnless(Path("/proc/meminfo").exists(), "the lease reads Linux memory figures and cgroups; it runs on Linux servers only")
 class Live(unittest.TestCase):
     """The real program with a stand-in for cargo that writes when it starts and ends."""
 
@@ -153,7 +154,7 @@ class Live(unittest.TestCase):
         second.communicate(timeout=30)
         self.assertEqual((second.returncode, "end test" in self.lines(), "end build" in self.lines()), (0, True, False))
 
-    @unittest.skipUnless(subprocess.run(b.grouped(["true"]), capture_output=True).returncode == 0, "needs systemd user groups")
+    @unittest.skipUnless(shutil.which("systemd-run") and subprocess.run(b.grouped(["true"]), capture_output=True).returncode == 0, "needs systemd user groups")
     def test_a_short_server_pauses_the_youngest_then_queues_it_again(self):
         script = f"""
 import sys, time
