@@ -257,6 +257,62 @@ fn rates_carry_the_name_of_their_bars() {
     assert_eq!((&rates[0]["title"], &rates[1]["title"]), (&json!("GLM · Главный"), &json!("Claude")));
 }
 
+/// Keep two significant digits at most, without reporting fractions of a token.
+fn round_tokens(raw: f64) -> Option<u64> {
+    if !raw.is_finite() || raw < 0. {
+        return None;
+    }
+    let step = if raw >= 100. {
+        10_f64.powf(raw.log10().floor() - 1.)
+    } else {
+        1.
+    };
+    let rounded = (raw / step).round() * step;
+    (rounded < u64::MAX as f64).then_some(rounded as u64)
+}
+
+/// Add weekly estimates only where the reading and the rate name the same account.
+pub fn with_left(subs: &mut Value, rates: &Value, medium_costs: &Value, now: i64) {
+    for sub in subs.as_array_mut().into_iter().flatten() {
+        let Some(fields) = sub.as_object_mut() else { continue };
+        fields.remove("left");
+        let (Some(id), Some(windows)) = (
+            fields.get("accountId").and_then(Value::as_str),
+            fields.get("windows").and_then(Value::as_array),
+        ) else { continue };
+        let Some(week) = windows.iter().find(|w| {
+            w["name"] == "Неделя" && w["resetAt"].as_i64().is_some_and(|at| at > now)
+        }) else { continue };
+        let Some(used) = week["usedPercent"].as_f64().filter(|n| (0. ..=100.).contains(n)) else { continue };
+        let rest = 100. - used;
+        let models = rates.as_array().into_iter().flatten()
+            .find(|rate| rate["accountId"].as_str() == Some(id))
+            .and_then(|rate| rate["models"].as_array());
+        let left: Vec<_> = models.into_iter().flatten().filter_map(|rate| {
+            if !matches!(rate["level"].as_str(), Some("good" | "rough")) {
+                return None;
+            }
+            let model = rate["model"].as_str()?;
+            let per_percent = rate["tokensPerPercent"].as_f64().filter(|n| *n > 0.)?;
+            let tokens = round_tokens(per_percent * rest)?;
+            let mut estimate = json!({"model":model,"tokens":tokens});
+            if let Some((usd_per_percent, cost)) = rate["dollarsPerPercent"]
+                .as_f64().filter(|n| *n > 0.)
+                .zip(medium_costs[model].as_f64().filter(|n| *n > 0.))
+            {
+                let items = (usd_per_percent * rest / cost).floor();
+                if (0. ..u64::MAX as f64).contains(&items) {
+                    estimate["items"] = json!(items as u64);
+                }
+            }
+            Some(estimate)
+        }).collect();
+        if !left.is_empty() {
+            fields.insert("left".into(), json!(left));
+        }
+    }
+}
+
 /// The accounts for their owner alone: with the e-mail.
 pub fn accounts(plans: &Value, names: &[(String, i64)], own: &Names, now: i64) -> Vec<Value> {
     entries(plans, &Value::Null, &BTreeMap::new(), names, own, now)

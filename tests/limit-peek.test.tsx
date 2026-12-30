@@ -35,13 +35,28 @@ it("names every account with its windows, and says when one is unknown", () => {
   const board: LimitBoard = { headline: "ChatGPT · pro100 опережает время", subscriptions: subs };
   const html = renderToStaticMarkup(<LimitPeekBody board={board} now={new Date(2026, 11, 30, 1, 0)} />).replace(/<!-- -->/g, "");
   for (const text of ["ChatGPT · maha", "ChatGPT · pro100", "Claude", "GLM", "65 %", "сброс", "Остаток неизвестен"]) expect(html).toContain(text);
-  const owned = renderToStaticMarkup(<LimitPeekBody board={{ ...board, subscriptions: [{ ...subs[3], accountId: "glm:1", account: "Мой", reason: "Ключ больше не подходит" }] }} accounts={[{ id: "glm:1", title: "GLM", email: "me@mail.example" }]} />).replace(/<!-- -->/g, "");
-  for (const text of ["GLM · Мой", "me@mail.example", "Ключ больше не подходит"]) expect(owned).toContain(text);
+  const owned = renderToStaticMarkup(<LimitPeekBody board={{ ...board, subscriptions: [{ ...subs[3], accountId: "glm:1", account: "Мой", reason: "Ключ больше не подходит" }] }} accounts={[{ id: "glm:1", title: "GLM", email: "учётная запись владельца" }]} />).replace(/<!-- -->/g, "");
+  for (const text of ["GLM · Мой", "учётная запись владельца", "Ключ больше не подходит"]) expect(owned).toContain(text);
   expect(renderToStaticMarkup(<LimitPeekBody board={null} />)).toContain("не прочитать");
 });
 
 it("the owner sees the mail and can name the account, others see nothing", () => {
-  const html = renderToStaticMarkup(<AccountOwner account={{ id: "glm:1", title: "GLM", email: "me@mail.example" }} onSaved={() => {}} />);
-  expect(html).toContain("me@mail.example"); expect(html).toContain("Назвать");
+  const html = renderToStaticMarkup(<AccountOwner account={{ id: "glm:1", title: "GLM", email: "учётная запись владельца" }} onSaved={() => {}} />);
+  expect(html).toContain("учётная запись владельца"); expect(html).toContain("Назвать");
   expect(renderToStaticMarkup(<AccountOwner onSaved={() => {}} />)).toBe("");
+});
+
+it("shows model estimates next to the account's week, never beside the five-hour window", () => {
+  const board: LimitBoard = { headline: "", subscriptions: [
+    { ...subs[0], left: [{ model: "gpt-6.2-sol", tokens: 40_000_000, items: 25 }, { model: "gpt-6.3-astra", tokens: 20_000_000 }] }, subs[1],
+  ] };
+  const html = renderToStaticMarkup(<LimitPeekBody board={board} />).replace(/<!-- -->/g, "").replace(/\u00a0/g, " ");
+  const maha = html.slice(html.indexOf("ChatGPT · maha"), html.indexOf("ChatGPT · pro100"));
+  expect(maha.indexOf("Неделя")).toBeLessThan(maha.indexOf("GPT-6.2 Sol"));
+  expect(maha).toContain("GPT-6.2 Sol: ≈ 40 млн токенов · ≈ 25 дел");
+  expect(maha).toContain("GPT-6.3 Astra: ≈ 20 млн токенов");
+  expect(maha).toContain("width:50%");
+  expect(html.slice(html.indexOf("ChatGPT · pro100"))).not.toContain("токенов");
+  expect(maha).toContain('aria-description="По прошлому расходу: остаток недели, не 5-часового окна."');
+  expect(html).toContain("По прошлому расходу: остаток недели, не 5-часового окна.");
 });

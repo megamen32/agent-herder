@@ -44,7 +44,7 @@ pub fn routes(
         .with_state(indexing_path)
         .merge(Router::new().route("/api/settings/deepseek-pace", get(settings::pace_get).put(settings::pace_set))
             .with_state(herder::adapters::deepseek::pace::settings(&home)))
-        .merge(worker_models::routes(ChannelStore::from_env()))
+        .merge(worker_models::routes(ChannelStore::from_env(), server.clone()))
         .merge(automation::routes(
             home.clone(),
             host.clone(),

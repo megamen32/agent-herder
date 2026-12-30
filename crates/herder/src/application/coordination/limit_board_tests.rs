@@ -202,3 +202,67 @@ fn an_account_refused_now_keeps_its_bars_but_gets_no_work() {
     assert_eq!(account(&beside)["windows"][0]["used_percent"], 3);
     assert_eq!(unavailable_reason(&account(&beside)), Some("auth"));
 }
+
+#[test]
+fn left_uses_the_same_accounts_week_for_each_model() {
+    let mut board = board(&plans(), &limits(), &BTreeMap::new(), &named(), &Names::default(), NOW);
+    let rates = json!([
+        {"accountId":"codex:key-side","models":[{"model":"other","level":"good","tokensPerPercent":500}]},
+        {"accountId":"codex:maha","models":[
+            {"model":"gpt-6.2-sol","level":"good","tokensPerPercent":502320,"dollarsPerPercent":5},
+            {"model":"gpt-6.3-astra","level":"rough","tokensPerPercent":235000,"dollarsPerPercent":7},
+            {"model":"thin","level":"none","tokensPerPercent":100},
+            {"model":"missing","level":"good","tokensPerPercent":null}
+        ]}
+    ]);
+    with_left(&mut board["subscriptions"], &rates, &json!({"gpt-6.2-sol":16}), NOW);
+    let subs = board["subscriptions"].as_array().unwrap();
+    let maha = subs.iter().find(|sub| sub["accountId"] == "codex:maha").unwrap();
+    assert_eq!(maha["left"], json!([
+        {"model":"gpt-6.2-sol","tokens":40000000,"items":25},
+        {"model":"gpt-6.3-astra","tokens":19000000}
+    ]));
+    assert!(subs.iter().filter(|sub| sub["accountId"] != "codex:maha").all(|sub| sub.get("left").is_none()));
+}
+
+#[test]
+fn no_estimate_for_an_unread_or_ended_week_or_unusable_rates() {
+    let rates = json!([{"accountId":"codex:maha","models":[
+        {"model":"gpt-6.2-sol","level":"good","tokensPerPercent":100}
+    ]}]);
+    for window in [
+        json!({"name":"Окно 5 ч","usedPercent":10,"resetAt":NOW+1}),
+        json!({"name":"Неделя","usedPercent":10,"resetAt":NOW}),
+        json!({"name":"Неделя","usedPercent":10,"resetAt":null}),
+        json!({"name":"Неделя","usedPercent":null,"resetAt":NOW+1}),
+    ] {
+        let mut subs = json!([{"accountId":"codex:maha","windows":[window]}]);
+        with_left(&mut subs, &rates, &Value::Null, NOW);
+        assert!(subs[0].get("left").is_none(), "{subs}");
+    }
+
+    let mut subs = json!([{"accountId":"codex:maha","windows":[{"name":"Неделя","usedPercent":100,"resetAt":NOW+1}]}]);
+    with_left(&mut subs, &rates, &Value::Null, NOW);
+    assert_eq!(subs[0]["left"], json!([{"model":"gpt-6.2-sol","tokens":0}]));
+
+    let thin = json!([{"accountId":"codex:maha","models":[
+        {"model":"gpt-6.3-astra","level":"none","tokensPerPercent":100},
+        {"model":"gpt-6.2-sol","level":"rough"}
+    ]}]);
+    with_left(&mut subs, &thin, &Value::Null, NOW);
+    assert!(subs[0].get("left").is_none());
+}
+
+#[test]
+fn rounding_preserves_two_significant_digits_without_fractional_tokens() {
+    for (raw, rounded) in [
+        (0., Some(0)),
+        (0.4, Some(0)),
+        (12.6, Some(13)),
+        (998., Some(1000)),
+        (39_678_000., Some(40_000_000)),
+        (f64::INFINITY, None),
+    ] {
+        assert_eq!(round_tokens(raw), rounded);
+    }
+}

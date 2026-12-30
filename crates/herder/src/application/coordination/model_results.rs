@@ -292,6 +292,28 @@ fn median(mut values: Vec<f64>) -> Option<f64> {
     (n > 0).then(|| (values[(n - 1) / 2] + values[n / 2]) / 2.)
 }
 
+/// Median fully priced cost from at least five completed size-M items of a model.
+pub fn finished_medium_costs(rows: &[Row], costs: &BTreeMap<String, f64>) -> BTreeMap<String, f64> {
+    let mut by_model = BTreeMap::<_, Vec<_>>::new();
+    for row in rows.iter().filter(|r| r.size == Size::M && matches!(r.outcome, Outcome::First | Outcome::Repaired)) {
+        if row.sessions.is_empty() {
+            continue;
+        }
+        let Some(usd) = row.sessions.iter().map(|session| costs.get(session)).sum::<Option<f64>>() else { continue };
+        if !usd.is_finite() || usd <= 0. {
+            continue;
+        }
+        // Rates use the versioned model id, without the provider or effort suffix.
+        let model = row.model.split_once('/').map_or(row.model.as_str(), |(_, id)| id);
+        let id = model.split_once('#').map_or(model, |(id, _)| id);
+        by_model.entry(id.to_owned()).or_default().push(usd);
+    }
+    by_model.into_iter()
+        .filter(|(_, prices)| prices.len() >= SPARSE_BELOW as usize)
+        .filter_map(|(model, prices)| Some((model, median(prices)?)))
+        .collect()
+}
+
 fn share(part: u32, of: u32) -> u32 {
     (100. * part as f64 / of as f64).round() as u32
 }

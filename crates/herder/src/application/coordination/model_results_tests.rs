@@ -276,3 +276,35 @@ fn rows_become_a_table_of_models_and_sizes() {
     assert_eq!(cell.percent, None, "no percentages below 20 tries");
     assert!(!cell.sparse);
 }
+
+#[test]
+fn only_five_priced_finished_medium_items_make_a_usual_cost() {
+    let row = |model: &str, size, outcome, session: &str| Row {
+        model: model.into(), size, outcome, minutes: None, sessions: vec![session.into()],
+    };
+    let mut rows = vec![
+        row("opencodex/gpt-6.2-sol", Size::M, Outcome::First, "one"),
+        row("gpt-6.2-sol", Size::M, Outcome::First, "two"),
+        row("gpt-6.2-sol", Size::M, Outcome::Repaired, "three"),
+        row("gpt-6.2-sol", Size::M, Outcome::First, "four"),
+        row("gpt-6.2-sol", Size::M, Outcome::First, "unpriced"),
+        row("gpt-6.2-sol", Size::M, Outcome::NotDone, "outlier"),
+        row("gpt-6.2-sol", Size::M, Outcome::GivenOn, "outlier"),
+        row("gpt-6.2-sol", Size::M, Outcome::Cut, "outlier"),
+        row("gpt-6.2-sol", Size::S, Outcome::First, "outlier"),
+        row("gpt-6.3-astra", Size::M, Outcome::First, "outlier"),
+    ];
+    let mut costs = std::collections::BTreeMap::from([
+        ("one".into(), 1.), ("two".into(), 2.), ("three".into(), 3.),
+        ("four".into(), 7.), ("outlier".into(), 100.),
+    ]);
+    assert!(finished_medium_costs(&rows, &costs).is_empty());
+    let mut repaired = row("opencodex/gpt-6.2-sol#high", Size::M, Outcome::Repaired, "five");
+    repaired.sessions.push("missing".into());
+    rows.push(repaired);
+    costs.insert("five".into(), 6.);
+    assert!(finished_medium_costs(&rows, &costs).is_empty());
+    costs.insert("missing".into(), 1.);
+    assert_eq!(finished_medium_costs(&rows, &costs),
+        std::collections::BTreeMap::from([("gpt-6.2-sol".into(), 3.)]));
+}

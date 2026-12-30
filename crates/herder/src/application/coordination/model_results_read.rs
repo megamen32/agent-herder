@@ -5,7 +5,7 @@
 
 use super::channel::Size;
 use super::channel_store::ChannelStore;
-use super::model_results::{Dispatch, Sized, attempts, dispatches, session_costs, table};
+use super::model_results::{Dispatch, Sized, attempts, dispatches, finished_medium_costs, session_costs, table};
 use crate::application::automation_jobs::{JobRecord, JobRegistry};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -145,5 +145,10 @@ pub fn read(store: &ChannelStore, jobs: &JobRegistry) -> Value {
     if report["error"].is_string() {
         issues.push("Цены сейчас не прочитались, попробуйте «Обновить».");
     }
-    json!({"cells": table(&rows, &session_costs(&report)).cells, "issues": issues})
+    let costs = session_costs(&report);
+    json!({
+        "cells": table(&rows, &costs).cells,
+        "finishedMediumUsd": finished_medium_costs(&rows, &costs),
+        "issues": issues,
+    })
 }
