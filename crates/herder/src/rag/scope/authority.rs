@@ -140,37 +140,75 @@ fn opened_matches(owner:&scoped_profile::OpenedOwner,expected:&super::SemanticOw
     Ok(())
 }
 
-/// One exact current registration, its word index revision and whatever
-/// `with` reads, all from the same read transaction.
-pub(super) fn resolve_with<T>(path:&Path,harness:&str,source:&str,denied:&[PathBuf],
-    with:impl FnOnce(&Connection,&str)->Result<T,&'static str>)->Result<(Record,String,String,T),&'static str>{
-    let owner=opened(path,denied)?;
+// Shared private validation only. The production resolver still selects the
+// bounded newest candidates and constructs its existing Record at the end.
+fn check_request(owner:&scoped_profile::OpenedOwner,harness:&str,source:&str)->Result<(),&'static str>{
     if !supports_semantic(harness) || owner.owner.kind!=harness || !super::super::indexing::enabled(harness) || !valid_id(source) {
         return Err("RAG scope denied");
     }
-    let instance=instance(&owner);
-    let store=owner.authority.read_snapshot().map_err(|_|"scope_unavailable")?;
-    let db=store.connection();
-    db.execute_batch("BEGIN").map_err(|_|"scope_unavailable")?;
-    let (candidates,_)=registered_candidates(db,&owner.owner.principal,&instance,&owner.generation,REGISTRY_LIMIT).map_err(|_|"scope_unavailable")?;
-    let proofs=registration::ListingProofs::load(db,&owner.owner.principal,&instance,&owner.generation,harness).map_err(|_|"scope_unavailable")?;
+    Ok(())
+}
+
+fn read_owner_store(owner:&scoped_profile::OpenedOwner)->Result<crate::store::Writer,&'static str>{
+    owner.authority.read_snapshot().map_err(|_|"scope_unavailable")
+}
+
+fn check_resolved_binding(resolved:Option<&SessionAddress>,address:&SessionAddress)->Result<(),&'static str>{
+    if resolved!=Some(address) { return Err("RAG source identity mismatch"); }
+    Ok(())
+}
+
+fn verify_binding(store:&impl SessionRegistry,session:&SessionRef,address:&SessionAddress)->Result<(),&'static str>{
+    let resolved=store.resolve(session).map_err(|_|"scope_unavailable")?;
+    check_resolved_binding(resolved.as_ref(),address)
+}
+
+fn bounded_candidate(db:&Connection,store:&impl SessionRegistry,principal:&str,instance:&InstanceRef,
+    generation:&str,harness:&str,source:&str,denied:&[PathBuf])->Result<(SessionRef,SessionAddress),&'static str>{
+    let (candidates,_)=registered_candidates(db,principal,instance,generation,REGISTRY_LIMIT).map_err(|_|"scope_unavailable")?;
+    let proofs=registration::ListingProofs::load(db,principal,instance,generation,harness).map_err(|_|"scope_unavailable")?;
     let mut matched=None;
     for (session,native) in candidates {
         if native!=source { continue; }
         if !proofs.member(&session).map_err(|_|"scope_unavailable")? || !workspace_allowed(db,&session,denied)? { continue; }
         let address=SessionAddress{instance:instance.clone(),native_session_id:native};
-        if store.resolve(&session).map_err(|_|"scope_unavailable")?.as_ref()!=Some(&address) {
-            return Err("RAG source identity mismatch");
-        }
+        verify_binding(store,&session,&address)?;
         if matched.is_some() { return Err("RAG source identity mismatch"); }
         matched=Some((session,address));
     }
-    let (session_ref,address)=matched.ok_or("RAG scope denied")?;
+    let selected=matched.ok_or("RAG scope denied")?;
     drop(proofs);
+    Ok(selected)
+}
+
+struct CurrentRevision {
+    key:String,
+    revision:String,
+    #[allow(dead_code)] // currently consumed only by the isolated exact test path
+    partial:bool,
+    project:PathBuf,
+}
+
+fn current_revision(db:&Connection,session:&SessionRef,address:&SessionAddress)->Result<CurrentRevision,&'static str>{
     corpus::schema_ready(db)?;
-    let key=canonical_session_ref(&address).map_err(|_|"scope_unavailable")?;
-    let (revision, _partial)=corpus::revision(db,&key)?.ok_or(corpus::NO_TEXT)?;
-    let project=workspace_project(db,&session_ref)?;
+    let key=canonical_session_ref(address).map_err(|_|"scope_unavailable")?;
+    let (revision,partial)=corpus::revision(db,&key)?.ok_or(corpus::NO_TEXT)?;
+    let project=workspace_project(db,session)?;
+    Ok(CurrentRevision{key,revision,partial,project})
+}
+
+/// One exact current registration, its word index revision and whatever
+/// `with` reads, all from the same read transaction.
+pub(super) fn resolve_with<T>(path:&Path,harness:&str,source:&str,denied:&[PathBuf],
+    with:impl FnOnce(&Connection,&str)->Result<T,&'static str>)->Result<(Record,String,String,T),&'static str>{
+    let owner=opened(path,denied)?;
+    check_request(&owner,harness,source)?;
+    let instance=instance(&owner);
+    let store=read_owner_store(&owner)?;
+    let db=store.connection();
+    db.execute_batch("BEGIN").map_err(|_|"scope_unavailable")?;
+    let (session_ref,address)=bounded_candidate(db,&store,&owner.owner.principal,&instance,&owner.generation,harness,source,denied)?;
+    let CurrentRevision{key,revision,project,..}=current_revision(db,&session_ref,&address)?;
     let value=with(db,&key)?;
     drop(store);
     Ok((Record{harness:harness.into(),source:source.into(),project,owner_profile:path.to_path_buf(),
@@ -178,7 +216,7 @@ pub(super) fn resolve_with<T>(path:&Path,harness:&str,source:&str,denied:&[PathB
 }
 
 
-// Private metadata observation successor, deliberately not called by indexing.
-#[allow(dead_code)]
+// Isolated exact-key alternative exercises shared validation, never production.
+#[cfg(test)]
 #[path = "fresh_metadata.rs"]
 mod fresh_metadata;

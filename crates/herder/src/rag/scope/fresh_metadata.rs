@@ -1,15 +1,17 @@
 //! Fresh exact-key registration/revision observation, not a read capability.
 //! The existing bounded resolver and all production callers remain unchanged.
 use super::super::{
-    corpus,
     metadata_paging::{
         exact::{CandidatePreparation, ExactRegistrationMetadata, PendingRegistrationCandidate},
         MetadataPager,
     },
     SemanticOwner,
 };
-use super::{instance, opened, opened_matches, SessionRegistry};
-use crate::{domain::address::SessionAddress, search::index::canonical_session_ref};
+use super::{
+    check_request, check_resolved_binding, current_revision, instance, opened, opened_matches,
+    read_owner_store, verify_binding,
+};
+use crate::domain::address::SessionAddress;
 use rusqlite::Connection;
 use std::path::PathBuf;
 
@@ -34,17 +36,9 @@ pub(super) fn observe_exact(
     let address = &pending.registration().address;
     opened_matches(&owner, expected, address)?;
     let harness = expected.harness;
-    if !super::super::supports_semantic(harness)
-        || !super::super::super::indexing::enabled(harness)
-        || !super::super::valid_id(&address.native_session_id)
-    {
-        return Err("RAG scope denied");
-    }
+    check_request(&owner, harness, &address.native_session_id)?;
     let instance = instance(&owner);
-    let store = owner
-        .authority
-        .read_snapshot()
-        .map_err(|_| "scope_unavailable")?;
+    let store = read_owner_store(&owner)?;
     let tx = store
         .connection()
         .unchecked_transaction()
@@ -68,10 +62,8 @@ pub(super) fn observe_exact(
     let registration = fresh.registration();
     // Same real Writer/SessionRegistry resolution as resolve_with, not the
     // metadata reverse-binding check alone. All reads share the fresh tx.
-    let resolved = store
-        .resolve(&registration.session)
-        .map_err(|_| "scope_unavailable")?;
-    observe_revision(&tx, registration, resolved.as_ref())
+    verify_binding(&store, &registration.session, &registration.address)?;
+    finish_observation(&tx, registration)
 }
 
 fn observe_revision(
@@ -79,13 +71,25 @@ fn observe_revision(
     registration: &ExactRegistrationMetadata,
     resolved: Option<&SessionAddress>,
 ) -> Result<ObservedRevision, &'static str> {
-    if db.is_autocommit() || resolved != Some(&registration.address) {
+    check_resolved_binding(resolved, &registration.address)?;
+    finish_observation(db, registration)
+}
+
+fn finish_observation(
+    db: &Connection,
+    registration: &ExactRegistrationMetadata,
+) -> Result<ObservedRevision, &'static str> {
+    if db.is_autocommit() {
         return Err("RAG source identity mismatch");
     }
-    corpus::schema_ready(db)?;
-    let key = canonical_session_ref(&registration.address).map_err(|_| "scope_unavailable")?;
-    let (revision, partial) = corpus::revision(db, &key)?.ok_or(corpus::NO_TEXT)?;
-    Ok(ObservedRevision { revision, partial })
+    let current = current_revision(db, &registration.session, &registration.address)?;
+    if current.project != registration.project {
+        return Err("RAG scope changed");
+    }
+    Ok(ObservedRevision {
+        revision: current.revision,
+        partial: current.partial,
+    })
 }
 
 #[cfg(test)]

@@ -1,10 +1,32 @@
 use super::super::super::{
-    authority::registered_visible,
+    authority::{bounded_candidate, registered_visible, resolve_with},
+    corpus,
     metadata_paging::exact::tests::{fixture, instance},
     REGISTRY_LIMIT,
 };
 use super::*;
+use crate::{
+    application::target::{RegistryUnavailable, SessionRegistry},
+    domain::address::{InstanceRef, NodeRef, SessionRef},
+    search::index::canonical_session_ref,
+};
+use rusqlite::OptionalExtension;
 use std::path::Path;
+
+// Test-only registry backed by the isolated fictional immutable bindings.
+// The production resolver always passes the existing real Writer.
+struct FixtureRegistry<'a>(&'a Connection);
+impl SessionRegistry for FixtureRegistry<'_> {
+    fn resolve(&self, session: &SessionRef) -> Result<Option<SessionAddress>, RegistryUnavailable> {
+        self.0.query_row(
+            "SELECT node_ref,instance_id,native_session_id FROM session_bindings WHERE session_ref=?1",
+            [&session.0],
+            |r| Ok(SessionAddress { instance: InstanceRef {
+                node: NodeRef(r.get(0)?), instance_id: r.get(1)?,
+            }, native_session_id: r.get(2)? }),
+        ).optional().map_err(|_| RegistryUnavailable)
+    }
+}
 
 #[test]
 fn first_page_and_beyond_page_require_identical_revision_evidence() {
@@ -48,6 +70,30 @@ fn first_page_and_beyond_page_require_identical_revision_evidence() {
     .unwrap();
     assert!(truncated);
     assert_eq!(visible.len(), 1);
+    let registry = FixtureRegistry(&tx);
+    let bounded = |native: &str| {
+        bounded_candidate(
+            &tx,
+            &registry,
+            "synthetic-owner",
+            &instance,
+            "synthetic-generation",
+            "codex",
+            native,
+            &[],
+        )
+    };
+    let (session, address_in_bound) = bounded("native-recent-2048").unwrap();
+    let shared = current_revision(&tx, &session, &address_in_bound).unwrap();
+    assert_eq!(shared.revision, "fixture-revision");
+    assert_eq!(bounded("native-old"), Err("RAG scope denied"));
+    assert_eq!(bounded("native-foreign-owner"), Err("RAG scope denied"));
+    assert_eq!(
+        bounded("native-foreign-generation"),
+        Err("RAG scope denied")
+    );
+    assert_eq!(bounded("native-deleted"), Err("RAG scope denied"));
+
     for (native, partial) in [("native-recent-2048", false), ("native-old", true)] {
         let CandidatePreparation::PendingFreshResolution(candidate) =
             pager.prepare_candidate(native)
@@ -80,6 +126,11 @@ fn first_page_and_beyond_page_require_identical_revision_evidence() {
             observe_revision(&tx, metadata, Some(&address("wrong"))),
             Err("RAG source identity mismatch")
         );
+        if !partial {
+            assert_eq!(metadata.session, session);
+            assert_eq!(metadata.address, address_in_bound);
+            assert_eq!(metadata.project, shared.project);
+        }
         let missing_profile = SemanticOwner {
             profile: None,
             principal: "synthetic-owner",
@@ -92,6 +143,24 @@ fn first_page_and_beyond_page_require_identical_revision_evidence() {
             observe_exact(&missing_profile, &candidate, &[]),
             Err("RAG current project unavailable")
         );
+        // Both actual entry points reject the same fictional relative
+        // protected profile before any store/read callback can run.
+        let relative = Path::new("fictional/owner.json");
+        let bad_profile = SemanticOwner {
+            profile: Some(relative),
+            ..missing_profile
+        };
+        assert_eq!(
+            observe_exact(&bad_profile, &candidate, &[]),
+            Err("RAG path not verified")
+        );
+        let bounded_error = resolve_with(relative, "codex", native, &[], |_, _| {
+            panic!("invalid profile must not invoke callback");
+            #[allow(unreachable_code)]
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(bounded_error, "RAG path not verified");
     }
     assert_eq!(
         pager.prepare_candidate("native-foreign-owner"),
