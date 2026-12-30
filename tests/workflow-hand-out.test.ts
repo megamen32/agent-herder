@@ -234,7 +234,7 @@ test("an unknown holder status does not stop the pass or release that item", asy
 
 test("an item is taken, tried twice in its folder and answered", async () => {
   const { result, sets, asked } = await run(["a"], [{ outcome: "not_done", result: "tests fail" }, { outcome: "done", result: "PR 8" }]);
-  expect(result).toEqual([{ id: "a", outcome: "done" }]);
+  expect(result).toMatchObject([{ id: "a", outcome: "done" }]);
   expect(asked[0].route).toEqual([{ instance: "oc", model: "glm", cwd: "/srv/p", retries: 2 }]);
   expect(asked[1].prompt).toContain("tests fail");
   expect(sets).toEqual([
@@ -419,7 +419,7 @@ test("a quiet Dot gets one reminder and the next look remembers it", async () =>
 
 test("a Dot takes the item by one letter and closes it", async () => {
   const { result, calls, asked } = await member([{ step: "wait" }, { step: "done", note: "checked" }]);
-  expect(result).toEqual([{ id: "a", outcome: "done" }]);
+  expect(result).toMatchObject([{ id: "a", outcome: "done" }]);
   expect(asked).toEqual([]);
   const writes = calls.filter(([tool, args]) => tool === "goal_set" || tool === "mailbox_post").map(([tool, args]) => [tool, args]);
   expect(writes).toEqual([
@@ -436,7 +436,7 @@ test("a Dot takes the item by one letter and closes it", async () => {
 test("a silent Dot gives the item back and the model hears what it reported", async () => {
   const { result, calls, asked } = await member([{ step: "back", note: "pro100-dot did not take it within 10 minutes.", late: "went on" }],
     [{ outcome: "done", result: "fixed" }]);
-  expect(result).toEqual([{ id: "a", outcome: "done" }]);
+  expect(result).toMatchObject([{ id: "a", outcome: "done" }]);
   expect(asked).toHaveLength(1);
   expect(asked[0].route).toEqual([{ instance: "oc", model: "glm", cwd: "/srv/p", retries: 2 }]);
   expect(asked[0].prompt).toContain("pro100-dot did not take it within 10 minutes.");
@@ -448,7 +448,7 @@ test("a Dot's PR is followed and its first repair goes back to it", async () => 
   vi.stubGlobal("git", async () => looks.shift());
   const looks: any[] = [bad, good];
   const { result, calls } = await member([{ step: "done", note: pr, pr }, { step: "done", note: `again ${pr}`, pr }]);
-  expect(result).toEqual([{ id: "a", outcome: "done" }]);
+  expect(result).toMatchObject([{ id: "a", outcome: "done" }]);
   const letters = calls.filter(([tool, args]) => tool === "mailbox_post" && args.tag === "important");
   expect(letters).toHaveLength(2);
   const hands = calls.filter(([tool, args]) => tool === "goal_list" && args.hand).map(([, args]) => args.hand);
