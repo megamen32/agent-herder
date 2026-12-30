@@ -76,3 +76,60 @@ fn a_pushed_secret_is_found_once_even_when_the_next_commit_removes_it() {
     assert_eq!(found.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["(описание коммита)"]);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_push_brings_only_what_is_new_and_the_copies_do_not_pile_up() {
+    let dir = place("copies");
+    let (work, bare, cache) = (dir.join("work"), dir.join("bare"), dir.join("cache"));
+    let url = format!("file://{}", bare.display());
+    std::fs::create_dir(&bare).unwrap();
+    git(&bare, &["init", "-q", "--bare"]);
+    git(&bare, &["config", "uploadpack.allowFilter", "true"]);
+    git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    git(&work, &["init", "-q"]);
+    let commit = |body: String| {
+        std::fs::write(work.join("a.txt"), body).unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-qm", "step"]);
+    };
+    for step in 0..100 {
+        commit(format!("{step}\n"));
+    }
+    git(&work, &["push", "-q", &url, "HEAD:main", "HEAD:refs/heads/still", "HEAD~50:refs/heads/old"]);
+    let prints = make(&BTreeMap::from([("bot".to_string(), SECRET.to_string())]), "key");
+    let checker = Checker { matcher: Matcher::new(&prints), shapes: Shapes::default(), key: "key", cache: &cache };
+    let (account, repo) = (Account(dir.join("no-gh")), Repo { name: "me/x".into(), public: true, pushed: "1".into(), fork: false });
+    let held = |what: &str| {
+        let out = Command::new("git").arg("-C").arg(cache.join("me__x")).args(["count-objects", "-v"]).output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        text.lines().find_map(|line| line.strip_prefix(&format!("{what}: "))).unwrap().parse::<usize>().unwrap()
+    };
+    // The branches were known before the cache was made, as after a lost cache.
+    let mut tips = checker.tips_only(&account, &url).unwrap();
+    commit("first\n".into());
+    git(&work, &["push", "-q", &url, "HEAD:main"]);
+    tips = checker.check(&account, &repo, &url, &tips).unwrap().1;
+    let history = held("in-pack");
+    assert!(history < 250, "{history} objects for 101 commits");
+
+    commit("second\n".into());
+    git(&work, &["push", "-q", &url, "HEAD:main"]);
+    tips = checker.check(&account, &repo, &url, &tips).unwrap().1;
+    assert!(held("in-pack") <= history + 3, "one commit brought {} objects", held("in-pack") - history);
+
+    let mut most = 0;
+    for step in 0..60 {
+        commit(format!("{step} {}\n", if step == 59 { SECRET } else { "" }));
+        git(&work, &["push", "-q", &url, "HEAD:main"]);
+        let (found, now) = checker.check(&account, &repo, &url, &tips).unwrap();
+        assert_eq!(found.len(), usize::from(step == 59));
+        tips = now;
+        most = most.max(held("packs"));
+    }
+    assert!(most <= 52, "{most} packs");
+    // An amended commit is still compared with the one it replaced.
+    git(&work, &["commit", "-q", "--amend", "-m", "again"]);
+    git(&work, &["push", "-qf", &url, "HEAD:main"]);
+    assert!(checker.check(&account, &repo, &url, &tips).unwrap().0.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
