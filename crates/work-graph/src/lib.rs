@@ -39,9 +39,12 @@ fn by_key<'a>(links: &'a [Link]) -> BTreeMap<String, &'a Link> {
 pub fn path<'a>(links: &'a [Link], id: &str) -> Vec<&'a Link> {
     let known = by_key(links);
     let mut result: Vec<&'a Link> = Vec::new();
-    let mut current = id.to_owned();
+    let mut current = key(id);
     let mut seen = BTreeSet::new();
-    while let Some(link) = known.get(&key(&current)) {
+    while let Some(link) = known.get(&current) {
+        if !seen.insert(current.clone()) {
+            return Vec::new();
+        }
         let Some(parent) = link
             .parent
             .as_deref()
@@ -49,20 +52,15 @@ pub fn path<'a>(links: &'a [Link], id: &str) -> Vec<&'a Link> {
         else {
             break;
         };
-        if !seen.insert(key(&link.id)) {
-            break;
-        }
-        let Some(parent_link) = known.get(&key(parent)) else {
+        let parent_key = key(parent);
+        let Some(parent_link) = known.get(&parent_key) else {
             break;
         };
-        if result
-            .iter()
-            .any(|item| key(&item.id) == key(&parent_link.id))
-        {
-            break;
+        if seen.contains(&parent_key) {
+            return Vec::new();
         }
         result.push(*parent_link);
-        current = parent_link.id.clone();
+        current = parent_key;
     }
     result.reverse();
     result
@@ -71,12 +69,14 @@ pub fn path<'a>(links: &'a [Link], id: &str) -> Vec<&'a Link> {
 /// The direct children of `id`, in input order.
 pub fn children<'a>(links: &'a [Link], id: &str) -> Vec<&'a Link> {
     let wanted = key(id);
+    let circles = circles(links);
     links
         .iter()
         .filter(|link| {
-            link.parent
-                .as_deref()
-                .is_some_and(|parent| key(parent) == wanted)
+            !circles.contains(&key(&link.id))
+                && link.parent
+                    .as_deref()
+                    .is_some_and(|parent| key(parent) == wanted)
                 && path(links, &link.id)
                     .last()
                     .is_some_and(|parent| key(&parent.id) == wanted)
@@ -99,28 +99,38 @@ pub fn below<'a>(links: &'a [Link], id: &str) -> Vec<&'a Link> {
     result
 }
 
-/// IDs participating in a parent cycle.
+/// IDs participating in a parent or dependency cycle.
+///
+/// Parent and dependency links are checked independently. A malformed cycle is
+/// reported, but it never makes the traversal functions loop.
 pub fn circles(links: &[Link]) -> BTreeSet<String> {
     let known = by_key(links);
     let mut result = BTreeSet::new();
     for link in links {
-        let mut seen = Vec::new();
-        let mut current = link;
-        loop {
-            let id = key(&current.id);
-            if let Some(start) = seen.iter().position(|item| item == &id) {
-                result.extend(seen[start..].iter().cloned());
-                break;
-            }
-            seen.push(id);
-            let Some(parent) = current
-                .parent
-                .as_deref()
-                .and_then(|parent| known.get(&key(parent)))
-            else {
-                break;
+        for dependency in [false, true] {
+            let starts: Vec<&Link> = if dependency {
+                link.after.iter().filter_map(|item| known.get(&key(item)).copied()).collect()
+            } else {
+                link.parent.as_deref().and_then(|item| known.get(&key(item))).into_iter().copied().collect()
             };
-            current = parent;
+            for mut current in starts {
+                let mut seen = vec![key(&link.id)];
+                loop {
+                    let id = key(&current.id);
+                    if let Some(start) = seen.iter().position(|item| item == &id) {
+                        result.extend(seen[start..].iter().cloned());
+                        break;
+                    }
+                    seen.push(id);
+                    let next = if dependency {
+                        current.after.first().and_then(|item| known.get(&key(item)))
+                    } else {
+                        current.parent.as_deref().and_then(|item| known.get(&key(item)))
+                    };
+                    let Some(next) = next else { break };
+                    current = next;
+                }
+            }
         }
     }
     result
@@ -227,6 +237,12 @@ mod tests {
         ];
         assert_eq!(circles(&links), BTreeSet::from(["a".into(), "b".into()]));
         assert!(path(&links, "orphan").is_empty());
+
+        let dependencies = vec![
+            link("first", None, &["second"], false),
+            link("second", None, &["first"], false),
+        ];
+        assert_eq!(circles(&dependencies), BTreeSet::from(["first".into(), "second".into()]));
     }
 
     #[test]

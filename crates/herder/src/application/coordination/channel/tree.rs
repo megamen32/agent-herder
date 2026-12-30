@@ -102,15 +102,19 @@ pub fn above_topic(task: &Task) -> Option<(&str, &str)> {
 }
 
 /// The items above it, the root first.
+fn links(channel: &Channel) -> Vec<work_graph::Link> {
+    channel.tasks.values().map(|task| work_graph::Link {
+        id: task_key(&task.id),
+        parent: task.parent.as_deref().map(task_key),
+        after: task.after.iter().map(|id| task_key(id)).collect(),
+        closed: !task.goal.state.open(),
+    }).collect()
+}
+
 pub fn path<'a>(channel: &'a Channel, task: &Task) -> Vec<&'a Task> {
-    let mut up = Vec::new();
-    let mut next = parent_of(channel, task);
-    while let Some(parent) = next {
-        up.push(parent);
-        next = parent_of(channel, parent);
-    }
-    up.reverse();
-    up
+    let links = links(channel);
+    work_graph::path(&links, &task.id).into_iter()
+        .filter_map(|link| channel.tasks.get(&task_key(&link.id))).collect()
 }
 
 /// Maintain the reverse links on replay, including moves and cleared parents.
@@ -135,20 +139,16 @@ pub(in crate::application::coordination) fn record(channel: &mut Channel, key: S
 
 /// The items right under it, open or closed.
 pub fn children<'a>(channel: &'a Channel, task: &Task) -> Vec<&'a Task> {
-    let key = task_key(&task.id);
-    channel.children.get(&key).into_iter().flatten().filter_map(|id| channel.tasks.get(id))
-        .filter(|child| parent_of(channel, child).is_some()).collect()
+    let links = links(channel);
+    work_graph::children(&links, &task.id).into_iter()
+        .filter_map(|link| channel.tasks.get(&task_key(&link.id))).collect()
 }
 
 /// Everything under it, at any depth.
 pub(super) fn below<'a>(channel: &'a Channel, task: &Task) -> Vec<&'a Task> {
-    let mut all = Vec::new();
-    let mut next = children(channel, task);
-    while let Some(child) = next.pop() {
-        next.extend(children(channel, child));
-        all.push(child);
-    }
-    all
+    let links = links(channel);
+    work_graph::below(&links, &task.id).into_iter()
+        .filter_map(|link| channel.tasks.get(&task_key(&link.id))).collect()
 }
 
 /// A branch is planned, never handed out as work.
