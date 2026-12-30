@@ -2,7 +2,7 @@
 
 use crate::fingerprint::{mac, Matcher};
 use crate::plan::{excluded, objects, reference_changes, split_known, tips, Repo};
-use crate::report::Finding;
+use crate::report::{own, Finding};
 use crate::shape::Shapes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, Error, Read, Write};
@@ -50,6 +50,25 @@ pub fn list(account: &Account, all: bool) -> io::Result<Vec<Repo>> {
         }
     }
     Ok(found)
+}
+
+/// Leaves out the parent project's look-alikes. If GitHub does not answer, everything is reported.
+fn in_fork(account: &Account, repo: &str, found: Vec<Finding>) -> Vec<Finding> {
+    let ask = |path: String, filter: &str| {
+        let mut cmd = Command::new("gh");
+        cmd.env("GH_CONFIG_DIR", &account.0).args(["api", &path, "-q", filter]);
+        output(cmd, None).map(|out| out.trim().to_string()).unwrap_or_default()
+    };
+    let mut parent = None;
+    let mut seen = BTreeMap::new();
+    own(found, |commit| {
+        let parent = parent.get_or_insert_with(|| ask(format!("repos/{repo}"), ".parent.full_name//\"\""));
+        if parent.is_empty() || commit.is_empty() {
+            return false;
+        }
+        // Forks share objects on GitHub, so only "the parent's head is ahead of it" proves the parent has it.
+        *seen.entry(commit.to_string()).or_insert_with(|| matches!(ask(format!("repos/{parent}/compare/{commit}...HEAD?per_page=1"), ".status").as_str(), "ahead" | "identical"))
+    })
 }
 
 pub struct Checker<'a> {
@@ -141,6 +160,7 @@ impl Checker<'_> {
                 f
             })
             .collect();
+        let findings = if repo.fork { in_fork(account, &repo.name, findings) } else { findings };
         self.git(&dir, account, &["update-ref", "--stdin"], Some(&reference_changes(REFS, &held, &now)))?;
         let packs = std::fs::read_dir(dir.join("objects/pack"))?.flatten().filter(|file| file.path().extension().is_some_and(|end| end == "pack")).count();
         if packs > MOST_PACKS {
