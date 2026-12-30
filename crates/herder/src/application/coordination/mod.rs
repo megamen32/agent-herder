@@ -48,6 +48,8 @@ pub mod mailbox_wake;
 pub(crate) mod newcomers;
 pub mod offers;
 pub mod memory_check;
+#[cfg(unix)]
+pub mod memory_files;
 pub mod notes;
 #[cfg(unix)]
 pub mod project_memory;
