@@ -257,9 +257,10 @@ impl ExecutionStore {
         atomic_json(&dir.join("record.json"), &record)
     }
 
-    /// A stop of a run may end when nothing of a lost local start is left.
-    pub fn lost_tree_gone(&self, snapshot: &ExecutionSnapshot) -> bool {
-        lost_tree_gone(&snapshot.record, snapshot.worker_lock_held, platform::observe_process)
+    /// Reports whether all recorded identities of a lost local start are gone.
+    /// This does not provide an exit status or release the capacity reservation.
+    pub(crate) fn lost_recorded_processes_gone(&self, snapshot: &ExecutionSnapshot) -> bool {
+        lost_recorded_processes_gone(&snapshot.record, snapshot.worker_lock_held, platform::observe_process)
     }
 
     pub fn cancel(&self, execution_ref: &str) -> io::Result<ExecutionSnapshot> {

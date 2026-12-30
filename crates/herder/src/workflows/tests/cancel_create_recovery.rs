@@ -552,8 +552,8 @@ enum BeforeRestart {
     SupervisorLost { alive: bool },
 }
 
-/// Live 29.12 (server-100): cancelled runs whose exec lost its supervisor in a
-/// herder restart stayed `cancelling` for hours. Cancel, restart, tick.
+/// A durable explicit STOP is distinct from automatic guest finalization.
+/// Cancel, restart, tick.
 #[cfg(target_os = "linux")]
 async fn cancelled_run_after_restart(before: BeforeRestart) -> JobRecord {
     use crate::application::process_bindings::ProcessRuntimeConfig;
@@ -613,11 +613,8 @@ async fn cancelled_run_after_restart(before: BeforeRestart) -> JobRecord {
     let app = hosted(directory.path(), port);
     let Ok(app) = Arc::try_unwrap(app) else { panic!("fixture has a unique application"); };
     let app = Arc::new(app.with_native_exec(make_executor(ExecutionStore::from_existing_root(&runtime.execution_root).unwrap())));
-    if matches!(before, BeforeRestart::SupervisorLost { alive: true }) {
-        for _ in 0..20 {
-            app.tick();
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    if matches!(before, BeforeRestart::SupervisorLost { .. }) {
+        app.tick();
         return app.jobs.get(&job.id).unwrap().unwrap();
     }
     terminal_with_ticks(&app, &job.id).await
@@ -631,16 +628,10 @@ async fn cancelling_prepared_exec_survives_owner_restart() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn cancelled_run_ends_after_restart_when_its_lost_process_is_gone() {
-    let job = cancelled_run_after_restart(BeforeRestart::SupervisorLost { alive: false }).await;
-    assert_eq!(job.state, JobState::Cancelled);
-    let answer = &job.result.as_ref().unwrap()["journal"]["0:exec"];
-    assert!(answer.to_string().contains("exec_reconcile_required"), "the lost outcome stays an error: {answer}");
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn cancelled_run_waits_while_its_lost_process_still_runs() {
-    let job = cancelled_run_after_restart(BeforeRestart::SupervisorLost { alive: true }).await;
-    assert_eq!(job.state, JobState::Cancelling);
+async fn explicit_stop_does_not_treat_a_lost_process_snapshot_as_a_stop_receipt() {
+    for alive in [false, true] {
+        let job = cancelled_run_after_restart(BeforeRestart::SupervisorLost { alive }).await;
+        assert_eq!(job.state, JobState::Cancelling);
+        assert_eq!(job.result.unwrap()["dispatch"]["0:exec"]["status"]["error"]["code"], "exec_reconcile_required");
+    }
 }
