@@ -101,6 +101,14 @@ pub fn takes(models: &WorkerModels, topic: &str, instance: &str, model: Option<&
     })
 }
 
+/// The project with a rule that these paths belong to (`refusal`).
+pub fn owner<'a>(models: &'a WorkerModels, paths: &[PathBuf]) -> Option<&'a str> {
+    models.projects.iter()
+        .filter(|(_, project)| !project.only_accounts.is_empty() || !project.except_accounts.is_empty())
+        .find(|(topic, project)| paths.iter().any(|path| holds(topic, project, path)))
+        .map(|(topic, _)| topic.as_str())
+}
+
 /// Whether the project refuses this model id on an instance that serves its provider.
 pub fn refused_model(models: &WorkerModels, topic: &str, model: &str) -> bool {
     let provider = model.split('/').next();
@@ -186,6 +194,14 @@ mod tests {
         assert_eq!(found.text(), "account_not_allowed: project video_watching takes only gpt pro100, this session runs on gpt maha");
         assert_eq!(refusal(&set, &["/w/no-maha".into()], "codex", None).unwrap().text(), "account_not_allowed: project no-maha does not take gpt maha, this session runs on gpt maha");
         assert_eq!(crate::error::delivery_refusal_reason(&found.text(), "hello"), Some(found.text()));
+    }
+
+    #[test]
+    fn a_part_belongs_to_the_project_with_the_rule() {
+        let set = models();
+        for (path, expected) in [("/w/film_tools", Some("video_watching")), ("/srv/films/x", Some("video_watching")), ("/srv/free", None), ("/w", None)] {
+            assert_eq!(owner(&set, &[path.into()]), expected, "{path}");
+        }
     }
 
     #[test]
