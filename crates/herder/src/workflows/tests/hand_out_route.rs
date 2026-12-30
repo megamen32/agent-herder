@@ -275,3 +275,41 @@ fn a_run_without_new_exports_reads_nothing_again() {
     assert_eq!(completed[0]["outcome"], "done", "{completed}");
     assert_eq!((reviews, stores, listed), (0, 0, 0), "nothing is read again without fresh exports");
 }
+
+/// The sandbox has no `Date`: 30.12 every run that put an item off died with "not a function".
+#[test]
+fn an_item_put_off_gets_its_time_in_the_real_sandbox() {
+    let source = compile_workflow(include_str!("../../../workflows/hand-out.ts")).unwrap();
+    let start = json!({"id": "one", "topic": "plan", "me": "herder-hands-job", "folder": "/", "prompt": "do it",
+        "route": [{"instance": "i", "model": "luna"}]});
+    for (answer, due) in [
+        (json!({"outcome": "waits", "result": "checks", "checked": "nothing"}), "2027-01-01T05:59:59Z"),
+        (json!({"outcome": "done", "result": "draft", "checked": "nothing", "pr": "https://github.com/o/r/pull/1"}), "2027-01-01T20:59:59Z"),
+    ] {
+        let (mut journal, mut put_off) = (Journal::new(), None);
+        for _ in 0..12 {
+            let calls = match run_step(&source, &journal, &json!({})) {
+                StepResult::Completed(_) => break,
+                StepResult::Suspended(calls) => calls,
+                other => panic!("{other:?}"),
+            };
+            for call in calls {
+                let args = &call.args["args"];
+                let value = match (call.kind.as_str(), call.args["tool"].as_str()) {
+                    ("agent.ask", _) => answer.clone(),
+                    // 2026-12-31T23:59:59Z
+                    ("now", _) => json!(1_798_761_599_000u64),
+                    (_, Some("goal_list")) => json!({"start": [start], "held": []}),
+                    (_, Some("goal_set")) => {
+                        if args["due"].is_string() { put_off = args["due"].as_str().map(str::to_owned); }
+                        json!({})
+                    }
+                    _ => json!({}),
+                };
+                journal.insert(call.key, JournalValue::Ok { ok: true, value, issued_rev: 0, rev: 0 });
+            }
+            if put_off.is_some() { break; }
+        }
+        assert_eq!(put_off.as_deref(), Some(due), "{answer}");
+    }
+}

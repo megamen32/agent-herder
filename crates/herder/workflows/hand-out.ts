@@ -20,6 +20,17 @@ const SCHEMA = {
 const HERE = "\n\nYou already run on server-100: run its commands here, without SSH. If nothing is left for you to do and the item only waits for something outside your hands (checks in a queue, a merge or a rollout by somebody else, a date, another item), answer outcome waits, not not_done, and say in result what it waits for.";
 const waitsMs = 6 * 3600000;
 
+// Pure: a moment as 2026-12-30T18:00:00Z. The workflow sandbox has no Date.
+export function isoTime(ms: number): string {
+  const seconds = Math.floor(ms / 1000), days = Math.floor(seconds / 86400), rest = seconds - days * 86400;
+  const z = days + 719468, era = Math.floor(z / 146097), doe = z - era * 146097;
+  const yoe = Math.floor((doe - Math.floor(doe / 1460) + Math.floor(doe / 36524) - Math.floor(doe / 146096)) / 365);
+  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100)), mp = Math.floor((5 * doy + 2) / 153);
+  const day = doy - Math.floor((153 * mp + 2) / 5) + 1, month = mp < 10 ? mp + 3 : mp - 9, year = yoe + era * 400 + (month <= 2 ? 1 : 0);
+  const two = (n: number) => String(n).padStart(2, "0");
+  return year + "-" + two(month) + "-" + two(day) + "T" + two(Math.floor(rest / 3600)) + ":" + two(Math.floor(rest / 60) % 60) + ":" + two(rest % 60) + "Z";
+}
+
 const ROUTER_SCHEMA = {
   type: "object",
   required: ["kind", "reason"],
@@ -461,7 +472,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       if (answer?.outcome === "done" && answer.pr && answer.checked === "nothing") {
         const rest = `${answer.result}\n${answer.pr}`;
         // Nobody holds the item meanwhile; if this run dies, it falls due by itself.
-        await call("goal_set", { ...item, state: "open", assignee: "", due: new Date(await now() + longestLook + 3600000).toISOString(), note: `GitHub compiles its draft PR: ${rest}` });
+        await call("goal_set", { ...item, state: "open", assignee: "", due: isoTime(await now() + longestLook + 3600000), note: `GitHub compiles its draft PR: ${rest}` });
         const { outcome, note } = await compiled(answer.pr);
         const back = await call("goal_set", { ...item, state: "active", assignee: start.me });
         if (back.heldBy) return { id: start.id, heldBy: back.heldBy };
@@ -478,7 +489,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       answer = quotaAnswer(error, refused ? start.away ?? [] : route, answer) ?? { outcome: busy ? "unsent" : "lost", result: failure(error) };
     }
     if (answer.outcome === "waits") {
-      await call("goal_set", { ...item, state: "open", assignee: "", due: new Date(await now() + waitsMs).toISOString(), note: `Waits, nothing to do until then: ${answer.result}` });
+      await call("goal_set", { ...item, state: "open", assignee: "", due: isoTime(await now() + waitsMs), note: `Waits, nothing to do until then: ${answer.result}` });
       return { id: start.id, outcome: "waits" };
     }
     const told = { outcome: answer.outcome, result: answer.result, again: Math.max(0, asked - 1), ...(refused ? { gptRefused: true } : {}), ...(answer.until ? { until: answer.until } : {}) };

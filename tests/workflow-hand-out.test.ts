@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import main, { afterLook, deadRunNote, failure, keptPlaces, parts, quotaAnswer, verdict } from "../crates/herder/workflows/hand-out.js";
+import main, { isoTime, afterLook, deadRunNote, failure, keptPlaces, parts, quotaAnswer, verdict } from "../crates/herder/workflows/hand-out.js";
 
 afterEach(() => vi.unstubAllGlobals());
 beforeEach(() => vi.stubGlobal("log", async () => {}));
@@ -199,7 +199,7 @@ test("an item that only waits is put off for hours, not tried again at once", as
   expect(asked).toHaveLength(1);
   expect(asked[0].prompt).toContain("outcome waits");
   expect(sets[1]).toEqual({ topic: "p", me: "herder-hands-1", id: "a", state: "open", assignee: "",
-    due: "2026-12-30T16:00:00.000Z", note: "Waits, nothing to do until then: PR 8 waits for its checks" });
+    due: "2026-12-30T16:00:00Z", note: "Waits, nothing to do until then: PR 8 waits for its checks" });
 });
 
 test("a GPT cyber_policy refusal moves the item at once to the places that are not GPT", async () => {
@@ -421,4 +421,8 @@ test.each([
   ["nothing in common", [maha], [pro], []],
 ])("kept places: %s", (_name, route, judged, kept) => {
   expect(keptPlaces(route, judged)).toEqual(kept);
+});
+
+test.each([0, 951_827_696_000, 1_798_761_599_000, 4_102_444_800_000])("isoTime writes what Date would, %s", ms => {
+  expect(isoTime(ms)).toBe(new Date(ms).toISOString().replace(".000Z", "Z"));
 });
