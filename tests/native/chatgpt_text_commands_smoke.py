@@ -115,7 +115,7 @@ def run(stack, bins, root):
     home = root / "home"
     home.mkdir(mode=0o700)
     env = {**base_env(home), "AGENT_HERDER_TEXT_RUN_LOCAL_SHELL": str(HERE / "chatgpt_stand" / "text_shell.py"),
-           "AGENT_HERDER_TEXT_RUN_GAP_S": "1", "AGENT_HERDER_TEXT_RUN_STALL_S": "5",
+           "AGENT_HERDER_TEXT_RUN_GAP_S": "1", "AGENT_HERDER_TEXT_RUN_STALL_S": "1",
            # One short limit for the whole stand, above the 8 s of the slow blocks.
            "AGENT_HERDER_TEXT_RUN_BLOCK_LIMIT_S": "12"}
     profile = owner_profiles(bins, home, world, bridge_config(root, world), env)["chatgpt"]
@@ -183,7 +183,25 @@ def run(stack, bins, root):
     world.flag("seven-rounds", on=False)
     old_page(world, third, root / "again")
     hanging_block(world, third, root / "hang")
-    return {"turns": 8, "wait_for_checks": "passed"}
+    paste_of_a_lost_lease(world, third, root / "pasted")
+    unanswered_nudge(world, third, root / "nudge")
+    return {"turns": 10, "wait_for_checks": "passed"}
+
+
+def paste_of_a_lost_lease(world, rpc, folder):
+    """The bridge ran the paste of the output and then said that the lease was lost (live 30.12, 05:36): herder repeated the
+    command, the text stood in the box twice, was taken for a person's draft, and the chat stood still for an hour."""
+    folder.mkdir()
+    before = len(world.rows("send"))
+    session = ask(rpc, "pasted", folder, "Скажи медленно, где ты.")
+    check(wait_for(lambda: lines(folder / "began.txt"), 60), "the block began")
+    world.flag("paste-lease-lost")
+    check(wait_for(lambda: len(world.rows("send")) >= before + 2, 60),
+          f"the output went although its paste was reported as refused: {world.rows('send')[before:]}")
+    exact(len(world.rows("paste-lease-lost")), 1, "the lease was lost at the paste")
+    text = world.rows("send")[-1]["text"]
+    exact(text.count("[Output of your block]"), 1, f"the output went once, not twice in one message: {text[:300]}")
+    exact(wait_for(lambda: status(rpc, session) == "idle", 60), True, "the turn ends")
 
 
 def old_page(world, rpc, folder):
@@ -228,6 +246,23 @@ def hanging_block(world, rpc, hang):
     exact((lines(hang / "began.txt"), lines(hang / "runs.txt")), (["begun"], []), "the block ran once and did not go on")
     exact(wait_for(lambda: status(rpc, session) == "idle", 30), True, "the turn ends after the stopped block")
     exact(len(world.rows("send")), before + 2, "the ask and the output of the stopped block")
+
+
+def unanswered_nudge(world, rpc, folder):
+    """A dropped answer leaves the output last; three real reloads send one nudge, two nudges release the chat."""
+    folder.mkdir()
+    before = len(world.rows("send"))
+    world.flag("drop-output-answer")
+    session = ask(rpc, "nudge", folder, "Сделай, но ответ потеряй.")
+    check(wait_for(lambda: lines(folder / "runs.txt") == ["ran"], 60), "the block completed before its answer was dropped")
+    check(wait_for(lambda: sum(row["text"].startswith("[No answer to the message above.") for row in world.rows("send")) == 2, 60),
+          f"two nudges were sent: {world.rows('send')[before:]}")
+    exact(wait_for(lambda: status(rpc, session) == "idle", 60), True, "two unanswered nudges release the chat")
+    nudges = [row for row in world.rows("send")[before:] if row["text"].startswith("[No answer to the message above.")]
+    exact(len(nudges), 2, "at most two nudges are sent")
+    exact(len(texts(rpc, session)), 5, "a read shows the ask, the block, its output and the two nudges")
+    exact(status(rpc, session), "idle", "a read does not take the released chat up again")
+    world.flag("drop-output-answer", on=False)
 
 
 if __name__ == "__main__":

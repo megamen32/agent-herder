@@ -13,6 +13,7 @@ use crate::application::text_commands::{
     pace::{self, Gate, Site},
     sent::{self, Awaited, Page},
     stall,
+    nudge::{self, Decision as NudgeDecision},
     turn::{self, Author, Message, Next, RememberedAsk},
     wrap,
 };
@@ -49,8 +50,16 @@ pub(in crate::adapters::browser) struct TextRun {
     job: Option<(String, tokio::task::JoinHandle<Result<Reply, String>>)>,
     failures: u32,
     check_job: Option<check_wait::Read>,
-    /// The last message the turn waits on, since when (or since the last reload of its tab), and how many reloads.
-    waiting: Option<(String, Instant, u32)>,
+    waiting: Option<Waiting>,
+}
+
+/// The last message the turn waits on.
+struct Waiting {
+    on: String,
+    began: Instant,
+    /// The begin of the wait, the last reload of the tab or the last refusal of one.
+    since: Instant,
+    reloads: u32,
 }
 
 /// Pure: the messages of the rows of a read, as the shared module wants them.
@@ -210,7 +219,8 @@ impl Sessions {
         if next == Next::Incomplete {
             return self.text_runs.contains_key(remote);
         }
-        let works = next.works();
+        // A chat let go after its last nudge is not taken up by a read, only by an answer.
+        let works = next.works() && (self.text_runs.contains_key(remote) || !nudge::spent(&parsed));
         if works {
             observed::record(config, remote, BrowserActivity::Busy, observed::Kind::Observed);
             self.keep_text_run(config, remote, session, Duration::ZERO);
@@ -227,11 +237,11 @@ impl Sessions {
     /// gave it): the chat is watched from now on, so its status does not read as idle before the first read of the answer,
     /// and it is judged only by a page that shows the message.
     pub(super) fn expect_text_run(&mut self, config: &Config, remote: &str, session: &str, text: &str, message: Option<&str>) {
-        use crate::application::text_commands::{ask::asked, output::{is_output, is_reminder}};
+        use crate::application::text_commands::{ask::asked, nudge::is_nudge, output::{is_output, is_reminder}};
         let running = self.text_running(remote);
         // herder's own results in a running chat are kept by the sender, in the ledger it writes itself.
         let ask = asked(text).is_some();
-        if config.provider != Provider::ChatGpt || !(ask || (!running && (is_output(text) || is_reminder(text)))) {
+        if config.provider != Provider::ChatGpt || !(ask || (!running && (is_output(text) || is_reminder(text) || is_nudge(text)))) {
             return;
         }
         let path = ledger_path(config);
@@ -421,7 +431,7 @@ impl Sessions {
             Next::Wait => {
                 let last = messages.last().map_or_else(String::new, |m| m.id.to_owned());
                 let ask = ledger.asks.get(remote).cloned();
-                self.wait_text_run(config, settings, path, remote, session, last, ask).await;
+                self.wait_text_run(config, settings, path, remote, session, &messages, last, ask).await;
             }
             Next::Incomplete => self.look_later(remote, LOOK),
             Next::End => self.forget_text_run(config, remote, "the turn is over"),
@@ -430,17 +440,22 @@ impl Sessions {
     }
 
     /// The turn waits on `last`: after a while on the same message the tab is loaded again (its copy of the chat may get no
-    /// new turns before that), and the chat goes on from the rows that no longer wait. Never forgotten for it.
+    /// new turns before that), and the chat goes on from the rows that no longer wait. A message of herder's that stays unanswered
+    /// is asked about, at most twice; then the chat is let go.
     #[allow(clippy::too_many_arguments)]
-    async fn wait_text_run(&mut self, config: &Config, settings: &Settings, path: &Path, remote: &str, session: &str, last: String, ask: Option<RememberedAsk>) {
+    async fn wait_text_run(&mut self, config: &Config, settings: &Settings, path: &Path, remote: &str, session: &str, current_messages: &[Message<'_>], last: String, ask: Option<RememberedAsk>) {
         self.look_later(remote, LOOK);
         let now = Instant::now();
         let Some(run) = self.text_runs.get_mut(remote) else { return };
-        let current = run.waiting.as_ref().filter(|(on, _, _)| *on == last).map(|(_, since, reloads)| (*since, *reloads));
-        let Some((since, reloads)) = current else {
-            run.waiting = Some((last, now, 0));
+        let Some((began, since, reloads)) = run.waiting.as_ref().filter(|wait| wait.on == last).map(|wait| (wait.began, wait.since, wait.reloads)) else {
+            run.waiting = Some(Waiting { on: last, began: now, since: now, reloads: 0 });
             return;
         };
+        match nudge::decide(current_messages, reloads, now.duration_since(began).as_secs(), settings.stall_s) {
+            NudgeDecision::Nudge { id } => return self.nudge_text_run(config, settings, path, remote, session, id).await,
+            NudgeDecision::Release => return self.forget_text_run(config, remote, "two unanswered nudges"),
+            NudgeDecision::None => (),
+        }
         if !stall::reload_due(settings.stall_s, reloads, now.duration_since(since).as_secs()) {
             return;
         }
@@ -458,21 +473,34 @@ impl Sessions {
                 Box::pin(self.advance_text_run(config, settings, path, remote, session, &rows)).await;
             }
             Reread::NotLoaded => {
-                if let Some((_, since, _)) = run.waiting.as_mut() {
-                    *since = Instant::now();
+                if let Some(wait) = run.waiting.as_mut() {
+                    wait.since = Instant::now();
                 }
             }
             Reread::Old => {
-                if let Some((_, since, reloads)) = run.waiting.as_mut() {
-                    *since = Instant::now();
-                    *reloads += 1;
+                if let Some(wait) = run.waiting.as_mut() {
+                    wait.since = Instant::now();
+                    wait.reloads += 1;
                 }
                 crate::adapters::chatgpt::diag_emit(&format!("text commands: chat {remote}: still waits after a reload ({})", reloads + 1));
             }
         }
     }
 
-    /// Sends a result or the reminder, at the pace of the settings. `key`: the answer's id, or `remind:<id>`.
+    /// Asks once for the answer that never came to herder's message `id`; a refused send is tried again at a later look.
+    async fn nudge_text_run(&mut self, config: &Config, settings: &Settings, path: &Path, remote: &str, session: &str, id: &str) {
+        let key = format!("nudge:{id}");
+        let ledger = text_run::load(path);
+        let message = match book::action(ledger.blocks.get(&key)) {
+            Action::Start => nudge::MESSAGE.to_owned(),
+            Action::Send { message } => message.to_owned(),
+            _ => return,
+        };
+        crate::adapters::chatgpt::diag_emit(&format!("text commands: chat {remote}: no answer to herder's message, asked for it"));
+        self.send_text(config, settings, path, ledger, remote, session, &key, &message).await;
+    }
+
+    /// Sends a result or the reminder, at the pace of the settings. `key`: the answer's id, `remind:<id>` or `nudge:<id>`.
     #[allow(clippy::too_many_arguments)]
     async fn send_text(&mut self, config: &Config, settings: &Settings, path: &Path, mut ledger: Ledger, remote: &str, session: &str, key: &str, message: &str) {
         let now = now_s();
@@ -484,6 +512,7 @@ impl Sessions {
         let input = format!("text-run:{}", wrap::key(key));
         let sent = self.send(config, session, &input, message, &[], None, None).await;
         let reminder = key.strip_prefix("remind:");
+        let nudge = key.strip_prefix("nudge:");
         let outcome = match sent {
             Ok(_) => Sent::Delivered,
             Err(BrowserSubmitError::Refused(super::super::Refusal::Site)) => {
