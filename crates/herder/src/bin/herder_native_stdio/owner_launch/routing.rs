@@ -131,7 +131,7 @@ mod tests {
             }), EarlyRoute::Workflow),
             ("workflow_block", R::Block(catalog::Block::List { instance_ref:None }), EarlyRoute::Workflow),
             ("job_list", R::JobList(catalog::JobList {
-                instance_ref: None, limit: None
+                instance_ref: None, limit: None, full: None
             }), EarlyRoute::Jobs),
             ("job_get", R::JobGet(catalog::JobGet {
                 instance_ref:None,job_id:"j".into()
