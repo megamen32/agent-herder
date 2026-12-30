@@ -28,6 +28,40 @@ use super::*;
         assert_eq!(result["complete"], false);
     }
     #[test]
+    fn bulk_search_reports_only_registered_metadata_and_marks_missing_rows_partial() {
+        let f = Fixture::new();
+        f.own();
+        let cached = f.create("alice", "older", &f.policy.instance, "native-older");
+        f.create("bob", "foreign", &f.policy.instance, "native-foreign");
+        f.index(&[(cached, "NeedleTitle from indexed history")]);
+        let inventory_calls = std::cell::Cell::new(0);
+        let result = payload(
+            native_search_with_inventory(
+                &identity("alice"),
+                &search("NeedleTitle"),
+                &f.policy,
+                &f.root,
+                |_| Err(ReadError("transcript temporarily unavailable".into())),
+                |limit| {
+                    assert!(limit >= 2);
+                    inventory_calls.set(inventory_calls.get() + 1);
+                    Ok(vec![
+                        json!({"id":"native-owned", "title":"NeedleTitle"}),
+                        json!({"id":"native-foreign", "title":"NeedleTitle"}),
+                    ])
+                },
+            )
+            .unwrap(),
+        );
+        assert_eq!(inventory_calls.get(), 1);
+        assert_eq!(result["total_hits"], 2, "{result}");
+        assert_eq!(result["hits"][0]["session_ref"], "older", "{result}");
+        assert_eq!(result["hits"][1]["session_ref"], "owned", "{result}");
+        assert_eq!(result["complete"], false);
+        assert!(result["limitations"].to_string().contains("no metadata observation"));
+    }
+
+    #[test]
     fn search_cursor_rejects_changed_snapshot() {
         let f = Fixture::new();
         let addresses: Vec<_> = (0..51)

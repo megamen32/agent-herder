@@ -114,6 +114,49 @@ pub(in super::super) fn native_search(
     read: impl Fn(&SessionAddress) -> Result<(Vec<u8>, &'static str), ReadError>,
     metadata: impl Fn(&SessionAddress) -> Result<Value, ReadError>,
 ) -> Option<CallToolResult> {
+    native_search_with_inventory(identity, request, policy, workspace, read, |_| {
+        let corpus = registered_corpus(identity, policy, &policy.instance)
+            .map_err(|code| ReadError(code.into()))?;
+        let mut rows = Vec::new();
+        let mut unavailable = None;
+        for (session, address) in corpus.sessions {
+            if authorize(identity, policy, &policy.instance, &session)
+                .ok()
+                .as_ref()
+                != Some(&address)
+            {
+                continue;
+            }
+            // Missing observations already make search coverage partial.
+            let row = match metadata(&address) {
+                Ok(row) => row,
+                Err(error) => {
+                    unavailable = Some(error);
+                    continue;
+                }
+            };
+            if row["id"] != address.native_session_id {
+                return Err(ReadError("native metadata identity mismatch".into()));
+            }
+            rows.push(row);
+        }
+        if rows.is_empty() && let Some(error) = unavailable {
+            return Err(error);
+        }
+        Ok(rows)
+    })
+}
+
+/// Bulk inventory is an observation, not an authority. `handle` joins it to
+/// the caller's registered corpus and rechecks the final bindings before use.
+pub(in super::super) fn native_search_with_inventory(
+    identity: &ConnectionIdentity,
+    request: &catalog::Request,
+    policy: &OwnerPolicy,
+    workspace: &std::path::Path,
+    read: impl Fn(&SessionAddress) -> Result<(Vec<u8>, &'static str), ReadError>,
+    metadata: impl Fn(usize) -> Result<Vec<Value>, ReadError>,
+) -> Option<CallToolResult> {
     if !matches!(request, catalog::Request::Search(_)) {
         return None;
     }
@@ -126,35 +169,8 @@ pub(in super::super) fn native_search(
         workspace,
         &|method, params| {
             if method == "listSessions" {
-                let corpus = registered_corpus(identity, policy, &policy.instance)
-                    .map_err(|code| ReadError(code.into()))?;
-                let mut rows = Vec::new();
-                let mut unavailable = None;
-                for (session, address) in corpus.sessions {
-                    if authorize(identity, policy, &policy.instance, &session)
-                        .ok()
-                        .as_ref()
-                        != Some(&address)
-                    {
-                        continue;
-                    }
-                    // Missing observations already make search coverage partial.
-                    let row = match metadata(&address) {
-                        Ok(row) => row,
-                        Err(error) => {
-                            unavailable = Some(error);
-                            continue;
-                        }
-                    };
-                    if row["id"] != address.native_session_id {
-                        return Err(ReadError("native metadata identity mismatch".into()));
-                    }
-                    rows.push(row);
-                }
-                if rows.is_empty() && let Some(error) = unavailable {
-                    return Err(error);
-                }
-                return Ok(json!(rows));
+                let limit = params["options"]["limit"].as_u64().unwrap_or(NATIVE_PAGE as u64);
+                return metadata(limit as usize).map(Value::Array);
             }
             let id = params["id"]
                 .as_str()

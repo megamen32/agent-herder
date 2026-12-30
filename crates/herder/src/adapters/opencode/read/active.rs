@@ -93,6 +93,47 @@ impl OpenCodeSessionReader {
         self.session_page(request_id, &path).await
     }
 
+    /// One metadata inventory for a search, rather than one HTTP request per
+    /// registered session. Keep the native archive default (no filter).
+    /// A slow page leaves the observations already available to the caller.
+    pub async fn search_inventory(&self, limit: usize) -> Result<Vec<OpenCodeSession>, ReadError> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        let mut sessions = Vec::new();
+        let mut cursor = None::<String>;
+        while sessions.len() < limit {
+            let mut url = self.connection.endpoint().clone();
+            let remaining = limit - sessions.len();
+            {
+                let mut query = url.query_pairs_mut();
+                query.clear().append_pair("limit", &remaining.to_string());
+                if let Some(cursor) = &cursor {
+                    query.append_pair("cursor", cursor);
+                } else {
+                    query.append_pair("order", "desc");
+                }
+            }
+            let path = format!("/api/session?{}", url.query().unwrap_or_default());
+            let page = match tokio::time::timeout_at(
+                deadline,
+                self.session_page("herder-search-inventory", &path),
+            )
+            .await
+            {
+                Ok(result) => result?,
+                Err(_) => break,
+            };
+            if page.sessions.is_empty() {
+                break;
+            }
+            sessions.extend(page.sessions.into_iter().take(remaining));
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(sessions)
+    }
+
     async fn session_page(
         &self,
         request_id: impl Into<String>,

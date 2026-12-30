@@ -489,13 +489,17 @@ pub(in super::super) fn handle<E: Into<ReadFailure>>(
                 let total = hits.len();
                 let (offset, end, next) =
                     search_page_decision(cursor.map(String::as_str), &snapshot, total)?;
+                let mut limitations = vec!["At most four authorized raw snapshots are refreshed, fewer when they are slow; failed, truncated or remaining snapshots make coverage partial."];
+                if allowed_metadata.iter().any(Option::is_none) {
+                    limitations.push("Some authorized sessions have no metadata observation; title and project matches may be incomplete.");
+                }
                 return Ok(
                     json!({"hits":&hits[offset..end],"total_hits":total,"coverage":page.coverage,
                     "complete":page.coverage==index::SearchCoverage::Complete && next.is_none(),
                     "has_more":next.is_some(),"next_cursor":next,"source":"existing_session_search_index",
                     "authorized_sessions":allowed.len(),"registry_truncated":corpus.truncated,
                     "refresh":{"indexed":refreshed,"limit":REFRESH_LIMIT,"failures":failures},
-                    "limitations":["At most four authorized raw snapshots are refreshed, fewer when they are slow; failed, truncated or remaining snapshots make coverage partial."]}),
+                    "limitations":limitations}),
                 );
             }
             let mut result = json!({"hits":hits,"total_hits":page.total_hits,"coverage":page.coverage,
