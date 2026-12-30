@@ -112,7 +112,7 @@ pub(super) fn resume_only(idle_only: bool) -> bool {
     idle_only
 }
 
-pub(super) fn watch_closely(running: bool, action: Action) -> bool {
+pub(super) fn watch_closely(running: bool, action: &Action) -> bool {
     running || action == Action::StopAndContinue
 }
 
@@ -247,7 +247,7 @@ mod tests {
             (false, Action::Escalate, false),
             (false, Action::StartFreshChat, false),
         ] {
-            assert_eq!(watch_closely(running, action), expected);
+            assert_eq!(watch_closely(running, &action), expected);
         }
     }
 

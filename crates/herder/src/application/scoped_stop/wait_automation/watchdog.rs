@@ -491,7 +491,7 @@ impl WaitAutomationApplication {
                 // A session that continues on its own is watched closely until it settles.
                 next.due = now.saturating_add(delay(
                     enabled,
-                    decisions::watch_closely(value["status"] == "running", action),
+                    decisions::watch_closely(value["status"] == "running", &action),
                     interval,
                 ));
                 let key = next.pending.clone().unwrap_or_else(|| {
