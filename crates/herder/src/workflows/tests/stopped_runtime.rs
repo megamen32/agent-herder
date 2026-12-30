@@ -250,3 +250,70 @@ async fn native_exec_cut_by_restart_repeats_only_when_declared() {
         assert!(store.load_record(&original).unwrap().receipt.is_none());
     }
 }
+struct GoalItem {
+    item: std::sync::Mutex<Value>,
+    writes: AtomicUsize,
+}
+
+impl ApplicationPort for GoalItem {
+    fn call<'a>(&'a self, _: &'a ConnectionIdentity, request: catalog::Request) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            let catalog::Request::Coordination { name, .. } = request else { return None };
+            match name {
+                "goal_list" => Some(CallToolResult::structured(json!({"item": self.item.lock().unwrap().clone()}))),
+                "goal_set" => {
+                    self.writes.fetch_add(1, Ordering::SeqCst);
+                    Some(CallToolResult::structured(json!({"changed": true})))
+                }
+                _ => None,
+            }
+        })
+    }
+}
+
+/// A run cut inside `goal_set` with an id: the item saved with the intent (if any), the item at the restart.
+/// Returns the finished run and how many writes the restarted herder made.
+async fn goal_set_cut(saved: Option<Value>, now: Value) -> (JobRecord, usize) {
+    let directory = tempfile::tempdir().unwrap();
+    let child = Arc::new(FakeChild(Arc::new(AtomicUsize::new(0))));
+    let app = hosted(directory.path(), child.clone());
+    let source = "async function main() { await herder('goal_set', {topic:'t', id:'i', me:'m', state:'active'}); return 'done'; }";
+    let (run, compiled) = immediate_fixture(&app, "goal-set-cut", source);
+    let StepResult::Suspended(pending) = run_step(&compiled, &Journal::new(), &Value::Null) else { panic!("goal_set must suspend") };
+    let journal = Journal::from([(
+        pending[0].key.clone(),
+        JournalValue::Err { ok: false, error: UNCONFIRMED_EXTERNAL_EFFECT.into(), rev: 1, issued_rev: 0 },
+    )]);
+    let mut result = json!({"source":compiled,"journal":journal,"pending":pending,"dispatch":{}});
+    if let Some(item) = saved {
+        result["goal_set_before"] = json!({ pending[0].key.clone(): item });
+    }
+    app.jobs.update(&run.id, |job| job.result = Some(result)).unwrap();
+    drop(app);
+    let reads = Arc::new(GoalItem { item: std::sync::Mutex::new(now), writes: AtomicUsize::new(0) });
+    let restarted = hosted(directory.path(), child);
+    let _ = restarted.host.as_ref().unwrap().reads.set(reads.clone());
+    let done = terminal_with_ticks(&restarted, &run.id).await;
+    (done, reads.writes.load(Ordering::SeqCst))
+}
+
+#[tokio::test]
+async fn a_cut_goal_set_with_an_id_is_written_once_after_a_restart() {
+    let open = json!({"id":"i","state":"open"});
+    let written = json!({"id":"i","state":"active"});
+    let theirs = json!({"id":"i","state":"blocked"});
+    for (saved, now, writes, why) in [
+        (Some(open.clone()), open.clone(), 1, "unchanged since the intent: written now"),
+        (Some(open.clone()), written, 0, "already written: not again"),
+        (Some(open.clone()), theirs, 0, "a newer change by somebody else survives"),
+    ] {
+        let (done, made) = goal_set_cut(saved, now).await;
+        assert_eq!((done.state, done.result, made), (JobState::Completed, Some(json!("done")), writes), "{why}");
+    }
+}
+
+#[tokio::test]
+async fn a_cut_goal_set_without_a_saved_item_still_ends_the_run() {
+    let (done, made) = goal_set_cut(None, json!({"id":"i","state":"open"})).await;
+    assert_eq!((done.state, done.error.as_deref(), made), (JobState::Failed, Some(UNCONFIRMED_EXTERNAL_EFFECT), 0));
+}
