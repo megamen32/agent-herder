@@ -2,7 +2,7 @@
 //! deliveries, but leave room for sessions changed outside Herder.
 use super::{owner_reads, BoundOwner};
 use herder::{
-    adapters::profiles,
+    adapters::profiles::{self, ArchiveRead},
     domain::address::{InstanceRef, SessionRef},
     mcp::catalog::{Access, Dispatched, Request, Session},
 };
@@ -20,13 +20,12 @@ enum Read {
 
 fn read_kind(harness: &str, available: bool) -> Option<Read> {
     if !available {
-        None
-    } else if harness == "chatgpt" {
-        Some(Read::CapturedTurn)
-    } else if profiles::profile(harness).browser || harness == "browser-chat" {
-        None
-    } else {
-        Some(Read::History)
+        return None;
+    }
+    match profiles::profile(harness).archive_read {
+        ArchiveRead::CapturedTurn => Some(Read::CapturedTurn),
+        ArchiveRead::History => Some(Read::History),
+        ArchiveRead::IndexedOnly => None,
     }
 }
 

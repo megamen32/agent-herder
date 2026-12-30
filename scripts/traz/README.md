@@ -31,10 +31,17 @@ indexed conversations are archived without `session_export`.
 `meta.completion` is `confirmed` when the last user/assistant record is a
 confirmed final reply, otherwise `unconfirmed`. Sources that do not provide
 that evidence still get a copy; an unconfirmed revision will not replace the
-last confirmed one. Other browser adapters need a passive observation path or
-an existing message observation. Unregistered sessions are only covered where
-the native collector can read them. Captured streams can expire before they
-are read; use the native collector where possible to retain richer history.
+last confirmed one.
+
+| Source without a copy | Why this collector cannot backfill it |
+| --- | --- |
+| DeepSeek or Z.ai without a saved observation | Their adapters do not advertise a passive archive observation. Reading the chat would require an active browser read; the background collector does not open or claim tabs. An ordinary authorized read can supply a copy if it leaves indexed messages. |
+| Unregistered sessions outside the native collector | There is neither a registered exact-session binding and read grant nor a configured native source. The collector does not scan other accounts or folders for conversations. Register the session or configure an authorized native source if one exists. |
+| ChatGPT stream lost before reading | The passive read consumes only retained events with a confirmed end. If those events are gone and no indexed or retained native transcript contains the turn, there are no bytes to copy. Recovering a future turn in this case would need durable capture at the stream producer, not faster polling. |
+
+These are coverage limits, not deletion policies. Neither collector deletes
+the source session. The Herder reader does not use a paid model or force browser
+history reads to fill the gaps.
 
 Both producers use `index.sqlite`. `herder` in its `harness` column denotes
 the normalized archive format; `meta.source` retains the actual harness,

@@ -70,6 +70,7 @@ impl<'a> Snapshot<'a> {
                 "revision": self.revision.id,
             },
             "cwd": self.cwd,
+            "message_count": self.rows.len(),
             "completion": if super::finished(self.rows) { "confirmed" } else { "unconfirmed" },
             "coverage": if self.revision.complete { "complete-indexed-messages" } else { "partial-indexed-messages" },
             "limitations": ["Only messages observed by Herder; native tool records and unobserved history may be absent."]
@@ -286,6 +287,7 @@ mod tests {
         assert_eq!(metadata["source"]["session_ref"], "session-ref");
         assert_eq!(metadata["source"]["harness"], "fast-agent");
         assert_eq!(metadata["coverage"], "partial-indexed-messages");
+        assert_eq!(metadata["message_count"], 2);
         assert_eq!(snapshot.month(), now.format("%Y-%m").to_string());
         let bytes = snapshot.encode(&metadata).unwrap();
         let parsed: Vec<Value> = serde_json::Deserializer::from_slice(&bytes)
