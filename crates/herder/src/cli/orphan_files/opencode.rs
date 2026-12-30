@@ -41,18 +41,36 @@ pub(super) fn observe(
     let cutoff = (now - Duration::from_secs(QUIET_DAYS * DAY))
         .duration_since(SystemTime::UNIX_EPOCH)?
         .as_millis() as i64;
-    let mut before = db.prepare(
-        "SELECT id, directory FROM session WHERE time_updated <= ?1 ORDER BY time_updated DESC, id LIMIT ?2",
+    let v2 = db.query_row(
+        "SELECT count(*) = 3 FROM sqlite_master WHERE type = 'table'
+         AND name IN ('session_v2', 'session_message', 'session_part')",
+        [],
+        |row| row.get::<_, bool>(0),
     )?;
-    let mut after = db.prepare(
-        "SELECT id, directory FROM session WHERE time_updated > ?1 ORDER BY time_updated DESC, id LIMIT ?2",
-    )?;
-    let mut parts = db.prepare(
+    let sessions = if v2 { "session_v2" } else { "session" };
+    let mut before = db.prepare(&format!(
+        "SELECT id, directory FROM {sessions} WHERE time_updated <= ?1 ORDER BY time_updated DESC, id LIMIT ?2"
+    ))?;
+    let mut after = db.prepare(&format!(
+        "SELECT id, directory FROM {sessions} WHERE time_updated > ?1 ORDER BY time_updated DESC, id LIMIT ?2"
+    ))?;
+    let mut parts = db.prepare(if v2 {
+        // Older v2 messages embed parts in data; newer ones store each part separately.
+        "SELECT CASE WHEN length(CAST(data AS BLOB)) <= ?2 THEN data END, role
+         FROM (
+            SELECT m.data, m.type AS role, m.seq, -1 AS ordinal
+            FROM session_message m WHERE m.session_id = ?1
+            UNION ALL
+            SELECT p.data, m.type, m.seq, p.ordinal
+            FROM session_part p JOIN session_message m ON m.session_id = p.session_id AND m.id = p.message_id
+            WHERE p.session_id = ?1
+         ) ORDER BY seq DESC, ordinal DESC LIMIT ?3"
+    } else {
         "SELECT CASE WHEN length(CAST(p.data AS BLOB)) <= ?2 THEN p.data END,
             json_extract(m.data,'$.role')
          FROM part p JOIN message m ON m.session_id = p.session_id AND m.id = p.message_id
-         WHERE p.session_id = ?1 ORDER BY p.id DESC LIMIT ?3",
-    )?;
+         WHERE p.session_id = ?1 ORDER BY p.id DESC LIMIT ?3"
+    })?;
     for (recent, query) in [(true, &mut after), (false, &mut before)] {
         let mut budget = MAX_BYTES;
         let mut sessions = query.query(params![cutoff, SESSIONS as i64 + 1])?;

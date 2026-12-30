@@ -426,7 +426,8 @@ mod tests {
         let foreign = home.join("foreign.txt");
         let protected = home.join("protected.txt");
         let busy = tmp.join("busy.txt");
-        for path in [&left, &foreign, &protected, &busy] {
+        let oc_left = home.join("oc-left.txt");
+        for path in [&left, &foreign, &protected, &busy, &oc_left] {
             write(path, "unchanged", before)?;
         }
         let historical = json!({"type":"assistant","message":{"content":[left, protected, busy]}});
@@ -439,24 +440,32 @@ mod tests {
         fs::create_dir_all(&opencode)?;
         let db = rusqlite::Connection::open(opencode.join("opencode.db")).unwrap();
         db.execute_batch(
-            "CREATE TABLE session(id TEXT, directory TEXT, time_updated INTEGER);
-             CREATE TABLE message(id TEXT, session_id TEXT, data TEXT);
-             CREATE TABLE part(id TEXT, session_id TEXT, message_id TEXT, data TEXT);
-             INSERT INTO message VALUES ('m', 's', '{\"role\":\"user\"}');",
+            "CREATE TABLE session_v2(id TEXT, directory TEXT, time_updated INTEGER);
+             CREATE TABLE session_message(id TEXT, session_id TEXT, type TEXT, seq INTEGER, data TEXT);
+             CREATE TABLE session_part(message_id TEXT, session_id TEXT, ordinal INTEGER, data TEXT);
+             INSERT INTO session_message VALUES ('m-recent', 's-recent', 'user', 1, '{}');",
+        )
+        .unwrap();
+        for (id, updated) in [("s-old", before), ("s-recent", now)] {
+            db.execute(
+                "INSERT INTO session_v2 VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    id,
+                    home.to_str().unwrap(),
+                    updated.duration_since(SystemTime::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as i64,
+                ],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO session_message VALUES ('m-old', 's-old', 'assistant', 1, ?1)",
+            [json!({"content":[{"type":"text","text":oc_left}]}).to_string()],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO session VALUES ('s', ?1, ?2)",
-            rusqlite::params![
-                home.to_str().unwrap(),
-                now.duration_since(SystemTime::UNIX_EPOCH)
-                    .unwrap()
-                    .as_millis() as i64,
-            ],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO part VALUES ('p', 's', 'm', ?1)",
+            "INSERT INTO session_part VALUES ('m-recent', 's-recent', 0, ?1)",
             [json!({"type":"text","text":busy}).to_string()],
         )
         .unwrap();
@@ -466,19 +475,26 @@ mod tests {
 
         let value = scan(&home, &tmp, now)?;
         let text = value["text"].as_str().unwrap();
-        assert_eq!(value["review"], 1, "{value}");
-        assert_eq!(value["checked"], 4);
+        assert_eq!(value["review"], 2, "{value}");
+        assert_eq!(value["checked"], 5);
         assert_eq!(value["partial"], false);
-        assert!(text.contains("left.txt") && text.contains("old-session.jsonl"));
+        assert!(
+            text.lines()
+                .any(|line| line.contains("/left.txt") && line.contains("old-session.jsonl"))
+        );
+        assert!(
+            text.lines()
+                .any(|line| line.contains("/oc-left.txt") && line.contains("OpenCode s-old"))
+        );
         for path in [&foreign, &protected, &busy] {
             assert!(!text.contains(path.file_name().unwrap().to_str().unwrap()));
         }
-        for path in [&left, &foreign, &protected, &busy] {
+        for path in [&left, &foreign, &protected, &busy, &oc_left] {
             assert_eq!(fs::read_to_string(path)?, "unchanged");
             assert_eq!(fs::metadata(path)?.modified()?, before);
         }
         println!(
-            "fixture: review=1 (left.txt from old-session.jsonl); foreign, script-referenced and recently referenced files unchanged"
+            "fixture: review=2 (Claude JSONL + OpenCode v2); foreign, script-referenced and recently referenced files unchanged"
         );
         Ok(())
     }
