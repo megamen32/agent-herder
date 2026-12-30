@@ -233,7 +233,6 @@ export function LimitPeekBody({ board, accounts = [], now = new Date() }: { boar
       <small>{w.resetAt ? peekReset(w.resetAt, now) : ""}</small>
     </div>{w.name === "Неделя" && sub.left?.map(left => <LeftBar key={left.model} model={left.model} left={left} scale={scale} peek />)}</React.Fragment>) : <small>{sub.reason ?? "Остаток неизвестен"}</small>}
   </div>)}
-  {board.subscriptions.some(sub => sub.left?.length) && <small>{WEEK_ESTIMATE}</small>}
   <small className="limit-peek-legend">Черта на полоске: сколько времени уже прошло.{board.subscriptions.some(sub => sub.left?.length) && <><br />{WEEK_ESTIMATE}</>}</small></>;
 }
 
