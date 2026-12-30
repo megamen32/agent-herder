@@ -148,7 +148,10 @@ impl WorkflowApplication {
             return Some(match self.jobs.newest(Newest::Created, listed(input.limit), |job| {
                 self.caller_owns_job(identity, job) && self.authorize_exec_job(job).is_ok()
             }) {
-                Ok(jobs) => CallToolResult::structured(json!({"jobs":jobs})),
+                Ok(jobs) => CallToolResult::structured(crate::application::automation_jobs::listing::page(
+                    &jobs,
+                    input.full == Some(true),
+                )),
                 Err(_) => Self::error("job_store_unavailable"),
             });
         }
