@@ -32,6 +32,11 @@ pub fn parse_line(line: &str) -> Parsed {
     if !object.contains_key("type") && object.contains_key("text") {
         object.insert("type".into(), "post".into());
     }
+    if object.get("type").and_then(Value::as_str) == Some("post")
+        && object.get("id").and_then(Value::as_str).is_none_or(str::is_empty)
+    {
+        object.insert("id".into(), line_id(trimmed).into());
+    }
     for key in ["from", "assignee"] {
         if let Some(Value::String(id)) = object.get_mut(key) {
             let (plain, code) = split(id);
@@ -43,11 +48,8 @@ pub fn parse_line(line: &str) -> Parsed {
     let Ok(mut entry) = serde_json::from_value::<Entry>(value) else {
         return Parsed::Invalid;
     };
-    let valid = match &mut entry {
+    let valid = match &entry {
         Entry::Post(post) => {
-            if post.id.is_empty() {
-                post.id = line_id(trimmed);
-            }
             !post.from.trim().is_empty()
                 && !post.text.is_empty()
                 && post.text.len() <= MAX_TEXT_BYTES
@@ -68,12 +70,7 @@ pub fn parse_line(line: &str) -> Parsed {
         }
         Entry::Goal(goal) => check_goal_line(goal).is_ok(),
         Entry::Task(task) => check_task_line(task).is_ok(),
-        Entry::Memory(memory) => {
-            if memory.id.is_empty() {
-                memory.id = line_id(trimmed);
-            }
-            check_memory_line(memory).is_ok()
-        }
+        Entry::Memory(memory) => check_memory_line(memory).is_ok(),
         Entry::Address(line) => valid_line(line),
         Entry::Share { .. } => true,
     };
