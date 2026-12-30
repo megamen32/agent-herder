@@ -14,8 +14,10 @@ pub(super) fn finalization_drains_ai(job: &JobRecord) -> bool {
                 // Older owners did not persist the typed finalization reason.
                 // Do not infer it from guest-controlled error text alone.
                 intent["error"].as_str() == Some(UNCONFIRMED_EXTERNAL_EFFECT)
-                    && serde_json::from_value::<Journal>(metadata["journal"].clone())
-                        .is_ok_and(|journal| journal_has_unconfirmed_effect(&journal))
+                    && metadata.get("journal")
+                        .or_else(|| job.result.as_ref()?.get("journal"))
+                        .is_some_and(|journal| <Journal as serde::Deserialize>::deserialize(journal)
+                            .is_ok_and(|journal| journal_has_unconfirmed_effect(&journal)))
             })
     })
 }
@@ -46,8 +48,10 @@ pub(super) fn mark_immediate_reconciliation(job: &mut JobRecord) {
     job.error = Some(UNCONFIRMED_EXTERNAL_EFFECT.into());
     job.status_message = Some("workflow requires reconciliation; stopping remaining children".into());
     let metadata = job.metadata.get_or_insert_with(|| json!({}));
-    if let Some(result) = &job.result {
-        metadata["journal"] = result["journal"].clone();
+    if job.result.as_ref().is_some_and(|result| result.get("journal").is_some())
+        && let Some(object) = metadata.as_object_mut()
+    {
+        object.remove("journal");
     }
     metadata["immediate_effect_intents"] = json!(intents);
     metadata["native_finalization"] = json!(native_exec::NativeFinalization {
