@@ -51,6 +51,12 @@ impl BoundedNativeHandoff for RecoveryHandoff<'_> {
         &self.boundary.ancestors
     }
 
+    /// The route may be another one than the turn had.
+    fn session_place(&self, _: &SessionAddress) -> crate::application::scoped_stop::SessionPlace {
+        let model = self.route.model.as_ref().map(|model| format!("{}/{model}", self.route.provider));
+        crate::application::scoped_stop::SessionPlace { folder: Some(self.boundary.cwd.clone()), model }
+    }
+
     fn requires_clear_waits(&self) -> bool {
         true
     }

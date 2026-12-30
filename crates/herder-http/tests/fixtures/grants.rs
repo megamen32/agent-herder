@@ -124,7 +124,18 @@ async fn scenario(real: bool, disabled:bool, vault:Option<vault::Flow>) {
     );
     let mut stderr = BufReader::new(server.0.stderr.take().unwrap());
     let mut line = String::new();
-    stderr.read_line(&mut line).unwrap();
+    // Admission logs can precede the listener: skip them, keep them for the failure message.
+    let mut preamble = String::new();
+    loop {
+        line.clear();
+        if stderr.read_line(&mut line).unwrap() == 0 {
+            panic!("herder-http did not report listening on, stderr so far: {preamble}");
+        }
+        if line.trim().starts_with("herder-http: listening on ") {
+            break;
+        }
+        preamble.push_str(&line);
+    }
     let base = format!(
         "http://{}",
         line.trim().strip_prefix("herder-http: listening on ").expect(&line)

@@ -3,10 +3,10 @@ use super::*;
 
 /// A bound chat whose tab is gone: the profile lists no tab, a new tab shows the chat once it is
 /// navigated there. Tab 1 is the anchor (a home page that says nothing about the chat).
-struct NoTab {
+pub(super) struct NoTab {
     created: AtomicUsize,
     navigated: std::sync::Mutex<std::collections::HashSet<u64>>,
-    clicks: AtomicUsize,
+    pub(super) clicks: AtomicUsize,
     last_click: AtomicUsize,
     broken_tab: AtomicUsize,
     broken_baselines: AtomicUsize,
@@ -136,7 +136,7 @@ impl BrowserMcp for NoTab {
     }
 }
 
-fn no_tab_config(home: &std::path::Path, name: &str) -> (Config, Arc<NoTab>) {
+pub(super) fn no_tab_config(home: &std::path::Path, name: &str) -> (Config, Arc<NoTab>) {
     let mut config = config(home, Arc::new(Browser::default()));
     config.browser_id = Some(name.into());
     let route = DraftStore::target_binding("chatgpt", &config.scope, "fixture", "node", "instance", "anchor");
@@ -145,7 +145,7 @@ fn no_tab_config(home: &std::path::Path, name: &str) -> (Config, Arc<NoTab>) {
     (config, browser)
 }
 
-fn bound_draft(config: &Config) -> String {
+pub(super) fn bound_draft(config: &Config) -> String {
     let store = Sessions::store(config);
     let draft = store.create("fixture").unwrap();
     store.begin(&draft.id).unwrap();

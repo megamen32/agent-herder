@@ -148,7 +148,12 @@ fn human_questions(job: &JobRecord) -> Vec<Value> {
         let id = q["id"].as_str().filter(|v| !v.is_empty())?;
         let text = q["text"].as_str().filter(|v| !v.trim().is_empty())?;
         let options: Vec<_> = q["options"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        Some(json!({"question_id":id,"question":text,"options":options,"native_form":q["form"].is_object()}))
+        let mut row=json!({"question_id":id,"question":text,"options":options,"native_form":q["form"].is_object()});
+        if let (Some(session),Some(form))=(child["native_session_id"].as_str(),q["form"]["id"].as_str()) {
+            use sha2::{Digest,Sha256};
+            row["form_key"]=json!(Sha256::digest(json!([session,form]).to_string()).iter().map(|b|format!("{b:02x}")).collect::<String>());
+        }
+        Some(row)
     }).collect()
 }
 

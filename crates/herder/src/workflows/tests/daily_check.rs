@@ -19,9 +19,13 @@ fn failed(id: &str, name: &str, at: i64) -> Value {
 
 // One morning in the engine of server-100, not in node: what the coordinator gets and what is saved.
 fn morning(at: i64, tasks: &Value, refused: bool) -> (Value, Value, String) {
+    morning_with_archive(at, tasks, refused, &json!({"host_id": "archive", "ok": true, "state": "ok"}))
+}
+
+fn morning_with_archive(at: i64, tasks: &Value, refused: bool, archive: &Value) -> (Value, Value, String) {
     let source = compile_workflow(include_str!("../../../workflows/daily-check.ts")).unwrap();
     let (mut journal, mut letter, mut saved) = (Journal::new(), Value::Null, String::new());
-    for _ in 0..60 {
+    for _ in 0..90 {
         let calls = match run_step(&source, &journal, &json!({})) {
             StepResult::Completed(value) => return (value, letter, saved),
             StepResult::Suspended(calls) => calls,
@@ -72,13 +76,22 @@ fn morning(at: i64, tasks: &Value, refused: bool) -> (Value, Value, String) {
                 ("mcp", Some("search")) => {
                     assert_eq!(call.args["args"]["hosts"], json!(["archive"]));
                     assert_eq!(call.args["args"]["query"], "nightly-live-path.ts");
-                    json!({"state": "done", "host_status": [{"host_id": "archive", "ok": true, "state": "ok"}]})
+                    json!({"state": "done", "host_status": [archive.clone()]})
                 }
                 ("herder", Some("session_list")) if call.args["args"]["cost_days"].is_number() => {
                     assert_eq!(call.args["args"]["cost_days"], 7);
                     json!({"jobCosts":{"weekCosts":[1,2,12],"yesterday":[{"title":"buttons","apiUsd":12,"models":{"opus":{"calls":40,"apiUsd":10,"averageOutputTokens":100},"minimax":{"calls":20,"apiUsd":2}}}]}})
                 }
                 ("herder", Some("workflow_list")) => json!({"workflows": [{"name": "daily-check"}, {"name": "hand-out"}]}),
+                // The nightly cron runs away from home: home holds an old trial, codex-local the fresh pass.
+                ("herder", Some("discover_instances")) => json!({"instances": [
+                    {"instance_ref": "opencode-noticeplace-local"}, {"instance_ref": "codex-local"}]}),
+                ("herder", Some("workflow_runs")) if call.args["args"]["name"] == "nightly-live-path" => json!({"runs": [
+                    if call.args["args"]["instance_ref"] == "codex-local" {
+                        json!({"state": "completed", "updated_at_ms": at, "result": {"check": {"kind": "ok"}}})
+                    } else {
+                        json!({"state": "completed", "updated_at_ms": at - 2 * DAY, "result": {"check": {"kind": "ok"}}})
+                    }]}),
                 ("herder", Some("search_sessions")) if refused => {
                     journal.insert(call.key.clone(), JournalValue::Err { ok: false, error: "refused: source_unavailable".into(), rev: 0, issued_rev: 0 });
                     continue;
@@ -151,4 +164,29 @@ fn only_what_is_broken_now_becomes_an_item_and_says_what_failed() {
     let text = letter["text"].as_str().unwrap();
     assert!(text.contains("waiting: archive-finished-workers (Waits for OpenCode after 2.6.7)"), "{text}");
     assert!(text.contains("undelivered: 2 (yesterday —)") && text.contains("GrepMesh out of time on server-100 (index search timed out)"), "{text}");
+}
+
+// The archive found its 3 matches and stopped at the limit, skipping oversized bodies by policy.
+// Letter of 29.12.2026 filed this as meshFailures; a full answer is a note about coverage, not a fault.
+#[test]
+fn an_archive_answer_filled_to_the_limit_is_a_note_not_a_fault() {
+    let at = 1_798_437_600_000;
+    let (result, letter, _) = morning_with_archive(at, &json!([]), false,
+        &json!({"host_id": "archive", "ok": false, "state": "partial", "error": "Hit limit reached; oversized bodies not searched"}));
+    assert_eq!(result["faults"], json!({}), "{result}");
+    assert_eq!((result["metrics"]["meshFailures"].as_u64(), result["metrics"]["meshBounded"].as_u64()), (Some(0), Some(1)));
+    let text = letter["text"].as_str().unwrap();
+    assert!(text.contains("faults: none"), "{text}");
+    assert!(text.contains("GrepMesh found enough and skipped oversized bodies on archive (Hit limit reached; oversized bodies not searched)"), "{text}");
+}
+
+// A deadline stops the search before the answer is full: oversized bodies were never looked at,
+// so the host stays a fault and the note still says what is missing.
+#[test]
+fn an_archive_search_that_ran_out_of_time_stays_a_fault() {
+    let at = 1_798_437_600_000;
+    let (result, letter, _) = morning_with_archive(at, &json!([]), false,
+        &json!({"host_id": "archive", "ok": false, "state": "partial", "error": "Global cloud text deadline; oversized bodies not searched"}));
+    assert_eq!(result["faults"]["meshFailures"], "meshFailures: archive (Global cloud text deadline; oversized bodies not searched)");
+    assert!(letter["text"].as_str().unwrap().contains("GrepMesh out of time on archive (Global cloud text deadline; oversized bodies not searched)"), "{letter}");
 }

@@ -408,6 +408,9 @@ impl BoundedNativeHandoff for SemanticHandoff<'_> {
     fn recovery_ancestors(&self) -> &[crate::domain::recovery::RecoveryAncestor] {
         &self.turn.ancestors
     }
+    fn session_place(&self, _: &crate::domain::address::SessionAddress) -> crate::application::scoped_stop::SessionPlace {
+        crate::application::scoped_stop::SessionPlace { folder: Some(self.rule.cwd.clone()), model: None }
+    }
     fn requires_clear_waits(&self) -> bool {
         true
     }

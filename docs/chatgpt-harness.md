@@ -104,3 +104,7 @@ npx vitest run tests/chatgpt-adapter.test.ts
   этого Dot, а если её нет, в общей вкладке для чтения.
 - Статус сайта (`in_progress`, `needs_attention`, `complete`) лежит в `meta.taskStatus`; `status` сессии остаётся `unknown`.
   Если задачу нельзя открыть, чтение отвечает одной карточкой из списка (название, статус, описание).
+
+## Архив
+
+`session_archive` убирает чат из списка и на самом chatgpt.com (`PATCH backend-api/conversation/<id>`, `is_archived`), а не только в herder. Раннер запоминает просьбу файлом рядом с черновиками и выполняет по одной раз в 15 секунд в уже открытой вкладке; после 429 ждёт от 10 минут, с удвоением. Перед новым сообщением в архивный чат раннер сначала возвращает его. Чаты, которые открыл не herder, на сайте не меняются. Код: [site_archive.rs](../crates/herder/src/adapters/browser/sessions/site_archive.rs), проверка: `tests/native/chatgpt_archive_smoke.py`.

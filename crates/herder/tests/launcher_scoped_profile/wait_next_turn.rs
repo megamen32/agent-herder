@@ -4,7 +4,7 @@ use std::{thread, time::{Duration, Instant}};
 
 #[test]
 fn idle_codex_wait_survives_restart_and_wakes_once_for_next_turn() {
-    let f = Fixture::new_in(&std::env::temp_dir());
+    let f = Fixture::new();
     let profile = codex_fixture_profile(&f, "fake-thread");
     fs::write(&f.profile, profile.to_string()).unwrap();
     let fake = f.root.join("fake-codex");

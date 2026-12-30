@@ -57,7 +57,7 @@ async fn quota(
         return (
             StatusCode::OK,
             Json(
-                json!({"enabled":true,"omniroute_db":configured_path(&home,"QUOTA_LENS_DB",".omniroute/storage.sqlite").is_file(),"codex_auth":configured_path(&home,"QUOTA_LENS_CODEX_AUTH",".codex/auth.json").is_file(),"fast_agent_home":configured_path(&home,"QUOTA_LENS_FAST_AGENT_HOME",".fast-agent/sessions").is_dir(),"history":configured_path(&home,"QUOTA_LENS_HISTORY",".local/share/quota-lens/history.jsonl")}),
+                json!({"enabled":true,"omniroute_db":configured_path(&home,"QUOTA_LENS_DB",".omniroute/storage.sqlite").is_file(),"codex_auth":configured_path(&home,"QUOTA_LENS_CODEX_AUTH",".codex/auth.json").is_file(),"fast_agent_home":configured_path(&home,"QUOTA_LENS_FAST_AGENT_HOME",".fast-agent/sessions").is_dir()}),
             ),
         );
     }

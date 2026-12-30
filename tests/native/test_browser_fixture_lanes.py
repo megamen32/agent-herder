@@ -56,7 +56,7 @@ done
             ("bezbrowser_watchdog_smoke.py", "browser-tabs-watchdog"),
             ("deepseek_smoke.py", "browser-tabs-deepseek"),
         ] + [(f"chatgpt_{n}_smoke.py", f"browser-tabs-{n.replace('_', '-')}")
-             for n in ("draft", "hydrate", "gone_tabs", "closed_tab_read", "receipt", "markup", "lost_end", "old_tab", "cut_stream", "extensions", "text_commands")]
+             for n in ("archive", "draft", "hydrate", "gone_tabs", "closed_tab_read", "receipt", "markup", "lost_end", "old_tab", "cut_stream", "extensions", "text_commands")]
         self.assertCountEqual(kinds["smoke"], expected_smokes)
         self.assertCountEqual(kinds["recovery"], [(n,) for n in ("success", "failed-retry", "lost-receipt", "lost-ack", "stale")])
         native = "tests/native/"
@@ -64,6 +64,7 @@ done
             ("node", "--test", "crates/herder/src/adapters/chatgpt/native.test.mjs", "crates/herder/src/adapters/chatgpt/reload-guard.test.mjs", native + "extension_transport.test.mjs"),
             ("node", "--test", native + "fixture_model_picker.test.mjs", native + "fixture_dots.test.mjs", native + "fake_bezbrowser_core.test.mjs"),
             ("cargo", "test", "--locked", "--manifest-path", "crates/herder/Cargo.toml", "--test", "browser_registration", "auto_continue_repeat_notifies_parent_after_exactly_one_prompt", "--", "--ignored"),
+            ("/usr/bin/python3", "-uB", "test_chatgpt_stand_world.py"),
             ("/usr/bin/python3", "-uB", "test_chatgpt_chain_stand.py"),
         ]
         ordinary = [args for args in kinds["run"] if args[0] != "xargs"]

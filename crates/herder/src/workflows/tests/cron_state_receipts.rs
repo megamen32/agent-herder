@@ -6,7 +6,7 @@ async fn cron_tick_admits_and_acknowledges_the_same_occurrence_once() {
     let app = hosted(directory.path(), Arc::new(FakeChild(Arc::new(AtomicUsize::new(0)))));
     let source = "export const on = {cron: '* * * * *'}; async function main() { return 42; }";
     app.workflows.save_source("sample", source, Some(0)).unwrap();
-    let mut file = app.workflows.read().unwrap();
+    let mut file = app.workflows.read_to_change().unwrap();
     let due = 1_799_999_999_999;
     file.automations[0].next_fire_at_ms = Some(due);
     app.workflows.write(&file).unwrap();
@@ -30,7 +30,7 @@ async fn cron_tick_crossing_minute_admits_two_distinct_occurrences() {
     let source = "export const on = {cron: '* * * * *'}; async function main() { return 42; }";
     app.workflows.save_source("sample", source, Some(0)).unwrap();
     let due = 1_799_999_999_999;
-    let mut file = app.workflows.read().unwrap();
+    let mut file = app.workflows.read_to_change().unwrap();
     file.automations[0].next_fire_at_ms = Some(due);
     app.workflows.write(&file).unwrap();
     app.tick_cron_automations_at(due);
@@ -121,7 +121,7 @@ fn state_receipt_without_fingerprint_is_a_conflict() {
     let path = directory.path().join("owner.db");
     let app = WorkflowApplication::open(&path).unwrap();
     app.workflows.set_state("sample", "cursor", json!(1), false, None, None, None, "key").unwrap();
-    let mut file = app.workflows.read().unwrap();
+    let mut file = app.workflows.read_to_change().unwrap();
     file.state_receipt_fingerprints.clear();
     app.workflows.write(&file).unwrap();
     drop(app);
@@ -278,6 +278,42 @@ fn state_receipt_survives_later_write_and_restart() {
     let replay = repo.set_state("sample", "cursor", json!(1), false, None, None, None, "request-1").unwrap();
     assert_eq!(replay, first);
     assert_eq!(repo.list_state("sample").unwrap()[0].value, Some(json!(2)));
+}
+
+#[test]
+fn receipts_of_a_rewritten_state_do_not_keep_its_old_values() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("workflows.json");
+    let repo = WorkflowRepository::open(&path).unwrap();
+    let value = |step: usize| json!(vec![format!("tree-{step}"); 5_000]);
+    let metadata = |step: usize| Some(json!({"step": step}));
+    let first = repo.set_state("sweep", "works", value(0), false, metadata(0), None, None, "step-0").unwrap();
+    let one = fs::metadata(&path).unwrap().len();
+    for step in 1..20 {
+        repo.set_state("sweep", "works", value(step), false, metadata(step), None, None, &format!("step-{step}")).unwrap();
+    }
+    let all = fs::metadata(&path).unwrap().len();
+    assert!(all < one * 2, "20 writes of one value of {one} bytes left {all} bytes");
+    let repo = WorkflowRepository::open(&path).unwrap();
+    assert_eq!(repo.set_state("sweep", "works", value(0), false, metadata(0), None, None, "step-0").unwrap(), first);
+}
+
+#[test]
+fn an_unchanged_store_is_parsed_once_for_all_its_owners() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("workflows.json");
+    let (one, two) = (WorkflowRepository::open(&path).unwrap(), WorkflowRepository::open(&path).unwrap());
+    one.save_source("sample", "async function main() {}", Some(0)).unwrap();
+    let before = one.parses();
+    for step in 1..=5 {
+        one.set_state("sample", "cursor", json!(step), false, None, None, None, &format!("step-{step}")).unwrap();
+        for _ in 0..10 {
+            assert_eq!(two.list_state("sample").unwrap()[0].value, Some(json!(step)));
+            assert_eq!(one.get("sample").unwrap().unwrap().revision, 1);
+        }
+    }
+    assert!(one.parses() - before <= 6, "{} parses for 5 changes", one.parses() - before);
+    assert_eq!(one.parses(), two.parses());
 }
 
 #[test]

@@ -17,14 +17,14 @@ pub(super) fn unwrap_escape(role: &Role, text: String) -> String {
 }
 
 /// Pure: the inside of a text that is wholly one `<escape>` wrapper (trimmed), else `None`.
-pub(super) fn strip_escape(text: &str) -> Option<&str> {
+pub(crate) fn strip_escape(text: &str) -> Option<&str> {
     let inner = text.trim().strip_prefix(OPEN)?.strip_suffix(CLOSE)?;
     (!inner.contains(OPEN) && !inner.contains(CLOSE)).then(|| inner.trim())
 }
 
 /// Pure: the text without a code fence that encloses all of it (```json … ```), the way a reply with a block of
 /// code shows its payload. Text that is not wholly one fence is returned as it is.
-pub(super) fn strip_code_fence(text: &str) -> &str {
+pub(crate) fn strip_code_fence(text: &str) -> &str {
     let trimmed = text.trim();
     let Some(rest) = trimmed.strip_prefix("```").and_then(|rest| rest.strip_suffix("```")) else { return text };
     let Some((language, body)) = rest.split_once('\n') else { return text };

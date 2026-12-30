@@ -1,6 +1,16 @@
 use super::*;
 
 impl Owners {
+    pub(crate) async fn judge_read(self: Arc<Self>, tool: &'static str, session: String, args: Value) -> Option<Value> {
+        if tool == "session_status" {
+            let (server, resolved) = self.clone().owner(&session, Use::Read).await.ok()?;
+            if resolved != session || tokio::task::spawn_blocking(move || server.first_answer_chat(&resolved)).await.ok()?.ok()? {
+                return None;
+            }
+        }
+        self.read(tool, &session, args).await
+    }
+
     /// The server that a session answers to, and herder's reference for it.
     async fn owner(
         self: Arc<Self>,
@@ -16,7 +26,7 @@ impl Owners {
     }
 
     /// `session_status` of a session; nothing when it gave no answer in time.
-    async fn status(self: Arc<Self>, address: String, args: Value) -> Option<Value> {
+    pub(super) async fn status(self: Arc<Self>, address: String, args: Value) -> Option<Value> {
         tokio::time::timeout(OBSERVE, self.read("session_status", &address, args))
             .await
             .ok()
