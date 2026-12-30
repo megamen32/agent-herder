@@ -64,6 +64,7 @@ impl Machine {
             .replace("http-session", &format!("{name}-session"))
             // A chat is listed only once it exists, as in a real harness.
             .replace("result = [session]", "result = slow(\"list-delay\", [session] if messages else [])")
+            .replace("result = session\n", "result = slow(\"create-delay\", session)\n")
             .replace("        result = messages\n", "        result = slow(\"delay\", messages)\n");
         // A harness as slow as the file `name` says, in seconds.
         let slow = "import os, time\nfrom pathlib import Path\ndef slow(name, value):\n    wait = Path(os.environ[\"HOME\"]) / name\n    time.sleep(float(wait.read_text()) if wait.exists() else 0)\n    return value\n";
@@ -377,6 +378,34 @@ async fn an_agent_reaches_the_chats_of_the_neighbour_through_mcp() {
         assert!(started.elapsed() < Duration::from_secs(20), "a silent neighbour is not named: {page}");
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keyed_create_and_delivery_survive_a_slow_neighbour_once() {
+    let (a, b) = linked_pair().await;
+    fs::write(b.path("create-delay"), "4").unwrap();
+    let created = a
+        .tool(
+            "session_create",
+            json!({"instance_ref":"spare-machine-b","request_key":"slow-create","prompt":"slow hello","on_complete":"none"}),
+        )
+        .await;
+    fs::remove_file(b.path("create-delay")).unwrap();
+    assert_eq!(created["effect"], "confirmed", "{created}");
+    assert!(created["session_ref"].as_str().is_some(), "{created}");
+
+    fs::write(b.path("delay"), "4").unwrap();
+    let sent = a
+        .tool(
+            "deliver_message",
+            json!({"session_ref":created["session_ref"],"message":"slow delivery","mode":"queue","request_key":"slow-delivery"}),
+        )
+        .await;
+    fs::remove_file(b.path("delay")).unwrap();
+    assert_eq!(sent["effect"], "confirmed", "{sent}");
+
+    let page = a.chats_when(|page| hosts(page) == ["machine-a", "machine-b"]).await;
+    assert_eq!(hosts(&page), ["machine-a", "machine-b"]);
 }
 
 /// Live, the roster held machines without a herder: each listing names them,
