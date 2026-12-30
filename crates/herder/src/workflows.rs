@@ -97,7 +97,6 @@ mod app_tick;
 mod archive_policy;
 mod handoff;
 mod archive_sweep;
-mod orphan_file_sweep;
 mod app_resource;
 mod app_cancel;
 mod cancel_pause;
@@ -123,6 +122,3 @@ mod app_ask_fail;
 mod tests;
 
 pub use autopilot::{InstanceSource, publish_running_source};
-
-/// Conservative decision policy for a future loose-file sweep adapter.
-pub mod orphan_file_policy;
