@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { questionAnswer, questionText, pendingQuestions } from '../src/web-ui/human-question-inbox-model.mjs';
+test('Claude Web opens only a native chat and stays read-only',()=>{
+ const q={source:'claude',id:'claude-web:abc:a',kind:'user',status:'pending',read_only:true,url:'https://claude.ai/code/cse_ABC',question:'Colour?',fields:[{id:'q0',question:'Colour?',multi:false,allow_free_text:false,options:[{label:'Blue'}]}]};
+ assert.deepEqual(pendingQuestions([q]),[q]);
+ assert.deepEqual(pendingQuestions([{...q,url:'https://example.org/'}]),[]);
+});
 test('ordinary forms and shared items keep their option descriptions',()=>{
  const cards=['goal','opencode'].map(source=>({source,id:source+':1',kind:'user',status:'pending',read_only:false,
   fields:[{id:'answer',question:'Pick',options:[{label:'Blue',description:'Ocean'}],allow_free_text:true,multi:false}]}));

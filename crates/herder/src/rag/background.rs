@@ -162,6 +162,10 @@ async fn run(profiles: Vec<PathBuf>, stop: Arc<AtomicBool>, wake: Arc<tokio::syn
             ELSEWHERE.store(matches!(claim, Ok(None)), Ordering::Release);
             right = claim.ok().flatten();
         }
+        if worker_lock::turn(budget.is_some(), right.is_some()) == worker_lock::Turn::Release {
+            right = None;
+            ELSEWHERE.store(false, Ordering::Release);
+        }
         if let Some(budget) = budget.filter(|_| right.is_some()) {
             let limit = limiter.get_or_insert_with(|| Limiter::new(budget));
             limit.stop = Some(Arc::clone(&stop));
@@ -213,15 +217,15 @@ async fn sweep(profiles: &[PathBuf], limit: &mut Limiter, stop: &Arc<AtomicBool>
             let now=chrono::Utc::now().timestamp_millis();
             let sources=found.sources.into_iter().map(|row| {
                 let due=indexing::enabled(&row.source.harness) && indexing::should_prepare(&row,now).unwrap_or(true);
-                (row.source,due)
+                (row.source,due,row.partial)
             }).collect::<Vec<_>>();
             Ok::<_,&'static str>((sources,found.refused))
         }).await.unwrap_or(Err("discovery stopped"));
         let sources = match discovered {
             Ok((sources, refused)) => {
                 refused.into_iter().for_each(|reason| coverage.refuse(reason));
-                sources.iter().for_each(|(_, due)| if *due { coverage.due() } else { coverage.current() });
-                sources.into_iter().filter_map(|(source, due)| due.then_some(source)).collect::<Vec<_>>()
+                sources.iter().for_each(|(_, due, partial)| if *due { coverage.due(*partial) } else { coverage.current(*partial) });
+                sources.into_iter().filter_map(|(source, due, _)| due.then_some(source)).collect::<Vec<_>>()
             }
             Err(reason) => { coverage.refuse_profile(reason); Vec::new() }
         };

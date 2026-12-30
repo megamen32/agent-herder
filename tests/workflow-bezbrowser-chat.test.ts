@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import main, { after, attachments, call, controls, dense, fresh, listenUntil, opening, requested, said, sameView, seated, utf8 } from "../crates/herder/workflows/bezbrowser-chat.js";
+import main, { after, attachments, call, controls, dense, failed, fresh, listenUntil, opening, requested, said, sameView, seated, utf8 } from "../crates/herder/workflows/bezbrowser-chat.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -97,7 +97,7 @@ function world(answers: string[], loading = 0) {
       else { kept.set(key, value); revisions.set(key, revision); }
       return { key, value, revision };
     } });
-  vi.stubGlobal("mcp", async (target: string, name: string, args: any) => { calls.push({ target, name, args }); return tools[name](args); });
+  vi.stubGlobal("mcp", async (target: string, name: string, args: any, options?: any) => { calls.push({ target, name, args, onCut: options?.onCut }); return tools[name](args); });
   tools.session_messages = () => ({ page: { ended_message_ids: [`a${sent}`], messages: [{ id: `a${sent}`, role: "assistant", text: answers[sent - 1] }] } });
   return { calls, kept };
 }
@@ -164,6 +164,8 @@ test("a cut run is recovered with one reply and never repeats its page action", 
   ]);
   expect(kept.get("bezbrowser-chat:active")).toEqual([]);
 });
+
+test("a step that failed keeps its reason", () => expect(failed("no element")).toBe("did not work, no element"));
 
 test("a kept chat counts only on an account in use", () => {
   const kept = { session: "s", account: "a" };
