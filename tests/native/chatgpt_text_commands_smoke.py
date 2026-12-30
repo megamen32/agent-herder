@@ -74,7 +74,7 @@ def checks_scene(bins, root):
 
         report("IN_PROGRESS", "")
         env = base_env(home)
-        env.update(PATH=f"{root}:{env['PATH']}", AGENT_HERDER_TEXT_RUN_GAP_S="1",
+        env.update(AGENT_HERDER_TEXT_RUN_GH=str(fake), AGENT_HERDER_TEXT_RUN_GAP_S="1",
                    AGENT_HERDER_TEXT_RUN_LOCAL_SHELL="/bin/false")
         profile = owner_profiles(bins, home, world, bridge_config(root, world), env)["chatgpt"]
         rpc = RpcProcess(bins["herder_native_stdio"], profile, env)

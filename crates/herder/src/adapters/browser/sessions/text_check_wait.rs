@@ -37,10 +37,10 @@ impl Sessions {
             }
             job.await.unwrap_or_else(|error| Err(error.to_string()))
         } else if wait.delay(now) == 0 {
-            let url = wait.url.clone();
+            let (url, gh) = (wait.url.clone(), text_run::settings().gh);
             run.check_job = Some((
                 wait.key.clone(),
-                tokio::spawn(async move { read_pull_head(&url, Path::new("gh")).await }),
+                tokio::spawn(async move { read_pull_head(&url, &gh).await }),
             ));
             self.look_later(remote, LOOK);
             return true;
