@@ -93,6 +93,11 @@ def git(*args, cwd=None):
 def plan(event, ref, payload, *, cwd=None):
     if event in ('schedule','workflow_dispatch') or ref.startswith('refs/tags/'):
         return FULL,targets_for(event,ref,payload)
+    # Every dev release must have an exact-source arm64 archive. The dev
+    # publisher follows every successful main build, so platform selection
+    # cannot skip ordinary main pushes.
+    if event == 'push' and ref == 'refs/heads/main':
+        return FULL,[ARM]
     try:
         if event == 'pull_request':
             pr = payload['pull_request']
