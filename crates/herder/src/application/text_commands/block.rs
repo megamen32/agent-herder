@@ -51,6 +51,26 @@ pub fn final_block(markdown: &str) -> Option<&str> {
         .then_some(script)
 }
 
+/// The final nonempty line, if it is plain text outside a Markdown fence.
+pub(super) fn final_plain_line(markdown: &str) -> Option<&str> {
+    let mut fence = None;
+    let mut plain = None;
+    for line in markdown.trim_end().lines() {
+        plain = match &fence {
+            Some(open) if closes(line, open) => {
+                fence = None;
+                None
+            }
+            Some(_) => None,
+            None => {
+                fence = opening(line);
+                (fence.is_none() && !line.starts_with("    ") && !line.starts_with('\t')).then(|| line.trim())
+            }
+        };
+    }
+    plain
+}
+
 /// Whether the answer says the work is done: a line that begins with `DONE:`.
 pub fn says_done(markdown: &str) -> bool {
     markdown.lines().any(|line| line.trim_start().trim_start_matches(['*', '_']).starts_with("DONE:"))

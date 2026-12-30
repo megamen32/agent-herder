@@ -159,7 +159,7 @@ pub(super) async fn list(sources: &[Source]) -> Vec<(String, Vec<Value>, bool)> 
             .iter()
             .filter(|s| s.server.panel_forms().is_some())
             .map(|s| async move {
-                let (rows, failed) = tokio::time::timeout(Duration::from_secs(15), scan(s))
+                let (rows, failed) = tokio::time::timeout(Duration::from_secs(super::SOURCE_SECONDS), scan(s))
                     .await
                     .unwrap_or((vec![], true));
                 (format!("opencode:{}:{}", s.host, s.instance), rows, failed)
