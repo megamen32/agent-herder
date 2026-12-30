@@ -23,6 +23,8 @@ const RELEASE_WORKFLOWS: &[(&str, &str)] = &[
     ("lead-branch-debt", include_str!("../../../workflows/lead-branch-debt.ts")),
     ("lead-sessions-stalled", include_str!("../../../workflows/lead-sessions-stalled.ts")),
     ("limit-handover", include_str!("../../../workflows/limit-handover.ts")),
+    #[cfg(unix)]
+    (super::super::memory_tidy::NAME, super::super::memory_tidy::SOURCE),
     ("merge-green", include_str!("../../../workflows/merge-green.ts")),
     ("nightly-live-path", include_str!("../../../workflows/nightly-live-path.ts")),
     ("worktree-sweep", include_str!("../../../workflows/worktree-sweep.ts")),

@@ -102,6 +102,8 @@ mod app_cancel;
 mod cancel_pause;
 mod app_record;
 mod app_immediate;
+#[cfg(unix)]
+mod memory_tidy;
 
 mod app_answer;
 mod app_leader;

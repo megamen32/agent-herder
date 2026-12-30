@@ -173,14 +173,17 @@ export default async function main() {
     [metrics.cpuPercent, metrics.rssKiB, metrics.uptimeSec] = values;
   });
   const runs = async (args: any) => parsed(await herder('workflow_runs',{instance_ref:owner,...args})).runs;
+  // The memory workflow's counts are for the saved report, not the daily letter or repair queue.
+  const memory = (await runs({name:'memory-tidy-daily',state:'completed',limit:1}).catch(() => []))[0]?.result?.projects ?? {};
   await probe('runs', 'herder workflow_runs', async (faults) => {
     // The engine caps each list at 500; frequent successful runs would hide failures.
     const recent = [];
     for (const state of ['failed','running','queued']) {
       for (const r of await runs({state,limit:500})) if (r.updated_at_ms >= since) recent.push(r);
     }
-    const failed = recent.filter((r:any) => r.state === 'failed');
-    const stuck = recent.filter((r:any) => ['running','queued'].includes(r.state) && r.updated_at_ms <= time-3600000);
+    const monitored = recent.filter((r:any) => (r.metadata?.workflow_name ?? r.metadata?.workflow) !== 'memory-tidy-daily');
+    const failed = monitored.filter((r:any) => r.state === 'failed');
+    const stuck = monitored.filter((r:any) => ['running','queued'].includes(r.state) && r.updated_at_ms <= time-3600000);
     metrics.failed = failed.length;
     metrics.stuck = stuck.length;
     const saved = new Set<string>(parsed(await herder('workflow_list',{instance_ref:owner})).workflows.map((w:any) => w.name));
@@ -305,5 +308,5 @@ export default async function main() {
   // One letter a run: a second run of the same day has other figures.
   await herder('mailbox_post',{topic,me,to:['coordinator@agent-herder'],tag:'question',nonce:`${me}:${iso(time)}`,text});
   await state.set(date,metrics);
-  return {date,metrics,faults,notes};
+  return {date,metrics,faults,notes,memory};
 }

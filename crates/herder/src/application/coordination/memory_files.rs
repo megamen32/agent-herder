@@ -28,7 +28,7 @@ pub fn root() -> io::Result<PathBuf> {
         })
 }
 
-pub(super) fn project(cwd: &Path) -> Option<String> {
+pub(crate) fn project(cwd: &Path) -> Option<String> {
     let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
     let git = |args: &[&str]| {
         let result = Command::new("git")
