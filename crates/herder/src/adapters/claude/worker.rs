@@ -14,7 +14,7 @@ pub(super) mod turn;
 pub(super) mod registry;
 mod private_stdio;
 mod recovery;
-use recovery::{follow, mark_unknown, reconcile, snapshot};
+use recovery::{follow, follow_dir, mark_unknown, reconcile, snapshot};
 use super::owner_ipc::SpawnFailure;
 pub(in crate::adapters) use turn::cached_plan;
 pub(in crate::adapters) use turn::{Outcome, ended, prompt, record_process, supervise};
@@ -333,6 +333,9 @@ fn send_with(
     row["info"]["nativeLastTurn"] = json!({"turnId":mid,"status":"running"});
     row["turn"] = mid.clone();
     row["resumed"] = json!(false);
+    row["resumedAt"] = Value::Null;
+    row["resumedFrames"] = Value::Null;
+    row["resumedDeaths"] = json!(0);
     row["deadSince"] = Value::Null;
     row["process"] = Value::Null;
     // Only compare this inert binding with a fresh, protected launch after
@@ -345,7 +348,9 @@ fn send_with(
     let path = dir.join("session");
     atomic(&path, &row)?;
     match launch(exe,id,mid.as_str().expect("UUID turn"),&guard,question_owner,registry) {
-        Ok(())=>Ok(receipt(&mid)),
+        // The runner looks after its own turn: a kill under a living runner
+        // is resumed even if nobody asks about the session.
+        Ok(())=>{follow_dir(dir);Ok(receipt(&mid))},
         Err(SpawnFailure::BeforeSpawn(error))=>{
             atomic(&path,&original)?;
             Err(error)
