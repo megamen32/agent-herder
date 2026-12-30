@@ -172,7 +172,8 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
           await log(`router: ${start.id}: unknown kind; using usual route`);
         } else {
           const same = (a: any, b: any) => a.instance === b.instance && a.model === b.model && JSON.stringify(a.members) === JSON.stringify(b.members);
-          route = judgedRoute.filter((place: any) => start.route.some((original: any) => same(original, place)));
+          // The kind only takes places away: their order, the account included, is that of the start.
+          route = start.route.filter((place: any) => judgedRoute.some((judged: any) => same(judged, place)));
           if (!route.length) {
             await call("goal_set", { ...item, state: "open", assignee: "", note: "Router kind has no free place; the next pass tries again." });
             return { id: start.id, outcome: "open" };

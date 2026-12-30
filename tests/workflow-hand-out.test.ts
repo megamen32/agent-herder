@@ -256,7 +256,7 @@ test("a GPT cyber_policy refusal moves the item at once to the places that are n
 test("the free router keeps security away from GPT and leaves plain work on GPT", async () => {
   const starts = [
     { id: "security", topic: "p", me: "herder-hands-1", prompt: "do security", route: [{ instance: "gpt", model: "gpt" }, { instance: "oc", model: "glm" }], folder: "/srv/p", router: { models: [{ instance: "free", model: "judge" }], prompt: "security?", by: "Free" } },
-    { id: "plain", topic: "p", me: "herder-hands-2", prompt: "do plain", route: [{ instance: "gpt", model: "gpt" }, { instance: "oc", model: "glm" }], folder: "/srv/p", router: { models: [{ instance: "free", model: "judge" }], prompt: "plain?", by: "Free" } },
+    { id: "plain", topic: "p", me: "herder-hands-2", prompt: "do plain", route: [{ instance: "gpt", model: "side/gpt" }, { instance: "gpt", model: "gpt" }, { instance: "oc", model: "glm" }], folder: "/srv/p", router: { models: [{ instance: "free", model: "judge" }], prompt: "plain?", by: "Free" } },
   ];
   const asked: any[] = [];
   const sets: any[] = [];
@@ -265,7 +265,7 @@ test("the free router keeps security away from GPT and leaves plain work on GPT"
     if (tool === "goal_list") return { start: starts, held: [] };
     if (tool === "goal_set") {
       sets.push(args);
-      return args.kindAnswer ? { heldBy: null, task: { kind: "security", route: args.id === "security" ? [starts[0].route[1]] : starts[1].route } } : { heldBy: null };
+      return args.kindAnswer ? { heldBy: null, task: { kind: "security", route: args.id === "security" ? [starts[0].route[1]] : [starts[1].route[1], starts[1].route[0], starts[1].route[2]] } } : { heldBy: null };
     }
     throw new Error(`unexpected ${tool}`);
   });
@@ -275,7 +275,8 @@ test("the free router keeps security away from GPT and leaves plain work on GPT"
   });
   await main();
   const worker = asked.filter((call) => call.prompt !== "security?" && call.prompt !== "plain?");
-  expect(worker.map((call) => call.route[0].model)).toEqual(["glm", "gpt"]);
+  // The start chose the account by its limits; the answer to the kind does not know them.
+  expect(worker.map((call) => call.route.map((place: any) => place.model))).toEqual([["glm"], ["side/gpt", "gpt", "glm"]]);
   expect(sets.filter((set) => set.kindAnswer).map((set) => set.kindBy)).toEqual(["Free", "Free"]);
 });
 
