@@ -156,7 +156,7 @@ mod tests {
     fn specialized_routes_preserve_each_ordered_handler() {
         use catalog::Request as R;
         let models = R::Discover(catalog::Discover::Models {
-            instance_ref:"i".into(), name:None, include_all:None, limit:None, cursor:None
+            instance_ref:Some("i".into()), name:None, include_all:None, limit:None, cursor:None
         });
         let extensions = R::Discover(catalog::Discover::Extensions {
             instance_ref:"i".into(), kind:None, project:None
@@ -178,8 +178,8 @@ mod tests {
             (SpecializedStage::Extensions,"discover",&models,SpecializedRoute::Continue),
             (SpecializedStage::Extensions,"discover",&extensions,SpecializedRoute::Handle),
             (SpecializedStage::Extensions,"discover",&R::Discover(catalog::Discover::SetExtension {
-                instance_ref:"i".into(),change:crate::domain::extension_change::ExtensionAction::Add,kind:crate::domain::extensions::ExtensionKind::Mcp,
-                name:"x".into(),project:None,server:None,content:None,force:None
+                instance_ref:Some("i".into()),change:crate::domain::extension_change::ExtensionAction::Add,kind:crate::domain::extensions::ExtensionKind::Mcp,
+                name:Some("x".into()),names:None,project:None,server:None,content:None,force:None
             }),SpecializedRoute::Handle),
             (SpecializedStage::Discovery,"discover",&extensions,SpecializedRoute::Continue),
             (SpecializedStage::Models,"discover",&nodes,SpecializedRoute::Continue),
