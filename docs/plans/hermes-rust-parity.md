@@ -40,7 +40,7 @@
 | `detach(id)` | job: `methods::detach` + остановка running-job; gateway: `ok` | портировано |
 | `respondPermission` / `setPermissions` | `stateless`, тексты ошибок из TS | портировано (явный отказ, как в TS) |
 | `recover` / `forkSession` / `resumeSession` | `stateless`, тексты ошибок из TS | портировано (явный отказ) |
-| `subscribeEvents` / `pollEvents` | job: `events.rs` (чистые решения), `job.rs` (эффекты монитора), `sink.rs`; один `serve_stream` с общей очередью stdin | портировано для job: `session.created`, `turn.started`, `turn.completed`/`turn.failed` (один раз на монитор), `message.updated` на каждую строку прогресса, `model.changed`. Расхождения: gateway событий не выдаёт (TS берёт их из MCP-уведомлений); `process.connected`/`disconnected` и уведомления MCP не портированы (нет постоянного observation-клиента); `turn.started` после успешного spawn, а не до него |
+| `subscribeEvents` / `pollEvents` | job: `events.rs` (чистые решения), `job.rs` (эффекты монитора), `sink.rs`; один `serve_stream` с общей очередью stdin | портировано для job: `session.created`, `turn.started`, `turn.completed`/`turn.failed` (один раз на монитор), `message.updated` на каждую строку прогресса, `model.changed`. Расхождения: gateway не заявляет подписку (TS получал MCP-уведомления); `process.connected`/`disconnected` и уведомления MCP не портированы (нет постоянного observation-клиента); `turn.started` после успешного spawn, а не до него |
 | `Gateway` ops `bind`, `send`, `receipt`, `session` | `Gateway::call` | портировано (без изменений) |
 
 ## Проекция сессий (`rows.rs`, чистые функции)

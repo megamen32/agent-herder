@@ -40,8 +40,6 @@ pub(crate) fn stateless(method: &str, gateway: bool, env: Env) -> Option<Value> 
         "listModels" => Some(json!(models(env("HERMES_HEALTH_MODEL").as_deref()))),
         "getExecutionProfile" => Some(execution_profile(env)),
         "detach" if gateway => Some(detach(false)),
-        // The CLI job route keeps no Hermes transcript archive: stdout/stderr are not retained.
-        "getRawTranscript" if !gateway => Some(Value::Null),
         "stopSession" | "cancelTurn" if gateway => Some(control(Some(NO_STOP))),
         "terminate" if gateway => Some(control(Some(
             "Hermes public MCP surface does not expose session termination",
@@ -152,13 +150,11 @@ mod tests {
     }
 
     #[test]
-    fn raw_transcript_is_gateway_only() {
+    fn history_reads_require_route_state() {
         let none = env_of(&[]);
-        assert_eq!(
-            stateless("getRawTranscript", false, &none),
-            Some(Value::Null)
-        );
-        assert_eq!(stateless("getRawTranscript", true, &none), None);
+        for gateway in [true, false] {
+            assert_eq!(stateless("getRawTranscript", gateway, &none), None);
+        }
         assert_eq!(stateless("isReady", true, &none), None);
     }
 

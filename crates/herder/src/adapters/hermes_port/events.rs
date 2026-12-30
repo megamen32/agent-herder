@@ -8,7 +8,8 @@ const HARNESS: &str = "hermes";
 /// TS `finishJob` / `stopJob`: a completed or cancelled job is `turn.completed`; anything else failed.
 pub(super) fn turn_outcome(reason: &str) -> (EventKind, AgentStatus) {
     match reason {
-        "completed" | "cancelled" => (EventKind::TurnCompleted, AgentStatus::Idle),
+        "completed" => (EventKind::TurnCompleted, AgentStatus::Idle),
+        "cancelled" => (EventKind::TurnCompleted, AgentStatus::Stopped),
         _ => (EventKind::TurnFailed, AgentStatus::Error),
     }
 }
@@ -63,13 +64,19 @@ pub(super) fn output(session: &str, stream: &str, at: &str) -> HarnessEvent {
     )
 }
 
-pub(super) fn finished(session: &str, reason: &str, at: &str) -> HarnessEvent {
+pub(super) fn finished(session: &str, input: &str, reason: &str, at: &str) -> HarnessEvent {
     let (kind, status) = turn_outcome(reason);
-    native(
-        base(kind, session, at),
-        format!("cli-{reason}"),
-        Some(status),
-    )
+    let mut event = native(base(kind, session, at), format!("cli-{reason}"), Some(status));
+    let outcome = match reason {
+        "completed" => "completed",
+        "cancelled" => "stopped",
+        _ => "failed",
+    };
+    event.completion_state = serde_json::from_value(json!({
+        "sessionId":session, "turnId":input, "state":"finished", "outcome":outcome,
+        "finishedAt":at, "lastAssistantMessage":null,
+    })).ok();
+    event
 }
 
 pub(super) fn model_changed(session: &str, model: &str, at: &str) -> HarnessEvent {
@@ -92,7 +99,7 @@ mod tests {
     fn turn_outcome_table() {
         for (reason, kind, status) in [
             ("completed", EventKind::TurnCompleted, AgentStatus::Idle),
-            ("cancelled", EventKind::TurnCompleted, AgentStatus::Idle),
+            ("cancelled", EventKind::TurnCompleted, AgentStatus::Stopped),
             ("timeout", EventKind::TurnFailed, AgentStatus::Error),
             ("stalled", EventKind::TurnFailed, AgentStatus::Error),
             ("error", EventKind::TurnFailed, AgentStatus::Error),
@@ -117,12 +124,12 @@ mod tests {
                 json!({"kind":"message.updated","harness":"hermes","sessionId":"s","at":AT,"nativeType":"cli-stderr"}),
             ),
             (
-                finished("s", "timeout", AT),
-                json!({"kind":"turn.failed","harness":"hermes","sessionId":"s","at":AT,"nativeType":"cli-timeout","status":"error"}),
+                finished("s", "i", "timeout", AT),
+                json!({"kind":"turn.failed","harness":"hermes","sessionId":"s","at":AT,"nativeType":"cli-timeout","status":"error","completionState":{"sessionId":"s","turnId":"i","state":"finished","outcome":"failed","finishedAt":AT,"lastAssistantMessage":null}}),
             ),
             (
-                finished("s", "cancelled", AT),
-                json!({"kind":"turn.completed","harness":"hermes","sessionId":"s","at":AT,"nativeType":"cli-cancelled","status":"idle"}),
+                finished("s", "i", "cancelled", AT),
+                json!({"kind":"turn.completed","harness":"hermes","sessionId":"s","at":AT,"nativeType":"cli-cancelled","status":"stopped","completionState":{"sessionId":"s","turnId":"i","state":"finished","outcome":"stopped","finishedAt":AT,"lastAssistantMessage":null}}),
             ),
             (
                 model_changed("s", "m-1", AT),

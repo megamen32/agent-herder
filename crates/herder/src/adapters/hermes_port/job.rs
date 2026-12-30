@@ -4,6 +4,7 @@ use super::sink::{self, Tx};
 use super::watchdog::{Event, Next, POLICY, after_reap, process_group, ready_to_wait, transition};
 use super::*;
 use std::{
+    os::unix::process::ExitStatusExt,
     process::Stdio,
     sync::{Arc, Mutex},
 };
@@ -118,6 +119,10 @@ fn plan(m: &str, row: &Value, id: &str, input: Option<&str>) -> Result<Action, F
         _ => Err(ERR),
     }
 }
+fn runs_input(row: &Value, input: &str) -> bool {
+    row["status"] == "running" && row["meta"]["inputId"] == input
+}
+
 impl Job {
     pub(super) fn new(sink: Tx) -> Self {
         Self {
@@ -150,6 +155,14 @@ impl Job {
         let msgs = self.messages.lock().unwrap();
         json!(rows::transcript(&msgs[msgs.len().saturating_sub(200)..]))
     }
+    fn raw_transcript(&self, id: &str) -> Value {
+        if !self.owns(id) {
+            return Value::Null;
+        }
+        let messages = self.messages.lock().unwrap();
+        raw_transcript::export_job(id, &messages).unwrap_or_default()
+    }
+
     pub(super) async fn shutdown(&mut self) {
         if let Some((tx, task)) = self.running.take() {
             let _ = tx.send(());
@@ -177,13 +190,23 @@ impl Job {
                 return Ok(methods::named_local(&self.row, name, cwd));
             }
             "getTranscript" => return Ok(self.transcript(id)),
+            "getRawTranscript" => return Ok(self.raw_transcript(id)),
+            "cancelTurn" if p.input_message_id.is_some() => {
+                let input = p.input_message_id.as_deref().unwrap_or_default();
+                let mut cancelled = false;
+                if self.owns(id) && p.input_id.as_deref().is_none_or(|i| i == input) && runs_input(&self.row, input) {
+                    self.shutdown().await;
+                    cancelled = self.row["meta"]["outcome"] == "cancelled";
+                    if self.row["meta"]["outcome"] == "error" {
+                        return Err(ERR);
+                    }
+                }
+                return Ok(json!({"sessionId":id,"inputMessageId":input,"cancelled":cancelled}));
+            }
             "isReady" => return Ok(json!(readiness::ready(false, self.row.is_object()))),
             "changeModel" => return Ok(self.change_model(id, p.model.as_deref())),
             "detach" => {
                 let owned = self.owns(id);
-                if !owned {
-                    self.shutdown().await;
-                }
                 return Ok(methods::detach(owned));
             }
             _ => {}
@@ -256,6 +279,7 @@ impl Job {
                         self.messages.clone(),
                         self.sink.clone(),
                         session,
+                        input.to_owned(),
                     )),
                 ));
                 Ok(json!({"ok":true,"inputId":input}))
@@ -275,9 +299,10 @@ async fn monitor(
     messages: Arc<Mutex<Vec<Value>>>,
     tx: Option<Tx>,
     session: String,
+    input: String,
 ) -> &'static str {
     let reason = watch(child, stop, messages, tx.as_ref(), &session).await;
-    sink::emit(tx.as_ref(), events::finished(&session, reason, &now()));
+    sink::emit(tx.as_ref(), events::finished(&session, &input, reason, &now()));
     reason
 }
 
@@ -324,13 +349,14 @@ async fn watch(
             }
         }
     };
-    if let Some(group) = process_group(child.id()) {
+    let signalled = if let Some(group) = process_group(child.id()) {
         // The unreaped leader pins this private process group until wait.
-        unsafe {
-            libc::kill(group, libc::SIGKILL);
-        }
-    }
-    after_reap(child.wait().await.is_ok(), reason)
+        unsafe { libc::kill(group, libc::SIGKILL) == 0 }
+    } else {
+        false
+    };
+    let status = child.wait().await.ok();
+    after_reap(status.map(|s| (s.success(), s.signal())), signalled, reason)
 }
 fn line_event(line: std::io::Result<Option<String>>) -> (Event, Option<String>) {
     match line {
@@ -480,4 +506,13 @@ fn one_owned_turn_only() {
     }
     row["status"] = json!("stopped");
     assert!(plan("sendMessage", &row, "a", None).is_err());
+}
+
+#[test]
+fn guarded_cancel_does_not_target_another_input() {
+    let mut row = json!({"status":"running","meta":{"inputId":"current"}});
+    assert!(runs_input(&row, "current"));
+    assert!(!runs_input(&row, "old"));
+    row["status"] = json!("stopped");
+    assert!(!runs_input(&row, "current"));
 }

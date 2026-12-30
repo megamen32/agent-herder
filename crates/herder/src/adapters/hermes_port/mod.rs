@@ -383,14 +383,11 @@ pub fn serve() -> io::Result<()> {
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
     let names = profile::advertised(gateway.is_some());
-    let profile = Profile::new("hermes", &names)
-        .unwrap()
-        .with_launcher_caps(&[
-            "externalReceipts",
-            "noSessionConvert",
-            "observedCliOutput",
-            "quotaFallback",
-        ]);
+    let mut caps = vec!["externalReceipts", "noSessionConvert", "observedCliOutput", "quotaFallback"];
+    if gateway.is_none() {
+        caps.push("cancelByInput");
+    }
+    let profile = Profile::new("hermes", &names).unwrap().with_launcher_caps(&caps);
     let env_of = |key: &str| env::var(key).ok();
     let (tx, rx) = std::sync::mpsc::channel();
     pump_stdin(tx.clone());

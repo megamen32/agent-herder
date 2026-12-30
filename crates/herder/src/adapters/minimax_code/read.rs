@@ -1,4 +1,4 @@
-//! MiniMax V2 read-only AHAP profile. Historical rows never prove a turn.
+//! MiniMax V2 AHAP profile. Historical rows never prove a turn.
 use crate::adapters::ahap_dispatch::{Call, Fault, Profile, stdio};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};

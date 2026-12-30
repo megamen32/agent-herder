@@ -9,7 +9,7 @@ pub(crate) fn create_model(env_model: Option<&str>) -> String {
         .to_string()
 }
 
-/// Methods this route advertises. Both routes serve event subscription and polling.
+/// Only a CLI job can produce events and cancel a named input.
 pub(crate) fn advertised(gateway: bool) -> Vec<&'static str> {
     let mut names = vec![
         "init",
@@ -32,19 +32,16 @@ pub(crate) fn advertised(gateway: bool) -> Vec<&'static str> {
         "changeModel",
         "detach",
         "terminate",
-        "subscribeEvents",
-        "pollEvents",
     ];
     if gateway {
         names.extend([
             "getMessageAdmission",
             "getCoordinationMessageAdmission",
             "stopSession",
-            "cancelTurn",
             "sendActiveMessage",
         ]);
     } else {
-        names.extend(["stopSession", "cancelTurn"]);
+        names.extend(["stopSession", "cancelTurn", "subscribeEvents", "pollEvents"]);
     }
     names
 }
@@ -71,8 +68,9 @@ mod tests {
             let names = advertised(gateway);
             let unique: std::collections::HashSet<_> = names.iter().collect();
             assert_eq!(unique.len(), names.len(), "duplicates gateway={gateway}");
-            for method in ["subscribeEvents", "pollEvents", "cancelTurn", "stopSession"] {
-                assert!(names.contains(&method), "{method} gateway={gateway}");
+            assert!(names.contains(&"stopSession"));
+            for method in ["subscribeEvents", "pollEvents", "cancelTurn"] {
+                assert_eq!(names.contains(&method), !gateway, "{method} gateway={gateway}");
             }
             assert_eq!(names.contains(&"sendActiveMessage"), gateway);
             assert_eq!(names.contains(&"getMessageAdmission"), gateway);
