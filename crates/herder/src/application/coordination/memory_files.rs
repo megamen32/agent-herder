@@ -106,6 +106,13 @@ pub fn memory_from_document(document: &Document, file: &str) -> Result<Memory, S
     if !map.contains_key("anchors") {
         map.insert("anchors".into(), serde_json::json!([]));
     }
+    if let Some(serde_json::Value::Array(anchors)) = map.get_mut("anchors") {
+        for anchor in anchors.iter_mut() {
+            if let serde_json::Value::String(file) = anchor {
+                *anchor = serde_json::json!({"file": file, "fragments": []});
+            }
+        }
+    }
     map.entry("from".into())
         .or_insert_with(|| serde_json::json!("file"));
     serde_json::from_value(serde_json::Value::Object(map)).map_err(|e| e.to_string())

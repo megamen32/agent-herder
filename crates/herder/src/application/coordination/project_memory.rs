@@ -223,7 +223,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                 let checkout = records
                     .iter()
                     .any(|(memory, _)| !memory.anchors.is_empty())
-                    .then(|| Checkout::open(cwd))
+                    .then(|| cwd.to_str().and_then(Checkout::open))
                     .flatten();
                 let records: Vec<Value> = records
                     .into_iter()
@@ -248,7 +248,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
                     .map(|(memory, _)| (memory.id.clone(), memory))
                     .collect::<std::collections::BTreeMap<_, _>>();
                 let checkout = (!args.anchors.is_empty())
-                    .then(|| Checkout::open(cwd))
+                    .then(|| cwd.to_str().and_then(Checkout::open))
                     .flatten();
                 let line = MemoryLine {
                     from: args.me.trim().into(),
