@@ -13,6 +13,7 @@ mod ask;
 mod link;
 mod read;
 mod report;
+pub(crate) mod web;
 
 pub use read::{Places, answer, answer_at, week, week_at};
 

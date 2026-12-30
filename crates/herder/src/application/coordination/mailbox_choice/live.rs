@@ -54,7 +54,11 @@ pub fn is_cold(section: &Value, row: &Value, now: i64) -> bool {
     idle_ms(row, now).zip(after).is_some_and(|(idle, after)| idle >= after)
 }
 
-pub fn estimate(section: &Value, row: &Value, now: i64) -> Estimate {
+pub fn load_prices(store: &ChannelStore) -> Value {
+    crate::adapters::worker_usage::load(&store.root().join("worker-prices.json"))
+}
+
+pub fn estimate(section: &Value, catalog: &Value, row: &Value, now: i64) -> Estimate {
     let model = row["model"].as_str().unwrap_or_default();
     let idle = idle_ms(row, now);
     let cut = row["meta"]["cut"].as_str().unwrap_or_default();
@@ -63,7 +67,7 @@ pub fn estimate(section: &Value, row: &Value, now: i64) -> Estimate {
         idle.filter(|_| !cut.trim().is_empty()),
         mailbox_cold::parse(section).0.after_ms(model),
         cut.chars().count(),
-        prices(section, model),
+        prices(section, catalog, model),
         base(section),
     )
 }
@@ -151,6 +155,7 @@ pub fn write_observation(
 fn eligibility_and_stable_cohorts() {
     use serde_json::json;
     let now = 1800000000000_i64;
+    let section = json!({"prices":{"opus-5-6":{"write":8,"read":0.2}}});
     let cold = json!({"model":"opus-5-6","status":"idle","lastActivityAt":now-7200000,
         "meta":{"cut":"brief","contextTokens":300000}});
     for (field, value) in [
@@ -161,9 +166,9 @@ fn eligibility_and_stable_cohorts() {
     ] {
         let mut row = cold.clone();
         row[field] = value;
-        assert_eq!(estimate(&Value::Null, &row, now).action, Wake);
+        assert_eq!(estimate(&section, &Value::Null, &row, now).action, Wake);
     }
-    let action = estimate(&Value::Null, &cold, now).action;
+    let action = estimate(&section, &Value::Null, &cold, now).action;
     for (share, count, name, expected) in [
         (0, 0, "a", Arm::Old),
         (100, 0, "a", Arm::Fresh),
