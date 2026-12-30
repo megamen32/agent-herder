@@ -151,7 +151,7 @@ pub(super) struct ProjectDigestFlush {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[allow(dead_code)]
 pub(super) struct ProjectMemoryRead {
-    /// Project name; without it the last folder of `cwd`.
+    /// Shared memory folder; without it the repository name for `cwd`. `lessons` selects common lessons.
     topic: Option<String>,
     /// Your checkout on herder's machine: records are checked against its files.
     cwd: Option<String>,
@@ -164,12 +164,13 @@ pub(super) struct ProjectMemoryRead {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[allow(dead_code)]
 pub(super) struct ProjectMemoryWrite {
+    /// Shared memory folder. `lessons` writes common lessons.
     topic: Option<String>,
     /// Your checkout on herder's machine, needed to check the anchors.
     cwd: Option<String>,
     /// Your own id, the same as in the mailbox.
     me: String,
-    /// A record to replace, confirm or remove. Without it a new one is made.
+    /// A record to replace, confirm or remove. Lowercase letters, digits, `.`, `_`, `-`, no initial dot or reserved index names. Without it a new one is made.
     id: Option<String>,
     text: Option<String>,
     kind: Option<MemoryKindArg>,

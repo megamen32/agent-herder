@@ -384,6 +384,9 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
 #[cfg(unix)]
 pub fn call_with_jobs(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
     jobs: Option<&crate::application::automation_jobs::JobRegistry>) -> Result<Value, Code> {
+    if matches!(name, "project_memory_read" | "project_memory_write") {
+        return super::project_memory::call(name, args, ctx);
+    }
     let _ = mailbox_address::settle_topic(store, name, &mut args);
     let caller = args["me"].as_str().map(|me| super::mailbox_marks::without_code(me).trim().to_owned());
     let topic = args["topic"].as_str().map(str::to_owned);
@@ -566,7 +569,6 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
             Ok(json!({"link": format!("{base}/mailbox/new?k={key}")}))
         }
         "goal_set" | "goal_list" => super::goals::call(store, name, args, ctx, jobs),
-        "project_memory_read" | "project_memory_write" => super::project_memory::call(store, name, args, ctx),
         _ => Err("unsupported"),
     }
 }

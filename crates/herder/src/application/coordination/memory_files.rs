@@ -1,338 +1,357 @@
-//! The shared, plain-file memory used by all harnesses.
-use super::channel::Memory;
-use serde_yaml_ng::{Mapping, Value};
+//! File adapter for memory shared with other harnesses.
+use super::{
+    channel::Code,
+    memory_format::{self as format, valid_name, BriefRow, Document},
+    memory_fs::Dir,
+    memory_record::Memory,
+};
 use std::{
-    fs, io,
+    fs,
+    io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
+    process::Command,
+    time::SystemTime,
 };
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Document {
-    pub fields: Mapping,
-    pub body: String,
-}
+const INDEX: &str = "MEMORY.md";
 
-pub fn project_name(origin: Option<&str>, fallback: &Path) -> String {
-    origin
-        .and_then(|url| url.trim_end_matches('/').rsplit('/').next())
-        .map(|name| name.trim_end_matches(".git").to_ascii_lowercase())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| {
-            fallback
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("project")
-                .to_ascii_lowercase()
+pub fn root() -> io::Result<PathBuf> {
+    std::env::var_os("AGENT_HERDER_MEMORY_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|h| h.join("memory")))
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "shared memory path is not configured",
+            )
         })
 }
 
-pub fn parse_document(input: &str) -> Result<Document, String> {
-    let mut parts = input.splitn(3, "---");
-    let _ = parts.next();
-    let yaml = parts.next().ok_or("missing front matter")?;
-    let body = parts
-        .next()
-        .ok_or("missing body")?
-        .trim_start_matches(['\r', '\n'])
-        .to_owned();
-    let fields = serde_yaml_ng::from_str(yaml).map_err(|e| e.to_string())?;
-    match fields {
-        Value::Mapping(fields) => Ok(Document { fields, body }),
-        _ => Err("front matter is not a map".into()),
-    }
-}
-
-pub fn render_document(fields: &Mapping, body: &str) -> Result<String, String> {
-    let yaml =
-        serde_yaml_ng::to_string(&Value::Mapping(fields.clone())).map_err(|e| e.to_string())?;
-    Ok(format!(
-        "---\n{}---\n\n{}\n",
-        yaml.trim_end(),
-        body.trim_end()
-    ))
-}
-
-pub fn index_line(fields: &Mapping, file: &str) -> String {
-    let title = fields
-        .get(Value::String("name".into()))
-        .and_then(Value::as_str)
-        .unwrap_or(file);
-    let description = fields
-        .get(Value::String("description".into()))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    format!("- [{}]({}): {}", title, file, description)
-}
-
-pub fn parse_index(input: &str) -> Vec<String> {
-    input
-        .lines()
-        .filter(|line| line.starts_with("- ["))
-        .map(str::to_owned)
-        .collect()
-}
-
-fn value(fields: &Mapping, key: &str) -> Option<Value> {
-    fields.get(Value::String(key.into())).cloned().or_else(|| {
-        fields
-            .get(Value::String("metadata".into()))
-            .and_then(Value::as_mapping)
-            .and_then(|m| m.get(Value::String(key.into())).cloned())
-    })
-}
-
-pub fn memory_from_document(document: &Document, file: &str) -> Result<Memory, String> {
-    let mut map = serde_json::Map::new();
-    for key in [
-        "id", "text", "kind", "source", "anchors", "until", "check", "root", "commit", "from", "at",
-    ] {
-        if let Some(value) = value(&document.fields, key)
-            .or_else(|| (key == "id").then(|| Value::String(file.trim_end_matches(".md").into())))
-        {
-            map.insert(
-                key.into(),
-                serde_json::to_value(value).map_err(|e| e.to_string())?,
-            );
-        }
-    }
-    if !map.contains_key("text") {
-        map.insert("text".into(), document.body.trim().into());
-    }
-    if !map.contains_key("kind")
-        || !matches!(map.get("kind"), Some(serde_json::Value::String(kind)) if ["code", "decision", "lesson", "fact"].contains(&kind.as_str()))
-    {
-        map.insert("kind".into(), serde_json::json!("fact"));
-    }
-    if !map.contains_key("anchors") {
-        map.insert("anchors".into(), serde_json::json!([]));
-    }
-    if let Some(serde_json::Value::Array(anchors)) = map.get_mut("anchors") {
-        for anchor in anchors.iter_mut() {
-            if let serde_json::Value::String(file) = anchor {
-                *anchor = serde_json::json!({"file": file, "fragments": []});
-            }
-        }
-    }
-    map.entry("from".into())
-        .or_insert_with(|| serde_json::json!("file"));
-    serde_json::from_value(serde_json::Value::Object(map)).map_err(|e| e.to_string())
-}
-
-pub struct MemoryFiles {
-    pub root: PathBuf,
-    pub project: String,
-}
-
-impl MemoryFiles {
-    pub fn from_cwd(cwd: &Path) -> Self {
-        let root = std::env::var_os("AGENT_HERDER_MEMORY_DIR")
-            .map(PathBuf::from)
-            .or_else(|| std::env::home_dir().map(|h| h.join("memory")))
-            .unwrap_or_else(|| PathBuf::from("memory"));
-        let origin = std::process::Command::new("git")
-            .args([
-                "-C",
-                &cwd.display().to_string(),
-                "config",
-                "--get",
-                "remote.origin.url",
-            ])
+pub(super) fn project(cwd: &Path) -> Option<String> {
+    let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let git = |args: &[&str]| {
+        let result = Command::new("git")
+            .arg("-C")
+            .arg(&cwd)
+            .args(args)
             .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
-        let project = project_name(origin.as_deref(), cwd);
-        Self { root, project }
-    }
-    pub fn project_dir(&self) -> PathBuf {
-        self.root.join(&self.project)
-    }
-    pub fn read(&self) -> (Vec<(Memory, Document)>, Vec<String>) {
-        read_dir(&self.project_dir())
-    }
-    pub fn write(&self, memory: &Memory, body: &str) -> io::Result<()> {
-        fs::create_dir_all(self.project_dir())?;
-        let path = self.project_dir().join(format!("{}.md", memory.id));
-        let mut fields = match fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| parse_document(&s).ok())
-        {
-            Some(d) => d.fields,
-            None => Mapping::new(),
-        };
-        fields.insert(
-            Value::String("name".into()),
-            Value::String(memory.id.clone()),
-        );
-        fields.insert(
-            Value::String("description".into()),
-            Value::String(body.lines().next().unwrap_or(body).to_owned()),
-        );
-        fields.insert(
-            Value::String("modified".into()),
-            Value::String(
-                chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
-                    .date_naive()
-                    .to_string(),
-            ),
-        );
-        let known = serde_yaml_ng::to_value(memory).map_err(io::Error::other)?;
-        if let Value::Mapping(known) = known {
-            for (key, value) in known {
-                fields.insert(key, value);
-            }
-        }
-        let rendered = render_document(&fields, body).map_err(io::Error::other)?;
-        let tmp = path.with_extension("md.tmp");
-        fs::write(&tmp, rendered)?;
-        fs::rename(tmp, path)?;
-        rebuild_index(&self.project_dir())
-    }
-
-    pub fn remove(&self, id: &str) -> io::Result<()> {
-        let path = self.project_dir().join(format!("{id}.md"));
-        match fs::remove_file(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        rebuild_index(&self.project_dir())
-    }
+            .ok()?;
+        result.status.success().then(|| {
+            String::from_utf8_lossy(&result.stdout)
+                .trim_end()
+                .to_owned()
+        })
+    };
+    let origin =
+        git(&["config", "--get", "remote.origin.url"]).filter(|url| !url.trim().is_empty());
+    let common = origin
+        .is_none()
+        .then(|| git(&["rev-parse", "--path-format=absolute", "--git-common-dir"]))
+        .flatten();
+    let primary = common
+        .as_deref()
+        .map(Path::new)
+        .and_then(|path| {
+            (path.file_name()? == ".git")
+                .then(|| path.parent())
+                .flatten()
+        })
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            common.as_ref()?;
+            let worktrees = git(&["worktree", "list", "--porcelain", "-z"])?;
+            worktrees
+                .split('\0')
+                .next()?
+                .strip_prefix("worktree ")
+                .map(PathBuf::from)
+        });
+    format::project_name(origin.as_deref(), primary.as_deref().unwrap_or(&cwd))
 }
 
-/// Human-facing, bounded summary for `herder memory brief`.
-pub fn brief(cwd: &Path, limit: usize) -> String {
-    let files = MemoryFiles::from_cwd(cwd);
-    let mut lines: Vec<(String, String)> = Vec::new();
-    for dir in [files.project_dir(), files.root.join("common")] {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
+pub(super) struct MemoryFiles<'a> {
+    root: &'a Path,
+    project: &'a str,
+}
+
+impl<'a> MemoryFiles<'a> {
+    pub(super) fn new(root: &'a Path, project: &'a str) -> Result<Self, Code> {
+        valid_name(project)
+            .then_some(Self { root, project })
+            .ok_or("invalid_topic")
+    }
+
+    pub(super) fn project_dir(&self) -> PathBuf {
+        self.root.join(self.project)
+    }
+
+    pub(super) fn read(&self) -> io::Result<(Vec<Memory>, Vec<String>)> {
+        let dir = match Dir::project(self.root, self.project, false) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
+            Err(error) => return Err(error),
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.file_name().and_then(|n| n.to_str()) != Some("MEMORY.md") {
+        let mut records = Vec::new();
+        let mut bad = Vec::new();
+        for entry in fs::read_dir(self.project_dir())? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".md")) else {
+                continue;
+            };
+            if matches!(id, "MEMORY" | "README") {
                 continue;
             }
-            if let Ok(text) = fs::read_to_string(path) {
-                for line in parse_index(&text) {
-                    let file = line
-                        .split("](")
-                        .nth(1)
-                        .and_then(|rest| rest.split(')').next())
-                        .unwrap_or("");
-                    let modified = dir
-                        .join(file)
-                        .is_file()
-                        .then(|| fs::read_to_string(dir.join(file)).ok())
-                        .flatten()
-                        .and_then(|text| parse_document(&text).ok())
-                        .and_then(|doc| value(&doc.fields, "modified"))
-                        .and_then(|v| v.as_str().map(str::to_owned))
-                        .unwrap_or_default();
-                    lines.push((modified, line));
-                }
+            let record = dir.read(&name.to_string_lossy()).ok().and_then(|mut file| {
+                let mut text = String::new();
+                file.read_to_string(&mut text).ok()?;
+                let doc = format::parse_document(&text).ok()?;
+                format::memory_from_document(&doc, id).ok()
+            });
+            match record {
+                Some(record) => records.push(record),
+                None => bad.push(name.to_string_lossy().into_owned()),
             }
         }
+        records.sort_by(|a, b| a.id.cmp(&b.id));
+        bad.sort();
+        Ok((records, bad))
     }
-    lines.sort_by(|a, b| b.0.cmp(&a.0));
-    let header = format!("project: {}\n", files.project);
-    let footer = "Read: ~/memory/<project>/MEMORY.md. Write one .md file with front matter, then update MEMORY.md.\n";
-    let mut output = header;
-    let mut omitted = 0;
-    for (_, line) in lines {
-        if output.len() + line.len() + footer.len() + 1 <= limit {
-            output.push_str(&line);
-            output.push('\n');
-        } else {
-            omitted += 1;
+
+    pub(super) fn change(
+        &self,
+        id: &str,
+        date: &str,
+        decide: impl FnOnce(Option<&Memory>) -> Result<Option<Memory>, Code>,
+    ) -> io::Result<Result<Option<Memory>, Code>> {
+        if !valid_name(id) {
+            return Ok(Err("invalid_memory_id"));
         }
+        let dir = Dir::project(self.root, self.project, true)?;
+        let _lock = dir.lock()?;
+        let name = format!("{id}.md");
+        let before = match optional(dir.read(&name))? {
+            Some(mut file) => {
+                let mut text = String::new();
+                file.read_to_string(&mut text)?;
+                let Ok(doc) = format::parse_document(&text) else {
+                    return Ok(Err("memory_file_unparseable"));
+                };
+                let Ok(memory) = format::memory_from_document(&doc, id) else {
+                    return Ok(Err("memory_file_unparseable"));
+                };
+                Some((memory, doc))
+            }
+            None => None,
+        };
+        let next = match decide(before.as_ref().map(|(memory, _)| memory)) {
+            Ok(next) => next,
+            Err(code) => return Ok(Err(code)),
+        };
+        replace(&dir, &name, before.map(|(_, doc)| doc), next.as_ref(), date)?;
+        Ok(Ok(next))
     }
-    output.push_str(&format!("left out: {}\n{}", omitted, footer));
-    output
+
+    pub(super) fn import(&self, records: Vec<Memory>) -> io::Result<usize> {
+        let dir = Dir::project(self.root, self.project, true)?;
+        let _lock = dir.lock()?;
+        const RECEIPT: &str = ".legacy-memory-imported";
+        if optional(dir.read(RECEIPT))?.is_some() {
+            return Ok(0);
+        }
+        let mut written = 0;
+        for memory in records {
+            let name = format!("{}.md", memory.id);
+            if let Some(mut existing) = optional(dir.read(&name))? {
+                // Recover an entry if an earlier import stopped after publishing
+                // the record but before publishing the index. Keep hand-written lines.
+                let mut text = String::new();
+                existing.read_to_string(&mut text)?;
+                let doc = format::parse_document(&text).map_err(io::Error::other)?;
+                format::memory_from_document(&doc, &memory.id).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "existing memory file cannot be imported",
+                    )
+                })?;
+                let index = read_index(&dir)?;
+                if !index.split(|byte| *byte == b'\n').any(|line| {
+                    std::str::from_utf8(line).ok().and_then(format::linked_file)
+                        == Some(name.as_str())
+                }) {
+                    let line = format::index_line(&doc.fields, &name);
+                    dir.stage(&format::edit_index(&index, &name, Some(&line)))?
+                        .publish(INDEX)?;
+                }
+            } else {
+                let date = memory
+                    .at
+                    .as_deref()
+                    .and_then(|at| at.get(..10))
+                    .unwrap_or_default();
+                replace(&dir, &name, None, Some(&memory), date)?;
+                written += 1;
+            }
+        }
+        dir.stage(b"complete\n")?.publish(RECEIPT)?;
+        Ok(written)
+    }
+
+    fn brief_rows(&self) -> Vec<BriefRow> {
+        let Ok(dir) = Dir::project(self.root, self.project, false) else {
+            return vec![];
+        };
+        let Ok(mut index) = dir.read(INDEX) else {
+            return vec![];
+        };
+        let mut bytes = Vec::new();
+        // The brief is an index, not a full-text search of the memory files.
+        if index.read_to_end(&mut bytes).is_err() {
+            return vec![];
+        }
+        bytes
+            .split(|byte| *byte == b'\n')
+            .filter_map(|line| {
+                let line = std::str::from_utf8(line).ok()?.trim_end_matches('\r');
+                let name = format::linked_file(line)?;
+                let file = dir.read(name).ok();
+                let modified = file
+                    .as_ref()
+                    .and_then(|file| file.metadata().ok()?.modified().ok());
+                let stamp = file
+                    .and_then(read_header)
+                    .and_then(|doc| {
+                        format::value(&doc.fields, "modified")
+                            .or_else(|| format::value(&doc.fields, "at"))
+                            .and_then(|value| value.as_str())
+                            .map(format::date_key)
+                    })
+                    .filter(|date| *date != 0)
+                    .or_else(|| {
+                        modified.map(|time| {
+                            let when: chrono::DateTime<chrono::Utc> = time.into();
+                            format::date_key(&when.date_naive().to_string())
+                        })
+                    })
+                    .unwrap_or_default();
+                Some((
+                    stamp,
+                    modified.unwrap_or(SystemTime::UNIX_EPOCH),
+                    line.to_owned(),
+                ))
+            })
+            .collect()
+    }
 }
 
-fn read_dir(dir: &Path) -> (Vec<(Memory, Document)>, Vec<String>) {
-    let mut records = Vec::new();
-    let mut bad = Vec::new();
-    let Ok(entries) = fs::read_dir(dir) else {
-        return (records, bad);
+fn read_header(file: fs::File) -> Option<Document> {
+    // Never read the body, and bound the work on broken files with no delimiter.
+    let mut reader = BufReader::new(file.take(64 * 1024));
+    let mut header = String::new();
+    reader.read_line(&mut header).ok()?;
+    if header.trim_end_matches(['\r', '\n']) != "---" {
+        return None;
+    }
+    loop {
+        let start = header.len();
+        if reader.read_line(&mut header).ok()? == 0 {
+            return None;
+        }
+        if header[start..].trim_end_matches(['\r', '\n']) == "---" {
+            return format::parse_document(&header).ok();
+        }
+    }
+}
+
+fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_index(dir: &Dir) -> io::Result<Vec<u8>> {
+    let mut index = Vec::new();
+    if let Some(mut file) = optional(dir.read(INDEX))? {
+        file.read_to_end(&mut index)?;
+    }
+    Ok(index)
+}
+
+/// The project lock is held from before the record/index reads to both renames.
+fn replace(
+    dir: &Dir,
+    name: &str,
+    before: Option<Document>,
+    next: Option<&Memory>,
+    date: &str,
+) -> io::Result<()> {
+    let index = read_index(dir)?;
+    let plan = next
+        .map(|memory| {
+            let fields = format::record_fields(before.map(|doc| doc.fields), memory, date)?;
+            let record = format::render_document(&fields, &memory.text)?;
+            Ok::<_, serde_yaml_ng::Error>((record, format::index_line(&fields, name)))
+        })
+        .transpose()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid memory metadata"))?;
+    let updated = format::edit_index(&index, name, plan.as_ref().map(|(_, line)| line.as_str()));
+    let staged_index = (updated != index)
+        .then(|| dir.stage(&updated))
+        .transpose()?;
+    if let Some((record, _)) = plan {
+        dir.stage(record.as_bytes())?.publish(name)?;
+        if let Some(index) = staged_index {
+            index.publish(INDEX)?;
+        }
+        Ok(())
+    } else {
+        // Publish the removal from the index first. If interrupted, the
+        // surviving document can still be read and the removal retried.
+        if let Some(index) = staged_index {
+            index.publish(INDEX)?;
+        }
+        dir.remove(name)
+    }
+}
+
+/// Best-effort memory context for the hand-out and first answer.
+pub fn records(topic: &str) -> Vec<Memory> {
+    root()
+        .ok()
+        .and_then(|root| {
+            MemoryFiles::new(&root, super::lessons::memory_project(topic))
+                .ok()?
+                .read()
+                .ok()
+        })
+        .map_or_else(Vec::new, |(records, _)| records)
+}
+
+/// Local, bounded index of the checkout's project, then common memory.
+pub fn brief(cwd: &Path, limit: usize) -> io::Result<String> {
+    let root = root()?;
+    let project = project(cwd)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid project directory"))?;
+    let own = MemoryFiles {
+        root: &root,
+        project: &project,
+    }
+    .brief_rows();
+    let common = if project == "common" {
+        vec![]
+    } else {
+        MemoryFiles {
+            root: &root,
+            project: "common",
+        }
+        .brief_rows()
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.file_name().and_then(|x| x.to_str()) == Some("MEMORY.md") {
-            continue;
-        }
-        if path.extension().and_then(|x| x.to_str()) != Some("md") {
-            continue;
-        }
-        let name = path
-            .file_name()
-            .and_then(|x| x.to_str())
-            .unwrap_or_default()
-            .to_owned();
-        match fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| parse_document(&s).ok())
-            .and_then(|d| memory_from_document(&d, &name).ok())
-        {
-            Some(memory) => {
-                let d = parse_document(&fs::read_to_string(&path).unwrap_or_default()).unwrap();
-                records.push((memory, d));
-            }
-            None => bad.push(name),
-        }
-    }
-    records.sort_by(|a, b| a.0.id.cmp(&b.0.id));
-    (records, bad)
-}
-
-fn rebuild_index(dir: &Path) -> io::Result<()> {
-    let mut lines = Vec::new();
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|x| x.to_str()) == Some("md") {
-                if let Ok(text) = fs::read_to_string(&path) {
-                    if let Ok(d) = parse_document(&text) {
-                        lines.push(index_line(
-                            &d.fields,
-                            path.file_name().unwrap().to_str().unwrap(),
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    lines.sort();
-    fs::write(
-        dir.join("MEMORY.md"),
-        lines.join("\n") + if lines.is_empty() { "" } else { "\n" },
-    )
+    Ok(format::render_brief(&project, own, common, limit.min(8000)))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn origin_names_are_shared_by_worktrees() {
-        assert_eq!(
-            project_name(
-                Some("https://github.com/a/Agent-Herder.git"),
-                Path::new("copy")
-            ),
-            "agent-herder"
-        );
-    }
-    #[test]
-    fn unknown_front_matter_survives_render() {
-        let d = parse_document("---\nname: x\nmetadata:\n  type: project\nextra: yes\n---\n\nFact")
-            .unwrap();
-        assert!(render_document(&d.fields, &d.body)
-            .unwrap()
-            .contains("extra: yes"));
-    }
-    #[test]
-    fn malformed_is_reportable_not_fatal() {
-        assert!(parse_document("not memory").is_err());
-    }
-}
+#[path = "memory_files_tests.rs"]
+mod tests;
