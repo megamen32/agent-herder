@@ -267,3 +267,20 @@ fn foreign_content_is_neither_written_nor_removed() {
     assert_eq!(fs::read_to_string(&f.global).unwrap(), BASE);
     assert_eq!(fs::read(f.source.join("SKILL.md")).unwrap(), b"sentinel");
 }
+
+#[test]
+fn batch_keeps_scoped_receipts_and_native_order() {
+    let scoped = receipt(None, false, true, None);
+    let native = receipt(None, true, false, None);
+    assert_eq!(
+        finish_batch(
+            vec![None, Some(Ok(scoped.clone())), None],
+            Ok(vec![Err("not_present"), Ok(native.clone())]),
+        ),
+        vec![Err("not_present"), Ok(scoped.clone()), Ok(native)],
+    );
+    assert_eq!(
+        finish_batch(vec![Some(Ok(scoped.clone())), None], Err("config_unreadable")),
+        vec![Ok(scoped), Err("config_unreadable")],
+    );
+}

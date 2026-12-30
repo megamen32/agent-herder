@@ -170,12 +170,6 @@ pub fn servers(text: &str) -> Result<Vec<Server>, EditError> {
 
 fn skill_matches(table: &Table, name: &str) -> bool {
     table.get("name").and_then(Item::as_str) == Some(name)
-        || table
-            .get("path")
-            .and_then(Item::as_str)
-            .is_some_and(|path| {
-                path.trim_end_matches('/').ends_with(&format!("/{name}")) || path == name
-            })
 }
 
 /// Effective disabled state from Codex's own `[[skills.config]]` entries.
@@ -244,6 +238,16 @@ pub fn edit_skill_states(
     names: &[String],
     enabled: bool,
 ) -> Result<Option<String>, EditError> {
+    edit_skill_config(text, names, &[], enabled)
+}
+
+/// Native skill paths let us clear legacy path-keyed denies without guessing from a basename.
+pub(super) fn edit_skill_config(
+    text: &str,
+    names: &[String],
+    paths: &[&str],
+    enabled: bool,
+) -> Result<Option<String>, EditError> {
     let mut document = parse(text)?;
     if enabled {
         let Some(skills) = document.get_mut("skills").and_then(Item::as_table_like_mut) else {
@@ -257,15 +261,23 @@ pub fn edit_skill_states(
             let Some(table) = config.get_mut(index) else {
                 continue;
             };
-            if !names.iter().any(|name| skill_matches(table, name))
+            let observed_path = table
+                .get("path")
+                .and_then(Item::as_str)
+                .is_some_and(|path| paths.contains(&path));
+            if !(observed_path || names.iter().any(|name| skill_matches(table, name)))
                 || table.get("enabled").and_then(Item::as_bool) != Some(false)
             {
                 continue;
             }
             if table.len() == 2
-                && table.get("name").and_then(Item::as_str).is_some()
-                && table.decor().suffix().and_then(toml_edit::RawString::as_str)
-                    == Some(SKILL_DENY_MARKER)
+                && ((observed_path && table.get("name").is_none())
+                    || (table.get("name").and_then(Item::as_str).is_some()
+                        && table
+                            .decor()
+                            .suffix()
+                            .and_then(toml_edit::RawString::as_str)
+                            == Some(SKILL_DENY_MARKER)))
             {
                 config.remove(index);
                 changed = true;

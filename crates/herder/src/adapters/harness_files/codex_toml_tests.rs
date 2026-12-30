@@ -227,7 +227,25 @@ fn legacy_skill_switch_keeps_notes_and_a_manually_disabled_entry() {
     assert_eq!(restored, original);
 
     let manual = ["manual".to_owned()];
-    let enabled = edit_skill_states(&restored, &manual, true).unwrap().unwrap();
-    assert_eq!(enabled, original.replace("false # keep too", "true # keep too"));
+    let enabled = edit_skill_states(&restored, &manual, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        enabled,
+        original.replace("false # keep too", "true # keep too")
+    );
     assert_eq!(edit_skill_states(&enabled, &manual, true), Ok(None));
+}
+
+#[test]
+fn clears_only_legacy_denies_at_the_observed_paths() {
+    let text = concat!(
+        "[[skills.config]]\npath = '/trial/path-a/SKILL.md'\nenabled = false\n\n",
+        "[[skills.config]]\npath = '/trial/path-b/SKILL.md'\nenabled = false\n",
+    );
+    let next = edit_skill_config(text, &["one".into()], &["/trial/path-a/SKILL.md"], true)
+        .unwrap()
+        .unwrap();
+    assert!(!next.contains("path-a"));
+    assert!(next.contains("path-b"));
 }

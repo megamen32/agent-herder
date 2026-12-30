@@ -8,6 +8,8 @@ use jsonc_parser::{
 };
 use serde_json::{json, Value};
 
+mod skill_spans;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Edit<'a> {
     Put { server: &'a Value, force: bool },
@@ -28,62 +30,102 @@ fn string_value(prop: &CstObjectProp) -> Option<String> {
     prop.value()?.to_serde_value()?.as_str().map(str::to_owned)
 }
 
-fn object_permission(root: &CstRootNode, name: &str) -> Result<Option<bool>, EditError> {
-    let Some(permission) = root.object_value_or_create() else {
-        return Err(EditError::Unreadable);
-    };
-    let Some(skill) = permission
-        .object_value("permission")
-        .and_then(|value| value.object_value("skill"))
-    else {
-        return Ok(None);
-    };
-    Ok(skill
-        .get(name)
-        .and_then(|value| string_value(&value))
-        .or_else(|| skill.get("*").and_then(|value| string_value(&value)))
-        .map(|value| value == "deny"))
-}
-
-fn array_permission(root: &CstRootNode, name: &str) -> Result<Option<bool>, EditError> {
-    let Some(permissions) = root
-        .object_value_or_create()
-        .and_then(|root| root.array_value("permissions"))
-    else {
-        return Ok(None);
-    };
-    let mut decision = None;
-    for entry in permissions.elements() {
-        let Some(value) = entry.to_serde_value() else {
-            continue;
-        };
-        if value["action"] == "skill"
-            && (value["resource"] == name || value["resource"] == "*")
-            && matches!(value["effect"].as_str(), Some("allow" | "deny"))
-        {
-            decision = value["effect"].as_str().map(|effect| effect == "deny");
+/// Skill rules use an anchored wildcard, with \`*\` and \`?\`.
+pub(super) fn skill_matches(pattern: &str, name: &str) -> bool {
+    let (pattern, name) = (pattern.as_bytes(), name.as_bytes());
+    let (mut p, mut n) = (0, 0);
+    let mut star = None;
+    while n < name.len() {
+        match pattern.get(p) {
+            Some(b'*') => {
+                star = Some((p + 1, n));
+                p += 1;
+            }
+            Some(ch) if *ch == b'?' || *ch == name[n] => {
+                p += 1;
+                n += 1;
+            }
+            _ => match star.as_mut() {
+                Some((next, consumed)) => {
+                    *consumed += 1;
+                    p = *next;
+                    n = *consumed;
+                }
+                None => return false,
+            },
         }
     }
-    Ok(decision)
+    pattern[p..].iter().all(|ch| *ch == b'*')
 }
 
-fn parse(text: &str) -> Result<CstRootNode, EditError> {
-    let options = ParseOptions {
+fn decision(effect: &str) -> Option<bool> {
+    match effect {
+        "allow" | "ask" => Some(false),
+        "deny" => Some(true),
+        _ => None,
+    }
+}
+
+fn object_permission(root: &CstObject, name: &str) -> Option<bool> {
+    let permission = root.get("permission")?;
+    let Some(permission) = permission.object_value() else {
+        return decision(&string_value(&permission)?);
+    };
+    let skill = permission.get("skill")?;
+    let Some(skill) = skill.object_value() else {
+        return decision(&string_value(&skill)?);
+    };
+    skill
+        .properties()
+        .into_iter()
+        .filter_map(|rule| {
+            let pattern = rule.name()?.decoded_value().ok()?;
+            skill_matches(&pattern, name)
+                .then(|| decision(&string_value(&rule)?))
+                .flatten()
+        })
+        .last()
+}
+
+pub(super) fn array_rule(rule: &Value, name: &str) -> Option<bool> {
+    if !matches!(rule["action"].as_str(), Some("skill" | "*")) {
+        return None;
+    }
+    if !skill_matches(rule["resource"].as_str()?, name) {
+        return None;
+    }
+    decision(rule["effect"].as_str()?)
+}
+
+fn array_permission(root: &CstObject, name: &str) -> Option<bool> {
+    root.array_value("permissions")?
+        .elements()
+        .into_iter()
+        .filter_map(|entry| array_rule(&entry.to_serde_value()?, name))
+        .last()
+}
+
+fn parse_options() -> ParseOptions {
+    ParseOptions {
         allow_loose_object_property_names: false,
         allow_missing_commas: false,
         allow_single_quoted_strings: false,
         allow_hexadecimal_numbers: false,
         allow_unary_plus_numbers: false,
         ..ParseOptions::default()
-    };
-    CstRootNode::parse(text, &options).map_err(|_| EditError::Unreadable)
+    }
+}
+
+fn parse(text: &str) -> Result<CstRootNode, EditError> {
+    CstRootNode::parse(text, &parse_options()).map_err(|_| EditError::Unreadable)
 }
 
 /// Whether OpenCode's effective permission denies loading this skill.
 pub fn skill_denied(text: &str, name: &str) -> Result<bool, EditError> {
     let root = parse(text)?;
-    Ok(array_permission(&root, name)?
-        .or(object_permission(&root, name)?)
+    let object = root.object_value_or_create().ok_or(EditError::Unreadable)?;
+    Ok(array_permission(&object, name)
+        .or_else(|| object_permission(&object, name))
         .unwrap_or(false))
 }
 
@@ -93,108 +135,14 @@ pub fn edit_skill_permission(
     name: &str,
     enabled: bool,
 ) -> Result<Option<String>, EditError> {
-    let root = parse(text)?;
-    let object = root.object_value_or_create().ok_or(EditError::Unreadable)?;
-    if object.array_value("permissions").is_some() {
-        let permissions = object
-            .array_value("permissions")
-            .ok_or(EditError::Unreadable)?;
-        let mut exact_deny = None;
-        let mut effective = None;
-        for entry in permissions.elements() {
-            let Some(value) = entry.to_serde_value() else {
-                continue;
-            };
-            if value["action"] == "skill"
-                && (value["resource"] == name || value["resource"] == "*")
-                && matches!(value["effect"].as_str(), Some("allow" | "deny"))
-            {
-                effective = value["effect"].as_str().map(|effect| effect == "deny");
-                if value["resource"] == name && value["effect"] == "deny" {
-                    exact_deny = Some(entry);
-                }
-            }
-        }
-        if !enabled {
-            if effective == Some(true) {
-                return Ok(None);
-            }
-            let deny = input(&json!({"action":"skill","resource":name,"effect":"deny"}));
-            if permissions
-                .children()
-                .iter()
-                .any(|node| node.is_newline() || node.is_comment())
-                || permissions
-                    .elements()
-                    .last()
-                    .is_some_and(|node| node.trailing_comma().is_some())
-            {
-                permissions.append(deny);
-            } else {
-                // Inserting an object directly adds an array newline that CST
-                // removal leaves behind. Replace a compact slot instead.
-                permissions
-                    .append(CstInputValue::Null)
-                    .as_null_keyword()
-                    .and_then(|slot| slot.replace_with(deny))
-                    .ok_or(EditError::Unreadable)?;
-            }
-        } else {
-            if effective == Some(true) && exact_deny.is_none() {
-                return Err(EditError::PermissionRuleUnoverridable);
-            }
-            if let Some(entry) = exact_deny {
-                entry.remove();
-            } else {
-                return Ok(None);
-            }
-            if skill_denied(&root.to_string(), name)? {
-                return Err(EditError::PermissionRuleUnoverridable);
-            }
-        }
-        return Ok(Some(root.to_string()));
+    if skill_denied(text, name)? != enabled {
+        return Ok(None);
     }
-    let permission = object
-        .object_value_or_create("permission")
-        .ok_or(EditError::PermissionRuleUnoverridable)?;
-    let skill = permission
-        .object_value_or_create("skill")
-        .ok_or(EditError::PermissionRuleUnoverridable)?;
-    let exact = skill.get(name).and_then(|value| string_value(&value));
-    let wildcard = skill.get("*").and_then(|value| string_value(&value));
-    if !enabled {
-        if exact.as_deref() == Some("deny")
-            || (exact.is_none() && wildcard.as_deref() == Some("deny"))
-        {
-            return Ok(None);
-        }
-        if let Some(rule) = skill.get(name) {
-            rule.set_value(CstInputValue::String("deny".into()));
-        } else {
-            skill.append(name, CstInputValue::String("deny".into()));
-        }
-    } else {
-        if wildcard.as_deref() == Some("deny") {
-            return Err(EditError::PermissionRuleUnoverridable);
-        }
-        if exact.as_deref() != Some("deny") {
-            return Ok(None);
-        }
-        skill.get(name).ok_or(EditError::Unreadable)?.remove();
-        if skill.properties().is_empty() {
-            permission
-                .get("skill")
-                .ok_or(EditError::Unreadable)?
-                .remove();
-        }
-        if permission.properties().is_empty() {
-            object
-                .get("permission")
-                .ok_or(EditError::Unreadable)?
-                .remove();
-        }
+    let next = skill_spans::edit(text, name, enabled)?;
+    if skill_denied(&next, name)? == enabled {
+        return Err(EditError::PermissionRuleUnoverridable);
     }
-    Ok(Some(root.to_string()))
+    Ok(Some(next))
 }
 
 #[path = "skill_permission_entries.rs"]

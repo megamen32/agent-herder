@@ -4,9 +4,9 @@ mod files;
 mod tree;
 
 use crate::{
-    process::storage::hex,
     adapters::ahap_contract::{Extension, ExtensionOutcome, ExtensionReceipt},
     domain::extensions::{ExtensionKind, ExtensionScope},
+    process::storage::hex,
 };
 use edits::{plan, Edit, Pending, Skill};
 use files::{read, sync_folder, unwritable};
@@ -69,6 +69,11 @@ impl Store {
             Some(text) => serde_json::from_str(&text).map_err(|_| "skill_scope_journal_unreadable"),
             None => Ok(Journal::default()),
         }
+    }
+
+    pub fn has_policy(&self, name: &str) -> Result<bool> {
+        let journal = self.read()?;
+        Ok(journal.pending.is_some() || journal.active.contains_key(name))
     }
 
     fn save(&self, journal: &Journal) -> Result<()> {
@@ -208,6 +213,20 @@ impl Store {
             Err(code) => Ok(pending_receipt(project, code)),
         }
     }
+}
+
+pub(super) fn finish_batch(
+    scoped: Vec<Option<Result<ExtensionReceipt>>>,
+    native: Result<Vec<Result<ExtensionReceipt>>>,
+) -> Vec<Result<ExtensionReceipt>> {
+    let (mut native, error) = match native {
+        Ok(receipts) => (receipts.into_iter(), "invalid_switch_receipt"),
+        Err(code) => (Vec::new().into_iter(), code),
+    };
+    scoped
+        .into_iter()
+        .map(|scoped| scoped.unwrap_or_else(|| native.next().unwrap_or(Err(error))))
+        .collect()
 }
 
 fn receipt(

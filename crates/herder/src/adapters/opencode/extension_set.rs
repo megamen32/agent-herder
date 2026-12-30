@@ -12,6 +12,7 @@ use crate::{
     adapters::{
         ahap_contract::{Extension, ExtensionOutcome, ExtensionReceipt},
         ahap_dispatch::local_extensions,
+        skill_scope::finish_batch,
     },
     domain::{
         extension_change::{plan_change, ExtensionAction, ExtensionChange},
@@ -66,7 +67,7 @@ fn config_files(folder: &str) -> [PathBuf; 4] {
         ".opencode/opencode.json",
         ".opencode/opencode.jsonc",
     ]
-        .map(|name| PathBuf::from(folder).join(name))
+    .map(|name| PathBuf::from(folder).join(name))
 }
 
 /// The folder of the scope: the project itself or the user's OpenCode settings.
@@ -306,32 +307,10 @@ fn set_skill(
     Ok(Some(path))
 }
 
-fn set_skill_permission(
-    change: &ExtensionChange,
-    folder: &str,
-    files: &Files,
-) -> Result<Option<PathBuf>, &'static str> {
-    let path = config_files(folder)
-        .into_iter()
-        .find(|path| path.is_file())
-        .unwrap_or_else(|| PathBuf::from(folder).join("opencode.jsonc"));
-    let previous = files
-        .read(&path)
-        .map_err(|_| "config_unreadable")?
-        .unwrap_or_else(|| "{}\n".to_owned());
-    let enabled = change.change == ExtensionAction::Enable;
-    let next = super::extension_edit::edit_skill_permission(&previous, &change.name, enabled)
-        .map_err(refusal)?;
-    let Some(next) = next else { return Ok(None) };
-    files
-        .write(&path, Some(&previous), &next)
-        .map_err(unwritable)?;
-    Ok(Some(path))
-}
-
 fn permission_path(folder: &str) -> PathBuf {
     config_files(folder)
         .into_iter()
+        .rev()
         .find(|path| path.is_file())
         .unwrap_or_else(|| PathBuf::from(folder).join("opencode.jsonc"))
 }
@@ -341,6 +320,13 @@ pub async fn apply(
     peer: &OpenCodeConnection,
     change: &ExtensionChange,
 ) -> Result<ExtensionReceipt, &'static str> {
+    if is_skill_switch(change) {
+        return apply_skill_switch(peer, std::slice::from_ref(change))
+            .await?
+            .into_iter()
+            .next()
+            .ok_or("names_required")?;
+    }
     let started = Instant::now();
     // Whoever calls the adapter, a name never leads out of the skills folder.
     plan_change(
@@ -353,14 +339,6 @@ pub async fn apply(
     };
     if !same_host(peer.endpoint()) {
         return Err("harness_files_not_on_this_host");
-    }
-    if change.kind == ExtensionKind::Skill
-        && (change.change == ExtensionAction::ProjectOnly
-            || (change.project.is_none() && matches!(change.change, ExtensionAction::Enable | ExtensionAction::Disable)))
-    {
-        if let Some(receipt) = super::skill_scope::switch(peer, change).await? {
-            return Ok(receipt);
-        }
     }
     let project = change.project.as_deref();
     let prepare = async {
@@ -402,12 +380,7 @@ pub async fn apply(
         }
         ExtensionKind::Skill => {
             let found = row(change, &rows).and_then(|row| row.source.as_deref());
-            match change.change {
-                ExtensionAction::Enable | ExtensionAction::Disable => {
-                    set_skill_permission(change, &folder, &files)?
-                }
-                _ => set_skill(change, &folder, found, &files)?,
-            }
+            set_skill(change, &folder, found, &files)?
         }
     };
     drop(writer);
@@ -436,6 +409,208 @@ pub async fn apply(
     Ok(receipt(change, changed, last.as_deref(), written))
 }
 
+fn is_skill_switch(change: &ExtensionChange) -> bool {
+    change.kind == ExtensionKind::Skill
+        && matches!(
+            change.change,
+            ExtensionAction::Enable | ExtensionAction::Disable | ExtensionAction::ProjectOnly
+        )
+}
+
+/// Only one batch edit is persisted. Each rejected name leaves the draft unchanged.
+fn plan_skill_switches(
+    text: &str,
+    changes: &[ExtensionChange],
+    before: &[Extension],
+) -> (String, Vec<Result<bool, &'static str>>) {
+    let mut next = text.to_owned();
+    let results = changes
+        .iter()
+        .map(|change| {
+            if !before.iter().any(|row| row.name == change.name) {
+                return Err("not_present");
+            }
+            let enabled = change.change == ExtensionAction::Enable;
+            match super::extension_edit::edit_skill_permission(&next, &change.name, enabled)
+                .map_err(refusal)?
+            {
+                Some(edited) => {
+                    next = edited;
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
+        })
+        .collect();
+    (next, results)
+}
+
+pub async fn apply_many(
+    peer: &OpenCodeConnection,
+    changes: &[ExtensionChange],
+) -> Result<Vec<Result<ExtensionReceipt, &'static str>>, &'static str> {
+    let first = changes.first().ok_or("names_required")?;
+    if is_skill_switch(first) {
+        return apply_skill_switch(peer, changes).await;
+    }
+    let mut results = Vec::new();
+    for change in changes {
+        results.push(apply(peer, change).await);
+    }
+    Ok(results)
+}
+
+/// Native permissions determine whether a skill is available to the model.
+pub async fn apply_skill_switch(
+    peer: &OpenCodeConnection,
+    changes: &[ExtensionChange],
+) -> Result<Vec<Result<ExtensionReceipt, &'static str>>, &'static str> {
+    let first = changes.first().ok_or("names_required")?;
+    if changes.len() > 256 || !is_skill_switch(first) {
+        return Err("invalid_skill_switch");
+    }
+    let caps = ExtensionCaps::declared(&local_extensions("opencode"));
+    for change in changes {
+        plan_change(&caps, change)?;
+        if change.project != first.project
+            || change.kind != first.kind
+            || change.change != first.change
+        {
+            return Err("one_kind_scope_and_action_per_call");
+        }
+    }
+    if !same_host(peer.endpoint()) {
+        return Err("harness_files_not_on_this_host");
+    }
+    let _writer = WRITER.lock().await;
+    if first.project.is_some() && first.change != ExtensionAction::ProjectOnly {
+        return apply_native_skill_switch(peer, changes).await;
+    }
+    let config = extensions::get(peer, "/api/config", None)
+        .await
+        .map_err(|_| "source_unavailable")?;
+    let settings =
+        super::skill_scope::Settings::from_config(&config).ok_or("config_folder_unknown")?;
+    let available = if first.change == ExtensionAction::ProjectOnly {
+        Some(
+            extensions::list(peer, &[ExtensionKind::Skill], None)
+                .await
+                .map_err(|_| "source_unavailable")?,
+        )
+    } else {
+        None
+    };
+    let changes = changes.to_vec();
+    let (native, scoped) = tokio::task::spawn_blocking(move || {
+        let mut native = Vec::new();
+        let scoped = changes
+            .into_iter()
+            .map(|change| {
+                let managed = if let Some(available) = &available {
+                    if available.iter().any(|row| row.name == change.name) {
+                        Ok(true)
+                    } else {
+                        Err("not_present")
+                    }
+                } else {
+                    settings.has_policy(&change.name)
+                };
+                match managed {
+                    Ok(true) => Some(
+                        settings
+                            .switch(&change)
+                            .and_then(|receipt| receipt.ok_or("invalid_switch_receipt")),
+                    ),
+                    Ok(false) => {
+                        native.push(change);
+                        None
+                    }
+                    Err(code) => Some(Err(code)),
+                }
+            })
+            .collect();
+        (native, scoped)
+    })
+    .await
+    .map_err(|_| "config_confirmation_failed")?;
+    let native = if native.is_empty() {
+        Ok(vec![])
+    } else {
+        apply_native_skill_switch(peer, &native).await
+    };
+    Ok(finish_batch(scoped, native))
+}
+
+async fn apply_native_skill_switch(
+    peer: &OpenCodeConnection,
+    changes: &[ExtensionChange],
+) -> Result<Vec<Result<ExtensionReceipt, &'static str>>, &'static str> {
+    let first = changes.first().ok_or("names_required")?;
+    let unread = |error| match error {
+        ExtensionReadError::ProjectNotFound => "project_not_found",
+        ExtensionReadError::Unavailable => "source_unavailable",
+    };
+    let project = first.project.as_deref();
+    let config = extensions::get(peer, "/api/config", project)
+        .await
+        .map_err(unread)?;
+    let before = extensions::list(peer, &[ExtensionKind::Skill], project)
+        .await
+        .map_err(unread)?;
+    let place = extensions::place(&Value::Null, &config, project);
+    let home = place.home.ok_or("config_folder_unknown")?;
+    let folder = scope_folder(&place, first.scope()).ok_or("config_folder_unknown")?;
+    let files = Files::new(home);
+    let path = permission_path(&folder);
+    let previous = files.read(&path).map_err(|_| "config_unreadable")?;
+    let text = previous.as_deref().unwrap_or("{}\n");
+    let (next, results) = plan_skill_switches(text, changes, &before);
+    let confirmed = if next != text {
+        files
+            .write(&path, previous.as_deref(), &next)
+            .map_err(unwritable)?;
+        sleep(NOTICE).await;
+        extensions::get(peer, "/api/config", project).await.ok()
+    } else {
+        Some(config)
+    };
+    Ok(changes
+        .iter()
+        .zip(results)
+        .map(|(change, changed)| {
+            let changed = changed?;
+            let expected = change.change == ExtensionAction::Disable;
+            let disabled = confirmed
+                .as_ref()
+                .map(|config| extensions::skill_disabled_from_config(config, &change.name));
+            let effective = disabled == Some(expected);
+            if !changed && disabled.is_some() && !effective {
+                return Err("permission_rule_unoverridable");
+            }
+            Ok(ExtensionReceipt {
+                changed,
+                scope: change.scope(),
+                outcome: match (effective, expected) {
+                    (true, true) => ExtensionOutcome::Disabled,
+                    (true, false) => ExtensionOutcome::Working,
+                    _ => ExtensionOutcome::NotConfirmed,
+                },
+                status: disabled
+                    .map(|disabled| if disabled { "disabled" } else { "loaded" }.to_owned()),
+                error: (!effective).then(|| {
+                    if disabled.is_some() {
+                        "permission_rule_unoverridable"
+                    } else {
+                        "config_confirmation_failed"
+                    }
+                    .to_owned()
+                }),
+                source: None,
+                login: None,
+            })
+        })
+        .collect())
+}
 
 #[cfg(test)]
 #[path = "extension_set_tests.rs"]

@@ -4,8 +4,9 @@
 //! `extension_set`. Decisions are pure functions over text (`codex_toml`, `zcode_json`,
 //! `plan`); `apply` is the one place that reads and writes the disk.
 pub mod apply;
-pub mod codex_toml;
 mod codex_scope;
+pub mod codex_skills;
+pub mod codex_toml;
 pub mod plan;
 pub mod zcode_json;
 
@@ -57,8 +58,8 @@ pub fn capabilities(harness: Harness) -> Value {
         Harness::Codex | Harness::Zcode => json!(["stdio", "http"]),
     };
     let skill_actions = match harness {
-        Harness::Codex => json!(["list","add","remove","enable","disable","project_only"]),
-        Harness::Zcode => json!(["list","add","remove","enable","disable"]),
+        Harness::Codex => json!(["list", "add", "remove", "enable", "disable", "project_only"]),
+        Harness::Zcode => json!(["list", "add", "remove"]),
     };
     json!({"extensions":{
         "mcp":{"scopes":["global","project"],"transports":transports,

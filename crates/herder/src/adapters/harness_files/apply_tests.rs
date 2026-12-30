@@ -178,9 +178,16 @@ fn codex_skill_batch_switch_lists_disabled_and_restores_skill_entries() {
         content: None,
         force: false,
     });
+    for name in ["one", "two"] {
+        let folder = t.home.join(".agents/skills").join(name);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("SKILL.md"), format!("---\nname: {name}\ndescription: Trial skill\n---\n")).unwrap();
+    }
     let receipts = apply_many(&files, &changes).unwrap();
     assert!(receipts.iter().all(|receipt| receipt.changed));
-    assert!(list(&files, &[ExtensionKind::Skill], None).unwrap().iter().all(|row| row.status == "disabled"));
+    let listed = list(&files, &[ExtensionKind::Skill], None).unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().all(|row| row.status == "disabled"));
     assert!(apply_many(&files, &changes).unwrap().iter().all(|receipt| !receipt.changed));
     let enabled = changes.map(|mut change| { change.change = ExtensionAction::Enable; change });
     apply_many(&files, &enabled).unwrap();

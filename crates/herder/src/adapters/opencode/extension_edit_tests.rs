@@ -210,3 +210,25 @@ fn v2_permission_rules_use_last_matching_rule() {
         .unwrap();
     assert_eq!(restored, original);
 }
+
+
+#[test]
+fn object_rules_are_ordered_and_do_not_replace_explicit_allows() {
+    let broad = r#"{"permission":{"skill":{"plug:*":"allow"}}}"#;
+    let disabled = edit_skill_permission(broad, "plug:one", false).unwrap().unwrap();
+    assert!(skill_denied(&disabled, "plug:one").unwrap());
+    assert!(!skill_denied(&disabled, "plug:two").unwrap());
+    assert_eq!(edit_skill_permission(&disabled, "plug:one", true).unwrap().as_deref(), Some(broad));
+    let explicit = r#"{"permission":{"skill":{"plug:one":"allow"}}}"#;
+    assert_eq!(edit_skill_permission(explicit, "plug:one", false), Err(EditError::PermissionRuleUnoverridable));
+    assert!(skill_denied(r#"{"permission":{"skill":{"plug:one":"allow","plug:?ne":"deny"}}}"#, "plug:one").unwrap());
+}
+
+
+#[test]
+fn an_existing_empty_permission_object_keeps_its_comments() {
+    let original = r#"{"permission":{/* keep, even the comma in this comment */}}"#;
+    let disabled = edit_skill_permission(original, "one", false).unwrap().unwrap();
+    assert!(disabled.contains("keep, even the comma"));
+    assert_eq!(edit_skill_permission(&disabled, "one", true).unwrap().as_deref(), Some(original));
+}

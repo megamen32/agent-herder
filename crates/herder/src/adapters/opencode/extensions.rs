@@ -259,22 +259,19 @@ fn skill_effect(value: &Value, name: &str) -> Option<bool> {
             .and_then(|permission| permission.get("skill"))
         {
             if let Some(rules) = skill.as_object() {
-                decision = rules
-                    .get(name)
-                    .or_else(|| rules.get("*"))
-                    .and_then(Value::as_str)
-                    .and_then(|effect| {
-                        matches!(effect, "allow" | "deny").then_some(effect == "deny")
-                    });
+                decision = rules.iter().filter(|(pattern, _)| {
+                    super::extension_edit::skill_matches(pattern, name)
+                }).filter_map(|(_, effect)| match effect.as_str() {
+                    Some("allow" | "ask") => Some(false),
+                    Some("deny") => Some(true),
+                    _ => None,
+                }).last();
             }
         }
         if let Some(rules) = object.get("permissions").and_then(Value::as_array) {
             for rule in rules {
-                if rule["action"] == "skill"
-                    && (rule["resource"] == name || rule["resource"] == "*")
-                    && matches!(rule["effect"].as_str(), Some("allow" | "deny"))
-                {
-                    decision = rule["effect"].as_str().map(|effect| effect == "deny");
+                if let Some(next) = super::extension_edit::array_rule(rule, name) {
+                    decision = Some(next);
                 }
             }
         }

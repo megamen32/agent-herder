@@ -114,10 +114,6 @@ pub fn routes(home: PathBuf, host: String, server: Primary) -> Router {
     Router::new()
         .route("/api/harness-runtime", get(runtime::get).put(runtime::set))
         .route("/api/adapters", get(adapters))
-        .route(
-            "/api/extensions",
-            get(super::extensions::list).post(super::extensions::switch),
-        )
         .route("/api/sessions/{harness}/projects", get(projects))
         .route(
             "/api/sessions/{harness}/{id}/move-to-project",

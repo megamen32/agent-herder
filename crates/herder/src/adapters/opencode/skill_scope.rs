@@ -19,7 +19,7 @@ use std::{
 
 type Result<T> = std::result::Result<T, &'static str>;
 
-struct Settings {
+pub(super) struct Settings {
     home: PathBuf,
     folder: PathBuf,
 }
@@ -31,7 +31,7 @@ fn directory(config: &Value, path: &Path) -> bool {
 }
 
 impl Settings {
-    fn from_config(config: &Value) -> Option<Self> {
+    pub(super) fn from_config(config: &Value) -> Option<Self> {
         if let Some(home) = extensions::place(&Value::Null, config, None).home {
             let home = PathBuf::from(home);
             return Some(Self {
@@ -58,7 +58,11 @@ impl Settings {
         Store::for_scope(&self.home, &self.folder, global)
     }
 
-    fn switch(&self, change: &ExtensionChange) -> Result<Option<ExtensionReceipt>> {
+    pub(super) fn has_policy(&self, name: &str) -> Result<bool> {
+        self.store(&self.global()).has_policy(name)
+    }
+
+    pub(super) fn switch(&self, change: &ExtensionChange) -> Result<Option<ExtensionReceipt>> {
         let project = change
             .project
             .as_deref()
@@ -82,8 +86,7 @@ impl Settings {
                         let config = config_file(project, true);
                         if rules.contains_key(&config)
                             || (config.is_file()
-                                && fs::canonicalize(&config).ok()
-                                    == fs::canonicalize(&global).ok())
+                                && fs::canonicalize(&config).ok() == fs::canonicalize(&global).ok())
                         {
                             return Err("project_config_overlaps_global_config");
                         }
@@ -171,20 +174,6 @@ fn config_file(folder: &Path, project: bool) -> PathBuf {
         .map(|name| folder.join(name))
         .find(|path| path.is_file())
         .unwrap_or_else(|| folder.join("opencode.jsonc"))
-}
-
-pub(super) async fn switch(
-    peer: &OpenCodeConnection,
-    change: &ExtensionChange,
-) -> Result<Option<ExtensionReceipt>> {
-    let config = extensions::get(peer, "/api/config", None)
-        .await
-        .map_err(|_| "source_unavailable")?;
-    let settings = Settings::from_config(&config).ok_or("config_folder_unknown")?;
-    let change = change.clone();
-    tokio::task::spawn_blocking(move || settings.switch(&change))
-        .await
-        .map_err(|_| "skill_scope_files_not_writable")?
 }
 
 pub(super) async fn annotate(config: &Value, mut rows: Vec<Extension>) -> Vec<Extension> {
