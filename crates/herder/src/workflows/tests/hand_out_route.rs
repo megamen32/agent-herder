@@ -396,7 +396,13 @@ async fn a_proven_first_letter_refusal_reopens_twice_then_returns_to_the_author(
         (3, GoalState::Blocked, Some("lead")),
     ] {
         let run = application
-            .start_run("hand-out".into(), source.into(), json!({}))
+            .start_run_with_request_key(
+                "hand-out".into(),
+                source.into(),
+                json!({}),
+                None,
+                Some(format!("refusal-{attempt}")),
+            )
             .unwrap();
         let done = terminal_with_ticks(&application, &run.id).await;
         assert_eq!(port.refused.load(Ordering::SeqCst), attempt as usize);

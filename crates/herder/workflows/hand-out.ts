@@ -484,9 +484,10 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       }
       if (!answer) answer = { outcome: "not_done", result: prompt.slice(start.prompt.length).trim() };
     } catch (error) {
-      // Herder proved that nothing was sent (the node stayed busy): the item is open for the next run.
-      const busy = (error as any)?.unsent === true && (error as any)?.busy === true;
-      answer = quotaAnswer(error, refused ? start.away ?? [] : route, answer) ?? { outcome: busy ? "unsent" : "lost", result: failure(error) };
+      // The guest carries the delivery refusal in the message, but only unsent proves safety.
+      const details = error as { unsent?: boolean; busy?: boolean; message?: string };
+      const unsent = details?.unsent === true && (details.busy === true || details.message?.startsWith("deliver failed: "));
+      answer = quotaAnswer(error, refused ? start.away ?? [] : route, answer) ?? { outcome: unsent ? "unsent" : "lost", result: failure(error) };
     }
     if (answer.outcome === "waits") {
       await call("goal_set", { ...item, state: "open", assignee: "", due: isoTime(await now() + waitsMs), note: `Waits, nothing to do until then: ${answer.result}` });

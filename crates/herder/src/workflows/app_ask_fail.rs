@@ -117,8 +117,11 @@ impl WorkflowApplication {
                     && dispatch["attempts"] == 1
                     && dispatch["create_check_at"].is_null()
                     && !super::ask_accepted::reconcile::armed(dispatch)
-                    // A session this ask made stays empty while its first letter waits for a busy node.
-                    && (busy.is_some() || dispatch["session_ref"].is_null() || call.args["session"] == dispatch["session_ref"]);
+                    // A proven refusal leaves even a newly created child without a first letter.
+                    && (busy.is_some()
+                        || dispatch["refusal"]["effect"] == "none"
+                        || dispatch["session_ref"].is_null()
+                        || call.args["session"] == dispatch["session_ref"]);
                 if has_status(error, "429")
                     && let Ok(key) = serde_json::from_value::<SlotKey>(dispatch["slot"].clone())
                 {
