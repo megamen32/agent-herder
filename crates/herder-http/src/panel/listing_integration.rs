@@ -73,12 +73,12 @@ async fn both_handlers_keep_the_healthy_owner_while_primary_is_held() {
         host: "node".into(),
     };
     gate.add_permits(1);
-    let Json(warm) = chats::list(State(panel.clone()), Query(vec![]))
+    let Json(warm) = chats::list(State(panel.clone()), Query(vec![]), None)
         .await
         .unwrap();
     assert_eq!(warm["sessions"].as_array().unwrap().len(), 2);
     let (a, b) = tokio::join!(
-        chats::list(State(panel.clone()), Query(vec![])),
+        chats::list(State(panel.clone()), Query(vec![]), None),
         list(
             State(panel),
             Query(serde_json::from_value(json!({"harness":"opencode"})).unwrap())
@@ -153,11 +153,11 @@ async fn a_source_that_stalls_after_a_good_read_keeps_its_rows_for_every_harness
         harness: "codex".into(),
         host: "node".into(),
     };
-    let Json(warm) = chats::list(State(panel.clone()), Query(vec![]))
+    let Json(warm) = chats::list(State(panel.clone()), Query(vec![]), None)
         .await
         .unwrap();
     assert_eq!(warm["sessions"].as_array().unwrap().len(), 3, "{warm}");
-    let Json(page) = chats::list(State(panel), Query(vec![])).await.unwrap();
+    let Json(page) = chats::list(State(panel), Query(vec![]), None).await.unwrap();
     codex_gate.close();
     opencode_gate.close();
     strict_gate.close();
@@ -211,11 +211,11 @@ async fn a_partial_page_is_kept_when_the_next_read_stalls() {
         harness: "opencode".into(),
         host: "node".into(),
     };
-    let Json(warm) = chats::list(State(panel.clone()), Query(vec![]))
+    let Json(warm) = chats::list(State(panel.clone()), Query(vec![]), None)
         .await
         .unwrap();
     assert_eq!(warm["sessions"].as_array().unwrap().len(), 1, "{warm}");
-    let Json(page) = chats::list(State(panel), Query(vec![])).await.unwrap();
+    let Json(page) = chats::list(State(panel), Query(vec![]), None).await.unwrap();
     gate.close();
     assert_eq!(page["sessions"].as_array().unwrap().len(), 1, "{page}");
     let entry = &page["degraded"][0];

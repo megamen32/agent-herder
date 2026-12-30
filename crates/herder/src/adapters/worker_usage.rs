@@ -1,5 +1,5 @@
 //! Read-only local usage inputs for the worker model settings.
-mod codex;
+pub(crate) mod codex;
 pub mod jobs;
 mod routes;
 use super::quota_providers::model_plan;

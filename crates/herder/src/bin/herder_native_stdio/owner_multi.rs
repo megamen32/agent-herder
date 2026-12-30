@@ -69,7 +69,7 @@ impl MultiOwner {
         match route_decide::branch(request.name.as_ref(), &args, &views) {
             Branch::Call(index) => self.bindings[index].server.call_tool(request, ctx).await,
             Branch::Denied(code) => Ok(denied(code)),
-            Branch::ModelQuotas => self.model_quotas().await,
+            Branch::ModelQuotas => self.model_quotas(args).await,
             Branch::Watch => Ok(super::owner_watch::call(&self.bindings, request, ctx).await),
             Branch::AwaitWorkflow(run_id) => self.await_workflow(run_id, request, args, ctx).await,
             Branch::AwaitSession(session) | Branch::Register(session) => {

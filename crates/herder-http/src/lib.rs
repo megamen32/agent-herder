@@ -11,6 +11,8 @@ pub mod mailbox;
 pub mod telegram_mirror;
 #[cfg(unix)]
 pub mod mailbox_first;
+#[cfg(unix)]
+pub mod next_steps;
 pub mod mailbox_limit;
 #[cfg(unix)]
 pub mod mailbox_said;

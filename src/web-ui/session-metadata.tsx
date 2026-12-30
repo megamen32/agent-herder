@@ -159,11 +159,28 @@ function SessionMetadataEditor({sessionId,harness,hostId,verified,renameVerified
     </label>)}
     <div className="inspector-actions"><button type="button" className="quiet-button" disabled={saving||!verified||!hostId||!dirty.current.size} onClick={()=>void save()}>{saving?"Сохраняю…":"Сохранить"}</button></div>
     {message && <SessionLabelNotice message={message} failed={failed}/>}
+    <StartedByChoice target={{sessionId,harness,hostId}} verified={verified} stored={(saved as {startedBy?:string}|null)?.startedBy}/>
     <NativeLabelRename key={JSON.stringify([hostId,harness,sessionId,renameVerified])} target={{hostId,harness,sessionId}} verified={renameVerified===true} label={saved}/>
   </div>;
 }
 
 type RenameTarget=Omit<SessionMetadataProps,"verified"|"renameVerified">;
+/** The owner's choice «моя / не моя» on a session; it wins over herder's guess of who started it. */
+function StartedByChoice({target,verified,stored}:{target:RenameTarget;verified:boolean;stored?:string}){
+  const [choice,setChoice]=React.useState(stored??"");
+  const [busy,setBusy]=React.useState(false);
+  React.useEffect(()=>setChoice(stored??""),[stored]);
+  const set=async(value:string)=>{
+    if(busy||!verified)return;
+    setBusy(true);
+    try{
+      const response=await fetch("/api/sessions/label",{method:"POST",headers:{"content-type":"application/json",accept:"application/json"},body:JSON.stringify({...target,startedBy:value})});
+      if(response.ok)setChoice(value);
+    }finally{setBusy(false)}
+  };
+  const button=(value:string,text:string)=><button type="button" className="quiet-button" aria-pressed={choice===value} disabled={busy||!verified} onClick={()=>void set(choice===value?"":value)}>{text}</button>;
+  return <div className="inspector-actions" aria-label="Чья сессия">{button("owner","Моя")}{button("agent","Не моя")}</div>;
+}
 export function nativeLabelTitle(label:SessionMetadataLabel):string{
   return LABEL_FIELDS.map(field=>label[field]?.trim()).filter(Boolean).join(" · ");
 }

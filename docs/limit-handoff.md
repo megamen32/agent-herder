@@ -47,6 +47,12 @@ After a proven refusal, `pending` retries the same reset after 1, 2, 5, then
 closes an unstarted handover without a report. A refused continuation restores
 `answered`, its report and round count, with the same backoff.
 
+A reset handed back early (the limit read clear before it) can be used up again.
+A rejection newer than that clearance starts a new takeover in the same row:
+`take` counts it and `endedAt` holds the clearance. It asks a new deputy with a
+fresh brief, and has its own delivery key and seat. An older rejection starts
+nothing. `unknown` and `returning` rows stay frozen.
+
 While the deputy works it holds the role `deputy` of the project topic, taken by
 the first tick that knows its session and given back with the report. Herder
 gives it the letters that reach a member of that topic whose limit is used up

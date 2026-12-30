@@ -1,4 +1,5 @@
 import React from "react";
+import { LimitBar, type LimitMark } from "../quota-panel.js";
 
 const endpoint = "/api/settings/worker-models";
 const titles = { S: "Рутина", M: "Понятная работа", L: "Сложная работа" };
@@ -9,18 +10,19 @@ type Lists = Partial<Record<Size, Levels>>;
 function pack(groups: string[][]): Levels {
   return groups.filter(group => group.length).map(group => group.length === 1 ? group[0] : group);
 }
-type Project = { account?: string; sizes: Lists; folder?: string; handOut?: boolean; parallel?: number; without?: string[] };
+type Project = { sizes: Lists; folder?: string; handOut?: boolean; planner?: boolean; parallel?: number; without?: string[]; onlyAccounts?: string[]; exceptAccounts?: string[]; parts?: string[] };
 // A place names an instance or members of the mail (Dots that take work by letter), never both.
 type Place = { instance?: string; model?: string; members?: string[] };
 type Models = {
   accounts?: Record<string, Record<string, string>>;
+  accountPlaces?: Record<string, string[]>;
   accountParallel?: Record<string, number>;
-  sizes: Lists; off?: string[]; parallel?: number; archiveAfterMinutes?: number;
+  sizes: Lists; off?: string[]; parallel?: number; archiveAfterMinutes?: number; planner?: boolean;
   accountPlans?: Record<string, string>; planSizes?: Record<string, Record<string, number>>;
   projects: Record<string, Project>; places: Record<string, Place>;
   notes?: Record<string, string>;
 };
-type Account = { name?: string; reported: boolean; options: string[]; weekLeft?: number };
+type Account = { name?: string; reported: boolean; options: string[]; weekLeft?: number; weekReset?: number; weekMark?: LimitMark };
 type Limit = { remainingPercent: number; window: string; resetAt?: number; itemPercent?: number; estimated?: boolean; weekEstimated?: boolean; accounts?: Record<string, Account> };
 type Strength = { rank: number; of: number; effort?: string | null; ours?: string | null };
 type KnownProjects = Record<string, { folder?: string | null; openSized: number }>;
@@ -121,8 +123,7 @@ export function Cards({ models, limits, strength = {}, change, project }: Props 
       <strong><small>{size}</small> {titles[size]}</strong>
       {own && (override ? <button type="button" onClick={() => update()}>Вернуть общий список</button> : <small>как у всех</small>)}
       <ol>{list.map((name, index) => {
-        const provider = models.places[name]?.model?.split('/')[0] ?? '';
-        const limit = own?.account && models.accounts?.[own.account]?.[provider] ? limits[`${own.account}/${name}`] : limits[name];
+        const limit = projectLimit(models, own, limits, name);
         return <li key={name}
         data-joined={positions[index] === positions[index - 1] || undefined}
         data-next={positions[index] === positions[index + 1] || undefined} className={off.includes(name) ? "worker-off" : undefined}>
@@ -170,6 +171,7 @@ export function Cards({ models, limits, strength = {}, change, project }: Props 
         </details>
       </li>;
       })}</ol>
+      {groups.some(group => group.length > 1) && <small>Из равных берётся та, чья подписка сильнее отстаёт по времени</small>}
       <select aria-label={`Добавить модель: ${titles[size]}`} value="" disabled={!choices.length}
         onChange={event => update([...levels, event.target.value])}>
         <option value="" disabled>Добавить модель</option>
@@ -207,6 +209,70 @@ export function accountRows(limits: Record<string, Limit>, limited: string[]): {
     .sort((a, b) => a.title.localeCompare(b.title));
 }
 
+/** `gpt/pro100` as the owner says it. */
+export const accountTitle = (account: string) => {
+  const [service, ...name] = account.split("/");
+  const known: Record<string, string> = { gpt: "GPT", claude: "Claude", glm: "GLM" };
+  return [known[service] ?? service, ...name].join(" ");
+};
+
+const service = (account: string) => account.split("/")[0];
+const permits = (project: Project | undefined, account: string) => {
+  const only = (project?.onlyAccounts ?? []).filter(name => service(name) === service(account));
+  return !project?.exceptAccounts?.includes(account) && (!only.length || only.includes(account));
+};
+
+/** The limit of the account a project takes for this model: the usual one, else the first it permits. */
+export function projectLimit(models: Models, project: Project | undefined, limits: Record<string, Limit>, name: string): Limit | undefined {
+  const { model = "", instance = "" } = models.places[name] ?? {};
+  const start = `${instance}/${model.split("/")[0]}`;
+  const usual = Object.entries(models.accountPlaces ?? {}).find(([, places]) => places.includes(start))?.[0];
+  if (!usual || permits(project, usual)) return limits[name];
+  const other = Object.keys(models.accounts ?? {}).find(alias => limits[`${alias}/${name}`] && permits(project, `${service(usual)}/${alias}`));
+  return other ? limits[`${other}/${name}`] : limits[name];
+}
+
+/** The rule of one service as a value of the select, and back. */
+const ruleOf = (project: Project, name: string) => {
+  const own = (list?: string[]) => (list ?? []).filter(account => service(account) === name);
+  const only = own(project.onlyAccounts), except = own(project.exceptAccounts);
+  return only.length ? `only:${only.join(",")}` : except.length ? `except:${except.join(",")}` : "";
+};
+export function withRule(project: Project, name: string, rule: string): Partial<Project> {
+  const others = (list?: string[]) => (list ?? []).filter(account => service(account) !== name);
+  const [kind, accounts = ""] = rule.split(":");
+  const filled = (list: string[]) => list.length ? list : undefined;
+  const chosen = (wanted: string) => kind === wanted ? accounts.split(",") : [];
+  return { onlyAccounts: filled([...others(project.onlyAccounts), ...chosen("only")]),
+    exceptAccounts: filled([...others(project.exceptAccounts), ...chosen("except")]) };
+}
+const ruleText = (rule: string) => {
+  const [kind, accounts = ""] = rule.split(":");
+  const names = accounts.split(",").map(account => account.split("/").slice(1).join("/")).join(", ");
+  return kind === "only" ? `только ${names}` : kind === "except" ? `любой, кроме ${names}` : "любой, пастух выбирает по лимиту";
+};
+
+function accountRules({ name, project, accounts, update }: { name: string; project: Project; accounts: string[]; update: (patch: Partial<Project>) => void }) {
+  const known = [...new Set([...accounts, ...project.onlyAccounts ?? [], ...project.exceptAccounts ?? []])];
+  const services = [...new Set(known.map(service))].filter(name => known.filter(account => service(account) === name).length > 1);
+  if (!known.length) return null;
+  return <div className="worker-line">
+    {services.map(kind => {
+      const own = known.filter(account => service(account) === kind), rule = ruleOf(project, kind);
+      const rules = [...new Set(["", ...own.map(account => `only:${account}`), ...own.map(account => `except:${account}`), rule])];
+      const title = `Аккаунт ${accountTitle(kind)}`;
+      return <label key={kind}>{title}<select aria-label={`${title}: ${name}`} value={rule}
+        onChange={event => update(withRule(project, kind, event.target.value))}>
+        {rules.map(rule => <option key={rule} value={rule}>{ruleText(rule)}</option>)}
+      </select></label>;
+    })}
+    <label>Входит в проект<input aria-label={`Входит в проект: ${name}`} placeholder="Папки и репозитории через запятую"
+      defaultValue={project.parts?.join(", ") ?? ""}
+      onChange={event => update({ parts: event.target.value.split(",").map(item => item.trim()).filter(Boolean) })} /></label>
+    {services.some(kind => ruleOf(project, kind)) && <small>Действует во всех программах: с другим аккаунтом чат не создастся и сообщение не уйдёт.</small>}
+  </div>;
+}
+
 export function Editor(props: Props) {
   const { models, change, knownProjects = {} } = props;
   const { projects, places } = models;
@@ -221,7 +287,9 @@ export function Editor(props: Props) {
         return <div key={id} className="worker-line">
           <strong>{title}</strong>
           {plan && <span>Тариф: {plan}</span>}
-          <span>{account?.weekLeft != null ? `Осталось ${Math.round(account.weekLeft)} % на неделю` : "Остаток неизвестен"}</span>
+          {account?.weekLeft != null
+            ? <LimitBar window={{ ...(account.weekMark ?? { usedPercent: 100 - account.weekLeft }), name: "Неделя", resetAt: account.weekReset }} />
+            : <span>Остаток неизвестен</span>}
           <label>Одновременно дел <input type="number" min="1" step="1" placeholder="Без ограничения"
             aria-label={`Одновременно дел: ${title}`} defaultValue={models.accountParallel?.[id] ?? ""}
             onChange={event => {
@@ -242,6 +310,8 @@ export function Editor(props: Props) {
       <option value={0}>никогда</option><option value={60}>через 1 час</option>
       <option value={360}>через 6 часов</option><option value={1440}>через сутки</option>
     </select></label>
+    <label><input type="checkbox" role="switch" checked={models.planner !== false}
+      onChange={event => change({ ...models, planner: event.target.checked })} /> Пастух сам ведёт план</label>
     <h3>Проекты</h3>
     {Object.keys(all).map(name => {
       const project: Project = projects[name] ?? { sizes: {} };
@@ -253,19 +323,11 @@ export function Editor(props: Props) {
           <small>Открытых дел с размером: {found?.openSized ?? 0}</small>
           <label><input type="checkbox" role="switch" aria-label={`Раздавать дела: ${name}`}
             checked={project.handOut !== false} onChange={event => update({ handOut: event.target.checked })} /> Раздавать дела</label>
+          <label><input type="checkbox" role="switch" aria-label={`Пастух сам ведёт план: ${name}`}
+            checked={project.planner ?? models.planner ?? true} onChange={event => update({ planner: event.target.checked === (models.planner ?? true) ? undefined : event.target.checked })} /> Пастух сам ведёт план</label>
           {!ready && <small>Пока папка не указана, дела не раздаются.</small>}
         </div>
-        <label style={{ display: "grid", minWidth: 0 }}>Аккаунт GPT
-          <select style={{ width: "100%", minWidth: 0 }} aria-label={`Аккаунт GPT: ${name}`} value={project.account ?? ""}
-            onChange={event => update({ account: event.target.value || undefined })}>
-            <option value="">как обычно</option>
-            {Object.keys(models.accounts ?? {}).map(alias => {
-              const limit = props.limits[`${alias}/`];
-              const plan = models.accountPlans?.[alias] || Object.values(limit?.accounts ?? {})[0]?.name;
-              return <option key={alias} value={alias}>{alias} · {plan ?? "тариф неизвестен"} · {limitText(limit)}</option>;
-            })}
-          </select>
-        </label>
+        {accountRules({ name, project, accounts: Object.keys(models.accountPlaces ?? {}), update })}
         <details><summary>Свои модели</summary>
           <div className="worker-line">
             <label>Папка<input aria-label={`Папка: ${name}`} value={project.folder ?? ""} placeholder={found?.folder ?? ""}
@@ -397,7 +459,7 @@ export function WorkerModelsSection() {
     <p className="hint">Сначала пастух пробует верхнюю модель. Перетащите её за ручку или нажмите ↑ и ↓. Изменения сохраняются автоматически.</p>
     <details><summary>Как выбирается модель</summary>
     <p><a href="https://huggingface.co/datasets/lmarena-ai/leaderboard-dataset" target="_blank" rel="noreferrer">Место в рейтинге Arena для агентов</a>, меньше значит сильнее.</p>
-    <p>Из равных моделей пастух выбирает ту, у которой больше запаса. Расход указан примерно: работа вне OpenCode завышает оценку. Переключатель включает или выключает модель во всех списках.</p>
+    <p>Расход указан примерно: работа вне OpenCode завышает оценку. Переключатель включает или выключает модель во всех списках.</p>
     </details>
     {problem && (state === "idle" || state === "saved") && <p role="alert">{problem}</p>}
     {models && <>

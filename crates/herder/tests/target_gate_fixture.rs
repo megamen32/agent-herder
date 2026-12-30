@@ -3,6 +3,8 @@
 //! store, native adapter, or proof that every stop/submit writer uses the gate.
 #[path = "support/fixture_root.rs"]
 mod fixture_root;
+#[path = "../src/application/lock_blip.rs"]
+mod lock_blip;
 #[path = "../src/application/target_gate.rs"]
 mod target_gate;
 use rusqlite::Connection;
