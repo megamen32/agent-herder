@@ -37,8 +37,12 @@ enum Plan {
 /// `mine`: the calling session is known, so a listing without a scope is about
 /// its own children, as on this machine.
 fn plan(name: &str, args: &Map<String, Value>, mine: bool, local: &[Owner], others: &[Neighbour]) -> Plan {
-    let tool = routed_tool(name);
-    let action = routed_action(name, &Value::Object(args.clone()));
+    // A neighbour's switch that stands for a joined tool (`discover_instances
+    // kind: "nodes"`) is planned like that tool; it is still sent by its own name.
+    let (route, route_args) = herder::mcp::catalog::joined(name, &Value::Object(args.clone()))
+        .unwrap_or((name, Value::Object(args.clone())));
+    let tool = routed_tool(route);
+    let action = routed_action(route, &route_args);
     let text = |field: &str| args.get(field).and_then(Value::as_str);
     let flat = || FLAT.iter().find(|row| row.name == name || (row.tool == tool && row.action == action.as_deref()));
     let owner = if !matches!(tool, "create" | "deliver" | "discover" | "session" | "sessions" | "stop") {

@@ -323,6 +323,7 @@ async fn native_exec_policy_keeps_cross_instance_access_denied_for_the_same_prin
             catalog::Request::JobList(catalog::JobList {
                 instance_ref: None,
                 limit: None,
+                full: None,
             }),
         )
         .await

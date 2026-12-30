@@ -95,6 +95,8 @@ use super::*;
 mod flat_catalog_tests;
 #[path = "tests/hidden_tools_tests.rs"]
 mod hidden_tools_tests;
+#[path = "tests/guide_tools_tests.rs"]
+mod guide_tools_tests;
 #[path = "tests/typed_input_tests.rs"]
 mod typed_input_tests;
 
