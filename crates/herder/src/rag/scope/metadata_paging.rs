@@ -34,6 +34,7 @@ pub(super) struct MetadataPager<'a> {
     principal: &'a str,
     instance: &'a InstanceRef,
     generation: &'a str,
+    harness: &'a str,
     denied: &'a [PathBuf],
     proofs: ListingProofs<'a>,
 }
@@ -84,6 +85,7 @@ impl<'a> MetadataPager<'a> {
             principal,
             instance,
             generation,
+            harness,
             denied,
             proofs,
         })

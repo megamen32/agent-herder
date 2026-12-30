@@ -4,7 +4,7 @@
 //! word-index body, revision admission, effect or production activation.
 use super::super::{
     authority::{workspace_allowed, workspace_project},
-    valid_id,
+    valid_id, Record,
 };
 use super::{MetadataPager, UNAVAILABLE};
 use crate::domain::address::{InstanceRef, SessionAddress, SessionRef};
@@ -35,7 +35,74 @@ pub(in super::super) struct ExactRegistrationMetadata {
     pub(in super::super) project: PathBuf,
 }
 
+/// Candidate metadata bound to the exact pager scope. No owner profile,
+/// revision witness, source permit, or read capability is carried here.
+#[derive(Debug, PartialEq, Eq)]
+pub(in super::super) struct PendingRegistrationCandidate {
+    principal: String,
+    generation: String,
+    harness: String,
+    metadata: ExactRegistrationMetadata,
+}
+
+/// This comparison alone can never authorize or complete a candidate.
+#[derive(Debug, PartialEq, Eq)]
+pub(in super::super) enum CandidateIdentity {
+    MetadataMatchesOnly,
+    Changed,
+}
+
+impl PendingRegistrationCandidate {
+    /// Compare only the metadata identity with the result of the ordinary
+    /// fresh resolver. Its existing protected owner-profile, current store,
+    /// canonical binding, revision and path checks are still indispensable.
+    /// No resolver success or permit is manufactured here.
+    pub(in super::super) fn compare_fresh_identity(
+        &self,
+        current: &Record,
+        generation: &str,
+    ) -> CandidateIdentity {
+        if self.principal == current.principal
+            && self.generation == generation
+            && self.harness == current.harness
+            && self.metadata.address.native_session_id == current.source
+            && self.metadata.address == current.address
+            && self.metadata.session == current.session_ref
+            && self.metadata.project == current.project
+        {
+            CandidateIdentity::MetadataMatchesOnly
+        } else {
+            CandidateIdentity::Changed
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(in super::super) enum CandidatePreparation {
+    PendingFreshResolution(PendingRegistrationCandidate),
+    Denied,
+    Unavailable(&'static str),
+}
+
 impl MetadataPager<'_> {
+    /// Prepare one exact-key candidate without scanning the bounded newest
+    /// page. Even a verified beyond-page binding remains pending; the current
+    /// resolver can still deny it. Never call this in place of resolve_with.
+    pub(in super::super) fn prepare_candidate(&self, native: &str) -> CandidatePreparation {
+        match self.exact_metadata(native) {
+            Ok(Some(metadata)) => {
+                CandidatePreparation::PendingFreshResolution(PendingRegistrationCandidate {
+                    principal: self.principal.to_owned(),
+                    generation: self.generation.to_owned(),
+                    harness: self.harness.to_owned(),
+                    metadata,
+                })
+            }
+            Ok(None) | Err(DENIED) => CandidatePreparation::Denied,
+            Err(reason) => CandidatePreparation::Unavailable(reason),
+        }
+    }
+
     /// Resolve only the requested literal native binding key under this same
     /// pager's owner/instance/generation/harness and workspace exclusions.
     /// No alias parsing, registration adoption or fallback to another owner.

@@ -242,3 +242,154 @@ fn malformed_duplicate_exact_key_fails_closed() {
         Err(MISMATCH)
     ));
 }
+
+#[test]
+fn pending_candidate_identity_never_substitutes_for_the_fresh_resolver() {
+    use super::super::super::authority::{registered_candidates, workspace_project};
+    let db = fixture();
+    let tx = db.unchecked_transaction().unwrap();
+    let instance = instance();
+    let pager = MetadataPager::new(
+        &tx,
+        "synthetic-owner",
+        &instance,
+        "synthetic-generation",
+        "codex",
+        &[],
+    )
+    .unwrap();
+    // Existing direct resolver starts with exactly this bounded query; the
+    // old key does not appear. This fixture has no protected profile, schema
+    // for the word index or revision. Never call a real resolver or create a permit.
+    let (bounded, truncated) = registered_candidates(
+        &tx,
+        "synthetic-owner",
+        &instance,
+        "synthetic-generation",
+        REGISTRY_LIMIT,
+    )
+    .unwrap();
+    assert!(truncated);
+    assert!(!bounded.iter().any(|(_, native)| native == "native-old"));
+    let (visible, _) = registered_visible(
+        &tx,
+        "synthetic-owner",
+        &instance,
+        "synthetic-generation",
+        "codex",
+        REGISTRY_LIMIT,
+    )
+    .unwrap();
+    let (session, address) = &visible[0];
+    let CandidatePreparation::PendingFreshResolution(candidate) =
+        pager.prepare_candidate("native-recent-2048")
+    else {
+        panic!("pending metadata expected");
+    };
+    // Only a fictional identity value matching the direct resolver candidate
+    // field shape. It provides no revision or verified profile.
+    let identity = Record {
+        harness: "codex".into(),
+        source: address.native_session_id.clone(),
+        project: workspace_project(&tx, session).unwrap(),
+        owner_profile: PathBuf::from("/fictional/not-a-profile"),
+        principal: "synthetic-owner".into(),
+        address: address.clone(),
+        session_ref: session.clone(),
+    };
+    assert_eq!(
+        candidate.compare_fresh_identity(&identity, "synthetic-generation"),
+        CandidateIdentity::MetadataMatchesOnly
+    );
+    for changed in [
+        Record {
+            principal: "other-owner".into(),
+            ..identity.clone()
+        },
+        Record {
+            harness: "other-harness".into(),
+            ..identity.clone()
+        },
+        Record {
+            project: PathBuf::from("/different/project"),
+            ..identity.clone()
+        },
+        Record {
+            source: "alias".into(),
+            ..identity.clone()
+        },
+        Record {
+            session_ref: SessionRef("other-registration".into()),
+            ..identity.clone()
+        },
+        Record {
+            address: SessionAddress {
+                instance: InstanceRef {
+                    node: NodeRef("other-node".into()),
+                    instance_id: instance.instance_id.clone(),
+                },
+                native_session_id: address.native_session_id.clone(),
+            },
+            ..identity.clone()
+        },
+        Record {
+            address: SessionAddress {
+                instance: InstanceRef {
+                    node: instance.node.clone(),
+                    instance_id: "other-instance".into(),
+                },
+                native_session_id: address.native_session_id.clone(),
+            },
+            ..identity.clone()
+        },
+    ] {
+        assert_eq!(
+            candidate.compare_fresh_identity(&changed, "synthetic-generation"),
+            CandidateIdentity::Changed
+        );
+    }
+    assert_eq!(
+        candidate.compare_fresh_identity(&identity, "other-generation"),
+        CandidateIdentity::Changed
+    );
+    let CandidatePreparation::PendingFreshResolution(old) = pager.prepare_candidate("native-old")
+    else {
+        panic!("beyond-page key must remain pending");
+    };
+    assert_eq!(
+        old.metadata.project,
+        PathBuf::from("/fixture/project/nested")
+    );
+    assert_eq!(
+        old.compare_fresh_identity(&identity, "synthetic-generation"),
+        CandidateIdentity::Changed
+    );
+    for native in [
+        "",
+        "old",
+        "unknown",
+        "native-unproved",
+        "native-deleted",
+        "native-foreign-owner",
+        "native-foreign-generation",
+    ] {
+        assert_eq!(
+            pager.prepare_candidate(native),
+            CandidatePreparation::Denied
+        );
+    }
+    let denied = [PathBuf::from("/fixture/project")];
+    let restricted = MetadataPager::new(
+        &tx,
+        "synthetic-owner",
+        &instance,
+        "synthetic-generation",
+        "codex",
+        &denied,
+    )
+    .unwrap();
+    assert_eq!(
+        restricted.prepare_candidate("native-old"),
+        CandidatePreparation::Denied
+    );
+}

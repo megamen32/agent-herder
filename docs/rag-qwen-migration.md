@@ -137,3 +137,5 @@ payload, `HERDER_QDRANT_QWEN1024_CANARY=1`,
 `HERDER_QDRANT_CANARY_COLLECTION=agent_herder_sessions_v1_qwen1024_v1`, and the
 new session ID `herder-qdrant-gateway-canary-qwen1024-v1`. Do not run any live
 canary merely because mocked CLI fixtures pass.
+
+Private exact-key candidate preparation binds the pinned registration owner, generation, harness, address and project. Its identity comparison with a freshly resolved record is metadata-only, never a proof of the protected owner profile or revision. Beyond-page candidates stay pending; the existing bounded resolver may still deny them. No indexing call site or SourcePermit construction is changed.
