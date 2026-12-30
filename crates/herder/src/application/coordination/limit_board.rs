@@ -106,7 +106,7 @@ pub fn with_last_known(mut plans: Value, old: &Value, now: i64) -> Value {
         let answered = |plan: &Value| measured(plan) || plan["accounts"].as_array().into_iter().flatten().any(measured);
         if !answered(plan) {
             if still_holds(last, now) {
-                let mut kept = kept(last, plan);
+                let mut kept = last.clone();
                 for row in kept.get_mut("accounts").and_then(Value::as_array_mut).into_iter().flatten() {
                     let now = plan["accounts"].as_array().into_iter().flatten().find(|new| new["backend_id"] == row["backend_id"]);
                     *row = self::kept(row, now.unwrap_or(&Value::Null));
