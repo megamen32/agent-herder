@@ -170,5 +170,8 @@ fn word(state: GoalState) -> &'static str {
 }
 
 #[cfg(test)]
+use std::collections::BTreeSet;
+
+#[cfg(test)]
 #[path = "plan_tests.rs"]
 mod tests;
