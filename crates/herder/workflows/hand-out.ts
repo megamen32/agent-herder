@@ -471,10 +471,11 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     } catch (error) {
       // Herder proved that nothing was sent (the node stayed busy): the item is open for the next run.
       const details = error as any;
-      const busy = details?.unsent === true && details?.busy === true;
-      const refusedBeforeSend = details?.code === "delivery_refused" && details?.effect === "none";
+      // `agent.ask` exposes only `unsent` (not the native code/effect). This is
+      // the proof that delivery was refused before any effect; busy is optional.
+      const unsent = details?.unsent === true;
       answer = quotaAnswer(error, refused ? start.away ?? [] : route, answer) ?? {
-        outcome: busy || refusedBeforeSend ? "unsent" : "lost",
+        outcome: unsent ? "unsent" : "lost",
         result: String(error).slice(0, 600),
       };
     }
