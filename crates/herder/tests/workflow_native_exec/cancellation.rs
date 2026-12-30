@@ -100,6 +100,7 @@ async fn workflow_native_exec_revocation_denies_saved_output_and_cancel_without_
             catalog::Request::JobList(catalog::JobList {
                 instance_ref: None,
                 limit: None,
+                full: None,
             }),
         )
         .await

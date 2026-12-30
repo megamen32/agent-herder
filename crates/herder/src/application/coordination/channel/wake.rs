@@ -5,6 +5,7 @@ use super::attend::{Finished, Work};
 use super::address::{Standing, holder_of, role_of, role_wait, standing};
 use super::decide::{PostDecision, PostInput, decide_post, key_hash, unread_for};
 use super::deferred::HERDER;
+use super::gather::{carried, gathered_since, gathers};
 use super::model::{Channel, Kind, Member, Post};
 use super::session::canonical;
 use super::tag::Tag;
@@ -33,6 +34,8 @@ pub struct Waits {
     /// None of them wakes anyone, not even a chat that is still warm. `false`:
     /// questions that a cheap model may try while the chat is cold.
     pub news: bool,
+    /// When the first item letter was written; item letters gather together.
+    pub gathered_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,7 +109,8 @@ pub fn wakes_for(channel: &Channel, work: &Work, now_ms: i64) -> Vec<Wake> {
             let up_to = letters.last()?.seq;
             // The refused letters go again; those an earlier notice covered do not.
             let again = ungiven.into_iter().filter(|post| refused.is_some_and(|refusal| post.seq > refusal.after));
-            let letters: Vec<&Post> = again.chain(letters).collect();
+            let letters = carried(channel, again.chain(letters).collect());
+            letters.last()?;
             // What herder itself writes is what the member asked it for.
             let asked = letters.iter().any(|post| post.from == HERDER);
             let finished = work.finished(channel, member, now_ms).filter(|_| !asked);
@@ -124,8 +128,10 @@ pub fn wakes_for(channel: &Channel, work: &Work, now_ms: i64) -> Vec<Wake> {
                 })
                 .cloned()
                 .collect();
-            let waits = waits(channel, me, &letters);
-            let waiting = |post: &Post| can_wait(channel, me, post);
+            // A session without work in hand is woken only as before.
+            let gathering = finished.is_none();
+            let waits = waits(channel, me, &letters, gathering);
+            let waiting = |post: &Post| can_wait(channel, me, post) || (gathering && gathers(post));
             let mut asks = askable(channel, &letters, waiting);
             // Without work in hand it would never come to what waits for it.
             if asks.is_empty() && finished.is_none() {
@@ -165,15 +171,18 @@ pub fn can_wait(channel: &Channel, me: &str, post: &Post) -> bool {
 }
 
 /// `None` when a letter cannot wait or nobody knows how long it already does.
-fn waits(channel: &Channel, me: &str, letters: &[&Post]) -> Option<Waits> {
+/// `gathering`: letters about items wait for each other.
+fn waits(channel: &Channel, me: &str, letters: &[&Post], gathering: bool) -> Option<Waits> {
     let written = |post: &&Post| chrono::DateTime::parse_from_rfc3339(post.at.as_deref()?).ok();
-    if !letters.iter().all(|post| can_wait(channel, me, post)) {
+    if !letters.iter().all(|post| can_wait(channel, me, post) || (gathering && gathers(post))) {
         return None;
     }
     let times: Option<Vec<i64>> = letters.iter().map(|post| Some(written(post)?.timestamp_millis())).collect();
+    let gathered = letters.iter().filter(|post| gathering && gathers(post)).copied().collect::<Vec<_>>();
     Some(Waits {
         since_ms: times?.into_iter().min()?,
         news: true,
+        gathered_ms: gathered_since(&gathered),
     })
 }
 

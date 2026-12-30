@@ -42,7 +42,7 @@ fn fingerprint(points: &[Value]) -> String {
 
 pub fn enabled(harness: &str) -> bool {
     let config = settings();
-    if !migration_active(&config) || config["options"]["enabled"] != true || config["options"]["harnesses"][harness] != true {
+    if !migration_active(&config) || !scope::supports_semantic(harness) || !scope::switched_on(&config["options"], harness) {
         return false;
     }
     background_enabled()
