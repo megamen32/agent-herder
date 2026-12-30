@@ -31,6 +31,13 @@ Every page of the web UI (`src/web-ui`) uses the same parts. Read this before yo
 - 390 px wide phone: nothing sticks out sideways, buttons are at least 44 px high.
 - Both themes must be readable (contrast 4.5 for text).
 
+## Show, don't tell
+
+- Reading is slow, seeing is fast. A figure that is compared (strength, share, what is left, with and without) is a bar on one scale for all rows, longer is better, with one short figure beside it: `.model-meters` in `settings/worker-models.tsx`, `LimitBar` for limits.
+- A missing value is a dashed line with a word («нет оценки»), never an empty place.
+- Ask of every element what it gives the user. No answer: remove it. Details go under «Подробности».
+- A model is always named with its version, by `humanModelName`.
+
 ## Words
 
 - Plain Russian, short sentences, as you would say it to a person who has never seen the code.

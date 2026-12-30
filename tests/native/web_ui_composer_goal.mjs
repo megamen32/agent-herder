@@ -55,12 +55,12 @@ for (const [width,harness] of [[1363,'chatgpt'],[390,'opencode'],[1363,'codex']]
     await page.getByRole('button',{name:'Добавить',exact:true}).click();
     const menuLink = page.getByRole('menuitem',{name:/Незавершённая работа/});
     await menuLink.waitFor();
-    assert.equal(await menuLink.getAttribute('href'),'/?page=unfinished');
+    assert.equal(await menuLink.getAttribute('href'),'/unfinished');
     assert.equal(await page.getByRole('menuitem',{name:/^Цель/}).count(),supported?1:0);
     const [unfinished] = await Promise.all([page.waitForEvent('popup'),menuLink.click()]);
     unfinished.setDefaultTimeout(5000);
     await unfinished.getByText('Начатые и брошенные сессии').click();
-    assert.equal(new URL(unfinished.url()).search,'?page=unfinished');
+    assert.equal(new URL(unfinished.url()).pathname,'/unfinished');
     await unfinished.getByText('Незаконченной работы не нашлось.').waitFor();
     assert.equal(unfinishedReads,1);
     await unfinished.close();

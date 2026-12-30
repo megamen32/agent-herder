@@ -87,7 +87,8 @@ async fn fake_claude_gets_one_copy() {
             create: Arc::new(move |_, _, prompt| {
                 trace.lock().unwrap().push(prompt);
                 Box::pin(async move {
-                    json!({"outcome":outcome,"session_ref":(outcome=="created").then_some("fresh")})
+                    json!({"outcome":outcome,"session_ref":(outcome=="created").then_some("fresh"),
+                        "reason":(outcome=="not_created").then_some("No matching routine")})
                 })
             }),
         });
@@ -120,6 +121,10 @@ async fn fake_claude_gets_one_copy() {
                 .unwrap();
             assert_eq!(alerts.posts.len(), 1);
             assert_eq!(alerts.posts[0].to, ["agent-herder-chats"]);
+        }
+        if outcome == "not_created" {
+            let raw = std::fs::read_to_string(store.topic_path("t").unwrap()).unwrap();
+            assert!(raw.contains(r#""why":"No matching routine""#), "{raw}");
         }
         let prompts = attempts.lock().unwrap();
         assert_eq!(prompts.len(), fresh);

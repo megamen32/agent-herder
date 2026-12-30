@@ -23,4 +23,7 @@ pub struct NormalizedMessage {
     /// Whether the turn this answer ends called a tool. `None`: the read does not know.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::turn_calls::from_row")]
     pub tools: Option<bool>,
+    /// A Dot's own question picker carried by this message (`None` everywhere else).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<super::dots::picker::Picker>,
 }

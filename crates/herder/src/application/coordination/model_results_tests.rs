@@ -162,7 +162,7 @@ fn the_last_try_of_an_item_in_a_run_counts_by_how_the_item_ended_there() {
 fn the_returned_value_of_a_finished_run_says_how_each_item_ended() {
     let finals = json!([
         {"id":"a","outcome":"done"}, {"id":"b","outcome":"not_done"}, {"id":"c","outcome":"lost"},
-        {"id":"d","outcome":"unsent"}, {"id":"e","outcome":"gone"}, {"id":"f","heldBy":"x"}
+        {"id":"d","outcome":"unsent"}, {"id":"e","outcome":"gone"}, {"id":"f","heldBy":"x"}, {"id":"g","outcome":"quota"}
     ]);
     for (finals, ended, item, expected) in [
         (Some(&finals), true, "a", End::Done),
@@ -171,6 +171,7 @@ fn the_returned_value_of_a_finished_run_says_how_each_item_ended() {
         (Some(&finals), true, "c", End::Cut),
         (Some(&finals), true, "d", End::Cut),
         (Some(&finals), true, "e", End::Cut),
+        (Some(&finals), true, "g", End::Cut),
         (Some(&finals), true, "f", End::Unknown),
         (Some(&finals), true, "z", End::Unknown),
         (Some(&finals), false, "a", End::Pending),
