@@ -202,6 +202,16 @@ fn an_item_for_an_assignee_on_a_forbidden_account_asks_as_well() {
 }
 
 #[test]
+fn an_item_for_a_role_assignee_in_a_project_is_judged() {
+    let mail = mail(settings());
+    let item = json!({"topic": "films", "me": "worker", "cwd": "/srv/films/src", "state": "open", "text": "cut the trailer", "check": "it is cut", "assignee": "worker@films"});
+    let refused = call(&mail.store, "goal_set", item);
+    assert_eq!(refused["code"], "owner_consent_needed", "{refused}");
+    let path = mail.store.topic_path("films").unwrap();
+    assert!(fold(&std::fs::read_to_string(path).unwrap()).tasks.is_empty(), "the item was filed all the same");
+}
+
+#[test]
 fn the_written_setting_keeps_the_switch() {
     let dir = tempfile::tempdir().unwrap();
     let store = ChannelStore::new(dir.path().join("mail"));

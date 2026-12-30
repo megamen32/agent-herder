@@ -176,7 +176,14 @@ fn named(
     };
     if name == "goal_set" {
         let assignee = args["assignee"].as_str().map(str::trim).filter(|assignee| !assignee.is_empty());
-        return Ok(assignee.and_then(|assignee| member(&channel, assignee)).map(|member| (None, Some(known(&channel, member)))).into_iter().collect());
+        let Some(assignee) = assignee else { return Ok(Vec::new()) };
+        let mut all = Vec::new();
+        let found = match parse_address(assignee) {
+            Some((role, project)) => project_channel(store, &project, &mut all)?
+                .and_then(|project| member(project, &role).map(|member| known(project, member))),
+            None => member(&channel, assignee).map(|member| known(&channel, member)),
+        };
+        return Ok(found.map(|facts| (None, Some(facts))).into_iter().collect());
     }
     let mut named = Vec::new();
     let mut all = Vec::new();
