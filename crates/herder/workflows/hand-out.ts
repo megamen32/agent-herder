@@ -303,15 +303,6 @@ export async function reviewExports(fresh: Array<{ id: string; markdown: string 
   }
   }
 
-// Keep the chosen model order/account, while following each model to its current instance.
-export function currentPlaces(old: any[], now: any): any[] {
-  if (now?.heldBy || !Array.isArray(now?.task?.route) || !now.task.route.length) return old;
-  const current = now.task.route;
-  const next = old.map(place => current.find((candidate: any) => candidate.model === place.model)).filter(Boolean);
-  return next.length ? next : old;
-
-}
-
 // The route in parts: a place of members of the mail alone, all models from the first one on together, so that a
 // model out of quota is followed by the next model and does not wait days for its reset.
 export function parts(route: any[]): Part[] {
@@ -383,7 +374,6 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
         const route = current.map(place => ({ ...place, cwd: start.folder, retries: 2 }));
         return ask<any>(prompt, { route, schema: SCHEMA, maxMs: 6 * 3600000, questions: false, releaseLongQuota: !start.planner });
       };
-    };
     };
     // A member of the mail gets the item and one letter; herder decides who and what its answers mean.
     const give = async (members: string[], prompt: string): Promise<any> => {
